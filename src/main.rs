@@ -1,0 +1,145 @@
+//! frag: session hub for AI coding agents (Claude Code, Codex). See SPEC.md.
+
+mod adapters;
+mod cli;
+mod config;
+mod ingest;
+mod markers;
+mod model;
+mod noise;
+mod store;
+mod transfer;
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "frag", version, about = "Session hub for AI coding agents")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start a new session
+    New {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Continue a session, optionally in another agent
+    Resume {
+        session: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        /// auto | native | seeded
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// List sessions
+    Ls {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Include archived sessions
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Full-text search over all sessions
+    Search {
+        query: Vec<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a session's dialog
+    Show {
+        session: String,
+        /// Turn or range, e.g. 5 or 10-20
+        #[arg(long)]
+        turns: Option<String>,
+        /// Include tool calls and outputs
+        #[arg(long)]
+        tools: bool,
+    },
+    /// Archive a session
+    Archive { session: String },
+    /// Reopen an archived or trashed session
+    Reopen { session: String },
+    /// Move a session to trash (frag records only unless --native)
+    Rm {
+        session: String,
+        /// Also move the native transcript files (interactive confirmation)
+        #[arg(long)]
+        native: bool,
+    },
+    /// Move a segment into another session
+    Attach { segment: String, session: String },
+    /// Index native transcripts
+    Index {
+        /// Re-read every transcript from the start
+        #[arg(long)]
+        full: bool,
+    },
+    /// MCP server over stdio (spawned by launched agents)
+    Mcp {
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Regenerate per-launch artifacts from ~/.config/frag
+    Render,
+    /// Check versions, formats, argument sizes and protected paths
+    Doctor {
+        #[arg(long)]
+        protected: bool,
+    },
+    /// Keep the index live (long-running)
+    Watch,
+}
+
+fn main() -> Result<()> {
+    // `frag ls | head` closes stdout early: exit quietly instead of panicking.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.to_string().contains("Broken pipe") {
+            std::process::exit(0);
+        }
+        default_hook(info);
+    }));
+    let cli = Cli::parse();
+    let name = match cli.cmd {
+        Some(Cmd::Index { full }) => return cli::index(full),
+        Some(Cmd::Ls { agent, cwd, all, json }) => return cli::ls(agent, cwd, all, json),
+        Some(Cmd::Search { query, session, json }) => return cli::search(query, session, json),
+        Some(Cmd::Show { session, turns, tools }) => return cli::show(session, turns, tools),
+        Some(Cmd::Archive { session }) => return cli::set_status(session, "archived"),
+        Some(Cmd::Reopen { session }) => return cli::set_status(session, "active"),
+        Some(Cmd::Attach { segment, session }) => return cli::attach(segment, session),
+        None => "tui",
+        Some(Cmd::New { .. }) => "new",
+        Some(Cmd::Resume { .. }) => "resume",
+        Some(Cmd::Rm { .. }) => "rm",
+        Some(Cmd::Mcp { .. }) => "mcp",
+        Some(Cmd::Render) => "render",
+        Some(Cmd::Doctor { .. }) => "doctor",
+        Some(Cmd::Watch) => "watch",
+    };
+    bail!("`{name}` is not implemented yet")
+}

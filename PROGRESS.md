@@ -22,3 +22,11 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - [ ] Final verification and report
 
 ## Log
+
+- 2026-11-27 22:40 Spikes done, foundation committed (00fa985, author Filip Spaldon, user asked
+  for the whole project under their git). Shared layer seeded in ~/.config/frag and committed
+  there (4b4d807). src/transfer.rs (selection algorithm, pure + tests) written, not yet wired in
+  main.rs (M1 subagent owns main.rs/cli.rs/adapters until it finishes).
+- Note: Claude CLI warned that the sign-in ends between 2026-12-02 and 2026-12-05 (`claude auth
+  login` needed then) — tell the user.
+- GitHub remote: not created (outward-facing); ask the user at the end.

@@ -1,0 +1,448 @@
+//! Claude Code adapter: reads `~/.claude/projects/<slug>/<uuid>.jsonl` (SPEC §8.1).
+
+use super::{Adapter, LaunchRequest, NativeWrite, read_lines_from};
+use crate::config::AgentCfg;
+use crate::markers;
+use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, ToolCall, ToolOutput, TransferDoc, parse_ts};
+use crate::noise::{self, Class};
+use anyhow::{Result, bail};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub struct ClaudeAdapter {
+    root: PathBuf,
+}
+
+impl ClaudeAdapter {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+}
+
+/// Record types that are known and carry nothing frag uses.
+const IGNORED: &[&str] = &[
+    "api-request",
+    "api-request-blob",
+    "api-request-shape",
+    "data-flow-records",
+    "data-flow-incomplete",
+    "atis-latch",
+    "session-owner",
+    "cost-state",
+    "last-prompt",
+    "mode",
+    "queue-operation",
+    "attachment",
+    "derived-from",
+    "tools-used",
+    "summary",
+    "file-history-snapshot",
+    "file-history-delta",
+    "permission-mode",
+    "agent-name",
+    "bridge-session",
+    "pr-link",
+    "dev-mods",
+    "relocated",
+    "continued-in",
+];
+
+/// Cheap pre-classification of a raw line: `Some(type)` when it can be read from the prefix.
+fn prefix_type(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("{\"type\":\"")?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn is_attachment_line(line: &str) -> bool {
+    let head: String = line.chars().take(400).collect();
+    head.contains("\"attachment\":{")
+}
+
+fn tool_result_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|b| match b.get("type").and_then(Value::as_str) {
+                Some("text") => b.get("text").and_then(Value::as_str).map(str::to_string),
+                Some("image") => Some("[image]".to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn usage_tokens(usage: &Value) -> Option<i64> {
+    let sum = |u: &Value| {
+        ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+            .iter()
+            .map(|k| u.get(k).and_then(Value::as_i64).unwrap_or(0))
+            .sum::<i64>()
+    };
+    let top = sum(usage);
+    if top > 0 {
+        return Some(top);
+    }
+    let last = usage.get("iterations").and_then(Value::as_array).and_then(|a| a.last()).map(sum).unwrap_or(0);
+    (last > 0).then_some(last)
+}
+
+impl ClaudeAdapter {
+    fn parse_record(&self, rec: &Value, out: &mut ParseOutput, st: &mut State) {
+        let ty = rec.get("type").and_then(Value::as_str).unwrap_or("");
+        match ty {
+            "ai-title" => {
+                if let Some(t) = rec.get("aiTitle").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+                    st.ai_title = Some(t.trim().to_string());
+                }
+                return;
+            }
+            "custom-title" => {
+                if let Some(t) = rec.get("customTitle").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+                    st.custom_title = Some(t.trim().to_string());
+                }
+                return;
+            }
+            "user" | "assistant" | "system" => {}
+            t if IGNORED.contains(&t) => return,
+            _ => {
+                out.unknown_records += 1;
+                return;
+            }
+        }
+        if rec.get("isSidechain").and_then(Value::as_bool).unwrap_or(false) {
+            return;
+        }
+        let ts = rec.get("timestamp").and_then(Value::as_str).and_then(parse_ts);
+        let m = &mut out.meta;
+        if let Some(ts) = ts {
+            m.started_at.get_or_insert(ts);
+            m.last_activity_at = Some(m.last_activity_at.map_or(ts, |l| l.max(ts)));
+        }
+        if m.cwd.is_none() {
+            m.cwd = rec.get("cwd").and_then(Value::as_str).map(str::to_string);
+        }
+        if let Some(b) = rec.get("gitBranch").and_then(Value::as_str).filter(|b| !b.is_empty()) {
+            m.git_branch = Some(b.to_string());
+        }
+        let uuid = rec.get("uuid").and_then(Value::as_str).unwrap_or("");
+        let msg = rec.get("message");
+        match ty {
+            "system" => {}
+            "assistant" => {
+                let Some(msg) = msg else { return };
+                if let Some(model) = msg.get("model").and_then(Value::as_str).filter(|m| !m.starts_with('<')) {
+                    m.model = Some(model.to_string());
+                }
+                if let Some(e) = rec.get("effort").and_then(Value::as_str) {
+                    m.effort = Some(e.to_string());
+                }
+                if let Some(t) = msg.get("usage").and_then(usage_tokens) {
+                    m.context_tokens = Some(t);
+                }
+                let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+                    if let Some(t) = msg.get("content").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+                        out.items.push(item(uuid, 0, ItemKind::Assistant, Some(t.to_string()), None, ts, false));
+                    }
+                    return;
+                };
+                for (i, b) in blocks.iter().enumerate() {
+                    match b.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = b.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+                                out.items.push(item(uuid, i, ItemKind::Assistant, Some(t.to_string()), None, ts, false));
+                            }
+                        }
+                        Some("thinking") => {
+                            if let Some(t) = b.get("thinking").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+                                out.items.push(item(uuid, i, ItemKind::Reasoning, Some(t.to_string()), None, ts, false));
+                            }
+                        }
+                        Some("tool_use") => {
+                            let name = b.get("name").and_then(Value::as_str).unwrap_or("?").to_string();
+                            let input = b.get("input").cloned().unwrap_or(Value::Null);
+                            let tool = ToolCall {
+                                call_id: b.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                                marker: markers::claude_marker(&name, &input),
+                                name,
+                                input: input.to_string(),
+                                output: None,
+                                is_error: None,
+                            };
+                            out.items.push(item(uuid, i, ItemKind::Tool, None, Some(tool), ts, false));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                // user
+                let Some(msg) = msg else { return };
+                let meta_rec = rec.get("isMeta").and_then(Value::as_bool).unwrap_or(false);
+                let compact_rec = rec.get("isCompactSummary").and_then(Value::as_bool).unwrap_or(false);
+                let mut blocks: Vec<(usize, Class, String)> = Vec::new();
+                match msg.get("content") {
+                    Some(Value::String(s)) => blocks.push((0, Class::User, s.clone())),
+                    Some(Value::Array(arr)) => {
+                        let mut in_checkpoint = false;
+                        for (i, b) in arr.iter().enumerate() {
+                            match b.get("type").and_then(Value::as_str) {
+                                Some("tool_result") => out.outputs.push(ToolOutput {
+                                    call_id: b.get("tool_use_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                                    output: tool_result_text(b.get("content").unwrap_or(&Value::Null)),
+                                    is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                                }),
+                                Some("text") => {
+                                    let t = b.get("text").and_then(Value::as_str).unwrap_or("");
+                                    if t.trim_start().starts_with("<conversation-checkpoint>") {
+                                        in_checkpoint = true;
+                                    }
+                                    let mut c = if in_checkpoint { Class::Injected } else { noise::classify_claude(t) };
+                                    if t.trim() == "</conversation-checkpoint>" {
+                                        in_checkpoint = false;
+                                    }
+                                    if t.trim().is_empty() {
+                                        c = Class::Injected;
+                                    }
+                                    blocks.push((i, c, t.to_string()));
+                                }
+                                Some("image") => {
+                                    let c = blocks.last().map(|b| b.1).unwrap_or(Class::User);
+                                    blocks.push((i, c, "[image]".to_string()));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for (i, class, text) in noise::group_blocks(blocks) {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let (kind, text, starts) = if compact_rec {
+                        (ItemKind::CompactSummary, text, false)
+                    } else if meta_rec {
+                        (ItemKind::Injected, text, false)
+                    } else {
+                        match class {
+                            Class::User => (ItemKind::User, noise::user_text(&text), true),
+                            Class::Compact => (ItemKind::CompactSummary, text, false),
+                            Class::Injected => (ItemKind::Injected, text, false),
+                        }
+                    };
+                    out.items.push(item(uuid, i, kind, Some(text), None, ts, starts));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    ai_title: Option<String>,
+    custom_title: Option<String>,
+}
+
+fn item(uuid: &str, idx: usize, kind: ItemKind, text: Option<String>, tool: Option<ToolCall>, ts: Option<i64>, starts: bool) -> ParsedItem {
+    ParsedItem { source_ref: format!("{uuid}#{idx}"), kind, text, tool, ts, starts_turn: starts }
+}
+
+impl Adapter for ClaudeAdapter {
+    fn kind(&self) -> AgentKind {
+        AgentKind::Claude
+    }
+    fn discover(&self) -> Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        let Ok(projects) = std::fs::read_dir(self.root.join("projects")) else {
+            return Ok(out);
+        };
+        for dir in projects.flatten() {
+            if !dir.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(dir.path()) else { continue };
+            for f in files.flatten() {
+                let p = f.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("jsonl") && f.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    out.push(p);
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+    fn native_id_from_path(&self, path: &Path) -> Option<String> {
+        path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+    }
+    fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput> {
+        let (lines, new_offset) = read_lines_from(path, from)?;
+        let mut out = ParseOutput { new_offset, ..Default::default() };
+        let mut st = State::default();
+        for (_, line) in &lines {
+            match prefix_type(line) {
+                Some("user" | "assistant" | "system" | "ai-title" | "custom-title") => {}
+                Some(t) if IGNORED.contains(&t) => continue,
+                Some(_) => {
+                    out.unknown_records += 1;
+                    continue;
+                }
+                None => {
+                    if is_attachment_line(line) {
+                        continue;
+                    }
+                }
+            }
+            match serde_json::from_str::<Value>(line) {
+                Ok(rec) => self.parse_record(&rec, &mut out, &mut st),
+                Err(_) => out.unknown_records += 1,
+            }
+        }
+        out.meta.title = st.custom_title.or(st.ai_title).or_else(|| {
+            if from > 0 {
+                return None;
+            }
+            out.items
+                .iter()
+                .find(|i| i.kind == ItemKind::User)
+                .and_then(|i| i.text.as_deref())
+                .map(|t| noise::one_line(t, 80))
+                .filter(|t| !t.is_empty())
+        });
+        Ok(out)
+    }
+    fn context_window(&self, model: &str, cfg: &AgentCfg) -> u64 {
+        if let Some(w) = cfg.context_windows.get(model) {
+            return *w;
+        }
+        if model.contains("[1m]") { 1_000_000 } else { 200_000 }
+    }
+    fn models(&self, cfg: &AgentCfg) -> Vec<String> {
+        cfg.models.clone()
+    }
+    fn launch_command(&self, _req: &LaunchRequest, _cfg: &AgentCfg) -> Result<Command> {
+        bail!("not implemented")
+    }
+    fn identify_new(&self, _cwd: &Path, _since_ms: i64, _claimed: &[String]) -> Result<Option<(String, PathBuf)>> {
+        bail!("not implemented")
+    }
+    fn write_native(&self, _doc: &TransferDoc) -> Result<NativeWrite> {
+        bail!("not implemented")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &Path, name: &str, lines: &[&str]) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+        p
+    }
+
+    const U1: &str = r#"{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"make a thing"},"uuid":"u1","timestamp":"2026-10-02T14:57:31.694Z","cwd":"/w","gitBranch":"main"}"#;
+    const A1: &str = r#"{"parentUuid":"u1","isSidechain":false,"type":"assistant","message":{"model":"claude-x","id":"m1","role":"assistant","content":[{"type":"thinking","thinking":"","signature":"abc"}],"usage":{"input_tokens":3,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":5}},"effort":"high","uuid":"a1","timestamp":"2026-10-02T14:57:33.000Z"}"#;
+    const A2: &str = r#"{"parentUuid":"a1","isSidechain":false,"type":"assistant","message":{"model":"claude-x","id":"m1","role":"assistant","content":[{"type":"text","text":"I will run it"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls -la"}}],"usage":{"input_tokens":4,"cache_creation_input_tokens":10,"cache_read_input_tokens":200,"output_tokens":5}},"effort":"high","uuid":"a2","timestamp":"2026-10-02T14:57:34.000Z"}"#;
+    const R1: &str = r#"{"parentUuid":"a2","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"file1"},{"type":"image","source":{}}],"is_error":false}]},"uuid":"u2","timestamp":"2026-10-02T14:57:35.000Z"}"#;
+
+    #[test]
+    fn groups_pairs_and_meta() {
+        let d = tempfile::tempdir().unwrap();
+        let ai = r#"{"type":"ai-title","aiTitle":"Nice title","sessionId":"s"}"#;
+        let blob = r#"{"type":"api-request-blob","data":"xxxxxxxx"}"#;
+        let unk = r#"{"type":"weird-new-type"}"#;
+        let att = r#"{"parentUuid":null,"isSidechain":false,"attachment":{"type":"hook_success"},"type":"attachment","uuid":"x"}"#;
+        let p = write(d.path(), "abc.jsonl", &[U1, A1, A2, R1, ai, blob, unk, att]);
+        let a = ClaudeAdapter::new(d.path().to_path_buf());
+        let o = a.parse(&p, 0).unwrap();
+        assert_eq!(o.unknown_records, 1);
+        let kinds: Vec<_> = o.items.iter().map(|i| i.kind).collect();
+        assert_eq!(kinds, vec![ItemKind::User, ItemKind::Assistant, ItemKind::Tool]);
+        assert!(o.items[0].starts_turn);
+        assert_eq!(o.items[1].source_ref, "a2#0");
+        assert_eq!(o.items[2].source_ref, "a2#1");
+        let t = o.items[2].tool.as_ref().unwrap();
+        assert_eq!((t.call_id.as_str(), t.marker.as_str()), ("t1", "Bash ls -la"));
+        assert_eq!(o.outputs.len(), 1);
+        assert_eq!(o.outputs[0].output, "file1\n[image]");
+        assert_eq!(o.meta.cwd.as_deref(), Some("/w"));
+        assert_eq!(o.meta.git_branch.as_deref(), Some("main"));
+        assert_eq!(o.meta.model.as_deref(), Some("claude-x"));
+        assert_eq!(o.meta.effort.as_deref(), Some("high"));
+        assert_eq!(o.meta.context_tokens, Some(214));
+        assert_eq!(o.meta.title.as_deref(), Some("Nice title"));
+        assert!(o.meta.started_at < o.meta.last_activity_at);
+    }
+
+    #[test]
+    fn title_fallback_and_incremental_partial() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("s.jsonl");
+        std::fs::write(&p, format!("{U1}\n{A2}\n{{\"type\":\"us")).unwrap();
+        let a = ClaudeAdapter::new(d.path().to_path_buf());
+        let o = a.parse(&p, 0).unwrap();
+        assert_eq!(o.meta.title.as_deref(), Some("make a thing"));
+        assert_eq!(o.items.len(), 3);
+        let o2 = a.parse(&p, o.new_offset).unwrap();
+        assert!(o2.items.is_empty() && o2.meta.title.is_none());
+    }
+
+    #[test]
+    fn injected_commands_compact_sidechain() {
+        let d = tempfile::tempdir().unwrap();
+        let rem = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>x</system-reminder>"},{"type":"text","text":"real question"}]},"uuid":"r1","timestamp":"2026-10-02T15:00:00.000Z"}"#;
+        let meta = r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"hello meta"},"uuid":"r2"}"#;
+        let cmd = r#"{"type":"user","message":{"role":"user","content":"<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>opus</command-args>"},"uuid":"r3"}"#;
+        let skill = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Base directory for this skill: /x\nbody"}]},"uuid":"r4"}"#;
+        let compact = r#"{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued ... Summary: x"},"uuid":"r5"}"#;
+        let boundary = r#"{"type":"system","subtype":"compact_boundary","uuid":"r6","timestamp":"2026-10-02T15:00:01.000Z"}"#;
+        let side = r#"{"type":"assistant","isSidechain":true,"message":{"model":"m","content":[{"type":"text","text":"sub"}]},"uuid":"r7"}"#;
+        let think = r#"{"type":"assistant","message":{"model":"m","content":[{"type":"thinking","thinking":"hmm","signature":"s"}]},"uuid":"r8"}"#;
+        let p = write(d.path(), "s.jsonl", &[rem, meta, cmd, skill, compact, boundary, side, think]);
+        let o = ClaudeAdapter::new(d.path().into()).parse(&p, 0).unwrap();
+        let v: Vec<_> = o.items.iter().map(|i| (i.kind, i.text.clone().unwrap(), i.starts_turn)).collect();
+        assert_eq!(
+            v,
+            vec![
+                (ItemKind::Injected, "<system-reminder>x</system-reminder>".into(), false),
+                (ItemKind::User, "real question".into(), true),
+                (ItemKind::Injected, "hello meta".into(), false),
+                (ItemKind::User, "/model opus".into(), true),
+                (ItemKind::Injected, "Base directory for this skill: /x\nbody".into(), false),
+                (ItemKind::CompactSummary, "This session is being continued ... Summary: x".into(), false),
+                (ItemKind::Reasoning, "hmm".into(), false),
+            ]
+        );
+        assert_eq!(o.items[0].source_ref, "r1#0");
+        assert_eq!(o.items[1].source_ref, "r1#1");
+    }
+
+    #[test]
+    fn discover_depth_two_only() {
+        let d = tempfile::tempdir().unwrap();
+        let proj = d.path().join("projects/-x");
+        std::fs::create_dir_all(proj.join("uuid1/subagents")).unwrap();
+        std::fs::write(proj.join("uuid1.jsonl"), "").unwrap();
+        std::fs::write(proj.join("uuid1/subagents/agent-1.jsonl"), "").unwrap();
+        std::fs::write(proj.join("notes.txt"), "").unwrap();
+        let a = ClaudeAdapter::new(d.path().into());
+        let found = a.discover().unwrap();
+        assert_eq!(found, vec![proj.join("uuid1.jsonl")]);
+        assert_eq!(a.native_id_from_path(&found[0]).as_deref(), Some("uuid1"));
+    }
+
+    #[test]
+    fn context_window_rules() {
+        let a = ClaudeAdapter::new(PathBuf::new());
+        let mut cfg = crate::config::Config::default().agents.claude;
+        assert_eq!(a.context_window("claude-opus-5-5[1m]", &cfg), 1_000_000);
+        assert_eq!(a.context_window("claude-haiku", &cfg), 200_000);
+        cfg.context_windows.insert("m".into(), 123);
+        assert_eq!(a.context_window("m", &cfg), 123);
+    }
+}

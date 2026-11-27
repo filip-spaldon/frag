@@ -1,0 +1,430 @@
+//! Codex adapter: reads `~/.codex/sessions/**/rollout-*.jsonl` (SPEC §8.2).
+
+use super::{Adapter, LaunchRequest, NativeWrite, read_lines_from};
+use crate::config::AgentCfg;
+use crate::markers;
+use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, ToolCall, ToolOutput, TransferDoc, parse_ts};
+use crate::noise::{self, Class};
+use anyhow::{Result, bail};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub struct CodexAdapter {
+    root: PathBuf,
+}
+
+impl CodexAdapter {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    fn models_cache(&self) -> Option<Value> {
+        let text = std::fs::read_to_string(self.root.join("models_cache.json")).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+}
+
+/// Top-level record types that are known and carry nothing frag uses.
+const IGNORED_TYPES: &[&str] = &["token_usage_record", "world_state", "compacted", "retained_context", "realtime_item"];
+/// `response_item` payload types that produce no item.
+const SKIPPED_PAYLOADS: &[&str] = &["reasoning", "compaction", "additional_tools", "configuration_update"];
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            walk(&p, out);
+        } else if ft.is_file() {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("rollout-") && name.ends_with(".jsonl") {
+                out.push(p);
+            }
+        }
+    }
+}
+
+/// Text of a tool output value: string, `{output|text|content}` object, or list of blocks.
+fn output_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(output_text).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n"),
+        Value::Object(o) => {
+            if o.get("type").and_then(Value::as_str) == Some("input_image") {
+                return "[image]".into();
+            }
+            for k in ["text", "output", "content"] {
+                if let Some(x) = o.get(k) {
+                    let t = output_text(x);
+                    if !t.is_empty() {
+                        return t;
+                    }
+                }
+            }
+            v.to_string()
+        }
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn tool_item(sref: String, ts: Option<i64>, name: &str, call_id: &str, input: String) -> ParsedItem {
+    let tool = ToolCall {
+        call_id: call_id.to_string(),
+        name: name.to_string(),
+        marker: markers::codex_marker(name, &input),
+        input,
+        output: None,
+        is_error: None,
+    };
+    ParsedItem { source_ref: sref, kind: ItemKind::Tool, text: None, tool: Some(tool), ts, starts_turn: false }
+}
+
+impl CodexAdapter {
+    fn message(&self, p: &Value, base: &str, ts: Option<i64>, out: &mut ParseOutput) {
+        let role = p.get("role").and_then(Value::as_str).unwrap_or("");
+        let Some(blocks) = p.get("content").and_then(Value::as_array) else { return };
+        let ref_for = |i: usize| if i == 0 { base.to_string() } else { format!("{base}#{i}") };
+        match role {
+            "user" => {
+                let mut bl: Vec<(usize, Class, String)> = Vec::new();
+                for (i, b) in blocks.iter().enumerate() {
+                    match b.get("type").and_then(Value::as_str) {
+                        Some("input_text") => {
+                            let t = b.get("text").and_then(Value::as_str).unwrap_or("");
+                            let c = if t.trim().is_empty() { Class::Injected } else { noise::classify_codex(t) };
+                            bl.push((i, c, t.to_string()));
+                        }
+                        Some("input_image") => {
+                            let c = bl.last().map(|b| b.1).unwrap_or(Class::User);
+                            bl.push((i, c, "[image]".into()));
+                        }
+                        _ => {}
+                    }
+                }
+                for (i, class, text) in noise::group_blocks(bl) {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let (kind, text, starts) = match class {
+                        Class::User => (ItemKind::User, noise::user_text(&text), true),
+                        Class::Compact => (ItemKind::CompactSummary, text, false),
+                        Class::Injected => (ItemKind::Injected, text, false),
+                    };
+                    out.items.push(ParsedItem { source_ref: ref_for(i), kind, text: Some(text), tool: None, ts, starts_turn: starts });
+                }
+            }
+            "assistant" | "developer" | "system" => {
+                let text = blocks
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.trim().is_empty() {
+                    return;
+                }
+                let kind = if role == "assistant" { ItemKind::Assistant } else { ItemKind::Injected };
+                out.items.push(ParsedItem { source_ref: base.to_string(), kind, text: Some(text), tool: None, ts, starts_turn: false });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Trailing UUID of `rollout-<ts>-<uuid>.jsonl`.
+fn uuid_from_name(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    if stem.len() < 36 || !stem.is_char_boundary(stem.len() - 36) {
+        return None;
+    }
+    let tail = &stem[stem.len() - 36..];
+    uuid::Uuid::parse_str(tail).ok().map(|_| tail.to_string())
+}
+
+impl Adapter for CodexAdapter {
+    fn kind(&self) -> AgentKind {
+        AgentKind::Codex
+    }
+    fn discover(&self) -> Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        walk(&self.root.join("sessions"), &mut out);
+        out.sort();
+        Ok(out)
+    }
+    fn native_id_from_path(&self, path: &Path) -> Option<String> {
+        uuid_from_name(path)
+    }
+    fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput> {
+        let (lines, new_offset) = read_lines_from(path, from)?;
+        let mut out = ParseOutput { new_offset, ..Default::default() };
+        for (off, line) in &lines {
+            let Ok(rec) = serde_json::from_str::<Value>(line) else {
+                out.unknown_records += 1;
+                continue;
+            };
+            let ty = rec.get("type").and_then(Value::as_str).unwrap_or("");
+            let ts = rec.get("timestamp").and_then(Value::as_str).and_then(parse_ts);
+            if let Some(ts) = ts {
+                out.meta.started_at.get_or_insert(ts);
+                out.meta.last_activity_at = Some(out.meta.last_activity_at.map_or(ts, |l| l.max(ts)));
+            }
+            let base = match rec.get("ordinal").and_then(Value::as_u64) {
+                Some(o) => format!("o{o}"),
+                None => format!("b{off}"),
+            };
+            let null = Value::Null;
+            let p = rec.get("payload").unwrap_or(&null);
+            let pty = p.get("type").and_then(Value::as_str).unwrap_or("");
+            match ty {
+                "session_meta" => {
+                    out.meta.native_id = p.get("id").and_then(Value::as_str).map(str::to_string);
+                    if let Some(c) = p.get("cwd").and_then(Value::as_str) {
+                        out.meta.cwd = Some(c.to_string());
+                    }
+                    let src_obj = p.get("source").is_some_and(Value::is_object);
+                    let guardian = p.get("thread_source").and_then(Value::as_str) == Some("guardian_review");
+                    if src_obj || guardian {
+                        out.meta.is_subagent = true;
+                        break;
+                    }
+                }
+                "turn_context" => {
+                    if let Some(m) = p.get("model").and_then(Value::as_str) {
+                        out.meta.model = Some(m.to_string());
+                    }
+                    if let Some(e) = p.get("effort").and_then(Value::as_str) {
+                        out.meta.effort = Some(e.to_string());
+                    }
+                    if out.meta.cwd.is_none() {
+                        out.meta.cwd = p.get("cwd").and_then(Value::as_str).map(str::to_string);
+                    }
+                }
+                "event_msg" => {
+                    if pty == "token_count" {
+                        if let Some(t) = p.pointer("/info/last_token_usage/input_tokens").and_then(Value::as_i64) {
+                            out.meta.context_tokens = Some(t);
+                        }
+                    }
+                }
+                "response_item" => match pty {
+                    "message" => self.message(p, &base, ts, &mut out),
+                    "function_call" => {
+                        let name = p.get("name").and_then(Value::as_str).unwrap_or("?");
+                        let args = p.get("arguments").and_then(Value::as_str).unwrap_or("").to_string();
+                        let id = p.get("call_id").and_then(Value::as_str).unwrap_or("");
+                        out.items.push(tool_item(base, ts, name, id, args));
+                    }
+                    "custom_tool_call" => {
+                        let name = p.get("name").and_then(Value::as_str).unwrap_or("?");
+                        let input = p.get("input").and_then(Value::as_str).unwrap_or("").to_string();
+                        let id = p.get("call_id").and_then(Value::as_str).unwrap_or("");
+                        out.items.push(tool_item(base, ts, name, id, input));
+                    }
+                    "function_call_output" | "custom_tool_call_output" => {
+                        out.outputs.push(ToolOutput {
+                            call_id: p.get("call_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                            output: output_text(p.get("output").unwrap_or(&null)),
+                            is_error: false,
+                        });
+                    }
+                    t if SKIPPED_PAYLOADS.contains(&t) => {}
+                    t if t.ends_with("_call") || t == "local_shell_call" => {
+                        let id = p.get("call_id").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
+                        let input = p.get("action").or_else(|| p.get("arguments")).map(|v| match v {
+                            Value::String(s) => s.clone(),
+                            o => o.to_string(),
+                        });
+                        let input = input.unwrap_or_default();
+                        let marker_name = if t == "local_shell_call" { "local_shell" } else { t };
+                        let mut it = tool_item(base, ts, marker_name, id, input);
+                        if let Some(tc) = it.tool.as_mut() {
+                            if t == "local_shell_call" {
+                                let cmd = p.pointer("/action/command").map(|c| serde_json::json!({"command": c}).to_string());
+                                tc.marker = markers::codex_marker("shell", &cmd.unwrap_or_default());
+                            } else if t == "web_search_call" {
+                                let q = p.pointer("/action/query").and_then(Value::as_str).unwrap_or("");
+                                tc.marker = markers::finish(&format!("web_search {q}"));
+                            }
+                        }
+                        out.items.push(it);
+                    }
+                    _ => out.unknown_records += 1,
+                },
+                t if IGNORED_TYPES.contains(&t) => {}
+                _ => out.unknown_records += 1,
+            }
+        }
+        if !out.meta.is_subagent && from == 0 {
+            out.meta.title = out
+                .items
+                .iter()
+                .find(|i| i.kind == ItemKind::User)
+                .and_then(|i| i.text.as_deref())
+                .map(|t| noise::one_line(t, 80))
+                .filter(|t| !t.is_empty());
+        }
+        Ok(out)
+    }
+    fn context_window(&self, model: &str, cfg: &AgentCfg) -> u64 {
+        if let Some(w) = cfg.context_windows.get(model) {
+            return *w;
+        }
+        if let Some(cache) = self.models_cache() {
+            let found = cache.get("models").and_then(Value::as_array).and_then(|a| {
+                a.iter().find(|m| m.get("slug").and_then(Value::as_str) == Some(model))
+            });
+            if let Some(m) = found {
+                if let Some(cw) = m.get("context_window").and_then(Value::as_u64) {
+                    let pct = m.get("effective_context_window_percent").and_then(Value::as_u64).unwrap_or(100);
+                    return cw * pct / 100;
+                }
+            }
+        }
+        272_000
+    }
+    fn models(&self, cfg: &AgentCfg) -> Vec<String> {
+        if !cfg.models.is_empty() {
+            return cfg.models.clone();
+        }
+        self.models_cache()
+            .and_then(|c| {
+                c.get("models").and_then(Value::as_array).map(|a| {
+                    a.iter().filter_map(|m| m.get("slug").and_then(Value::as_str)).map(str::to_string).collect()
+                })
+            })
+            .unwrap_or_default()
+    }
+    fn launch_command(&self, _req: &LaunchRequest, _cfg: &AgentCfg) -> Result<Command> {
+        bail!("not implemented")
+    }
+    fn identify_new(&self, _cwd: &Path, _since_ms: i64, _claimed: &[String]) -> Result<Option<(String, PathBuf)>> {
+        bail!("not implemented")
+    }
+    fn write_native(&self, _doc: &TransferDoc) -> Result<NativeWrite> {
+        bail!("not implemented")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &Path, name: &str, lines: &[String]) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+        p
+    }
+
+    fn rec(ord: u64, ty: &str, payload: &str) -> String {
+        format!(r#"{{"timestamp":"2026-11-27T10:00:{:02}.000Z","ordinal":{ord},"type":"{ty}","payload":{payload}}}"#, ord % 60)
+    }
+
+    #[test]
+    fn parses_session() {
+        let d = tempfile::tempdir().unwrap();
+        let exec_in = r#"const r = await tools.exec_command({cmd:\"pwd; ls\"});text(r);"#;
+        let lines = vec![
+            rec(0, "session_meta", r#"{"id":"01a1f4d8-109c-7973-9e6f-a2409f8b6982","cwd":"/w","cli_version":"1","source":"cli","thread_source":"user"}"#),
+            rec(1, "turn_context", r#"{"model":"gpt-x","effort":"low","cwd":"/w"}"#),
+            rec(2, "response_item", r#"{"type":"message","role":"developer","content":[{"type":"input_text","text":"<permissions instructions>"}]}"#),
+            rec(3, "response_item", r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n<cwd>/w</cwd>"},{"type":"input_text","text":"do the thing"},{"type":"input_image","image_url":"x"}]}"#),
+            rec(4, "event_msg", r#"{"type":"user_message","message":"dup"}"#),
+            rec(5, "response_item", r#"{"type":"reasoning","summary":[],"encrypted_content":"zz"}"#),
+            rec(6, "response_item", &format!(r#"{{"type":"custom_tool_call","name":"exec","call_id":"c1","input":"{exec_in}"}}"#)),
+            rec(7, "response_item", r#"{"type":"custom_tool_call_output","call_id":"c1","output":[{"type":"input_text","text":"Script completed"},{"type":"input_text","text":"{\"output\":\"ok\"}"}]}"#),
+            rec(8, "response_item", r#"{"type":"function_call","name":"shell","call_id":"c2","arguments":"{\"command\":[\"bash\",\"-lc\",\"git status\"]}"}"#),
+            rec(9, "response_item", r#"{"type":"function_call_output","call_id":"c2","output":"clean"}"#),
+            rec(10, "event_msg", r#"{"type":"token_count","info":null}"#),
+            rec(11, "event_msg", r#"{"type":"token_count","info":{"last_token_usage":{"input_tokens":4321}}}"#),
+            rec(12, "response_item", r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}"#),
+            rec(13, "response_item", r#"{"type":"web_search_call","status":"completed","action":{"type":"search","query":"rust"}}"#),
+            rec(14, "mystery", "{}"),
+            rec(15, "world_state", "{}"),
+        ];
+        let p = write(d.path(), "rollout-2026-11-27T10-00-00-01a1f4d8-109c-7973-9e6f-a2409f8b6982.jsonl", &lines);
+        let a = CodexAdapter::new(d.path().into());
+        assert_eq!(a.native_id_from_path(&p).as_deref(), Some("01a1f4d8-109c-7973-9e6f-a2409f8b6982"));
+        let o = a.parse(&p, 0).unwrap();
+        assert_eq!(o.unknown_records, 1);
+        let v: Vec<_> = o.items.iter().map(|i| (i.source_ref.as_str(), i.kind, i.starts_turn)).collect();
+        assert_eq!(
+            v,
+            vec![
+                ("o2", ItemKind::Injected, false),
+                ("o3", ItemKind::Injected, false),
+                ("o3#1", ItemKind::User, true),
+                ("o6", ItemKind::Tool, false),
+                ("o8", ItemKind::Tool, false),
+                ("o12", ItemKind::Assistant, false),
+                ("o13", ItemKind::Tool, false),
+            ]
+        );
+        assert_eq!(o.items[2].text.as_deref(), Some("do the thing\n[image]"));
+        assert_eq!(o.items[3].tool.as_ref().unwrap().marker, "exec pwd; ls");
+        assert_eq!(o.items[4].tool.as_ref().unwrap().marker, "shell git status");
+        assert_eq!(o.items[6].tool.as_ref().unwrap().marker, "web_search rust");
+        assert_eq!(o.outputs.len(), 2);
+        assert_eq!(o.outputs[0].output, "Script completed\n{\"output\":\"ok\"}");
+        assert_eq!(o.outputs[1].output, "clean");
+        assert_eq!(o.meta.model.as_deref(), Some("gpt-x"));
+        assert_eq!(o.meta.effort.as_deref(), Some("low"));
+        assert_eq!(o.meta.context_tokens, Some(4321));
+        assert_eq!(o.meta.cwd.as_deref(), Some("/w"));
+        assert_eq!(o.meta.title.as_deref(), Some("do the thing"));
+        assert!(!o.meta.is_subagent);
+    }
+
+    #[test]
+    fn byte_offset_refs_and_partial_line() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("rollout-x-01a1f4d8-109c-7973-9e6f-a2409f8b6982.jsonl");
+        let l1 = r#"{"timestamp":"2026-11-27T10:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]}}"#;
+        let l2 = r#"{"timestamp":"2026-11-27T10:00:01.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"b"}]}}"#;
+        std::fs::write(&p, format!("{l1}\n{l2}\n{{\"type\":\"resp")).unwrap();
+        let o = CodexAdapter::new(d.path().into()).parse(&p, 0).unwrap();
+        assert_eq!(o.items.len(), 2);
+        assert_eq!(o.items[0].source_ref, "b0");
+        assert_eq!(o.items[1].source_ref, format!("b{}", l1.len() + 1));
+        assert_eq!(o.new_offset as usize, l1.len() + l2.len() + 2);
+    }
+
+    #[test]
+    fn subagent_detection() {
+        let d = tempfile::tempdir().unwrap();
+        let a = CodexAdapter::new(d.path().into());
+        let p = write(d.path(), "rollout-a-01a1f4d8-109c-7973-9e6f-a2409f8b6982.jsonl", &[
+            rec(0, "session_meta", r#"{"id":"x","cwd":"/w","source":{"subagent":{"thread_spawn":{}}}}"#),
+        ]);
+        assert!(a.parse(&p, 0).unwrap().meta.is_subagent);
+        let q = write(d.path(), "rollout-b-01a1f4d8-109c-7973-9e6f-a2409f8b6983.jsonl", &[
+            rec(0, "session_meta", r#"{"id":"x","cwd":"/w","source":"cli","thread_source":"guardian_review"}"#),
+        ]);
+        assert!(a.parse(&q, 0).unwrap().meta.is_subagent);
+    }
+
+    #[test]
+    fn discover_models_and_window() {
+        let d = tempfile::tempdir().unwrap();
+        let day = d.path().join("sessions/2026/11/27");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-2026-11-27T10-00-00-01a1f4d8-109c-7973-9e6f-a2409f8b6982.jsonl"), "").unwrap();
+        std::fs::write(day.join("other.jsonl"), "").unwrap();
+        std::fs::write(
+            d.path().join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-a","context_window":500000,"effective_context_window_percent":95},{"slug":"gpt-b"}]}"#,
+        )
+        .unwrap();
+        let a = CodexAdapter::new(d.path().into());
+        assert_eq!(a.discover().unwrap().len(), 1);
+        let mut cfg = crate::config::Config::default().agents.codex;
+        cfg.models.clear();
+        cfg.context_windows.clear();
+        assert_eq!(a.models(&cfg), vec!["gpt-a", "gpt-b"]);
+        assert_eq!(a.context_window("gpt-a", &cfg), 475_000);
+        assert_eq!(a.context_window("gpt-b", &cfg), 272_000);
+        cfg.context_windows.insert("gpt-b".into(), 9);
+        assert_eq!(a.context_window("gpt-b", &cfg), 9);
+    }
+}

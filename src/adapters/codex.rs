@@ -1,6 +1,6 @@
 //! Codex adapter: reads `~/.codex/sessions/**/rollout-*.jsonl` (SPEC §8.2).
 
-use super::{Adapter, LaunchRequest, NativeWrite, read_lines_from};
+use super::{Adapter, LaunchRequest, NativeWrite, read_lines_from, toml_string};
 use crate::config::AgentCfg;
 use crate::markers;
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, ToolCall, ToolOutput, TransferDoc, parse_ts};
@@ -131,6 +131,22 @@ impl CodexAdapter {
             _ => {}
         }
     }
+}
+
+/// `(session_meta.payload.cwd, timestamp ms)` from a rollout's first line.
+fn first_line_meta(path: &Path) -> Option<(String, i64)> {
+    use std::io::BufRead;
+    let f = std::fs::File::open(path).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(f).read_line(&mut line).ok()?;
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    let p = v.get("payload")?;
+    let cwd = p.get("cwd")?.as_str()?.to_string();
+    let ts = v.get("timestamp").or_else(|| p.get("timestamp")).and_then(Value::as_str).and_then(parse_ts)?;
+    Some((cwd, ts))
 }
 
 /// Trailing UUID of `rollout-<ts>-<uuid>.jsonl`.
@@ -296,11 +312,93 @@ impl Adapter for CodexAdapter {
             })
             .unwrap_or_default()
     }
-    fn launch_command(&self, _req: &LaunchRequest, _cfg: &AgentCfg) -> Result<Command> {
-        bail!("not implemented")
+    fn launch_command(&self, req: &LaunchRequest, cfg: &AgentCfg) -> Result<Command> {
+        let mut c = Command::new(&cfg.binary);
+        c.current_dir(&req.cwd);
+        let mut opts: Vec<String> = Vec::new();
+        if let Some(m) = &req.model {
+            opts.push("-m".into());
+            opts.push(m.clone());
+        }
+        if let Some(e) = &req.effort {
+            opts.push("-c".into());
+            opts.push(format!("model_reasoning_effort={}", toml_string(e)));
+        }
+        let inj = &req.injection;
+        if let Some(t) = &inj.instructions_text {
+            opts.push("-c".into());
+            opts.push(format!("developer_instructions={}", toml_string(t)));
+        }
+        if inj.memory_dir.is_some() {
+            opts.push("-c".into());
+            opts.push("features.memories=false".into());
+        }
+        if let Some(bin) = &inj.frag_bin {
+            opts.push("-c".into());
+            opts.push(format!("mcp_servers.frag.command={}", toml_string(&bin.to_string_lossy())));
+            opts.push("-c".into());
+            opts.push(format!(
+                "mcp_servers.frag.args=[{}, {}, {}]",
+                toml_string("mcp"),
+                toml_string("--session"),
+                toml_string(&req.frag_session)
+            ));
+        }
+        let cwd = req.cwd.to_string_lossy().into_owned();
+        if req.print {
+            // `exec resume` has no -C: the option goes on `exec`, before the subcommand.
+            c.args(["exec", "--skip-git-repo-check", "-C", &cwd]);
+            if let Some(id) = &req.resume {
+                c.arg("resume").arg(id);
+            }
+            c.args(&opts);
+        } else if let Some(id) = &req.resume {
+            c.arg("resume").arg(id).args(["-C", &cwd]).args(&opts);
+        } else {
+            c.args(["-C", &cwd]).args(&opts);
+        }
+        if let Some(p) = &req.initial_prompt {
+            c.arg(p);
+        }
+        c.env("FRAG_SESSION_ID", &req.frag_session);
+        Ok(c)
     }
-    fn identify_new(&self, _cwd: &Path, _since_ms: i64, _claimed: &[String]) -> Result<Option<(String, PathBuf)>> {
-        bail!("not implemented")
+    fn identify_new(&self, cwd: &Path, since_ms: i64, claimed: &[String]) -> Result<Option<(String, PathBuf)>> {
+        let now = chrono::Utc::now();
+        let days = [now, now - chrono::Duration::days(1)];
+        let mut best: Option<(i64, String, PathBuf)> = None;
+        for d in days {
+            let dir = self.root.join("sessions").join(d.format("%Y/%m/%d").to_string());
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().is_none_or(|x| x != "jsonl") {
+                    continue;
+                }
+                let m = e
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                if m < since_ms {
+                    continue;
+                }
+                let Some(id) = uuid_from_name(&p) else { continue };
+                if claimed.contains(&id) {
+                    continue;
+                }
+                let Some((meta_cwd, ts)) = first_line_meta(&p) else { continue };
+                if Path::new(&meta_cwd) != cwd || ts < since_ms - 2000 {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|b| ts < b.0) {
+                    best = Some((ts, id, p));
+                }
+            }
+        }
+        Ok(best.map(|(_, id, p)| (id, p)))
     }
     fn write_native(&self, _doc: &TransferDoc) -> Result<NativeWrite> {
         bail!("not implemented")
@@ -426,5 +524,77 @@ mod tests {
         assert_eq!(a.context_window("gpt-b", &cfg), 272_000);
         cfg.context_windows.insert("gpt-b".into(), 9);
         assert_eq!(a.context_window("gpt-b", &cfg), 9);
+    }
+
+    fn req(resume: Option<&str>, print: bool, prompt: Option<&str>) -> LaunchRequest {
+        LaunchRequest {
+            cwd: "/w".into(),
+            model: Some("m1".into()),
+            effort: Some("low".into()),
+            resume: resume.map(String::from),
+            new_native_id: None,
+            frag_session: "FS".into(),
+            injection: crate::adapters::Injection {
+                instructions_text: Some("say \"hi\"\nline2 \\".into()),
+                memory_dir: Some("/m".into()),
+                frag_bin: Some("/bin/frag".into()),
+                ..Default::default()
+            },
+            initial_prompt: prompt.map(String::from),
+            print,
+        }
+    }
+
+    fn args(c: &Command) -> Vec<String> {
+        c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn launch_variants() {
+        let a = CodexAdapter::new("/r".into());
+        let cfg = crate::config::Config::default();
+        let v = args(&a.launch_command(&req(None, false, Some("go")), &cfg.agents.codex).unwrap());
+        assert_eq!(&v[..2], ["-C", "/w"]);
+        assert_eq!(v.last().unwrap(), "go");
+        assert!(v.windows(2).any(|w| w == ["-m", "m1"]));
+        assert!(v.windows(2).any(|w| w == ["-c", "model_reasoning_effort=\"low\""]));
+        assert!(v.windows(2).any(|w| w == ["-c", r#"developer_instructions="say \"hi\"\nline2 \\""#]));
+        assert!(v.windows(2).any(|w| w == ["-c", "features.memories=false"]));
+        assert!(v.windows(2).any(|w| w == ["-c", r#"mcp_servers.frag.args=["mcp", "--session", "FS"]"#]));
+        assert!(v.windows(2).any(|w| w == ["-c", r#"mcp_servers.frag.command="/bin/frag""#]));
+
+        let v = args(&a.launch_command(&req(Some("ID"), false, None), &cfg.agents.codex).unwrap());
+        assert_eq!(&v[..4], ["resume", "ID", "-C", "/w"]);
+
+        let v = args(&a.launch_command(&req(None, true, Some("p")), &cfg.agents.codex).unwrap());
+        assert_eq!(&v[..4], ["exec", "--skip-git-repo-check", "-C", "/w"]);
+        assert_eq!(v.last().unwrap(), "p");
+
+        let v = args(&a.launch_command(&req(Some("ID"), true, Some("p")), &cfg.agents.codex).unwrap());
+        assert_eq!(&v[4..7], ["resume", "ID", "-m"]);
+        assert_eq!(v.last().unwrap(), "p");
+    }
+
+    #[test]
+    fn identify_new_scans_recent_days() {
+        let d = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now();
+        let day = d.path().join("sessions").join(now.format("%Y/%m/%d").to_string());
+        std::fs::create_dir_all(&day).unwrap();
+        let since = crate::model::now_ms();
+        let ts = now.format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
+        let mk = |uuid: &str, cwd: &str| {
+            let line = format!(r#"{{"timestamp":"{ts}","type":"session_meta","payload":{{"id":"{uuid}","cwd":"{cwd}"}}}}"#);
+            std::fs::write(day.join(format!("rollout-2026-11-27T10-00-00-{uuid}.jsonl")), line + "\n").unwrap();
+        };
+        let a = "01a1f4d8-109c-7973-9e6f-a2409f8b6982";
+        let b = "01a1f4d8-109c-7973-9e6f-a2409f8b6983";
+        mk(a, "/other");
+        mk(b, "/w");
+        let ad = CodexAdapter::new(d.path().into());
+        let (id, _) = ad.identify_new(Path::new("/w"), since - 1000, &[]).unwrap().unwrap();
+        assert_eq!(id, b);
+        assert!(ad.identify_new(Path::new("/w"), since - 1000, &[b.to_string()]).unwrap().is_none());
+        assert!(ad.identify_new(Path::new("/w"), since + 600_000, &[]).unwrap().is_none());
     }
 }

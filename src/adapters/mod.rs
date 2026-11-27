@@ -41,6 +41,8 @@ pub struct LaunchRequest {
     pub injection: Injection,
     /// Optional first prompt (used by seeded transfers).
     pub initial_prompt: Option<String>,
+    /// Non-interactive mode (`claude -p`, `codex exec`): stdout is captured by the caller.
+    pub print: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -77,8 +79,32 @@ pub trait Adapter: Send + Sync {
     /// skipping native ids already claimed by other launches.
     fn identify_new(&self, cwd: &Path, since_ms: i64, claimed: &[String]) -> Result<Option<(String, PathBuf)>>;
 
+    /// Transcript path when it is known in advance (Claude pre-assigned ids).
+    fn transcript_path(&self, _cwd: &Path, _native_id: &str) -> Option<PathBuf> {
+        None
+    }
+
     /// Writes a transfer as a new native session (native transfer mode, SPEC §10.6).
     fn write_native(&self, doc: &TransferDoc) -> Result<NativeWrite>;
+}
+
+/// TOML basic string (with quotes), escaped.
+pub fn toml_string(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => o.push_str(&format!("\\u{:04X}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
 }
 
 pub fn adapter(kind: AgentKind, paths: &Paths) -> Box<dyn Adapter> {
@@ -117,6 +143,11 @@ pub fn read_lines_from(path: &Path, from: u64) -> Result<(Vec<(u64, String)>, u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toml_escaping() {
+        assert_eq!(toml_string("a\"b\\c\nd\te\u{1}"), r#""a\"b\\c\nd\te\u0001""#);
+    }
 
     #[test]
     fn partial_last_line_is_not_consumed() {

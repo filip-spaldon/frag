@@ -1,0 +1,465 @@
+//! MCP server over stdio (SPEC §11): read-only history tools for agents launched by frag.
+//! Newline-delimited JSON-RPC 2.0. Every output is hard-capped.
+
+use crate::config::Paths;
+use crate::store::{SessionFilter, Store};
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+
+/// Conservative chars-per-token for mixed output (code, logs, prose).
+const CHARS_PER_TOKEN: usize = 3;
+const DEFAULT_MAX_TOKENS: u64 = 4000;
+const MAX_TOKENS_CAP: u64 = 20000;
+const MAX_TURN_SPAN: i64 = 50;
+
+pub fn serve(session: Option<String>) -> Result<()> {
+    let paths = Paths::from_env()?;
+    paths.ensure()?;
+    let store = Store::open(&paths.db)?;
+    let server = Server { store, paths, session };
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        if let Some(resp) = server.handle(&msg) {
+            writeln!(out, "{resp}")?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+pub struct Server {
+    pub store: Store,
+    pub paths: Paths,
+    /// Current frag session (from `frag mcp --session <id>`).
+    pub session: Option<String>,
+}
+
+fn tools() -> Value {
+    json!([
+        {
+            "name": "history_sessions",
+            "description": "List frag sessions (all agents). Filter by cwd prefix or a full-text query.",
+            "inputSchema": {"type": "object", "properties": {
+                "cwd": {"type": "string", "description": "Only sessions whose cwd starts with this path"},
+                "query": {"type": "string", "description": "Only sessions containing these words"},
+                "limit": {"type": "integer", "default": 10}
+            }}
+        },
+        {
+            "name": "history_search",
+            "description": "Full-text search in session history (dialog, tool markers, start of tool outputs). Defaults to the current session; set all_sessions=true to search everything.",
+            "inputSchema": {"type": "object", "required": ["query"], "properties": {
+                "query": {"type": "string"},
+                "session": {"type": "string", "description": "Session id or unique prefix"},
+                "all_sessions": {"type": "boolean", "default": false},
+                "limit": {"type": "integer", "default": 10}
+            }}
+        },
+        {
+            "name": "history_show",
+            "description": "Show turns of a session with tool calls and (truncated) outputs. Turn numbers match the markers in the transferred dialog, e.g. [t58 Bash]. At most 50 turns per call.",
+            "inputSchema": {"type": "object", "required": ["turns"], "properties": {
+                "turns": {"type": "string", "description": "A turn (\"58\") or a range (\"120-140\")"},
+                "session": {"type": "string"},
+                "include_tools": {"type": "boolean", "default": true},
+                "max_tokens": {"type": "integer", "default": 4000, "description": "Output cap, at most 20000"}
+            }}
+        },
+        {
+            "name": "history_tool_output",
+            "description": "Full output of one tool call, paginated. ref is t<turn>#<n> as printed by history_show.",
+            "inputSchema": {"type": "object", "required": ["ref"], "properties": {
+                "ref": {"type": "string"},
+                "session": {"type": "string"},
+                "offset": {"type": "integer", "default": 0},
+                "max_tokens": {"type": "integer", "default": 4000}
+            }}
+        },
+        {
+            "name": "history_transfer",
+            "description": "Pages of the transferred conversation for this session (seeded transfers). Call with page=0, then the next page until done.",
+            "inputSchema": {"type": "object", "properties": {
+                "page": {"type": "integer", "default": 0}
+            }}
+        }
+    ])
+}
+
+impl Server {
+    pub fn handle(&self, msg: &Value) -> Option<Value> {
+        let method = msg.get("method")?.as_str()?;
+        let id = msg.get("id")?.clone(); // notifications get no response
+        let result: std::result::Result<Value, (i64, String)> = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "frag", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": "Read-only history of frag sessions across agents. Turn numbers match markers like [t58 Bash] in the transferred dialog."
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/call" => Ok(self.call(&msg["params"])),
+            _ => Err((-32601, format!("method not found: {method}"))),
+        };
+        Some(match result {
+            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+            Err((code, m)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": m}}),
+        })
+    }
+
+    pub fn call(&self, p: &Value) -> Value {
+        let name = p["name"].as_str().unwrap_or("");
+        let args = &p["arguments"];
+        let r = match name {
+            "history_sessions" => self.sessions(args),
+            "history_search" => self.search(args),
+            "history_show" => self.show(args),
+            "history_tool_output" => self.tool_output(args),
+            "history_transfer" => self.transfer(args),
+            _ => Err(anyhow!("unknown tool {name}")),
+        };
+        match r {
+            Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
+            Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true}),
+        }
+    }
+
+    fn session_id(&self, args: &Value) -> Result<String> {
+        match args["session"].as_str().filter(|s| !s.is_empty()).or(self.session.as_deref()) {
+            Some(s) => self.store.resolve_session(s),
+            None => bail!("no session: pass `session`"),
+        }
+    }
+
+    fn max_chars(args: &Value) -> usize {
+        let t = args["max_tokens"].as_u64().unwrap_or(DEFAULT_MAX_TOKENS).clamp(500, MAX_TOKENS_CAP);
+        t as usize * CHARS_PER_TOKEN
+    }
+
+    fn sessions(&self, args: &Value) -> Result<String> {
+        let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
+        let rows = if let Some(q) = args["query"].as_str().filter(|q| !q.trim().is_empty()) {
+            let mut ids: Vec<String> = Vec::new();
+            for h in self.store.search(q, None, 200)? {
+                if !ids.contains(&h.session_id) {
+                    ids.push(h.session_id);
+                }
+            }
+            ids.into_iter().take(limit).filter_map(|id| self.store.session(&id).ok()).collect()
+        } else {
+            self.store.list_sessions(&SessionFilter {
+                cwd_prefix: args["cwd"].as_str().map(str::to_string),
+                statuses: vec!["active".into(), "archived".into()],
+                limit: Some(limit),
+                ..Default::default()
+            })?
+        };
+        let mut out = String::new();
+        for s in rows {
+            let chain: String = s.chain.iter().map(|a| a.as_str()).collect::<Vec<_>>().join("→");
+            out.push_str(&format!("{} | {} | {} | {} | {} turns\n", &s.id[..8.min(s.id.len())], chain, s.title, s.cwd, s.turns));
+        }
+        Ok(if out.is_empty() { "no sessions".into() } else { out })
+    }
+
+    fn search(&self, args: &Value) -> Result<String> {
+        let q = args["query"].as_str().context("query is required")?;
+        let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
+        let scope = if args["all_sessions"].as_bool().unwrap_or(false) {
+            None
+        } else if args["session"].is_string() || self.session.is_some() {
+            Some(self.session_id(args)?)
+        } else {
+            None
+        };
+        let hits = self.store.search(q, scope.as_deref(), limit)?;
+        if hits.is_empty() {
+            return Ok("no matches".into());
+        }
+        Ok(hits
+            .iter()
+            .map(|h| format!("{} t{} {}: {}", &h.session_id[..8.min(h.session_id.len())], h.turn, h.kind.as_str(), one_line(&h.snippet)))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    /// Items of global turns `a..=b`: (global turn, kind, text, tool name, marker, output, error).
+    fn turn_items(&self, sid: &str, a: i64, b: i64) -> Result<Vec<TurnItem>> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        let mut st = self.store.conn.prepare_cached(
+            "SELECT turn, kind, text, tool_name, marker, tool_output, tool_error
+             FROM items WHERE segment_id=?1 AND turn BETWEEN ?2 AND ?3 ORDER BY ord",
+        )?;
+        for seg in self.store.session_segments(sid)? {
+            let (lo, hi) = (a - offset, b - offset);
+            if hi >= 0 && lo <= seg.turns {
+                let rows = st.query_map(rusqlite::params![seg.id, lo.max(0), hi], |r| {
+                    Ok(TurnItem {
+                        turn: r.get::<_, i64>(0)? + offset,
+                        kind: r.get(1)?,
+                        text: r.get(2)?,
+                        tool: r.get(3)?,
+                        marker: r.get(4)?,
+                        output: r.get(5)?,
+                        error: r.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0,
+                    })
+                })?;
+                for r in rows {
+                    let r = r?;
+                    if r.turn >= a && r.turn <= b {
+                        out.push(r);
+                    }
+                }
+            }
+            offset += seg.turns;
+        }
+        Ok(out)
+    }
+
+    fn show(&self, args: &Value) -> Result<String> {
+        let sid = self.session_id(args)?;
+        let (a, b) = parse_range(args["turns"].as_str().context("turns is required")?)?;
+        if b - a + 1 > MAX_TURN_SPAN {
+            bail!("range too large: at most {MAX_TURN_SPAN} turns per call");
+        }
+        let with_tools = args["include_tools"].as_bool().unwrap_or(true);
+        let budget = Self::max_chars(args);
+        let items = self.turn_items(&sid, a, b)?;
+        if items.is_empty() {
+            return Ok(format!("no items in t{a}-t{b}"));
+        }
+        // First pass: dialog and markers; second: share the rest among tool outputs.
+        let mut lines: Vec<(String, Option<String>)> = Vec::new();
+        let mut used = 0usize;
+        let mut tool_n = 0usize;
+        let mut last_turn = -1;
+        let mut k = 0;
+        for it in &items {
+            if it.turn != last_turn {
+                last_turn = it.turn;
+                k = 0;
+            }
+            match it.kind.as_str() {
+                "user" | "assistant" | "compact_summary" => {
+                    let who = if it.kind == "assistant" { "agent" } else if it.kind == "user" { "user" } else { "summary" };
+                    let line = format!("t{} {who}: {}", it.turn, clip(it.text.as_deref().unwrap_or(""), 6000));
+                    used += line.len() + 1;
+                    lines.push((line, None));
+                }
+                "tool" if with_tools => {
+                    k += 1;
+                    let flag = if it.error { " !" } else { "" };
+                    let marker = it.marker.as_deref().unwrap_or("");
+                    let rest = marker.split_once(' ').map(|x| x.1).unwrap_or("");
+                    let line = format!("[t{}#{k} {}{flag}] {rest}", it.turn, it.tool.as_deref().unwrap_or("tool"));
+                    used += line.len() + 1;
+                    tool_n += 1;
+                    lines.push((line, Some(it.output.clone().unwrap_or_default())));
+                }
+                _ => {}
+            }
+        }
+        let per_tool = if tool_n == 0 { 0 } else { budget.saturating_sub(used) / tool_n };
+        let mut out = String::new();
+        for (line, output) in lines {
+            if out.len() + line.len() > budget {
+                out.push_str(&format!("\n[truncated at the {budget}-char cap; request a narrower range]"));
+                break;
+            }
+            out.push_str(&line);
+            out.push('\n');
+            if let Some(o) = output.filter(|o| !o.is_empty()) {
+                let cap = per_tool.max(200);
+                out.push_str(&indent(&head_tail(&o, cap)));
+                out.push('\n');
+            }
+        }
+        Ok(out)
+    }
+
+    fn tool_output(&self, args: &Value) -> Result<String> {
+        let sid = self.session_id(args)?;
+        let r = args["ref"].as_str().context("ref is required")?;
+        let (turn, k) = r
+            .trim_start_matches('t')
+            .split_once('#')
+            .and_then(|(t, k)| Some((t.parse::<i64>().ok()?, k.parse::<usize>().ok()?)))
+            .context("ref must look like t58#2")?;
+        let item = self
+            .turn_items(&sid, turn, turn)?
+            .into_iter()
+            .filter(|i| i.kind == "tool")
+            .nth(k.saturating_sub(1))
+            .with_context(|| format!("no tool call {r}"))?;
+        let text = item.output.unwrap_or_default();
+        let chars: Vec<char> = text.chars().collect();
+        let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+        let end = (offset + Self::max_chars(args)).min(chars.len());
+        if offset >= chars.len() {
+            return Ok(format!("offset {offset} is past the end ({} chars)", chars.len()));
+        }
+        let slice: String = chars[offset..end].iter().collect();
+        let tail = if end < chars.len() { format!("\n[chars {offset}-{end} of {}; next offset {end}]", chars.len()) } else { format!("\n[chars {offset}-{end} of {}; end]", chars.len()) };
+        Ok(format!("{} {}\n{slice}{tail}", r, item.marker.unwrap_or_default()))
+    }
+
+    fn transfer(&self, args: &Value) -> Result<String> {
+        let sid = self.session_id(args)?;
+        let file = self.paths.transfers.join(format!("{sid}.pages.json"));
+        let pages: Vec<String> = serde_json::from_str(
+            &std::fs::read_to_string(&file).with_context(|| format!("no seeded transfer for session {sid}"))?,
+        )?;
+        let page = args["page"].as_u64().unwrap_or(0) as usize;
+        let text = pages.get(page).with_context(|| format!("page {page} does not exist ({} pages)", pages.len()))?;
+        let status = if page + 1 >= pages.len() {
+            format!("[page {}/{}; done]", page + 1, pages.len())
+        } else {
+            format!("[page {}/{}; call history_transfer with page={}]", page + 1, pages.len(), page + 1)
+        };
+        Ok(format!("{text}\n\n{status}"))
+    }
+}
+
+struct TurnItem {
+    turn: i64,
+    kind: String,
+    text: Option<String>,
+    tool: Option<String>,
+    marker: Option<String>,
+    output: Option<String>,
+    error: bool,
+}
+
+pub fn parse_range(s: &str) -> Result<(i64, i64)> {
+    let s = s.trim().trim_start_matches('t');
+    let (a, b) = match s.split_once('-') {
+        Some((a, b)) => (a.trim().trim_start_matches('t').parse()?, b.trim().trim_start_matches('t').parse()?),
+        None => {
+            let n: i64 = s.parse()?;
+            (n, n)
+        }
+    };
+    if a < 0 || b < a {
+        bail!("invalid turn range '{s}'");
+    }
+    Ok((a, b))
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}… [{} more chars]", s.chars().take(max).collect::<String>(), s.chars().count() - max)
+    }
+}
+
+/// Keeps the head and tail of a long text.
+fn head_tail(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let h = max * 2 / 3;
+    let t = max - h;
+    let head: String = s.chars().take(h).collect();
+    let tail: String = s.chars().skip(n - t).collect();
+    format!("{head}\n… [{} chars omitted; use history_tool_output] …\n{tail}", n - h - t)
+}
+
+fn indent(s: &str) -> String {
+    s.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n")
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, ToolCall, ToolOutput};
+    use crate::store::SegmentUpsert;
+
+    fn server() -> (Server, String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let meta = SegmentMeta::default();
+        let seg = store
+            .upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n1", transcript_path: "/n1", cwd: "/w", meta: &meta })
+            .unwrap();
+        let mut items = Vec::new();
+        for t in 1..=3 {
+            items.push(ParsedItem { source_ref: format!("u{t}"), kind: ItemKind::User, text: Some(format!("question {t} about pelican")), tool: None, ts: None, starts_turn: true });
+            items.push(ParsedItem {
+                source_ref: format!("c{t}"),
+                kind: ItemKind::Tool,
+                text: None,
+                tool: Some(ToolCall { call_id: format!("call{t}"), name: "Bash".into(), input: "{}".into(), marker: format!("Bash cargo check {t}"), ..Default::default() }),
+                ts: None,
+                starts_turn: false,
+            });
+            items.push(ParsedItem { source_ref: format!("a{t}"), kind: ItemKind::Assistant, text: Some(format!("answer {t}")), tool: None, ts: None, starts_turn: false });
+        }
+        store.insert_items(&seg, &items).unwrap();
+        store.apply_outputs(&seg, &[ToolOutput { call_id: "call2".into(), output: "x".repeat(50_000), is_error: true }]).unwrap();
+        store.refresh_segment_stats(&seg).unwrap();
+        let sid = store.ensure_session_for_segment(&seg).unwrap();
+        (Server { store, paths, session: Some(sid.clone()) }, sid, dir)
+    }
+
+    fn text(v: &Value) -> String {
+        v["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn protocol_basics() {
+        let (s, _, _d) = server();
+        let init = s.handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})).unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "frag");
+        assert!(s.handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
+        let list = s.handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+        let err = s.handle(&json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
+        assert_eq!(err["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn show_caps_output_and_tool_output_paginates() {
+        let (s, _, _d) = server();
+        let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3","max_tokens":1000}})));
+        assert!(out.contains("t2 user: question 2"));
+        assert!(out.contains("[t2#1 Bash !] cargo check 2"));
+        assert!(out.len() < 3500, "capped: {}", out.len());
+        let page = text(&s.call(&json!({"name":"history_tool_output","arguments":{"ref":"t2#1","max_tokens":500}})));
+        assert!(page.contains("next offset 1500"));
+        let hits = text(&s.call(&json!({"name":"history_search","arguments":{"query":"pelican"}})));
+        assert_eq!(hits.lines().count(), 3);
+        let bad = s.call(&json!({"name":"history_show","arguments":{"turns":"1-100"}}));
+        assert_eq!(bad["isError"], true);
+    }
+
+    #[test]
+    fn transfer_pages() {
+        let (s, sid, _d) = server();
+        std::fs::write(s.paths.transfers.join(format!("{sid}.pages.json")), r#"["one","two"]"#).unwrap();
+        assert!(text(&s.call(&json!({"name":"history_transfer","arguments":{}}))).contains("page=1"));
+        assert!(text(&s.call(&json!({"name":"history_transfer","arguments":{"page":1}}))).contains("done"));
+    }
+
+    #[test]
+    fn ranges() {
+        assert_eq!(parse_range("58").unwrap(), (58, 58));
+        assert_eq!(parse_range("t120-t140").unwrap(), (120, 140));
+        assert!(parse_range("9-3").is_err());
+    }
+}

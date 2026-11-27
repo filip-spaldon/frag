@@ -1,0 +1,216 @@
+//! `frag doctor`: versions, index stats, generated artifacts, protected-path checksums (SPEC §4 N6).
+
+use crate::adapters;
+use crate::cli::Ctx;
+use crate::config::Paths;
+use crate::model::AgentKind;
+use crate::render::CODEX_LIMIT;
+use anyhow::Result;
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub type Snapshot = BTreeMap<String, String>;
+
+fn fnv(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in data {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn snap_path(p: &Path, out: &mut Snapshot, depth: usize) {
+    let key = p.to_string_lossy().into_owned();
+    let Ok(md) = fs::symlink_metadata(p) else {
+        out.insert(key, "absent".into());
+        return;
+    };
+    if md.file_type().is_symlink() {
+        let t = fs::read_link(p).map(|t| t.to_string_lossy().into_owned()).unwrap_or_default();
+        out.insert(key, format!("symlink:{t}"));
+    } else if md.is_dir() {
+        out.insert(key, "dir".into());
+        if depth >= 6 {
+            return;
+        }
+        // Entry names, sizes and mtimes via read_dir; never `.` or `..`.
+        if let Ok(rd) = fs::read_dir(p) {
+            for e in rd.flatten() {
+                snap_path(&e.path(), out, depth + 1);
+            }
+        }
+    } else if depth == 0 || md.len() < 8 * 1024 * 1024 && is_config_like(p) {
+        // Top-level protected files: content hash.
+        let h = fs::read(p).map(|d| format!("{:016x}", fnv(&d))).unwrap_or_else(|_| "unreadable".into());
+        out.insert(key, format!("file:{h}"));
+    } else {
+        out.insert(key, format!("size:{}:mtime:{}", md.len(), md.mtime()));
+    }
+}
+
+fn is_config_like(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e == "md" || e == "toml" || e == "json")
+}
+
+pub fn protected_roots(paths: &Paths) -> Vec<PathBuf> {
+    let h = &paths.home;
+    let mut v = vec![
+        h.join(".claude/settings.json"),
+        h.join(".claude/CLAUDE.md"),
+        h.join(".claude/skills"),
+        h.join(".claude/agents"),
+        h.join(".codex/config.toml"),
+        h.join(".codex/hooks.json"),
+        h.join(".codex/AGENTS.md"),
+        h.join(".codex/skills"),
+        h.join(".agents/skills"),
+    ];
+    if let Ok(rd) = fs::read_dir(h.join(".claude/projects")) {
+        let mut mem: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("memory")).filter(|p| p.exists()).collect();
+        mem.sort();
+        v.extend(mem);
+    }
+    v
+}
+
+pub fn snapshot(paths: &Paths) -> Snapshot {
+    let mut s = Snapshot::new();
+    for r in protected_roots(paths) {
+        snap_path(&r, &mut s, 0);
+    }
+    s
+}
+
+pub fn diff(old: &Snapshot, new: &Snapshot) -> Vec<String> {
+    let mut d = Vec::new();
+    for (k, v) in new {
+        match old.get(k) {
+            None => d.push(format!("added    {k}")),
+            Some(o) if o != v => d.push(format!("changed  {k}")),
+            _ => {}
+        }
+    }
+    for k in old.keys() {
+        if !new.contains_key(k) {
+            d.push(format!("removed  {k}"));
+        }
+    }
+    d
+}
+
+fn protected(ctx: &Ctx) -> Result<()> {
+    let snap_file = ctx.paths.state_dir.join("protected.json");
+    let new = snapshot(&ctx.paths);
+    match fs::read_to_string(&snap_file).ok().and_then(|t| serde_json::from_str::<Snapshot>(&t).ok()) {
+        Some(old) => {
+            let d = diff(&old, &new);
+            if d.is_empty() {
+                println!("protected paths: unchanged ({} entries)", new.len());
+            } else {
+                println!("protected paths: {} difference(s) since the last snapshot", d.len());
+                for l in d.iter().take(50) {
+                    println!("  {l}");
+                }
+            }
+        }
+        None => println!("protected paths: first snapshot saved ({} entries)", new.len()),
+    }
+    fs::create_dir_all(&ctx.paths.state_dir)?;
+    fs::write(&snap_file, serde_json::to_string(&new)?)?;
+    Ok(())
+}
+
+fn version(bin: &str) -> String {
+    match Command::new(bin).arg("--version").output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Ok(o) => format!("error (exit {})", o.status),
+        Err(e) => format!("not found ({e})"),
+    }
+}
+
+pub fn run(protected_only: bool) -> Result<()> {
+    let ctx = Ctx::open()?;
+    if protected_only {
+        protected(&ctx)?;
+    }
+    println!("versions:");
+    for k in AgentKind::ALL {
+        let bin = &ctx.cfg.agent(k).binary;
+        println!("  {k}: {}", version(bin));
+    }
+    println!("  frag: {}", env!("CARGO_PKG_VERSION"));
+
+    let count = |sql: &str| -> i64 { ctx.store.conn.query_row(sql, [], |r| r.get(0)).unwrap_or(-1) };
+    let size = fs::metadata(&ctx.paths.db).map(|m| m.len()).unwrap_or(0);
+    println!(
+        "database: {} ({:.1} MiB) sessions {} segments {} items {} launches {}",
+        ctx.paths.db.display(),
+        size as f64 / 1048576.0,
+        count("SELECT COUNT(*) FROM sessions"),
+        count("SELECT COUNT(*) FROM segments"),
+        count("SELECT COUNT(*) FROM items"),
+        count("SELECT COUNT(*) FROM launches"),
+    );
+
+    // Read-only parse pass: how many records have a type frag does not know.
+    let mut unknown = 0u64;
+    let mut files = 0usize;
+    for k in AgentKind::ALL {
+        let ad = adapters::adapter(k, &ctx.paths);
+        for f in ad.discover().unwrap_or_default() {
+            files += 1;
+            if let Ok(p) = ad.parse(&f, 0) {
+                unknown += p.unknown_records;
+            }
+        }
+    }
+    println!("ingest: {files} transcripts, {unknown} unknown records");
+
+    println!("generated ({}):", ctx.paths.generated.display());
+    for rel in ["claude/instructions.md", "claude/plugin/.claude-plugin/plugin.json", "codex/developer_instructions.md"] {
+        match fs::metadata(ctx.paths.generated.join(rel)) {
+            Ok(m) => println!("  {rel}: {} bytes", m.len()),
+            Err(_) => println!("  {rel}: missing (run `frag render`)"),
+        }
+    }
+    if let Ok(m) = fs::metadata(ctx.paths.generated.join("codex/developer_instructions.md")) {
+        let pct = m.len() as f64 * 100.0 / CODEX_LIMIT as f64;
+        let warn = if m.len() as usize > CODEX_LIMIT { "  WARNING: over limit" } else if pct > 80.0 { "  warning: close to limit" } else { "" };
+        println!("  codex instructions: {} of {} bytes ({pct:.0}%){warn}", m.len(), CODEX_LIMIT);
+    }
+
+    println!("shared layer ({}):", ctx.paths.config_dir.display());
+    for rel in ["config.toml", "AGENTS.md", "overlays/claude.md", "overlays/codex.md", "skills", "agents/claude", "memory"] {
+        let ok = ctx.paths.config_dir.join(rel).exists();
+        println!("  {rel}: {}", if ok { "ok" } else { "MISSING" });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_detects_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        fs::create_dir_all(d.path().join(".claude")).unwrap();
+        fs::create_dir_all(d.path().join(".codex/skills/x")).unwrap();
+        fs::write(d.path().join(".claude/settings.json"), "{}").unwrap();
+        fs::write(d.path().join(".codex/skills/x/SKILL.md"), "a").unwrap();
+        let a = snapshot(&paths);
+        assert!(diff(&a, &snapshot(&paths)).is_empty());
+        fs::write(d.path().join(".claude/settings.json"), "{ }").unwrap();
+        fs::write(d.path().join(".codex/skills/x/new.md"), "n").unwrap();
+        let dd = diff(&a, &snapshot(&paths));
+        assert_eq!(dd.len(), 2, "{dd:?}");
+        // Unrelated writes in ~/.claude do not show up.
+        fs::write(d.path().join(".claude/history.jsonl"), "x").unwrap();
+        assert_eq!(diff(&a, &snapshot(&paths)).len(), 2);
+    }
+}

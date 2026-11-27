@@ -3,12 +3,17 @@
 mod adapters;
 mod cli;
 mod config;
+mod doctor;
 mod ingest;
+mod launch;
 mod markers;
+mod mcp;
 mod model;
 mod noise;
+mod render;
 mod store;
 mod transfer;
+mod trash;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -35,6 +40,9 @@ enum Cmd {
         cwd: Option<PathBuf>,
         #[arg(long)]
         title: Option<String>,
+        /// Non-interactive: send this prompt, print the reply, exit
+        #[arg(long)]
+        print: Option<String>,
     },
     /// Continue a session, optionally in another agent
     Resume {
@@ -48,6 +56,9 @@ enum Cmd {
         /// auto | native | seeded
         #[arg(long)]
         mode: Option<String>,
+        /// Non-interactive: send this prompt, print the reply, exit
+        #[arg(long)]
+        print: Option<String>,
     },
     /// List sessions
     Ls {
@@ -130,16 +141,18 @@ fn main() -> Result<()> {
         Some(Cmd::Search { query, session, json }) => return cli::search(query, session, json),
         Some(Cmd::Show { session, turns, tools }) => return cli::show(session, turns, tools),
         Some(Cmd::Archive { session }) => return cli::set_status(session, "archived"),
-        Some(Cmd::Reopen { session }) => return cli::set_status(session, "active"),
+        Some(Cmd::Reopen { session }) => return cli::reopen(session),
+        Some(Cmd::New { agent, model, effort, cwd, title, print }) => return cli::new(agent, model, effort, cwd, title, print),
+        Some(Cmd::Resume { session, agent, model, effort, mode, print }) => {
+            return cli::resume(session, agent, model, effort, mode, print);
+        }
+        Some(Cmd::Rm { session, native }) => return cli::rm(session, native),
+        Some(Cmd::Render) => return cli::render_cmd(),
+        Some(Cmd::Doctor { protected }) => return doctor::run(protected),
+        Some(Cmd::Watch) => return cli::watch(),
         Some(Cmd::Attach { segment, session }) => return cli::attach(segment, session),
         None => "tui",
-        Some(Cmd::New { .. }) => "new",
-        Some(Cmd::Resume { .. }) => "resume",
-        Some(Cmd::Rm { .. }) => "rm",
-        Some(Cmd::Mcp { .. }) => "mcp",
-        Some(Cmd::Render) => "render",
-        Some(Cmd::Doctor { .. }) => "doctor",
-        Some(Cmd::Watch) => "watch",
+        Some(Cmd::Mcp { session }) => return mcp::serve(session),
     };
     bail!("`{name}` is not implemented yet")
 }

@@ -1,11 +1,16 @@
 //! Non-interactive commands: index, ls, search, show, archive, reopen, attach.
 
 use crate::config::{Config, Paths};
+use crate::adapters;
 use crate::ingest;
+use crate::launch::{self, LaunchSpec, PLACEHOLDER_TITLE};
+use crate::render;
+use crate::trash;
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{SessionFilter, SessionRow, Store};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
+use std::path::PathBuf;
 
 pub struct Ctx {
     pub paths: Paths,
@@ -97,6 +102,9 @@ pub fn index(full: bool) -> Result<()> {
 
 pub fn ls(agent: Option<String>, cwd: Option<String>, all: bool, json: bool) -> Result<()> {
     let ctx = Ctx::open()?;
+    if let Err(e) = trash::purge_expired(&ctx.store, &ctx.paths, &ctx.cfg) {
+        eprintln!("frag: trash purge failed: {e:#}");
+    }
     ctx.refresh()?;
     let agent = match agent {
         Some(a) => Some(AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}' (claude|codex)"))?),
@@ -231,6 +239,251 @@ pub fn attach(segment: String, session: String) -> Result<()> {
     ctx.store.attach_segment(&seg, &sid)?;
     println!("attached {seg} to {}", short(&sid));
     Ok(())
+}
+
+
+fn parse_agent(a: &str) -> Result<AgentKind> {
+    AgentKind::parse(a).with_context(|| format!("unknown agent '{a}' (claude|codex)"))
+}
+
+fn print_outcome(sid: &str, out: &launch::LaunchOutcome) {
+    if let Some(text) = &out.stdout {
+        print!("{text}");
+        if !text.ends_with('\n') {
+            println!();
+        }
+    }
+    println!("session {sid}");
+    match (&out.native_id, &out.segment_id) {
+        (Some(n), Some(seg)) => println!("linked {seg} (native {n})"),
+        _ => eprintln!("frag: warning: no native transcript found for this launch"),
+    }
+}
+
+pub fn new(
+    agent: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    cwd: Option<PathBuf>,
+    title: Option<String>,
+    print: Option<String>,
+) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let kind = parse_agent(agent.as_deref().unwrap_or("claude"))?;
+    let acfg = ctx.cfg.agent(kind);
+    let cwd = match cwd {
+        Some(c) => c.canonicalize().with_context(|| format!("cwd {}", c.display()))?,
+        None => std::env::current_dir()?,
+    };
+    let sid = ctx.store.create_session(title.as_deref().unwrap_or(PLACEHOLDER_TITLE), &cwd.to_string_lossy(), "frag")?;
+    let spec = LaunchSpec {
+        session_id: sid.clone(),
+        agent: kind,
+        cwd,
+        model: Some(model.unwrap_or_else(|| acfg.default_model.clone())),
+        effort: Some(effort.unwrap_or_else(|| acfg.default_effort.clone())),
+        resume_native: None,
+        print: print.is_some(),
+        prompt: print,
+    };
+    let res = launch::launch(&ctx, &spec);
+    finish(&ctx, &sid, res)
+}
+
+/// Prints the outcome; removes a frag session that never got a segment.
+fn finish(ctx: &Ctx, sid: &str, res: Result<launch::LaunchOutcome>) -> Result<()> {
+    let empty = ctx.store.session_segments(sid).map(|s| s.is_empty()).unwrap_or(false);
+    match res {
+        Ok(out) => {
+            if empty {
+                ctx.store.purge_session(sid)?;
+                bail!("the agent left no transcript; session discarded");
+            }
+            print_outcome(sid, &out);
+            if !out.success {
+                eprintln!("frag: the agent exited with an error");
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if empty {
+                let _ = ctx.store.purge_session(sid);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub fn resume(
+    session: String,
+    agent: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<String>,
+    print: Option<String>,
+) -> Result<()> {
+    let ctx = Ctx::open()?;
+    ctx.refresh()?;
+    let sid = ctx.store.resolve_session(&session)?;
+    let s = ctx.store.session(&sid)?;
+    if s.status == "trashed" {
+        bail!("session is in the trash; run `frag reopen {}` first", short(&sid));
+    }
+    let segs = ctx.store.session_segments(&sid)?;
+    let last = segs.last().context("session has no segments")?;
+    let target = match &agent {
+        Some(a) => parse_agent(a)?,
+        None => last.agent,
+    };
+    if target != last.agent {
+        return transfer_and_launch(&ctx, &sid, target, model, effort, mode, print);
+    }
+    let spec = LaunchSpec {
+        session_id: sid.clone(),
+        agent: target,
+        cwd: PathBuf::from(&last.cwd),
+        model,
+        effort,
+        resume_native: Some(last.native_id.clone()),
+        print: print.is_some(),
+        prompt: print,
+    };
+    let res = launch::launch(&ctx, &spec);
+    finish(&ctx, &sid, res)
+}
+
+/// Cross-agent continuation (SPEC §10). M3 hook: builds the transfer document, then either writes
+/// a native session (`native`) or seeds the first prompt (`seeded`) and calls `launch::launch`.
+#[allow(clippy::too_many_arguments)]
+pub fn transfer_and_launch(
+    _ctx: &Ctx,
+    _session_id: &str,
+    _target: AgentKind,
+    _model: Option<String>,
+    _effort: Option<String>,
+    _mode: Option<String>,
+    _print: Option<String>,
+) -> Result<()> {
+    bail!("cross-agent transfer: M3")
+}
+
+pub fn render_cmd() -> Result<()> {
+    let ctx = Ctx::open()?;
+    let r = render::render(&ctx.paths, &ctx.cfg)?;
+    println!("generated {} files in {}", r.files.len(), ctx.paths.generated.display());
+    for f in &r.files {
+        let rel = f.strip_prefix(&ctx.paths.generated).unwrap_or(f);
+        println!("  {}", rel.display());
+    }
+    println!("codex developer_instructions: {} of {} bytes", r.codex_bytes, render::CODEX_LIMIT);
+    Ok(())
+}
+
+pub fn reopen(session: String) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let sid = ctx.store.resolve_session(&session)?;
+    let dir = trash::session_dir(&ctx.paths, &sid);
+    if dir.join("manifest.json").exists() {
+        let n = trash::restore_dir(&dir)?;
+        println!("restored {n} native file(s)");
+    }
+    ctx.store.set_status(&sid, "active")?;
+    println!("{} -> active", short(&sid));
+    Ok(())
+}
+
+pub fn rm(session: String, native: bool) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+    let ctx = Ctx::open()?;
+    let sid = ctx.store.resolve_session(&session)?;
+    if !native {
+        ctx.store.set_status(&sid, "trashed")?;
+        println!("{} -> trashed (native transcripts untouched)", short(&sid));
+        return Ok(());
+    }
+    let segs = ctx.store.session_segments(&sid)?;
+    let files: Vec<_> = segs.iter().map(|s| (s.agent, PathBuf::from(&s.transcript_path))).collect();
+    println!("Native transcripts of session {}:", short(&sid));
+    for (a, f) in &files {
+        println!("  [{a}] {}{}", f.display(), if f.exists() { "" } else { "  (already missing)" });
+    }
+    println!("They move to {} and can be restored with `frag reopen` until the trash is purged", trash::session_dir(&ctx.paths, &sid).display());
+    println!("after {} days. Purging is irreversible.", ctx.cfg.trash.purge_after_days);
+    if files.iter().any(|(a, _)| *a == AgentKind::Codex) {
+        println!("Codex keeps its index row (state_5.sqlite, which frag never edits): resuming that thread reports \"no rollout found\".");
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        bail!("--native needs an interactive terminal; nothing was changed");
+    }
+    print!("Type yes to move these files to the trash: ");
+    std::io::stdout().flush()?;
+    let mut ans = String::new();
+    std::io::stdin().read_line(&mut ans)?;
+    if ans.trim() != "yes" {
+        bail!("aborted; nothing was changed");
+    }
+    let paths: Vec<PathBuf> = files.into_iter().map(|(_, f)| f).collect();
+    let m = trash::move_files(&paths, &trash::session_dir(&ctx.paths, &sid))?;
+    ctx.store.set_status(&sid, "trashed")?;
+    println!("{} -> trashed, {} native file(s) moved", short(&sid), m.entries.len());
+    Ok(())
+}
+
+pub fn watch() -> Result<()> {
+    use notify::{RecursiveMode, Watcher};
+    use std::collections::BTreeSet;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let ctx = Ctx::open()?;
+    match trash::purge_expired(&ctx.store, &ctx.paths, &ctx.cfg) {
+        Ok(n) if n > 0 => println!("purged {n} expired trashed session(s)"),
+        Ok(_) => {}
+        Err(e) => eprintln!("frag: trash purge failed: {e:#}"),
+    }
+    ctx.refresh()?;
+    let roots = [
+        (AgentKind::Claude, ctx.paths.claude_root().join("projects")),
+        (AgentKind::Codex, ctx.paths.codex_root().join("sessions")),
+    ];
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = notify::recommended_watcher(tx)?;
+    for (_, r) in &roots {
+        if r.exists() {
+            watcher.watch(r, RecursiveMode::Recursive)?;
+            println!("watching {}", r.display());
+        } else {
+            eprintln!("frag: {} does not exist, not watched", r.display());
+        }
+    }
+    let noise_res = crate::noise::compile(&ctx.cfg.noise.extra_patterns);
+    let mut pending: BTreeSet<PathBuf> = BTreeSet::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(Ok(ev)) => {
+                for p in ev.paths {
+                    if p.extension().is_some_and(|e| e == "jsonl") {
+                        pending.insert(p);
+                    }
+                }
+                continue;
+            }
+            Ok(Err(e)) => eprintln!("frag: watch error: {e}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("watcher stopped"),
+        }
+        for p in std::mem::take(&mut pending) {
+            let Some((kind, _)) = roots.iter().find(|(_, r)| p.starts_with(r)) else { continue };
+            if !p.exists() {
+                continue;
+            }
+            let ad = adapters::adapter(*kind, &ctx.paths);
+            match ingest::ingest_file_with(&ctx.store, ad.as_ref(), &p, &noise_res) {
+                Ok(r) if r.changed => println!("{} ingested {} (+{} items)", chrono::Local::now().format("%H:%M:%S"), p.display(), r.items_inserted),
+                Ok(_) => {}
+                Err(e) => eprintln!("frag: {}: {e:#}", p.display()),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

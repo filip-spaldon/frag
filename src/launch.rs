@@ -1,0 +1,164 @@
+//! Launching an agent for a frag session (SPEC §8, §9, §12). Used by the CLI and later the TUI.
+
+use crate::adapters::{self, Adapter, Injection, LaunchRequest};
+use crate::cli::Ctx;
+use crate::ingest;
+use crate::model::{AgentKind, now_ms};
+use crate::noise;
+use crate::render;
+use crate::store;
+use anyhow::{Context, Result};
+use rusqlite::params;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+/// Title of a frag-origin session until its first segment provides one.
+pub const PLACEHOLDER_TITLE: &str = "new session";
+
+#[derive(Clone, Debug)]
+pub struct LaunchSpec {
+    pub session_id: String,
+    pub agent: AgentKind,
+    pub cwd: PathBuf,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Native session id to resume; `None` starts a new native session.
+    pub resume_native: Option<String>,
+    pub prompt: Option<String>,
+    /// Non-interactive: capture stdout (`claude -p` / `codex exec`).
+    pub print: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct LaunchOutcome {
+    pub native_id: Option<String>,
+    pub segment_id: Option<String>,
+    /// Captured stdout in print mode.
+    pub stdout: Option<String>,
+    pub success: bool,
+}
+
+pub fn build_injection(ctx: &Ctx, agent: AgentKind) -> Result<Injection> {
+    render::render_if_stale(&ctx.paths, &ctx.cfg)?;
+    let g = &ctx.paths.generated;
+    let mut inj = Injection {
+        memory_dir: Some(ctx.paths.memory_dir()),
+        frag_bin: Some(std::env::current_exe().context("locating the frag executable")?),
+        ..Default::default()
+    };
+    match agent {
+        AgentKind::Claude => {
+            inj.instructions_file = Some(g.join("claude/instructions.md"));
+            inj.plugin_dir = Some(g.join("claude/plugin"));
+        }
+        AgentKind::Codex => {
+            let f = g.join("codex/developer_instructions.md");
+            inj.instructions_text = Some(std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?);
+        }
+    }
+    Ok(inj)
+}
+
+fn claimed_ids(ctx: &Ctx) -> Result<Vec<String>> {
+    let mut st = ctx.store.conn.prepare("SELECT native_id FROM launches WHERE native_id IS NOT NULL")?;
+    Ok(st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Finds the native transcript of this launch.
+fn find_native(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, new_id: &Option<String>, since_ms: i64) -> Result<Option<(String, PathBuf)>> {
+    if let Some(id) = spec.resume_native.as_ref().or(new_id.as_ref()) {
+        let seg = ctx.store.segment(&store::segment_id(spec.agent, id))?;
+        let path = seg.map(|s| PathBuf::from(s.transcript_path)).or_else(|| ad.transcript_path(&spec.cwd, id));
+        return Ok(path.filter(|p| p.exists()).map(|p| (id.clone(), p)));
+    }
+    ad.identify_new(&spec.cwd, since_ms, &claimed_ids(ctx)?)
+}
+
+fn ingest_and_attach(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, native: &(String, PathBuf)) -> Result<String> {
+    let noise_res = noise::compile(&ctx.cfg.noise.extra_patterns);
+    ingest::ingest_file_with(&ctx.store, ad, &native.1, &noise_res)?;
+    let seg_id = store::segment_id(spec.agent, &native.0);
+    let seg = ctx.store.segment(&seg_id)?.context("segment missing after ingest")?;
+    if seg.session_id.as_deref() != Some(spec.session_id.as_str()) {
+        ctx.store.attach_segment(&seg_id, &spec.session_id)?;
+    }
+    let s = ctx.store.session(&spec.session_id)?;
+    if s.origin == "frag" && s.title == PLACEHOLDER_TITLE {
+        if let Some(t) = seg.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            ctx.store.set_title(&spec.session_id, t)?;
+        }
+    }
+    ctx.store.touch_session(&spec.session_id)?;
+    Ok(seg_id)
+}
+
+pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
+    let ad = adapters::adapter(spec.agent, &ctx.paths);
+    let injection = build_injection(ctx, spec.agent)?;
+    let new_id = (spec.agent == AgentKind::Claude && spec.resume_native.is_none()).then(|| uuid::Uuid::new_v4().to_string());
+    let req = LaunchRequest {
+        cwd: spec.cwd.clone(),
+        model: spec.model.clone(),
+        effort: spec.effort.clone(),
+        resume: spec.resume_native.clone(),
+        new_native_id: new_id.clone(),
+        frag_session: spec.session_id.clone(),
+        injection,
+        initial_prompt: spec.prompt.clone(),
+        print: spec.print,
+    };
+    let mut cmd = ad.launch_command(&req, ctx.cfg.agent(spec.agent))?;
+    let started = now_ms();
+    ctx.store.conn.execute(
+        "INSERT INTO launches (session_id, agent, cwd, started_at, native_id) VALUES (?1,?2,?3,?4,?5)",
+        params![spec.session_id, spec.agent.as_str(), spec.cwd.to_string_lossy(), started, spec.resume_native.clone().or(new_id.clone())],
+    )?;
+    let launch_row = ctx.store.conn.last_insert_rowid();
+
+    let mut out = LaunchOutcome::default();
+    if spec.print {
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        let o = cmd.output().with_context(|| format!("running {}", ctx.cfg.agent(spec.agent).binary))?;
+        out.success = o.status.success();
+        out.stdout = Some(String::from_utf8_lossy(&o.stdout).into_owned());
+    } else {
+        let mut child = cmd.spawn().with_context(|| format!("running {}", ctx.cfg.agent(spec.agent).binary))?;
+        let mut last_poll = Instant::now();
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            if last_poll.elapsed() >= Duration::from_secs(5) {
+                last_poll = Instant::now();
+                // Keep the index live; errors here are not fatal.
+                if let Ok(Some(n)) = find_native(ctx, ad.as_ref(), spec, &new_id, started) {
+                    let _ = ingest_and_attach(ctx, ad.as_ref(), spec, &n);
+                }
+            }
+        };
+        out.success = status.success();
+    }
+
+    // The agent may flush its transcript just after exit.
+    let mut native = find_native(ctx, ad.as_ref(), spec, &new_id, started)?;
+    if native.is_none() {
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(500));
+            native = find_native(ctx, ad.as_ref(), spec, &new_id, started)?;
+            if native.is_some() {
+                break;
+            }
+        }
+    }
+    if let Some(n) = native {
+        out.segment_id = Some(ingest_and_attach(ctx, ad.as_ref(), spec, &n)?);
+        ctx.store
+            .conn
+            .execute("UPDATE launches SET native_id=?2 WHERE id=?1", params![launch_row, n.0])?;
+        out.native_id = Some(n.0);
+    }
+    Ok(out)
+}
+

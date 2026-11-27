@@ -10,6 +10,15 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Claude's project directory name: every character outside `[A-Za-z0-9]` becomes `-`.
+pub fn slug(cwd: &Path) -> String {
+    cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+fn ms_of(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
 pub struct ClaudeAdapter {
     root: PathBuf,
 }
@@ -324,11 +333,71 @@ impl Adapter for ClaudeAdapter {
     fn models(&self, cfg: &AgentCfg) -> Vec<String> {
         cfg.models.clone()
     }
-    fn launch_command(&self, _req: &LaunchRequest, _cfg: &AgentCfg) -> Result<Command> {
-        bail!("not implemented")
+    fn launch_command(&self, req: &LaunchRequest, cfg: &AgentCfg) -> Result<Command> {
+        let mut c = Command::new(&cfg.binary);
+        c.current_dir(&req.cwd);
+        // A prompt must come first: variadic flags below would swallow a trailing positional.
+        if req.print {
+            c.arg("-p");
+        }
+        if let Some(p) = &req.initial_prompt {
+            c.arg(p);
+        }
+        match (&req.resume, &req.new_native_id) {
+            (Some(id), _) => {
+                c.arg("--resume").arg(id);
+            }
+            (None, Some(id)) => {
+                c.arg("--session-id").arg(id);
+            }
+            (None, None) => {}
+        }
+        if let Some(m) = &req.model {
+            c.arg("--model").arg(m);
+        }
+        if let Some(e) = &req.effort {
+            c.arg("--effort").arg(e);
+        }
+        let inj = &req.injection;
+        if let Some(f) = &inj.instructions_file {
+            c.arg("--append-system-prompt-file").arg(f);
+        }
+        if let Some(d) = &inj.plugin_dir {
+            c.arg("--plugin-dir").arg(d);
+        }
+        if let Some(bin) = &inj.frag_bin {
+            let mcp = serde_json::json!({"mcpServers": {"frag": {
+                "command": bin.to_string_lossy(),
+                "args": ["mcp", "--session", req.frag_session],
+            }}});
+            c.arg("--mcp-config").arg(mcp.to_string());
+        }
+        if let Some(m) = &inj.memory_dir {
+            c.arg("--settings").arg(serde_json::json!({"autoMemoryDirectory": m.to_string_lossy()}).to_string());
+        }
+        c.env("FRAG_SESSION_ID", &req.frag_session);
+        Ok(c)
     }
-    fn identify_new(&self, _cwd: &Path, _since_ms: i64, _claimed: &[String]) -> Result<Option<(String, PathBuf)>> {
-        bail!("not implemented")
+    fn transcript_path(&self, cwd: &Path, native_id: &str) -> Option<PathBuf> {
+        Some(self.root.join("projects").join(slug(cwd)).join(format!("{native_id}.jsonl")))
+    }
+    fn identify_new(&self, cwd: &Path, since_ms: i64, claimed: &[String]) -> Result<Option<(String, PathBuf)>> {
+        // Ids are pre-assigned (`transcript_path`); this scan is only a fallback.
+        let dir = self.root.join("projects").join(slug(cwd));
+        let Ok(rd) = std::fs::read_dir(&dir) else { return Ok(None) };
+        let mut best: Option<(i64, String, PathBuf)> = None;
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_none_or(|x| x != "jsonl") {
+                continue;
+            }
+            let Some(id) = self.native_id_from_path(&p) else { continue };
+            let m = e.metadata().ok().and_then(|m| m.modified().ok()).map(|t| ms_of(t)).unwrap_or(0);
+            if m >= since_ms && !claimed.contains(&id) && best.as_ref().is_none_or(|b| m > b.0) {
+                best = Some((m, id, p));
+            }
+        }
+        Ok(best.map(|(_, id, p)| (id, p)))
     }
     fn write_native(&self, _doc: &TransferDoc) -> Result<NativeWrite> {
         bail!("not implemented")
@@ -444,5 +513,68 @@ mod tests {
         assert_eq!(a.context_window("claude-haiku", &cfg), 200_000);
         cfg.context_windows.insert("m".into(), 123);
         assert_eq!(a.context_window("m", &cfg), 123);
+    }
+
+    fn req(resume: Option<&str>, print: bool, prompt: Option<&str>) -> LaunchRequest {
+        LaunchRequest {
+            cwd: "/w".into(),
+            model: Some("haiku".into()),
+            effort: Some("low".into()),
+            resume: resume.map(String::from),
+            new_native_id: resume.is_none().then(|| "NID".to_string()),
+            frag_session: "FS".into(),
+            injection: crate::adapters::Injection {
+                instructions_file: Some("/g/instr.md".into()),
+                plugin_dir: Some("/g/plugin".into()),
+                memory_dir: Some("/m".into()),
+                frag_bin: Some("/bin/frag".into()),
+                instructions_text: None,
+            },
+            initial_prompt: prompt.map(String::from),
+            print,
+        }
+    }
+
+    fn args(c: &Command) -> Vec<String> {
+        c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn launch_new_and_resume() {
+        let a = ClaudeAdapter::new("/r".into());
+        let cfg = crate::config::Config::default();
+        let c = a.launch_command(&req(None, false, None), &cfg.agents.claude).unwrap();
+        let v = args(&c);
+        assert_eq!(&v[..2], ["--session-id", "NID"]);
+        assert!(v.windows(2).any(|w| w == ["--model", "haiku"]));
+        assert!(v.windows(2).any(|w| w == ["--effort", "low"]));
+        assert!(v.windows(2).any(|w| w == ["--append-system-prompt-file", "/g/instr.md"]));
+        assert!(v.windows(2).any(|w| w == ["--plugin-dir", "/g/plugin"]));
+        let mcp = &v[v.iter().position(|x| x == "--mcp-config").unwrap() + 1];
+        let j: Value = serde_json::from_str(mcp).unwrap();
+        assert_eq!(j["mcpServers"]["frag"]["args"], serde_json::json!(["mcp", "--session", "FS"]));
+        assert!(v.contains(&r#"{"autoMemoryDirectory":"/m"}"#.to_string()));
+        assert_eq!(c.get_current_dir(), Some(Path::new("/w")));
+        assert!(c.get_envs().any(|(k, v)| k == "FRAG_SESSION_ID" && v == Some(std::ffi::OsStr::new("FS"))));
+
+        let v = args(&a.launch_command(&req(Some("abc"), false, None), &cfg.agents.claude).unwrap());
+        assert_eq!(&v[..2], ["--resume", "abc"]);
+    }
+
+    #[test]
+    fn prompt_comes_first() {
+        let a = ClaudeAdapter::new("/r".into());
+        let cfg = crate::config::Config::default();
+        let v = args(&a.launch_command(&req(None, true, Some("hi there")), &cfg.agents.claude).unwrap());
+        assert_eq!(&v[..2], ["-p", "hi there"]);
+        let v = args(&a.launch_command(&req(Some("x"), false, Some("hi")), &cfg.agents.claude).unwrap());
+        assert_eq!(&v[..3], ["hi", "--resume", "x"]);
+    }
+
+    #[test]
+    fn slug_and_path() {
+        assert_eq!(slug(Path::new("/home/a.b/my_proj")), "-home-a-b-my-proj");
+        let a = ClaudeAdapter::new("/r".into());
+        assert_eq!(a.transcript_path(Path::new("/w x"), "ID").unwrap(), PathBuf::from("/r/projects/-w-x/ID.jsonl"));
     }
 }

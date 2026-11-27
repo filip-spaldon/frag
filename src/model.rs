@@ -1,0 +1,196 @@
+//! Core types shared by adapters, the store, the transfer engine and the UI.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentKind {
+    Claude,
+    Codex,
+}
+
+impl AgentKind {
+    pub const ALL: [AgentKind; 2] = [AgentKind::Claude, AgentKind::Codex];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+        }
+    }
+
+    /// One-letter tag used in compact agent chains, e.g. `C→X`.
+    pub fn short(self) -> char {
+        match self {
+            AgentKind::Claude => 'C',
+            AgentKind::Codex => 'X',
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "claude" => Some(AgentKind::Claude),
+            "codex" => Some(AgentKind::Codex),
+            _ => None,
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            AgentKind::Claude => AgentKind::Codex,
+            AgentKind::Codex => AgentKind::Claude,
+        }
+    }
+}
+
+impl fmt::Display for AgentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ItemKind {
+    /// A real user message (starts a turn).
+    User,
+    /// Agent text reply.
+    Assistant,
+    /// A tool call (input, output, marker).
+    Tool,
+    /// A plain-text compaction summary written by the agent (Claude `isCompactSummary`).
+    CompactSummary,
+    /// Context injected by the harness: system reminders, hook output, skill bodies,
+    /// environment context. Stored, never transferred.
+    Injected,
+    /// Plain reasoning text (when available). Stored, never transferred.
+    Reasoning,
+}
+
+impl ItemKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemKind::User => "user",
+            ItemKind::Assistant => "assistant",
+            ItemKind::Tool => "tool",
+            ItemKind::CompactSummary => "compact_summary",
+            ItemKind::Injected => "injected",
+            ItemKind::Reasoning => "reasoning",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "user" => ItemKind::User,
+            "assistant" => ItemKind::Assistant,
+            "tool" => ItemKind::Tool,
+            "compact_summary" => ItemKind::CompactSummary,
+            "injected" => ItemKind::Injected,
+            "reasoning" => ItemKind::Reasoning,
+            _ => return None,
+        })
+    }
+
+    /// Kinds that belong to the dialog (what a transfer carries verbatim).
+    pub fn is_dialog(self) -> bool {
+        matches!(self, ItemKind::User | ItemKind::Assistant)
+    }
+}
+
+/// A tool call as parsed from a native transcript.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolCall {
+    pub call_id: String,
+    /// Native tool name (`Bash`, `Edit`, `exec`, `apply_patch`, `mcp__x__y`, ...).
+    pub name: String,
+    /// Raw input: JSON for structured tools, plain text for custom tools.
+    pub input: String,
+    /// One-line summary without the turn prefix, e.g. `Bash cargo check --workspace`.
+    pub marker: String,
+    pub output: Option<String>,
+    pub is_error: Option<bool>,
+}
+
+/// One transcript item produced by an adapter parser.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedItem {
+    /// Stable id for idempotent ingest (Claude record uuid + block index, Codex ordinal/line).
+    pub source_ref: String,
+    pub kind: ItemKind,
+    pub text: Option<String>,
+    pub tool: Option<ToolCall>,
+    /// Unix time in milliseconds.
+    pub ts: Option<i64>,
+    /// True for a real user message (not tool results, not injected context).
+    pub starts_turn: bool,
+}
+
+/// A tool output that arrived separately from its call (possibly in a later parse batch).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolOutput {
+    pub call_id: String,
+    pub output: String,
+    pub is_error: bool,
+}
+
+/// Segment metadata discovered while parsing. `None` means unknown or unchanged.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SegmentMeta {
+    pub native_id: Option<String>,
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub git_branch: Option<String>,
+    pub started_at: Option<i64>,
+    pub last_activity_at: Option<i64>,
+    /// Last known context size in tokens, from usage records.
+    pub context_tokens: Option<i64>,
+    /// Subagent / sidechain transcript: not a top-level session, skipped by ingest.
+    pub is_subagent: bool,
+}
+
+/// Result of parsing a transcript from a byte offset.
+#[derive(Clone, Debug, Default)]
+pub struct ParseOutput {
+    pub meta: SegmentMeta,
+    pub items: Vec<ParsedItem>,
+    pub outputs: Vec<ToolOutput>,
+    /// Byte offset just after the last complete line that was consumed.
+    pub new_offset: u64,
+    /// Number of ignored records with an unknown type (reported by `frag doctor`).
+    pub unknown_records: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+/// A rendered transfer: alternating user/assistant text messages to write into a target agent.
+#[derive(Clone, Debug, Default)]
+pub struct TransferDoc {
+    pub title: String,
+    pub cwd: String,
+    pub messages: Vec<(Role, String)>,
+}
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// Parses an RFC 3339 timestamp (e.g. `2026-11-27T21:21:37.961Z`) to unix milliseconds.
+pub fn parse_ts(s: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.timestamp_millis())
+}
+
+/// Rough token estimate for a text length, using an agent-specific chars-per-token ratio.
+pub fn est_tokens(chars: i64, chars_per_token: f64) -> i64 {
+    if chars <= 0 {
+        return 0;
+    }
+    (chars as f64 / chars_per_token).ceil() as i64
+}

@@ -19,9 +19,9 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - [x] M2 launcher, per-launch injection, `frag render/new/resume(same agent)/rm/doctor/watch` (1bcb11e)
 - [x] Shared-layer seed in ~/.config/frag (4b4d807 in that repo)
 - [x] MCP server `frag mcp` (1bcb11e)
-- [ ] M3 transfer orchestration, native writers, seeded mode, summaries, S7 (subagent running)
-- [ ] TUI (after M3)
-- [ ] Final verification and report
+- [x] M3 transfer orchestration, native writers, seeded mode, summaries, S7 (15c5681)
+- [x] TUI, `resume --budget`, clean build (7136113); installed with `cargo install --path .`
+- [x] Final verification: 68 tests, 0 warnings, `doctor --protected` unchanged (270 entries), TUI smoke on a pty
 
 ## Log
 
@@ -32,3 +32,11 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - Note: Claude CLI warned that the sign-in ends between 2026-12-02 and 2026-12-05 (`claude auth
   login` needed then) — tell the user.
 - GitHub remote: not created (outward-facing); ask the user at the end.
+- 2026-11-27 23:05 Done. Verified for real (cheap models): Claude->Codex and Codex->Claude native
+  transfers, seeded transfers both ways (S7), LLM summary path with --budget 6000, MCP tools.
+  Not exercised by an agent: an interactive launch from inside the TUI (needs a human at a TTY),
+  `frag watch` and `rm --native` on real data.
+- Test artifacts: sessions in ~/Work/frag-spike (Claude + Codex), and a test transfer appended a
+  Codex segment to the frag session of the planning conversation (55911d82).
+- Open: GitHub remotes for ~/Projects/frag and ~/.config/frag (ask the user); Claude sign-in
+  expires 2026-12-02..05.

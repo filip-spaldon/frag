@@ -35,6 +35,12 @@ pub fn ingest_file(store: &Store, adapter: &dyn Adapter, path: &Path) -> Result<
 
 /// `extra_noise`: user texts matching any of these regexes are stored as injected context.
 pub fn ingest_file_with(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noise: &[Regex]) -> Result<FileReport> {
+    ingest_file_opts(store, adapter, path, extra_noise, None)
+}
+
+/// `skip_under`: transcripts whose session cwd lies under this directory are ignored
+/// (frag's own summary runs).
+pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noise: &[Regex], skip_under: Option<&Path>) -> Result<FileReport> {
     let md = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
     let (inode, size, mtime) = (md.ino() as i64, md.len() as i64, md.mtime() * 1000 + md.mtime_nsec() / 1_000_000);
     let path_s = path.to_string_lossy().into_owned();
@@ -58,6 +64,11 @@ pub fn ingest_file_with(store: &Store, adapter: &dyn Adapter, path: &Path, extra
 
     if parsed.meta.is_subagent {
         // Offset 0 so a later change re-detects the subagent from the session header.
+        store.put_ingest_state(&state_for(0))?;
+        return Ok(FileReport { changed: true, items_inserted: 0, unknown_records: parsed.unknown_records });
+    }
+
+    if seg.is_none() && skip_under.is_some_and(|d| parsed.meta.cwd.as_deref().is_some_and(|c| Path::new(c).starts_with(d))) {
         store.put_ingest_state(&state_for(0))?;
         return Ok(FileReport { changed: true, items_inserted: 0, unknown_records: parsed.unknown_records });
     }
@@ -118,7 +129,7 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
         };
         for f in files {
             rep.files_seen += 1;
-            match ingest_file_with(store, adapter.as_ref(), &f, &noise_res) {
+            match ingest_file_opts(store, adapter.as_ref(), &f, &noise_res, Some(&paths.data_dir)) {
                 Ok(r) => {
                     if r.changed {
                         rep.files_changed += 1;

@@ -15,10 +15,12 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 
 - [x] M0 spikes (S1–S6, S8 passed; results in SPEC §21; S7 needs the MCP server, done in M3)
 - [x] Foundation: Cargo crate, src/model.rs, src/config.rs, src/store.rs, src/adapters/mod.rs, main.rs CLI skeleton (4 tests pass)
-- [ ] M1 store, ingest, adapters (read), `frag index/ls/search/show`
-- [ ] M2 TUI, launcher, per-launch injection, `frag render`, shared-layer seed in ~/.config/frag
-- [ ] M3 transfer engine, native writers / seeded mode, MCP server, S7
-- [ ] `frag watch`, `frag doctor`
+- [x] M1 store, ingest, adapters (read), `frag index/ls/search/show` (cf5c8f3)
+- [x] M2 launcher, per-launch injection, `frag render/new/resume(same agent)/rm/doctor/watch` (1bcb11e)
+- [x] Shared-layer seed in ~/.config/frag (4b4d807 in that repo)
+- [x] MCP server `frag mcp` (1bcb11e)
+- [ ] M3 transfer orchestration, native writers, seeded mode, summaries, S7 (subagent running)
+- [ ] TUI (after M3)
 - [ ] Final verification and report
 
 ## Log

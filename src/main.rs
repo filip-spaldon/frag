@@ -12,7 +12,9 @@ mod model;
 mod noise;
 mod render;
 mod store;
+mod summary;
 mod transfer;
+mod transfer_run;
 mod trash;
 
 use anyhow::{Result, bail};
@@ -59,6 +61,9 @@ enum Cmd {
         /// Non-interactive: send this prompt, print the reply, exit
         #[arg(long)]
         print: Option<String>,
+        /// Show the transfer preview and exit
+        #[arg(long)]
+        dry_run: bool,
     },
     /// List sessions
     Ls {
@@ -143,8 +148,8 @@ fn main() -> Result<()> {
         Some(Cmd::Archive { session }) => return cli::set_status(session, "archived"),
         Some(Cmd::Reopen { session }) => return cli::reopen(session),
         Some(Cmd::New { agent, model, effort, cwd, title, print }) => return cli::new(agent, model, effort, cwd, title, print),
-        Some(Cmd::Resume { session, agent, model, effort, mode, print }) => {
-            return cli::resume(session, agent, model, effort, mode, print);
+        Some(Cmd::Resume { session, agent, model, effort, mode, print, dry_run }) => {
+            return cli::resume(session, agent, model, effort, mode, print, dry_run);
         }
         Some(Cmd::Rm { session, native }) => return cli::rm(session, native),
         Some(Cmd::Render) => return cli::render_cmd(),

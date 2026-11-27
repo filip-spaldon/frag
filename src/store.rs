@@ -352,6 +352,28 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    // ---------- summaries ----------
+
+    /// Cached summary of the session's turns up to `upto` (session-global turn number).
+    pub fn cached_summary(&self, session_id: &str, upto: i64, method: &str) -> Result<Option<(String, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT text, model FROM summaries WHERE session_id=?1 AND upto_item=?2 AND method=?3 ORDER BY id DESC LIMIT 1",
+                params![session_id, upto, method],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn put_summary(&self, session_id: &str, upto: i64, method: &str, model: Option<&str>, text: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO summaries (session_id, upto_item, method, model, text, chars, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![session_id, upto, method, model, text, text.chars().count() as i64, now_ms()],
+        )?;
+        Ok(())
+    }
+
     /// Marks a segment as written by a frag transfer: ingest skips its first `import_bytes`.
     pub fn mark_transferred(&self, segment_id: &str, from: Option<&str>, import_bytes: i64) -> Result<()> {
         self.conn.execute(

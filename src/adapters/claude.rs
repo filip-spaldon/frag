@@ -3,7 +3,7 @@
 use super::{Adapter, LaunchRequest, NativeWrite, read_lines_from};
 use crate::config::AgentCfg;
 use crate::markers;
-use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, ToolCall, ToolOutput, TransferDoc, parse_ts};
+use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, Role, ToolCall, ToolOutput, TransferDoc, parse_ts};
 use crate::noise::{self, Class};
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -375,6 +375,13 @@ impl Adapter for ClaudeAdapter {
         if let Some(m) = &inj.memory_dir {
             c.arg("--settings").arg(serde_json::json!({"autoMemoryDirectory": m.to_string_lossy()}).to_string());
         }
+        if req.injection.frag_bin.is_some() {
+            // Read-only history tools run without a permission prompt (per launch, no settings written).
+            let tools = ["history_sessions", "history_search", "history_show", "history_tool_output", "history_transfer"]
+                .map(|t| format!("mcp__frag__{t}"))
+                .join(",");
+            c.arg("--allowedTools").arg(tools);
+        }
         c.env("FRAG_SESSION_ID", &req.frag_session);
         Ok(c)
     }
@@ -399,8 +406,40 @@ impl Adapter for ClaudeAdapter {
         }
         Ok(best.map(|(_, id, p)| (id, p)))
     }
-    fn write_native(&self, _doc: &TransferDoc) -> Result<NativeWrite> {
-        bail!("not implemented")
+    fn write_native(&self, doc: &TransferDoc) -> Result<NativeWrite> {
+        use std::io::Write;
+        if doc.messages.is_empty() {
+            bail!("empty transfer document");
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let cwd = Path::new(&doc.cwd);
+        let dir = self.root.join("projects").join(slug(cwd));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{id}.jsonl"));
+        let start = chrono::Utc::now();
+        let mut parent: Option<String> = None;
+        let mut buf = String::new();
+        for (i, (role, text)) in doc.messages.iter().enumerate() {
+            let uuid = uuid::Uuid::new_v4().to_string();
+            let ts = (start + chrono::Duration::milliseconds(i as i64)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+            let (ty, message) = match role {
+                Role::User => ("user", serde_json::json!({"role": "user", "content": text})),
+                Role::Assistant => (
+                    "assistant",
+                    serde_json::json!({"role": "assistant", "content": [{"type": "text", "text": text}]}),
+                ),
+            };
+            let rec = serde_json::json!({
+                "type": ty, "uuid": uuid, "parentUuid": parent, "sessionId": id,
+                "timestamp": ts, "cwd": doc.cwd, "message": message,
+            });
+            buf.push_str(&rec.to_string());
+            buf.push('\n');
+            parent = Some(uuid);
+        }
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        f.write_all(buf.as_bytes())?;
+        Ok(NativeWrite { native_id: id, path, bytes: buf.len() as u64 })
     }
 }
 
@@ -569,6 +608,27 @@ mod tests {
         assert_eq!(&v[..2], ["-p", "hi there"]);
         let v = args(&a.launch_command(&req(Some("x"), false, Some("hi")), &cfg.agents.claude).unwrap());
         assert_eq!(&v[..3], ["hi", "--resume", "x"]);
+    }
+
+    #[test]
+    fn write_native_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let a = ClaudeAdapter::new(d.path().into());
+        let doc = TransferDoc {
+            title: "t".into(),
+            cwd: "/w/x y".into(),
+            messages: vec![(Role::User, "header".into()), (Role::Assistant, "ok".into()), (Role::User, "q?".into()), (Role::Assistant, "a!".into())],
+        };
+        let w = a.write_native(&doc).unwrap();
+        assert!(w.path.starts_with(d.path().join("projects/-w-x-y")));
+        assert_eq!(w.bytes, std::fs::metadata(&w.path).unwrap().len());
+        let out = a.parse(&w.path, 0).unwrap();
+        let texts: Vec<_> = out.items.iter().filter_map(|i| i.text.clone()).collect();
+        assert_eq!(texts, ["header", "ok", "q?", "a!"]);
+        assert_eq!(out.items.iter().filter(|i| i.starts_turn).count(), 2);
+        assert_eq!(a.native_id_from_path(&w.path), Some(w.native_id.clone()));
+        // never overwrites, ids differ
+        assert_ne!(a.write_native(&doc).unwrap().native_id, w.native_id);
     }
 
     #[test]

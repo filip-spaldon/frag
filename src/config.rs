@@ -111,6 +111,8 @@ pub struct TransferCfg {
     pub budget_pct: f64,
     pub max_tokens: u64,
     pub recent_turns: usize,
+    /// Assumed target overhead (system prompt, tools, instructions) in tokens.
+    pub overhead_tokens: u64,
     pub summary_command: Vec<String>,
     pub fallback_summary_command: Vec<String>,
 }
@@ -164,6 +166,7 @@ impl Default for TransferCfg {
             budget_pct: 0.60,
             max_tokens: 200_000,
             recent_turns: 10,
+            overhead_tokens: 30_000,
             summary_command: vec!["claude".into(), "-p".into(), "--model".into(), "haiku".into()],
             fallback_summary_command: vec!["codex".into(), "exec".into(), "--ephemeral".into(), "--skip-git-repo-check".into()],
         }

@@ -3,7 +3,7 @@
 use super::{Adapter, LaunchRequest, NativeWrite, read_lines_from, toml_string};
 use crate::config::AgentCfg;
 use crate::markers;
-use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, ToolCall, ToolOutput, TransferDoc, parse_ts};
+use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, Role, ToolCall, ToolOutput, TransferDoc, parse_ts};
 use crate::noise::{self, Class};
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -157,6 +157,18 @@ fn uuid_from_name(path: &Path) -> Option<String> {
     }
     let tail = &stem[stem.len() - 36..];
     uuid::Uuid::parse_str(tail).ok().map(|_| tail.to_string())
+}
+
+/// Version of the installed Codex CLI (`codex --version`), recorded in written rollouts.
+fn codex_version() -> String {
+    Command::new("codex")
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.split_whitespace().last().map(str::to_string))
+        .filter(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or_else(|| "0.172.0".into())
 }
 
 impl Adapter for CodexAdapter {
@@ -400,8 +412,60 @@ impl Adapter for CodexAdapter {
         }
         Ok(best.map(|(_, id, p)| (id, p)))
     }
-    fn write_native(&self, _doc: &TransferDoc) -> Result<NativeWrite> {
-        bail!("not implemented")
+    fn write_native(&self, doc: &TransferDoc) -> Result<NativeWrite> {
+        use std::io::Write;
+        if doc.messages.is_empty() {
+            bail!("empty transfer document");
+        }
+        let now = chrono::Utc::now();
+        let id = uuid::Uuid::now_v7().to_string();
+        let dir = self.root.join("sessions").join(now.format("%Y/%m/%d").to_string());
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("rollout-{}-{id}.jsonl", now.format("%Y-%m-%dT%H-%M-%S")));
+        let mut ord = 0u64;
+        let mut buf = String::new();
+        let mut emit = |i: i64, ty: &str, payload: Value| {
+            let ts = (now + chrono::Duration::milliseconds(i)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+            let rec = serde_json::json!({"timestamp": ts, "ordinal": ord, "type": ty, "payload": payload});
+            ord += 1;
+            buf.push_str(&rec.to_string());
+            buf.push('\n');
+        };
+        let ts0 = now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        emit(0, "session_meta", serde_json::json!({
+            "id": id, "session_id": id, "timestamp": ts0, "cwd": doc.cwd, "originator": "frag",
+            "cli_version": codex_version(), "source": "cli", "model_provider": "openai",
+            "history_mode": "paginated",
+        }));
+        let mut turn = 0usize;
+        let mut open = false;
+        for (i, (role, text)) in doc.messages.iter().enumerate() {
+            let i = i as i64 + 1;
+            if *role == Role::User && open {
+                emit(i, "event_msg", serde_json::json!({"type": "task_complete", "turn_id": format!("frag-import-turn-{turn}")}));
+                open = false;
+            }
+            if !open {
+                turn += 1;
+                open = true;
+                emit(i, "event_msg", serde_json::json!({"type": "task_started", "turn_id": format!("frag-import-turn-{turn}")}));
+            }
+            let (r, kind) = match role {
+                Role::User => ("user", "input_text"),
+                Role::Assistant => ("assistant", "output_text"),
+            };
+            emit(i, "response_item", serde_json::json!({"type": "message", "role": r, "content": [{"type": kind, "text": text}]}));
+            if *role == Role::Assistant {
+                emit(i, "event_msg", serde_json::json!({"type": "task_complete", "turn_id": format!("frag-import-turn-{turn}")}));
+                open = false;
+            }
+        }
+        if open {
+            emit(doc.messages.len() as i64 + 1, "event_msg", serde_json::json!({"type": "task_complete", "turn_id": format!("frag-import-turn-{turn}")}));
+        }
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        f.write_all(buf.as_bytes())?;
+        Ok(NativeWrite { native_id: id, path, bytes: buf.len() as u64 })
     }
 }
 
@@ -417,6 +481,32 @@ mod tests {
 
     fn rec(ord: u64, ty: &str, payload: &str) -> String {
         format!(r#"{{"timestamp":"2026-11-27T10:00:{:02}.000Z","ordinal":{ord},"type":"{ty}","payload":{payload}}}"#, ord % 60)
+    }
+
+    #[test]
+    fn write_native_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let a = CodexAdapter::new(d.path().into());
+        let doc = TransferDoc {
+            title: "t".into(),
+            cwd: "/w".into(),
+            messages: vec![(Role::User, "header".into()), (Role::Assistant, "ok".into()), (Role::User, "q?".into()), (Role::Assistant, "a!".into())],
+        };
+        let w = a.write_native(&doc).unwrap();
+        let name = w.path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("rollout-") && name.ends_with(&format!("{}.jsonl", w.native_id)));
+        assert_eq!(w.bytes, std::fs::metadata(&w.path).unwrap().len());
+        let text = std::fs::read_to_string(&w.path).unwrap();
+        for (i, l) in text.lines().enumerate() {
+            let v: Value = serde_json::from_str(l).unwrap();
+            assert_eq!(v["ordinal"], i as u64);
+        }
+        assert!(text.contains("\"history_mode\":\"paginated\"") && text.contains("frag-import-turn-2"));
+        let out = a.parse(&w.path, 0).unwrap();
+        let texts: Vec<_> = out.items.iter().filter_map(|i| i.text.clone()).collect();
+        assert_eq!(texts, ["header", "ok", "q?", "a!"]);
+        assert_eq!(a.native_id_from_path(&w.path), Some(w.native_id.clone()));
+        assert_eq!(a.discover().unwrap().len(), 1);
     }
 
     #[test]

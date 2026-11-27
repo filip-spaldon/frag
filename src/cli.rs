@@ -321,6 +321,7 @@ pub fn resume(
     effort: Option<String>,
     mode: Option<String>,
     print: Option<String>,
+    dry_run: bool,
 ) -> Result<()> {
     let ctx = Ctx::open()?;
     ctx.refresh()?;
@@ -335,7 +336,14 @@ pub fn resume(
         Some(a) => parse_agent(a)?,
         None => last.agent,
     };
+    if dry_run {
+        let pv = crate::transfer_run::preview(&ctx, &sid, target, model.as_deref(), mode.as_deref())?;
+        println!("{}", pv.text());
+        return Ok(());
+    }
     if target != last.agent {
+        let pv = crate::transfer_run::preview(&ctx, &sid, target, model.as_deref(), mode.as_deref())?;
+        eprintln!("{}", pv.text());
         return transfer_and_launch(&ctx, &sid, target, model, effort, mode, print);
     }
     let spec = LaunchSpec {
@@ -352,19 +360,19 @@ pub fn resume(
     finish(&ctx, &sid, res)
 }
 
-/// Cross-agent continuation (SPEC §10). M3 hook: builds the transfer document, then either writes
-/// a native session (`native`) or seeds the first prompt (`seeded`) and calls `launch::launch`.
+/// Cross-agent continuation (SPEC §10): preview, native write or seeded pages, launch.
 #[allow(clippy::too_many_arguments)]
 pub fn transfer_and_launch(
-    _ctx: &Ctx,
-    _session_id: &str,
-    _target: AgentKind,
-    _model: Option<String>,
-    _effort: Option<String>,
-    _mode: Option<String>,
-    _print: Option<String>,
+    ctx: &Ctx,
+    session_id: &str,
+    target: AgentKind,
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<String>,
+    print: Option<String>,
 ) -> Result<()> {
-    bail!("cross-agent transfer: M3")
+    let res = crate::transfer_run::transfer_and_launch(ctx, session_id, target, model, effort, mode, print);
+    finish(ctx, session_id, res)
 }
 
 pub fn render_cmd() -> Result<()> {

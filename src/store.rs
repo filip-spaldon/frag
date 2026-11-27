@@ -132,6 +132,7 @@ pub struct SegmentUpsert<'a> {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // row mirror; not every field is read yet
 pub struct SegmentRow {
     pub id: String,
     pub session_id: Option<String>,
@@ -158,6 +159,7 @@ pub struct SegmentRow {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // row mirror; not every field is read yet
 pub struct SessionRow {
     pub id: String,
     pub title: String,
@@ -176,6 +178,7 @@ pub struct SessionRow {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // row mirror; not every field is read yet
 pub struct ItemRow {
     pub id: i64,
     pub segment_id: String,
@@ -197,6 +200,7 @@ pub struct ItemRow {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // row mirror; not every field is read yet
 pub struct SearchHit {
     pub item_id: i64,
     pub session_id: String,
@@ -243,6 +247,7 @@ impl Store {
         Self::init(conn)
     }
 
+    #[allow(dead_code)] // used by tests
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -528,6 +533,7 @@ impl Store {
     }
 
     /// One item with full tool I/O.
+    #[allow(dead_code)]
     pub fn item(&self, id: i64) -> Result<Option<ItemRow>> {
         Ok(self
             .conn

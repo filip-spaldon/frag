@@ -1,0 +1,94 @@
+//! Terminal UI (SPEC §14). `app` holds state and key handling, `ui` draws.
+
+pub mod app;
+pub mod ui;
+
+#[cfg(test)]
+mod tests;
+
+use crate::cli::Ctx;
+use anyhow::Result;
+use app::App;
+use crossterm::cursor::Show;
+use crossterm::event::{self, Event};
+use crossterm::execute;
+use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use std::io::{IsTerminal, Stdout, stdout};
+use std::time::Duration;
+
+type Term = Terminal<CrosstermBackend<Stdout>>;
+
+fn leave() {
+    let _ = disable_raw_mode();
+    let _ = execute!(stdout(), LeaveAlternateScreen, Show);
+}
+
+fn enter(term: Option<&mut Term>) -> Result<()> {
+    enable_raw_mode()?;
+    execute!(stdout(), EnterAlternateScreen)?;
+    if let Some(t) = term {
+        t.clear()?;
+    }
+    Ok(())
+}
+
+fn draw(term: &mut Term, app: &mut App) -> Result<()> {
+    term.draw(|f| ui::draw(f, app))?;
+    Ok(())
+}
+
+pub fn run() -> Result<()> {
+    if !std::io::stdin().is_terminal() || !stdout().is_terminal() {
+        anyhow::bail!("the TUI needs an interactive terminal (try `frag ls`)");
+    }
+    let ctx = Ctx::open()?;
+    // Restore the terminal on panic, then let the previous hook print the message.
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        leave();
+        prev(info);
+    }));
+    enter(None)?;
+    let res = (|| -> Result<()> {
+        let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
+        let mut app = App::new(ctx);
+        refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
+        event_loop(&mut term, &mut app)
+    })();
+    leave();
+    res
+}
+
+fn refresh_with_status(term: &mut Term, app: &mut App, text: &str) -> Result<()> {
+    app.busy = Some(text.to_string());
+    draw(term, app)?;
+    app.refresh();
+    app.busy = None;
+    Ok(())
+}
+
+fn event_loop(term: &mut Term, app: &mut App) -> Result<()> {
+    while !app.quit {
+        draw(term, app)?;
+        if app.want_refresh {
+            app.want_refresh = false;
+            refresh_with_status(term, app, "re-indexing…")?;
+            continue;
+        }
+        if let Some(p) = app.pending.take() {
+            // Suspend: normal screen, cooked mode, visible cursor.
+            leave();
+            app.execute(p);
+            enter(Some(term))?;
+            continue;
+        }
+        if event::poll(Duration::from_millis(500))? {
+            if let Event::Key(k) = event::read()? {
+                app.on_key(k);
+            }
+        }
+    }
+    Ok(())
+}

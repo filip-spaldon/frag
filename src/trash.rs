@@ -1,7 +1,7 @@
 //! Trash: frag-session trash, native transcript moves (SPEC §18) and purge.
 
 use crate::config::{Config, Paths};
-use crate::model::now_ms;
+use crate::model::{AgentKind, now_ms};
 use crate::store::Store;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,42 @@ pub fn restore_dir(dir: &Path) -> Result<usize> {
         }
     }
     fs::remove_dir_all(dir)?;
+    Ok(n)
+}
+
+/// Native transcript files of a session, per segment.
+pub fn native_files(store: &Store, sid: &str) -> Result<Vec<(AgentKind, PathBuf)>> {
+    Ok(store.session_segments(sid)?.iter().map(|s| (s.agent, PathBuf::from(&s.transcript_path))).collect())
+}
+
+/// Confirmation text for native deletion (SPEC §18): every file, restore and purge info, Codex note.
+pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[(AgentKind, PathBuf)]) -> Vec<String> {
+    let mut l = vec![format!("Native transcripts of session {}:", sid.chars().take(8).collect::<String>())];
+    for (a, f) in files {
+        l.push(format!("  [{a}] {}{}", f.display(), if f.exists() { "" } else { "  (already missing)" }));
+    }
+    l.push(format!("They move to {} and can be restored with `frag reopen` until the trash is purged", session_dir(paths, sid).display()));
+    l.push(format!("after {} days. Purging is irreversible.", cfg.trash.purge_after_days));
+    if files.iter().any(|(a, _)| *a == AgentKind::Codex) {
+        l.push("Codex keeps its index row (state_5.sqlite, which frag never edits): resuming that thread reports \"no rollout found\".".into());
+    }
+    l
+}
+
+/// Moves the native files of a session to the trash and marks the session trashed.
+/// The caller must have obtained the user's explicit confirmation. Returns the files moved.
+pub fn trash_native(store: &Store, paths: &Paths, sid: &str) -> Result<usize> {
+    let files: Vec<PathBuf> = native_files(store, sid)?.into_iter().map(|(_, f)| f).collect();
+    let m = move_files(&files, &session_dir(paths, sid))?;
+    store.set_status(sid, "trashed")?;
+    Ok(m.entries.len())
+}
+
+/// Moves native files back (if trashed) and marks the session active. Returns files restored.
+pub fn reopen(store: &Store, paths: &Paths, sid: &str) -> Result<usize> {
+    let dir = session_dir(paths, sid);
+    let n = if dir.join("manifest.json").exists() { restore_dir(&dir)? } else { 0 };
+    store.set_status(sid, "active")?;
     Ok(n)
 }
 

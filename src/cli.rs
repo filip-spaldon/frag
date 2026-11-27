@@ -37,11 +37,11 @@ impl Ctx {
     }
 }
 
-fn short(id: &str) -> String {
+pub fn short(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
-fn home_rel(paths: &Paths, cwd: &str) -> String {
+pub fn home_rel(paths: &Paths, cwd: &str) -> String {
     let home = paths.home.to_string_lossy();
     match cwd.strip_prefix(home.as_ref()) {
         Some("") => "~".into(),
@@ -50,7 +50,7 @@ fn home_rel(paths: &Paths, cwd: &str) -> String {
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub fn truncate(s: &str, max: usize) -> String {
     let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     if flat.chars().count() <= max {
         flat
@@ -72,11 +72,11 @@ pub fn relative_time(ms: Option<i64>, now: i64) -> String {
     }
 }
 
-fn chain_str(chain: &[AgentKind]) -> String {
+pub fn chain_str(chain: &[AgentKind]) -> String {
     chain.iter().map(|a| a.short().to_string()).collect::<Vec<_>>().join("→")
 }
 
-fn size_tokens(cfg: &Config, s: &SessionRow) -> i64 {
+pub fn size_tokens(cfg: &Config, s: &SessionRow) -> i64 {
     let cpt = s.chain.last().map(|a| cfg.agent(*a).chars_per_token).unwrap_or(3.0);
     est_tokens(s.dialog_chars + s.marker_chars, cpt)
 }
@@ -260,22 +260,18 @@ fn print_outcome(sid: &str, out: &launch::LaunchOutcome) {
     }
 }
 
-pub fn new(
-    agent: Option<String>,
+/// Creates the frag session and the launch spec of a brand-new native session.
+pub fn new_spec(
+    ctx: &Ctx,
+    kind: AgentKind,
     model: Option<String>,
     effort: Option<String>,
-    cwd: Option<PathBuf>,
-    title: Option<String>,
+    cwd: PathBuf,
+    title: Option<&str>,
     print: Option<String>,
-) -> Result<()> {
-    let ctx = Ctx::open()?;
-    let kind = parse_agent(agent.as_deref().unwrap_or("claude"))?;
+) -> Result<(String, LaunchSpec)> {
     let acfg = ctx.cfg.agent(kind);
-    let cwd = match cwd {
-        Some(c) => c.canonicalize().with_context(|| format!("cwd {}", c.display()))?,
-        None => std::env::current_dir()?,
-    };
-    let sid = ctx.store.create_session(title.as_deref().unwrap_or(PLACEHOLDER_TITLE), &cwd.to_string_lossy(), "frag")?;
+    let sid = ctx.store.create_session(title.unwrap_or(PLACEHOLDER_TITLE), &cwd.to_string_lossy(), "frag")?;
     let spec = LaunchSpec {
         session_id: sid.clone(),
         agent: kind,
@@ -286,12 +282,30 @@ pub fn new(
         print: print.is_some(),
         prompt: print,
     };
+    Ok((sid, spec))
+}
+
+pub fn new(
+    agent: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    cwd: Option<PathBuf>,
+    title: Option<String>,
+    print: Option<String>,
+) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let kind = parse_agent(agent.as_deref().unwrap_or("claude"))?;
+    let cwd = match cwd {
+        Some(c) => c.canonicalize().with_context(|| format!("cwd {}", c.display()))?,
+        None => std::env::current_dir()?,
+    };
+    let (sid, spec) = new_spec(&ctx, kind, model, effort, cwd, title.as_deref(), print)?;
     let res = launch::launch(&ctx, &spec);
     finish(&ctx, &sid, res)
 }
 
-/// Prints the outcome; removes a frag session that never got a segment.
-fn finish(ctx: &Ctx, sid: &str, res: Result<launch::LaunchOutcome>) -> Result<()> {
+/// Cleans up after a launch: removes a frag session that never got a segment.
+pub fn finish_quiet(ctx: &Ctx, sid: &str, res: Result<launch::LaunchOutcome>) -> Result<launch::LaunchOutcome> {
     let empty = ctx.store.session_segments(sid).map(|s| s.is_empty()).unwrap_or(false);
     match res {
         Ok(out) => {
@@ -299,11 +313,7 @@ fn finish(ctx: &Ctx, sid: &str, res: Result<launch::LaunchOutcome>) -> Result<()
                 ctx.store.purge_session(sid)?;
                 bail!("the agent left no transcript; session discarded");
             }
-            print_outcome(sid, &out);
-            if !out.success {
-                eprintln!("frag: the agent exited with an error");
-            }
-            Ok(())
+            Ok(out)
         }
         Err(e) => {
             if empty {
@@ -314,6 +324,33 @@ fn finish(ctx: &Ctx, sid: &str, res: Result<launch::LaunchOutcome>) -> Result<()
     }
 }
 
+/// Prints the outcome after `finish_quiet`.
+fn finish(ctx: &Ctx, sid: &str, res: Result<launch::LaunchOutcome>) -> Result<()> {
+    let out = finish_quiet(ctx, sid, res)?;
+    print_outcome(sid, &out);
+    if !out.success {
+        eprintln!("frag: the agent exited with an error");
+    }
+    Ok(())
+}
+
+/// Launch spec that continues a session in the agent of its last segment.
+pub fn resume_spec(ctx: &Ctx, sid: &str, model: Option<String>, effort: Option<String>, print: Option<String>) -> Result<LaunchSpec> {
+    let segs = ctx.store.session_segments(sid)?;
+    let last = segs.last().context("session has no segments")?;
+    Ok(LaunchSpec {
+        session_id: sid.to_string(),
+        agent: last.agent,
+        cwd: PathBuf::from(&last.cwd),
+        model,
+        effort,
+        resume_native: Some(last.native_id.clone()),
+        print: print.is_some(),
+        prompt: print,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn resume(
     session: String,
     agent: Option<String>,
@@ -322,6 +359,7 @@ pub fn resume(
     mode: Option<String>,
     print: Option<String>,
     dry_run: bool,
+    budget: Option<u64>,
 ) -> Result<()> {
     let ctx = Ctx::open()?;
     ctx.refresh()?;
@@ -337,25 +375,16 @@ pub fn resume(
         None => last.agent,
     };
     if dry_run {
-        let pv = crate::transfer_run::preview(&ctx, &sid, target, model.as_deref(), mode.as_deref())?;
+        let pv = crate::transfer_run::preview(&ctx, &sid, target, model.as_deref(), mode.as_deref(), budget)?;
         println!("{}", pv.text());
         return Ok(());
     }
     if target != last.agent {
-        let pv = crate::transfer_run::preview(&ctx, &sid, target, model.as_deref(), mode.as_deref())?;
+        let pv = crate::transfer_run::preview(&ctx, &sid, target, model.as_deref(), mode.as_deref(), budget)?;
         eprintln!("{}", pv.text());
-        return transfer_and_launch(&ctx, &sid, target, model, effort, mode, print);
+        return transfer_and_launch(&ctx, &sid, target, model, effort, mode, print, budget);
     }
-    let spec = LaunchSpec {
-        session_id: sid.clone(),
-        agent: target,
-        cwd: PathBuf::from(&last.cwd),
-        model,
-        effort,
-        resume_native: Some(last.native_id.clone()),
-        print: print.is_some(),
-        prompt: print,
-    };
+    let spec = resume_spec(&ctx, &sid, model, effort, print)?;
     let res = launch::launch(&ctx, &spec);
     finish(&ctx, &sid, res)
 }
@@ -370,8 +399,9 @@ pub fn transfer_and_launch(
     effort: Option<String>,
     mode: Option<String>,
     print: Option<String>,
+    budget: Option<u64>,
 ) -> Result<()> {
-    let res = crate::transfer_run::transfer_and_launch(ctx, session_id, target, model, effort, mode, print);
+    let res = crate::transfer_run::transfer_and_launch(ctx, session_id, target, model, effort, mode, print, budget);
     finish(ctx, session_id, res)
 }
 
@@ -390,12 +420,10 @@ pub fn render_cmd() -> Result<()> {
 pub fn reopen(session: String) -> Result<()> {
     let ctx = Ctx::open()?;
     let sid = ctx.store.resolve_session(&session)?;
-    let dir = trash::session_dir(&ctx.paths, &sid);
-    if dir.join("manifest.json").exists() {
-        let n = trash::restore_dir(&dir)?;
+    let n = trash::reopen(&ctx.store, &ctx.paths, &sid)?;
+    if n > 0 {
         println!("restored {n} native file(s)");
     }
-    ctx.store.set_status(&sid, "active")?;
     println!("{} -> active", short(&sid));
     Ok(())
 }
@@ -409,16 +437,9 @@ pub fn rm(session: String, native: bool) -> Result<()> {
         println!("{} -> trashed (native transcripts untouched)", short(&sid));
         return Ok(());
     }
-    let segs = ctx.store.session_segments(&sid)?;
-    let files: Vec<_> = segs.iter().map(|s| (s.agent, PathBuf::from(&s.transcript_path))).collect();
-    println!("Native transcripts of session {}:", short(&sid));
-    for (a, f) in &files {
-        println!("  [{a}] {}{}", f.display(), if f.exists() { "" } else { "  (already missing)" });
-    }
-    println!("They move to {} and can be restored with `frag reopen` until the trash is purged", trash::session_dir(&ctx.paths, &sid).display());
-    println!("after {} days. Purging is irreversible.", ctx.cfg.trash.purge_after_days);
-    if files.iter().any(|(a, _)| *a == AgentKind::Codex) {
-        println!("Codex keeps its index row (state_5.sqlite, which frag never edits): resuming that thread reports \"no rollout found\".");
+    let files = trash::native_files(&ctx.store, &sid)?;
+    for l in trash::native_warning(&ctx.paths, &ctx.cfg, &sid, &files) {
+        println!("{l}");
     }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("--native needs an interactive terminal; nothing was changed");
@@ -430,10 +451,8 @@ pub fn rm(session: String, native: bool) -> Result<()> {
     if ans.trim() != "yes" {
         bail!("aborted; nothing was changed");
     }
-    let paths: Vec<PathBuf> = files.into_iter().map(|(_, f)| f).collect();
-    let m = trash::move_files(&paths, &trash::session_dir(&ctx.paths, &sid))?;
-    ctx.store.set_status(&sid, "trashed")?;
-    println!("{} -> trashed, {} native file(s) moved", short(&sid), m.entries.len());
+    let n = trash::trash_native(&ctx.store, &ctx.paths, &sid)?;
+    println!("{} -> trashed, {n} native file(s) moved", short(&sid));
     Ok(())
 }
 

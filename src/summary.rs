@@ -54,6 +54,8 @@ fn run_command(cmd: &[String], prompt: &str, dir: &std::path::Path, timeout: Dur
     let base = std::path::Path::new(bin).file_name().and_then(|s| s.to_str()).unwrap_or("");
     if base == "claude" && !rest.iter().any(|a| a == "--no-session-persistence") {
         c.arg("--no-session-persistence");
+        // Keeps Claude from creating an auto-memory dir for the summaries cwd.
+        c.args(["--settings", r#"{"autoMemoryEnabled":false}"#]);
     }
     c.current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn().with_context(|| format!("starting {bin}"))?;

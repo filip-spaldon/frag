@@ -16,8 +16,9 @@ mod summary;
 mod transfer;
 mod transfer_run;
 mod trash;
+mod tui;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -64,6 +65,9 @@ enum Cmd {
         /// Show the transfer preview and exit
         #[arg(long)]
         dry_run: bool,
+        /// Max tokens of the transferred context (overrides transfer.max_tokens for this run)
+        #[arg(long)]
+        budget: Option<u64>,
     },
     /// List sessions
     Ls {
@@ -140,24 +144,23 @@ fn main() -> Result<()> {
         default_hook(info);
     }));
     let cli = Cli::parse();
-    let name = match cli.cmd {
-        Some(Cmd::Index { full }) => return cli::index(full),
-        Some(Cmd::Ls { agent, cwd, all, json }) => return cli::ls(agent, cwd, all, json),
-        Some(Cmd::Search { query, session, json }) => return cli::search(query, session, json),
-        Some(Cmd::Show { session, turns, tools }) => return cli::show(session, turns, tools),
-        Some(Cmd::Archive { session }) => return cli::set_status(session, "archived"),
-        Some(Cmd::Reopen { session }) => return cli::reopen(session),
-        Some(Cmd::New { agent, model, effort, cwd, title, print }) => return cli::new(agent, model, effort, cwd, title, print),
-        Some(Cmd::Resume { session, agent, model, effort, mode, print, dry_run }) => {
-            return cli::resume(session, agent, model, effort, mode, print, dry_run);
+    match cli.cmd {
+        Some(Cmd::Index { full }) => cli::index(full),
+        Some(Cmd::Ls { agent, cwd, all, json }) => cli::ls(agent, cwd, all, json),
+        Some(Cmd::Search { query, session, json }) => cli::search(query, session, json),
+        Some(Cmd::Show { session, turns, tools }) => cli::show(session, turns, tools),
+        Some(Cmd::Archive { session }) => cli::set_status(session, "archived"),
+        Some(Cmd::Reopen { session }) => cli::reopen(session),
+        Some(Cmd::New { agent, model, effort, cwd, title, print }) => cli::new(agent, model, effort, cwd, title, print),
+        Some(Cmd::Resume { session, agent, model, effort, mode, print, dry_run, budget }) => {
+            cli::resume(session, agent, model, effort, mode, print, dry_run, budget)
         }
-        Some(Cmd::Rm { session, native }) => return cli::rm(session, native),
-        Some(Cmd::Render) => return cli::render_cmd(),
-        Some(Cmd::Doctor { protected }) => return doctor::run(protected),
-        Some(Cmd::Watch) => return cli::watch(),
-        Some(Cmd::Attach { segment, session }) => return cli::attach(segment, session),
-        None => "tui",
-        Some(Cmd::Mcp { session }) => return mcp::serve(session),
-    };
-    bail!("`{name}` is not implemented yet")
+        Some(Cmd::Rm { session, native }) => cli::rm(session, native),
+        Some(Cmd::Render) => cli::render_cmd(),
+        Some(Cmd::Doctor { protected }) => doctor::run(protected),
+        Some(Cmd::Watch) => cli::watch(),
+        Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
+        None => tui::run(),
+        Some(Cmd::Mcp { session }) => mcp::serve(session),
+    }
 }

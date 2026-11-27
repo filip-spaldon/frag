@@ -29,6 +29,7 @@ pub struct IngestReport {
     pub elapsed: Duration,
 }
 
+#[allow(dead_code)] // kept for callers without frag paths; used by tests
 pub fn ingest_file(store: &Store, adapter: &dyn Adapter, path: &Path) -> Result<FileReport> {
     ingest_file_with(store, adapter, path, &[])
 }
@@ -60,7 +61,7 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     }
     let agent = adapter.kind();
     let mut parsed = adapter.parse(path, start as u64)?;
-    let mut state_for = |offset: i64| IngestState { path: path_s.clone(), agent, inode, size, offset, mtime };
+    let state_for = |offset: i64| IngestState { path: path_s.clone(), agent, inode, size, offset, mtime };
 
     if parsed.meta.is_subagent {
         // Offset 0 so a later change re-detects the subagent from the session header.

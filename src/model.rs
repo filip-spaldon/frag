@@ -92,6 +92,7 @@ impl ItemKind {
     }
 
     /// Kinds that belong to the dialog (what a transfer carries verbatim).
+    #[allow(dead_code)]
     pub fn is_dialog(self) -> bool {
         matches!(self, ItemKind::User | ItemKind::Assistant)
     }
@@ -170,6 +171,7 @@ pub enum Role {
 
 /// A rendered transfer: alternating user/assistant text messages to write into a target agent.
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // not every field is read yet
 pub struct TransferDoc {
     pub title: String,
     pub cwd: String,

@@ -44,6 +44,7 @@ impl Paths {
 
     /// Paths relative to a home directory only, ignoring XDG_* variables (used by tests, so a
     /// test can never touch the real config).
+    #[allow(dead_code)] // used by tests
     pub fn with_home(home: &Path) -> Self {
         Self::with_bases(home, home.join(".config"), home.join(".local/share"), home.join(".local/state"))
     }

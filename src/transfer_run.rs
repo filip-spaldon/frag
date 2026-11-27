@@ -129,7 +129,7 @@ fn header(p: &Prepared, sid: &str, target: AgentKind, plan: &Plan, summary_note:
     h
 }
 
-fn prepare(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: Option<&str>) -> Result<Prepared> {
+fn prepare(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: Option<&str>, cap: Option<u64>) -> Result<Prepared> {
     let segs = ctx.store.session_segments(sid)?;
     if segs.is_empty() {
         bail!("session has no segments");
@@ -148,7 +148,7 @@ fn prepare(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: O
     let window = ad.context_window(&model, acfg);
     let cpt = acfg.chars_per_token;
     let t = &ctx.cfg.transfer;
-    let budget = Budget { window, overhead: t.overhead_tokens, pct: t.budget_pct, max_tokens: t.max_tokens }.tokens();
+    let budget = Budget { window, overhead: t.overhead_tokens, pct: t.budget_pct, max_tokens: cap.unwrap_or(t.max_tokens) }.tokens();
     let cwd = segs.last().map(|s| s.cwd.clone()).unwrap_or(sess.cwd.clone());
     let mut p = Prepared {
         segs,
@@ -182,8 +182,9 @@ fn prepare(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: O
     Ok(p)
 }
 
-pub fn preview(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: Option<&str>) -> Result<Preview> {
-    let p = prepare(ctx, sid, target, model, mode)?;
+/// `cap` overrides `transfer.max_tokens` for this transfer only.
+pub fn preview(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: Option<&str>, cap: Option<u64>) -> Result<Preview> {
+    let p = prepare(ctx, sid, target, model, mode, cap)?;
     let tok = |c: i64| est_tokens(c, p.cpt);
     let summary = if p.plan.full_from == 0 {
         "none (everything verbatim)".to_string()
@@ -298,8 +299,9 @@ pub fn transfer_and_launch(
     effort: Option<String>,
     mode: Option<String>,
     print: Option<String>,
+    cap: Option<u64>,
 ) -> Result<LaunchOutcome> {
-    let p = prepare(ctx, sid, target, model.as_deref(), mode.as_deref())?;
+    let p = prepare(ctx, sid, target, model.as_deref(), mode.as_deref(), cap)?;
     let doc = build_doc(ctx, sid, target, &p)?;
     let acfg = ctx.cfg.agent(target);
     let model = Some(p.model.clone());

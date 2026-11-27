@@ -69,7 +69,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | Dialog | User messages and agent text replies only: no tool I/O, no reasoning, no injected context. |
 | Marker | One-line summary of a tool call, e.g. `[t58 Bash exit=1] cargo check --workspace`. |
 | Transfer | Continuing a frag session in a different agent. |
-| Unassigned segment | A native session started outside frag. Listed in the TUI; can be attached to a frag session. |
+| External session | A native session started outside frag gets its own frag session automatically (`origin = 'external'`, title synced from the segment). `frag attach` / TUI `m` moves its segment into another session; an emptied external session is removed. |
 
 ## 6. Architecture
 
@@ -199,6 +199,13 @@ All injection happens through flags and env vars of the launched process (N3).
 | Session id | `--session-id <uuid>` (pre-assigned) | detected after start (§8.2) |
 | frag session | env `FRAG_SESSION_ID` | env `FRAG_SESSION_ID` |
 
+Claude launches also pass `--allowedTools` for the five read-only `mcp__frag__history_*` tools, so
+the agent does not ask for permission to read history. Variadic flags (`--mcp-config`,
+`--allowedTools`, ...) would swallow a positional prompt, so a prompt always comes first.
+
+Codex placement (verified): interactive resume is `codex resume <id> -C <cwd> <options>`; print
+mode is `codex exec --skip-git-repo-check -C <cwd> resume <id> <options> "<prompt>"`.
+
 The frag session id reaches the MCP server as an argument (`frag mcp --session <id>`), so history
 tools default to the current frag session. Claude passes its environment to MCP servers, but Codex
 does not (S3), so the env var alone is not enough. All rows of this table were verified in S3–S5;
@@ -305,8 +312,17 @@ All outputs are hard-capped (`max_tokens` default 4000, maximum 20000) and carry
 - **Idempotent**: `UNIQUE(segment_id, source_ref)`, where `source_ref` is the Claude `uuid`, or
   the Codex line number plus payload id.
 - No hooks (N1).
+- Transcripts whose cwd is under frag's data dir are skipped: they come from summary runs
+  (`claude -p --no-session-persistence` / `codex exec --ephemeral` run there as a safety net).
 
 ## 13. Data model
+
+The authoritative schema is `src/store.rs`. Differences from the sketch below: sizes are stored
+as characters (`items.chars` for dialog text or marker, `items.io_chars` for tool input+output)
+and converted to tokens with the target agent's `chars_per_token` at transfer time; `segments`
+caches `title`, `git_branch`, `dialog_chars`, `marker_chars`, `io_chars`, `items_count`, `turns`;
+`segments.import_bytes` (not lines) is the transferred prefix; `sessions.origin` is
+`frag | external`; `summaries.upto_item` holds the last summarized session-global turn.
 
 ```sql
 CREATE TABLE sessions (
@@ -396,7 +412,8 @@ CREATE VIRTUAL TABLE items_fts USING fts5(
 ## 14. TUI
 
 **Session list** (start screen). Columns: status, title, agent chain (e.g. `C→X`), cwd
-(shortened), size (`~tok`), last activity. Groups: Active, Unassigned, Archived (toggle).
+(shortened), size (`~tok`), last activity. Active sessions by default (frag and external);
+archived and trashed views are toggles.
 
 | Key | Action |
 |---|---|
@@ -409,7 +426,7 @@ CREATE VIRTUAL TABLE items_fts USING fts5(
 | `v` | detail |
 | `a` / `r` | archive / reopen |
 | `d` | delete (confirmation) |
-| `m` | attach an unassigned segment to a session |
+| `m` | move a segment into another session |
 | `?` / `q` | help / quit |
 
 **Detail**: segment chain with agent, model and effort; dialog view (`o` toggles tool outputs);
@@ -425,8 +442,10 @@ it runs, and returns to the TUI when the agent exits.
 
 ```
 frag                                   # TUI
-frag new [--agent claude|codex] [--model M] [--effort E] [--cwd DIR] [--title T]
+frag new [--agent claude|codex] [--model M] [--effort E] [--cwd DIR] [--title T] [--print P]
 frag resume <session> [--agent A] [--model M] [--effort E] [--mode auto|native|seeded]
+            [--budget TOKENS] [--dry-run] [--print P]
+                                       # --print: non-interactive run (claude -p / codex exec)
 frag ls [--agent A] [--cwd DIR] [--all] [--json]
 frag search <query> [--session S] [--json]
 frag show <session> [--turns 1-20] [--tools]
@@ -507,6 +526,7 @@ first and a PKGBUILD later.
 mode = "auto"                 # auto | native | seeded
 budget_pct = 0.60
 max_tokens = 200000
+overhead_tokens = 30000
 recent_turns = 10
 summary_command = ["claude", "-p", "--model", "haiku"]
 fallback_summary_command = ["codex", "exec"]

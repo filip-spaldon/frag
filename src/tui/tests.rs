@@ -5,7 +5,7 @@ use super::ui;
 use crate::cli::Ctx;
 use crate::config::{Config, Paths};
 use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, ToolCall, ToolOutput};
-use crate::store::{SegmentUpsert, Store};
+use crate::store::{SearchHit, SegmentUpsert, Store};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -91,11 +91,11 @@ fn selected_title(app: &App) -> String {
 fn list_renders_columns() {
     let mut f = fx();
     let out = render(&mut f.app, 120, 14);
-    assert!(out.contains("status") && out.contains("last activity"), "{out}");
+    assert!(out.contains("Session") && out.contains("Dialog size") && out.contains("Last active"), "{out}");
     assert!(out.contains("Fix the pelican bug") && out.contains("Write docs"), "{out}");
-    assert!(out.contains("C→X"), "agent chain: {out}");
+    assert!(out.contains("Claude, Codex"), "agents of a session: {out}");
     assert!(out.contains("tok") && out.contains("/work/beta"), "{out}");
-    assert!(out.contains("2 session(s)"), "{out}");
+    assert!(out.contains("Active 2") && out.contains("Archived 0") && out.contains("Trash 0"), "tab counts: {out}");
 }
 
 #[test]
@@ -157,15 +157,15 @@ fn detail_renders_dialog_and_tool_outputs() {
     f.app.sel = idx;
     f.app.on_key(ch('v'));
     let out = render(&mut f.app, 100, 24);
-    assert!(out.contains("t1 user:") && out.contains("find the pelican bug"), "{out}");
-    assert!(out.contains("t1 claude:") && out.contains("looking at it now"), "{out}");
-    assert!(out.contains("[t1 Bash ls]"), "marker: {out}");
-    assert!(out.contains("1. claude m-1 effort low"), "segment chain: {out}");
-    assert!(out.contains("size: dialog"), "{out}");
+    assert!(out.contains("You  #1") && out.contains("find the pelican bug"), "{out}");
+    assert!(out.contains("Claude") && out.contains("looking at it now"), "{out}");
+    assert!(out.contains("▸ Bash  ls"), "tool call: {out}");
+    assert!(out.contains("m-1") && out.contains("native session"), "segments: {out}");
+    assert!(out.contains("Dialog size") && out.contains("Tool I/O"), "{out}");
     assert!(!out.contains("Cargo.toml"), "outputs hidden by default: {out}");
     f.app.on_key(ch('o'));
     let out = render(&mut f.app, 100, 24);
-    assert!(out.contains("Cargo.toml"), "outputs shown after o: {out}");
+    assert!(out.contains("│ Cargo.toml"), "outputs shown after o: {out}");
     f.app.on_key(code(KeyCode::Esc));
     assert!(matches!(f.app.screen, Screen::List));
 }
@@ -200,15 +200,52 @@ fn search_opens_detail_at_turn() {
 }
 
 #[test]
+fn search_groups_hits_by_session() {
+    let mut f = fx();
+    f.app.on_key(ch('/'));
+    type_str(&mut f.app, "docs");
+    let out = render(&mut f.app, 120, 20);
+    let s = f.app.search.as_ref().unwrap();
+    // Both hits are in the mixed session; inside the group they follow the prompt order.
+    assert_eq!(s.hits.iter().map(|h| h.turn).collect::<Vec<_>>(), vec![1, 2]);
+    assert!(out.contains("2 matches in 1 session"), "{out}");
+    assert!(out.contains("Write docs") && out.contains("Claude, Codex · /work/beta · 2 matches"), "group header: {out}");
+    assert!(out.contains("Prompt") && out.contains("Time") && out.contains("Match"), "{out}");
+    assert!(out.contains("#1") && out.contains("#2") && out.contains("You"), "{out}");
+}
+
+#[test]
+fn group_hits_keeps_best_session_first() {
+    let hit = |id: i64, sid: &str, turn: i64| SearchHit {
+        item_id: id,
+        session_id: sid.into(),
+        session_title: sid.into(),
+        segment_id: "g".into(),
+        turn,
+        kind: ItemKind::User,
+        snippet: String::new(),
+        agent: AgentKind::Claude,
+        tool_name: None,
+        ts: None,
+    };
+    // Ranked order: b5, a3, b1, a9.
+    let out = group_hits(vec![hit(1, "b", 5), hit(2, "a", 3), hit(3, "b", 1), hit(4, "a", 9)]);
+    let got: Vec<(String, i64)> = out.iter().map(|h| (h.session_id.clone(), h.turn)).collect();
+    assert_eq!(got, vec![("b".into(), 1), ("b".into(), 5), ("a".into(), 3), ("a".into(), 9)]);
+}
+
+#[test]
 fn search_hit_in_second_segment_uses_session_turn() {
     let mut f = fx();
     f.app.on_key(ch('/'));
     type_str(&mut f.app, "continue");
     f.app.on_key(code(KeyCode::Enter));
-    render(&mut f.app, 100, 12);
-    let Screen::Detail(d) = &f.app.screen else { panic!() };
-    // Codex segment follows the one-turn Claude segment: session turn 2.
-    assert!(d.lines.iter().any(|l| l.text == "t2 user:"));
+    let Screen::Detail(d) = &mut f.app.screen else { panic!() };
+    d.ensure_lines(80);
+    // The Codex segment follows the one-turn Claude segment: the hit is session turn 2, and the
+    // detail opens there (not at 2 + the segment offset).
+    assert_eq!(d.lines[d.scroll].text(), "You  #2");
+    assert!(d.lines[d.scroll - 1].text().contains("Continued in Codex"), "segment rule");
 }
 
 #[test]
@@ -216,7 +253,7 @@ fn new_dialog_renders_and_starts() {
     let mut f = fx();
     f.app.on_key(ch('n'));
     let out = render(&mut f.app, 100, 24);
-    assert!(out.contains("new session") && out.contains("agent") && out.contains("model") && out.contains("effort") && out.contains("cwd") && out.contains("title"), "{out}");
+    assert!(out.contains("New session") && out.contains("Agent") && out.contains("Model") && out.contains("Effort") && out.contains("Folder") && out.contains("Title"), "{out}");
     // Change agent, go to cwd, set an existing dir, then a title.
     f.app.on_key(code(KeyCode::Right));
     let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
@@ -268,8 +305,9 @@ fn transfer_dialog_preview_and_budget_edit() {
     f.app.sel = idx;
     f.app.on_key(ch('t'));
     let out = render(&mut f.app, 110, 30);
-    assert!(out.contains("transfer") && out.contains("codex") && out.contains("mode") && out.contains("plan:") && out.contains("window"), "{out}");
-    assert!(out.contains("config max_tokens"), "{out}");
+    assert!(out.contains("Continue in another agent") && out.contains("What Codex gets") && out.contains("Mode"), "{out}");
+    assert!(out.contains("Plan") && out.contains("verbatim") && out.contains("Window"), "{out}");
+    assert!(out.contains("from config"), "{out}");
     // Edit the budget cap.
     f.app.on_key(ch('e'));
     for _ in 0..10 {
@@ -281,7 +319,7 @@ fn transfer_dialog_preview_and_budget_edit() {
     assert_eq!(t.cap, Some(6000));
     assert_eq!(t.preview.as_ref().unwrap().budget, 6000);
     let out = render(&mut f.app, 110, 30);
-    assert!(out.contains("6000 (override)"), "{out}");
+    assert!(out.contains("6000 tokens") && out.contains("override"), "{out}");
     // Change the mode on the mode field, then confirm.
     for _ in 0..3 {
         f.app.on_key(code(KeyCode::Tab));
@@ -369,7 +407,7 @@ fn help_and_quit() {
     let mut f = fx();
     f.app.on_key(ch('?'));
     let out = render(&mut f.app, 100, 24);
-    assert!(out.contains("help") && out.contains("live full-text search"), "{out}");
+    assert!(out.contains("Keys") && out.contains("Search all sessions, live"), "{out}");
     f.app.on_key(code(KeyCode::Esc));
     assert!(f.app.dialog.is_none() && !f.app.quit);
     f.app.on_key(ch('q'));
@@ -382,7 +420,7 @@ fn empty_view_message_and_tiny_terminal_do_not_panic() {
     f.app.on_key(ch('A'));
     f.app.on_key(ch('A'));
     let out = render(&mut f.app, 100, 10);
-    assert!(out.contains("no sessions in this view"), "{out}");
+    assert!(out.contains("No sessions in this view"), "{out}");
     f.app.on_key(ch('n'));
     render(&mut f.app, 20, 5);
     f.app.on_key(code(KeyCode::Esc));

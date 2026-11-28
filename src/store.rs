@@ -298,6 +298,10 @@ pub struct SearchHit {
     pub turn: i64,
     pub kind: ItemKind,
     pub snippet: String,
+    /// Agent of the segment the item belongs to.
+    pub agent: AgentKind,
+    pub tool_name: Option<String>,
+    pub ts: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -931,26 +935,20 @@ impl Store {
     }
 
     pub fn list_sessions(&self, f: &SessionFilter) -> Result<Vec<SessionRow>> {
-        let statuses = if f.statuses.is_empty() { vec!["active".to_string()] } else { f.statuses.clone() };
-        let list = statuses.iter().map(|s| format!("'{}'", s.replace('\'', ""))).collect::<Vec<_>>().join(",");
-        let mut where_ = format!("WHERE s.status IN ({list})");
-        match f.visibility {
-            Visibility::Shown => where_.push_str(" AND s.hidden IS NULL"),
-            Visibility::Hidden => where_.push_str(" AND s.hidden IS NOT NULL"),
-            Visibility::Any => {}
-        }
-        let agent = f.agent.map(|a| a.as_str().to_string());
-        let cwd = f.cwd_prefix.clone();
-        let mut args: Vec<&dyn rusqlite::ToSql> = Vec::new();
-        if let Some(a) = &agent {
-            where_.push_str(" AND EXISTS (SELECT 1 FROM segments g WHERE g.session_id=s.id AND g.agent=?1)");
-            args.push(a);
-        }
-        if let Some(c) = &cwd {
-            where_.push_str(&format!(" AND s.cwd LIKE ?{} || '%'", args.len() + 1));
-            args.push(c);
-        }
+        let (where_, params) = filter_sql(f);
+        let args: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
         self.query_sessions(&where_, &args, f.limit)
+    }
+
+    /// Number of sessions `list_sessions` would return (ignoring `limit`).
+    pub fn count_sessions(&self, f: &SessionFilter) -> Result<usize> {
+        let (where_, params) = filter_sql(f);
+        let n: i64 = self.conn.query_row(
+            &format!("SELECT COUNT(*) FROM sessions s {where_}"),
+            rusqlite::params_from_iter(params.iter()),
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
     }
 
     fn query_sessions(&self, where_: &str, args: &[&dyn rusqlite::ToSql], limit: Option<usize>) -> Result<Vec<SessionRow>> {
@@ -1003,7 +1001,7 @@ impl Store {
         }
         let sql = format!(
             "SELECT i.id, g.session_id, s.title, i.segment_id, i.turn, i.kind,
-                    snippet(items_fts, -1, '«', '»', '…', 16)
+                    snippet(items_fts, -1, '«', '»', '…', 16), g.agent, i.tool_name, i.ts
              FROM items_fts
              JOIN items i ON i.id = items_fts.rowid
              JOIN segments g ON g.id = i.segment_id
@@ -1023,6 +1021,9 @@ impl Store {
                 turn: r.get(4)?,
                 kind: ItemKind::parse(&r.get::<_, String>(5)?).unwrap_or(ItemKind::Injected),
                 snippet: r.get(6)?,
+                agent: AgentKind::parse(&r.get::<_, String>(7)?).unwrap_or(AgentKind::Claude),
+                tool_name: r.get(8)?,
+                ts: r.get(9)?,
             })
         };
         let mut hits: Vec<SearchHit> = match session {
@@ -1039,6 +1040,28 @@ impl Store {
         }
         Ok(hits)
     }
+}
+
+/// WHERE clause and its parameters for a `SessionFilter` over `sessions s`.
+fn filter_sql(f: &SessionFilter) -> (String, Vec<String>) {
+    let statuses = if f.statuses.is_empty() { vec!["active".to_string()] } else { f.statuses.clone() };
+    let list = statuses.iter().map(|s| format!("'{}'", s.replace('\'', ""))).collect::<Vec<_>>().join(",");
+    let mut where_ = format!("WHERE s.status IN ({list})");
+    match f.visibility {
+        Visibility::Shown => where_.push_str(" AND s.hidden IS NULL"),
+        Visibility::Hidden => where_.push_str(" AND s.hidden IS NOT NULL"),
+        Visibility::Any => {}
+    }
+    let mut params = Vec::new();
+    if let Some(a) = f.agent {
+        params.push(a.as_str().to_string());
+        where_.push_str(&format!(" AND EXISTS (SELECT 1 FROM segments g WHERE g.session_id=s.id AND g.agent=?{})", params.len()));
+    }
+    if let Some(c) = &f.cwd_prefix {
+        params.push(c.clone());
+        where_.push_str(&format!(" AND s.cwd LIKE ?{} || '%'", params.len()));
+    }
+    (where_, params)
 }
 
 const SEGMENT_SELECT: &str = "SELECT id, session_id, position, agent, native_id, transcript_path, cwd, origin,

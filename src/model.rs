@@ -20,6 +20,14 @@ impl AgentKind {
         }
     }
 
+    /// Name shown in the TUI.
+    pub fn name(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "Claude",
+            AgentKind::Codex => "Codex",
+        }
+    }
+
     /// One-letter tag used in compact agent chains, e.g. `C→X`.
     pub fn short(self) -> char {
         match self {

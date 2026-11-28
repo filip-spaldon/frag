@@ -1,6 +1,7 @@
-//! Terminal UI (SPEC §14). `app` holds state and key handling, `ui` draws.
+//! Terminal UI (SPEC §14). `app` holds state and key handling, `ui` draws, `theme` has the styles.
 
 pub mod app;
+pub mod theme;
 pub mod ui;
 
 #[cfg(test)]

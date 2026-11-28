@@ -51,3 +51,12 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   sessions are dropped. Real store migrated (ca57ad9, backup `frag.db.v1-*.bak` in the data dir):
   59 of 231 sessions hidden (25 no-task, 20 one-shot, 8 subagent, 3 copy, 3 no-reply), 4.4 s
   once. The 6 frag-spike test sessions are archived. 74 tests.
+- 2026-11-28 TUI redesign from the Claude Design canvas the user approved
+  (claude.ai/code/artifact/22a3ddd3-00fb-4227-a886-c7bf54123af0): tabs with counts, rounded
+  panes, clear column names (Session, Agent, Folder, Prompts, Dialog size, Last active; Hidden
+  because in the hidden view), the agent column lists the agents (no chain arrow), search grouped
+  by session, new detail and transfer layouts. Colors only from the ANSI palette, `NO_COLOR`
+  aware (src/tui/theme.rs). Fixed: search opened the detail at turn + segment offset (the offset
+  was added twice); the transfer preview counted turn 0 as a prompt. Checked against the real
+  store with rendered screenshots (Tokyo Night and Solarized Light palettes) and a pty run.
+  Solarized Light maps bright yellow/cyan to grays, so agent names are pale there.

@@ -202,7 +202,8 @@ pub fn preview(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mod
         target,
         model: p.model.clone(),
         mode: p.mode.clone(),
-        turns: p.turns.len(),
+        // Prompts; turn 0 holds what came before the first prompt.
+        turns: p.turns.iter().filter(|t| t.turn > 0).count(),
         dialog_tokens: tok(p.segs.iter().map(|s| s.dialog_chars).sum()),
         marker_tokens: tok(p.segs.iter().map(|s| s.marker_chars).sum()),
         io_tokens: tok(p.segs.iter().map(|s| s.io_chars).sum()),

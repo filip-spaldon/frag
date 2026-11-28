@@ -288,7 +288,8 @@ frag session.
 ### 10.8 Preview
 
 Shows the session size (dialog / tool I/O / images / reasoning), `W`, `B`, the plan
-(e.g. `t1-180 summary | t181-412 verbatim | ~110k / 120k`) and the delivery mode.
+(e.g. `#1–#180 summary · #181–#412 verbatim · ≈ 110k of 120k`; the numbers are prompts) and the
+delivery mode.
 `enter` transfers; `e` edits `budget_pct` or forces the full dialog for this transfer only.
 
 ## 11. MCP server (`frag mcp`, stdio)
@@ -445,10 +446,21 @@ Cached summaries refer to item ids and are dropped.
 
 ## 14. TUI
 
-**Session list** (start screen). Columns: status, title, agent chain (e.g. `C→X`), cwd
-(shortened), size (`~tok`), last activity. Active sessions by default (frag and external);
-`A`/`tab` cycles the views active / archived / hidden / trashed. The hidden view shows the
-reason in the status column, and `r` shows a hidden session for good.
+**Look.** Rounded panes with the title on the border, key hints with the keys highlighted, the
+selected row on a colored bar, dialogs over a dimmed screen. Colors come only from the 16-color
+ANSI palette, so the terminal theme (Omarchy) decides how they look: blue for keys and focus,
+bright yellow for Claude, bright cyan for Codex, yellow for hidden reasons, bright black for
+borders. Palette 0, 7 and 15 are never a text color on the default background (light themes may
+set them to the background color); palette 8 and 15 only appear together (the selection).
+`NO_COLOR` leaves bold, italic and reversed text only.
+
+**Session list** (start screen). Tabs with counts under the current filter: Active / Archived /
+Hidden / Trash (`A`/`tab` cycles). Columns: Session (title), Agent (the agents the session lives
+in, each once: `Claude`, `Codex`, `Claude, Codex`), Folder (shortened from the left), Prompts,
+Dialog size (estimated tokens of the dialog and tool markers), Last active (`just now`,
+`5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). The Hidden view adds
+"Hidden because" (subagent, one-shot run, no task, no reply, test prompt, shorter copy), and `r`
+shows a hidden session for good.
 
 | Key | Action |
 |---|---|
@@ -457,15 +469,27 @@ reason in the status column, and `r` shows a hidden session for good.
 | `t` | continue in another agent (transfer preview) |
 | `n` | new session |
 | `/` | live full-text search |
-| `f` | filter by agent / cwd / status |
+| `f` | filter: all / Claude / Codex / this folder |
 | `v` | detail |
 | `a` / `r` | archive / reopen |
 | `d` | delete (confirmation) |
 | `m` | move a segment into another session |
 | `?` / `q` | help / quit |
 
-**Detail**: segment chain with agent, model and effort; dialog view (`o` toggles tool outputs);
-size breakdown.
+**Search** (`/`): live full-text search. Matches are grouped by session: sessions in the order of
+their best match, matches by prompt. A group header shows the title, the agents, the folder and
+the number of matches; a match shows the prompt number, the time, who wrote it (You, Claude,
+Codex, `▸ tool`) and the snippet with the match highlighted. `enter` opens the detail at that
+prompt.
+
+**Detail**: Overview (agents, folder, status, last active, prompts, start, dialog size, tool I/O),
+Segments (agent, model, effort, prompts, started as a native session or a transfer from another
+segment) and the Conversation: a head per speaker with the prompt number and the time, tool calls
+as `▸ Name args`, and a rule where the session continues in another segment. `o` toggles tool
+outputs. On short terminals the conversation keeps the space.
+
+**Transfer dialog** (`t`): target agent, model, effort, mode and budget cap (`e`), and what the
+target gets: size, window and budget, the plan (§10.8) and the summary.
 
 **New session**: agent, model (from the adapter), effort, cwd (default: current dir), optional
 title (otherwise the first prompt or Claude's `ai-title`).

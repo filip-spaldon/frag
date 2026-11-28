@@ -257,20 +257,25 @@ fn push(msgs: &mut Vec<(Role, String)>, role: Role, text: String) {
     }
 }
 
-/// One-line plan description for the preview, e.g. `t1-t180 summary | t181-t412 verbatim | ~110k / 120k`.
+/// One-line plan description for the preview, e.g. `#1–#180 summary · #181–#412 verbatim · ≈ 110k of 120k`.
+/// The numbers are prompts (turns) of the session.
 pub fn describe(turns: &[TurnBlock], plan: &Plan) -> String {
     let k = |v: i64| if v >= 1000 { format!("{}k", v / 1000) } else { v.to_string() };
+    // Turn 0 holds what came before the first prompt; it is shown with prompt 1.
+    let range = |a: i64, b: i64| {
+        let a = a.max(1).min(b);
+        if a == b { format!("#{a}") } else { format!("#{a}–#{b}") }
+    };
     let mut parts = Vec::new();
     if plan.full_from > 0 {
-        let (a, b) = (turns[0].turn, turns[plan.full_from - 1].turn);
-        let what = if plan.summarize_users { "summary" } else { "summary + user messages" };
-        parts.push(format!("t{a}-t{b} {what}"));
+        let what = if plan.summarize_users { "summary" } else { "summary + your prompts" };
+        parts.push(format!("{} {what}", range(turns[0].turn, turns[plan.full_from - 1].turn)));
     }
     if let (Some(a), Some(b)) = (turns.get(plan.full_from), turns.last()) {
-        parts.push(format!("t{}-t{} verbatim", a.turn, b.turn));
+        parts.push(format!("{} verbatim", range(a.turn, b.turn)));
     }
-    parts.push(format!("~{} / {}", k(plan.estimated), k(plan.budget)));
-    parts.join(" | ")
+    parts.push(format!("≈ {} of {}", k(plan.estimated), k(plan.budget)));
+    parts.join(" · ")
 }
 
 #[cfg(test)]

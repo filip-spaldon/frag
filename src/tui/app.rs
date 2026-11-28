@@ -4,13 +4,15 @@ use crate::adapters;
 use crate::cli::{self, Ctx};
 use crate::ingest;
 use crate::launch;
-use crate::model::{AgentKind, ItemKind, est_tokens};
+use super::theme;
+use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, Visibility};
 use crate::transfer_run::{self, Preview};
 use crate::trash;
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,12 +25,24 @@ pub enum View {
 }
 
 impl View {
+    /// The views in tab order.
+    pub const ALL: [View; 4] = [View::Active, View::Archived, View::Hidden, View::Trashed];
+
     pub fn label(self) -> &'static str {
         match self {
             View::Active => "active",
             View::Archived => "archived",
             View::Hidden => "hidden",
             View::Trashed => "trashed",
+        }
+    }
+    /// Tab name.
+    pub fn title(self) -> &'static str {
+        match self {
+            View::Active => "Active",
+            View::Archived => "Archived",
+            View::Hidden => "Hidden",
+            View::Trashed => "Trash",
         }
     }
     fn status(self) -> &'static str {
@@ -64,9 +78,9 @@ pub enum Filter {
 impl Filter {
     pub fn label(self) -> String {
         match self {
-            Filter::All => "all".into(),
-            Filter::Agent(a) => format!("agent {a}"),
-            Filter::Cwd => "cwd".into(),
+            Filter::All => "all sessions".into(),
+            Filter::Agent(a) => format!("{} only", a.name()),
+            Filter::Cwd => "this folder".into(),
         }
     }
     fn next(self) -> Self {
@@ -246,17 +260,47 @@ enum Outcome {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LineKind {
+    /// Who speaks: `You  #3` or the agent, with the time on the right.
     Head,
     Text,
+    /// A tool call or a compact summary.
     Marker,
     Output,
+    /// The session continues in another segment.
+    Rule,
+    Blank,
+}
+
+/// How a part of a dialog line looks; `ui` maps it to a style.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tone {
+    Plain,
+    Bold,
+    Accent,
+    Line,
+    Err,
+    You,
+    Agent(AgentKind),
 }
 
 #[derive(Clone, Debug)]
 pub struct DLine {
-    pub text: String,
+    pub parts: Vec<(String, Tone)>,
+    /// Right-aligned text: the time of a message.
+    pub right: Option<String>,
     pub kind: LineKind,
     pub turn: i64,
+}
+
+impl DLine {
+    fn new(kind: LineKind, turn: i64, parts: Vec<(String, Tone)>) -> Self {
+        DLine { parts, right: None, kind, turn }
+    }
+
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        self.parts.iter().map(|(t, _)| t.as_str()).collect()
+    }
 }
 
 pub struct Detail {
@@ -321,40 +365,70 @@ impl Detail {
             return;
         }
         self.built_width = width;
-        let w = width.saturating_sub(2).max(10);
-        let mut lines = Vec::new();
+        let w = width.max(12);
+        let now = now_ms();
+        let mut lines: Vec<DLine> = Vec::new();
+        // Who spoke last: `Some(None)` is the user, `Some(Some(agent))` an agent.
+        let mut speaker: Option<Option<AgentKind>> = None;
+        let mut day = None;
+        let mut seg: Option<&str> = None;
         for it in &self.items {
+            if seg.is_some_and(|s| s != it.segment_id)
+                && let Some(rule) = self.continued(&it.segment_id, it.turn)
+            {
+                lines.push(DLine::new(LineKind::Blank, it.turn, Vec::new()));
+                lines.push(rule);
+                speaker = None;
+            }
+            seg = Some(&it.segment_id);
+            let spoken = matches!(it.kind, ItemKind::User | ItemKind::Assistant | ItemKind::Tool | ItemKind::CompactSummary);
+            let who = (it.kind != ItemKind::User).then_some(it.agent);
+            if spoken && (it.kind == ItemKind::User || speaker != Some(who)) {
+                if lines.last().is_some_and(|l| l.kind != LineKind::Rule) {
+                    lines.push(DLine::new(LineKind::Blank, it.turn, Vec::new()));
+                }
+                let mut head = match who {
+                    None => DLine::new(LineKind::Head, it.turn, vec![("You".into(), Tone::You), (format!("  #{}", it.turn), Tone::Plain)]),
+                    Some(a) => DLine::new(LineKind::Head, it.turn, vec![(a.name().into(), Tone::Agent(a))]),
+                };
+                head.right = it.ts.map(|t| theme::head_time(t, &mut day, now));
+                lines.push(head);
+                speaker = Some(who);
+            }
             let text = it.text.as_deref().unwrap_or("");
             match it.kind {
                 ItemKind::User | ItemKind::Assistant => {
-                    let who = if it.kind == ItemKind::User { "user".to_string() } else { it.agent.to_string() };
-                    lines.push(DLine { text: format!("t{} {}:", it.turn, who), kind: LineKind::Head, turn: it.turn });
-                    for l in wrap_text(text, w) {
-                        lines.push(DLine { text: format!("  {l}"), kind: LineKind::Text, turn: it.turn });
+                    for l in wrap_text(text, w - 2) {
+                        lines.push(DLine::new(LineKind::Text, it.turn, vec![(format!("  {l}"), Tone::Plain)]));
                     }
                 }
-                ItemKind::CompactSummary => lines.push(DLine {
-                    text: format!("[t{} compact summary, {} chars]", it.turn, text.chars().count()),
-                    kind: LineKind::Marker,
-                    turn: it.turn,
-                }),
+                ItemKind::CompactSummary => lines.push(DLine::new(
+                    LineKind::Marker,
+                    it.turn,
+                    vec![
+                        ("  ▸ ".into(), Tone::Accent),
+                        ("compact summary".into(), Tone::Bold),
+                        (format!("  {} chars", text.chars().count()), Tone::Plain),
+                    ],
+                )),
                 ItemKind::Tool => {
-                    let m = it.marker.as_deref().or(it.tool_name.as_deref()).unwrap_or("tool");
-                    lines.push(DLine { text: format!("  [t{} {}]", it.turn, m.replace('\n', " ")), kind: LineKind::Marker, turn: it.turn });
-                    if self.show_tools {
-                        if let Some(out) = it.tool_output.as_deref().filter(|o| !o.is_empty()) {
-                            let cut: String = out.chars().take(1500).collect();
-                            let mut ls = wrap_text(&cut, w.saturating_sub(4));
-                            let more = ls.len() > 12 || out.chars().count() > 1500;
-                            ls.truncate(12);
-                            let err = if it.tool_error == Some(true) { " (error)" } else { "" };
-                            lines.push(DLine { text: format!("    output{err}:"), kind: LineKind::Output, turn: it.turn });
-                            for l in ls {
-                                lines.push(DLine { text: format!("      {l}"), kind: LineKind::Output, turn: it.turn });
-                            }
-                            if more {
-                                lines.push(DLine { text: "      …(truncated)".into(), kind: LineKind::Output, turn: it.turn });
-                            }
+                    let marker = it.marker.as_deref().or(it.tool_name.as_deref()).unwrap_or("tool").replace('\n', " ");
+                    let name = it.tool_name.clone().unwrap_or_else(|| marker.split_whitespace().next().unwrap_or("tool").to_string());
+                    let args = marker.strip_prefix(name.as_str()).unwrap_or(&marker).trim().to_string();
+                    let room = w.saturating_sub(6 + name.chars().count());
+                    let parts = vec![("  ▸ ".into(), Tone::Accent), (name, Tone::Bold), (format!("  {}", cli::truncate(&args, room)), Tone::Plain)];
+                    lines.push(DLine::new(LineKind::Marker, it.turn, parts));
+                    if let Some(out) = it.tool_output.as_deref().filter(|o| self.show_tools && !o.is_empty()) {
+                        let gutter = if it.tool_error == Some(true) { Tone::Err } else { Tone::Line };
+                        let cut: String = out.chars().take(1500).collect();
+                        let mut ls = wrap_text(&cut, w.saturating_sub(6));
+                        let more = ls.len() > 12 || out.chars().count() > 1500;
+                        ls.truncate(12);
+                        if more {
+                            ls.push("…(truncated)".into());
+                        }
+                        for l in ls {
+                            lines.push(DLine::new(LineKind::Output, it.turn, vec![("    │ ".into(), gutter), (l, Tone::Plain)]));
                         }
                     }
                 }
@@ -363,8 +437,24 @@ impl Detail {
         }
         self.lines = lines;
         if let Some(t) = self.jump.take() {
-            self.scroll = self.lines.iter().position(|l| l.turn >= t).unwrap_or(0);
+            let head = self.lines.iter().position(|l| l.turn >= t && l.kind == LineKind::Head);
+            self.scroll = head.or_else(|| self.lines.iter().position(|l| l.turn >= t)).unwrap_or(0);
         }
+    }
+
+    /// The rule where segment `seg_id` continues the session: agent, model, effort, origin.
+    fn continued(&self, seg_id: &str, turn: i64) -> Option<DLine> {
+        let i = self.segs.iter().position(|g| g.id == seg_id)?;
+        let g = &self.segs[i];
+        let mut parts = vec![("Continued in ".to_string(), Tone::Accent), (g.agent.name().to_string(), Tone::Agent(g.agent))];
+        let mut rest: Vec<String> = [g.model.clone(), g.effort.clone()].into_iter().flatten().collect();
+        if g.origin == "transferred" {
+            let from = g.transferred_from.as_ref().and_then(|f| self.segs.iter().find(|s| &s.id == f));
+            let from = from.or_else(|| i.checked_sub(1).and_then(|p| self.segs.get(p)));
+            rest.push(from.map_or("transferred".into(), |f| format!("transferred from {}", f.agent.name())));
+        }
+        parts.extend(rest.into_iter().map(|r| (format!(" · {r}"), Tone::Accent)));
+        Some(DLine::new(LineKind::Rule, turn, parts))
     }
 
     fn max_scroll(&self) -> usize {
@@ -379,8 +469,36 @@ impl Detail {
 
 pub struct Search {
     pub query: String,
+    /// Grouped by session (`group_hits`), in display order.
     pub hits: Vec<SearchHit>,
+    /// The sessions of the hits, for the group headers.
+    pub sessions: HashMap<String, SessionRow>,
     pub sel: usize,
+    /// First visible line of the result list.
+    pub scroll: usize,
+}
+
+impl Search {
+    fn new() -> Self {
+        Search { query: String::new(), hits: Vec::new(), sessions: HashMap::new(), sel: 0, scroll: 0 }
+    }
+}
+
+/// Groups search hits by session: sessions in the order of their best hit, hits by prompt.
+pub fn group_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    let mut order: Vec<&str> = Vec::new();
+    for h in &hits {
+        if !order.contains(&h.session_id.as_str()) {
+            order.push(&h.session_id);
+        }
+    }
+    let mut out = Vec::with_capacity(hits.len());
+    for sid in order {
+        let mut group: Vec<SearchHit> = hits.iter().filter(|h| h.session_id == sid).cloned().collect();
+        group.sort_by_key(|h| (h.turn, h.item_id));
+        out.extend(group);
+    }
+    out
 }
 
 pub enum Screen {
@@ -393,6 +511,8 @@ pub struct App {
     pub view: View,
     pub filter: Filter,
     pub sessions: Vec<SessionRow>,
+    /// Sessions per view (`View::ALL` order) under the current filter, for the tabs.
+    pub counts: [usize; 4],
     pub sel: usize,
     pub table: TableState,
     pub screen: Screen,
@@ -419,6 +539,7 @@ impl App {
             view: View::Active,
             filter: Filter::All,
             sessions: Vec::new(),
+            counts: [0; 4],
             sel: 0,
             table: TableState::default(),
             screen: Screen::List,
@@ -450,17 +571,19 @@ impl App {
     /// Reloads the list for the current view and filter, keeping the selection by id.
     pub fn reload(&mut self) {
         let keep = self.selected().map(|s| s.id.clone());
-        let f = SessionFilter {
+        let filter = |v: View| SessionFilter {
             agent: if let Filter::Agent(a) = self.filter { Some(a) } else { None },
             cwd_prefix: (self.filter == Filter::Cwd).then(|| self.cwd.clone()),
-            statuses: vec![self.view.status().to_string()],
-            visibility: self.view.visibility(),
+            statuses: vec![v.status().to_string()],
+            visibility: v.visibility(),
             limit: None,
         };
-        match self.ctx.store.list_sessions(&f) {
+        let counts = View::ALL.map(|v| self.ctx.store.count_sessions(&filter(v)).unwrap_or(0));
+        match self.ctx.store.list_sessions(&filter(self.view)) {
             Ok(rows) => self.sessions = rows,
             Err(e) => self.error(format!("loading sessions: {e:#}")),
         }
+        self.counts = counts;
         self.sel = keep.and_then(|id| self.sessions.iter().position(|s| s.id == id)).unwrap_or(self.sel);
         self.sel = self.sel.min(self.sessions.len().saturating_sub(1));
     }
@@ -559,7 +682,7 @@ impl App {
             KeyCode::Enter => self.act_resume(),
             KeyCode::Char('t') => self.open_transfer(),
             KeyCode::Char('n') => self.dialog = Some(Dialog::New(NewForm::new(&self.ctx, &self.cwd))),
-            KeyCode::Char('/') => self.search = Some(Search { query: String::new(), hits: Vec::new(), sel: 0 }),
+            KeyCode::Char('/') => self.search = Some(Search::new()),
             KeyCode::Char('f') => {
                 self.filter = self.filter.next();
                 self.reload();
@@ -748,9 +871,20 @@ impl App {
         let q = s.query.clone();
         match self.ctx.store.search(&q, None, 100, self.view == View::Hidden) {
             Ok(h) => {
+                let hits = group_hits(h);
+                let mut sessions = HashMap::new();
+                for h in &hits {
+                    if !sessions.contains_key(&h.session_id)
+                        && let Ok(row) = self.ctx.store.session(&h.session_id)
+                    {
+                        sessions.insert(h.session_id.clone(), row);
+                    }
+                }
                 if let Some(s) = &mut self.search {
-                    s.hits = h;
+                    s.hits = hits;
+                    s.sessions = sessions;
                     s.sel = 0;
+                    s.scroll = 0;
                 }
             }
             Err(e) => self.error(format!("search: {e:#}")),
@@ -776,9 +910,9 @@ impl App {
             }
             KeyCode::Enter => {
                 let Some(h) = s.hits.get(s.sel).cloned() else { return };
-                let off = self.ctx.store.turn_offsets(&h.session_id).ok().and_then(|m| m.get(&h.segment_id).copied()).unwrap_or(0);
                 self.search = None;
-                self.open_detail(&h.session_id, Some(off + h.turn));
+                // `Store::search` already returns session-global turns.
+                self.open_detail(&h.session_id, Some(h.turn));
             }
             _ => {}
         }
@@ -874,15 +1008,10 @@ impl App {
 
     // ---------- derived data for the UI ----------
 
-    pub fn size_k(&self, s: &SessionRow) -> String {
-        format!("~{}k tok", (cli::size_tokens(&self.ctx.cfg, s) + 500) / 1000)
-    }
-
-    pub fn detail_sizes(&self, d: &Detail) -> String {
-        let cpt = d.session.chain.last().map(|a| self.ctx.cfg.agent(*a).chars_per_token).unwrap_or(3.0);
-        let k = |c: i64| format!("~{}k", (est_tokens(c, cpt) + 500) / 1000);
-        let s = &d.session;
-        format!("size: dialog {} | markers {} | tool I/O {} tokens | {} turns", k(s.dialog_chars), k(s.marker_chars), k(s.io_chars), s.turns)
+    /// Estimated tokens of a session: dialog text, tool markers, tool I/O.
+    pub fn tokens(&self, s: &SessionRow) -> (i64, i64, i64) {
+        let cpt = s.chain.last().map(|a| self.ctx.cfg.agent(*a).chars_per_token).unwrap_or(3.0);
+        (est_tokens(s.dialog_chars, cpt), est_tokens(s.marker_chars, cpt), est_tokens(s.io_chars, cpt))
     }
 }
 

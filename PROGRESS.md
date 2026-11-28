@@ -45,6 +45,9 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   `~/opencode-work/session-import-pilot/revise_imports.py` (SPEC §13, Hidden sessions); TUI view
   `hidden`, `ls --all`, `search --all`, `reopen` shows one for good. Fixed: Claude plain-string
   user content was never classified, so IDE notices, `<task-notification>` and
-  `<local-command-stdout>` counted as user turns. Schema v2 migration rebuilds items. On a copy
-  of the real store: 60 of 231 sessions hidden (25 no-task, 20 one-shot, 8 subagent, 4 copy,
-  3 no-reply); release migration 4.4 s once. 74 tests.
+  `<local-command-stdout>` counted as user turns. Schema v2 migration rebuilds items. After a
+  code review: the copy rule confirms prompt-prefix pairs on the whole work (replies, tool calls),
+  the migration runs once under BEGIN IMMEDIATE, the backup is 0600, only summaries of rebuilt
+  sessions are dropped. Real store migrated (ca57ad9, backup `frag.db.v1-*.bak` in the data dir):
+  59 of 231 sessions hidden (25 no-task, 20 one-shot, 8 subagent, 3 copy, 3 no-reply), 4.4 s
+  once. The 6 frag-spike test sessions are archived. 74 tests.

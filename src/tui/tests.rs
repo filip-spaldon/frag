@@ -120,6 +120,9 @@ fn list_navigation_and_views() {
     f.app.on_key(ch('r'));
     assert_eq!(f.app.sessions.len(), 0);
     f.app.on_key(ch('A'));
+    assert_eq!(f.app.view, View::Hidden);
+    assert_eq!(f.app.sessions.len(), 0, "fixture sessions are not noise");
+    f.app.on_key(ch('A'));
     f.app.on_key(ch('A'));
     assert_eq!(f.app.view, View::Active);
     assert_eq!(f.app.sessions.len(), 2);
@@ -308,6 +311,7 @@ fn delete_trashes_frag_record_only() {
     assert_eq!(f.app.sessions.len(), n - 1);
     f.app.on_key(ch('A'));
     f.app.on_key(ch('A'));
+    f.app.on_key(ch('A'));
     assert_eq!(f.app.view, View::Trashed);
     assert_eq!(f.app.sessions.len(), 1);
 }
@@ -336,6 +340,7 @@ fn native_delete_requires_typing_yes() {
     assert!(!file.exists(), "native file moved to the trash");
     assert!(crate::trash::session_dir(&f.app.ctx.paths, &f.claude_sid).join("manifest.json").exists());
     // Reopen restores it.
+    f.app.on_key(ch('A'));
     f.app.on_key(ch('A'));
     f.app.on_key(ch('A'));
     f.app.on_key(ch('r'));

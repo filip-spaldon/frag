@@ -1,8 +1,9 @@
 //! SQLite store: the source of truth for frag sessions, segments and transcript items.
 
+use crate::curation;
 use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, ToolOutput, now_ms};
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -15,7 +16,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   status      TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','archived','trashed')),
   created_at  INTEGER NOT NULL,
   updated_at  INTEGER NOT NULL,
-  trashed_at  INTEGER
+  trashed_at  INTEGER,
+  hidden      TEXT,
+  keep        INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS segments (
   id               TEXT PRIMARY KEY,
@@ -40,6 +43,7 @@ CREATE TABLE IF NOT EXISTS segments (
   io_chars         INTEGER NOT NULL DEFAULT 0,
   items_count      INTEGER NOT NULL DEFAULT 0,
   turns            INTEGER NOT NULL DEFAULT 0,
+  source           TEXT,
   UNIQUE (agent, native_id)
 );
 CREATE INDEX IF NOT EXISTS segments_session ON segments(session_id, position);
@@ -109,6 +113,89 @@ CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE OF text, marker, tool_output 
 END;
 "#;
 
+/// `PRAGMA user_version` of the current schema. 0 = a store created before versioning (v1).
+const SCHEMA_VERSION: i64 = 2;
+
+/// v1 -> v2: session visibility (`hidden`, `keep`), segment `source`, and the fixed user/injected
+/// classification. Items of segments whose transcript still exists are dropped, so the next
+/// ingest rebuilds them from offset 0. Segments whose transcript is gone keep their items: the
+/// store may hold the only copy. Summaries of rebuilt sessions refer to old item ids and are
+/// dropped. The caller holds the transaction.
+fn migrate_v2(conn: &Connection) -> Result<()> {
+    add_column(conn, "sessions", "hidden", "TEXT")?;
+    add_column(conn, "sessions", "keep", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "segments", "source", "TEXT")?;
+    let segs: Vec<(String, String)> = {
+        let mut st = conn.prepare("SELECT id, transcript_path FROM segments")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, path) in segs.iter().filter(|(_, p)| Path::new(p).exists()) {
+        conn.execute("DELETE FROM summaries WHERE session_id = (SELECT session_id FROM segments WHERE id=?1)", [id])?;
+        conn.execute("DELETE FROM items WHERE segment_id=?1", [id])?;
+        conn.execute(
+            "UPDATE segments SET dialog_chars=0, marker_chars=0, io_chars=0, items_count=0, turns=0 WHERE id=?1",
+            [id],
+        )?;
+        conn.execute("DELETE FROM ingest_state WHERE path=?1", [path])?;
+    }
+    Ok(())
+}
+
+/// Upgrades an existing store to `SCHEMA_VERSION`, once even when several frag processes start
+/// together: the version is read again under an IMMEDIATE transaction.
+fn upgrade(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
+    // VACUUM INTO cannot run inside a transaction, so the copy is taken first and dropped again
+    // when another process has migrated meanwhile.
+    let bak = match path {
+        Some(p) => Some(backup(conn, p, version)?),
+        None => None,
+    };
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let now: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if now >= SCHEMA_VERSION {
+        drop(tx);
+        if let Some(b) = bak {
+            let _ = std::fs::remove_file(b);
+        }
+        return Ok(());
+    }
+    if now < 2 {
+        migrate_v2(&tx)?;
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Copies the store to `<db>.v<version>-<epoch>-<pid>[-n].bak`, readable by the owner only (it
+/// holds full transcripts, like the store).
+fn backup(conn: &Connection, db: &Path, version: i64) -> Result<String> {
+    let stem = format!("{}.v{}-{}-{}", db.display(), version.max(1), now_ms() / 1000, std::process::id());
+    let bak = (0..)
+        .map(|n| if n == 0 { format!("{stem}.bak") } else { format!("{stem}-{n}.bak") })
+        .find(|b| !Path::new(b).exists())
+        .expect("unbounded range");
+    conn.execute("VACUUM INTO ?1", [&bak]).with_context(|| format!("backing up the store to {bak}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(bak)
+}
+
+fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let has: bool = conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"),
+        [column],
+        |r| r.get(0),
+    )?;
+    if !has {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])?;
+    }
+    Ok(())
+}
+
 pub struct Store {
     pub conn: Connection,
 }
@@ -175,6 +262,8 @@ pub struct SessionRow {
     pub marker_chars: i64,
     pub io_chars: i64,
     pub turns: i64,
+    /// Why the default views hide the session (`curation::reason`), `None` when shown.
+    pub hidden: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -217,7 +306,20 @@ pub struct SessionFilter {
     pub cwd_prefix: Option<String>,
     /// Statuses to include; empty = active only.
     pub statuses: Vec<String>,
+    pub visibility: Visibility,
     pub limit: Option<usize>,
+}
+
+/// Which sessions a listing includes with respect to the curation rules (`curation`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Visibility {
+    /// Sessions the rules do not hide.
+    #[default]
+    Shown,
+    /// Only the hidden sessions.
+    Hidden,
+    /// Both.
+    Any,
 }
 
 pub fn segment_id(agent: AgentKind, native_id: &str) -> String {
@@ -244,20 +346,31 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
-        Self::init(conn)
+        Self::init(conn, Some(path))
     }
 
     #[allow(dead_code)] // used by tests
     pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(conn: Connection, path: Option<&Path>) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let existed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions')",
+            [],
+            |r| r.get(0),
+        )?;
         conn.execute_batch(SCHEMA)?;
+        if !existed {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        } else if version < SCHEMA_VERSION {
+            upgrade(&conn, path, version)?;
+        }
         Ok(Store { conn })
     }
 
@@ -318,7 +431,8 @@ impl Store {
                git_branch = COALESCE(?6, git_branch),
                started_at = COALESCE(started_at, ?7),
                last_activity_at = MAX(COALESCE(last_activity_at, 0), COALESCE(?8, 0)),
-               context_tokens = COALESCE(?9, context_tokens)
+               context_tokens = COALESCE(?9, context_tokens),
+               source = COALESCE(source, ?10)
              WHERE id = ?1",
             params![
                 id,
@@ -329,7 +443,8 @@ impl Store {
                 m.git_branch,
                 m.started_at,
                 m.last_activity_at,
-                m.context_tokens
+                m.context_tokens,
+                m.source
             ],
         )?;
         Ok(id)
@@ -628,6 +743,139 @@ impl Store {
         Ok(())
     }
 
+    /// Recomputes why the default views hide a session, from its own items (`curation::reason`).
+    /// Only external sessions that frag never launched and the user did not reopen can be
+    /// hidden. The copy rule compares sessions with each other: `refresh_copies`.
+    pub fn refresh_hidden(&self, session_id: &str) -> Result<()> {
+        let eligible: bool = self.conn.query_row(
+            "SELECT s.origin='external' AND s.keep=0
+                    AND NOT EXISTS (SELECT 1 FROM launches l WHERE l.session_id=s.id)
+             FROM sessions s WHERE s.id=?1",
+            [session_id],
+            |r| r.get(0),
+        )?;
+        let reason = if eligible {
+            let source: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT source FROM segments WHERE session_id=?1 ORDER BY position LIMIT 1",
+                    [session_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            let mut st = self.conn.prepare_cached(
+                "SELECT i.kind, COALESCE(i.text, ''), COALESCE(i.tool_name, '')
+                 FROM items i JOIN segments g ON g.id = i.segment_id
+                 WHERE g.session_id=?1 AND i.kind IN ('user','assistant','tool')
+                 ORDER BY g.position, i.ord",
+            )?;
+            let rows: Vec<(String, String, String)> = st
+                .query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut f = curation::Facts { source: source.as_deref(), ..Default::default() };
+            for (kind, text, tool) in &rows {
+                match kind.as_str() {
+                    "user" => f.users.push(text),
+                    "assistant" => f.replies.push(text),
+                    _ => f.tools.push(tool),
+                }
+            }
+            curation::reason(&f)
+        } else {
+            None
+        };
+        // A copy verdict stays while the session's own rules find nothing; refresh_copies owns it.
+        self.conn.execute(
+            "UPDATE sessions SET hidden = CASE WHEN ?2 IS NULL AND ?3 AND hidden='copy' THEN 'copy' ELSE ?2 END
+             WHERE id=?1",
+            params![session_id, reason, eligible],
+        )?;
+        Ok(())
+    }
+
+    /// Applies the copy rule to all sessions that are not trashed: `curation::copy_pairs` on the
+    /// user messages, then `curation::work_prefix` on the whole work of each pair.
+    pub fn refresh_copies(&self) -> Result<()> {
+        let sessions: Vec<(String, String, bool, bool)> = {
+            let mut st = self.conn.prepare(
+                "SELECT s.id,
+                        COALESCE((SELECT agent FROM segments WHERE session_id=s.id ORDER BY position LIMIT 1), '')
+                          || ' ' || s.cwd,
+                        s.origin='external' AND s.keep=0 AND (s.hidden IS NULL OR s.hidden='copy')
+                          AND NOT EXISTS (SELECT 1 FROM launches l WHERE l.session_id=s.id),
+                        s.hidden IS NULL OR s.hidden='copy'
+                 FROM sessions s WHERE s.status != 'trashed'",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut users: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut st = self.conn.prepare(
+                "SELECT g.session_id, i.text FROM items i JOIN segments g ON g.id = i.segment_id
+                 WHERE i.kind='user' AND g.session_id IS NOT NULL
+                 ORDER BY g.session_id, g.position, i.ord",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+            for row in rows {
+                let (sid, text) = row?;
+                users.entry(sid).or_default().push(text.unwrap_or_default().trim().to_string());
+            }
+        }
+        let seqs: Vec<curation::Seq> = sessions
+            .iter()
+            .map(|(id, key, candidate, shown)| curation::Seq {
+                key: key.clone(),
+                users: users.remove(id).unwrap_or_default(),
+                candidate: *candidate,
+                shown: *shown,
+            })
+            .collect();
+        let mut work: HashMap<usize, Vec<(String, String)>> = HashMap::new();
+        let mut found: Vec<usize> = Vec::new();
+        for (a, b) in curation::copy_pairs(&seqs) {
+            if found.last() == Some(&a) {
+                continue;
+            }
+            for k in [a, b] {
+                if !work.contains_key(&k) {
+                    work.insert(k, self.work_seq(&sessions[k].0)?);
+                }
+            }
+            if curation::work_prefix(&work[&a], &work[&b]) {
+                found.push(a);
+            }
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("UPDATE sessions SET hidden=NULL WHERE hidden='copy'", [])?;
+        for i in found {
+            tx.execute("UPDATE sessions SET hidden='copy' WHERE id=?1", [&sessions[i].0])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The work of a session for the copy rule: prompts, replies, and tool calls (name and input).
+    fn work_seq(&self, session_id: &str) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT i.kind,
+                    CASE WHEN i.kind='tool' THEN COALESCE(i.tool_name, '') || char(10) || COALESCE(i.tool_input, '')
+                         ELSE COALESCE(i.text, '') END
+             FROM items i JOIN segments g ON g.id = i.segment_id
+             WHERE g.session_id=?1 AND i.kind IN ('user','assistant','tool')
+             ORDER BY g.position, i.ord",
+        )?;
+        let rows = st.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Shows a hidden session for good: the curation rules skip it from now on.
+    pub fn set_keep(&self, session_id: &str) -> Result<()> {
+        self.conn.execute("UPDATE sessions SET keep=1, hidden=NULL WHERE id=?1", [session_id])?;
+        Ok(())
+    }
+
     pub fn touch_session(&self, session_id: &str) -> Result<()> {
         self.conn.execute("UPDATE sessions SET updated_at=?2 WHERE id=?1", params![session_id, now_ms()])?;
         Ok(())
@@ -686,6 +934,11 @@ impl Store {
         let statuses = if f.statuses.is_empty() { vec!["active".to_string()] } else { f.statuses.clone() };
         let list = statuses.iter().map(|s| format!("'{}'", s.replace('\'', ""))).collect::<Vec<_>>().join(",");
         let mut where_ = format!("WHERE s.status IN ({list})");
+        match f.visibility {
+            Visibility::Shown => where_.push_str(" AND s.hidden IS NULL"),
+            Visibility::Hidden => where_.push_str(" AND s.hidden IS NOT NULL"),
+            Visibility::Any => {}
+        }
         let agent = f.agent.map(|a| a.as_str().to_string());
         let cwd = f.cwd_prefix.clone();
         let mut args: Vec<&dyn rusqlite::ToSql> = Vec::new();
@@ -709,7 +962,8 @@ impl Store {
                     (SELECT COALESCE(SUM(dialog_chars),0) FROM segments WHERE session_id=s.id),
                     (SELECT COALESCE(SUM(marker_chars),0) FROM segments WHERE session_id=s.id),
                     (SELECT COALESCE(SUM(io_chars),0) FROM segments WHERE session_id=s.id),
-                    (SELECT COALESCE(SUM(turns),0) FROM segments WHERE session_id=s.id)
+                    (SELECT COALESCE(SUM(turns),0) FROM segments WHERE session_id=s.id),
+                    s.hidden
              FROM sessions s {where_}
              ORDER BY COALESCE((SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id), s.updated_at) DESC{limit}"
         );
@@ -734,13 +988,15 @@ impl Store {
                 marker_chars: r.get(10)?,
                 io_chars: r.get(11)?,
                 turns: r.get(12)?,
+                hidden: r.get(13)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Full-text search over dialog text, markers and (the start of) tool outputs.
-    pub fn search(&self, query: &str, session: Option<&str>, limit: usize) -> Result<Vec<SearchHit>> {
+    /// `include_hidden`: also search sessions hidden by the curation rules.
+    pub fn search(&self, query: &str, session: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
         let q = fts_query(query);
         if q.is_empty() {
             return Ok(Vec::new());
@@ -752,9 +1008,10 @@ impl Store {
              JOIN items i ON i.id = items_fts.rowid
              JOIN segments g ON g.id = i.segment_id
              JOIN sessions s ON s.id = g.session_id
-             WHERE items_fts MATCH ?1 AND s.status != 'trashed' AND i.kind != 'injected' {}
+             WHERE items_fts MATCH ?1 AND s.status != 'trashed' AND i.kind != 'injected' {} {}
              ORDER BY rank LIMIT {limit}",
-            if session.is_some() { "AND g.session_id = ?2" } else { "" }
+            if session.is_some() { "AND g.session_id = ?2" } else { "" },
+            if include_hidden { "" } else { "AND s.hidden IS NULL" }
         );
         let mut st = self.conn.prepare(&sql)?;
         let map = |r: &rusqlite::Row| {
@@ -851,7 +1108,7 @@ mod tests {
         let s = st.session(&sid).unwrap();
         assert_eq!(s.turns, 2);
         assert_eq!(s.chain, vec![AgentKind::Claude]);
-        let hits = st.search("pelican", None, 10).unwrap();
+        let hits = st.search("pelican", None, 10, false).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].turn, 1);
         assert_eq!(st.resolve_session(&sid[..6]).unwrap(), sid);
@@ -875,5 +1132,70 @@ mod tests {
         assert_eq!(s.chain, vec![AgentKind::Claude, AgentKind::Codex]);
         let turns: Vec<i64> = st.session_items(&sa, false).unwrap().iter().map(|r| r.turn).collect();
         assert_eq!(turns, vec![1, 2]);
+    }
+
+    #[test]
+    fn migrates_a_v1_store() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("frag.db");
+        let live = d.path().join("live.jsonl");
+        std::fs::write(&live, "{}\n").unwrap();
+        {
+            let st = Store::open(&db).unwrap();
+            for (native, path) in [("live", live.to_str().unwrap()), ("gone", "/nonexistent/gone.jsonl")] {
+                let meta = SegmentMeta::default();
+                let up = SegmentUpsert { agent: AgentKind::Claude, native_id: native, transcript_path: path, cwd: "/w", meta: &meta };
+                let seg = st.upsert_segment(&up).unwrap();
+                let it = ParsedItem {
+                    source_ref: "r1".into(),
+                    kind: ItemKind::User,
+                    text: Some("hi".into()),
+                    tool: None,
+                    ts: None,
+                    starts_turn: true,
+                };
+                st.insert_items(&seg, &[it]).unwrap();
+                st.refresh_segment_stats(&seg).unwrap();
+                st.ensure_session_for_segment(&seg).unwrap();
+            }
+            // Back to the v1 layout.
+            st.conn
+                .execute_batch(
+                    "ALTER TABLE sessions DROP COLUMN hidden; ALTER TABLE sessions DROP COLUMN keep;
+                     ALTER TABLE segments DROP COLUMN source; PRAGMA user_version=0;",
+                )
+                .unwrap();
+        }
+        let st = Store::open(&db).unwrap();
+        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        let count = |seg: &str| -> i64 {
+            st.conn.query_row("SELECT COUNT(*) FROM items WHERE segment_id=?1", [seg], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(count("claude:live"), 0, "rebuilt from the transcript by the next ingest");
+        assert_eq!(count("claude:gone"), 1, "the store holds the only copy");
+        assert_eq!(st.segment("claude:gone").unwrap().unwrap().turns, 1);
+        assert_eq!(st.list_sessions(&Default::default()).unwrap().len(), 2);
+        let names: Vec<String> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let bak = names.iter().find(|n| n.starts_with("frag.db.v1-") && n.ends_with(".bak")).expect("backup");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d.path().join(bak)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "the backup holds transcripts");
+        }
+        drop(st);
+        // A second open does not migrate again, and a process that read the old version before
+        // another one migrated skips the migration and drops its backup.
+        let st = Store::open(&db).unwrap();
+        upgrade(&st.conn, Some(&db), 0).unwrap();
+        assert_eq!(st.segment("claude:gone").unwrap().unwrap().turns, 1);
+        let baks = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak"))
+            .count();
+        assert_eq!(baks, 1);
     }
 }

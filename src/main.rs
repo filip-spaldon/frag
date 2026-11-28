@@ -3,6 +3,7 @@
 mod adapters;
 mod cli;
 mod config;
+mod curation;
 mod doctor;
 mod ingest;
 mod launch;
@@ -75,7 +76,7 @@ enum Cmd {
         agent: Option<String>,
         #[arg(long)]
         cwd: Option<String>,
-        /// Include archived sessions
+        /// Include archived sessions and sessions hidden as noise (subagents, one-shot runs, ...)
         #[arg(long)]
         all: bool,
         #[arg(long)]
@@ -86,6 +87,9 @@ enum Cmd {
         query: Vec<String>,
         #[arg(long)]
         session: Option<String>,
+        /// Include sessions hidden as noise
+        #[arg(long)]
+        all: bool,
         #[arg(long)]
         json: bool,
     },
@@ -147,7 +151,7 @@ fn main() -> Result<()> {
     match cli.cmd {
         Some(Cmd::Index { full }) => cli::index(full),
         Some(Cmd::Ls { agent, cwd, all, json }) => cli::ls(agent, cwd, all, json),
-        Some(Cmd::Search { query, session, json }) => cli::search(query, session, json),
+        Some(Cmd::Search { query, session, all, json }) => cli::search(query, session, all, json),
         Some(Cmd::Show { session, turns, tools }) => cli::show(session, turns, tools),
         Some(Cmd::Archive { session }) => cli::set_status(session, "archived"),
         Some(Cmd::Reopen { session }) => cli::reopen(session),

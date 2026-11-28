@@ -147,6 +147,9 @@ pub struct SegmentMeta {
     pub last_activity_at: Option<i64>,
     /// Last known context size in tokens, from usage records.
     pub context_tokens: Option<i64>,
+    /// How the native session was started: Claude `entrypoint` (`cli`, `sdk-cli`, `sdk-ts`, ...),
+    /// Codex `source` (`cli`, `exec`, `vscode`, ...).
+    pub source: Option<String>,
     /// Subagent / sidechain transcript: not a top-level session, skipped by ingest.
     pub is_subagent: bool,
 }

@@ -261,6 +261,10 @@ Strip from the dialog (the store keeps everything): `<system-reminder>` blocks, 
 `<local-command-stdout>` and `<command-name>` wrappers (keep a short `[/cmd]` marker), skill
 bodies injected after Skill tool calls, Codex `<environment_context>` / `<user_instructions>`,
 style and statusline injections. Rules are regexes with built-in defaults, extendable in config.
+The rules apply to plain-string message content as well as to content blocks (IDE notices,
+`<task-notification>` and `<local-command-stdout>` arrive as plain strings), and cover the
+notifications of the OpenCode harness when it runs Claude through the SDK (`<subagent …>`,
+`<background-result …>`, `<shell …>`, `<skill …>`).
 
 ### 10.6 Delivery modes
 
@@ -291,7 +295,8 @@ Shows the session size (dialog / tool I/O / images / reasoning), `W`, `B`, the p
 
 All outputs are hard-capped (`max_tokens` default 4000, maximum 20000) and carry
 `truncated: true` plus a hint for a narrower request when cut. `session` defaults to
-`FRAG_SESSION_ID`.
+`FRAG_SESSION_ID`. `history_sessions` and `history_search` skip hidden sessions (§13, Hidden
+sessions) unless the search names a session.
 
 | Tool | Arguments | Returns |
 |---|---|---|
@@ -409,11 +414,41 @@ CREATE VIRTUAL TABLE items_fts USING fts5(
 );
 ```
 
+### Hidden sessions
+
+The default views hide external sessions that are noise. The rules follow the curation of the
+OpenCode import (`~/opencode-work/session-import-pilot/revise_imports.py`) and live in
+`src/curation.rs`. `sessions.hidden` holds the reason, in this order:
+
+| Reason | Rule |
+|---|---|
+| `subagent` | the first user message starts with `You are a subagent spawned by another session` (OpenCode subagents on Claude). Claude `subagents/` transcripts and Codex subagent/guardian rollouts are not ingested at all. |
+| `one-shot` | Codex `source: exec`, or Claude `entrypoint: sdk-cli` (`claude -p`) with at most one request. IDE plugins also run as `sdk-cli`, with many requests. |
+| `no-task` | no request: only settings commands (`/model`, `/effort`, `/login`, `/resume`, `/help`, ...), greetings, or nothing |
+| `smoke-test` | every request matches `^(reply\|respond\|answer) with (exactly\|just)` |
+| `no-reply` | no tool call except planning tools (`Skill`, `ToolSearch`, `TaskCreate`, `TaskUpdate`, `ExitPlanMode`, `update_plan`) and no reply longer than 60 characters |
+| `copy` | the user messages are a strict prefix of another session's, with the same first agent and cwd (forks, resumed copies) |
+
+For other slash commands the arguments are the request. A session is never hidden when frag
+created it (`origin = frag`), when frag launched it (a `launches` row), or after `reopen`
+(`sessions.keep = 1`). Ingest recomputes the per-session reasons for each changed transcript
+and the copy rule once per run. Hidden sessions stay in the store: `frag ls --all`,
+`frag search --all` and the TUI `hidden` view show them; `frag show` and `frag resume` take
+them by id. The fallback title (no Claude `ai-title`) is the first user message with a request.
+
+**Schema versions** (`PRAGMA user_version`): 0/1 is the first release; 2 adds `sessions.hidden`,
+`sessions.keep` and `segments.source` (Claude `entrypoint`, Codex `source`). The v2 migration
+backs the store up with `VACUUM INTO frag.db.v1-<epoch>.bak`, then drops the items of segments
+whose transcript still exists, so the next ingest rebuilds them with the fixed classification.
+Segments whose transcript is gone keep their items, because the store may hold the only copy.
+Cached summaries refer to item ids and are dropped.
+
 ## 14. TUI
 
 **Session list** (start screen). Columns: status, title, agent chain (e.g. `C→X`), cwd
 (shortened), size (`~tok`), last activity. Active sessions by default (frag and external);
-archived and trashed views are toggles.
+`A`/`tab` cycles the views active / archived / hidden / trashed. The hidden view shows the
+reason in the status column, and `r` shows a hidden session for good.
 
 | Key | Action |
 |---|---|
@@ -446,8 +481,8 @@ frag new [--agent claude|codex] [--model M] [--effort E] [--cwd DIR] [--title T]
 frag resume <session> [--agent A] [--model M] [--effort E] [--mode auto|native|seeded]
             [--budget TOKENS] [--dry-run] [--print P]
                                        # --print: non-interactive run (claude -p / codex exec)
-frag ls [--agent A] [--cwd DIR] [--all] [--json]
-frag search <query> [--session S] [--json]
+frag ls [--agent A] [--cwd DIR] [--all] [--json]   # --all: also archived and hidden sessions
+frag search <query> [--session S] [--all] [--json] # --all: also hidden sessions
 frag show <session> [--turns 1-20] [--tools]
 frag archive <session> | frag reopen <session>
 frag rm <session> [--native]           # to trash; --native also moves native files (interactive confirmation)

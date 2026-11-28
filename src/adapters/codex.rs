@@ -2,6 +2,7 @@
 
 use super::{Adapter, LaunchRequest, NativeWrite, read_lines_from, toml_string};
 use crate::config::AgentCfg;
+use crate::curation;
 use crate::markers;
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, Role, ToolCall, ToolOutput, TransferDoc, parse_ts};
 use crate::noise::{self, Class};
@@ -211,6 +212,7 @@ impl Adapter for CodexAdapter {
                     if let Some(c) = p.get("cwd").and_then(Value::as_str) {
                         out.meta.cwd = Some(c.to_string());
                     }
+                    out.meta.source = p.get("source").and_then(Value::as_str).map(str::to_string);
                     let src_obj = p.get("source").is_some_and(Value::is_object);
                     let guardian = p.get("thread_source").and_then(Value::as_str) == Some("guardian_review");
                     if src_obj || guardian {
@@ -285,11 +287,7 @@ impl Adapter for CodexAdapter {
             }
         }
         if !out.meta.is_subagent && from == 0 {
-            out.meta.title = out
-                .items
-                .iter()
-                .find(|i| i.kind == ItemKind::User)
-                .and_then(|i| i.text.as_deref())
+            out.meta.title = curation::title_source(&out.items)
                 .map(|t| noise::one_line(t, 80))
                 .filter(|t| !t.is_empty());
         }

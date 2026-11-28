@@ -2,6 +2,7 @@
 
 use super::{Adapter, LaunchRequest, NativeWrite, read_lines_from};
 use crate::config::AgentCfg;
+use crate::curation;
 use crate::markers;
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, Role, ToolCall, ToolOutput, TransferDoc, parse_ts};
 use crate::noise::{self, Class};
@@ -135,6 +136,9 @@ impl ClaudeAdapter {
         if m.cwd.is_none() {
             m.cwd = rec.get("cwd").and_then(Value::as_str).map(str::to_string);
         }
+        if m.source.is_none() {
+            m.source = rec.get("entrypoint").and_then(Value::as_str).map(str::to_string);
+        }
         if let Some(b) = rec.get("gitBranch").and_then(Value::as_str).filter(|b| !b.is_empty()) {
             m.git_branch = Some(b.to_string());
         }
@@ -195,7 +199,7 @@ impl ClaudeAdapter {
                 let compact_rec = rec.get("isCompactSummary").and_then(Value::as_bool).unwrap_or(false);
                 let mut blocks: Vec<(usize, Class, String)> = Vec::new();
                 match msg.get("content") {
-                    Some(Value::String(s)) => blocks.push((0, Class::User, s.clone())),
+                    Some(Value::String(s)) => blocks.push((0, noise::classify_claude(s), s.clone())),
                     Some(Value::Array(arr)) => {
                         let mut in_checkpoint = false;
                         for (i, b) in arr.iter().enumerate() {
@@ -315,10 +319,7 @@ impl Adapter for ClaudeAdapter {
             if from > 0 {
                 return None;
             }
-            out.items
-                .iter()
-                .find(|i| i.kind == ItemKind::User)
-                .and_then(|i| i.text.as_deref())
+            curation::title_source(&out.items)
                 .map(|t| noise::one_line(t, 80))
                 .filter(|t| !t.is_empty())
         });

@@ -106,8 +106,9 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     let inserted = store.insert_items(&seg_id, &parsed.items)?;
     store.apply_outputs(&seg_id, &parsed.outputs)?;
     store.refresh_segment_stats(&seg_id)?;
-    store.ensure_session_for_segment(&seg_id)?;
+    let session_id = store.ensure_session_for_segment(&seg_id)?;
     store.sync_external_title(&seg_id)?;
+    store.refresh_hidden(&session_id)?;
     store.put_ingest_state(&state_for(parsed.new_offset as i64))?;
     Ok(FileReport { changed: true, items_inserted: inserted, unknown_records: parsed.unknown_records })
 }
@@ -144,6 +145,9 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
             }
         }
     }
+    if rep.files_changed > 0 {
+        store.refresh_copies()?;
+    }
     rep.elapsed = t0.elapsed();
     Ok(rep)
 }
@@ -152,6 +156,7 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
 mod tests {
     use super::*;
     use crate::adapters::{claude::ClaudeAdapter, codex::CodexAdapter};
+    use crate::store::{SessionFilter, Visibility};
     use std::io::Write;
 
     const U1: &str = r#"{"type":"user","message":{"role":"user","content":"hello pelican"},"uuid":"u1","timestamp":"2026-10-02T14:57:31.694Z","cwd":"/w"}"#;
@@ -188,7 +193,7 @@ mod tests {
         let items = store.session_items(&sid, true).unwrap();
         let tool = items.iter().find(|i| i.kind == ItemKind::Tool).unwrap();
         assert_eq!(tool.tool_output.as_deref(), Some("out"));
-        assert_eq!(store.search("pelican", None, 5).unwrap().len(), 1);
+        assert_eq!(store.search("pelican", None, 5, false).unwrap().len(), 1);
 
         // Complete the partial line; the new record arrives with a new turn.
         let mut fh = std::fs::OpenOptions::new().append(true).open(&f).unwrap();
@@ -243,7 +248,7 @@ mod tests {
         assert_eq!(r.files_seen, 4);
         assert_eq!(r.files_changed, 3);
         assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
-        let sessions = store.list_sessions(&Default::default()).unwrap();
+        let sessions = store.list_sessions(&SessionFilter { visibility: Visibility::Any, ..Default::default() }).unwrap();
         assert_eq!(sessions.len(), 2);
         let r2 = run(&store, &paths, &cfg, false).unwrap();
         assert_eq!(r2.files_skipped, 3);
@@ -251,5 +256,76 @@ mod tests {
         let r3 = run(&store, &paths, &cfg, true).unwrap();
         assert_eq!(r3.items_inserted, 0);
         let _ = CodexAdapter::new(paths.codex_root());
+    }
+
+    #[test]
+    fn noise_sessions_are_hidden() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(home.path());
+        let proj = paths.claude_root().join("projects/-w");
+        std::fs::create_dir_all(&proj).unwrap();
+        let user = |u: &str, text: &str, ep: &str| {
+            format!(r#"{{"type":"user","message":{{"role":"user","content":"{text}"}},"uuid":"{u}","timestamp":"2026-10-02T14:57:31.694Z","cwd":"/w","entrypoint":"{ep}"}}"#)
+        };
+        let reply = |u: &str, text: &str| {
+            format!(r#"{{"type":"assistant","message":{{"model":"m","id":"{u}","content":[{{"type":"text","text":"{text}"}}]}},"uuid":"{u}","timestamp":"2026-10-02T14:57:32.000Z"}}"#)
+        };
+        let tool = |u: &str| {
+            format!(r#"{{"type":"assistant","message":{{"model":"m","id":"{u}","content":[{{"type":"tool_use","id":"t{u}","name":"Bash","input":{{"command":"ls"}}}}]}},"uuid":"{u}","timestamp":"2026-10-02T14:57:33.000Z"}}"#)
+        };
+        let write = |name: &str, lines: &[String]| std::fs::write(proj.join(format!("{name}.jsonl")), lines.join("\n") + "\n").unwrap();
+        write("work", &[user("u1", "fix the parser", "cli"), tool("a1")]);
+        write("cap", &[user("u1", "What is the capital of Slovakia? One word.", "sdk-cli"), reply("a1", "Bratislava")]);
+        write("sub", &[user("u1", r"You are a subagent spawned by another session.\nReview X.", "sdk-ts"), tool("a1")]);
+        write(
+            "ide",
+            &[
+                user("u1", "<ide_opened_file>The user opened a.rs</ide_opened_file>", "sdk-cli"),
+                user("u2", "fix a.rs", "sdk-cli"),
+                tool("a1"),
+                user("u3", "and b.rs", "sdk-cli"),
+                tool("a2"),
+            ],
+        );
+        write("short", &[user("u1", "build the lexer", "cli"), tool("a1")]);
+        write("long", &[user("u1", "build the lexer", "cli"), tool("a1"), user("u2", "now the tests", "cli"), tool("a2")]);
+        let report = "I continued the work and here is a report that is long enough to count.";
+        write("solo", &[user("u1", "continue", "cli"), tool("a1")]);
+        write("other", &[user("u1", "continue", "cli"), reply("a1", report), user("u2", "more", "cli"), tool("a2")]);
+        let day = paths.codex_root().join("sessions/2026/11/27");
+        std::fs::create_dir_all(&day).unwrap();
+        let meta = r#"{"timestamp":"2026-11-27T10:00:00.000Z","ordinal":0,"type":"session_meta","payload":{"id":"x","cwd":"/cx","source":"exec"}}"#;
+        let msg = r#"{"timestamp":"2026-11-27T10:00:01.000Z","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"kolko je 6 krat 7"}]}}"#;
+        std::fs::write(day.join("rollout-2026-11-27T10-00-00-01a1f4d8-109c-7973-9e6f-a2409f8b6982.jsonl"), format!("{meta}\n{msg}\n")).unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let cfg = Config::default();
+        run(&store, &paths, &cfg, false).unwrap();
+        let sid = |seg: &str| store.segment(seg).unwrap().unwrap().session_id.unwrap();
+        let reason = |seg: &str| store.session(&sid(seg)).unwrap().hidden;
+        assert_eq!(reason("claude:work"), None);
+        assert_eq!(reason("claude:cap").as_deref(), Some("one-shot"));
+        assert_eq!(reason("claude:sub").as_deref(), Some("subagent"));
+        assert_eq!(reason("claude:ide"), None, "an IDE session runs as sdk-cli but has two prompts");
+        assert_eq!(reason("claude:short").as_deref(), Some("copy"));
+        assert_eq!(reason("claude:long"), None);
+        assert_eq!(reason("claude:solo"), None, "same first prompt, different work: no copy");
+        assert_eq!(reason("claude:other"), None);
+        assert_eq!(reason("codex:01a1f4d8-109c-7973-9e6f-a2409f8b6982").as_deref(), Some("one-shot"));
+        // The IDE notice is context, not a turn.
+        assert_eq!(store.segment("claude:ide").unwrap().unwrap().turns, 2);
+        assert_eq!(store.list_sessions(&Default::default()).unwrap().len(), 5);
+        assert_eq!(store.search("lexer", None, 10, false).unwrap().len(), 1, "the hidden copy is not searched");
+
+        // Reopening shows a hidden session for good; a launched session is never hidden.
+        store.set_keep(&sid("claude:short")).unwrap();
+        store
+            .conn
+            .execute("INSERT INTO launches (session_id, agent, cwd, started_at) VALUES (?1, 'claude', '/w', 0)", [sid("claude:cap")])
+            .unwrap();
+        run(&store, &paths, &cfg, true).unwrap();
+        assert_eq!(reason("claude:short"), None);
+        assert_eq!(reason("claude:cap"), None);
+        assert_eq!(store.list_sessions(&Default::default()).unwrap().len(), 7);
     }
 }

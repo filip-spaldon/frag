@@ -72,9 +72,11 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
         .sessions
         .iter()
         .map(|s| {
-            let st = match s.status.as_str() {
-                "active" => "active",
-                "archived" => "archiv",
+            // A hidden session shows why it is hidden (`curation::reason`).
+            let st = match (s.status.as_str(), &s.hidden) {
+                ("active", Some(h)) => h.as_str(),
+                ("active", None) => "active",
+                ("archived", _) => "archiv",
                 _ => "trash",
             };
             Row::new(vec![
@@ -88,7 +90,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
         })
         .collect();
     let widths = [
-        Constraint::Length(6),
+        Constraint::Length(10),
         Constraint::Fill(3),
         Constraint::Length(6),
         Constraint::Fill(2),
@@ -228,9 +230,10 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 "t         continue in another agent (transfer dialog)",
                 "n         new session            /   live full-text search",
                 "f         filter: all / claude / codex / current dir",
-                "A or tab  views: active / archived / trashed",
+                "A or tab  views: active / archived / hidden / trashed",
                 "v         detail (o tool outputs, enter / t as in the list)",
-                "a / r     archive / reopen (r also restores trashed files)",
+                "a / r     archive / reopen (r also restores trashed files",
+                "          and shows a hidden session for good)",
                 "d         delete: trash the session (optionally native files)",
                 "m         attach a segment to another session",
                 "R         re-index    q  quit    esc  back / close",
@@ -239,7 +242,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             .map(|s| Line::raw(*s))
             .collect(),
             66,
-            13,
+            14,
         ),
         Dialog::New(n) => {
             let mut v = vec![

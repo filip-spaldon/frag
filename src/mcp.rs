@@ -147,7 +147,7 @@ impl Server {
         let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
         let rows = if let Some(q) = args["query"].as_str().filter(|q| !q.trim().is_empty()) {
             let mut ids: Vec<String> = Vec::new();
-            for h in self.store.search(q, None, 200)? {
+            for h in self.store.search(q, None, 200, false)? {
                 if !ids.contains(&h.session_id) {
                     ids.push(h.session_id);
                 }
@@ -179,7 +179,8 @@ impl Server {
         } else {
             None
         };
-        let hits = self.store.search(q, scope.as_deref(), limit)?;
+        // Sessions hidden as noise are searched only when named.
+        let hits = self.store.search(q, scope.as_deref(), limit, scope.is_some())?;
         if hits.is_empty() {
             return Ok("no matches".into());
         }

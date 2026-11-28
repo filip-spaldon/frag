@@ -5,7 +5,7 @@ use crate::cli::{self, Ctx};
 use crate::ingest;
 use crate::launch;
 use crate::model::{AgentKind, ItemKind, est_tokens};
-use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow};
+use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, Visibility};
 use crate::transfer_run::{self, Preview};
 use crate::trash;
 use anyhow::{Context, Result, bail};
@@ -17,6 +17,8 @@ use std::path::PathBuf;
 pub enum View {
     Active,
     Archived,
+    /// Active sessions that the curation rules hide (subagents, one-shot runs, ...).
+    Hidden,
     Trashed,
 }
 
@@ -25,16 +27,28 @@ impl View {
         match self {
             View::Active => "active",
             View::Archived => "archived",
+            View::Hidden => "hidden",
             View::Trashed => "trashed",
         }
     }
     fn status(self) -> &'static str {
-        self.label()
+        match self {
+            View::Hidden => "active",
+            v => v.label(),
+        }
+    }
+    fn visibility(self) -> Visibility {
+        match self {
+            View::Active => Visibility::Shown,
+            View::Hidden => Visibility::Hidden,
+            View::Archived | View::Trashed => Visibility::Any,
+        }
     }
     fn next(self) -> Self {
         match self {
             View::Active => View::Archived,
-            View::Archived => View::Trashed,
+            View::Archived => View::Hidden,
+            View::Hidden => View::Trashed,
             View::Trashed => View::Active,
         }
     }
@@ -440,6 +454,7 @@ impl App {
             agent: if let Filter::Agent(a) = self.filter { Some(a) } else { None },
             cwd_prefix: (self.filter == Filter::Cwd).then(|| self.cwd.clone()),
             statuses: vec![self.view.status().to_string()],
+            visibility: self.view.visibility(),
             limit: None,
         };
         match self.ctx.store.list_sessions(&f) {
@@ -637,7 +652,7 @@ impl App {
 
     fn reopen_selected(&mut self) {
         let Some(s) = self.selected() else { return };
-        if s.status == "active" {
+        if s.status == "active" && s.hidden.is_none() {
             return;
         }
         let id = s.id.clone();
@@ -731,7 +746,7 @@ impl App {
     fn run_search(&mut self) {
         let Some(s) = &self.search else { return };
         let q = s.query.clone();
-        match self.ctx.store.search(&q, None, 100) {
+        match self.ctx.store.search(&q, None, 100, self.view == View::Hidden) {
             Ok(h) => {
                 if let Some(s) = &mut self.search {
                     s.hits = h;

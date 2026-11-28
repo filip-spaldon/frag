@@ -7,7 +7,7 @@ use crate::launch::{self, LaunchSpec, PLACEHOLDER_TITLE};
 use crate::render;
 use crate::trash;
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
-use crate::store::{SessionFilter, SessionRow, Store};
+use crate::store::{SessionFilter, SessionRow, Store, Visibility};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::path::PathBuf;
@@ -114,8 +114,12 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, all: bool, json: bool) -> 
         Some(rest) => format!("{}{}", ctx.paths.home.display(), rest),
         None => c,
     });
-    let statuses = if all { vec!["active".to_string(), "archived".to_string()] } else { vec![] };
-    let rows = ctx.store.list_sessions(&SessionFilter { agent, cwd_prefix, statuses, limit: None })?;
+    let (statuses, visibility) = if all {
+        (vec!["active".to_string(), "archived".to_string()], Visibility::Any)
+    } else {
+        (vec![], Visibility::Shown)
+    };
+    let rows = ctx.store.list_sessions(&SessionFilter { agent, cwd_prefix, statuses, visibility, limit: None })?;
     let now = now_ms();
     if json {
         let v: Vec<_> = rows
@@ -125,7 +129,7 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, all: bool, json: bool) -> 
                     "id": s.id, "title": s.title, "cwd": s.cwd, "status": s.status, "origin": s.origin,
                     "chain": s.chain.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
                     "turns": s.turns, "approx_tokens": size_tokens(&ctx.cfg, s),
-                    "last_activity_at": s.last_activity_at,
+                    "last_activity_at": s.last_activity_at, "hidden": s.hidden,
                 })
             })
             .collect();
@@ -133,8 +137,15 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, all: bool, json: bool) -> 
         return Ok(());
     }
     for s in &rows {
+        let mut marks = String::new();
+        if s.status != "active" {
+            marks.push_str(&format!("  [{}]", s.status));
+        }
+        if let Some(h) = &s.hidden {
+            marks.push_str(&format!("  [hidden: {h}]"));
+        }
         println!(
-            "{:<8}  {:<5} {:<40}  {:<32} {:>4}t {:>9}  {}",
+            "{:<8}  {:<5} {:<40}  {:<32} {:>4}t {:>9}  {}{marks}",
             short(&s.id),
             chain_str(&s.chain),
             truncate(&s.title, 40),
@@ -147,11 +158,12 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, all: bool, json: bool) -> 
     Ok(())
 }
 
-pub fn search(query: Vec<String>, session: Option<String>, json: bool) -> Result<()> {
+/// `all`: also search sessions hidden by the curation rules (always when `session` is given).
+pub fn search(query: Vec<String>, session: Option<String>, all: bool, json: bool) -> Result<()> {
     let ctx = Ctx::open()?;
     ctx.refresh()?;
     let sid = session.map(|s| ctx.store.resolve_session(&s)).transpose()?;
-    let hits = ctx.store.search(&query.join(" "), sid.as_deref(), 50)?;
+    let hits = ctx.store.search(&query.join(" "), sid.as_deref(), 50, all || sid.is_some())?;
     if json {
         let v: Vec<_> = hits
             .iter()

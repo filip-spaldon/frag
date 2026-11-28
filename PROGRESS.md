@@ -40,3 +40,11 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   Codex segment to the frag session of the planning conversation (55911d82).
 - Open: GitHub remotes for ~/Projects/frag and ~/.config/frag (ask the user); Claude sign-in
   expires 2026-12-02..05.
+- 2026-11-28 Hidden sessions (user request: hide subagents and test sessions like "What is the
+  capital of Slovakia", as done for the OpenCode import). `src/curation.rs` mirrors the rules of
+  `~/opencode-work/session-import-pilot/revise_imports.py` (SPEC §13, Hidden sessions); TUI view
+  `hidden`, `ls --all`, `search --all`, `reopen` shows one for good. Fixed: Claude plain-string
+  user content was never classified, so IDE notices, `<task-notification>` and
+  `<local-command-stdout>` counted as user turns. Schema v2 migration rebuilds items. On a copy
+  of the real store: 60 of 231 sessions hidden (25 no-task, 20 one-shot, 8 subagent, 4 copy,
+  3 no-reply); release migration 4.4 s once. 74 tests.

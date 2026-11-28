@@ -105,6 +105,8 @@ pub fn reopen(store: &Store, paths: &Paths, sid: &str) -> Result<usize> {
     let dir = session_dir(paths, sid);
     let n = if dir.join("manifest.json").exists() { restore_dir(&dir)? } else { 0 };
     store.set_status(sid, "active")?;
+    // Reopening also shows a session that the curation rules hid, for good.
+    store.set_keep(sid)?;
     Ok(n)
 }
 

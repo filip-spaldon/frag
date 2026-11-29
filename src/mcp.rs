@@ -126,7 +126,12 @@ impl Server {
             _ => Err(anyhow!("unknown tool {name}")),
         };
         match r {
-            Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
+            Ok(text) => {
+                // The transfer pages were cut to their size when written; every other reply is
+                // capped here, whatever produced it.
+                let text = if name == "history_transfer" { text } else { cap(text, Self::max_chars(args)) };
+                json!({"content": [{"type": "text", "text": text}]})
+            }
             Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true}),
         }
     }
@@ -147,7 +152,7 @@ impl Server {
         let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 50) as usize;
         let rows = if let Some(q) = args["query"].as_str().filter(|q| !q.trim().is_empty()) {
             let mut ids: Vec<String> = Vec::new();
-            for h in self.store.search(q, None, 200, false)? {
+            for h in self.store.search_for_agent(q, None, 200, false)? {
                 if !ids.contains(&h.session_id) {
                     ids.push(h.session_id);
                 }
@@ -180,13 +185,13 @@ impl Server {
             None
         };
         // Sessions hidden as noise are searched only when named.
-        let hits = self.store.search(q, scope.as_deref(), limit, scope.is_some())?;
+        let hits = self.store.search_for_agent(q, scope.as_deref(), limit, scope.is_some())?;
         if hits.is_empty() {
             return Ok("no matches".into());
         }
         Ok(hits
             .iter()
-            .map(|h| format!("{} t{} {}: {}", &h.session_id[..8.min(h.session_id.len())], h.turn, h.kind.as_str(), one_line(&h.snippet)))
+            .map(|h| format!("{} t{} {}: {}", &h.session_id[..8.min(h.session_id.len())], h.turn, h.kind.as_str(), snippet(&h.snippet)))
             .collect::<Vec<_>>()
             .join("\n"))
     }
@@ -228,7 +233,8 @@ impl Server {
     fn show(&self, args: &Value) -> Result<String> {
         let sid = self.session_id(args)?;
         let (a, b) = parse_range(args["turns"].as_str().context("turns is required")?)?;
-        if b - a + 1 > MAX_TURN_SPAN {
+        // parse_range gives 0 <= a <= b, so this cannot overflow.
+        if b - a >= MAX_TURN_SPAN {
             bail!("range too large: at most {MAX_TURN_SPAN} turns per call");
         }
         let with_tools = args["include_tools"].as_bool().unwrap_or(true);
@@ -269,18 +275,23 @@ impl Server {
             }
         }
         let per_tool = if tool_n == 0 { 0 } else { budget.saturating_sub(used) / tool_n };
+        let notice = format!("\n[truncated: true; cut at the {budget}-char cap; request a narrower range]");
+        let room = budget.saturating_sub(notice.len());
         let mut out = String::new();
         for (line, output) in lines {
-            if out.len() + line.len() > budget {
-                out.push_str(&format!("\n[truncated at the {budget}-char cap; request a narrower range]"));
+            if out.len() + line.len() + 1 > room {
+                out.push_str(&notice);
                 break;
             }
             out.push_str(&line);
             out.push('\n');
             if let Some(o) = output.filter(|o| !o.is_empty()) {
-                let cap = per_tool.max(200);
-                out.push_str(&indent(&head_tail(&o, cap)));
-                out.push('\n');
+                // Its share, but never more than what is left.
+                let cap = per_tool.max(200).min(room.saturating_sub(out.len()));
+                if cap >= 40 {
+                    out.push_str(&indent(&head_tail(&o, cap)));
+                    out.push('\n');
+                }
             }
         }
         Ok(out)
@@ -292,7 +303,7 @@ impl Server {
         let (turn, k) = r
             .trim_start_matches('t')
             .split_once('#')
-            .and_then(|(t, k)| Some((t.parse::<i64>().ok()?, k.parse::<usize>().ok()?)))
+            .and_then(|(t, k)| Some((i64::from(t.parse::<u32>().ok()?), k.parse::<usize>().ok()?)))
             .context("ref must look like t58#2")?;
         let item = self
             .turn_items(&sid, turn, turn)?
@@ -303,17 +314,24 @@ impl Server {
         let text = item.output.unwrap_or_default();
         let chars: Vec<char> = text.chars().collect();
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-        let end = (offset + Self::max_chars(args)).min(chars.len());
         if offset >= chars.len() {
             return Ok(format!("offset {offset} is past the end ({} chars)", chars.len()));
         }
+        let head = format!("{} {}\n", r, item.marker.unwrap_or_default());
+        // The page fits the cap with its header and position line (under 80 chars).
+        let take = Self::max_chars(args).saturating_sub(head.chars().count() + 80).max(100);
+        let end = offset.saturating_add(take).min(chars.len());
         let slice: String = chars[offset..end].iter().collect();
         let tail = if end < chars.len() { format!("\n[chars {offset}-{end} of {}; next offset {end}]", chars.len()) } else { format!("\n[chars {offset}-{end} of {}; end]", chars.len()) };
-        Ok(format!("{} {}\n{slice}{tail}", r, item.marker.unwrap_or_default()))
+        Ok(format!("{head}{slice}{tail}"))
     }
 
     fn transfer(&self, args: &Value) -> Result<String> {
-        let sid = self.session_id(args)?;
+        // Only the handoff of the session this server was launched for: no `session` argument.
+        let sid = match self.session.as_deref() {
+            Some(s) => self.store.resolve_session(s)?,
+            None => bail!("history_transfer works only in a session frag launched"),
+        };
         let file = self.paths.transfers.join(format!("{sid}.pages.json"));
         let pages: Vec<String> = serde_json::from_str(
             &std::fs::read_to_string(&file).with_context(|| format!("no seeded transfer for session {sid}"))?,
@@ -383,6 +401,23 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A search snippet on one line, at most 200 chars.
+fn snippet(s: &str) -> String {
+    let s = one_line(s);
+    if s.chars().count() <= 200 { s } else { format!("{}…", s.chars().take(199).collect::<String>()) }
+}
+
+/// Cuts a reply to `max` chars; the end says it was cut.
+fn cap(text: String, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text;
+    }
+    let note = format!("\n[truncated: true; cut at {max} chars; request a narrower range or a smaller max_tokens]");
+    let mut s: String = text.chars().take(max.saturating_sub(note.chars().count())).collect();
+    s.push_str(&note);
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,7 +477,7 @@ mod tests {
         assert!(out.contains("[t2#1 Bash !] cargo check 2"));
         assert!(out.len() < 3500, "capped: {}", out.len());
         let page = text(&s.call(&json!({"name":"history_tool_output","arguments":{"ref":"t2#1","max_tokens":500}})));
-        assert!(page.contains("next offset 1500"));
+        assert!(page.contains("next offset") && page.chars().count() <= 1500, "{}", page.chars().count());
         let hits = text(&s.call(&json!({"name":"history_search","arguments":{"query":"pelican"}})));
         assert_eq!(hits.lines().count(), 3);
         let bad = s.call(&json!({"name":"history_show","arguments":{"turns":"1-100"}}));
@@ -455,6 +490,38 @@ mod tests {
         std::fs::write(s.paths.transfers.join(format!("{sid}.pages.json")), r#"["one","two"]"#).unwrap();
         assert!(text(&s.call(&json!({"name":"history_transfer","arguments":{}}))).contains("page=1"));
         assert!(text(&s.call(&json!({"name":"history_transfer","arguments":{"page":1}}))).contains("done"));
+        // Another session's handoff is out of reach, even by name.
+        let other = s.store.create_session("other", "/w", "frag").unwrap();
+        std::fs::write(s.paths.transfers.join(format!("{other}.pages.json")), r#"["secret"]"#).unwrap();
+        let r = text(&s.call(&json!({"name":"history_transfer","arguments":{"session":other}})));
+        assert!(!r.contains("secret"), "{r}");
+        let unbound = Server { store: Store::open_in_memory().unwrap(), paths: s.paths.clone(), session: None };
+        assert_eq!(unbound.call(&json!({"name":"history_transfer","arguments":{"session":other}}))["isError"], true);
+    }
+
+    #[test]
+    fn hard_caps_and_bounds() {
+        let (s, sid, _d) = server();
+        // Reasoning stays local.
+        let seg = s.store.session_segments(&sid).unwrap()[0].id.clone();
+        let thought = ParsedItem { source_ref: "r1".into(), kind: ItemKind::Reasoning, text: Some("secret pelican plan".into()), tool: None, ts: None, starts_turn: false };
+        s.store.insert_items(&seg, &[thought]).unwrap();
+        let hits = text(&s.call(&json!({"name":"history_search","arguments":{"query":"secret"}})));
+        assert!(!hits.contains("secret pelican plan"), "{hits}");
+        assert_eq!(s.store.search("secret", None, 10, true).unwrap().len(), 1, "local search still finds it");
+        // Extreme numbers are errors, not panics.
+        for args in [json!({"turns":"0-9223372036854775807"}), json!({"turns":"9223372036854775807"})] {
+            let r = s.call(&json!({"name":"history_show","arguments":args}));
+            assert!(r["content"][0]["text"].is_string());
+        }
+        let r = s.call(&json!({"name":"history_tool_output","arguments":{"ref":"t-9223372036854775808#1"}}));
+        assert_eq!(r["isError"], true);
+        let r = text(&s.call(&json!({"name":"history_tool_output","arguments":{"ref":"t2#1","offset":u64::MAX}})));
+        assert!(r.contains("past the end"), "{r}");
+        // The cap holds for a tool output in a small budget too.
+        let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3","max_tokens":500}})));
+        assert!(out.chars().count() <= 1500, "{}", out.chars().count());
+        assert_eq!(cap("x".repeat(5000), 1000).chars().count(), 1000);
     }
 
     #[test]

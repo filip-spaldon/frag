@@ -463,11 +463,11 @@ fn prepare_reports_each_step_and_stops_on_cancel() {
     assert!(events.contains(&JobEvent::Done { step: Step::Summary, detail: "not needed, everything fits the budget".into() }));
     assert_eq!(r.mode, "native");
     assert!(r.doc.messages.len() >= 2 && r.tokens > 0);
-    // A set cancel flag stops after the first step; nothing is planned or written.
+    // A set cancel flag stops before indexing; nothing is planned or written.
     let mut events = Vec::new();
     let e = transfer_run::prepare_transfer(&f.app.ctx, &spec, &mut |e| events.push(e), &AtomicBool::new(true)).unwrap_err();
     assert!(e.is::<crate::summary::Cancelled>(), "{e:#}");
-    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events.len(), 1, "{events:?}");
 }
 
 #[test]
@@ -718,3 +718,57 @@ fn every_column_shows_its_name_and_sort_arrow() {
     assert!(h.contains("Hidden because ▲"), "{h}");
 }
 
+
+#[test]
+fn esc_wins_over_a_queued_ready_and_a_lost_job_fails() {
+    let mut f = fx();
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
+    for k in [KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
+        f.app.on_key(code(k));
+    }
+    let Some(Dialog::Progress(p)) = &mut f.app.dialog else { panic!("progress dialog") };
+    p.cancel_with_ready_queued();
+    assert!(matches!(p.phase, RunPhase::Cancelled), "a cancelled run cannot be opened");
+    p.lose_the_job();
+    assert!(matches!(&p.phase, RunPhase::Failed(e) if e.contains("stopped unexpectedly")));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+}
+
+#[test]
+fn an_empty_continue_picker_does_not_panic() {
+    let mut f = fx();
+    f.app.dialog = Some(Dialog::Continue(ContinueForm { sid: f.mixed_sid.clone(), title: "gone".into(), opts: vec![], sel: 0 }));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+}
+
+#[test]
+fn narrow_dialogs_keep_their_fields_and_keys() {
+    let mut f = fx();
+    f.app.on_key(ch('n'));
+    // Effort on its last level (from high; → wraps around).
+    for k in [KeyCode::Down, KeyCode::Down, KeyCode::Right, KeyCode::Right] {
+        f.app.on_key(code(k));
+    }
+    let out = render(&mut f.app, 50, 24);
+    for want in ["Agent", "Model", "Opus", "Effort", " max ", "Folder", "Title", "Start"] {
+        assert!(out.contains(want), "{want}:\n{out}");
+    }
+    // The transfer dialog on a short screen keeps its fields; the preview gives way.
+    f.app.dialog = None;
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
+    f.app.on_key(ch('t'));
+    let out = render(&mut f.app, 60, 16);
+    for want in ["Agent", "Model", "Effort", "Mode", "Budget", "enter Transfer"] {
+        assert!(out.contains(want), "{want}:\n{out}");
+    }
+    // A short screen: the transfer is ready and enter is still shown.
+    f.app.dialog = None;
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
+    for k in [KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
+        f.app.on_key(code(k));
+    }
+    let out = render(&mut f.app, 60, 10);
+    assert!(out.contains("Ready") && out.contains("enter") && out.contains("Open in Claude"), "{out}");
+}

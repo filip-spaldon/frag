@@ -439,25 +439,39 @@ pub struct ContinueForm {
     pub sel: usize,
 }
 
+/// Per agent, the agent of the last segment first: the index of its latest segment and the
+/// session prompts after that segment.
+fn latest_segments(segs: &[SegmentRow]) -> Vec<(AgentKind, usize, i64)> {
+    let total: i64 = segs.iter().map(|s| s.turns).sum();
+    let mut latest: Vec<(AgentKind, usize, i64)> = Vec::new();
+    let mut done = 0;
+    for (i, s) in segs.iter().enumerate() {
+        done += s.turns;
+        latest.retain(|(a, _, _)| *a != s.agent);
+        latest.push((s.agent, i, done));
+    }
+    latest.reverse();
+    latest.into_iter().map(|(a, i, upto)| (a, i, total - upto)).collect()
+}
+
+/// The session's segments after indexing their transcripts, so prompts written outside frag
+/// count when deciding who is behind.
+fn fresh_segments(ctx: &Ctx, sid: &str) -> Result<Vec<SegmentRow>> {
+    transfer_run::refresh_session(ctx, &ctx.store.session_segments(sid)?, &AtomicBool::new(false))?;
+    ctx.store.session_segments(sid)
+}
+
 impl ContinueForm {
     fn new(ctx: &Ctx, sid: &str, title: &str) -> Result<Self> {
-        let segs = ctx.store.session_segments(sid)?;
-        let total: i64 = segs.iter().map(|s| s.turns).sum();
-        // Per agent: its latest segment and the session prompts up to its end.
-        let mut latest: Vec<(AgentKind, usize, i64)> = Vec::new();
-        let mut done = 0;
-        for (i, s) in segs.iter().enumerate() {
-            done += s.turns;
-            latest.retain(|(a, _, _)| *a != s.agent);
-            latest.push((s.agent, i, done));
+        let segs = fresh_segments(ctx, sid)?;
+        if segs.is_empty() {
+            bail!("session has no segments any more");
         }
-        latest.reverse();
         let mut opts = Vec::new();
-        for (agent, i, upto) in latest {
+        for (agent, i, behind) in latest_segments(&segs) {
             let s = &segs[i];
             // Synthetic placeholders such as `<synthetic>` are no model to launch with.
             let model = s.model.clone().filter(|m| !m.starts_with('<'));
-            let behind = total - upto;
             let plan = (behind > 0).then(|| {
                 let m = model.clone().unwrap_or_else(|| ctx.cfg.agent(agent).default_model.clone());
                 transfer_run::preview(ctx, sid, agent, Some(&m), None, None).map(|p| p.plan).map_err(|e| format!("{e:#}"))
@@ -579,9 +593,26 @@ impl ProgressForm {
 
     /// Takes in what the job reported.
     fn poll(&mut self) {
-        while let Ok(m) = self.rx.try_recv() {
+        loop {
+            let m = match self.rx.try_recv() {
+                Ok(m) => m,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // The job ended without a result.
+                    if self.running() {
+                        self.stop_steps();
+                        self.phase = RunPhase::Failed("the transfer job stopped unexpectedly; nothing was written".into());
+                    }
+                    break;
+                }
+            };
             match m {
                 JobMsg::Event(e) => self.apply(e),
+                // Esc wins over a result already on its way.
+                JobMsg::Ready(_) if self.cancel.load(Ordering::Relaxed) => {
+                    self.stop_steps();
+                    self.phase = RunPhase::Cancelled;
+                }
                 JobMsg::Ready(r) => self.phase = RunPhase::Ready(r),
                 JobMsg::Cancelled => {
                     self.stop_steps();
@@ -603,6 +634,27 @@ impl ProgressForm {
                 s.took = s.started.map(|t| now - t);
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl ProgressForm {
+    /// Esc during the last step: the job's Ready is still queued when the cancel lands.
+    pub fn cancel_with_ready_queued(&mut self) {
+        let RunPhase::Ready(r) = std::mem::replace(&mut self.phase, RunPhase::Stopping) else { panic!("not ready") };
+        let (tx, rx) = mpsc::channel();
+        tx.send(JobMsg::Ready(r)).unwrap();
+        self.rx = rx;
+        self.cancel.store(true, Ordering::Relaxed);
+        self.poll();
+    }
+
+    /// The job's thread ends without a result.
+    pub fn lose_the_job(&mut self) {
+        let (_, rx) = mpsc::channel();
+        self.rx = rx;
+        self.phase = RunPhase::Running;
+        self.poll();
     }
 }
 
@@ -1014,11 +1066,31 @@ impl App {
                 cli::finish_quiet(ctx, sid, launch::launch(ctx, &spec))
             }
             Pending::ResumeSegment { sid, seg_id } => {
-                // Attaching to its own session moves the segment to the end, so its new prompts
-                // follow the (empty) segments that came after it.
-                ctx.store.attach_segment(seg_id, sid)?;
-                let spec = cli::resume_spec(ctx, sid, None, None, None)?;
-                cli::finish_quiet(ctx, sid, launch::launch(ctx, &spec))
+                // Still what the user chose: the agent's latest segment, with nothing after it.
+                let segs = fresh_segments(ctx, sid)?;
+                let Some(seg) = latest_segments(&segs).into_iter().find(|&(_, i, behind)| segs[i].id == *seg_id && behind == 0).map(|(_, i, _)| &segs[i])
+                else {
+                    bail!("the session changed since you chose; press enter again");
+                };
+                let before = seg.turns;
+                let spec = launch::LaunchSpec {
+                    session_id: sid.clone(),
+                    agent: seg.agent,
+                    cwd: PathBuf::from(&seg.cwd),
+                    model: None,
+                    effort: None,
+                    resume_native: Some(seg.native_id.clone()),
+                    prompt: None,
+                    print: false,
+                };
+                let out = cli::finish_quiet(ctx, sid, launch::launch(ctx, &spec))?;
+                // Only a continuation that happened moves the segment to the end (attaching to
+                // its own session), so its new prompts follow the empty segments after it.
+                let now = ctx.store.segment(seg_id)?;
+                if now.is_some_and(|s| s.session_id.as_deref() == Some(sid.as_str()) && (out.success || s.turns > before)) {
+                    ctx.store.attach_segment(seg_id, sid)?;
+                }
+                Ok(out)
             }
             Pending::New { agent, model, effort, cwd, title } => {
                 let (sid, spec) = cli::new_spec(ctx, *agent, Some(model.clone()), Some(effort.clone()), cwd.clone(), title.as_deref(), None)?;
@@ -1197,7 +1269,14 @@ impl App {
         }
         let id = s.id.clone();
         match trash::reopen(&self.ctx.store, &self.ctx.paths, &id) {
-            Ok(n) if n > 0 => self.info(format!("{} -> active, {n} native file(s) restored", cli::short(&id))),
+            Ok(r) if !r.kept.is_empty() => self.error(format!(
+                "{} -> active, {} restored; {} kept in the trash, path taken: {}",
+                cli::short(&id),
+                r.moved,
+                r.kept.len(),
+                r.kept[0].display()
+            )),
+            Ok(r) if r.moved > 0 => self.info(format!("{} -> active, {} native file(s) restored", cli::short(&id), r.moved)),
             Ok(_) => self.info(format!("{} -> active", cli::short(&id))),
             Err(e) => self.error(format!("{e:#}")),
         }
@@ -1368,7 +1447,9 @@ impl App {
     fn confirm(&mut self, d: Dialog) {
         match d {
             Dialog::Continue(f) => {
-                let o = &f.opts[f.sel.min(f.opts.len() - 1)];
+                let Some(o) = f.opts.get(f.sel).or(f.opts.last()) else {
+                    return self.error("nothing to continue: the session has no segments");
+                };
                 let sid = f.sid.clone();
                 self.pending = Some(if o.last {
                     Pending::Resume { sid }
@@ -1432,7 +1513,7 @@ impl App {
             }
             Dialog::Delete(f) => {
                 let res = if f.native {
-                    trash::trash_native(&self.ctx.store, &self.ctx.paths, &f.sid).map(|n| format!("trashed, {n} native file(s) moved"))
+                    trash::trash_native(&self.ctx.store, &self.ctx.paths, &f.sid, &f.files).map(|n| format!("trashed, {n} native file(s) moved"))
                 } else {
                     self.ctx.store.set_status(&f.sid, "trashed").map(|_| "trashed (native transcripts untouched)".to_string())
                 };
@@ -1471,13 +1552,18 @@ impl App {
         let stop = cancel.clone();
         let job = move |ctx: &Ctx| {
             let events = tx.clone();
-            let res = transfer_run::prepare_transfer(ctx, &spec, &mut |e| {
-                let _ = events.send(JobMsg::Event(e));
-            }, &stop);
+            // A panic in the job ends the run with an error instead of leaving the dialog waiting.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                transfer_run::prepare_transfer(ctx, &spec, &mut |e| {
+                    let _ = events.send(JobMsg::Event(e));
+                }, &stop)
+            }));
             let _ = tx.send(match res {
-                Ok(r) => JobMsg::Ready(Box::new(r)),
-                Err(e) if e.is::<Cancelled>() => JobMsg::Cancelled,
-                Err(e) => JobMsg::Failed(format!("{e:#}")),
+                Err(p) => JobMsg::Failed(format!("internal error: {}", panic_text(p.as_ref()))),
+                Ok(Ok(_)) if stop.load(Ordering::Relaxed) => JobMsg::Cancelled,
+                Ok(Ok(r)) => JobMsg::Ready(Box::new(r)),
+                Ok(Err(e)) if e.is::<Cancelled>() => JobMsg::Cancelled,
+                Ok(Err(e)) => JobMsg::Failed(format!("{e:#}")),
             });
         };
         match self.ctx.reopen() {
@@ -1639,6 +1725,11 @@ fn new_key(f: &mut NewForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
         _ => {}
     }
     Outcome::Keep
+}
+
+/// The message of a caught panic.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into())
 }
 
 fn continue_key(f: &mut ContinueForm, k: KeyEvent) -> Outcome {

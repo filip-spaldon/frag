@@ -3,7 +3,7 @@
 use crate::config::{Config, Paths};
 use crate::model::{AgentKind, now_ms};
 use crate::store::Store;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,22 +54,41 @@ pub fn read_manifest(dir: &Path) -> Option<Manifest> {
     serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).ok()?).ok()
 }
 
-/// Moves the files of a manifest back (skipping any whose original path is taken) and removes
-/// the trash directory. Returns the number restored.
-pub fn restore_dir(dir: &Path) -> Result<usize> {
-    let Some(m) = read_manifest(dir) else { return Ok(0) };
-    let mut n = 0;
-    for e in &m.entries {
-        if e.stored.exists() && !e.original.exists() {
-            if let Some(p) = e.original.parent() {
-                fs::create_dir_all(p)?;
-            }
-            move_file(&e.stored, &e.original)?;
-            n += 1;
+/// What a restore did: files moved back, and the originals whose path was taken (their files
+/// stay in the trash with their manifest entries).
+#[derive(Debug, Default, PartialEq)]
+pub struct Restored {
+    pub moved: usize,
+    pub kept: Vec<PathBuf>,
+}
+
+/// Moves the files of a manifest back. A file whose original path is taken stays in the trash,
+/// and so does the directory until nothing is left in it.
+pub fn restore_dir(dir: &Path) -> Result<Restored> {
+    let Some(m) = read_manifest(dir) else { return Ok(Restored::default()) };
+    let mut r = Restored::default();
+    let mut left = Vec::new();
+    for e in m.entries {
+        if !e.stored.exists() {
+            continue;
         }
+        if e.original.exists() {
+            r.kept.push(e.original.clone());
+            left.push(e);
+            continue;
+        }
+        if let Some(p) = e.original.parent() {
+            fs::create_dir_all(p)?;
+        }
+        move_file(&e.stored, &e.original)?;
+        r.moved += 1;
     }
-    fs::remove_dir_all(dir)?;
-    Ok(n)
+    if left.is_empty() {
+        fs::remove_dir_all(dir)?;
+    } else {
+        fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&Manifest { entries: left })?)?;
+    }
+    Ok(r)
 }
 
 /// Native transcript files of a session, per segment.
@@ -92,25 +111,30 @@ pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[(AgentKin
 }
 
 /// Moves the native files of a session to the trash and marks the session trashed.
-/// The caller must have obtained the user's explicit confirmation. Returns the files moved.
-pub fn trash_native(store: &Store, paths: &Paths, sid: &str) -> Result<usize> {
-    let files: Vec<PathBuf> = native_files(store, sid)?.into_iter().map(|(_, f)| f).collect();
+/// `approved` is the list the user confirmed; if the session's files changed since, nothing is
+/// moved and the user has to confirm again. Returns the files moved.
+pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[(AgentKind, PathBuf)]) -> Result<usize> {
+    if native_files(store, sid)? != approved {
+        bail!("the session's native files changed since you confirmed; nothing was moved, delete again to see the new list");
+    }
+    let files: Vec<PathBuf> = approved.iter().map(|(_, f)| f.clone()).collect();
     let m = move_files(&files, &session_dir(paths, sid))?;
     store.set_status(sid, "trashed")?;
     Ok(m.entries.len())
 }
 
-/// Moves native files back (if trashed) and marks the session active. Returns files restored.
-pub fn reopen(store: &Store, paths: &Paths, sid: &str) -> Result<usize> {
+/// Moves native files back (if trashed) and marks the session active.
+pub fn reopen(store: &Store, paths: &Paths, sid: &str) -> Result<Restored> {
     let dir = session_dir(paths, sid);
-    let n = if dir.join("manifest.json").exists() { restore_dir(&dir)? } else { 0 };
+    let n = if dir.join("manifest.json").exists() { restore_dir(&dir)? } else { Restored::default() };
     store.set_status(sid, "active")?;
     // Reopening also shows a session that the curation rules hid, for good.
     store.set_keep(sid)?;
     Ok(n)
 }
 
-/// Deletes sessions trashed longer than `trash.purge_after_days`: store rows and trash dir.
+/// Deletes sessions trashed longer than `trash.purge_after_days`: store rows, trash dir and the
+/// pages of a seeded transfer.
 pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize> {
     let cutoff = now_ms() - cfg.trash.purge_after_days as i64 * 86_400_000;
     let ids: Vec<String> = {
@@ -123,6 +147,10 @@ pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize
         let d = session_dir(paths, id);
         if d.exists() {
             fs::remove_dir_all(&d)?;
+        }
+        let pages = paths.transfers.join(format!("{id}.pages.json"));
+        if pages.exists() {
+            fs::remove_file(&pages).with_context(|| format!("removing {}", pages.display()))?;
         }
         store.purge_session(id)?;
     }
@@ -146,9 +174,57 @@ mod tests {
         assert!(!a.exists());
         assert_eq!(fs::read_to_string(&m.entries[0].stored).unwrap(), "data");
         assert_eq!(read_manifest(&tdir).unwrap(), m);
-        assert_eq!(restore_dir(&tdir).unwrap(), 1);
+        assert_eq!(restore_dir(&tdir).unwrap(), Restored { moved: 1, kept: vec![] });
         assert_eq!(fs::read_to_string(&a).unwrap(), "data");
         assert!(!tdir.exists());
+    }
+
+    #[test]
+    fn restore_keeps_a_file_whose_path_is_taken() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("proj/a.jsonl"), d.path().join("proj/b.jsonl"));
+        fs::create_dir_all(a.parent().unwrap()).unwrap();
+        fs::write(&a, "newer").unwrap();
+        fs::write(&b, "b").unwrap();
+        let tdir = d.path().join("trash/s1");
+        move_files(&[a.clone(), b.clone()], &tdir).unwrap();
+        // Sync brought back an older copy of a.
+        fs::write(&a, "older").unwrap();
+        let r = restore_dir(&tdir).unwrap();
+        assert_eq!(r, Restored { moved: 1, kept: vec![a.clone()] });
+        assert_eq!(fs::read_to_string(&a).unwrap(), "older");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b");
+        // The newer copy is still in the trash, and only it is listed.
+        let m = read_manifest(&tdir).unwrap();
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(fs::read_to_string(&m.entries[0].stored).unwrap(), "newer");
+        // Once the path is free, it comes back.
+        fs::remove_file(&a).unwrap();
+        assert_eq!(restore_dir(&tdir).unwrap().moved, 1);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "newer");
+        assert!(!tdir.exists());
+    }
+
+    #[test]
+    fn trash_native_moves_only_the_approved_list() {
+        use crate::model::SegmentMeta;
+        use crate::store::SegmentUpsert;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let f = d.path().join("a.jsonl");
+        fs::write(&f, "x").unwrap();
+        let meta = SegmentMeta::default();
+        let path = f.to_string_lossy().into_owned();
+        let seg = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n1", transcript_path: &path, cwd: "/w", meta: &meta }).unwrap();
+        let sid = store.ensure_session_for_segment(&seg).unwrap();
+        // The user saw no file at all: nothing moves.
+        assert!(trash_native(&store, &paths, &sid, &[]).is_err());
+        assert!(f.exists());
+        let shown = native_files(&store, &sid).unwrap();
+        assert_eq!(trash_native(&store, &paths, &sid, &shown).unwrap(), 1);
+        assert!(!f.exists());
     }
 
     #[test]
@@ -167,8 +243,11 @@ mod tests {
             .execute("UPDATE sessions SET trashed_at=?2 WHERE id=?1", rusqlite::params![old, now_ms() - 40 * 86_400_000])
             .unwrap();
         fs::create_dir_all(session_dir(&paths, &old)).unwrap();
+        let pages = paths.transfers.join(format!("{old}.pages.json"));
+        fs::write(&pages, "[]").unwrap();
         assert_eq!(purge_expired(&store, &paths, &cfg).unwrap(), 1);
         assert!(!session_dir(&paths, &old).exists());
+        assert!(!pages.exists(), "the seeded handoff goes with the session");
         assert!(store.session(&old).is_err());
         assert!(store.session(&fresh).is_ok());
     }

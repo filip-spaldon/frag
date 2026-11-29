@@ -497,7 +497,7 @@ impl Adapter for ClaudeAdapter {
             buf.push('\n');
             parent = Some(uuid);
         }
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let mut f = super::create_private(&path)?;
         f.write_all(buf.as_bytes())?;
         Ok(NativeWrite { native_id: id, path, bytes: buf.len() as u64 })
     }
@@ -680,6 +680,11 @@ mod tests {
             messages: vec![(Role::User, "header".into()), (Role::Assistant, "ok".into()), (Role::User, "q?".into()), (Role::Assistant, "a!".into())],
         };
         let w = a.write_native(&doc).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Only the owner may read a copied conversation.
+            assert_eq!(std::fs::metadata(&w.path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         assert!(w.path.starts_with(d.path().join("projects/-w-x-y")));
         assert_eq!(w.bytes, std::fs::metadata(&w.path).unwrap().len());
         let out = a.parse(&w.path, 0).unwrap();

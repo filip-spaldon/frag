@@ -57,6 +57,16 @@ pub fn home_rel(paths: &Paths, cwd: &str) -> String {
     }
 }
 
+/// Text for the terminal: control characters other than newline and tab are shown escaped, so
+/// a transcript cannot move the cursor, retitle the window or set the clipboard.
+pub fn plain(s: &str) -> std::borrow::Cow<'_, str> {
+    let bad = |c: char| c.is_control() && c != '\n' && c != '\t';
+    if !s.chars().any(bad) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(s.chars().map(|c| if bad(c) { format!("\\u{{{:x}}}", c as u32) } else { c.to_string() }).collect())
+}
+
 pub fn truncate(s: &str, max: usize) -> String {
     let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     if flat.chars().count() <= max {
@@ -209,20 +219,21 @@ pub fn show(session: String, turns: Option<String>, tools: bool) -> Result<()> {
         Some(t) => parse_turns(t)?,
         None => (0, i64::MAX),
     };
-    println!("# {} {} [{}] {}", short(&s.id), s.title, chain_str(&s.chain), home_rel(&ctx.paths, &s.cwd));
+    println!("# {} {} [{}] {}", short(&s.id), plain(&s.title), chain_str(&s.chain), plain(&home_rel(&ctx.paths, &s.cwd)));
     for it in ctx.store.session_items(&sid, tools)? {
         if it.turn < lo || it.turn > hi {
             continue;
         }
-        let text = it.text.as_deref().unwrap_or("");
+        let text = plain(it.text.as_deref().unwrap_or(""));
         match it.kind {
             ItemKind::User => println!("t{} user: {}", it.turn, text),
             ItemKind::Assistant => println!("t{} {}: {}", it.turn, it.agent.as_str(), text),
             ItemKind::CompactSummary if tools => println!("[t{} compact summary, {} chars]", it.turn, text.chars().count()),
             ItemKind::Tool if tools => {
-                println!("[t{} {}]", it.turn, it.marker.as_deref().unwrap_or(it.tool_name.as_deref().unwrap_or("tool")));
+                println!("[t{} {}]", it.turn, plain(it.marker.as_deref().unwrap_or(it.tool_name.as_deref().unwrap_or("tool"))));
                 if let Some(out) = it.tool_output.as_deref().filter(|o| !o.is_empty()) {
                     let cut: String = out.chars().take(2000).collect();
+                    let cut = plain(&cut);
                     let more = if out.chars().count() > 2000 { "\n  …(truncated)" } else { "" };
                     let err = if it.tool_error == Some(true) { " (error)" } else { "" };
                     println!("  output{err}:\n{}{more}", cut.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n"));
@@ -267,7 +278,7 @@ fn parse_agent(a: &str) -> Result<AgentKind> {
 
 fn print_outcome(sid: &str, out: &launch::LaunchOutcome) {
     if let Some(text) = &out.stdout {
-        print!("{text}");
+        print!("{}", plain(text));
         if !text.ends_with('\n') {
             println!();
         }
@@ -439,9 +450,15 @@ pub fn render_cmd() -> Result<()> {
 pub fn reopen(session: String) -> Result<()> {
     let ctx = Ctx::open()?;
     let sid = ctx.store.resolve_session(&session)?;
-    let n = trash::reopen(&ctx.store, &ctx.paths, &sid)?;
-    if n > 0 {
-        println!("restored {n} native file(s)");
+    let r = trash::reopen(&ctx.store, &ctx.paths, &sid)?;
+    if r.moved > 0 {
+        println!("restored {} native file(s)", r.moved);
+    }
+    for f in &r.kept {
+        eprintln!("frag: kept in the trash, its path is taken: {}", plain(&f.display().to_string()));
+    }
+    if !r.kept.is_empty() {
+        eprintln!("frag: move the file at that path away and run `frag reopen {}` again; the trash copy is in {}", short(&sid), trash::session_dir(&ctx.paths, &sid).display());
     }
     println!("{} -> active", short(&sid));
     Ok(())
@@ -470,7 +487,7 @@ pub fn rm(session: String, native: bool) -> Result<()> {
     if ans.trim() != "yes" {
         bail!("aborted; nothing was changed");
     }
-    let n = trash::trash_native(&ctx.store, &ctx.paths, &sid)?;
+    let n = trash::trash_native(&ctx.store, &ctx.paths, &sid, &files)?;
     println!("{} -> trashed, {n} native file(s) moved", short(&sid));
     Ok(())
 }
@@ -535,6 +552,13 @@ pub fn watch() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_escapes_terminal_controls() {
+        assert_eq!(plain("a\tb\nc"), "a\tb\nc");
+        assert_eq!(plain("x\u{1b}]52;c;aGk=\u{7}y\r"), "x\\u{1b}]52;c;aGk=\\u{7}y\\u{d}");
+        assert_eq!(plain("\u{9b}31m"), "\\u{9b}31m");
+    }
 
     #[test]
     fn turn_ranges() {

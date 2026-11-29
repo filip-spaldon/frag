@@ -256,7 +256,16 @@ TUI `t` on a session, or `frag resume <session> --agent <other>`.
    2. An LLM summary of the range's dialog through `transfer.summary_command` (Claude runs
       with `--output-format stream-json --include-partial-messages`, so the progress follows
       the written tokens; `esc` kills the command), cached in
-      `summaries`.
+      `summaries`. The dialog is untrusted text, so the summarizer gets nothing to act with:
+      Claude runs with `--safe-mode --tools "" --strict-mcp-config --disable-slash-commands`
+      (no tools, MCP servers, skills, hooks or plugins), and `codex exec` with `-s read-only
+      --ignore-user-config --ignore-rules`, `--disable` for its shell, connectors, plugins,
+      hooks, memories, browser, computer and image tools, and `-c web_search="disabled"`. A flag
+      the configured command already sets is left to it. Codex rejects an unknown `--disable`
+      feature, so on a Codex version without one of them the fallback fails and the digest
+      takes over. The command runs in its own process group: `esc`, the timeout and its exit
+      stop everything it started, and its output is read in bounded batches (a line is cut at
+      1 MB, the text at 1 MB, stderr at 64 KB).
    3. A deterministic digest when no model is available (e.g. the source agent ran out of
       quota): counts, files touched, failed commands.
 5. If step 2 alone exceeds `B`, keep the header, the last 5 turns, and a summary of everything
@@ -314,8 +323,12 @@ delivery mode.
 ## 11. MCP server (`frag mcp`, stdio)
 
 All outputs are hard-capped (`max_tokens` default 4000, maximum 20000) and carry
-`truncated: true` plus a hint for a narrower request when cut. `session` defaults to
-`FRAG_SESSION_ID`. `history_sessions` and `history_search` skip hidden sessions (§13, Hidden
+`truncated: true` plus a hint for a narrower request when cut; the cap covers the whole reply,
+notices included. The transfer pages are exempt: they are cut to their size when written.
+`session` defaults to `FRAG_SESSION_ID`. `history_transfer` takes no `session`: it serves only
+the pages of the session the server was launched for. Search snippets are at most 200 chars and
+never come from stored reasoning (local search still finds it). Turn ranges, turns and offsets
+are checked before any arithmetic, so extreme values are errors. `history_sessions` and `history_search` skip hidden sessions (§13, Hidden
 sessions) unless the search names a session.
 
 | Tool | Arguments | Returns |
@@ -504,9 +517,16 @@ agents asks where to continue; the agent of the last segment comes first. Per ag
 at its latest segment and the prompts made after it:
 - the last segment: resume it;
 - no prompts after it (the later segments are empty, e.g. a transfer that was only opened):
-  resume it and move it to the end of the chain, so its new prompts stay in order;
+  resume it and move it to the end of the chain, so its new prompts stay in order. The move
+  happens only after a continuation that happened (the agent exited cleanly or the segment got
+  new prompts), so a failed resume leaves the chain as it was;
 - prompts after it: catch up through a transfer (§10) into a new session of that agent, with the
-  model and effort of its latest segment; the dialog shows the plan.
+  model and effort of its latest segment (a transferred segment keeps the effort it was opened
+  with); the dialog shows the plan.
+
+The session's transcripts are indexed before the picker decides who is behind, so prompts
+written outside frag count; on `enter` frag checks again and asks to choose anew when the
+session changed meanwhile.
 
 **Search** (`/`): live full-text search over the newest 200 matches. Matches are grouped by
 session: the most recently active session first, and inside a session the newest match first. A
@@ -525,7 +545,11 @@ outputs. On short terminals the conversation keeps the space.
 stay); `? Keys` sits at the top right on every width, so the key line does not repeat it. The top
 line drops words, then the inactive tabs. The session list drops columns (Dialog size, Folder,
 Prompts, Agent, never the sorted one) so the title keeps at least 24 columns; dialogs fit the
-model list to the height.
+model list to the height. Model rows keep only the columns that fit the dialog width (name, then
+strength, window, purpose), so no row wraps; the effort slider shrinks the other levels to dots
+and, very narrow, shows only the chosen level with its position. On a short screen the transfer
+progress drops blank lines, the setup and the note, then warnings, the title and finished
+steps, so the bar, the state and its keys stay in view.
 
 **Model and effort** (new session and transfer dialogs). The model field lists all models of the
 agent, newest first and the strongest first within a version: name, strength `●●●●○`, what it is
@@ -547,9 +571,14 @@ summary is 80 % of it; while the model reads the dialog it creeps up to 15 % of 
 follows the tokens written against ~1800; a command that does not stream follows the time. The
 bar never moves back. While it runs, a soft highlight crosses it every 3.2 s; it turns green when
 ready and yellow when stopped. Nothing is written into agent folders until the run is ready and
-`enter` opens the target (the native session file, or the seeded pages, are written then). `esc`
-during the run cancels it and kills a running summary command; `esc` afterwards goes back to the
-transfer dialog. Quitting the TUI mid-run stops the job as well.
+`enter` opens the target (the native session file, or the seeded pages, are written then). Before
+writing, frag indexes the session again and writes only if it still exists, is not in the trash
+and holds the segments and prompts the run prepared; otherwise nothing is written and the run has
+to be repeated. `esc` during the run cancels it (also between transcripts while indexing) and
+kills a running summary command; a result that arrives after `esc` is dropped. `esc` afterwards
+goes back to the transfer dialog. Quitting the TUI mid-run stops the job as well. A job that ends
+without a result (a crash) shows as failed; its panic is reported in the dialog, not printed over
+the screen.
 
 **New session**: agent, model (from the adapter), effort, folder (default: current dir; `~`
 expands), optional title (otherwise the first prompt or Claude's `ai-title`). The folder is green
@@ -627,11 +656,23 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 - Native deletion (`frag rm --native`, or the option in the TUI delete dialog) happens only after
   an explicit interactive confirmation that lists every native file (D5). There is no `--yes`
   flag and the MCP server exposes no delete tools, so an agent cannot delete sessions on its own.
-  Native files move to `~/.local/share/frag/trash/<id>/` and can be restored until purge.
+  Native files move to `~/.local/share/frag/trash/<id>/` and can be restored until purge. Only
+  the files the user confirmed move: if the session's files changed while the prompt was open,
+  nothing moves and the user has to confirm the new list.
+- Restoring skips a file whose original path is taken (e.g. sync brought back an older copy):
+  that file and its manifest entry stay in the trash, frag reports it, and the trash directory
+  goes only once nothing is left in it.
+- Native transcripts written by a transfer are created with mode 0600. A native session id must
+  be a hyphenated UUID (as in the agents' file names): ingest skips other transcripts, and a
+  launch refuses to pass anything else to `--resume` / `resume`, so a crafted file name cannot
+  become a command-line option.
+- `frag show` and `--print` output escape control characters (newline and tab stay), so a
+  transcript cannot drive the terminal.
 - Codex native deletion leaves the thread's index row in `state_5.sqlite`, because frag never
   edits Codex databases. Codex then reports "no rollout found" for that thread (S8); the
   confirmation dialog says so.
-- Trash is purged after `trash.purge_after_days` (default 30). **Purging is irreversible.**
+- Trash is purged after `trash.purge_after_days` (default 30), with the session's seeded transfer
+  pages (`transfers/<id>.pages.json`). **Purging is irreversible.**
 - Every destructive TUI action requires an explicit confirmation.
 
 ## 19. Tech stack

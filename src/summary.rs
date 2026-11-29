@@ -84,10 +84,123 @@ fn model_of(cmd: &[String]) -> String {
         .unwrap_or_else(|| cmd.first().cloned().unwrap_or_default())
 }
 
+/// Codex features a summary run does without: shell, connectors, plugins, hooks, memories,
+/// browser, computer and image tools.
+const CODEX_OFF: [&str; 10] =
+    ["shell_tool", "unified_exec", "apps", "plugins", "hooks", "memories", "browser_use", "computer_use", "image_generation", "view_image"];
+
+/// Flags that keep a summarizer from acting on what it reads. The dialog is untrusted text, so
+/// Claude runs without tools, MCP servers, skills, hooks and plugins, and Codex runs in a
+/// read-only sandbox without the user's config, its shell and connectors, and web search. A
+/// flag the configured command already sets is left to it.
+fn lockdown(base: &str, rest: &[String]) -> Vec<String> {
+    let has = |f: &str| rest.iter().any(|a| a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')));
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |flags: &[&str]| out.extend(flags.iter().map(|s| s.to_string()));
+    match base {
+        "claude" => {
+            if !has("--no-session-persistence") {
+                add(&["--no-session-persistence"]);
+            }
+            if !has("--settings") {
+                // Keeps Claude from creating an auto-memory dir for the summaries cwd.
+                add(&["--settings", r#"{"autoMemoryEnabled":false}"#]);
+            }
+            for f in ["--safe-mode", "--strict-mcp-config", "--disable-slash-commands"] {
+                if !has(f) {
+                    add(&[f]);
+                }
+            }
+            if !has("--tools") {
+                add(&["--tools", ""]);
+            }
+        }
+        "codex" if rest.first().is_some_and(|a| a == "exec") => {
+            for f in ["--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"] {
+                if !has(f) {
+                    add(&[f]);
+                }
+            }
+            if !has("-s") && !has("--sandbox") {
+                add(&["-s", "read-only"]);
+            }
+            for feat in CODEX_OFF {
+                if !rest.windows(2).any(|w| (w[0] == "--disable" || w[0] == "--enable") && w[1] == feat) {
+                    add(&["--disable", feat]);
+                }
+            }
+            if !rest.iter().any(|a| a.starts_with("web_search")) {
+                add(&["-c", r#"web_search="disabled""#]);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// One stdout record at most; the rest of a longer line is dropped.
+const MAX_LINE: usize = 1 << 20;
+/// Summary text kept at most.
+const MAX_TEXT: usize = 1 << 20;
+/// Stderr kept for the error message.
+const MAX_STDERR: usize = 64 << 10;
+/// Lines queued between the reader and the loop; a full queue makes the command wait.
+const QUEUE: usize = 256;
+/// Lines taken in before cancel and the deadline are checked again.
+const BATCH: usize = 64;
+/// How long output is still read once the command has exited.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// Sends the lines of `out` to `tx`, each cut to `MAX_LINE` bytes.
+fn read_lines(out: impl Read, tx: mpsc::SyncSender<String>) {
+    let mut r = BufReader::new(out);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match (&mut r).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if buf.last() != Some(&b'\n') && buf.len() > MAX_LINE {
+            buf.truncate(MAX_LINE);
+            let mut skip = Vec::new();
+            loop {
+                skip.clear();
+                match (&mut r).take(MAX_LINE as u64).read_until(b'\n', &mut skip) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if skip.last() == Some(&b'\n') => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+        while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+            buf.pop();
+        }
+        if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+            break;
+        }
+    }
+}
+
+/// True once the child has exited. It is not reaped (`WNOWAIT`), so its pid, and with it the id
+/// of the group it leads, cannot go to another process before `wait`.
+fn exited(pid: libc::pid_t) -> std::io::Result<bool> {
+    // SAFETY: an all-zero siginfo_t is valid; waitid only writes into it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: plain syscall on our own child; WNOHANG returns at once.
+    let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG) };
+    if r == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: waitid filled `info`; si_pid stays 0 while the child runs.
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
 /// Runs one summary command; the prompt goes to stdin. Claude streams its reply
 /// (`stream-json`), so `on` gets the summary characters written so far; for other commands it
 /// gets `None` and the time. Fails on timeout, non-zero exit or empty output, and with `Cancelled` as
-/// soon as `cancel` is set (the command is killed).
+/// soon as `cancel` is set. The command runs in its own process group: cancel, timeout and its
+/// exit stop everything it started, so no helper keeps running or holds the pipes open.
 fn run_command(
     cmd: &[String],
     prompt: &str,
@@ -96,53 +209,59 @@ fn run_command(
     cancel: &AtomicBool,
     on: &mut dyn FnMut(Option<usize>, Duration),
 ) -> Result<String> {
+    use std::os::unix::process::CommandExt;
     let (bin, rest) = cmd.split_first().context("empty summary command")?;
     let mut c = Command::new(bin);
     c.args(rest);
     let base = Path::new(bin).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    c.args(lockdown(base, rest));
     let mut stream =
         rest.iter().any(|a| a == "--output-format=stream-json") || rest.windows(2).any(|w| w[0] == "--output-format" && w[1] == "stream-json");
-    if base == "claude" {
-        if !rest.iter().any(|a| a == "--no-session-persistence") {
-            c.arg("--no-session-persistence");
-            // Keeps Claude from creating an auto-memory dir for the summaries cwd.
-            c.args(["--settings", r#"{"autoMemoryEnabled":false}"#]);
-        }
-        if !rest.iter().any(|a| a.starts_with("--output-format")) {
-            c.args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
-            stream = true;
-        }
+    if base == "claude" && !rest.iter().any(|a| a.starts_with("--output-format")) {
+        c.args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
+        stream = true;
     }
-    c.current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     let mut child = c.spawn().with_context(|| format!("starting {bin}"))?;
+    let group = child.id() as libc::pid_t;
+    // SAFETY: kill(2) only sends a signal; a negative pid names the group the child leads.
+    let kill_group = || unsafe {
+        libc::kill(-group, libc::SIGKILL);
+    };
     let mut stdin = child.stdin.take().unwrap();
     let p = prompt.to_string();
-    let w = std::thread::spawn(move || {
+    // The writer and the readers are not joined: a process that left the group could keep a
+    // pipe open; they end when the pipes close.
+    std::thread::spawn(move || {
         let _ = stdin.write_all(p.as_bytes());
     });
     let out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
-    let (tx, rx) = mpsc::channel::<String>();
-    let ro = std::thread::spawn(move || {
-        for line in BufReader::new(out).lines() {
-            let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
-                break;
+    let (tx, rx) = mpsc::sync_channel::<String>(QUEUE);
+    std::thread::spawn(move || read_lines(out, tx));
+    let (etx, erx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let (mut keep, mut chunk) = (Vec::new(), [0u8; 8192]);
+        loop {
+            match err.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => keep.extend_from_slice(&chunk[..n.min(MAX_STDERR.saturating_sub(keep.len()))]),
             }
         }
-    });
-    let re = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
+        let _ = etx.send(String::from_utf8_lossy(&keep).into_owned());
     });
     let mut text = String::new();
     // The final `result` record of a stream: its text and whether it is an error.
     let mut result: Option<(String, bool)> = None;
+    // A line was cut at MAX_LINE (a stream record then no longer parses).
+    let mut cut = false;
     let mut take = |line: String, text: &mut String| {
+        cut |= line.len() + 3 >= MAX_LINE;
         if !stream {
-            text.push_str(&line);
-            text.push('\n');
+            if text.len() < MAX_TEXT {
+                text.push_str(&line);
+                text.push('\n');
+            }
             return;
         }
         let Ok(v) = serde_json::from_str::<Value>(&line) else { return };
@@ -151,6 +270,7 @@ fn run_command(
                 let d = v.pointer("/event/delta");
                 if d.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("text_delta")
                     && let Some(t) = d.and_then(|d| d.get("text")).and_then(Value::as_str)
+                    && text.len() < MAX_TEXT
                 {
                     text.push_str(t);
                 }
@@ -163,21 +283,28 @@ fn run_command(
         }
     };
     let t0 = Instant::now();
-    let status = loop {
-        while let Ok(l) = rx.try_recv() {
+    loop {
+        for _ in 0..BATCH {
+            let Ok(l) = rx.try_recv() else { break };
             take(l, &mut text);
         }
         on(stream.then(|| text.chars().count()), t0.elapsed());
-        if let Some(st) = child.try_wait()? {
-            break st;
+        match exited(group) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(e) => {
+                kill_group();
+                let _ = child.wait();
+                return Err(e).context("waiting for the summary command");
+            }
         }
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
+            kill_group();
             let _ = child.wait();
             return Err(anyhow::Error::new(Cancelled));
         }
         if t0.elapsed() > timeout {
-            let _ = child.kill();
+            kill_group();
             let _ = child.wait();
             bail!("{bin} timed out after {}s", timeout.as_secs());
         }
@@ -187,14 +314,17 @@ fn run_command(
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(100)),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-    };
-    let _ = w.join();
-    let _ = ro.join();
-    while let Ok(l) = rx.try_recv() {
+    }
+    // Whatever the command left behind would keep running and hold the pipes open. The leader
+    // is not reaped yet, so the group id is still ours.
+    kill_group();
+    let status = child.wait().context("waiting for the summary command")?;
+    let end = Instant::now() + DRAIN;
+    while let Ok(l) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
         take(l, &mut text);
     }
     on(stream.then(|| text.chars().count()), t0.elapsed());
-    let stderr = re.join().unwrap_or_default();
+    let stderr = erx.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_default();
     let (result_text, result_error) = result.unwrap_or_default();
     if !status.success() || result_error {
         let why = if result_error || stderr.trim().is_empty() { result_text.trim() } else { stderr.trim() };
@@ -202,6 +332,9 @@ fn run_command(
     }
     let text = if stream && !result_text.trim().is_empty() { result_text } else { text };
     let text = text.trim().to_string();
+    if text.is_empty() && cut {
+        bail!("{bin} wrote a line over {} MB; it was cut and the reply lost", MAX_LINE >> 20);
+    }
     if text.is_empty() {
         bail!("{bin} produced no output");
     }
@@ -296,6 +429,67 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"T
         let t = Instant::now();
         let e = run(&["sh", "-c", "sleep 10"], Duration::from_secs(30), &cancel, &mut Vec::new()).unwrap_err();
         assert!(e.is::<Cancelled>() && t.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn summarizers_run_without_tools() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let c = lockdown("claude", &s(&["-p", "--model", "haiku"]));
+        for f in ["--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"] {
+            assert!(c.contains(&f.to_string()), "{f}: {c:?}");
+        }
+        let t = c.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(c[t + 1], "");
+        // A flag the user set stays theirs.
+        assert!(!lockdown("claude", &s(&["-p", "--tools", "Read"])).contains(&"--tools".to_string()));
+        let j = lockdown("codex", &s(&["exec"])).join(" ");
+        for f in ["-s read-only", "--ignore-user-config", "--disable shell_tool", "--disable unified_exec", "--disable apps", "web_search"] {
+            assert!(j.contains(f), "{f}: {j}");
+        }
+        assert!(!lockdown("codex", &s(&["exec", "--sandbox=workspace-write"])).contains(&"-s".to_string()));
+        assert!(lockdown("codex", &s(&["review"])).is_empty() && lockdown("sh", &s(&["-c", "cat"])).is_empty());
+    }
+
+    #[test]
+    fn exit_and_cancel_stop_what_the_command_started() {
+        // The command exits at once but leaves a child holding stdout: no 30 s wait.
+        let no = AtomicBool::new(false);
+        let t = Instant::now();
+        let out = run(&["sh", "-c", "cat >/dev/null; sleep 30 & echo ok"], Duration::from_secs(60), &no, &mut Vec::new()).unwrap();
+        assert_eq!(out, "ok");
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        // Cancel stops a child of the command too.
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            c2.store(true, Ordering::Relaxed);
+        });
+        let e = run(&["sh", "-c", &script], Duration::from_secs(60), &cancel, &mut Vec::new()).unwrap_err();
+        assert!(e.is::<Cancelled>());
+        let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
+        let gone = (0..40).any(|_| {
+            let st = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            // Gone, or a zombie waiting for its new parent.
+            let dead = st.is_empty() || st.rsplit(')').next().is_some_and(|r| r.trim_start().starts_with('Z'));
+            if !dead {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            dead
+        });
+        assert!(gone, "sleep {pid} still runs");
+    }
+
+    #[test]
+    fn overlong_lines_are_cut() {
+        let no = AtomicBool::new(false);
+        let script = format!("cat >/dev/null; head -c {} /dev/zero | tr '\\0' x; echo; echo tail", MAX_LINE * 3);
+        let out = run(&["sh", "-c", &script], Duration::from_secs(10), &no, &mut Vec::new()).unwrap();
+        // The 3 MB line is cut to MAX_LINE; text beyond MAX_TEXT is not kept.
+        assert!(out.len() == MAX_LINE && out.bytes().all(|b| b == b'x'), "{}", out.len());
     }
 
     #[test]

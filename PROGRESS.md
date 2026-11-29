@@ -88,3 +88,24 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   messages) so the bar follows the tokens. Checked live on the real store with a haiku summary
   (1 363 tokens, 18 s); nothing was written into agent folders before `enter`. 92 tests.
 
+- 2026-11-29 Fixes from the Codex review (gpt-6.2-sol, max effort, security included; the user
+  approved the serious and medium findings). Security: summaries run without tools (Claude
+  `--safe-mode --tools "" --strict-mcp-config --disable-slash-commands`, checked live: tools [],
+  MCP []; Codex read-only, no user config, shell/connectors/web search off, checked live), in
+  their own process group (cancel, timeout and exit kill helpers; bounded output); native ids
+  must be UUIDs at ingest and launch; native writes 0600; `history_transfer` bound to its own
+  session; MCP search skips reasoning, every reply hard-capped, checked arithmetic; `frag show`
+  escapes control characters; `trash_native` moves only the confirmed list; restore keeps files
+  whose path is taken (data loss before: the trash dir was removed with them); purge removes the
+  seeded pages. Correctness: esc wins over a queued Ready, a crashed job fails (worker panics no
+  longer touch the terminal), an empty Continue picker cannot panic, Continue indexes first and
+  rechecks on enter, a resumed segment moves to the end only after it continued, a prepared
+  transfer is rechecked before writing, esc works while indexing, a transferred segment keeps
+  its effort; narrow dialogs: model rows fit, compact effort slider, progress keeps the bar,
+  state and keys. Not done (low, needs local file access): symlink-safe moves and writes,
+  relative PATH, counter overflow, bounded transcript reads, developer_instructions merge,
+  doctor with CODEX_HOME. Also: Continue rows fit narrow screens, the transfer dialog keeps its
+  fields on short ones (the preview gives way), and the summary group is killed before its
+  leader is reaped (code-reviewer: the group id could otherwise be reused). Checked live at
+  60x16 on the real store: a haiku summary through the locked-down command (2 154 tokens,
+  24.5 s), nothing written before enter, no process left. 104 tests.

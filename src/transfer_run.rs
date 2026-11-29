@@ -177,11 +177,15 @@ fn resolve_mode(ctx: &Ctx, mode: Option<&str>) -> Result<String> {
     }
 }
 
-/// Indexes the session's transcripts; returns how many exist and their size in bytes.
-fn refresh_session(ctx: &Ctx, segs: &[SegmentRow]) -> Result<(usize, u64)> {
+/// Indexes the session's transcripts; returns how many exist and their size in bytes. Stops
+/// with `Cancelled` between files once `cancel` is set.
+pub(crate) fn refresh_session(ctx: &Ctx, segs: &[SegmentRow], cancel: &AtomicBool) -> Result<(usize, u64)> {
     let noise_res = crate::noise::compile(&ctx.cfg.noise.extra_patterns);
     let (mut files, mut bytes) = (0, 0);
     for s in segs {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow::Error::new(Cancelled));
+        }
         let ad = adapters::adapter(s.agent, &ctx.paths);
         let p = PathBuf::from(&s.transcript_path);
         if let Ok(md) = std::fs::metadata(&p) {
@@ -239,7 +243,7 @@ fn prepare(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: O
     if segs.is_empty() {
         bail!("session has no segments");
     }
-    refresh_session(ctx, &segs)?;
+    refresh_session(ctx, &segs, &AtomicBool::new(false))?;
     plan(ctx, sid, target, model, mode, cap)
 }
 
@@ -405,7 +409,8 @@ pub fn prepare_transfer(ctx: &Ctx, spec: &TransferSpec, on: &mut dyn FnMut(Event
     if segs.is_empty() {
         bail!("session has no segments");
     }
-    let (files, bytes) = refresh_session(ctx, &segs)?;
+    stop()?;
+    let (files, bytes) = refresh_session(ctx, &segs, cancel)?;
     let noun = if files == 1 { "file" } else { "files" };
     on(Event::Done { step: Step::Index, detail: format!("{files} {noun} · {}", size(bytes)) });
     stop()?;
@@ -506,6 +511,7 @@ pub fn transfer_and_launch(
 /// launches the target agent.
 pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<LaunchOutcome> {
     let (sid, target, p) = (r.sid.as_str(), r.target, &r.p);
+    still_current(ctx, sid, p)?;
     let model = Some(r.model.clone());
     let effort = Some(r.effort.clone()).filter(|e| !e.is_empty());
     let cwd = PathBuf::from(&p.cwd);
@@ -513,7 +519,7 @@ pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<La
     if r.mode == "native" {
         let ad = adapters::adapter(target, &ctx.paths);
         let w = ad.write_native(&r.doc)?;
-        register_native(ctx, ad.as_ref(), sid, target, p, &w, &last.id)?;
+        register_native(ctx, ad.as_ref(), sid, target, p, &w, &last.id, effort.as_deref())?;
         eprintln!("frag: wrote native {target} session {} ({} bytes)", w.native_id, w.bytes);
         let spec = LaunchSpec {
             session_id: sid.to_string(),
@@ -556,6 +562,23 @@ pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<La
     launch::launch(ctx, &spec)
 }
 
+/// A prepared transfer is written only while it is what the user saw: the session still
+/// exists, is not in the trash, and holds the segments and prompts the run prepared (after
+/// indexing what was written since).
+fn still_current(ctx: &Ctx, sid: &str, p: &Prepared) -> Result<()> {
+    let s = ctx.store.session(sid).context("the session is gone; nothing was written")?;
+    if s.status == "trashed" {
+        bail!("the session went to the trash meanwhile; nothing was written");
+    }
+    refresh_session(ctx, &ctx.store.session_segments(sid)?, &AtomicBool::new(false))?;
+    let key = |v: &[SegmentRow]| v.iter().map(|g| (g.id.clone(), g.turns)).collect::<Vec<_>>();
+    if key(&ctx.store.session_segments(sid)?) != key(&p.segs) {
+        bail!("the session changed since the transfer was prepared; nothing was written, run it again");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn register_native(
     ctx: &Ctx,
     ad: &dyn Adapter,
@@ -564,6 +587,7 @@ fn register_native(
     p: &Prepared,
     w: &adapters::NativeWrite,
     from: &str,
+    effort: Option<&str>,
 ) -> Result<()> {
     let path_s = w.path.to_string_lossy().into_owned();
     let meta = SegmentMeta {
@@ -571,6 +595,8 @@ fn register_native(
         cwd: Some(p.cwd.clone()),
         title: Some(p.title.clone()),
         model: Some(p.model.clone()),
+        // Continue reuses it when this segment is caught up later.
+        effort: effort.map(str::to_string),
         // The written history is skipped by ingest, so the transfer itself is the start.
         started_at: Some(crate::model::now_ms()),
         last_activity_at: Some(crate::model::now_ms()),

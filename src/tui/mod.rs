@@ -45,9 +45,15 @@ pub fn run() -> Result<()> {
         anyhow::bail!("the TUI needs an interactive terminal (try `frag ls`)");
     }
     let ctx = Ctx::open()?;
-    // Restore the terminal on panic, then let the previous hook print the message.
+    // Restore the terminal on panic, then let the previous hook print the message. Only for
+    // the TUI's own thread: a worker's panic shows in its dialog, and restoring the terminal or
+    // printing would break the screen the TUI keeps using.
+    let main = std::thread::current().id();
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() != main {
+            return;
+        }
         leave();
         prev(info);
     }));

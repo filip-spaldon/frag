@@ -1010,15 +1010,28 @@ impl Store {
     /// `include_hidden`: also search sessions hidden by the curation rules.
     /// The best `limit` matches by relevance.
     pub fn search(&self, query: &str, session: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
-        self.search_by(query, session, limit, include_hidden, "rank")
+        self.search_by(query, session, limit, include_hidden, "rank", false)
+    }
+
+    /// `search` for a launched agent (MCP): stored reasoning is never handed out.
+    pub fn search_for_agent(&self, query: &str, session: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
+        self.search_by(query, session, limit, include_hidden, "rank", true)
     }
 
     /// The newest `limit` matches.
     pub fn search_newest(&self, query: &str, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
-        self.search_by(query, None, limit, include_hidden, "i.ts DESC, i.id DESC")
+        self.search_by(query, None, limit, include_hidden, "i.ts DESC, i.id DESC", false)
     }
 
-    fn search_by(&self, query: &str, session: Option<&str>, limit: usize, include_hidden: bool, order: &str) -> Result<Vec<SearchHit>> {
+    fn search_by(
+        &self,
+        query: &str,
+        session: Option<&str>,
+        limit: usize,
+        include_hidden: bool,
+        order: &str,
+        skip_reasoning: bool,
+    ) -> Result<Vec<SearchHit>> {
         let q = fts_query(query);
         if q.is_empty() {
             return Ok(Vec::new());
@@ -1030,10 +1043,11 @@ impl Store {
              JOIN items i ON i.id = items_fts.rowid
              JOIN segments g ON g.id = i.segment_id
              JOIN sessions s ON s.id = g.session_id
-             WHERE items_fts MATCH ?1 AND s.status != 'trashed' AND i.kind != 'injected' {} {}
+             WHERE items_fts MATCH ?1 AND s.status != 'trashed' AND i.kind != 'injected' {} {} {}
              ORDER BY {order} LIMIT {limit}",
             if session.is_some() { "AND g.session_id = ?2" } else { "" },
-            if include_hidden { "" } else { "AND s.hidden IS NULL" }
+            if include_hidden { "" } else { "AND s.hidden IS NULL" },
+            if skip_reasoning { "AND i.kind != 'reasoning'" } else { "" }
         );
         let mut st = self.conn.prepare(&sql)?;
         let map = |r: &rusqlite::Row| {

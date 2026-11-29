@@ -7,7 +7,7 @@ use crate::model::{AgentKind, now_ms};
 use crate::noise;
 use crate::render;
 use crate::store;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rusqlite::params;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -94,6 +94,9 @@ fn ingest_and_attach(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, native: &(S
 }
 
 pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
+    if let Some(id) = spec.resume_native.as_deref().filter(|id| !adapters::valid_native_id(id)) {
+        bail!("not a session id: {id:?}");
+    }
     let ad = adapters::adapter(spec.agent, &ctx.paths);
     let injection = build_injection(ctx, spec.agent)?;
     let new_id = (spec.agent == AgentKind::Claude && spec.resume_native.is_none()).then(|| uuid::Uuid::new_v4().to_string());

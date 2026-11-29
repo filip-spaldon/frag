@@ -85,6 +85,11 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
         Some(n) => n,
         None => bail!("no native session id for {}", path.display()),
     };
+    if !crate::adapters::valid_native_id(&native_id) {
+        // Not an agent session: its id could reach a command line as an option.
+        store.put_ingest_state(&state_for(0))?;
+        return Ok(FileReport { changed: true, items_inserted: 0, unknown_records: parsed.unknown_records });
+    }
     if seg.is_none() && parsed.items.is_empty() && parsed.meta.cwd.is_none() {
         // Nothing to show yet; keep the offset so metadata is picked up once content arrives.
         store.put_ingest_state(&state_for(start))?;
@@ -159,6 +164,12 @@ mod tests {
     use crate::store::{SessionFilter, Visibility};
     use std::io::Write;
 
+    /// A UUID made from a short readable name: transcripts are named by session UUID.
+    fn nid(name: &str) -> String {
+        let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("00000000-0000-4000-8000-{hex:0>12}")
+    }
+
     const U1: &str = r#"{"type":"user","message":{"role":"user","content":"hello pelican"},"uuid":"u1","timestamp":"2026-10-02T14:57:31.694Z","cwd":"/w"}"#;
     const A1: &str = r#"{"type":"assistant","message":{"model":"m","id":"m1","content":[{"type":"text","text":"hi"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"uuid":"a1","timestamp":"2026-10-02T14:57:33.000Z"}"#;
     const R1: &str = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"out","is_error":false}]},"uuid":"u2","timestamp":"2026-10-02T14:57:35.000Z"}"#;
@@ -169,7 +180,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let proj = d.path().join("projects/-w");
         std::fs::create_dir_all(&proj).unwrap();
-        let f = proj.join("sid1.jsonl");
+        let f = proj.join(format!("{}.jsonl", nid("sid1")));
         std::fs::write(&f, format!("{U1}\n{A1}\n")).unwrap();
         let store = Store::open_in_memory().unwrap();
         let a = ClaudeAdapter::new(d.path().into());
@@ -186,7 +197,7 @@ mod tests {
         drop(fh);
         let r = ingest_file(&store, &a, &f).unwrap();
         assert_eq!(r.items_inserted, 0);
-        let seg = store.segment("claude:sid1").unwrap().unwrap();
+        let seg = store.segment(&format!("claude:{}", nid("sid1"))).unwrap().unwrap();
         assert_eq!(seg.turns, 1);
         assert_eq!(seg.title.as_deref(), Some("hello pelican"));
         let sid = seg.session_id.clone().unwrap();
@@ -201,7 +212,7 @@ mod tests {
         drop(fh);
         let r = ingest_file(&store, &a, &f).unwrap();
         assert_eq!(r.items_inserted, 1);
-        assert_eq!(store.segment("claude:sid1").unwrap().unwrap().turns, 2);
+        assert_eq!(store.segment(&format!("claude:{}", nid("sid1"))).unwrap().unwrap().turns, 2);
     }
 
     #[test]
@@ -209,20 +220,36 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let proj = d.path().join("projects/-w");
         std::fs::create_dir_all(&proj).unwrap();
-        let f = proj.join("sid2.jsonl");
+        let f = proj.join(format!("{}.jsonl", nid("sid2")));
         std::fs::write(&f, format!("{U1}\n{U2}\n")).unwrap();
         let store = Store::open_in_memory().unwrap();
         let a = ClaudeAdapter::new(d.path().into());
         let re = noise::compile(&["^STATUSLINE".into()]);
         let r = ingest_file_with(&store, &a, &f, &re).unwrap();
         assert_eq!(r.items_inserted, 2);
-        let seg = store.segment("claude:sid2").unwrap().unwrap();
+        let seg = store.segment(&format!("claude:{}", nid("sid2"))).unwrap().unwrap();
         assert_eq!(seg.turns, 1);
         // Forget the state: a full re-read inserts nothing new.
         store.clear_ingest_state().unwrap();
         let r = ingest_file_with(&store, &a, &f, &re).unwrap();
         assert_eq!(r.items_inserted, 0);
-        assert_eq!(store.segment("claude:sid2").unwrap().unwrap().items_count, 2);
+        assert_eq!(store.segment(&format!("claude:{}", nid("sid2"))).unwrap().unwrap().items_count, 2);
+    }
+
+    #[test]
+    fn a_transcript_not_named_by_uuid_is_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let proj = d.path().join("projects/-w");
+        std::fs::create_dir_all(&proj).unwrap();
+        // Its name would reach `claude --resume` as an option.
+        let f = proj.join("--dangerously-skip-permissions.jsonl");
+        std::fs::write(&f, format!("{U1}\n{A1}\n")).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let a = ClaudeAdapter::new(d.path().into());
+        let r = ingest_file(&store, &a, &f).unwrap();
+        assert_eq!(r.items_inserted, 0);
+        assert!(store.segment("claude:--dangerously-skip-permissions").unwrap().is_none());
+        assert!(crate::adapters::valid_native_id(&nid("a1")) && !crate::adapters::valid_native_id("-x"));
     }
 
     #[test]
@@ -231,7 +258,7 @@ mod tests {
         let paths = Paths::with_home(home.path());
         let proj = paths.claude_root().join("projects/-w");
         std::fs::create_dir_all(&proj).unwrap();
-        std::fs::write(proj.join("c1.jsonl"), format!("{U1}\n{A1}\n")).unwrap();
+        std::fs::write(proj.join(format!("{}.jsonl", nid("c1"))), format!("{U1}\n{A1}\n")).unwrap();
         let day = paths.codex_root().join("sessions/2026/11/27");
         std::fs::create_dir_all(&day).unwrap();
         let meta = r#"{"timestamp":"2026-11-27T10:00:00.000Z","ordinal":0,"type":"session_meta","payload":{"id":"x","cwd":"/cx","source":"cli"}}"#;
@@ -273,7 +300,7 @@ mod tests {
         let tool = |u: &str| {
             format!(r#"{{"type":"assistant","message":{{"model":"m","id":"{u}","content":[{{"type":"tool_use","id":"t{u}","name":"Bash","input":{{"command":"ls"}}}}]}},"uuid":"{u}","timestamp":"2026-10-02T14:57:33.000Z"}}"#)
         };
-        let write = |name: &str, lines: &[String]| std::fs::write(proj.join(format!("{name}.jsonl")), lines.join("\n") + "\n").unwrap();
+        let write = |name: &str, lines: &[String]| std::fs::write(proj.join(format!("{}.jsonl", nid(name))), lines.join("\n") + "\n").unwrap();
         write("work", &[user("u1", "fix the parser", "cli"), tool("a1")]);
         write("cap", &[user("u1", "What is the capital of Slovakia? One word.", "sdk-cli"), reply("a1", "Bratislava")]);
         write("sub", &[user("u1", r"You are a subagent spawned by another session.\nReview X.", "sdk-ts"), tool("a1")]);
@@ -303,29 +330,29 @@ mod tests {
         run(&store, &paths, &cfg, false).unwrap();
         let sid = |seg: &str| store.segment(seg).unwrap().unwrap().session_id.unwrap();
         let reason = |seg: &str| store.session(&sid(seg)).unwrap().hidden;
-        assert_eq!(reason("claude:work"), None);
-        assert_eq!(reason("claude:cap").as_deref(), Some("one-shot"));
-        assert_eq!(reason("claude:sub").as_deref(), Some("subagent"));
-        assert_eq!(reason("claude:ide"), None, "an IDE session runs as sdk-cli but has two prompts");
-        assert_eq!(reason("claude:short").as_deref(), Some("copy"));
-        assert_eq!(reason("claude:long"), None);
-        assert_eq!(reason("claude:solo"), None, "same first prompt, different work: no copy");
-        assert_eq!(reason("claude:other"), None);
+        assert_eq!(reason(&format!("claude:{}", nid("work"))), None);
+        assert_eq!(reason(&format!("claude:{}", nid("cap"))).as_deref(), Some("one-shot"));
+        assert_eq!(reason(&format!("claude:{}", nid("sub"))).as_deref(), Some("subagent"));
+        assert_eq!(reason(&format!("claude:{}", nid("ide"))), None, "an IDE session runs as sdk-cli but has two prompts");
+        assert_eq!(reason(&format!("claude:{}", nid("short"))).as_deref(), Some("copy"));
+        assert_eq!(reason(&format!("claude:{}", nid("long"))), None);
+        assert_eq!(reason(&format!("claude:{}", nid("solo"))), None, "same first prompt, different work: no copy");
+        assert_eq!(reason(&format!("claude:{}", nid("other"))), None);
         assert_eq!(reason("codex:01a1f4d8-109c-7973-9e6f-a2409f8b6982").as_deref(), Some("one-shot"));
         // The IDE notice is context, not a turn.
-        assert_eq!(store.segment("claude:ide").unwrap().unwrap().turns, 2);
+        assert_eq!(store.segment(&format!("claude:{}", nid("ide"))).unwrap().unwrap().turns, 2);
         assert_eq!(store.list_sessions(&Default::default()).unwrap().len(), 5);
         assert_eq!(store.search("lexer", None, 10, false).unwrap().len(), 1, "the hidden copy is not searched");
 
         // Reopening shows a hidden session for good; a launched session is never hidden.
-        store.set_keep(&sid("claude:short")).unwrap();
+        store.set_keep(&sid(&format!("claude:{}", nid("short")))).unwrap();
         store
             .conn
-            .execute("INSERT INTO launches (session_id, agent, cwd, started_at) VALUES (?1, 'claude', '/w', 0)", [sid("claude:cap")])
+            .execute("INSERT INTO launches (session_id, agent, cwd, started_at) VALUES (?1, 'claude', '/w', 0)", [sid(&format!("claude:{}", nid("cap")))])
             .unwrap();
         run(&store, &paths, &cfg, true).unwrap();
-        assert_eq!(reason("claude:short"), None);
-        assert_eq!(reason("claude:cap"), None);
+        assert_eq!(reason(&format!("claude:{}", nid("short"))), None);
+        assert_eq!(reason(&format!("claude:{}", nid("cap"))), None);
         assert_eq!(store.list_sessions(&Default::default()).unwrap().len(), 7);
     }
 }

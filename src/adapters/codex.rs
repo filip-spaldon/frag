@@ -524,7 +524,7 @@ impl Adapter for CodexAdapter {
         if open {
             emit(doc.messages.len() as i64 + 1, "event_msg", serde_json::json!({"type": "task_complete", "turn_id": format!("frag-import-turn-{turn}")}));
         }
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let mut f = super::create_private(&path)?;
         f.write_all(buf.as_bytes())?;
         Ok(NativeWrite { native_id: id, path, bytes: buf.len() as u64 })
     }
@@ -554,6 +554,11 @@ mod tests {
             messages: vec![(Role::User, "header".into()), (Role::Assistant, "ok".into()), (Role::User, "q?".into()), (Role::Assistant, "a!".into())],
         };
         let w = a.write_native(&doc).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Only the owner may read a copied conversation.
+            assert_eq!(std::fs::metadata(&w.path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let name = w.path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with("rollout-") && name.ends_with(&format!("{}.jsonl", w.native_id)));
         assert_eq!(w.bytes, std::fs::metadata(&w.path).unwrap().len());

@@ -225,6 +225,18 @@ pub fn adapter(kind: AgentKind, paths: &Paths) -> Box<dyn Adapter> {
     }
 }
 
+/// A native session id: a hyphenated UUID, as in the agents' transcript names. Anything else
+/// could reach an agent's command line as an option.
+pub fn valid_native_id(id: &str) -> bool {
+    id.len() == 36 && uuid::Uuid::try_parse(id).is_ok()
+}
+
+/// Creates a new native transcript readable only by its owner; fails if the file exists.
+pub fn create_private(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
 /// Reads the complete lines of a file starting at byte offset `from`.
 /// Returns `(line start offset, line text)` pairs and the offset after the last complete line.
 /// A trailing chunk without `\n` is an in-progress write and is not consumed.

@@ -105,6 +105,13 @@ pub fn codex_instructions(paths: &Paths, cfg: &Config) -> String {
             s.push_str(&format!("- {}: {} File: {}\n", k.name, desc, k.skill_md().display()));
         }
     }
+    let agents = crate::settings::subagents_for(paths, cfg, AgentKind::Codex);
+    if !agents.is_empty() {
+        s.push_str("\n\n## Subagents\nSpecialists for delegated work. When one fits, read its file and run it as a separate `codex exec` with that file's instructions and the task, or follow the file yourself.\n");
+        for (name, desc, path) in &agents {
+            s.push_str(&format!("- {name}: {desc} File: {}\n", path.display()));
+        }
+    }
     s
 }
 
@@ -126,7 +133,7 @@ fn sources_mtime(paths: &Paths) -> Option<SystemTime> {
         }
     }
     let mut best = None;
-    for rel in ["AGENTS.md", "config.toml", "overlays", "skills", "agents/claude"] {
+    for rel in ["AGENTS.md", "config.toml", "overlays", "skills", "agents"] {
         walk(&paths.config_dir.join(rel), &mut best, 0);
     }
     best
@@ -186,15 +193,10 @@ pub fn render(paths: &Paths, cfg: &Config) -> Result<Rendered> {
         symlink(&s.dir, &link)?;
         rep.files.push(link);
     }
-    if let Ok(rd) = fs::read_dir(paths.config_dir.join("agents/claude")) {
-        let mut files: Vec<PathBuf> =
-            rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
-        files.sort();
-        for f in files {
-            let link = plugin.join("agents").join(f.file_name().unwrap());
-            symlink(&f, &link)?;
-            rep.files.push(link);
-        }
+    for (_, _, f) in crate::settings::subagents_for(paths, cfg, AgentKind::Claude) {
+        let link = plugin.join("agents").join(f.file_name().unwrap());
+        symlink(&f, &link)?;
+        rep.files.push(link);
     }
 
     let text = codex_instructions(paths, cfg);

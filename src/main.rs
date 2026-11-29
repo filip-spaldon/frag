@@ -12,6 +12,7 @@ mod mcp;
 mod model;
 mod noise;
 mod render;
+mod settings;
 mod store;
 mod summary;
 mod transfer;

@@ -7,6 +7,7 @@ use crate::config::Paths;
 use crate::launch::PLACEHOLDER_TITLE;
 use crate::model::{AgentKind, ItemKind, now_ms};
 use crate::store::{SearchHit, SegmentRow, SessionRow};
+use crate::settings;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -262,6 +263,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 ("tab", "View", 2),
                 (status.0, status.1, 4),
                 ("d", "Delete", 4),
+                (",", "Settings", 4),
                 ("q", "Quit", 0),
             ],
             w,
@@ -831,6 +833,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
     let (title, danger, lines, w, h): (&str, bool, Vec<Line>, u16, u16) = match d {
         Dialog::Transfer(t) => return draw_transfer(f, t, area),
         Dialog::Progress(p) => return draw_progress(f, p, area),
+        Dialog::Settings(st) => return draw_settings(f, st, app, area),
         Dialog::Help => {
             let keys = [
                 ("↑↓  j k", "Move"),
@@ -841,6 +844,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("/", "Search all sessions, live"),
                 ("f", "Filter: all / Claude / Codex / this folder"),
                 ("s  S", "Sort by the next column / reverse the order"),
+                (",", "Settings: instructions, skills, subagents, memory, MCP"),
                 ("tab  A", "Views: Active / Archived / Hidden / Trash"),
                 ("v", "Details (o shows tool outputs)"),
                 ("a  r", "Archive / reopen (r also restores trashed files"),
@@ -968,6 +972,101 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
     let r = centered(area, w, h);
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(lines).block(frame(title, danger)).wrap(Wrap { trim: false }), r);
+}
+
+/// `,`: tabs over the shared layer, the rows of the current one with who gets each, and a
+/// look at the chosen file.
+fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
+    let r = centered(area, 110, area.height.saturating_sub(2));
+    f.render_widget(Clear, r);
+    let block = frame("Settings", false);
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let w = inner.width as usize;
+    let mut tabs: Vec<Span> = Vec::new();
+    for t in settings::Tab::ALL {
+        let on = t == st.tab;
+        tabs.push(Span::styled(format!(" {} ", t.title()), if on { theme::selected().add_modifier(Modifier::BOLD) } else { theme::dim() }));
+        tabs.push(Span::raw(" "));
+    }
+    let mut v: Vec<Line> = vec![Line::from(tabs), Line::raw("")];
+    let scoped = st.entries.iter().any(|e| e.scope.is_some());
+    let name_w = (w / 3).clamp(12, 30);
+    let scope_w = if scoped { 15 } else { 0 };
+    let detail_w = w.saturating_sub(2 + name_w + scope_w + 1);
+    if scoped {
+        v.push(Line::from(vec![Span::styled(format!("  {:<name_w$}{:<8}{:<7} {}", "Name", "Claude", "Codex", "What"), theme::dim())]));
+    }
+    // The keys, the copy question and the preview take the bottom.
+    let preview_h = if inner.height > 22 { 8 } else { 0 };
+    let ask = usize::from(st.copy.is_some());
+    let list_h = (inner.height as usize).saturating_sub(v.len() + 3 + preview_h + ask);
+    let start = st.sel.saturating_sub(list_h.saturating_sub(1));
+    if st.entries.is_empty() {
+        v.push(Line::styled("  nothing here yet", theme::dim()));
+    }
+    for (i, e) in st.entries.iter().enumerate().skip(start).take(list_h.max(1)) {
+        let mut spans = vec![Span::styled(format!("{:<name_w$}", truncate(&e.name, name_w - 1)), if i == st.sel { bold() } else { plain() })];
+        if scoped {
+            match e.scope {
+                Some(sc) => {
+                    for (k, a) in settings::AGENTS.iter().enumerate() {
+                        spans.push(Span::raw("  "));
+                        spans.push(if sc[k] { Span::styled("✓", theme::agent(*a)) } else { Span::styled("·", line()) });
+                        spans.push(Span::raw(if k == 0 { "     " } else { "    " }));
+                    }
+                }
+                None => spans.push(Span::raw(" ".repeat(scope_w))),
+            }
+        }
+        let detail = match &e.note {
+            Some(n) => format!("{} · {n}", e.detail),
+            None => e.detail.clone(),
+        };
+        spans.push(Span::styled(truncate(&detail, detail_w), if e.note.is_some() { theme::warn() } else { theme::dim() }));
+        v.push(row_line(spans, i == st.sel, w));
+    }
+    let used = v.len();
+    v.extend(std::iter::repeat_n(Line::raw(""), (inner.height as usize).saturating_sub(used + 2 + preview_h + ask)));
+    let sel = st.entries.get(st.sel);
+    if preview_h > 0 {
+        v.push(Line::styled("─".repeat(w), line()));
+        let text: Vec<String> = match sel {
+            Some(e) if e.path.as_ref().is_some_and(|p| p.is_file()) => {
+                std::fs::read_to_string(e.path.as_ref().unwrap()).unwrap_or_default().lines().take(preview_h - 1).map(str::to_string).collect()
+            }
+            Some(e) if e.path.is_some() => vec!["(no file yet: enter creates it)".into()],
+            Some(e) => vec![e.detail.clone(), "An agent's own server: frag reads it and never changes it. y copies it into mcp.toml, so every agent gets it.".into()],
+            None => Vec::new(),
+        };
+        for l in text.into_iter().chain(std::iter::repeat(String::new())).take(preview_h - 1) {
+            v.push(Line::styled(truncate(&l.replace('\t', "    "), w), theme::dim()));
+        }
+    }
+    if let Some(e) = sel.filter(|_| st.copy.is_some()) {
+        let agent = match e.kind {
+            settings::Kind::NativeMcp(a, _) => a,
+            _ => AgentKind::Claude,
+        };
+        let secrets = settings::native_mcp(&app.ctx.paths, agent, std::path::Path::new(&app.cwd)).get(&e.name).map(|s| s.secret_keys()).unwrap_or_default();
+        let values = if secrets.is_empty() { String::new() } else { format!(" The values of {} go to mcp.local.toml (this machine, not in git).", secrets.join(", ")) };
+        v.push(Line::styled(truncate(&format!("y again copies {} to ~/.config/frag/mcp.toml for every agent.{values}", e.name), w), theme::warn()));
+    }
+    v.push(Line::raw(""));
+    let mut keys = vec![("←→", "Tab", 1), ("↑↓", "Move", 2)];
+    if sel.is_some_and(|e| e.path.is_some()) {
+        keys.push(("enter", "Edit", 0));
+    }
+    if sel.is_some_and(|e| e.scope.is_some()) {
+        keys.push(("1", "Claude", 0));
+        keys.push(("2", "Codex", 0));
+    }
+    if sel.is_some_and(|e| matches!(e.kind, settings::Kind::NativeMcp(..))) {
+        keys.push(("y", "Copy for every agent", 0));
+    }
+    keys.push(("esc", "Close", 0));
+    v.push(Line::from(fit_hints(&keys, w)));
+    f.render_widget(Paragraph::new(v), inner);
 }
 
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];

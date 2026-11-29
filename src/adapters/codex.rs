@@ -395,6 +395,30 @@ impl Adapter for CodexAdapter {
             opts.push("-c".into());
             opts.push("features.memories=false".into());
         }
+        let table = |m: &std::collections::BTreeMap<String, String>| {
+            format!("{{{}}}", m.iter().map(|(k, v)| format!("{} = {}", toml_string(k), toml_string(v))).collect::<Vec<_>>().join(", "))
+        };
+        for (name, m) in &inj.mcp {
+            let mut set = |key: &str, value: String| {
+                opts.push("-c".into());
+                opts.push(format!("mcp_servers.{name}.{key}={value}"));
+            };
+            if let Some(url) = &m.url {
+                set("url", toml_string(url));
+                if !m.headers.is_empty() {
+                    set("http_headers", table(&m.headers));
+                }
+                if !m.env_headers.is_empty() {
+                    set("env_http_headers", table(&m.env_headers));
+                }
+            } else if let Some(cmd) = &m.command {
+                set("command", toml_string(cmd));
+                set("args", format!("[{}]", m.args.iter().map(|a| toml_string(a)).collect::<Vec<_>>().join(", ")));
+                if !m.env.is_empty() {
+                    set("env", table(&m.env));
+                }
+            }
+        }
         if let Some(bin) = &inj.frag_bin {
             opts.push("-c".into());
             opts.push(format!("mcp_servers.frag.command={}", toml_string(&bin.to_string_lossy())));
@@ -745,6 +769,10 @@ mod tests {
                 instructions_text: Some("say \"hi\"\nline2 \\".into()),
                 memory_dir: Some("/m".into()),
                 frag_bin: Some("/bin/frag".into()),
+                mcp: vec![(
+                    "tool".into(),
+                    crate::settings::McpServer { command: Some("tool-mcp".into()), args: vec!["--x".into()], env: [("K".into(), "v".into())].into(), ..Default::default() },
+                )],
                 ..Default::default()
             },
             initial_prompt: prompt.map(String::from),
@@ -769,6 +797,9 @@ mod tests {
         assert!(v.windows(2).any(|w| w == ["-c", "features.memories=false"]));
         assert!(v.windows(2).any(|w| w == ["-c", r#"mcp_servers.frag.args=["mcp", "--session", "FS"]"#]));
         assert!(v.windows(2).any(|w| w == ["-c", r#"mcp_servers.frag.command="/bin/frag""#]));
+        assert!(v.windows(2).any(|w| w == ["-c", r#"mcp_servers.tool.command="tool-mcp""#]));
+        assert!(v.windows(2).any(|w| w == ["-c", r#"mcp_servers.tool.args=["--x"]"#]));
+        assert!(v.windows(2).any(|w| w == ["-c", r#"mcp_servers.tool.env={"K" = "v"}"#]));
 
         let v = args(&a.launch_command(&req(Some("ID"), false, None), &cfg.agents.codex).unwrap());
         assert_eq!(&v[..4], ["resume", "ID", "-C", "/w"]);

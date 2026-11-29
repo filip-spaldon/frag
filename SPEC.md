@@ -626,6 +626,31 @@ frag doctor [--protected]              # versions, unknown records, arg sizes, p
 - frag never touches `~/.claude/CLAUDE.md` or Claude project memories. If the shared `AGENTS.md`
   should be the only rule source, trimming `CLAUDE.md` is the user's own manual step.
 
+### 16.1 Settings (`,` in the TUI)
+
+Tabs: Instructions (`AGENTS.md`, `overlays/claude.md`, `overlays/codex.md`), Skills, Subagents,
+Memory (every note, `MEMORY.md` first), MCP and Config (`config.toml`, `mcp.toml`). `enter`
+opens the file in `$VISUAL` / `$EDITOR` (default `vi`); afterwards frag reloads the config and
+renders again. `1` / `2` give or take a skill, subagent or shared MCP server from Claude / Codex
+(`[skills.<n>]`, `[subagents.<n>]` in `config.toml`, `[servers.<n>]` in `mcp.toml`; `agents`
+missing = every agent, an empty list = none). Scope edits keep the files' comments.
+
+- **Subagents** are `agents/*.md` and `agents/claude/*.md`. Claude gets them in its plugin;
+  Codex has no subagent files, so its instructions list them like skills (name, description,
+  file) with a note to run one as a separate `codex exec` or follow it directly.
+- **MCP**: the shared servers in `~/.config/frag/mcp.toml` (`command`/`args`/`env` or
+  `url`/`transport`/`headers`/`env_headers`, optional `agents`) are added to every launch:
+  Claude through `--mcp-config`, Codex through `-c mcp_servers.<n>.…` (Codex gets no SSE
+  server). `mcp.local.toml` holds values for this machine only (same `[servers.<n>]` tables,
+  merged in by name; mode 0600, listed in the shared layer's `.gitignore`). An agent's own server
+  of the same name wins, also when it is turned off there, and the row says so. The tab also
+  lists each agent's own servers (Claude: user servers and the folder's servers from
+  `~/.claude.json` and `<cwd>/.mcp.json`, with the turned-off ones marked; Codex: `mcp_servers`
+  in its `config.toml`; plugin servers are not listed). They are read only; `y` twice copies one:
+  what it is goes into `mcp.toml` (git), its env and header values into `mcp.local.toml`. A file
+  that does not parse shows as a row, and a launch fails with that error instead of silently
+  leaving the servers out. The agents' own configs are never written.
+
 ## 17. Initial content (seed)
 
 Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `caveman*` and

@@ -772,3 +772,38 @@ fn narrow_dialogs_keep_their_fields_and_keys() {
     let out = render(&mut f.app, 60, 10);
     assert!(out.contains("Ready") && out.contains("enter") && out.contains("Open in Claude"), "{out}");
 }
+
+#[test]
+fn settings_show_the_shared_layer_and_every_agents_mcp() {
+    let mut f = fx();
+    let home = f.dir.path().to_path_buf();
+    let c = f.app.ctx.paths.config_dir.clone();
+    std::fs::create_dir_all(c.join("skills/tidy")).unwrap();
+    std::fs::write(c.join("skills/tidy/SKILL.md"), "---\nname: tidy\ndescription: Tidies things.\n---\n").unwrap();
+    std::fs::write(home.join(".claude.json"), r#"{"mcpServers":{"web":{"type":"http","url":"http://x/mcp","headers":{"Authorization":"secret"}}}}"#).unwrap();
+    f.app.on_key(ch(','));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Instructions") && out.contains("Skills") && out.contains("MCP") && out.contains("AGENTS.md"), "{out}");
+    // Skills: who gets each; 2 takes it from Codex.
+    f.app.on_key(code(KeyCode::Right));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("tidy") && out.contains("Tidies things.") && out.contains("Claude") && out.contains("Codex"), "{out}");
+    f.app.on_key(ch('2'));
+    assert!(!f.app.ctx.cfg.skill_enabled("tidy", AgentKind::Codex) && f.app.ctx.cfg.skill_enabled("tidy", AgentKind::Claude));
+    // MCP: Claude's own server, copied for every agent after a second y.
+    for _ in 0..3 {
+        f.app.on_key(code(KeyCode::Right));
+    }
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("web") && out.contains("Claude's own · http://x/mcp"), "{out}");
+    f.app.on_key(ch('y'));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("y again copies web") && out.contains("Authorization"), "{out}");
+    f.app.on_key(ch('y'));
+    let shared = crate::settings::shared_mcp(&f.app.ctx.paths).unwrap();
+    assert_eq!(shared["web"].url.as_deref(), Some("http://x/mcp"));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("shared · http://x/mcp") && out.contains("Claude's own server"), "{out}");
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.dialog.is_none());
+}

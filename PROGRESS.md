@@ -117,3 +117,12 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   calls. Checked with the real store: `search restore` went from 19 tool + 12 reasoning hits
   among 50 to 49 agent + 1 user. 105 tests. Transfers made earlier keep their markers (frag
   never edits a written session).
+- 2026-11-29 Settings modal (`,`): tabs for instructions, skills, subagents, memory, MCP and
+  config; enter edits in $EDITOR, 1/2 scope per agent (toml_edit keeps comments), y y copies an
+  agent's own MCP server into the shared `mcp.toml`. Shared MCP servers are injected per launch
+  for both agents (own server of the same name wins); subagents reach Codex as a catalog in its
+  instructions. Copying keeps env and header values out of git (`mcp.local.toml`, 0600,
+  `.gitignore`). SSE survives the copy, and an agent's own server wins even when turned off.
+  Claude's project `.mcp.json` counts. A broken `mcp.toml` shows as a row and fails a launch.
+  Checked in tmux on the real config (read only). An accidental `cargo fmt` of the whole crate
+  was undone: the features were applied again on the unformatted files. 109 tests.

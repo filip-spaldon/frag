@@ -25,6 +25,8 @@ pub struct Injection {
     pub memory_dir: Option<PathBuf>,
     /// frag executable used as the MCP server: `<frag_bin> mcp --session <id>`.
     pub frag_bin: Option<PathBuf>,
+    /// Shared MCP servers for this agent (`mcp.toml`), already filtered.
+    pub mcp: Vec<(String, crate::settings::McpServer)>,
 }
 
 #[derive(Clone, Debug)]

@@ -10,6 +10,7 @@ use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, Vi
 use crate::summary::Cancelled;
 use crate::transfer_run::{self, Event as JobEvent, Preview, Ready, Step, TransferSpec};
 use crate::trash;
+use crate::settings::{self, Tab};
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
@@ -182,6 +183,33 @@ pub enum Pending {
     ResumeWith { sid: String, model: String, effort: String },
     /// Writes a prepared transfer into the target agent and opens it.
     Launch(Box<Ready>),
+    /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
+    Edit { path: PathBuf, tab: Tab, sel: usize },
+}
+
+// ---------- settings ----------
+
+/// `,`: the shared layer and every agent's MCP servers.
+pub struct SettingsForm {
+    pub tab: Tab,
+    pub sel: usize,
+    pub entries: Vec<settings::Entry>,
+    /// A native MCP server waiting for a second `y` to be copied.
+    pub copy: Option<usize>,
+}
+
+impl SettingsForm {
+    pub fn new(ctx: &Ctx, cwd: &str, tab: Tab, sel: usize) -> Self {
+        let mut f = SettingsForm { tab, sel, entries: Vec::new(), copy: None };
+        f.reload(ctx, cwd);
+        f
+    }
+
+    fn reload(&mut self, ctx: &Ctx, cwd: &str) {
+        self.entries = settings::entries(&ctx.paths, &ctx.cfg, self.tab, Path::new(cwd));
+        self.sel = self.sel.min(self.entries.len().saturating_sub(1));
+        self.copy = None;
+    }
 }
 
 // ---------- forms ----------
@@ -666,6 +694,7 @@ impl Drop for ProgressForm {
 }
 
 pub enum Dialog {
+    Settings(SettingsForm),
     Progress(Box<ProgressForm>),
     Continue(ContinueForm),
     New(NewForm),
@@ -1045,6 +1074,9 @@ impl App {
 
     /// Runs a launch in the real terminal (the caller has suspended the TUI), then refreshes.
     pub fn execute(&mut self, p: Pending) {
+        if let Pending::Edit { path, tab, sel } = p {
+            return self.edit(&path, tab, sel);
+        }
         let res = self.run_pending(&p);
         match res {
             Ok(out) if out.success => self.info("back from the agent"),
@@ -1101,6 +1133,7 @@ impl App {
                 cli::finish_quiet(ctx, sid, launch::launch(ctx, &spec))
             }
             Pending::Launch(r) => cli::finish_quiet(ctx, &r.sid, transfer_run::launch_prepared(ctx, r, None)),
+            Pending::Edit { .. } => unreachable!("handled by execute"),
         }
     }
 
@@ -1131,6 +1164,7 @@ impl App {
         match k.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.dialog = Some(Dialog::Help),
+            KeyCode::Char(',') => self.dialog = Some(Dialog::Settings(SettingsForm::new(&self.ctx, &self.cwd, Tab::Instructions, 0))),
             KeyCode::Down | KeyCode::Char('j') => self.sel = (self.sel + 1).min(n.saturating_sub(1)),
             KeyCode::Up | KeyCode::Char('k') => self.sel = self.sel.saturating_sub(1),
             KeyCode::PageDown => self.sel = (self.sel + 10).min(n.saturating_sub(1)),
@@ -1419,11 +1453,12 @@ impl App {
     fn dialog_key(&mut self, k: KeyEvent) {
         let mut d = match self.dialog.take() {
             Some(Dialog::Progress(f)) => return self.progress_key(f, k),
+            Some(Dialog::Settings(f)) => return self.settings_key(f, k),
             Some(d) => d,
             None => return,
         };
         let out = match &mut d {
-            Dialog::Progress(_) => Outcome::Keep,
+            Dialog::Progress(_) | Dialog::Settings(_) => Outcome::Keep,
             Dialog::Help => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter) {
                     Outcome::Close
@@ -1532,7 +1567,7 @@ impl App {
                 }
                 self.reload();
             }
-            Dialog::Help | Dialog::Progress(_) => {}
+            Dialog::Help | Dialog::Progress(_) | Dialog::Settings(_) => {}
         }
     }
 
@@ -1581,6 +1616,102 @@ impl App {
         let mut f = ProgressForm { title, from, target, setup, steps, warnings: Vec::new(), phase: RunPhase::Running, t0: Instant::now(), rx, cancel, back };
         f.poll();
         self.dialog = Some(Dialog::Progress(Box::new(f)));
+    }
+
+    fn settings_key(&mut self, mut f: SettingsForm, k: KeyEvent) {
+        let n = f.entries.len();
+        let tab_at = |d: isize| {
+            let i = Tab::ALL.iter().position(|t| *t == f.tab).unwrap_or(0) as isize;
+            Tab::ALL[(i + d).rem_euclid(Tab::ALL.len() as isize) as usize]
+        };
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char(',') => return,
+            KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => {
+                f.tab = tab_at(1);
+                f.sel = 0;
+                f.reload(&self.ctx, &self.cwd);
+            }
+            KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') => {
+                f.tab = tab_at(-1);
+                f.sel = 0;
+                f.reload(&self.ctx, &self.cwd);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                f.sel = (f.sel + 1).min(n.saturating_sub(1));
+                f.copy = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                f.sel = f.sel.saturating_sub(1);
+                f.copy = None;
+            }
+            KeyCode::Enter | KeyCode::Char('e') => match f.entries.get(f.sel) {
+                Some(e) if e.path.is_some() => {
+                    self.pending = Some(Pending::Edit { path: e.path.clone().unwrap(), tab: f.tab, sel: f.sel });
+                    return;
+                }
+                Some(_) => self.error("an agent's own server: frag does not change it; y copies it for every agent"),
+                None => {}
+            },
+            KeyCode::Char(c @ ('1' | '2')) => {
+                let agent = if c == '1' { AgentKind::Claude } else { AgentKind::Codex };
+                if let Some(e) = f.entries.get(f.sel).cloned() {
+                    match settings::toggle(&self.ctx.paths, &e, agent).and_then(|_| self.reload_config()) {
+                        Ok(()) => {
+                            f.reload(&self.ctx, &self.cwd);
+                            let on = f.entries.get(f.sel).and_then(|e| e.scope).is_some_and(|s| s[usize::from(c == '2')]);
+                            self.info(format!("{} {} {}", e.name, if on { "on for" } else { "off for" }, agent.name()));
+                        }
+                        Err(err) => self.error(format!("{err:#}")),
+                    }
+                }
+            }
+            KeyCode::Char('y') => match f.entries.get(f.sel).map(|e| e.kind.clone()) {
+                Some(settings::Kind::NativeMcp(agent, name)) if f.copy == Some(f.sel) => {
+                    match settings::copy_native(&self.ctx.paths, agent, &name, Path::new(&self.cwd)) {
+                        Ok(()) => {
+                            f.reload(&self.ctx, &self.cwd);
+                            self.info(format!("{name} is shared now: every agent gets it at launch (mcp.toml; its values in mcp.local.toml)"));
+                        }
+                        Err(err) => self.error(format!("{err:#}")),
+                    }
+                    f.copy = None;
+                }
+                // The first y asks.
+                Some(settings::Kind::NativeMcp(..)) => f.copy = Some(f.sel),
+                _ => self.error("y copies an agent's own MCP server; pick one in the MCP tab"),
+            },
+            _ => {}
+        }
+        self.dialog = Some(Dialog::Settings(f));
+    }
+
+    /// Loads `config.toml` again and regenerates what the agents get.
+    fn reload_config(&mut self) -> Result<()> {
+        self.ctx.cfg = crate::config::Config::load(&self.ctx.paths)?;
+        crate::render::render(&self.ctx.paths, &self.ctx.cfg)?;
+        Ok(())
+    }
+
+    /// Runs the editor on a shared-layer file (a missing MCP file starts from its template).
+    fn edit(&mut self, path: &Path, tab: Tab, sel: usize) {
+        let res = (|| -> Result<bool> {
+            settings::ensure_file(&self.ctx.paths, path)?;
+            let ed = std::env::var("VISUAL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.trim().is_empty()))
+                .unwrap_or_else(|| "vi".into());
+            let mut parts = ed.split_whitespace();
+            let bin = parts.next().unwrap_or("vi");
+            let st = std::process::Command::new(bin).args(parts).arg(path).status().with_context(|| format!("starting {bin}"))?;
+            Ok(st.success())
+        })();
+        match res.and_then(|ok| self.reload_config().map(|_| ok)) {
+            Ok(true) => self.info(format!("saved {}", path.display())),
+            Ok(false) => self.error("the editor exited with an error"),
+            Err(e) => self.error(format!("{e:#}")),
+        }
+        self.dialog = Some(Dialog::Settings(SettingsForm::new(&self.ctx, &self.cwd, tab, sel)));
     }
 
     fn progress_key(&mut self, mut f: Box<ProgressForm>, k: KeyEvent) {

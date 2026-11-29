@@ -425,12 +425,24 @@ impl Adapter for ClaudeAdapter {
         if let Some(d) = &inj.plugin_dir {
             c.arg("--plugin-dir").arg(d);
         }
+        let mut servers = serde_json::Map::new();
+        for (name, m) in &inj.mcp {
+            let v = if let Some(url) = &m.url {
+                let mut h: serde_json::Map<String, serde_json::Value> = m.headers.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
+                for (k, var) in &m.env_headers {
+                    h.insert(k.clone(), format!("${{{var}}}").into());
+                }
+                serde_json::json!({"type": m.transport.as_deref().unwrap_or("http"), "url": url, "headers": h})
+            } else {
+                serde_json::json!({"command": m.command, "args": m.args, "env": m.env})
+            };
+            servers.insert(name.clone(), v);
+        }
         if let Some(bin) = &inj.frag_bin {
-            let mcp = serde_json::json!({"mcpServers": {"frag": {
-                "command": bin.to_string_lossy(),
-                "args": ["mcp", "--session", req.frag_session],
-            }}});
-            c.arg("--mcp-config").arg(mcp.to_string());
+            servers.insert("frag".into(), serde_json::json!({"command": bin.to_string_lossy(), "args": ["mcp", "--session", req.frag_session]}));
+        }
+        if !servers.is_empty() {
+            c.arg("--mcp-config").arg(serde_json::json!({ "mcpServers": servers }).to_string());
         }
         if let Some(m) = &inj.memory_dir {
             c.arg("--settings").arg(serde_json::json!({"autoMemoryDirectory": m.to_string_lossy()}).to_string());
@@ -628,6 +640,10 @@ mod tests {
                 memory_dir: Some("/m".into()),
                 frag_bin: Some("/bin/frag".into()),
                 instructions_text: None,
+                mcp: vec![(
+                    "web".into(),
+                    crate::settings::McpServer { url: Some("http://x/mcp".into()), env_headers: [("A".into(), "TOK".into())].into(), ..Default::default() },
+                )],
             },
             initial_prompt: prompt.map(String::from),
             print,
@@ -652,6 +668,8 @@ mod tests {
         let mcp = &v[v.iter().position(|x| x == "--mcp-config").unwrap() + 1];
         let j: Value = serde_json::from_str(mcp).unwrap();
         assert_eq!(j["mcpServers"]["frag"]["args"], serde_json::json!(["mcp", "--session", "FS"]));
+        // A shared server rides along; a header from an env var stays a reference.
+        assert_eq!(j["mcpServers"]["web"], serde_json::json!({"type": "http", "url": "http://x/mcp", "headers": {"A": "${TOK}"}}));
         assert!(v.contains(&r#"{"autoMemoryDirectory":"/m"}"#.to_string()));
         assert_eq!(c.get_current_dir(), Some(Path::new("/w")));
         assert!(c.get_envs().any(|(k, v)| k == "FRAG_SESSION_ID" && v == Some(std::ffi::OsStr::new("FS"))));

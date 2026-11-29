@@ -100,6 +100,8 @@ pub struct Config {
     pub transfer: TransferCfg,
     pub agents: AgentsCfg,
     pub skills: BTreeMap<String, SkillCfg>,
+    /// Scope of the shared subagents (`agents/*.md`), by file stem.
+    pub subagents: BTreeMap<String, SkillCfg>,
     pub trash: TrashCfg,
     pub noise: NoiseCfg,
 }
@@ -143,8 +145,8 @@ pub struct AgentsCfg {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct SkillCfg {
-    /// Agents the skill is offered to; empty = all agents.
-    pub agents: Vec<String>,
+    /// Agents it is offered to; missing = all agents, empty = none.
+    pub agents: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -221,6 +223,7 @@ impl Default for Config {
             transfer: TransferCfg::default(),
             agents: AgentsCfg::default(),
             skills: BTreeMap::new(),
+            subagents: BTreeMap::new(),
             trash: TrashCfg::default(),
             noise: NoiseCfg::default(),
         }
@@ -253,10 +256,19 @@ impl Config {
 
     /// Whether a shared skill is offered to an agent.
     pub fn skill_enabled(&self, skill: &str, kind: AgentKind) -> bool {
-        match self.skills.get(skill) {
-            Some(s) if !s.agents.is_empty() => s.agents.iter().any(|a| a == kind.as_str()),
-            _ => true,
-        }
+        scoped(self.skills.get(skill), kind)
+    }
+
+    /// Whether a shared subagent is offered to an agent.
+    pub fn subagent_enabled(&self, name: &str, kind: AgentKind) -> bool {
+        scoped(self.subagents.get(name), kind)
+    }
+}
+
+fn scoped(s: Option<&SkillCfg>, kind: AgentKind) -> bool {
+    match s.and_then(|s| s.agents.as_ref()) {
+        Some(list) => list.iter().any(|a| a == kind.as_str()),
+        None => true,
     }
 }
 

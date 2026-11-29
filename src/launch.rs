@@ -9,7 +9,7 @@ use crate::render;
 use crate::store;
 use anyhow::{Context, Result, bail};
 use rusqlite::params;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -39,10 +39,11 @@ pub struct LaunchOutcome {
     pub success: bool,
 }
 
-pub fn build_injection(ctx: &Ctx, agent: AgentKind) -> Result<Injection> {
+pub fn build_injection(ctx: &Ctx, agent: AgentKind, cwd: &Path) -> Result<Injection> {
     render::render_if_stale(&ctx.paths, &ctx.cfg)?;
     let g = &ctx.paths.generated;
     let mut inj = Injection {
+        mcp: crate::settings::launch_mcp(&ctx.paths, agent, cwd)?,
         memory_dir: Some(ctx.paths.memory_dir()),
         frag_bin: Some(std::env::current_exe().context("locating the frag executable")?),
         ..Default::default()
@@ -98,7 +99,7 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
         bail!("not a session id: {id:?}");
     }
     let ad = adapters::adapter(spec.agent, &ctx.paths);
-    let injection = build_injection(ctx, spec.agent)?;
+    let injection = build_injection(ctx, spec.agent, &spec.cwd)?;
     let new_id = (spec.agent == AgentKind::Claude && spec.resume_native.is_none()).then(|| uuid::Uuid::new_v4().to_string());
     let req = LaunchRequest {
         cwd: spec.cwd.clone(),

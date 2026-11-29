@@ -1,0 +1,583 @@
+//! `frag setup` (SPEC §16.2): which agents frag runs and what it copies from the user's own agents
+//! into the shared layer and frag's agent homes. It only copies: the user's `~/.claude` and
+//! `~/.codex` stay as they are, and frag-launched agents never read them afterwards.
+
+use crate::cli::Ctx;
+use crate::config::Paths;
+use crate::model::AgentKind;
+use crate::settings::{self, AGENTS};
+use crate::{adapters, env};
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{BufRead, IsTerminal, Write};
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Item {
+    Instructions,
+    Skills,
+    Subagents,
+    Memory,
+    Mcp,
+    Settings,
+    Sessions,
+}
+
+impl Item {
+    pub const ALL: [Item; 7] = [Item::Instructions, Item::Skills, Item::Subagents, Item::Memory, Item::Mcp, Item::Settings, Item::Sessions];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Item::Instructions => "instructions",
+            Item::Skills => "skills",
+            Item::Subagents => "subagents",
+            Item::Memory => "memory",
+            Item::Mcp => "mcp",
+            Item::Settings => "settings",
+            Item::Sessions => "sessions",
+        }
+    }
+
+    fn about(self) -> &'static str {
+        match self {
+            Item::Instructions => "instructions (CLAUDE.md / AGENTS.md)",
+            Item::Skills => "skills (your own, plugins', claude.ai's)",
+            Item::Subagents => "subagents",
+            Item::Memory => "memory",
+            Item::Mcp => "MCP servers",
+            Item::Settings => "settings (permissions, status line, model, features)",
+            Item::Sessions => "sessions (copies; resumable in frag)",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Item> {
+        Item::ALL.into_iter().find(|i| i.name() == s).with_context(|| format!("unknown item '{s}' (use {})", Item::ALL.map(Item::name).join(", ")))
+    }
+}
+
+pub struct Plan {
+    pub agents: Vec<AgentKind>,
+    pub items: Vec<Item>,
+}
+
+/// `frag setup` with flags (`--agents`, `--copy`), or asking in the terminal.
+pub fn cmd(agents: Option<String>, copy: Option<String>, yes: bool) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let interactive = std::io::stdin().is_terminal() && !yes;
+    let agents = match agents {
+        Some(a) => a.split(',').map(|x| AgentKind::parse(x.trim()).with_context(|| format!("unknown agent '{x}'"))).collect::<Result<Vec<_>>>()?,
+        None if interactive => ask_agents()?,
+        None => AGENTS.to_vec(),
+    };
+    let items = match copy.as_deref() {
+        Some("all") => Item::ALL.to_vec(),
+        Some("none") => Vec::new(),
+        Some(list) => list.split(',').map(|x| Item::parse(x.trim())).collect::<Result<Vec<_>>>()?,
+        None if interactive => ask_items()?,
+        None => Item::ALL.to_vec(),
+    };
+    run(&ctx, &Plan { agents: agents.clone(), items }, &mut |l| println!("{l}"))?;
+    if interactive {
+        for a in agents {
+            if ask(&format!("Log in to frag's {} now?", a.name()), true)? {
+                login(&ctx.paths, a)?;
+            }
+        }
+    } else {
+        println!("Log in once per agent: frag login claude / frag login codex");
+    }
+    Ok(())
+}
+
+/// The wizard on first start of the TUI.
+pub fn interactive() -> Result<()> {
+    println!("frag setup");
+    println!("frag runs your agents in homes of its own (~/.local/share/frag/env): your own setup is never read or changed there.");
+    cmd(None, None, false)
+}
+
+fn ask(q: &str, default: bool) -> Result<bool> {
+    print!("{q} [{}] ", if default { "Y/n" } else { "y/N" });
+    std::io::stdout().flush()?;
+    let mut s = String::new();
+    std::io::stdin().lock().read_line(&mut s)?;
+    Ok(match s.trim().to_lowercase().as_str() {
+        "" => default,
+        x => x.starts_with('y') || x.starts_with('a'),
+    })
+}
+
+fn ask_agents() -> Result<Vec<AgentKind>> {
+    println!("Which agents should frag run?");
+    let mut out = Vec::new();
+    for a in AGENTS {
+        if ask(&format!("  {}", a.name()), true)? {
+            out.push(a);
+        }
+    }
+    if out.is_empty() {
+        bail!("no agent chosen; nothing was changed");
+    }
+    Ok(out)
+}
+
+fn ask_items() -> Result<Vec<Item>> {
+    println!("What should frag copy from them? (copies; your agents stay as they are; nothing copied = start empty)");
+    let mut out = Vec::new();
+    for i in Item::ALL {
+        if ask(&format!("  {}", i.about()), true)? {
+            out.push(i);
+        }
+    }
+    Ok(out)
+}
+
+/// Logs in to frag's home of an agent (its own login: the user's stays as it is).
+pub fn login(paths: &Paths, agent: AgentKind) -> Result<()> {
+    paths.ensure()?;
+    let (bin, args, var, home): (&str, &[&str], &str, PathBuf) = match agent {
+        AgentKind::Claude => ("claude", &["auth", "login"], "CLAUDE_CONFIG_DIR", paths.claude_root()),
+        AgentKind::Codex => ("codex", &["login"], "CODEX_HOME", paths.codex_root()),
+    };
+    let st = Command::new(bin).args(args).env(var, &home).status().with_context(|| format!("starting {bin}"))?;
+    if !st.success() {
+        bail!("{bin} login failed");
+    }
+    Ok(())
+}
+
+pub fn run(ctx: &Ctx, plan: &Plan, say: &mut dyn FnMut(String)) -> Result<()> {
+    let paths = &ctx.paths;
+    paths.ensure()?;
+    fs::create_dir_all(&paths.config_dir)?;
+    write_agents(paths, &plan.agents)?;
+    let has = |a: AgentKind| plan.agents.contains(&a);
+    for item in &plan.items {
+        let n = match item {
+            Item::Instructions => copy_instructions(paths, &has)?,
+            Item::Skills => copy_skills(paths, &has)?,
+            Item::Subagents => copy_subagents(paths, &has)?,
+            Item::Memory => copy_memory(paths, &has)?,
+            Item::Mcp => copy_mcp(paths, &plan.agents)?,
+            Item::Settings => copy_settings(paths, &has)?,
+            Item::Sessions => copy_sessions(ctx, &plan.agents)?,
+        };
+        say(format!("{}: {n}", item.name()));
+    }
+    let cfg = crate::config::Config::load(paths)?;
+    crate::render::render(paths, &cfg)?;
+    if plan.items.contains(&Item::Sessions) {
+        crate::ingest::run(&ctx.store, paths, &cfg, false)?;
+    }
+    Ok(())
+}
+
+fn write_agents(paths: &Paths, agents: &[AgentKind]) -> Result<()> {
+    let f = paths.config_dir.join("config.toml");
+    let mut doc: toml_edit::DocumentMut = fs::read_to_string(&f).unwrap_or_default().parse().with_context(|| format!("parsing {}", f.display()))?;
+    let list: toml_edit::Array = agents.iter().map(|a| a.as_str()).collect();
+    let t = doc.entry("frag").or_insert(toml_edit::table());
+    let t = t.as_table_like_mut().with_context(|| format!("{}: `frag` is not a table", f.display()))?;
+    t.insert("agents", toml_edit::value(list));
+    fs::write(&f, doc.to_string())?;
+    Ok(())
+}
+
+fn copy_instructions(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
+    let dst = paths.config_dir.join("AGENTS.md");
+    if dst.exists() {
+        return Ok("kept the shared AGENTS.md".into());
+    }
+    let from = [(AgentKind::Claude, paths.original_claude_root().join("CLAUDE.md")), (AgentKind::Codex, paths.original_codex_root().join("AGENTS.md"))]
+        .into_iter()
+        .find(|(a, p)| has(*a) && p.is_file());
+    match from {
+        Some((_, p)) => {
+            fs::copy(&p, &dst)?;
+            Ok(format!("AGENTS.md from {}", p.display()))
+        }
+        None => Ok("none found".into()),
+    }
+}
+
+/// Enabled Claude plugins: their install folders.
+fn claude_plugins(paths: &Paths) -> Vec<PathBuf> {
+    let root = paths.original_claude_root();
+    let json = |p: PathBuf| fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+    let settings = json(root.join("settings.json"));
+    let on: BTreeSet<String> = settings
+        .get("enabledPlugins")
+        .and_then(Value::as_object)
+        .map(|o| o.iter().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default();
+    let installed = json(root.join("plugins/installed_plugins.json"));
+    let mut out = Vec::new();
+    for (name, entries) in installed.get("plugins").and_then(Value::as_object).into_iter().flatten() {
+        if !on.contains(name) {
+            continue;
+        }
+        let list = entries.as_array().cloned().unwrap_or_else(|| vec![entries.clone()]);
+        if let Some(p) = list.iter().filter_map(|e| e.get("installPath").and_then(Value::as_str)).next_back() {
+            out.push(PathBuf::from(p));
+        }
+    }
+    out
+}
+
+/// Skill folders (holding SKILL.md) directly under `dir`.
+fn skill_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) && p.join("SKILL.md").is_file()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Copies a folder, following links (`cp -rL`).
+fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    let st = Command::new("cp").arg("-rL").arg(src).arg(dst).status().context("running cp")?;
+    if !st.success() {
+        bail!("copying {} failed", src.display());
+    }
+    Ok(())
+}
+
+fn copy_skills(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
+    let mut sources: Vec<PathBuf> = Vec::new();
+    if has(AgentKind::Claude) {
+        let root = paths.original_claude_root().join("skills");
+        sources.extend(skill_dirs(&root));
+        // Skills synced from claude.ai live one level down.
+        for bucket in fs::read_dir(root.join("synced")).into_iter().flatten().flatten() {
+            sources.extend(skill_dirs(&bucket.path()));
+        }
+        for p in claude_plugins(paths) {
+            sources.extend(skill_dirs(&p.join("skills")));
+        }
+    }
+    if has(AgentKind::Codex) {
+        sources.extend(skill_dirs(&paths.original_codex_root().join("skills")));
+        sources.extend(skill_dirs(&paths.home.join(".agents/skills")));
+    }
+    let dst_root = paths.skills_dir();
+    fs::create_dir_all(&dst_root)?;
+    let (mut copied, mut kept) = (0, 0);
+    for src in sources {
+        let Some(name) = src.file_name() else { continue };
+        let dst = dst_root.join(name);
+        if fs::symlink_metadata(&dst).is_ok() {
+            kept += 1;
+            continue;
+        }
+        // A link to a system skill stays a link, so updates of the system reach it.
+        match fs::read_link(&src) {
+            Ok(t) if t.is_absolute() && !t.starts_with(paths.original_claude_root()) && !t.starts_with(paths.original_codex_root()) => symlink(&t, &dst)?,
+            _ => copy_tree(&src, &dst)?,
+        }
+        copied += 1;
+    }
+    Ok(format!("{copied} copied, {kept} already shared"))
+}
+
+fn copy_subagents(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
+    if !has(AgentKind::Claude) {
+        return Ok("none (only Claude has subagent files)".into());
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    let md = |d: PathBuf| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = fs::read_dir(d).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md") && p.is_file()).collect()).unwrap_or_default();
+        v.sort();
+        v
+    };
+    files.extend(md(paths.original_claude_root().join("agents")));
+    for p in claude_plugins(paths) {
+        files.extend(md(p.join("agents")));
+    }
+    let have: BTreeSet<String> = settings::subagents(paths).into_iter().map(|(n, _)| n).collect();
+    let dst = paths.config_dir.join("agents");
+    fs::create_dir_all(&dst)?;
+    let (mut copied, mut kept) = (0, 0);
+    for f in files {
+        let stem = f.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        if have.contains(&stem) || dst.join(format!("{stem}.md")).exists() {
+            kept += 1;
+            continue;
+        }
+        fs::copy(&f, dst.join(format!("{stem}.md")))?;
+        copied += 1;
+    }
+    Ok(format!("{copied} copied, {kept} already shared"))
+}
+
+fn copy_memory(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
+    let mem = paths.memory_dir();
+    if mem.join("MEMORY.md").exists() {
+        return Ok("kept the shared memory".into());
+    }
+    fs::create_dir_all(&mem)?;
+    let mut index = String::from("# Memory\n\n");
+    let mut n = 0;
+    if has(AgentKind::Claude) {
+        for p in fs::read_dir(paths.original_claude_root().join("projects")).into_iter().flatten().flatten() {
+            let src = p.path().join("memory");
+            if src.is_dir() {
+                let name = p.file_name().to_string_lossy().trim_start_matches('-').to_string();
+                let dst = mem.join("projects").join(&name);
+                fs::create_dir_all(dst.parent().unwrap())?;
+                copy_tree(&src, &dst)?;
+                index.push_str(&format!("- [{name}](projects/{name}/MEMORY.md) — Claude memory of {name}\n"));
+                n += 1;
+            }
+        }
+    }
+    let codex = paths.original_codex_root().join("memories");
+    if has(AgentKind::Codex) && codex.is_dir() {
+        copy_tree(&codex, &mem.join("codex"))?;
+        index.push_str("- [codex](codex/) — Codex memories\n");
+        n += 1;
+    }
+    fs::write(mem.join("MEMORY.md"), index)?;
+    Ok(format!("{n} folder(s) copied"))
+}
+
+fn copy_mcp(paths: &Paths, agents: &[AgentKind]) -> Result<String> {
+    let home = paths.home.clone();
+    let mut shared = settings::shared_mcp(paths)?;
+    let (mut copied, mut kept) = (0, 0);
+    for &a in agents {
+        for name in settings::native_mcp(paths, a, &home).into_keys() {
+            if shared.contains_key(&name) || !settings::valid_name(&name) {
+                kept += 1;
+                continue;
+            }
+            settings::copy_native(paths, a, &name, &home)?;
+            // Only the agents that had it get it.
+            let scope = AGENTS.map(|x| agents.contains(&x) && settings::native_mcp(paths, x, &home).contains_key(&name));
+            if scope != [true, true] {
+                let e = settings::Entry { name: name.clone(), detail: String::new(), path: None, scope: Some(scope.map(|s| !s)), kind: settings::Kind::SharedMcp(name.clone()), note: None };
+                // toggle flips every agent that differs from "all".
+                for (i, x) in AGENTS.iter().enumerate() {
+                    if !scope[i] {
+                        let mut e2 = e.clone();
+                        e2.scope = Some([true, true]);
+                        settings::toggle(paths, &e2, *x)?;
+                    }
+                }
+            }
+            shared = settings::shared_mcp(paths)?;
+            copied += 1;
+        }
+    }
+    Ok(format!("{copied} copied, {kept} already shared or skipped"))
+}
+
+fn copy_settings(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
+    let mut done = Vec::new();
+    let cs = env::claude_settings(paths);
+    let src = paths.original_claude_root().join("settings.json");
+    if has(AgentKind::Claude) && !cs.exists() && src.is_file() {
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&src)?)?;
+        // Plugins are not copied (their skills and subagents are); frag's Claude installs its own.
+        if let Some(o) = v.as_object_mut() {
+            o.remove("enabledPlugins");
+            o.remove("extraKnownMarketplaces");
+        }
+        // Scripts the settings run from ~/.claude (status line, hooks) are copied too, so frag's
+        // Claude does not depend on the original home.
+        relocate_scripts(paths, &mut v)?;
+        fs::create_dir_all(cs.parent().unwrap())?;
+        fs::write(&cs, serde_json::to_string_pretty(&v)? + "\n")?;
+        done.push("claude/settings.json");
+    }
+    // A few onboarding and model-list values, so frag's Claude does not start from zero.
+    let cj = paths.claude_root().join(".claude.json");
+    if has(AgentKind::Claude)
+        && !cj.exists()
+        && let Some(o) = fs::read_to_string(paths.home.join(".claude.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    {
+        let mut seed = serde_json::Map::new();
+        for k in ["hasCompletedOnboarding", "additionalModelOptionsCache", "theme"] {
+            if let Some(v) = o.get(k) {
+                seed.insert(k.into(), v.clone());
+            }
+        }
+        fs::write(&cj, serde_json::to_string_pretty(&Value::Object(seed))?)?;
+    }
+    let cx = env::codex_config(paths);
+    let src = paths.original_codex_root().join("config.toml");
+    if has(AgentKind::Codex) && !cx.exists() && src.is_file() {
+        let mut doc: toml_edit::DocumentMut = fs::read_to_string(&src)?.parse()?;
+        // MCP servers are frag's (mcp.toml).
+        doc.remove("mcp_servers");
+        fs::create_dir_all(cx.parent().unwrap())?;
+        fs::write(&cx, doc.to_string())?;
+        done.push("codex/config.toml");
+    }
+    let mc = paths.codex_root().join("models_cache.json");
+    let src = paths.original_codex_root().join("models_cache.json");
+    if has(AgentKind::Codex) && !mc.exists() && src.is_file() {
+        fs::copy(&src, &mc)?;
+    }
+    Ok(if done.is_empty() { "kept the shared settings".into() } else { done.join(", ") })
+}
+
+/// Copies the scripts that the status line and hooks run from `~/.claude` into
+/// `claude/scripts/` of the shared layer and points the commands there.
+fn relocate_scripts(paths: &Paths, v: &mut Value) -> Result<()> {
+    let orig = paths.original_claude_root();
+    let home = paths.home.to_string_lossy().into_owned();
+    let dst_dir = paths.config_dir.join("claude/scripts");
+    let fix = |cmd: &mut String| -> Result<()> {
+        let mut out = String::new();
+        for (i, word) in cmd.split(' ').enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            let bare = word.trim_matches(|c| c == '\'' || c == '"');
+            let full = bare.strip_prefix("~/").map(|r| format!("{home}/{r}")).unwrap_or_else(|| bare.to_string());
+            let p = PathBuf::from(&full);
+            if p.starts_with(&orig) && p.is_file() {
+                fs::create_dir_all(&dst_dir)?;
+                let dst = dst_dir.join(p.file_name().unwrap_or_default());
+                fs::copy(&p, &dst)?;
+                out.push_str(&word.replace(bare, &dst.to_string_lossy()));
+            } else {
+                out.push_str(word);
+            }
+        }
+        *cmd = out;
+        Ok(())
+    };
+    let mut cmds: Vec<&mut Value> = Vec::new();
+    if let Some(c) = v.pointer_mut("/statusLine/command") {
+        cmds.push(c);
+    }
+    for c in cmds {
+        if let Some(s) = c.as_str() {
+            let mut s = s.to_string();
+            fix(&mut s)?;
+            *c = s.into();
+        }
+    }
+    if let Some(hooks) = v.get_mut("hooks").and_then(Value::as_object_mut) {
+        for list in hooks.values_mut().filter_map(Value::as_array_mut) {
+            for m in list {
+                for h in m.get_mut("hooks").and_then(Value::as_array_mut).into_iter().flatten() {
+                    if let Some(s) = h.get("command").and_then(Value::as_str) {
+                        let mut s = s.to_string();
+                        fix(&mut s)?;
+                        h["command"] = s.into();
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies the transcripts of the user's agents into frag's homes (copy-on-write where the file
+/// system can) and points the index at the copies.
+fn copy_sessions(ctx: &Ctx, agents: &[AgentKind]) -> Result<String> {
+    let paths = &ctx.paths;
+    let (mut copied, mut moved) = (0, 0);
+    for &a in agents {
+        let (from, to) = match a {
+            AgentKind::Claude => (paths.original_claude_root(), paths.claude_root()),
+            AgentKind::Codex => (paths.original_codex_root(), paths.codex_root()),
+        };
+        let ad: Box<dyn adapters::Adapter> = match a {
+            AgentKind::Claude => Box::new(adapters::claude::ClaudeAdapter::new(from.clone())),
+            AgentKind::Codex => Box::new(adapters::codex::CodexAdapter::new(from.clone())),
+        };
+        for src in ad.discover().unwrap_or_default() {
+            let Ok(rel) = src.strip_prefix(&from) else { continue };
+            let dst = to.join(rel);
+            if !dst.exists() {
+                fs::create_dir_all(dst.parent().unwrap())?;
+                cp_reflink(&src, &dst)?;
+                // Claude keeps a session's side files (subagents, tool results) next to it.
+                let side = src.with_extension("");
+                if a == AgentKind::Claude && side.is_dir() && !dst.with_extension("").exists() {
+                    cp_reflink(&side, &dst.with_extension(""))?;
+                }
+                copied += 1;
+            }
+            let md = fs::metadata(&dst)?;
+            let mtime = md.mtime() * 1000 + md.mtime_nsec() / 1_000_000;
+            moved += ctx.store.relocate_transcript(&src.to_string_lossy(), &dst.to_string_lossy(), md.ino() as i64, mtime)?;
+        }
+    }
+    Ok(format!("{copied} copied, {moved} indexed sessions now point to frag's copies"))
+}
+
+fn cp_reflink(src: &Path, dst: &Path) -> Result<()> {
+    let st = Command::new("cp").args(["-a", "--reflink=auto"]).arg(src).arg(dst).status().context("running cp")?;
+    if !st.success() {
+        bail!("copying {} failed", src.display());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::store::Store;
+
+    #[test]
+    fn copies_from_the_users_agents_into_frag() {
+        let d = tempfile::tempdir().unwrap();
+        let h = d.path();
+        let paths = Paths::with_home(h);
+        let ctx = Ctx { paths: paths.clone(), cfg: Config::default(), store: Store::open_in_memory().unwrap() };
+        // The user's own Claude Code and Codex.
+        fs::create_dir_all(h.join(".claude/skills/mine")).unwrap();
+        fs::write(h.join(".claude/skills/mine/SKILL.md"), "---\nname: mine\ndescription: Mine.\n---\n").unwrap();
+        fs::create_dir_all(h.join(".claude/agents")).unwrap();
+        fs::write(h.join(".claude/agents/rev.md"), "---\nname: rev\ndescription: Reviews.\n---\n").unwrap();
+        fs::write(h.join(".claude/CLAUDE.md"), "MY RULES").unwrap();
+        fs::write(h.join(".claude/settings.json"), r#"{"theme":"dark","enabledPlugins":{"x@y":true},"statusLine":{"command":"bash ~/.claude/status.sh"}}"#).unwrap();
+        fs::write(h.join(".claude/status.sh"), "echo hi").unwrap();
+        fs::write(h.join(".claude.json"), r#"{"hasCompletedOnboarding":true,"oauthAccount":{"secret":1},"mcpServers":{"web":{"type":"http","url":"http://x"}}}"#).unwrap();
+        let sid = "00000000-0000-4000-8000-000000000001";
+        fs::create_dir_all(h.join(".claude/projects/-w")).unwrap();
+        fs::write(h.join(format!(".claude/projects/-w/{sid}.jsonl")), "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"},\"uuid\":\"u1\",\"timestamp\":\"2026-10-02T14:57:31.694Z\",\"cwd\":\"/w\"}\n").unwrap();
+        fs::create_dir_all(h.join(".codex/skills/cx")).unwrap();
+        fs::write(h.join(".codex/skills/cx/SKILL.md"), "---\nname: cx\ndescription: C.\n---\n").unwrap();
+        fs::write(h.join(".codex/config.toml"), "model = \"m\"\n[mcp_servers.tool]\ncommand = \"t\"\n").unwrap();
+        // The index knows the original file.
+        crate::ingest::ingest_file(&ctx.store, &adapters::claude::ClaudeAdapter::new(h.join(".claude")), &h.join(format!(".claude/projects/-w/{sid}.jsonl"))).unwrap();
+        let before = fs::read_to_string(h.join(".claude/settings.json")).unwrap();
+        run(&ctx, &Plan { agents: AGENTS.to_vec(), items: Item::ALL.to_vec() }, &mut |_| {}).unwrap();
+        let c = &paths.config_dir;
+        assert_eq!(fs::read_to_string(c.join("AGENTS.md")).unwrap(), "MY RULES");
+        assert!(c.join("skills/mine/SKILL.md").is_file() && c.join("skills/cx/SKILL.md").is_file());
+        assert!(c.join("agents/rev.md").is_file());
+        let s: Value = serde_json::from_str(&fs::read_to_string(env::claude_settings(&paths)).unwrap()).unwrap();
+        assert_eq!(s["theme"], "dark");
+        assert!(s.get("enabledPlugins").is_none());
+        let script = c.join("claude/scripts/status.sh");
+        assert_eq!(s["statusLine"]["command"], format!("bash {}", script.display()));
+        assert!(script.is_file());
+        let cx = fs::read_to_string(env::codex_config(&paths)).unwrap();
+        assert!(cx.contains("model = \"m\"") && !cx.contains("mcp_servers"));
+        let shared = settings::shared_mcp(&paths).unwrap();
+        assert!(shared["web"].enabled_for(AgentKind::Claude) && !shared["web"].enabled_for(AgentKind::Codex));
+        assert!(shared["tool"].enabled_for(AgentKind::Codex) && !shared["tool"].enabled_for(AgentKind::Claude));
+        let seed = fs::read_to_string(paths.claude_root().join(".claude.json")).unwrap();
+        assert!(seed.contains("hasCompletedOnboarding") && !seed.contains("oauthAccount"));
+        // The session is copied, and the index points at the copy.
+        let copy = paths.claude_root().join(format!("projects/-w/{sid}.jsonl"));
+        assert!(copy.is_file());
+        let seg = ctx.store.segment(&format!("claude:{sid}")).unwrap().unwrap();
+        assert_eq!(seg.transcript_path, copy.to_string_lossy());
+        // frag's homes are set up; the user's own files did not change.
+        assert!(paths.claude_root().join("skills/mine").exists() && paths.codex_root().join("skills/cx").exists());
+        assert_eq!(fs::read_to_string(h.join(".claude/settings.json")).unwrap(), before);
+        assert!(Config::load(&paths).unwrap().frag.configured);
+    }
+}

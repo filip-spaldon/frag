@@ -455,6 +455,8 @@ impl Adapter for ClaudeAdapter {
             c.arg("--allowedTools").arg(tools);
         }
         c.env("FRAG_SESSION_ID", &req.frag_session);
+        // frag's own Claude home: the user's ~/.claude stays out of it.
+        c.env("CLAUDE_CONFIG_DIR", &self.root);
         Ok(c)
     }
     fn transcript_path(&self, cwd: &Path, native_id: &str) -> Option<PathBuf> {

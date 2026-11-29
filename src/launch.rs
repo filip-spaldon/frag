@@ -40,23 +40,25 @@ pub struct LaunchOutcome {
 }
 
 pub fn build_injection(ctx: &Ctx, agent: AgentKind, cwd: &Path) -> Result<Injection> {
-    render::render_if_stale(&ctx.paths, &ctx.cfg)?;
+    if !ctx.cfg.agent_enabled(agent) {
+        bail!("{} is not set up in frag (frag setup)", agent.name());
+    }
+    // Every launch: settings, skills and subagents of frag's agent home follow the shared layer
+    // (render_if_stale syncs the homes when it renders).
+    if !render::render_if_stale(&ctx.paths, &ctx.cfg)? {
+        crate::env::sync(&ctx.paths, &ctx.cfg)?;
+    }
     let g = &ctx.paths.generated;
     let mut inj = Injection {
         mcp: crate::settings::launch_mcp(&ctx.paths, agent, cwd)?,
-        memory_dir: Some(ctx.paths.memory_dir()),
+        memory_dir: None,
         frag_bin: Some(std::env::current_exe().context("locating the frag executable")?),
         ..Default::default()
     };
-    match agent {
-        AgentKind::Claude => {
-            inj.instructions_file = Some(g.join("claude/instructions.md"));
-            inj.plugin_dir = Some(g.join("claude/plugin"));
-        }
-        AgentKind::Codex => {
-            let f = g.join("codex/developer_instructions.md");
-            inj.instructions_text = Some(std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?);
-        }
+    // Claude: instructions per launch; memory, skills and subagents come from its home. Codex
+    // reads everything from its home (AGENTS.md, config.toml, skills).
+    if agent == AgentKind::Claude {
+        inj.instructions_file = Some(g.join("claude/instructions.md"));
     }
     Ok(inj)
 }

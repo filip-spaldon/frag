@@ -171,7 +171,7 @@ pub fn run(protected_only: bool) -> Result<()> {
     println!("ingest: {files} transcripts, {unknown} unknown records");
 
     println!("generated ({}):", ctx.paths.generated.display());
-    for rel in ["claude/instructions.md", "claude/plugin/.claude-plugin/plugin.json", "codex/developer_instructions.md"] {
+    for rel in ["claude/instructions.md", "codex/developer_instructions.md"] {
         match fs::metadata(ctx.paths.generated.join(rel)) {
             Ok(m) => println!("  {rel}: {} bytes", m.len()),
             Err(_) => println!("  {rel}: missing (run `frag render`)"),

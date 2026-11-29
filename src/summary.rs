@@ -205,6 +205,7 @@ fn run_command(
     cmd: &[String],
     prompt: &str,
     dir: &Path,
+    envs: &[(&str, std::path::PathBuf)],
     timeout: Duration,
     cancel: &AtomicBool,
     on: &mut dyn FnMut(Option<usize>, Duration),
@@ -213,6 +214,9 @@ fn run_command(
     let (bin, rest) = cmd.split_first().context("empty summary command")?;
     let mut c = Command::new(bin);
     c.args(rest);
+    for (k, v) in envs {
+        c.env(k, v);
+    }
     let base = Path::new(bin).file_name().and_then(|s| s.to_str()).unwrap_or("");
     c.args(lockdown(base, rest));
     let mut stream =
@@ -353,7 +357,14 @@ pub fn summarize(dialog: &str, paths: &Paths, cfg: &Config, cancel: &AtomicBool,
         }
         let label = label_of(cmd);
         on(Live::Start(label.clone()));
-        match run_command(cmd, &p, &dir, TIMEOUT, cancel, &mut |chars, elapsed| on(Live::Progress { chars, elapsed })) {
+        // The summarizer runs in frag's own agent home, like every frag launch.
+        let base = cmd.first().map(|b| Path::new(b).file_name().and_then(|s| s.to_str()).unwrap_or("").to_string()).unwrap_or_default();
+        let envs: Vec<(&str, std::path::PathBuf)> = match base.as_str() {
+            "claude" => vec![("CLAUDE_CONFIG_DIR", paths.claude_root())],
+            "codex" => vec![("CODEX_HOME", paths.codex_root())],
+            _ => Vec::new(),
+        };
+        match run_command(cmd, &p, &dir, &envs, TIMEOUT, cancel, &mut |chars, elapsed| on(Live::Progress { chars, elapsed })) {
             Ok(text) => return Ok(Some(Summary { text, model: model_of(cmd) })),
             Err(e) if e.is::<Cancelled>() => return Err(e),
             Err(e) => {
@@ -372,7 +383,7 @@ mod tests {
     fn run(cmd: &[&str], timeout: Duration, cancel: &AtomicBool, seen: &mut Vec<Option<usize>>) -> Result<String> {
         let d = tempfile::tempdir().unwrap();
         let cmd: Vec<String> = cmd.iter().map(|s| s.to_string()).collect();
-        run_command(&cmd, "hello", d.path(), timeout, cancel, &mut |chars, _| seen.push(chars))
+        run_command(&cmd, "hello", d.path(), &[], timeout, cancel, &mut |chars, _| seen.push(chars))
     }
 
     #[test]

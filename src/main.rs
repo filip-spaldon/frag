@@ -5,6 +5,7 @@ mod cli;
 mod config;
 mod curation;
 mod doctor;
+mod env;
 mod ingest;
 mod launch;
 mod markers;
@@ -13,6 +14,7 @@ mod model;
 mod noise;
 mod render;
 mod settings;
+mod setup;
 mod store;
 mod summary;
 mod transfer;
@@ -20,7 +22,7 @@ mod transfer_run;
 mod trash;
 mod tui;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -137,6 +139,20 @@ enum Cmd {
     },
     /// Keep the index live (long-running)
     Watch,
+    /// Choose the agents frag runs and copy from your own agents (skills, settings, sessions, ...)
+    Setup {
+        /// Agents, comma-separated: claude,codex
+        #[arg(long)]
+        agents: Option<String>,
+        /// What to copy: all, none, or a list of instructions,skills,subagents,memory,mcp,settings,sessions
+        #[arg(long)]
+        copy: Option<String>,
+        /// Do not ask; defaults for anything not given
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Log in to frag's home of an agent (its own login; yours stays as it is)
+    Login { agent: String },
 }
 
 fn main() -> Result<()> {
@@ -164,6 +180,11 @@ fn main() -> Result<()> {
         Some(Cmd::Render) => cli::render_cmd(),
         Some(Cmd::Doctor { protected }) => doctor::run(protected),
         Some(Cmd::Watch) => cli::watch(),
+        Some(Cmd::Setup { agents, copy, yes }) => setup::cmd(agents, copy, yes),
+        Some(Cmd::Login { agent }) => {
+            let paths = config::Paths::from_env()?;
+            setup::login(&paths, model::AgentKind::parse(&agent).with_context(|| format!("unknown agent '{agent}'"))?)
+        }
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
         None => tui::run(),
         Some(Cmd::Mcp { session }) => mcp::serve(session),

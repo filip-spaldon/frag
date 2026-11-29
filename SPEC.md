@@ -203,6 +203,29 @@ tolerate a partial last line (an agent may be writing it).
 
 ## 9. Per-launch injection
 
+### 9.1 frag's agent homes
+
+frag runs every agent in a home of its own, so a frag-launched agent never reads the user's own
+setup: `CLAUDE_CONFIG_DIR=~/.local/share/frag/env/claude` and
+`CODEX_HOME=~/.local/share/frag/env/codex` (also for the summary commands). The homes hold the
+agents' login (one login per home: `frag login claude`, `frag login codex`), their sessions and
+what frag gives them, synced from the shared layer at every launch:
+
+- Claude: `settings.json` = `claude/settings.json` of the shared layer plus
+  `autoMemoryDirectory`; `skills/` = links to the shared skills given to Claude; `agents/` =
+  copies of its subagents (Claude ignores linked agent files). Instructions come per launch
+  (`--append-system-prompt-file`), MCP servers too (`--mcp-config`: shared and `frag`).
+- Codex: `config.toml` = `codex/config.toml` plus `features.memories = false`; `AGENTS.md` =
+  shared rules, the Codex overlay and the subagent catalog; `skills/` = links to its skills.
+  MCP servers per launch (`-c mcp_servers.…`).
+
+What an agent changes in its copy (a plugin installed in frag's Claude, a folder Codex trusts)
+goes back to the shared file key by key before frag writes the copy again; frag's own keys stay
+frag's. A skill or agent file the agent installed itself in its frag home keeps its place.
+`~/.claude` and `~/.codex` are read only by `frag setup` and the Settings' copy actions.
+
+The table below lists the flags frag still passes per launch.
+
 All injection happens through flags and env vars of the launched process (N3).
 
 | Need | Claude Code | Codex |
@@ -650,6 +673,19 @@ missing = every agent, an empty list = none). Scope edits keep the files' commen
   what it is goes into `mcp.toml` (git), its env and header values into `mcp.local.toml`. A file
   that does not parse shows as a row, and a launch fails with that error instead of silently
   leaving the servers out. The agents' own configs are never written.
+
+### 16.2 Setup (`frag setup`, first start of the TUI)
+
+The wizard asks which agents frag runs (`[frag] agents`) and what to copy from the user's own
+agents: instructions (`CLAUDE.md` or Codex's `AGENTS.md`, when the shared `AGENTS.md` is
+missing), skills (own, enabled plugins', claude.ai's; links to system skills stay links),
+subagents, memory (when the shared memory is empty), MCP servers (for the agents that had
+them), settings (Claude's `settings.json` without plugins, its status line and hook scripts
+copied to `claude/scripts/`; Codex's `config.toml` without MCP servers) and sessions (copied
+copy-on-write into frag's homes; the index points at the copies). Nothing copied means empty
+homes. It only copies: the originals stay as they are, and existing shared files are kept.
+Afterwards each agent needs one login in its frag home. `frag setup --agents claude,codex
+--copy all --yes` runs it without questions.
 
 ## 17. Initial content (seed)
 

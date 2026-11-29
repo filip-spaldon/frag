@@ -126,3 +126,12 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   Claude's project `.mcp.json` counts. A broken `mcp.toml` shows as a row and fails a launch.
   Checked in tmux on the real config (read only). An accidental `cargo fmt` of the whole crate
   was undone: the features were applied again on the unformatted files. 109 tests.
+- 2026-11-29 frag's own agent homes (user request): frag-launched agents run with
+  `CLAUDE_CONFIG_DIR` / `CODEX_HOME` in `~/.local/share/frag/env`, synced from the shared layer
+  at every launch (settings with changes taken back, skills as links, Claude agents as copies,
+  Codex AGENTS.md and config.toml); the Claude plugin and Codex `-c developer_instructions` are
+  gone. `frag setup` (also on first TUI start) chooses agents and copies from the originals;
+  `frag login`. Found on the way: Claude ignores symlinked agent files, so frag's subagents never
+  reached Claude before. Migrated the real setup with `frag setup --copy all --yes` (frag.db
+  backed up to frag.db.bak-2026-11-29): 304 transcripts copied (reflink), 252 indexed sessions
+  point to the copies, 3 point to files deleted earlier. Both homes need one login. 112 tests.

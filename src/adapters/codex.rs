@@ -447,6 +447,8 @@ impl Adapter for CodexAdapter {
             c.arg(p);
         }
         c.env("FRAG_SESSION_ID", &req.frag_session);
+        // frag's own Codex home: the user's ~/.codex stays out of it.
+        c.env("CODEX_HOME", &self.root);
         Ok(c)
     }
     fn identify_new(&self, cwd: &Path, since_ms: i64, claimed: &[String]) -> Result<Option<(String, PathBuf)>> {

@@ -927,6 +927,13 @@ impl Store {
     }
 
     /// Deletes a session and all its segments and items from the store (not native files).
+    /// Points the index at a copy of a transcript (`frag setup`); returns the segments moved.
+    pub fn relocate_transcript(&self, old: &str, new: &str, inode: i64, mtime: i64) -> Result<usize> {
+        let n = self.conn.execute("UPDATE segments SET transcript_path=?2 WHERE transcript_path=?1", rusqlite::params![old, new])?;
+        self.conn.execute("UPDATE OR REPLACE ingest_state SET path=?2, inode=?3, mtime=?4 WHERE path=?1", rusqlite::params![old, new, inode, mtime])?;
+        Ok(n)
+    }
+
     pub fn purge_session(&self, session_id: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(

@@ -362,7 +362,7 @@ pub fn folder_state(home: &Path, raw: &str) -> FolderState {
 impl NewForm {
     pub const FIELDS: usize = 5;
     fn new(ctx: &Ctx, cwd: &str) -> Self {
-        let agent = AgentKind::Claude;
+        let agent = if ctx.cfg.agent_enabled(AgentKind::Claude) { AgentKind::Claude } else { AgentKind::Codex };
         NewForm {
             agent,
             pick: ModelPick::new(ctx, agent),
@@ -1841,7 +1841,7 @@ fn new_key(f: &mut NewForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
         _ => 0,
     };
     match f.field {
-        0 if step != 0 => {
+        0 if step != 0 && ctx.cfg.agent_enabled(f.agent.other()) => {
             let a = f.agent.other();
             f.set_agent(ctx, a);
         }

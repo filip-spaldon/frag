@@ -67,7 +67,7 @@ impl Paths {
 
     /// Creates frag's own directories. The data dir is private (0700).
     pub fn ensure(&self) -> Result<()> {
-        for d in [&self.data_dir, &self.generated, &self.transfers, &self.trash, &self.state_dir] {
+        for d in [&self.data_dir, &self.generated, &self.transfers, &self.trash, &self.state_dir, &self.claude_root(), &self.codex_root()] {
             fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
         }
         fs::set_permissions(&self.data_dir, fs::Permissions::from_mode(0o700))?;
@@ -82,13 +82,26 @@ impl Paths {
         self.config_dir.join("skills")
     }
 
+    /// frag's own Claude Code home (`CLAUDE_CONFIG_DIR` of launched agents): its settings,
+    /// login and sessions. The user's own `~/.claude` is never used by frag-launched agents.
     pub fn claude_root(&self) -> PathBuf {
+        self.data_dir.join("env/claude")
+    }
+
+    /// frag's own Codex home (`CODEX_HOME` of launched agents).
+    pub fn codex_root(&self) -> PathBuf {
+        self.data_dir.join("env/codex")
+    }
+
+    /// The user's own Claude Code home: read by `frag setup` and the settings, never written.
+    pub fn original_claude_root(&self) -> PathBuf {
         self.home.join(".claude")
     }
 
-    pub fn codex_root(&self) -> PathBuf {
+    /// The user's own Codex home (`$CODEX_HOME` unless it is frag's, else `~/.codex`).
+    pub fn original_codex_root(&self) -> PathBuf {
         match std::env::var_os("CODEX_HOME") {
-            Some(v) if !v.is_empty() => PathBuf::from(v),
+            Some(v) if !v.is_empty() && Path::new(&v) != self.codex_root() => PathBuf::from(v),
             _ => self.home.join(".codex"),
         }
     }
@@ -97,6 +110,7 @@ impl Paths {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub frag: FragCfg,
     pub transfer: TransferCfg,
     pub agents: AgentsCfg,
     pub skills: BTreeMap<String, SkillCfg>,
@@ -140,6 +154,23 @@ pub struct AgentCfg {
 pub struct AgentsCfg {
     pub claude: AgentCfg,
     pub codex: AgentCfg,
+}
+
+/// `[frag]`: written by `frag setup`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct FragCfg {
+    /// Agents frag runs (`claude`, `codex`).
+    pub agents: Vec<String>,
+    /// False until `frag setup` ran (no `[frag]` table yet).
+    #[serde(skip)]
+    pub configured: bool,
+}
+
+impl Default for FragCfg {
+    fn default() -> Self {
+        FragCfg { agents: vec!["claude".into(), "codex".into()], configured: false }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -222,6 +253,7 @@ impl Default for Config {
         Config {
             transfer: TransferCfg::default(),
             agents: AgentsCfg::default(),
+            frag: FragCfg::default(),
             skills: BTreeMap::new(),
             subagents: BTreeMap::new(),
             trash: TrashCfg::default(),
@@ -240,11 +272,17 @@ impl Config {
         }
         let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
         let mut cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", file.display()))?;
+        cfg.frag.configured = toml::from_str::<toml::Table>(&text).is_ok_and(|t| t.contains_key("frag"));
         // Agent sections given partially fall back to the per-agent defaults, not Claude's.
         let defaults = AgentsCfg::default();
         fill_agent(&mut cfg.agents.codex, &defaults.codex, &text, "codex");
         fill_agent(&mut cfg.agents.claude, &defaults.claude, &text, "claude");
         Ok(cfg)
+    }
+
+    /// Whether frag runs this agent (`[frag] agents`).
+    pub fn agent_enabled(&self, kind: AgentKind) -> bool {
+        self.frag.agents.iter().any(|a| a == kind.as_str())
     }
 
     pub fn agent(&self, kind: AgentKind) -> &AgentCfg {

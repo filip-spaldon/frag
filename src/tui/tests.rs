@@ -645,7 +645,7 @@ fn new_dialog_lists_models_and_effort_slider() {
 #[test]
 fn codex_models_come_newest_first_with_their_efforts() {
     let mut f = fx();
-    let codex = f.dir.path().join(".codex");
+    let codex = f.app.ctx.paths.codex_root();
     std::fs::create_dir_all(&codex).unwrap();
     let levels = |es: &[&str]| es.iter().map(|e| format!(r#"{{"effort":"{e}"}}"#)).collect::<Vec<_>>().join(",");
     let m = |slug: &str, desc: &str, es: &[&str]| {
@@ -795,7 +795,7 @@ fn settings_show_the_shared_layer_and_every_agents_mcp() {
         f.app.on_key(code(KeyCode::Right));
     }
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("web") && out.contains("Claude's own · http://x/mcp"), "{out}");
+    assert!(out.contains("web") && out.contains("your Claude · http://x/mcp"), "{out}");
     f.app.on_key(ch('y'));
     let out = render(&mut f.app, 120, 30);
     assert!(out.contains("y again copies web") && out.contains("Authorization"), "{out}");
@@ -803,7 +803,7 @@ fn settings_show_the_shared_layer_and_every_agents_mcp() {
     let shared = crate::settings::shared_mcp(&f.app.ctx.paths).unwrap();
     assert_eq!(shared["web"].url.as_deref(), Some("http://x/mcp"));
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("shared · http://x/mcp") && out.contains("Claude's own server"), "{out}");
+    assert!(out.contains("shared · http://x/mcp"), "{out}");
     f.app.on_key(code(KeyCode::Esc));
     assert!(f.app.dialog.is_none());
 }

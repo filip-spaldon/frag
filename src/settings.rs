@@ -178,6 +178,7 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
         Tab::Mcp => {
             let mut out = Vec::new();
             let natives: Vec<(AgentKind, BTreeMap<String, McpServer>)> = AGENTS.iter().map(|&a| (a, native_mcp(paths, a, cwd))).collect();
+            let homes: Vec<(AgentKind, BTreeMap<String, McpServer>)> = AGENTS.iter().map(|&a| (a, frag_home_mcp(paths, a, cwd))).collect();
             let shared = match shared_mcp(paths) {
                 Ok(m) => m,
                 Err(e) => {
@@ -195,13 +196,13 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
                 }
             };
             for (name, s) in shared {
-                let wins: Vec<&str> = natives.iter().filter(|(_, m)| m.contains_key(&name)).map(|(a, _)| a.name()).collect();
+                let wins: Vec<&str> = homes.iter().filter(|(_, m)| m.contains_key(&name)).map(|(a, _)| a.name()).collect();
                 let mut notes = Vec::new();
                 if !valid_name(&name) {
                     notes.push("name must be letters, digits, - or _".to_string());
                 }
                 if !wins.is_empty() {
-                    notes.push(format!("{}'s own server of this name wins there", wins.join(" and ")));
+                    notes.push(format!("frag's {} has its own server of this name, which wins", wins.join(" and ")));
                 }
                 if s.is_sse() {
                     notes.push("SSE: Codex cannot use it".to_string());
@@ -218,7 +219,7 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
             for (agent, m) in natives {
                 for (name, s) in m {
                     out.push(Entry {
-                        detail: format!("{}'s own · {}", agent.name(), s.summary()),
+                        detail: format!("your {} · {}", agent.name(), s.summary()),
                         path: None,
                         scope: None,
                         kind: Kind::NativeMcp(agent, name.clone()),
@@ -233,6 +234,8 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
             Entry::file("config.toml", "transfers, agents, scopes, trash", c.join("config.toml")),
             Entry::file("mcp.toml", "shared MCP servers for every agent", mcp_file(paths)),
             Entry::file("mcp.local.toml", "their env and header values, this machine only (not in git)", local_mcp_file(paths)),
+            Entry::file("claude/settings.json", "Claude's settings in frag (permissions, status line, plugins)", crate::env::claude_settings(paths)),
+            Entry::file("codex/config.toml", "Codex's config in frag (model, features, trusted folders)", crate::env::codex_config(paths)),
         ],
     }
 }
@@ -422,15 +425,15 @@ fn toml_map(v: Option<&toml::Value>) -> BTreeMap<String, String> {
     v.and_then(toml::Value::as_table).map(|t| t.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect()).unwrap_or_default()
 }
 
-/// An agent's own MCP servers, also the ones turned off (`disabled`). Claude: user servers and
-/// the project's (`~/.claude.json` for the folder, `<cwd>/.mcp.json`), the later winning as in
+/// MCP servers of an agent home, also the ones turned off (`disabled`). Claude: user servers and
+/// the folder's (`.claude.json` for the folder, `<cwd>/.mcp.json`), the later winning as in
 /// Claude; Codex: `mcp_servers` in its `config.toml`. Read only.
-pub fn native_mcp(paths: &Paths, agent: AgentKind, cwd: &Path) -> BTreeMap<String, McpServer> {
+fn home_mcp(claude_json: &Path, codex_root: &Path, agent: AgentKind, cwd: &Path) -> BTreeMap<String, McpServer> {
     let mut out = BTreeMap::new();
     match agent {
         AgentKind::Claude => {
             let json = |p: &Path| fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
-            let cfg = json(&paths.home.join(".claude.json")).unwrap_or(Value::Null);
+            let cfg = json(claude_json).unwrap_or(Value::Null);
             // The folder as given or resolved, whichever Claude keyed it by.
             let project = [Some(cwd.to_path_buf()), cwd.canonicalize().ok()]
                 .into_iter()
@@ -450,7 +453,7 @@ pub fn native_mcp(paths: &Paths, agent: AgentKind, cwd: &Path) -> BTreeMap<Strin
             }
         }
         AgentKind::Codex => {
-            let Ok(text) = fs::read_to_string(paths.codex_root().join("config.toml")) else { return out };
+            let Ok(text) = fs::read_to_string(codex_root.join("config.toml")) else { return out };
             let Ok(v) = toml::from_str::<toml::Value>(&text) else { return out };
             let Some(t) = v.get("mcp_servers").and_then(toml::Value::as_table) else { return out };
             for (k, s) in t {
@@ -476,10 +479,20 @@ pub fn native_mcp(paths: &Paths, agent: AgentKind, cwd: &Path) -> BTreeMap<Strin
     out
 }
 
+/// The MCP servers of the user's own agent (`~/.claude.json`, `~/.codex`): shown for copying.
+pub fn native_mcp(paths: &Paths, agent: AgentKind, cwd: &Path) -> BTreeMap<String, McpServer> {
+    home_mcp(&paths.home.join(".claude.json"), &paths.original_codex_root(), agent, cwd)
+}
+
+/// The MCP servers frag's own agent home defines itself (added inside a frag-launched agent).
+pub fn frag_home_mcp(paths: &Paths, agent: AgentKind, cwd: &Path) -> BTreeMap<String, McpServer> {
+    home_mcp(&paths.claude_root().join(".claude.json"), &paths.codex_root(), agent, cwd)
+}
+
 /// The shared servers `agent` gets at launch: given to it, with a valid name, one it can speak
 /// (Codex has no SSE), and not in its own config, even turned off: that one wins.
 pub fn launch_mcp(paths: &Paths, agent: AgentKind, cwd: &Path) -> Result<Vec<(String, McpServer)>> {
-    let native = native_mcp(paths, agent, cwd);
+    let native = frag_home_mcp(paths, agent, cwd);
     let shared = shared_mcp(paths).context("reading the shared MCP servers (fix them in frag: , then Config)")?;
     Ok(shared
         .into_iter()
@@ -707,18 +720,19 @@ mod tests {
         assert_eq!(shared["tool"].env["K"], "v4lue");
         assert_eq!(shared["web"].headers["Authorization"], "Bearer s3cret");
         assert!(shared["events"].is_sse());
-        // Each agent gets the other's servers; its own one of that name wins; Codex gets no SSE.
+        // Both agents get the shared servers; Codex gets no SSE.
         let launched = |a| launch_mcp(&paths, a, &w).unwrap().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
-        assert_eq!(launched(AgentKind::Claude), vec!["tool"]);
+        assert_eq!(launched(AgentKind::Claude), vec!["events", "tool", "web"]);
+        assert_eq!(launched(AgentKind::Codex), vec!["tool", "web"]);
+        // A server that frag's own agent home defines wins there, even turned off.
+        fs::create_dir_all(paths.codex_root()).unwrap();
+        fs::write(paths.codex_root().join("config.toml"), "[mcp_servers.tool]\ncommand = \"mine\"\nenabled = false\n").unwrap();
         assert_eq!(launched(AgentKind::Codex), vec!["web"]);
-        // A server turned off in an agent's own config stays off.
-        fs::write(mcp_file(&paths), format!("{public}\n[servers.off]\ncommand = \"y\"\n")).unwrap();
-        assert!(!launched(AgentKind::Codex).contains(&"off".to_string()));
-        assert!(launched(AgentKind::Claude).contains(&"off".to_string()));
+        assert!(launched(AgentKind::Claude).contains(&"tool".to_string()));
         let cfg = Config::load(&paths).unwrap();
         let m = entries(&paths, &cfg, Tab::Mcp, &w);
         let tool = m.iter().find(|e| e.kind == Kind::SharedMcp("tool".into())).unwrap();
-        assert!(tool.note.as_deref().unwrap_or("").contains("Codex"), "{:?}", tool.note);
+        assert!(tool.note.as_deref().unwrap_or("").contains("frag's Codex"), "{:?}", tool.note);
         let ev = m.iter().find(|e| e.kind == Kind::SharedMcp("events".into())).unwrap();
         assert!(ev.note.as_deref().unwrap_or("").contains("SSE"), "{:?}", ev.note);
         toggle(&paths, tool, AgentKind::Claude).unwrap();

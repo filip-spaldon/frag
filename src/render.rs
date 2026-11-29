@@ -4,7 +4,6 @@ use crate::config::{Config, Paths};
 use crate::model::AgentKind;
 use anyhow::{Context, Result, bail};
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -16,16 +15,9 @@ pub struct Rendered {
     pub codex_bytes: usize,
 }
 
+/// A shared skill: its folder in `skills/` (holding `SKILL.md`).
 pub struct Skill {
-    pub name: String,
-    pub description: String,
     pub dir: PathBuf,
-}
-
-impl Skill {
-    pub fn skill_md(&self) -> PathBuf {
-        self.dir.join("SKILL.md")
-    }
 }
 
 /// Minimal YAML frontmatter reader: `name` and `description` (plain, quoted, `>` or `|` blocks).
@@ -76,9 +68,7 @@ pub fn skills_for(paths: &Paths, cfg: &Config, kind: AgentKind) -> Vec<Skill> {
         if !cfg.skill_enabled(&dname, kind) {
             continue;
         }
-        let text = fs::read_to_string(dir.join("SKILL.md")).unwrap_or_default();
-        let (name, desc) = parse_frontmatter(&text);
-        out.push(Skill { name: name.unwrap_or(dname), description: desc.unwrap_or_default(), dir });
+        out.push(Skill { dir });
     }
     out
 }
@@ -97,14 +87,6 @@ pub fn codex_instructions(paths: &Paths, cfg: &Config) -> String {
         read_opt(&paths.config_dir.join("AGENTS.md")),
         read_opt(&paths.config_dir.join("overlays/codex.md"))
     );
-    let skills = skills_for(paths, cfg, AgentKind::Codex);
-    if !skills.is_empty() {
-        s.push_str("\n\n## Skills\nBefore using a skill, read its SKILL.md file.\n");
-        for k in &skills {
-            let desc = k.description.split_whitespace().collect::<Vec<_>>().join(" ");
-            s.push_str(&format!("- {}: {} File: {}\n", k.name, desc, k.skill_md().display()));
-        }
-    }
     let agents = crate::settings::subagents_for(paths, cfg, AgentKind::Codex);
     if !agents.is_empty() {
         s.push_str("\n\n## Subagents\nSpecialists for delegated work. When one fits, read its file and run it as a separate `codex exec` with that file's instructions and the task, or follow the file yourself.\n");
@@ -172,33 +154,6 @@ pub fn render(paths: &Paths, cfg: &Config) -> Result<Rendered> {
     fs::write(&ci, claude_instructions(paths)).with_context(|| format!("writing {}", ci.display()))?;
     rep.files.push(ci);
 
-    // Plugin dir is frag's own: recreate it from scratch.
-    let plugin = claude.join("plugin");
-    if plugin.exists() {
-        fs::remove_dir_all(&plugin)?;
-    }
-    fs::create_dir_all(plugin.join(".claude-plugin"))?;
-    fs::create_dir_all(plugin.join("skills"))?;
-    fs::create_dir_all(plugin.join("agents"))?;
-    let manifest = serde_json::json!({
-        "name": "frag",
-        "version": env!("CARGO_PKG_VERSION"),
-        "description": "frag shared skills and agents",
-    });
-    let pj = plugin.join(".claude-plugin/plugin.json");
-    fs::write(&pj, serde_json::to_string_pretty(&manifest)?)?;
-    rep.files.push(pj);
-    for s in skills_for(paths, cfg, AgentKind::Claude) {
-        let link = plugin.join("skills").join(s.dir.file_name().unwrap());
-        symlink(&s.dir, &link)?;
-        rep.files.push(link);
-    }
-    for (_, _, f) in crate::settings::subagents_for(paths, cfg, AgentKind::Claude) {
-        let link = plugin.join("agents").join(f.file_name().unwrap());
-        symlink(&f, &link)?;
-        rep.files.push(link);
-    }
-
     let text = codex_instructions(paths, cfg);
     if text.len() > CODEX_LIMIT {
         bail!("codex developer_instructions is {} bytes, over the {} byte limit", text.len(), CODEX_LIMIT);
@@ -209,6 +164,7 @@ pub fn render(paths: &Paths, cfg: &Config) -> Result<Rendered> {
     rep.files.push(cd);
 
     fs::write(stamp_path(paths), b"")?;
+    crate::env::sync(paths, cfg)?;
     Ok(rep)
 }
 
@@ -245,20 +201,16 @@ mod tests {
         assert!(r.codex_bytes > 0);
         let g = &paths.generated;
         assert_eq!(fs::read_to_string(g.join("claude/instructions.md")).unwrap(), "SHARED\n\nCL");
-        let pj: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(g.join("claude/plugin/.claude-plugin/plugin.json")).unwrap()).unwrap();
-        assert_eq!(pj["name"], "frag");
-        let link = g.join("claude/plugin/skills/alpha");
+        // Skills and subagents land in frag's agent homes (no plugin, no catalog).
+        let link = paths.claude_root().join("skills/alpha");
         assert_eq!(fs::read_link(&link).unwrap(), paths.config_dir.join("skills/alpha"));
-        assert!(!g.join("claude/plugin/skills/beta").exists(), "beta is codex-only");
-        assert!(g.join("claude/plugin/agents/rev.md").exists());
+        assert!(!paths.claude_root().join("skills/beta").exists(), "beta is codex-only");
+        assert!(paths.codex_root().join("skills/beta").exists());
+        assert!(paths.claude_root().join("agents/rev.md").exists());
         let cx = fs::read_to_string(g.join("codex/developer_instructions.md")).unwrap();
-        assert!(cx.starts_with("SHARED\n\nCX"));
-        assert!(cx.contains("## Skills\nBefore using a skill, read its SKILL.md file."));
-        assert!(cx.contains(&format!("- alpha: plain desc File: {}", paths.config_dir.join("skills/alpha/SKILL.md").display())));
-        assert!(cx.contains("- beta: folded text File: "));
+        assert!(cx.starts_with("SHARED\n\nCX") && !cx.contains("## Skills"));
+        assert_eq!(fs::read_to_string(paths.codex_root().join("AGENTS.md")).unwrap(), cx);
         assert!(!is_stale(&paths));
-        // Re-render replaces the plugin dir cleanly.
         render(&paths, &cfg).unwrap();
     }
 

@@ -44,7 +44,12 @@ pub fn run() -> Result<()> {
     if !std::io::stdin().is_terminal() || !stdout().is_terminal() {
         anyhow::bail!("the TUI needs an interactive terminal (try `frag ls`)");
     }
-    let ctx = Ctx::open()?;
+    let mut ctx = Ctx::open()?;
+    // First start: the wizard chooses the agents and what to copy from them.
+    if !ctx.cfg.frag.configured {
+        crate::setup::interactive()?;
+        ctx = Ctx::open()?;
+    }
     // Restore the terminal on panic, then let the previous hook print the message. Only for
     // the TUI's own thread: a worker's panic shows in its dialog, and restoring the terminal or
     // printing would break the screen the TUI keeps using.

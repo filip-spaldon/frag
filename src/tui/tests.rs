@@ -561,7 +561,7 @@ fn s_sorts_by_columns() {
     f.app.on_key(ch('s'));
     assert_eq!(f.app.sort, Sort { col: SortCol::Prompts, desc: true });
     let out = render(&mut f.app, 120, 14);
-    assert!(out.contains("Prompts ▼"), "{out}");
+    assert!(out.contains("▼ Prompts"), "{out}");
     // Hidden because is a column of the hidden view only.
     for _ in 0..3 {
         f.app.on_key(ch('s'));
@@ -576,8 +576,9 @@ fn footer_and_columns_fit_any_width() {
         let out = render(&mut f.app, w, 14);
         let lines: Vec<&str> = out.lines().collect();
         let footer = lines[lines.len() - 1];
-        assert!(footer.contains("enter Continue") && footer.contains("? All keys") && footer.contains("q Quit"), "width {w}: {footer}");
-        assert!(lines[0].contains("◆") && lines[0].contains("Active 2"), "width {w}: {}", lines[0]);
+        assert!(footer.contains("enter Continue") && footer.contains("q Quit") && !footer.contains("?"), "width {w}: {footer}");
+        // The keys help sits at the top right on every width.
+        assert!(lines[0].contains("◆") && lines[0].contains("Active 2") && lines[0].trim_end().ends_with("? Keys"), "width {w}: {}", lines[0]);
         assert!(out.contains("Session") && out.contains("Fix the pelican"), "width {w}: {out}");
     }
     let out = render(&mut f.app, 140, 14);
@@ -645,3 +646,40 @@ fn codex_models_come_newest_first_with_their_efforts() {
     let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
     assert_eq!((n.pick.model(), n.pick.effort()), ("gpt-6.1-sol", "medium"));
 }
+
+#[test]
+fn every_column_shows_its_name_and_sort_arrow() {
+    let mut f = fx();
+    let header = |app: &mut App, w: u16| render(app, w, 14).lines().nth(3).unwrap_or("").to_string();
+    // Default: Last active, newest first.
+    for w in [100u16, 140] {
+        let h = header(&mut f.app, w);
+        assert!(h.contains("Last active ▼"), "width {w}: {h}");
+    }
+    let want = ["Session ▲", "Agent ▲", "Folder ▲", "▼ Prompts", "▼ Dialog size", "Last active ▼"];
+    for (i, w) in want.iter().enumerate() {
+        f.app.on_key(ch('s'));
+        let h = header(&mut f.app, 120);
+        assert!(h.contains(w), "column {i}: {h}");
+        // The other names stay whole.
+        for name in ["Session", "Agent", "Folder", "Prompts", "Dialog size", "Last active"] {
+            assert!(h.contains(name), "column {i}, {name}: {h}");
+        }
+    }
+    // A narrow screen keeps the sorted column.
+    f.app.on_key(ch('s'));
+    f.app.on_key(ch('s'));
+    f.app.on_key(ch('s'));
+    f.app.on_key(ch('s'));
+    assert_eq!(f.app.sort.col, SortCol::Prompts);
+    let h = header(&mut f.app, 60);
+    assert!(h.contains("▼ Prompts") && !h.contains("Dialog size"), "{h}");
+    // The hidden view's own column.
+    f.app.on_key(code(KeyCode::Tab));
+    f.app.on_key(code(KeyCode::Tab));
+    assert_eq!(f.app.view, View::Hidden);
+    f.app.sort = Sort { col: SortCol::Hidden, desc: false };
+    let h = header(&mut f.app, 140);
+    assert!(h.contains("Hidden because ▲"), "{h}");
+}
+

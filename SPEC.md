@@ -477,7 +477,8 @@ in, each once: `Claude`, `Codex`, `Claude, Codex`), Folder (shortened from the l
 Dialog size (estimated tokens of the dialog and tool markers), Last active (`just now`,
 `5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). `s` sorts by the next column
 (text A to Z; prompts, size and time the largest or newest first), `S` reverses; the sorted
-column carries `▲` / `▼`. Default: Last active, newest first. The Hidden view adds
+column carries `▲` / `▼`, after its name or before it in the number columns. Every column keeps
+room for the arrow, so no name moves or gets cut. Default: Last active, newest first. The Hidden view adds
 "Hidden because" (subagent, one-shot run, no task, no reply, test prompt, shorter copy), and `r`
 shows a hidden session for good.
 
@@ -518,10 +519,11 @@ segment) and the Conversation: a head per speaker with the prompt number and the
 as `▸ Name args`, and a rule where the session continues in another segment. `o` toggles tool
 outputs. On short terminals the conversation keeps the space.
 
-**Small screens.** The key line drops the least important keys first (`enter`, `?` and `q` always
-stay); the top line drops words, then the inactive tabs; the session list drops columns (Dialog
-size, Folder, Prompts, Agent) so the title keeps at least 24 columns; dialogs fit the model list to
-the height.
+**Small screens.** The key line drops the least important keys first (`enter` and `q` always
+stay); `? Keys` sits at the top right on every width, so the key line does not repeat it. The top
+line drops words, then the inactive tabs. The session list drops columns (Dialog size, Folder,
+Prompts, Agent, never the sorted one) so the title keeps at least 24 columns; dialogs fit the
+model list to the height.
 
 **Model and effort** (new session and transfer dialogs). The model field lists all models of the
 agent, newest first and the strongest first within a version: name, strength `●●●●○`, what it is

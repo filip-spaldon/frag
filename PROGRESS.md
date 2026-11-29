@@ -77,3 +77,6 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   alias versions from transcripts); effort is a colored slider over the efforts the chosen model
   supports (Codex models now offer `low` … `ultra`; `minimal` is gone from 0.172 models).
   86 tests; checked in tmux on the real store at 50 to 140 columns.
+- 2026-11-29 Sort arrow fixes (user report: no arrow on Last active, the Prompts name shifted and
+  got cut): every column keeps room for the arrow (after the name, before it in number columns),
+  a narrow screen never drops the sorted column; `? Keys` only at the top right, on every width.

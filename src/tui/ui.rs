@@ -181,16 +181,25 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
         Filter::Cwd => format!("this folder {}", home_rel(&app.ctx.paths, &app.cwd)),
         other => other.label(),
     };
-    let mut long = vec![Span::raw("Filter: "), Span::styled(filter.clone(), bold()), Span::raw("    ")];
-    long.extend(hints(&[("?", "Keys")]));
-    let mid = vec![Span::raw("Filter: "), Span::styled(filter.clone(), bold())];
-    let short = vec![Span::styled(filter, bold())];
+    // `? Keys` stays on every width: the key line at the bottom does not repeat it.
+    let right = |label: bool, filter: Option<&str>, gap: usize| {
+        let mut v = Vec::new();
+        if let Some(x) = filter {
+            if label {
+                v.push(Span::raw("Filter: "));
+            }
+            v.push(Span::styled(x.to_string(), bold()));
+            v.push(Span::raw(" ".repeat(gap)));
+        }
+        v.extend(hints(&[("?", "Keys")]));
+        v
+    };
     let tries = [
-        (head(true, true), long),
-        (head(true, true), mid),
-        (head(true, true), short.clone()),
-        (head(false, true), short.clone()),
-        (head(false, false), short),
+        (head(true, true), right(true, Some(&filter), 4)),
+        (head(true, true), right(false, Some(&filter), 4)),
+        (head(false, true), right(false, Some(&filter), 2)),
+        (head(false, false), right(false, Some(&filter), 2)),
+        (head(false, false), right(false, None, 0)),
     ];
     let fit = tries.iter().position(|(l, r)| width(l) + width(r) + 2 <= w).unwrap_or(tries.len() - 1);
     let (l, r) = tries.into_iter().nth(fit).unwrap();
@@ -252,7 +261,6 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 ("tab", "View", 2),
                 (status.0, status.1, 4),
                 ("d", "Delete", 4),
-                ("?", "All keys", 0),
                 ("q", "Quit", 0),
             ],
             w,
@@ -269,17 +277,18 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let inner = block.inner(area);
     let w = inner.width as usize;
     // Columns after the title. The folder gets up to 26 columns of the rest, the title all the
-    // others; when the title gets narrower than 24, columns go, the least important first.
+    // others; when the title gets narrower than 24, columns go, the least important first, but
+    // never the sorted one. Every column has room for its name and the sort arrow.
     let mut cols: Vec<SortCol> = [SortCol::Hidden, SortCol::Agent, SortCol::Folder, SortCol::Prompts, SortCol::Size, SortCol::LastActive]
         .into_iter()
         .filter(|c| *c != SortCol::Hidden || hidden)
         .collect();
     let fixed = |c: SortCol| match c {
-        SortCol::Hidden => 14,
+        SortCol::Hidden => 16,
         SortCol::Agent => 13,
-        SortCol::Prompts => 7,
-        SortCol::Size => 11,
-        SortCol::LastActive => 12,
+        SortCol::Prompts => 9,
+        SortCol::Size => 13,
+        SortCol::LastActive => 13,
         _ => 0,
     };
     let layout = |cols: &[SortCol]| {
@@ -288,6 +297,9 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
         (rest - folder_w, folder_w)
     };
     for drop in [SortCol::Size, SortCol::Folder, SortCol::Prompts, SortCol::Agent, SortCol::Hidden, SortCol::LastActive] {
+        if drop == app.sort.col {
+            continue;
+        }
         let (session_w, folder_w) = layout(&cols);
         if session_w >= 24 && (folder_w >= 8 || !cols.contains(&SortCol::Folder)) {
             break;
@@ -298,14 +310,21 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let mut widths = vec![session_w];
     widths.extend(cols.iter().map(|c| if *c == SortCol::Folder { folder_w } else { fixed(*c) }));
 
-    // The sorted column carries an arrow.
+    // The sorted column carries an arrow. Every column keeps the arrow's place, so no name moves:
+    // after the name, or before it in the right-aligned number columns.
     let title = |c: SortCol| {
-        let mut v = vec![Span::raw(if c == SortCol::Session { format!("  {}", c.title()) } else { c.title().to_string() })];
-        if app.sort.col == c {
-            v.push(Span::styled(if app.sort.desc { " ▼" } else { " ▲" }, accent()));
-        }
-        let l = Line::from(v);
-        Cell::from(if matches!(c, SortCol::Prompts | SortCol::Size) { l.right_aligned() } else { l })
+        let arrow = match (app.sort.col == c, app.sort.desc) {
+            (false, _) => " ",
+            (true, true) => "▼",
+            (true, false) => "▲",
+        };
+        let name = if c == SortCol::Session { format!("  {}", c.title()) } else { c.title().to_string() };
+        let arrow = Span::styled(arrow, accent());
+        Cell::from(if matches!(c, SortCol::Prompts | SortCol::Size) {
+            Line::from(vec![arrow, Span::raw(" "), Span::raw(name)]).right_aligned()
+        } else {
+            Line::from(vec![Span::raw(name), Span::raw(" "), arrow])
+        })
     };
     let mut head = vec![title(SortCol::Session)];
     head.extend(cols.iter().map(|c| title(*c)));

@@ -7,7 +7,7 @@ use crate::launch::{self, LaunchSpec, PLACEHOLDER_TITLE};
 use crate::render;
 use crate::trash;
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
-use crate::store::{SessionFilter, SessionRow, Store, Visibility};
+use crate::store::{SegmentRow, SessionFilter, SessionRow, Store, Visibility};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::path::PathBuf;
@@ -311,6 +311,7 @@ pub fn new_spec(
         resume_native: None,
         print: print.is_some(),
         prompt: print,
+        covers: None,
     };
     Ok((sid, spec))
 }
@@ -357,32 +358,53 @@ pub fn finish_quiet(ctx: &Ctx, sid: &str, res: Result<launch::LaunchOutcome>) ->
 
 /// Prints the outcome after `finish_quiet`.
 fn finish(ctx: &Ctx, sid: &str, res: Result<launch::LaunchOutcome>) -> Result<()> {
-    let out = finish_quiet(ctx, sid, res)?;
+    report(sid, finish_quiet(ctx, sid, res)?);
+    Ok(())
+}
+
+/// Prints what a launch left.
+fn report(sid: &str, out: launch::LaunchOutcome) {
     if out.discarded {
         eprintln!("frag: nothing was said, so no session was kept");
-        return Ok(());
+        return;
     }
     print_outcome(sid, &out);
     if !out.success {
         eprintln!("frag: the agent exited with an error");
     }
-    Ok(())
 }
 
-/// Launch spec that continues a session in the agent of its last segment.
-pub fn resume_spec(ctx: &Ctx, sid: &str, model: Option<String>, effort: Option<String>, print: Option<String>) -> Result<LaunchSpec> {
-    let segs = ctx.store.session_segments(sid)?;
-    let last = segs.last().context("session has no segments")?;
-    Ok(LaunchSpec {
+/// Launch spec that continues one segment of a session.
+pub fn resume_spec(sid: &str, seg: &SegmentRow, model: Option<String>, effort: Option<String>, print: Option<String>) -> LaunchSpec {
+    LaunchSpec {
         session_id: sid.to_string(),
-        agent: last.agent,
-        cwd: PathBuf::from(&last.cwd),
+        agent: seg.agent,
+        cwd: PathBuf::from(&seg.cwd),
         model,
         effort,
-        resume_native: Some(last.native_id.clone()),
+        resume_native: Some(seg.native_id.clone()),
         print: print.is_some(),
         prompt: print,
-    })
+        covers: None,
+    }
+}
+
+/// Resumes one segment of a session. A continuation that happened moves the segment to the end
+/// (attaching it to its own session), after the segments it is up to date with.
+pub fn resume_segment(
+    ctx: &Ctx,
+    sid: &str,
+    seg: &SegmentRow,
+    model: Option<String>,
+    effort: Option<String>,
+    print: Option<String>,
+) -> Result<launch::LaunchOutcome> {
+    let out = finish_quiet(ctx, sid, launch::launch(ctx, &resume_spec(sid, seg, model, effort, print)))?;
+    let now = ctx.store.segment(&seg.id)?;
+    if now.is_some_and(|s| s.session_id.as_deref() == Some(sid) && (out.success || s.turns > seg.turns)) {
+        ctx.store.attach_segment(&seg.id, sid)?;
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -404,24 +426,29 @@ pub fn resume(
         bail!("session is in the trash; run `frag reopen {}` first", short(&sid));
     }
     let segs = ctx.store.session_segments(&sid)?;
-    let last = segs.last().context("session has no segments")?;
+    let standings = crate::standing::standings(&ctx.store, &segs)?;
     let target = match &agent {
         Some(a) => parse_agent(a)?,
-        None => last.agent,
+        // The agent the session went on in last.
+        None => standings.first().map(|s| s.agent).context("session has no segments")?,
     };
+    // The target's segment that misses nothing resumes; otherwise the target catches up with a
+    // transfer of the whole session into a new session.
+    let current = standings.iter().find(|s| s.agent == target && !s.behind()).map(|s| &segs[s.seg]);
     if dry_run {
-        let pv = crate::transfer_run::preview(&ctx, &sid, target, model.as_deref(), mode.as_deref(), budget)?;
-        println!("{}", pv.text());
+        match current {
+            Some(seg) => println!("{} is up to date: resumes its session {}", target.name(), seg.native_id),
+            None => println!("{}", crate::transfer_run::preview(&ctx, &sid, target, model.as_deref(), mode.as_deref(), budget)?.text()),
+        }
         return Ok(());
     }
-    if target != last.agent {
+    let Some(seg) = current else {
         let pv = crate::transfer_run::preview(&ctx, &sid, target, model.as_deref(), mode.as_deref(), budget)?;
         eprintln!("{}", pv.text());
         return transfer_and_launch(&ctx, &sid, target, model, effort, mode, print, budget);
-    }
-    let spec = resume_spec(&ctx, &sid, model, effort, print)?;
-    let res = launch::launch(&ctx, &spec);
-    finish(&ctx, &sid, res)
+    };
+    report(&sid, resume_segment(&ctx, &sid, seg, model, effort, print)?);
+    Ok(())
 }
 
 /// Cross-agent continuation (SPEC §10): preview, native write or seeded pages, launch.

@@ -7,6 +7,7 @@ use crate::config::{Config, Paths};
 use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, ToolCall, ToolOutput};
 use crate::store::{SearchHit, SegmentUpsert, Store};
 use crate::transfer_run::{self, Event as JobEvent, Step, TransferSpec};
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
@@ -62,6 +63,9 @@ fn fx() -> Fx {
     let sa = store.ensure_session_for_segment(&a).unwrap();
     let sb = store.ensure_session_for_segment(&b).unwrap();
     store.attach_segment(&c, &sb).unwrap();
+    // Codex took the session over from Claude: the transfer gave it Claude's items.
+    let held: HashMap<String, i64> = store.segment_marks(&sb).unwrap().into_iter().filter(|(g, _)| *g == b).collect();
+    store.set_covers(&c, &held).unwrap();
     let ctx = Ctx { paths, cfg: Config::default(), store };
     let app = App::with_cwd(ctx, "/work/alpha".into());
     Fx { app, dir, claude_sid: sa, mixed_sid: sb }
@@ -160,15 +164,15 @@ fn enter_on_mixed_session_asks_where_to_continue() {
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none());
     let Some(Dialog::Continue(c)) = &f.app.dialog else { panic!("continue dialog") };
-    let opts: Vec<(AgentKind, i64, bool)> = c.opts.iter().map(|o| (o.agent, o.behind, o.last)).collect();
-    // Codex holds the last prompt; Claude misses it.
-    assert_eq!(opts, vec![(AgentKind::Codex, 0, true), (AgentKind::Claude, 1, false)]);
+    let opts: Vec<(AgentKind, i64, i64)> = c.opts.iter().map(|o| (o.agent, o.prompts, o.replies)).collect();
+    // Codex holds everything; Claude misses Codex's prompt.
+    assert_eq!(opts, vec![(AgentKind::Codex, 0, 0), (AgentKind::Claude, 1, 0)]);
     let out = render(&mut f.app, 110, 24);
-    assert!(out.contains("Continue in") && out.contains("latest · resumes its session"), "{out}");
+    assert!(out.contains("Continue in") && out.contains("up to date · resumes its session"), "{out}");
     assert!(out.contains("1 prompt behind · catches up in a new Claude session") && out.contains("gets #1–#2 verbatim"), "{out}");
-    // The latest agent is preselected and resumes.
+    // The agent the session went on in last is preselected and resumes its segment.
     f.app.on_key(code(KeyCode::Enter));
-    assert!(matches!(&f.app.pending, Some(Pending::Resume { sid }) if *sid == f.mixed_sid));
+    assert!(matches!(&f.app.pending, Some(Pending::ResumeSegment { sid, .. }) if *sid == f.mixed_sid));
     // The other one catches up through a transfer with its own model: the progress dialog
     // prepares it (here at once), and enter opens it.
     f.app.pending = None;
@@ -206,6 +210,41 @@ fn continue_resumes_an_up_to_date_segment() {
     f.app.ctx.store.attach_segment(&a, &f.claude_sid).unwrap();
     let order: Vec<AgentKind> = f.app.ctx.store.session_segments(&f.claude_sid).unwrap().iter().map(|s| s.agent).collect();
     assert_eq!(order, vec![AgentKind::Codex, AgentKind::Claude]);
+}
+
+#[test]
+fn a_copy_that_went_on_after_a_transfer_is_never_resumed_stale() {
+    // The user's own Claude went on after frag had transferred the session to Codex and back
+    // to Claude: the copy brought up to date holds a reply the Claude transfer never got.
+    let mut f = fx();
+    {
+        let st = &f.app.ctx.store;
+        let orig = st.session_segments(&f.claude_sid).unwrap()[0].id.clone();
+        let marks = st.segment_marks(&f.claude_sid).unwrap();
+        let cx = seg(st, AgentKind::Codex, "cx", "/nonexistent/cx.jsonl", "/work/alpha", "codex part", vec![item("1", ItemKind::User, "what is it about", true), item("2", ItemKind::Assistant, "pelicans", false)]);
+        st.attach_segment(&cx, &f.claude_sid).unwrap();
+        st.set_covers(&cx, &HashMap::from([(orig.clone(), marks[&orig])])).unwrap();
+        let t = seg(st, AgentKind::Claude, "t", "/nonexistent/t.jsonl", "/work/alpha", "back in claude", vec![]);
+        st.attach_segment(&t, &f.claude_sid).unwrap();
+        st.set_covers(&t, &st.segment_marks(&f.claude_sid).unwrap()).unwrap();
+        st.insert_items(&orig, &[item("6", ItemKind::Assistant, "and one more thing", false)]).unwrap();
+        st.refresh_segment_stats(&orig).unwrap();
+    }
+    f.app.reload();
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    let Some(Dialog::Continue(c)) = &f.app.dialog else { panic!("continue dialog") };
+    // No segment holds everything: Claude's transfer misses the late reply, and so does Codex.
+    let opts: Vec<(AgentKind, i64, i64)> = c.opts.iter().map(|o| (o.agent, o.prompts, o.replies)).collect();
+    assert_eq!(opts, vec![(AgentKind::Claude, 0, 1), (AgentKind::Codex, 0, 1)]);
+    let out = render(&mut f.app, 110, 24);
+    assert!(out.contains("1 reply behind · catches up in a new Claude session") && !out.contains("up to date"), "{out}");
+    // Claude catches up with everything instead of resuming the stale transfer.
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+    let Some(Dialog::Progress(p)) = &f.app.dialog else { panic!("progress dialog") };
+    let RunPhase::Ready(r) = &p.phase else { panic!("ready") };
+    assert_eq!(r.target, AgentKind::Claude);
 }
 
 #[test]

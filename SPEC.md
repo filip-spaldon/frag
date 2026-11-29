@@ -65,7 +65,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | Native session | The agent's own session: a Claude JSONL file, a Codex rollout file. |
 | Segment | One native session as known to frag. |
 | frag session | Logical session: an ordered chain of segments across agents, e.g. `claude:a1 → codex:b2 → claude:c3`. The unit shown in the TUI. |
-| Turn | One user message plus everything the agent did until the next user message. Turn numbers shown to users and agents (`t1..tn`) are session-global, in segment order, excluding transferred prefixes. |
+| Turn | One user message plus everything the agent did until the next user message. Turn numbers shown to users and agents (`t1..tn`) are session-global, excluding transferred prefixes: the turns of all segments by the time they began (a segment keeps the order of its own turns; items before a segment's first prompt join the turn before them). Segments get continued out of order (a copy that `frag setup --copy sessions` brings up to date, agents taking turns), so turns of different segments can interleave, and a turn brought in later that began earlier shifts the numbers after it. |
 | Dialog | User messages and agent text replies only: no tool I/O, no reasoning, no injected context. |
 | Marker | One-line summary of a tool call, e.g. `[t58 Bash exit=1] cargo check --workspace`. |
 | Transfer | Continuing a frag session in a different agent. |
@@ -397,7 +397,9 @@ as characters (`items.chars` for dialog text or marker, `items.io_chars` for too
 and converted to tokens with the target agent's `chars_per_token` at transfer time; `segments`
 caches `title`, `git_branch`, `dialog_chars`, `marker_chars`, `io_chars`, `items_count`, `turns`;
 `segments.import_bytes` (not lines) is the transferred prefix; `sessions.origin` is
-`frag | external`; `summaries.upto_item` holds the last summarized session-global turn.
+`frag | external`; `summaries.upto_item` holds a fingerprint (FNV-1a) of the summarized dialog,
+so turns that later fall into that part never reuse a summary; `segments.covers` (JSON
+`{segment id: last ord}`) is what a frag transfer gave the segment.
 
 ```sql
 CREATE TABLE sessions (
@@ -511,7 +513,12 @@ them by id. The fallback title (no Claude `ai-title`) is the first user message 
 backs the store up with `VACUUM INTO frag.db.v1-<epoch>.bak`, then drops the items of segments
 whose transcript still exists, so the next ingest rebuilds them with the fixed classification.
 Segments whose transcript is gone keep their items, because the store may hold the only copy.
-Cached summaries refer to item ids and are dropped.
+Cached summaries refer to item ids and are dropped. 3 adds `segments.covers`, what a transfer
+gave its segment: the last item (`ord`) it held of each other segment, recorded by native and
+seeded transfers. The v3 migration (backup `frag.db.v2-<epoch>-<pid>.bak`) fills it for earlier
+transfers with the items the other segments wrote up to the transfer's start. From a v1 store the
+items wait for the next ingest, so those transfers stay without a record and the same rule is
+applied when deciding who is behind.
 
 ## 14. TUI
 
@@ -549,21 +556,27 @@ shows a hidden session for good.
 | `m` | move a segment into another session |
 | `?` / `q` | help / quit |
 
-**Continue** (`enter`). A session in one agent resumes its last segment. A session in both
-agents asks where to continue; the agent of the last segment comes first. Per agent, frag looks
-at its latest segment and the prompts made after it:
-- the last segment: resume it;
-- no prompts after it (the later segments are empty, e.g. a transfer that was only opened):
-  resume it and move it to the end of the chain, so its new prompts stay in order. The move
-  happens only after a continuation that happened (the agent exited cleanly or the segment got
-  new prompts), so a failed resume leaves the chain as it was;
-- prompts after it: catch up through a transfer (§10) into a new session of that agent, with the
-  model and effort of its latest segment (a transferred segment keeps the effort it was opened
-  with); the dialog shows the plan.
+**Continue** (`enter`). A session with one segment resumes it. Otherwise frag looks at what
+each segment holds: its own items, plus what a transfer gave it (`segments.covers`); a segment
+its agent started holds only its own. A segment misses the prompts and replies of other segments
+it does not hold, whatever their order in the chain: a copy that `frag setup --copy sessions`
+brought up to date after a transfer leaves the transfer behind. Per agent, the segment that
+misses the least counts (the most recently active one on ties):
+- it misses nothing: resume it and move it to the end of the chain. The move happens only after
+  a continuation that happened (the agent exited cleanly or the segment got new prompts), so a
+  failed resume leaves the chain as it was;
+- it misses prompts or replies: catch up through a transfer (§10) into a new session of that
+  agent, with the model and effort of that segment (a transferred segment keeps the effort it
+  was opened with); the dialog shows `N prompts behind` (or `N replies behind` when only answers
+  are new) and the plan.
 
-The session's transcripts are indexed before the picker decides who is behind, so prompts
-written outside frag count; on `enter` frag checks again and asks to choose anew when the
-session changed meanwhile.
+A session in both agents asks where to continue; the agent with the newest activity comes
+first. A session in one agent with several segments needs no choice and goes straight on.
+`frag resume` decides the same way (default agent: the newest activity), and the transfer dialog
+resumes instead when its target is that agent and misses nothing. The session's transcripts are
+indexed before the picker decides who is behind, so prompts and replies written outside frag
+count; on `enter` frag checks again and asks to choose anew when the session changed meanwhile.
+A prepared transfer is written only if no segment got new items since it was prepared.
 
 **Search** (`/`): live full-text search over the newest 200 matches, in user messages and agent
 replies only (not tool calls, their outputs, reasoning or injected context). Matches are grouped by

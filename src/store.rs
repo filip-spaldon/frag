@@ -5,7 +5,22 @@ use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, ToolOutput, now
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::Path;
+
+/// (segment id, segment-local turn) -> (session-global turn, block order): `Store::turn_numbers`.
+pub type TurnNumbers = HashMap<(String, i64), (i64, usize)>;
+
+/// A prompt or reply, for deciding which segment holds what (`standing`).
+#[derive(Clone, Debug)]
+pub struct DialogMark {
+    pub segment_id: String,
+    pub ord: i64,
+    /// Segment-local turn.
+    pub turn: i64,
+    pub prompt: bool,
+    pub ts: Option<i64>,
+}
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -44,6 +59,7 @@ CREATE TABLE IF NOT EXISTS segments (
   items_count      INTEGER NOT NULL DEFAULT 0,
   turns            INTEGER NOT NULL DEFAULT 0,
   source           TEXT,
+  covers           TEXT,
   UNIQUE (agent, native_id)
 );
 CREATE INDEX IF NOT EXISTS segments_session ON segments(session_id, position);
@@ -114,7 +130,7 @@ END;
 "#;
 
 /// `PRAGMA user_version` of the current schema. 0 = a store created before versioning (v1).
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// v1 -> v2: session visibility (`hidden`, `keep`), segment `source`, and the fixed user/injected
 /// classification. Items of segments whose transcript still exists are dropped, so the next
@@ -141,6 +157,35 @@ fn migrate_v2(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v2 -> v3: `segments.covers`, what a frag transfer gave its segment (the last item of each
+/// segment it held). Transfers made before v3 recorded nothing; they are taken to have held what
+/// the other segments of their session wrote up to the transfer. Coming from v1 (`backfill`
+/// false), the items are gone until the next ingest rebuilds them: those transfers keep no record
+/// and `standing` applies the same rule when it needs it. The caller holds the transaction.
+fn migrate_v3(conn: &Connection, backfill: bool) -> Result<()> {
+    add_column(conn, "segments", "covers", "TEXT")?;
+    if !backfill {
+        return Ok(());
+    }
+    let transfers: Vec<(String, String, i64)> = {
+        let mut st = conn.prepare(
+            "SELECT id, session_id, started_at FROM segments
+             WHERE origin='transferred' AND covers IS NULL AND session_id IS NOT NULL AND started_at IS NOT NULL",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    let mut marks = conn.prepare(
+        "SELECT g.id, MAX(i.ord) FROM segments g JOIN items i ON i.segment_id = g.id
+         WHERE g.session_id=?1 AND g.id != ?2 AND i.ts <= ?3 GROUP BY g.id",
+    )?;
+    for (id, sid, at) in transfers {
+        let covers: HashMap<String, i64> =
+            marks.query_map(params![sid, id, at], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        conn.execute("UPDATE segments SET covers=?2 WHERE id=?1", params![id, serde_json::to_string(&covers)?])?;
+    }
+    Ok(())
+}
+
 /// Upgrades an existing store to `SCHEMA_VERSION`, once even when several frag processes start
 /// together: the version is read again under an IMMEDIATE transaction.
 fn upgrade(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
@@ -161,6 +206,9 @@ fn upgrade(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
     }
     if now < 2 {
         migrate_v2(&tx)?;
+    }
+    if now < 3 {
+        migrate_v3(&tx, now >= 2)?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -245,6 +293,9 @@ pub struct SegmentRow {
     pub io_chars: i64,
     pub items_count: i64,
     pub turns: i64,
+    /// What a frag transfer gave this segment: the last item (`ord`) it held of each other
+    /// segment. `None` for a segment its agent started, which knows only its own items.
+    pub covers: Option<HashMap<String, i64>>,
 }
 
 #[derive(Clone, Debug)]
@@ -274,7 +325,7 @@ pub struct ItemRow {
     pub id: i64,
     pub segment_id: String,
     pub agent: AgentKind,
-    /// Session-global turn number (segments in position order).
+    /// Session-global turn number (the turns of all segments by the time they began).
     pub turn: i64,
     pub kind: ItemKind,
     pub text: Option<String>,
@@ -494,24 +545,53 @@ impl Store {
 
     // ---------- summaries ----------
 
-    /// Cached summary of the session's turns up to `upto` (session-global turn number).
-    pub fn cached_summary(&self, session_id: &str, upto: i64, method: &str) -> Result<Option<(String, Option<String>)>> {
+    /// Cached summary of older turns of the session. `key` fingerprints the dialog it summarizes
+    /// (stored in `upto_item`), so turns that later fall into that part never reuse it.
+    pub fn cached_summary(&self, session_id: &str, key: i64, method: &str) -> Result<Option<(String, Option<String>)>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT text, model FROM summaries WHERE session_id=?1 AND upto_item=?2 AND method=?3 ORDER BY id DESC LIMIT 1",
-                params![session_id, upto, method],
+                params![session_id, key, method],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
     }
 
-    pub fn put_summary(&self, session_id: &str, upto: i64, method: &str, model: Option<&str>, text: &str) -> Result<()> {
+    pub fn put_summary(&self, session_id: &str, key: i64, method: &str, model: Option<&str>, text: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO summaries (session_id, upto_item, method, model, text, chars, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![session_id, upto, method, model, text, text.chars().count() as i64, now_ms()],
+            params![session_id, key, method, model, text, text.chars().count() as i64, now_ms()],
         )?;
         Ok(())
+    }
+
+    /// Records what a frag transfer gave a segment: the last item (`ord`) it held of each segment.
+    pub fn set_covers(&self, segment_id: &str, covers: &HashMap<String, i64>) -> Result<()> {
+        self.conn.execute("UPDATE segments SET covers=?2 WHERE id=?1", params![segment_id, serde_json::to_string(covers)?])?;
+        Ok(())
+    }
+
+    /// The last item (`ord`) of each segment of a session that has items.
+    pub fn segment_marks(&self, session_id: &str) -> Result<HashMap<String, i64>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT g.id, MAX(i.ord) FROM segments g JOIN items i ON i.segment_id = g.id
+             WHERE g.session_id=?1 GROUP BY g.id",
+        )?;
+        let rows = st.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Prompts and replies of a session.
+    pub fn dialog_marks(&self, session_id: &str) -> Result<Vec<DialogMark>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT i.segment_id, i.ord, i.turn, i.kind = 'user', i.ts FROM items i JOIN segments g ON g.id = i.segment_id
+             WHERE g.session_id=?1 AND i.kind IN ('user', 'assistant')",
+        )?;
+        let rows = st.query_map([session_id], |r| {
+            Ok(DialogMark { segment_id: r.get(0)?, ord: r.get(1)?, turn: r.get(2)?, prompt: r.get(3)?, ts: r.get(4)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Marks a segment as written by a frag transfer: ingest skips its first `import_bytes`.
@@ -614,8 +694,9 @@ impl Store {
         Ok(())
     }
 
-    /// Items of a session in order, with session-global turn numbers. Items inside the
-    /// transferred prefix of a segment are never stored (ingest skips `import_bytes`).
+    /// Items of a session in order, with session-global turn numbers: the turns of all its
+    /// segments by the time they began (`layout`). Items inside the transferred prefix of a
+    /// segment are never stored (ingest skips `import_bytes`).
     /// `with_io` loads tool inputs and outputs (large); otherwise they are `None`.
     pub fn session_items(&self, session_id: &str, with_io: bool) -> Result<Vec<ItemRow>> {
         let segments = self.session_segments(session_id)?;
@@ -626,15 +707,15 @@ impl Store {
              FROM items WHERE segment_id=?1 ORDER BY ord"
         );
         let mut st = self.conn.prepare_cached(&sql)?;
-        let mut out = Vec::new();
-        let mut offset = 0i64;
+        let mut per_seg: Vec<Vec<ItemRow>> = Vec::new();
         for seg in &segments {
             let rows = st.query_map([&seg.id], |r| {
                 Ok(ItemRow {
                     id: r.get(0)?,
                     segment_id: r.get(1)?,
                     agent: seg.agent,
-                    turn: r.get::<_, i64>(2)? + offset,
+                    // Segment-local here; made session-global below.
+                    turn: r.get(2)?,
                     kind: ItemKind::parse(&r.get::<_, String>(3)?).unwrap_or(ItemKind::Injected),
                     text: r.get(4)?,
                     tool_name: r.get(5)?,
@@ -648,12 +729,32 @@ impl Store {
                     ts: r.get(13)?,
                 })
             })?;
-            for row in rows {
-                out.push(row?);
-            }
-            offset += seg.turns;
+            per_seg.push(rows.collect::<rusqlite::Result<_>>()?);
         }
-        Ok(out)
+        let marks: Vec<Vec<(i64, Option<i64>)>> = per_seg.iter().map(|v| v.iter().map(|i| (i.turn, i.ts)).collect()).collect();
+        let lay = layout(&segments, &marks);
+        let mut out: Vec<(usize, ItemRow)> = Vec::new();
+        for (si, items) in per_seg.into_iter().enumerate() {
+            for mut it in items {
+                let (turn, block) = lay[&(si, it.turn)];
+                it.turn = turn;
+                out.push((block, it));
+            }
+        }
+        // Stable: a block keeps its items in order.
+        out.sort_by_key(|(block, _)| *block);
+        Ok(out.into_iter().map(|(_, it)| it).collect())
+    }
+
+    /// Session-global turn and block order (`layout`) of each (segment id, segment-local turn).
+    pub fn turn_numbers(&self, segments: &[SegmentRow]) -> Result<TurnNumbers> {
+        let mut st = self.conn.prepare_cached("SELECT turn, ts FROM items WHERE segment_id=?1 ORDER BY ord")?;
+        let mut marks = Vec::new();
+        for seg in segments {
+            let rows = st.query_map([&seg.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            marks.push(rows.collect::<rusqlite::Result<Vec<(i64, Option<i64>)>>>()?);
+        }
+        Ok(layout(segments, &marks).into_iter().map(|((si, t), v)| ((segments[si].id.clone(), t), v)).collect())
     }
 
     /// Model ids the segments of an agent recorded.
@@ -661,17 +762,6 @@ impl Store {
         let mut st = self.conn.prepare_cached("SELECT DISTINCT model FROM segments WHERE agent=?1 AND model IS NOT NULL")?;
         let rows = st.query_map([agent.as_str()], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
-    }
-
-    /// Turn offset of each segment of a session (sum of the turns of earlier segments).
-    pub fn turn_offsets(&self, session_id: &str) -> Result<HashMap<String, i64>> {
-        let mut map = HashMap::new();
-        let mut offset = 0;
-        for seg in self.session_segments(session_id)? {
-            map.insert(seg.id.clone(), offset);
-            offset += seg.turns;
-        }
-        Ok(map)
     }
 
     /// One item with full tool I/O.
@@ -1089,15 +1179,59 @@ impl Store {
             None => st.query_map(params![q], map)?.collect::<rusqlite::Result<_>>()?,
         };
         // Convert segment-local turns to session-global turns.
-        let mut offsets: HashMap<String, HashMap<String, i64>> = HashMap::new();
+        let mut numbers: HashMap<String, TurnNumbers> = HashMap::new();
         for h in &mut hits {
-            if !offsets.contains_key(&h.session_id) {
-                offsets.insert(h.session_id.clone(), self.turn_offsets(&h.session_id)?);
+            let n = match numbers.entry(h.session_id.clone()) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    let segs = self.session_segments(&h.session_id)?;
+                    e.insert(self.turn_numbers(&segs)?)
+                }
+            };
+            if let Some((t, _)) = n.get(&(h.segment_id.clone(), h.turn)) {
+                h.turn = *t;
             }
-            h.turn += offsets[&h.session_id].get(&h.segment_id).copied().unwrap_or(0);
         }
         Ok(hits)
     }
+}
+
+/// Where each turn of a session's segments falls: (segment index, segment-local turn) ->
+/// (session-global turn, order of its block). `items`: per segment, (local turn, ts) of its
+/// items in order. Segments get continued out of order (a copy brought up to date, agents taking
+/// turns), so their turns interleave by the time they began. A segment keeps the order of its
+/// own turns; equal times keep the segment order. Items before a segment's first prompt (turn 0)
+/// join the turn before them.
+fn layout(segments: &[SegmentRow], items: &[Vec<(i64, Option<i64>)>]) -> HashMap<(usize, i64), (i64, usize)> {
+    // (start, segment index, local turn)
+    let mut blocks: Vec<(i64, usize, i64)> = Vec::new();
+    for (si, rows) in items.iter().enumerate() {
+        let mut prev = segments.get(si).and_then(|s| s.started_at).unwrap_or(0);
+        let mut i = 0;
+        while i < rows.len() {
+            let turn = rows[i].0;
+            let mut j = i;
+            let mut start = None;
+            while j < rows.len() && rows[j].0 == turn {
+                start = start.or(rows[j].1);
+                j += 1;
+            }
+            // Never before the segment's previous turn: its own order stands.
+            prev = start.unwrap_or(prev).max(prev);
+            blocks.push((prev, si, turn));
+            i = j;
+        }
+    }
+    blocks.sort_unstable();
+    let mut out = HashMap::new();
+    let mut global = 0;
+    for (k, &(_, si, turn)) in blocks.iter().enumerate() {
+        if turn > 0 {
+            global += 1;
+        }
+        out.insert((si, turn), (global, k));
+    }
+    out
 }
 
 /// WHERE clause and its parameters for a `SessionFilter` over `sessions s`.
@@ -1124,7 +1258,7 @@ fn filter_sql(f: &SessionFilter) -> (String, Vec<String>) {
 
 const SEGMENT_SELECT: &str = "SELECT id, session_id, position, agent, native_id, transcript_path, cwd, origin,
     transferred_from, import_bytes, title, model, effort, git_branch, started_at, last_activity_at,
-    context_tokens, dialog_chars, marker_chars, io_chars, items_count, turns FROM segments";
+    context_tokens, dialog_chars, marker_chars, io_chars, items_count, turns, covers FROM segments";
 
 fn segment_from_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
     Ok(SegmentRow {
@@ -1150,6 +1284,7 @@ fn segment_from_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
         io_chars: r.get(19)?,
         items_count: r.get(20)?,
         turns: r.get(21)?,
+        covers: r.get::<_, Option<String>>(22)?.and_then(|c| serde_json::from_str(&c).ok()),
     })
 }
 
@@ -1241,6 +1376,61 @@ mod tests {
         assert_eq!(turns, vec![1, 2]);
     }
 
+    fn at(r: &str, kind: ItemKind, text: &str, starts: bool, ts: i64) -> ParsedItem {
+        ParsedItem { ts: Some(ts), ..item(r, kind, text, starts) }
+    }
+
+    #[test]
+    fn turns_interleave_by_the_time_they_began() {
+        // The user's own Claude ("a", a copy brought up to date) went on after Codex ("b") took
+        // the session over: a's second turn follows b's turn, though a is the first segment.
+        let st = Store::open_in_memory().unwrap();
+        let meta = SegmentMeta::default();
+        let a = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &meta }).unwrap();
+        let b = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Codex, native_id: "b", transcript_path: "/b", cwd: "/w", meta: &meta }).unwrap();
+        st.insert_items(&a, &[at("1", ItemKind::User, "first", true, 100), at("2", ItemKind::Assistant, "one", false, 110)]).unwrap();
+        st.insert_items(&b, &[at("1", ItemKind::User, "in codex walrus", true, 200), at("2", ItemKind::Assistant, "two", false, 210)]).unwrap();
+        st.insert_items(&a, &[at("3", ItemKind::User, "later walrus", true, 300), at("4", ItemKind::Assistant, "three", false, 310)]).unwrap();
+        st.refresh_segment_stats(&a).unwrap();
+        st.refresh_segment_stats(&b).unwrap();
+        let sid = st.ensure_session_for_segment(&a).unwrap();
+        st.attach_segment(&b, &sid).unwrap();
+        let rows = st.session_items(&sid, false).unwrap();
+        let got: Vec<(i64, &str)> = rows.iter().map(|r| (r.turn, r.text.as_deref().unwrap())).collect();
+        assert_eq!(got, vec![(1, "first"), (1, "one"), (2, "in codex walrus"), (2, "two"), (3, "later walrus"), (3, "three")]);
+        let mut hits: Vec<(String, i64)> = st.search("walrus", Some(&sid), 10, true).unwrap().into_iter().map(|h| (h.segment_id, h.turn)).collect();
+        hits.sort();
+        assert_eq!(hits, vec![(a.clone(), 3), (b.clone(), 2)]);
+        // A transfer records the last item of each segment it held.
+        assert_eq!(st.segment_marks(&sid).unwrap(), HashMap::from([(a, 3), (b, 1)]));
+    }
+
+    #[test]
+    fn migrates_a_v2_store_with_what_transfers_held() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("frag.db");
+        let (a, t);
+        {
+            let st = Store::open(&db).unwrap();
+            let meta = SegmentMeta::default();
+            a = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &meta }).unwrap();
+            st.insert_items(&a, &[at("1", ItemKind::User, "q", true, 100), at("2", ItemKind::Assistant, "r", false, 110)]).unwrap();
+            let tm = SegmentMeta { started_at: Some(150), ..Default::default() };
+            t = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Codex, native_id: "t", transcript_path: "/t", cwd: "/w", meta: &tm }).unwrap();
+            st.mark_transferred(&t, Some(&a), 10).unwrap();
+            // Brought into the copy after the transfer.
+            st.insert_items(&a, &[at("3", ItemKind::Assistant, "late", false, 200)]).unwrap();
+            let sid = st.ensure_session_for_segment(&a).unwrap();
+            st.attach_segment(&t, &sid).unwrap();
+            st.conn.execute_batch("ALTER TABLE segments DROP COLUMN covers; PRAGMA user_version=2;").unwrap();
+        }
+        let st = Store::open(&db).unwrap();
+        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        assert_eq!(st.segment(&t).unwrap().unwrap().covers, Some(HashMap::from([(a.clone(), 1)])), "what a wrote up to the transfer");
+        assert_eq!(st.segment(&a).unwrap().unwrap().covers, None, "an agent's own segment holds only itself");
+    }
+
     #[test]
     fn migrates_a_v1_store() {
         let d = tempfile::tempdir().unwrap();
@@ -1269,7 +1459,8 @@ mod tests {
             st.conn
                 .execute_batch(
                     "ALTER TABLE sessions DROP COLUMN hidden; ALTER TABLE sessions DROP COLUMN keep;
-                     ALTER TABLE segments DROP COLUMN source; PRAGMA user_version=0;",
+                     ALTER TABLE segments DROP COLUMN source; ALTER TABLE segments DROP COLUMN covers;
+                     PRAGMA user_version=0;",
                 )
                 .unwrap();
         }

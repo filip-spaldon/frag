@@ -15,6 +15,7 @@ mod noise;
 mod render;
 mod settings;
 mod setup;
+mod standing;
 mod store;
 mod summary;
 mod transfer;

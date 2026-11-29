@@ -28,6 +28,9 @@ pub struct LaunchSpec {
     pub prompt: Option<String>,
     /// Non-interactive: capture stdout (`claude -p` / `codex exec`).
     pub print: bool,
+    /// A seeded transfer: what its pages hold (the last item of each segment), recorded on the
+    /// new segment.
+    pub covers: Option<std::collections::HashMap<String, i64>>,
 }
 
 #[derive(Debug, Default)]
@@ -87,6 +90,11 @@ fn ingest_and_attach(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, native: &(S
     let seg = ctx.store.segment(&seg_id)?.context("segment missing after ingest")?;
     if seg.session_id.as_deref() != Some(spec.session_id.as_str()) {
         ctx.store.attach_segment(&seg_id, &spec.session_id)?;
+    }
+    if let Some(c) = &spec.covers
+        && seg.covers.is_none()
+    {
+        ctx.store.set_covers(&seg_id, c)?;
     }
     let s = ctx.store.session(&spec.session_id)?;
     if s.origin == "frag" && s.title == PLACEHOLDER_TITLE {

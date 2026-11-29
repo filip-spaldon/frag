@@ -198,36 +198,41 @@ impl Server {
 
     /// Items of global turns `a..=b`: (global turn, kind, text, tool name, marker, output, error).
     fn turn_items(&self, sid: &str, a: i64, b: i64) -> Result<Vec<TurnItem>> {
-        let mut out = Vec::new();
-        let mut offset = 0;
+        let segs = self.store.session_segments(sid)?;
+        let numbers = self.store.turn_numbers(&segs)?;
         let mut st = self.store.conn.prepare_cached(
             "SELECT turn, kind, text, tool_name, marker, tool_output, tool_error
              FROM items WHERE segment_id=?1 AND turn BETWEEN ?2 AND ?3 ORDER BY ord",
         )?;
-        for seg in self.store.session_segments(sid)? {
-            let (lo, hi) = (a - offset, b - offset);
-            if hi >= 0 && lo <= seg.turns {
-                let rows = st.query_map(rusqlite::params![seg.id, lo.max(0), hi], |r| {
-                    Ok(TurnItem {
-                        turn: r.get::<_, i64>(0)? + offset,
-                        kind: r.get(1)?,
-                        text: r.get(2)?,
-                        tool: r.get(3)?,
-                        marker: r.get(4)?,
-                        output: r.get(5)?,
-                        error: r.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0,
-                    })
-                })?;
-                for r in rows {
-                    let r = r?;
-                    if r.turn >= a && r.turn <= b {
-                        out.push(r);
-                    }
+        // (block order, item): segments interleave by time (`Store::turn_numbers`).
+        let mut out: Vec<(usize, TurnItem)> = Vec::new();
+        for seg in &segs {
+            // The segment-local turns in a..=b: one run, as a segment keeps its own order.
+            let local: Vec<i64> =
+                numbers.iter().filter(|((s, _), (g, _))| *s == seg.id && (a..=b).contains(g)).map(|((_, t), _)| *t).collect();
+            let (Some(&lo), Some(&hi)) = (local.iter().min(), local.iter().max()) else { continue };
+            let rows = st.query_map(rusqlite::params![seg.id, lo, hi], |r| {
+                Ok(TurnItem {
+                    turn: r.get(0)?,
+                    kind: r.get(1)?,
+                    text: r.get(2)?,
+                    tool: r.get(3)?,
+                    marker: r.get(4)?,
+                    output: r.get(5)?,
+                    error: r.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0,
+                })
+            })?;
+            for r in rows {
+                let mut r = r?;
+                if let Some(&(g, block)) = numbers.get(&(seg.id.clone(), r.turn)).filter(|(g, _)| (a..=b).contains(g)) {
+                    r.turn = g;
+                    out.push((block, r));
                 }
             }
-            offset += seg.turns;
         }
-        Ok(out)
+        // Stable: a block keeps its items in order.
+        out.sort_by_key(|(block, _)| *block);
+        Ok(out.into_iter().map(|(_, r)| r).collect())
     }
 
     fn show(&self, args: &Value) -> Result<String> {
@@ -482,6 +487,34 @@ mod tests {
         assert_eq!(hits.lines().count(), 3);
         let bad = s.call(&json!({"name":"history_show","arguments":{"turns":"1-100"}}));
         assert_eq!(bad["isError"], true);
+    }
+
+    fn said(r: &str, text: &str, ts: i64) -> ParsedItem {
+        ParsedItem { source_ref: r.into(), kind: ItemKind::User, text: Some(text.into()), tool: None, ts: Some(ts), starts_turn: true }
+    }
+
+    #[test]
+    fn show_numbers_turns_by_the_time_they_began() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let meta = SegmentMeta::default();
+        let a = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &meta }).unwrap();
+        let b = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Codex, native_id: "b", transcript_path: "/b", cwd: "/w", meta: &meta }).unwrap();
+        // b's turn came between a's two turns.
+        store.insert_items(&a, &[said("1", "first", 100), said("2", "third", 300)]).unwrap();
+        store.insert_items(&b, &[said("1", "second", 200)]).unwrap();
+        store.refresh_segment_stats(&a).unwrap();
+        store.refresh_segment_stats(&b).unwrap();
+        let sid = store.ensure_session_for_segment(&a).unwrap();
+        store.attach_segment(&b, &sid).unwrap();
+        let s = Server { store, paths, session: Some(sid) };
+        let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3"}})));
+        let at = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));
+        assert!(at("t1 user: first") < at("t2 user: second") && at("t2 user: second") < at("t3 user: third"), "{out}");
+        let one = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"2"}})));
+        assert!(one.contains("t2 user: second") && !one.contains("first") && !one.contains("third"), "{one}");
     }
 
     #[test]

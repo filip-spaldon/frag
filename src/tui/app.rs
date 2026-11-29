@@ -9,6 +9,7 @@ use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, Visibility};
 use crate::summary::Cancelled;
 use crate::transfer_run::{self, Event as JobEvent, Preview, Ready, Step, TransferSpec};
+use crate::standing;
 use crate::trash;
 use crate::settings::{self, Tab};
 use anyhow::{Context, Result, bail};
@@ -175,12 +176,14 @@ pub struct Msg {
 /// Something that needs the real terminal; the main loop suspends the TUI to run it.
 #[derive(Clone, Debug)]
 pub enum Pending {
+    /// Resumes the only segment of a session.
     Resume { sid: String },
-    /// Resumes an older segment whose later segments hold no prompts; it becomes the last one.
+    /// Resumes a segment that misses nothing of the session; it becomes the last one.
     ResumeSegment { sid: String, seg_id: String },
     New { agent: AgentKind, model: String, effort: String, cwd: PathBuf, title: Option<String> },
-    /// The transfer dialog's target is the agent of the last segment: resume it with this model.
-    ResumeWith { sid: String, model: String, effort: String },
+    /// The transfer dialog's target is the agent the session went on in last, and up to date:
+    /// resume its segment with this model.
+    ResumeWith { sid: String, seg_id: String, model: String, effort: String },
     /// Writes a prepared transfer into the target agent and opens it.
     Launch(Box<Ready>),
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
@@ -446,47 +449,48 @@ pub struct PickForm {
 /// One agent a session can continue in.
 pub struct ContinueOpt {
     pub agent: AgentKind,
-    /// The agent's latest segment.
+    /// The agent's segment that misses the least of the session.
     pub seg_id: String,
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// Prompts after that segment, made in the other agent.
-    pub behind: i64,
-    /// The segment is the session's last one.
-    pub last: bool,
+    /// Prompts made elsewhere (the other agent, or a copy brought up to date) that it never got.
+    pub prompts: i64,
+    /// Turns made elsewhere whose prompt it got but not every reply.
+    pub replies: i64,
     /// When behind: what the catch-up session gets (the transfer plan).
     pub plan: Option<Result<String, String>>,
+}
+
+impl ContinueOpt {
+    pub fn behind(&self) -> bool {
+        self.prompts + self.replies > 0
+    }
 }
 
 /// `enter` on a session that lives in both agents: where to continue.
 pub struct ContinueForm {
     pub sid: String,
     pub title: String,
-    /// The agent of the last segment first.
+    /// The agent the session went on in last first.
     pub opts: Vec<ContinueOpt>,
     pub sel: usize,
 }
 
-/// Per agent, the agent of the last segment first: the index of its latest segment and the
-/// session prompts after that segment.
-fn latest_segments(segs: &[SegmentRow]) -> Vec<(AgentKind, usize, i64)> {
-    let total: i64 = segs.iter().map(|s| s.turns).sum();
-    let mut latest: Vec<(AgentKind, usize, i64)> = Vec::new();
-    let mut done = 0;
-    for (i, s) in segs.iter().enumerate() {
-        done += s.turns;
-        latest.retain(|(a, _, _)| *a != s.agent);
-        latest.push((s.agent, i, done));
-    }
-    latest.reverse();
-    latest.into_iter().map(|(a, i, upto)| (a, i, total - upto)).collect()
-}
-
-/// The session's segments after indexing their transcripts, so prompts written outside frag
-/// count when deciding who is behind.
+/// The session's segments after indexing their transcripts, so prompts and replies written
+/// outside frag count when deciding who is behind.
 fn fresh_segments(ctx: &Ctx, sid: &str) -> Result<Vec<SegmentRow>> {
     transfer_run::refresh_session(ctx, &ctx.store.session_segments(sid)?, &AtomicBool::new(false))?;
     ctx.store.session_segments(sid)
+}
+
+/// The segment the user chose to resume, while it still misses nothing of the session.
+fn current_segment(ctx: &Ctx, sid: &str, seg_id: &str) -> Result<SegmentRow> {
+    let segs = fresh_segments(ctx, sid)?;
+    let st = standing::standings(&ctx.store, &segs)?;
+    match st.iter().find(|s| segs[s.seg].id == seg_id && !s.behind()) {
+        Some(s) => Ok(segs[s.seg].clone()),
+        None => bail!("the session changed since you chose; press enter again"),
+    }
 }
 
 impl ContinueForm {
@@ -496,15 +500,15 @@ impl ContinueForm {
             bail!("session has no segments any more");
         }
         let mut opts = Vec::new();
-        for (agent, i, behind) in latest_segments(&segs) {
-            let s = &segs[i];
+        for st in standing::standings(&ctx.store, &segs)? {
+            let (agent, s) = (st.agent, &segs[st.seg]);
             // Synthetic placeholders such as `<synthetic>` are no model to launch with.
             let model = s.model.clone().filter(|m| !m.starts_with('<'));
-            let plan = (behind > 0).then(|| {
+            let plan = st.behind().then(|| {
                 let m = model.clone().unwrap_or_else(|| ctx.cfg.agent(agent).default_model.clone());
                 transfer_run::preview(ctx, sid, agent, Some(&m), None, None).map(|p| p.plan).map_err(|e| format!("{e:#}"))
             });
-            opts.push(ContinueOpt { agent, seg_id: s.id.clone(), model, effort: s.effort.clone(), behind, last: i + 1 == segs.len(), plan });
+            opts.push(ContinueOpt { agent, seg_id: s.id.clone(), model, effort: s.effort.clone(), prompts: st.prompts, replies: st.replies, plan });
         }
         Ok(ContinueForm { sid: sid.to_string(), title: title.to_string(), opts, sel: 0 })
     }
@@ -1095,43 +1099,18 @@ impl App {
         let ctx = &self.ctx;
         match p {
             Pending::Resume { sid } => {
-                let spec = cli::resume_spec(ctx, sid, None, None, None)?;
-                cli::finish_quiet(ctx, sid, launch::launch(ctx, &spec))
+                let segs = ctx.store.session_segments(sid)?;
+                let seg = segs.last().context("session has no segments")?;
+                cli::finish_quiet(ctx, sid, launch::launch(ctx, &cli::resume_spec(sid, seg, None, None, None)))
             }
-            Pending::ResumeSegment { sid, seg_id } => {
-                // Still what the user chose: the agent's latest segment, with nothing after it.
-                let segs = fresh_segments(ctx, sid)?;
-                let Some(seg) = latest_segments(&segs).into_iter().find(|&(_, i, behind)| segs[i].id == *seg_id && behind == 0).map(|(_, i, _)| &segs[i])
-                else {
-                    bail!("the session changed since you chose; press enter again");
-                };
-                let before = seg.turns;
-                let spec = launch::LaunchSpec {
-                    session_id: sid.clone(),
-                    agent: seg.agent,
-                    cwd: PathBuf::from(&seg.cwd),
-                    model: None,
-                    effort: None,
-                    resume_native: Some(seg.native_id.clone()),
-                    prompt: None,
-                    print: false,
-                };
-                let out = cli::finish_quiet(ctx, sid, launch::launch(ctx, &spec))?;
-                // Only a continuation that happened moves the segment to the end (attaching to
-                // its own session), so its new prompts follow the empty segments after it.
-                let now = ctx.store.segment(seg_id)?;
-                if now.is_some_and(|s| s.session_id.as_deref() == Some(sid.as_str()) && (out.success || s.turns > before)) {
-                    ctx.store.attach_segment(seg_id, sid)?;
-                }
-                Ok(out)
-            }
+            Pending::ResumeSegment { sid, seg_id } => cli::resume_segment(ctx, sid, &current_segment(ctx, sid, seg_id)?, None, None, None),
             Pending::New { agent, model, effort, cwd, title } => {
                 let (sid, spec) = cli::new_spec(ctx, *agent, Some(model.clone()), Some(effort.clone()), cwd.clone(), title.as_deref(), None)?;
                 cli::finish_quiet(ctx, &sid, launch::launch(ctx, &spec))
             }
-            Pending::ResumeWith { sid, model, effort } => {
-                let spec = cli::resume_spec(ctx, sid, Some(model.clone()), Some(effort.clone()), None)?;
-                cli::finish_quiet(ctx, sid, launch::launch(ctx, &spec))
+            Pending::ResumeWith { sid, seg_id, model, effort } => {
+                let seg = current_segment(ctx, sid, seg_id)?;
+                cli::resume_segment(ctx, sid, &seg, Some(model.clone()), Some(effort.clone()), None)
             }
             Pending::Launch(r) => cli::finish_quiet(ctx, &r.sid, transfer_run::launch_prepared(ctx, r, None)),
             Pending::Edit { .. } => unreachable!("handled by execute"),
@@ -1230,9 +1209,12 @@ impl App {
         if s.chain.is_empty() {
             return self.error("session has no segments");
         }
-        if s.chain.iter().any(|a| *a != s.chain[0]) {
+        if s.chain.len() > 1 {
             let (id, title) = (s.id.clone(), s.title.clone());
             match ContinueForm::new(&self.ctx, &id, &title) {
+                // One agent with several segments: nothing to choose. Its segment that misses
+                // nothing resumes; otherwise it catches up.
+                Ok(f) if f.opts.len() == 1 => self.confirm(Dialog::Continue(f)),
                 Ok(f) => self.dialog = Some(Dialog::Continue(f)),
                 Err(e) => self.error(format!("{e:#}")),
             }
@@ -1487,9 +1469,7 @@ impl App {
                     return self.error("nothing to continue: the session has no segments");
                 };
                 let sid = f.sid.clone();
-                self.pending = Some(if o.last {
-                    Pending::Resume { sid }
-                } else if o.behind == 0 {
+                self.pending = Some(if !o.behind() {
                     Pending::ResumeSegment { sid, seg_id: o.seg_id.clone() }
                 } else {
                     // Catch up: the agent gets the whole session in a new native session.
@@ -1531,10 +1511,13 @@ impl App {
                 }
             }
             Dialog::Transfer(f) => {
-                let last = self.ctx.store.session_segments(&f.sid).ok().and_then(|s| s.last().map(|g| g.agent));
-                if last == Some(f.target) {
+                // A transfer to the agent the session went on in last, while that agent misses
+                // nothing, resumes its segment instead.
+                let segs = self.ctx.store.session_segments(&f.sid).unwrap_or_default();
+                let st = standing::standings(&self.ctx.store, &segs).unwrap_or_default();
+                if let Some(s) = st.first().filter(|s| s.agent == f.target && !s.behind()) {
                     let (sid, model, effort) = (f.sid.clone(), f.pick.model().to_string(), f.pick.effort().to_string());
-                    self.pending = Some(Pending::ResumeWith { sid, model, effort });
+                    self.pending = Some(Pending::ResumeWith { sid, seg_id: segs[s.seg].id.clone(), model, effort });
                 } else {
                     let spec = TransferSpec {
                         sid: f.sid.clone(),

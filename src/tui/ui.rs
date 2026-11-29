@@ -892,12 +892,15 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             let w = (92u16.min(area.width) as usize).saturating_sub(6);
             let mut v = vec![Line::styled(format!("“{}” is in Claude and Codex. Continue in:", truncate(&c.title, 50)), bold()), Line::raw("")];
             for (i, o) in c.opts.iter().enumerate() {
-                let state = if o.last {
-                    "latest · resumes its session".to_string()
-                } else if o.behind == 0 {
+                let state = if !o.behind() {
                     "up to date · resumes its session".to_string()
                 } else {
-                    format!("{} behind · catches up in a new {} session", plural(o.behind as usize, "prompt", "prompts"), o.agent.name())
+                    let missed = if o.prompts > 0 {
+                        plural(o.prompts as usize, "prompt", "prompts")
+                    } else {
+                        plural(o.replies as usize, "reply", "replies")
+                    };
+                    format!("{missed} behind · catches up in a new {} session", o.agent.name())
                 };
                 let spans = vec![
                     Span::styled(format!("{:<8}", o.agent.name()), theme::agent(o.agent).add_modifier(Modifier::BOLD)),

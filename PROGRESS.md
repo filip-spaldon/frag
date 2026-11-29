@@ -145,3 +145,15 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 2026-11-29 `frag login` without an agent: list with login state, pick one or all. `frag claude` / `frag codex`: new frag session here, or the agent itself in frag's home with the given arguments.
 - 2026-11-29 A launch where nothing was said reports "nothing was said, so no session was kept" instead of an error (Codex writes its transcript with the first prompt). frag's Claude gets the user's custom themes (Omarchy) through `claude/themes/` links.
 - 2026-11-29 `[agents.claude] allow_bypass_permissions`: frag's Claude offers bypass permissions in the shift+tab cycle (`--allow-dangerously-skip-permissions`); on in the user's config.
+- 2026-11-29 Stale continuation fixed (user report: after `frag setup --copy sessions` the TUI
+  said Claude was current and opened an old transfer). Cause: "behind" counted prompts in
+  segments after the agent's latest one, by chain position, so a copy brought up to date in
+  place (position 0) never counted, and late replies never did. Now each transfer records what
+  it held (`segments.covers`, schema v3, backfilled by time for earlier transfers); per agent
+  the segment that misses the least is resumed only when it misses nothing (prompts or replies),
+  otherwise it catches up. Same in `frag resume`, single-agent sessions with several segments,
+  and the transfer dialog. Turns of segments now interleave by the time they began (session
+  items, search, `history_show`), so a turn made in a fork no longer lands at the end; cached
+  summaries are keyed by a fingerprint of their dialog. Checked on a copy of the real store in a
+  mount namespace: v3 backfill, Claude resumes the newest transfer, Codex catches up with 64
+  turns, the Codex turn of Nov 27 sits at t21. 121 tests.

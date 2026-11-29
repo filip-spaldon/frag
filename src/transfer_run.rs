@@ -9,6 +9,7 @@ use crate::store::{IngestState, SegmentRow, SegmentUpsert};
 use crate::summary::{self, Cancelled, Live};
 use crate::transfer::{self, Budget, Plan, RenderInput, TurnBlock};
 use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,6 +73,17 @@ struct Prepared {
     model: String,
     /// Compact summary covering the older turns, when present.
     compact: Option<String>,
+    /// The last item of each segment the handoff holds; the new segment records it.
+    covers: HashMap<String, i64>,
+}
+
+/// Key of a cached summary: a fingerprint (FNV-1a) of the dialog it summarizes.
+fn summary_key(older: &[TurnBlock]) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in transfer::dialog_text(older).bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h as i64
 }
 
 /// One step of preparing a transfer.
@@ -254,6 +266,8 @@ fn plan(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: Opti
         bail!("session has no segments");
     }
     let sess = ctx.store.session(sid)?;
+    // Read before the items: an item indexed in between must not count as held.
+    let covers = ctx.store.segment_marks(sid)?;
     let items = ctx.store.session_items(sid, false)?;
     let turns = transfer::build_turns(&items);
     if turns.is_empty() {
@@ -278,6 +292,7 @@ fn plan(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: Opti
         cpt,
         model,
         compact: None,
+        covers,
     };
     p.turns = turns;
     // First pass with a reserve for the summary; second pass with the real compact summary size.
@@ -308,8 +323,7 @@ pub fn preview(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mod
     } else if p.compact.is_some() {
         "Claude compact summary + digest".to_string()
     } else {
-        let upto = p.turns[p.plan.full_from - 1].turn;
-        match ctx.store.cached_summary(sid, upto, "llm")? {
+        match ctx.store.cached_summary(sid, summary_key(&p.turns[..p.plan.full_from]), "llm")? {
             Some((_, m)) => format!("cached LLM summary ({}) + digest", m.unwrap_or_default()),
             None => format!("LLM summary via `{}` (falls back to digest) + digest", ctx.cfg.transfer.summary_command.join(" ")),
         }
@@ -347,7 +361,8 @@ fn pick_summary(ctx: &Ctx, sid: &str, p: &Prepared, on: &mut dyn FnMut(Event), c
         on(Event::Done { step, detail: "Claude's own compaction summary".into() });
         return Ok((Some(c.clone()), "The summary below is the previous agent's own compaction summary.\n".into()));
     }
-    if let Some((text, model)) = ctx.store.cached_summary(sid, upto, "llm")? {
+    let key = summary_key(older);
+    if let Some((text, model)) = ctx.store.cached_summary(sid, key, "llm")? {
         on(Event::Done { step, detail: format!("cached from an earlier transfer{}", model.map(|m| format!(" ({m})")).unwrap_or_default()) });
         return Ok((Some(text), LLM_NOTE.into()));
     }
@@ -382,7 +397,7 @@ fn pick_summary(ctx: &Ctx, sid: &str, p: &Prepared, on: &mut dyn FnMut(Event), c
     })?;
     match made {
         Some(s) => {
-            ctx.store.put_summary(sid, upto, "llm", Some(&s.model), &s.text)?;
+            ctx.store.put_summary(sid, key, "llm", Some(&s.model), &s.text)?;
             on(Event::Done { step, detail: format!("{label} · {} tokens", group(s.text.chars().count() / 4)) });
             Ok((Some(s.text), LLM_NOTE.into()))
         }
@@ -530,6 +545,7 @@ pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<La
             resume_native: Some(w.native_id.clone()),
             print: print.is_some(),
             prompt: print,
+            covers: None,
         };
         return launch::launch(ctx, &spec);
     }
@@ -558,20 +574,22 @@ pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<La
         resume_native: None,
         print: print.is_some(),
         prompt: Some(prompt),
+        // The agent loads the pages: what they hold is what its new session holds.
+        covers: Some(p.covers.clone()),
     };
     launch::launch(ctx, &spec)
 }
 
 /// A prepared transfer is written only while it is what the user saw: the session still
-/// exists, is not in the trash, and holds the segments and prompts the run prepared (after
-/// indexing what was written since).
+/// exists, is not in the trash, and holds the segments, prompts and replies the run prepared
+/// (after indexing what was written since).
 fn still_current(ctx: &Ctx, sid: &str, p: &Prepared) -> Result<()> {
     let s = ctx.store.session(sid).context("the session is gone; nothing was written")?;
     if s.status == "trashed" {
         bail!("the session went to the trash meanwhile; nothing was written");
     }
     refresh_session(ctx, &ctx.store.session_segments(sid)?, &AtomicBool::new(false))?;
-    let key = |v: &[SegmentRow]| v.iter().map(|g| (g.id.clone(), g.turns)).collect::<Vec<_>>();
+    let key = |v: &[SegmentRow]| v.iter().map(|g| (g.id.clone(), g.turns, g.items_count)).collect::<Vec<_>>();
     if key(&ctx.store.session_segments(sid)?) != key(&p.segs) {
         bail!("the session changed since the transfer was prepared; nothing was written, run it again");
     }
@@ -610,6 +628,7 @@ fn register_native(
         meta: &meta,
     })?;
     ctx.store.mark_transferred(&seg_id, Some(from), w.bytes as i64)?;
+    ctx.store.set_covers(&seg_id, &p.covers)?;
     let md = std::fs::metadata(&w.path).with_context(|| format!("stat {path_s}"))?;
     ctx.store.put_ingest_state(&IngestState {
         path: path_s,

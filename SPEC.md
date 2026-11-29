@@ -570,7 +570,7 @@ misses the least counts (the most recently active one on ties):
   was opened with); the dialog shows `N prompts behind` (or `N replies behind` when only answers
   are new) and the plan.
 
-A session in both agents asks where to continue; the agent with the newest activity comes
+A session in both agents asks where to continue; the agent with the newest activity (a prompt, or frag opening one of its segments) comes
 first. A session in one agent with several segments needs no choice and goes straight on.
 `frag resume` decides the same way (default agent: the newest activity), and the transfer dialog
 resumes instead when its target is that agent and misses nothing. The session's transcripts are

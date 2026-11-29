@@ -30,7 +30,19 @@ impl Standing {
 /// active agent first.
 pub fn standings(store: &Store, segs: &[SegmentRow]) -> Result<Vec<Standing>> {
     let Some(sid) = segs.iter().find_map(|s| s.session_id.clone()) else { return Ok(Vec::new()) };
-    Ok(rank(segs, &store.dialog_marks(&sid)?))
+    let launched = store.last_launches(&sid)?;
+    // Opening a segment counts as activity, even when nothing was said there.
+    let segs: Vec<SegmentRow> = segs
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            if let Some(&at) = launched.get(&(s.agent.as_str().to_string(), s.native_id.clone())) {
+                s.last_activity_at = Some(s.last_activity_at.unwrap_or(0).max(at));
+            }
+            s
+        })
+        .collect();
+    Ok(rank(&segs, &store.dialog_marks(&sid)?))
 }
 
 /// `dialog`: every prompt and reply of the session.

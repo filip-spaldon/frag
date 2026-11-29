@@ -582,6 +582,15 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// When frag last launched each native session of a session: (agent, native id) -> ms.
+    pub fn last_launches(&self, session_id: &str) -> Result<HashMap<(String, String), i64>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT agent, native_id, MAX(started_at) FROM launches WHERE session_id=?1 AND native_id IS NOT NULL GROUP BY agent, native_id",
+        )?;
+        let rows = st.query_map([session_id], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Prompts and replies of a session.
     pub fn dialog_marks(&self, session_id: &str) -> Result<Vec<DialogMark>> {
         let mut st = self.conn.prepare_cached(

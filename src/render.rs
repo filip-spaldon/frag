@@ -87,7 +87,16 @@ pub fn codex_instructions(paths: &Paths, cfg: &Config) -> String {
         read_opt(&paths.config_dir.join("AGENTS.md")),
         read_opt(&paths.config_dir.join("overlays/codex.md"))
     );
-    let agents = crate::settings::subagents_for(paths, cfg, AgentKind::Codex);
+    let mut agents = crate::settings::subagents_for(paths, cfg, AgentKind::Codex);
+    for p in crate::env::claude_plugins(paths) {
+        for a in p.agents {
+            let name = a.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            if !agents.iter().any(|(n, _, _)| *n == name) && cfg.subagent_enabled(&name, AgentKind::Codex) {
+                let (_, d) = parse_frontmatter(&fs::read_to_string(&a).unwrap_or_default());
+                agents.push((name, d.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" "), a));
+            }
+        }
+    }
     if !agents.is_empty() {
         s.push_str("\n\n## Subagents\nSpecialists for delegated work. When one fits, read its file and run it as a separate `codex exec` with that file's instructions and the task, or follow the file yourself.\n");
         for (name, desc, path) in &agents {

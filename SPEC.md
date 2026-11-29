@@ -219,6 +219,15 @@ what frag gives them, synced from the shared layer at every launch:
   shared rules, the Codex overlay and the subagent catalog; `skills/` = links to its skills.
   MCP servers per launch (`-c mcp_servers.…`).
 
+Plugins: frag's Claude has its own plugin store (`plugins/`, installed from the marketplace inside
+frag's Claude or copied by `frag setup`). Its skills and agents reach Codex: Codex links each
+enabled plugin's skills live from the store, and its agents join Codex's subagent catalog;
+Claude gets no shared copy of a skill or agent a plugin already brings. Commands, hooks, LSP and
+MCP of a plugin stay Claude's, and Codex's plugins stay Codex's; the Settings' Plugins tab marks
+them unsupported for the other agent. A skill an agent installs itself into its frag home (a
+folder in `skills/`) moves into the shared layer and is linked back, so every agent gets it.
+Codex's `hooks.json` comes from `codex/hooks.json`.
+
 What an agent changes in its copy (a plugin installed in frag's Claude, a folder Codex trusts)
 goes back to the shared file key by key before frag writes the copy again; frag's own keys stay
 frag's. A skill or agent file the agent installed itself in its frag home keeps its place.
@@ -652,6 +661,7 @@ frag doctor [--protected]              # versions, unknown records, arg sizes, p
 ### 16.1 Settings (`,` in the TUI)
 
 Tabs: Instructions (`AGENTS.md`, `overlays/claude.md`, `overlays/codex.md`), Skills, Subagents,
+Plugins (what each plugin brings; parts the other agent cannot use are marked unsupported),
 Memory (every note, `MEMORY.md` first), MCP and Config (`config.toml`, `mcp.toml`). `enter`
 opens the file in `$VISUAL` / `$EDITOR` (default `vi`); afterwards frag reloads the config and
 renders again. `1` / `2` give or take a skill, subagent or shared MCP server from Claude / Codex
@@ -681,7 +691,9 @@ agents: instructions (`CLAUDE.md` or Codex's `AGENTS.md`, when the shared `AGENT
 missing), skills (own, enabled plugins', claude.ai's; links to system skills stay links),
 subagents, memory (when the shared memory is empty), MCP servers (for the agents that had
 them), settings (Claude's `settings.json` without plugins, its status line and hook scripts
-copied to `claude/scripts/`; Codex's `config.toml` without MCP servers) and sessions (copied
+copied to `claude/scripts/`; Codex's `config.toml` without MCP servers, its `hooks.json` with
+scripts in `codex/scripts/`), plugins (Claude's plugin store copied into frag's Claude home
+with its paths pointed at the copy and the same plugins enabled; Codex's plugins) and sessions (copied
 copy-on-write into frag's homes; the index points at the copies). Nothing copied means empty
 homes. It only copies: the originals stay as they are, and existing shared files are kept.
 Afterwards each agent needs one login in its frag home. `frag setup --agents claude,codex

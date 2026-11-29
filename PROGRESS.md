@@ -135,3 +135,10 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   reached Claude before. Migrated the real setup with `frag setup --copy all --yes` (frag.db
   backed up to frag.db.bak-2026-11-29): 304 transcripts copied (reflink), 252 indexed sessions
   point to the copies, 3 point to files deleted earlier. Both homes need one login. 112 tests.
+- 2026-11-29 Plugins in frag's homes (user request): `frag setup` copies Claude's plugin store
+  (paths pointed at the copy, same plugins enabled) and Codex's plugins and hooks. Sync: Claude
+  gets no shared copy of what its plugins bring; Codex links the plugins' skills live and lists
+  their agents; a skill an agent installs itself in its frag home becomes shared. Settings has
+  a Plugins tab that marks commands, hooks, LSP and MCP as unsupported in Codex, and Codex's
+  plugins as unsupported in Claude. Migrated: frag's Claude has 7 plugins and 14 shared skills;
+  Codex has 53 skills, 38 of them live from Claude's plugins. 113 tests.

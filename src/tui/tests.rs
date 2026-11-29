@@ -791,7 +791,7 @@ fn settings_show_the_shared_layer_and_every_agents_mcp() {
     f.app.on_key(ch('2'));
     assert!(!f.app.ctx.cfg.skill_enabled("tidy", AgentKind::Codex) && f.app.ctx.cfg.skill_enabled("tidy", AgentKind::Claude));
     // MCP: Claude's own server, copied for every agent after a second y.
-    for _ in 0..3 {
+    for _ in 0..4 {
         f.app.on_key(code(KeyCode::Right));
     }
     let out = render(&mut f.app, 120, 30);

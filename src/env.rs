@@ -26,8 +26,70 @@ pub fn codex_config(paths: &Paths) -> PathBuf {
     paths.config_dir.join("codex/config.toml")
 }
 
+/// Codex's hooks for frag-launched sessions (shared layer, in git).
+pub fn codex_hooks(paths: &Paths) -> PathBuf {
+    paths.config_dir.join("codex/hooks.json")
+}
+
+/// A Claude plugin enabled in frag's Claude home and what it brings.
+#[derive(Clone, Debug, Default)]
+pub struct Plugin {
+    pub id: String,
+    pub skills: Vec<PathBuf>,
+    pub agents: Vec<PathBuf>,
+    pub commands: usize,
+    pub hooks: bool,
+    pub lsp: bool,
+    pub mcp: bool,
+}
+
+/// The plugins enabled in frag's Claude home (its settings and `plugins/installed_plugins.json`).
+pub fn claude_plugins(paths: &Paths) -> Vec<Plugin> {
+    let home = paths.claude_root();
+    let settings = read_json(&home.join("settings.json")).unwrap_or_default();
+    let on: BTreeSet<&String> =
+        settings.get("enabledPlugins").and_then(Value::as_object).map(|o| o.iter().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| k).collect()).unwrap_or_default();
+    let installed = read_json(&home.join("plugins/installed_plugins.json")).unwrap_or_default();
+    let mut out = Vec::new();
+    for (id, entries) in installed.get("plugins").and_then(Value::as_object).into_iter().flatten() {
+        if !on.contains(id) {
+            continue;
+        }
+        let list = entries.as_array().cloned().unwrap_or_else(|| vec![entries.clone()]);
+        let Some(path) = list.iter().filter_map(|e| e.get("installPath").and_then(Value::as_str)).next_back().map(PathBuf::from) else { continue };
+        let entries = |d: &str, f: &dyn Fn(&Path) -> bool| -> Vec<PathBuf> {
+            let mut v: Vec<PathBuf> = fs::read_dir(path.join(d)).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| f(p)).collect()).unwrap_or_default();
+            v.sort();
+            v
+        };
+        let mut manifest = read_json(&path.join(".claude-plugin/plugin.json")).unwrap_or_default();
+        // A marketplace entry can declare parts too (e.g. an LSP plugin's servers).
+        if let Some((name, market)) = id.split_once('@') {
+            let m = read_json(&home.join("plugins/marketplaces").join(market).join(".claude-plugin/marketplace.json")).unwrap_or_default();
+            let entry = m.get("plugins").and_then(Value::as_array).and_then(|l| l.iter().find(|e| e.get("name").and_then(Value::as_str) == Some(name)));
+            for (k, v) in entry.and_then(Value::as_object).into_iter().flatten() {
+                manifest.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        out.push(Plugin {
+            id: id.clone(),
+            skills: entries("skills", &|p: &Path| p.join("SKILL.md").is_file()),
+            agents: entries("agents", &|p: &Path| p.extension().is_some_and(|x| x == "md")),
+            commands: entries("commands", &|p: &Path| p.is_file()).len(),
+            hooks: path.join("hooks/hooks.json").is_file() || manifest.contains_key("hooks"),
+            lsp: path.join(".lsp.json").is_file() || manifest.contains_key("lspServers"),
+            mcp: path.join(".mcp.json").is_file() || manifest.contains_key("mcpServers"),
+        });
+    }
+    out
+}
+
 pub fn sync(paths: &Paths, cfg: &Config) -> Result<()> {
     paths.ensure()?;
+    // A skill an agent installed itself in its frag home becomes a shared one, for every agent.
+    for home in [paths.claude_root(), paths.codex_root()] {
+        adopt_skills(paths, &home.join("skills"))?;
+    }
     if cfg.agent_enabled(AgentKind::Claude) {
         sync_claude(paths, cfg).context("syncing frag's Claude home")?;
     }
@@ -130,7 +192,35 @@ fn sync_codex(paths: &Paths, cfg: &Config) -> Result<()> {
     write(&env_p, &text)?;
     write(&last_p, &text)?;
     write(&home.join("AGENTS.md"), &render::codex_instructions(paths, cfg))?;
+    if let Ok(h) = fs::read_to_string(codex_hooks(paths)) {
+        write(&home.join("hooks.json"), &h)?;
+    }
     link_skills(paths, cfg, AgentKind::Codex, &home.join("skills"))
+}
+
+/// Moves skills an agent installed into its frag home (real folders, not frag's links) into the
+/// shared layer and links them back.
+fn adopt_skills(paths: &Paths, dir: &Path) -> Result<()> {
+    let shared = paths.skills_dir();
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let name = e.file_name();
+        let is_link = fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
+        if is_link || name.to_string_lossy().starts_with('.') || !p.join("SKILL.md").is_file() || fs::symlink_metadata(shared.join(&name)).is_ok() {
+            continue;
+        }
+        fs::create_dir_all(&shared)?;
+        let dst = shared.join(&name);
+        if fs::rename(&p, &dst).is_err() {
+            let st = std::process::Command::new("cp").arg("-a").arg(&p).arg(&dst).status()?;
+            if !st.success() {
+                bail!("copying {} failed", p.display());
+            }
+            fs::remove_dir_all(&p)?;
+        }
+        symlink(&dst, &p)?;
+    }
+    Ok(())
 }
 
 /// Links the skills given to `kind` into its home. Only links into the shared skills folder are
@@ -138,14 +228,30 @@ fn sync_codex(paths: &Paths, cfg: &Config) -> Result<()> {
 fn link_skills(paths: &Paths, cfg: &Config, kind: AgentKind, dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     let src = paths.skills_dir();
-    let want: BTreeMap<String, PathBuf> = render::skills_for(paths, cfg, kind)
+    let mut want: BTreeMap<String, PathBuf> = render::skills_for(paths, cfg, kind)
         .into_iter()
         .filter_map(|s| Some((s.dir.file_name()?.to_string_lossy().into_owned(), s.dir)))
         .collect();
+    let plugin_skills: Vec<PathBuf> = if cfg.agent_enabled(AgentKind::Claude) { claude_plugins(paths).into_iter().flat_map(|p| p.skills).collect() } else { Vec::new() };
+    let plugins_root = paths.claude_root().join("plugins");
+    for s in plugin_skills {
+        let Some(name) = s.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        match kind {
+            // Claude has a plugin's skills from the plugin: no second copy.
+            AgentKind::Claude => {
+                want.remove(&name);
+            }
+            // Codex gets them live from the plugin, unless the skill is turned off for it.
+            AgentKind::Codex if cfg.skill_enabled(&name, kind) => {
+                want.insert(name, s);
+            }
+            AgentKind::Codex => {}
+        }
+    }
     for e in fs::read_dir(dir)?.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        if fs::read_link(&p).is_ok_and(|t| t.starts_with(&src)) && !want.contains_key(&name) {
+        if fs::read_link(&p).is_ok_and(|t| t.starts_with(&src) || t.starts_with(&plugins_root)) && !want.contains_key(&name) {
             fs::remove_file(&p)?;
         }
     }
@@ -170,7 +276,10 @@ fn copy_subagents(paths: &Paths, cfg: &Config, dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     let manifest = dir.join(MANAGED);
     let before: BTreeSet<String> = fs::read_to_string(&manifest).unwrap_or_default().lines().map(str::to_string).collect();
-    let want = settings::subagents_for(paths, cfg, AgentKind::Claude);
+    // Agents a plugin brings come from the plugin.
+    let from_plugins: BTreeSet<String> =
+        claude_plugins(paths).iter().flat_map(|p| p.agents.iter().filter_map(|a| a.file_stem().map(|s| s.to_string_lossy().into_owned()))).collect();
+    let want: Vec<_> = settings::subagents_for(paths, cfg, AgentKind::Claude).into_iter().filter(|(n, _, _)| !from_plugins.contains(n)).collect();
     let names: BTreeSet<String> = want.iter().map(|(n, _, _)| n.clone()).collect();
     for old in before.difference(&names) {
         let _ = fs::remove_file(dir.join(format!("{old}.md")));
@@ -257,5 +366,37 @@ mod tests {
         sync(&paths, &Config::load(&paths).unwrap()).unwrap();
         assert!(!paths.claude_root().join("skills/alpha").exists());
         assert!(paths.claude_root().join("skills/own").exists());
+    }
+    #[test]
+    fn plugin_skills_reach_codex_and_agent_installs_become_shared() {
+        let (_d, paths) = fx();
+        // frag's Claude has a plugin that brings skill `alpha` (also a shared copy) and `gamma`.
+        let plug = paths.claude_root().join("plugins/cache/m/p/1.0");
+        for n in ["alpha", "gamma"] {
+            fs::create_dir_all(plug.join("skills").join(n)).unwrap();
+            fs::write(plug.join("skills").join(n).join("SKILL.md"), format!("---\nname: {n}\ndescription: p\n---\n")).unwrap();
+        }
+        fs::create_dir_all(plug.join("agents")).unwrap();
+        fs::write(plug.join("agents/helper.md"), "---\nname: helper\ndescription: Helps.\n---\n").unwrap();
+        fs::write(
+            paths.claude_root().join("plugins/installed_plugins.json"),
+            format!(r#"{{"version":2,"plugins":{{"p@m":[{{"installPath":"{}"}}]}}}}"#, plug.display()),
+        )
+        .unwrap();
+        write(&claude_settings(&paths), r#"{"enabledPlugins":{"p@m":true}}"#).unwrap();
+        let cfg = Config::load(&paths).unwrap();
+        sync(&paths, &cfg).unwrap();
+        let (cl, cx) = (paths.claude_root(), paths.codex_root());
+        assert!(fs::symlink_metadata(cl.join("skills/alpha")).is_err(), "Claude has alpha from its plugin");
+        assert_eq!(fs::read_link(cx.join("skills/gamma")).unwrap(), plug.join("skills/gamma"));
+        assert_eq!(fs::read_link(cx.join("skills/alpha")).unwrap(), plug.join("skills/alpha"), "Codex gets the live plugin skill");
+        assert!(fs::read_to_string(cx.join("AGENTS.md")).unwrap().contains("- helper: Helps."));
+        // A skill installed by Codex in its frag home becomes shared, so Claude gets it too.
+        fs::create_dir_all(cx.join("skills/delta")).unwrap();
+        fs::write(cx.join("skills/delta/SKILL.md"), "---\nname: delta\ndescription: D.\n---\n").unwrap();
+        sync(&paths, &cfg).unwrap();
+        assert!(paths.config_dir.join("skills/delta/SKILL.md").is_file());
+        assert!(fs::symlink_metadata(cx.join("skills/delta")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(cl.join("skills/delta")).unwrap(), paths.config_dir.join("skills/delta"));
     }
 }

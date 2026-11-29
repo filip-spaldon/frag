@@ -24,11 +24,12 @@ pub enum Item {
     Memory,
     Mcp,
     Settings,
+    Plugins,
     Sessions,
 }
 
 impl Item {
-    pub const ALL: [Item; 7] = [Item::Instructions, Item::Skills, Item::Subagents, Item::Memory, Item::Mcp, Item::Settings, Item::Sessions];
+    pub const ALL: [Item; 8] = [Item::Instructions, Item::Skills, Item::Subagents, Item::Memory, Item::Mcp, Item::Settings, Item::Plugins, Item::Sessions];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -38,6 +39,7 @@ impl Item {
             Item::Memory => "memory",
             Item::Mcp => "mcp",
             Item::Settings => "settings",
+            Item::Plugins => "plugins",
             Item::Sessions => "sessions",
         }
     }
@@ -49,7 +51,8 @@ impl Item {
             Item::Subagents => "subagents",
             Item::Memory => "memory",
             Item::Mcp => "MCP servers",
-            Item::Settings => "settings (permissions, status line, model, features)",
+            Item::Settings => "settings (permissions, status line, hooks, model, features)",
+            Item::Plugins => "plugins (Claude's marketplace plugins, Codex's plugins)",
             Item::Sessions => "sessions (copies; resumable in frag)",
         }
     }
@@ -164,6 +167,7 @@ pub fn run(ctx: &Ctx, plan: &Plan, say: &mut dyn FnMut(String)) -> Result<()> {
             Item::Memory => copy_memory(paths, &has)?,
             Item::Mcp => copy_mcp(paths, &plan.agents)?,
             Item::Settings => copy_settings(paths, &has)?,
+            Item::Plugins => copy_plugins(paths, &has)?,
             Item::Sessions => copy_sessions(ctx, &plan.agents)?,
         };
         say(format!("{}: {n}", item.name()));
@@ -407,6 +411,16 @@ fn copy_settings(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<Strin
         }
         fs::write(&cj, serde_json::to_string_pretty(&Value::Object(seed))?)?;
     }
+    // Codex's hooks, with the scripts they run from ~/.codex.
+    let hooks = paths.original_codex_root().join("hooks.json");
+    let hx = env::codex_hooks(paths);
+    if has(AgentKind::Codex) && !hx.exists() && hooks.is_file() {
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&hooks)?)?;
+        relocate_scripts_from(paths, &mut v, &paths.original_codex_root(), &paths.config_dir.join("codex/scripts"))?;
+        fs::create_dir_all(hx.parent().unwrap())?;
+        fs::write(&hx, serde_json::to_string_pretty(&v)? + "\n")?;
+        done.push("codex/hooks.json");
+    }
     let cx = env::codex_config(paths);
     let src = paths.original_codex_root().join("config.toml");
     if has(AgentKind::Codex) && !cx.exists() && src.is_file() {
@@ -428,9 +442,12 @@ fn copy_settings(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<Strin
 /// Copies the scripts that the status line and hooks run from `~/.claude` into
 /// `claude/scripts/` of the shared layer and points the commands there.
 fn relocate_scripts(paths: &Paths, v: &mut Value) -> Result<()> {
-    let orig = paths.original_claude_root();
+    relocate_scripts_from(paths, v, &paths.original_claude_root(), &paths.config_dir.join("claude/scripts"))
+}
+
+/// Copies scripts under `orig` that the commands of `v` run into `dst_dir` and points them there.
+fn relocate_scripts_from(paths: &Paths, v: &mut Value, orig: &Path, dst_dir: &Path) -> Result<()> {
     let home = paths.home.to_string_lossy().into_owned();
-    let dst_dir = paths.config_dir.join("claude/scripts");
     let fix = |cmd: &mut String| -> Result<()> {
         let mut out = String::new();
         for (i, word) in cmd.split(' ').enumerate() {
@@ -440,8 +457,8 @@ fn relocate_scripts(paths: &Paths, v: &mut Value) -> Result<()> {
             let bare = word.trim_matches(|c| c == '\'' || c == '"');
             let full = bare.strip_prefix("~/").map(|r| format!("{home}/{r}")).unwrap_or_else(|| bare.to_string());
             let p = PathBuf::from(&full);
-            if p.starts_with(&orig) && p.is_file() {
-                fs::create_dir_all(&dst_dir)?;
+            if p.starts_with(orig) && p.is_file() {
+                fs::create_dir_all(dst_dir)?;
                 let dst = dst_dir.join(p.file_name().unwrap_or_default());
                 fs::copy(&p, &dst)?;
                 out.push_str(&word.replace(bare, &dst.to_string_lossy()));
@@ -477,6 +494,46 @@ fn relocate_scripts(paths: &Paths, v: &mut Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Installs the user's Claude plugins in frag's Claude home (the plugin store copied, its paths
+/// pointed at the copy, the plugins enabled in frag's Claude settings) and copies Codex's plugins.
+fn copy_plugins(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
+    let mut done = Vec::new();
+    let (src, dst) = (paths.original_claude_root().join("plugins"), paths.claude_root().join("plugins"));
+    if has(AgentKind::Claude) && src.is_dir() && !dst.exists() {
+        cp_reflink(&src, &dst)?;
+        let (from, to) = (src.to_string_lossy().into_owned(), dst.to_string_lossy().into_owned());
+        for e in fs::read_dir(&dst)?.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "json") {
+                let t = fs::read_to_string(&p)?;
+                if t.contains(&from) {
+                    fs::write(&p, t.replace(&from, &to))?;
+                }
+            }
+        }
+        // Enabled as in the user's Claude.
+        let orig = fs::read_to_string(paths.original_claude_root().join("settings.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+        let cs = env::claude_settings(paths);
+        let mut shared: Value = fs::read_to_string(&cs).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| Value::Object(Default::default()));
+        if let Some(o) = shared.as_object_mut() {
+            for k in ["enabledPlugins", "extraKnownMarketplaces"] {
+                if let (false, Some(v)) = (o.contains_key(k), orig.get(k)) {
+                    o.insert(k.into(), v.clone());
+                }
+            }
+        }
+        fs::create_dir_all(cs.parent().unwrap())?;
+        fs::write(&cs, serde_json::to_string_pretty(&shared)? + "\n")?;
+        done.push("Claude plugins");
+    }
+    let (src, dst) = (paths.original_codex_root().join("plugins"), paths.codex_root().join("plugins"));
+    if has(AgentKind::Codex) && src.is_dir() && !dst.exists() {
+        cp_reflink(&src, &dst)?;
+        done.push("Codex plugins");
+    }
+    Ok(if done.is_empty() { "none (or already there)".into() } else { done.join(", ") })
 }
 
 /// Copies the transcripts of the user's agents into frag's homes (copy-on-write where the file
@@ -549,6 +606,10 @@ mod tests {
         fs::create_dir_all(h.join(".codex/skills/cx")).unwrap();
         fs::write(h.join(".codex/skills/cx/SKILL.md"), "---\nname: cx\ndescription: C.\n---\n").unwrap();
         fs::write(h.join(".codex/config.toml"), "model = \"m\"\n[mcp_servers.tool]\ncommand = \"t\"\n").unwrap();
+        fs::create_dir_all(h.join(".claude/plugins/cache/m/p")).unwrap();
+        fs::write(h.join(".claude/plugins/installed_plugins.json"), format!(r#"{{"plugins":{{"p@m":[{{"installPath":"{}"}}]}}}}"#, h.join(".claude/plugins/cache/m/p").display())).unwrap();
+        fs::write(h.join(".codex/hooks.json"), format!(r#"{{"hooks":{{"SessionStart":[{{"hooks":[{{"command":"bash '{}' x"}}]}}]}}}}"#, h.join(".codex/hook.sh").display())).unwrap();
+        fs::write(h.join(".codex/hook.sh"), "true").unwrap();
         // The index knows the original file.
         crate::ingest::ingest_file(&ctx.store, &adapters::claude::ClaudeAdapter::new(h.join(".claude")), &h.join(format!(".claude/projects/-w/{sid}.jsonl"))).unwrap();
         let before = fs::read_to_string(h.join(".claude/settings.json")).unwrap();
@@ -559,7 +620,6 @@ mod tests {
         assert!(c.join("agents/rev.md").is_file());
         let s: Value = serde_json::from_str(&fs::read_to_string(env::claude_settings(&paths)).unwrap()).unwrap();
         assert_eq!(s["theme"], "dark");
-        assert!(s.get("enabledPlugins").is_none());
         let script = c.join("claude/scripts/status.sh");
         assert_eq!(s["statusLine"]["command"], format!("bash {}", script.display()));
         assert!(script.is_file());
@@ -570,6 +630,14 @@ mod tests {
         assert!(shared["tool"].enabled_for(AgentKind::Codex) && !shared["tool"].enabled_for(AgentKind::Claude));
         let seed = fs::read_to_string(paths.claude_root().join(".claude.json")).unwrap();
         assert!(seed.contains("hasCompletedOnboarding") && !seed.contains("oauthAccount"));
+        // Plugins point at frag's copy and are enabled as in the user's Claude.
+        let ip = fs::read_to_string(paths.claude_root().join("plugins/installed_plugins.json")).unwrap();
+        assert!(ip.contains(&paths.claude_root().join("plugins/cache/m/p").to_string_lossy().into_owned()), "{ip}");
+        let s: Value = serde_json::from_str(&fs::read_to_string(env::claude_settings(&paths)).unwrap()).unwrap();
+        assert_eq!(s["enabledPlugins"]["x@y"], true);
+        let hooks = fs::read_to_string(env::codex_hooks(&paths)).unwrap();
+        assert!(hooks.contains(&c.join("codex/scripts/hook.sh").to_string_lossy().into_owned()), "{hooks}");
+        assert!(paths.codex_root().join("hooks.json").is_file());
         // The session is copied, and the index points at the copy.
         let copy = paths.claude_root().join(format!("projects/-w/{sid}.jsonl"));
         assert!(copy.is_file());

@@ -19,19 +19,21 @@ pub enum Tab {
     Instructions,
     Skills,
     Subagents,
+    Plugins,
     Memory,
     Mcp,
     Config,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [Tab::Instructions, Tab::Skills, Tab::Subagents, Tab::Memory, Tab::Mcp, Tab::Config];
+    pub const ALL: [Tab; 7] = [Tab::Instructions, Tab::Skills, Tab::Subagents, Tab::Plugins, Tab::Memory, Tab::Mcp, Tab::Config];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Instructions => "Instructions",
             Tab::Skills => "Skills",
             Tab::Subagents => "Subagents",
+            Tab::Plugins => "Plugins",
             Tab::Memory => "Memory",
             Tab::Mcp => "MCP",
             Tab::Config => "Config",
@@ -161,6 +163,43 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
                 note: None,
             })
             .collect(),
+        Tab::Plugins => {
+            let mut out = Vec::new();
+            for p in crate::env::claude_plugins(paths) {
+                let mut has = vec![format!("{} skills", p.skills.len()), format!("{} agents", p.agents.len())];
+                let mut claude_only = Vec::new();
+                for (on, what) in [(p.commands > 0, format!("{} commands", p.commands)), (p.hooks, "hooks".to_string()), (p.lsp, "LSP".to_string()), (p.mcp, "MCP".to_string())] {
+                    if on {
+                        has.push(what.clone());
+                        claude_only.push(what);
+                    }
+                }
+                out.push(Entry {
+                    name: p.id.split('@').next().unwrap_or(&p.id).to_string(),
+                    detail: format!("Claude plugin · {}", has.join(", ")),
+                    path: None,
+                    scope: None,
+                    kind: Kind::File,
+                    note: (!claude_only.is_empty()).then(|| format!("Codex gets its skills and agents; {} unsupported in Codex", claude_only.join(", "))),
+                });
+            }
+            let codex = paths.codex_root().join("plugins/cache");
+            for m in fs::read_dir(&codex).into_iter().flatten().flatten() {
+                let mut names: Vec<String> = fs::read_dir(m.path()).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                names.sort();
+                for n in names {
+                    out.push(Entry {
+                        name: n,
+                        detail: format!("Codex plugin · {}", m.file_name().to_string_lossy()),
+                        path: None,
+                        scope: None,
+                        kind: Kind::File,
+                        note: Some("unsupported in Claude (Codex plugin)".into()),
+                    });
+                }
+            }
+            out
+        }
         Tab::Memory => {
             let dir = paths.memory_dir();
             let mut files = Vec::new();

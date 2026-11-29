@@ -13,6 +13,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Padding, Paragraph, Row, Table, Wrap};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let [top, gap, body, foot] =
@@ -797,6 +798,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
     let area = f.area();
     let (title, danger, lines, w, h): (&str, bool, Vec<Line>, u16, u16) = match d {
         Dialog::Transfer(t) => return draw_transfer(f, t, area),
+        Dialog::Progress(p) => return draw_progress(f, p, area),
         Dialog::Help => {
             let keys = [
                 ("↑↓  j k", "Move"),
@@ -929,6 +931,136 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
     let r = centered(area, w, h);
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(lines).block(frame(title, danger)).wrap(Wrap { trim: false }), r);
+}
+
+const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const EIGHTHS: [&str; 7] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+
+fn secs(d: Duration) -> String {
+    format!("{:.1} s", d.as_secs_f64())
+}
+
+/// A transfer being prepared: the steps, a thick bar, then Ready and the keys.
+fn draw_progress(f: &mut Frame, p: &ProgressForm, area: Rect) {
+    let w = 92u16.min(area.width);
+    let iw = (w as usize).saturating_sub(6);
+    let now = Instant::now();
+    let spin = SPIN[(now.duration_since(p.t0).as_millis() / 83) as usize % SPIN.len()];
+    let mut v: Vec<Line> = Vec::new();
+    let agents = vec![
+        Span::styled(p.from.name(), theme::agent(p.from).add_modifier(Modifier::BOLD)),
+        Span::raw(" → "),
+        Span::styled(p.target.name(), theme::agent(p.target).add_modifier(Modifier::BOLD)),
+    ];
+    v.push(spread(vec![Span::styled(truncate(&p.title, iw.saturating_sub(20)), bold())], agents, iw));
+    v.push(Line::styled(p.setup.clone(), theme::dim()));
+    v.push(Line::raw(""));
+    let detail_w = iw.saturating_sub(3 + 22 + 8);
+    for s in &p.steps {
+        let (icon, icon_style) = match s.state {
+            StepState::Wait => ("○", theme::dim()),
+            StepState::Run => (spin, accent()),
+            StepState::Done => ("✓", theme::ok()),
+            StepState::Stopped => ("✗", theme::warn()),
+        };
+        let time = match (s.state, s.started, s.took) {
+            (StepState::Run, Some(t), _) => secs(now.duration_since(t)),
+            (StepState::Done | StepState::Stopped, _, Some(d)) => secs(d),
+            _ => String::new(),
+        };
+        let detail = if s.state == StepState::Stopped { "stopped".to_string() } else { s.detail.clone() };
+        v.push(Line::from(vec![
+            Span::styled(format!("{icon:<3}"), icon_style),
+            Span::styled(format!("{:<22}", truncate(&s.label, 21)), match s.state {
+                StepState::Run => bold(),
+                StepState::Wait => theme::dim(),
+                _ => plain(),
+            }),
+            Span::raw(format!("{:<detail_w$}", truncate(&detail, detail_w))),
+            Span::styled(format!("{time:>8}"), theme::dim()),
+        ]));
+    }
+    for text in &p.warnings {
+        v.push(Line::from(vec![Span::raw("   "), Span::styled(format!("⚠ {}", truncate(text, iw.saturating_sub(5))), theme::warn())]));
+    }
+    v.push(Line::raw(""));
+    v.push(bar_line(p, iw, now));
+    v.push(Line::raw(""));
+    let back = if p.has_back() { "Back to the transfer dialog" } else { "Back" };
+    let open = format!("Open in {}", p.target.name());
+    match &p.phase {
+        RunPhase::Running => v.push(hint_line(&[("esc", "Cancel")])),
+        RunPhase::Stopping => v.push(Line::from(vec![Span::styled(format!("{spin} "), accent()), Span::raw("Stopping…")])),
+        RunPhase::Ready(r) => {
+            let n = r.doc.messages.len();
+            let size = format!("   {n} {} · ≈ {} of {} tokens", if n == 1 { "message" } else { "messages" }, k(r.tokens), k(r.budget));
+            v.push(Line::from(vec![Span::styled("✓ Ready", theme::ok()), Span::raw(size)]));
+            let note = if r.mode == "seeded" {
+                format!("Nothing goes into {}'s folders: it starts empty and reads the conversation through frag.", p.target.name())
+            } else {
+                format!("Nothing is written yet: the {} session file is created when you open it.", p.target.name())
+            };
+            v.push(Line::styled(note, theme::dim()));
+            v.push(Line::raw(""));
+            v.push(hint_line(&[("enter", &open), ("esc", back)]));
+        }
+        RunPhase::Cancelled => {
+            v.push(Line::styled("Cancelled. Nothing was written; a running summary was stopped.", theme::warn()));
+            v.push(Line::raw(""));
+            v.push(hint_line(&[("esc", back)]));
+        }
+        RunPhase::Failed(e) => {
+            v.push(Line::styled(format!("✗ {}", truncate(e, iw.saturating_sub(2))), theme::err()));
+            v.push(Line::raw(""));
+            v.push(hint_line(&[("esc", back)]));
+        }
+    }
+    let h = (v.len() as u16 + 3).min(area.height);
+    let r = centered(area, w, h);
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(v).block(frame(&format!("Transfer to {}", p.target.name()), false)), r);
+}
+
+/// The thick progress bar: full blocks on a dark track, its edge in eighths of a cell. While the
+/// run goes on, a soft highlight crosses the filled part every 3.2 s; green when ready, yellow
+/// when stopped.
+fn bar_line(p: &ProgressForm, w: usize, now: Instant) -> Line<'static> {
+    let width = w.saturating_sub(7).max(10);
+    let ready = matches!(p.phase, RunPhase::Ready(_));
+    let stopped = matches!(p.phase, RunPhase::Cancelled | RunPhase::Failed(_));
+    let frac = if ready { 1.0 } else { p.progress().clamp(0.0, 1.0) };
+    let color = if ready { theme::ok() } else if stopped { theme::warn() } else { accent() };
+    let exact = frac * width as f64;
+    let full = (exact.floor() as usize).min(width);
+    let part = ((exact - full as f64) * 8.0) as usize;
+    let x = if p.running() {
+        let c = now.duration_since(p.t0).as_secs_f64() % 3.2;
+        if c < 2.0 { c / 2.0 * (full as f64 + 6.0) - 3.0 } else { -99.0 }
+    } else {
+        -99.0
+    };
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut add = |s: &str, st: Style| match spans.last_mut() {
+        Some(last) if last.style == st => last.content.to_mut().push_str(s),
+        _ => spans.push(Span::styled(s.to_string(), st)),
+    };
+    for i in 0..full {
+        add("█", if (i as f64 - x).abs() < 1.5 { theme::sheen() } else { color });
+    }
+    if full < width {
+        if part > 0 {
+            add(EIGHTHS[part - 1], color.patch(theme::track_bg()));
+        } else {
+            add(theme::track_glyph(), theme::track());
+        }
+        for _ in full + 1..width {
+            add(theme::track_glyph(), theme::track());
+        }
+    }
+    let pct = if ready { theme::ok() } else if stopped { theme::warn() } else { bold() };
+    spans.push(Span::raw("  "));
+    spans.push(Span::styled(format!("{:>3} %", (frac * 100.0).round() as i64), pct));
+    Line::from(spans)
 }
 
 fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {

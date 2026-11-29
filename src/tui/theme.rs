@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use std::sync::OnceLock;
 
-fn colored() -> bool {
+pub fn colored() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()))
 }
@@ -86,6 +86,27 @@ pub fn selected() -> Style {
     } else {
         Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
     }
+}
+
+/// Secondary text.
+pub fn dim() -> Style {
+    Style::new().add_modifier(Modifier::DIM)
+}
+/// The highlight that crosses a running progress bar.
+pub fn sheen() -> Style {
+    fg(Color::Cyan)
+}
+/// The empty part of a progress bar.
+pub fn track() -> Style {
+    fg(Color::DarkGray)
+}
+/// The track behind the partly filled cell at the edge of a progress bar.
+pub fn track_bg() -> Style {
+    if colored() { Style::new().bg(Color::DarkGray) } else { Style::new() }
+}
+/// Without colors the track needs a glyph of its own.
+pub fn track_glyph() -> &'static str {
+    if colored() { "█" } else { "░" }
 }
 
 /// An effort level, from cool (light) to hot (heavy).

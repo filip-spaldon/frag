@@ -7,13 +7,17 @@ use crate::launch;
 use super::theme;
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, Visibility};
-use crate::transfer_run::{self, Preview};
+use crate::summary::Cancelled;
+use crate::transfer_run::{self, Event as JobEvent, Preview, Ready, Step, TransferSpec};
 use crate::trash;
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
@@ -174,7 +178,10 @@ pub enum Pending {
     /// Resumes an older segment whose later segments hold no prompts; it becomes the last one.
     ResumeSegment { sid: String, seg_id: String },
     New { agent: AgentKind, model: String, effort: String, cwd: PathBuf, title: Option<String> },
-    Transfer { sid: String, target: AgentKind, model: String, effort: String, mode: String, cap: Option<u64> },
+    /// The transfer dialog's target is the agent of the last segment: resume it with this model.
+    ResumeWith { sid: String, model: String, effort: String },
+    /// Writes a prepared transfer into the target agent and opens it.
+    Launch(Box<Ready>),
 }
 
 // ---------- forms ----------
@@ -461,7 +468,153 @@ impl ContinueForm {
     }
 }
 
+/// Where a step of a running transfer stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepState {
+    Wait,
+    Run,
+    Done,
+    Stopped,
+}
+
+pub struct StepView {
+    pub step: Step,
+    pub label: String,
+    pub state: StepState,
+    pub detail: String,
+    pub frac: f64,
+    pub started: Option<Instant>,
+    pub took: Option<Duration>,
+}
+
+pub enum RunPhase {
+    Running,
+    /// `esc` was pressed; the job is stopping.
+    Stopping,
+    Ready(Box<Ready>),
+    Cancelled,
+    Failed(String),
+}
+
+enum JobMsg {
+    Event(JobEvent),
+    Ready(Box<Ready>),
+    Cancelled,
+    Failed(String),
+}
+
+/// A transfer being prepared in the background; `enter` opens the target once it is ready.
+pub struct ProgressForm {
+    pub title: String,
+    pub from: AgentKind,
+    pub target: AgentKind,
+    /// Model, effort and mode on one line.
+    pub setup: String,
+    pub steps: Vec<StepView>,
+    pub warnings: Vec<String>,
+    pub phase: RunPhase,
+    pub t0: Instant,
+    rx: mpsc::Receiver<JobMsg>,
+    cancel: Arc<AtomicBool>,
+    /// The transfer dialog `esc` goes back to.
+    back: Option<Box<TransferForm>>,
+}
+
+impl ProgressForm {
+    /// Share of the work done, 0 to 1.
+    pub fn progress(&self) -> f64 {
+        let total: f64 = self.steps.iter().map(|s| s.step.weight()).sum();
+        let done: f64 = self
+            .steps
+            .iter()
+            .map(|s| {
+                s.step.weight()
+                    * match s.state {
+                        StepState::Done => 1.0,
+                        StepState::Run | StepState::Stopped => s.frac,
+                        StepState::Wait => 0.0,
+                    }
+            })
+            .sum();
+        if total > 0.0 { done / total } else { 0.0 }
+    }
+
+    pub fn running(&self) -> bool {
+        matches!(self.phase, RunPhase::Running | RunPhase::Stopping)
+    }
+
+    pub fn has_back(&self) -> bool {
+        self.back.is_some()
+    }
+
+    fn step_mut(&mut self, step: Step) -> &mut StepView {
+        let i = self.steps.iter().position(|s| s.step == step).unwrap_or(0);
+        &mut self.steps[i]
+    }
+
+    fn apply(&mut self, e: JobEvent) {
+        let now = Instant::now();
+        match e {
+            JobEvent::Run { step, detail, frac } => {
+                let s = self.step_mut(step);
+                if s.state == StepState::Wait {
+                    s.started = Some(now);
+                }
+                s.state = StepState::Run;
+                s.detail = detail;
+                // The bar never moves back.
+                s.frac = frac.clamp(0.0, 1.0).max(s.frac);
+            }
+            JobEvent::Label { step, label } => self.step_mut(step).label = label,
+            JobEvent::Done { step, detail } => {
+                let s = self.step_mut(step);
+                s.took = Some(s.started.map_or(Duration::ZERO, |t| now - t));
+                s.state = StepState::Done;
+                s.detail = detail;
+                s.frac = 1.0;
+            }
+            JobEvent::Warn { text, .. } => self.warnings.push(text),
+        }
+    }
+
+    /// Takes in what the job reported.
+    fn poll(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                JobMsg::Event(e) => self.apply(e),
+                JobMsg::Ready(r) => self.phase = RunPhase::Ready(r),
+                JobMsg::Cancelled => {
+                    self.stop_steps();
+                    self.phase = RunPhase::Cancelled;
+                }
+                JobMsg::Failed(e) => {
+                    self.stop_steps();
+                    self.phase = RunPhase::Failed(e);
+                }
+            }
+        }
+    }
+
+    fn stop_steps(&mut self) {
+        let now = Instant::now();
+        for s in &mut self.steps {
+            if s.state == StepState::Run {
+                s.state = StepState::Stopped;
+                s.took = s.started.map(|t| now - t);
+            }
+        }
+    }
+}
+
+impl Drop for ProgressForm {
+    fn drop(&mut self) {
+        // A dialog closed mid-run stops the job, and with it a running summary command.
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 pub enum Dialog {
+    Progress(Box<ProgressForm>),
     Continue(ContinueForm),
     New(NewForm),
     Transfer(Box<TransferForm>),
@@ -871,17 +1024,11 @@ impl App {
                 let (sid, spec) = cli::new_spec(ctx, *agent, Some(model.clone()), Some(effort.clone()), cwd.clone(), title.as_deref(), None)?;
                 cli::finish_quiet(ctx, &sid, launch::launch(ctx, &spec))
             }
-            Pending::Transfer { sid, target, model, effort, mode, cap } => {
-                let segs = ctx.store.session_segments(sid)?;
-                let last = segs.last().context("session has no segments")?;
-                let res = if last.agent == *target {
-                    let spec = cli::resume_spec(ctx, sid, Some(model.clone()), Some(effort.clone()), None)?;
-                    launch::launch(ctx, &spec)
-                } else {
-                    transfer_run::transfer_and_launch(ctx, sid, *target, Some(model.clone()), Some(effort.clone()), Some(mode.clone()), None, *cap)
-                };
-                cli::finish_quiet(ctx, sid, res)
+            Pending::ResumeWith { sid, model, effort } => {
+                let spec = cli::resume_spec(ctx, sid, Some(model.clone()), Some(effort.clone()), None)?;
+                cli::finish_quiet(ctx, sid, launch::launch(ctx, &spec))
             }
+            Pending::Launch(r) => cli::finish_quiet(ctx, &r.sid, transfer_run::launch_prepared(ctx, r, None)),
         }
     }
 
@@ -1191,8 +1338,13 @@ impl App {
     // ---------- dialogs ----------
 
     fn dialog_key(&mut self, k: KeyEvent) {
-        let Some(mut d) = self.dialog.take() else { return };
+        let mut d = match self.dialog.take() {
+            Some(Dialog::Progress(f)) => return self.progress_key(f, k),
+            Some(d) => d,
+            None => return,
+        };
         let out = match &mut d {
+            Dialog::Progress(_) => Outcome::Keep,
             Dialog::Help => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter) {
                     Outcome::Close
@@ -1225,14 +1377,15 @@ impl App {
                 } else {
                     // Catch up: the agent gets the whole session in a new native session.
                     let acfg = self.ctx.cfg.agent(o.agent);
-                    Pending::Transfer {
+                    let spec = TransferSpec {
                         sid,
                         target: o.agent,
-                        model: o.model.clone().unwrap_or_else(|| acfg.default_model.clone()),
-                        effort: o.effort.clone().unwrap_or_else(|| acfg.default_effort.clone()),
-                        mode: self.ctx.cfg.transfer.mode.clone(),
+                        model: Some(o.model.clone().unwrap_or_else(|| acfg.default_model.clone())),
+                        effort: Some(o.effort.clone().unwrap_or_else(|| acfg.default_effort.clone())),
+                        mode: None,
                         cap: None,
-                    }
+                    };
+                    return self.start_transfer(spec, None);
                 });
             }
             Dialog::New(mut f) => {
@@ -1261,14 +1414,21 @@ impl App {
                 }
             }
             Dialog::Transfer(f) => {
-                self.pending = Some(Pending::Transfer {
-                    sid: f.sid.clone(),
-                    target: f.target,
-                    model: f.pick.model().to_string(),
-                    effort: f.pick.effort().to_string(),
-                    mode: f.mode.cur().to_string(),
-                    cap: f.cap,
-                })
+                let last = self.ctx.store.session_segments(&f.sid).ok().and_then(|s| s.last().map(|g| g.agent));
+                if last == Some(f.target) {
+                    let (sid, model, effort) = (f.sid.clone(), f.pick.model().to_string(), f.pick.effort().to_string());
+                    self.pending = Some(Pending::ResumeWith { sid, model, effort });
+                } else {
+                    let spec = TransferSpec {
+                        sid: f.sid.clone(),
+                        target: f.target,
+                        model: Some(f.pick.model().to_string()),
+                        effort: Some(f.pick.effort().to_string()),
+                        mode: Some(f.mode.cur().to_string()),
+                        cap: f.cap,
+                    };
+                    self.start_transfer(spec, Some(f));
+                }
             }
             Dialog::Delete(f) => {
                 let res = if f.native {
@@ -1291,7 +1451,102 @@ impl App {
                 }
                 self.reload();
             }
-            Dialog::Help => {}
+            Dialog::Help | Dialog::Progress(_) => {}
+        }
+    }
+
+    /// Prepares a transfer in the background and shows its progress; `back` is the transfer
+    /// dialog `esc` returns to. Nothing is written until `enter` on the finished run.
+    fn start_transfer(&mut self, spec: TransferSpec, back: Option<Box<TransferForm>>) {
+        let target = spec.target;
+        let title = self.ctx.store.session(&spec.sid).map(|s| s.title).unwrap_or_default();
+        let from = self.ctx.store.session_segments(&spec.sid).ok().and_then(|s| s.last().map(|g| g.agent)).unwrap_or(spec.target.other());
+        let acfg = self.ctx.cfg.agent(spec.target);
+        let model = spec.model.clone().unwrap_or_else(|| acfg.default_model.clone());
+        let effort = spec.effort.clone().unwrap_or_else(|| acfg.default_effort.clone());
+        let mode = if spec.mode.as_deref().unwrap_or(&self.ctx.cfg.transfer.mode) == "seeded" { "seeded" } else { "native" };
+        let setup = [model.as_str(), effort.as_str(), mode].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let job = move |ctx: &Ctx| {
+            let events = tx.clone();
+            let res = transfer_run::prepare_transfer(ctx, &spec, &mut |e| {
+                let _ = events.send(JobMsg::Event(e));
+            }, &stop);
+            let _ = tx.send(match res {
+                Ok(r) => JobMsg::Ready(Box::new(r)),
+                Err(e) if e.is::<Cancelled>() => JobMsg::Cancelled,
+                Err(e) => JobMsg::Failed(format!("{e:#}")),
+            });
+        };
+        match self.ctx.reopen() {
+            Some(Ok(ctx)) => {
+                std::thread::spawn(move || job(&ctx));
+            }
+            Some(Err(e)) => return self.error(format!("{e:#}")),
+            // An in-memory store (tests) cannot be shared with a thread: run here.
+            None => job(&self.ctx),
+        }
+        let steps = Step::ALL
+            .into_iter()
+            .map(|step| StepView { step, label: step.label().to_string(), state: StepState::Wait, detail: String::new(), frac: 0.0, started: None, took: None })
+            .collect();
+        let mut f = ProgressForm { title, from, target, setup, steps, warnings: Vec::new(), phase: RunPhase::Running, t0: Instant::now(), rx, cancel, back };
+        f.poll();
+        self.dialog = Some(Dialog::Progress(Box::new(f)));
+    }
+
+    fn progress_key(&mut self, mut f: Box<ProgressForm>, k: KeyEvent) {
+        let back = matches!(k.code, KeyCode::Esc | KeyCode::Char('q'));
+        match &f.phase {
+            RunPhase::Running if back => {
+                f.cancel.store(true, Ordering::Relaxed);
+                f.phase = RunPhase::Stopping;
+            }
+            RunPhase::Ready(_) if k.code == KeyCode::Enter => {
+                if let RunPhase::Ready(r) = std::mem::replace(&mut f.phase, RunPhase::Cancelled) {
+                    self.pending = Some(Pending::Launch(r));
+                }
+                return;
+            }
+            RunPhase::Ready(_) | RunPhase::Cancelled | RunPhase::Failed(_) if back => {
+                if let Some(mut t) = f.back.take() {
+                    // A summary made by this run is cached now: the preview may change.
+                    t.recompute(&self.ctx);
+                    self.dialog = Some(Dialog::Transfer(t));
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.dialog = Some(Dialog::Progress(f));
+    }
+
+    /// Takes in the progress of a running transfer; true while it runs (the screen animates).
+    pub fn tick(&mut self) -> bool {
+        match &mut self.dialog {
+            Some(Dialog::Progress(f)) => {
+                f.poll();
+                f.running()
+            }
+            _ => false,
+        }
+    }
+
+    /// On quit: stops a running transfer and waits a moment for its summary command to end.
+    pub fn shutdown(&mut self) {
+        let Some(Dialog::Progress(f)) = &mut self.dialog else { return };
+        if !f.running() {
+            return;
+        }
+        f.cancel.store(true, Ordering::Relaxed);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(2) {
+            match f.rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(JobMsg::Event(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                _ => break,
+            }
         }
     }
 

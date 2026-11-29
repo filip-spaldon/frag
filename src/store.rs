@@ -198,6 +198,8 @@ fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Resul
 
 pub struct Store {
     pub conn: Connection,
+    /// The database file; `None` for an in-memory store.
+    path: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -353,6 +355,11 @@ impl Store {
         Self::init(conn, Some(path))
     }
 
+    /// The database file; `None` for an in-memory store.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     #[allow(dead_code)] // used by tests
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?, None)
@@ -375,7 +382,7 @@ impl Store {
         } else if version < SCHEMA_VERSION {
             upgrade(&conn, path, version)?;
         }
-        Ok(Store { conn })
+        Ok(Store { conn, path: path.map(Path::to_path_buf) })
     }
 
     // ---------- ingest state ----------

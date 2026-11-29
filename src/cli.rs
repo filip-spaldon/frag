@@ -27,6 +27,13 @@ impl Ctx {
         Ok(Ctx { paths, cfg, store })
     }
 
+    /// A second handle on the same database, for work on another thread; `None` for an
+    /// in-memory store, which cannot be shared (tests).
+    pub fn reopen(&self) -> Option<Result<Ctx>> {
+        let path = self.store.path()?.to_path_buf();
+        Some(Store::open(&path).map(|store| Ctx { paths: self.paths.clone(), cfg: self.cfg.clone(), store }))
+    }
+
     /// Incremental ingest; cheap when nothing changed. Per-file errors go to stderr.
     pub fn refresh(&self) -> Result<()> {
         let rep = ingest::run(&self.store, &self.paths, &self.cfg, false)?;

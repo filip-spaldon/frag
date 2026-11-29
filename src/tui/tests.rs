@@ -6,6 +6,8 @@ use crate::cli::Ctx;
 use crate::config::{Config, Paths};
 use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, ToolCall, ToolOutput};
 use crate::store::{SearchHit, SegmentUpsert, Store};
+use crate::transfer_run::{self, Event as JobEvent, Step, TransferSpec};
+use std::sync::atomic::AtomicBool;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -167,17 +169,19 @@ fn enter_on_mixed_session_asks_where_to_continue() {
     // The latest agent is preselected and resumes.
     f.app.on_key(code(KeyCode::Enter));
     assert!(matches!(&f.app.pending, Some(Pending::Resume { sid }) if *sid == f.mixed_sid));
-    // The other one catches up through a transfer with its own model.
+    // The other one catches up through a transfer with its own model: the progress dialog
+    // prepares it (here at once), and enter opens it.
     f.app.pending = None;
     f.app.on_key(code(KeyCode::Enter));
     f.app.on_key(code(KeyCode::Down));
     f.app.on_key(code(KeyCode::Enter));
-    match &f.app.pending {
-        Some(Pending::Transfer { sid, target, model, cap, .. }) => {
-            assert_eq!((sid.as_str(), *target, model.as_str(), *cap), (f.mixed_sid.as_str(), AgentKind::Claude, "m-1", None));
-        }
-        other => panic!("expected Transfer, got {other:?}"),
-    }
+    let Some(Dialog::Progress(p)) = &f.app.dialog else { panic!("progress dialog") };
+    let RunPhase::Ready(r) = &p.phase else { panic!("ready") };
+    assert_eq!((r.sid.as_str(), r.target, r.model.as_str()), (f.mixed_sid.as_str(), AgentKind::Claude, "m-1"));
+    assert!(f.app.pending.is_none(), "nothing runs before enter");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(&f.app.pending, Some(Pending::Launch(r)) if r.target == AgentKind::Claude));
+    assert!(f.app.dialog.is_none());
 }
 
 #[test]
@@ -425,14 +429,45 @@ fn transfer_dialog_preview_and_budget_edit() {
     let Some(Dialog::Transfer(t)) = &f.app.dialog else { panic!() };
     assert_eq!(t.mode.cur(), "native");
     f.app.on_key(code(KeyCode::Enter));
-    match &f.app.pending {
-        Some(Pending::Transfer { target, mode, cap, .. }) => {
-            assert_eq!(*target, AgentKind::Codex);
-            assert_eq!(mode, "native");
-            assert_eq!(*cap, Some(6000));
-        }
-        other => panic!("expected Transfer, got {other:?}"),
+    // The progress dialog: every step done, the bar full, then enter opens Codex.
+    let Some(Dialog::Progress(p)) = &f.app.dialog else { panic!("progress dialog") };
+    let RunPhase::Ready(r) = &p.phase else { panic!("ready") };
+    assert_eq!((r.target, r.mode.as_str(), r.budget), (AgentKind::Codex, "native", 6000));
+    assert!(p.steps.iter().all(|s| s.state == StepState::Done));
+    let out = render(&mut f.app, 110, 30);
+    for want in ["Transfer to Codex", "Claude → Codex", "Index transcripts", "Plan", "not needed, everything fits", "Build handoff", "✓ Ready", "100 %", "████", "enter Open in Codex", "esc Back to the transfer dialog"] {
+        assert!(out.contains(want), "{want}: {out}");
     }
+    assert!(out.contains("Nothing is written yet: the Codex session file is created when you open it."), "{out}");
+    // esc goes back to the transfer dialog with its settings.
+    f.app.on_key(code(KeyCode::Esc));
+    let Some(Dialog::Transfer(t)) = &f.app.dialog else { panic!("back in the transfer dialog") };
+    assert_eq!(t.cap, Some(6000));
+    assert!(f.app.pending.is_none());
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(code(KeyCode::Enter));
+    match &f.app.pending {
+        Some(Pending::Launch(r)) => assert_eq!((r.target, r.mode.as_str()), (AgentKind::Codex, "native")),
+        other => panic!("expected Launch, got {other:?}"),
+    }
+}
+
+#[test]
+fn prepare_reports_each_step_and_stops_on_cancel() {
+    let f = fx();
+    let spec = TransferSpec { sid: f.claude_sid.clone(), target: AgentKind::Codex, model: None, effort: None, mode: None, cap: None };
+    let mut events = Vec::new();
+    let r = transfer_run::prepare_transfer(&f.app.ctx, &spec, &mut |e| events.push(e), &AtomicBool::new(false)).unwrap();
+    let done: Vec<Step> = events.iter().filter_map(|e| if let JobEvent::Done { step, .. } = e { Some(*step) } else { None }).collect();
+    assert_eq!(done, Step::ALL.to_vec());
+    assert!(events.contains(&JobEvent::Done { step: Step::Summary, detail: "not needed, everything fits the budget".into() }));
+    assert_eq!(r.mode, "native");
+    assert!(r.doc.messages.len() >= 2 && r.tokens > 0);
+    // A set cancel flag stops after the first step; nothing is planned or written.
+    let mut events = Vec::new();
+    let e = transfer_run::prepare_transfer(&f.app.ctx, &spec, &mut |e| events.push(e), &AtomicBool::new(true)).unwrap_err();
+    assert!(e.is::<crate::summary::Cancelled>(), "{e:#}");
+    assert_eq!(events.len(), 2, "{events:?}");
 }
 
 #[test]

@@ -56,7 +56,9 @@ pub fn run() -> Result<()> {
         let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
         let mut app = App::new(ctx);
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
-        event_loop(&mut term, &mut app)
+        let res = event_loop(&mut term, &mut app);
+        app.shutdown();
+        res
     })();
     leave();
     res
@@ -72,6 +74,8 @@ fn refresh_with_status(term: &mut Term, app: &mut App, text: &str) -> Result<()>
 
 fn event_loop(term: &mut Term, app: &mut App) -> Result<()> {
     while !app.quit {
+        // A running transfer animates its progress: poll faster and redraw.
+        let animating = app.tick();
         draw(term, app)?;
         if app.want_refresh {
             app.want_refresh = false;
@@ -85,7 +89,7 @@ fn event_loop(term: &mut Term, app: &mut App) -> Result<()> {
             enter(Some(term))?;
             continue;
         }
-        if event::poll(Duration::from_millis(500))? {
+        if event::poll(Duration::from_millis(if animating { 33 } else { 500 }))? {
             if let Event::Key(k) = event::read()? {
                 app.on_key(k);
             }

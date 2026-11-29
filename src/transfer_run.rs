@@ -1,20 +1,26 @@
-//! Transfer orchestration (SPEC §10): preview, summary, native write or seeded pages, launch.
+//! Transfer orchestration (SPEC §10): preview, preparation step by step (index, plan, summary,
+//! handoff), then the native write or seeded pages and the launch.
 
 use crate::adapters::{self, Adapter};
 use crate::cli::Ctx;
 use crate::launch::{self, LaunchOutcome, LaunchSpec};
 use crate::model::{AgentKind, Role, SegmentMeta, TransferDoc, est_tokens};
 use crate::store::{IngestState, SegmentRow, SegmentUpsert};
-use crate::summary;
+use crate::summary::{self, Cancelled, Live};
 use crate::transfer::{self, Budget, Plan, RenderInput, TurnBlock};
 use anyhow::{Context, Result, bail};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Tokens per page of a seeded transfer.
 const PAGE_TOKENS: usize = 20_000;
 /// Token reserve for an LLM summary when planning (replaced by the real size when known).
 const SUMMARY_RESERVE: i64 = 1800;
+/// Expected size of an LLM summary in tokens (the prompt allows 1200 words): a streaming summary
+/// shows its progress against it.
+const SUMMARY_TOKENS: usize = 1800;
+const LLM_NOTE: &str = "The summary below was written by an LLM from the dialog; verify details with history_show.\n";
 
 #[derive(Clone, Debug)]
 pub struct Preview {
@@ -53,6 +59,7 @@ impl Preview {
     }
 }
 
+#[derive(Clone, Debug)]
 struct Prepared {
     segs: Vec<SegmentRow>,
     title: String,
@@ -67,6 +74,100 @@ struct Prepared {
     compact: Option<String>,
 }
 
+/// One step of preparing a transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Index,
+    Plan,
+    Summary,
+    Build,
+}
+
+impl Step {
+    pub const ALL: [Step; 4] = [Step::Index, Step::Plan, Step::Summary, Step::Build];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Step::Index => "Index transcripts",
+            Step::Plan => "Plan",
+            Step::Summary => "Summary",
+            Step::Build => "Build handoff",
+        }
+    }
+
+    /// Share of the whole run: only an LLM summary takes long.
+    pub fn weight(self) -> f64 {
+        match self {
+            Step::Summary => 0.8,
+            Step::Build => 0.1,
+            Step::Index | Step::Plan => 0.05,
+        }
+    }
+}
+
+/// Progress of a transfer being prepared.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// A step runs: what it does now and how far it is, 0 to 1.
+    Run { step: Step, detail: String, frac: f64 },
+    /// A step names what it works on, e.g. `Summary of #1–#180`.
+    Label { step: Step, label: String },
+    Done { step: Step, detail: String },
+    /// A problem the transfer gets past, e.g. a summary command that failed.
+    Warn { step: Step, text: String },
+}
+
+/// What to transfer, and where to.
+#[derive(Clone, Debug)]
+pub struct TransferSpec {
+    pub sid: String,
+    pub target: AgentKind,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+    /// Overrides `transfer.max_tokens` for this transfer only.
+    pub cap: Option<u64>,
+}
+
+/// A prepared transfer: the handoff is built, nothing is written into agent folders yet.
+#[derive(Clone, Debug)]
+pub struct Ready {
+    pub sid: String,
+    pub target: AgentKind,
+    pub model: String,
+    pub effort: String,
+    /// `native` or `seeded`.
+    pub mode: String,
+    pub doc: TransferDoc,
+    /// Estimated tokens of the handoff, and the budget it had.
+    pub tokens: i64,
+    pub budget: i64,
+    p: Prepared,
+}
+
+/// `1 204`.
+fn group(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `118k`, `<1k`.
+fn k(n: i64) -> String {
+    if n < 1000 { "<1k".into() } else { format!("{}k", (n + 500) / 1000) }
+}
+
+/// `14.2 MB`, `310 KB`.
+fn size(bytes: u64) -> String {
+    if bytes >= 1_000_000 { format!("{:.1} MB", bytes as f64 / 1e6) } else { format!("{} KB", bytes.div_ceil(1000)) }
+}
+
 fn resolve_mode(ctx: &Ctx, mode: Option<&str>) -> Result<String> {
     let m = mode.unwrap_or(&ctx.cfg.transfer.mode);
     match m {
@@ -76,16 +177,20 @@ fn resolve_mode(ctx: &Ctx, mode: Option<&str>) -> Result<String> {
     }
 }
 
-fn refresh_session(ctx: &Ctx, segs: &[SegmentRow]) -> Result<()> {
+/// Indexes the session's transcripts; returns how many exist and their size in bytes.
+fn refresh_session(ctx: &Ctx, segs: &[SegmentRow]) -> Result<(usize, u64)> {
     let noise_res = crate::noise::compile(&ctx.cfg.noise.extra_patterns);
+    let (mut files, mut bytes) = (0, 0);
     for s in segs {
         let ad = adapters::adapter(s.agent, &ctx.paths);
         let p = PathBuf::from(&s.transcript_path);
-        if p.exists() {
+        if let Ok(md) = std::fs::metadata(&p) {
+            files += 1;
+            bytes += md.len();
             crate::ingest::ingest_file_with(&ctx.store, ad.as_ref(), &p, &noise_res)?;
         }
     }
-    Ok(())
+    Ok((files, bytes))
 }
 
 fn header(p: &Prepared, sid: &str, target: AgentKind, plan: &Plan, summary_note: &str) -> String {
@@ -135,7 +240,15 @@ fn prepare(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: O
         bail!("session has no segments");
     }
     refresh_session(ctx, &segs)?;
+    plan(ctx, sid, target, model, mode, cap)
+}
+
+/// Plans a transfer from what the store holds (no indexing).
+fn plan(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: Option<&str>, cap: Option<u64>) -> Result<Prepared> {
     let segs = ctx.store.session_segments(sid)?;
+    if segs.is_empty() {
+        bail!("session has no segments");
+    }
     let sess = ctx.store.session(sid)?;
     let items = ctx.store.session_items(sid, false)?;
     let turns = transfer::build_turns(&items);
@@ -214,40 +327,111 @@ pub fn preview(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mod
     })
 }
 
-/// Chooses the summary of the older turns: compact summary, cached or fresh LLM summary, or none.
-fn pick_summary(ctx: &Ctx, sid: &str, p: &Prepared) -> Result<(Option<String>, String)> {
+/// The summary of the older turns, reporting progress: the agent's own compaction summary, a
+/// cached or fresh LLM summary, or none (the digest then stands alone). Returns the summary and
+/// the header note that introduces it.
+fn pick_summary(ctx: &Ctx, sid: &str, p: &Prepared, on: &mut dyn FnMut(Event), cancel: &AtomicBool) -> Result<(Option<String>, String)> {
+    let step = Step::Summary;
     if p.plan.full_from == 0 {
+        on(Event::Done { step, detail: "not needed, everything fits the budget".into() });
         return Ok((None, String::new()));
-    }
-    if let Some(c) = &p.compact {
-        return Ok((Some(c.clone()), "The summary below is the previous agent's own compaction summary.\n".into()));
     }
     let older = &p.turns[..p.plan.full_from];
     let upto = older.last().unwrap().turn;
-    if let Some((text, _)) = ctx.store.cached_summary(sid, upto, "llm")? {
-        return Ok((Some(text), "The summary below was written by an LLM from the dialog; verify details with history_show.\n".into()));
+    on(Event::Label { step, label: format!("Summary of #{}–#{}", older[0].turn.clamp(1, upto.max(1)), upto) });
+    if let Some(c) = &p.compact {
+        on(Event::Done { step, detail: "Claude's own compaction summary".into() });
+        return Ok((Some(c.clone()), "The summary below is the previous agent's own compaction summary.\n".into()));
+    }
+    if let Some((text, model)) = ctx.store.cached_summary(sid, upto, "llm")? {
+        on(Event::Done { step, detail: format!("cached from an earlier transfer{}", model.map(|m| format!(" ({m})")).unwrap_or_default()) });
+        return Ok((Some(text), LLM_NOTE.into()));
     }
     let dialog = transfer::dialog_text(older);
     if dialog.trim().is_empty() {
+        on(Event::Done { step, detail: "nothing to summarize".into() });
         return Ok((None, String::new()));
     }
-    eprintln!("frag: summarizing t{}-t{} ...", older[0].turn, upto);
-    if let Some(s) = summary::summarize(&dialog, &ctx.paths, &ctx.cfg)? {
-        ctx.store.put_summary(sid, upto, "llm", Some(&s.model), &s.text)?;
-        return Ok((Some(s.text), "The summary below was written by an LLM from the dialog; verify details with history_show.\n".into()));
+    let mut label = String::new();
+    let made = summary::summarize(&dialog, &ctx.paths, &ctx.cfg, cancel, &mut |ev| match ev {
+        Live::Start(l) => {
+            on(Event::Run { step, detail: format!("{l} · starting"), frac: 0.0 });
+            label = l;
+        }
+        // Streaming: first the model reads the dialog (up to 15 % of the step), then the bar
+        // follows the written tokens.
+        Live::Progress { chars: Some(0), elapsed } => {
+            let s = elapsed.as_secs_f64();
+            on(Event::Run { step, detail: format!("{label} · reading the dialog · {s:.0} s"), frac: 0.15 * (1.0 - (-s / 8.0).exp()) });
+        }
+        Live::Progress { chars: Some(chars), .. } => {
+            let tokens = chars / 4;
+            let frac = 0.15 + 0.82 * (tokens as f64 / SUMMARY_TOKENS as f64).min(1.0);
+            on(Event::Run { step, detail: format!("{label} · {} of ~{} tokens", group(tokens), group(SUMMARY_TOKENS)), frac });
+        }
+        Live::Progress { chars: None, elapsed } => {
+            // A command that does not stream: the bar follows the time, slower and slower.
+            let s = elapsed.as_secs_f64();
+            on(Event::Run { step, detail: format!("{label} · {s:.0} s"), frac: (1.0 - (-s / 20.0).exp()).min(0.95) });
+        }
+        Live::Failed { label: l, error } => on(Event::Warn { step, text: format!("{l} failed: {error}") }),
+    })?;
+    match made {
+        Some(s) => {
+            ctx.store.put_summary(sid, upto, "llm", Some(&s.model), &s.text)?;
+            on(Event::Done { step, detail: format!("{label} · {} tokens", group(s.text.chars().count() / 4)) });
+            Ok((Some(s.text), LLM_NOTE.into()))
+        }
+        None => {
+            on(Event::Warn { step, text: "no model summary; the older prompts go in as a short digest".into() });
+            on(Event::Done { step, detail: "digest only".into() });
+            Ok((None, "No model summary is available; only a digest is given.\n".into()))
+        }
     }
-    Ok((None, "No model summary is available; only a digest is given.\n".into()))
 }
 
-fn build_doc(ctx: &Ctx, sid: &str, target: AgentKind, p: &Prepared) -> Result<TransferDoc> {
-    let (summary, note) = pick_summary(ctx, sid, p)?;
-    let head = header(p, sid, target, &p.plan, &note);
+fn build_doc(sid: &str, target: AgentKind, p: &Prepared, summary: Option<&str>, note: &str) -> TransferDoc {
+    let head = header(p, sid, target, &p.plan, note);
     let dig = (p.plan.full_from > 0).then(|| transfer::digest(&p.turns[..p.plan.full_from])).flatten();
-    Ok(transfer::render(
-        &p.turns,
-        &p.plan,
-        &RenderInput { header: &head, summary: summary.as_deref(), digest: dig.as_deref(), target, title: &p.title, cwd: &p.cwd },
-    ))
+    transfer::render(&p.turns, &p.plan, &RenderInput { header: &head, summary, digest: dig.as_deref(), target, title: &p.title, cwd: &p.cwd })
+}
+
+/// Prepares a transfer step by step (index, plan, summary, handoff) and reports each step to
+/// `on`. Writes nothing into agent folders; stops with `Cancelled` once `cancel` is set.
+pub fn prepare_transfer(ctx: &Ctx, spec: &TransferSpec, on: &mut dyn FnMut(Event), cancel: &AtomicBool) -> Result<Ready> {
+    let stop = || if cancel.load(Ordering::Relaxed) { Err(anyhow::Error::new(Cancelled)) } else { Ok(()) };
+    on(Event::Run { step: Step::Index, detail: String::new(), frac: 0.0 });
+    let segs = ctx.store.session_segments(&spec.sid)?;
+    if segs.is_empty() {
+        bail!("session has no segments");
+    }
+    let (files, bytes) = refresh_session(ctx, &segs)?;
+    let noun = if files == 1 { "file" } else { "files" };
+    on(Event::Done { step: Step::Index, detail: format!("{files} {noun} · {}", size(bytes)) });
+    stop()?;
+    on(Event::Run { step: Step::Plan, detail: String::new(), frac: 0.0 });
+    let p = plan(ctx, &spec.sid, spec.target, spec.model.as_deref(), spec.mode.as_deref(), spec.cap)?;
+    on(Event::Done { step: Step::Plan, detail: transfer::describe(&p.turns, &p.plan) });
+    stop()?;
+    let (summary, note) = pick_summary(ctx, &spec.sid, &p, on, cancel)?;
+    stop()?;
+    on(Event::Run { step: Step::Build, detail: String::new(), frac: 0.0 });
+    let doc = build_doc(&spec.sid, spec.target, &p, summary.as_deref(), &note);
+    let tokens = est_tokens(doc.messages.iter().map(|(_, t)| t.chars().count() as i64).sum(), p.cpt);
+    let n = doc.messages.len();
+    on(Event::Done { step: Step::Build, detail: format!("{n} {} · ≈ {} of {} tokens", if n == 1 { "message" } else { "messages" }, k(tokens), k(p.plan.budget)) });
+    let acfg = ctx.cfg.agent(spec.target);
+    Ok(Ready {
+        sid: spec.sid.clone(),
+        target: spec.target,
+        model: p.model.clone(),
+        effort: spec.effort.clone().unwrap_or_else(|| acfg.default_effort.clone()),
+        mode: p.mode.clone(),
+        doc,
+        tokens,
+        budget: p.plan.budget,
+        p,
+    })
 }
 
 /// Splits a document into pages of at most `PAGE_TOKENS` tokens, keeping messages whole when possible.
@@ -292,6 +476,7 @@ pub fn paginate(doc: &TransferDoc, cpt: f64) -> Vec<String> {
     pages
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn transfer_and_launch(
     ctx: &Ctx,
     sid: &str,
@@ -302,17 +487,33 @@ pub fn transfer_and_launch(
     print: Option<String>,
     cap: Option<u64>,
 ) -> Result<LaunchOutcome> {
-    let p = prepare(ctx, sid, target, model.as_deref(), mode.as_deref(), cap)?;
-    let doc = build_doc(ctx, sid, target, &p)?;
-    let acfg = ctx.cfg.agent(target);
-    let model = Some(p.model.clone());
-    let effort = Some(effort.unwrap_or_else(|| acfg.default_effort.clone()));
+    let spec = TransferSpec { sid: sid.to_string(), target, model, effort, mode, cap };
+    let never = AtomicBool::new(false);
+    let r = prepare_transfer(
+        ctx,
+        &spec,
+        &mut |e| match e {
+            Event::Label { label, .. } => eprintln!("frag: {} ...", label.to_lowercase()),
+            Event::Warn { text, .. } => eprintln!("frag: {text}"),
+            _ => {}
+        },
+        &never,
+    )?;
+    launch_prepared(ctx, &r, print)
+}
+
+/// Writes a prepared transfer (a new native session, or frag's pages for a seeded start) and
+/// launches the target agent.
+pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<LaunchOutcome> {
+    let (sid, target, p) = (r.sid.as_str(), r.target, &r.p);
+    let model = Some(r.model.clone());
+    let effort = Some(r.effort.clone()).filter(|e| !e.is_empty());
     let cwd = PathBuf::from(&p.cwd);
-    let last = p.segs.last().unwrap();
-    if p.mode == "native" {
+    let last = p.segs.last().context("session has no segments")?;
+    if r.mode == "native" {
         let ad = adapters::adapter(target, &ctx.paths);
-        let w = ad.write_native(&doc)?;
-        register_native(ctx, ad.as_ref(), sid, target, &p, &w, &last.id)?;
+        let w = ad.write_native(&r.doc)?;
+        register_native(ctx, ad.as_ref(), sid, target, p, &w, &last.id)?;
         eprintln!("frag: wrote native {target} session {} ({} bytes)", w.native_id, w.bytes);
         let spec = LaunchSpec {
             session_id: sid.to_string(),
@@ -327,7 +528,7 @@ pub fn transfer_and_launch(
         return launch::launch(ctx, &spec);
     }
     // Seeded: pages for `history_transfer`, then a fresh target session.
-    let pages = paginate(&doc, p.cpt);
+    let pages = paginate(&r.doc, p.cpt);
     std::fs::create_dir_all(&ctx.paths.transfers)?;
     let file = ctx.paths.transfers.join(format!("{sid}.pages.json"));
     std::fs::write(&file, serde_json::to_string(&pages)?)?;
@@ -399,6 +600,16 @@ fn register_native(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_formats() {
+        assert_eq!(group(1204), "1 204");
+        assert_eq!(group(999), "999");
+        assert_eq!(group(1_234_567), "1 234 567");
+        assert_eq!(size(14_200_000), "14.2 MB");
+        assert_eq!(size(310_400), "311 KB");
+        assert_eq!(k(118_400), "118k");
+    }
 
     #[test]
     fn pages_respect_limit_and_keep_all_text() {

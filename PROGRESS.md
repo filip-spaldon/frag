@@ -80,3 +80,11 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 2026-11-29 Sort arrow fixes (user report: no arrow on Last active, the Prompts name shifted and
   got cut): every column keeps room for the arrow (after the name, before it in number columns),
   a narrow screen never drops the sorted column; `? Keys` only at the top right, on every width.
+- 2026-11-29 Transfer progress (design approved on the canvas, row "Transfer progress"):
+  `transfer_run` split into `prepare_transfer` (index, plan, summary, handoff; reports events;
+  cancellable; writes nothing) and `launch_prepared`; the TUI runs the preparation on a thread
+  with its own store connection (`Ctx::reopen`) and shows steps, a thick bar with a sheen, then
+  Ready; `enter` writes and launches. Claude summaries stream (`stream-json`, partial
+  messages) so the bar follows the tokens. Checked live on the real store with a haiku summary
+  (1 363 tokens, 18 s); nothing was written into agent folders before `enter`. 92 tests.
+

@@ -253,7 +253,9 @@ TUI `t` on a session, or `frag resume <session> --agent <other>`.
    stays within `B`.
 4. Replace the turns that did not fit (`t1..tj`) with a summary block. Sources, in order:
    1. Claude compaction summaries that cover the range (free, already plain text).
-   2. An LLM summary of the range's dialog through `transfer.summary_command`, cached in
+   2. An LLM summary of the range's dialog through `transfer.summary_command` (Claude runs
+      with `--output-format stream-json --include-partial-messages`, so the progress follows
+      the written tokens; `esc` kills the command), cached in
       `summaries`.
    3. A deterministic digest when no model is available (e.g. the source agent ran out of
       quota): counts, files touched, failed commands.
@@ -535,6 +537,19 @@ to its own default.
 
 **Transfer dialog** (`t`): target agent, model, effort, mode and budget cap (`e`), and what the
 target gets: size, window and budget, the plan (§10.8) and the summary.
+
+**Transfer progress** (`enter` in the transfer dialog, or a catch-up from Continue). The handoff
+is prepared on a background thread with its own database connection while the TUI shows the
+steps: Index transcripts, Plan, Summary of #a–#b, Build handoff, each with its detail and time,
+plus warnings (e.g. a summary command that failed and the fallback that took over). A thick bar
+(full blocks on a dark track, its edge in eighths of a cell) carries the weighted progress: the
+summary is 80 % of it; while the model reads the dialog it creeps up to 15 % of that step, then
+follows the tokens written against ~1800; a command that does not stream follows the time. The
+bar never moves back. While it runs, a soft highlight crosses it every 3.2 s; it turns green when
+ready and yellow when stopped. Nothing is written into agent folders until the run is ready and
+`enter` opens the target (the native session file, or the seeded pages, are written then). `esc`
+during the run cancels it and kills a running summary command; `esc` afterwards goes back to the
+transfer dialog. Quitting the TUI mid-run stops the job as well.
 
 **New session**: agent, model (from the adapter), effort, folder (default: current dir; `~`
 expands), optional title (otherwise the first prompt or Claude's `ai-title`). The folder is green

@@ -692,7 +692,8 @@ missing), skills (own, enabled plugins', claude.ai's; links to system skills sta
 subagents, memory (when the shared memory is empty), MCP servers (for the agents that had
 them), settings (Claude's `settings.json` without plugins, its status line and hook scripts
 copied to `claude/scripts/`; Codex's `config.toml` without MCP servers, its `hooks.json` with
-scripts in `codex/scripts/`), plugins (Claude's plugin store copied into frag's Claude home
+scripts in `codex/scripts/`; Claude's custom themes linked in `claude/themes/`, so a theme Omarchy
+rewrites stays current), plugins (Claude's plugin store copied into frag's Claude home
 with its paths pointed at the copy and the same plugins enabled; Codex's plugins) and sessions (copied
 copy-on-write into frag's homes; the index points at the copies). Nothing copied means empty
 homes. It only copies: the originals stay as they are, and existing shared files are kept.

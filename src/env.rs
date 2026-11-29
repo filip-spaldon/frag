@@ -146,6 +146,7 @@ fn sync_claude(paths: &Paths, cfg: &Config) -> Result<()> {
     write(&env_p, &text)?;
     write(&last_p, &text)?;
     link_skills(paths, cfg, AgentKind::Claude, &home.join("skills"))?;
+    link_themes(paths, &home.join("themes"))?;
     copy_subagents(paths, cfg, &home.join("agents"))
 }
 
@@ -196,6 +197,20 @@ fn sync_codex(paths: &Paths, cfg: &Config) -> Result<()> {
         write(&home.join("hooks.json"), &h)?;
     }
     link_skills(paths, cfg, AgentKind::Codex, &home.join("skills"))
+}
+
+/// Links the shared Claude themes (`claude/themes/`) into frag's Claude home.
+fn link_themes(paths: &Paths, dir: &Path) -> Result<()> {
+    let src = paths.config_dir.join("claude/themes");
+    let Ok(rd) = fs::read_dir(&src) else { return Ok(()) };
+    fs::create_dir_all(dir)?;
+    for e in rd.flatten() {
+        let link = dir.join(e.file_name());
+        if fs::symlink_metadata(&link).is_err() {
+            symlink(e.path(), &link)?;
+        }
+    }
+    Ok(())
 }
 
 /// Moves skills an agent installed into its frag home (real folders, not frag's links) into the

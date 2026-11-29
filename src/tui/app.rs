@@ -1079,6 +1079,7 @@ impl App {
         }
         let res = self.run_pending(&p);
         match res {
+            Ok(out) if out.discarded => self.info("nothing was said, so no session was kept"),
             Ok(out) if out.success => self.info("back from the agent"),
             Ok(_) => self.error("the agent exited with an error"),
             Err(e) => self.error(format!("{e:#}")),

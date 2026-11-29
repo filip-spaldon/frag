@@ -338,10 +338,11 @@ pub fn new(
 pub fn finish_quiet(ctx: &Ctx, sid: &str, res: Result<launch::LaunchOutcome>) -> Result<launch::LaunchOutcome> {
     let empty = ctx.store.session_segments(sid).map(|s| s.is_empty()).unwrap_or(false);
     match res {
-        Ok(out) => {
+        Ok(mut out) => {
             if empty {
+                // Nothing was said: an agent writes its transcript with the first prompt.
                 ctx.store.purge_session(sid)?;
-                bail!("the agent left no transcript; session discarded");
+                out.discarded = true;
             }
             Ok(out)
         }
@@ -357,6 +358,10 @@ pub fn finish_quiet(ctx: &Ctx, sid: &str, res: Result<launch::LaunchOutcome>) ->
 /// Prints the outcome after `finish_quiet`.
 fn finish(ctx: &Ctx, sid: &str, res: Result<launch::LaunchOutcome>) -> Result<()> {
     let out = finish_quiet(ctx, sid, res)?;
+    if out.discarded {
+        eprintln!("frag: nothing was said, so no session was kept");
+        return Ok(());
+    }
     print_outcome(sid, &out);
     if !out.success {
         eprintln!("frag: the agent exited with an error");

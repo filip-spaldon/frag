@@ -143,3 +143,4 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   plugins as unsupported in Claude. Migrated: frag's Claude has 7 plugins and 14 shared skills;
   Codex has 53 skills, 38 of them live from Claude's plugins. 113 tests.
 - 2026-11-29 `frag login` without an agent: list with login state, pick one or all. `frag claude` / `frag codex`: new frag session here, or the agent itself in frag's home with the given arguments.
+- 2026-11-29 A launch where nothing was said reports "nothing was said, so no session was kept" instead of an error (Codex writes its transcript with the first prompt). frag's Claude gets the user's custom themes (Omarchy) through `claude/themes/` links.

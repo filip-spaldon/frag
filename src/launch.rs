@@ -37,6 +37,8 @@ pub struct LaunchOutcome {
     /// Captured stdout in print mode.
     pub stdout: Option<String>,
     pub success: bool,
+    /// Nothing was said, so the agent wrote no transcript and frag kept no session.
+    pub discarded: bool,
 }
 
 pub fn build_injection(ctx: &Ctx, agent: AgentKind, cwd: &Path) -> Result<Injection> {

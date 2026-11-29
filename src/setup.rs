@@ -472,6 +472,17 @@ fn copy_settings(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<Strin
         fs::write(&cs, serde_json::to_string_pretty(&v)? + "\n")?;
         done.push("claude/settings.json");
     }
+    // Claude's custom themes (e.g. Omarchy's, rewritten on every theme change): linked, so the
+    // theme follows the system.
+    let themes = paths.original_claude_root().join("themes");
+    let shared_themes = paths.config_dir.join("claude/themes");
+    if has(AgentKind::Claude) && themes.is_dir() && !shared_themes.exists() {
+        fs::create_dir_all(&shared_themes)?;
+        for e in fs::read_dir(&themes)?.flatten() {
+            symlink(e.path(), shared_themes.join(e.file_name()))?;
+        }
+        done.push("claude/themes");
+    }
     // A few onboarding and model-list values, so frag's Claude does not start from zero.
     let cj = paths.claude_root().join(".claude.json");
     if has(AgentKind::Claude)

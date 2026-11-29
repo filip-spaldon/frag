@@ -88,6 +88,33 @@ pub fn selected() -> Style {
     }
 }
 
+/// An effort level, from cool (light) to hot (heavy).
+pub fn effort(level: &str) -> Style {
+    fg(match level {
+        "low" => Color::Cyan,
+        "medium" => Color::Green,
+        "high" => Color::Yellow,
+        "xhigh" => Color::Red,
+        "max" => Color::Magenta,
+        "ultra" => Color::LightMagenta,
+        _ => Color::Blue,
+    })
+}
+/// The chosen effort: its color as the background.
+pub fn effort_pill(level: &str) -> Style {
+    effort(level).add_modifier(Modifier::REVERSED | Modifier::BOLD)
+}
+
+/// A context window: `475k`, `1M`.
+pub fn window(n: u64) -> String {
+    if n >= 1_000_000 && n.is_multiple_of(100_000) {
+        let m = n as f64 / 1e6;
+        if m.fract() == 0.0 { format!("{m:.0}M") } else { format!("{m:.1}M") }
+    } else {
+        format!("{}k", (n + 500) / 1000)
+    }
+}
+
 /// The agents a session lives in, each once, in chain order: `Claude, Codex`.
 pub fn agents(chain: &[AgentKind]) -> Vec<Span<'static>> {
     let mut seen: Vec<AgentKind> = Vec::new();
@@ -194,6 +221,9 @@ mod tests {
     fn sizes_and_labels() {
         assert_eq!(tokens(400), "<1k tok");
         assert_eq!(tokens(21_600), "22k tok");
+        assert_eq!(window(475_000), "475k");
+        assert_eq!(window(1_000_000), "1M");
+        assert_eq!(window(1_500_000), "1.5M");
         assert_eq!(hidden_label("one-shot"), "one-shot run");
         assert_eq!(hidden_label("subagent"), "subagent");
         let names: Vec<String> = agents(&[AgentKind::Claude, AgentKind::Codex, AgentKind::Claude]).iter().map(|s| s.content.to_string()).collect();

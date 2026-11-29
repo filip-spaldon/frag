@@ -5,7 +5,7 @@ use super::theme::{self, accent, bold, key, line, plain};
 use crate::cli::{self, home_rel, truncate};
 use crate::config::Paths;
 use crate::launch::PLACEHOLDER_TITLE;
-use crate::model::{ItemKind, now_ms};
+use crate::model::{AgentKind, ItemKind, now_ms};
 use crate::store::{SearchHit, SegmentRow, SessionRow};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -69,10 +69,39 @@ fn edge_spans(spans: Vec<Span<'static>>) -> Line<'static> {
 
 /// Key hints: the key highlighted, then what it does.
 fn hints(pairs: &[(&str, &str)]) -> Vec<Span<'static>> {
+    hints_gap(pairs, 3)
+}
+
+/// Key hints that fit `w` columns. Each has a rank, 0 = always shown: a long line first gets
+/// narrower gaps, then loses its highest ranks, the rightmost first.
+fn fit_hints(items: &[(&str, &str, u8)], w: usize) -> Vec<Span<'static>> {
+    let mut keep = vec![true; items.len()];
+    let mut gap = 3;
+    loop {
+        let shown: Vec<&(&str, &str, u8)> = items.iter().zip(&keep).filter(|(_, k)| **k).map(|(h, _)| h).collect();
+        let len: usize = shown.iter().map(|(k, l, _)| k.chars().count() + 1 + l.chars().count()).sum::<usize>() + gap * shown.len().saturating_sub(1);
+        if len <= w {
+            break;
+        }
+        if gap == 3 {
+            gap = 2;
+            continue;
+        }
+        let worst = items.iter().enumerate().filter(|(i, h)| keep[*i] && h.2 > 0).max_by_key(|(i, h)| (h.2, *i)).map(|(i, _)| i);
+        match worst {
+            Some(i) => keep[i] = false,
+            None => break,
+        }
+    }
+    let shown: Vec<(&str, &str)> = items.iter().zip(&keep).filter(|(_, k)| **k).map(|(h, _)| (h.0, h.1)).collect();
+    hints_gap(&shown, gap)
+}
+
+fn hints_gap(pairs: &[(&str, &str)], gap: usize) -> Vec<Span<'static>> {
     let mut v = Vec::new();
     for (i, (k, what)) in pairs.iter().enumerate() {
         if i > 0 {
-            v.push(Span::raw("   "));
+            v.push(Span::raw(" ".repeat(gap)));
         }
         v.push(Span::styled(k.to_string(), key()));
         v.push(Span::raw(format!(" {what}")));
@@ -131,22 +160,41 @@ fn k(n: i64) -> String {
 
 // ---------- top and bottom lines ----------
 
+/// Brand, view tabs and filter; on a narrow screen the line drops words, then tabs.
 fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
-    let mut left = vec![Span::styled("◆ frag", theme::brand()), Span::raw("   ")];
-    for (i, v) in View::ALL.into_iter().enumerate() {
-        if i > 0 {
-            left.push(Span::raw(" "));
+    let w = area.width as usize;
+    let head = |full: bool, all_tabs: bool| {
+        let mut v = vec![Span::styled(if full { "◆ frag" } else { "◆" }, theme::brand()), Span::raw(if full { "   " } else { " " })];
+        for (i, view) in View::ALL.into_iter().enumerate() {
+            if view != app.view && !all_tabs {
+                continue;
+            }
+            if v.len() > 2 {
+                v.push(Span::raw(" "));
+            }
+            let label = format!(" {} {} ", view.title(), app.counts[i]);
+            v.push(if view == app.view { Span::styled(label, theme::pill()) } else { Span::raw(label) });
         }
-        let label = format!(" {} {} ", v.title(), app.counts[i]);
-        left.push(if v == app.view { Span::styled(label, theme::pill()) } else { Span::raw(label) });
-    }
+        v
+    };
     let filter = match app.filter {
         Filter::Cwd => format!("this folder {}", home_rel(&app.ctx.paths, &app.cwd)),
         other => other.label(),
     };
-    let mut right = vec![Span::raw("Filter: "), Span::styled(filter, bold()), Span::raw("    ")];
-    right.extend(hints(&[("?", "Keys")]));
-    f.render_widget(Paragraph::new(spread(left, right, area.width as usize)), area);
+    let mut long = vec![Span::raw("Filter: "), Span::styled(filter.clone(), bold()), Span::raw("    ")];
+    long.extend(hints(&[("?", "Keys")]));
+    let mid = vec![Span::raw("Filter: "), Span::styled(filter.clone(), bold())];
+    let short = vec![Span::styled(filter, bold())];
+    let tries = [
+        (head(true, true), long),
+        (head(true, true), mid),
+        (head(true, true), short.clone()),
+        (head(false, true), short.clone()),
+        (head(false, false), short),
+    ];
+    let fit = tries.iter().position(|(l, r)| width(l) + width(r) + 2 <= w).unwrap_or(tries.len() - 1);
+    let (l, r) = tries.into_iter().nth(fit).unwrap();
+    f.render_widget(Paragraph::new(spread(l, r, w)), area);
 }
 
 fn draw_hidden_note(f: &mut Frame, area: Rect) {
@@ -158,6 +206,7 @@ fn draw_hidden_note(f: &mut Frame, area: Rect) {
 }
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
+    let w = area.width as usize;
     let l = if let Some(b) = &app.busy {
         Line::from(vec![Span::styled("… ", key()), Span::styled(b.clone(), bold())])
     } else if let Some(m) = &app.msg {
@@ -169,18 +218,21 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         }
     } else if app.search.is_some() {
         let mut v = vec![Span::raw("type to search   ")];
-        v.extend(hints(&[("↑↓", "Move"), ("enter", "Open at this prompt"), ("esc", "Close")]));
+        v.extend(fit_hints(&[("↑↓", "Move", 1), ("enter", "Open at this prompt", 0), ("esc", "Close", 0)], w.saturating_sub(17)));
         Line::from(v)
     } else if matches!(app.screen, Screen::Detail(_)) {
-        Line::from(hints(&[
-            ("↑↓", "Scroll"),
-            ("PgUp PgDn", "Page"),
-            ("g G", "Start/End"),
-            ("o", "Tool outputs"),
-            ("enter", "Continue"),
-            ("t", "Transfer"),
-            ("esc", "Back"),
-        ]))
+        Line::from(fit_hints(
+            &[
+                ("↑↓", "Scroll", 1),
+                ("PgUp PgDn", "Page", 3),
+                ("g G", "Start/End", 4),
+                ("o", "Tool outputs", 2),
+                ("enter", "Continue", 0),
+                ("t", "Transfer", 2),
+                ("esc", "Back", 0),
+            ],
+            w,
+        ))
     } else {
         let status = match app.view {
             View::Active => ("a", "Archive"),
@@ -188,19 +240,23 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             View::Hidden => ("r", "Show again"),
             View::Trashed => ("r", "Restore"),
         };
-        Line::from(hints(&[
-            ("enter", "Continue"),
-            ("t", "Transfer"),
-            ("n", "New"),
-            ("/", "Search"),
-            ("v", "Details"),
-            ("f", "Filter"),
-            ("tab", "View"),
-            status,
-            ("d", "Delete"),
-            ("?", "All keys"),
-            ("q", "Quit"),
-        ]))
+        Line::from(fit_hints(
+            &[
+                ("enter", "Continue", 0),
+                ("t", "Transfer", 2),
+                ("n", "New", 1),
+                ("/", "Search", 1),
+                ("v", "Details", 2),
+                ("s", "Sort", 3),
+                ("f", "Filter", 3),
+                ("tab", "View", 2),
+                (status.0, status.1, 4),
+                ("d", "Delete", 4),
+                ("?", "All keys", 0),
+                ("q", "Quit", 0),
+            ],
+            w,
+        ))
     };
     f.render_widget(Paragraph::new(l), area);
 }
@@ -212,28 +268,47 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let block = pane(if hidden { "Hidden sessions" } else { "Sessions" }, false);
     let inner = block.inner(area);
     let w = inner.width as usize;
-    // Fixed columns; the folder gets up to 26 of the rest, the session title all the others.
-    let reason_w = if hidden { 14 + 2 } else { 0 };
-    let rest = w.saturating_sub(13 + 7 + 11 + 12 + 5 * 2 + reason_w);
-    let folder_w = (rest / 3).min(26);
-    let session_w = rest - folder_w;
+    // Columns after the title. The folder gets up to 26 columns of the rest, the title all the
+    // others; when the title gets narrower than 24, columns go, the least important first.
+    let mut cols: Vec<SortCol> = [SortCol::Hidden, SortCol::Agent, SortCol::Folder, SortCol::Prompts, SortCol::Size, SortCol::LastActive]
+        .into_iter()
+        .filter(|c| *c != SortCol::Hidden || hidden)
+        .collect();
+    let fixed = |c: SortCol| match c {
+        SortCol::Hidden => 14,
+        SortCol::Agent => 13,
+        SortCol::Prompts => 7,
+        SortCol::Size => 11,
+        SortCol::LastActive => 12,
+        _ => 0,
+    };
+    let layout = |cols: &[SortCol]| {
+        let rest = w.saturating_sub(cols.iter().map(|c| fixed(*c) + 2).sum());
+        let folder_w = if cols.contains(&SortCol::Folder) { (rest / 3).min(26) } else { 0 };
+        (rest - folder_w, folder_w)
+    };
+    for drop in [SortCol::Size, SortCol::Folder, SortCol::Prompts, SortCol::Agent, SortCol::Hidden, SortCol::LastActive] {
+        let (session_w, folder_w) = layout(&cols);
+        if session_w >= 24 && (folder_w >= 8 || !cols.contains(&SortCol::Folder)) {
+            break;
+        }
+        cols.retain(|c| *c != drop);
+    }
+    let (session_w, folder_w) = layout(&cols);
     let mut widths = vec![session_w];
-    if hidden {
-        widths.push(14);
-    }
-    widths.extend([13, folder_w, 7, 11, 12]);
+    widths.extend(cols.iter().map(|c| if *c == SortCol::Folder { folder_w } else { fixed(*c) }));
 
-    let mut head = vec![Cell::from("  Session")];
-    if hidden {
-        head.push(Cell::from("Hidden because"));
-    }
-    head.extend([
-        Cell::from("Agent"),
-        Cell::from("Folder"),
-        Cell::from(Line::from("Prompts").right_aligned()),
-        Cell::from(Line::from("Dialog size").right_aligned()),
-        Cell::from("Last active"),
-    ]);
+    // The sorted column carries an arrow.
+    let title = |c: SortCol| {
+        let mut v = vec![Span::raw(if c == SortCol::Session { format!("  {}", c.title()) } else { c.title().to_string() })];
+        if app.sort.col == c {
+            v.push(Span::styled(if app.sort.desc { " ▼" } else { " ▲" }, accent()));
+        }
+        let l = Line::from(v);
+        Cell::from(if matches!(c, SortCol::Prompts | SortCol::Size) { l.right_aligned() } else { l })
+    };
+    let mut head = vec![title(SortCol::Session)];
+    head.extend(cols.iter().map(|c| title(*c)));
     let header = Row::new(head).style(bold()).bottom_margin(1);
 
     let now = now_ms();
@@ -249,15 +324,19 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
                 if on { Span::styled("▌ ", accent()) } else { Span::raw("  ") },
                 Span::styled(truncate(&s.title, session_w.saturating_sub(2)), if placeholder { theme::italic() } else { plain() }),
             ]))];
-            if hidden {
-                let reason = theme::hidden_label(s.hidden.as_deref().unwrap_or("")).to_string();
-                cells.push(Cell::from(Span::styled(reason, theme::warn())));
+            for c in &cols {
+                cells.push(match c {
+                    SortCol::Hidden => {
+                        let reason = theme::hidden_label(s.hidden.as_deref().unwrap_or("")).to_string();
+                        Cell::from(Span::styled(reason, theme::warn()))
+                    }
+                    SortCol::Agent => Cell::from(Line::from(theme::agents(&s.chain))),
+                    SortCol::Folder => Cell::from(truncate_left(&home_rel(paths, &s.cwd), folder_w)),
+                    SortCol::Prompts => Cell::from(Line::from(s.turns.to_string()).right_aligned()),
+                    SortCol::Size => Cell::from(Line::from(theme::tokens(cli::size_tokens(cfg, s))).right_aligned()),
+                    _ => Cell::from(theme::last_active(s.last_activity_at.or(Some(s.updated_at)), now)),
+                });
             }
-            cells.push(Cell::from(Line::from(theme::agents(&s.chain))));
-            cells.push(Cell::from(truncate_left(&home_rel(paths, &s.cwd), folder_w)));
-            cells.push(Cell::from(Line::from(s.turns.to_string()).right_aligned()));
-            cells.push(Cell::from(Line::from(theme::tokens(cli::size_tokens(cfg, s))).right_aligned()));
-            cells.push(Cell::from(theme::last_active(s.last_activity_at.or(Some(s.updated_at)), now)));
             let row = Row::new(cells);
             if on { row.style(theme::selected()) } else { row }
         })
@@ -580,16 +659,98 @@ fn frame(title: &str, danger: bool) -> Block<'static> {
         .padding(Padding::new(2, 2, 1, 0))
 }
 
+/// The focus mark and the label of a form field, 12 columns.
+fn field_head(label: &str, active: bool) -> Vec<Span<'static>> {
+    vec![
+        if active { Span::styled("▸ ", accent()) } else { Span::raw("  ") },
+        Span::styled(format!("{label:<10}"), if active { bold() } else { plain() }),
+    ]
+}
+
 /// A form field: choices as `‹ value ›`, text with a cursor when focused.
 fn field(label: &str, value: String, active: bool, text: bool) -> Line<'static> {
-    let mark = if active { Span::styled("▸ ", accent()) } else { Span::raw("  ") };
-    let label = Span::styled(format!("{label:<10}"), if active { bold() } else { plain() });
     let v = match (text, active) {
         (true, true) => format!(" {value}▏ "),
         (true, false) => format!(" {value} "),
         _ => format!(" ‹ {value} › "),
     };
-    Line::from(vec![mark, label, Span::styled(v, if active { theme::selected() } else { plain() })])
+    let mut spans = field_head(label, active);
+    spans.push(Span::styled(v, if active { theme::selected() } else { plain() }));
+    Line::from(spans)
+}
+
+/// The models of a form, newest first: name, strength (`●●●●○`), what it is for and the context
+/// window. The chosen one carries the bar, on the selection color while the field has focus. At
+/// most `rows` lines; the chosen model stays in view.
+fn model_lines(p: &ModelPick, agent: AgentKind, active: bool, w: usize, rows: usize) -> Vec<Line<'static>> {
+    let n = p.list.len();
+    if n == 0 {
+        return vec![field("Model", "–".into(), active, false)];
+    }
+    let rows = rows.clamp(1, n);
+    let start = p.idx.saturating_sub(rows - 1).min(n - rows);
+    let about_w = w.saturating_sub(12 + 2 + 16 + 5 + 2 + 2 + 5).max(8);
+    let mut out = Vec::new();
+    for i in start..start + rows {
+        let m = &p.list[i];
+        let chosen = i == p.idx;
+        let mut spans = if i == start {
+            field_head("Model", active)
+        } else if i + 1 == start + rows && start + rows < n {
+            vec![Span::styled(format!("{:<12}", format!("  ↓ {} more", n - start - rows)), line())]
+        } else if i == start + 1 && start > 0 {
+            vec![Span::styled(format!("{:<12}", format!("  ↑ {start} more")), line())]
+        } else {
+            vec![Span::raw(" ".repeat(12))]
+        };
+        let mut value = vec![
+            if chosen { Span::styled("▌ ", accent()) } else { Span::raw("  ") },
+            Span::styled(format!("{:<16}", truncate(&m.label, 15)), if chosen { bold() } else { plain() }),
+        ];
+        let s = m.strength.min(5) as usize;
+        if s > 0 {
+            value.push(Span::styled("●".repeat(s), theme::agent(agent)));
+            value.push(Span::styled("○".repeat(5 - s), line()));
+        } else {
+            value.push(Span::raw("     "));
+        }
+        value.push(Span::raw("  "));
+        value.push(Span::styled(format!("{:<about_w$}", truncate(&m.about, about_w)), if m.legacy { line() } else { plain() }));
+        value.push(Span::raw(format!("  {:>5}", m.window.map(theme::window).unwrap_or_default())));
+        if chosen && active {
+            let used = 12 + width(&value);
+            value.push(Span::raw(" ".repeat(w.saturating_sub(used))));
+            for v in &mut value {
+                v.style = theme::selected().patch(v.style);
+            }
+        }
+        spans.extend(value);
+        out.push(Line::from(spans));
+    }
+    out
+}
+
+/// Effort as a slider: the levels up to the chosen one in their colors, cool to hot, joined by
+/// a heavy track; the chosen level on its color; the rest gray.
+fn effort_line(p: &ModelPick, active: bool) -> Line<'static> {
+    let mut v = field_head("Effort", active);
+    let (items, sel) = (&p.effort.items, p.effort.idx);
+    if items.is_empty() {
+        v.push(Span::raw(" –"));
+        return Line::from(v);
+    }
+    v.push(Span::raw(" "));
+    for (i, e) in items.iter().enumerate() {
+        if i > 0 {
+            v.push(if i <= sel { Span::styled(" ━━ ", theme::effort(e)) } else { Span::styled(" ── ", line()) });
+        }
+        v.push(match i.cmp(&sel) {
+            std::cmp::Ordering::Less => Span::styled(e.clone(), theme::effort(e)),
+            std::cmp::Ordering::Equal => Span::styled(format!(" {e} "), theme::effort_pill(e)),
+            std::cmp::Ordering::Greater => Span::styled(e.clone(), line()),
+        });
+    }
+    Line::from(v)
 }
 
 /// The folder of a new session: green when it exists, red when it does not.
@@ -626,6 +787,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("n", "New session"),
                 ("/", "Search all sessions, live"),
                 ("f", "Filter: all / Claude / Codex / this folder"),
+                ("s  S", "Sort by the next column / reverse the order"),
                 ("tab  A", "Views: Active / Archived / Hidden / Trash"),
                 ("v", "Details (o shows tool outputs)"),
                 ("a  r", "Archive / reopen (r also restores trashed files"),
@@ -641,14 +803,18 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         }
         Dialog::New(n) => {
             let state = folder_state(&app.ctx.paths.home, &n.cwd);
-            let mut v = vec![
-                field("Agent", n.agent.name().to_string(), n.field == 0, false),
-                field("Model", n.model.cur().to_string(), n.field == 1, false),
-                field("Effort", n.effort.cur().to_string(), n.field == 2, false),
+            // Lines besides the models: agent, effort, folder, title, gap, hints, frame; then the
+            // create prompt and the error.
+            let others = 9 + usize::from(n.create) + if n.error.is_some() { 2 } else { 0 };
+            let rows = (area.height as usize).saturating_sub(others);
+            let mut v = vec![field("Agent", n.agent.name().to_string(), n.field == 0, false)];
+            v.extend(model_lines(&n.pick, n.agent, n.field == 1, 100 - 6, rows));
+            v.extend([
+                effort_line(&n.pick, n.field == 2),
                 folder_field(&n.cwd, state, n.field == 3),
                 field("Title", n.title.clone(), n.field == 4, true),
                 Line::raw(""),
-            ];
+            ]);
             if n.create {
                 let p = folder_path(&app.ctx.paths.home, &n.cwd).map(|p| p.display().to_string()).unwrap_or_default();
                 v.push(Line::styled(format!("Folder {} does not exist. Create it?", truncate_left(&p, 50)), bold()));
@@ -660,8 +826,8 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 v.push(Line::raw(""));
                 v.push(Line::styled(e.clone(), theme::err()));
             }
-            let h = 10 + if n.create { 1 } else { 0 } + if n.error.is_some() { 2 } else { 0 };
-            ("New session", false, v, 90, h)
+            let h = v.len() as u16 + 3;
+            ("New session", false, v, 100, h)
         }
         Dialog::Continue(c) => {
             let w = 92usize - 6;
@@ -747,7 +913,9 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
 }
 
 fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
-    let r = centered(area, 100, 19);
+    // Everything but the models takes 18 lines.
+    let rows = (area.height as usize).saturating_sub(18).clamp(1, t.pick.list.len().max(1));
+    let r = centered(area, 100, 18 + rows as u16);
     f.render_widget(Clear, r);
     let block = frame("Continue in another agent", false);
     let inner = block.inner(r);
@@ -756,7 +924,7 @@ fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
     let [head, _, fields, _, preview, _, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Length(5),
+        Constraint::Length(4 + rows as u16),
         Constraint::Length(1),
         Constraint::Length(6),
         Constraint::Length(1),
@@ -784,13 +952,9 @@ fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
     tail.extend(if t.editing.is_some() { hints(&[("enter", "Apply"), ("esc", "Cancel")]) } else { hints(&[("e", "change")]) });
     let mut budget = vec![Span::raw(format!("  {:<10}", "Budget")), cap, Span::raw("  ")];
     budget.extend(tail);
-    let lines = vec![
-        field("Agent", target.to_string(), t.field == 0, false),
-        field("Model", t.model.cur().to_string(), t.field == 1, false),
-        field("Effort", t.effort.cur().to_string(), t.field == 2, false),
-        mode,
-        Line::from(budget),
-    ];
+    let mut lines = vec![field("Agent", target.to_string(), t.field == 0, false)];
+    lines.extend(model_lines(&t.pick, t.target, t.field == 1, w, rows));
+    lines.extend([effort_line(&t.pick, t.field == 2), mode, Line::from(budget)]);
     f.render_widget(Paragraph::new(lines), fields);
 
     let block = pane(&format!("What {target} gets"), false);
@@ -809,7 +973,7 @@ fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
                     k(p.io_tokens)
                 ),
             ),
-            pair("Window", format!("{} · budget {}", k(p.window as i64), k(p.budget))),
+            pair("Window", format!("{} · budget {}", theme::window(p.window), k(p.budget))),
             pair("Plan", p.plan.clone()),
             pair("Summary", p.summary.clone()),
         ],

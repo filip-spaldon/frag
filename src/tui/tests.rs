@@ -318,7 +318,7 @@ fn new_dialog_renders_and_starts() {
     f.app.on_key(code(KeyCode::Right));
     let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
     assert_eq!(n.agent, AgentKind::Codex);
-    assert!(n.effort.items.contains(&"minimal".to_string()));
+    assert!(n.pick.effort.items.contains(&"minimal".to_string()));
     for _ in 0..3 {
         f.app.on_key(code(KeyCode::Tab));
     }
@@ -534,4 +534,114 @@ fn wrap_text_breaks_long_lines() {
     assert_eq!(w.len(), 3);
     assert_eq!(w.concat(), "x".repeat(25));
     assert_eq!(wrap_text("a\n\nb", 10), vec!["a", "", "b"]);
+}
+
+#[test]
+fn s_sorts_by_columns() {
+    let mut f = fx();
+    let titles = |app: &App| app.sessions.iter().map(|s| s.title.clone()).collect::<Vec<_>>();
+    // From Last active, `s` moves to the first column: Session, A to Z.
+    f.app.on_key(ch('s'));
+    assert_eq!(f.app.sort, Sort { col: SortCol::Session, desc: false });
+    assert_eq!(titles(&f.app), vec!["Fix the pelican bug", "Write docs"]);
+    let out = render(&mut f.app, 120, 14);
+    assert!(out.contains("Session ▲"), "{out}");
+    // `S` reverses; the selection follows the session.
+    let sel = selected_title(&f.app);
+    f.app.on_key(ch('S'));
+    assert_eq!(titles(&f.app), vec!["Write docs", "Fix the pelican bug"]);
+    assert_eq!(selected_title(&f.app), sel);
+    // Agent, then Folder (A to Z), then Prompts (largest first).
+    f.app.on_key(ch('s'));
+    assert_eq!(f.app.sort.col, SortCol::Agent);
+    assert_eq!(titles(&f.app), vec!["Fix the pelican bug", "Write docs"], "Claude before Claude, Codex");
+    f.app.on_key(ch('s'));
+    assert_eq!(f.app.sort, Sort { col: SortCol::Folder, desc: false });
+    assert_eq!(titles(&f.app)[0], "Fix the pelican bug");
+    f.app.on_key(ch('s'));
+    assert_eq!(f.app.sort, Sort { col: SortCol::Prompts, desc: true });
+    let out = render(&mut f.app, 120, 14);
+    assert!(out.contains("Prompts ▼"), "{out}");
+    // Hidden because is a column of the hidden view only.
+    for _ in 0..3 {
+        f.app.on_key(ch('s'));
+    }
+    assert_eq!(f.app.sort.col, SortCol::Session);
+}
+
+#[test]
+fn footer_and_columns_fit_any_width() {
+    let mut f = fx();
+    for w in [50u16, 70, 90, 110, 140] {
+        let out = render(&mut f.app, w, 14);
+        let lines: Vec<&str> = out.lines().collect();
+        let footer = lines[lines.len() - 1];
+        assert!(footer.contains("enter Continue") && footer.contains("? All keys") && footer.contains("q Quit"), "width {w}: {footer}");
+        assert!(lines[0].contains("◆") && lines[0].contains("Active 2"), "width {w}: {}", lines[0]);
+        assert!(out.contains("Session") && out.contains("Fix the pelican"), "width {w}: {out}");
+    }
+    let out = render(&mut f.app, 140, 14);
+    assert!(out.contains("d Delete") && out.contains("s Sort") && out.contains("Dialog size") && out.contains("Folder"), "{out}");
+    // Narrow: the least important columns and hints go first.
+    let out = render(&mut f.app, 60, 14);
+    assert!(!out.contains("Dialog size") && !out.contains("d Delete"), "{out}");
+}
+
+#[test]
+fn new_dialog_lists_models_and_effort_slider() {
+    let mut f = fx();
+    f.app.on_key(ch('n'));
+    let out = render(&mut f.app, 110, 30);
+    // Claude aliases by strength, with what they are for and the window.
+    let opus = out.find("Opus").expect("opus row");
+    assert!(opus < out.find("Sonnet").unwrap() && out.find("Sonnet").unwrap() < out.find("Haiku").unwrap(), "{out}");
+    assert!(out.contains("●●●●○") && out.contains("Complex coding and reasoning") && out.contains("200k"), "{out}");
+    assert!(out.contains("low ━━ medium ━━  high  ── xhigh ── max"), "{out}");
+    // →: the next model on the model field, the next effort on the effort field.
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Right));
+    let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
+    assert_eq!((n.pick.model(), n.pick.effort()), ("sonnet", "xhigh"));
+}
+
+#[test]
+fn codex_models_come_newest_first_with_their_efforts() {
+    let mut f = fx();
+    let codex = f.dir.path().join(".codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    let levels = |es: &[&str]| es.iter().map(|e| format!(r#"{{"effort":"{e}"}}"#)).collect::<Vec<_>>().join(",");
+    let m = |slug: &str, desc: &str, es: &[&str]| {
+        format!(r#"{{"slug":"{slug}","display_name":"{slug}","description":"{desc}","context_window":500000,"effective_context_window_percent":95,"supported_reasoning_levels":[{}],"default_reasoning_level":"medium"}}"#, levels(es))
+    };
+    let cache = format!(
+        r#"{{"models":[{},{},{}]}}"#,
+        m("gpt-6.1-sol", "Previous generation model for coding and everyday work.", &["low", "medium", "high"]),
+        m("gpt-6.2-astra", "Our most capable model for complex coding and professional work.", &["low", "medium", "high", "xhigh", "max", "ultra"]),
+        m("gpt-6.2-sol", "Fast, go-to model for coding and everyday work.", &["low", "medium", "high", "xhigh", "max", "ultra"]),
+    );
+    std::fs::write(codex.join("models_cache.json"), cache).unwrap();
+    f.app.on_key(ch('n'));
+    f.app.on_key(code(KeyCode::Right)); // Codex
+    let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
+    let ids: Vec<&str> = n.pick.list.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol"]);
+    // The configured default model and effort are chosen.
+    assert_eq!((n.pick.model(), n.pick.effort()), ("gpt-6.1-sol", "low"));
+    let out = render(&mut f.app, 110, 30);
+    assert!(out.contains("●●●●●") && out.contains("475k") && out.contains(" low  ── medium ── high"), "{out}");
+    // A model with more efforts keeps the chosen one; ultra falls back to the model default.
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Left)); // gpt-6.2-sol
+    f.app.on_key(code(KeyCode::Down));
+    for _ in 0..5 {
+        f.app.on_key(code(KeyCode::Right));
+    }
+    let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
+    assert_eq!((n.pick.model(), n.pick.effort()), ("gpt-6.2-sol", "ultra"));
+    f.app.on_key(code(KeyCode::Up));
+    f.app.on_key(code(KeyCode::Right)); // back to gpt-6.1-sol, which has no ultra
+    let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
+    assert_eq!((n.pick.model(), n.pick.effort()), ("gpt-6.1-sol", "medium"));
 }

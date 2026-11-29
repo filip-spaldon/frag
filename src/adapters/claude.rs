@@ -1,6 +1,6 @@
 //! Claude Code adapter: reads `~/.claude/projects/<slug>/<uuid>.jsonl` (SPEC §8.1).
 
-use super::{Adapter, LaunchRequest, NativeWrite, read_lines_from};
+use super::{Adapter, LaunchRequest, ModelInfo, NativeWrite, read_lines_from};
 use crate::config::AgentCfg;
 use crate::curation;
 use crate::markers;
@@ -27,6 +27,57 @@ pub struct ClaudeAdapter {
 impl ClaudeAdapter {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
+    }
+
+    /// Extra models Claude Code offers this account, such as Fable: `additionalModelOptionsCache`
+    /// in its `.claude.json` (read only). Returns `(id, what it is for)`.
+    fn extra_models(&self) -> Vec<(String, String)> {
+        let files = [Some(self.root.join(".claude.json")), self.root.parent().map(|p| p.join(".claude.json"))];
+        for p in files.into_iter().flatten() {
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+            let Some(opts) = v.get("additionalModelOptionsCache").and_then(Value::as_array) else { return Vec::new() };
+            return opts
+                .iter()
+                .filter_map(|o| {
+                    let id = o.get("value")?.as_str()?.to_string();
+                    // "Fable 5.2 · Most capable for ...": the part after the name.
+                    let d = o.get("description").and_then(Value::as_str).unwrap_or("");
+                    Some((id, d.rsplit(" · ").next().unwrap_or(d).to_string()))
+                })
+                .collect();
+        }
+        Vec::new()
+    }
+}
+
+/// Claude model families, strongest first: name, strength, what it is for.
+const FAMILIES: &[(&str, u8, &str)] = &[
+    ("fable", 5, "Most capable, for the hardest and longest-running tasks"),
+    ("opus", 4, "Complex coding and reasoning"),
+    ("sonnet", 3, "Balanced speed and capability"),
+    ("haiku", 2, "Fastest, for simple tasks"),
+];
+
+/// What the picker shows for a Claude model id or alias (`opus`, `claude-opus-5-5`).
+fn claude_model(id: &str, about: Option<String>, window: u64) -> ModelInfo {
+    let low = id.to_lowercase();
+    let fam = FAMILIES.iter().find(|(f, _, _)| low.contains(f));
+    let version = super::version_of(id);
+    let name = match fam {
+        Some((f, _, _)) => f[..1].to_uppercase() + &f[1..],
+        None => id.to_string(),
+    };
+    ModelInfo {
+        id: id.to_string(),
+        label: if version == (0, 0) { name } else { format!("{name} {}", super::version_text(version)) },
+        about: about.filter(|a| !a.is_empty()).or_else(|| fam.map(|f| f.2.to_string())).unwrap_or_default(),
+        strength: fam.map_or(0, |f| f.1),
+        version,
+        legacy: false,
+        window: Some(window),
+        efforts: Vec::new(),
+        default_effort: None,
     }
 }
 
@@ -331,8 +382,16 @@ impl Adapter for ClaudeAdapter {
         }
         if model.contains("[1m]") { 1_000_000 } else { 200_000 }
     }
-    fn models(&self, cfg: &AgentCfg) -> Vec<String> {
-        cfg.models.clone()
+    fn models(&self, cfg: &AgentCfg) -> Vec<ModelInfo> {
+        let mut list: Vec<ModelInfo> = cfg.models.iter().map(|id| claude_model(id, None, self.context_window(id, cfg))).collect();
+        for (id, about) in self.extra_models() {
+            if !list.iter().any(|m| m.id == id) {
+                let w = self.context_window(&id, cfg);
+                list.push(claude_model(&id, Some(about), w));
+            }
+        }
+        super::sort_newest(&mut list);
+        list
     }
     fn launch_command(&self, req: &LaunchRequest, cfg: &AgentCfg) -> Result<Command> {
         let mut c = Command::new(&cfg.binary);

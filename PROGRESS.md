@@ -70,3 +70,10 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   session folder is checked live (green / red) and a missing one can be created after a
   confirmation; transferred segments get the transfer time as start and last activity (a NULL
   time no longer turns into 0). 81 tests.
+- 2026-11-29 TUI: sorting by columns (`s` next column, `S` reverse, arrow in the header); the key
+  line, top line and list columns fit any width (least important first; `enter`, `?`, `q`
+  stay). Model picker lists all models newest first with strength, purpose and window (Codex
+  from `models_cache.json`, Claude from aliases plus Claude Code's `additionalModelOptionsCache`,
+  alias versions from transcripts); effort is a colored slider over the efforts the chosen model
+  supports (Codex models now offer `low` … `ultra`; `minimal` is gone from 0.172 models).
+  86 tests; checked in tmux on the real store at 50 to 140 columns.

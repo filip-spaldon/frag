@@ -148,6 +148,11 @@ tolerate a partial last line (an agent may be writing it).
   the session id.
 - **Context window**: from `[agents.claude.context_windows]` in config. Opus: 1000000 (D4);
   models without an entry: 200000.
+- **Models** (TUI picker): the configured `models` (aliases `opus`, `sonnet`, `haiku`) plus the
+  extra models Claude Code offers the account, `additionalModelOptionsCache` in `~/.claude.json`
+  (read only; e.g. `claude-fable-5-2[1m]`). An alias shows the newest version seen in a
+  transcript (`opus` → Opus 5.5). Strength and purpose come from the family: Fable 5, Opus 4,
+  Sonnet 3, Haiku 2. Efforts: the configured list.
 
 ### 8.2 Codex
 
@@ -173,6 +178,11 @@ tolerate a partial last line (an agent may be writing it).
 - **Context window**: `~/.codex/models_cache.json`, computed as
   `context_window × effective_context_window_percent / 100` (e.g. `gpt-6.1-sol`:
   500000 × 95 % = 475000). Fallback: `session_meta.context_window`.
+- **Models** (TUI picker): `models_cache.json` without the `visibility: "hide"` ones (unless
+  configured): `display_name`, `description`, window, `supported_reasoning_levels` (the efforts of
+  that model, e.g. `low` … `ultra`) and `default_reasoning_level`. Strength comes from the
+  description ("most capable" 5, "go-to" / "everyday" 4, "affordable" / "simpler" 2, else 3);
+  "Previous generation" and "Legacy" models are shown dimmed.
 - **Argument size**: `developer_instructions` is passed inline, so it must stay under 100 KiB
   (Linux `MAX_ARG_STRLEN` is 128 KiB). `frag doctor` warns.
 - **Native write (S2, verified)**: every record needs a top-level `ordinal` (0, 1, 2, ...) next
@@ -465,7 +475,9 @@ set them to the background color); palette 8 and 15 only appear together (the se
 Hidden / Trash (`A`/`tab` cycles). Columns: Session (title), Agent (the agents the session lives
 in, each once: `Claude`, `Codex`, `Claude, Codex`), Folder (shortened from the left), Prompts,
 Dialog size (estimated tokens of the dialog and tool markers), Last active (`just now`,
-`5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). The Hidden view adds
+`5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). `s` sorts by the next column
+(text A to Z; prompts, size and time the largest or newest first), `S` reverses; the sorted
+column carries `▲` / `▼`. Default: Last active, newest first. The Hidden view adds
 "Hidden because" (subagent, one-shot run, no task, no reply, test prompt, shorter copy), and `r`
 shows a hidden session for good.
 
@@ -477,6 +489,7 @@ shows a hidden session for good.
 | `n` | new session |
 | `/` | live full-text search |
 | `f` | filter: all / Claude / Codex / this folder |
+| `s` / `S` | sort by the next column / reverse |
 | `v` | detail |
 | `a` / `r` | archive / reopen |
 | `d` | delete (confirmation) |
@@ -504,6 +517,19 @@ Segments (agent, model, effort, prompts, started as a native session or a transf
 segment) and the Conversation: a head per speaker with the prompt number and the time, tool calls
 as `▸ Name args`, and a rule where the session continues in another segment. `o` toggles tool
 outputs. On short terminals the conversation keeps the space.
+
+**Small screens.** The key line drops the least important keys first (`enter`, `?` and `q` always
+stay); the top line drops words, then the inactive tabs; the session list drops columns (Dialog
+size, Folder, Prompts, Agent) so the title keeps at least 24 columns; dialogs fit the model list to
+the height.
+
+**Model and effort** (new session and transfer dialogs). The model field lists all models of the
+agent, newest first and the strongest first within a version: name, strength `●●●●○`, what it is
+for and the context window; the chosen one carries a bar. Effort is a slider over the levels the
+chosen model supports, colored from cool to hot (low cyan, medium green, high yellow, xhigh red,
+max magenta, ultra bright magenta); the chosen level sits on its color. `←→` changes the value of
+the focused field, `↑↓` / `tab` move between fields. A model without the chosen effort falls back
+to its own default.
 
 **Transfer dialog** (`t`): target agent, model, effort, mode and budget cap (`e`), and what the
 target gets: size, window and budget, the plan (§10.8) and the summary.

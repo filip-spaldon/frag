@@ -640,6 +640,13 @@ impl Store {
         Ok(out)
     }
 
+    /// Model ids the segments of an agent recorded.
+    pub fn seen_models(&self, agent: AgentKind) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare_cached("SELECT DISTINCT model FROM segments WHERE agent=?1 AND model IS NOT NULL")?;
+        let rows = st.query_map([agent.as_str()], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+
     /// Turn offset of each segment of a session (sum of the turns of earlier segments).
     pub fn turn_offsets(&self, session_id: &str) -> Result<HashMap<String, i64>> {
         let mut map = HashMap::new();

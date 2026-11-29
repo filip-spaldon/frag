@@ -45,6 +45,117 @@ pub struct LaunchRequest {
     pub print: bool,
 }
 
+/// A model offered in the TUI, with what the picker shows about it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelInfo {
+    /// What the agent's model flag gets.
+    pub id: String,
+    /// Display name, e.g. `GPT-6.2-Sol`, `Opus 5.5`.
+    pub label: String,
+    /// What the model is for, one line.
+    pub about: String,
+    /// Capability within the agent's lineup, 1 (light) to 5 (strongest); 0 when unknown.
+    pub strength: u8,
+    /// `(major, minor)`, to list the newest first; `(0, 0)` when unknown.
+    pub version: (u32, u32),
+    /// An older generation, shown dimmed.
+    pub legacy: bool,
+    /// Effective context window in tokens, when known.
+    pub window: Option<u64>,
+    /// Efforts the model supports, lightest first; empty means the configured list.
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
+impl ModelInfo {
+    /// A model known by name only.
+    pub fn named(id: &str) -> Self {
+        ModelInfo {
+            id: id.to_string(),
+            label: id.to_string(),
+            about: String::new(),
+            strength: 0,
+            version: version_of(id),
+            legacy: false,
+            window: None,
+            efforts: Vec::new(),
+            default_effort: None,
+        }
+    }
+}
+
+/// A model id without a Claude Code option suffix: `opus[1m]` is `opus`.
+fn base_id(id: &str) -> &str {
+    id.split('[').next().unwrap_or(id)
+}
+
+/// `(major, minor)` of the first number in a model id: `gpt-6.2-sol` (6, 2), `claude-opus-5-5`
+/// (5, 5), `gpt-6-astra` (6, 0); `(0, 0)` without a number. A `[1m]` suffix is no version.
+pub fn version_of(id: &str) -> (u32, u32) {
+    let id = base_id(id);
+    let b = id.as_bytes();
+    let Some(start) = b.iter().position(u8::is_ascii_digit) else { return (0, 0) };
+    let num = |from: usize| -> (u32, usize) {
+        let end = b[from..].iter().position(|c| !c.is_ascii_digit()).map_or(b.len(), |e| from + e);
+        (id[from..end].parse().unwrap_or(0), end)
+    };
+    let (major, end) = num(start);
+    // A minor version is short: `-5-5` is 5.5, but `-5-20250929` is a date.
+    let minor = match b.get(end) {
+        Some(b'.' | b'-') if b.get(end + 1).is_some_and(u8::is_ascii_digit) => {
+            let (m, e) = num(end + 1);
+            if e - end - 1 <= 2 { m } else { 0 }
+        }
+        _ => 0,
+    };
+    (major, minor)
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    #[test]
+    fn versions_and_aliases() {
+        assert_eq!(version_of("gpt-6.2-sol"), (6, 2));
+        assert_eq!(version_of("gpt-6-astra"), (6, 0));
+        assert_eq!(version_of("claude-opus-5-5"), (5, 5));
+        assert_eq!(version_of("claude-sonnet-4-5-20250929"), (4, 5));
+        assert_eq!(version_of("claude-opus-5-20251101"), (5, 0));
+        assert_eq!(version_of("claude-fable-5-2[1m]"), (5, 2));
+        assert_eq!(version_of("opus[1m]"), (0, 0));
+        assert_eq!(version_of("opus"), (0, 0));
+        let mut list = vec![ModelInfo::named("opus"), ModelInfo::named("opus[1m]"), ModelInfo::named("haiku")];
+        let seen = ["claude-opus-5".to_string(), "claude-opus-5-5".to_string(), "gpt-6.1-sol".to_string()];
+        resolve_aliases(&mut list, &seen);
+        let got: Vec<(&str, (u32, u32))> = list.iter().map(|m| (m.label.as_str(), m.version)).collect();
+        assert_eq!(got, vec![("opus 5.5", (5, 5)), ("opus[1m] 5.5", (5, 5)), ("haiku", (0, 0))]);
+    }
+}
+
+/// `5.5`, or `6` for a version without a minor number.
+pub fn version_text(v: (u32, u32)) -> String {
+    if v.1 == 0 { v.0.to_string() } else { format!("{}.{}", v.0, v.1) }
+}
+
+/// Names the version behind an alias such as `opus` from the model ids seen in transcripts
+/// (`claude-opus-5-5`): the newest one wins.
+pub fn resolve_aliases(list: &mut [ModelInfo], seen: &[String]) {
+    for m in list.iter_mut().filter(|m| m.version == (0, 0) && !base_id(&m.id).contains(|c: char| c.is_ascii_digit())) {
+        let key = format!("-{}", base_id(&m.id).to_lowercase());
+        let newest = seen.iter().filter(|s| s.to_lowercase().contains(&key)).map(|s| version_of(s)).filter(|v| *v != (0, 0)).max();
+        if let Some(v) = newest {
+            m.version = v;
+            m.label = format!("{} {}", m.label, version_text(v));
+        }
+    }
+}
+
+/// The newest first; within one version the strongest first. Stable otherwise.
+pub fn sort_newest(list: &mut [ModelInfo]) {
+    list.sort_by_key(|m| std::cmp::Reverse((m.version, m.strength)));
+}
+
 #[derive(Clone, Debug)]
 pub struct NativeWrite {
     pub native_id: String,
@@ -69,8 +180,8 @@ pub trait Adapter: Send + Sync {
     /// Effective context window in tokens for a model.
     fn context_window(&self, model: &str, cfg: &AgentCfg) -> u64;
 
-    /// Models offered in the TUI.
-    fn models(&self, cfg: &AgentCfg) -> Vec<String>;
+    /// Models offered in the TUI, newest first.
+    fn models(&self, cfg: &AgentCfg) -> Vec<ModelInfo>;
 
     /// Builds the command for a new or resumed session (SPEC §8, §9).
     fn launch_command(&self, req: &LaunchRequest, cfg: &AgentCfg) -> Result<Command>;

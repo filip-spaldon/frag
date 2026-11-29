@@ -1,6 +1,6 @@
 //! Codex adapter: reads `~/.codex/sessions/**/rollout-*.jsonl` (SPEC §8.2).
 
-use super::{Adapter, LaunchRequest, NativeWrite, read_lines_from, toml_string};
+use super::{Adapter, LaunchRequest, ModelInfo, NativeWrite, read_lines_from, toml_string};
 use crate::config::AgentCfg;
 use crate::curation;
 use crate::markers;
@@ -23,6 +23,48 @@ impl CodexAdapter {
     fn models_cache(&self) -> Option<Value> {
         let text = std::fs::read_to_string(self.root.join("models_cache.json")).ok()?;
         serde_json::from_str(&text).ok()
+    }
+}
+
+/// A `models_cache.json` entry; the flag is true for models Codex hides from its own picker.
+fn model_info(v: &Value) -> Option<(ModelInfo, bool)> {
+    let id = v.get("slug")?.as_str()?;
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let about = text("description");
+    let low = about.to_lowercase();
+    let pct = v.get("effective_context_window_percent").and_then(Value::as_u64).unwrap_or(100);
+    let efforts = v
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|l| l.get("effort").and_then(Value::as_str)).map(str::to_string).collect())
+        .unwrap_or_default();
+    let m = ModelInfo {
+        id: id.to_string(),
+        label: Some(text("display_name")).filter(|l| !l.is_empty()).unwrap_or_else(|| id.to_string()),
+        strength: strength(&low),
+        version: super::version_of(id),
+        legacy: low.starts_with("previous generation") || low.starts_with("legacy") || v.get("upgrade").is_some_and(|u| !u.is_null()),
+        window: v.get("context_window").and_then(Value::as_u64).map(|cw| cw * pct / 100),
+        efforts,
+        default_effort: Some(text("default_reasoning_level")).filter(|e| !e.is_empty()),
+        about,
+    };
+    Some((m, text("visibility") == "hide"))
+}
+
+/// Capability from Codex's own (lowercased) model description.
+fn strength(about: &str) -> u8 {
+    let has = |words: &[&str]| words.iter().any(|w| about.contains(w));
+    if about.is_empty() {
+        0
+    } else if has(&["most capable", "complex coding", "professional work"]) {
+        5
+    } else if has(&["go-to", "everyday"]) {
+        4
+    } else if has(&["affordable", "easier", "simpler"]) {
+        2
+    } else {
+        3
     }
 }
 
@@ -310,17 +352,27 @@ impl Adapter for CodexAdapter {
         }
         272_000
     }
-    fn models(&self, cfg: &AgentCfg) -> Vec<String> {
-        if !cfg.models.is_empty() {
-            return cfg.models.clone();
-        }
-        self.models_cache()
-            .and_then(|c| {
-                c.get("models").and_then(Value::as_array).map(|a| {
-                    a.iter().filter_map(|m| m.get("slug").and_then(Value::as_str)).map(str::to_string).collect()
-                })
-            })
+    fn models(&self, cfg: &AgentCfg) -> Vec<ModelInfo> {
+        let cache: Vec<(ModelInfo, bool)> = self
+            .models_cache()
+            .and_then(|c| c.get("models").and_then(Value::as_array).cloned())
             .unwrap_or_default()
+            .iter()
+            .filter_map(model_info)
+            .collect();
+        let mut list: Vec<ModelInfo> = if cfg.models.is_empty() {
+            cache.into_iter().filter(|(_, hidden)| !hidden).map(|(m, _)| m).collect()
+        } else {
+            let known = |id: &String| cache.iter().find(|(m, _)| &m.id == id).map(|(m, _)| m.clone());
+            cfg.models.iter().map(|id| known(id).unwrap_or_else(|| ModelInfo::named(id))).collect()
+        };
+        for m in &mut list {
+            if let Some(w) = cfg.context_windows.get(&m.id) {
+                m.window = Some(*w);
+            }
+        }
+        super::sort_newest(&mut list);
+        list
     }
     fn launch_command(&self, req: &LaunchRequest, cfg: &AgentCfg) -> Result<Command> {
         let mut c = Command::new(&cfg.binary);
@@ -627,11 +679,53 @@ mod tests {
         let mut cfg = crate::config::Config::default().agents.codex;
         cfg.models.clear();
         cfg.context_windows.clear();
-        assert_eq!(a.models(&cfg), vec!["gpt-a", "gpt-b"]);
+        let ids: Vec<String> = a.models(&cfg).into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec!["gpt-a", "gpt-b"]);
         assert_eq!(a.context_window("gpt-a", &cfg), 475_000);
         assert_eq!(a.context_window("gpt-b", &cfg), 272_000);
         cfg.context_windows.insert("gpt-b".into(), 9);
         assert_eq!(a.context_window("gpt-b", &cfg), 9);
+    }
+
+    #[test]
+    fn model_catalog_newest_first_with_strength() {
+        let d = tempfile::tempdir().unwrap();
+        let level = |e: &str| format!(r#"{{"effort":"{e}","description":"x"}}"#);
+        let levels = |es: &[&str]| es.iter().map(|e| level(e)).collect::<Vec<_>>().join(",");
+        let m = |slug: &str, desc: &str, vis: &str, upgrade: &str| {
+            format!(
+                r#"{{"slug":"{slug}","display_name":"{}","description":"{desc}","visibility":"{vis}","context_window":500000,"effective_context_window_percent":95,"supported_reasoning_levels":[{}],"default_reasoning_level":"low","upgrade":{upgrade}}}"#,
+                slug.to_uppercase(),
+                levels(&["low", "medium", "high"])
+            )
+        };
+        let models = [
+            m("gpt-6.1-sol", "Previous generation model for coding and everyday work.", "list", "null"),
+            m("gpt-6.2-astra", "Our most capable model for complex coding and professional work.", "list", "null"),
+            m("gpt-reserve", "Fast and affordable agentic coding model.", "hide", "null"),
+            m("gpt-6.2-sol", "Fast, go-to model for coding and everyday work.", "list", "null"),
+            m("gpt-5.6-luna", "Legacy fast model for simpler tasks.", "list", r#"{"model":"gpt-6-luna"}"#),
+            m("gpt-6.1-terra", "Efficient model that excels at visual understanding and computer use.", "list", "null"),
+        ];
+        std::fs::write(d.path().join("models_cache.json"), format!(r#"{{"models":[{}]}}"#, models.join(","))).unwrap();
+        let a = CodexAdapter::new(d.path().into());
+        let mut cfg = crate::config::Config::default().agents.codex;
+        cfg.models.clear();
+        let list = a.models(&cfg);
+        let got: Vec<(&str, u8, bool)> = list.iter().map(|m| (m.id.as_str(), m.strength, m.legacy)).collect();
+        // Newest first, the strongest first within a version; hidden models are left out.
+        assert_eq!(
+            got,
+            vec![("gpt-6.2-astra", 5, false), ("gpt-6.2-sol", 4, false), ("gpt-6.1-sol", 4, true), ("gpt-6.1-terra", 3, false), ("gpt-5.6-luna", 2, true)]
+        );
+        assert_eq!(list[0].label, "GPT-6.2-ASTRA");
+        assert_eq!(list[0].window, Some(475_000));
+        assert_eq!(list[0].efforts, vec!["low", "medium", "high"]);
+        assert_eq!(list[0].default_effort.as_deref(), Some("low"));
+        // A configured list keeps hidden models and names unknown ones.
+        cfg.models = vec!["gpt-reserve".into(), "gpt-x".into()];
+        let ids: Vec<String> = a.models(&cfg).into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec!["gpt-reserve", "gpt-x"]);
     }
 
     fn req(resume: Option<&str>, print: bool, prompt: Option<&str>) -> LaunchRequest {

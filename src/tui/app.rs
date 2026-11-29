@@ -1,6 +1,6 @@
 //! TUI state and key handling. No terminal access here, so it is testable with an in-memory store.
 
-use crate::adapters;
+use crate::adapters::{self, ModelInfo};
 use crate::cli::{self, Ctx};
 use crate::ingest;
 use crate::launch;
@@ -93,6 +93,75 @@ impl Filter {
     }
 }
 
+/// Columns the session list sorts by, left to right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortCol {
+    Session,
+    Hidden,
+    Agent,
+    Folder,
+    Prompts,
+    Size,
+    LastActive,
+}
+
+impl SortCol {
+    const ALL: [SortCol; 7] =
+        [SortCol::Session, SortCol::Hidden, SortCol::Agent, SortCol::Folder, SortCol::Prompts, SortCol::Size, SortCol::LastActive];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SortCol::Session => "Session",
+            SortCol::Hidden => "Hidden because",
+            SortCol::Agent => "Agent",
+            SortCol::Folder => "Folder",
+            SortCol::Prompts => "Prompts",
+            SortCol::Size => "Dialog size",
+            SortCol::LastActive => "Last active",
+        }
+    }
+
+    /// Text sorts A to Z first; counts, sizes and times the largest or newest first.
+    fn desc_first(self) -> bool {
+        matches!(self, SortCol::Prompts | SortCol::Size | SortCol::LastActive)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sort {
+    pub col: SortCol,
+    pub desc: bool,
+}
+
+impl Default for Sort {
+    fn default() -> Self {
+        Sort { col: SortCol::LastActive, desc: true }
+    }
+}
+
+/// Sorts the session list; ties keep the most recently active first.
+pub fn sort_sessions(rows: &mut [SessionRow], sort: Sort, ctx: &Ctx) {
+    let active = |s: &SessionRow| s.last_activity_at.unwrap_or(s.updated_at);
+    let text = |s: &SessionRow| -> String {
+        match sort.col {
+            SortCol::Session => s.title.to_lowercase(),
+            SortCol::Hidden => theme::hidden_label(s.hidden.as_deref().unwrap_or("")).to_lowercase(),
+            SortCol::Agent => theme::agents(&s.chain).iter().map(|x| x.content.to_lowercase()).collect(),
+            SortCol::Folder => cli::home_rel(&ctx.paths, &s.cwd).to_lowercase(),
+            _ => String::new(),
+        }
+    };
+    rows.sort_by(|a, b| {
+        let o = match sort.col {
+            SortCol::Prompts => a.turns.cmp(&b.turns),
+            SortCol::Size => cli::size_tokens(&ctx.cfg, a).cmp(&cli::size_tokens(&ctx.cfg, b)),
+            SortCol::LastActive => active(a).cmp(&active(b)),
+            _ => text(a).cmp(&text(b)),
+        };
+        if sort.desc { o.reverse() } else { o }.then_with(|| active(b).cmp(&active(a)))
+    });
+}
+
 pub struct Msg {
     pub text: String,
     pub err: bool,
@@ -137,20 +206,85 @@ impl Choice {
     }
 }
 
-fn model_choice(ctx: &Ctx, a: AgentKind) -> Choice {
-    let cfg = ctx.cfg.agent(a);
-    Choice::new(adapters::adapter(a, &ctx.paths).models(cfg), &cfg.default_model)
+/// The models of an agent, newest first, and the efforts the chosen one supports.
+pub struct ModelPick {
+    pub list: Vec<ModelInfo>,
+    pub idx: usize,
+    pub effort: Choice,
+    /// The configured efforts, for models that do not list their own.
+    fallback: Vec<String>,
+    default_effort: String,
 }
 
-fn effort_choice(ctx: &Ctx, a: AgentKind) -> Choice {
-    let cfg = ctx.cfg.agent(a);
-    Choice::new(cfg.efforts.clone(), &cfg.default_effort)
+impl ModelPick {
+    fn new(ctx: &Ctx, a: AgentKind) -> Self {
+        let cfg = ctx.cfg.agent(a);
+        let mut list = adapters::adapter(a, &ctx.paths).models(cfg);
+        // Aliases such as `opus` get the version last seen in a transcript.
+        if let Ok(seen) = ctx.store.seen_models(a) {
+            adapters::resolve_aliases(&mut list, &seen);
+            adapters::sort_newest(&mut list);
+        }
+        let idx = match list.iter().position(|m| m.id == cfg.default_model) {
+            Some(i) => i,
+            None if !cfg.default_model.is_empty() => {
+                list.insert(0, ModelInfo::named(&cfg.default_model));
+                0
+            }
+            None => 0,
+        };
+        let mut p = ModelPick {
+            list,
+            idx,
+            effort: Choice { items: Vec::new(), idx: 0 },
+            fallback: cfg.efforts.clone(),
+            default_effort: cfg.default_effort.clone(),
+        };
+        p.fit_effort(&cfg.default_effort);
+        p
+    }
+
+    pub fn cur(&self) -> Option<&ModelInfo> {
+        self.list.get(self.idx)
+    }
+
+    pub fn model(&self) -> &str {
+        self.cur().map_or("", |m| m.id.as_str())
+    }
+
+    pub fn effort(&self) -> &str {
+        self.effort.cur()
+    }
+
+    fn step(&mut self, d: i32) {
+        if self.list.is_empty() {
+            return;
+        }
+        let n = self.list.len() as i32;
+        self.idx = (self.idx as i32 + d).rem_euclid(n) as usize;
+        let keep = self.effort().to_string();
+        self.fit_effort(&keep);
+    }
+
+    /// The efforts of the chosen model; keeps `want` when the model has it, else its default.
+    fn fit_effort(&mut self, want: &str) {
+        let m = self.list.get(self.idx);
+        let items = match m {
+            Some(m) if !m.efforts.is_empty() => m.efforts.clone(),
+            _ => self.fallback.clone(),
+        };
+        let idx = [Some(want), m.and_then(|m| m.default_effort.as_deref()), Some(self.default_effort.as_str())]
+            .into_iter()
+            .flatten()
+            .find_map(|e| items.iter().position(|i| i == e))
+            .unwrap_or(items.len() / 2);
+        self.effort = Choice { items, idx };
+    }
 }
 
 pub struct NewForm {
     pub agent: AgentKind,
-    pub model: Choice,
-    pub effort: Choice,
+    pub pick: ModelPick,
     pub cwd: String,
     pub title: String,
     pub field: usize,
@@ -196,8 +330,7 @@ impl NewForm {
         let agent = AgentKind::Claude;
         NewForm {
             agent,
-            model: model_choice(ctx, agent),
-            effort: effort_choice(ctx, agent),
+            pick: ModelPick::new(ctx, agent),
             cwd: cwd.to_string(),
             title: String::new(),
             field: 0,
@@ -207,8 +340,7 @@ impl NewForm {
     }
     fn set_agent(&mut self, ctx: &Ctx, a: AgentKind) {
         self.agent = a;
-        self.model = model_choice(ctx, a);
-        self.effort = effort_choice(ctx, a);
+        self.pick = ModelPick::new(ctx, a);
     }
 }
 
@@ -217,8 +349,7 @@ pub struct TransferForm {
     pub title: String,
     pub last_agent: AgentKind,
     pub target: AgentKind,
-    pub model: Choice,
-    pub effort: Choice,
+    pub pick: ModelPick,
     pub mode: Choice,
     pub cap: Option<u64>,
     pub cap_default: u64,
@@ -237,8 +368,7 @@ impl TransferForm {
             title: title.to_string(),
             last_agent,
             target,
-            model: model_choice(ctx, target),
-            effort: effort_choice(ctx, target),
+            pick: ModelPick::new(ctx, target),
             mode: Choice::new(vec!["auto".into(), "native".into(), "seeded".into()], &ctx.cfg.transfer.mode),
             cap: None,
             cap_default: ctx.cfg.transfer.max_tokens,
@@ -250,7 +380,7 @@ impl TransferForm {
         f
     }
     fn recompute(&mut self, ctx: &Ctx) {
-        self.preview = transfer_run::preview(ctx, &self.sid, self.target, Some(self.model.cur()), Some(self.mode.cur()), self.cap)
+        self.preview = transfer_run::preview(ctx, &self.sid, self.target, Some(self.pick.model()), Some(self.mode.cur()), self.cap)
             .map_err(|e| format!("{e:#}"));
     }
 }
@@ -607,6 +737,7 @@ pub struct App {
     pub ctx: Ctx,
     pub view: View,
     pub filter: Filter,
+    pub sort: Sort,
     pub sessions: Vec<SessionRow>,
     /// Sessions per view (`View::ALL` order) under the current filter, for the tabs.
     pub counts: [usize; 4],
@@ -635,6 +766,7 @@ impl App {
             ctx,
             view: View::Active,
             filter: Filter::All,
+            sort: Sort::default(),
             sessions: Vec::new(),
             counts: [0; 4],
             sel: 0,
@@ -677,7 +809,10 @@ impl App {
         };
         let counts = View::ALL.map(|v| self.ctx.store.count_sessions(&filter(v)).unwrap_or(0));
         match self.ctx.store.list_sessions(&filter(self.view)) {
-            Ok(rows) => self.sessions = rows,
+            Ok(mut rows) => {
+                sort_sessions(&mut rows, self.sort, &self.ctx);
+                self.sessions = rows;
+            }
             Err(e) => self.error(format!("loading sessions: {e:#}")),
         }
         self.counts = counts;
@@ -793,8 +928,21 @@ impl App {
             }
             KeyCode::Char('A') | KeyCode::Tab => {
                 self.view = self.view.next();
+                if self.sort.col == SortCol::Hidden && self.view != View::Hidden {
+                    self.sort = Sort::default();
+                }
                 self.sel = 0;
                 self.reload();
+            }
+            KeyCode::Char('s') => {
+                let cols: Vec<SortCol> = SortCol::ALL.into_iter().filter(|c| *c != SortCol::Hidden || self.view == View::Hidden).collect();
+                let i = cols.iter().position(|c| *c == self.sort.col).map_or(0, |i| (i + 1) % cols.len());
+                self.sort = Sort { col: cols[i], desc: cols[i].desc_first() };
+                self.resort();
+            }
+            KeyCode::Char('S') => {
+                self.sort.desc = !self.sort.desc;
+                self.resort();
             }
             KeyCode::Char('v') => {
                 if let Some(id) = self.selected().map(|s| s.id.clone()) {
@@ -808,6 +956,16 @@ impl App {
             KeyCode::Char('R') => self.want_refresh = true,
             _ => {}
         }
+    }
+
+    /// Sorts the loaded list again, keeping the selected session.
+    fn resort(&mut self) {
+        let keep = self.selected().map(|s| s.id.clone());
+        let mut rows = std::mem::take(&mut self.sessions);
+        sort_sessions(&mut rows, self.sort, &self.ctx);
+        self.sessions = rows;
+        self.sel = keep.and_then(|id| self.sessions.iter().position(|s| s.id == id)).unwrap_or(0);
+        self.info(format!("sorted by {} {}", self.sort.col.title(), if self.sort.desc { "▼" } else { "▲" }));
     }
 
     fn act_resume(&mut self) {
@@ -1106,8 +1264,8 @@ impl App {
                 self.pending = Some(Pending::Transfer {
                     sid: f.sid.clone(),
                     target: f.target,
-                    model: f.model.cur().to_string(),
-                    effort: f.effort.cur().to_string(),
+                    model: f.pick.model().to_string(),
+                    effort: f.pick.effort().to_string(),
                     mode: f.mode.cur().to_string(),
                     cap: f.cap,
                 })
@@ -1146,8 +1304,8 @@ impl App {
         let title = f.title.trim();
         Ok(Pending::New {
             agent: f.agent,
-            model: f.model.cur().to_string(),
-            effort: f.effort.cur().to_string(),
+            model: f.pick.model().to_string(),
+            effort: f.pick.effort().to_string(),
             cwd,
             title: (!title.is_empty()).then(|| title.to_string()),
         })
@@ -1215,8 +1373,8 @@ fn new_key(f: &mut NewForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
             let a = f.agent.other();
             f.set_agent(ctx, a);
         }
-        1 if step != 0 => f.model.step(step),
-        2 if step != 0 => f.effort.step(step),
+        1 if step != 0 => f.pick.step(step),
+        2 if step != 0 => f.pick.effort.step(step),
         3 => {
             text_edit(&mut f.cwd, k);
         }
@@ -1285,11 +1443,10 @@ fn transfer_key(f: &mut TransferForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
     match f.field {
         0 => {
             f.target = f.target.other();
-            f.model = model_choice(ctx, f.target);
-            f.effort = effort_choice(ctx, f.target);
+            f.pick = ModelPick::new(ctx, f.target);
         }
-        1 => f.model.step(step),
-        2 => f.effort.step(step),
+        1 => f.pick.step(step),
+        2 => f.pick.effort.step(step),
         _ => f.mode.step(step),
     }
     if f.field != 2 {

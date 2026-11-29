@@ -211,6 +211,9 @@ setup: `CLAUDE_CONFIG_DIR=~/.local/share/frag/env/claude` and
 agents' login (one login per home: `frag login claude`, `frag login codex`), their sessions and
 what frag gives them, synced from the shared layer at every launch:
 
+- Claude: `[agents.claude] allow_bypass_permissions = true` adds
+  `--allow-dangerously-skip-permissions`: bypass permissions becomes one more stop in the
+  shift+tab cycle, never the starting mode.
 - Claude: `settings.json` = `claude/settings.json` of the shared layer plus
   `autoMemoryDirectory`; `skills/` = links to the shared skills given to Claude; `agents/` =
   copies of its subagents (Claude ignores linked agent files). Instructions come per launch

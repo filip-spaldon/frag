@@ -415,6 +415,10 @@ impl Adapter for ClaudeAdapter {
         if let Some(m) = &req.model {
             c.arg("--model").arg(m);
         }
+        if cfg.allow_bypass_permissions {
+            // Bypass is one more stop in the shift+tab cycle, never the starting mode.
+            c.arg("--allow-dangerously-skip-permissions");
+        }
         if let Some(e) = &req.effort {
             c.arg("--effort").arg(e);
         }
@@ -678,6 +682,11 @@ mod tests {
 
         let v = args(&a.launch_command(&req(Some("abc"), false, None), &cfg.agents.claude).unwrap());
         assert_eq!(&v[..2], ["--resume", "abc"]);
+        assert!(!v.contains(&"--allow-dangerously-skip-permissions".to_string()));
+        let mut on = cfg.agents.claude.clone();
+        on.allow_bypass_permissions = true;
+        let v = args(&a.launch_command(&req(Some("abc"), false, None), &on).unwrap());
+        assert!(v.contains(&"--allow-dangerously-skip-permissions".to_string()));
     }
 
     #[test]

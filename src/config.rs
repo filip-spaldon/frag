@@ -147,6 +147,9 @@ pub struct AgentCfg {
     /// Models offered in the TUI (empty = adapter discovers them).
     pub models: Vec<String>,
     pub efforts: Vec<String>,
+    /// Claude: offer the bypass-permissions mode in the shift+tab cycle (not on by default):
+    /// `--allow-dangerously-skip-permissions`.
+    pub allow_bypass_permissions: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -222,6 +225,7 @@ impl Default for AgentsCfg {
                 ]),
                 models: vec!["opus".into(), "sonnet".into(), "haiku".into()],
                 efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()],
+                allow_bypass_permissions: false,
             },
             codex: AgentCfg {
                 binary: "codex".into(),
@@ -231,6 +235,7 @@ impl Default for AgentsCfg {
                 context_windows: BTreeMap::new(),
                 models: Vec::new(),
                 efforts: vec!["minimal".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                allow_bypass_permissions: false,
             },
         }
     }

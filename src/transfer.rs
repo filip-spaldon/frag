@@ -24,15 +24,14 @@ impl Budget {
     }
 }
 
-/// One turn of the dialog: user message(s), agent replies, tool markers.
+/// One turn of the dialog: user message(s) and agent replies. Tool calls are only counted (for
+/// digests); the transferred history carries the dialog alone.
 #[derive(Clone, Debug, Default)]
 pub struct TurnBlock {
     pub turn: i64,
     pub agent: Option<AgentKind>,
     pub user: Vec<String>,
     pub assistant: Vec<String>,
-    /// Markers with turn prefix, e.g. `[t58 Bash] cargo check` (`!` marks a failed call).
-    pub markers: Vec<String>,
     pub compact_summaries: Vec<String>,
     pub tool_calls: usize,
     pub tool_errors: usize,
@@ -45,7 +44,7 @@ impl TurnBlock {
         self.user.iter().map(|s| s.chars().count() as i64 + 1).sum()
     }
     fn rest_chars(&self) -> i64 {
-        self.assistant.iter().chain(self.markers.iter()).map(|s| s.chars().count() as i64 + 1).sum()
+        self.assistant.iter().map(|s| s.chars().count() as i64 + 1).sum()
     }
 }
 
@@ -73,14 +72,11 @@ pub fn build_turns(items: &[ItemRow]) -> Vec<TurnBlock> {
             ItemKind::Tool => {
                 t.agent = Some(it.agent);
                 t.tool_calls += 1;
-                let failed = it.tool_error == Some(true);
-                if failed {
+                if it.tool_error == Some(true) {
                     t.tool_errors += 1;
                 }
                 let marker = it.marker.as_deref().unwrap_or("tool");
                 let (name, rest) = marker.split_once(' ').unwrap_or((marker, ""));
-                let flag = if failed { " !" } else { "" };
-                t.markers.push(format!("[t{} {name}{flag}] {rest}", it.turn).trim_end().to_string());
                 if is_edit_tool(name) && !rest.is_empty() {
                     for f in rest.split_whitespace().take(5) {
                         t.files.push(f.trim_matches(',').to_string());
@@ -225,12 +221,9 @@ pub fn render(turns: &[TurnBlock], plan: &Plan, r: &RenderInput) -> TransferDoc 
         if !t.user.is_empty() {
             push(&mut msgs, Role::User, t.user.join("\n\n"));
         }
-        let mut reply: Vec<String> = t.assistant.clone();
-        if !t.markers.is_empty() {
-            reply.push(t.markers.join("\n"));
-        }
-        if !reply.is_empty() {
-            push(&mut msgs, Role::Assistant, reply.join("\n\n"));
+        // Only what the agent said: its tool calls stay out of the history.
+        if !t.assistant.is_empty() {
+            push(&mut msgs, Role::Assistant, t.assistant.join("\n\n"));
         }
     }
     if msgs.last().is_some_and(|m| m.0 == Role::User) {
@@ -323,7 +316,9 @@ mod tests {
         assert!(doc.messages.iter().all(|(_, t)| !t.contains("system-reminder")));
         assert!(doc.messages.windows(2).all(|w| w[0].0 != w[1].0), "roles alternate");
         assert_eq!(doc.messages.last().unwrap().0, Role::Assistant);
-        assert!(doc.messages.iter().any(|(_, t)| t.contains("[t20 Edit] src/f20.rs")));
+        // The history is the dialog only: no tool call shows up in it.
+        assert!(doc.messages.iter().all(|(_, t)| !t.contains("Edit") && !t.contains("src/f20.rs")), "{:?}", doc.messages);
+        assert!(doc.messages.iter().any(|(_, t)| t.contains("question 20")));
     }
 
     #[test]

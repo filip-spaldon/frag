@@ -246,11 +246,13 @@ TUI `t` on a session, or `frag resume <session> --agent <other>`.
 ### 10.3 Selection: one automatic algorithm
 
 1. Build the dialog of the whole frag session (all segments in order, skipping transferred
-   prefixes), with markers attached to their turns, and apply the noise filter (§10.5).
+   prefixes) and apply the noise filter (§10.5). The transferred history is the dialog only:
+   user messages and agent replies. Tool calls stay out (they are counted for the digest, and
+   the target agent reads them through `history_show`).
 2. Always include the header (§10.4), **all user messages**, and the last `recent_turns`
-   (default 10) turns in full: user text, agent text and markers.
-3. Fill backwards: add the agent text and markers of older turns, newest first, while the total
-   stays within `B`.
+   (default 10) turns in full: user text and agent text.
+3. Fill backwards: add the agent text of older turns, newest first, while the total stays
+   within `B`.
 4. Replace the turns that did not fit (`t1..tj`) with a summary block. Sources, in order:
    1. Claude compaction summaries that cover the range (free, already plain text).
    2. An LLM summary of the range's dialog through `transfer.summary_command` (Claude runs
@@ -296,8 +298,8 @@ notifications of the OpenCode harness when it runs Claude through the SDK (`<sub
 ### 10.6 Delivery modes
 
 - **native**: the adapter writes a new native session containing the transfer as alternating
-  user/assistant text messages (markers inline as text), then frag resumes it. The agent shows
-  them as the session history.
+  user/assistant text messages (the dialog only, no tool calls), then frag resumes it. The agent
+  shows them as the session history.
   - Claude: one new JSONL file with minimal fields (§8.1, S1).
   - Codex: one new rollout file with ordinals (§8.2, S2); no database writes.
 - **seeded**: zero writes into agent directories. The target starts fresh with a short first
@@ -327,7 +329,7 @@ All outputs are hard-capped (`max_tokens` default 4000, maximum 20000) and carry
 notices included. The transfer pages are exempt: they are cut to their size when written.
 `session` defaults to `FRAG_SESSION_ID`. `history_transfer` takes no `session`: it serves only
 the pages of the session the server was launched for. Search snippets are at most 200 chars and
-never come from stored reasoning (local search still finds it). Turn ranges, turns and offsets
+never come from stored reasoning; unlike local search, they include tool calls and outputs. Turn ranges, turns and offsets
 are checked before any arithmetic, so extreme values are errors. `history_sessions` and `history_search` skip hidden sessions (§13, Hidden
 sessions) unless the search names a session.
 
@@ -528,7 +530,8 @@ The session's transcripts are indexed before the picker decides who is behind, s
 written outside frag count; on `enter` frag checks again and asks to choose anew when the
 session changed meanwhile.
 
-**Search** (`/`): live full-text search over the newest 200 matches. Matches are grouped by
+**Search** (`/`): live full-text search over the newest 200 matches, in user messages and agent
+replies only (not tool calls, their outputs, reasoning or injected context). Matches are grouped by
 session: the most recently active session first, and inside a session the newest match first. A
 group header shows the title, the agents, the folder, the number of matches and the last
 activity; a match shows the prompt number, the time, who wrote it (You, Claude,
@@ -597,7 +600,7 @@ frag resume <session> [--agent A] [--model M] [--effort E] [--mode auto|native|s
             [--budget TOKENS] [--dry-run] [--print P]
                                        # --print: non-interactive run (claude -p / codex exec)
 frag ls [--agent A] [--cwd DIR] [--all] [--json]   # --all: also archived and hidden sessions
-frag search <query> [--session S] [--all] [--json] # --all: also hidden sessions
+frag search <query> [--session S] [--all] [--json] # dialog only; --all: also hidden sessions
 frag show <session> [--turns 1-20] [--tools]
 frag archive <session> | frag reopen <session>
 frag rm <session> [--native]           # to trash; --native also moves native files (interactive confirmation)

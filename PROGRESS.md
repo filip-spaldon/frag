@@ -109,3 +109,11 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   leader is reaped (code-reviewer: the group id could otherwise be reused). Checked live at
   60x16 on the real store: a haiku summary through the locked-down command (2 154 tokens,
   24.5 s), nothing written before enter, no process left. 104 tests.
+- 2026-11-29 Dialog only (user request): the TUI search and `frag search` match user messages and
+  agent replies only (no tool calls, outputs, reasoning); MCP `history_search` keeps tool calls
+  and outputs for agents, still without reasoning. Transfers leave tool calls out of the history
+  (a real transfer had 428 `[t7 mcp__opencode__shell] …` lines, half of the agent text); the
+  plan budgets the dialog alone, the header and MCP texts point to `history_show` for tool
+  calls. Checked with the real store: `search restore` went from 19 tool + 12 reasoning hits
+  among 50 to 49 agent + 1 user. 105 tests. Transfers made earlier keep their markers (frag
+  never edits a written session).

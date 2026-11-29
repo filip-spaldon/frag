@@ -64,7 +64,7 @@ fn tools() -> Value {
         },
         {
             "name": "history_show",
-            "description": "Show turns of a session with tool calls and (truncated) outputs. Turn numbers match the markers in the transferred dialog, e.g. [t58 Bash]. At most 50 turns per call.",
+            "description": "Show turns of a session with tool calls and (truncated) outputs. Turn numbers count the session's prompts (tN is the N-th user message); tool calls show as [t58#1 Bash] refs for history_tool_output. At most 50 turns per call.",
             "inputSchema": {"type": "object", "required": ["turns"], "properties": {
                 "turns": {"type": "string", "description": "A turn (\"58\") or a range (\"120-140\")"},
                 "session": {"type": "string"},
@@ -101,7 +101,7 @@ impl Server {
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "frag", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Read-only history of frag sessions across agents. Turn numbers match markers like [t58 Bash] in the transferred dialog."
+                "instructions": "Read-only history of frag sessions across agents. Turn numbers count a session's prompts (tN is the N-th user message); the transferred dialog leaves tool calls out, history_show lists them."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools() })),
@@ -508,7 +508,7 @@ mod tests {
         s.store.insert_items(&seg, &[thought]).unwrap();
         let hits = text(&s.call(&json!({"name":"history_search","arguments":{"query":"secret"}})));
         assert!(!hits.contains("secret pelican plan"), "{hits}");
-        assert_eq!(s.store.search("secret", None, 10, true).unwrap().len(), 1, "local search still finds it");
+        assert!(s.store.search("secret", None, 10, true).unwrap().is_empty(), "local search covers the dialog only");
         // Extreme numbers are errors, not panics.
         for args in [json!({"turns":"0-9223372036854775807"}), json!({"turns":"9223372036854775807"})] {
             let r = s.call(&json!({"name":"history_show","arguments":args}));

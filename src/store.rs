@@ -344,6 +344,15 @@ pub fn fts_query(q: &str) -> String {
         .join(" ")
 }
 
+/// What a full-text search looks at.
+#[derive(Clone, Copy)]
+enum Within {
+    /// User messages and agent replies only: what people read (TUI, `frag search`).
+    Dialog,
+    /// Everything but injected context and stored reasoning (launched agents, MCP).
+    ForAgent,
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -1010,17 +1019,18 @@ impl Store {
     /// `include_hidden`: also search sessions hidden by the curation rules.
     /// The best `limit` matches by relevance.
     pub fn search(&self, query: &str, session: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
-        self.search_by(query, session, limit, include_hidden, "rank", false)
+        self.search_by(query, session, limit, include_hidden, "rank", Within::Dialog)
     }
 
-    /// `search` for a launched agent (MCP): stored reasoning is never handed out.
+    /// `search` for a launched agent (MCP): tool calls and outputs too, but stored reasoning is
+    /// never handed out.
     pub fn search_for_agent(&self, query: &str, session: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
-        self.search_by(query, session, limit, include_hidden, "rank", true)
+        self.search_by(query, session, limit, include_hidden, "rank", Within::ForAgent)
     }
 
     /// The newest `limit` matches.
     pub fn search_newest(&self, query: &str, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
-        self.search_by(query, None, limit, include_hidden, "i.ts DESC, i.id DESC", false)
+        self.search_by(query, None, limit, include_hidden, "i.ts DESC, i.id DESC", Within::Dialog)
     }
 
     fn search_by(
@@ -1030,7 +1040,7 @@ impl Store {
         limit: usize,
         include_hidden: bool,
         order: &str,
-        skip_reasoning: bool,
+        within: Within,
     ) -> Result<Vec<SearchHit>> {
         let q = fts_query(query);
         if q.is_empty() {
@@ -1047,7 +1057,10 @@ impl Store {
              ORDER BY {order} LIMIT {limit}",
             if session.is_some() { "AND g.session_id = ?2" } else { "" },
             if include_hidden { "" } else { "AND s.hidden IS NULL" },
-            if skip_reasoning { "AND i.kind != 'reasoning'" } else { "" }
+            match within {
+                Within::Dialog => "AND i.kind IN ('user', 'assistant')",
+                Within::ForAgent => "AND i.kind != 'reasoning'",
+            }
         );
         let mut st = self.conn.prepare(&sql)?;
         let map = |r: &rusqlite::Row| {
@@ -1140,6 +1153,32 @@ mod tests {
 
     fn item(r: &str, kind: ItemKind, text: &str, starts: bool) -> ParsedItem {
         ParsedItem { source_ref: r.into(), kind, text: Some(text.into()), tool: None, ts: None, starts_turn: starts }
+    }
+
+    #[test]
+    fn search_covers_the_dialog_only() {
+        let st = Store::open_in_memory().unwrap();
+        let meta = SegmentMeta::default();
+        let seg = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "s1", transcript_path: "/s1", cwd: "/w", meta: &meta }).unwrap();
+        let call = ToolCall { call_id: "c1".into(), name: "Bash".into(), input: "{}".into(), marker: "Bash kubectl apply walrus.yaml".into(), ..Default::default() };
+        let items = vec![
+            item("u", ItemKind::User, "deploy the walrus", true),
+            ParsedItem { source_ref: "c".into(), kind: ItemKind::Tool, text: None, tool: Some(call), ts: None, starts_turn: false },
+            item("r", ItemKind::Reasoning, "walrus reasoning about kubectl", false),
+            item("a", ItemKind::Assistant, "done", false),
+        ];
+        st.insert_items(&seg, &items).unwrap();
+        st.apply_outputs(&seg, &[crate::model::ToolOutput { call_id: "c1".into(), output: "walrus created by kubectl".into(), is_error: false }]).unwrap();
+        st.refresh_segment_stats(&seg).unwrap();
+        st.ensure_session_for_segment(&seg).unwrap();
+        // People search what was said: a command, its output and reasoning do not match.
+        assert!(st.search("kubectl", None, 10, true).unwrap().is_empty());
+        assert!(st.search_newest("kubectl", 10, true).unwrap().is_empty());
+        let hits = st.search_newest("walrus", 10, true).unwrap();
+        assert_eq!(hits.iter().map(|h| h.kind).collect::<Vec<_>>(), vec![ItemKind::User]);
+        // A launched agent still finds the tool call, never the reasoning.
+        let a = st.search_for_agent("kubectl", None, 10, true).unwrap();
+        assert!(!a.is_empty() && a.iter().all(|h| h.kind == ItemKind::Tool), "{a:?}");
     }
 
     #[test]

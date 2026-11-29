@@ -221,7 +221,7 @@ fn header(p: &Prepared, sid: &str, target: AgentKind, plan: &Plan, summary_note:
     let t = &p.turns;
     if plan.full_from > 0 {
         h.push_str(&format!(
-            "Turns t{}-t{} are summarized{} below; turns t{}-t{} follow verbatim (agent text and tool markers).\n",
+            "Turns t{}-t{} are summarized{} below; turns t{}-t{} follow verbatim (the dialog only; tool calls are left out).\n",
             t[0].turn,
             t[plan.full_from - 1].turn,
             if plan.summarize_users { "" } else { " (all user messages are kept)" },
@@ -232,9 +232,9 @@ fn header(p: &Prepared, sid: &str, target: AgentKind, plan: &Plan, summary_note:
             h.push_str(summary_note);
         }
     } else if let (Some(a), Some(b)) = (t.first(), t.last()) {
-        h.push_str(&format!("Turns t{}-t{} follow verbatim (agent text and tool markers).\n", a.turn, b.turn));
+        h.push_str(&format!("Turns t{}-t{} follow verbatim (the dialog only; tool calls are left out).\n", a.turn, b.turn));
     }
-    h.push_str("To look up anything omitted or abridged, use the frag MCP tools (server `frag`): `history_search` (query), `history_show` (turns like \"58\" or \"120-140\"), `history_tool_output` (ref like \"t58#2\"), `history_sessions`. Turn numbers match markers such as [t58 Bash]. Continue the work from where the previous agent stopped.");
+    h.push_str("To look up anything omitted or abridged, use the frag MCP tools (server `frag`): `history_search` (query), `history_show` (turns like \"58\" or \"120-140\"; it lists the tool calls with their outputs), `history_tool_output` (ref like \"t58#2\" from history_show), `history_sessions`. Turn numbers count the session's prompts: tN is the N-th user message. Continue the work from where the previous agent stopped.");
     h
 }
 

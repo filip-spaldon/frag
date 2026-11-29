@@ -639,6 +639,11 @@ fn copy_sessions(ctx: &Ctx, agents: &[AgentKind]) -> Result<String> {
         for src in ad.discover().unwrap_or_default() {
             let Ok(rel) = src.strip_prefix(&from) else { continue };
             let dst = to.join(rel);
+            // A copy the original has grown past (still used in the user's own agent, and not
+            // continued in frag) is brought up to date; a copy frag continued stays as it is.
+            if dst.exists() && grew_from(&dst, &src) {
+                fs::remove_file(&dst)?;
+            }
             if !dst.exists() {
                 fs::create_dir_all(dst.parent().unwrap())?;
                 cp_reflink(&src, &dst)?;
@@ -655,6 +660,18 @@ fn copy_sessions(ctx: &Ctx, agents: &[AgentKind]) -> Result<String> {
         }
     }
     Ok(format!("{copied} copied, {moved} indexed sessions now point to frag's copies"))
+}
+
+/// True when `src` is longer than `copy` and starts with all of it (only appended to).
+fn grew_from(copy: &Path, src: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(a), Ok(b)) = (fs::metadata(copy), fs::metadata(src)) else { return false };
+    if b.len() <= a.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(fb)) = (fs::File::open(copy), fs::File::open(src)) else { return false };
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    fa.read_to_end(&mut x).is_ok() && fb.take(a.len()).read_to_end(&mut y).is_ok() && x == y
 }
 
 fn cp_reflink(src: &Path, dst: &Path) -> Result<()> {

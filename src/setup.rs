@@ -139,6 +139,81 @@ fn ask_items() -> Result<Vec<Item>> {
     Ok(out)
 }
 
+/// Whether frag's home of an agent is logged in (`None` when the agent cannot tell).
+pub fn login_status(paths: &Paths, agent: AgentKind) -> Option<bool> {
+    let (bin, args, var, home): (&str, &[&str], &str, PathBuf) = match agent {
+        AgentKind::Claude => ("claude", &["auth", "status"], "CLAUDE_CONFIG_DIR", paths.claude_root()),
+        AgentKind::Codex => ("codex", &["login", "status"], "CODEX_HOME", paths.codex_root()),
+    };
+    let o = Command::new(bin).args(args).env(var, home).output().ok()?;
+    let text = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+    match agent {
+        AgentKind::Claude => serde_json::from_str::<Value>(&text).ok()?.get("loggedIn").and_then(Value::as_bool),
+        AgentKind::Codex => Some(o.status.success() && !text.to_lowercase().contains("not logged in")),
+    }
+}
+
+/// `frag login` without an agent: the agents frag runs, their login state, and a choice.
+pub fn login_menu() -> Result<()> {
+    let ctx = Ctx::open()?;
+    let agents: Vec<AgentKind> = AGENTS.into_iter().filter(|a| ctx.cfg.agent_enabled(*a)).collect();
+    if agents.is_empty() {
+        bail!("frag runs no agent yet: frag setup");
+    }
+    println!("Log in to frag's agents (their own logins; yours stay as they are):");
+    for (i, a) in agents.iter().enumerate() {
+        let state = match login_status(&ctx.paths, *a) {
+            Some(true) => "logged in",
+            Some(false) => "not logged in",
+            None => "unknown",
+        };
+        println!("  {}) {:<12} {state}", i + 1, a.name());
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("choose in a terminal, or: frag login claude|codex");
+    }
+    print!("Which one? [1-{}, a = all, q = quit] ", agents.len());
+    std::io::stdout().flush()?;
+    let mut s = String::new();
+    std::io::stdin().lock().read_line(&mut s)?;
+    let pick: Vec<AgentKind> = match s.trim().to_lowercase().as_str() {
+        "a" | "all" => agents.clone(),
+        "" | "q" => return Ok(()),
+        x => match x.parse::<usize>().ok().and_then(|n| agents.get(n.wrapping_sub(1))) {
+            Some(a) => vec![*a],
+            None => bail!("no such choice: {x}"),
+        },
+    };
+    for a in pick {
+        println!("— {} —", a.name());
+        login(&ctx.paths, a)?;
+    }
+    Ok(())
+}
+
+/// `frag claude` / `frag codex`: without arguments a new frag session in this folder; with
+/// arguments the agent itself in frag's home (`frag claude plugin install x`, `frag codex login
+/// status`), its exit code passed on.
+pub fn run_agent(agent: AgentKind, args: Vec<String>) -> Result<()> {
+    if args.is_empty() {
+        return crate::cli::new(Some(agent.as_str().into()), None, None, None, None, None);
+    }
+    let ctx = Ctx::open()?;
+    if !ctx.cfg.agent_enabled(agent) {
+        bail!("{} is not set up in frag (frag setup)", agent.name());
+    }
+    if !crate::render::render_if_stale(&ctx.paths, &ctx.cfg)? {
+        env::sync(&ctx.paths, &ctx.cfg)?;
+    }
+    let (var, home) = match agent {
+        AgentKind::Claude => ("CLAUDE_CONFIG_DIR", ctx.paths.claude_root()),
+        AgentKind::Codex => ("CODEX_HOME", ctx.paths.codex_root()),
+    };
+    let bin = &ctx.cfg.agent(agent).binary;
+    let st = Command::new(bin).args(&args).env(var, home).status().with_context(|| format!("starting {bin}"))?;
+    std::process::exit(st.code().unwrap_or(1));
+}
+
 /// Logs in to frag's home of an agent (its own login: the user's stays as it is).
 pub fn login(paths: &Paths, agent: AgentKind) -> Result<()> {
     paths.ensure()?;

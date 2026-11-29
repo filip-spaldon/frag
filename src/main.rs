@@ -151,8 +151,21 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Log in to frag's home of an agent (its own login; yours stays as it is)
-    Login { agent: String },
+    /// Log in to frag's home of an agent (its own login; yours stays as it is); without an agent,
+    /// choose from a list
+    Login { agent: Option<String> },
+    /// Claude Code in frag's home: a new frag session here, or `frag claude <args>` passed through
+    #[command(disable_help_flag = true)]
+    Claude {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Codex in frag's home: a new frag session here, or `frag codex <args>` passed through
+    #[command(disable_help_flag = true)]
+    Codex {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -181,10 +194,13 @@ fn main() -> Result<()> {
         Some(Cmd::Doctor { protected }) => doctor::run(protected),
         Some(Cmd::Watch) => cli::watch(),
         Some(Cmd::Setup { agents, copy, yes }) => setup::cmd(agents, copy, yes),
-        Some(Cmd::Login { agent }) => {
+        Some(Cmd::Login { agent: Some(agent) }) => {
             let paths = config::Paths::from_env()?;
             setup::login(&paths, model::AgentKind::parse(&agent).with_context(|| format!("unknown agent '{agent}'"))?)
         }
+        Some(Cmd::Login { agent: None }) => setup::login_menu(),
+        Some(Cmd::Claude { args }) => setup::run_agent(model::AgentKind::Claude, args),
+        Some(Cmd::Codex { args }) => setup::run_agent(model::AgentKind::Codex, args),
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
         None => tui::run(),
         Some(Cmd::Mcp { session }) => mcp::serve(session),

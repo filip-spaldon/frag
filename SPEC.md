@@ -696,7 +696,11 @@ scripts in `codex/scripts/`), plugins (Claude's plugin store copied into frag's 
 with its paths pointed at the copy and the same plugins enabled; Codex's plugins) and sessions (copied
 copy-on-write into frag's homes; the index points at the copies). Nothing copied means empty
 homes. It only copies: the originals stay as they are, and existing shared files are kept.
-Afterwards each agent needs one login in its frag home. `frag setup --agents claude,codex
+Afterwards each agent needs one login in its frag home: `frag login` lists the agents frag runs
+with their login state and starts the chosen agent's own interactive login (`frag login claude`
+goes straight there). `frag claude` / `frag codex` start a new frag session in the current folder;
+with arguments they run the agent itself in frag's home (`frag claude plugin install x`,
+`frag codex login status`). `frag setup --agents claude,codex
 --copy all --yes` runs it without questions.
 
 ## 17. Initial content (seed)

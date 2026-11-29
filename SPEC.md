@@ -179,7 +179,13 @@ tolerate a partial last line (an agent may be writing it).
   to `timestamp`, `type` and `payload`; `session_meta.payload.history_mode` is `"paginated"`.
   Without ordinals Codex fails with "final paginated rollout record ... is missing an ordinal".
   Layout per turn: `event_msg` `task_started` (`turn_id`), `response_item` messages (`input_text`
-  for user, `output_text` for assistant), `event_msg` `task_complete`. `codex resume <uuid>` finds
+  for user, `output_text` for assistant), `event_msg` `task_complete`. The model reads the
+  `response_item`s, but the Codex UI (0.172) draws the history only from `event_msg`
+  `item_completed` records, so every message also gets one: `item` `{"type":"UserMessage",
+  "content":[{"type":"text","text":…,"text_elements":[]}]}` or `{"type":"AgentMessage",
+  "content":[{"type":"Text","text":…}],"phase":"final_answer"}`, with `thread_id`, `turn_id`,
+  `started_at_ms` and `completed_at_ms` (verified in an isolated `CODEX_HOME`: without them a
+  resumed transfer shows an empty screen). `codex resume <uuid>` finds
   the file by its id without any `state_5.sqlite` row and registers the thread itself, so frag
   still never writes Codex databases. Resuming appends to the same file.
 - **Missing rollout (S8, verified)**: resuming a thread whose rollout file is gone fails cleanly
@@ -269,7 +275,8 @@ notifications of the OpenCode harness when it runs Claude through the SDK (`<sub
 ### 10.6 Delivery modes
 
 - **native**: the adapter writes a new native session containing the transfer as alternating
-  user/assistant text messages (markers inline as text), then frag resumes it.
+  user/assistant text messages (markers inline as text), then frag resumes it. The agent shows
+  them as the session history.
   - Claude: one new JSONL file with minimal fields (§8.1, S1).
   - Codex: one new rollout file with ordinals (§8.2, S2); no database writes.
 - **seeded**: zero writes into agent directories. The target starts fresh with a short first
@@ -465,7 +472,7 @@ shows a hidden session for good.
 | Key | Action |
 |---|---|
 | `↑↓` / `jk` | move |
-| `enter` | continue in the last agent |
+| `enter` | continue; asks which agent when the session lives in both |
 | `t` | continue in another agent (transfer preview) |
 | `n` | new session |
 | `/` | live full-text search |
@@ -476,9 +483,19 @@ shows a hidden session for good.
 | `m` | move a segment into another session |
 | `?` / `q` | help / quit |
 
-**Search** (`/`): live full-text search. Matches are grouped by session: sessions in the order of
-their best match, matches by prompt. A group header shows the title, the agents, the folder and
-the number of matches; a match shows the prompt number, the time, who wrote it (You, Claude,
+**Continue** (`enter`). A session in one agent resumes its last segment. A session in both
+agents asks where to continue; the agent of the last segment comes first. Per agent, frag looks
+at its latest segment and the prompts made after it:
+- the last segment: resume it;
+- no prompts after it (the later segments are empty, e.g. a transfer that was only opened):
+  resume it and move it to the end of the chain, so its new prompts stay in order;
+- prompts after it: catch up through a transfer (§10) into a new session of that agent, with the
+  model and effort of its latest segment; the dialog shows the plan.
+
+**Search** (`/`): live full-text search over the newest 200 matches. Matches are grouped by
+session: the most recently active session first, and inside a session the newest match first. A
+group header shows the title, the agents, the folder, the number of matches and the last
+activity; a match shows the prompt number, the time, who wrote it (You, Claude,
 Codex, `▸ tool`) and the snippet with the match highlighted. `enter` opens the detail at that
 prompt.
 
@@ -491,8 +508,10 @@ outputs. On short terminals the conversation keeps the space.
 **Transfer dialog** (`t`): target agent, model, effort, mode and budget cap (`e`), and what the
 target gets: size, window and budget, the plan (§10.8) and the summary.
 
-**New session**: agent, model (from the adapter), effort, cwd (default: current dir), optional
-title (otherwise the first prompt or Claude's `ai-title`).
+**New session**: agent, model (from the adapter), effort, folder (default: current dir; `~`
+expands), optional title (otherwise the first prompt or Claude's `ai-title`). The folder is green
+with `✓` when it exists and red with `✗ does not exist` / `✗ not a folder` otherwise. Starting
+with a missing folder asks "Create it?": `y` creates it and starts, `n` goes back.
 
 **Launch**: frag leaves the alternate screen, runs the agent with inherited stdio, ingests while
 it runs, and returns to the TUI when the agent exits.

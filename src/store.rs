@@ -434,7 +434,7 @@ impl Store {
                effort = COALESCE(?5, effort),
                git_branch = COALESCE(?6, git_branch),
                started_at = COALESCE(started_at, ?7),
-               last_activity_at = MAX(COALESCE(last_activity_at, 0), COALESCE(?8, 0)),
+               last_activity_at = MAX(COALESCE(last_activity_at, ?8), COALESCE(?8, last_activity_at)),
                context_tokens = COALESCE(?9, context_tokens),
                source = COALESCE(source, ?10)
              WHERE id = ?1",
@@ -994,7 +994,17 @@ impl Store {
 
     /// Full-text search over dialog text, markers and (the start of) tool outputs.
     /// `include_hidden`: also search sessions hidden by the curation rules.
+    /// The best `limit` matches by relevance.
     pub fn search(&self, query: &str, session: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
+        self.search_by(query, session, limit, include_hidden, "rank")
+    }
+
+    /// The newest `limit` matches.
+    pub fn search_newest(&self, query: &str, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
+        self.search_by(query, None, limit, include_hidden, "i.ts DESC, i.id DESC")
+    }
+
+    fn search_by(&self, query: &str, session: Option<&str>, limit: usize, include_hidden: bool, order: &str) -> Result<Vec<SearchHit>> {
         let q = fts_query(query);
         if q.is_empty() {
             return Ok(Vec::new());
@@ -1007,7 +1017,7 @@ impl Store {
              JOIN segments g ON g.id = i.segment_id
              JOIN sessions s ON s.id = g.session_id
              WHERE items_fts MATCH ?1 AND s.status != 'trashed' AND i.kind != 'injected' {} {}
-             ORDER BY rank LIMIT {limit}",
+             ORDER BY {order} LIMIT {limit}",
             if session.is_some() { "AND g.session_id = ?2" } else { "" },
             if include_hidden { "" } else { "AND s.hidden IS NULL" }
         );

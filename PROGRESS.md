@@ -60,3 +60,13 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   was added twice); the transfer preview counted turn 0 as a prompt. Checked against the real
   store with rendered screenshots (Tokyo Night and Solarized Light palettes) and a pty run.
   Solarized Light maps bright yellow/cyan to grays, so agent names are pale there.
+- 2026-11-29 Codex transfers showed no history (user report): Codex 0.172 draws a resumed thread
+  only from `event_msg` `item_completed` records, and the native write had only the
+  `response_item`s the model reads. The writer now adds a UserMessage / AgentMessage item per
+  message (SPEC §8.2); checked with `codex resume` in an isolated `CODEX_HOME` with a dummy
+  provider (history shown; the old layout: empty screen). Also: search shows the newest matches,
+  sessions by last activity, matches newest first; `enter` on a session in both agents asks where
+  to continue and catches the other agent up through a transfer (SPEC §14, Continue); the new
+  session folder is checked live (green / red) and a missing one can be created after a
+  confirmation; transferred segments get the transfer time as start and last activity (a NULL
+  time no longer turns into 0). 81 tests.

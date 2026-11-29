@@ -370,6 +370,9 @@ fn register_native(
         cwd: Some(p.cwd.clone()),
         title: Some(p.title.clone()),
         model: Some(p.model.clone()),
+        // The written history is skipped by ingest, so the transfer itself is the start.
+        started_at: Some(crate::model::now_ms()),
+        last_activity_at: Some(crate::model::now_ms()),
         ..Default::default()
     };
     let seg_id = ctx.store.upsert_segment(&SegmentUpsert {

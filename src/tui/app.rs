@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
@@ -102,6 +102,8 @@ pub struct Msg {
 #[derive(Clone, Debug)]
 pub enum Pending {
     Resume { sid: String },
+    /// Resumes an older segment whose later segments hold no prompts; it becomes the last one.
+    ResumeSegment { sid: String, seg_id: String },
     New { agent: AgentKind, model: String, effort: String, cwd: PathBuf, title: Option<String> },
     Transfer { sid: String, target: AgentKind, model: String, effort: String, mode: String, cap: Option<u64> },
 }
@@ -153,6 +155,39 @@ pub struct NewForm {
     pub title: String,
     pub field: usize,
     pub error: Option<String>,
+    /// The folder does not exist and the form asks whether to create it.
+    pub create: bool,
+}
+
+/// Whether the folder of a new session can be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderState {
+    Exists,
+    Missing,
+    NotDir,
+    Empty,
+}
+
+/// The folder as typed, with `~` expanded and made absolute.
+pub fn folder_path(home: &Path, raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let expanded = match raw.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home.display()),
+        _ => raw.to_string(),
+    };
+    std::path::absolute(expanded).ok()
+}
+
+pub fn folder_state(home: &Path, raw: &str) -> FolderState {
+    match folder_path(home, raw) {
+        None => FolderState::Empty,
+        Some(p) if p.is_dir() => FolderState::Exists,
+        Some(p) if p.exists() => FolderState::NotDir,
+        Some(_) => FolderState::Missing,
+    }
 }
 
 impl NewForm {
@@ -167,6 +202,7 @@ impl NewForm {
             title: String::new(),
             field: 0,
             error: None,
+            create: false,
         }
     }
     fn set_agent(&mut self, ctx: &Ctx, a: AgentKind) {
@@ -242,7 +278,61 @@ pub struct PickForm {
     pub sel: usize,
 }
 
+/// One agent a session can continue in.
+pub struct ContinueOpt {
+    pub agent: AgentKind,
+    /// The agent's latest segment.
+    pub seg_id: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Prompts after that segment, made in the other agent.
+    pub behind: i64,
+    /// The segment is the session's last one.
+    pub last: bool,
+    /// When behind: what the catch-up session gets (the transfer plan).
+    pub plan: Option<Result<String, String>>,
+}
+
+/// `enter` on a session that lives in both agents: where to continue.
+pub struct ContinueForm {
+    pub sid: String,
+    pub title: String,
+    /// The agent of the last segment first.
+    pub opts: Vec<ContinueOpt>,
+    pub sel: usize,
+}
+
+impl ContinueForm {
+    fn new(ctx: &Ctx, sid: &str, title: &str) -> Result<Self> {
+        let segs = ctx.store.session_segments(sid)?;
+        let total: i64 = segs.iter().map(|s| s.turns).sum();
+        // Per agent: its latest segment and the session prompts up to its end.
+        let mut latest: Vec<(AgentKind, usize, i64)> = Vec::new();
+        let mut done = 0;
+        for (i, s) in segs.iter().enumerate() {
+            done += s.turns;
+            latest.retain(|(a, _, _)| *a != s.agent);
+            latest.push((s.agent, i, done));
+        }
+        latest.reverse();
+        let mut opts = Vec::new();
+        for (agent, i, upto) in latest {
+            let s = &segs[i];
+            // Synthetic placeholders such as `<synthetic>` are no model to launch with.
+            let model = s.model.clone().filter(|m| !m.starts_with('<'));
+            let behind = total - upto;
+            let plan = (behind > 0).then(|| {
+                let m = model.clone().unwrap_or_else(|| ctx.cfg.agent(agent).default_model.clone());
+                transfer_run::preview(ctx, sid, agent, Some(&m), None, None).map(|p| p.plan).map_err(|e| format!("{e:#}"))
+            });
+            opts.push(ContinueOpt { agent, seg_id: s.id.clone(), model, effort: s.effort.clone(), behind, last: i + 1 == segs.len(), plan });
+        }
+        Ok(ContinueForm { sid: sid.to_string(), title: title.to_string(), opts, sel: 0 })
+    }
+}
+
 pub enum Dialog {
+    Continue(ContinueForm),
     New(NewForm),
     Transfer(Box<TransferForm>),
     Delete(DeleteForm),
@@ -484,21 +574,28 @@ impl Search {
     }
 }
 
-/// Groups search hits by session: sessions in the order of their best hit, hits by prompt.
-pub fn group_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
-    let mut order: Vec<&str> = Vec::new();
-    for h in &hits {
-        if !order.contains(&h.session_id.as_str()) {
-            order.push(&h.session_id);
-        }
+/// How many matches the live search shows: the newest ones.
+pub const SEARCH_LIMIT: usize = 200;
+
+/// Groups search hits by session: the most recently active session first (`last_active`, or its
+/// newest match), and inside a session the newest match first.
+pub fn group_hits(hits: Vec<SearchHit>, last_active: impl Fn(&str) -> Option<i64>) -> Vec<SearchHit> {
+    let mut groups: Vec<(Option<i64>, Vec<SearchHit>)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for h in hits {
+        let i = *index.entry(h.session_id.clone()).or_insert_with(|| {
+            groups.push((None, Vec::new()));
+            groups.len() - 1
+        });
+        groups[i].1.push(h);
     }
-    let mut out = Vec::with_capacity(hits.len());
-    for sid in order {
-        let mut group: Vec<SearchHit> = hits.iter().filter(|h| h.session_id == sid).cloned().collect();
-        group.sort_by_key(|h| (h.turn, h.item_id));
-        out.extend(group);
+    for (key, g) in &mut groups {
+        g.sort_by(|a, b| b.ts.cmp(&a.ts).then(b.turn.cmp(&a.turn)).then(b.item_id.cmp(&a.item_id)));
+        *key = last_active(&g[0].session_id).max(g[0].ts);
     }
-    out
+    // Stable: sessions with the same time keep the order they came in.
+    groups.sort_by_key(|g| std::cmp::Reverse(g.0));
+    groups.into_iter().flat_map(|(_, g)| g).collect()
 }
 
 pub enum Screen {
@@ -628,6 +725,13 @@ impl App {
                 let spec = cli::resume_spec(ctx, sid, None, None, None)?;
                 cli::finish_quiet(ctx, sid, launch::launch(ctx, &spec))
             }
+            Pending::ResumeSegment { sid, seg_id } => {
+                // Attaching to its own session moves the segment to the end, so its new prompts
+                // follow the (empty) segments that came after it.
+                ctx.store.attach_segment(seg_id, sid)?;
+                let spec = cli::resume_spec(ctx, sid, None, None, None)?;
+                cli::finish_quiet(ctx, sid, launch::launch(ctx, &spec))
+            }
             Pending::New { agent, model, effort, cwd, title } => {
                 let (sid, spec) = cli::new_spec(ctx, *agent, Some(model.clone()), Some(effort.clone()), cwd.clone(), title.as_deref(), None)?;
                 cli::finish_quiet(ctx, &sid, launch::launch(ctx, &spec))
@@ -713,6 +817,14 @@ impl App {
         }
         if s.chain.is_empty() {
             return self.error("session has no segments");
+        }
+        if s.chain.iter().any(|a| *a != s.chain[0]) {
+            let (id, title) = (s.id.clone(), s.title.clone());
+            match ContinueForm::new(&self.ctx, &id, &title) {
+                Ok(f) => self.dialog = Some(Dialog::Continue(f)),
+                Err(e) => self.error(format!("{e:#}")),
+            }
+            return;
         }
         self.pending = Some(Pending::Resume { sid: s.id.clone() });
     }
@@ -869,10 +981,9 @@ impl App {
     fn run_search(&mut self) {
         let Some(s) = &self.search else { return };
         let q = s.query.clone();
-        match self.ctx.store.search(&q, None, 100, self.view == View::Hidden) {
-            Ok(h) => {
-                let hits = group_hits(h);
-                let mut sessions = HashMap::new();
+        match self.ctx.store.search_newest(&q, SEARCH_LIMIT, self.view == View::Hidden) {
+            Ok(hits) => {
+                let mut sessions: HashMap<String, SessionRow> = HashMap::new();
                 for h in &hits {
                     if !sessions.contains_key(&h.session_id)
                         && let Ok(row) = self.ctx.store.session(&h.session_id)
@@ -880,6 +991,7 @@ impl App {
                         sessions.insert(h.session_id.clone(), row);
                     }
                 }
+                let hits = group_hits(hits, |sid| sessions.get(sid).and_then(|s| s.last_activity_at));
                 if let Some(s) = &mut self.search {
                     s.hits = hits;
                     s.sessions = sessions;
@@ -930,6 +1042,7 @@ impl App {
                     Outcome::Keep
                 }
             }
+            Dialog::Continue(f) => continue_key(f, k),
             Dialog::New(f) => new_key(f, k, &self.ctx),
             Dialog::Transfer(f) => transfer_key(f, k, &self.ctx),
             Dialog::Delete(f) => delete_key(f, k),
@@ -944,13 +1057,51 @@ impl App {
 
     fn confirm(&mut self, d: Dialog) {
         match d {
-            Dialog::New(mut f) => match self.new_pending(&f) {
-                Ok(p) => self.pending = Some(p),
-                Err(e) => {
-                    f.error = Some(format!("{e:#}"));
-                    self.dialog = Some(Dialog::New(f));
+            Dialog::Continue(f) => {
+                let o = &f.opts[f.sel.min(f.opts.len() - 1)];
+                let sid = f.sid.clone();
+                self.pending = Some(if o.last {
+                    Pending::Resume { sid }
+                } else if o.behind == 0 {
+                    Pending::ResumeSegment { sid, seg_id: o.seg_id.clone() }
+                } else {
+                    // Catch up: the agent gets the whole session in a new native session.
+                    let acfg = self.ctx.cfg.agent(o.agent);
+                    Pending::Transfer {
+                        sid,
+                        target: o.agent,
+                        model: o.model.clone().unwrap_or_else(|| acfg.default_model.clone()),
+                        effort: o.effort.clone().unwrap_or_else(|| acfg.default_effort.clone()),
+                        mode: self.ctx.cfg.transfer.mode.clone(),
+                        cap: None,
+                    }
+                });
+            }
+            Dialog::New(mut f) => {
+                let home = self.ctx.paths.home.clone();
+                if folder_state(&home, &f.cwd) == FolderState::Missing {
+                    if !f.create {
+                        f.create = true;
+                        self.dialog = Some(Dialog::New(f));
+                        return;
+                    }
+                    f.create = false;
+                    if let Some(p) = folder_path(&home, &f.cwd)
+                        && let Err(e) = std::fs::create_dir_all(&p)
+                    {
+                        f.error = Some(format!("creating {}: {e}", p.display()));
+                        self.dialog = Some(Dialog::New(f));
+                        return;
+                    }
                 }
-            },
+                match self.new_pending(&f) {
+                    Ok(p) => self.pending = Some(p),
+                    Err(e) => {
+                        f.error = Some(format!("{e:#}"));
+                        self.dialog = Some(Dialog::New(f));
+                    }
+                }
+            }
             Dialog::Transfer(f) => {
                 self.pending = Some(Pending::Transfer {
                     sid: f.sid.clone(),
@@ -987,14 +1138,10 @@ impl App {
     }
 
     fn new_pending(&self, f: &NewForm) -> Result<Pending> {
-        let raw = f.cwd.trim();
-        let expanded = match raw.strip_prefix('~') {
-            Some(rest) => format!("{}{}", self.ctx.paths.home.display(), rest),
-            None => raw.to_string(),
-        };
-        let cwd = PathBuf::from(&expanded).canonicalize().with_context(|| format!("cwd {expanded}"))?;
+        let Some(path) = folder_path(&self.ctx.paths.home, &f.cwd) else { bail!("enter a folder") };
+        let cwd = path.canonicalize().with_context(|| format!("folder {}", path.display()))?;
         if !cwd.is_dir() {
-            bail!("{} is not a directory", cwd.display());
+            bail!("{} is not a folder", cwd.display());
         }
         let title = f.title.trim();
         Ok(Pending::New {
@@ -1040,6 +1187,16 @@ fn nav(field: &mut usize, n: usize, k: KeyEvent) -> bool {
 
 fn new_key(f: &mut NewForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
     f.error = None;
+    if f.create {
+        return match k.code {
+            KeyCode::Char('y') | KeyCode::Enter => Outcome::Done,
+            KeyCode::Char('n') | KeyCode::Esc => {
+                f.create = false;
+                Outcome::Keep
+            }
+            _ => Outcome::Keep,
+        };
+    }
     match k.code {
         KeyCode::Esc => return Outcome::Close,
         KeyCode::Enter => return Outcome::Done,
@@ -1069,6 +1226,25 @@ fn new_key(f: &mut NewForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
         _ => {}
     }
     Outcome::Keep
+}
+
+fn continue_key(f: &mut ContinueForm, k: KeyEvent) -> Outcome {
+    let n = f.opts.len();
+    match k.code {
+        KeyCode::Esc | KeyCode::Char('q') => Outcome::Close,
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+            f.sel = (f.sel + 1) % n.max(1);
+            Outcome::Keep
+        }
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+            f.sel = (f.sel + n.max(1) - 1) % n.max(1);
+            Outcome::Keep
+        }
+        // A catch-up whose plan failed cannot start; the dialog shows why.
+        KeyCode::Enter if matches!(f.opts.get(f.sel).and_then(|o| o.plan.as_ref()), Some(Err(_))) => Outcome::Keep,
+        KeyCode::Enter => Outcome::Done,
+        _ => Outcome::Keep,
+    }
 }
 
 fn transfer_key(f: &mut TransferForm, k: KeyEvent, ctx: &Ctx) -> Outcome {

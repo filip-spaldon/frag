@@ -146,8 +146,62 @@ fn filter_cycles_agent_and_cwd() {
 #[test]
 fn enter_sets_pending_resume() {
     let mut f = fx();
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
     f.app.on_key(code(KeyCode::Enter));
-    assert!(matches!(&f.app.pending, Some(Pending::Resume { sid }) if *sid == f.app.sessions[0].id));
+    assert!(matches!(&f.app.pending, Some(Pending::Resume { sid }) if *sid == f.claude_sid));
+}
+
+#[test]
+fn enter_on_mixed_session_asks_where_to_continue() {
+    let mut f = fx();
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+    let Some(Dialog::Continue(c)) = &f.app.dialog else { panic!("continue dialog") };
+    let opts: Vec<(AgentKind, i64, bool)> = c.opts.iter().map(|o| (o.agent, o.behind, o.last)).collect();
+    // Codex holds the last prompt; Claude misses it.
+    assert_eq!(opts, vec![(AgentKind::Codex, 0, true), (AgentKind::Claude, 1, false)]);
+    let out = render(&mut f.app, 110, 24);
+    assert!(out.contains("Continue in") && out.contains("latest · resumes its session"), "{out}");
+    assert!(out.contains("1 prompt behind · catches up in a new Claude session") && out.contains("gets #1–#2 verbatim"), "{out}");
+    // The latest agent is preselected and resumes.
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(&f.app.pending, Some(Pending::Resume { sid }) if *sid == f.mixed_sid));
+    // The other one catches up through a transfer with its own model.
+    f.app.pending = None;
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Enter));
+    match &f.app.pending {
+        Some(Pending::Transfer { sid, target, model, cap, .. }) => {
+            assert_eq!((sid.as_str(), *target, model.as_str(), *cap), (f.mixed_sid.as_str(), AgentKind::Claude, "m-1", None));
+        }
+        other => panic!("expected Transfer, got {other:?}"),
+    }
+}
+
+#[test]
+fn continue_resumes_an_up_to_date_segment() {
+    let mut f = fx();
+    // An empty Codex segment after the Claude one: Claude misses nothing.
+    let a = f.app.ctx.store.session_segments(&f.claude_sid).unwrap()[0].id.clone();
+    let c = seg(&f.app.ctx.store, AgentKind::Codex, "c2", "/nonexistent/c2.jsonl", "/work/alpha", "empty", vec![]);
+    f.app.ctx.store.attach_segment(&c, &f.claude_sid).unwrap();
+    f.app.reload();
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 110, 24);
+    assert!(out.contains("up to date · resumes its session"), "{out}");
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Enter));
+    match &f.app.pending {
+        Some(Pending::ResumeSegment { sid, seg_id }) => assert_eq!((sid, seg_id), (&f.claude_sid, &a)),
+        other => panic!("expected ResumeSegment, got {other:?}"),
+    }
+    // What the launch does first: the resumed segment becomes the last one.
+    f.app.ctx.store.attach_segment(&a, &f.claude_sid).unwrap();
+    let order: Vec<AgentKind> = f.app.ctx.store.session_segments(&f.claude_sid).unwrap().iter().map(|s| s.agent).collect();
+    assert_eq!(order, vec![AgentKind::Codex, AgentKind::Claude]);
 }
 
 #[test]
@@ -206,8 +260,8 @@ fn search_groups_hits_by_session() {
     type_str(&mut f.app, "docs");
     let out = render(&mut f.app, 120, 20);
     let s = f.app.search.as_ref().unwrap();
-    // Both hits are in the mixed session; inside the group they follow the prompt order.
-    assert_eq!(s.hits.iter().map(|h| h.turn).collect::<Vec<_>>(), vec![1, 2]);
+    // Both hits are in the mixed session; inside the group the newest comes first.
+    assert_eq!(s.hits.iter().map(|h| h.turn).collect::<Vec<_>>(), vec![2, 1]);
     assert!(out.contains("2 matches in 1 session"), "{out}");
     assert!(out.contains("Write docs") && out.contains("Claude, Codex · /work/beta · 2 matches"), "group header: {out}");
     assert!(out.contains("Prompt") && out.contains("Time") && out.contains("Match"), "{out}");
@@ -215,8 +269,8 @@ fn search_groups_hits_by_session() {
 }
 
 #[test]
-fn group_hits_keeps_best_session_first() {
-    let hit = |id: i64, sid: &str, turn: i64| SearchHit {
+fn group_hits_orders_by_date() {
+    let hit = |id: i64, sid: &str, turn: i64, ts: Option<i64>| SearchHit {
         item_id: id,
         session_id: sid.into(),
         session_title: sid.into(),
@@ -226,12 +280,18 @@ fn group_hits_keeps_best_session_first() {
         snippet: String::new(),
         agent: AgentKind::Claude,
         tool_name: None,
-        ts: None,
+        ts,
     };
-    // Ranked order: b5, a3, b1, a9.
-    let out = group_hits(vec![hit(1, "b", 5), hit(2, "a", 3), hit(3, "b", 1), hit(4, "a", 9)]);
-    let got: Vec<(String, i64)> = out.iter().map(|h| (h.session_id.clone(), h.turn)).collect();
-    assert_eq!(got, vec![("b".into(), 1), ("b".into(), 5), ("a".into(), 3), ("a".into(), 9)]);
+    let hits = vec![hit(1, "b", 5, Some(50)), hit(2, "a", 3, Some(30)), hit(3, "b", 1, Some(10)), hit(4, "a", 9, Some(90)), hit(5, "c", 2, None)];
+    // Session a was active last, then b; c has no time at all.
+    let active = |sid: &str| match sid {
+        "a" => Some(100),
+        "b" => Some(60),
+        _ => None,
+    };
+    let got: Vec<(String, i64)> = group_hits(hits, active).iter().map(|h| (h.session_id.clone(), h.turn)).collect();
+    let want = [("a", 9), ("a", 3), ("b", 5), ("b", 1), ("c", 2)];
+    assert_eq!(got, want.map(|(s, t)| (s.to_string(), t)));
 }
 
 #[test]
@@ -280,22 +340,59 @@ fn new_dialog_renders_and_starts() {
     }
 }
 
-#[test]
-fn new_dialog_rejects_bad_cwd() {
-    let mut f = fx();
+/// Opens the new-session dialog with `folder` typed into the Folder field.
+fn new_with_folder(f: &mut Fx, folder: &str) {
     f.app.on_key(ch('n'));
     for _ in 0..3 {
         f.app.on_key(code(KeyCode::Tab));
     }
-    type_str(&mut f.app, "/definitely/not/here");
+    for _ in 0..40 {
+        f.app.on_key(code(KeyCode::Backspace));
+    }
+    type_str(&mut f.app, folder);
+}
+
+#[test]
+fn new_dialog_asks_before_creating_a_missing_folder() {
+    let mut f = fx();
+    let missing = f.dir.path().join("new/sub");
+    new_with_folder(&mut f, &missing.to_string_lossy());
+    let out = render(&mut f.app, 110, 24);
+    assert!(out.contains("✗ does not exist"), "{out}");
     f.app.on_key(code(KeyCode::Enter));
-    assert!(f.app.pending.is_none());
+    let out = render(&mut f.app, 110, 24);
+    assert!(out.contains("does not exist. Create it?") && f.app.pending.is_none(), "{out}");
+    // n goes back without creating anything; the form stays.
+    f.app.on_key(ch('n'));
+    assert!(!missing.exists() && f.app.pending.is_none());
     let Some(Dialog::New(n)) = &f.app.dialog else { panic!("dialog kept open") };
-    assert!(n.error.is_some());
-    let out = render(&mut f.app, 100, 24);
-    assert!(out.contains("No such file"), "{out}");
+    assert!(!n.create);
+    // y creates the folder and starts.
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(ch('y'));
+    assert!(missing.is_dir());
+    assert!(matches!(&f.app.pending, Some(Pending::New { cwd, .. }) if *cwd == missing.canonicalize().unwrap()));
+}
+
+#[test]
+fn new_dialog_marks_folder_state() {
+    let mut f = fx();
+    let dir = f.dir.path().to_string_lossy().into_owned();
+    new_with_folder(&mut f, &dir);
+    let out = render(&mut f.app, 110, 24);
+    assert!(out.contains("▏ ✓"), "{out}");
+    // A file is no folder.
+    let file = f.dir.path().join("a-file");
+    std::fs::write(&file, "x").unwrap();
     f.app.on_key(code(KeyCode::Esc));
-    assert!(f.app.dialog.is_none());
+    new_with_folder(&mut f, &file.to_string_lossy());
+    let out = render(&mut f.app, 110, 24);
+    assert!(out.contains("✗ not a folder"), "{out}");
+    f.app.on_key(code(KeyCode::Enter));
+    let Some(Dialog::New(n)) = &f.app.dialog else { panic!("dialog kept open") };
+    assert!(n.error.as_deref().unwrap_or("").contains("not a folder") && f.app.pending.is_none());
+    assert_eq!(folder_state(f.dir.path(), "~/a-file"), FolderState::NotDir);
+    assert_eq!(folder_state(f.dir.path(), " "), FolderState::Empty);
 }
 
 #[test]

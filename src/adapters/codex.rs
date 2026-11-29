@@ -452,7 +452,18 @@ impl Adapter for CodexAdapter {
                 Role::User => ("user", "input_text"),
                 Role::Assistant => ("assistant", "output_text"),
             };
+            // The model reads the `response_item`; the Codex UI draws the history only from the
+            // `item_completed` events, so a resumed transfer would look empty without them.
             emit(i, "response_item", serde_json::json!({"type": "message", "role": r, "content": [{"type": kind, "text": text}]}));
+            let item = match role {
+                Role::User => serde_json::json!({"type": "UserMessage", "id": uuid::Uuid::now_v7().to_string(),
+                    "content": [{"type": "text", "text": text, "text_elements": []}]}),
+                Role::Assistant => serde_json::json!({"type": "AgentMessage", "id": uuid::Uuid::now_v7().to_string(),
+                    "content": [{"type": "Text", "text": text}], "phase": "final_answer"}),
+            };
+            let ms = (now + chrono::Duration::milliseconds(i)).timestamp_millis();
+            emit(i, "event_msg", serde_json::json!({"type": "item_completed", "thread_id": id,
+                "turn_id": format!("frag-import-turn-{turn}"), "item": item, "started_at_ms": ms, "completed_at_ms": ms}));
             if *role == Role::Assistant {
                 emit(i, "event_msg", serde_json::json!({"type": "task_complete", "turn_id": format!("frag-import-turn-{turn}")}));
                 open = false;
@@ -500,6 +511,15 @@ mod tests {
             assert_eq!(v["ordinal"], i as u64);
         }
         assert!(text.contains("\"history_mode\":\"paginated\"") && text.contains("frag-import-turn-2"));
+        // What the Codex UI draws on resume: one item per message.
+        let shown: Vec<(String, String)> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["payload"]["type"] == "item_completed")
+            .map(|v| (v["payload"]["item"]["type"].as_str().unwrap().to_string(), v["payload"]["item"]["content"][0]["text"].as_str().unwrap().to_string()))
+            .collect();
+        let want = [("UserMessage", "header"), ("AgentMessage", "ok"), ("UserMessage", "q?"), ("AgentMessage", "a!")];
+        assert_eq!(shown, want.map(|(a, b)| (a.to_string(), b.to_string())));
         let out = a.parse(&w.path, 0).unwrap();
         let texts: Vec<_> = out.items.iter().filter_map(|i| i.text.clone()).collect();
         assert_eq!(texts, ["header", "ok", "q?", "a!"]);

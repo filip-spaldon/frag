@@ -301,6 +301,7 @@ fn draw_search(f: &mut Frame, area: Rect, app: &mut App) {
     let status = match (s.query.is_empty(), s.hits.len()) {
         (true, _) => "type to search".to_string(),
         (false, 0) => "no matches".to_string(),
+        (false, n) if n >= SEARCH_LIMIT => format!("newest {n} matches in {}", plural(counts.len(), "session", "sessions")),
         (false, n) => format!("{} in {}", plural(n, "match", "matches"), plural(counts.len(), "session", "sessions")),
     };
     let query = vec![Span::styled("/ ", key()), Span::raw(s.query.clone()), Span::raw("▏")];
@@ -328,7 +329,7 @@ fn draw_search(f: &mut Frame, area: Rect, app: &mut App) {
                 // Show the group header with its first hit.
                 sel_top = lines.len();
             }
-            lines.push(group_head(h, s.sessions.get(&h.session_id), counts[h.session_id.as_str()], &paths, w));
+            lines.push(group_head(h, s.sessions.get(&h.session_id), counts[h.session_id.as_str()], &paths, w, now));
             prev = Some(&h.session_id);
         } else if i == s.sel {
             sel_top = lines.len();
@@ -350,14 +351,17 @@ fn draw_search(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(block, list);
 }
 
-/// Session title, and on the right its agents, folder and number of matches.
-fn group_head(h: &SearchHit, s: Option<&SessionRow>, n: usize, paths: &Paths, w: usize) -> Line<'static> {
+/// Session title, and on the right its agents, folder, number of matches and last activity.
+fn group_head(h: &SearchHit, s: Option<&SessionRow>, n: usize, paths: &Paths, w: usize, now: i64) -> Line<'static> {
     let mut right = Vec::new();
     if let Some(s) = s {
         right.extend(theme::agents(&s.chain));
         right.push(Span::raw(format!(" · {} · ", home_rel(paths, &s.cwd))));
     }
     right.push(Span::raw(plural(n, "match", "matches")));
+    if let Some(t) = s.and_then(|s| s.last_activity_at) {
+        right.push(Span::raw(format!(" · {}", theme::last_active(Some(t), now))));
+    }
     let title = truncate(&h.session_title, w.saturating_sub(width(&right) + 2).max(10));
     spread(vec![Span::styled(title, bold())], right, w)
 }
@@ -588,6 +592,23 @@ fn field(label: &str, value: String, active: bool, text: bool) -> Line<'static> 
     Line::from(vec![mark, label, Span::styled(v, if active { theme::selected() } else { plain() })])
 }
 
+/// The folder of a new session: green when it exists, red when it does not.
+fn folder_field(value: &str, state: FolderState, active: bool) -> Line<'static> {
+    let mut l = field("Folder", value.to_string(), active, true);
+    let (color, note) = match state {
+        FolderState::Exists => (theme::ok(), "✓"),
+        FolderState::Missing => (theme::err(), "✗ does not exist"),
+        FolderState::NotDir => (theme::err(), "✗ not a folder"),
+        FolderState::Empty => (theme::err(), "✗ enter a folder"),
+    };
+    if let Some(v) = l.spans.last_mut() {
+        v.style = v.style.patch(color);
+    }
+    // The value already ends with a space.
+    l.spans.push(Span::styled(note, color));
+    l
+}
+
 fn hint_line(pairs: &[(&str, &str)]) -> Line<'static> {
     Line::from(hints(pairs))
 }
@@ -600,7 +621,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             let keys = [
                 ("↑↓  j k", "Move"),
                 ("g  G", "Top / bottom"),
-                ("enter", "Continue in the last agent"),
+                ("enter", "Continue (asks which agent when it is in both)"),
                 ("t", "Continue in another agent"),
                 ("n", "New session"),
                 ("/", "Search all sessions, live"),
@@ -619,20 +640,56 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             ("Keys", false, lines, 72, n + 3)
         }
         Dialog::New(n) => {
+            let state = folder_state(&app.ctx.paths.home, &n.cwd);
             let mut v = vec![
                 field("Agent", n.agent.name().to_string(), n.field == 0, false),
                 field("Model", n.model.cur().to_string(), n.field == 1, false),
                 field("Effort", n.effort.cur().to_string(), n.field == 2, false),
-                field("Folder", n.cwd.clone(), n.field == 3, true),
+                folder_field(&n.cwd, state, n.field == 3),
                 field("Title", n.title.clone(), n.field == 4, true),
                 Line::raw(""),
-                hint_line(&[("tab ↑↓", "Field"), ("←→", "Change"), ("enter", "Start"), ("esc", "Cancel")]),
             ];
+            if n.create {
+                let p = folder_path(&app.ctx.paths.home, &n.cwd).map(|p| p.display().to_string()).unwrap_or_default();
+                v.push(Line::styled(format!("Folder {} does not exist. Create it?", truncate_left(&p, 50)), bold()));
+                v.push(hint_line(&[("y enter", "Create and start"), ("n esc", "Back")]));
+            } else {
+                v.push(hint_line(&[("tab ↑↓", "Field"), ("←→", "Change"), ("enter", "Start"), ("esc", "Cancel")]));
+            }
             if let Some(e) = &n.error {
                 v.push(Line::raw(""));
                 v.push(Line::styled(e.clone(), theme::err()));
             }
-            ("New session", false, v, 78, if n.error.is_some() { 14 } else { 10 })
+            let h = 10 + if n.create { 1 } else { 0 } + if n.error.is_some() { 2 } else { 0 };
+            ("New session", false, v, 90, h)
+        }
+        Dialog::Continue(c) => {
+            let w = 92usize - 6;
+            let mut v = vec![Line::styled(format!("“{}” is in Claude and Codex. Continue in:", truncate(&c.title, 50)), bold()), Line::raw("")];
+            for (i, o) in c.opts.iter().enumerate() {
+                let state = if o.last {
+                    "latest · resumes its session".to_string()
+                } else if o.behind == 0 {
+                    "up to date · resumes its session".to_string()
+                } else {
+                    format!("{} behind · catches up in a new {} session", plural(o.behind as usize, "prompt", "prompts"), o.agent.name())
+                };
+                let spans = vec![
+                    Span::styled(format!("{:<8}", o.agent.name()), theme::agent(o.agent).add_modifier(Modifier::BOLD)),
+                    Span::raw(format!("{:<18}", truncate(o.model.as_deref().unwrap_or("–"), 17))),
+                    Span::raw(state),
+                ];
+                v.push(row_line(spans, i == c.sel, w));
+                match &o.plan {
+                    Some(Ok(p)) => v.push(Line::from(vec![Span::raw(format!("{:<28}", "")), Span::raw(format!("gets {p}"))])),
+                    Some(Err(e)) => v.push(Line::from(vec![Span::raw(format!("{:<28}", "")), Span::styled(format!("cannot catch up: {e}"), theme::err())])),
+                    None => {}
+                }
+            }
+            v.push(Line::raw(""));
+            v.push(hint_line(&[("↑↓", "Choose"), ("enter", "Continue"), ("esc", "Cancel")]));
+            let h = v.len() as u16 + 3;
+            ("Continue in", false, v, 92, h)
         }
         Dialog::Delete(x) => {
             let mut v = vec![Line::styled(format!("Move session “{}” to the trash?", truncate(&x.title, 50)), bold())];
@@ -713,9 +770,9 @@ fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
 
     let target = t.target.name();
     let note = match t.mode.cur() {
-        "seeded" => format!("fresh {target} session, nothing written into agent folders"),
-        "native" => format!("writes one new {target} session file"),
-        _ => format!("same as native: writes one new {target} session file"),
+        "seeded" => format!("empty {target} session; the agent reads the conversation via frag"),
+        "native" => format!("new {target} session with the conversation as its history"),
+        _ => format!("picks native: new {target} session with the conversation as history"),
     };
     let mut mode = field("Mode", t.mode.cur().to_string(), t.field == 3, false);
     mode.spans.push(Span::raw(format!("   {note}")));

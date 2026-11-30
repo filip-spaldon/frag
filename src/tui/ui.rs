@@ -455,7 +455,7 @@ fn draw_search(f: &mut Frame, area: Rect, app: &mut App) {
                 // Show the group header with its first hit.
                 sel_top = lines.len();
             }
-            lines.push(group_head(h, s.sessions.get(&h.session_id), counts[h.session_id.as_str()], &paths, w, now));
+            lines.extend(group_head(h, s.sessions.get(&h.session_id), counts[h.session_id.as_str()], &paths, w, now));
             prev = Some(&h.session_id);
         } else if i == s.sel {
             sel_top = lines.len();
@@ -481,8 +481,9 @@ fn draw_search(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(block, list);
 }
 
-/// Session title, and on the right its agents, folder, number of matches and last activity.
-fn group_head(h: &SearchHit, s: Option<&SessionRow>, n: usize, paths: &Paths, w: usize, now: i64) -> Line<'static> {
+/// Session title, and on the right its agents, folder, number of matches and last activity; on
+/// two lines when they do not fit one.
+fn group_head(h: &SearchHit, s: Option<&SessionRow>, n: usize, paths: &Paths, w: usize, now: i64) -> Vec<Line<'static>> {
     let mut right = Vec::new();
     if let Some(s) = s {
         right.extend(theme::agents(&s.chain));
@@ -492,8 +493,15 @@ fn group_head(h: &SearchHit, s: Option<&SessionRow>, n: usize, paths: &Paths, w:
     if let Some(t) = s.and_then(|s| s.last_activity_at) {
         right.push(Span::raw(format!(" · {}", theme::last_active(Some(t), now))));
     }
-    let title = truncate(&h.session_title, w.saturating_sub(width(&right) + 2).max(10));
-    spread(vec![Span::styled(title, bold())], right, w)
+    // Too narrow for both: the full title on its own line, the rest under it.
+    if h.session_title.chars().count() + 2 + width(&right) <= w {
+        return vec![spread(vec![Span::styled(h.session_title.clone(), bold())], right, w)];
+    }
+    let mut under = vec![Span::raw("  ")];
+    under.extend(right);
+    let mut v = wrap_line(&Line::from(Span::styled(h.session_title.clone(), bold())), w.max(1));
+    v.extend(wrap_line(&Line::from(under), w.max(1)));
+    v
 }
 
 /// Prompt, time, who wrote it, and the snippet with the matches highlighted.

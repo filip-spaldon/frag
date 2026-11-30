@@ -886,3 +886,15 @@ fn a_short_strip_lists_sessions_and_dialogs_keep_their_keys() {
     let out = render(&mut f.app, 40, 24);
     assert!(out.contains("catches up in a new") && out.contains("Claude session"), "{out}");
 }
+
+#[test]
+fn a_narrow_search_puts_the_session_title_on_its_own_line() {
+    let mut f = fx();
+    f.app.on_key(ch('/'));
+    type_str(&mut f.app, "docs");
+    let out = render(&mut f.app, 40, 20);
+    let lines: Vec<&str> = out.lines().collect();
+    let i = lines.iter().position(|l| l.contains("Write docs")).unwrap_or_else(|| panic!("{out}"));
+    assert!(!lines[i].contains("Codex") && lines[i + 1].contains("Claude, Codex"), "{out}");
+    assert!(!lines[i].contains('…'), "{out}");
+}

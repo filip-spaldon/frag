@@ -16,9 +16,18 @@ use ratatui::widgets::{Block, BorderType, Cell, Clear, Padding, Paragraph, Row, 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+/// Below this height the screen drops its spacing: no gap under the tabs, panes without a
+/// bottom border, no rule under column names, so a terminal docked as a strip still lists rows.
+const COMPACT_H: u16 = 16;
+
+fn compact(area: Rect) -> bool {
+    area.height < COMPACT_H
+}
+
 pub fn draw(f: &mut Frame, app: &mut App) {
+    let gap_h = u16::from(!compact(f.area()) || app.view == View::Hidden);
     let [top, gap, body, foot] =
-        Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
+        Layout::vertical([Constraint::Length(1), Constraint::Length(gap_h), Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
     if matches!(app.screen, Screen::Detail(_)) {
         draw_detail(f, top, body, app);
     } else {
@@ -276,7 +285,9 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let hidden = app.view == View::Hidden;
+    let tight = compact(f.area());
     let block = pane(if hidden { "Hidden sessions" } else { "Sessions" }, false);
+    let block = if tight { block.borders(ratatui::widgets::Borders::TOP) } else { block };
     let inner = block.inner(area);
     let w = inner.width as usize;
     // Columns after the title. The folder gets up to 26 columns of the rest, the title all the
@@ -331,7 +342,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     };
     let mut head = vec![title(SortCol::Session)];
     head.extend(cols.iter().map(|c| title(*c)));
-    let header = Row::new(head).style(bold()).bottom_margin(1);
+    let header = Row::new(head).style(bold()).bottom_margin(u16::from(!tight));
 
     let now = now_ms();
     let (paths, cfg) = (&app.ctx.paths, &app.ctx.cfg);
@@ -366,14 +377,20 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let table = Table::new(rows, widths.into_iter().map(|c| Constraint::Length(c as u16))).header(header).column_spacing(2);
     app.table.select(if app.sessions.is_empty() { None } else { Some(app.sel) });
     f.render_stateful_widget(table, inner, &mut app.table);
-    if inner.height > 1 {
+    if inner.height > 1 && !tight {
         f.render_widget(Paragraph::new(Span::styled("─".repeat(w), line())), Rect { y: inner.y + 1, height: 1, ..inner });
     }
 
     let n = app.sessions.len();
-    let visible = (inner.height as usize).saturating_sub(2);
+    let visible = (inner.height as usize).saturating_sub(if tight { 1 } else { 2 });
     let first = app.table.offset();
-    let block = if n > 0 && visible > 0 { block.title_bottom(edge(format!("{}–{} of {n}", first + 1, (first + visible).min(n)))) } else { block };
+    let range = format!("{}–{} of {n}", first + 1, (first + visible).min(n));
+    // Without a bottom border the range goes to the right of the top one.
+    let block = match (n > 0 && visible > 0, tight) {
+        (false, _) => block,
+        (true, false) => block.title_bottom(edge(range)),
+        (true, true) => block.title(edge(range).right_aligned()),
+    };
     f.render_widget(block, area);
     if n == 0 && inner.height > 0 {
         let y = inner.y + 3.min(inner.height - 1);
@@ -389,16 +406,19 @@ fn draw_search(f: &mut Frame, area: Rect, app: &mut App) {
     let now = now_ms();
     let view = app.view.title();
     let paths = app.ctx.paths.clone();
+    let tight = compact(f.area());
     let Some(s) = &mut app.search else { return };
-    let [input, list] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
+    let [input, list] = Layout::vertical([Constraint::Length(if tight { 1 } else { 3 }), Constraint::Min(1)]).areas(area);
 
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for h in &s.hits {
         *counts.entry(h.session_id.as_str()).or_default() += 1;
     }
     let block = pane(&format!("Search in {view}"), true);
-    let inner = block.inner(input);
-    f.render_widget(block, input);
+    let inner = if tight { input } else { block.inner(input) };
+    if !tight {
+        f.render_widget(block, input);
+    }
     let status = match (s.query.is_empty(), s.hits.len()) {
         (true, _) => "type to search".to_string(),
         (false, 0) => "no matches".to_string(),
@@ -409,14 +429,19 @@ fn draw_search(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(Paragraph::new(spread(query, vec![Span::raw(status)], inner.width as usize)), inner);
 
     let block = pane("Matches by session", false);
+    let block = if tight { block.borders(ratatui::widgets::Borders::TOP) } else { block };
     let inner = block.inner(list);
     let w = inner.width as usize;
-    let head = Line::from(format!("{:>8}  {:<12}  Match", "Prompt", "Time")).style(bold());
-    f.render_widget(Paragraph::new(head), Rect { height: 1.min(inner.height), ..inner });
-    if inner.height > 1 {
-        f.render_widget(Paragraph::new(Span::styled("─".repeat(w), line())), Rect { y: inner.y + 1, height: 1, ..inner });
+    // Short screens: the matches only, no column names.
+    let head_h = if tight { 0 } else { 2.min(inner.height) };
+    if !tight {
+        let head = Line::from(format!("{:>8}  {:<12}  Match", "Prompt", "Time")).style(bold());
+        f.render_widget(Paragraph::new(head), Rect { height: 1.min(inner.height), ..inner });
+        if inner.height > 1 {
+            f.render_widget(Paragraph::new(Span::styled("─".repeat(w), line())), Rect { y: inner.y + 1, height: 1, ..inner });
+        }
     }
-    let body = Rect { y: inner.y + 2.min(inner.height), height: inner.height.saturating_sub(2), ..inner };
+    let body = Rect { y: inner.y + head_h, height: inner.height.saturating_sub(head_h), ..inner };
 
     let mut lines = Vec::new();
     let (mut sel_top, mut sel_line) = (0, 0);
@@ -448,7 +473,11 @@ fn draw_search(f: &mut Frame, area: Rect, app: &mut App) {
         s.scroll = sel_line + 1 - h;
     }
     f.render_widget(Paragraph::new(lines).scroll((s.scroll as u16, 0)), body);
-    let block = if s.hits.is_empty() { block } else { block.title_bottom(edge(format!("match {} of {}", s.sel + 1, s.hits.len()))) };
+    let block = match (s.hits.is_empty(), tight) {
+        (true, _) => block,
+        (false, false) => block.title_bottom(edge(format!("match {} of {}", s.sel + 1, s.hits.len()))),
+        (false, true) => block.title(edge(format!("match {} of {}", s.sel + 1, s.hits.len())).right_aligned()),
+    };
     f.render_widget(block, list);
 }
 
@@ -516,10 +545,13 @@ fn draw_detail(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
 
     // Overview and segments give way to the conversation on short terminals.
     let seg_h = (d.segs.len().min(6) + 3 + usize::from(d.segs.len() > 6)) as u16;
-    let (show_over, show_segs) = (body.height >= 6 + seg_h + 6, body.height >= seg_h + 6);
+    // Narrow: one label and value per line instead of two side by side.
+    let one_col = body.width < 72;
+    let over_h: u16 = if one_col { 10 } else { 6 };
+    let (show_over, show_segs) = (body.height >= over_h + seg_h + 6, body.height >= seg_h + 6);
     let mut cons = Vec::new();
     if show_over {
-        cons.push(Constraint::Length(6));
+        cons.push(Constraint::Length(over_h));
     }
     if show_segs {
         cons.push(Constraint::Length(seg_h));
@@ -541,12 +573,27 @@ fn draw_detail(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
         let agents = theme::agents(&s.chain).into_iter().map(|sp| sp.patch_style(bold())).collect();
         let mut size = v(theme::tokens(total));
         size.push(Span::raw(format!("  (text {} · tool markers {})", k(dialog), k(markers))));
-        let lines = vec![
-            pair_line(("Agent", agents), ("Folder", v(home_rel(&paths, &s.cwd))), half),
-            pair_line(("Status", status), ("Last active", v(theme::last_active(s.last_activity_at.or(Some(s.updated_at)), now))), half),
-            pair_line(("Prompts", v(s.turns.to_string())), ("Started", v(theme::date_time(started))), half),
-            pair_line(("Dialog size", size), ("Tool I/O", v(theme::tokens(io))), half),
+        let pairs = [
+            (("Agent", agents), ("Folder", v(home_rel(&paths, &s.cwd)))),
+            (("Status", status), ("Last active", v(theme::last_active(s.last_activity_at.or(Some(s.updated_at)), now)))),
+            (("Prompts", v(s.turns.to_string())), ("Started", v(theme::date_time(started)))),
+            (("Dialog size", size), ("Tool I/O", v(theme::tokens(io)))),
         ];
+        let lines: Vec<Line> = if one_col {
+            let one = |(l, mut val): (&str, Vec<Span<'static>>)| {
+                let mut spans = vec![Span::raw(format!("{l:<14}"))];
+                spans.append(&mut val);
+                wrap_line(&Line::from(spans), inner.width as usize)
+            };
+            // The size note goes last; it is the first to be cut on a small pane.
+            let mut all: Vec<_> = pairs.into_iter().flat_map(|(a, b)| [a, b]).collect();
+            let size = all.iter().position(|(l, _)| *l == "Dialog size").unwrap_or(0);
+            let last = all.remove(size);
+            all.push(last);
+            all.into_iter().flat_map(one).collect()
+        } else {
+            pairs.into_iter().map(|(a, b)| pair_line(a, b, half)).collect()
+        };
         f.render_widget(Paragraph::new(lines), inner);
         next += 1;
     }
@@ -560,17 +607,20 @@ fn draw_detail(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
     let mut note = vec![Span::styled(format!("tool outputs {state} · "), theme::on_border())];
     // The key keeps its color; the rest must not take the border's.
     note.extend(hints(&[("o", act)]).into_iter().map(|s| if s.style.fg.is_none() { s.patch_style(theme::on_border()) } else { s }));
+    let tight = compact(f.area());
     let block = pane("Conversation", false).title(edge_spans(note));
+    let block = if tight { block.borders(ratatui::widgets::Borders::TOP) } else { block };
     let inner = block.inner(conv);
     d.view_h = inner.height as usize;
     d.ensure_lines(inner.width as usize);
     d.scroll = d.scroll.min(d.lines.len().saturating_sub(d.view_h));
     let w = inner.width as usize;
     let shown: Vec<Line> = d.lines.iter().skip(d.scroll).take(d.view_h).map(|l| dialog_line(l, w)).collect();
-    let block = if d.lines.len() > d.view_h {
-        block.title_bottom(edge(format!("{}%", d.scroll * 100 / (d.lines.len() - d.view_h))))
-    } else {
-        block
+    let block = match (d.lines.len() > d.view_h, tight) {
+        (false, _) => block,
+        (true, false) => block.title_bottom(edge(format!("{}%", d.scroll * 100 / (d.lines.len() - d.view_h)))),
+        // No bottom border: the position goes to the top one.
+        (true, true) => block.title(edge(format!("{}%", d.scroll * 100 / (d.lines.len() - d.view_h))).right_aligned()),
     };
     f.render_widget(block, conv);
     f.render_widget(Paragraph::new(shown), inner);
@@ -890,7 +940,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         }
         Dialog::Continue(c) => {
             let w = (92u16.min(area.width) as usize).saturating_sub(6);
-            let mut v = vec![Line::styled(format!("“{}” is in Claude and Codex. Continue in:", truncate(&c.title, 50)), bold()), Line::raw("")];
+            let mut v = vec![Line::styled(format!("“{}” is in Claude and Codex. Continue in:", c.title), bold()), Line::raw("")];
             for (i, o) in c.opts.iter().enumerate() {
                 let state = if !o.behind() {
                     "up to date · resumes its session".to_string()
@@ -902,18 +952,18 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                     };
                     format!("{missed} behind · catches up in a new {} session", o.agent.name())
                 };
-                let spans = vec![
-                    Span::styled(format!("{:<8}", o.agent.name()), theme::agent(o.agent).add_modifier(Modifier::BOLD)),
-                    Span::raw(format!("{:<18}", truncate(o.model.as_deref().unwrap_or("–"), 17))),
-                    Span::raw(truncate(&state, w.saturating_sub(2 + 8 + 18))),
-                ];
+                let mut spans = vec![Span::styled(format!("{:<8}", o.agent.name()), theme::agent(o.agent).add_modifier(Modifier::BOLD))];
+                // Narrow: no model column, the state follows the agent.
+                if w >= 60 {
+                    spans.push(Span::raw(format!("{:<18}", truncate(o.model.as_deref().unwrap_or("–"), 17))));
+                }
+                spans.push(Span::raw(state));
                 v.push(row_line(spans, i == c.sel, w));
+                // Narrow: the details start under the agent instead of under the state.
+                let ind = if w >= 60 { 28 } else { 4 };
                 match &o.plan {
-                    Some(Ok(p)) => v.push(Line::from(vec![Span::raw(format!("{:<28}", "")), Span::raw(truncate(&format!("gets {p}"), w.saturating_sub(28)))])),
-                    Some(Err(e)) => v.push(Line::from(vec![
-                        Span::raw(format!("{:<28}", "")),
-                        Span::styled(truncate(&format!("cannot catch up: {e}"), w.saturating_sub(28)), theme::err()),
-                    ])),
+                    Some(Ok(p)) => v.push(Line::from(vec![Span::raw(" ".repeat(ind)), Span::raw(format!("gets {p}"))])),
+                    Some(Err(e)) => v.push(Line::from(vec![Span::raw(" ".repeat(ind)), Span::styled(format!("cannot catch up: {e}"), theme::err())])),
                     None => {}
                 }
             }
@@ -972,9 +1022,62 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             ("Attach segment", false, v, 90, 19)
         }
     };
-    let r = centered(area, w, h);
+    let _ = h;
+    fit_dialog(f, area, title, danger, lines, w);
+}
+
+/// Renders a dialog that fits any terminal: long lines wrap (never cut), and when the dialog is
+/// taller than the screen its blank lines go first, then the top padding, then lines from the
+/// end of the body, so the last line (the keys) always shows.
+fn fit_dialog(f: &mut Frame, area: Rect, title: &str, danger: bool, lines: Vec<Line<'static>>, w: u16) {
+    let w = w.min(area.width);
+    let iw = (w as usize).saturating_sub(6).max(1);
+    let mut lines = lines;
+    // The keys line stays whole at the end (wrapped onto more rows when narrow).
+    let tail: Vec<Line<'static>> = lines.pop().map(|l| wrap_line(&l, iw)).unwrap_or_default();
+    let mut v: Vec<Line<'static>> = lines.iter().flat_map(|l| wrap_line(l, iw)).collect();
+    let mut pad = 1u16;
+    let room = |pad: u16| (area.height as usize).saturating_sub(2 + pad as usize + tail.len());
+    if v.len() > room(pad) {
+        v.retain(|l| width(&l.spans) > 0);
+    }
+    if v.len() > room(pad) {
+        pad = 0;
+    }
+    v.truncate(room(pad));
+    v.extend(tail);
+    let r = centered(area, w, v.len() as u16 + 2 + pad);
     f.render_widget(Clear, r);
-    f.render_widget(Paragraph::new(lines).block(frame(title, danger)).wrap(Wrap { trim: false }), r);
+    f.render_widget(Paragraph::new(v).block(frame(title, danger).padding(Padding::new(2, 2, pad, 0))), r);
+}
+
+/// Breaks a styled line into lines of at most `w` columns, at a space where one is near.
+pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
+    let cells: Vec<(char, Style)> = l.spans.iter().flat_map(|s| s.content.chars().map(move |c| (c, s.style))).collect();
+    if cells.len() <= w {
+        return vec![l.clone()];
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < cells.len() {
+        let mut end = (i + w).min(cells.len());
+        if end < cells.len() {
+            // Break after the last space of the row, unless that leaves it under half full.
+            if let Some(sp) = (i + w / 2..end).rev().find(|&j| cells[j].0 == ' ') {
+                end = sp + 1;
+            }
+        }
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for &(c, st) in &cells[i..end] {
+            match spans.last_mut() {
+                Some(s) if s.style == st => s.content.to_mut().push(c),
+                _ => spans.push(Span::styled(c.to_string(), st)),
+            }
+        }
+        out.push(Line::from(spans).style(l.style));
+        i = end;
+    }
+    out
 }
 
 /// `,`: tabs over the shared layer, the rows of the current one with who gets each, and a
@@ -1214,30 +1317,39 @@ fn bar_line(p: &ProgressForm, w: usize, now: Instant) -> Line<'static> {
 }
 
 fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
-    // Everything but the models takes 18 lines.
-    let rows = (area.height as usize).saturating_sub(18).clamp(1, t.pick.list.len().max(1));
-    let r = centered(area, 100, 18 + rows as u16);
+    let w = (100u16.min(area.width) as usize).saturating_sub(6);
+    let keys_lines = vec![Line::from(fit_hints(&[("tab", "Next field", 1), ("←→", "Change", 2), ("e", "Budget", 2), ("enter", "Transfer", 0), ("esc", "Cancel", 0)], w))];
+    let kh = 1;
+    // Short screens drop the blank lines and the top padding before the model list shrinks.
+    let roomy = area.height >= 18 + 3;
+    let (gap, pad) = (u16::from(roomy), u16::from(roomy));
+    // Frame, head, fields besides the models, gaps, keys.
+    let fixed = 2 + pad + 1 + gap + 4 + gap + gap + kh;
+    // A roomy screen keeps 6 lines for the preview.
+    let pv_room = if roomy { 6 } else { 0 };
+    let rows = (area.height.saturating_sub(fixed + pv_room) as usize).clamp(1, t.pick.list.len().max(1));
+    let r = centered(area, 100, fixed + rows as u16 + pv_room);
     f.render_widget(Clear, r);
-    let block = frame("Continue in another agent", false);
+    let block = frame("Continue in another agent", false).padding(Padding::new(2, 2, pad, 0));
     let inner = block.inner(r);
     f.render_widget(block, r);
-    let w = inner.width as usize;
     // The fields and the keys come first; the preview gets what is left, and none below 3 lines.
-    let fixed = 1 + 1 + (4 + rows as u16) + 1 + 1 + 1;
-    let pv = match inner.height.saturating_sub(fixed).min(6) {
+    let used = 1 + gap + (4 + rows as u16) + gap + gap + kh;
+    let pv = match inner.height.saturating_sub(used).min(6) {
         n if n < 3 => 0,
         n => n,
     };
     let [head, _, fields, _, preview, _, keys] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(gap),
         Constraint::Length(4 + rows as u16),
-        Constraint::Length(1),
+        Constraint::Length(gap),
         Constraint::Length(pv),
-        Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(gap),
+        Constraint::Length(kh),
     ])
     .areas(inner);
+    let narrow = w < 70;
 
     let now_in = vec![Span::raw("now in "), Span::styled(t.last_agent.name(), theme::agent(t.last_agent).add_modifier(Modifier::BOLD))];
     let title = vec![Span::styled(truncate(&t.title, w.saturating_sub(20)), bold())];
@@ -1250,7 +1362,9 @@ fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
         _ => format!("picks native: new {target} session with the conversation as history"),
     };
     let mut mode = field("Mode", t.mode.cur().to_string(), t.field == 3, false);
-    mode.spans.push(Span::raw(format!("   {note}")));
+    if !narrow {
+        mode.spans.push(Span::raw(format!("   {note}")));
+    }
     let (cap, mut tail) = match (t.editing.as_ref(), t.cap) {
         (Some(b), _) => (Span::styled(format!(" {b}▏ "), theme::selected()), Vec::new()),
         (None, Some(c)) => (Span::raw(format!(" {c} tokens ")), vec![Span::raw("override · ")]),
@@ -1258,7 +1372,9 @@ fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
     };
     tail.extend(if t.editing.is_some() { hints(&[("enter", "Apply"), ("esc", "Cancel")]) } else { hints(&[("e", "change")]) });
     let mut budget = vec![Span::raw(format!("  {:<10}", "Budget")), cap, Span::raw("  ")];
-    budget.extend(tail);
+    if !narrow || t.editing.is_some() {
+        budget.extend(tail);
+    }
     let mut lines = vec![field("Agent", target.to_string(), t.field == 0, false)];
     lines.extend(model_lines(&t.pick, t.target, t.field == 1, w, rows));
     lines.extend([effort_line(&t.pick, t.field == 2, w), mode, Line::from(budget)]);
@@ -1287,8 +1403,5 @@ fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
         Err(e) => vec![Line::styled(format!("preview failed: {e}"), theme::err())],
     };
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), pi);
-    f.render_widget(
-        Paragraph::new(hint_line(&[("tab", "Next field"), ("←→", "Change"), ("e", "Budget"), ("enter", "Transfer"), ("esc", "Cancel")])),
-        keys,
-    );
+    f.render_widget(Paragraph::new(keys_lines), keys);
 }

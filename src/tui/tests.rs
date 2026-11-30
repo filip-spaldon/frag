@@ -724,7 +724,7 @@ fn codex_models_come_newest_first_with_their_efforts() {
 #[test]
 fn every_column_shows_its_name_and_sort_arrow() {
     let mut f = fx();
-    let header = |app: &mut App, w: u16| render(app, w, 14).lines().nth(3).unwrap_or("").to_string();
+    let header = |app: &mut App, w: u16| render(app, w, 20).lines().nth(3).unwrap_or("").to_string();
     // Default: Last active, newest first.
     for w in [100u16, 140] {
         let h = header(&mut f.app, w);
@@ -845,4 +845,23 @@ fn settings_show_the_shared_layer_and_every_agents_mcp() {
     assert!(out.contains("shared · http://x/mcp"), "{out}");
     f.app.on_key(code(KeyCode::Esc));
     assert!(f.app.dialog.is_none());
+}
+
+#[test]
+fn a_short_strip_lists_sessions_and_dialogs_keep_their_keys() {
+    let mut f = fx();
+    // A terminal docked as a strip: tabs, column names, both sessions and the keys in 6 rows.
+    let out = render(&mut f.app, 160, 6);
+    assert!(out.contains("Session") && out.contains("Fix the pelican bug") && out.contains("Write docs"), "{out}");
+    assert!(out.contains("1–2 of 2") && out.contains("q Quit"), "{out}");
+    // The continue dialog wraps instead of cutting, and its keys stay on screen.
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    for (w, h) in [(160u16, 8u16), (40, 24), (40, 10)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("esc Cancel") || out.contains("esc"), "{w}x{h}:\n{out}");
+        assert!(!out.contains('…'), "{w}x{h}: nothing cut:\n{out}");
+    }
+    let out = render(&mut f.app, 40, 24);
+    assert!(out.contains("catches up in a new") && out.contains("Claude session"), "{out}");
 }

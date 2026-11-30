@@ -578,6 +578,14 @@ indexed before the picker decides who is behind, so prompts and replies written 
 count; on `enter` frag checks again and asks to choose anew when the session changed meanwhile.
 A prepared transfer is written only if no segment got new items since it was prepared.
 
+**Small terminals** (a terminal docked as a strip, e.g. in an IDE): below 16 rows the screen
+drops its spacing (no gap under the tabs, panes keep only their top border with the row range
+on it, no rule under the column names, no column names in search). Dialogs wrap long text
+instead of cutting it; when a dialog is taller than the screen, its blank lines go first, then
+its top padding, then lines from the end of its body, and the keys line always stays. Narrow
+screens: Continue drops the model column, the transfer dialog its mode note and budget hints
+(keys by priority), the detail Overview shows one label and value per line.
+
 **Search** (`/`): live full-text search over the newest 200 matches, in user messages and agent
 replies only (not tool calls, their outputs, reasoning or injected context). Matches are grouped by
 session: the most recently active session first, and inside a session the newest match first. A

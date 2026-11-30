@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   updated_at  INTEGER NOT NULL,
   trashed_at  INTEGER,
   hidden      TEXT,
-  keep        INTEGER NOT NULL DEFAULT 0
+  keep        INTEGER NOT NULL DEFAULT 0,
+  named       INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS segments (
   id               TEXT PRIMARY KEY,
@@ -130,7 +131,7 @@ END;
 "#;
 
 /// `PRAGMA user_version` of the current schema. 0 = a store created before versioning (v1).
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// v1 -> v2: session visibility (`hidden`, `keep`), segment `source`, and the fixed user/injected
 /// classification. Items of segments whose transcript still exists are dropped, so the next
@@ -209,6 +210,11 @@ fn upgrade(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
     }
     if now < 3 {
         migrate_v3(&tx, now >= 2)?;
+    }
+    if now < 4 {
+        // v4: `sessions.named`, a title the user gave in frag (`frag new --title`, the New
+        // dialog). Earlier sessions follow their segments' titles.
+        add_column(&tx, "sessions", "named", "INTEGER NOT NULL DEFAULT 0")?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -857,15 +863,23 @@ impl Store {
         Ok(id)
     }
 
-    /// Keeps the title of a single-segment external session in sync with its segment.
-    pub fn sync_external_title(&self, segment_id: &str) -> Result<()> {
+    /// A session takes the title of its most recently active titled segment (so a rename in the
+    /// agent shows in frag), unless the user named it in frag.
+    pub fn sync_title(&self, session_id: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE sessions SET title = (SELECT title FROM segments WHERE id=?1)
-             WHERE id = (SELECT session_id FROM segments WHERE id=?1) AND origin='external'
-               AND (SELECT title FROM segments WHERE id=?1) IS NOT NULL
-               AND (SELECT COUNT(*) FROM segments g WHERE g.session_id = sessions.id) = 1",
-            [segment_id],
+            "UPDATE sessions SET title = t.title
+             FROM (SELECT title FROM segments
+                   WHERE session_id=?1 AND title IS NOT NULL AND trim(title) != ''
+                   ORDER BY COALESCE(last_activity_at, started_at, 0) DESC, position DESC LIMIT 1) t
+             WHERE sessions.id=?1 AND sessions.named = 0 AND sessions.title != t.title",
+            [session_id],
         )?;
+        Ok(())
+    }
+
+    /// Marks a session title as given by the user in frag: segments no longer change it.
+    pub fn set_named(&self, session_id: &str) -> Result<()> {
+        self.conn.execute("UPDATE sessions SET named=1 WHERE id=?1", [session_id])?;
         Ok(())
     }
 
@@ -1007,13 +1021,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_title(&self, session_id: &str, title: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE sessions SET title=?2, origin=CASE WHEN origin='external' THEN 'external' ELSE origin END WHERE id=?1",
-            params![session_id, title],
-        )?;
-        Ok(())
-    }
 
     /// `active` | `archived` | `trashed`
     pub fn set_status(&self, session_id: &str, status: &str) -> Result<()> {
@@ -1431,13 +1438,36 @@ mod tests {
             st.insert_items(&a, &[at("3", ItemKind::Assistant, "late", false, 200)]).unwrap();
             let sid = st.ensure_session_for_segment(&a).unwrap();
             st.attach_segment(&t, &sid).unwrap();
-            st.conn.execute_batch("ALTER TABLE segments DROP COLUMN covers; PRAGMA user_version=2;").unwrap();
+            st.conn.execute_batch("ALTER TABLE segments DROP COLUMN covers; ALTER TABLE sessions DROP COLUMN named; PRAGMA user_version=2;").unwrap();
         }
         let st = Store::open(&db).unwrap();
         let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
         assert_eq!(st.segment(&t).unwrap().unwrap().covers, Some(HashMap::from([(a.clone(), 1)])), "what a wrote up to the transfer");
         assert_eq!(st.segment(&a).unwrap().unwrap().covers, None, "an agent's own segment holds only itself");
+    }
+
+    #[test]
+    fn session_title_follows_the_latest_segment_unless_named() {
+        let st = Store::open_in_memory().unwrap();
+        let named = |title: &str| SegmentMeta { title: Some(title.into()), last_activity_at: Some(1), ..Default::default() };
+        let m = named("/effort");
+        let a = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &m }).unwrap();
+        let sid = st.create_session("new session", "/w", "frag").unwrap();
+        st.attach_segment(&a, &sid).unwrap();
+        st.sync_title(&sid).unwrap();
+        assert_eq!(st.session(&sid).unwrap().title, "/effort");
+        // Renamed in the agent.
+        let m = named("update-agents-language-rule");
+        st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &m }).unwrap();
+        st.sync_title(&sid).unwrap();
+        assert_eq!(st.session(&sid).unwrap().title, "update-agents-language-rule");
+        // A title given in frag stays.
+        st.set_named(&sid).unwrap();
+        let m = named("other");
+        st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &m }).unwrap();
+        st.sync_title(&sid).unwrap();
+        assert_eq!(st.session(&sid).unwrap().title, "update-agents-language-rule");
     }
 
     #[test]
@@ -1467,7 +1497,7 @@ mod tests {
             // Back to the v1 layout.
             st.conn
                 .execute_batch(
-                    "ALTER TABLE sessions DROP COLUMN hidden; ALTER TABLE sessions DROP COLUMN keep;
+                    "ALTER TABLE sessions DROP COLUMN hidden; ALTER TABLE sessions DROP COLUMN keep; ALTER TABLE sessions DROP COLUMN named;
                      ALTER TABLE segments DROP COLUMN source; ALTER TABLE segments DROP COLUMN covers;
                      PRAGMA user_version=0;",
                 )

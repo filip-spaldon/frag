@@ -397,7 +397,7 @@ as characters (`items.chars` for dialog text or marker, `items.io_chars` for too
 and converted to tokens with the target agent's `chars_per_token` at transfer time; `segments`
 caches `title`, `git_branch`, `dialog_chars`, `marker_chars`, `io_chars`, `items_count`, `turns`;
 `segments.import_bytes` (not lines) is the transferred prefix; `sessions.origin` is
-`frag | external`; `summaries.upto_item` holds a fingerprint (FNV-1a) of the summarized dialog,
+`frag | external`; `sessions.named` (v4) marks a title the user gave in frag, otherwise a session takes the title of its most recently active titled segment (a rename in the agent shows); `summaries.upto_item` holds a fingerprint (FNV-1a) of the summarized dialog,
 so turns that later fall into that part never reuse a summary; `segments.covers` (JSON
 `{segment id: last ord}`) is what a frag transfer gave the segment.
 

@@ -112,7 +112,9 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     store.apply_outputs(&seg_id, &parsed.outputs)?;
     store.refresh_segment_stats(&seg_id)?;
     let session_id = store.ensure_session_for_segment(&seg_id)?;
-    store.sync_external_title(&seg_id)?;
+    if let Some(sid) = store.segment(&seg_id)?.and_then(|g| g.session_id) {
+        store.sync_title(&sid)?;
+    }
     store.refresh_hidden(&session_id)?;
     store.put_ingest_state(&state_for(parsed.new_offset as i64))?;
     Ok(FileReport { changed: true, items_inserted: inserted, unknown_records: parsed.unknown_records })

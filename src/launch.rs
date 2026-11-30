@@ -96,12 +96,7 @@ fn ingest_and_attach(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, native: &(S
     {
         ctx.store.set_covers(&seg_id, c)?;
     }
-    let s = ctx.store.session(&spec.session_id)?;
-    if s.origin == "frag" && s.title == PLACEHOLDER_TITLE {
-        if let Some(t) = seg.title.as_deref().filter(|t| !t.trim().is_empty()) {
-            ctx.store.set_title(&spec.session_id, t)?;
-        }
-    }
+    ctx.store.sync_title(&spec.session_id)?;
     ctx.store.touch_session(&spec.session_id)?;
     Ok(seg_id)
 }

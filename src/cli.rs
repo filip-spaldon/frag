@@ -302,6 +302,9 @@ pub fn new_spec(
 ) -> Result<(String, LaunchSpec)> {
     let acfg = ctx.cfg.agent(kind);
     let sid = ctx.store.create_session(title.unwrap_or(PLACEHOLDER_TITLE), &cwd.to_string_lossy(), "frag")?;
+    if title.is_some_and(|t| !t.trim().is_empty()) {
+        ctx.store.set_named(&sid)?;
+    }
     let spec = LaunchSpec {
         session_id: sid.clone(),
         agent: kind,

@@ -238,7 +238,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         }
     } else if app.search.is_some() {
         let mut v = vec![Span::raw("type to search   ")];
-        v.extend(fit_hints(&[("↑↓", "Move", 1), ("enter", "Open at this prompt", 0), ("esc", "Close", 0)], w.saturating_sub(17)));
+        v.extend(fit_hints(&[("↑↓", "Move", 1), ("enter", "Continue", 0), ("tab", "Details at this prompt", 0), ("esc", "Close", 0)], w.saturating_sub(17)));
         Line::from(v)
     } else if matches!(app.screen, Screen::Detail(_)) {
         Line::from(fit_hints(
@@ -891,7 +891,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("enter", "Continue (asks which agent when it is in both)"),
                 ("t", "Continue in another agent"),
                 ("n", "New session"),
-                ("/", "Search all sessions, live"),
+                ("/", "Search, live: enter continues, tab shows details"),
                 ("f", "Filter: all / Claude / Codex / this folder"),
                 ("s  S", "Sort by the next column / reverse the order"),
                 (",", "Settings: instructions, skills, subagents, memory, MCP"),

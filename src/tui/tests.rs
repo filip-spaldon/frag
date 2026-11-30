@@ -290,10 +290,27 @@ fn search_opens_detail_at_turn() {
     assert!(out.contains("/ docs"), "{out}");
     let s = f.app.search.as_ref().unwrap();
     assert!(!s.hits.is_empty());
+    // enter continues the match's session: it is in both agents, so frag asks where; esc goes
+    // back to the search.
     f.app.on_key(code(KeyCode::Enter));
+    let Some(Dialog::Continue(c)) = &f.app.dialog else { panic!("continue dialog") };
+    assert_eq!(c.sid, f.mixed_sid);
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.dialog.is_none() && f.app.search.is_some());
+    // tab opens the details at that prompt.
+    f.app.on_key(code(KeyCode::Tab));
     assert!(f.app.search.is_none());
     let Screen::Detail(d) = &f.app.screen else { panic!("detail expected") };
     assert_eq!(d.session.id, f.mixed_sid);
+}
+
+#[test]
+fn enter_on_a_match_of_a_single_agent_session_resumes_it() {
+    let mut f = fx();
+    f.app.on_key(ch('/'));
+    type_str(&mut f.app, "pelican");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(&f.app.pending, Some(Pending::Resume { sid }) if *sid == f.claude_sid));
 }
 
 #[test]
@@ -342,7 +359,7 @@ fn search_hit_in_second_segment_uses_session_turn() {
     let mut f = fx();
     f.app.on_key(ch('/'));
     type_str(&mut f.app, "continue");
-    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(code(KeyCode::Tab));
     let Screen::Detail(d) = &mut f.app.screen else { panic!() };
     d.ensure_lines(80);
     // The Codex segment follows the one-turn Claude segment: the hit is session turn 2, and the
@@ -578,7 +595,7 @@ fn help_and_quit() {
     let mut f = fx();
     f.app.on_key(ch('?'));
     let out = render(&mut f.app, 100, 24);
-    assert!(out.contains("Keys") && out.contains("Search all sessions, live"), "{out}");
+    assert!(out.contains("Keys") && out.contains("enter continues, tab shows details"), "{out}");
     f.app.on_key(code(KeyCode::Esc));
     assert!(f.app.dialog.is_none() && !f.app.quit);
     f.app.on_key(ch('q'));

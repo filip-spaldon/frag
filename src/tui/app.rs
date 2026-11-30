@@ -1202,7 +1202,12 @@ impl App {
     }
 
     fn act_resume(&mut self) {
-        let Some(s) = self.selected() else { return };
+        let Some(s) = self.selected().cloned() else { return };
+        self.resume_session(&s);
+    }
+
+    /// `enter` on a session (the list, or a search match): resume it, or ask where to continue.
+    fn resume_session(&mut self, s: &SessionRow) {
         if s.status == "trashed" {
             return self.error("session is in the trash; press r to restore it first");
         }
@@ -1421,7 +1426,15 @@ impl App {
                 s.query.push(c);
                 self.run_search();
             }
+            // Continue the match's session; the search stays behind a dialog that is cancelled.
             KeyCode::Enter => {
+                let Some(h) = s.hits.get(s.sel).cloned() else { return };
+                match self.ctx.store.session(&h.session_id) {
+                    Ok(row) => self.resume_session(&row),
+                    Err(e) => self.error(format!("{e:#}")),
+                }
+            }
+            KeyCode::Tab => {
                 let Some(h) = s.hits.get(s.sel).cloned() else { return };
                 self.search = None;
                 // `Store::search` already returns session-global turns.

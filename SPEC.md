@@ -591,8 +591,7 @@ replies only (not tool calls, their outputs, reasoning or injected context). Mat
 session: the most recently active session first, and inside a session the newest match first. A
 group header shows the title, the agents, the folder, the number of matches and the last
 activity; a match shows the prompt number, the time, who wrote it (You, Claude,
-Codex, `▸ tool`) and the snippet with the match highlighted. `enter` opens the detail at that
-prompt.
+Codex, `▸ tool`) and the snippet with the match highlighted. `enter` continues the match's session (asking which agent when it is in both; `esc` returns to the search), `tab` opens its detail at that prompt.
 
 **Detail**: Overview (agents, folder, status, last active, prompts, start, dialog size, tool I/O),
 Segments (agent, model, effort, prompts, started as a native session or a transfer from another

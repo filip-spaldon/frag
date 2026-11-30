@@ -983,6 +983,8 @@ pub struct App {
     pub table: TableState,
     pub screen: Screen,
     pub search: Option<Search>,
+    /// The search a detail was opened from (`tab` on a match); `esc` goes back to it.
+    pub search_back: Option<Search>,
     pub dialog: Option<Dialog>,
     pub msg: Option<Msg>,
     /// Shown instead of the message while a blocking step runs.
@@ -1010,6 +1012,7 @@ impl App {
             sel: 0,
             table: TableState::default(),
             screen: Screen::List,
+            search_back: None,
             search: None,
             dialog: None,
             msg: None,
@@ -1336,7 +1339,10 @@ impl App {
         let Screen::Detail(d) = &mut self.screen else { return };
         let page = d.view_h.saturating_sub(1).max(1) as isize;
         match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::List,
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.screen = Screen::List;
+                self.search = self.search_back.take();
+            }
             KeyCode::Down | KeyCode::Char('j') => d.scroll_by(1),
             KeyCode::Up | KeyCode::Char('k') => d.scroll_by(-1),
             KeyCode::PageDown | KeyCode::Char(' ') => d.scroll_by(page),
@@ -1436,7 +1442,7 @@ impl App {
             }
             KeyCode::Tab => {
                 let Some(h) = s.hits.get(s.sel).cloned() else { return };
-                self.search = None;
+                self.search_back = self.search.take();
                 // `Store::search` already returns session-global turns.
                 self.open_detail(&h.session_id, Some(h.turn));
             }

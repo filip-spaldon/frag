@@ -302,6 +302,10 @@ fn search_opens_detail_at_turn() {
     assert!(f.app.search.is_none());
     let Screen::Detail(d) = &f.app.screen else { panic!("detail expected") };
     assert_eq!(d.session.id, f.mixed_sid);
+    // esc goes back to the search, query and selection kept.
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(matches!(f.app.screen, Screen::List));
+    assert_eq!(f.app.search.as_ref().map(|s| s.query.as_str()), Some("docs"));
 }
 
 #[test]

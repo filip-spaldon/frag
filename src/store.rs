@@ -11,6 +11,15 @@ use std::path::Path;
 /// (segment id, segment-local turn) -> (session-global turn, block order): `Store::turn_numbers`.
 pub type TurnNumbers = HashMap<(String, i64), (i64, usize)>;
 
+/// Every session not named in frag takes the title of its most recently active titled segment.
+const SYNC_ALL_TITLES: &str = "UPDATE sessions SET title = (SELECT g.title FROM segments g
+     WHERE g.session_id = sessions.id AND g.title IS NOT NULL AND trim(g.title) != ''
+       AND g.title NOT LIKE 'This is a continuation of frag session%'
+     ORDER BY COALESCE(g.last_activity_at, g.started_at, 0) DESC, g.position DESC LIMIT 1)
+   WHERE named = 0 AND EXISTS (SELECT 1 FROM segments g WHERE g.session_id = sessions.id
+     AND g.title IS NOT NULL AND trim(g.title) != ''
+       AND g.title NOT LIKE 'This is a continuation of frag session%');";
+
 /// A prompt or reply, for deciding which segment holds what (`standing`).
 #[derive(Clone, Debug)]
 pub struct DialogMark {
@@ -215,6 +224,7 @@ fn upgrade(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
         // v4: `sessions.named`, a title the user gave in frag (`frag new --title`, the New
         // dialog). Earlier sessions follow their segments' titles.
         add_column(&tx, "sessions", "named", "INTEGER NOT NULL DEFAULT 0")?;
+        tx.execute_batch(SYNC_ALL_TITLES)?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -870,6 +880,8 @@ impl Store {
             "UPDATE sessions SET title = t.title
              FROM (SELECT title FROM segments
                    WHERE session_id=?1 AND title IS NOT NULL AND trim(title) != ''
+                     -- A seeded transfer's first prompt is no title.
+                     AND title NOT LIKE 'This is a continuation of frag session%'
                    ORDER BY COALESCE(last_activity_at, started_at, 0) DESC, position DESC LIMIT 1) t
              WHERE sessions.id=?1 AND sessions.named = 0 AND sessions.title != t.title",
             [session_id],

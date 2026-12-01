@@ -178,3 +178,6 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   Claude renames and titles set in frag keep their existing behavior. Verified the folder of
   session 55911d822ad0 on an isolated copy of the real index. Store upgrade v5 re-reads
   Claude metadata while preserving indexed items and transfer offsets. 134 tests.
+- 2026-12-01 The TUI session list uses colored `CL`, `CX` and `AG` agent codes. All
+  three fit in eight columns, including when sorting by Agent. Search and detail keep the
+  full names. 135 tests.

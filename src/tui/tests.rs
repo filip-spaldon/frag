@@ -99,7 +99,7 @@ fn list_renders_columns() {
     let out = render(&mut f.app, 120, 14);
     assert!(out.contains("Session") && out.contains("Dialog size") && out.contains("Last active"), "{out}");
     assert!(out.contains("Fix the pelican bug") && out.contains("Write docs"), "{out}");
-    assert!(out.contains("Claude, Codex"), "agents of a session: {out}");
+    assert!(out.contains("CL CX"), "agents of a session: {out}");
     assert!(out.contains("tok") && out.contains("/work/beta"), "{out}");
     assert!(out.contains("Active 2") && out.contains("Archived 0") && out.contains("Trash 0"), "tab counts: {out}");
 }
@@ -740,6 +740,22 @@ fn codex_models_come_newest_first_with_their_efforts() {
     f.app.on_key(code(KeyCode::Right)); // back to gpt-6.1-sol, which has no ultra
     let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
     assert_eq!((n.pick.model(), n.pick.effort()), ("gpt-6.1-sol", "medium"));
+}
+
+#[test]
+fn session_list_fits_all_agent_codes() {
+    let mut f = fx();
+    let st = &f.app.ctx.store;
+    for (agent, id) in [(AgentKind::Agy, "ag"), (AgentKind::Claude, "cl")] {
+        let segment = seg(st, agent, id, id, "/work/beta", "Write docs", vec![]);
+        st.attach_segment(&segment, &f.mixed_sid).unwrap();
+    }
+    f.app.refresh();
+    f.app.sort = Sort { col: SortCol::Agent, desc: false };
+    for width in [60, 120] {
+        let out = render(&mut f.app, width, 16);
+        assert!(out.contains("Agent ▲") && out.contains("CL CX AG"), "{out}");
+    }
 }
 
 #[test]

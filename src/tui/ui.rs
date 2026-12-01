@@ -297,10 +297,8 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
         .into_iter()
         .filter(|c| *c != SortCol::Hidden || hidden)
         .collect();
-    // The agent column fits the longest agent list shown ("Claude, Codex, Agy" is 18).
-    let agent_w = app.sessions.iter()
-        .map(|s| theme::agents(&s.chain).iter().map(|sp| sp.content.chars().count()).sum::<usize>())
-        .max().unwrap_or(0).max(13);
+    // Two letters per agent, one space between them, and room for "Agent ▲".
+    let agent_w = (3 * AgentKind::ALL.len() - 1).max(7);
     let fixed = |c: SortCol| match c {
         SortCol::Hidden => 16,
         SortCol::Agent => agent_w,
@@ -367,7 +365,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
                         let reason = theme::hidden_label(s.hidden.as_deref().unwrap_or("")).to_string();
                         Cell::from(Span::styled(reason, theme::warn()))
                     }
-                    SortCol::Agent => Cell::from(Line::from(theme::agents(&s.chain))),
+                    SortCol::Agent => Cell::from(Line::from(theme::agent_codes(&s.chain))),
                     SortCol::Folder => Cell::from(truncate_left(&home_rel(paths, &s.cwd), folder_w)),
                     SortCol::Prompts => Cell::from(Line::from(s.turns.to_string()).right_aligned()),
                     SortCol::Size => Cell::from(Line::from(theme::tokens(cli::size_tokens(cfg, s))).right_aligned()),

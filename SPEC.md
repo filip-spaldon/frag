@@ -580,7 +580,7 @@ set them to the background color); palette 8 and 15 only appear together (the se
 
 **Session list** (start screen). Tabs with counts under the current filter: Active / Archived /
 Hidden / Trash (`A`/`tab` cycles). Columns: Session (title), Agent (the agents the session lives
-in, each once: `Claude`, `Codex`, `Claude, Codex`), Folder (shortened from the left), Prompts,
+in, each once: `CL` for Claude, `CX` for Codex, `AG` for Agy), Folder (shortened from the left), Prompts,
 Dialog size (estimated tokens of the dialog and tool markers), Last active (`just now`,
 `5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). `s` sorts by the next column
 (text A to Z; prompts, size and time the largest or newest first), `S` reverses; the sorted

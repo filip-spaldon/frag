@@ -67,6 +67,7 @@ pub fn agent(a: AgentKind) -> Style {
     fg(match a {
         AgentKind::Claude => Color::LightYellow,
         AgentKind::Codex => Color::LightCyan,
+        AgentKind::Agy => Color::LightMagenta,
     })
 }
 /// The active tab: accent background, text in the terminal's background color.

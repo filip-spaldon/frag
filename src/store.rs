@@ -648,7 +648,52 @@ impl Store {
     /// Appends parsed items to a segment, assigning `ord` and segment-local `turn`.
     /// Items already present (same `source_ref`) are skipped. Returns the number inserted.
     pub fn insert_items(&self, segment_id: &str, items: &[ParsedItem]) -> Result<usize> {
+        self.write_items(segment_id, items, false)
+    }
+
+    /// SQLite conversations expose a snapshot. A rewind can replace or remove their tail.
+    pub fn sync_chat_snapshot(&self, segment_id: &str, items: &[ParsedItem]) -> Result<usize> {
+        self.write_items(segment_id, items, true)
+    }
+
+    fn write_items(&self, segment_id: &str, items: &[ParsedItem], snapshot: bool) -> Result<usize> {
         let tx = self.conn.unchecked_transaction()?;
+        if snapshot {
+            let (mut kept, mut truncate) = (0, None);
+            {
+                let mut stmt = tx.prepare_cached("SELECT id, ord, source_ref, kind, text, ts FROM items WHERE segment_id=?1 ORDER BY ord")?;
+                let mut current = stmt.query([segment_id])?;
+                let mut incoming = items.iter();
+                while let Some(row) = current.next()? {
+                    if incoming.next().is_some_and(|item| {
+                        row.get_ref(2).ok().and_then(|v| v.as_str().ok()) == Some(item.source_ref.as_str())
+                            && row.get_ref(3).ok().and_then(|v| v.as_str().ok()) == Some(item.kind.as_str())
+                            && row.get_ref(4).ok().and_then(|v| v.as_str_or_null().ok()).flatten() == item.text.as_deref()
+                            && row.get::<_, Option<i64>>(5).ok() == Some(item.ts)
+                    }) {
+                        kept = row.get(0)?;
+                    } else {
+                        truncate = Some(row.get::<_, i64>(1)?);
+                        break;
+                    }
+                }
+            }
+            if let Some(ord) = truncate {
+                tx.execute("DELETE FROM items WHERE segment_id=?1 AND ord>=?2", params![segment_id, ord])?;
+                // Old transfers covered only the unchanged prefix after the rewind.
+                let mut stmt = tx.prepare_cached("SELECT id, covers FROM segments WHERE covers IS NOT NULL AND
+                    session_id=(SELECT session_id FROM segments WHERE id=?1)")?;
+                let covered = stmt.query_map([segment_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (id, value) in covered {
+                    let mut covers: HashMap<String, i64> = serde_json::from_str(&value)?;
+                    if let Some(mark) = covers.get_mut(segment_id).filter(|mark| **mark > kept) {
+                        *mark = kept;
+                        tx.execute("UPDATE segments SET covers=?2 WHERE id=?1", params![id, serde_json::to_string(&covers)?])?;
+                    }
+                }
+            }
+        }
         let (mut ord, mut turn): (i64, i64) = tx.query_row(
             "SELECT COALESCE(MAX(ord), -1) + 1, COALESCE(MAX(turn), 0) FROM items WHERE segment_id=?1",
             [segment_id],
@@ -1382,6 +1427,27 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].turn, 1);
         assert_eq!(st.resolve_session(&sid[..6]).unwrap(), sid);
+    }
+
+    #[test]
+    fn agy_rewind_replaces_the_tail_and_invalidates_coverage() {
+        let st = Store::open_in_memory().unwrap();
+        let meta = SegmentMeta::default();
+        let a = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Agy, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &meta }).unwrap();
+        let b = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Codex, native_id: "b", transcript_path: "/b", cwd: "/w", meta: &meta }).unwrap();
+        let first = item("0", ItemKind::User, "original prompt", true);
+        let dropped = item("1", ItemKind::Assistant, "abandoned reply", false);
+        st.sync_chat_snapshot(&a, &[first.clone(), dropped]).unwrap();
+        let sid = st.ensure_session_for_segment(&a).unwrap();
+        st.attach_segment(&b, &sid).unwrap();
+        st.set_covers(&b, &st.segment_marks(&sid).unwrap()).unwrap();
+
+        let next = item("1", ItemKind::Assistant, "replacement reply", false);
+        assert_eq!(st.sync_chat_snapshot(&a, &[first, next]).unwrap(), 1);
+        assert!(st.search("abandoned", None, 10, true).unwrap().is_empty());
+        let reply = st.session_items(&sid, false).unwrap().into_iter().find(|row| row.kind == ItemKind::Assistant).unwrap();
+        assert_eq!(reply.text.as_deref(), Some("replacement reply"));
+        assert!(st.segment(&b).unwrap().unwrap().covers.unwrap()[&a] < reply.id);
     }
 
     #[test]

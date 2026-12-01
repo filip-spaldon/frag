@@ -74,7 +74,8 @@ pub fn cmd(agents: Option<String>, copy: Option<String>, yes: bool) -> Result<()
     let agents = match agents {
         Some(a) => a.split(',').map(|x| AgentKind::parse(x.trim()).with_context(|| format!("unknown agent '{x}'"))).collect::<Result<Vec<_>>>()?,
         None if interactive => ask_agents()?,
-        None => AGENTS.to_vec(),
+        None if ctx.cfg.frag.configured => AGENTS.into_iter().filter(|&a| ctx.cfg.agent_enabled(a)).collect(),
+        None => AGENTS.into_iter().filter(|&a| a != AgentKind::Agy || agy_available(&ctx.cfg)).collect(),
     };
     let items = match copy.as_deref() {
         Some("all") => Item::ALL.to_vec(),
@@ -91,7 +92,7 @@ pub fn cmd(agents: Option<String>, copy: Option<String>, yes: bool) -> Result<()
             }
         }
     } else {
-        println!("Log in once per agent: frag login claude / frag login codex");
+        println!("Log in once per agent with frag login");
     }
     Ok(())
 }
@@ -114,11 +115,16 @@ fn ask(q: &str, default: bool) -> Result<bool> {
     })
 }
 
+fn agy_available(cfg: &crate::config::Config) -> bool {
+    Command::new(&cfg.agent(AgentKind::Agy).binary).arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
 fn ask_agents() -> Result<Vec<AgentKind>> {
     println!("Which agents should frag run?");
+    let cfg = crate::config::Config::load(&Paths::from_env()?)?;
     let mut out = Vec::new();
     for a in AGENTS {
-        if ask(&format!("  {}", a.name()), true)? {
+        if ask(&format!("  {}", a.name()), a != AgentKind::Agy || cfg.agent_enabled(a) || agy_available(&cfg))? {
             out.push(a);
         }
     }
@@ -144,12 +150,14 @@ pub fn login_status(paths: &Paths, agent: AgentKind) -> Option<bool> {
     let (bin, args, var, home): (&str, &[&str], &str, PathBuf) = match agent {
         AgentKind::Claude => ("claude", &["auth", "status"], "CLAUDE_CONFIG_DIR", paths.claude_root()),
         AgentKind::Codex => ("codex", &["login", "status"], "CODEX_HOME", paths.codex_root()),
+        AgentKind::Agy => return None,
     };
     let o = Command::new(bin).args(args).env(var, home).output().ok()?;
     let text = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
     match agent {
         AgentKind::Claude => serde_json::from_str::<Value>(&text).ok()?.get("loggedIn").and_then(Value::as_bool),
         AgentKind::Codex => Some(o.status.success() && !text.to_lowercase().contains("not logged in")),
+        AgentKind::Agy => None,
     }
 }
 
@@ -170,7 +178,7 @@ pub fn login_menu() -> Result<()> {
         println!("  {}) {:<12} {state}", i + 1, a.name());
     }
     if !std::io::stdin().is_terminal() {
-        bail!("choose in a terminal, or: frag login claude|codex");
+        bail!("choose in a terminal, or: frag login <agent>");
     }
     print!("Which one? [1-{}, a = all, q = quit] ", agents.len());
     std::io::stdout().flush()?;
@@ -205,21 +213,45 @@ pub fn run_agent(agent: AgentKind, args: Vec<String>) -> Result<()> {
     if !crate::render::render_if_stale(&ctx.paths, &ctx.cfg)? {
         env::sync(&ctx.paths, &ctx.cfg)?;
     }
-    let (var, home) = match agent {
-        AgentKind::Claude => ("CLAUDE_CONFIG_DIR", ctx.paths.claude_root()),
-        AgentKind::Codex => ("CODEX_HOME", ctx.paths.codex_root()),
-    };
     let bin = &ctx.cfg.agent(agent).binary;
-    let st = Command::new(bin).args(&args).env(var, home).status().with_context(|| format!("starting {bin}"))?;
+    let mut cmd = match agent {
+        AgentKind::Claude => {
+            let mut cmd = Command::new(bin);
+            cmd.env("CLAUDE_CONFIG_DIR", ctx.paths.claude_root());
+            cmd
+        }
+        AgentKind::Codex => {
+            let mut cmd = Command::new(bin);
+            cmd.env("CODEX_HOME", ctx.paths.codex_root());
+            cmd
+        }
+        AgentKind::Agy => adapters::agy::command(bin, &ctx.paths.agy_home()),
+    };
+    let st = cmd.args(&args).env_remove("FRAG_SESSION_ID").status().with_context(|| format!("starting {bin}"))?;
     std::process::exit(st.code().unwrap_or(1));
 }
 
 /// Logs in to frag's home of an agent (its own login: the user's stays as it is).
 pub fn login(paths: &Paths, agent: AgentKind) -> Result<()> {
     paths.ensure()?;
+    if agent == AgentKind::Agy {
+        let cfg = crate::config::Config::load(paths)?;
+        if !cfg.agent_enabled(agent) {
+            bail!("Agy is not set up in frag (frag setup)");
+        }
+        fs::create_dir_all(paths.agy_root())?;
+        let bin = &cfg.agent(agent).binary;
+        let status = adapters::agy::command(bin, &paths.agy_home())
+            .args(["acp", "--login"]).status().with_context(|| format!("starting {bin}"))?;
+        if !status.success() {
+            bail!("Agy login failed");
+        }
+        return Ok(());
+    }
     let (bin, args, var, home): (&str, &[&str], &str, PathBuf) = match agent {
         AgentKind::Claude => ("claude", &["auth", "login"], "CLAUDE_CONFIG_DIR", paths.claude_root()),
         AgentKind::Codex => ("codex", &["login"], "CODEX_HOME", paths.codex_root()),
+        AgentKind::Agy => unreachable!(),
     };
     let st = Command::new(bin).args(args).env(var, &home).status().with_context(|| format!("starting {bin}"))?;
     if !st.success() {
@@ -262,7 +294,17 @@ fn write_agents(paths: &Paths, agents: &[AgentKind]) -> Result<()> {
     let t = doc.entry("frag").or_insert(toml_edit::table());
     let t = t.as_table_like_mut().with_context(|| format!("{}: `frag` is not a table", f.display()))?;
     t.insert("agents", toml_edit::value(list));
-    fs::write(&f, doc.to_string())?;
+    let text = doc.to_string();
+    if fs::read_to_string(&f).is_ok_and(|current| current == text) {
+        return Ok(());
+    }
+    if f.exists() {
+        let backup = f.with_extension(format!("toml.bak.{}", chrono::Utc::now().timestamp()));
+        if !backup.exists() {
+            fs::copy(&f, backup)?;
+        }
+    }
+    fs::write(&f, text)?;
     Ok(())
 }
 
@@ -271,7 +313,11 @@ fn copy_instructions(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<S
     if dst.exists() {
         return Ok("kept the shared AGENTS.md".into());
     }
-    let from = [(AgentKind::Claude, paths.original_claude_root().join("CLAUDE.md")), (AgentKind::Codex, paths.original_codex_root().join("AGENTS.md"))]
+    let from = [(AgentKind::Claude, paths.original_claude_root().join("CLAUDE.md")), (AgentKind::Codex, paths.original_codex_root().join("AGENTS.md")),
+        (AgentKind::Agy, paths.original_agy_root().join("AGENTS.md")),
+        (AgentKind::Agy, paths.original_agy_root().join("GEMINI.md")),
+        (AgentKind::Agy, paths.original_agy_root().join("config/AGENTS.md")),
+        (AgentKind::Agy, paths.original_agy_root().join("config/GEMINI.md"))]
         .into_iter()
         .find(|(a, p)| has(*a) && p.is_file());
     match from {
@@ -342,6 +388,11 @@ fn copy_skills(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String>
         sources.extend(skill_dirs(&paths.original_codex_root().join("skills")));
         sources.extend(skill_dirs(&paths.home.join(".agents/skills")));
     }
+    if has(AgentKind::Agy) {
+        for dir in ["antigravity-cli/skills", "skills", "config/skills"] {
+            sources.extend(skill_dirs(&paths.original_agy_root().join(dir)));
+        }
+    }
     let dst_root = paths.skills_dir();
     fs::create_dir_all(&dst_root)?;
     let (mut copied, mut kept) = (0, 0);
@@ -354,7 +405,7 @@ fn copy_skills(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String>
         }
         // A link to a system skill stays a link, so updates of the system reach it.
         match fs::read_link(&src) {
-            Ok(t) if t.is_absolute() && !t.starts_with(paths.original_claude_root()) && !t.starts_with(paths.original_codex_root()) => symlink(&t, &dst)?,
+            Ok(t) if t.is_absolute() && !t.starts_with(paths.original_claude_root()) && !t.starts_with(paths.original_codex_root()) && !t.starts_with(paths.original_agy_root()) => symlink(&t, &dst)?,
             _ => copy_tree(&src, &dst)?,
         }
         copied += 1;
@@ -363,18 +414,20 @@ fn copy_skills(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String>
 }
 
 fn copy_subagents(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
-    if !has(AgentKind::Claude) {
-        return Ok("none (only Claude has subagent files)".into());
-    }
     let mut files: Vec<PathBuf> = Vec::new();
     let md = |d: PathBuf| -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = fs::read_dir(d).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md") && p.is_file()).collect()).unwrap_or_default();
         v.sort();
         v
     };
-    files.extend(md(paths.original_claude_root().join("agents")));
-    for p in claude_plugins(paths) {
-        files.extend(md(p.join("agents")));
+    if has(AgentKind::Claude) {
+        files.extend(md(paths.original_claude_root().join("agents")));
+        for p in claude_plugins(paths) {
+            files.extend(md(p.join("agents")));
+        }
+    }
+    if has(AgentKind::Agy) {
+        files.extend(md(paths.original_agy_root().join("config/agents")));
     }
     let have: BTreeSet<String> = settings::subagents(paths).into_iter().map(|(n, _)| n).collect();
     let dst = paths.config_dir.join("agents");
@@ -436,17 +489,7 @@ fn copy_mcp(paths: &Paths, agents: &[AgentKind]) -> Result<String> {
             settings::copy_native(paths, a, &name, &home)?;
             // Only the agents that had it get it.
             let scope = AGENTS.map(|x| agents.contains(&x) && settings::native_mcp(paths, x, &home).contains_key(&name));
-            if scope != [true, true] {
-                let e = settings::Entry { name: name.clone(), detail: String::new(), path: None, scope: Some(scope.map(|s| !s)), kind: settings::Kind::SharedMcp(name.clone()), note: None };
-                // toggle flips every agent that differs from "all".
-                for (i, x) in AGENTS.iter().enumerate() {
-                    if !scope[i] {
-                        let mut e2 = e.clone();
-                        e2.scope = Some([true, true]);
-                        settings::toggle(paths, &e2, *x)?;
-                    }
-                }
-            }
+            settings::write_scope(&settings::mcp_file(paths), "servers", &name, scope)?;
             shared = settings::shared_mcp(paths)?;
             copied += 1;
         }
@@ -521,6 +564,16 @@ fn copy_settings(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<Strin
     let src = paths.original_codex_root().join("models_cache.json");
     if has(AgentKind::Codex) && !mc.exists() && src.is_file() {
         fs::copy(&src, &mc)?;
+    }
+    let agy = env::agy_settings(paths);
+    let src = paths.original_agy_root().join("antigravity-cli/settings.json");
+    if has(AgentKind::Agy) && !agy.exists() && src.is_file() {
+        let mut settings: serde_json::Map<String, Value> = serde_json::from_slice(&fs::read(src)?)?;
+        // Portable preferences only. Workspace trust, credentials and provider state stay local.
+        settings.retain(|key, _| matches!(key.as_str(), "model" | "effort" | "theme" | "pickerGrouping" | "queuedMessages"));
+        fs::create_dir_all(agy.parent().unwrap())?;
+        fs::write(&agy, serde_json::to_string_pretty(&settings)? + "\n")?;
+        done.push("agy/settings.json");
     }
     Ok(if done.is_empty() { "kept the shared settings".into() } else { done.join(", ") })
 }
@@ -631,22 +684,37 @@ fn copy_sessions(ctx: &Ctx, agents: &[AgentKind]) -> Result<String> {
         let (from, to) = match a {
             AgentKind::Claude => (paths.original_claude_root(), paths.claude_root()),
             AgentKind::Codex => (paths.original_codex_root(), paths.codex_root()),
+            AgentKind::Agy => (paths.original_agy_root(), paths.agy_root()),
         };
         let ad: Box<dyn adapters::Adapter> = match a {
             AgentKind::Claude => Box::new(adapters::claude::ClaudeAdapter::new(from.clone())),
             AgentKind::Codex => Box::new(adapters::codex::CodexAdapter::new(from.clone())),
+            AgentKind::Agy => Box::new(adapters::agy::AgyAdapter::new(from.clone())),
         };
-        for src in ad.discover().unwrap_or_default() {
+        for src in ad.discover()? {
             let Ok(rel) = src.strip_prefix(&from) else { continue };
             let dst = to.join(rel);
             // A copy the original has grown past (still used in the user's own agent, and not
             // continued in frag) is brought up to date; a copy frag continued stays as it is.
-            if dst.exists() && grew_from(&dst, &src) {
+            if a != AgentKind::Agy && dst.exists() && grew_from(&dst, &src) {
                 fs::remove_file(&dst)?;
             }
             if !dst.exists() {
                 fs::create_dir_all(dst.parent().unwrap())?;
-                cp_reflink(&src, &dst)?;
+                if a == AgentKind::Agy {
+                    let source = adapters::agy::AgyAdapter::new(from.clone());
+                    let id = src.file_stem().and_then(|v| v.to_str()).context("invalid Antigravity conversation filename")?;
+                    let summary = source.summary(id);
+                    if summary.as_ref().is_some_and(|s| s["Internal"].as_bool() == Some(true)) {
+                        continue;
+                    }
+                    if let Some(summary) = &summary {
+                        adapters::agy::AgyAdapter::save_import_metadata(&to, id, summary)?;
+                    }
+                    adapters::agy::copy_conversation(&src, &dst)?;
+                } else {
+                    cp_reflink(&src, &dst)?;
+                }
                 // Claude keeps a session's side files (subagents, tool results) next to it.
                 let side = src.with_extension("");
                 if a == AgentKind::Claude && side.is_dir() && !dst.with_extension("").exists() {

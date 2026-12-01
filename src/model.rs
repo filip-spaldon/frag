@@ -8,15 +8,17 @@ use std::fmt;
 pub enum AgentKind {
     Claude,
     Codex,
+    Agy,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 2] = [AgentKind::Claude, AgentKind::Codex];
+    pub const ALL: [AgentKind; 3] = [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy];
 
     pub fn as_str(self) -> &'static str {
         match self {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
+            AgentKind::Agy => "agy",
         }
     }
 
@@ -25,6 +27,7 @@ impl AgentKind {
         match self {
             AgentKind::Claude => "Claude",
             AgentKind::Codex => "Codex",
+            AgentKind::Agy => "Agy",
         }
     }
 
@@ -33,6 +36,7 @@ impl AgentKind {
         match self {
             AgentKind::Claude => 'C',
             AgentKind::Codex => 'X',
+            AgentKind::Agy => 'G',
         }
     }
 
@@ -40,15 +44,13 @@ impl AgentKind {
         match s {
             "claude" => Some(AgentKind::Claude),
             "codex" => Some(AgentKind::Codex),
+            "agy" => Some(AgentKind::Agy),
             _ => None,
         }
     }
 
-    pub fn other(self) -> Self {
-        match self {
-            AgentKind::Claude => AgentKind::Codex,
-            AgentKind::Codex => AgentKind::Claude,
-        }
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&agent| agent == self).unwrap()
     }
 }
 

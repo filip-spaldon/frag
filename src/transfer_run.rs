@@ -180,9 +180,11 @@ fn size(bytes: u64) -> String {
     if bytes >= 1_000_000 { format!("{:.1} MB", bytes as f64 / 1e6) } else { format!("{} KB", bytes.div_ceil(1000)) }
 }
 
-fn resolve_mode(ctx: &Ctx, mode: Option<&str>) -> Result<String> {
+pub(crate) fn resolve_mode(ctx: &Ctx, target: AgentKind, mode: Option<&str>) -> Result<String> {
     let m = mode.unwrap_or(&ctx.cfg.transfer.mode);
     match m {
+        "native" if target == AgentKind::Agy && mode.is_some() => bail!("Agy supports seeded transfers"),
+        "auto" | "native" if target == AgentKind::Agy => Ok("seeded".into()),
         "auto" | "native" => Ok("native".into()),
         "seeded" => Ok("seeded".into()),
         other => bail!("unknown transfer mode '{other}' (auto|native|seeded)"),
@@ -280,14 +282,18 @@ fn plan(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: Opti
     let cpt = acfg.chars_per_token;
     let t = &ctx.cfg.transfer;
     let budget = Budget { window, overhead: t.overhead_tokens, pct: t.budget_pct, max_tokens: cap.unwrap_or(t.max_tokens) }.tokens();
-    let cwd = segs.last().map(|s| s.cwd.clone()).unwrap_or(sess.cwd.clone());
+    let cwd = match segs.last().map(|s| s.cwd.as_str()).filter(|cwd| !cwd.is_empty()) {
+        Some(cwd) => cwd.to_string(),
+        None if !sess.cwd.is_empty() => sess.cwd.clone(),
+        None => std::env::current_dir()?.to_string_lossy().into_owned(),
+    };
     let mut p = Prepared {
         segs,
         title: sess.title,
         cwd,
         turns: Vec::new(),
         plan: Plan { full_from: 0, summarize_users: false, budget, estimated: 0 },
-        mode: resolve_mode(ctx, mode)?,
+        mode: resolve_mode(ctx, target, mode)?,
         window,
         cpt,
         model,
@@ -522,6 +528,32 @@ pub fn transfer_and_launch(
     launch_prepared(ctx, &r, print)
 }
 
+/// Agy's seeded handoff belongs to one launch. Its MCP server leaves a receipt per page.
+#[derive(Clone, Debug)]
+pub struct AgySeed {
+    pub id: uuid::Uuid,
+    dir: PathBuf,
+    pages: usize,
+}
+
+pub(crate) fn agy_seed_dir(paths: &crate::config::Paths, sid: &str, id: uuid::Uuid) -> PathBuf {
+    paths.transfers.join(format!("{sid}.{id}.agy"))
+}
+
+impl AgySeed {
+    pub fn complete(&self) -> bool {
+        (0..self.pages).all(|page| self.dir.join(format!("{page}.read")).is_file())
+    }
+}
+
+struct RemoveSeed(PathBuf);
+
+impl Drop for RemoveSeed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Writes a prepared transfer (a new native session, or frag's pages for a seeded start) and
 /// launches the target agent.
 pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<LaunchOutcome> {
@@ -546,18 +578,32 @@ pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<La
             print: print.is_some(),
             prompt: print,
             covers: None,
+            agy_seed: None,
         };
         return launch::launch(ctx, &spec);
     }
     // Seeded: pages for `history_transfer`, then a fresh target session.
     let pages = paginate(&r.doc, p.cpt);
     std::fs::create_dir_all(&ctx.paths.transfers)?;
-    let file = ctx.paths.transfers.join(format!("{sid}.pages.json"));
-    std::fs::write(&file, serde_json::to_string(&pages)?)?;
+    let (agy_seed, _cleanup, file) = if target == AgentKind::Agy {
+        let id = uuid::Uuid::new_v4();
+        let dir = agy_seed_dir(&ctx.paths, sid, id);
+        std::fs::create_dir(&dir)?;
+        let file = dir.join("pages.json");
+        (Some(AgySeed { id, dir: dir.clone(), pages: pages.len() }), Some(RemoveSeed(dir)), file)
+    } else {
+        (None, None, ctx.paths.transfers.join(format!("{sid}.pages.json")))
+    };
+    if agy_seed.is_some() {
+        use std::io::Write;
+        crate::adapters::create_private(&file)?.write_all(serde_json::to_string(&pages)?.as_bytes())?;
+    } else {
+        std::fs::write(&file, serde_json::to_string(&pages)?)?;
+    }
     eprintln!("frag: seeded transfer: {} page(s) in {}", pages.len(), file.display());
     let tool = match target {
         AgentKind::Claude => "mcp__frag__history_transfer",
-        AgentKind::Codex => "history_transfer (MCP server `frag`)",
+        AgentKind::Codex | AgentKind::Agy => "history_transfer (MCP server `frag`)",
     };
     let mut prompt = format!(
         "This is a continuation of frag session {sid}, started in another agent. Before anything else, call the MCP tool {tool} with page=0, then with each next page (1, 2, ...) until the result says done. Read all pages; they hold the conversation so far. Then continue the work from there."
@@ -576,6 +622,7 @@ pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<La
         prompt: Some(prompt),
         // The agent loads the pages: what they hold is what its new session holds.
         covers: Some(p.covers.clone()),
+        agy_seed,
     };
     launch::launch(ctx, &spec)
 }

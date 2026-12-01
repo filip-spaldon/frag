@@ -94,6 +94,18 @@ impl Paths {
     }
 
     /// The user's own Claude Code home: read by `frag setup` and the settings, never written.
+    pub fn agy_home(&self) -> PathBuf {
+        self.data_dir.join("env/agy")
+    }
+
+    pub fn agy_root(&self) -> PathBuf {
+        self.agy_home().join(".gemini")
+    }
+
+    pub fn original_agy_root(&self) -> PathBuf {
+        self.home.join(".gemini")
+    }
+
     pub fn original_claude_root(&self) -> PathBuf {
         self.home.join(".claude")
     }
@@ -157,6 +169,7 @@ pub struct AgentCfg {
 pub struct AgentsCfg {
     pub claude: AgentCfg,
     pub codex: AgentCfg,
+    pub agy: AgentCfg,
 }
 
 /// `[frag]`: written by `frag setup`.
@@ -237,6 +250,16 @@ impl Default for AgentsCfg {
                 efforts: vec!["minimal".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()],
                 allow_bypass_permissions: false,
             },
+            agy: AgentCfg {
+                binary: "agy".into(),
+                default_model: String::new(),
+                default_effort: String::new(),
+                chars_per_token: 3.0,
+                context_windows: BTreeMap::new(),
+                models: Vec::new(),
+                efforts: ["", "low", "medium", "high", "xhigh", "max"].into_iter().map(str::to_string).collect(),
+                allow_bypass_permissions: false,
+            },
         }
     }
 }
@@ -282,6 +305,7 @@ impl Config {
         let defaults = AgentsCfg::default();
         fill_agent(&mut cfg.agents.codex, &defaults.codex, &text, "codex");
         fill_agent(&mut cfg.agents.claude, &defaults.claude, &text, "claude");
+        fill_agent(&mut cfg.agents.agy, &defaults.agy, &text, "agy");
         Ok(cfg)
     }
 
@@ -294,6 +318,7 @@ impl Config {
         match kind {
             AgentKind::Claude => &self.agents.claude,
             AgentKind::Codex => &self.agents.codex,
+            AgentKind::Agy => &self.agents.agy,
         }
     }
 

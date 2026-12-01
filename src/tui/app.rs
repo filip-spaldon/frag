@@ -89,12 +89,12 @@ impl Filter {
             Filter::Cwd => "this folder".into(),
         }
     }
-    fn next(self) -> Self {
+    fn next(self, cfg: &crate::config::Config) -> Self {
         match self {
-            Filter::All => Filter::Agent(AgentKind::Claude),
-            Filter::Agent(AgentKind::Claude) => Filter::Agent(AgentKind::Codex),
-            Filter::Agent(AgentKind::Codex) => Filter::Cwd,
             Filter::Cwd => Filter::All,
+            Filter::All => AgentKind::ALL.into_iter().find(|&a| cfg.agent_enabled(a)).map_or(Filter::Cwd, Filter::Agent),
+            Filter::Agent(agent) => AgentKind::ALL.into_iter().skip(agent.index() + 1)
+                .find(|&a| cfg.agent_enabled(a)).map_or(Filter::Cwd, Filter::Agent),
         }
     }
 }
@@ -365,7 +365,7 @@ pub fn folder_state(home: &Path, raw: &str) -> FolderState {
 impl NewForm {
     pub const FIELDS: usize = 5;
     fn new(ctx: &Ctx, cwd: &str) -> Self {
-        let agent = if ctx.cfg.agent_enabled(AgentKind::Claude) { AgentKind::Claude } else { AgentKind::Codex };
+        let agent = AgentKind::ALL.into_iter().find(|&a| ctx.cfg.agent_enabled(a)).unwrap_or(AgentKind::Claude);
         NewForm {
             agent,
             pick: ModelPick::new(ctx, agent),
@@ -400,14 +400,14 @@ pub struct TransferForm {
 impl TransferForm {
     pub const FIELDS: usize = 4;
     fn new(ctx: &Ctx, sid: &str, title: &str, last_agent: AgentKind) -> Self {
-        let target = last_agent.other();
+        let target = cycle_agent(ctx, last_agent, 1);
         let mut f = TransferForm {
             sid: sid.to_string(),
             title: title.to_string(),
             last_agent,
             target,
             pick: ModelPick::new(ctx, target),
-            mode: Choice::new(vec!["auto".into(), "native".into(), "seeded".into()], &ctx.cfg.transfer.mode),
+            mode: transfer_modes(ctx, target),
             cap: None,
             cap_default: ctx.cfg.transfer.max_tokens,
             editing: None,
@@ -1159,7 +1159,7 @@ impl App {
             KeyCode::Char('n') => self.dialog = Some(Dialog::New(NewForm::new(&self.ctx, &self.cwd))),
             KeyCode::Char('/') => self.search = Some(Search::new()),
             KeyCode::Char('f') => {
-                self.filter = self.filter.next();
+                self.filter = self.filter.next(&self.ctx.cfg);
                 self.reload();
             }
             KeyCode::Char('A') | KeyCode::Tab => {
@@ -1579,12 +1579,12 @@ impl App {
     fn start_transfer(&mut self, spec: TransferSpec, back: Option<Box<TransferForm>>) {
         let target = spec.target;
         let title = self.ctx.store.session(&spec.sid).map(|s| s.title).unwrap_or_default();
-        let from = self.ctx.store.session_segments(&spec.sid).ok().and_then(|s| s.last().map(|g| g.agent)).unwrap_or(spec.target.other());
+        let from = self.ctx.store.session_segments(&spec.sid).ok().and_then(|s| s.last().map(|g| g.agent)).unwrap_or(target);
         let acfg = self.ctx.cfg.agent(spec.target);
         let model = spec.model.clone().unwrap_or_else(|| acfg.default_model.clone());
         let effort = spec.effort.clone().unwrap_or_else(|| acfg.default_effort.clone());
-        let mode = if spec.mode.as_deref().unwrap_or(&self.ctx.cfg.transfer.mode) == "seeded" { "seeded" } else { "native" };
-        let setup = [model.as_str(), effort.as_str(), mode].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+        let mode = transfer_run::resolve_mode(&self.ctx, target, spec.mode.as_deref()).unwrap_or_default();
+        let setup = [model.as_str(), effort.as_str(), mode.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
@@ -1655,13 +1655,14 @@ impl App {
                 Some(_) => self.error("an agent's own server: frag does not change it; y copies it for every agent"),
                 None => {}
             },
-            KeyCode::Char(c @ ('1' | '2')) => {
-                let agent = if c == '1' { AgentKind::Claude } else { AgentKind::Codex };
+            KeyCode::Char(c @ ('1' | '2' | '3')) => {
+                let i = (c as u8 - b'1') as usize;
+                let agent = AgentKind::ALL[i];
                 if let Some(e) = f.entries.get(f.sel).cloned() {
                     match settings::toggle(&self.ctx.paths, &e, agent).and_then(|_| self.reload_config()) {
                         Ok(()) => {
                             f.reload(&self.ctx, &self.cwd);
-                            let on = f.entries.get(f.sel).and_then(|e| e.scope).is_some_and(|s| s[usize::from(c == '2')]);
+                            let on = f.entries.get(f.sel).and_then(|e| e.scope).is_some_and(|s| s[i]);
                             self.info(format!("{} {} {}", e.name, if on { "on for" } else { "off for" }, agent.name()));
                         }
                         Err(err) => self.error(format!("{err:#}")),
@@ -1818,6 +1819,14 @@ fn nav(field: &mut usize, n: usize, k: KeyEvent) -> bool {
     true
 }
 
+fn cycle_agent(ctx: &Ctx, current: AgentKind, step: i32) -> AgentKind {
+    let count = AgentKind::ALL.len() as i32;
+    (1..=count)
+        .map(|n| AgentKind::ALL[(current.index() as i32 + step * n).rem_euclid(count) as usize])
+        .find(|&agent| ctx.cfg.agent_enabled(agent))
+        .unwrap_or(current)
+}
+
 fn new_key(f: &mut NewForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
     f.error = None;
     if f.create {
@@ -1844,9 +1853,11 @@ fn new_key(f: &mut NewForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
         _ => 0,
     };
     match f.field {
-        0 if step != 0 && ctx.cfg.agent_enabled(f.agent.other()) => {
-            let a = f.agent.other();
-            f.set_agent(ctx, a);
+        0 if step != 0 => {
+            let a = cycle_agent(ctx, f.agent, step);
+            if a != f.agent {
+                f.set_agent(ctx, a);
+            }
         }
         1 if step != 0 => f.pick.step(step),
         2 if step != 0 => f.pick.effort.step(step),
@@ -1883,6 +1894,12 @@ fn continue_key(f: &mut ContinueForm, k: KeyEvent) -> Outcome {
         KeyCode::Enter => Outcome::Done,
         _ => Outcome::Keep,
     }
+}
+
+fn transfer_modes(ctx: &Ctx, target: AgentKind) -> Choice {
+    let modes = if target == AgentKind::Agy { vec!["auto", "seeded"] } else { vec!["auto", "native", "seeded"] };
+    let default = if target == AgentKind::Agy && ctx.cfg.transfer.mode == "native" { "auto" } else { &ctx.cfg.transfer.mode };
+    Choice::new(modes.into_iter().map(str::to_string).collect(), default)
 }
 
 fn transfer_key(f: &mut TransferForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
@@ -1922,8 +1939,16 @@ fn transfer_key(f: &mut TransferForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
     };
     match f.field {
         0 => {
-            f.target = f.target.other();
-            f.pick = ModelPick::new(ctx, f.target);
+            let target = cycle_agent(ctx, f.target, step);
+            if target != f.target {
+                f.target = target;
+                f.pick = ModelPick::new(ctx, target);
+                let mut modes = transfer_modes(ctx, target);
+                if let Some(i) = modes.items.iter().position(|m| m == f.mode.cur()) {
+                    modes.idx = i;
+                }
+                f.mode = modes;
+            }
         }
         1 => f.pick.step(step),
         2 => f.pick.effort.step(step),

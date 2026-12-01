@@ -1,5 +1,6 @@
 //! Agent adapters: everything agent-specific lives behind the `Adapter` trait.
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
 
@@ -224,6 +225,7 @@ pub fn adapter(kind: AgentKind, paths: &Paths) -> Box<dyn Adapter> {
     match kind {
         AgentKind::Claude => Box::new(claude::ClaudeAdapter::new(paths.claude_root())),
         AgentKind::Codex => Box::new(codex::CodexAdapter::new(paths.codex_root())),
+        AgentKind::Agy => Box::new(agy::AgyAdapter::new(paths.agy_root())),
     }
 }
 

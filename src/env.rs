@@ -27,6 +27,10 @@ pub fn codex_config(paths: &Paths) -> PathBuf {
 }
 
 /// Codex's hooks for frag-launched sessions (shared layer, in git).
+pub fn agy_settings(paths: &Paths) -> PathBuf {
+    paths.config_dir.join("agy/settings.json")
+}
+
 pub fn codex_hooks(paths: &Paths) -> PathBuf {
     paths.config_dir.join("codex/hooks.json")
 }
@@ -96,6 +100,9 @@ pub fn sync(paths: &Paths, cfg: &Config) -> Result<()> {
     if cfg.agent_enabled(AgentKind::Codex) {
         sync_codex(paths, cfg).context("syncing frag's Codex home")?;
     }
+    if cfg.agent_enabled(AgentKind::Agy) {
+        sync_agy(paths, cfg).context("syncing frag's Antigravity home")?;
+    }
     Ok(())
 }
 
@@ -147,7 +154,7 @@ fn sync_claude(paths: &Paths, cfg: &Config) -> Result<()> {
     write(&last_p, &text)?;
     link_skills(paths, cfg, AgentKind::Claude, &home.join("skills"))?;
     link_themes(paths, &home.join("themes"))?;
-    copy_subagents(paths, cfg, &home.join("agents"))
+    copy_subagents(paths, cfg, AgentKind::Claude, &home.join("agents"))
 }
 
 fn sync_codex(paths: &Paths, cfg: &Config) -> Result<()> {
@@ -197,6 +204,108 @@ fn sync_codex(paths: &Paths, cfg: &Config) -> Result<()> {
         write(&home.join("hooks.json"), &h)?;
     }
     link_skills(paths, cfg, AgentKind::Codex, &home.join("skills"))
+}
+
+fn sync_agy(paths: &Paths, cfg: &Config) -> Result<()> {
+    let root = paths.agy_root();
+    let config = root.join("config");
+    let cli = root.join("antigravity-cli");
+    fs::create_dir_all(crate::adapters::agy::conversations(&root))?;
+    let skills = config.join("skills");
+    for dir in [&skills, &root.join("skills"), &cli.join("skills")] {
+        adopt_skills(paths, dir)?;
+    }
+    link_skills(paths, cfg, AgentKind::Agy, &skills)?;
+    let shared = agy_settings(paths);
+    let agent_settings = cli.join("settings.json");
+    // A settings file in the shared layer is authoritative. Otherwise let Agy keep its defaults
+    // and changes in its own home, including values created by onboarding.
+    if shared.is_file() {
+        let text = fs::read_to_string(&shared)?;
+        let _: Map<String, Value> = serde_json::from_str(&text).context("parsing agy/settings.json")?;
+        write(&agent_settings, &text)?;
+    }
+    let mut rules = format!("{}\n\n{}", fs::read_to_string(paths.config_dir.join("AGENTS.md")).unwrap_or_default(),
+        fs::read_to_string(paths.config_dir.join("overlays/agy.md")).unwrap_or_default());
+    let memory = paths.memory_dir().join("MEMORY.md");
+    if memory.is_file() {
+        rules.push_str(&format!("\n\nRead the shared memory index at {} when starting a task.\n", memory.display()));
+    }
+    write(&root.join("AGENTS.md"), &rules)?;
+    sync_agy_mcp(paths, &config.join("mcp_config.json"))?;
+    copy_subagents(paths, cfg, AgentKind::Agy, &config.join("agents"))
+}
+
+fn sync_agy_mcp(paths: &Paths, target: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let base = paths.generated.join("agy");
+    fs::create_dir_all(&base)?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(base.join("mcp.lock"))?;
+    // Separate Frag processes can render at the same time.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("locking Antigravity MCP config");
+    }
+    let state = base.join("mcp.last.json");
+    let pending = base.join("mcp.pending.json");
+    let mut doc = read_json(target)?;
+    let last = read_json(&state)?;
+    let previous_pending = read_json(&pending)?;
+    let servers = doc.entry("mcpServers").or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut().context("Antigravity mcpServers is not an object")?;
+    // A previous render might have stopped after replacing the config and before publishing
+    // ownership. Recognize generated values from either version.
+    servers.retain(|name, value| last.get(name) != Some(value) && previous_pending.get(name) != Some(value));
+    let native = base.join("native/config/mcp_config.json");
+    let native_doc = serde_json::json!({"mcpServers": servers});
+    let mut generated = Map::new();
+    for (name, server) in settings::shared_mcp(paths)? {
+        if name == "frag" || !settings::valid_name(&name) || !server.enabled_for(AgentKind::Agy) ||
+            server.is_sse() || servers.contains_key(&name) {
+            continue;
+        }
+        let value = if let Some(url) = server.url {
+            let mut headers = server.headers;
+            for (key, var) in server.env_headers {
+                if let Ok(value) = std::env::var(var) {
+                    headers.insert(key, value);
+                }
+            }
+            serde_json::json!({"serverUrl": url, "headers": headers})
+        } else if let Some(command) = server.command {
+            serde_json::json!({"command": command, "args": server.args, "env": server.env})
+        } else {
+            continue;
+        };
+        generated.insert(name, value);
+    }
+    generated.insert("frag".into(), serde_json::json!({
+        "command": std::env::current_exe()?,
+        "args": ["mcp"],
+        "env": {
+            "FRAG_AGY_MCP": "1",
+            "XDG_CONFIG_HOME": paths.config_dir.parent(),
+            "XDG_DATA_HOME": paths.data_dir.parent(),
+            "XDG_STATE_HOME": paths.state_dir.parent(),
+        }
+    }));
+    servers.extend(generated.clone());
+    write_private_json(&pending, &Value::Object(generated))?;
+    write_private_json(target, &Value::Object(doc))?;
+    fs::rename(&pending, &state)?;
+    write_private_json(&native, &native_doc)
+}
+
+fn write_private_json(file: &Path, value: &Value) -> Result<()> {
+    use std::io::Write;
+    let text = serde_json::to_string_pretty(value)?;
+    if fs::read_to_string(file).is_ok_and(|current| current == text) { return Ok(()) }
+    if let Some(dir) = file.parent() { fs::create_dir_all(dir)? }
+    let tmp = file.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut out = crate::adapters::create_private(&tmp)?;
+    let result = out.write_all(text.as_bytes()).and_then(|_| fs::rename(&tmp, file));
+    if result.is_err() { let _ = fs::remove_file(tmp); }
+    Ok(result?)
 }
 
 /// Links the shared Claude themes (`claude/themes/`) into frag's Claude home.
@@ -257,10 +366,10 @@ fn link_skills(paths: &Paths, cfg: &Config, kind: AgentKind, dir: &Path) -> Resu
                 want.remove(&name);
             }
             // Codex gets them live from the plugin, unless the skill is turned off for it.
-            AgentKind::Codex if cfg.skill_enabled(&name, kind) => {
+            AgentKind::Codex | AgentKind::Agy if cfg.skill_enabled(&name, kind) => {
                 want.insert(name, s);
             }
-            AgentKind::Codex => {}
+            AgentKind::Codex | AgentKind::Agy => {}
         }
     }
     for e in fs::read_dir(dir)?.flatten() {
@@ -287,14 +396,14 @@ fn link_skills(paths: &Paths, cfg: &Config, kind: AgentKind, dir: &Path) -> Resu
 }
 
 /// Copies the subagents given to Claude into its home (Claude ignores symlinked agent files).
-fn copy_subagents(paths: &Paths, cfg: &Config, dir: &Path) -> Result<()> {
+fn copy_subagents(paths: &Paths, cfg: &Config, kind: AgentKind, dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     let manifest = dir.join(MANAGED);
     let before: BTreeSet<String> = fs::read_to_string(&manifest).unwrap_or_default().lines().map(str::to_string).collect();
     // Agents a plugin brings come from the plugin.
     let from_plugins: BTreeSet<String> =
-        claude_plugins(paths).iter().flat_map(|p| p.agents.iter().filter_map(|a| a.file_stem().map(|s| s.to_string_lossy().into_owned()))).collect();
-    let want: Vec<_> = settings::subagents_for(paths, cfg, AgentKind::Claude).into_iter().filter(|(n, _, _)| !from_plugins.contains(n)).collect();
+        claude_plugins(paths).iter().filter(|_| kind == AgentKind::Claude).flat_map(|p| p.agents.iter().filter_map(|a| a.file_stem().map(|s| s.to_string_lossy().into_owned()))).collect();
+    let want: Vec<_> = settings::subagents_for(paths, cfg, kind).into_iter().filter(|(n, _, _)| !from_plugins.contains(n)).collect();
     let names: BTreeSet<String> = want.iter().map(|(n, _, _)| n.clone()).collect();
     for old in before.difference(&names) {
         let _ = fs::remove_file(dir.join(format!("{old}.md")));

@@ -900,7 +900,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("t", "Continue in another agent"),
                 ("n", "New session"),
                 ("/", "Search, live: enter continues, tab shows details"),
-                ("f", "Filter: all / Claude / Codex / this folder"),
+                ("f", "Filter: all / agent / this folder"),
                 ("s  S", "Sort by the next column / reverse the order"),
                 (",", "Settings: instructions, skills, subagents, memory, MCP"),
                 ("tab  A", "Views: Active / Archived / Hidden / Trash"),
@@ -948,7 +948,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         }
         Dialog::Continue(c) => {
             let w = (92u16.min(area.width) as usize).saturating_sub(6);
-            let mut v = vec![Line::styled(format!("“{}” is in Claude and Codex. Continue in:", c.title), bold()), Line::raw("")];
+            let mut v = vec![Line::styled(format!("Continue “{}” in:", c.title), bold()), Line::raw("")];
             for (i, o) in c.opts.iter().enumerate() {
                 let state = if !o.behind() {
                     "up to date · resumes its session".to_string()
@@ -1106,10 +1106,10 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     let mut v: Vec<Line> = vec![Line::from(tabs), Line::raw("")];
     let scoped = st.entries.iter().any(|e| e.scope.is_some());
     let name_w = (w / 3).clamp(12, 30);
-    let scope_w = if scoped { 15 } else { 0 };
+    let scope_w = if scoped { 23 } else { 0 };
     let detail_w = w.saturating_sub(2 + name_w + scope_w + 1);
     if scoped {
-        v.push(Line::from(vec![Span::styled(format!("  {:<name_w$}{:<8}{:<7} {}", "Name", "Claude", "Codex", "What"), theme::dim())]));
+        v.push(Line::from(vec![Span::styled(format!("  {:<name_w$}{:<8}{:<8}{:<7} {}", "Name", "Claude", "Codex", "Agy", "What"), theme::dim())]));
     }
     // The keys, the copy question and the preview take the bottom.
     let preview_h = if inner.height > 22 { 8 } else { 0 };
@@ -1127,7 +1127,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                     for (k, a) in settings::AGENTS.iter().enumerate() {
                         spans.push(Span::raw("  "));
                         spans.push(if sc[k] { Span::styled("✓", theme::agent(*a)) } else { Span::styled("·", line()) });
-                        spans.push(Span::raw(if k == 0 { "     " } else { "    " }));
+                        spans.push(Span::raw(if k == 2 { "    " } else { "     " }));
                     }
                 }
                 None => spans.push(Span::raw(" ".repeat(scope_w))),
@@ -1174,6 +1174,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     if sel.is_some_and(|e| e.scope.is_some()) {
         keys.push(("1", "Claude", 0));
         keys.push(("2", "Codex", 0));
+        keys.push(("3", "Agy", 0));
     }
     if sel.is_some_and(|e| matches!(e.kind, settings::Kind::NativeMcp(..))) {
         keys.push(("y", "Copy for every agent", 0));

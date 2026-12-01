@@ -14,10 +14,20 @@ const MAX_TOKENS_CAP: u64 = 20000;
 const MAX_TURN_SPAN: i64 = 50;
 
 pub fn serve(session: Option<String>) -> Result<()> {
+    let session = if std::env::var_os("FRAG_AGY_MCP").is_some() && session.is_none() {
+        Some(std::env::var("FRAG_SESSION_ID").context("Antigravity history MCP requires a tracked frag session")?)
+    } else {
+        session
+    };
     let paths = Paths::from_env()?;
     paths.ensure()?;
     let store = Store::open(&paths.db)?;
-    let server = Server { store, paths, session };
+    let agy_seed = if std::env::var_os("FRAG_AGY_MCP").is_some() {
+        std::env::var("FRAG_AGY_SEED").ok().and_then(|id| uuid::Uuid::try_parse(&id).ok())
+    } else {
+        None
+    };
+    let server = Server { store, paths, session, agy_seed };
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -39,6 +49,7 @@ pub struct Server {
     pub paths: Paths,
     /// Current frag session (from `frag mcp --session <id>`).
     pub session: Option<String>,
+    agy_seed: Option<uuid::Uuid>,
 }
 
 fn tools() -> Value {
@@ -337,12 +348,23 @@ impl Server {
             Some(s) => self.store.resolve_session(s)?,
             None => bail!("history_transfer works only in a session frag launched"),
         };
-        let file = self.paths.transfers.join(format!("{sid}.pages.json"));
+        let receipt_dir = self.agy_seed.map(|id| crate::transfer_run::agy_seed_dir(&self.paths, &sid, id));
+        let file = match &receipt_dir {
+            Some(dir) => dir.join("pages.json"),
+            None => self.paths.transfers.join(format!("{sid}.pages.json")),
+        };
         let pages: Vec<String> = serde_json::from_str(
             &std::fs::read_to_string(&file).with_context(|| format!("no seeded transfer for session {sid}"))?,
         )?;
         let page = args["page"].as_u64().unwrap_or(0) as usize;
         let text = pages.get(page).with_context(|| format!("page {page} does not exist ({} pages)", pages.len()))?;
+        if let Some(dir) = receipt_dir {
+            match crate::adapters::create_private(&dir.join(format!("{page}.read"))) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         let status = if page + 1 >= pages.len() {
             format!("[page {}/{}; done]", page + 1, pages.len())
         } else {
@@ -455,7 +477,7 @@ mod tests {
         store.apply_outputs(&seg, &[ToolOutput { call_id: "call2".into(), output: "x".repeat(50_000), is_error: true }]).unwrap();
         store.refresh_segment_stats(&seg).unwrap();
         let sid = store.ensure_session_for_segment(&seg).unwrap();
-        (Server { store, paths, session: Some(sid.clone()) }, sid, dir)
+        (Server { store, paths, session: Some(sid.clone()), agy_seed: None }, sid, dir)
     }
 
     fn text(v: &Value) -> String {
@@ -509,7 +531,7 @@ mod tests {
         store.refresh_segment_stats(&b).unwrap();
         let sid = store.ensure_session_for_segment(&a).unwrap();
         store.attach_segment(&b, &sid).unwrap();
-        let s = Server { store, paths, session: Some(sid) };
+        let s = Server { store, paths, session: Some(sid), agy_seed: None };
         let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3"}})));
         let at = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));
         assert!(at("t1 user: first") < at("t2 user: second") && at("t2 user: second") < at("t3 user: third"), "{out}");
@@ -528,7 +550,7 @@ mod tests {
         std::fs::write(s.paths.transfers.join(format!("{other}.pages.json")), r#"["secret"]"#).unwrap();
         let r = text(&s.call(&json!({"name":"history_transfer","arguments":{"session":other}})));
         assert!(!r.contains("secret"), "{r}");
-        let unbound = Server { store: Store::open_in_memory().unwrap(), paths: s.paths.clone(), session: None };
+        let unbound = Server { store: Store::open_in_memory().unwrap(), paths: s.paths.clone(), session: None, agy_seed: None };
         assert_eq!(unbound.call(&json!({"name":"history_transfer","arguments":{"session":other}}))["isError"], true);
     }
 

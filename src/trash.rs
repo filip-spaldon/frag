@@ -102,6 +102,10 @@ pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[(AgentKin
     for (a, f) in files {
         l.push(format!("  [{a}] {}{}", f.display(), if f.exists() { "" } else { "  (already missing)" }));
     }
+    if files.iter().any(|(agent, _)| *agent == AgentKind::Agy) {
+        l.push("This session has an Antigravity database. Only frag-only trash is available.".into());
+        return l;
+    }
     l.push(format!("They move to {} and can be restored with `frag reopen` until the trash is purged", session_dir(paths, sid).display()));
     l.push(format!("after {} days. Purging is irreversible.", cfg.trash.purge_after_days));
     if files.iter().any(|(a, _)| *a == AgentKind::Codex) {
@@ -116,6 +120,9 @@ pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[(AgentKin
 pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[(AgentKind, PathBuf)]) -> Result<usize> {
     if native_files(store, sid)? != approved {
         bail!("the session's native files changed since you confirmed; nothing was moved, delete again to see the new list");
+    }
+    if approved.iter().any(|(agent, _)| *agent == AgentKind::Agy) {
+        bail!("Antigravity manages its own SQLite conversations; use frag-only trash or agy conversations clean");
     }
     let files: Vec<PathBuf> = approved.iter().map(|(_, f)| f.clone()).collect();
     let m = move_files(&files, &session_dir(paths, sid))?;

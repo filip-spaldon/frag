@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const AGENTS: [AgentKind; 2] = [AgentKind::Claude, AgentKind::Codex];
+pub const AGENTS: [AgentKind; 3] = AgentKind::ALL;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
@@ -58,7 +58,7 @@ pub struct Entry {
     /// The file `enter` opens; `None` for read-only rows.
     pub path: Option<PathBuf>,
     /// Which agents get it (Claude, Codex); `None` when it is not scoped.
-    pub scope: Option<[bool; 2]>,
+    pub scope: Option<[bool; 3]>,
     pub kind: Kind,
     /// Extra state, e.g. that an agent's own server of the same name wins.
     pub note: Option<String>,
@@ -70,8 +70,8 @@ impl Entry {
     }
 }
 
-fn scope_of(f: impl Fn(AgentKind) -> bool) -> [bool; 2] {
-    [f(AgentKind::Claude), f(AgentKind::Codex)]
+fn scope_of(f: impl Fn(AgentKind) -> bool) -> [bool; 3] {
+    AGENTS.map(f)
 }
 
 fn one_line(s: &str) -> String {
@@ -131,6 +131,7 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
             Entry::file("AGENTS.md", "shared rules, every agent", c.join("AGENTS.md")),
             Entry::file("overlays/claude.md", "added for Claude only", c.join("overlays/claude.md")),
             Entry::file("overlays/codex.md", "added for Codex only", c.join("overlays/codex.md")),
+            Entry::file("overlays/agy.md", "added for Antigravity only", c.join("overlays/agy.md")),
         ],
         Tab::Skills => {
             let mut dirs: Vec<PathBuf> = fs::read_dir(paths.skills_dir())
@@ -244,7 +245,7 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
                     notes.push(format!("frag's {} has its own server of this name, which wins", wins.join(" and ")));
                 }
                 if s.is_sse() {
-                    notes.push("SSE: Codex cannot use it".to_string());
+                    notes.push("SSE: unsupported in Codex and Agy".to_string());
                 }
                 out.push(Entry {
                     detail: format!("shared · {}", s.summary()),
@@ -275,13 +276,14 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
             Entry::file("mcp.local.toml", "their env and header values, this machine only (not in git)", local_mcp_file(paths)),
             Entry::file("claude/settings.json", "Claude's settings in frag (permissions, status line, plugins)", crate::env::claude_settings(paths)),
             Entry::file("codex/config.toml", "Codex's config in frag (model, features, trusted folders)", crate::env::codex_config(paths)),
+            Entry::file("agy/settings.json", "Antigravity CLI settings in frag", crate::env::agy_settings(paths)),
         ],
     }
 }
 
 // ---------- scopes ----------
 
-fn write_scope(file: &Path, section: &str, name: &str, scope: [bool; 2]) -> Result<()> {
+pub(crate) fn write_scope(file: &Path, section: &str, name: &str, scope: [bool; 3]) -> Result<()> {
     let text = fs::read_to_string(file).unwrap_or_default();
     let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {}", file.display()))?;
     let sec = doc.entry(section).or_insert(toml_edit::table());
@@ -292,7 +294,7 @@ fn write_scope(file: &Path, section: &str, name: &str, scope: [bool; 2]) -> Resu
     let empty = if sec.is_inline_table() { toml_edit::Item::Value(toml_edit::InlineTable::new().into()) } else { toml_edit::table() };
     let sec = sec.as_table_like_mut().with_context(|| format!("{}: `{section}` is not a table", file.display()))?;
     let t = sec.entry(name).or_insert(empty).as_table_like_mut().with_context(|| format!("{}: `{section}.{name}` is not a table", file.display()))?;
-    if scope == [true, true] {
+    if scope == [true; 3] {
         // Every agent: the default.
         t.remove("agents");
     } else {
@@ -305,7 +307,7 @@ fn write_scope(file: &Path, section: &str, name: &str, scope: [bool; 2]) -> Resu
 /// Gives or takes an entry from `agent`; writes `config.toml` or `mcp.toml`.
 pub fn toggle(paths: &Paths, e: &Entry, agent: AgentKind) -> Result<()> {
     let Some(mut scope) = e.scope else { bail!("{} is not chosen per agent", e.name) };
-    let i = AGENTS.iter().position(|a| *a == agent).unwrap_or(0);
+    let i = agent.index();
     scope[i] = !scope[i];
     let cfg = paths.config_dir.join("config.toml");
     match &e.kind {
@@ -467,7 +469,7 @@ fn toml_map(v: Option<&toml::Value>) -> BTreeMap<String, String> {
 /// MCP servers of an agent home, also the ones turned off (`disabled`). Claude: user servers and
 /// the folder's (`.claude.json` for the folder, `<cwd>/.mcp.json`), the later winning as in
 /// Claude; Codex: `mcp_servers` in its `config.toml`. Read only.
-fn home_mcp(claude_json: &Path, codex_root: &Path, agent: AgentKind, cwd: &Path) -> BTreeMap<String, McpServer> {
+fn home_mcp(claude_json: &Path, codex_root: &Path, agy_root: &Path, agent: AgentKind, cwd: &Path) -> BTreeMap<String, McpServer> {
     let mut out = BTreeMap::new();
     match agent {
         AgentKind::Claude => {
@@ -514,18 +516,41 @@ fn home_mcp(claude_json: &Path, codex_root: &Path, agent: AgentKind, cwd: &Path)
                 );
             }
         }
+        AgentKind::Agy => {
+            let mut files = vec![agy_root.join("config/mcp_config.json")];
+            for parent in cwd.ancestors() {
+                files.push(parent.join(".agents/mcp_config.json"));
+                if parent.join(".git").exists() {
+                    break;
+                }
+            }
+            // Workspace definitions take precedence, with the closest directory last.
+            files[1..].reverse();
+            for file in files {
+                let Some(json) = fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
+                for (name, value) in json["mcpServers"].as_object().into_iter().flatten() {
+                    let mut server = claude_server(value);
+                    if let Some(url) = value["serverUrl"].as_str() {
+                        server.url = Some(url.into());
+                        server.headers = str_map(value.get("headers"));
+                    }
+                    server.disabled = value["disabled"].as_bool() == Some(true);
+                    out.insert(name.clone(), server);
+                }
+            }
+        }
     }
     out
 }
 
 /// The MCP servers of the user's own agent (`~/.claude.json`, `~/.codex`): shown for copying.
 pub fn native_mcp(paths: &Paths, agent: AgentKind, cwd: &Path) -> BTreeMap<String, McpServer> {
-    home_mcp(&paths.home.join(".claude.json"), &paths.original_codex_root(), agent, cwd)
+    home_mcp(&paths.home.join(".claude.json"), &paths.original_codex_root(), &paths.original_agy_root(), agent, cwd)
 }
 
 /// The MCP servers frag's own agent home defines itself (added inside a frag-launched agent).
 pub fn frag_home_mcp(paths: &Paths, agent: AgentKind, cwd: &Path) -> BTreeMap<String, McpServer> {
-    home_mcp(&paths.claude_root().join(".claude.json"), &paths.codex_root(), agent, cwd)
+    home_mcp(&paths.claude_root().join(".claude.json"), &paths.codex_root(), &paths.generated.join("agy/native"), agent, cwd)
 }
 
 /// The shared servers `agent` gets at launch: given to it, with a valid name, one it can speak
@@ -540,7 +565,7 @@ pub fn launch_mcp(paths: &Paths, agent: AgentKind, cwd: &Path) -> Result<Vec<(St
                 && valid_name(n)
                 && !native.contains_key(n)
                 && (s.command.is_some() || s.url.is_some())
-                && !(agent == AgentKind::Codex && s.is_sse())
+                && !(matches!(agent, AgentKind::Codex | AgentKind::Agy) && s.is_sse())
         })
         .collect())
 }
@@ -705,19 +730,19 @@ mod tests {
         let (_d, paths) = fx();
         let cfg = Config::load(&paths).unwrap();
         let s = entries(&paths, &cfg, Tab::Skills, Path::new("/"));
-        assert_eq!((s[0].name.as_str(), s[0].detail.as_str(), s[0].scope), ("s1", "Does one thing.", Some([true, true])));
+        assert_eq!((s[0].name.as_str(), s[0].detail.as_str(), s[0].scope), ("s1", "Does one thing.", Some([true; 3])));
         toggle(&paths, &s[0], AgentKind::Claude).unwrap();
         let text = fs::read_to_string(paths.config_dir.join("config.toml")).unwrap();
-        assert!(text.contains("# my comment") && text.contains("[skills.s1]") && text.contains(r#"agents = ["codex"]"#), "{text}");
+        assert!(text.contains("# my comment") && text.contains("[skills.s1]") && text.contains(r#"agents = ["codex", "agy"]"#), "{text}");
         let cfg = Config::load(&paths).unwrap();
         assert!(!cfg.skill_enabled("s1", AgentKind::Claude) && cfg.skill_enabled("s1", AgentKind::Codex));
-        // Off for both is an empty list, not "all".
+        // Toggling Codex preserves Agy's scope.
         let s = entries(&paths, &cfg, Tab::Skills, Path::new("/"));
         toggle(&paths, &s[0], AgentKind::Codex).unwrap();
         let cfg = Config::load(&paths).unwrap();
         assert!(!cfg.skill_enabled("s1", AgentKind::Codex));
         let a = entries(&paths, &cfg, Tab::Subagents, Path::new("/"));
-        assert_eq!((a[0].name.as_str(), a[0].scope), ("rev", Some([true, true])));
+        assert_eq!((a[0].name.as_str(), a[0].scope), ("rev", Some([true; 3])));
         toggle(&paths, &a[0], AgentKind::Codex).unwrap();
         assert!(!Config::load(&paths).unwrap().subagent_enabled("rev", AgentKind::Codex));
     }
@@ -787,7 +812,7 @@ mod tests {
     fn scope_writes_never_panic_on_odd_files() {
         let (_d, paths) = fx();
         let f = paths.config_dir.join("config.toml");
-        let e = |n: &str| Entry { name: n.into(), detail: String::new(), path: None, scope: Some([true, true]), kind: Kind::Skill(n.into()), note: None };
+        let e = |n: &str| Entry { name: n.into(), detail: String::new(), path: None, scope: Some([true; 3]), kind: Kind::Skill(n.into()), note: None };
         fs::write(&f, "skills = 3\n").unwrap();
         assert!(toggle(&paths, &e("s1"), AgentKind::Claude).is_err());
         fs::write(&f, "[skills]\ns1 = 3\n").unwrap();

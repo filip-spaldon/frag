@@ -31,6 +31,7 @@ pub struct LaunchSpec {
     /// A seeded transfer: what its pages hold (the last item of each segment), recorded on the
     /// new segment.
     pub covers: Option<std::collections::HashMap<String, i64>>,
+    pub agy_seed: Option<crate::transfer_run::AgySeed>,
 }
 
 #[derive(Debug, Default)]
@@ -74,11 +75,14 @@ fn claimed_ids(ctx: &Ctx) -> Result<Vec<String>> {
 }
 
 /// Finds the native transcript of this launch.
-fn find_native(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, new_id: &Option<String>, since_ms: i64) -> Result<Option<(String, PathBuf)>> {
+fn find_native(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, new_id: &Option<String>, since_ms: i64, agy_log: Option<&Path>) -> Result<Option<(String, PathBuf)>> {
     if let Some(id) = spec.resume_native.as_ref().or(new_id.as_ref()) {
         let seg = ctx.store.segment(&store::segment_id(spec.agent, id))?;
         let path = seg.map(|s| PathBuf::from(s.transcript_path)).or_else(|| ad.transcript_path(&spec.cwd, id));
         return Ok(path.filter(|p| p.exists()).map(|p| (id.clone(), p)));
+    }
+    if let Some(log) = agy_log {
+        return adapters::agy::created_conversation(log, &ctx.paths.agy_root());
     }
     ad.identify_new(&spec.cwd, since_ms, &claimed_ids(ctx)?)
 }
@@ -88,10 +92,14 @@ fn ingest_and_attach(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, native: &(S
     ingest::ingest_file_with(&ctx.store, ad, &native.1, &noise_res)?;
     let seg_id = store::segment_id(spec.agent, &native.0);
     let seg = ctx.store.segment(&seg_id)?.context("segment missing after ingest")?;
+    if spec.agent == AgentKind::Agy && seg.cwd.is_empty() && !spec.cwd.as_os_str().is_empty() {
+        ctx.store.conn.execute("UPDATE segments SET cwd=?2 WHERE id=?1", params![seg_id, spec.cwd.to_string_lossy()])?;
+    }
     if seg.session_id.as_deref() != Some(spec.session_id.as_str()) {
         ctx.store.attach_segment(&seg_id, &spec.session_id)?;
     }
     if let Some(c) = &spec.covers
+        && spec.agy_seed.as_ref().is_none_or(|seed| seed.complete())
         && seg.covers.is_none()
     {
         ctx.store.set_covers(&seg_id, c)?;
@@ -120,6 +128,19 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
         print: spec.print,
     };
     let mut cmd = ad.launch_command(&req, ctx.cfg.agent(spec.agent))?;
+    let agy_log = if spec.agent == AgentKind::Agy && spec.resume_native.is_none() {
+        let path = ctx.paths.agy_root().join(format!("antigravity-cli/log/frag-{}.log", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        adapters::create_private(&path)?;
+        cmd.arg("--log-file").arg(&path);
+        Some(PrivateLog(path))
+    } else {
+        None
+    };
+    let log_path = agy_log.as_ref().map(|log| log.0.as_path());
+    if let Some(seed) = &spec.agy_seed {
+        cmd.env("FRAG_AGY_SEED", seed.id.to_string());
+    }
     let started = now_ms();
     ctx.store.conn.execute(
         "INSERT INTO launches (session_id, agent, cwd, started_at, native_id) VALUES (?1,?2,?3,?4,?5)",
@@ -144,7 +165,7 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
             if last_poll.elapsed() >= Duration::from_secs(5) {
                 last_poll = Instant::now();
                 // Keep the index live; errors here are not fatal.
-                if let Ok(Some(n)) = find_native(ctx, ad.as_ref(), spec, &new_id, started) {
+                if let Ok(Some(n)) = find_native(ctx, ad.as_ref(), spec, &new_id, started, log_path) {
                     let _ = ingest_and_attach(ctx, ad.as_ref(), spec, &n);
                 }
             }
@@ -153,11 +174,11 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
     }
 
     // The agent may flush its transcript just after exit.
-    let mut native = find_native(ctx, ad.as_ref(), spec, &new_id, started)?;
+    let mut native = find_native(ctx, ad.as_ref(), spec, &new_id, started, log_path)?;
     if native.is_none() {
         for _ in 0..6 {
             std::thread::sleep(Duration::from_millis(500));
-            native = find_native(ctx, ad.as_ref(), spec, &new_id, started)?;
+            native = find_native(ctx, ad.as_ref(), spec, &new_id, started, log_path)?;
             if native.is_some() {
                 break;
             }
@@ -173,3 +194,11 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
     Ok(out)
 }
 
+
+struct PrivateLog(PathBuf);
+
+impl Drop for PrivateLog {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}

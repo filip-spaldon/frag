@@ -124,7 +124,7 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, all: bool, json: bool) -> 
     }
     ctx.refresh()?;
     let agent = match agent {
-        Some(a) => Some(AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}' (claude|codex)"))?),
+        Some(a) => Some(AgentKind::parse(&a).with_context(|| format!("unknown agent '{a}' (claude|codex|agy)"))?),
         None => None,
     };
     let cwd_prefix = cwd.map(|c| match c.strip_prefix('~') {
@@ -273,7 +273,7 @@ pub fn attach(segment: String, session: String) -> Result<()> {
 
 
 fn parse_agent(a: &str) -> Result<AgentKind> {
-    AgentKind::parse(a).with_context(|| format!("unknown agent '{a}' (claude|codex)"))
+    AgentKind::parse(a).with_context(|| format!("unknown agent '{a}' (claude|codex|agy)"))
 }
 
 fn print_outcome(sid: &str, out: &launch::LaunchOutcome) {
@@ -315,6 +315,7 @@ pub fn new_spec(
         print: print.is_some(),
         prompt: print,
         covers: None,
+        agy_seed: None,
     };
     Ok((sid, spec))
 }
@@ -328,7 +329,10 @@ pub fn new(
     print: Option<String>,
 ) -> Result<()> {
     let ctx = Ctx::open()?;
-    let kind = parse_agent(agent.as_deref().unwrap_or("claude"))?;
+    let kind = match agent {
+        Some(agent) => parse_agent(&agent)?,
+        None => AgentKind::ALL.into_iter().find(|&agent| ctx.cfg.agent_enabled(agent)).context("no agent configured")?,
+    };
     let cwd = match cwd {
         Some(c) => c.canonicalize().with_context(|| format!("cwd {}", c.display()))?,
         None => std::env::current_dir()?,
@@ -389,6 +393,7 @@ pub fn resume_spec(sid: &str, seg: &SegmentRow, model: Option<String>, effort: O
         print: print.is_some(),
         prompt: print,
         covers: None,
+        agy_seed: None,
     }
 }
 
@@ -542,6 +547,7 @@ pub fn watch() -> Result<()> {
     let roots = [
         (AgentKind::Claude, ctx.paths.claude_root().join("projects")),
         (AgentKind::Codex, ctx.paths.codex_root().join("sessions")),
+        (AgentKind::Agy, adapters::agy::conversations(&ctx.paths.agy_root())),
     ];
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(tx)?;
@@ -559,8 +565,10 @@ pub fn watch() -> Result<()> {
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(Ok(ev)) => {
                 for p in ev.paths {
-                    if p.extension().is_some_and(|e| e == "jsonl") {
+                    if p.extension().is_some_and(|e| e == "jsonl" || e == "db") {
                         pending.insert(p);
+                    } else if let Some(name) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".db-wal")) {
+                        pending.insert(p.with_file_name(format!("{name}.db")));
                     }
                 }
                 continue;

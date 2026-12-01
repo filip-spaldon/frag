@@ -43,7 +43,15 @@ pub fn ingest_file_with(store: &Store, adapter: &dyn Adapter, path: &Path, extra
 /// (frag's own summary runs).
 pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noise: &[Regex], skip_under: Option<&Path>) -> Result<FileReport> {
     let md = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    let (inode, size, mtime) = (md.ino() as i64, md.len() as i64, md.mtime() * 1000 + md.mtime_nsec() / 1_000_000);
+    let (inode, mut size, mut mtime) = (md.ino() as i64, md.len() as i64, md.mtime() * 1000 + md.mtime_nsec() / 1_000_000);
+    let agent = adapter.kind();
+    if agent == AgentKind::Agy {
+        // SQLite commits can update the WAL without changing the main database.
+        if let Ok(wal) = std::fs::metadata(path.with_extension("db-wal")) {
+            size = size.saturating_add(wal.len() as i64);
+            mtime = mtime.max(wal.mtime() * 1000 + wal.mtime_nsec() / 1_000_000);
+        }
+    }
     let path_s = path.to_string_lossy().into_owned();
     let state = store.ingest_state(&path_s)?;
     if let Some(s) = &state {
@@ -59,7 +67,6 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     if let Some(seg) = &seg {
         start = start.max(seg.import_bytes);
     }
-    let agent = adapter.kind();
     let mut parsed = adapter.parse(path, start as u64)?;
     let state_for = |offset: i64| IngestState { path: path_s.clone(), agent, inode, size, offset, mtime };
 
@@ -108,7 +115,11 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
         cwd: &cwd,
         meta: &parsed.meta,
     })?;
-    let inserted = store.insert_items(&seg_id, &parsed.items)?;
+    let inserted = if agent == AgentKind::Agy {
+        store.sync_chat_snapshot(&seg_id, &parsed.items)?
+    } else {
+        store.insert_items(&seg_id, &parsed.items)?
+    };
     store.apply_outputs(&seg_id, &parsed.outputs)?;
     store.refresh_segment_stats(&seg_id)?;
     let session_id = store.ensure_session_for_segment(&seg_id)?;

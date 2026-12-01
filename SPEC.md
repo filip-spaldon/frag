@@ -201,6 +201,44 @@ tolerate a partial last line (an agent may be writing it).
 - **Missing rollout (S8, verified)**: resuming a thread whose rollout file is gone fails cleanly
   with "no rollout found for thread id ..."; the index row stays in `state_5.sqlite`.
 
+### 8.3 Google Antigravity CLI (`agy`, 1.5)
+
+- **Home**: frag runs `agy` with `HOME=~/.local/share/frag/env/agy`, so its profile is
+  `env/agy/.gemini`. The user's own `~/.gemini` is only read (setup copies); `frag doctor`
+  lists it among the protected paths.
+- **Transcripts**: one SQLite database per conversation under the profile's conversations
+  folder, named `<uuid>.db`. Ingest reads completed chat steps (user and assistant text) from
+  frag's own copy or the frag home; the user's original databases are never opened with SQLite,
+  because even a read-only connection can touch the `-wal`/`-shm` sidecars. Setup copies a
+  closed conversation as plain bytes, refuses one with a non-empty WAL (open in the user's Agy),
+  skips it with a warning and copies the rest. Per-conversation title, workspace URIs and the
+  internal flag come from the source cache; internal conversations are skipped.
+- **Rewind**: Agy reuses step indices after a rewind, so ingest reconciles the conversation
+  snapshot (the diverging tail is replaced, not appended) and clears `covers` marks the rewind
+  invalidated.
+- **Launch**: `agy --model=<id> --effort=<e>`; resume `agy --conversation=<uuid>` (validated as
+  a UUID). Each fresh launch gets its own `--log-file`; frag binds the segment to the id in the
+  child's "Created conversation <id>" line, not by cwd and time.
+- **Injection** (`frag render`, §9): rules = `AGENTS.md` + `overlays/agy.md` + a pointer to the
+  shared `memory/MEMORY.md`, written to `.gemini/AGENTS.md`; skills linked into
+  `.gemini/config/skills` (skills Agy installs itself become shared); subagents copied into
+  `.gemini/config/agents`; shared MCP servers (no SSE) plus `frag` merged into
+  `.gemini/config/mcp_config.json` under a lock, with an ownership record so servers frag
+  removed are dropped and Agy's own entries stay; `agy/settings.json` from the shared layer
+  replaces `antigravity-cli/settings.json` when present (setup imports an allowlist of the
+  user's settings, credentials and `trustedWorkspaces` excluded).
+- **Models**: `agy models` of the signed-in frag profile, cached; variants `<family>-<effort>`
+  are grouped into one picker entry with the efforts as the slider. A selection carries the
+  exact variant id to launch.
+- **Native write**: a new conversation database with synthetic text steps, published by hard
+  link after its segment and ingest state are registered (a concurrent scan never sees an
+  unregistered file). Verified with Agy 1.5.21: both sides of the chat are shown and the model
+  answers from them.
+- **Seeded**: pages live in a per-launch directory (`FRAG_AGY_SEED`); `covers` is recorded only
+  once every page was served.
+- **Login**: `frag login` → Agy runs `agy` in frag's home; Agy has no login-status command, so
+  the state shows as unknown.
+
 ## 9. Per-launch injection
 
 ### 9.1 frag's agent homes
@@ -337,6 +375,7 @@ notifications of the OpenCode harness when it runs Claude through the SDK (`<sub
   shows them as the session history.
   - Claude: one new JSONL file with minimal fields (§8.1, S1).
   - Codex: one new rollout file with ordinals (§8.2, S2); no database writes.
+  - Agy: one new conversation database of its own (§8.3); existing databases are never written.
 - **seeded**: zero writes into agent directories. The target starts fresh with a short first
   prompt asking it to call `history_transfer` until `done: true` (pages of at most 20000 tokens).
   The content lands in the target transcript as tool results, so it survives later resumes, also

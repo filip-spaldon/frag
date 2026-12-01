@@ -707,7 +707,14 @@ fn copy_sessions(ctx: &Ctx, agents: &[AgentKind]) -> Result<String> {
             AgentKind::Codex => Box::new(adapters::codex::CodexAdapter::new(from.clone())),
             AgentKind::Agy => Box::new(adapters::agy::AgyAdapter::new(from.clone())),
         };
-        for src in ad.discover()? {
+        let found = match ad.discover() {
+            Ok(found) => found,
+            Err(e) => {
+                eprintln!("frag: skipped {} sessions: {e:#}", a.as_str());
+                continue;
+            }
+        };
+        for src in found {
             let Ok(rel) = src.strip_prefix(&from) else { continue };
             let dst = to.join(rel);
             // A copy the original has grown past (still used in the user's own agent, and not
@@ -724,10 +731,15 @@ fn copy_sessions(ctx: &Ctx, agents: &[AgentKind]) -> Result<String> {
                     if summary.as_ref().is_some_and(|s| s["Internal"].as_bool() == Some(true)) {
                         continue;
                     }
+                    // The user's own Agy may hold this conversation open (a non-empty WAL):
+                    // skip it and copy the rest; a later run picks it up.
+                    if let Err(e) = adapters::agy::copy_conversation(&src, &dst) {
+                        eprintln!("frag: skipped Antigravity conversation {id}: {e:#}");
+                        continue;
+                    }
                     if let Some(summary) = &summary {
                         adapters::agy::AgyAdapter::save_import_metadata(&to, id, summary)?;
                     }
-                    adapters::agy::copy_conversation(&src, &dst)?;
                 } else {
                     cp_reflink(&src, &dst)?;
                 }

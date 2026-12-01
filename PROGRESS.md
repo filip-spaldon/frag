@@ -157,3 +157,15 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   summaries are keyed by a fingerprint of their dialog. Checked on a copy of the real store in a
   mount namespace: v3 backfill, Claude resumes the newest transfer, Codex catches up with 64
   turns, the Codex turn of Nov 27 sits at t21. 121 tests.
+- 2026-12-01 Google Antigravity CLI (`agy`) as third agent (Codex segment, commits 85f0939,
+  b863ea2): adapter over Agy's per-conversation SQLite, own home `env/agy`, login, launch and
+  resume, TUI pickers, native and seeded transfers, model catalog from `agy models` with
+  efforts as the slider. Verified with Agy 1.5.21 in an isolated profile. 132 tests.
+- 2026-12-01 Agy review follow-up: `frag setup --copy sessions` skips an Agy conversation it
+  cannot copy (open in the user's Agy) instead of aborting the whole copy; the frag MCP serves
+  unscoped history in `frag agy <args>` (no tracked session); `frag doctor` lists the user's
+  `~/.gemini` rules, config and settings as protected and shows frag's Agy home (rules,
+  skills, subagents, MCP servers). Agy settings imported into `agy/settings.json`. Open:
+  plain `frag resume` keeps a seeded Agy segment (TUI upgrades it to native); a model listed
+  in `agents.agy.models` but absent from the catalog has no efforts; Agy login and the first
+  real transfer still need the user.

@@ -15,7 +15,8 @@ const MAX_TURN_SPAN: i64 = 50;
 
 pub fn serve(session: Option<String>) -> Result<()> {
     let session = if std::env::var_os("FRAG_AGY_MCP").is_some() && session.is_none() {
-        Some(std::env::var("FRAG_SESSION_ID").context("Antigravity history MCP requires a tracked frag session")?)
+        // `frag agy <args>` runs Agy untracked: serve the history unscoped.
+        std::env::var("FRAG_SESSION_ID").ok().filter(|v| !v.is_empty())
     } else {
         session
     };

@@ -68,6 +68,10 @@ pub fn protected_roots(paths: &Paths) -> Vec<PathBuf> {
         h.join(".codex/AGENTS.md"),
         h.join(".codex/skills"),
         h.join(".agents/skills"),
+        h.join(".gemini/AGENTS.md"),
+        h.join(".gemini/GEMINI.md"),
+        h.join(".gemini/config"),
+        h.join(".gemini/antigravity-cli/settings.json"),
     ];
     if let Ok(rd) = fs::read_dir(h.join(".claude/projects")) {
         let mut mem: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("memory")).filter(|p| p.exists()).collect();
@@ -181,6 +185,20 @@ pub fn run(protected_only: bool) -> Result<()> {
         let pct = m.len() as f64 * 100.0 / CODEX_LIMIT as f64;
         let warn = if m.len() as usize > CODEX_LIMIT { "  WARNING: over limit" } else if pct > 80.0 { "  warning: close to limit" } else { "" };
         println!("  codex instructions: {} of {} bytes ({pct:.0}%){warn}", m.len(), CODEX_LIMIT);
+    }
+
+    if ctx.cfg.agent_enabled(AgentKind::Agy) {
+        let root = ctx.paths.agy_root();
+        let count = |p: PathBuf| fs::read_dir(p).map(|d| d.count()).unwrap_or(0);
+        let mcp = fs::read_to_string(root.join("config/mcp_config.json")).ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("mcpServers").and_then(|m| m.as_object()).map(|m| m.len()))
+            .unwrap_or(0);
+        match fs::metadata(root.join("AGENTS.md")) {
+            Ok(m) => println!("  agy home: rules {} bytes, skills {}, subagents {}, MCP servers {mcp}",
+                m.len(), count(root.join("config/skills")), count(root.join("config/agents"))),
+            Err(_) => println!("  agy home: not rendered (run `frag render`)"),
+        }
     }
 
     println!("shared layer ({}):", ctx.paths.config_dir.display());

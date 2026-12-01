@@ -256,7 +256,9 @@ pub struct ModelPick {
 
 impl ModelPick {
     fn new(ctx: &Ctx, a: AgentKind) -> Self {
-        let cfg = ctx.cfg.agent(a);
+        // The native /model picker can change preferences while Frag is suspended.
+        let fresh = crate::config::Config::load(&ctx.paths).unwrap_or_else(|_| ctx.cfg.clone());
+        let cfg = fresh.agent(a);
         let mut list = adapters::adapter(a, &ctx.paths).models(cfg);
         // Aliases such as `opus` get the version last seen in a transcript.
         if let Ok(seen) = ctx.store.seen_models(a) {

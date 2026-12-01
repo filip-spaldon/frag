@@ -184,3 +184,8 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 2026-12-01 The TUI session list gives Folder up to 48 columns and keeps it visible ahead of
   optional totals and Agent on narrow screens. The numeric headers are Turns and Tokens,
   with compact right-aligned values. 135 tests.
+
+- 2026-12-01 Codex no longer has a hardcoded model default. Without an explicit pin,
+  Frag reads Codex's saved model, including native /model changes. Interactive Frag model
+  selections are saved back for subsequent launches; the picker refreshes saved preferences.
+  137 tests pass; clippy retains its 14 existing warnings.

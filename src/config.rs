@@ -242,7 +242,7 @@ impl Default for AgentsCfg {
             },
             codex: AgentCfg {
                 binary: "codex".into(),
-                default_model: "gpt-6.1-sol".into(),
+                default_model: String::new(),
                 default_effort: "low".into(),
                 chars_per_token: 3.5,
                 context_windows: BTreeMap::new(),
@@ -296,7 +296,9 @@ impl Config {
     pub fn load(paths: &Paths) -> Result<Self> {
         let file = paths.config_dir.join("config.toml");
         if !file.exists() {
-            return Ok(Config::default());
+            let mut cfg = Config::default();
+            cfg.use_saved_codex_model(paths)?;
+            return Ok(cfg);
         }
         let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
         let mut cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", file.display()))?;
@@ -306,7 +308,29 @@ impl Config {
         fill_agent(&mut cfg.agents.codex, &defaults.codex, &text, "codex");
         fill_agent(&mut cfg.agents.claude, &defaults.claude, &text, "claude");
         fill_agent(&mut cfg.agents.agy, &defaults.agy, &text, "agy");
+        cfg.use_saved_codex_model(paths)?;
         Ok(cfg)
+    }
+
+    fn use_saved_codex_model(&mut self, paths: &Paths) -> Result<()> {
+        if !self.agents.codex.default_model.is_empty() {
+            return Ok(());
+        }
+        let read = |p: PathBuf| -> Result<toml::Table> {
+            if !p.exists() { return Ok(toml::Table::new()); }
+            toml::from_str(&fs::read_to_string(&p)?).with_context(|| format!("parsing {}", p.display()))
+        };
+        let shared = read(paths.config_dir.join("codex/config.toml"))?;
+        let native = read(paths.codex_root().join("config.toml"))?;
+        let last = read(paths.generated.join("codex/config.last.toml"))?;
+        // Match home sync: a native /model change wins over the last rendered value.
+        let model = if native.get("model") != last.get("model") {
+            native.get("model")
+        } else {
+            shared.get("model")
+        };
+        self.agents.codex.default_model = model.and_then(toml::Value::as_str).unwrap_or_default().to_string();
+        Ok(())
     }
 
     /// Whether frag runs this agent (`[frag] agents`).
@@ -392,4 +416,20 @@ mod tests {
         assert_eq!(cfg.agents.codex.chars_per_token, 3.5);
         assert_eq!(cfg.agents.claude.default_model, "opus");
     }
+    #[test]
+    fn codex_uses_saved_model_unless_explicitly_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        fs::create_dir_all(paths.config_dir.join("codex")).unwrap();
+        fs::create_dir_all(paths.codex_root()).unwrap();
+        fs::create_dir_all(paths.generated.join("codex")).unwrap();
+        fs::write(paths.config_dir.join("codex/config.toml"), "model = \"saved-model\"\n").unwrap();
+        assert_eq!(Config::load(&paths).unwrap().agents.codex.default_model, "saved-model");
+        fs::write(paths.codex_root().join("config.toml"), "model = \"new-choice\"\n").unwrap();
+        fs::write(paths.generated.join("codex/config.last.toml"), "model = \"saved-model\"\n").unwrap();
+        assert_eq!(Config::load(&paths).unwrap().agents.codex.default_model, "new-choice");
+        fs::write(paths.config_dir.join("config.toml"), "[agents.codex]\ndefault_model = \"pinned\"\n").unwrap();
+        assert_eq!(Config::load(&paths).unwrap().agents.codex.default_model, "pinned");
+    }
+
 }

@@ -124,6 +124,9 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
     }
     let ad = adapters::adapter(spec.agent, &ctx.paths);
     let injection = build_injection(ctx, spec.agent, &spec.cwd)?;
+    if spec.agent == AgentKind::Codex && !spec.print && let Some(model) = spec.model.as_deref() {
+        crate::env::remember_codex_model(&ctx.paths, &ctx.cfg, model)?;
+    }
     let new_id = (spec.agent == AgentKind::Claude && spec.resume_native.is_none()).then(|| uuid::Uuid::new_v4().to_string());
     let req = LaunchRequest {
         cwd: spec.cwd.clone(),

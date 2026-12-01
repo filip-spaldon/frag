@@ -157,6 +157,25 @@ fn sync_claude(paths: &Paths, cfg: &Config) -> Result<()> {
     copy_subagents(paths, cfg, AgentKind::Claude, &home.join("agents"))
 }
 
+/// Keep Frag's picker selection as Codex's next model, with the same home sync contract.
+pub fn remember_codex_model(paths: &Paths, cfg: &Config, model: &str) -> Result<()> {
+    if model.is_empty() { return Ok(()); }
+    let file = codex_config(paths);
+    let text = fs::read_to_string(&file).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    if doc.get("model").and_then(|v| v.as_str()) == Some(model) { return Ok(()); }
+    if file.exists() {
+        fs::copy(&file, file.with_file_name(format!("config.toml.bak.{}", crate::model::now_ms())))?;
+    }
+    let mut value = toml_edit::Value::from(model);
+    if let Some(old) = doc.get("model").and_then(|item| item.as_value()) {
+        *value.decor_mut() = old.decor().clone();
+    }
+    doc["model"] = toml_edit::Item::Value(value);
+    write(&file, &doc.to_string())?;
+    sync_codex(paths, cfg)
+}
+
 fn sync_codex(paths: &Paths, cfg: &Config) -> Result<()> {
     let home = paths.codex_root();
     let (shared_p, env_p, last_p) = (codex_config(paths), home.join("config.toml"), paths.generated.join("codex/config.last.toml"));
@@ -175,7 +194,7 @@ fn sync_codex(paths: &Paths, cfg: &Config) -> Result<()> {
             }
             match env_doc.get(k) {
                 Some(item) => {
-                    doc.insert(k, item.clone());
+                    doc[k] = item.clone();
                 }
                 None => {
                     doc.remove(k);
@@ -460,6 +479,23 @@ mod tests {
         let toml = fs::read_to_string(cx.join("config.toml")).unwrap();
         assert!(toml.contains("model = \"m1\"") && toml.contains("memories = false"), "{toml}");
         assert!(fs::read_to_string(cx.join("AGENTS.md")).unwrap().starts_with("SHARED"));
+    }
+
+    #[test]
+    fn picker_model_is_saved_and_native_model_changes_win_next_time() {
+        let (_d, paths) = fx();
+        write(&codex_config(&paths), "# keep\nmodel = \"old\"\n").unwrap();
+        let cfg = Config::load(&paths).unwrap();
+        sync(&paths, &cfg).unwrap();
+        remember_codex_model(&paths, &cfg, "picked").unwrap();
+        assert_eq!(Config::load(&paths).unwrap().agents.codex.default_model, "picked");
+        let home = paths.codex_root().join("config.toml");
+        let text = fs::read_to_string(&home).unwrap().replace("picked", "native-choice");
+        fs::write(home, text).unwrap();
+        assert_eq!(Config::load(&paths).unwrap().agents.codex.default_model, "native-choice");
+        sync(&paths, &cfg).unwrap();
+        let shared = fs::read_to_string(codex_config(&paths)).unwrap();
+        assert!(shared.starts_with("# keep") && shared.contains("native-choice"));
     }
 
     #[test]

@@ -378,7 +378,7 @@ impl Adapter for CodexAdapter {
         let mut c = Command::new(&cfg.binary);
         c.current_dir(&req.cwd);
         let mut opts: Vec<String> = Vec::new();
-        if let Some(m) = &req.model {
+        if let Some(m) = req.model.as_ref().filter(|m| !m.is_empty()) {
             opts.push("-m".into());
             opts.push(m.clone());
         }

@@ -711,6 +711,9 @@ fn new_dialog_lists_models_and_effort_slider() {
 #[test]
 fn codex_models_come_newest_first_with_their_efforts() {
     let mut f = fx();
+    let shared = f.app.ctx.paths.config_dir.join("codex");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("config.toml"), "model = \"gpt-6.1-sol\"\n").unwrap();
     let codex = f.app.ctx.paths.codex_root();
     std::fs::create_dir_all(&codex).unwrap();
     let levels = |es: &[&str]| es.iter().map(|e| format!(r#"{{"effort":"{e}"}}"#)).collect::<Vec<_>>().join(",");

@@ -89,6 +89,14 @@ pub fn refresh(root: &Path, cfg: &AgentCfg, force: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// The model id for a label Agy saves in its settings (`Gemini 4 Hydrogen (Low)`), with the
+/// effort of a variant id.
+pub fn id_for_label(root: &Path, label: &str) -> Option<(String, Option<String>)> {
+    let (id, _) = read(root).into_iter().find(|(_, l)| l == label)?;
+    let effort = split_variant(&id).map(|(_, e)| e.to_string());
+    Some((id, effort))
+}
+
 fn split_variant(id: &str) -> Option<(&str, &str)> {
     let (base, effort) = id.rsplit_once('-')?;
     EFFORTS.contains(&effort).then_some((base, effort))

@@ -197,3 +197,7 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 2026-12-01 Codex `/model` in a session left without a prompt (no rollout is written) now
   counts: frag's Codex home config.toml wins when it changed after the last Codex segment.
   Home file sync skips unchanged writes so the mtime means a real change. 139 tests.
+- 2026-12-01 Agy keeps its own settings changes: with a shared `agy/settings.json`, keys Agy
+  changed since the last render go back to the shared file (as for Claude) instead of being
+  overwritten. Its saved `/model` label maps to the model id and effort and wins over the last
+  Agy segment when newer. 140 tests.

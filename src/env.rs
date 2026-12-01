@@ -222,12 +222,36 @@ fn sync_agy(paths: &Paths, cfg: &Config) -> Result<()> {
     link_skills(paths, cfg, AgentKind::Agy, &skills)?;
     let shared = agy_settings(paths);
     let agent_settings = cli.join("settings.json");
-    // A settings file in the shared layer is authoritative. Otherwise let Agy keep its defaults
-    // and changes in its own home, including values created by onboarding.
+    let last_p = paths.generated.join("agy/settings.last.json");
+    // With a shared settings file, what Agy changed in its copy since frag wrote it (`/model`)
+    // goes back to the shared file key by key, as for Claude. Without one, Agy keeps its
+    // defaults and changes in its own home, including values created by onboarding.
     if shared.is_file() {
-        let text = fs::read_to_string(&shared)?;
-        let _: Map<String, Value> = serde_json::from_str(&text).context("parsing agy/settings.json")?;
-        write(&agent_settings, &text)?;
+        let mut doc: Map<String, Value> = serde_json::from_str(&fs::read_to_string(&shared)?).context("parsing agy/settings.json")?;
+        if agent_settings.exists() && last_p.exists() {
+            let (env, last) = (read_json(&agent_settings)?, read_json(&last_p)?);
+            let keys: BTreeSet<&String> = env.keys().chain(last.keys()).collect();
+            let mut changed = false;
+            for k in keys {
+                if env.get(k) == last.get(k) {
+                    continue;
+                }
+                match env.get(k) {
+                    Some(v) => doc.insert(k.clone(), v.clone()),
+                    None => doc.remove(k),
+                };
+                changed = true;
+            }
+            if changed {
+                write(&shared, &(serde_json::to_string_pretty(&Value::Object(doc.clone()))? + "\n"))?;
+            }
+        }
+        let text = serde_json::to_string_pretty(&Value::Object(doc))? + "\n";
+        // A rewrite of identical settings keeps Agy's own change time (see Config::apply_last_used).
+        if read_json(&agent_settings).ok() != serde_json::from_str::<Map<String, Value>>(&text).ok() {
+            write(&agent_settings, &text)?;
+        }
+        write(&last_p, &text)?;
     }
     let mut rules = format!("{}\n\n{}", fs::read_to_string(paths.config_dir.join("AGENTS.md")).unwrap_or_default(),
         fs::read_to_string(paths.config_dir.join("overlays/agy.md")).unwrap_or_default());
@@ -464,6 +488,25 @@ mod tests {
         let toml = fs::read_to_string(cx.join("config.toml")).unwrap();
         assert!(toml.contains("model = \"m1\"") && toml.contains("memories = false"), "{toml}");
         assert!(fs::read_to_string(cx.join("AGENTS.md")).unwrap().starts_with("SHARED"));
+    }
+
+    #[test]
+    fn agy_model_change_survives_the_next_launch_and_becomes_the_default() {
+        let (_d, paths) = fx();
+        write(&agy_settings(&paths), "{\n  \"model\": \"Gemini X (Low)\"\n}\n").unwrap();
+        let cfg = Config::load(&paths).unwrap();
+        sync_agy(&paths, &cfg).unwrap();
+        let root = paths.agy_root();
+        write(&root.join("antigravity-cli/cache/frag-models.tsv"), "gemini-x-low\tGemini X (Low)\ngemini-x-high\tGemini X (High)\n").unwrap();
+        let env = root.join("antigravity-cli/settings.json");
+        fs::write(&env, "{\n  \"model\": \"Gemini X (High)\"\n}\n").unwrap();
+        sync_agy(&paths, &cfg).unwrap();
+        assert!(fs::read_to_string(agy_settings(&paths)).unwrap().contains("Gemini X (High)"));
+        assert!(fs::read_to_string(&env).unwrap().contains("Gemini X (High)"));
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.apply_last_used(&store, &paths);
+        assert_eq!((cfg.agents.agy.default_model.as_str(), cfg.agents.agy.default_effort.as_str()), ("gemini-x-high", "high"));
     }
 
     #[test]

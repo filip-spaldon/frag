@@ -227,7 +227,8 @@ tolerate a partial last line (an agent may be writing it).
   `.gemini/config/agents`; shared MCP servers (no SSE) plus `frag` merged into
   `.gemini/config/mcp_config.json` under a lock, with an ownership record so servers frag
   removed are dropped and Agy's own entries stay; `agy/settings.json` from the shared layer
-  replaces `antigravity-cli/settings.json` when present (setup imports an allowlist of the
+  is written to `antigravity-cli/settings.json` when present, after keys Agy changed there since
+  the last render (`/model`) went back to the shared file (setup imports an allowlist of the
   user's settings, credentials and `trustedWorkspaces` excluded).
 - **Models**: `agy models` of the signed-in frag profile, cached; variants `<family>-<effort>`
   are grouped into one picker entry with the efforts as the slider. A selection carries the

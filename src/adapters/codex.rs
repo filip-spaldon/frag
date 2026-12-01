@@ -274,6 +274,16 @@ impl Adapter for CodexAdapter {
                     }
                 }
                 "event_msg" => {
+                    if pty == "thread_settings_applied" {
+                        // `/model` lands here at once; turn_context only comes with the next turn.
+                        let t = p.get("thread_settings");
+                        if let Some(m) = t.and_then(|t| t.get("model")).and_then(Value::as_str) {
+                            out.meta.model = Some(m.to_string());
+                        }
+                        if let Some(e) = t.and_then(|t| t.get("reasoning_effort")).and_then(Value::as_str) {
+                            out.meta.effort = Some(e.to_string());
+                        }
+                    }
                     if pty == "token_count" {
                         if let Some(t) = p.pointer("/info/last_token_usage/input_tokens").and_then(Value::as_i64) {
                             out.meta.context_tokens = Some(t);

@@ -202,6 +202,15 @@ impl ClaudeAdapter {
         }
         let uuid = rec.get("uuid").and_then(Value::as_str).unwrap_or("");
         let msg = rec.get("message");
+        if ty == "user" || ty == "system" {
+            // `/model` and `/effort` log their result at once, before any prompt.
+            let text = match msg.and_then(|m| m.get("content")).or_else(|| rec.get("content")) {
+                Some(Value::String(t)) => t.clone(),
+                Some(Value::Array(a)) => a.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect(),
+                _ => String::new(),
+            };
+            local_setting(m, &text);
+        }
         match ty {
             "system" => {}
             "assistant" => {
@@ -321,6 +330,26 @@ struct State {
     initial_parse: bool,
     ai_title: Option<String>,
     custom_title: Option<String>,
+}
+
+/// Applies `Set model to \`Opus 5.5\` ... with \`low\` effort` / `Set effort level to high`.
+fn local_setting(m: &mut crate::model::SegmentMeta, text: &str) {
+    let Some(out) = text.split("<local-command-stdout>").nth(1) else { return };
+    if let Some(rest) = out.strip_prefix("Set model to `") {
+        let label = rest.split('`').next().unwrap_or("");
+        let label = label.split('(').next().unwrap_or("").trim();
+        if !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '.') {
+            m.model = Some(format!("claude-{}", label.to_lowercase().replace([' ', '.'], "-")));
+        }
+        if let Some(e) = rest.split("with `").nth(1).and_then(|r| r.split('`').next()) {
+            m.effort = Some(e.to_string());
+        }
+    } else if let Some(rest) = out.strip_prefix("Set effort level to ") {
+        let e: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        if !e.is_empty() {
+            m.effort = Some(e);
+        }
+    }
 }
 
 fn item(uuid: &str, idx: usize, kind: ItemKind, text: Option<String>, tool: Option<ToolCall>, ts: Option<i64>, starts: bool) -> ParsedItem {
@@ -547,6 +576,17 @@ mod tests {
     const A1: &str = r#"{"parentUuid":"u1","isSidechain":false,"type":"assistant","message":{"model":"claude-x","id":"m1","role":"assistant","content":[{"type":"thinking","thinking":"","signature":"abc"}],"usage":{"input_tokens":3,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":5}},"effort":"high","uuid":"a1","timestamp":"2026-10-02T14:57:33.000Z"}"#;
     const A2: &str = r#"{"parentUuid":"a1","isSidechain":false,"type":"assistant","message":{"model":"claude-x","id":"m1","role":"assistant","content":[{"type":"text","text":"I will run it"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls -la"}}],"usage":{"input_tokens":4,"cache_creation_input_tokens":10,"cache_read_input_tokens":200,"output_tokens":5}},"effort":"high","uuid":"a2","timestamp":"2026-10-02T14:57:34.000Z"}"#;
     const R1: &str = r#"{"parentUuid":"a2","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"file1"},{"type":"image","source":{}}],"is_error":false}]},"uuid":"u2","timestamp":"2026-10-02T14:57:35.000Z"}"#;
+
+    #[test]
+    fn model_and_effort_commands_apply_before_any_prompt() {
+        let mut m = crate::model::SegmentMeta::default();
+        local_setting(&mut m, "<local-command-stdout>Set model to `Fable 5.2` and saved as your default for new sessions with `medium` effort</local-command-stdout>");
+        assert_eq!((m.model.as_deref(), m.effort.as_deref()), (Some("claude-fable-5-2"), Some("medium")));
+        local_setting(&mut m, "<local-command-stdout>Set effort level to max (this session only): Maximum</local-command-stdout>");
+        assert_eq!(m.effort.as_deref(), Some("max"));
+        local_setting(&mut m, "<local-command-stdout>Kept model as `Opus 5.5`</local-command-stdout>");
+        assert_eq!(m.model.as_deref(), Some("claude-fable-5-2"));
+    }
 
     #[test]
     fn groups_pairs_and_meta() {

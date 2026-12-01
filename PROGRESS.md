@@ -191,3 +191,6 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   config write-back. Picker maps transcript ids (`claude-opus-5-5`, `gemini-x-low`) to its
   entries. Resume reuses the segment's own model and effort instead of the agent home's
   settings (frag Claude home has `sonnet`/`high`). 137 tests; clippy 14.
+- 2026-12-01 `/model` and `/effort` count at once, before the next prompt: Claude's
+  `<local-command-stdout>Set model to ...` / `Set effort level to ...` and Codex's
+  `thread_settings_applied` update the segment's model and effort. Agy not covered. 138 tests.

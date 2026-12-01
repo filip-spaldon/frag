@@ -172,3 +172,9 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 2026-12-01 Codex `<subagent_notification>` results counted as user prompts (also in a
   Claude session that received them through a transfer). Now injected noise for both agents;
   the two affected segments of session 55911d822ad0 were re-ingested (DB backed up first). 132 tests.
+- 2026-12-01 Session folders follow the latest active segment in the list, folder filters and
+  transfers. Claude ingest recognizes a successful `/cd` during both incremental and full reads.
+  Transferred segments' generated titles no longer replace the logical session title. Explicit
+  Claude renames and titles set in frag keep their existing behavior. Verified the folder of
+  session 55911d822ad0 on an isolated copy of the real index. Store upgrade v5 re-reads
+  Claude metadata while preserving indexed items and transfer offsets. 134 tests.

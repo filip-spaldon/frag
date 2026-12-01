@@ -140,7 +140,7 @@ END;
 "#;
 
 /// `PRAGMA user_version` of the current schema. 0 = a store created before versioning (v1).
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// v1 -> v2: session visibility (`hidden`, `keep`), segment `source`, and the fixed user/injected
 /// classification. Items of segments whose transcript still exists are dropped, so the next
@@ -225,6 +225,11 @@ fn upgrade(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
         // dialog). Earlier sessions follow their segments' titles.
         add_column(&tx, "sessions", "named", "INTEGER NOT NULL DEFAULT 0")?;
         tx.execute_batch(SYNC_ALL_TITLES)?;
+    }
+    if now < 5 {
+        // Read Claude folder changes already present in cached transcripts. Keep the
+        // indexed items and each transfer's import offset.
+        tx.execute("DELETE FROM ingest_state WHERE agent='claude'", [])?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -628,6 +633,18 @@ impl Store {
         Ok(())
     }
 
+    /// Remember the source of a seeded transfer even if the agent never reads all pages.
+    /// Its origin stays native because the transcript has no imported prefix.
+    pub fn mark_seeded(&self, segment_id: &str, session_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE segments SET transferred_from=(
+               SELECT id FROM segments WHERE session_id=?2 AND id!=?1 ORDER BY position DESC LIMIT 1
+             ) WHERE id=?1 AND transferred_from IS NULL",
+            params![segment_id, session_id],
+        )?;
+        Ok(())
+    }
+
     /// Recomputes the cached size aggregates of a segment.
     pub fn refresh_segment_stats(&self, segment_id: &str) -> Result<()> {
         self.conn.execute(
@@ -918,18 +935,13 @@ impl Store {
         Ok(id)
     }
 
-    /// A session takes the title of its most recently active titled segment (so a rename in the
-    /// agent shows in frag), unless the user named it in frag.
-    pub fn sync_title(&self, session_id: &str) -> Result<()> {
+    /// Apply a newly discovered title, unless the user named the session in frag.
+    pub fn sync_title(&self, session_id: &str, title: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE sessions SET title = t.title
-             FROM (SELECT title FROM segments
-                   WHERE session_id=?1 AND title IS NOT NULL AND trim(title) != ''
-                     -- A seeded transfer's first prompt is no title.
-                     AND title NOT LIKE 'This is a continuation of frag session%'
-                   ORDER BY COALESCE(last_activity_at, started_at, 0) DESC, position DESC LIMIT 1) t
-             WHERE sessions.id=?1 AND sessions.named = 0 AND sessions.title != t.title",
-            [session_id],
+            "UPDATE sessions SET title = ?2
+             WHERE id=?1 AND named=0 AND title != ?2 AND trim(?2) != ''
+               AND ?2 NOT LIKE 'This is a continuation of frag session%'",
+            [session_id, title],
         )?;
         Ok(())
     }
@@ -1147,7 +1159,7 @@ impl Store {
     fn query_sessions(&self, where_: &str, args: &[&dyn rusqlite::ToSql], limit: Option<usize>) -> Result<Vec<SessionRow>> {
         let limit = limit.map(|l| format!(" LIMIT {l}")).unwrap_or_default();
         let sql = format!(
-            "SELECT s.id, s.title, s.cwd, s.origin, s.status, s.created_at, s.updated_at,
+            "SELECT s.id, s.title, {SESSION_CWD}, s.origin, s.status, s.created_at, s.updated_at,
                     (SELECT group_concat(agent, ',') FROM (SELECT agent FROM segments WHERE session_id=s.id ORDER BY position)),
                     (SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id),
                     (SELECT COALESCE(SUM(dialog_chars),0) FROM segments WHERE session_id=s.id),
@@ -1307,6 +1319,12 @@ fn layout(segments: &[SegmentRow], items: &[Vec<(i64, Option<i64>)>]) -> HashMap
     out
 }
 
+// The session's original folder is also used to group copies during curation.
+// For display, filtering and transfers, use the most recently active segment with a folder.
+const SESSION_CWD: &str = "COALESCE(
+    (SELECT g.cwd FROM segments g WHERE g.session_id=s.id AND g.cwd != ''
+     ORDER BY COALESCE(g.last_activity_at, g.started_at, 0) DESC, g.position DESC LIMIT 1), s.cwd)";
+
 /// WHERE clause and its parameters for a `SessionFilter` over `sessions s`.
 fn filter_sql(f: &SessionFilter) -> (String, Vec<String>) {
     let statuses = if f.statuses.is_empty() { vec!["active".to_string()] } else { f.statuses.clone() };
@@ -1324,7 +1342,7 @@ fn filter_sql(f: &SessionFilter) -> (String, Vec<String>) {
     }
     if let Some(c) = &f.cwd_prefix {
         params.push(c.clone());
-        where_.push_str(&format!(" AND s.cwd LIKE ?{} || '%'", params.len()));
+        where_.push_str(&format!(" AND {SESSION_CWD} LIKE ?{} || '%'", params.len()));
     }
     (where_, params)
 }
@@ -1526,25 +1544,25 @@ mod tests {
     }
 
     #[test]
-    fn session_title_follows_the_latest_segment_unless_named() {
+    fn session_title_accepts_updates_unless_named() {
         let st = Store::open_in_memory().unwrap();
         let named = |title: &str| SegmentMeta { title: Some(title.into()), last_activity_at: Some(1), ..Default::default() };
         let m = named("/effort");
         let a = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &m }).unwrap();
         let sid = st.create_session("new session", "/w", "frag").unwrap();
         st.attach_segment(&a, &sid).unwrap();
-        st.sync_title(&sid).unwrap();
+        st.sync_title(&sid, m.title.as_deref().unwrap()).unwrap();
         assert_eq!(st.session(&sid).unwrap().title, "/effort");
         // Renamed in the agent.
         let m = named("update-agents-language-rule");
         st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &m }).unwrap();
-        st.sync_title(&sid).unwrap();
+        st.sync_title(&sid, m.title.as_deref().unwrap()).unwrap();
         assert_eq!(st.session(&sid).unwrap().title, "update-agents-language-rule");
         // A title given in frag stays.
         st.set_named(&sid).unwrap();
         let m = named("other");
         st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &m }).unwrap();
-        st.sync_title(&sid).unwrap();
+        st.sync_title(&sid, m.title.as_deref().unwrap()).unwrap();
         assert_eq!(st.session(&sid).unwrap().title, "update-agents-language-rule");
     }
 

@@ -89,7 +89,7 @@ fn find_native(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, new_id: &Option<S
 
 fn ingest_and_attach(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, native: &(String, PathBuf)) -> Result<String> {
     let noise_res = noise::compile(&ctx.cfg.noise.extra_patterns);
-    ingest::ingest_file_with(&ctx.store, ad, &native.1, &noise_res)?;
+    let ingested = ingest::ingest_file_with(&ctx.store, ad, &native.1, &noise_res)?;
     let seg_id = store::segment_id(spec.agent, &native.0);
     let seg = ctx.store.segment(&seg_id)?.context("segment missing after ingest")?;
     if spec.agent == AgentKind::Agy && seg.cwd.is_empty() && !spec.cwd.as_os_str().is_empty() {
@@ -98,13 +98,22 @@ fn ingest_and_attach(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, native: &(S
     if seg.session_id.as_deref() != Some(spec.session_id.as_str()) {
         ctx.store.attach_segment(&seg_id, &spec.session_id)?;
     }
+    if spec.covers.is_some() && spec.resume_native.is_none() {
+        ctx.store.mark_seeded(&seg_id, &spec.session_id)?;
+    }
     if let Some(c) = &spec.covers
         && spec.agy_seed.as_ref().is_none_or(|seed| seed.complete())
         && seg.covers.is_none()
     {
         ctx.store.set_covers(&seg_id, c)?;
     }
-    ctx.store.sync_title(&spec.session_id)?;
+    if spec.resume_native.is_none() && let Some(title) = ingested.custom_title {
+        ctx.store.sync_title(&spec.session_id, &title)?;
+    } else if spec.resume_native.is_none() && spec.covers.is_none()
+        && let Some(title) = seg.title.as_deref()
+    {
+        ctx.store.sync_title(&spec.session_id, title)?;
+    }
     ctx.store.touch_session(&spec.session_id)?;
     Ok(seg_id)
 }

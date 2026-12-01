@@ -150,6 +150,8 @@ pub struct SegmentMeta {
     pub native_id: Option<String>,
     pub cwd: Option<String>,
     pub title: Option<String>,
+    /// The transcript recorded a user rename, as opposed to an automatic title.
+    pub custom_title: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub git_branch: Option<String>,

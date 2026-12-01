@@ -269,8 +269,8 @@ impl Adapter for CodexAdapter {
                     if let Some(e) = p.get("effort").and_then(Value::as_str) {
                         out.meta.effort = Some(e.to_string());
                     }
-                    if out.meta.cwd.is_none() {
-                        out.meta.cwd = p.get("cwd").and_then(Value::as_str).map(str::to_string);
+                    if let Some(cwd) = p.get("cwd").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                        out.meta.cwd = Some(cwd.to_string());
                     }
                 }
                 "event_msg" => {

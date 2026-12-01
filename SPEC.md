@@ -128,6 +128,8 @@ tolerate a partial last line (an agent may be writing it).
 
 - **Transcripts**: `~/.claude/projects/<slug>/<uuid>.jsonl`. The slug is the cwd with every
   character outside `[A-Za-z0-9]` replaced by `-`.
+- The segment folder follows successful `/cd` records and user prompts with a recorded cwd.
+  Temporary shell directories in tool traffic do not replace the session folder.
 - **Records used**: `user` and `assistant` (`message.content` blocks: `text`, `tool_use`,
   `tool_result`, `thinking`, `image`); `system` with subtype `compact_boundary`; user records
   with `isCompactSummary: true` (plain-text compaction summary, reusable in transfers); `ai-title`
@@ -436,7 +438,14 @@ as characters (`items.chars` for dialog text or marker, `items.io_chars` for too
 and converted to tokens with the target agent's `chars_per_token` at transfer time; `segments`
 caches `title`, `git_branch`, `dialog_chars`, `marker_chars`, `io_chars`, `items_count`, `turns`;
 `segments.import_bytes` (not lines) is the transferred prefix; `sessions.origin` is
-`frag | external`; `sessions.named` (v4) marks a title the user gave in frag, otherwise a session takes the title of its most recently active titled segment (a rename in the agent shows); `summaries.upto_item` holds a fingerprint (FNV-1a) of the summarized dialog,
+`frag | external`; `sessions.named` (v4) marks a title the user gave in frag.
+Otherwise newly discovered native titles and explicit Claude renames update the session title.
+Automatically generated titles on transferred segments do not rename the logical session.
+The displayed folder, folder filters and new transfers use the most recently active segment
+with a known folder, falling back to the original session folder.
+Store upgrade v5 invalidates Claude ingest offsets so existing folder changes are picked up
+on the next scan. Indexed items and native transfer prefix offsets are preserved.
+`summaries.upto_item` holds a fingerprint (FNV-1a) of the summarized dialog,
 so turns that later fall into that part never reuse a summary; `segments.covers` (JSON
 `{segment id: last ord}`) is what a frag transfer gave the segment.
 

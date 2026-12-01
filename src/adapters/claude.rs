@@ -184,8 +184,15 @@ impl ClaudeAdapter {
             m.started_at.get_or_insert(ts);
             m.last_activity_at = Some(m.last_activity_at.map_or(ts, |l| l.max(ts)));
         }
-        if m.cwd.is_none() {
-            m.cwd = rec.get("cwd").and_then(Value::as_str).map(str::to_string);
+        let cwd = rec.get("cwd").and_then(Value::as_str).filter(|p| !p.is_empty());
+        // A successful /cd is recorded even if the user leaves without sending another prompt.
+        // Assistant and tool-result records can carry a temporary shell cwd.
+        let moved = ty == "system"
+            && rec.get("subtype").and_then(Value::as_str) == Some("local_command")
+            && rec.get("content").and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("<local-command-stdout>Moved to "));
+        if let Some(cwd) = cwd.filter(|_| moved || (m.cwd.is_none() && st.initial_parse)) {
+            m.cwd = Some(cwd.to_string());
         }
         if m.source.is_none() {
             m.source = rec.get("entrypoint").and_then(Value::as_str).map(str::to_string);
@@ -299,6 +306,9 @@ impl ClaudeAdapter {
                             Class::Injected => (ItemKind::Injected, text, false),
                         }
                     };
+                    if starts && let Some(cwd) = cwd {
+                        out.meta.cwd = Some(cwd.to_string());
+                    }
                     out.items.push(item(uuid, i, kind, Some(text), None, ts, starts));
                 }
             }
@@ -308,6 +318,7 @@ impl ClaudeAdapter {
 
 #[derive(Default)]
 struct State {
+    initial_parse: bool,
     ai_title: Option<String>,
     custom_title: Option<String>,
 }
@@ -346,7 +357,7 @@ impl Adapter for ClaudeAdapter {
     fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput> {
         let (lines, new_offset) = read_lines_from(path, from)?;
         let mut out = ParseOutput { new_offset, ..Default::default() };
-        let mut st = State::default();
+        let mut st = State { initial_parse: from == 0, ..Default::default() };
         for (_, line) in &lines {
             match prefix_type(line) {
                 Some("user" | "assistant" | "system" | "ai-title" | "custom-title") => {}
@@ -366,6 +377,7 @@ impl Adapter for ClaudeAdapter {
                 Err(_) => out.unknown_records += 1,
             }
         }
+        out.meta.custom_title = st.custom_title.is_some();
         out.meta.title = st.custom_title.or(st.ai_title).or_else(|| {
             if from > 0 {
                 return None;

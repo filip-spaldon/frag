@@ -4,7 +4,7 @@ use crate::adapters::{self, Adapter};
 use crate::config::{Config, Paths};
 use crate::model::{AgentKind, ItemKind};
 use crate::noise;
-use crate::store::{IngestState, SegmentUpsert, Store};
+use crate::store::{IngestState, SegmentUpsert, Store, segment_id};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use std::os::unix::fs::MetadataExt;
@@ -16,6 +16,7 @@ pub struct FileReport {
     pub changed: bool,
     pub items_inserted: usize,
     pub unknown_records: u64,
+    pub custom_title: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,7 +60,12 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
             return Ok(FileReport::default());
         }
     }
-    let seg = store.segment_by_path(&path_s)?;
+    let path_id = adapter.native_id_from_path(path);
+    let seg = match (store.segment_by_path(&path_s)?, path_id.as_deref()) {
+        // Claude can move the JSONL to another project on /cd. Keep the import offset.
+        (None, Some(id)) if agent == AgentKind::Claude => store.segment(&segment_id(agent, id))?,
+        (seg, _) => seg,
+    };
     let mut start = match &state {
         Some(s) if s.inode == inode && size >= s.offset => s.offset,
         _ => 0,
@@ -73,12 +79,12 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     if parsed.meta.is_subagent {
         // Offset 0 so a later change re-detects the subagent from the session header.
         store.put_ingest_state(&state_for(0))?;
-        return Ok(FileReport { changed: true, items_inserted: 0, unknown_records: parsed.unknown_records });
+        return Ok(FileReport { changed: true, unknown_records: parsed.unknown_records, ..Default::default() });
     }
 
     if seg.is_none() && skip_under.is_some_and(|d| parsed.meta.cwd.as_deref().is_some_and(|c| Path::new(c).starts_with(d))) {
         store.put_ingest_state(&state_for(0))?;
-        return Ok(FileReport { changed: true, items_inserted: 0, unknown_records: parsed.unknown_records });
+        return Ok(FileReport { changed: true, unknown_records: parsed.unknown_records, ..Default::default() });
     }
 
     for it in &mut parsed.items {
@@ -88,19 +94,26 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
         }
     }
 
-    let native_id = match adapter.native_id_from_path(path).or_else(|| parsed.meta.native_id.clone()) {
+    let native_id = match path_id.or_else(|| parsed.meta.native_id.clone()) {
         Some(n) => n,
         None => bail!("no native session id for {}", path.display()),
     };
     if !crate::adapters::valid_native_id(&native_id) {
         // Not an agent session: its id could reach a command line as an option.
         store.put_ingest_state(&state_for(0))?;
-        return Ok(FileReport { changed: true, items_inserted: 0, unknown_records: parsed.unknown_records });
+        return Ok(FileReport { changed: true, unknown_records: parsed.unknown_records, ..Default::default() });
     }
     if seg.is_none() && parsed.items.is_empty() && parsed.meta.cwd.is_none() {
         // Nothing to show yet; keep the offset so metadata is picked up once content arrives.
         store.put_ingest_state(&state_for(start))?;
-        return Ok(FileReport { changed: true, items_inserted: 0, unknown_records: parsed.unknown_records });
+        return Ok(FileReport { changed: true, unknown_records: parsed.unknown_records, ..Default::default() });
+    }
+    // A transfer already has the logical session's title. A title generated from
+    // its local chat must not replace it.
+    if !parsed.meta.custom_title
+        && seg.as_ref().is_some_and(|s| s.origin == "transferred" || s.transferred_from.is_some() || s.covers.is_some())
+    {
+        parsed.meta.title = None;
     }
     let cwd = parsed
         .meta
@@ -128,12 +141,16 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     store.apply_outputs(&seg_id, &parsed.outputs)?;
     store.refresh_segment_stats(&seg_id)?;
     let session_id = store.ensure_session_for_segment(&seg_id)?;
-    if let Some(sid) = store.segment(&seg_id)?.and_then(|g| g.session_id) {
-        store.sync_title(&sid)?;
+    if let Some(title) = parsed.meta.title.as_deref()
+        && (seg.as_ref().and_then(|s| s.title.as_deref()) != Some(title)
+            || (parsed.meta.custom_title && start > 0 && state.as_ref().is_some_and(|s| start == s.offset)))
+    {
+        store.sync_title(&session_id, title)?;
     }
     store.refresh_hidden(&session_id)?;
     store.put_ingest_state(&state_for(parsed.new_offset as i64))?;
-    Ok(FileReport { changed: true, items_inserted: inserted, unknown_records: parsed.unknown_records })
+    let custom_title = if parsed.meta.custom_title { parsed.meta.title } else { None };
+    Ok(FileReport { changed: true, items_inserted: inserted, unknown_records: parsed.unknown_records, custom_title })
 }
 
 pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<IngestReport> {
@@ -179,6 +196,7 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
 mod tests {
     use super::*;
     use crate::adapters::{claude::ClaudeAdapter, codex::CodexAdapter};
+    use crate::model::SegmentMeta;
     use crate::store::{SessionFilter, Visibility};
     use std::io::Write;
 
@@ -231,6 +249,85 @@ mod tests {
         let r = ingest_file(&store, &a, &f).unwrap();
         assert_eq!(r.items_inserted, 1);
         assert_eq!(store.segment(&format!("claude:{}", nid("sid1"))).unwrap().unwrap().turns, 2);
+    }
+
+    #[test]
+    fn session_folder_follows_claude_cd_and_latest_segment() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join(format!("{}.jsonl", nid("move")));
+        let store = Store::open_in_memory().unwrap();
+        let a = ClaudeAdapter::new(d.path().into());
+        std::fs::write(&f, format!("{U1}\n")).unwrap();
+        ingest_file(&store, &a, &f).unwrap();
+        let seg = store.segment_by_path(&f.to_string_lossy()).unwrap().unwrap();
+        let sid = seg.session_id.unwrap();
+        assert_eq!(store.session(&sid).unwrap().cwd, "/w");
+
+        let moved = r#"{"type":"system","subtype":"local_command","content":"<local-command-stdout>Moved to /new</local-command-stdout>","timestamp":"2026-10-02T14:57:34Z","cwd":"/new"}"#;
+        let tool_cwd = r#"{"type":"assistant","timestamp":"2026-10-02T14:57:35Z","cwd":"/tool","message":{"content":[]}}"#;
+        let mut fh = std::fs::OpenOptions::new().append(true).open(&f).unwrap();
+        writeln!(fh, "{A1}\n{moved}\n{tool_cwd}").unwrap();
+        drop(fh);
+        ingest_file(&store, &a, &f).unwrap();
+        assert_eq!(store.session(&sid).unwrap().cwd, "/new");
+        let project = d.path().join("projects/-new");
+        std::fs::create_dir_all(&project).unwrap();
+        let moved_file = project.join(f.file_name().unwrap());
+        std::fs::rename(&f, &moved_file).unwrap();
+        store.clear_ingest_state().unwrap();
+        ingest_file(&store, &a, &moved_file).unwrap();
+        assert_eq!(store.segment(&seg.id).unwrap().unwrap().cwd, "/new");
+        assert_eq!(store.segment_by_path(&moved_file.to_string_lossy()).unwrap().unwrap().id, seg.id);
+        assert_eq!(store.session(&sid).unwrap().cwd, "/new");
+
+        // Attaching an older branch must not take over the session folder.
+        let older = d.path().join(format!("{}.jsonl", nid("older")));
+        std::fs::write(&older, format!("{U1}\n")).unwrap();
+        ingest_file(&store, &a, &older).unwrap();
+        let older_seg = store.segment_by_path(&older.to_string_lossy()).unwrap().unwrap();
+        store.attach_segment(&older_seg.id, &sid).unwrap();
+        let filter = crate::store::SessionFilter {
+            cwd_prefix: Some("/new".into()),
+            ..Default::default()
+        };
+        assert_eq!(store.list_sessions(&filter).unwrap()[0].id, sid);
+        assert_eq!(store.count_sessions(&filter).unwrap(), 1);
+    }
+
+    #[test]
+    fn generated_transfer_title_does_not_replace_session_name() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let claude = ClaudeAdapter::new(d.path().into());
+        let f = d.path().join(format!("{}.jsonl", nid("a81")));
+        std::fs::write(&f, format!("{U1}\n")).unwrap();
+        ingest_file(&store, &claude, &f).unwrap();
+        let source = store.segment_by_path(&f.to_string_lossy()).unwrap().unwrap();
+        let sid = source.session_id.unwrap();
+
+        let codex = CodexAdapter::new(d.path().into());
+        let id = nid("b81");
+        let g = d.path().join(format!("rollout-2026-11-27T10-00-00-{id}.jsonl"));
+        let meta = SegmentMeta { title: Some("hello pelican".into()), ..Default::default() };
+        let target = store.upsert_segment(&SegmentUpsert {
+            agent: AgentKind::Codex, native_id: &id, transcript_path: &g.to_string_lossy(), cwd: "/w", meta: &meta,
+        }).unwrap();
+        store.attach_segment(&target, &sid).unwrap();
+        // A seeded transfer is still a transfer before any pages have been read.
+        store.mark_seeded(&target, &sid).unwrap();
+        let prompt = r#"{"type":"response_item","timestamp":"2026-11-27T10:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Follow-up after transfer"}]}}"#;
+        std::fs::write(&g, format!("{prompt}\n")).unwrap();
+        ingest_file(&store, &codex, &g).unwrap();
+        assert_eq!(store.session(&sid).unwrap().title, "hello pelican");
+
+        let rename = r#"{"type":"custom-title","customTitle":"Explicit rename"}"#;
+        let mut fh = std::fs::OpenOptions::new().append(true).open(&f).unwrap();
+        writeln!(fh, "{rename}").unwrap();
+        drop(fh);
+        ingest_file(&store, &claude, &f).unwrap();
+        store.clear_ingest_state().unwrap();
+        ingest_file(&store, &codex, &g).unwrap();
+        assert_eq!(store.session(&sid).unwrap().title, "Explicit rename");
     }
 
     #[test]

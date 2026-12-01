@@ -294,10 +294,10 @@ fn plan(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: Opti
     let cpt = acfg.chars_per_token;
     let t = &ctx.cfg.transfer;
     let budget = Budget { window, overhead: t.overhead_tokens, pct: t.budget_pct, max_tokens: cap.unwrap_or(t.max_tokens) }.tokens();
-    let cwd = match segs.last().map(|s| s.cwd.as_str()).filter(|cwd| !cwd.is_empty()) {
-        Some(cwd) => cwd.to_string(),
-        None if !sess.cwd.is_empty() => sess.cwd.clone(),
-        None => std::env::current_dir()?.to_string_lossy().into_owned(),
+    let cwd = if sess.cwd.is_empty() {
+        std::env::current_dir()?.to_string_lossy().into_owned()
+    } else {
+        sess.cwd
     };
     let mut p = Prepared {
         segs,

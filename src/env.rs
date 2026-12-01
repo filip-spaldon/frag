@@ -120,6 +120,10 @@ fn write(p: &Path, text: &str) -> Result<()> {
     if let Some(d) = p.parent() {
         fs::create_dir_all(d)?;
     }
+    // Unchanged content keeps its mtime: frag reads a newer agent config as the agent's choice.
+    if fs::read_to_string(p).is_ok_and(|cur| cur == text) {
+        return Ok(());
+    }
     fs::write(p, text).with_context(|| format!("writing {}", p.display()))
 }
 

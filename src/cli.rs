@@ -24,7 +24,7 @@ impl Ctx {
         paths.ensure()?;
         let mut cfg = Config::load(&paths)?;
         let store = Store::open(&paths.db)?;
-        cfg.apply_last_used(&store);
+        cfg.apply_last_used(&store, &paths);
         Ok(Ctx { paths, cfg, store })
     }
 
@@ -38,7 +38,7 @@ impl Ctx {
     /// Incremental ingest; cheap when nothing changed. Per-file errors go to stderr.
     pub fn refresh(&mut self) -> Result<()> {
         let rep = ingest::run(&self.store, &self.paths, &self.cfg, false)?;
-        self.cfg.apply_last_used(&self.store);
+        self.cfg.apply_last_used(&self.store, &self.paths);
         for e in rep.errors.iter().take(3) {
             eprintln!("frag: index warning: {e}");
         }

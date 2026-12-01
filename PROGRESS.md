@@ -194,3 +194,6 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 2026-12-01 `/model` and `/effort` count at once, before the next prompt: Claude's
   `<local-command-stdout>Set model to ...` / `Set effort level to ...` and Codex's
   `thread_settings_applied` update the segment's model and effort. Agy not covered. 138 tests.
+- 2026-12-01 Codex `/model` in a session left without a prompt (no rollout is written) now
+  counts: frag's Codex home config.toml wins when it changed after the last Codex segment.
+  Home file sync skips unchanged writes so the mtime means a real change. 139 tests.

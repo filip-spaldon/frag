@@ -1111,7 +1111,7 @@ impl App {
     pub fn refresh(&mut self) {
         match ingest::run(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, false) {
             Ok(r) => {
-                self.ctx.cfg.apply_last_used(&self.ctx.store);
+                self.ctx.cfg.apply_last_used(&self.ctx.store, &self.ctx.paths);
                 if let Some(e) = r.errors.first() {
                     self.error(format!("index: {} error(s), first: {e}", r.errors.len()));
                 }

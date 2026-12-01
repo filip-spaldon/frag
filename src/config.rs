@@ -322,9 +322,19 @@ impl Config {
 
     /// Model and effort default to the agent's most recent segment (a pick in frag or a
     /// native /model change), unless `config.toml` sets `default_model` / `default_effort`.
-    pub fn apply_last_used(&mut self, store: &crate::store::Store) {
+    pub fn apply_last_used(&mut self, store: &crate::store::Store, paths: &Paths) {
         for kind in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
-            let Ok(Some((model, effort))) = store.last_choice(kind) else { continue };
+            let mut choice = store.last_choice(kind).ok().flatten();
+            // Codex writes no session file before the first prompt, so a `/model` in a session
+            // left without one only survives in its home config.toml (`model`,
+            // `model_reasoning_effort`). It wins when it changed after the last segment.
+            if kind == AgentKind::Codex
+                && let Some(native) = native_codex_choice(paths)
+                && choice.as_ref().is_none_or(|c| native.2 > c.2)
+            {
+                choice = Some(native);
+            }
+            let Some((model, effort, _)) = choice else { continue };
             let a = self.agent_mut(kind);
             if !a.pinned_model && let Some(m) = model {
                 a.default_model = m;
@@ -372,6 +382,17 @@ fn scoped(s: Option<&SkillCfg>, kind: AgentKind) -> bool {
         Some(list) => list.iter().any(|a| a == kind.as_str()),
         None => true,
     }
+}
+
+/// Model, effort and modification time (ms) of frag's Codex home config.toml.
+fn native_codex_choice(paths: &Paths) -> Option<(Option<String>, Option<String>, i64)> {
+    let file = paths.codex_root().join("config.toml");
+    let mtime = fs::metadata(&file).ok()?.modified().ok()?;
+    let ms = mtime.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+    let table: toml::Table = toml::from_str(&fs::read_to_string(&file).ok()?).ok()?;
+    let get = |k: &str| table.get(k).and_then(toml::Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
+    let model = get("model");
+    model.is_some().then(|| (model, get("model_reasoning_effort"), ms))
 }
 
 /// `AgentCfg::default()` is Claude's; when the file defines `[agents.codex]` partially, serde

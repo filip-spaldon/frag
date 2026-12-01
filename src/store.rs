@@ -265,6 +265,9 @@ fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Resul
     Ok(())
 }
 
+/// Model, effort and when it was last in use (ms).
+pub type LastChoice = (Option<String>, Option<String>, i64);
+
 pub struct Store {
     pub conn: Connection,
     /// The database file; `None` for an in-memory store.
@@ -845,15 +848,15 @@ impl Store {
     }
 
     /// Model ids the segments of an agent recorded.
-    /// Model and effort of the agent's most recently active segment that recorded a model.
-    pub fn last_choice(&self, agent: AgentKind) -> Result<Option<(Option<String>, Option<String>)>> {
+    /// Model, effort and activity time (ms) of the agent's most recently active segment that recorded a model.
+    pub fn last_choice(&self, agent: AgentKind) -> Result<Option<LastChoice>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT model, effort FROM segments WHERE agent=?1 AND model IS NOT NULL AND model<>''
-                   AND model NOT LIKE '<%' ORDER BY COALESCE(last_activity_at,0) DESC LIMIT 1",
+                "SELECT model, effort, COALESCE(last_activity_at,0) FROM segments WHERE agent=?1 AND model IS NOT NULL
+                   AND model<>'' AND model NOT LIKE '<%' ORDER BY COALESCE(last_activity_at,0) DESC LIMIT 1",
                 [agent.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?)
     }

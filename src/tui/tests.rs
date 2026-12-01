@@ -957,12 +957,12 @@ fn last_used_model_and_effort_preselect_unless_pinned() {
     let mut f = fx();
     let mut cfg = Config::default();
     // Fixture segments record model `m-1`, effort `low`.
-    cfg.apply_last_used(&f.app.ctx.store);
+    cfg.apply_last_used(&f.app.ctx.store, &f.app.ctx.paths);
     assert_eq!((cfg.agents.codex.default_model.as_str(), cfg.agents.codex.default_effort.as_str()), ("m-1", "low"));
     assert_eq!(cfg.agents.claude.default_model, "m-1");
     cfg.agents.claude.pinned_effort = true;
     cfg.agents.claude.default_effort = "max".into();
-    cfg.apply_last_used(&f.app.ctx.store);
+    cfg.apply_last_used(&f.app.ctx.store, &f.app.ctx.paths);
     assert_eq!(cfg.agents.claude.default_effort, "max");
     f.app.ctx.cfg = cfg;
     let list = vec![crate::adapters::ModelInfo::named("opus"), crate::adapters::ModelInfo::named("sonnet")];
@@ -980,4 +980,21 @@ fn resume_keeps_the_segments_own_model_and_effort() {
     assert_eq!((spec.model.as_deref(), spec.effort.as_deref()), (Some("m-1"), Some("low")));
     let spec = crate::cli::resume_spec(&sid, &seg, Some("x".into()), Some("high".into()), None);
     assert_eq!((spec.model.as_deref(), spec.effort.as_deref()), (Some("x"), Some("high")));
+}
+
+#[test]
+fn codex_home_model_newer_than_the_last_segment_wins() {
+    let f = fx();
+    let home = f.app.ctx.paths.codex_root();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "model = \"picked\"\nmodel_reasoning_effort = \"high\"\n").unwrap();
+    // Fixture segments have no activity time newer than now: the file wins.
+    let mut cfg = Config::default();
+    cfg.apply_last_used(&f.app.ctx.store, &f.app.ctx.paths);
+    assert_eq!((cfg.agents.codex.default_model.as_str(), cfg.agents.codex.default_effort.as_str()), ("picked", "high"));
+    // A segment active after the file change wins back.
+    f.app.ctx.store.conn.execute("UPDATE segments SET last_activity_at=?1 WHERE agent='codex'", [crate::model::now_ms() + 60_000]).unwrap();
+    let mut cfg = Config::default();
+    cfg.apply_last_used(&f.app.ctx.store, &f.app.ctx.paths);
+    assert_eq!(cfg.agents.codex.default_model, "m-1");
 }

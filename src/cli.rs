@@ -385,6 +385,9 @@ fn report(sid: &str, out: launch::LaunchOutcome) {
 
 /// Launch spec that continues one segment of a session.
 pub fn resume_spec(sid: &str, seg: &SegmentRow, model: Option<String>, effort: Option<String>, print: Option<String>) -> LaunchSpec {
+    // A resumed segment keeps its own model and effort, not the agent home's defaults.
+    let model = model.or_else(|| seg.model.clone().filter(|m| !m.is_empty() && !m.starts_with('<')));
+    let effort = effort.or_else(|| seg.effort.clone().filter(|e| !e.is_empty()));
     LaunchSpec {
         session_id: sid.to_string(),
         agent: seg.agent,

@@ -189,4 +189,5 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   most recently active segment (frag picks and native /model changes both land there).
   `default_model` / `default_effort` in config.toml pin instead. Replaces the Codex-only
   config write-back. Picker maps transcript ids (`claude-opus-5-5`, `gemini-x-low`) to its
-  entries. 136 tests; clippy 14.
+  entries. Resume reuses the segment's own model and effort instead of the agent home's
+  settings (frag Claude home has `sonnet`/`high`). 137 tests; clippy 14.

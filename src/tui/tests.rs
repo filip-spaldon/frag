@@ -970,3 +970,14 @@ fn last_used_model_and_effort_preselect_unless_pinned() {
     let agy = vec![crate::adapters::ModelInfo::named("gemini-4-hydrogen")];
     assert_eq!(super::app::find_model(&agy, "gemini-4-hydrogen-low", "low"), Some(0));
 }
+
+#[test]
+fn resume_keeps_the_segments_own_model_and_effort() {
+    let f = fx();
+    let sid = f.app.sessions[0].id.clone();
+    let seg = f.app.ctx.store.session_segments(&sid).unwrap().pop().unwrap();
+    let spec = crate::cli::resume_spec(&sid, &seg, None, None, None);
+    assert_eq!((spec.model.as_deref(), spec.effort.as_deref()), (Some("m-1"), Some("low")));
+    let spec = crate::cli::resume_spec(&sid, &seg, Some("x".into()), Some("high".into()), None);
+    assert_eq!((spec.model.as_deref(), spec.effort.as_deref()), (Some("x"), Some("high")));
+}

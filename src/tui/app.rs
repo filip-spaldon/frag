@@ -282,12 +282,30 @@ impl ModelPick {
         p
     }
 
+    fn refresh(&mut self, ctx: &Ctx, agent: AgentKind) {
+        let model = self.model().to_string();
+        let effort = self.effort().to_string();
+        let mut fresh = Self::new(ctx, agent);
+        if let Some(index) = fresh.list.iter().position(|m| m.id == model) {
+            fresh.idx = index;
+            fresh.fit_effort(&effort);
+        }
+        *self = fresh;
+    }
+
     pub fn cur(&self) -> Option<&ModelInfo> {
         self.list.get(self.idx)
     }
 
     pub fn model(&self) -> &str {
         self.cur().map_or("", |m| m.id.as_str())
+    }
+
+    fn launch_model(&self, agent: AgentKind) -> String {
+        match (agent, self.cur()) {
+            (AgentKind::Agy, Some(info)) => adapters::agy::catalog::pin(info, self.effort()),
+            _ => self.model().to_string(),
+        }
     }
 
     pub fn effort(&self) -> &str {
@@ -407,7 +425,7 @@ impl TransferForm {
             last_agent,
             target,
             pick: ModelPick::new(ctx, target),
-            mode: transfer_modes(ctx, target),
+            mode: transfer_modes(ctx),
             cap: None,
             cap_default: ctx.cfg.transfer.max_tokens,
             editing: None,
@@ -996,6 +1014,18 @@ pub struct App {
 }
 
 impl App {
+    pub fn refresh_agy_models(&mut self) {
+        let agy = AgentKind::Agy;
+        match &mut self.dialog {
+            Some(Dialog::New(form)) if form.agent == agy => form.pick.refresh(&self.ctx, agy),
+            Some(Dialog::Transfer(form)) if form.target == agy => {
+                form.pick.refresh(&self.ctx, agy);
+                form.recompute(&self.ctx);
+            }
+            _ => {}
+        }
+    }
+
     pub fn new(ctx: Ctx) -> Self {
         let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         Self::with_cwd(ctx, cwd)
@@ -1534,14 +1564,16 @@ impl App {
                 // nothing, resumes its segment instead.
                 let segs = self.ctx.store.session_segments(&f.sid).unwrap_or_default();
                 let st = standing::standings(&self.ctx.store, &segs).unwrap_or_default();
-                if let Some(s) = st.first().filter(|s| s.agent == f.target && !s.behind()) {
-                    let (sid, model, effort) = (f.sid.clone(), f.pick.model().to_string(), f.pick.effort().to_string());
+                if let Some(s) = st.first().filter(|s| s.agent == f.target && !s.behind())
+                    && !transfer_run::upgrade_agy_seed(&self.ctx, &segs[s.seg], Some(f.mode.cur())).unwrap_or(true)
+                {
+                    let (sid, model, effort) = (f.sid.clone(), f.pick.launch_model(f.target), f.pick.effort().to_string());
                     self.pending = Some(Pending::ResumeWith { sid, seg_id: segs[s.seg].id.clone(), model, effort });
                 } else {
                     let spec = TransferSpec {
                         sid: f.sid.clone(),
                         target: f.target,
-                        model: Some(f.pick.model().to_string()),
+                        model: Some(f.pick.launch_model(f.target)),
                         effort: Some(f.pick.effort().to_string()),
                         mode: Some(f.mode.cur().to_string()),
                         cap: f.cap,
@@ -1583,7 +1615,7 @@ impl App {
         let acfg = self.ctx.cfg.agent(spec.target);
         let model = spec.model.clone().unwrap_or_else(|| acfg.default_model.clone());
         let effort = spec.effort.clone().unwrap_or_else(|| acfg.default_effort.clone());
-        let mode = transfer_run::resolve_mode(&self.ctx, target, spec.mode.as_deref()).unwrap_or_default();
+        let mode = transfer_run::resolve_mode(&self.ctx, spec.mode.as_deref()).unwrap_or_default();
         let setup = [model.as_str(), effort.as_str(), mode.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1733,6 +1765,9 @@ impl App {
             }
             RunPhase::Ready(_) | RunPhase::Cancelled | RunPhase::Failed(_) if back => {
                 if let Some(mut t) = f.back.take() {
+                    if t.target == AgentKind::Agy {
+                        t.pick.refresh(&self.ctx, t.target);
+                    }
                     // A summary made by this run is cached now: the preview may change.
                     t.recompute(&self.ctx);
                     self.dialog = Some(Dialog::Transfer(t));
@@ -1780,7 +1815,7 @@ impl App {
         let title = f.title.trim();
         Ok(Pending::New {
             agent: f.agent,
-            model: f.pick.model().to_string(),
+            model: f.pick.launch_model(f.agent),
             effort: f.pick.effort().to_string(),
             cwd,
             title: (!title.is_empty()).then(|| title.to_string()),
@@ -1896,10 +1931,8 @@ fn continue_key(f: &mut ContinueForm, k: KeyEvent) -> Outcome {
     }
 }
 
-fn transfer_modes(ctx: &Ctx, target: AgentKind) -> Choice {
-    let modes = if target == AgentKind::Agy { vec!["auto", "seeded"] } else { vec!["auto", "native", "seeded"] };
-    let default = if target == AgentKind::Agy && ctx.cfg.transfer.mode == "native" { "auto" } else { &ctx.cfg.transfer.mode };
-    Choice::new(modes.into_iter().map(str::to_string).collect(), default)
+fn transfer_modes(ctx: &Ctx) -> Choice {
+    Choice::new(vec!["auto".into(), "native".into(), "seeded".into()], &ctx.cfg.transfer.mode)
 }
 
 fn transfer_key(f: &mut TransferForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
@@ -1943,7 +1976,7 @@ fn transfer_key(f: &mut TransferForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
             if target != f.target {
                 f.target = target;
                 f.pick = ModelPick::new(ctx, target);
-                let mut modes = transfer_modes(ctx, target);
+                let mut modes = transfer_modes(ctx);
                 if let Some(i) = modes.items.iter().position(|m| m == f.mode.cur()) {
                     modes.idx = i;
                 }

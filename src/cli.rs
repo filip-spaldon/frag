@@ -442,7 +442,13 @@ pub fn resume(
     };
     // The target's segment that misses nothing resumes; otherwise the target catches up with a
     // transfer of the whole session into a new session.
-    let current = standings.iter().find(|s| s.agent == target && !s.behind()).map(|s| &segs[s.seg]);
+    let mut current = standings.iter().find(|s| s.agent == target && !s.behind()).map(|s| &segs[s.seg]);
+    if let Some(seg) = current
+        && (agent.is_some() || mode.is_some())
+        && crate::transfer_run::upgrade_agy_seed(&ctx, seg, mode.as_deref())?
+    {
+        current = None;
+    }
     if dry_run {
         match current {
             Some(seg) => println!("{} is up to date: resumes its session {}", target.name(), seg.native_id),

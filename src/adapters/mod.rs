@@ -159,12 +159,36 @@ pub fn sort_newest(list: &mut [ModelInfo]) {
     list.sort_by_key(|m| std::cmp::Reverse((m.version, m.strength)));
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct NativeWrite {
     pub native_id: String,
     pub path: PathBuf,
-    /// Bytes written; ingest skips them (`segments.import_bytes`).
     pub bytes: u64,
+    /// Imported bytes for JSONL, or imported step count for SQLite.
+    pub import_offset: u64,
+    /// A native SQLite file stays hidden from indexing until the segment is registered.
+    pub staged: Option<PathBuf>,
+}
+
+impl NativeWrite {
+    pub fn file(&self) -> &Path {
+        self.staged.as_deref().unwrap_or(&self.path)
+    }
+
+    pub fn publish(&self) -> Result<()> {
+        if let Some(staged) = &self.staged {
+            std::fs::hard_link(staged, &self.path).context("publishing native transcript")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NativeWrite {
+    fn drop(&mut self) {
+        if let Some(staged) = &self.staged {
+            let _ = std::fs::remove_file(staged);
+        }
+    }
 }
 
 pub trait Adapter: Send + Sync {

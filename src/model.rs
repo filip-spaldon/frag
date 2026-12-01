@@ -172,6 +172,8 @@ pub struct ParseOutput {
     pub outputs: Vec<ToolOutput>,
     /// Byte offset just after the last complete line that was consumed.
     pub new_offset: u64,
+    /// A SQLite rewind removed one or more originally transferred chat steps.
+    pub lost_imported_history: bool,
     /// Number of ignored records with an unknown type (reported by `frag doctor`).
     pub unknown_records: u64,
 }

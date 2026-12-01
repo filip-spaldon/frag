@@ -120,6 +120,11 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     } else {
         store.insert_items(&seg_id, &parsed.items)?
     };
+    if agent == AgentKind::Agy && parsed.lost_imported_history
+        && seg.as_ref().is_some_and(|s| s.covers.as_ref().is_some_and(|c| !c.is_empty()))
+    {
+        store.set_covers(&seg_id, &Default::default())?;
+    }
     store.apply_outputs(&seg_id, &parsed.outputs)?;
     store.refresh_segment_stats(&seg_id)?;
     let session_id = store.ensure_session_for_segment(&seg_id)?;

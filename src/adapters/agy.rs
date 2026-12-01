@@ -1,5 +1,8 @@
 //! Antigravity CLI 1.5 conversation databases. Read completed chat steps from SQLite.
-//! Agy owns the databases. Transfers into Agy use Frag's history MCP instead of editing them.
+//! Frag creates a separate native database for each transfer.
+
+pub(crate) mod catalog;
+mod native;
 
 use super::{Adapter, LaunchRequest, ModelInfo, NativeWrite, valid_native_id};
 use crate::config::AgentCfg;
@@ -179,7 +182,7 @@ impl Adapter for AgyAdapter {
         (path.extension().is_some_and(|e| e == "db") && valid_native_id(id)).then(|| id.into())
     }
 
-    fn parse(&self, path: &Path, _from: u64) -> Result<ParseOutput> {
+    fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput> {
         let db = readonly(path)?;
         let mut out = ParseOutput::default();
         let id = self
@@ -210,11 +213,16 @@ impl Adapter for AgyAdapter {
              WHERE status = 3 AND step_format = 0 AND step_type IN (14, 15) ORDER BY idx",
         )?;
         let mut rows = query.query([])?;
+        let mut imported_count = 0;
         while let Some(row) = rows.next()? {
             let idx: i64 = row.get(0)?;
             let step_type: i64 = row.get(1)?;
             let metadata = row.get_ref(2)?.as_blob_or_null()?.unwrap_or_default();
             let payload = row.get_ref(3)?.as_blob_or_null()?.unwrap_or_default();
+            if from > 0 && native::is_imported(metadata, &id, idx) {
+                imported_count += 1;
+                continue;
+            }
             let ts = timestamp(metadata);
             if let Some(ts) = ts {
                 out.meta.started_at.get_or_insert(ts);
@@ -255,6 +263,7 @@ impl Adapter for AgyAdapter {
                 starts_turn: kind == ItemKind::User,
             });
         }
+        out.lost_imported_history = imported_count < from;
         if out.meta.title.is_none() {
             out.meta.title = crate::curation::title_source(&out.items)
                 .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
@@ -268,15 +277,7 @@ impl Adapter for AgyAdapter {
     }
 
     fn models(&self, cfg: &AgentCfg) -> Vec<ModelInfo> {
-        if cfg.models.is_empty() {
-            vec![ModelInfo {
-                label: "Agy default".into(),
-                about: "Use the model selected in Antigravity".into(),
-                ..ModelInfo::named("")
-            }]
-        } else {
-            cfg.models.iter().map(|m| ModelInfo::named(m)).collect()
-        }
+        catalog::models(&self.root, cfg)
     }
 
     fn launch_command(&self, req: &LaunchRequest, cfg: &AgentCfg) -> Result<Command> {
@@ -295,10 +296,12 @@ impl Adapter for AgyAdapter {
             }
             cmd.arg(format!("--conversation={id}"));
         }
-        if let Some(model) = req.model.as_ref().filter(|s| !s.is_empty()) {
+        let effort = req.effort.as_deref().unwrap_or_default();
+        let (model, uses_variant) = catalog::selection(&self.root, req.model.as_deref().unwrap_or_default(), effort);
+        if !model.is_empty() {
             cmd.arg(format!("--model={model}"));
         }
-        if let Some(effort) = req.effort.as_ref().filter(|s| !s.is_empty()) {
+        if !effort.is_empty() && !uses_variant {
             cmd.arg(format!("--effort={effort}"));
         }
         if let Some(prompt) = &req.initial_prompt {
@@ -322,8 +325,8 @@ impl Adapter for AgyAdapter {
         Ok(None)
     }
 
-    fn write_native(&self, _doc: &TransferDoc) -> Result<NativeWrite> {
-        bail!("Antigravity supports seeded transfers")
+    fn write_native(&self, doc: &TransferDoc) -> Result<NativeWrite> {
+        native::write(&self.root, doc)
     }
 }
 

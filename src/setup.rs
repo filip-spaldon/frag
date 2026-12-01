@@ -227,7 +227,20 @@ pub fn run_agent(agent: AgentKind, args: Vec<String>) -> Result<()> {
         }
         AgentKind::Agy => adapters::agy::command(bin, &ctx.paths.agy_home()),
     };
-    let st = cmd.args(&args).env_remove("FRAG_SESSION_ID").status().with_context(|| format!("starting {bin}"))?;
+    cmd.args(&args).env_remove("FRAG_SESSION_ID");
+    if agent == AgentKind::Agy && args == ["models"] {
+        use std::io::Write;
+        let output = cmd.env("NO_COLOR", "1").output().with_context(|| format!("starting {bin}"))?;
+        if output.status.success()
+            && let Err(e) = adapters::agy::catalog::save(&ctx.paths.agy_root(), &String::from_utf8_lossy(&output.stdout))
+        {
+            eprintln!("frag: could not cache Agy models: {e:#}");
+        }
+        std::io::stdout().write_all(&output.stdout)?;
+        std::io::stderr().write_all(&output.stderr)?;
+        std::process::exit(output.status.code().unwrap_or(1));
+    }
+    let st = cmd.status().with_context(|| format!("starting {bin}"))?;
     std::process::exit(st.code().unwrap_or(1));
 }
 
@@ -245,6 +258,9 @@ pub fn login(paths: &Paths, agent: AgentKind) -> Result<()> {
             .args(["acp", "--login"]).status().with_context(|| format!("starting {bin}"))?;
         if !status.success() {
             bail!("Agy login failed");
+        }
+        if let Err(e) = adapters::agy::catalog::refresh(&paths.agy_root(), cfg.agent(agent), true) {
+            eprintln!("frag: could not refresh Agy models yet: {e:#}");
         }
         return Ok(());
     }

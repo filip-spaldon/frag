@@ -898,3 +898,33 @@ fn a_narrow_search_puts_the_session_title_on_its_own_line() {
     assert!(!lines[i].contains("Codex") && lines[i + 1].contains("Claude, Codex"), "{out}");
     assert!(!lines[i].contains('…'), "{out}");
 }
+
+#[test]
+fn agy_transfer_offers_models_and_upgrades_old_seeded_history() {
+    let mut fx = fx();
+    let app = &mut fx.app;
+    let store = &app.ctx.store;
+    app.ctx.cfg.frag.agents.push("agy".into());
+    crate::adapters::agy::catalog::save(
+        &app.ctx.paths.agy_root(),
+        "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n",
+    ).unwrap();
+    let handoff = seg(store, AgentKind::Agy, "seeded-agy", "/seeded-agy.db", "/work/alpha", "Agy handoff", vec![
+        item("0", ItemKind::Injected, "This is a continuation of frag session test", false),
+        item("1", ItemKind::Assistant, "Ready to continue", false),
+    ]);
+    store.attach_segment(&handoff, &fx.claude_sid).unwrap();
+    store.set_covers(&handoff, &store.segment_marks(&fx.claude_sid).unwrap()).unwrap();
+    app.reload();
+    app.sel = app.sessions.iter().position(|row| row.id == fx.claude_sid).unwrap();
+    app.on_key(KeyEvent::from(KeyCode::Char('t')));
+    app.on_key(KeyEvent::from(KeyCode::Left)); // The picker starts on Claude, next after Agy.
+    let Some(Dialog::Transfer(form)) = &app.dialog else { panic!("missing transfer dialog") };
+    assert_eq!(form.target, AgentKind::Agy);
+    let picker_model = form.pick.list.iter().find(|model| model.id == "gemini-4-hydrogen").unwrap();
+    assert_eq!(picker_model.efforts, ["low", "high"]);
+    assert_eq!(form.preview.as_ref().unwrap().mode, "native");
+    app.on_key(KeyEvent::from(KeyCode::Enter));
+    assert!(matches!(app.dialog, Some(Dialog::Progress(_))));
+    assert!(app.pending.is_none(), "seeded history must be re-transferred instead of resuming");
+}

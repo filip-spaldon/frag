@@ -552,7 +552,7 @@ impl Adapter for CodexAdapter {
         }
         let mut f = super::create_private(&path)?;
         f.write_all(buf.as_bytes())?;
-        Ok(NativeWrite { native_id: id, path, bytes: buf.len() as u64 })
+        Ok(NativeWrite { native_id: id, path, bytes: buf.len() as u64, import_offset: buf.len() as u64, staged: None })
     }
 }
 

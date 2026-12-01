@@ -771,7 +771,8 @@ fn model_lines(p: &ModelPick, agent: AgentKind, active: bool, w: usize, rows: us
     let start = p.idx.saturating_sub(rows - 1).min(n - rows);
     // Only the columns that fit the width, so no row wraps: the name, then the strength, the
     // window and what the model is for.
-    let label_w = w.saturating_sub(12 + 2).clamp(4, 16);
+    let wanted = p.list.iter().skip(start).take(rows).map(|m| m.label.chars().count() + 1).max().unwrap_or(16);
+    let label_w = w.saturating_sub(12 + 2).clamp(4, wanted.clamp(16, 28));
     let mut used = 12 + 2 + label_w;
     let show_strength = used + 5 <= w;
     used += if show_strength { 5 } else { 0 };

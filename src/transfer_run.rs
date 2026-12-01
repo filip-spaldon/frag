@@ -180,15 +180,27 @@ fn size(bytes: u64) -> String {
     if bytes >= 1_000_000 { format!("{:.1} MB", bytes as f64 / 1e6) } else { format!("{} KB", bytes.div_ceil(1000)) }
 }
 
-pub(crate) fn resolve_mode(ctx: &Ctx, target: AgentKind, mode: Option<&str>) -> Result<String> {
+pub(crate) fn resolve_mode(ctx: &Ctx, mode: Option<&str>) -> Result<String> {
     let m = mode.unwrap_or(&ctx.cfg.transfer.mode);
     match m {
-        "native" if target == AgentKind::Agy && mode.is_some() => bail!("Agy supports seeded transfers"),
-        "auto" | "native" if target == AgentKind::Agy => Ok("seeded".into()),
         "auto" | "native" => Ok("native".into()),
         "seeded" => Ok("seeded".into()),
         other => bail!("unknown transfer mode '{other}' (auto|native|seeded)"),
     }
+}
+
+/// An existing Agy handoff came through MCP. An explicit native transfer gives it visible chat.
+pub(crate) fn upgrade_agy_seed(ctx: &Ctx, seg: &SegmentRow, mode: Option<&str>) -> Result<bool> {
+    if seg.agent != AgentKind::Agy || seg.origin == "transferred" || resolve_mode(ctx, mode)? != "native" {
+        return Ok(false);
+    }
+    if seg.covers.is_some() {
+        return Ok(true);
+    }
+    Ok(ctx.store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM items WHERE segment_id=?1 AND kind='injected'
+          AND text LIKE 'This is a continuation of frag session %')", [&seg.id], |r| r.get(0),
+    )?)
 }
 
 /// Indexes the session's transcripts; returns how many exist and their size in bytes. Stops
@@ -293,7 +305,7 @@ fn plan(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: Opti
         cwd,
         turns: Vec::new(),
         plan: Plan { full_from: 0, summarize_users: false, budget, estimated: 0 },
-        mode: resolve_mode(ctx, target, mode)?,
+        mode: resolve_mode(ctx, mode)?,
         window,
         cpt,
         model,
@@ -566,7 +578,18 @@ pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<La
     if r.mode == "native" {
         let ad = adapters::adapter(target, &ctx.paths);
         let w = ad.write_native(&r.doc)?;
+        let tx = ctx.store.conn.unchecked_transaction()?;
         register_native(ctx, ad.as_ref(), sid, target, p, &w, &last.id, effort.as_deref())?;
+        // A concurrent index scan can only see the file after its import offset is committed.
+        tx.commit()?;
+        if let Err(error) = w.publish() {
+            let tx = ctx.store.conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM ingest_state WHERE path=?1", [w.path.to_string_lossy().as_ref()])?;
+            tx.execute("DELETE FROM segments WHERE id=?1", [crate::store::segment_id(target, &w.native_id)])?;
+            ctx.store.touch_session(sid)?;
+            tx.commit()?;
+            return Err(error);
+        }
         eprintln!("frag: wrote native {target} session {} ({} bytes)", w.native_id, w.bytes);
         let spec = LaunchSpec {
             session_id: sid.to_string(),
@@ -674,15 +697,15 @@ fn register_native(
         cwd: &p.cwd,
         meta: &meta,
     })?;
-    ctx.store.mark_transferred(&seg_id, Some(from), w.bytes as i64)?;
+    ctx.store.mark_transferred(&seg_id, Some(from), w.import_offset as i64)?;
     ctx.store.set_covers(&seg_id, &p.covers)?;
-    let md = std::fs::metadata(&w.path).with_context(|| format!("stat {path_s}"))?;
+    let md = std::fs::metadata(w.file()).with_context(|| format!("stat {path_s}"))?;
     ctx.store.put_ingest_state(&IngestState {
         path: path_s,
         agent: ad.kind(),
         inode: md.ino() as i64,
         size: md.len() as i64,
-        offset: w.bytes as i64,
+        offset: w.import_offset as i64,
         mtime: md.mtime() * 1000 + md.mtime_nsec() / 1_000_000,
     })?;
     ctx.store.attach_segment(&seg_id, sid)?;

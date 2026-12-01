@@ -36,6 +36,12 @@ settings) and keeps one session history across agents, with transfers between th
 - Test a schema migration on a copy of the real DB (temporary `XDG_DATA_HOME`) before it runs on
   `~/.local/share/frag/frag.db`. frag backs the DB up before each migration.
 - Secrets never go to git: `mcp.local.toml`, `frag.db`, transcripts, agent homes.
+- Never run a state-changing frag command (`frag setup`, `render`, `login`, `rm`, `reopen`, …)
+  on the user's live config or store to test or "just apply" something. Read what the command
+  writes first. `frag setup --agents <list>` REPLACES `[frag] agents` in `config.toml`; it does
+  not add to it (running it with `--agents agy` once disabled Claude and Codex). Try commands in
+  a temporary `XDG_CONFIG_HOME` / `XDG_DATA_HOME`; if one must run live, back up
+  `~/.config/frag` and diff it afterwards.
 
 ## Build and verify
 ```

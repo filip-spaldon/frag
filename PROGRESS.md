@@ -169,3 +169,6 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   plain `frag resume` keeps a seeded Agy segment (TUI upgrades it to native); a model listed
   in `agents.agy.models` but absent from the catalog has no efforts; Agy login and the first
   real transfer still need the user.
+- 2026-12-01 Codex `<subagent_notification>` results counted as user prompts (also in a
+  Claude session that received them through a transfer). Now injected noise for both agents;
+  the two affected segments of session 55911d822ad0 were re-ingested (DB backed up first). 132 tests.

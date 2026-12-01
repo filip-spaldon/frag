@@ -185,7 +185,8 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   optional totals and Agent on narrow screens. The numeric headers are Turns and Tokens,
   with compact right-aligned values. 135 tests.
 
-- 2026-12-01 Codex no longer has a hardcoded model default. Without an explicit pin,
-  Frag reads Codex's saved model, including native /model changes. Interactive Frag model
-  selections are saved back for subsequent launches; the picker refreshes saved preferences.
-  137 tests pass; clippy retains its 14 existing warnings.
+- 2026-12-01 All agents remember the last model and effort: defaults come from the agent's
+  most recently active segment (frag picks and native /model changes both land there).
+  `default_model` / `default_effort` in config.toml pin instead. Replaces the Codex-only
+  config write-back. Picker maps transcript ids (`claude-opus-5-5`, `gemini-x-low`) to its
+  entries. 136 tests; clippy 14.

@@ -22,8 +22,9 @@ impl Ctx {
     pub fn open() -> Result<Self> {
         let paths = Paths::from_env()?;
         paths.ensure()?;
-        let cfg = Config::load(&paths)?;
+        let mut cfg = Config::load(&paths)?;
         let store = Store::open(&paths.db)?;
+        cfg.apply_last_used(&store);
         Ok(Ctx { paths, cfg, store })
     }
 
@@ -35,8 +36,9 @@ impl Ctx {
     }
 
     /// Incremental ingest; cheap when nothing changed. Per-file errors go to stderr.
-    pub fn refresh(&self) -> Result<()> {
+    pub fn refresh(&mut self) -> Result<()> {
         let rep = ingest::run(&self.store, &self.paths, &self.cfg, false)?;
+        self.cfg.apply_last_used(&self.store);
         for e in rep.errors.iter().take(3) {
             eprintln!("frag: index warning: {e}");
         }
@@ -118,7 +120,7 @@ pub fn index(full: bool) -> Result<()> {
 }
 
 pub fn ls(agent: Option<String>, cwd: Option<String>, all: bool, json: bool) -> Result<()> {
-    let ctx = Ctx::open()?;
+    let mut ctx = Ctx::open()?;
     if let Err(e) = trash::purge_expired(&ctx.store, &ctx.paths, &ctx.cfg) {
         eprintln!("frag: trash purge failed: {e:#}");
     }
@@ -177,7 +179,7 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, all: bool, json: bool) -> 
 
 /// `all`: also search sessions hidden by the curation rules (always when `session` is given).
 pub fn search(query: Vec<String>, session: Option<String>, all: bool, json: bool) -> Result<()> {
-    let ctx = Ctx::open()?;
+    let mut ctx = Ctx::open()?;
     ctx.refresh()?;
     let sid = session.map(|s| ctx.store.resolve_session(&s)).transpose()?;
     let hits = ctx.store.search(&query.join(" "), sid.as_deref(), 50, all || sid.is_some())?;
@@ -211,7 +213,7 @@ fn parse_turns(s: &str) -> Result<(i64, i64)> {
 }
 
 pub fn show(session: String, turns: Option<String>, tools: bool) -> Result<()> {
-    let ctx = Ctx::open()?;
+    let mut ctx = Ctx::open()?;
     ctx.refresh()?;
     let sid = ctx.store.resolve_session(&session)?;
     let s = ctx.store.session(&sid)?;
@@ -426,7 +428,7 @@ pub fn resume(
     dry_run: bool,
     budget: Option<u64>,
 ) -> Result<()> {
-    let ctx = Ctx::open()?;
+    let mut ctx = Ctx::open()?;
     ctx.refresh()?;
     let sid = ctx.store.resolve_session(&session)?;
     let s = ctx.store.session(&sid)?;
@@ -543,7 +545,7 @@ pub fn watch() -> Result<()> {
     use std::collections::BTreeSet;
     use std::sync::mpsc;
     use std::time::Duration;
-    let ctx = Ctx::open()?;
+    let mut ctx = Ctx::open()?;
     match trash::purge_expired(&ctx.store, &ctx.paths, &ctx.cfg) {
         Ok(n) if n > 0 => println!("purged {n} expired trashed session(s)"),
         Ok(_) => {}

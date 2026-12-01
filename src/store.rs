@@ -845,6 +845,19 @@ impl Store {
     }
 
     /// Model ids the segments of an agent recorded.
+    /// Model and effort of the agent's most recently active segment that recorded a model.
+    pub fn last_choice(&self, agent: AgentKind) -> Result<Option<(Option<String>, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT model, effort FROM segments WHERE agent=?1 AND model IS NOT NULL AND model<>''
+                   AND model NOT LIKE '<%' ORDER BY COALESCE(last_activity_at,0) DESC LIMIT 1",
+                [agent.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
     pub fn seen_models(&self, agent: AgentKind) -> Result<Vec<String>> {
         let mut st = self.conn.prepare_cached("SELECT DISTINCT model FROM segments WHERE agent=?1 AND model IS NOT NULL")?;
         let rows = st.query_map([agent.as_str()], |r| r.get(0))?;

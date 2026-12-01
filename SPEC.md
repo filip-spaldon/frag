@@ -852,9 +852,9 @@ default_effort = "high"
 chars_per_token = 2.3
 context_windows = { opus = 1000000, sonnet = 200000, haiku = 200000 }
 
+# Every agent: model and effort default to its most recently active segment (a pick in
+# frag or a native /model change). default_model / default_effort pin them instead.
 [agents.codex]
-# No fixed default: reuse the model last selected in Frag or Codex /model.
-# Set default_model only to pin a model explicitly.
 default_effort = "low"
 chars_per_token = 3.5
 

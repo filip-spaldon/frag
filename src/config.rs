@@ -162,6 +162,11 @@ pub struct AgentCfg {
     /// Claude: offer the bypass-permissions mode in the shift+tab cycle (not on by default):
     /// `--allow-dangerously-skip-permissions`.
     pub allow_bypass_permissions: bool,
+    /// `default_model` / `default_effort` set in `config.toml`: no last-used override.
+    #[serde(skip)]
+    pub pinned_model: bool,
+    #[serde(skip)]
+    pub pinned_effort: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -239,6 +244,8 @@ impl Default for AgentsCfg {
                 models: vec!["opus".into(), "sonnet".into(), "haiku".into()],
                 efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()],
                 allow_bypass_permissions: false,
+                pinned_model: false,
+                pinned_effort: false,
             },
             codex: AgentCfg {
                 binary: "codex".into(),
@@ -249,6 +256,8 @@ impl Default for AgentsCfg {
                 models: Vec::new(),
                 efforts: vec!["minimal".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()],
                 allow_bypass_permissions: false,
+                pinned_model: false,
+                pinned_effort: false,
             },
             agy: AgentCfg {
                 binary: "agy".into(),
@@ -259,6 +268,8 @@ impl Default for AgentsCfg {
                 models: Vec::new(),
                 efforts: ["", "low", "medium", "high", "xhigh", "max"].into_iter().map(str::to_string).collect(),
                 allow_bypass_permissions: false,
+                pinned_model: false,
+                pinned_effort: false,
             },
         }
     }
@@ -296,9 +307,7 @@ impl Config {
     pub fn load(paths: &Paths) -> Result<Self> {
         let file = paths.config_dir.join("config.toml");
         if !file.exists() {
-            let mut cfg = Config::default();
-            cfg.use_saved_codex_model(paths)?;
-            return Ok(cfg);
+            return Ok(Config::default());
         }
         let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
         let mut cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", file.display()))?;
@@ -308,29 +317,30 @@ impl Config {
         fill_agent(&mut cfg.agents.codex, &defaults.codex, &text, "codex");
         fill_agent(&mut cfg.agents.claude, &defaults.claude, &text, "claude");
         fill_agent(&mut cfg.agents.agy, &defaults.agy, &text, "agy");
-        cfg.use_saved_codex_model(paths)?;
         Ok(cfg)
     }
 
-    fn use_saved_codex_model(&mut self, paths: &Paths) -> Result<()> {
-        if !self.agents.codex.default_model.is_empty() {
-            return Ok(());
+    /// Model and effort default to the agent's most recent segment (a pick in frag or a
+    /// native /model change), unless `config.toml` sets `default_model` / `default_effort`.
+    pub fn apply_last_used(&mut self, store: &crate::store::Store) {
+        for kind in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
+            let Ok(Some((model, effort))) = store.last_choice(kind) else { continue };
+            let a = self.agent_mut(kind);
+            if !a.pinned_model && let Some(m) = model {
+                a.default_model = m;
+            }
+            if !a.pinned_effort && let Some(e) = effort {
+                a.default_effort = e;
+            }
         }
-        let read = |p: PathBuf| -> Result<toml::Table> {
-            if !p.exists() { return Ok(toml::Table::new()); }
-            toml::from_str(&fs::read_to_string(&p)?).with_context(|| format!("parsing {}", p.display()))
-        };
-        let shared = read(paths.config_dir.join("codex/config.toml"))?;
-        let native = read(paths.codex_root().join("config.toml"))?;
-        let last = read(paths.generated.join("codex/config.last.toml"))?;
-        // Match home sync: a native /model change wins over the last rendered value.
-        let model = if native.get("model") != last.get("model") {
-            native.get("model")
-        } else {
-            shared.get("model")
-        };
-        self.agents.codex.default_model = model.and_then(toml::Value::as_str).unwrap_or_default().to_string();
-        Ok(())
+    }
+
+    fn agent_mut(&mut self, kind: AgentKind) -> &mut AgentCfg {
+        match kind {
+            AgentKind::Claude => &mut self.agents.claude,
+            AgentKind::Codex => &mut self.agents.codex,
+            AgentKind::Agy => &mut self.agents.agy,
+        }
     }
 
     /// Whether frag runs this agent (`[frag] agents`).
@@ -380,6 +390,8 @@ fn fill_agent(agent: &mut AgentCfg, def: &AgentCfg, text: &str, name: &str) {
     if !present.contains_key("binary") {
         agent.binary = def.binary.clone();
     }
+    agent.pinned_model = present.contains_key("default_model");
+    agent.pinned_effort = present.contains_key("default_effort");
     if !present.contains_key("default_model") {
         agent.default_model = def.default_model.clone();
     }
@@ -415,21 +427,6 @@ mod tests {
         assert_eq!(cfg.agents.codex.default_effort, "high");
         assert_eq!(cfg.agents.codex.chars_per_token, 3.5);
         assert_eq!(cfg.agents.claude.default_model, "opus");
-    }
-    #[test]
-    fn codex_uses_saved_model_unless_explicitly_pinned() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::with_home(dir.path());
-        fs::create_dir_all(paths.config_dir.join("codex")).unwrap();
-        fs::create_dir_all(paths.codex_root()).unwrap();
-        fs::create_dir_all(paths.generated.join("codex")).unwrap();
-        fs::write(paths.config_dir.join("codex/config.toml"), "model = \"saved-model\"\n").unwrap();
-        assert_eq!(Config::load(&paths).unwrap().agents.codex.default_model, "saved-model");
-        fs::write(paths.codex_root().join("config.toml"), "model = \"new-choice\"\n").unwrap();
-        fs::write(paths.generated.join("codex/config.last.toml"), "model = \"saved-model\"\n").unwrap();
-        assert_eq!(Config::load(&paths).unwrap().agents.codex.default_model, "new-choice");
-        fs::write(paths.config_dir.join("config.toml"), "[agents.codex]\ndefault_model = \"pinned\"\n").unwrap();
-        assert_eq!(Config::load(&paths).unwrap().agents.codex.default_model, "pinned");
     }
 
 }

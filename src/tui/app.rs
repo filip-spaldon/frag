@@ -254,18 +254,32 @@ pub struct ModelPick {
     default_effort: String,
 }
 
+/// The picker entry for a model id: exact, an effort variant (`gemini-x-low`), or the alias of
+/// a full transcript id (`claude-opus-5-5` is `opus`).
+pub(crate) fn find_model(list: &[ModelInfo], id: &str, effort: &str) -> Option<usize> {
+    if id.is_empty() {
+        return None;
+    }
+    let base = id.strip_suffix(&format!("-{effort}")).filter(|_| !effort.is_empty()).unwrap_or(id);
+    list.iter().position(|m| m.id == id).or_else(|| list.iter().position(|m| m.id == base)).or_else(|| {
+        let full = id.to_lowercase();
+        list.iter().position(|m| {
+            let alias = adapters::base_id(&m.id).to_lowercase();
+            !alias.contains(|c: char| c.is_ascii_digit()) && full.starts_with("claude-") && full.contains(&format!("-{alias}"))
+        })
+    })
+}
+
 impl ModelPick {
     fn new(ctx: &Ctx, a: AgentKind) -> Self {
-        // The native /model picker can change preferences while Frag is suspended.
-        let fresh = crate::config::Config::load(&ctx.paths).unwrap_or_else(|_| ctx.cfg.clone());
-        let cfg = fresh.agent(a);
+        let cfg = ctx.cfg.agent(a);
         let mut list = adapters::adapter(a, &ctx.paths).models(cfg);
         // Aliases such as `opus` get the version last seen in a transcript.
         if let Ok(seen) = ctx.store.seen_models(a) {
             adapters::resolve_aliases(&mut list, &seen);
             adapters::sort_newest(&mut list);
         }
-        let idx = match list.iter().position(|m| m.id == cfg.default_model) {
+        let idx = match find_model(&list, &cfg.default_model, &cfg.default_effort) {
             Some(i) => i,
             None if !cfg.default_model.is_empty() => {
                 list.insert(0, ModelInfo::named(&cfg.default_model));
@@ -1097,6 +1111,7 @@ impl App {
     pub fn refresh(&mut self) {
         match ingest::run(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, false) {
             Ok(r) => {
+                self.ctx.cfg.apply_last_used(&self.ctx.store);
                 if let Some(e) = r.errors.first() {
                     self.error(format!("index: {} error(s), first: {e}", r.errors.len()));
                 }

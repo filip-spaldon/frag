@@ -711,9 +711,7 @@ fn new_dialog_lists_models_and_effort_slider() {
 #[test]
 fn codex_models_come_newest_first_with_their_efforts() {
     let mut f = fx();
-    let shared = f.app.ctx.paths.config_dir.join("codex");
-    std::fs::create_dir_all(&shared).unwrap();
-    std::fs::write(shared.join("config.toml"), "model = \"gpt-6.1-sol\"\n").unwrap();
+    f.app.ctx.cfg.agents.codex.default_model = "gpt-6.1-sol".into();
     let codex = f.app.ctx.paths.codex_root();
     std::fs::create_dir_all(&codex).unwrap();
     let levels = |es: &[&str]| es.iter().map(|e| format!(r#"{{"effort":"{e}"}}"#)).collect::<Vec<_>>().join(",");
@@ -952,4 +950,23 @@ fn agy_transfer_offers_models_and_upgrades_old_seeded_history() {
     app.on_key(KeyEvent::from(KeyCode::Enter));
     assert!(matches!(app.dialog, Some(Dialog::Progress(_))));
     assert!(app.pending.is_none(), "seeded history must be re-transferred instead of resuming");
+}
+
+#[test]
+fn last_used_model_and_effort_preselect_unless_pinned() {
+    let mut f = fx();
+    let mut cfg = Config::default();
+    // Fixture segments record model `m-1`, effort `low`.
+    cfg.apply_last_used(&f.app.ctx.store);
+    assert_eq!((cfg.agents.codex.default_model.as_str(), cfg.agents.codex.default_effort.as_str()), ("m-1", "low"));
+    assert_eq!(cfg.agents.claude.default_model, "m-1");
+    cfg.agents.claude.pinned_effort = true;
+    cfg.agents.claude.default_effort = "max".into();
+    cfg.apply_last_used(&f.app.ctx.store);
+    assert_eq!(cfg.agents.claude.default_effort, "max");
+    f.app.ctx.cfg = cfg;
+    let list = vec![crate::adapters::ModelInfo::named("opus"), crate::adapters::ModelInfo::named("sonnet")];
+    assert_eq!(super::app::find_model(&list, "claude-sonnet-5-5", "low"), Some(1));
+    let agy = vec![crate::adapters::ModelInfo::named("gemini-4-hydrogen")];
+    assert_eq!(super::app::find_model(&agy, "gemini-4-hydrogen-low", "low"), Some(0));
 }

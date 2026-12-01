@@ -88,7 +88,7 @@ impl ModelInfo {
 }
 
 /// A model id without a Claude Code option suffix: `opus[1m]` is `opus`.
-fn base_id(id: &str) -> &str {
+pub fn base_id(id: &str) -> &str {
     id.split('[').next().unwrap_or(id)
 }
 

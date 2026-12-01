@@ -181,7 +181,12 @@ pub fn hidden_label(reason: &str) -> &str {
 
 /// Estimated tokens as `22k tok`, or `<1k tok`.
 pub fn tokens(n: i64) -> String {
-    if n < 1000 { "<1k tok".into() } else { format!("{}k tok", (n + 500) / 1000) }
+    format!("{} tok", token_amount(n))
+}
+
+/// Compact value for a column that already names the unit.
+pub fn token_amount(n: i64) -> String {
+    if n < 1000 { "<1k".into() } else { format!("{}k", (n + 500) / 1000) }
 }
 
 fn local(ms: i64) -> Option<DateTime<Local>> {

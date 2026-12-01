@@ -97,10 +97,10 @@ fn selected_title(app: &App) -> String {
 fn list_renders_columns() {
     let mut f = fx();
     let out = render(&mut f.app, 120, 14);
-    assert!(out.contains("Session") && out.contains("Dialog size") && out.contains("Last active"), "{out}");
+    assert!(out.contains("Session") && out.contains("Tokens") && out.contains("Last active"), "{out}");
     assert!(out.contains("Fix the pelican bug") && out.contains("Write docs"), "{out}");
     assert!(out.contains("CL CX"), "agents of a session: {out}");
-    assert!(out.contains("tok") && out.contains("/work/beta"), "{out}");
+    assert!(out.contains("<1k") && !out.contains("<1k tok") && out.contains("/work/beta"), "{out}");
     assert!(out.contains("Active 2") && out.contains("Archived 0") && out.contains("Trash 0"), "tab counts: {out}");
 }
 
@@ -656,7 +656,7 @@ fn s_sorts_by_columns() {
     f.app.on_key(ch('s'));
     assert_eq!(f.app.sort, Sort { col: SortCol::Prompts, desc: true });
     let out = render(&mut f.app, 120, 14);
-    assert!(out.contains("▼ Prompts"), "{out}");
+    assert!(out.contains("▼ Turns"), "{out}");
     // Hidden because is a column of the hidden view only.
     for _ in 0..3 {
         f.app.on_key(ch('s'));
@@ -667,6 +667,8 @@ fn s_sorts_by_columns() {
 #[test]
 fn footer_and_columns_fit_any_width() {
     let mut f = fx();
+    let path = "/work/projects/acme/services/billing";
+    f.app.sessions.iter_mut().find(|s| s.id == f.mixed_sid).unwrap().cwd = path.into();
     for w in [50u16, 70, 90, 110, 140] {
         let out = render(&mut f.app, w, 14);
         let lines: Vec<&str> = out.lines().collect();
@@ -676,11 +678,15 @@ fn footer_and_columns_fit_any_width() {
         assert!(lines[0].contains("◆") && lines[0].contains("Active 2") && lines[0].trim_end().ends_with("? Keys"), "width {w}: {}", lines[0]);
         assert!(out.contains("Session") && out.contains("Fix the pelican"), "width {w}: {out}");
     }
-    let out = render(&mut f.app, 140, 14);
-    assert!(out.contains("d Delete") && out.contains("s Sort") && out.contains("Dialog size") && out.contains("Folder"), "{out}");
+    let out = render(&mut f.app, 120, 14);
+    assert!(out.contains("d Delete") && out.contains("s Sort") && out.contains("Tokens") && out.contains("Folder"), "{out}");
+    assert!(out.contains(path), "{out}");
     // Narrow: the least important columns and hints go first.
-    let out = render(&mut f.app, 60, 14);
-    assert!(!out.contains("Dialog size") && !out.contains("d Delete"), "{out}");
+    for w in [50, 60] {
+        let out = render(&mut f.app, w, 30);
+        assert!(!out.contains("Tokens") && !out.contains("d Delete") && out.contains("Folder"), "{out}");
+        assert!(out.lines().any(|line| line.contains("Write docs") && line.contains('…') && line.contains("billing")), "{out}");
+    }
 }
 
 #[test]
@@ -767,13 +773,13 @@ fn every_column_shows_its_name_and_sort_arrow() {
         let h = header(&mut f.app, w);
         assert!(h.contains("Last active ▼"), "width {w}: {h}");
     }
-    let want = ["Session ▲", "Agent ▲", "Folder ▲", "▼ Prompts", "▼ Dialog size", "Last active ▼"];
+    let want = ["Session ▲", "Agent ▲", "Folder ▲", "▼ Turns", "▼ Tokens", "Last active ▼"];
     for (i, w) in want.iter().enumerate() {
         f.app.on_key(ch('s'));
         let h = header(&mut f.app, 120);
         assert!(h.contains(w), "column {i}: {h}");
         // The other names stay whole.
-        for name in ["Session", "Agent", "Folder", "Prompts", "Dialog size", "Last active"] {
+        for name in ["Session", "Agent", "Folder", "Turns", "Tokens", "Last active"] {
             assert!(h.contains(name), "column {i}, {name}: {h}");
         }
     }
@@ -784,7 +790,7 @@ fn every_column_shows_its_name_and_sort_arrow() {
     f.app.on_key(ch('s'));
     assert_eq!(f.app.sort.col, SortCol::Prompts);
     let h = header(&mut f.app, 60);
-    assert!(h.contains("▼ Prompts") && !h.contains("Dialog size"), "{h}");
+    assert!(h.contains("▼ Turns") && !h.contains("Tokens"), "{h}");
     // The hidden view's own column.
     f.app.on_key(code(KeyCode::Tab));
     f.app.on_key(code(KeyCode::Tab));

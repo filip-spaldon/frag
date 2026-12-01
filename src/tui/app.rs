@@ -121,8 +121,8 @@ impl SortCol {
             SortCol::Hidden => "Hidden because",
             SortCol::Agent => "Agent",
             SortCol::Folder => "Folder",
-            SortCol::Prompts => "Prompts",
-            SortCol::Size => "Dialog size",
+            SortCol::Prompts => "Turns",
+            SortCol::Size => "Tokens",
             SortCol::LastActive => "Last active",
         }
     }

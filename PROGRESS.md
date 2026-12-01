@@ -181,3 +181,6 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 2026-12-01 The TUI session list uses colored `CL`, `CX` and `AG` agent codes. All
   three fit in eight columns, including when sorting by Agent. Search and detail keep the
   full names. 135 tests.
+- 2026-12-01 The TUI session list gives Folder up to 48 columns and keeps it visible ahead of
+  optional totals and Agent on narrow screens. The numeric headers are Turns and Tokens,
+  with compact right-aligned values. 135 tests.

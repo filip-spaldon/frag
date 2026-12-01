@@ -290,9 +290,10 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let block = if tight { block.borders(ratatui::widgets::Borders::TOP) } else { block };
     let inner = block.inner(area);
     let w = inner.width as usize;
-    // Columns after the title. The folder gets up to 26 columns of the rest, the title all the
-    // others; when the title gets narrower than 24, columns go, the least important first, but
-    // never the sorted one. Every column has room for its name and the sort arrow.
+    // Reserve room for the session title and give Folder a little over half the flexible space.
+    // Keep room for each header's sort arrow, and drop optional columns on narrow screens.
+    let min_title = 21;
+    let min_folder = 8;
     let mut cols: Vec<SortCol> = [SortCol::Hidden, SortCol::Agent, SortCol::Folder, SortCol::Prompts, SortCol::Size, SortCol::LastActive]
         .into_iter()
         .filter(|c| *c != SortCol::Hidden || hidden)
@@ -302,22 +303,26 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let fixed = |c: SortCol| match c {
         SortCol::Hidden => 16,
         SortCol::Agent => agent_w,
-        SortCol::Prompts => 9,
-        SortCol::Size => 13,
+        SortCol::Prompts => 7,
+        SortCol::Size => 8,
         SortCol::LastActive => 13,
         _ => 0,
     };
     let layout = |cols: &[SortCol]| {
         let rest = w.saturating_sub(cols.iter().map(|c| fixed(*c) + 2).sum());
-        let folder_w = if cols.contains(&SortCol::Folder) { (rest / 3).min(26) } else { 0 };
+        let folder_w = if cols.contains(&SortCol::Folder) {
+            (rest * 55 / 100).min(48).min(rest.saturating_sub(min_title))
+        } else {
+            0
+        };
         (rest - folder_w, folder_w)
     };
-    for drop in [SortCol::Size, SortCol::Folder, SortCol::Prompts, SortCol::Agent, SortCol::Hidden, SortCol::LastActive] {
+    for drop in [SortCol::Size, SortCol::Prompts, SortCol::Agent, SortCol::Folder, SortCol::Hidden, SortCol::LastActive] {
         if drop == app.sort.col {
             continue;
         }
         let (session_w, folder_w) = layout(&cols);
-        if session_w >= 24 && (folder_w >= 8 || !cols.contains(&SortCol::Folder)) {
+        if session_w >= min_title && (folder_w >= min_folder || !cols.contains(&SortCol::Folder)) {
             break;
         }
         cols.retain(|c| *c != drop);
@@ -334,7 +339,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
             (true, true) => "▼",
             (true, false) => "▲",
         };
-        let name = if c == SortCol::Session { format!("  {}", c.title()) } else { c.title().to_string() };
+        let name = if c == SortCol::Session { "  Session" } else { c.title() };
         let arrow = Span::styled(arrow, accent());
         Cell::from(if matches!(c, SortCol::Prompts | SortCol::Size) {
             Line::from(vec![arrow, Span::raw(" "), Span::raw(name)]).right_aligned()
@@ -368,7 +373,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
                     SortCol::Agent => Cell::from(Line::from(theme::agent_codes(&s.chain))),
                     SortCol::Folder => Cell::from(truncate_left(&home_rel(paths, &s.cwd), folder_w)),
                     SortCol::Prompts => Cell::from(Line::from(s.turns.to_string()).right_aligned()),
-                    SortCol::Size => Cell::from(Line::from(theme::tokens(cli::size_tokens(cfg, s))).right_aligned()),
+                    SortCol::Size => Cell::from(Line::from(theme::token_amount(cli::size_tokens(cfg, s))).right_aligned()),
                     _ => Cell::from(theme::last_active(s.last_activity_at.or(Some(s.updated_at)), now)),
                 });
             }

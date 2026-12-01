@@ -580,8 +580,9 @@ set them to the background color); palette 8 and 15 only appear together (the se
 
 **Session list** (start screen). Tabs with counts under the current filter: Active / Archived /
 Hidden / Trash (`A`/`tab` cycles). Columns: Session (title), Agent (the agents the session lives
-in, each once: `CL` for Claude, `CX` for Codex, `AG` for Agy), Folder (shortened from the left), Prompts,
-Dialog size (estimated tokens of the dialog and tool markers), Last active (`just now`,
+in, each once: `CL` for Claude, `CX` for Codex, `AG` for Agy), Folder (up to 48 columns,
+shortened from the left), Turns (user prompts), Tokens (estimated size of dialog and tool
+markers, shown as `22k` or `<1k`), Last active (`just now`,
 `5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). `s` sorts by the next column
 (text A to Z; prompts, size and time the largest or newest first), `S` reverses; the sorted
 column carries `▲` / `▼`, after its name or before it in the number columns. Every column keeps
@@ -649,8 +650,8 @@ outputs. On short terminals the conversation keeps the space.
 
 **Small screens.** The key line drops the least important keys first (`enter` and `q` always
 stay); `? Keys` sits at the top right on every width, so the key line does not repeat it. The top
-line drops words, then the inactive tabs. The session list drops columns (Dialog size, Folder,
-Prompts, Agent, never the sorted one) so the title keeps at least 24 columns; dialogs fit the
+line drops words, then the inactive tabs. The session list drops Tokens, Turns and Agent before
+Folder and keeps the sorted column. This leaves room for the title and path. Dialogs fit the
 model list to the height. Model rows keep only the columns that fit the dialog width (name, then
 strength, window, purpose), so no row wraps; the effort slider shrinks the other levels to dots
 and, very narrow, shows only the chosen level with its position. On a short screen the transfer

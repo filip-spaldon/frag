@@ -297,9 +297,13 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
         .into_iter()
         .filter(|c| *c != SortCol::Hidden || hidden)
         .collect();
+    // The agent column fits the longest agent list shown ("Claude, Codex, Agy" is 18).
+    let agent_w = app.sessions.iter()
+        .map(|s| theme::agents(&s.chain).iter().map(|sp| sp.content.chars().count()).sum::<usize>())
+        .max().unwrap_or(0).max(13);
     let fixed = |c: SortCol| match c {
         SortCol::Hidden => 16,
-        SortCol::Agent => 13,
+        SortCol::Agent => agent_w,
         SortCol::Prompts => 9,
         SortCol::Size => 13,
         SortCol::LastActive => 13,

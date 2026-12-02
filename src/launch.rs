@@ -122,8 +122,29 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
     if let Some(id) = spec.resume_native.as_deref().filter(|id| !adapters::valid_native_id(id)) {
         bail!("not a session id: {id:?}");
     }
+    if let Some(m) = spec.model.as_deref().filter(|m| !m.is_empty() && !adapters::valid_model(m)) {
+        bail!("invalid model name: {m:?}");
+    }
+    if let Some(e) = spec.effort.as_deref().filter(|e| !e.is_empty() && !adapters::valid_effort(e)) {
+        bail!("invalid effort level: {e:?}");
+    }
     let ad = adapters::adapter(spec.agent, &ctx.paths);
-    let injection = build_injection(ctx, spec.agent, &spec.cwd)?;
+    let mut injection = build_injection(ctx, spec.agent, &spec.cwd)?;
+    let _mcp_guard = if spec.agent == AgentKind::Claude {
+        if let Some(json) = adapters::claude::mcp_config_json(&injection, &spec.session_id) {
+            let dir = ctx.paths.generated.join("claude");
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4()));
+            let mut f = adapters::create_private(&path)?;
+            std::io::Write::write_all(&mut f, json.as_bytes())?;
+            injection.mcp_config_file = Some(path.clone());
+            Some(PrivateLog(path))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let new_id = (spec.agent == AgentKind::Claude && spec.resume_native.is_none()).then(|| uuid::Uuid::new_v4().to_string());
     let req = LaunchRequest {
         cwd: spec.cwd.clone(),

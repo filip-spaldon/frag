@@ -430,13 +430,28 @@ enum Within {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            if let Some(p) = path.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            match crate::adapters::create_private(path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+            }
+        }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("setting permissions on {}", path.display()))?;
         }
         Self::init(conn, Some(path))
+    }
+
+    fn immediate_tx(&self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?)
     }
 
     /// The database file; `None` for an in-memory store.
@@ -677,9 +692,9 @@ impl Store {
     }
 
     fn write_items(&self, segment_id: &str, items: &[ParsedItem], snapshot: bool) -> Result<usize> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_tx()?;
         if snapshot {
-            let (mut kept, mut truncate) = (0, None);
+            let (mut kept, mut truncate): (Option<i64>, Option<i64>) = (None, None);
             {
                 let mut stmt = tx.prepare_cached("SELECT id, ord, source_ref, kind, text, ts FROM items WHERE segment_id=?1 ORDER BY ord")?;
                 let mut current = stmt.query([segment_id])?;
@@ -691,7 +706,7 @@ impl Store {
                             && row.get_ref(4).ok().and_then(|v| v.as_str_or_null().ok()).flatten() == item.text.as_deref()
                             && row.get::<_, Option<i64>>(5).ok() == Some(item.ts)
                     }) {
-                        kept = row.get(0)?;
+                        kept = Some(row.get::<_, i64>(1)?);
                     } else {
                         truncate = Some(row.get::<_, i64>(1)?);
                         break;
@@ -707,8 +722,18 @@ impl Store {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 for (id, value) in covered {
                     let mut covers: HashMap<String, i64> = serde_json::from_str(&value)?;
-                    if let Some(mark) = covers.get_mut(segment_id).filter(|mark| **mark > kept) {
-                        *mark = kept;
+                    let changed = match kept {
+                        Some(k) => covers.get_mut(segment_id).is_some_and(|mark| {
+                            if *mark > k {
+                                *mark = k;
+                                true
+                            } else {
+                                false
+                            }
+                        }),
+                        None => covers.remove(segment_id).is_some(),
+                    };
+                    if changed {
                         tx.execute("UPDATE segments SET covers=?2 WHERE id=?1", params![id, serde_json::to_string(&covers)?])?;
                     }
                 }
@@ -769,7 +794,7 @@ impl Store {
         if outputs.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_tx()?;
         {
             let mut st = tx.prepare_cached(
                 "UPDATE items SET tool_output=?3, tool_error=?4,
@@ -1064,15 +1089,15 @@ impl Store {
                 continue;
             }
             for k in [a, b] {
-                if !work.contains_key(&k) {
-                    work.insert(k, self.work_seq(&sessions[k].0)?);
+                if let std::collections::hash_map::Entry::Vacant(e) = work.entry(k) {
+                    e.insert(self.work_seq(&sessions[k].0)?);
                 }
             }
             if curation::work_prefix(&work[&a], &work[&b]) {
                 found.push(a);
             }
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_tx()?;
         tx.execute("UPDATE sessions SET hidden=NULL WHERE hidden='copy'", [])?;
         for i in found {
             tx.execute("UPDATE sessions SET hidden='copy' WHERE id=?1", [&sessions[i].0])?;
@@ -1126,7 +1151,7 @@ impl Store {
     }
 
     pub fn purge_session(&self, session_id: &str) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_tx()?;
         tx.execute(
             "DELETE FROM ingest_state WHERE path IN (SELECT transcript_path FROM segments WHERE session_id=?1)",
             [session_id],
@@ -1467,6 +1492,9 @@ mod tests {
     fn agy_rewind_replaces_the_tail_and_invalidates_coverage() {
         let st = Store::open_in_memory().unwrap();
         let meta = SegmentMeta::default();
+        // Seed another segment first so `items.id` != segment-local `ord` for `a`.
+        let other = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "o", transcript_path: "/o", cwd: "/w", meta: &meta }).unwrap();
+        st.insert_items(&other, &[item("x1", ItemKind::User, "p1", true), item("x2", ItemKind::Assistant, "r1", false)]).unwrap();
         let a = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Agy, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &meta }).unwrap();
         let b = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Codex, native_id: "b", transcript_path: "/b", cwd: "/w", meta: &meta }).unwrap();
         let first = item("0", ItemKind::User, "original prompt", true);
@@ -1481,7 +1509,8 @@ mod tests {
         assert!(st.search("abandoned", None, 10, true).unwrap().is_empty());
         let reply = st.session_items(&sid, false).unwrap().into_iter().find(|row| row.kind == ItemKind::Assistant).unwrap();
         assert_eq!(reply.text.as_deref(), Some("replacement reply"));
-        assert!(st.segment(&b).unwrap().unwrap().covers.unwrap()[&a] < reply.id);
+        // `first` has segment-local ord 0; `covers` must lower to 0, not global rowid 3.
+        assert_eq!(st.segment(&b).unwrap().unwrap().covers.unwrap()[&a], 0);
     }
 
     #[test]

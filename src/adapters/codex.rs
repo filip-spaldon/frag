@@ -284,10 +284,10 @@ impl Adapter for CodexAdapter {
                             out.meta.effort = Some(e.to_string());
                         }
                     }
-                    if pty == "token_count" {
-                        if let Some(t) = p.pointer("/info/last_token_usage/input_tokens").and_then(Value::as_i64) {
-                            out.meta.context_tokens = Some(t);
-                        }
+                    if pty == "token_count"
+                        && let Some(t) = p.pointer("/info/last_token_usage/input_tokens").and_then(Value::as_i64)
+                    {
+                        out.meta.context_tokens = Some(t);
                     }
                 }
                 "response_item" => match pty {
@@ -353,11 +353,11 @@ impl Adapter for CodexAdapter {
             let found = cache.get("models").and_then(Value::as_array).and_then(|a| {
                 a.iter().find(|m| m.get("slug").and_then(Value::as_str) == Some(model))
             });
-            if let Some(m) = found {
-                if let Some(cw) = m.get("context_window").and_then(Value::as_u64) {
-                    let pct = m.get("effective_context_window_percent").and_then(Value::as_u64).unwrap_or(100);
-                    return cw * pct / 100;
-                }
+            if let Some(m) = found
+                && let Some(cw) = m.get("context_window").and_then(Value::as_u64)
+            {
+                let pct = m.get("effective_context_window_percent").and_then(Value::as_u64).unwrap_or(100);
+                return cw * pct / 100;
             }
         }
         272_000
@@ -388,11 +388,17 @@ impl Adapter for CodexAdapter {
         let mut c = Command::new(&cfg.binary);
         c.current_dir(&req.cwd);
         let mut opts: Vec<String> = Vec::new();
-        if let Some(m) = req.model.as_ref().filter(|m| !m.is_empty()) {
+        if let Some(m) = req.model.as_deref().filter(|m| !m.is_empty()) {
+            if !super::valid_model(m) {
+                anyhow::bail!("invalid model name: {m:?}");
+            }
             opts.push("-m".into());
-            opts.push(m.clone());
+            opts.push(m.to_string());
         }
-        if let Some(e) = &req.effort {
+        if let Some(e) = req.effort.as_deref().filter(|e| !e.is_empty()) {
+            if !super::valid_effort(e) {
+                anyhow::bail!("invalid effort level: {e:?}");
+            }
             opts.push("-c".into());
             opts.push(format!("model_reasoning_effort={}", toml_string(e)));
         }
@@ -409,9 +415,14 @@ impl Adapter for CodexAdapter {
             format!("{{{}}}", m.iter().map(|(k, v)| format!("{} = {}", toml_string(k), toml_string(v))).collect::<Vec<_>>().join(", "))
         };
         for (name, m) in &inj.mcp {
+            let key_name = if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                name.clone()
+            } else {
+                toml_string(name)
+            };
             let mut set = |key: &str, value: String| {
                 opts.push("-c".into());
-                opts.push(format!("mcp_servers.{name}.{key}={value}"));
+                opts.push(format!("mcp_servers.{key_name}.{key}={value}"));
             };
             if let Some(url) = &m.url {
                 set("url", toml_string(url));

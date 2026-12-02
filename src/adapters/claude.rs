@@ -81,6 +81,26 @@ fn claude_model(id: &str, about: Option<String>, window: u64) -> ModelInfo {
     }
 }
 
+pub fn mcp_config_json(inj: &super::Injection, frag_session: &str) -> Option<String> {
+    let mut servers = serde_json::Map::new();
+    for (name, m) in &inj.mcp {
+        let v = if let Some(url) = &m.url {
+            let mut h: serde_json::Map<String, serde_json::Value> = m.headers.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
+            for (k, var) in &m.env_headers {
+                h.insert(k.clone(), format!("${{{var}}}").into());
+            }
+            serde_json::json!({"type": m.transport.as_deref().unwrap_or("http"), "url": url, "headers": h})
+        } else {
+            serde_json::json!({"command": m.command, "args": m.args, "env": m.env})
+        };
+        servers.insert(name.clone(), v);
+    }
+    if let Some(bin) = &inj.frag_bin {
+        servers.insert("frag".into(), serde_json::json!({"command": bin.to_string_lossy(), "args": ["mcp", "--session", frag_session]}));
+    }
+    (!servers.is_empty()).then(|| serde_json::json!({ "mcpServers": servers }).to_string())
+}
+
 /// Record types that are known and carry nothing frag uses.
 const IGNORED: &[&str] = &[
     "api-request",
@@ -117,8 +137,11 @@ fn prefix_type(line: &str) -> Option<&str> {
 }
 
 fn is_attachment_line(line: &str) -> bool {
+    if prefix_type(line) == Some("attachment") {
+        return true;
+    }
     let head: String = line.chars().take(400).collect();
-    head.contains("\"attachment\":{")
+    head.contains("\"type\":\"attachment\"")
 }
 
 fn tool_result_text(content: &Value) -> String {
@@ -453,14 +476,20 @@ impl Adapter for ClaudeAdapter {
             }
             (None, None) => {}
         }
-        if let Some(m) = &req.model {
+        if let Some(m) = req.model.as_deref().filter(|m| !m.is_empty()) {
+            if !super::valid_model(m) {
+                anyhow::bail!("invalid model name: {m:?}");
+            }
             c.arg("--model").arg(m);
         }
         if cfg.allow_bypass_permissions {
             // Bypass is one more stop in the shift+tab cycle, never the starting mode.
             c.arg("--allow-dangerously-skip-permissions");
         }
-        if let Some(e) = &req.effort {
+        if let Some(e) = req.effort.as_deref().filter(|e| !e.is_empty()) {
+            if !super::valid_effort(e) {
+                anyhow::bail!("invalid effort level: {e:?}");
+            }
             c.arg("--effort").arg(e);
         }
         let inj = &req.injection;
@@ -470,24 +499,10 @@ impl Adapter for ClaudeAdapter {
         if let Some(d) = &inj.plugin_dir {
             c.arg("--plugin-dir").arg(d);
         }
-        let mut servers = serde_json::Map::new();
-        for (name, m) in &inj.mcp {
-            let v = if let Some(url) = &m.url {
-                let mut h: serde_json::Map<String, serde_json::Value> = m.headers.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
-                for (k, var) in &m.env_headers {
-                    h.insert(k.clone(), format!("${{{var}}}").into());
-                }
-                serde_json::json!({"type": m.transport.as_deref().unwrap_or("http"), "url": url, "headers": h})
-            } else {
-                serde_json::json!({"command": m.command, "args": m.args, "env": m.env})
-            };
-            servers.insert(name.clone(), v);
-        }
-        if let Some(bin) = &inj.frag_bin {
-            servers.insert("frag".into(), serde_json::json!({"command": bin.to_string_lossy(), "args": ["mcp", "--session", req.frag_session]}));
-        }
-        if !servers.is_empty() {
-            c.arg("--mcp-config").arg(serde_json::json!({ "mcpServers": servers }).to_string());
+        if let Some(mcp_file) = &inj.mcp_config_file {
+            c.arg("--mcp-config").arg(mcp_file);
+        } else if let Some(json) = mcp_config_json(inj, &req.frag_session) {
+            c.arg("--mcp-config").arg(json);
         }
         if let Some(m) = &inj.memory_dir {
             c.arg("--settings").arg(serde_json::json!({"autoMemoryDirectory": m.to_string_lossy()}).to_string());
@@ -518,7 +533,7 @@ impl Adapter for ClaudeAdapter {
                 continue;
             }
             let Some(id) = self.native_id_from_path(&p) else { continue };
-            let m = e.metadata().ok().and_then(|m| m.modified().ok()).map(|t| ms_of(t)).unwrap_or(0);
+            let m = e.metadata().ok().and_then(|m| m.modified().ok()).map(ms_of).unwrap_or(0);
             if m >= since_ms && !claimed.contains(&id) && best.as_ref().is_none_or(|b| m > b.0) {
                 best = Some((m, id, p));
             }
@@ -702,6 +717,7 @@ mod tests {
                     "web".into(),
                     crate::settings::McpServer { url: Some("http://x/mcp".into()), env_headers: [("A".into(), "TOK".into())].into(), ..Default::default() },
                 )],
+                mcp_config_file: None,
             },
             initial_prompt: prompt.map(String::from),
             print,
@@ -710,6 +726,12 @@ mod tests {
 
     fn args(c: &Command) -> Vec<String> {
         c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn is_attachment_line_only_matches_attachment_records() {
+        assert!(is_attachment_line(r#"{"type":"attachment","attachment":{"type":"file"}}"#));
+        assert!(!is_attachment_line(r#"{"type":"user","message":{"role":"user","content":"grep \"attachment\":{ in json"}}"#));
     }
 
     #[test]

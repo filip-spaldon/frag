@@ -664,6 +664,10 @@ fn copy_plugins(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String
             if p.extension().is_some_and(|x| x == "json") {
                 let t = fs::read_to_string(&p)?;
                 if t.contains(&from) {
+                    // Never write through a symlink back into the user's own ~/.claude/plugins.
+                    if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                        fs::remove_file(&p)?;
+                    }
                     fs::write(&p, t.replace(&from, &to))?;
                 }
             }
@@ -718,11 +722,10 @@ fn copy_sessions(ctx: &Ctx, agents: &[AgentKind]) -> Result<String> {
             let Ok(rel) = src.strip_prefix(&from) else { continue };
             let dst = to.join(rel);
             // A copy the original has grown past (still used in the user's own agent, and not
-            // continued in frag) is brought up to date; a copy frag continued stays as it is.
-            if a != AgentKind::Agy && dst.exists() && grew_from(&dst, &src) {
-                fs::remove_file(&dst)?;
-            }
-            if !dst.exists() {
+            // continued in frag) is brought up to date atomically so a failed copy never leaves
+            // the previous copy missing; a copy frag continued stays as it is.
+            let refresh_copy = a != AgentKind::Agy && dst.exists() && grew_from(&dst, &src);
+            if refresh_copy || !dst.exists() {
                 fs::create_dir_all(dst.parent().unwrap())?;
                 if a == AgentKind::Agy {
                     let source = adapters::agy::AgyAdapter::new(from.clone());
@@ -741,7 +744,15 @@ fn copy_sessions(ctx: &Ctx, agents: &[AgentKind]) -> Result<String> {
                         adapters::agy::AgyAdapter::save_import_metadata(&to, id, summary)?;
                     }
                 } else {
-                    cp_reflink(&src, &dst)?;
+                    let tmp = dst.with_extension(format!("frag-tmp-{}", uuid::Uuid::new_v4()));
+                    if let Err(e) = cp_reflink(&src, &tmp) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    if let Err(e) = fs::rename(&tmp, &dst) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e).with_context(|| format!("replacing {}", dst.display()));
+                    }
                 }
                 // Claude keeps a session's side files (subagents, tool results) next to it.
                 let side = src.with_extension("");

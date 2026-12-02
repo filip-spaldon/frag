@@ -383,7 +383,7 @@ notifications of the OpenCode harness when it runs Claude through the SDK (`<sub
   prompt asking it to call `history_transfer` until `done: true` (pages of at most 20000 tokens).
   The content lands in the target transcript as tool results, so it survives later resumes, also
   outside frag.
-- `transfer.mode = "auto" | "native" | "seeded"`. `auto` picks `native` where the adapter
+- `transfer.mode = "native" | "seeded"` (default `"native"`; `"auto"` is accepted as an alias for `"native"`).
   supports it, otherwise `seeded`.
 
 ### 10.7 Bookkeeping
@@ -701,7 +701,7 @@ it runs, and returns to the TUI when the agent exits.
 ```
 frag                                   # TUI
 frag new [--agent claude|codex] [--model M] [--effort E] [--cwd DIR] [--title T] [--print P]
-frag resume <session> [--agent A] [--model M] [--effort E] [--mode auto|native|seeded]
+frag resume <session> [--agent A] [--model M] [--effort E] [--mode native|seeded]
             [--budget TOKENS] [--dry-run] [--print P]
                                        # --print: non-interactive run (claude -p / codex exec)
 frag ls [--agent A] [--cwd DIR] [--all] [--json]   # --all: also archived and hidden sessions
@@ -839,7 +839,7 @@ first and a PKGBUILD later.
 ```toml
 # ~/.config/frag/config.toml
 [transfer]
-mode = "auto"                 # auto | native | seeded
+mode = "native"               # native | seeded
 budget_pct = 0.60
 max_tokens = 200000
 overhead_tokens = 30000

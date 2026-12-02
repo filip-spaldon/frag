@@ -210,6 +210,10 @@ fn sync_codex(paths: &Paths, cfg: &Config) -> Result<()> {
     link_skills(paths, cfg, AgentKind::Codex, &home.join("skills"))
 }
 
+/// Keys in `agy/settings.json` safe to share across machines and track in git.
+/// Local keys (e.g. `trustedWorkspaces`, onboarding state) stay in Agy's own home.
+const AGY_PORTABLE_KEYS: &[&str] = &["model", "effort", "theme", "pickerGrouping", "queuedMessages"];
+
 fn sync_agy(paths: &Paths, cfg: &Config) -> Result<()> {
     let root = paths.agy_root();
     let config = root.join("config");
@@ -223,21 +227,20 @@ fn sync_agy(paths: &Paths, cfg: &Config) -> Result<()> {
     let shared = agy_settings(paths);
     let agent_settings = cli.join("settings.json");
     let last_p = paths.generated.join("agy/settings.last.json");
-    // With a shared settings file, what Agy changed in its copy since frag wrote it (`/model`)
-    // goes back to the shared file key by key, as for Claude. Without one, Agy keeps its
-    // defaults and changes in its own home, including values created by onboarding.
+    // Only portable keys sync between the shared settings file and Agy's own home; local keys
+    // (such as `trustedWorkspaces`) stay in Agy's home and never write back into git-tracked config.
     if shared.is_file() {
         let mut doc: Map<String, Value> = serde_json::from_str(&fs::read_to_string(&shared)?).context("parsing agy/settings.json")?;
+        let env_existing = if agent_settings.exists() { read_json(&agent_settings)? } else { Map::new() };
+        let last = if last_p.exists() { read_json(&last_p)? } else { Map::new() };
         if agent_settings.exists() && last_p.exists() {
-            let (env, last) = (read_json(&agent_settings)?, read_json(&last_p)?);
-            let keys: BTreeSet<&String> = env.keys().chain(last.keys()).collect();
             let mut changed = false;
-            for k in keys {
-                if env.get(k) == last.get(k) {
+            for &k in AGY_PORTABLE_KEYS {
+                if env_existing.get(k) == last.get(k) {
                     continue;
                 }
-                match env.get(k) {
-                    Some(v) => doc.insert(k.clone(), v.clone()),
+                match env_existing.get(k) {
+                    Some(v) => doc.insert(k.to_string(), v.clone()),
                     None => doc.remove(k),
                 };
                 changed = true;
@@ -246,12 +249,23 @@ fn sync_agy(paths: &Paths, cfg: &Config) -> Result<()> {
                 write(&shared, &(serde_json::to_string_pretty(&Value::Object(doc.clone()))? + "\n"))?;
             }
         }
-        let text = serde_json::to_string_pretty(&Value::Object(doc))? + "\n";
+        let mut target = env_existing.clone();
+        let mut portable = Map::new();
+        for &k in AGY_PORTABLE_KEYS {
+            if let Some(v) = doc.get(k) {
+                target.insert(k.to_string(), v.clone());
+                portable.insert(k.to_string(), v.clone());
+            } else if last.contains_key(k) {
+                target.remove(k);
+            }
+        }
         // A rewrite of identical settings keeps Agy's own change time (see Config::apply_last_used).
-        if read_json(&agent_settings).ok() != serde_json::from_str::<Map<String, Value>>(&text).ok() {
+        if !agent_settings.exists() || target != env_existing {
+            let text = serde_json::to_string_pretty(&Value::Object(target))? + "\n";
             write(&agent_settings, &text)?;
         }
-        write(&last_p, &text)?;
+        let last_text = serde_json::to_string_pretty(&Value::Object(portable))? + "\n";
+        write(&last_p, &last_text)?;
     }
     let mut rules = format!("{}\n\n{}", fs::read_to_string(paths.config_dir.join("AGENTS.md")).unwrap_or_default(),
         fs::read_to_string(paths.config_dir.join("overlays/agy.md")).unwrap_or_default());
@@ -569,5 +583,28 @@ mod tests {
         assert!(paths.config_dir.join("skills/delta/SKILL.md").is_file());
         assert!(fs::symlink_metadata(cx.join("skills/delta")).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_link(cl.join("skills/delta")).unwrap(), paths.config_dir.join("skills/delta"));
+    }
+
+    #[test]
+    fn agy_settings_sync_only_portable_keys() {
+        let (_d, paths) = fx();
+        fs::write(paths.config_dir.join("config.toml"), "[frag]\nagents = [\"agy\"]\n").unwrap();
+        let cfg = Config::load(&paths).unwrap();
+        let shared = agy_settings(&paths);
+        write(&shared, "{\"model\": \"Gemini 4 Hydrogen (Low)\"}\n").unwrap();
+        let env_p = paths.agy_root().join("antigravity-cli/settings.json");
+        write(&env_p, "{\"trustedWorkspaces\": [\"/secret\"], \"model\": \"Old\"}\n").unwrap();
+        sync(&paths, &cfg).unwrap();
+        // Local key survives in env/agy, portable key updated from shared.
+        let env_doc = read_json(&env_p).unwrap();
+        assert_eq!(env_doc["trustedWorkspaces"], serde_json::json!(["/secret"]));
+        assert_eq!(env_doc["model"], "Gemini 4 Hydrogen (Low)");
+        // Agy changes both a portable key and a local key: only the portable key writes back.
+        write(&env_p, "{\"trustedWorkspaces\": [\"/secret\", \"/more\"], \"model\": \"Gemini 4 Neon (Medium)\", \"localOnly\": true}\n").unwrap();
+        sync(&paths, &cfg).unwrap();
+        let shared_doc = read_json(&shared).unwrap();
+        assert_eq!(shared_doc["model"], "Gemini 4 Neon (Medium)");
+        assert!(!shared_doc.contains_key("trustedWorkspaces"));
+        assert!(!shared_doc.contains_key("localOnly"));
     }
 }

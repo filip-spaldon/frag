@@ -297,7 +297,14 @@ impl Adapter for AgyAdapter {
             cmd.arg(format!("--conversation={id}"));
         }
         let effort = req.effort.as_deref().unwrap_or_default();
-        let (model, uses_variant) = catalog::selection(&self.root, req.model.as_deref().unwrap_or_default(), effort);
+        if !effort.is_empty() && !super::valid_effort(effort) {
+            bail!("invalid effort level: {effort:?}");
+        }
+        let raw_model = req.model.as_deref().unwrap_or_default();
+        if !raw_model.is_empty() && !super::valid_model(raw_model) {
+            bail!("invalid model name: {raw_model:?}");
+        }
+        let (model, uses_variant) = catalog::selection(&self.root, raw_model, effort);
         if !model.is_empty() {
             cmd.arg(format!("--model={model}"));
         }

@@ -42,11 +42,12 @@ fn fx() -> Fx {
     let mut tool = item("3", ItemKind::Tool, "", false);
     tool.text = None;
     tool.tool = Some(ToolCall { call_id: "c1".into(), name: "Bash".into(), input: "{}".into(), marker: "Bash ls".into(), ..Default::default() });
+    let a_path = paths.claude_root().join("a1.jsonl");
     let a = seg(
         &store,
         AgentKind::Claude,
         "a1",
-        &dir.path().join("a1.jsonl").to_string_lossy(),
+        &a_path.to_string_lossy(),
         "/work/alpha",
         "Fix the pelican bug",
         vec![
@@ -481,11 +482,12 @@ fn transfer_dialog_preview_and_budget_edit() {
     assert_eq!(t.preview.as_ref().unwrap().budget, 6000);
     let out = render(&mut f.app, 110, 30);
     assert!(out.contains("6000 tokens") && out.contains("override"), "{out}");
-    // Change the mode on the mode field, then confirm.
-    for _ in 0..3 {
-        f.app.on_key(code(KeyCode::Tab));
-    }
+    // Change the mode on the mode field (native -> seeded -> native), then confirm.
+    f.app.on_key(code(KeyCode::Tab));
     f.app.on_key(code(KeyCode::Right));
+    let Some(Dialog::Transfer(t)) = &f.app.dialog else { panic!() };
+    assert_eq!(t.mode.cur(), "seeded");
+    f.app.on_key(code(KeyCode::Left));
     let Some(Dialog::Transfer(t)) = &f.app.dialog else { panic!() };
     assert_eq!(t.mode.cur(), "native");
     f.app.on_key(code(KeyCode::Enter));
@@ -547,11 +549,26 @@ fn delete_trashes_frag_record_only() {
 }
 
 #[test]
+fn ctrl_modifiers_do_not_trigger_list_actions_and_wrap_line_handles_zero_width() {
+    let mut f = fx();
+    let n = f.app.sessions.len();
+    f.app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert!(f.app.dialog.is_none(), "Ctrl+d must not open delete dialog");
+    f.app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert_eq!(f.app.sessions.len(), n, "Ctrl+a must not archive session");
+    let wrapped = ui::wrap_line(&ratatui::text::Line::raw("abc\x1b[31mdef"), 0);
+    assert!(!wrapped.is_empty());
+    let joined: String = wrapped.iter().flat_map(|l| l.spans.iter().map(|s| s.content.as_ref())).collect();
+    assert!(!joined.contains('\x1b'), "control chars must be sanitized: {joined:?}");
+}
+
+#[test]
 fn native_delete_requires_typing_yes() {
     let mut f = fx();
     let idx = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
     f.app.sel = idx;
-    let file = f.dir.path().join("a1.jsonl");
+    let file = f.app.ctx.paths.claude_root().join("a1.jsonl");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "x").unwrap();
     f.app.on_key(ch('d'));
     f.app.on_key(code(KeyCode::Tab));
@@ -843,9 +860,10 @@ fn narrow_dialogs_keep_their_fields_and_keys() {
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
     f.app.on_key(ch('t'));
     let out = render(&mut f.app, 60, 16);
-    for want in ["Agent", "Model", "Effort", "Mode", "Budget", "enter Transfer"] {
+    for want in ["Agent", "Mode", "Budget", "enter Transfer"] {
         assert!(out.contains(want), "{want}:\n{out}");
     }
+    assert!(!out.contains("Model") && !out.contains("Effort"), "transfer hides model/effort:\n{out}");
     // A short screen: the transfer is ready and enter is still shown.
     f.app.dialog = None;
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
@@ -923,7 +941,7 @@ fn a_narrow_search_puts_the_session_title_on_its_own_line() {
 }
 
 #[test]
-fn agy_transfer_offers_models_and_upgrades_old_seeded_history() {
+fn agy_transfer_upgrades_old_seeded_history() {
     let mut fx = fx();
     let app = &mut fx.app;
     let store = &app.ctx.store;
@@ -944,8 +962,7 @@ fn agy_transfer_offers_models_and_upgrades_old_seeded_history() {
     app.on_key(KeyEvent::from(KeyCode::Left)); // The picker starts on Claude, next after Agy.
     let Some(Dialog::Transfer(form)) = &app.dialog else { panic!("missing transfer dialog") };
     assert_eq!(form.target, AgentKind::Agy);
-    let picker_model = form.pick.list.iter().find(|model| model.id == "gemini-4-hydrogen").unwrap();
-    assert_eq!(picker_model.efforts, ["low", "high"]);
+    assert_eq!(form.mode.items, ["native", "seeded"]);
     assert_eq!(form.preview.as_ref().unwrap().mode, "native");
     app.on_key(KeyEvent::from(KeyCode::Enter));
     assert!(matches!(app.dialog, Some(Dialog::Progress(_))));

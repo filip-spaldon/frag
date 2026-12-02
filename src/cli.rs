@@ -445,17 +445,12 @@ pub fn resume(
         // The agent the session went on in last.
         None => standings.first().map(|s| s.agent).context("session has no segments")?,
     };
-    // The target's segment that misses nothing resumes; otherwise the target catches up with a
-    // transfer of the whole session into a new session.
-    let mut current = standings.iter().find(|s| s.agent == target && !s.behind()).map(|s| &segs[s.seg]);
-    if let Some(seg) = current
-        && (agent.is_some() || mode.is_some())
-        && crate::transfer_run::upgrade_agy_seed(&ctx, seg, mode.as_deref())?
-    {
-        current = None;
-    }
+    let current = match crate::transfer_run::decide_continuation(&ctx, &segs, target, mode.as_deref(), agent.is_some() || mode.is_some())? {
+        crate::transfer_run::Continuation::Resume(seg) => Some(seg),
+        crate::transfer_run::Continuation::Transfer => None,
+    };
     if dry_run {
-        match current {
+        match &current {
             Some(seg) => println!("{} is up to date: resumes its session {}", target.name(), seg.native_id),
             None => println!("{}", crate::transfer_run::preview(&ctx, &sid, target, model.as_deref(), mode.as_deref(), budget)?.text()),
         }
@@ -466,7 +461,7 @@ pub fn resume(
         eprintln!("{}", pv.text());
         return transfer_and_launch(&ctx, &sid, target, model, effort, mode, print, budget);
     };
-    report(&sid, resume_segment(&ctx, &sid, seg, model, effort, print)?);
+    report(&sid, resume_segment(&ctx, &sid, &seg, model, effort, print)?);
     Ok(())
 }
 

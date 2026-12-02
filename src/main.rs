@@ -61,7 +61,7 @@ enum Cmd {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
-        /// auto | native | seeded
+        /// native | seeded
         #[arg(long)]
         mode: Option<String>,
         /// Non-interactive: send this prompt, print the reply, exit

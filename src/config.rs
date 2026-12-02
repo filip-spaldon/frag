@@ -119,7 +119,7 @@ impl Paths {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub frag: FragCfg,
@@ -135,7 +135,7 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct TransferCfg {
-    /// `auto` | `native` | `seeded`
+    /// `native` | `seeded`
     pub mode: String,
     pub budget_pct: f64,
     pub max_tokens: u64,
@@ -217,7 +217,7 @@ pub struct NoiseCfg {
 impl Default for TransferCfg {
     fn default() -> Self {
         TransferCfg {
-            mode: "auto".into(),
+            mode: "native".into(),
             budget_pct: 0.60,
             max_tokens: 200_000,
             recent_turns: 10,
@@ -284,20 +284,6 @@ impl Default for AgentCfg {
 impl Default for TrashCfg {
     fn default() -> Self {
         TrashCfg { purge_after_days: 30 }
-    }
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Config {
-            transfer: TransferCfg::default(),
-            agents: AgentsCfg::default(),
-            frag: FragCfg::default(),
-            skills: BTreeMap::new(),
-            subagents: BTreeMap::new(),
-            trash: TrashCfg::default(),
-            noise: NoiseCfg::default(),
-        }
     }
 }
 

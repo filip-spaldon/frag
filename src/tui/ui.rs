@@ -149,14 +149,15 @@ fn row_line(spans: Vec<Span<'static>>, on: bool, w: usize) -> Line<'static> {
 
 /// Shortens a path from the left: `…/Projects/menuland-bolt`.
 fn truncate_left(s: &str, max: usize) -> String {
-    let n = s.chars().count();
+    let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let n = flat.chars().count();
     if n <= max {
-        return s.to_string();
+        return flat;
     }
     if max == 0 {
         return String::new();
     }
-    let tail: String = s.chars().skip(n - (max - 1)).collect();
+    let tail: String = flat.chars().skip(n - (max - 1)).collect();
     format!("…{tail}")
 }
 
@@ -230,7 +231,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     let l = if let Some(b) = &app.busy {
         Line::from(vec![Span::styled("… ", key()), Span::styled(b.clone(), bold())])
     } else if let Some(m) = &app.msg {
-        let text = m.text.replace('\n', " ");
+        let text: String = m.text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         if m.err {
             Line::from(vec![Span::styled("✗ ", theme::err()), Span::styled(text, theme::err())])
         } else {
@@ -1069,9 +1070,25 @@ fn fit_dialog(f: &mut Frame, area: Rect, title: &str, danger: bool, lines: Vec<L
 
 /// Breaks a styled line into lines of at most `w` columns, at a space where one is near.
 pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
-    let cells: Vec<(char, Style)> = l.spans.iter().flat_map(|s| s.content.chars().map(move |c| (c, s.style))).collect();
+    let w = w.max(1);
+    let cells: Vec<(char, Style)> = l
+        .spans
+        .iter()
+        .flat_map(|s| s.content.chars().map(move |c| (if c.is_control() { ' ' } else { c }, s.style)))
+        .collect();
     if cells.len() <= w {
-        return vec![l.clone()];
+        return vec![Line::from(
+            cells
+                .into_iter()
+                .fold(Vec::<Span<'static>>::new(), |mut acc, (c, st)| {
+                    match acc.last_mut() {
+                        Some(sp) if sp.style == st => sp.content.to_mut().push(c),
+                        _ => acc.push(Span::styled(c.to_string(), st)),
+                    }
+                    acc
+                }),
+        )
+        .style(l.style)];
     }
     let mut out = Vec::new();
     let mut i = 0;
@@ -1154,6 +1171,9 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     if preview_h > 0 {
         v.push(Line::styled("─".repeat(w), line()));
         let text: Vec<String> = match sel {
+            Some(e) if e.path.as_ref().is_some_and(|p| p.file_name().is_some_and(|n| n == "mcp.local.toml")) => {
+                vec!["(secrets hidden — press enter to edit)".into()]
+            }
             Some(e) if e.path.as_ref().is_some_and(|p| p.is_file()) => {
                 std::fs::read_to_string(e.path.as_ref().unwrap()).unwrap_or_default().lines().take(preview_h - 1).map(str::to_string).collect()
             }
@@ -1337,21 +1357,18 @@ fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
     let w = (100u16.min(area.width) as usize).saturating_sub(6);
     let keys_lines = vec![Line::from(fit_hints(&[("tab", "Next field", 1), ("←→", "Change", 2), ("e", "Budget", 2), ("enter", "Transfer", 0), ("esc", "Cancel", 0)], w))];
     let kh = 1;
-    // Short screens drop the blank lines and the top padding before the model list shrinks.
-    let roomy = area.height >= 18 + 3;
+    let roomy = area.height >= 16;
     let (gap, pad) = (u16::from(roomy), u16::from(roomy));
-    // Frame, head, fields besides the models, gaps, keys.
-    let fixed = 2 + pad + 1 + gap + 4 + gap + gap + kh;
-    // A roomy screen keeps 6 lines for the preview.
+    // Frame, head, 3 fields (Agent, Mode, Budget), gaps, keys.
+    let fixed = 2 + pad + 1 + gap + 3 + gap + gap + kh;
     let pv_room = if roomy { 6 } else { 0 };
-    let rows = (area.height.saturating_sub(fixed + pv_room) as usize).clamp(1, t.pick.list.len().max(1));
-    let r = centered(area, 100, fixed + rows as u16 + pv_room);
+    let r = centered(area, 100, fixed + pv_room);
     f.render_widget(Clear, r);
     let block = frame("Continue in another agent", false).padding(Padding::new(2, 2, pad, 0));
     let inner = block.inner(r);
     f.render_widget(block, r);
     // The fields and the keys come first; the preview gets what is left, and none below 3 lines.
-    let used = 1 + gap + (4 + rows as u16) + gap + gap + kh;
+    let used = 1 + gap + 3 + gap + gap + kh;
     let pv = match inner.height.saturating_sub(used).min(6) {
         n if n < 3 => 0,
         n => n,
@@ -1359,7 +1376,7 @@ fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
     let [head, _, fields, _, preview, _, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(gap),
-        Constraint::Length(4 + rows as u16),
+        Constraint::Length(3),
         Constraint::Length(gap),
         Constraint::Length(pv),
         Constraint::Length(gap),
@@ -1375,10 +1392,9 @@ fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
     let target = t.target.name();
     let note = match t.mode.cur() {
         "seeded" => format!("empty {target} session; the agent reads the conversation via frag"),
-        "native" => format!("new {target} session with the conversation as its history"),
-        _ => format!("picks native: new {target} session with the conversation as history"),
+        _ => format!("new {target} session with the conversation as its history"),
     };
-    let mut mode = field("Mode", t.mode.cur().to_string(), t.field == 3, false);
+    let mut mode = field("Mode", t.mode.cur().to_string(), t.field == 1, false);
     if !narrow {
         mode.spans.push(Span::raw(format!("   {note}")));
     }
@@ -1392,33 +1408,33 @@ fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
     if !narrow || t.editing.is_some() {
         budget.extend(tail);
     }
-    let mut lines = vec![field("Agent", target.to_string(), t.field == 0, false)];
-    lines.extend(model_lines(&t.pick, t.target, t.field == 1, w, rows));
-    lines.extend([effort_line(&t.pick, t.field == 2, w), mode, Line::from(budget)]);
+    let lines = vec![field("Agent", target.to_string(), t.field == 0, false), mode, Line::from(budget)];
     f.render_widget(Paragraph::new(lines), fields);
 
-    let block = pane(&format!("What {target} gets"), false);
-    let pi = block.inner(preview);
-    f.render_widget(block, preview);
-    let pair = |label: &str, value: String| Line::from(vec![Span::raw(format!("{label:<10}")), Span::styled(value, bold())]);
-    let lines = match &t.preview {
-        Ok(p) => vec![
-            pair(
-                "Size",
-                format!(
-                    "{} · dialog {} · tool markers {} · tool I/O {} tokens",
-                    plural(p.turns, "prompt", "prompts"),
-                    k(p.dialog_tokens),
-                    k(p.marker_tokens),
-                    k(p.io_tokens)
+    if pv > 0 {
+        let block = pane(&format!("What {target} gets"), false);
+        let pi = block.inner(preview);
+        f.render_widget(block, preview);
+        let pair = |label: &str, value: String| Line::from(vec![Span::raw(format!("{label:<10}")), Span::styled(value, bold())]);
+        let lines = match &t.preview {
+            Ok(p) => vec![
+                pair(
+                    "Size",
+                    format!(
+                        "{} · dialog {} · tool markers {} · tool I/O {} tokens",
+                        plural(p.turns, "prompt", "prompts"),
+                        k(p.dialog_tokens),
+                        k(p.marker_tokens),
+                        k(p.io_tokens)
+                    ),
                 ),
-            ),
-            pair("Window", format!("{} · budget {}", theme::window(p.window), k(p.budget))),
-            pair("Plan", p.plan.clone()),
-            pair("Summary", p.summary.clone()),
-        ],
-        Err(e) => vec![Line::styled(format!("preview failed: {e}"), theme::err())],
-    };
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), pi);
+                pair("Window", format!("{} · budget {}", theme::window(p.window), k(p.budget))),
+                pair("Plan", p.plan.clone()),
+                pair("Summary", p.summary.clone()),
+            ],
+            Err(e) => vec![Line::styled(format!("preview failed: {}", truncate(e, w)), theme::err())],
+        };
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), pi);
+    }
     f.render_widget(Paragraph::new(keys_lines), keys);
 }

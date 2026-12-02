@@ -55,10 +55,10 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     }
     let path_s = path.to_string_lossy().into_owned();
     let state = store.ingest_state(&path_s)?;
-    if let Some(s) = &state {
-        if s.inode == inode && s.size == size && s.mtime == mtime {
-            return Ok(FileReport::default());
-        }
+    if let Some(s) = &state
+        && s.inode == inode && s.size == size && s.mtime == mtime
+    {
+        return Ok(FileReport::default());
     }
     let path_id = adapter.native_id_from_path(path);
     let seg = match (store.segment_by_path(&path_s)?, path_id.as_deref()) {

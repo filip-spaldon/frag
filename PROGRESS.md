@@ -201,3 +201,19 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   changed since the last render go back to the shared file (as for Claude) instead of being
   overwritten. Its saved `/model` label maps to the model id and effort and wins over the last
   Agy segment when newer. 140 tests.
+- 2026-12-02 Hardening, bug fixes, and transfer simplification:
+  - Agy `settings.json` sync/write-back restricted to 5 portable keys (`model`, `effort`,
+    `theme`, `pickerGrouping`, `queuedMessages`), keeping local keys (e.g. `trustedWorkspaces`)
+    inside `env/agy` and out of git-tracked config.
+  - Fixed Agy rewind `covers` lowering (`items.ord` instead of global `items.id`), Claude
+    `is_attachment_line` false positives, `wrap_line` zero-width infinite loop, and `.stamp`
+    write order in `render.rs`.
+  - Security & reliability: `IMMEDIATE` SQLite transactions and `0600` DB creation, `model` /
+    `effort` flag validation, `0600` temp file for Claude `--mcp-config`, TOML quoting for
+    non-bare Codex MCP names, `trash_native` containment inside frag homes, MCP trashed-session
+    rejection, symlink-safe `copy_plugins`, atomic `copy_sessions`, `mcp.local.toml` preview
+    redaction, TUI control-char sanitization, and `Ctrl`/`Alt` modifier guard in list/detail.
+  - Transfer dialog simplified: removed model/effort pickers (uses target's remembered/default
+    model and effort) and dropped `auto` mode from UI (`native` | `seeded`, `"auto"` still
+    accepted in config/CLI as `"native"`). Unified continuation check in `decide_continuation`.
+  - Resolved all 14 baseline clippy warnings (now 0). 146 tests.

@@ -28,6 +28,8 @@ pub struct Injection {
     pub frag_bin: Option<PathBuf>,
     /// Shared MCP servers for this agent (`mcp.toml`), already filtered.
     pub mcp: Vec<(String, crate::settings::McpServer)>,
+    /// Optional `0600` file holding the rendered Claude `--mcp-config` JSON (keeps secrets out of argv).
+    pub mcp_config_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -259,6 +261,22 @@ pub fn valid_native_id(id: &str) -> bool {
     id.len() == 36 && uuid::Uuid::try_parse(id).is_ok()
 }
 
+/// Safe model identifier for CLI flags: non-empty, no leading `-`, ASCII model-id characters only.
+pub fn valid_model(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'[' | b']' | b'-'))
+}
+
+/// Safe effort level for CLI flags: non-empty, no leading `-`, ASCII alphanumeric/hyphen/underscore.
+pub fn valid_effort(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// Creates a new native transcript readable only by its owner; fails if the file exists.
 pub fn create_private(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -294,6 +312,20 @@ pub fn read_lines_from(path: &Path, from: u64) -> Result<(Vec<(u64, String)>, u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_and_effort_validation_rejects_flags() {
+        assert!(valid_model("claude-opus-5-5"));
+        assert!(valid_model("opus[1m]"));
+        assert!(valid_model("gpt-6.2-sol"));
+        assert!(!valid_model("-m"));
+        assert!(!valid_model("--dangerously-skip-permissions"));
+        assert!(!valid_model(""));
+        assert!(valid_effort("high"));
+        assert!(valid_effort("xhigh"));
+        assert!(!valid_effort("-c"));
+        assert!(!valid_effort("low;rm"));
+    }
 
     #[test]
     fn toml_escaping() {

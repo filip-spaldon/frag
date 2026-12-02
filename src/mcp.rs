@@ -149,10 +149,14 @@ impl Server {
     }
 
     fn session_id(&self, args: &Value) -> Result<String> {
-        match args["session"].as_str().filter(|s| !s.is_empty()).or(self.session.as_deref()) {
-            Some(s) => self.store.resolve_session(s),
+        let sid = match args["session"].as_str().filter(|s| !s.is_empty()).or(self.session.as_deref()) {
+            Some(s) => self.store.resolve_session(s)?,
             None => bail!("no session: pass `session`"),
+        };
+        if self.store.session(&sid)?.status == "trashed" {
+            bail!("session {} is in the trash", &sid[..8.min(sid.len())]);
         }
+        Ok(sid)
     }
 
     fn max_chars(args: &Value) -> usize {
@@ -291,7 +295,7 @@ impl Server {
                 _ => {}
             }
         }
-        let per_tool = if tool_n == 0 { 0 } else { budget.saturating_sub(used) / tool_n };
+        let per_tool = budget.saturating_sub(used).checked_div(tool_n).unwrap_or(0);
         let notice = format!("\n[truncated: true; cut at the {budget}-char cap; request a narrower range]");
         let room = budget.saturating_sub(notice.len());
         let mut out = String::new();
@@ -578,6 +582,15 @@ mod tests {
         let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3","max_tokens":500}})));
         assert!(out.chars().count() <= 1500, "{}", out.chars().count());
         assert_eq!(cap("x".repeat(5000), 1000).chars().count(), 1000);
+    }
+
+    #[test]
+    fn trashed_session_is_rejected() {
+        let (s, sid, _d) = server();
+        s.store.set_status(&sid, "trashed").unwrap();
+        let r = s.call(&json!({"name":"history_show","arguments":{"turns":"1"}}));
+        assert_eq!(r["isError"], true);
+        assert!(text(&r).contains("trash"), "{}", text(&r));
     }
 
     #[test]

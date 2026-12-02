@@ -23,6 +23,26 @@ pub fn session_dir(paths: &Paths, session_id: &str) -> PathBuf {
     paths.trash.join(session_id)
 }
 
+fn safe_session_id(id: &str) -> Result<()> {
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') || id.contains('\0') {
+        bail!("invalid session id: {id:?}");
+    }
+    Ok(())
+}
+
+fn inside_frag_homes(paths: &Paths, p: &Path) -> Result<()> {
+    let md = fs::symlink_metadata(p).with_context(|| format!("inspecting {}", p.display()))?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        bail!("refusing to move non-regular file {}", p.display());
+    }
+    let canon = fs::canonicalize(p).with_context(|| format!("resolving {}", p.display()))?;
+    let roots = [paths.claude_root(), paths.codex_root()];
+    if !roots.iter().filter_map(|r| fs::canonicalize(r).ok()).any(|r| canon.starts_with(&r)) {
+        bail!("refusing to move file outside frag's agent homes: {}", p.display());
+    }
+    Ok(())
+}
+
 fn move_file(from: &Path, to: &Path) -> Result<()> {
     if fs::rename(from, to).is_ok() {
         return Ok(());
@@ -118,11 +138,17 @@ pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[(AgentKin
 /// `approved` is the list the user confirmed; if the session's files changed since, nothing is
 /// moved and the user has to confirm again. Returns the files moved.
 pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[(AgentKind, PathBuf)]) -> Result<usize> {
+    safe_session_id(sid)?;
     if native_files(store, sid)? != approved {
         bail!("the session's native files changed since you confirmed; nothing was moved, delete again to see the new list");
     }
     if approved.iter().any(|(agent, _)| *agent == AgentKind::Agy) {
         bail!("Antigravity manages its own SQLite conversations; use frag-only trash or agy conversations clean");
+    }
+    for (_, f) in approved {
+        if fs::symlink_metadata(f).is_ok() {
+            inside_frag_homes(paths, f)?;
+        }
     }
     let files: Vec<PathBuf> = approved.iter().map(|(_, f)| f.clone()).collect();
     let m = move_files(&files, &session_dir(paths, sid))?;
@@ -220,7 +246,8 @@ mod tests {
         let paths = Paths::with_home(d.path());
         paths.ensure().unwrap();
         let store = Store::open_in_memory().unwrap();
-        let f = d.path().join("a.jsonl");
+        fs::create_dir_all(paths.claude_root()).unwrap();
+        let f = paths.claude_root().join("a.jsonl");
         fs::write(&f, "x").unwrap();
         let meta = SegmentMeta::default();
         let path = f.to_string_lossy().into_owned();
@@ -232,6 +259,25 @@ mod tests {
         let shown = native_files(&store, &sid).unwrap();
         assert_eq!(trash_native(&store, &paths, &sid, &shown).unwrap(), 1);
         assert!(!f.exists());
+    }
+
+    #[test]
+    fn trash_native_refuses_files_outside_frag_homes() {
+        use crate::model::SegmentMeta;
+        use crate::store::SegmentUpsert;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let outside = d.path().join("outside.jsonl");
+        fs::write(&outside, "secret").unwrap();
+        let meta = SegmentMeta::default();
+        let path = outside.to_string_lossy().into_owned();
+        let seg = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n2", transcript_path: &path, cwd: "/w", meta: &meta }).unwrap();
+        let sid = store.ensure_session_for_segment(&seg).unwrap();
+        let shown = native_files(&store, &sid).unwrap();
+        assert!(trash_native(&store, &paths, &sid, &shown).is_err());
+        assert!(outside.exists(), "file outside frag homes must stay untouched");
     }
 
     #[test]

@@ -73,10 +73,10 @@ fn literal_re() -> &'static Regex {
 fn unescape_literal(lit: &str) -> String {
     let quote = lit.chars().next().unwrap_or('"');
     let inner = &lit[1..lit.len() - 1];
-    if quote == '"' {
-        if let Ok(v) = serde_json::from_str::<String>(lit) {
-            return v;
-        }
+    if quote == '"'
+        && let Ok(v) = serde_json::from_str::<String>(lit)
+    {
+        return v;
     }
     let mut out = String::new();
     let mut it = inner.chars();

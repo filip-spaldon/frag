@@ -111,10 +111,10 @@ fn event_loop(term: &mut Term, app: &mut App, model_refresh: &mut Option<std::th
             enter(Some(term))?;
             continue;
         }
-        if event::poll(Duration::from_millis(if animating { 33 } else { 500 }))? {
-            if let Event::Key(k) = event::read()? {
-                app.on_key(k);
-            }
+        if event::poll(Duration::from_millis(if animating { 33 } else { 500 }))?
+            && let Event::Key(k) = event::read()?
+        {
+            app.on_key(k);
         }
     }
     Ok(())

@@ -181,9 +181,6 @@ pub enum Pending {
     /// Resumes a segment that misses nothing of the session; it becomes the last one.
     ResumeSegment { sid: String, seg_id: String },
     New { agent: AgentKind, model: String, effort: String, cwd: PathBuf, title: Option<String> },
-    /// The transfer dialog's target is the agent the session went on in last, and up to date:
-    /// resume its segment with this model.
-    ResumeWith { sid: String, seg_id: String, model: String, effort: String },
     /// Writes a prepared transfer into the target agent and opens it.
     Launch(Box<Ready>),
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
@@ -421,7 +418,6 @@ pub struct TransferForm {
     pub title: String,
     pub last_agent: AgentKind,
     pub target: AgentKind,
-    pub pick: ModelPick,
     pub mode: Choice,
     pub cap: Option<u64>,
     pub cap_default: u64,
@@ -432,7 +428,7 @@ pub struct TransferForm {
 }
 
 impl TransferForm {
-    pub const FIELDS: usize = 4;
+    pub const FIELDS: usize = 2;
     fn new(ctx: &Ctx, sid: &str, title: &str, last_agent: AgentKind) -> Self {
         let target = cycle_agent(ctx, last_agent, 1);
         let mut f = TransferForm {
@@ -440,7 +436,6 @@ impl TransferForm {
             title: title.to_string(),
             last_agent,
             target,
-            pick: ModelPick::new(ctx, target),
             mode: transfer_modes(ctx),
             cap: None,
             cap_default: ctx.cfg.transfer.max_tokens,
@@ -452,7 +447,7 @@ impl TransferForm {
         f
     }
     fn recompute(&mut self, ctx: &Ctx) {
-        self.preview = transfer_run::preview(ctx, &self.sid, self.target, Some(self.pick.model()), Some(self.mode.cur()), self.cap)
+        self.preview = transfer_run::preview(ctx, &self.sid, self.target, None, Some(self.mode.cur()), self.cap)
             .map_err(|e| format!("{e:#}"));
     }
 }
@@ -811,9 +806,17 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
     let mut out = Vec::new();
     for raw in text.lines() {
+        let clean: String = raw
+            .chars()
+            .flat_map(|c| match c {
+                '\t' => "    ".chars().collect::<Vec<_>>(),
+                c if c.is_control() => vec![' '],
+                c => vec![c],
+            })
+            .collect();
         let mut cur = String::new();
         let mut n = 0usize;
-        for word in raw.split(' ') {
+        for word in clean.split(' ') {
             let wl = word.chars().count();
             if n > 0 && n + 1 + wl > width {
                 out.push(std::mem::take(&mut cur));
@@ -904,7 +907,14 @@ impl Detail {
                     ],
                 )),
                 ItemKind::Tool => {
-                    let marker = it.marker.as_deref().or(it.tool_name.as_deref()).unwrap_or("tool").replace('\n', " ");
+                    let marker: String = it
+                        .marker
+                        .as_deref()
+                        .or(it.tool_name.as_deref())
+                        .unwrap_or("tool")
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect();
                     let name = it.tool_name.clone().unwrap_or_else(|| marker.split_whitespace().next().unwrap_or("tool").to_string());
                     let args = marker.strip_prefix(name.as_str()).unwrap_or(&marker).trim().to_string();
                     let room = w.saturating_sub(6 + name.chars().count());
@@ -1034,10 +1044,7 @@ impl App {
         let agy = AgentKind::Agy;
         match &mut self.dialog {
             Some(Dialog::New(form)) if form.agent == agy => form.pick.refresh(&self.ctx, agy),
-            Some(Dialog::Transfer(form)) if form.target == agy => {
-                form.pick.refresh(&self.ctx, agy);
-                form.recompute(&self.ctx);
-            }
+            Some(Dialog::Transfer(form)) if form.target == agy => form.recompute(&self.ctx),
             _ => {}
         }
     }
@@ -1158,10 +1165,6 @@ impl App {
                 let (sid, spec) = cli::new_spec(ctx, *agent, Some(model.clone()), Some(effort.clone()), cwd.clone(), title.as_deref(), None)?;
                 cli::finish_quiet(ctx, &sid, launch::launch(ctx, &spec))
             }
-            Pending::ResumeWith { sid, seg_id, model, effort } => {
-                let seg = current_segment(ctx, sid, seg_id)?;
-                cli::resume_segment(ctx, sid, &seg, Some(model.clone()), Some(effort.clone()), None)
-            }
             Pending::Launch(r) => cli::finish_quiet(ctx, &r.sid, transfer_run::launch_prepared(ctx, r, None)),
             Pending::Edit { .. } => unreachable!("handled by execute"),
         }
@@ -1190,6 +1193,9 @@ impl App {
     }
 
     fn list_key(&mut self, k: KeyEvent) {
+        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return;
+        }
         let n = self.sessions.len();
         match k.code {
             KeyCode::Char('q') => self.quit = true,
@@ -1365,15 +1371,16 @@ impl App {
         match built {
             Ok(mut d) => {
                 // Keep the scroll position when reopening the same session after a launch.
-                if let Screen::Detail(old) = &self.screen {
-                    if old.session.id == sid && jump.is_none() {
-                        d.scroll = old.scroll;
-                        d.show_tools = old.show_tools;
-                        if d.show_tools {
-                            if let Ok(items) = self.ctx.store.session_items(sid, true) {
-                                d.items = items;
-                            }
-                        }
+                if let Screen::Detail(old) = &self.screen
+                    && old.session.id == sid
+                    && jump.is_none()
+                {
+                    d.scroll = old.scroll;
+                    d.show_tools = old.show_tools;
+                    if d.show_tools
+                        && let Ok(items) = self.ctx.store.session_items(sid, true)
+                    {
+                        d.items = items;
                     }
                 }
                 self.screen = Screen::Detail(Box::new(d));
@@ -1383,6 +1390,9 @@ impl App {
     }
 
     fn detail_key(&mut self, k: KeyEvent) {
+        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return;
+        }
         let Screen::Detail(d) = &mut self.screen else { return };
         let page = d.view_h.saturating_sub(1).max(1) as isize;
         match k.code {
@@ -1577,21 +1587,17 @@ impl App {
                 }
             }
             Dialog::Transfer(f) => {
-                // A transfer to the agent the session went on in last, while that agent misses
-                // nothing, resumes its segment instead.
                 let segs = self.ctx.store.session_segments(&f.sid).unwrap_or_default();
-                let st = standing::standings(&self.ctx.store, &segs).unwrap_or_default();
-                if let Some(s) = st.first().filter(|s| s.agent == f.target && !s.behind())
-                    && !transfer_run::upgrade_agy_seed(&self.ctx, &segs[s.seg], Some(f.mode.cur())).unwrap_or(true)
+                if let Ok(transfer_run::Continuation::Resume(seg)) =
+                    transfer_run::decide_continuation(&self.ctx, &segs, f.target, Some(f.mode.cur()), true)
                 {
-                    let (sid, model, effort) = (f.sid.clone(), f.pick.launch_model(f.target), f.pick.effort().to_string());
-                    self.pending = Some(Pending::ResumeWith { sid, seg_id: segs[s.seg].id.clone(), model, effort });
+                    self.pending = Some(Pending::ResumeSegment { sid: f.sid.clone(), seg_id: seg.id });
                 } else {
                     let spec = TransferSpec {
                         sid: f.sid.clone(),
                         target: f.target,
-                        model: Some(f.pick.launch_model(f.target)),
-                        effort: Some(f.pick.effort().to_string()),
+                        model: None,
+                        effort: None,
                         mode: Some(f.mode.cur().to_string()),
                         cap: f.cap,
                     };
@@ -1782,9 +1788,6 @@ impl App {
             }
             RunPhase::Ready(_) | RunPhase::Cancelled | RunPhase::Failed(_) if back => {
                 if let Some(mut t) = f.back.take() {
-                    if t.target == AgentKind::Agy {
-                        t.pick.refresh(&self.ctx, t.target);
-                    }
                     // A summary made by this run is cached now: the preview may change.
                     t.recompute(&self.ctx);
                     self.dialog = Some(Dialog::Transfer(t));
@@ -1949,7 +1952,8 @@ fn continue_key(f: &mut ContinueForm, k: KeyEvent) -> Outcome {
 }
 
 fn transfer_modes(ctx: &Ctx) -> Choice {
-    Choice::new(vec!["auto".into(), "native".into(), "seeded".into()], &ctx.cfg.transfer.mode)
+    let cur = transfer_run::resolve_mode(ctx, None).unwrap_or_else(|_| "native".into());
+    Choice::new(vec!["native".into(), "seeded".into()], &cur)
 }
 
 fn transfer_key(f: &mut TransferForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
@@ -1992,21 +1996,11 @@ fn transfer_key(f: &mut TransferForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
             let target = cycle_agent(ctx, f.target, step);
             if target != f.target {
                 f.target = target;
-                f.pick = ModelPick::new(ctx, target);
-                let mut modes = transfer_modes(ctx);
-                if let Some(i) = modes.items.iter().position(|m| m == f.mode.cur()) {
-                    modes.idx = i;
-                }
-                f.mode = modes;
             }
         }
-        1 => f.pick.step(step),
-        2 => f.pick.effort.step(step),
         _ => f.mode.step(step),
     }
-    if f.field != 2 {
-        f.recompute(ctx);
-    }
+    f.recompute(ctx);
     Outcome::Keep
 }
 

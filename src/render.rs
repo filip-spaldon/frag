@@ -110,16 +110,16 @@ pub fn codex_instructions(paths: &Paths, cfg: &Config) -> String {
 fn sources_mtime(paths: &Paths) -> Option<SystemTime> {
     fn walk(p: &Path, best: &mut Option<SystemTime>, depth: usize) {
         let Ok(md) = fs::symlink_metadata(p) else { return };
-        if let Ok(m) = md.modified() {
-            if best.is_none_or(|b| m > b) {
-                *best = Some(m);
-            }
+        if let Ok(m) = md.modified()
+            && best.is_none_or(|b| m > b)
+        {
+            *best = Some(m);
         }
-        if md.is_dir() && depth < 4 {
-            if let Ok(rd) = fs::read_dir(p) {
-                for e in rd.flatten() {
-                    walk(&e.path(), best, depth + 1);
-                }
+        if md.is_dir() && depth < 4
+            && let Ok(rd) = fs::read_dir(p)
+        {
+            for e in rd.flatten() {
+                walk(&e.path(), best, depth + 1);
             }
         }
     }
@@ -172,8 +172,8 @@ pub fn render(paths: &Paths, cfg: &Config) -> Result<Rendered> {
     fs::write(&cd, text)?;
     rep.files.push(cd);
 
-    fs::write(stamp_path(paths), b"")?;
     crate::env::sync(paths, cfg)?;
+    fs::write(stamp_path(paths), b"")?;
     Ok(rep)
 }
 

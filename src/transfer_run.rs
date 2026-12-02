@@ -44,7 +44,7 @@ impl Preview {
         let k = |v: i64| if v >= 1000 { format!("{}k", v / 1000) } else { v.to_string() };
         format!(
             "session {} -> {} ({}), mode {}\nsize: {} turns | dialog ~{} | markers ~{} | tool I/O ~{} tokens\nwindow {} | budget {}\nplan: {}\nsummary: {}",
-            &self.session_id.chars().take(8).collect::<String>(),
+            self.session_id.chars().take(8).collect::<String>(),
             self.target,
             self.model,
             self.mode,
@@ -183,10 +183,29 @@ fn size(bytes: u64) -> String {
 pub(crate) fn resolve_mode(ctx: &Ctx, mode: Option<&str>) -> Result<String> {
     let m = mode.unwrap_or(&ctx.cfg.transfer.mode);
     match m {
-        "auto" | "native" => Ok("native".into()),
+        "native" | "auto" => Ok("native".into()),
         "seeded" => Ok("seeded".into()),
-        other => bail!("unknown transfer mode '{other}' (auto|native|seeded)"),
+        other => bail!("unknown transfer mode '{other}' (native|seeded)"),
     }
+}
+
+/// How a session should continue in `target`: resume an up-to-date segment, or transfer into a
+/// new session (when `target` is behind or upgrading an older seeded Agy handoff to native).
+#[derive(Clone, Debug)]
+pub enum Continuation {
+    Resume(Box<SegmentRow>),
+    Transfer,
+}
+
+pub fn decide_continuation(ctx: &Ctx, segs: &[SegmentRow], target: AgentKind, mode: Option<&str>, upgrade_seed: bool) -> Result<Continuation> {
+    let standings = crate::standing::standings(&ctx.store, segs)?;
+    if let Some(st) = standings.iter().find(|s| s.agent == target && !s.behind()) {
+        let seg = &segs[st.seg];
+        if !(upgrade_seed && upgrade_agy_seed(ctx, seg, mode)?) {
+            return Ok(Continuation::Resume(Box::new(seg.clone())));
+        }
+    }
+    Ok(Continuation::Transfer)
 }
 
 /// An existing Agy handoff came through MCP. An explicit native transfer gives it visible chat.

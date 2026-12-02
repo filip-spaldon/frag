@@ -560,6 +560,12 @@ fn ctrl_modifiers_do_not_trigger_list_actions_and_wrap_line_handles_zero_width()
     assert!(!wrapped.is_empty());
     let joined: String = wrapped.iter().flat_map(|l| l.spans.iter().map(|s| s.content.as_ref())).collect();
     assert!(!joined.contains('\x1b'), "control chars must be sanitized: {joined:?}");
+    let centered_short = ui::wrap_line(&ratatui::text::Line::raw("hello").centered(), 20);
+    assert_eq!(centered_short.len(), 1);
+    assert_eq!(centered_short[0].alignment, Some(ratatui::layout::Alignment::Center));
+    let centered_wrapped = ui::wrap_line(&ratatui::text::Line::raw("hello world").centered(), 6);
+    assert!(centered_wrapped.len() >= 2);
+    assert!(centered_wrapped.iter().all(|l| l.alignment == Some(ratatui::layout::Alignment::Center)));
 }
 
 #[test]

@@ -586,7 +586,7 @@ fn copy_settings(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<Strin
     if has(AgentKind::Agy) && !agy.exists() && src.is_file() {
         let mut settings: serde_json::Map<String, Value> = serde_json::from_slice(&fs::read(src)?)?;
         // Portable preferences only. Workspace trust, credentials and provider state stay local.
-        settings.retain(|key, _| matches!(key.as_str(), "model" | "effort" | "theme" | "pickerGrouping" | "queuedMessages"));
+        settings.retain(|key, _| env::AGY_PORTABLE_KEYS.contains(&key.as_str()));
         fs::create_dir_all(agy.parent().unwrap())?;
         fs::write(&agy, serde_json::to_string_pretty(&settings)? + "\n")?;
         done.push("agy/settings.json");
@@ -656,8 +656,18 @@ fn relocate_scripts_from(paths: &Paths, v: &mut Value, orig: &Path, dst_dir: &Pa
 fn copy_plugins(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
     let mut done = Vec::new();
     let (src, dst) = (paths.original_claude_root().join("plugins"), paths.claude_root().join("plugins"));
-    if has(AgentKind::Claude) && src.is_dir() && !dst.exists() {
-        cp_reflink(&src, &dst)?;
+    if has(AgentKind::Claude) && src.is_dir() && fs::symlink_metadata(&dst).is_err() {
+        // Copy real directory contents into a fresh directory so a symlinked `~/.claude/plugins`
+        // never makes `dst` a symlink back into the user's own directory.
+        copy_dir_contents(&src, &dst)?;
+        if !fs::symlink_metadata(&dst)?.file_type().is_dir() {
+            bail!("{} is not a real directory", dst.display());
+        }
+        let root_canon = paths.claude_root().canonicalize()?;
+        let dst_canon = dst.canonicalize()?;
+        if !dst_canon.starts_with(&root_canon) {
+            bail!("{} escapes {}", dst.display(), paths.claude_root().display());
+        }
         let (from, to) = (src.to_string_lossy().into_owned(), dst.to_string_lossy().into_owned());
         for e in fs::read_dir(&dst)?.flatten() {
             let p = e.path();
@@ -688,8 +698,8 @@ fn copy_plugins(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String
         done.push("Claude plugins");
     }
     let (src, dst) = (paths.original_codex_root().join("plugins"), paths.codex_root().join("plugins"));
-    if has(AgentKind::Codex) && src.is_dir() && !dst.exists() {
-        cp_reflink(&src, &dst)?;
+    if has(AgentKind::Codex) && src.is_dir() && fs::symlink_metadata(&dst).is_err() {
+        copy_dir_contents(&src, &dst)?;
         done.push("Codex plugins");
     }
     Ok(if done.is_empty() { "none (or already there)".into() } else { done.join(", ") })
@@ -789,6 +799,13 @@ fn cp_reflink(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Copies the contents of `src` (following `src` itself if it is a symlink to a directory)
+/// into a freshly created real directory `dst`.
+fn copy_dir_contents(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    cp_reflink(&src.join("."), dst)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,5 +874,35 @@ mod tests {
         assert!(paths.claude_root().join("skills/mine").exists() && paths.codex_root().join("skills/cx").exists());
         assert_eq!(fs::read_to_string(h.join(".claude/settings.json")).unwrap(), before);
         assert!(Config::load(&paths).unwrap().frag.configured);
+    }
+
+    #[test]
+    fn copy_plugins_is_safe_when_source_plugins_dir_is_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let h = d.path();
+        let paths = Paths::with_home(h);
+        paths.ensure().unwrap();
+        let real_plugins = h.join("external-plugins");
+        fs::create_dir_all(real_plugins.join("cache/m/p")).unwrap();
+        fs::create_dir_all(h.join(".claude")).unwrap();
+        let claude_plugins = h.join(".claude/plugins");
+        symlink(&real_plugins, &claude_plugins).unwrap();
+        let orig_json = format!(
+            r#"{{"plugins":{{"p@m":[{{"installPath":"{}"}}]}}}}"#,
+            claude_plugins.join("cache/m/p").display()
+        );
+        fs::write(real_plugins.join("installed_plugins.json"), &orig_json).unwrap();
+
+        copy_plugins(&paths, &|a| a == AgentKind::Claude).unwrap();
+
+        let dst = paths.claude_root().join("plugins");
+        assert!(fs::symlink_metadata(&dst).unwrap().file_type().is_dir());
+        assert!(!fs::symlink_metadata(&dst).unwrap().file_type().is_symlink());
+        assert!(dst.canonicalize().unwrap().starts_with(paths.claude_root().canonicalize().unwrap()));
+        let copied = fs::read_to_string(dst.join("installed_plugins.json")).unwrap();
+        assert!(copied.contains(&dst.join("cache/m/p").to_string_lossy().into_owned()), "{copied}");
+        // Original user directory must remain untouched.
+        assert_eq!(fs::read_to_string(real_plugins.join("installed_plugins.json")).unwrap(), orig_json);
     }
 }

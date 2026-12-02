@@ -1076,8 +1076,13 @@ pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
         .iter()
         .flat_map(|s| s.content.chars().map(move |c| (if c.is_control() { ' ' } else { c }, s.style)))
         .collect();
+    let finish = |spans: Vec<Span<'static>>| {
+        let mut line = Line::from(spans).style(l.style);
+        line.alignment = l.alignment;
+        line
+    };
     if cells.len() <= w {
-        return vec![Line::from(
+        return vec![finish(
             cells
                 .into_iter()
                 .fold(Vec::<Span<'static>>::new(), |mut acc, (c, st)| {
@@ -1087,8 +1092,7 @@ pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
                     }
                     acc
                 }),
-        )
-        .style(l.style)];
+        )];
     }
     let mut out = Vec::new();
     let mut i = 0;
@@ -1107,7 +1111,7 @@ pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
                 _ => spans.push(Span::styled(c.to_string(), st)),
             }
         }
-        out.push(Line::from(spans).style(l.style));
+        out.push(finish(spans));
         i = end;
     }
     out

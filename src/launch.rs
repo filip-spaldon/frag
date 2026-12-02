@@ -122,23 +122,23 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
     if let Some(id) = spec.resume_native.as_deref().filter(|id| !adapters::valid_native_id(id)) {
         bail!("not a session id: {id:?}");
     }
-    if let Some(m) = spec.model.as_deref().filter(|m| !m.is_empty() && !adapters::valid_model(m)) {
-        bail!("invalid model name: {m:?}");
-    }
-    if let Some(e) = spec.effort.as_deref().filter(|e| !e.is_empty() && !adapters::valid_effort(e)) {
-        bail!("invalid effort level: {e:?}");
-    }
+    adapters::validate_model_effort(spec.model.as_deref(), spec.effort.as_deref())?;
     let ad = adapters::adapter(spec.agent, &ctx.paths);
     let mut injection = build_injection(ctx, spec.agent, &spec.cwd)?;
     let _mcp_guard = if spec.agent == AgentKind::Claude {
+        let dir = ctx.paths.generated.join("claude");
+        sweep_stale_mcp_configs(&dir);
         if let Some(json) = adapters::claude::mcp_config_json(&injection, &spec.session_id) {
-            let dir = ctx.paths.generated.join("claude");
             std::fs::create_dir_all(&dir)?;
             let path = dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4()));
             let mut f = adapters::create_private(&path)?;
+            {
+                use std::os::fd::AsRawFd;
+                let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            }
             std::io::Write::write_all(&mut f, json.as_bytes())?;
             injection.mcp_config_file = Some(path.clone());
-            Some(PrivateLog(path))
+            Some(PrivateMcp { path, _lock: f })
         } else {
             None
         }
@@ -230,5 +230,82 @@ struct PrivateLog(PathBuf);
 impl Drop for PrivateLog {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct PrivateMcp {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl Drop for PrivateMcp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+const MCP_SWEEP_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// Removes stale per-launch `mcp-*.json` files left behind when a previous frag process was killed.
+/// Skips symlinks, files younger than 1 day, and files locked by a live frag process.
+pub(crate) fn sweep_stale_mcp_configs(dir: &Path) {
+    sweep_stale_mcp_configs_older_than(dir, MCP_SWEEP_AGE);
+}
+
+fn sweep_stale_mcp_configs_older_than(dir: &Path, max_age: Duration) {
+    use std::os::fd::AsRawFd;
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("mcp-") || !name.ends_with(".json") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(md) = std::fs::symlink_metadata(&path) else { continue };
+        if !md.file_type().is_file() {
+            continue;
+        }
+        let Ok(modified) = md.modified() else { continue };
+        let Ok(age) = modified.elapsed() else { continue };
+        if age < max_age {
+            continue;
+        }
+        let Ok(f) = std::fs::OpenOptions::new().read(true).open(&path) else { continue };
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn sweep_removes_stale_unlocked_mcp_configs_and_keeps_active_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let stale = d.path().join("mcp-stale.json");
+        let active = d.path().join("mcp-active.json");
+        let other = d.path().join("instructions.md");
+        std::fs::write(&stale, "{}").unwrap();
+        std::fs::write(&other, "hi").unwrap();
+        let lock_file = adapters::create_private(&active).unwrap();
+        assert_eq!(unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+        // With a large age threshold, fresh files are kept.
+        sweep_stale_mcp_configs_older_than(d.path(), Duration::from_secs(3600));
+        assert!(stale.exists());
+        assert!(active.exists());
+        assert!(other.exists());
+
+        // With a zero threshold, only the unlocked stale mcp-*.json is swept; locked & non-mcp files stay.
+        sweep_stale_mcp_configs_older_than(d.path(), Duration::ZERO);
+        assert!(!stale.exists(), "stale unlocked mcp config should be removed");
+        assert!(active.exists(), "locked active mcp config must not be removed");
+        assert!(other.exists(), "unrelated files must not be removed");
+        drop(lock_file);
     }
 }

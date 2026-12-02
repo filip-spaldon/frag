@@ -450,7 +450,7 @@ impl Store {
         Self::init(conn, Some(path))
     }
 
-    fn immediate_tx(&self) -> Result<rusqlite::Transaction<'_>> {
+    pub(crate) fn immediate_tx(&self) -> Result<rusqlite::Transaction<'_>> {
         Ok(rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?)
     }
 

@@ -217,3 +217,19 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     model and effort) and dropped `auto` mode from UI (`native` | `seeded`, `"auto"` still
     accepted in config/CLI as `"native"`). Unified continuation check in `decide_continuation`.
   - Resolved all 14 baseline clippy warnings (now 0). 146 tests.
+- 2026-12-02 Review follow-up fixes:
+  - `setup::copy_plugins`: copy real directory contents into a fresh directory and verify
+    containment under `claude_root()` so a symlinked `~/.claude/plugins` (or `~/.codex/plugins`)
+    never writes back into the user's directory.
+  - Early `model`/`effort` validation via `adapters::validate_model_effort` in `cli::new_spec`,
+    `cli::resume`, `transfer_run::{plan,prepare_transfer,launch_prepared}`, and `launch::launch`,
+    before placeholder sessions, indexing, summaries, or native writes.
+  - Shared `env::AGY_PORTABLE_KEYS` between `env.rs` and `setup.rs`; documented the allowlist and
+    updated `SPEC.md` for `0600` Claude `--mcp-config`, transfer dialog fields, `decide_continuation`,
+    and removed the dangling `transfer.mode` fragment.
+  - Relaxed `valid_model` to allow `@` and `+` (still rejects empty, >128 bytes, leading `-`,
+    control/whitespace chars); Codex skips non-bare MCP names with a warning instead of TOML-quoting;
+    cleaned up `is_attachment_line` and strengthened its regression test; preserved `Line::alignment`
+    in `wrap_line`; switched `transfer_run` transactions to `store.immediate_tx()`; swept stale
+    unlocked `generated/claude/mcp-*.json` files (>24h) on Claude launch and `render` while holding
+    an exclusive `flock` on active launches. 150 tests.

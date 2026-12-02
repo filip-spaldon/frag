@@ -158,6 +158,7 @@ pub fn render(paths: &Paths, cfg: &Config) -> Result<Rendered> {
     let codex = gen_dir.join("codex");
     fs::create_dir_all(&claude)?;
     fs::create_dir_all(&codex)?;
+    crate::launch::sweep_stale_mcp_configs(&claude);
 
     let ci = claude.join("instructions.md");
     fs::write(&ci, claude_instructions(paths)).with_context(|| format!("writing {}", ci.display()))?;

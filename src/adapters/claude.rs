@@ -137,9 +137,6 @@ fn prefix_type(line: &str) -> Option<&str> {
 }
 
 fn is_attachment_line(line: &str) -> bool {
-    if prefix_type(line) == Some("attachment") {
-        return true;
-    }
     let head: String = line.chars().take(400).collect();
     head.contains("\"type\":\"attachment\"")
 }
@@ -730,8 +727,21 @@ mod tests {
 
     #[test]
     fn is_attachment_line_only_matches_attachment_records() {
-        assert!(is_attachment_line(r#"{"type":"attachment","attachment":{"type":"file"}}"#));
-        assert!(!is_attachment_line(r#"{"type":"user","message":{"role":"user","content":"grep \"attachment\":{ in json"}}"#));
+        let att = r#"{"parentUuid":null,"isSidechain":false,"attachment":{"type":"hook_success"},"type":"attachment","uuid":"x"}"#;
+        // Real user record whose `type` is not first (so `prefix_type` is None) and whose payload
+        // contains `"attachment":{` inside the first 400 chars: the old check dropped it.
+        let user_with_attachment_field =
+            r#"{"parentUuid":null,"type":"user","message":{"role":"user","content":"keep me","attachment":{"type":"file"}},"uuid":"u9"}"#;
+        assert!(prefix_type(att).is_none());
+        assert!(is_attachment_line(att));
+        assert!(prefix_type(user_with_attachment_field).is_none());
+        assert!(!is_attachment_line(user_with_attachment_field));
+        let d = tempfile::tempdir().unwrap();
+        let p = write(d.path(), "att.jsonl", &[att, user_with_attachment_field]);
+        let o = ClaudeAdapter::new(d.path().into()).parse(&p, 0).unwrap();
+        assert_eq!(o.items.len(), 1);
+        assert_eq!(o.items[0].kind, ItemKind::User);
+        assert_eq!(o.items[0].text.as_deref(), Some("keep me"));
     }
 
     #[test]

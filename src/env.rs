@@ -212,7 +212,7 @@ fn sync_codex(paths: &Paths, cfg: &Config) -> Result<()> {
 
 /// Keys in `agy/settings.json` safe to share across machines and track in git.
 /// Local keys (e.g. `trustedWorkspaces`, onboarding state) stay in Agy's own home.
-const AGY_PORTABLE_KEYS: &[&str] = &["model", "effort", "theme", "pickerGrouping", "queuedMessages"];
+pub const AGY_PORTABLE_KEYS: &[&str] = &["model", "effort", "theme", "pickerGrouping", "queuedMessages"];
 
 fn sync_agy(paths: &Paths, cfg: &Config) -> Result<()> {
     let root = paths.agy_root();

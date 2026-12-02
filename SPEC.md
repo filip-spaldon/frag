@@ -226,10 +226,12 @@ tolerate a partial last line (an agent may be writing it).
   `.gemini/config/skills` (skills Agy installs itself become shared); subagents copied into
   `.gemini/config/agents`; shared MCP servers (no SSE) plus `frag` merged into
   `.gemini/config/mcp_config.json` under a lock, with an ownership record so servers frag
-  removed are dropped and Agy's own entries stay; `agy/settings.json` from the shared layer
-  is written to `antigravity-cli/settings.json` when present, after keys Agy changed there since
-  the last render (`/model`) went back to the shared file (setup imports an allowlist of the
-  user's settings, credentials and `trustedWorkspaces` excluded).
+  removed are dropped and Agy's own entries stay; only the portable allowlist
+  (`model`, `effort`, `theme`, `pickerGrouping`, `queuedMessages`) syncs between shared
+  `agy/settings.json` and `antigravity-cli/settings.json` (changes Agy makes to those keys
+  since the last render, such as `/model`, go back to the shared file first; other keys in
+  `agy/settings.json` are ignored, and local keys such as `trustedWorkspaces` stay in Agy's
+  own home; setup imports only that allowlist from the user's settings).
 - **Models**: `agy models` of the signed-in frag profile, cached; variants `<family>-<effort>`
   are grouped into one picker entry with the efforts as the slider. A selection carries the
   exact variant id to launch.
@@ -286,7 +288,7 @@ All injection happens through flags and env vars of the launched process (N3).
 | Shared instructions | `--append-system-prompt-file generated/claude/instructions.md` | `-c developer_instructions=<rendered text>` |
 | Skills | `--plugin-dir generated/claude/plugin` | skills catalog inside `developer_instructions` (§16) |
 | Memory | `--settings '{"autoMemoryDirectory":"~/.config/frag/memory"}'` | `-c features.memories=false` + memory section in instructions |
-| History MCP | `--mcp-config <per-launch json>` | `-c mcp_servers.frag.command="frag" -c 'mcp_servers.frag.args=["mcp","--session","<id>"]'` |
+| History MCP | `--mcp-config generated/claude/mcp-<uuid>.json` (`0600` temp file, removed on exit; stale unlocked files swept on launch/render) | `-c mcp_servers.frag.command="frag" -c 'mcp_servers.frag.args=["mcp","--session","<id>"]'` |
 | Model / effort | `--model`, `--effort` | `-m`, `-c model_reasoning_effort=` |
 | Session id | `--session-id <uuid>` (pre-assigned) | detected after start (§8.2) |
 | frag session | env `FRAG_SESSION_ID` | env `FRAG_SESSION_ID` |
@@ -384,7 +386,6 @@ notifications of the OpenCode harness when it runs Claude through the SDK (`<sub
   The content lands in the target transcript as tool results, so it survives later resumes, also
   outside frag.
 - `transfer.mode = "native" | "seeded"` (default `"native"`; `"auto"` is accepted as an alias for `"native"`).
-  supports it, otherwise `seeded`.
 
 ### 10.7 Bookkeeping
 
@@ -623,7 +624,8 @@ misses the least counts (the most recently active one on ties):
 A session in both agents asks where to continue; the agent with the newest activity (a prompt, or frag opening one of its segments) comes
 first. A session in one agent with several segments needs no choice and goes straight on.
 `frag resume` decides the same way (default agent: the newest activity), and the transfer dialog
-resumes instead when its target is that agent and misses nothing. The session's transcripts are
+resumes instead whenever its target already has an up-to-date segment that misses nothing (unless
+upgrading a seeded Agy handoff to native). The session's transcripts are
 indexed before the picker decides who is behind, so prompts and replies written outside frag
 count; on `enter` frag checks again and asks to choose anew when the session changed meanwhile.
 A prepared transfer is written only if no segment got new items since it was prepared.
@@ -659,7 +661,7 @@ and, very narrow, shows only the chosen level with its position. On a short scre
 progress drops blank lines, the setup and the note, then warnings, the title and finished
 steps, so the bar, the state and its keys stay in view.
 
-**Model and effort** (new session and transfer dialogs). The model field lists all models of the
+**Model and effort** (new session dialog). The model field lists all models of the
 agent, newest first and the strongest first within a version: name, strength `●●●●○`, what it is
 for and the context window; the chosen one carries a bar. Effort is a slider over the levels the
 chosen model supports, colored from cool to hot (low cyan, medium green, high yellow, xhigh red,
@@ -667,8 +669,9 @@ max magenta, ultra bright magenta); the chosen level sits on its color. `←→`
 the focused field, `↑↓` / `tab` move between fields. A model without the chosen effort falls back
 to its own default.
 
-**Transfer dialog** (`t`): target agent, model, effort, mode and budget cap (`e`), and what the
-target gets: size, window and budget, the plan (§10.8) and the summary.
+**Transfer dialog** (`t`): target agent, mode (`native` or `seeded`) and budget cap (`e`), using the
+target agent's remembered or default model and effort, and showing what the target gets: size,
+window and budget, the plan (§10.8) and the summary.
 
 **Transfer progress** (`enter` in the transfer dialog, or a catch-up from Continue). The handoff
 is prepared on a background thread with its own database connection while the TUI shows the

@@ -303,6 +303,9 @@ pub fn new_spec(
     print: Option<String>,
 ) -> Result<(String, LaunchSpec)> {
     let acfg = ctx.cfg.agent(kind);
+    let model = model.unwrap_or_else(|| acfg.default_model.clone());
+    let effort = effort.unwrap_or_else(|| acfg.default_effort.clone());
+    adapters::validate_model_effort(Some(&model), Some(&effort))?;
     let sid = ctx.store.create_session(title.unwrap_or(PLACEHOLDER_TITLE), &cwd.to_string_lossy(), "frag")?;
     if title.is_some_and(|t| !t.trim().is_empty()) {
         ctx.store.set_named(&sid)?;
@@ -311,8 +314,8 @@ pub fn new_spec(
         session_id: sid.clone(),
         agent: kind,
         cwd,
-        model: Some(model.unwrap_or_else(|| acfg.default_model.clone())),
-        effort: Some(effort.unwrap_or_else(|| acfg.default_effort.clone())),
+        model: Some(model),
+        effort: Some(effort),
         resume_native: None,
         print: print.is_some(),
         prompt: print,
@@ -431,6 +434,7 @@ pub fn resume(
     dry_run: bool,
     budget: Option<u64>,
 ) -> Result<()> {
+    adapters::validate_model_effort(model.as_deref(), effort.as_deref())?;
     let mut ctx = Ctx::open()?;
     ctx.refresh()?;
     let sid = ctx.store.resolve_session(&session)?;
@@ -624,5 +628,19 @@ mod tests {
         assert_eq!(relative_time(Some(now - 5 * 60_000), now), "5m ago");
         assert_eq!(relative_time(Some(now - 3 * 3_600_000), now), "3h ago");
         assert_eq!(relative_time(Some(now - 2 * 86_400_000), now), "2d ago");
+    }
+
+    #[test]
+    fn new_spec_validates_model_and_effort_before_creating_session() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = Ctx {
+            paths: Paths::with_home(d.path()),
+            cfg: Config::default(),
+            store: Store::open_in_memory().unwrap(),
+        };
+        assert!(new_spec(&ctx, AgentKind::Claude, Some("--bad".into()), None, d.path().into(), None, None).is_err());
+        assert!(new_spec(&ctx, AgentKind::Claude, None, Some("bad;effort".into()), d.path().into(), None, None).is_err());
+        let n: i64 = ctx.store.conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "no placeholder session should be created on invalid model/effort");
     }
 }

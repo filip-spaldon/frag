@@ -561,8 +561,11 @@ pub fn launch_mcp(paths: &Paths, agent: AgentKind, cwd: &Path) -> Result<Vec<(St
     Ok(shared
         .into_iter()
         .filter(|(n, s)| {
+            if s.enabled_for(agent) && !valid_name(n) {
+                eprintln!("frag: warning: skipping MCP server {n:?} (name must be ASCII letters, digits, '-' or '_')");
+                return false;
+            }
             s.enabled_for(agent)
-                && valid_name(n)
                 && !native.contains_key(n)
                 && (s.command.is_some() || s.url.is_some())
                 && !(matches!(agent, AgentKind::Codex | AgentKind::Agy) && s.is_sse())

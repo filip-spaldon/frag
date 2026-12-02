@@ -415,14 +415,13 @@ impl Adapter for CodexAdapter {
             format!("{{{}}}", m.iter().map(|(k, v)| format!("{} = {}", toml_string(k), toml_string(v))).collect::<Vec<_>>().join(", "))
         };
         for (name, m) in &inj.mcp {
-            let key_name = if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-                name.clone()
-            } else {
-                toml_string(name)
-            };
+            if !crate::settings::valid_name(name) {
+                eprintln!("frag: warning: skipping Codex MCP server {name:?} (name must be ASCII letters, digits, '-' or '_')");
+                continue;
+            }
             let mut set = |key: &str, value: String| {
                 opts.push("-c".into());
-                opts.push(format!("mcp_servers.{key_name}.{key}={value}"));
+                opts.push(format!("mcp_servers.{name}.{key}={value}"));
             };
             if let Some(url) = &m.url {
                 set("url", toml_string(url));
@@ -834,6 +833,16 @@ mod tests {
         let v = args(&a.launch_command(&req(Some("ID"), true, Some("p")), &cfg.agents.codex).unwrap());
         assert_eq!(&v[4..7], ["resume", "ID", "-m"]);
         assert_eq!(v.last().unwrap(), "p");
+
+        // Non-bare MCP names are skipped rather than TOML-quoted (Codex splits -c keys on '.').
+        let mut r = req(None, false, None);
+        r.injection.mcp.push((
+            "bad.name".into(),
+            crate::settings::McpServer { command: Some("x".into()), ..Default::default() },
+        ));
+        let v = args(&a.launch_command(&r, &cfg.agents.codex).unwrap());
+        assert!(!v.iter().any(|s| s.contains("bad.name")), "{v:?}");
+        assert!(v.windows(2).any(|w| w == ["-c", r#"mcp_servers.tool.command="tool-mcp""#]));
     }
 
     #[test]

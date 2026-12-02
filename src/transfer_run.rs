@@ -294,6 +294,9 @@ fn prepare(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: O
 
 /// Plans a transfer from what the store holds (no indexing).
 fn plan(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: Option<&str>, cap: Option<u64>) -> Result<Prepared> {
+    let acfg = ctx.cfg.agent(target);
+    let model = model.map(str::to_string).unwrap_or_else(|| acfg.default_model.clone());
+    adapters::validate_model_effort(Some(&model), None)?;
     let segs = ctx.store.session_segments(sid)?;
     if segs.is_empty() {
         bail!("session has no segments");
@@ -306,8 +309,6 @@ fn plan(ctx: &Ctx, sid: &str, target: AgentKind, model: Option<&str>, mode: Opti
     if turns.is_empty() {
         bail!("session has no dialog to transfer");
     }
-    let acfg = ctx.cfg.agent(target);
-    let model = model.map(str::to_string).unwrap_or_else(|| acfg.default_model.clone());
     let ad = adapters::adapter(target, &ctx.paths);
     let window = ad.context_window(&model, acfg);
     let cpt = acfg.chars_per_token;
@@ -455,6 +456,10 @@ fn build_doc(sid: &str, target: AgentKind, p: &Prepared, summary: Option<&str>, 
 /// Prepares a transfer step by step (index, plan, summary, handoff) and reports each step to
 /// `on`. Writes nothing into agent folders; stops with `Cancelled` once `cancel` is set.
 pub fn prepare_transfer(ctx: &Ctx, spec: &TransferSpec, on: &mut dyn FnMut(Event), cancel: &AtomicBool) -> Result<Ready> {
+    let acfg = ctx.cfg.agent(spec.target);
+    let model = spec.model.as_deref().unwrap_or(&acfg.default_model);
+    let effort = spec.effort.as_deref().unwrap_or(&acfg.default_effort);
+    adapters::validate_model_effort(Some(model), Some(effort))?;
     let stop = || if cancel.load(Ordering::Relaxed) { Err(anyhow::Error::new(Cancelled)) } else { Ok(()) };
     on(Event::Run { step: Step::Index, detail: String::new(), frac: 0.0 });
     let segs = ctx.store.session_segments(&spec.sid)?;
@@ -588,6 +593,7 @@ impl Drop for RemoveSeed {
 /// Writes a prepared transfer (a new native session, or frag's pages for a seeded start) and
 /// launches the target agent.
 pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<LaunchOutcome> {
+    adapters::validate_model_effort(Some(&r.model), Some(&r.effort))?;
     let (sid, target, p) = (r.sid.as_str(), r.target, &r.p);
     still_current(ctx, sid, p)?;
     let model = Some(r.model.clone());
@@ -597,12 +603,12 @@ pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<La
     if r.mode == "native" {
         let ad = adapters::adapter(target, &ctx.paths);
         let w = ad.write_native(&r.doc)?;
-        let tx = ctx.store.conn.unchecked_transaction()?;
+        let tx = ctx.store.immediate_tx()?;
         register_native(ctx, ad.as_ref(), sid, target, p, &w, &last.id, effort.as_deref())?;
         // A concurrent index scan can only see the file after its import offset is committed.
         tx.commit()?;
         if let Err(error) = w.publish() {
-            let tx = ctx.store.conn.unchecked_transaction()?;
+            let tx = ctx.store.immediate_tx()?;
             tx.execute("DELETE FROM ingest_state WHERE path=?1", [w.path.to_string_lossy().as_ref()])?;
             tx.execute("DELETE FROM segments WHERE id=?1", [crate::store::segment_id(target, &w.native_id)])?;
             ctx.store.touch_session(sid)?;
@@ -764,5 +770,43 @@ mod tests {
         let all = pages.concat();
         assert!(all.contains("user:\n") && all.contains("agent:\ndone"));
         assert_eq!(all.matches("line").count(), 60_000);
+    }
+
+    #[test]
+    fn prepare_transfer_and_plan_reject_invalid_model_and_effort_early() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = Ctx {
+            paths: crate::config::Paths::with_home(d.path()),
+            cfg: crate::config::Config::default(),
+            store: crate::store::Store::open_in_memory().unwrap(),
+        };
+        let never = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let bad_model = TransferSpec {
+            sid: "nonexistent".into(),
+            target: AgentKind::Codex,
+            model: Some("--bad".into()),
+            effort: None,
+            mode: None,
+            cap: None,
+        };
+        let err = prepare_transfer(&ctx, &bad_model, &mut |e| events.push(e), &never).unwrap_err();
+        assert!(err.to_string().contains("invalid model"), "{err:#}");
+        assert!(events.is_empty(), "must fail before indexing/planning starts");
+
+        let bad_effort = TransferSpec {
+            sid: "nonexistent".into(),
+            target: AgentKind::Codex,
+            model: None,
+            effort: Some("bad;effort".into()),
+            mode: None,
+            cap: None,
+        };
+        let err = prepare_transfer(&ctx, &bad_effort, &mut |e| events.push(e), &never).unwrap_err();
+        assert!(err.to_string().contains("invalid effort"), "{err:#}");
+        assert!(events.is_empty());
+
+        let err = plan(&ctx, "nonexistent", AgentKind::Codex, Some("-x"), None, None).unwrap_err();
+        assert!(err.to_string().contains("invalid model"), "{err:#}");
     }
 }

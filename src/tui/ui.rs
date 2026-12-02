@@ -1359,7 +1359,8 @@ fn bar_line(p: &ProgressForm, w: usize, now: Instant) -> Line<'static> {
 
 fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
     let w = (100u16.min(area.width) as usize).saturating_sub(6);
-    let keys_lines = vec![Line::from(fit_hints(&[("tab", "Next field", 1), ("←→", "Change", 2), ("e", "Budget", 2), ("enter", "Transfer", 0), ("esc", "Cancel", 0)], w))];
+    let enter = if t.resumes { "Resume" } else { "Transfer" };
+    let keys_lines = vec![Line::from(fit_hints(&[("tab", "Next field", 1), ("←→", "Change", 2), ("e", "Budget", 2), ("enter", enter, 0), ("esc", "Cancel", 0)], w))];
     let kh = 1;
     let roomy = area.height >= 16;
     let (gap, pad) = (u16::from(roomy), u16::from(roomy));
@@ -1395,6 +1396,7 @@ fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
 
     let target = t.target.name();
     let note = match t.mode.cur() {
+        _ if t.resumes => format!("up to date · resumes its {target} session; mode and budget unused"),
         "seeded" => format!("empty {target} session; the agent reads the conversation via frag"),
         _ => format!("new {target} session with the conversation as its history"),
     };

@@ -58,7 +58,7 @@ pub fn build_injection(ctx: &Ctx, agent: AgentKind, cwd: &Path) -> Result<Inject
     let mut inj = Injection {
         mcp: crate::settings::launch_mcp(&ctx.paths, agent, cwd)?,
         memory_dir: None,
-        frag_bin: Some(std::env::current_exe().context("locating the frag executable")?),
+        frag_bin: Some(frag_exe()?),
         ..Default::default()
     };
     // Claude: instructions per launch; memory, skills and subagents come from its home. Codex
@@ -116,6 +116,22 @@ fn ingest_and_attach(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, native: &(S
     }
     ctx.store.touch_session(&spec.session_id)?;
     Ok(seg_id)
+}
+
+/// Path of the frag executable. After `cargo install` replaces the binary under a running frag,
+/// Linux reports `<path> (deleted)`; the new binary at `<path>` is the one to start.
+pub fn frag_exe() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("locating the frag executable")?;
+    Ok(live_exe(exe))
+}
+
+fn live_exe(exe: PathBuf) -> PathBuf {
+    if !exe.exists()
+        && let Some(s) = exe.to_str().and_then(|s| s.strip_suffix(" (deleted)"))
+    {
+        return PathBuf::from(s);
+    }
+    exe
 }
 
 pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
@@ -281,6 +297,16 @@ fn sweep_stale_mcp_configs_older_than(dir: &Path, max_age: Duration) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_exe_drops_deleted_suffix() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("frag");
+        std::fs::write(&bin, "").unwrap();
+        let gone = PathBuf::from(format!("{} (deleted)", bin.display()));
+        assert_eq!(live_exe(gone), bin);
+        assert_eq!(live_exe(bin.clone()), bin);
+    }
+
     use super::*;
     use std::os::fd::AsRawFd;
 

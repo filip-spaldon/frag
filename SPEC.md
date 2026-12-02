@@ -441,7 +441,11 @@ and converted to tokens with the target agent's `chars_per_token` at transfer ti
 caches `title`, `git_branch`, `dialog_chars`, `marker_chars`, `io_chars`, `items_count`, `turns`;
 `segments.import_bytes` (not lines) is the transferred prefix; `sessions.origin` is
 `frag | external`; `sessions.named` (v4) marks a title the user gave in frag.
-Otherwise newly discovered native titles and explicit Claude renames update the session title.
+Otherwise newly discovered native titles and explicit renames update the session title: Claude
+`custom-title` records, and Codex `thread_name` entries in `session_index.jsonl` (frag's Codex home)
+that are not Codex's own name (the first prompt cut short with `…`). A segment first read before
+its first prompt (Codex writes its header at launch) takes its title from a later read; native
+segments left untitled are filled from their first prompt on the next index run.
 Automatically generated titles on transferred segments do not rename the logical session.
 The displayed folder, folder filters and new transfers use the most recently active segment
 with a known folder, falling back to the original session folder.

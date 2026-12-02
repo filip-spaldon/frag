@@ -353,6 +353,9 @@ impl Server {
             Some(s) => self.store.resolve_session(s)?,
             None => bail!("history_transfer works only in a session frag launched"),
         };
+        if self.store.session(&sid)?.status == "trashed" {
+            bail!("session {} is in the trash", &sid[..8.min(sid.len())]);
+        }
         let receipt_dir = self.agy_seed.map(|id| crate::transfer_run::agy_seed_dir(&self.paths, &sid, id));
         let file = match &receipt_dir {
             Some(dir) => dir.join("pages.json"),
@@ -589,6 +592,9 @@ mod tests {
         let (s, sid, _d) = server();
         s.store.set_status(&sid, "trashed").unwrap();
         let r = s.call(&json!({"name":"history_show","arguments":{"turns":"1"}}));
+        assert_eq!(r["isError"], true);
+        assert!(text(&r).contains("trash"), "{}", text(&r));
+        let r = s.call(&json!({"name":"history_transfer","arguments":{"page":0}}));
         assert_eq!(r["isError"], true);
         assert!(text(&r).contains("trash"), "{}", text(&r));
     }

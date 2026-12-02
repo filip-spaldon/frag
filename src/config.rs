@@ -112,6 +112,10 @@ impl Paths {
 
     /// The user's own Codex home (`$CODEX_HOME` unless it is frag's, else `~/.codex`).
     pub fn original_codex_root(&self) -> PathBuf {
+        // Unit tests use their own home, never the caller's `CODEX_HOME`.
+        if cfg!(test) {
+            return self.home.join(".codex");
+        }
         match std::env::var_os("CODEX_HOME") {
             Some(v) if !v.is_empty() && Path::new(&v) != self.codex_root() => PathBuf::from(v),
             _ => self.home.join(".codex"),

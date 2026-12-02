@@ -3,10 +3,11 @@
 use crate::adapters::{self, Adapter};
 use crate::config::{Config, Paths};
 use crate::model::{AgentKind, ItemKind};
-use crate::noise;
+use crate::{curation, noise};
 use crate::store::{IngestState, SegmentUpsert, Store, segment_id};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -108,6 +109,14 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
         store.put_ingest_state(&state_for(start))?;
         return Ok(FileReport { changed: true, unknown_records: parsed.unknown_records, ..Default::default() });
     }
+    // The first read may come before the first prompt (Codex writes its header at launch);
+    // later reads start mid-file, so the title comes from the first prompt they bring.
+    if parsed.meta.title.is_none()
+        && let Some(s) = seg.as_ref().filter(|s| s.title.as_deref().is_none_or(|t| t.trim().is_empty()))
+        && store.segment_user_texts(&s.id, 1)?.is_empty()
+    {
+        parsed.meta.title = curation::title_source(&parsed.items).map(|t| noise::one_line(t, 80)).filter(|t| !t.is_empty());
+    }
     // A transfer already has the logical session's title. A title generated from
     // its local chat must not replace it.
     if !parsed.meta.custom_title
@@ -185,11 +194,76 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
             }
         }
     }
+    if let Err(e) = fill_missing_titles(store) {
+        rep.errors.push(format!("titles: {e:#}"));
+    }
+    if let Err(e) = sync_codex_names(store, &paths.codex_root()) {
+        rep.errors.push(format!("codex names: {e:#}"));
+    }
     if rep.files_changed > 0 {
         store.refresh_copies()?;
     }
     rep.elapsed = t0.elapsed();
     Ok(rep)
+}
+
+/// Native segments read before their first prompt never got a title; give them one.
+fn fill_missing_titles(store: &Store) -> Result<()> {
+    for (seg_id, session_id) in store.untitled_segments()? {
+        let texts = store.segment_user_texts(&seg_id, 20)?;
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let Some(title) = curation::title_from(&refs).map(|t| noise::one_line(t, 80)).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        store.set_segment_title(&seg_id, &title)?;
+        store.sync_session_title(&session_id)?;
+    }
+    Ok(())
+}
+
+/// Codex keeps thread names only in `session_index.jsonl` (the last line per id wins). Its own
+/// name is the first prompt cut short; any other name is a rename and becomes the title.
+fn sync_codex_names(store: &Store, codex_root: &Path) -> Result<()> {
+    let Ok(text) = std::fs::read_to_string(codex_root.join("session_index.jsonl")) else {
+        return Ok(());
+    };
+    let mut names: HashMap<String, String> = HashMap::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if let (Some(id), Some(name)) = (v["id"].as_str(), v["thread_name"].as_str()) {
+            names.insert(id.to_string(), name.trim().to_string());
+        }
+    }
+    for (id, name) in names {
+        if name.is_empty() {
+            continue;
+        }
+        let Some(seg) = store.segment(&crate::store::segment_id(AgentKind::Codex, &id))? else { continue };
+        let Some(session_id) = seg.session_id.as_deref() else { continue };
+        if seg.title.as_deref() == Some(name.as_str()) {
+            continue;
+        }
+        let first = store.segment_user_texts(&seg.id, 1)?;
+        if first.first().is_none_or(|t| is_auto_name(&name, t)) {
+            continue;
+        }
+        store.set_segment_title(&seg.id, &name)?;
+        store.sync_session_title(session_id)?;
+    }
+    Ok(())
+}
+
+/// Whether `name` is Codex's default thread name for a thread that starts with `prompt`.
+fn is_auto_name(name: &str, prompt: &str) -> bool {
+    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let prompt = squash(prompt);
+    match name.strip_suffix('…') {
+        Some(stem) => {
+            let stem = squash(stem);
+            !stem.is_empty() && prompt.starts_with(&stem)
+        }
+        None => squash(name) == prompt,
+    }
 }
 
 #[cfg(test)]
@@ -249,6 +323,51 @@ mod tests {
         let r = ingest_file(&store, &a, &f).unwrap();
         assert_eq!(r.items_inserted, 1);
         assert_eq!(store.segment(&format!("claude:{}", nid("sid1"))).unwrap().unwrap().turns, 2);
+    }
+
+    #[test]
+    fn codex_title_after_header_only_read_and_rename_from_index() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        let day = paths.codex_root().join("sessions/2026/12/02");
+        std::fs::create_dir_all(&day).unwrap();
+        let id = "01a23683-9665-7993-8416-c6c3be934024";
+        let f = day.join(format!("rollout-2026-12-02T12-28-43-{id}.jsonl"));
+        let meta = format!(r#"{{"timestamp":"2026-12-02T11:28:43.000Z","ordinal":0,"type":"session_meta","payload":{{"id":"{id}","cwd":"/w","source":"cli"}}}}"#);
+        // Codex writes its header at launch: the first read has no prompt.
+        std::fs::write(&f, format!("{meta}\n")).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let cfg = Config::default();
+        run(&store, &paths, &cfg, false).unwrap();
+        let msg = r#"{"timestamp":"2026-12-02T11:30:16.000Z","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"$omarchy look at the new release candidate please"}]}}"#;
+        let mut fh = std::fs::OpenOptions::new().append(true).open(&f).unwrap();
+        writeln!(fh, "{msg}").unwrap();
+        drop(fh);
+        run(&store, &paths, &cfg, false).unwrap();
+        let seg = store.segment(&segment_id(AgentKind::Codex, id)).unwrap().unwrap();
+        assert_eq!(seg.title.as_deref(), Some("$omarchy look at the new release candidate please"));
+        let sid = seg.session_id.unwrap();
+        assert_eq!(store.session(&sid).unwrap().title, "$omarchy look at the new release candidate please");
+
+        // Codex's own name (the prompt cut short) changes nothing; a rename does.
+        let index = paths.codex_root().join("session_index.jsonl");
+        std::fs::write(&index, format!("{{\"id\":\"{id}\",\"thread_name\":\"$omarchy look at the new…\"}}\n")).unwrap();
+        run(&store, &paths, &cfg, false).unwrap();
+        assert_eq!(store.session(&sid).unwrap().title, "$omarchy look at the new release candidate please");
+        let mut fh = std::fs::OpenOptions::new().append(true).open(&index).unwrap();
+        writeln!(fh, "{{\"id\":\"{id}\",\"thread_name\":\"omarchy4.6.rc2\"}}").unwrap();
+        drop(fh);
+        run(&store, &paths, &cfg, false).unwrap();
+        assert_eq!(store.session(&sid).unwrap().title, "omarchy4.6.rc2");
+    }
+
+    #[test]
+    fn auto_names() {
+        assert!(is_auto_name("fix  the …", "fix the login bug"));
+        assert!(is_auto_name("short prompt", "short prompt"));
+        assert!(!is_auto_name("omarchy4.6.rc2", "$omarchy look at it"));
+        // A rename to a prefix of the prompt is still a rename.
+        assert!(!is_auto_name("fix", "fix the login bug"));
     }
 
     #[test]

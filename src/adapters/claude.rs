@@ -441,7 +441,19 @@ impl Adapter for ClaudeAdapter {
         if let Some(w) = cfg.context_windows.get(model) {
             return *w;
         }
-        if model.contains("[1m]") { 1_000_000 } else { 200_000 }
+        if model.contains("[1m]") {
+            return 1_000_000;
+        }
+        // A full id (`claude-opus-5-5`, as transcripts record it) falls back to its family alias.
+        let lower = model.to_ascii_lowercase();
+        for family in ["opus", "sonnet", "haiku", "fable"] {
+            if lower.contains(family)
+                && let Some(w) = cfg.context_windows.get(family)
+            {
+                return *w;
+            }
+        }
+        200_000
     }
     fn models(&self, cfg: &AgentCfg) -> Vec<ModelInfo> {
         let mut list: Vec<ModelInfo> = cfg.models.iter().map(|id| claude_model(id, None, self.context_window(id, cfg))).collect();
@@ -694,6 +706,9 @@ mod tests {
         assert_eq!(a.context_window("claude-haiku", &cfg), 200_000);
         cfg.context_windows.insert("m".into(), 123);
         assert_eq!(a.context_window("m", &cfg), 123);
+        // A full transcript id takes its family alias' window.
+        cfg.context_windows.insert("opus".into(), 1_000_000);
+        assert_eq!(a.context_window("claude-opus-5-5", &cfg), 1_000_000);
     }
 
     fn req(resume: Option<&str>, print: bool, prompt: Option<&str>) -> LaunchRequest {

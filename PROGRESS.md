@@ -233,3 +233,16 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     in `wrap_line`; switched `transfer_run` transactions to `store.immediate_tx()`; swept stale
     unlocked `generated/claude/mcp-*.json` files (>24h) on Claude launch and `render` while holding
     an exclusive `flock` on active launches. 150 tests.
+- 2026-12-02 Titles, binary path and review leftovers:
+  - Codex sessions started with `frag codex` stayed untitled: the first read came before the first
+    prompt and later incremental reads never set a title. Ingest now titles an untitled segment
+    from the first prompt of a later read, and `fill_missing_titles` repairs native segments left
+    untitled. Codex renames (`session_index.jsonl` `thread_name`) become the title.
+  - `launch::frag_exe` strips ` (deleted)` from `current_exe()`: a TUI running across
+    `cargo install` launched agents with a dead frag MCP command.
+  - Claude `context_window` maps full ids (`claude-opus-5-5`) to the family alias in
+    `context_windows`; transfers into Opus got a 200k window instead of 1M.
+  - `history_transfer` rejects trashed sessions; transfers fall back to the model's default effort
+    when the remembered one is not supported; the transfer dialog says "Resume" when the target is
+    up to date; `copy_plugins` refuses overlapping Claude homes; unit tests ignore `CODEX_HOME`.
+    153 tests, clippy 0.

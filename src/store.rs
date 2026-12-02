@@ -987,6 +987,39 @@ impl Store {
         Ok(())
     }
 
+    /// The session takes the title of its most recently active titled segment (unless named).
+    pub fn sync_session_title(&self, session_id: &str) -> Result<()> {
+        let sql = SYNC_ALL_TITLES.trim_end_matches(';').replacen("WHERE named = 0", "WHERE id = ?1 AND named = 0", 1);
+        self.conn.execute(&sql, [session_id])?;
+        Ok(())
+    }
+
+    /// User prompt texts of a segment, oldest first.
+    pub fn segment_user_texts(&self, seg_id: &str, limit: usize) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare("SELECT text FROM items WHERE segment_id=?1 AND kind='user' AND text IS NOT NULL ORDER BY ord LIMIT ?2")?;
+        let rows = st.query_map(params![seg_id, limit as i64], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Sets a segment's own title (the name its agent shows).
+    pub fn set_segment_title(&self, seg_id: &str, title: &str) -> Result<()> {
+        self.conn.execute("UPDATE segments SET title=?2 WHERE id=?1", [seg_id, title])?;
+        Ok(())
+    }
+
+    /// Native segments in a session that never got a title (`(segment, session)`). Transfers
+    /// keep theirs empty on purpose: the logical session already has a name.
+    pub fn untitled_segments(&self) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare(
+            "SELECT g.id, g.session_id FROM segments g
+             WHERE g.session_id IS NOT NULL AND (g.title IS NULL OR trim(g.title) = '')
+               AND g.origin = 'native' AND g.transferred_from IS NULL AND g.covers IS NULL
+               AND EXISTS (SELECT 1 FROM items i WHERE i.segment_id = g.id AND i.kind = 'user')",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Marks a session title as given by the user in frag: segments no longer change it.
     pub fn set_named(&self, session_id: &str) -> Result<()> {
         self.conn.execute("UPDATE sessions SET named=1 WHERE id=?1", [session_id])?;

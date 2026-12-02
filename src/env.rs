@@ -322,7 +322,7 @@ fn sync_agy_mcp(paths: &Paths, target: &Path) -> Result<()> {
         generated.insert(name, value);
     }
     generated.insert("frag".into(), serde_json::json!({
-        "command": std::env::current_exe()?,
+        "command": crate::launch::frag_exe()?,
         "args": ["mcp"],
         "env": {
             "FRAG_AGY_MCP": "1",

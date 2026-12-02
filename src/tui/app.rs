@@ -425,6 +425,8 @@ pub struct TransferForm {
     pub editing: Option<String>,
     pub field: usize,
     pub preview: Result<Preview, String>,
+    /// The target already has every message: Enter resumes its session, no transfer.
+    pub resumes: bool,
 }
 
 impl TransferForm {
@@ -442,11 +444,17 @@ impl TransferForm {
             editing: None,
             field: 0,
             preview: Err(String::new()),
+            resumes: false,
         };
         f.recompute(ctx);
         f
     }
     fn recompute(&mut self, ctx: &Ctx) {
+        let segs = ctx.store.session_segments(&self.sid).unwrap_or_default();
+        self.resumes = matches!(
+            transfer_run::decide_continuation(ctx, &segs, self.target, Some(self.mode.cur()), true),
+            Ok(transfer_run::Continuation::Resume(_))
+        );
         self.preview = transfer_run::preview(ctx, &self.sid, self.target, None, Some(self.mode.cur()), self.cap)
             .map_err(|e| format!("{e:#}"));
     }

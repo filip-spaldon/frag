@@ -657,6 +657,12 @@ fn copy_plugins(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String
     let mut done = Vec::new();
     let (src, dst) = (paths.original_claude_root().join("plugins"), paths.claude_root().join("plugins"));
     if has(AgentKind::Claude) && src.is_dir() && fs::symlink_metadata(&dst).is_err() {
+        // frag's Claude home must not be the user's own one (e.g. symlinked to it).
+        if let (Ok(a), Ok(b)) = (paths.claude_root().canonicalize(), paths.original_claude_root().canonicalize())
+            && (a.starts_with(&b) || b.starts_with(&a))
+        {
+            bail!("{} overlaps {}", paths.claude_root().display(), paths.original_claude_root().display());
+        }
         // Copy real directory contents into a fresh directory so a symlinked `~/.claude/plugins`
         // never makes `dst` a symlink back into the user's own directory.
         copy_dir_contents(&src, &dst)?;

@@ -453,13 +453,29 @@ fn build_doc(sid: &str, target: AgentKind, p: &Prepared, summary: Option<&str>, 
     transfer::render(&p.turns, &p.plan, &RenderInput { header: &head, summary, digest: dig.as_deref(), target, title: &p.title, cwd: &p.cwd })
 }
 
+/// `effort` when the model takes it, else the model's own default. A remembered effort can
+/// belong to another model (e.g. a pinned `default_model`).
+fn supported_effort(ctx: &Ctx, target: AgentKind, model: &str, effort: &str) -> String {
+    let list = adapters::adapter(target, &ctx.paths).models(ctx.cfg.agent(target));
+    match crate::tui::app::find_model(&list, model, effort).map(|i| &list[i]) {
+        Some(m) if !m.efforts.is_empty() && !m.efforts.iter().any(|e| e == effort) => {
+            m.default_effort.clone().or_else(|| m.efforts.last().cloned()).unwrap_or_else(|| effort.to_string())
+        }
+        _ => effort.to_string(),
+    }
+}
+
 /// Prepares a transfer step by step (index, plan, summary, handoff) and reports each step to
 /// `on`. Writes nothing into agent folders; stops with `Cancelled` once `cancel` is set.
 pub fn prepare_transfer(ctx: &Ctx, spec: &TransferSpec, on: &mut dyn FnMut(Event), cancel: &AtomicBool) -> Result<Ready> {
     let acfg = ctx.cfg.agent(spec.target);
     let model = spec.model.as_deref().unwrap_or(&acfg.default_model);
-    let effort = spec.effort.as_deref().unwrap_or(&acfg.default_effort);
-    adapters::validate_model_effort(Some(model), Some(effort))?;
+    // An effort given explicitly is validated as is; a remembered one may belong to another model.
+    let effort = match spec.effort.as_deref() {
+        Some(e) => e.to_string(),
+        None => supported_effort(ctx, spec.target, model, &acfg.default_effort),
+    };
+    adapters::validate_model_effort(Some(model), Some(&effort))?;
     let stop = || if cancel.load(Ordering::Relaxed) { Err(anyhow::Error::new(Cancelled)) } else { Ok(()) };
     on(Event::Run { step: Step::Index, detail: String::new(), frac: 0.0 });
     let segs = ctx.store.session_segments(&spec.sid)?;
@@ -482,12 +498,11 @@ pub fn prepare_transfer(ctx: &Ctx, spec: &TransferSpec, on: &mut dyn FnMut(Event
     let tokens = est_tokens(doc.messages.iter().map(|(_, t)| t.chars().count() as i64).sum(), p.cpt);
     let n = doc.messages.len();
     on(Event::Done { step: Step::Build, detail: format!("{n} {} · ≈ {} of {} tokens", if n == 1 { "message" } else { "messages" }, k(tokens), k(p.plan.budget)) });
-    let acfg = ctx.cfg.agent(spec.target);
     Ok(Ready {
         sid: spec.sid.clone(),
         target: spec.target,
         model: p.model.clone(),
-        effort: spec.effort.clone().unwrap_or_else(|| acfg.default_effort.clone()),
+        effort: effort.clone(),
         mode: p.mode.clone(),
         doc,
         tokens,

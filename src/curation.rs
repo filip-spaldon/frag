@@ -58,8 +58,13 @@ pub fn request(text: &str) -> Option<&str> {
 
 /// The text of a fallback title: the first user message with a task, else the first one.
 pub fn title_source(items: &[ParsedItem]) -> Option<&str> {
-    let users = || items.iter().filter(|i| i.kind == ItemKind::User).filter_map(|i| i.text.as_deref());
-    users().find(|t| request(t).is_some()).or_else(|| users().next())
+    let users: Vec<&str> = items.iter().filter(|i| i.kind == ItemKind::User).filter_map(|i| i.text.as_deref()).collect();
+    title_from(&users)
+}
+
+/// The first prompt that asks for something, else the first prompt.
+pub fn title_from<'a>(users: &[&'a str]) -> Option<&'a str> {
+    users.iter().copied().find(|t| request(t).is_some()).or_else(|| users.first().copied())
 }
 
 /// Why the default views hide a session, or `None` to show it.

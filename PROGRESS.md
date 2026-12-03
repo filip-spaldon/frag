@@ -246,3 +246,4 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     when the remembered one is not supported; the transfer dialog says "Resume" when the target is
     up to date; `copy_plugins` refuses overlapping Claude homes; unit tests ignore `CODEX_HOME`.
     153 tests, clippy 0.
+- 2026-12-03 Release v0.2.0 (version bump, GitHub release with Linux x86_64 binary).

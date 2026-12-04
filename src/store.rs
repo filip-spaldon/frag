@@ -567,6 +567,13 @@ impl Store {
             .optional()?)
     }
 
+    /// Records the model and effort active in a segment (replaces both so switching to a model
+    /// without an effort clears the previous effort).
+    pub fn set_segment_choice(&self, id: &str, model: Option<&str>, effort: Option<&str>) -> Result<()> {
+        self.conn.execute("UPDATE segments SET model=?2, effort=?3 WHERE id=?1", params![id, model, effort])?;
+        Ok(())
+    }
+
     pub fn segment_by_path(&self, path: &str) -> Result<Option<SegmentRow>> {
         Ok(self
             .conn

@@ -219,8 +219,13 @@ tolerate a partial last line (an agent may be writing it).
   snapshot (the diverging tail is replaced, not appended) and clears `covers` marks the rewind
   invalidated.
 - **Launch**: `agy --model=<id> --effort=<e>`; resume `agy --conversation=<uuid>` (validated as
-  a UUID). Each fresh launch gets its own `--log-file`; frag binds the segment to the id in the
-  child's "Created conversation <id>" line, not by cwd and time.
+  a UUID). Every Agy launch (new or resumed) gets its own `--log-file` and pins `--model` when
+  any model is known, so another Agy window changing `settings.json` cannot switch this session's
+  model live. For fresh launches, frag binds the segment to the id in the child's
+  "Created conversation <id>" line, not by cwd and time. On poll and exit, frag reads the last
+  `Propagating selected model override to backend: label="..."` line from that launch's log and
+  records the session's own model and effort on its segment (other agents also record their launch
+  model when a new segment has none yet).
 - **Injection** (`frag render`, §9): rules = `AGENTS.md` + `overlays/agy.md` + a pointer to the
   shared `memory/MEMORY.md`, written to `.gemini/AGENTS.md`; skills linked into
   `.gemini/config/skills` (skills Agy installs itself become shared); subagents copied into

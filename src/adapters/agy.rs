@@ -63,6 +63,27 @@ pub fn created_conversation(log: &Path, root: &Path) -> Result<Option<(String, P
     Ok(None)
 }
 
+/// Last model selected inside an Agy session, read from its per-launch `--log-file`.
+/// Agy logs `Propagating selected model override to backend: label="..."` both at startup
+/// and whenever the user switches models with `/model`.
+pub fn selected_model(log: &Path, root: &Path) -> Option<(String, Option<String>)> {
+    use std::io::{BufRead, BufReader};
+    let file = fs::File::open(log).ok()?;
+    let mut last_label: Option<String> = None;
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Some((_, rest)) = line.split_once("Propagating selected model override to backend: label=\"") else {
+            continue;
+        };
+        let Some((label, _)) = rest.split_once('"') else {
+            continue;
+        };
+        if !label.is_empty() {
+            last_label = Some(label.to_string());
+        }
+    }
+    catalog::id_for_label(root, &last_label?)
+}
+
 fn readonly(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening Antigravity conversation {}", path.display()))?;
@@ -553,5 +574,36 @@ mod tests {
                 "--prompt-interactive=Continue",
             ]
         );
+    }
+
+    #[test]
+    fn reads_last_selected_model_from_per_launch_log() {
+        let dir = tempfile::tempdir().unwrap();
+        catalog::save(
+            dir.path(),
+            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\n",
+        )
+        .unwrap();
+        let log = dir.path().join("frag-test.log");
+        fs::write(
+            &log,
+            "I1204 12:45:45.011713 128 model_config_manager.go:375] Propagating selected model override to backend: label=\"Gemini 4 Neon (Medium)\"\n\
+             I1204 12:56:37.568956 4543 model_config_manager.go:375] Propagating selected model override to backend: label=\"Claude Opus 5.5 (High)\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            selected_model(&log, dir.path()),
+            Some(("claude-opus-5-5-high".into(), Some("high".into())))
+        );
+        fs::write(
+            &log,
+            "I1204 13:01:00.000000 1 model_config_manager.go:375] Propagating selected model override to backend: label=\"Orchestrator (Carbon)\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            selected_model(&log, dir.path()),
+            Some(("gemini-pro-orchestrator".into(), None))
+        );
+        assert_eq!(selected_model(&dir.path().join("missing.log"), dir.path()), None);
     }
 }

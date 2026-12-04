@@ -247,3 +247,11 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     up to date; `copy_plugins` refuses overlapping Claude homes; unit tests ignore `CODEX_HOME`.
     153 tests, clippy 0.
 - 2026-12-03 Release v0.2.0 (version bump, GitHub release with Linux x86_64 binary).
+- 2026-12-04 Per-session model isolation for Agy (and launch fallback for all agents):
+  - Every Agy launch (new and resumed) now passes its own `--log-file` and pins `--model` when
+    known, so switching `/model` in one Agy window does not leak into other running or resumed
+    sessions via the shared `settings.json`.
+  - `adapters::agy::selected_model` reads the last `Propagating selected model override` label
+    from each launch's log on poll and exit and records `(model, effort)` on that segment;
+    segments of any agent without a recorded model fall back to their launch `(model, effort)`.
+    155 tests, clippy 0.

@@ -87,13 +87,30 @@ fn find_native(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, new_id: &Option<S
     ad.identify_new(&spec.cwd, since_ms, &claimed_ids(ctx)?)
 }
 
-fn ingest_and_attach(ctx: &Ctx, ad: &dyn Adapter, spec: &LaunchSpec, native: &(String, PathBuf)) -> Result<String> {
+fn ingest_and_attach(
+    ctx: &Ctx,
+    ad: &dyn Adapter,
+    spec: &LaunchSpec,
+    native: &(String, PathBuf),
+    agy_log: Option<&Path>,
+    launched_model: Option<&str>,
+    launched_effort: Option<&str>,
+) -> Result<String> {
     let noise_res = noise::compile(&ctx.cfg.noise.extra_patterns);
     let ingested = ingest::ingest_file_with(&ctx.store, ad, &native.1, &noise_res)?;
     let seg_id = store::segment_id(spec.agent, &native.0);
     let seg = ctx.store.segment(&seg_id)?.context("segment missing after ingest")?;
     if spec.agent == AgentKind::Agy && seg.cwd.is_empty() && !spec.cwd.as_os_str().is_empty() {
         ctx.store.conn.execute("UPDATE segments SET cwd=?2 WHERE id=?1", params![seg_id, spec.cwd.to_string_lossy()])?;
+    }
+    if spec.agent == AgentKind::Agy
+        && let Some((model, effort)) = agy_log.and_then(|log| adapters::agy::selected_model(log, &ctx.paths.agy_root()))
+    {
+        ctx.store.set_segment_choice(&seg_id, Some(&model), effort.as_deref())?;
+    } else if seg.model.is_none()
+        && let Some(m) = launched_model.filter(|m| !m.is_empty())
+    {
+        ctx.store.set_segment_choice(&seg_id, Some(m), launched_effort.filter(|e| !e.is_empty()))?;
     }
     if seg.session_id.as_deref() != Some(spec.session_id.as_str()) {
         ctx.store.attach_segment(&seg_id, &spec.session_id)?;
@@ -138,7 +155,20 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
     if let Some(id) = spec.resume_native.as_deref().filter(|id| !adapters::valid_native_id(id)) {
         bail!("not a session id: {id:?}");
     }
-    adapters::validate_model_effort(spec.model.as_deref(), spec.effort.as_deref())?;
+    let mut model = spec.model.clone();
+    let mut effort = spec.effort.clone();
+    if spec.agent == AgentKind::Agy && model.as_deref().unwrap_or("").is_empty() {
+        // Pin every Agy launch to a concrete model when one is known, so another Agy window
+        // writing to the shared settings.json cannot switch this session's model live.
+        let acfg = ctx.cfg.agent(AgentKind::Agy);
+        if !acfg.default_model.is_empty() {
+            model = Some(acfg.default_model.clone());
+            if effort.as_deref().unwrap_or("").is_empty() && !acfg.default_effort.is_empty() {
+                effort = Some(acfg.default_effort.clone());
+            }
+        }
+    }
+    adapters::validate_model_effort(model.as_deref(), effort.as_deref())?;
     let ad = adapters::adapter(spec.agent, &ctx.paths);
     let mut injection = build_injection(ctx, spec.agent, &spec.cwd)?;
     let _mcp_guard = if spec.agent == AgentKind::Claude {
@@ -164,8 +194,8 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
     let new_id = (spec.agent == AgentKind::Claude && spec.resume_native.is_none()).then(|| uuid::Uuid::new_v4().to_string());
     let req = LaunchRequest {
         cwd: spec.cwd.clone(),
-        model: spec.model.clone(),
-        effort: spec.effort.clone(),
+        model: model.clone(),
+        effort: effort.clone(),
         resume: spec.resume_native.clone(),
         new_native_id: new_id.clone(),
         frag_session: spec.session_id.clone(),
@@ -174,7 +204,7 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
         print: spec.print,
     };
     let mut cmd = ad.launch_command(&req, ctx.cfg.agent(spec.agent))?;
-    let agy_log = if spec.agent == AgentKind::Agy && spec.resume_native.is_none() {
+    let agy_log = if spec.agent == AgentKind::Agy {
         let path = ctx.paths.agy_root().join(format!("antigravity-cli/log/frag-{}.log", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(path.parent().unwrap())?;
         adapters::create_private(&path)?;
@@ -212,7 +242,7 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
                 last_poll = Instant::now();
                 // Keep the index live; errors here are not fatal.
                 if let Ok(Some(n)) = find_native(ctx, ad.as_ref(), spec, &new_id, started, log_path) {
-                    let _ = ingest_and_attach(ctx, ad.as_ref(), spec, &n);
+                    let _ = ingest_and_attach(ctx, ad.as_ref(), spec, &n, log_path, model.as_deref(), effort.as_deref());
                 }
             }
         };
@@ -231,7 +261,7 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
         }
     }
     if let Some(n) = native {
-        out.segment_id = Some(ingest_and_attach(ctx, ad.as_ref(), spec, &n)?);
+        out.segment_id = Some(ingest_and_attach(ctx, ad.as_ref(), spec, &n, log_path, model.as_deref(), effort.as_deref())?);
         ctx.store
             .conn
             .execute("UPDATE launches SET native_id=?2 WHERE id=?1", params![launch_row, n.0])?;
@@ -333,5 +363,73 @@ mod tests {
         assert!(active.exists(), "locked active mcp config must not be removed");
         assert!(other.exists(), "unrelated files must not be removed");
         drop(lock_file);
+    }
+
+    #[test]
+    fn agy_log_updates_segment_model_per_session() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let cfg = crate::config::Config::default();
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let ctx = Ctx { paths: paths.clone(), cfg, store };
+        adapters::agy::catalog::save(
+            &paths.agy_root(),
+            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n",
+        )
+        .unwrap();
+        let native_id = "52a7aa6e-91a6-42db-af44-693bee7a3094";
+        let conv_dir = adapters::agy::conversations(&paths.agy_root());
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let db_path = conv_dir.join(format!("{native_id}.db"));
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE steps(idx INT, step_type INT, status INT, step_format INT, metadata BLOB, step_payload BLOB);",
+        )
+        .unwrap();
+        // Minimal valid user step (step_type=14, status=3, step_format=0).
+        let text = b"hello";
+        let mut part = vec![(1 << 3) | 2, text.len() as u8];
+        part.extend_from_slice(text);
+        let mut step = vec![(3 << 3) | 2, part.len() as u8];
+        step.extend_from_slice(&part);
+        let mut payload = vec![(19 % 16) * 8 + 130, 19 / 16, step.len() as u8];
+        payload.extend_from_slice(&step);
+        db.execute("INSERT INTO steps VALUES (1, 14, 3, 0, X'', ?1)", [&payload]).unwrap();
+        drop(db);
+
+        let sid = ctx.store.create_session("test", "/work", "frag").unwrap();
+        let ad = adapters::adapter(AgentKind::Agy, &paths);
+        let spec = LaunchSpec {
+            session_id: sid.clone(),
+            agent: AgentKind::Agy,
+            cwd: PathBuf::from("/work"),
+            model: Some("gemini-4-neon-medium".into()),
+            effort: Some("medium".into()),
+            resume_native: Some(native_id.into()),
+            prompt: None,
+            print: false,
+            covers: None,
+            agy_seed: None,
+        };
+        let log = d.path().join("frag-agy.log");
+        std::fs::write(
+            &log,
+            "I1204 13:00:00.000000 1 model_config_manager.go:375] Propagating selected model override to backend: label=\"Claude Opus 5.5 (High)\"\n",
+        )
+        .unwrap();
+        let seg_id = ingest_and_attach(
+            &ctx,
+            ad.as_ref(),
+            &spec,
+            &(native_id.into(), db_path),
+            Some(&log),
+            spec.model.as_deref(),
+            spec.effort.as_deref(),
+        )
+        .unwrap();
+        let seg = ctx.store.segment(&seg_id).unwrap().unwrap();
+        assert_eq!(seg.model.as_deref(), Some("claude-opus-5-5-high"));
+        assert_eq!(seg.effort.as_deref(), Some("high"));
     }
 }

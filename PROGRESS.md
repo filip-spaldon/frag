@@ -255,3 +255,8 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     from each launch's log on poll and exit and records `(model, effort)` on that segment;
     segments of any agent without a recorded model fall back to their launch `(model, effort)`.
     155 tests, clippy 0.
+- 2026-12-04 tmux tab title while running an interactive agent:
+  - `launch::TmuxWindow` renames the current tmux window (`-t $TMUX_PANE`) to `frag: <title>`
+    (title capped at 24 chars with `…`, sanitized), updates it on the 5 s poll when a session
+    gains or changes its title, and restores `automatic-rename on` (or the user's manual window
+    name) on exit. 156 tests, clippy 0.

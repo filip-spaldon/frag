@@ -430,6 +430,10 @@ sessions) unless the search names a session.
 - **Live**: an inotify watcher on both roots runs whenever frag runs, including while a launched
   agent holds the terminal (frag waits as its parent process).
 - **On agent exit**: a final ingest of that transcript, then a UI refresh.
+- **tmux window title**: during an interactive launch inside tmux (`$TMUX` + `$TMUX_PANE`), frag
+  renames that pane's window to `frag: <title>` (sanitized, truncated to 24 chars of title, or
+  `frag` while untitled), updates it on the 5 s poll if the title changes, and restores
+  `automatic-rename on` (or the previous manual name) when the agent exits.
 - **Optional `frag watch`**: a long-running watcher (e.g. a user systemd unit) that also indexes
   sessions started directly. Not required.
 - **Idempotent**: `UNIQUE(segment_id, source_ref)`, where `source_ref` is the Claude `uuid`, or

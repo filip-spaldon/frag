@@ -232,6 +232,9 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
         out.stdout = Some(String::from_utf8_lossy(&o.stdout).into_owned());
     } else {
         let mut child = cmd.spawn().with_context(|| format!("running {}", ctx.cfg.agent(spec.agent).binary))?;
+        let mut tmux = TmuxWindow::enter(
+            ctx.store.session(&spec.session_id).ok().map(|s| s.title).as_deref().unwrap_or(""),
+        );
         let mut last_poll = Instant::now();
         let status = loop {
             if let Some(st) = child.try_wait()? {
@@ -243,9 +246,15 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
                 // Keep the index live; errors here are not fatal.
                 if let Ok(Some(n)) = find_native(ctx, ad.as_ref(), spec, &new_id, started, log_path) {
                     let _ = ingest_and_attach(ctx, ad.as_ref(), spec, &n, log_path, model.as_deref(), effort.as_deref());
+                    if let Some(tw) = tmux.as_mut()
+                        && let Ok(s) = ctx.store.session(&spec.session_id)
+                    {
+                        tw.set_title(&s.title);
+                    }
                 }
             }
         };
+        drop(tmux);
         out.success = status.success();
     }
 
@@ -276,6 +285,98 @@ struct PrivateLog(PathBuf);
 impl Drop for PrivateLog {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+const MAX_TMUX_TITLE: usize = 24;
+
+fn format_tmux_title(title: &str) -> String {
+    let clean: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.is_empty() || clean == PLACEHOLDER_TITLE {
+        return "frag".into();
+    }
+    if clean.chars().count() <= MAX_TMUX_TITLE {
+        format!("frag: {clean}")
+    } else {
+        let cut: String = clean.chars().take(MAX_TMUX_TITLE - 1).collect();
+        format!("frag: {}…", cut.trim_end())
+    }
+}
+
+enum TmuxRestore {
+    Auto,
+    Manual(String),
+}
+
+/// Renames the current tmux window to `frag: <session title>` while an interactive agent runs,
+/// and restores automatic-rename (or the user's previous manual title) when the agent exits.
+struct TmuxWindow {
+    pane: String,
+    restore: TmuxRestore,
+    current: String,
+}
+
+impl TmuxWindow {
+    fn enter(title: &str) -> Option<Self> {
+        std::env::var_os("TMUX").filter(|v| !v.is_empty())?;
+        let pane = std::env::var("TMUX_PANE").ok().filter(|v| !v.is_empty())?;
+        let out = std::process::Command::new("tmux")
+            .args(["display-message", "-p", "-t", &pane, "#{automatic-rename}\t#{window_name}"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let line = String::from_utf8_lossy(&out.stdout);
+        let (auto, old_name) = line.trim_end_matches(['\r', '\n']).split_once('\t')?;
+        let restore = if auto == "1" {
+            TmuxRestore::Auto
+        } else {
+            TmuxRestore::Manual(old_name.to_string())
+        };
+        let mut tw = Self { pane, restore, current: String::new() };
+        tw.set_title(title);
+        Some(tw)
+    }
+
+    fn set_title(&mut self, title: &str) {
+        let formatted = format_tmux_title(title);
+        if formatted == self.current {
+            return;
+        }
+        let ok = std::process::Command::new("tmux")
+            .args(["rename-window", "-t", &self.pane, "--", &formatted])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            self.current = formatted;
+        }
+    }
+}
+
+impl Drop for TmuxWindow {
+    fn drop(&mut self) {
+        let mut cmd = std::process::Command::new("tmux");
+        match &self.restore {
+            TmuxRestore::Auto => {
+                cmd.args(["set-window-option", "-t", &self.pane, "automatic-rename", "on"]);
+            }
+            TmuxRestore::Manual(old) => {
+                cmd.args(["rename-window", "-t", &self.pane, "--", old]);
+            }
+        }
+        let _ = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
 }
 
@@ -431,5 +532,18 @@ mod tests {
         let seg = ctx.store.segment(&seg_id).unwrap().unwrap();
         assert_eq!(seg.model.as_deref(), Some("claude-opus-5-5-high"));
         assert_eq!(seg.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn tmux_title_formats_sanitizes_and_truncates() {
+        assert_eq!(format_tmux_title(""), "frag");
+        assert_eq!(format_tmux_title(PLACEHOLDER_TITLE), "frag");
+        assert_eq!(format_tmux_title("frag"), "frag: frag");
+        assert_eq!(format_tmux_title("fix\n\tbug\x1b[31m"), "frag: fix bug [31m");
+        let long = "immich, oracle, storage box and very long session title";
+        let out = format_tmux_title(long);
+        assert!(out.starts_with("frag: "));
+        assert!(out.ends_with('…'));
+        assert!(out.chars().count() <= "frag: ".len() + MAX_TMUX_TITLE);
     }
 }

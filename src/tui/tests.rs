@@ -378,15 +378,13 @@ fn new_dialog_renders_and_starts() {
     let mut f = fx();
     f.app.on_key(ch('n'));
     let out = render(&mut f.app, 100, 24);
-    assert!(out.contains("New session") && out.contains("Agent") && out.contains("Model") && out.contains("Effort") && out.contains("Folder") && out.contains("Title"), "{out}");
+    assert!(out.contains("New session") && out.contains("Agent") && out.contains("Folder") && out.contains("Title"), "{out}");
+    assert!(!out.contains("Model") && !out.contains("Effort"), "{out}");
     // Change agent, go to cwd, set an existing dir, then a title.
     f.app.on_key(code(KeyCode::Right));
     let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
     assert_eq!(n.agent, AgentKind::Codex);
-    assert!(n.pick.effort.items.contains(&"minimal".to_string()));
-    for _ in 0..3 {
-        f.app.on_key(code(KeyCode::Tab));
-    }
+    f.app.on_key(code(KeyCode::Tab));
     for _ in 0..20 {
         f.app.on_key(code(KeyCode::Backspace));
     }
@@ -396,7 +394,7 @@ fn new_dialog_renders_and_starts() {
     type_str(&mut f.app, "My title");
     f.app.on_key(code(KeyCode::Enter));
     match &f.app.pending {
-        Some(Pending::New { agent, cwd, title, .. }) => {
+        Some(Pending::New { agent, cwd, title }) => {
             assert_eq!(*agent, AgentKind::Codex);
             assert_eq!(cwd, &f.dir.path().canonicalize().unwrap());
             assert_eq!(title.as_deref(), Some("My title"));
@@ -408,9 +406,7 @@ fn new_dialog_renders_and_starts() {
 /// Opens the new-session dialog with `folder` typed into the Folder field.
 fn new_with_folder(f: &mut Fx, folder: &str) {
     f.app.on_key(ch('n'));
-    for _ in 0..3 {
-        f.app.on_key(code(KeyCode::Tab));
-    }
+    f.app.on_key(code(KeyCode::Tab));
     for _ in 0..40 {
         f.app.on_key(code(KeyCode::Backspace));
     }
@@ -713,63 +709,73 @@ fn footer_and_columns_fit_any_width() {
 }
 
 #[test]
-fn new_dialog_lists_models_and_effort_slider() {
+fn new_dialog_uses_remembered_defaults_and_wraps_fields() {
     let mut f = fx();
+    f.app.ctx.cfg.apply_last_used(&f.app.ctx.store, &f.app.ctx.paths);
     f.app.on_key(ch('n'));
-    let out = render(&mut f.app, 110, 30);
-    // Claude aliases by strength, with what they are for and the window.
-    let opus = out.find("Opus").expect("opus row");
-    assert!(opus < out.find("Sonnet").unwrap() && out.find("Sonnet").unwrap() < out.find("Haiku").unwrap(), "{out}");
-    assert!(out.contains("●●●●○") && out.contains("Complex coding and reasoning") && out.contains("200k"), "{out}");
-    assert!(out.contains("low ━━ medium ━━  high  ── xhigh ── max"), "{out}");
-    // →: the next model on the model field, the next effort on the effort field.
-    f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(code(KeyCode::Right));
-    f.app.on_key(code(KeyCode::Down));
+    // 3 fields: Agent (0) -> Folder (1) -> Title (2) -> Agent (0).
+    for _ in 0..NewForm::FIELDS {
+        f.app.on_key(code(KeyCode::Tab));
+    }
+    let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
+    assert_eq!(n.field, 0);
     f.app.on_key(code(KeyCode::Right));
     let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
-    assert_eq!((n.pick.model(), n.pick.effort()), ("sonnet", "xhigh"));
+    assert_eq!(n.agent, AgentKind::Codex);
+
+    let (_sid, spec) = crate::cli::new_spec(&f.app.ctx, n.agent, None, None, f.dir.path().to_path_buf(), Some("Demo"), None).unwrap();
+    assert_eq!((spec.model.as_deref(), spec.effort.as_deref()), (Some("m-1"), Some("low")));
 }
 
 #[test]
-fn codex_models_come_newest_first_with_their_efforts() {
+fn rename_dialog_from_list_and_detail() {
     let mut f = fx();
-    f.app.ctx.cfg.agents.codex.default_model = "gpt-6.1-sol".into();
-    let codex = f.app.ctx.paths.codex_root();
-    std::fs::create_dir_all(&codex).unwrap();
-    let levels = |es: &[&str]| es.iter().map(|e| format!(r#"{{"effort":"{e}"}}"#)).collect::<Vec<_>>().join(",");
-    let m = |slug: &str, desc: &str, es: &[&str]| {
-        format!(r#"{{"slug":"{slug}","display_name":"{slug}","description":"{desc}","context_window":500000,"effective_context_window_percent":95,"supported_reasoning_levels":[{}],"default_reasoning_level":"medium"}}"#, levels(es))
-    };
-    let cache = format!(
-        r#"{{"models":[{},{},{}]}}"#,
-        m("gpt-6.1-sol", "Previous generation model for coding and everyday work.", &["low", "medium", "high"]),
-        m("gpt-6.2-astra", "Our most capable model for complex coding and professional work.", &["low", "medium", "high", "xhigh", "max", "ultra"]),
-        m("gpt-6.2-sol", "Fast, go-to model for coding and everyday work.", &["low", "medium", "high", "xhigh", "max", "ultra"]),
-    );
-    std::fs::write(codex.join("models_cache.json"), cache).unwrap();
-    f.app.on_key(ch('n'));
-    f.app.on_key(code(KeyCode::Right)); // Codex
-    let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
-    let ids: Vec<&str> = n.pick.list.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, vec!["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol"]);
-    // The configured default model and effort are chosen.
-    assert_eq!((n.pick.model(), n.pick.effort()), ("gpt-6.1-sol", "low"));
-    let out = render(&mut f.app, 110, 30);
-    assert!(out.contains("●●●●●") && out.contains("475k") && out.contains(" low  ── medium ── high"), "{out}");
-    // A model with more efforts keeps the chosen one; ultra falls back to the model default.
-    f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(code(KeyCode::Left)); // gpt-6.2-sol
-    f.app.on_key(code(KeyCode::Down));
-    for _ in 0..5 {
-        f.app.on_key(code(KeyCode::Right));
-    }
-    let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
-    assert_eq!((n.pick.model(), n.pick.effort()), ("gpt-6.2-sol", "ultra"));
-    f.app.on_key(code(KeyCode::Up));
-    f.app.on_key(code(KeyCode::Right)); // back to gpt-6.1-sol, which has no ultra
-    let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
-    assert_eq!((n.pick.model(), n.pick.effort()), ("gpt-6.1-sol", "medium"));
+    let sid = f.claude_sid.clone();
+    let idx = f.app.sessions.iter().position(|s| s.id == sid).unwrap();
+    f.app.sel = idx;
+
+    // List view: `e` opens Rename pre-filled with current title; `esc` cancels.
+    f.app.on_key(ch('e'));
+    let out = render(&mut f.app, 100, 24);
+    assert!(out.contains("Rename session") && out.contains("Fix the pelican"), "{out}");
+    f.app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    let Some(Dialog::Rename(r)) = &f.app.dialog else { panic!("rename dialog") };
+    assert!(r.title.is_empty());
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.dialog.is_none());
+    assert_eq!(f.app.ctx.store.session(&sid).unwrap().title, "Fix the pelican bug");
+
+    // Submitting blank shows an error and keeps the dialog open; typing clears it and Enter saves.
+    f.app.on_key(ch('e'));
+    f.app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    f.app.on_key(code(KeyCode::Enter));
+    let Some(Dialog::Rename(r)) = &f.app.dialog else { panic!("dialog kept open on error") };
+    assert!(r.error.as_deref().unwrap_or("").contains("empty"));
+    type_str(&mut f.app, "Renamed from list");
+    let Some(Dialog::Rename(r)) = &f.app.dialog else { panic!() };
+    assert!(r.error.is_none());
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.dialog.is_none());
+    assert_eq!(f.app.ctx.store.session(&sid).unwrap().title, "Renamed from list");
+    assert_eq!(f.app.selected().map(|s| s.id.as_str()), Some(sid.as_str()));
+    assert_eq!(f.app.msg.as_ref().map(|m| m.text.as_str()), Some("renamed to Renamed from list"));
+
+    // Detail view: `e` renames and updates the open detail view immediately.
+    f.app.on_key(ch('v'));
+    assert!(matches!(f.app.screen, Screen::Detail(_)));
+    f.app.on_key(ch('e'));
+    f.app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_str(&mut f.app, "Renamed from detail");
+    f.app.on_key(code(KeyCode::Enter));
+    let Screen::Detail(d) = &f.app.screen else { panic!("still in detail") };
+    assert_eq!(d.session.title, "Renamed from detail");
+    assert_eq!(f.app.ctx.store.session(&sid).unwrap().title, "Renamed from detail");
+    let out = render(&mut f.app, 100, 24);
+    assert!(out.contains("Renamed from detail"), "{out}");
+
+    // Named flag prevents transcript sync from overwriting the user's title.
+    f.app.ctx.store.sync_title(&sid, "Transcript override").unwrap();
+    assert_eq!(f.app.ctx.store.session(&sid).unwrap().title, "Renamed from detail");
 }
 
 #[test]
@@ -853,14 +859,11 @@ fn an_empty_continue_picker_does_not_panic() {
 fn narrow_dialogs_keep_their_fields_and_keys() {
     let mut f = fx();
     f.app.on_key(ch('n'));
-    // Effort on its last level (from high; → wraps around).
-    for k in [KeyCode::Down, KeyCode::Down, KeyCode::Right, KeyCode::Right] {
-        f.app.on_key(code(k));
-    }
     let out = render(&mut f.app, 50, 24);
-    for want in ["Agent", "Model", "Opus", "Effort", " max ", "Folder", "Title", "Start"] {
+    for want in ["Agent", "Folder", "Title", "Start"] {
         assert!(out.contains(want), "{want}:\n{out}");
     }
+    assert!(!out.contains("Model") && !out.contains("Effort"), "{out}");
     // The transfer dialog on a short screen keeps its fields; the preview gives way.
     f.app.dialog = None;
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();

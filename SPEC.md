@@ -626,6 +626,7 @@ shows a hidden session for good.
 | `enter` | continue; asks which agent when the session lives in both |
 | `t` | continue in another agent (transfer preview) |
 | `n` | new session |
+| `e` | rename session |
 | `/` | live full-text search |
 | `f` | filter: all / Claude / Codex / this folder |
 | `s` / `S` | sort by the next column / reverse |
@@ -677,25 +678,14 @@ Codex, `▸ tool`) and the snippet with the match highlighted. `enter` continues
 Segments (agent, model, effort, prompts, started as a native session or a transfer from another
 segment) and the Conversation: a head per speaker with the prompt number and the time, tool calls
 as `▸ Name args`, and a rule where the session continues in another segment. `o` toggles tool
-outputs. On short terminals the conversation keeps the space.
+outputs, `e` renames the session. On short terminals the conversation keeps the space.
 
 **Small screens.** The key line drops the least important keys first (`enter` and `q` always
 stay); `? Keys` sits at the top right on every width, so the key line does not repeat it. The top
 line drops words, then the inactive tabs. The session list drops Tokens, Turns and Agent before
-Folder and keeps the sorted column. This leaves room for the title and path. Dialogs fit the
-model list to the height. Model rows keep only the columns that fit the dialog width (name, then
-strength, window, purpose), so no row wraps; the effort slider shrinks the other levels to dots
-and, very narrow, shows only the chosen level with its position. On a short screen the transfer
-progress drops blank lines, the setup and the note, then warnings, the title and finished
-steps, so the bar, the state and its keys stay in view.
-
-**Model and effort** (new session dialog). The model field lists all models of the
-agent, newest first and the strongest first within a version: name, strength `●●●●○`, what it is
-for and the context window; the chosen one carries a bar. Effort is a slider over the levels the
-chosen model supports, colored from cool to hot (low cyan, medium green, high yellow, xhigh red,
-max magenta, ultra bright magenta); the chosen level sits on its color. `←→` changes the value of
-the focused field, `↑↓` / `tab` move between fields. A model without the chosen effort falls back
-to its own default.
+Folder and keeps the sorted column. This leaves room for the title and path. On a short screen
+the transfer progress drops blank lines, the setup and the note, then warnings, the title and
+finished steps, so the bar, the state and its keys stay in view.
 
 **Transfer dialog** (`t`): target agent, mode (`native` or `seeded`) and budget cap (`e`), using the
 target agent's remembered or default model and effort, and showing what the target gets: size,
@@ -719,10 +709,15 @@ goes back to the transfer dialog. Quitting the TUI mid-run stops the job as well
 without a result (a crash) shows as failed; its panic is reported in the dialog, not printed over
 the screen.
 
-**New session**: agent, model (from the adapter), effort, folder (default: current dir; `~`
-expands), optional title (otherwise the first prompt or Claude's `ai-title`). The folder is green
-with `✓` when it exists and red with `✗ does not exist` / `✗ not a folder` otherwise. Starting
-with a missing folder asks "Create it?": `y` creates it and starts, `n` goes back.
+**New session**: agent, folder (default: current dir; `~` expands), optional title (otherwise the
+first prompt or Claude's `ai-title`), using the agent's remembered or default model and effort.
+The folder is green with `✓` when it exists and red with `✗ does not exist` / `✗ not a folder`
+otherwise. Starting with a missing folder asks "Create it?": `y` creates it and starts, `n` goes
+back.
+
+**Rename session** (`e` in the list or detail view, or `frag rename`): updates the session title in
+frag's store and marks it named (`sessions.named = 1`) so transcript sync does not overwrite it,
+leaving native transcript files untouched. `ctrl+u` clears the input field in the TUI dialog.
 
 **Launch**: frag leaves the alternate screen, runs the agent with inherited stdio, ingests while
 it runs, and returns to the TUI when the agent exits.
@@ -739,6 +734,7 @@ frag ls [--agent A] [--cwd DIR] [--all] [--json]   # --all: also archived and hi
 frag search <query> [--session S] [--all] [--json] # dialog only; --all: also hidden sessions
 frag show <session> [--turns 1-20] [--tools]
 frag archive <session> | frag reopen <session>
+frag rename <session> <title...>       # set session title in frag (sets named=1)
 frag rm <session> [--native]           # to trash; --native also moves native files (interactive confirmation)
 frag attach <segment> <session>
 frag index [--full]                    # rescan native transcripts

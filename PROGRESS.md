@@ -287,3 +287,12 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     wall-clock deadlines), `privacy.rs`, `capture.rs` (dry-run/apply sweep parity, symlink-safe
     episode cleanup, per-session `flock`), and `index.rs`. 220 tests, clippy 0.
 - 2026-12-04 Release v0.5.0 (version bump, GitHub release with Linux x86_64 binary).
+- 2026-12-04 Simplified New session dialog and session rename:
+  - Removed `ModelPick`, model list, and effort slider from TUI `NewForm` (now 3 fields: Agent,
+    Folder, Title, width 76); `Pending::New` delegates to `cli::new_spec(..., None, None, ...)`
+    so the agent uses its remembered/default model and effort (CLI `--model`/`--effort` intact).
+    Cleaned up unused UI/model-picker helpers (`theme::effort`, `theme::effort_pill`,
+    `Store::seen_models`, `adapters::resolve_aliases`, `agy::catalog::pin`).
+  - Added session rename in store (`Store::rename_session`, sets `named=1` without touching native
+    transcripts), CLI (`frag rename <session> <title...>`), and TUI (`e` in list and detail views
+    -> `Dialog::Rename`, `ctrl+u` clears, `enter` saves). 221 tests, clippy 0.

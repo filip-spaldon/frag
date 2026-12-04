@@ -112,6 +112,8 @@ enum Cmd {
     Archive { session: String },
     /// Reopen an archived or trashed session
     Reopen { session: String },
+    /// Rename a session
+    Rename { session: String, title: Vec<String> },
     /// Move a session to trash (frag records only unless --native)
     Rm {
         session: String,
@@ -258,6 +260,7 @@ fn main() -> Result<()> {
         Some(Cmd::Show { session, turns, tools }) => cli::show(session, turns, tools),
         Some(Cmd::Archive { session }) => cli::set_status(session, "archived"),
         Some(Cmd::Reopen { session }) => cli::reopen(session),
+        Some(Cmd::Rename { session, title }) => cli::rename(session, title.join(" ")),
         Some(Cmd::New { agent, model, effort, cwd, title, print }) => cli::new(agent, model, effort, cwd, title, print),
         Some(Cmd::Resume { session, agent, model, effort, mode, print, dry_run, budget }) => {
             cli::resume(session, agent, model, effort, mode, print, dry_run, budget)

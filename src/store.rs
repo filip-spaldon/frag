@@ -989,12 +989,6 @@ impl Store {
             .optional()?)
     }
 
-    pub fn seen_models(&self, agent: AgentKind) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare_cached("SELECT DISTINCT model FROM segments WHERE agent=?1 AND model IS NOT NULL")?;
-        let rows = st.query_map([agent.as_str()], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
-    }
-
     /// One item with full tool I/O.
     #[allow(dead_code)]
     pub fn item(&self, id: i64) -> Result<Option<ItemRow>> {
@@ -1127,6 +1121,28 @@ impl Store {
     pub fn set_named(&self, session_id: &str) -> Result<()> {
         self.conn.execute("UPDATE sessions SET named=1 WHERE id=?1", [session_id])?;
         Ok(())
+    }
+
+    /// Sets a user-given title on `session_id` and marks it named so transcript sync keeps it.
+    pub fn rename_session(&self, session_id: &str, title: &str) -> Result<String> {
+        let clean = title
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if clean.is_empty() {
+            bail!("title cannot be empty");
+        }
+        let n = self.conn.execute(
+            "UPDATE sessions SET title=?2, named=1, updated_at=?3 WHERE id=?1",
+            params![session_id, clean, now_ms()],
+        )?;
+        if n == 0 {
+            bail!("session not found: {session_id}");
+        }
+        Ok(clean)
     }
 
     /// Recomputes why the default views hide a session, from its own items (`curation::reason`).
@@ -1906,5 +1922,22 @@ mod tests {
                 n.starts_with("frag.db.v5-") && n.ends_with(".bak")
             });
         assert!(bak_exists, "expected v5 backup before migration");
+    }
+
+    #[test]
+    fn rename_session_cleans_marks_named_and_rejects_empty() {
+        let st = Store::open_in_memory().unwrap();
+        let sid = st.create_session("Initial title", "/work", "frag").unwrap();
+
+        let clean = st.rename_session(&sid, "  New\n\t title\x1b[31m  here  ").unwrap();
+        assert_eq!(clean, "New title [31m here");
+        assert_eq!(st.session(&sid).unwrap().title, "New title [31m here");
+
+        // Named sessions are not overwritten by transcript sync.
+        st.sync_title(&sid, "Other transcript title").unwrap();
+        assert_eq!(st.session(&sid).unwrap().title, "New title [31m here");
+
+        assert!(st.rename_session(&sid, "   \n\t\x00  ").is_err());
+        assert!(st.rename_session("missing-sid", "Valid title").is_err());
     }
 }

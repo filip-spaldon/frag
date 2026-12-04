@@ -130,30 +130,12 @@ mod model_tests {
         assert_eq!(version_of("claude-fable-5-2[1m]"), (5, 2));
         assert_eq!(version_of("opus[1m]"), (0, 0));
         assert_eq!(version_of("opus"), (0, 0));
-        let mut list = vec![ModelInfo::named("opus"), ModelInfo::named("opus[1m]"), ModelInfo::named("haiku")];
-        let seen = ["claude-opus-5".to_string(), "claude-opus-5-5".to_string(), "gpt-6.1-sol".to_string()];
-        resolve_aliases(&mut list, &seen);
-        let got: Vec<(&str, (u32, u32))> = list.iter().map(|m| (m.label.as_str(), m.version)).collect();
-        assert_eq!(got, vec![("opus 5.5", (5, 5)), ("opus[1m] 5.5", (5, 5)), ("haiku", (0, 0))]);
     }
 }
 
 /// `5.5`, or `6` for a version without a minor number.
 pub fn version_text(v: (u32, u32)) -> String {
     if v.1 == 0 { v.0.to_string() } else { format!("{}.{}", v.0, v.1) }
-}
-
-/// Names the version behind an alias such as `opus` from the model ids seen in transcripts
-/// (`claude-opus-5-5`): the newest one wins.
-pub fn resolve_aliases(list: &mut [ModelInfo], seen: &[String]) {
-    for m in list.iter_mut().filter(|m| m.version == (0, 0) && !base_id(&m.id).contains(|c: char| c.is_ascii_digit())) {
-        let key = format!("-{}", base_id(&m.id).to_lowercase());
-        let newest = seen.iter().filter(|s| s.to_lowercase().contains(&key)).map(|s| version_of(s)).filter(|v| *v != (0, 0)).max();
-        if let Some(v) = newest {
-            m.version = v;
-            m.label = format!("{} {}", m.label, version_text(v));
-        }
-    }
 }
 
 /// The newest first; within one version the strongest first. Stable otherwise.

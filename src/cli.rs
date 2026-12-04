@@ -257,6 +257,14 @@ pub fn set_status(session: String, status: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn rename(session: String, title: String) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let sid = ctx.store.resolve_session(&session)?;
+    let clean = ctx.store.rename_session(&sid, &title)?;
+    println!("{} -> {}", short(&sid), plain(&clean));
+    Ok(())
+}
+
 pub fn attach(segment: String, session: String) -> Result<()> {
     let ctx = Ctx::open()?;
     let sid = ctx.store.resolve_session(&session)?;

@@ -250,6 +250,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 ("o", "Tool outputs", 2),
                 ("enter", "Continue", 0),
                 ("t", "Transfer", 2),
+                ("e", "Rename", 3),
                 ("esc", "Back", 0),
             ],
             w,
@@ -268,6 +269,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 ("n", "New", 1),
                 ("/", "Search", 1),
                 ("v", "Details", 2),
+                ("e", "Rename", 5),
                 ("s", "Sort", 3),
                 ("f", "Filter", 3),
                 ("tab", "View", 2),
@@ -767,113 +769,6 @@ fn field(label: &str, value: String, active: bool, text: bool) -> Line<'static> 
     Line::from(spans)
 }
 
-/// The models of a form, newest first: name, strength (`●●●●○`), what it is for and the context
-/// window. The chosen one carries the bar, on the selection color while the field has focus. At
-/// most `rows` lines; the chosen model stays in view.
-fn model_lines(p: &ModelPick, agent: AgentKind, active: bool, w: usize, rows: usize) -> Vec<Line<'static>> {
-    let n = p.list.len();
-    if n == 0 {
-        return vec![field("Model", "–".into(), active, false)];
-    }
-    let rows = rows.clamp(1, n);
-    let start = p.idx.saturating_sub(rows - 1).min(n - rows);
-    // Only the columns that fit the width, so no row wraps: the name, then the strength, the
-    // window and what the model is for.
-    let wanted = p.list.iter().skip(start).take(rows).map(|m| m.label.chars().count() + 1).max().unwrap_or(16);
-    let label_w = w.saturating_sub(12 + 2).clamp(4, wanted.clamp(16, 28));
-    let mut used = 12 + 2 + label_w;
-    let show_strength = used + 5 <= w;
-    used += if show_strength { 5 } else { 0 };
-    let show_window = used + 7 <= w;
-    used += if show_window { 7 } else { 0 };
-    let about_w = w.saturating_sub(used + 2);
-    let show_about = about_w >= 8;
-    let mut out = Vec::new();
-    for i in start..start + rows {
-        let m = &p.list[i];
-        let chosen = i == p.idx;
-        let mut spans = if i == start {
-            field_head("Model", active)
-        } else if i + 1 == start + rows && start + rows < n {
-            vec![Span::styled(format!("{:<12}", format!("  ↓ {} more", n - start - rows)), line())]
-        } else if i == start + 1 && start > 0 {
-            vec![Span::styled(format!("{:<12}", format!("  ↑ {start} more")), line())]
-        } else {
-            vec![Span::raw(" ".repeat(12))]
-        };
-        let mut value = vec![
-            if chosen { Span::styled("▌ ", accent()) } else { Span::raw("  ") },
-            Span::styled(format!("{:<label_w$}", truncate(&m.label, label_w - 1)), if chosen { bold() } else { plain() }),
-        ];
-        let s = m.strength.min(5) as usize;
-        if show_strength && s > 0 {
-            value.push(Span::styled("●".repeat(s), theme::agent(agent)));
-            value.push(Span::styled("○".repeat(5 - s), line()));
-        } else if show_strength {
-            value.push(Span::raw("     "));
-        }
-        if show_about {
-            value.push(Span::raw("  "));
-            value.push(Span::styled(format!("{:<about_w$}", truncate(&m.about, about_w)), if m.legacy { line() } else { plain() }));
-        }
-        if show_window {
-            value.push(Span::raw(format!("  {:>5}", m.window.map(theme::window).unwrap_or_default())));
-        }
-        if chosen && active {
-            let used = 12 + width(&value);
-            value.push(Span::raw(" ".repeat(w.saturating_sub(used))));
-            for v in &mut value {
-                v.style = theme::selected().patch(v.style);
-            }
-        }
-        spans.extend(value);
-        out.push(Line::from(spans));
-    }
-    out
-}
-
-/// Effort as a slider: the levels up to the chosen one in their colors, cool to hot, joined by
-/// a heavy track; the chosen level on its color; the rest gray. Where the names do not fit `w`,
-/// the other levels shrink to dots, and on a very narrow screen only the chosen one is left.
-fn effort_line(p: &ModelPick, active: bool, w: usize) -> Line<'static> {
-    let mut v = field_head("Effort", active);
-    let (items, sel) = (&p.effort.items, p.effort.idx);
-    if items.is_empty() {
-        v.push(Span::raw(" –"));
-        return Line::from(v);
-    }
-    let names: usize = items.iter().map(|e| e.chars().count()).sum();
-    let chosen = items.get(sel).map_or(0, |e| e.chars().count());
-    let n = items.len();
-    let (sep, dots) = if 13 + names + 2 + 4 * (n - 1) <= w {
-        (4, false)
-    } else if 13 + chosen + 2 + 2 * (n - 1) <= w {
-        (1, true)
-    } else {
-        v.push(Span::raw(" "));
-        if let Some(e) = items.get(sel) {
-            v.push(Span::styled(format!(" {e} "), theme::effort_pill(e)));
-            v.push(Span::styled(format!(" {}/{n}", sel + 1), line()));
-        }
-        return Line::from(v);
-    };
-    v.push(Span::raw(" "));
-    for (i, e) in items.iter().enumerate() {
-        if i > 0 {
-            let (on, off) = if sep == 4 { (" ━━ ", " ── ") } else { ("━", "─") };
-            v.push(if i <= sel { Span::styled(on, theme::effort(e)) } else { Span::styled(off, line()) });
-        }
-        v.push(match i.cmp(&sel) {
-            std::cmp::Ordering::Equal => Span::styled(format!(" {e} "), theme::effort_pill(e)),
-            std::cmp::Ordering::Less if dots => Span::styled("●", theme::effort(e)),
-            std::cmp::Ordering::Greater if dots => Span::styled("○", line()),
-            std::cmp::Ordering::Less => Span::styled(e.clone(), theme::effort(e)),
-            std::cmp::Ordering::Greater => Span::styled(e.clone(), line()),
-        });
-    }
-    Line::from(v)
-}
-
 /// The folder of a new session: green when it exists, red when it does not.
 fn folder_field(value: &str, state: FolderState, active: bool) -> Line<'static> {
     let mut l = field("Folder", value.to_string(), active, true);
@@ -908,6 +803,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("enter", "Continue (asks which agent when it is in both)"),
                 ("t", "Continue in another agent"),
                 ("n", "New session"),
+                ("e", "Rename session"),
                 ("/", "Search, live: enter continues, tab shows details"),
                 ("f", "Filter: all / agent / this folder"),
                 ("s  S", "Sort by the next column / reverse the order"),
@@ -927,20 +823,13 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         }
         Dialog::New(n) => {
             let state = folder_state(&app.ctx.paths.home, &n.cwd);
-            // Lines besides the models: agent, effort, folder, title, gap, hints, frame; then the
-            // create prompt and the error.
-            let others = 9 + usize::from(n.create) + if n.error.is_some() { 2 } else { 0 };
-            let rows = (area.height as usize).saturating_sub(others);
-            // Every line fits the dialog's inner width, so none wraps out of the counted rows.
-            let iw = (100u16.min(area.width) as usize).saturating_sub(6);
-            let mut v = vec![field("Agent", n.agent.name().to_string(), n.field == 0, false)];
-            v.extend(model_lines(&n.pick, n.agent, n.field == 1, iw, rows));
-            v.extend([
-                effort_line(&n.pick, n.field == 2, iw),
-                folder_field(&n.cwd, state, n.field == 3),
-                field("Title", n.title.clone(), n.field == 4, true),
+            let iw = (76u16.min(area.width) as usize).saturating_sub(6);
+            let mut v = vec![
+                field("Agent", n.agent.name().to_string(), n.field == 0, false),
+                folder_field(&n.cwd, state, n.field == 1),
+                field("Title", n.title.clone(), n.field == 2, true),
                 Line::raw(""),
-            ]);
+            ];
             if n.create {
                 let p = folder_path(&app.ctx.paths.home, &n.cwd).map(|p| p.display().to_string()).unwrap_or_default();
                 v.push(Line::styled(format!("Folder {} does not exist. Create it?", truncate_left(&p, iw.saturating_sub(30).clamp(8, 50))), bold()));
@@ -953,7 +842,21 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 v.push(Line::styled(truncate(e, iw), theme::err()));
             }
             let h = v.len() as u16 + 3;
-            ("New session", false, v, 100, h)
+            ("New session", false, v, 76, h)
+        }
+        Dialog::Rename(r) => {
+            let iw = (76u16.min(area.width) as usize).saturating_sub(6);
+            let mut v = vec![
+                field("Title", r.title.clone(), true, true),
+                Line::raw(""),
+                Line::from(fit_hints(&[("enter", "Save", 0), ("ctrl+u", "Clear", 1), ("esc", "Cancel", 0)], iw)),
+            ];
+            if let Some(e) = &r.error {
+                v.push(Line::raw(""));
+                v.push(Line::styled(truncate(e, iw), theme::err()));
+            }
+            let h = v.len() as u16 + 3;
+            ("Rename session", false, v, 76, h)
         }
         Dialog::Continue(c) => {
             let w = (92u16.min(area.width) as usize).saturating_sub(6);

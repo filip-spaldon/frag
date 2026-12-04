@@ -191,19 +191,6 @@ pub(super) fn models(root: &Path, cfg: &AgentCfg) -> Vec<ModelInfo> {
     list
 }
 
-/// Keep the concrete variant carried by a picker even if a refresh replaces the catalog.
-pub fn pin(info: &ModelInfo, effort: &str) -> String {
-    if !info.id.is_empty()
-        && !effort.is_empty()
-        && split_variant(&info.id).is_none()
-        && info.efforts.iter().any(|e| e == effort)
-    {
-        format!("{}-{effort}", info.id)
-    } else {
-        info.id.clone()
-    }
-}
-
 /// Translate an effort slider selection to the exact model ID the local CLI reported.
 pub(super) fn selection(root: &Path, model: &str, effort: &str) -> (String, bool) {
     if split_variant(model).is_some_and(|(_, rate)| rate == effort)

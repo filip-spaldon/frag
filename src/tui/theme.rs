@@ -110,23 +110,6 @@ pub fn track_glyph() -> &'static str {
     if colored() { "█" } else { "░" }
 }
 
-/// An effort level, from cool (light) to hot (heavy).
-pub fn effort(level: &str) -> Style {
-    fg(match level {
-        "low" => Color::Cyan,
-        "medium" => Color::Green,
-        "high" => Color::Yellow,
-        "xhigh" => Color::Red,
-        "max" => Color::Magenta,
-        "ultra" => Color::LightMagenta,
-        _ => Color::Blue,
-    })
-}
-/// The chosen effort: its color as the background.
-pub fn effort_pill(level: &str) -> Style {
-    effort(level).add_modifier(Modifier::REVERSED | Modifier::BOLD)
-}
-
 /// A context window: `475k`, `1M`.
 pub fn window(n: u64) -> String {
     if n >= 1_000_000 && n.is_multiple_of(100_000) {

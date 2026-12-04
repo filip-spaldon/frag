@@ -180,7 +180,7 @@ pub enum Pending {
     Resume { sid: String },
     /// Resumes a segment that misses nothing of the session; it becomes the last one.
     ResumeSegment { sid: String, seg_id: String },
-    New { agent: AgentKind, model: String, effort: String, cwd: PathBuf, title: Option<String> },
+    New { agent: AgentKind, cwd: PathBuf, title: Option<String> },
     /// Writes a prepared transfer into the target agent and opens it.
     Launch(Box<Ready>),
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
@@ -250,16 +250,6 @@ impl Choice {
     }
 }
 
-/// The models of an agent, newest first, and the efforts the chosen one supports.
-pub struct ModelPick {
-    pub list: Vec<ModelInfo>,
-    pub idx: usize,
-    pub effort: Choice,
-    /// The configured efforts, for models that do not list their own.
-    fallback: Vec<String>,
-    default_effort: String,
-}
-
 /// The picker entry for a model id: exact, an effort variant (`gemini-x-low`), or the alias of
 /// a full transcript id (`claude-opus-5-5` is `opus`).
 pub(crate) fn find_model(list: &[ModelInfo], id: &str, effort: &str) -> Option<usize> {
@@ -276,93 +266,8 @@ pub(crate) fn find_model(list: &[ModelInfo], id: &str, effort: &str) -> Option<u
     })
 }
 
-impl ModelPick {
-    fn new(ctx: &Ctx, a: AgentKind) -> Self {
-        let cfg = ctx.cfg.agent(a);
-        let mut list = adapters::adapter(a, &ctx.paths).models(cfg);
-        // Aliases such as `opus` get the version last seen in a transcript.
-        if let Ok(seen) = ctx.store.seen_models(a) {
-            adapters::resolve_aliases(&mut list, &seen);
-            adapters::sort_newest(&mut list);
-        }
-        let idx = match find_model(&list, &cfg.default_model, &cfg.default_effort) {
-            Some(i) => i,
-            None if !cfg.default_model.is_empty() => {
-                list.insert(0, ModelInfo::named(&cfg.default_model));
-                0
-            }
-            None => 0,
-        };
-        let mut p = ModelPick {
-            list,
-            idx,
-            effort: Choice { items: Vec::new(), idx: 0 },
-            fallback: cfg.efforts.clone(),
-            default_effort: cfg.default_effort.clone(),
-        };
-        p.fit_effort(&cfg.default_effort);
-        p
-    }
-
-    fn refresh(&mut self, ctx: &Ctx, agent: AgentKind) {
-        let model = self.model().to_string();
-        let effort = self.effort().to_string();
-        let mut fresh = Self::new(ctx, agent);
-        if let Some(index) = fresh.list.iter().position(|m| m.id == model) {
-            fresh.idx = index;
-            fresh.fit_effort(&effort);
-        }
-        *self = fresh;
-    }
-
-    pub fn cur(&self) -> Option<&ModelInfo> {
-        self.list.get(self.idx)
-    }
-
-    pub fn model(&self) -> &str {
-        self.cur().map_or("", |m| m.id.as_str())
-    }
-
-    fn launch_model(&self, agent: AgentKind) -> String {
-        match (agent, self.cur()) {
-            (AgentKind::Agy, Some(info)) => adapters::agy::catalog::pin(info, self.effort()),
-            _ => self.model().to_string(),
-        }
-    }
-
-    pub fn effort(&self) -> &str {
-        self.effort.cur()
-    }
-
-    fn step(&mut self, d: i32) {
-        if self.list.is_empty() {
-            return;
-        }
-        let n = self.list.len() as i32;
-        self.idx = (self.idx as i32 + d).rem_euclid(n) as usize;
-        let keep = self.effort().to_string();
-        self.fit_effort(&keep);
-    }
-
-    /// The efforts of the chosen model; keeps `want` when the model has it, else its default.
-    fn fit_effort(&mut self, want: &str) {
-        let m = self.list.get(self.idx);
-        let items = match m {
-            Some(m) if !m.efforts.is_empty() => m.efforts.clone(),
-            _ => self.fallback.clone(),
-        };
-        let idx = [Some(want), m.and_then(|m| m.default_effort.as_deref()), Some(self.default_effort.as_str())]
-            .into_iter()
-            .flatten()
-            .find_map(|e| items.iter().position(|i| i == e))
-            .unwrap_or(items.len() / 2);
-        self.effort = Choice { items, idx };
-    }
-}
-
 pub struct NewForm {
     pub agent: AgentKind,
-    pub pick: ModelPick,
     pub cwd: String,
     pub title: String,
     pub field: usize,
@@ -403,12 +308,11 @@ pub fn folder_state(home: &Path, raw: &str) -> FolderState {
 }
 
 impl NewForm {
-    pub const FIELDS: usize = 5;
+    pub const FIELDS: usize = 3;
     fn new(ctx: &Ctx, cwd: &str) -> Self {
         let agent = AgentKind::ALL.into_iter().find(|&a| ctx.cfg.agent_enabled(a)).unwrap_or(AgentKind::Claude);
         NewForm {
             agent,
-            pick: ModelPick::new(ctx, agent),
             cwd: cwd.to_string(),
             title: String::new(),
             field: 0,
@@ -416,10 +320,12 @@ impl NewForm {
             create: false,
         }
     }
-    fn set_agent(&mut self, ctx: &Ctx, a: AgentKind) {
-        self.agent = a;
-        self.pick = ModelPick::new(ctx, a);
-    }
+}
+
+pub struct RenameForm {
+    pub sid: String,
+    pub title: String,
+    pub error: Option<String>,
 }
 
 pub struct TransferForm {
@@ -748,6 +654,7 @@ pub enum Dialog {
     Progress(Box<ProgressForm>),
     Continue(ContinueForm),
     New(NewForm),
+    Rename(RenameForm),
     Transfer(Box<TransferForm>),
     Delete(DeleteForm),
     Pick(PickForm),
@@ -1058,11 +965,11 @@ pub struct App {
 
 impl App {
     pub fn refresh_agy_models(&mut self) {
-        let agy = AgentKind::Agy;
-        match &mut self.dialog {
-            Some(Dialog::New(form)) if form.agent == agy => form.pick.refresh(&self.ctx, agy),
-            Some(Dialog::Transfer(form)) if form.target == agy => form.recompute(&self.ctx),
-            _ => {}
+        self.ctx.cfg.apply_last_used(&self.ctx.store, &self.ctx.paths);
+        if let Some(Dialog::Transfer(form)) = &mut self.dialog
+            && form.target == AgentKind::Agy
+        {
+            form.recompute(&self.ctx);
         }
     }
 
@@ -1178,8 +1085,8 @@ impl App {
                 cli::finish_quiet(ctx, sid, launch::launch(ctx, &cli::resume_spec(sid, seg, None, None, None)))
             }
             Pending::ResumeSegment { sid, seg_id } => cli::resume_segment(ctx, sid, &current_segment(ctx, sid, seg_id)?, None, None, None),
-            Pending::New { agent, model, effort, cwd, title } => {
-                let (sid, spec) = cli::new_spec(ctx, *agent, Some(model.clone()), Some(effort.clone()), cwd.clone(), title.as_deref(), None)?;
+            Pending::New { agent, cwd, title } => {
+                let (sid, spec) = cli::new_spec(ctx, *agent, None, None, cwd.clone(), title.as_deref(), None)?;
                 cli::finish_quiet(ctx, &sid, launch::launch(ctx, &spec))
             }
             Pending::Launch(r) => cli::finish_quiet(ctx, &r.sid, transfer_run::launch_prepared(ctx, r, None)),
@@ -1227,6 +1134,7 @@ impl App {
             KeyCode::Enter => self.act_resume(),
             KeyCode::Char('t') => self.open_transfer(),
             KeyCode::Char('n') => self.dialog = Some(Dialog::New(NewForm::new(&self.ctx, &self.cwd))),
+            KeyCode::Char('e') => self.open_rename(),
             KeyCode::Char('/') => self.search = Some(Search::new()),
             KeyCode::Char('f') => {
                 self.filter = self.filter.next(&self.ctx.cfg);
@@ -1309,6 +1217,15 @@ impl App {
         let Some(last) = s.chain.last().copied() else { return self.error("session has no segments") };
         let (id, title) = (s.id.clone(), s.title.clone());
         self.dialog = Some(Dialog::Transfer(Box::new(TransferForm::new(&self.ctx, &id, &title, last))));
+    }
+
+    fn open_rename(&mut self) {
+        let Some(s) = self.selected() else { return };
+        self.dialog = Some(Dialog::Rename(RenameForm {
+            sid: s.id.clone(),
+            title: s.title.clone(),
+            error: None,
+        }));
     }
 
     fn open_delete(&mut self) {
@@ -1448,6 +1365,11 @@ impl App {
                 self.select_session(&id);
                 self.open_transfer();
             }
+            KeyCode::Char('e') => {
+                let id = d.session.id.clone();
+                self.select_session(&id);
+                self.open_rename();
+            }
             _ => {}
         }
     }
@@ -1544,6 +1466,7 @@ impl App {
             }
             Dialog::Continue(f) => continue_key(f, k),
             Dialog::New(f) => new_key(f, k, &self.ctx),
+            Dialog::Rename(f) => rename_key(f, k),
             Dialog::Transfer(f) => transfer_key(f, k, &self.ctx),
             Dialog::Delete(f) => delete_key(f, k),
             Dialog::Pick(f) => pick_key(f, k),
@@ -1601,6 +1524,22 @@ impl App {
                         f.error = Some(format!("{e:#}"));
                         self.dialog = Some(Dialog::New(f));
                     }
+                }
+            }
+            Dialog::Rename(mut f) => match self.ctx.store.rename_session(&f.sid, &f.title) {
+                Ok(clean) => {
+                    self.reload();
+                    self.select_session(&f.sid);
+                    if let Screen::Detail(d) = &mut self.screen
+                        && d.session.id == f.sid
+                    {
+                        d.session.title = clean.clone();
+                    }
+                    self.info(format!("renamed to {clean}"));
+                }
+                Err(e) => {
+                    f.error = Some(format!("{e:#}"));
+                    self.dialog = Some(Dialog::Rename(f));
                 }
             }
             Dialog::Transfer(f) => {
@@ -1913,8 +1852,6 @@ impl App {
         let title = f.title.trim();
         Ok(Pending::New {
             agent: f.agent,
-            model: f.pick.launch_model(f.agent),
-            effort: f.pick.effort().to_string(),
             cwd,
             title: (!title.is_empty()).then(|| title.to_string()),
         })
@@ -1987,22 +1924,35 @@ fn new_key(f: &mut NewForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
     };
     match f.field {
         0 if step != 0 => {
-            let a = cycle_agent(ctx, f.agent, step);
-            if a != f.agent {
-                f.set_agent(ctx, a);
-            }
+            f.agent = cycle_agent(ctx, f.agent, step);
         }
-        1 if step != 0 => f.pick.step(step),
-        2 if step != 0 => f.pick.effort.step(step),
-        3 => {
+        1 => {
             text_edit(&mut f.cwd, k);
         }
-        4 => {
+        2 => {
             text_edit(&mut f.title, k);
         }
         _ => {}
     }
     Outcome::Keep
+}
+
+fn rename_key(f: &mut RenameForm, k: KeyEvent) -> Outcome {
+    match k.code {
+        KeyCode::Esc => Outcome::Close,
+        KeyCode::Enter => Outcome::Done,
+        KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+            f.title.clear();
+            f.error = None;
+            Outcome::Keep
+        }
+        _ => {
+            if text_edit(&mut f.title, k) {
+                f.error = None;
+            }
+            Outcome::Keep
+        }
+    }
 }
 
 /// The message of a caught panic.

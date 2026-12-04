@@ -286,3 +286,4 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   - Code review hardening across `embed.rs` (loopback DNS/IP checks, redirect/chunk-trailer caps,
     wall-clock deadlines), `privacy.rs`, `capture.rs` (dry-run/apply sweep parity, symlink-safe
     episode cleanup, per-session `flock`), and `index.rs`. 220 tests, clippy 0.
+- 2026-12-04 Release v0.5.0 (version bump, GitHub release with Linux x86_64 binary).

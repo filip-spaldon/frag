@@ -206,6 +206,32 @@ pub fn run(protected_only: bool) -> Result<()> {
         let ok = ctx.paths.config_dir.join(rel).exists();
         println!("  {rel}: {}", if ok { "ok" } else { "MISSING" });
     }
+
+    println!("memory:");
+    if let Err(e) = crate::memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg) {
+        println!("  sync warning: {e:#}");
+    }
+    match crate::memory::index::stats(&ctx.store, &ctx.cfg) {
+        Ok(st) => {
+            println!(
+                "  curated {}  episodes {}  archived {}  superseded {}  pinned {}",
+                st.curated, st.episodes, st.archived, st.superseded, st.pinned
+            );
+            if ctx.cfg.memory.embeddings.to_embed_config().enabled() {
+                println!("  embedded: {} / {}", st.embedded, st.curated + st.episodes);
+            }
+            println!("  uncaptured sessions: {}", st.uncaptured_sessions);
+            if st.broken_links.is_empty() {
+                println!("  broken wikilinks: 0");
+            } else {
+                println!("  broken wikilinks: {} (showing up to 5)", st.broken_links.len());
+                for (from, target) in st.broken_links.iter().take(5) {
+                    println!("    {} -> {}", crate::cli::plain(from), crate::cli::plain(target));
+                }
+            }
+        }
+        Err(e) => println!("  stats error: {e:#}"),
+    }
     Ok(())
 }
 

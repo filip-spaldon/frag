@@ -467,6 +467,8 @@ impl Adapter for CodexAdapter {
             c.arg(p);
         }
         c.env("FRAG_SESSION_ID", &req.frag_session);
+        c.env("FRAG_AGENT", "codex");
+        c.env("FRAG_CWD", &req.cwd);
         // frag's own Codex home: the user's ~/.codex stays out of it.
         c.env("CODEX_HOME", &self.root);
         Ok(c)
@@ -810,7 +812,10 @@ mod tests {
     fn launch_variants() {
         let a = CodexAdapter::new("/r".into());
         let cfg = crate::config::Config::default();
-        let v = args(&a.launch_command(&req(None, false, Some("go")), &cfg.agents.codex).unwrap());
+        let cmd = a.launch_command(&req(None, false, Some("go")), &cfg.agents.codex).unwrap();
+        assert!(cmd.get_envs().any(|(k, v)| k == "FRAG_AGENT" && v == Some(std::ffi::OsStr::new("codex"))));
+        assert!(cmd.get_envs().any(|(k, v)| k == "FRAG_CWD" && v == Some(std::ffi::OsStr::new("/w"))));
+        let v = args(&cmd);
         assert_eq!(&v[..2], ["-C", "/w"]);
         assert_eq!(v.last().unwrap(), "go");
         assert!(v.windows(2).any(|w| w == ["-m", "m1"]));

@@ -78,6 +78,20 @@ impl Paths {
         self.config_dir.join("memory")
     }
 
+    #[allow(dead_code)] // Phase 1; wired via memory::index / Phase 2 CLI & MCP
+    pub fn memory_episodes_dir(&self) -> PathBuf {
+        self.data_dir.join("memory/episodes")
+    }
+
+    #[allow(dead_code)] // Phase 1; wired via memory::index / Phase 2 CLI & MCP
+    pub fn effective_episodes_dir(&self, cfg: &Config) -> PathBuf {
+        if cfg.memory.episodes_in_config {
+            self.memory_dir().join("auto/episodes")
+        } else {
+            self.memory_episodes_dir()
+        }
+    }
+
     pub fn skills_dir(&self) -> PathBuf {
         self.config_dir.join("skills")
     }
@@ -134,6 +148,8 @@ pub struct Config {
     pub subagents: BTreeMap<String, SkillCfg>,
     pub trash: TrashCfg,
     pub noise: NoiseCfg,
+    #[serde(default)]
+    pub memory: MemoryCfg,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -218,6 +234,45 @@ pub struct NoiseCfg {
     pub extra_patterns: Vec<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+#[allow(dead_code)] // Phase 1; CLI/MCP/capture wired in Phase 2
+pub struct MemoryCfg {
+    pub auto_capture: bool,
+    /// `auto` | `manual` | `off`
+    pub llm_extract: String,
+    pub min_turns: usize,
+    pub min_llm_turns: usize,
+    pub episodes_in_config: bool,
+    pub half_life_days: f64,
+    pub cold_threshold: f64,
+    pub hard_delete_after_days: u32,
+    pub redact_patterns: Vec<String>,
+    pub embeddings: EmbeddingsCfg,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+#[allow(dead_code)] // Phase 1; CLI/MCP/capture wired in Phase 2
+pub struct EmbeddingsCfg {
+    pub endpoint: String,
+    pub model: String,
+    pub timeout_ms: u64,
+    pub allow_remote: bool,
+}
+
+impl EmbeddingsCfg {
+    #[allow(dead_code)] // Phase 1; wired via memory::index
+    pub fn to_embed_config(&self) -> crate::memory::embed::EmbedConfig {
+        crate::memory::embed::EmbedConfig {
+            endpoint: self.endpoint.clone(),
+            model: self.model.clone(),
+            timeout_ms: self.timeout_ms,
+            allow_remote: self.allow_remote,
+        }
+    }
+}
+
 impl Default for TransferCfg {
     fn default() -> Self {
         TransferCfg {
@@ -288,6 +343,34 @@ impl Default for AgentCfg {
 impl Default for TrashCfg {
     fn default() -> Self {
         TrashCfg { purge_after_days: 30 }
+    }
+}
+
+impl Default for MemoryCfg {
+    fn default() -> Self {
+        MemoryCfg {
+            auto_capture: true,
+            llm_extract: "auto".into(),
+            min_turns: 2,
+            min_llm_turns: 4,
+            episodes_in_config: false,
+            half_life_days: 45.0,
+            cold_threshold: 0.20,
+            hard_delete_after_days: 180,
+            redact_patterns: Vec::new(),
+            embeddings: EmbeddingsCfg::default(),
+        }
+    }
+}
+
+impl Default for EmbeddingsCfg {
+    fn default() -> Self {
+        EmbeddingsCfg {
+            endpoint: String::new(),
+            model: String::new(),
+            timeout_ms: 2000,
+            allow_remote: false,
+        }
     }
 }
 
@@ -454,6 +537,42 @@ mod tests {
         assert_eq!(cfg.agents.codex.default_effort, "high");
         assert_eq!(cfg.agents.codex.chars_per_token, 3.5);
         assert_eq!(cfg.agents.claude.default_model, "opus");
+    }
+
+    #[test]
+    fn memory_cfg_defaults_and_effective_episodes_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        let def = Config::load(&paths).unwrap();
+        assert!(def.memory.auto_capture);
+        assert_eq!(def.memory.llm_extract, "auto");
+        assert_eq!(def.memory.min_turns, 2);
+        assert_eq!(def.memory.min_llm_turns, 4);
+        assert!(!def.memory.episodes_in_config);
+        assert_eq!(def.memory.half_life_days, 45.0);
+        assert_eq!(def.memory.cold_threshold, 0.20);
+        assert_eq!(def.memory.hard_delete_after_days, 180);
+        assert!(def.memory.redact_patterns.is_empty());
+        assert_eq!(def.memory.embeddings.timeout_ms, 2000);
+        assert!(!def.memory.embeddings.allow_remote);
+        assert!(!def.memory.embeddings.to_embed_config().enabled());
+        assert_eq!(paths.effective_episodes_dir(&def), paths.data_dir.join("memory/episodes"));
+
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.config_dir.join("config.toml"),
+            "[memory]\nepisodes_in_config = true\nmin_turns = 5\n[memory.embeddings]\nendpoint = \"http://127.0.0.1:11434/v1/embeddings\"\nmodel = \"bge-m3\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&paths).unwrap();
+        assert!(cfg.memory.episodes_in_config);
+        assert_eq!(cfg.memory.min_turns, 5);
+        assert_eq!(cfg.memory.half_life_days, 45.0);
+        assert_eq!(paths.effective_episodes_dir(&cfg), paths.memory_dir().join("auto/episodes"));
+        let ecfg = cfg.memory.embeddings.to_embed_config();
+        assert!(ecfg.enabled());
+        assert_eq!(ecfg.model, "bge-m3");
+        assert_eq!(ecfg.timeout_ms, 2000);
     }
 
 }

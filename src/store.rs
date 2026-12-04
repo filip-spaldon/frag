@@ -139,8 +139,94 @@ CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE OF text, marker, tool_output 
 END;
 "#;
 
+const MEMORY_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS memory_pages (
+  path             TEXT PRIMARY KEY,
+  id               TEXT NOT NULL,
+  tier             TEXT NOT NULL CHECK (tier IN ('curated','episode')),
+  title            TEXT NOT NULL,
+  description      TEXT NOT NULL DEFAULT '',
+  kind             TEXT NOT NULL DEFAULT 'fact',
+  scope            TEXT NOT NULL DEFAULT 'global',
+  agent            TEXT NOT NULL DEFAULT 'any',
+  status           TEXT NOT NULL DEFAULT 'active',
+  pinned           INTEGER NOT NULL DEFAULT 1,
+  is_index         INTEGER NOT NULL DEFAULT 0,
+  salience         REAL NOT NULL DEFAULT 1.0,
+  access_count     INTEGER NOT NULL DEFAULT 0,
+  last_accessed_at INTEGER,
+  created_at       INTEGER NOT NULL,
+  modified_at      INTEGER NOT NULL,
+  expires_at       INTEGER,
+  mtime            INTEGER NOT NULL,
+  size             INTEGER NOT NULL,
+  content_hash     TEXT NOT NULL,
+  origin_session   TEXT,
+  tags_text        TEXT NOT NULL DEFAULT '',
+  body             TEXT NOT NULL,
+  folded_text      TEXT NOT NULL,
+  embedding        BLOB,
+  embedding_model  TEXT
+);
+CREATE INDEX IF NOT EXISTS memory_pages_id ON memory_pages(id);
+CREATE INDEX IF NOT EXISTS memory_pages_scope ON memory_pages(scope, status);
+CREATE TABLE IF NOT EXISTS memory_tags (
+  page_path TEXT NOT NULL REFERENCES memory_pages(path) ON DELETE CASCADE,
+  tag       TEXT NOT NULL,
+  PRIMARY KEY (page_path, tag)
+);
+CREATE INDEX IF NOT EXISTS memory_tags_tag ON memory_tags(tag);
+CREATE TABLE IF NOT EXISTS memory_projects (
+  page_path   TEXT NOT NULL REFERENCES memory_pages(path) ON DELETE CASCADE,
+  project_key TEXT NOT NULL,
+  PRIMARY KEY (page_path, project_key)
+);
+CREATE INDEX IF NOT EXISTS memory_projects_key ON memory_projects(project_key);
+CREATE TABLE IF NOT EXISTS memory_links (
+  from_path TEXT NOT NULL REFERENCES memory_pages(path) ON DELETE CASCADE,
+  to_target TEXT NOT NULL,
+  to_path   TEXT,
+  PRIMARY KEY (from_path, to_target)
+);
+CREATE INDEX IF NOT EXISTS memory_links_to ON memory_links(to_path);
+CREATE TABLE IF NOT EXISTS memory_access_log (
+  id        INTEGER PRIMARY KEY,
+  page_path TEXT NOT NULL REFERENCES memory_pages(path) ON DELETE CASCADE,
+  ts        INTEGER NOT NULL,
+  signal    TEXT NOT NULL CHECK (signal IN ('query_hit','read','helpful','not_helpful','link_hop'))
+);
+CREATE INDEX IF NOT EXISTS memory_access_log_page_ts ON memory_access_log(page_path, ts);
+CREATE TABLE IF NOT EXISTS memory_capture (
+  session_id   TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  last_item_id INTEGER NOT NULL DEFAULT 0,
+  last_turns   INTEGER NOT NULL DEFAULT 0,
+  captured_at  INTEGER NOT NULL,
+  method       TEXT NOT NULL CHECK (method IN ('zero_llm','llm')),
+  episode_path TEXT
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+  title, description, tags_text, folded_text,
+  content='memory_pages', content_rowid='rowid',
+  tokenize='porter unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS memory_ai AFTER INSERT ON memory_pages BEGIN
+  INSERT INTO memory_fts(rowid, title, description, tags_text, folded_text)
+  VALUES (new.rowid, new.title, new.description, new.tags_text, new.folded_text);
+END;
+CREATE TRIGGER IF NOT EXISTS memory_ad AFTER DELETE ON memory_pages BEGIN
+  INSERT INTO memory_fts(memory_fts, rowid, title, description, tags_text, folded_text)
+  VALUES ('delete', old.rowid, old.title, old.description, old.tags_text, old.folded_text);
+END;
+CREATE TRIGGER IF NOT EXISTS memory_au AFTER UPDATE OF title, description, tags_text, folded_text ON memory_pages BEGIN
+  INSERT INTO memory_fts(memory_fts, rowid, title, description, tags_text, folded_text)
+  VALUES ('delete', old.rowid, old.title, old.description, old.tags_text, old.folded_text);
+  INSERT INTO memory_fts(rowid, title, description, tags_text, folded_text)
+  VALUES (new.rowid, new.title, new.description, new.tags_text, new.folded_text);
+END;
+"#;
+
 /// `PRAGMA user_version` of the current schema. 0 = a store created before versioning (v1).
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// v1 -> v2: session visibility (`hidden`, `keep`), segment `source`, and the fixed user/injected
 /// classification. Items of segments whose transcript still exists are dropped, so the next
@@ -230,6 +316,10 @@ fn upgrade(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
         // Read Claude folder changes already present in cached transcripts. Keep the
         // indexed items and each transfer's import offset.
         tx.execute("DELETE FROM ingest_state WHERE agent='claude'", [])?;
+    }
+    if now < 6 {
+        // v6: purely additive memory index, links, access log, capture state, and FTS5.
+        tx.execute_batch(MEMORY_SCHEMA)?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -450,8 +540,8 @@ impl Store {
         Self::init(conn, Some(path))
     }
 
-    pub(crate) fn immediate_tx(&self) -> Result<rusqlite::Transaction<'_>> {
-        Ok(rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?)
+    pub fn immediate_tx(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?)
     }
 
     /// The database file; `None` for an in-memory store.
@@ -475,11 +565,17 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        conn.execute_batch(SCHEMA)?;
         if !existed {
+            conn.execute_batch(SCHEMA)?;
+            conn.execute_batch(MEMORY_SCHEMA)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else if version < SCHEMA_VERSION {
-            upgrade(&conn, path, version)?;
+        } else {
+            conn.execute_batch(SCHEMA)?;
+            if version < SCHEMA_VERSION {
+                upgrade(&conn, path, version)?;
+            } else {
+                conn.execute_batch(MEMORY_SCHEMA)?;
+            }
         }
         Ok(Store { conn, path: path.map(Path::to_path_buf) })
     }
@@ -1715,5 +1811,100 @@ mod tests {
             .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak"))
             .count();
         assert_eq!(baks, 1);
+    }
+
+    #[test]
+    fn migrates_a_v5_store_to_v6_preserving_sessions_and_creating_memory_tables() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("frag.db");
+        let (sid, seg);
+        {
+            let st = Store::open(&db).unwrap();
+            let meta = SegmentMeta { title: Some("v5 session".into()), ..Default::default() };
+            seg = st
+                .upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "s5", transcript_path: "/s5", cwd: "/w", meta: &meta })
+                .unwrap();
+            st.insert_items(
+                &seg,
+                &[
+                    at("1", ItemKind::User, "hello v5 world", true, 1000),
+                    at("2", ItemKind::Assistant, "v5 reply", false, 1010),
+                ],
+            )
+            .unwrap();
+            st.refresh_segment_stats(&seg).unwrap();
+            sid = st.ensure_session_for_segment(&seg).unwrap();
+            // Simulate a v5 database without memory_* tables.
+            st.conn
+                .execute_batch(
+                    "DROP TRIGGER IF EXISTS memory_ai;
+                     DROP TRIGGER IF EXISTS memory_ad;
+                     DROP TRIGGER IF EXISTS memory_au;
+                     DROP TABLE IF EXISTS memory_fts;
+                     DROP TABLE IF EXISTS memory_capture;
+                     DROP TABLE IF EXISTS memory_access_log;
+                     DROP TABLE IF EXISTS memory_links;
+                     DROP TABLE IF EXISTS memory_projects;
+                     DROP TABLE IF EXISTS memory_tags;
+                     DROP TABLE IF EXISTS memory_pages;
+                     PRAGMA user_version = 5;",
+                )
+                .unwrap();
+        }
+        let st = Store::open(&db).unwrap();
+        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        assert_eq!(st.session(&sid).unwrap().title, "v5 session");
+        assert_eq!(st.segment(&seg).unwrap().unwrap().turns, 1);
+        assert_eq!(st.session_items(&sid, false).unwrap().len(), 2);
+
+        for table in [
+            "memory_pages",
+            "memory_tags",
+            "memory_projects",
+            "memory_links",
+            "memory_access_log",
+            "memory_capture",
+            "memory_fts",
+        ] {
+            let exists: bool = st
+                .conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get(0))
+                .unwrap();
+            assert!(exists, "missing table {table} after v5 -> v6 migration");
+        }
+        // Verify FTS5 insert/update/delete triggers work cleanly.
+        st.conn
+            .execute(
+                "INSERT INTO memory_pages (path, id, tier, title, created_at, modified_at, mtime, size, content_hash, body, folded_text)
+                 VALUES ('notes/test.md', 'm_1', 'curated', 'Test', 1, 1, 1, 10, 'h1', 'body', 'test body walrus')",
+                [],
+            )
+            .unwrap();
+        let fts_hits: i64 = st
+            .conn
+            .query_row("SELECT COUNT(*) FROM memory_fts WHERE memory_fts MATCH 'walrus'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_hits, 1);
+        st.conn
+            .execute("UPDATE memory_pages SET folded_text = 'test body dolphin' WHERE path = 'notes/test.md'", [])
+            .unwrap();
+        let old_hits: i64 = st
+            .conn
+            .query_row("SELECT COUNT(*) FROM memory_fts WHERE memory_fts MATCH 'walrus'", [], |r| r.get(0))
+            .unwrap();
+        let new_hits: i64 = st
+            .conn
+            .query_row("SELECT COUNT(*) FROM memory_fts WHERE memory_fts MATCH 'dolphin'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old_hits, 0);
+        assert_eq!(new_hits, 1);
+        let bak_exists = std::fs::read_dir(d.path())
+            .unwrap()
+            .any(|e| {
+                let n = e.unwrap().file_name().to_string_lossy().into_owned();
+                n.starts_with("frag.db.v5-") && n.ends_with(".bak")
+            });
+        assert!(bak_exists, "expected v5 backup before migration");
     }
 }

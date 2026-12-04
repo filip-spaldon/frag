@@ -94,7 +94,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | Path | Content | Git |
 |---|---|---|
 | `~/.config/frag/` | `config.toml`, `AGENTS.md`, `overlays/{claude,codex}.md`, `skills/<name>/SKILL.md`, `agents/claude/*.md`, `memory/` | yes, private remote |
-| `~/.local/share/frag/` | `frag.db`, `generated/`, `transfers/`, `trash/` | never |
+| `~/.local/share/frag/` | `frag.db`, `generated/`, `transfers/`, `trash/`, `memory/episodes/` | never |
 | `~/.local/state/frag/` | `frag.log` | never |
 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600.
@@ -415,6 +415,9 @@ the pages of the session the server was launched for. Search snippets are at mos
 never come from stored reasoning; unlike local search, they include tool calls and outputs. Turn ranges, turns and offsets
 are checked before any arithmetic, so extreme values are errors. `history_sessions` and `history_search` skip hidden sessions (§13, Hidden
 sessions) unless the search names a session.
+The `memory_*` tools auto-scope from `FRAG_CWD` and `FRAG_AGENT` when `scope` is `"auto"` or
+omitted, scrub secrets before writing or indexing, and enforce the same `max_tokens` output cap
+(see §16.3).
 
 | Tool | Arguments | Returns |
 |---|---|---|
@@ -423,19 +426,27 @@ sessions) unless the search names a session.
 | `history_show` | `turns` (`"58"` or `"120-140"`), `session?`, `include_tools=true`, `max_tokens` | turn items, tool outputs truncated to fit |
 | `history_tool_output` | `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
 | `history_transfer` | `page=0` | seeded-mode transfer pages, `done` flag |
+| `memory_query` | `query`, `scope="auto"`, `kind?`, `limit=8`, `include_stale=false`, `include_archive=false`, `max_tokens` | compact ranked hits (`id`, `path`, `kind`, `scope`, `score`, `snippet`) |
+| `memory_read` | `id`, `max_tokens` | full note body, metadata, tags, outgoing links and backlinks |
+| `memory_write` | `title`, `body`, `kind="fact"`, `scope="project"`, `description?`, `tags?`, `agent?`, `pinned=true`, `supersedes?` | created/updated curated note path and id (secrets redacted) |
+| `memory_feedback` | `id`, `signal` (`helpful\|not_helpful\|pin\|unpin\|archive\|restore`) | updated retention/status confirmation |
 
 ## 12. Ingest and sync
 
 - **Startup rescan**: compare inode, size and mtime with `ingest_state`; parse only new bytes.
 - **Live**: an inotify watcher on both roots runs whenever frag runs, including while a launched
   agent holds the terminal (frag waits as its parent process).
-- **On agent exit**: a final ingest of that transcript, then a UI refresh.
+- **On agent exit**: a final ingest of that transcript, deterministic zero-LLM memory episode
+  capture (plus detached background LLM extraction when `memory.llm_extract = "auto"` and
+  `turns >= min_llm_turns`; §16.3), then a UI refresh.
 - **tmux window title**: during an interactive launch inside tmux (`$TMUX` + `$TMUX_PANE`), frag
   renames that pane's window to `frag: <title>` (sanitized, truncated to 24 chars of title, or
   `frag` while untitled), updates it on the 5 s poll if the title changes, and restores
   `automatic-rename on` (or the previous manual name) when the agent exits.
 - **Optional `frag watch`**: a long-running watcher (e.g. a user systemd unit) that also indexes
-  sessions started directly. Not required.
+  sessions started directly, syncs the memory index on changes, and runs zero-LLM episode
+  capture (plus background LLM extraction if configured) after 5 minutes of session idle. Not
+  required.
 - **Idempotent**: `UNIQUE(segment_id, source_ref)`, where `source_ref` is the Claude `uuid`, or
   the Codex line number plus payload id.
 - No hooks (N1).
@@ -460,6 +471,10 @@ The displayed folder, folder filters and new transfers use the most recently act
 with a known folder, falling back to the original session folder.
 Store upgrade v5 invalidates Claude ingest offsets so existing folder changes are picked up
 on the next scan. Indexed items and native transfer prefix offsets are preserved.
+Store upgrade v6 adds the derived memory index tables (`memory_pages`, `memory_tags`,
+`memory_projects`, `memory_links`, `memory_access_log`, `memory_capture`, and `memory_fts` with
+`porter unicode61` tokenization and diacritic folding; §16.3). All `memory_*` tables are additive
+and rebuildable from the Markdown memory files via `frag memory reindex`.
 `summaries.upto_item` holds a fingerprint (FNV-1a) of the summarized dialog,
 so turns that later fall into that part never reuse a summary; `segments.covers` (JSON
 `{segment id: last ord}`) is what a frag transfer gave the segment.
@@ -727,6 +742,8 @@ frag archive <session> | frag reopen <session>
 frag rm <session> [--native]           # to trash; --native also moves native files (interactive confirmation)
 frag attach <segment> <session>
 frag index [--full]                    # rescan native transcripts
+frag memory {search|ls|show|capture|consolidate|sweep|reindex|stats}
+                                       # shared memory search, capture, decay & index maintenance
 frag mcp                               # MCP server (stdio), spawned by launched agents
 frag render                            # regenerate generated/
 frag doctor [--protected]              # versions, unknown records, arg sizes, protected-path checksums
@@ -751,11 +768,18 @@ frag doctor [--protected]              # versions, unknown records, arg sizes, p
 
 Tabs: Instructions (`AGENTS.md`, `overlays/claude.md`, `overlays/codex.md`), Skills, Subagents,
 Plugins (what each plugin brings; parts the other agent cannot use are marked unsupported),
-Memory (every note, `MEMORY.md` first), MCP and Config (`config.toml`, `mcp.toml`). `enter`
-opens the file in `$VISUAL` / `$EDITOR` (default `vi`); afterwards frag reloads the config and
-renders again. `1` / `2` give or take a skill, subagent or shared MCP server from Claude / Codex
-(`[skills.<n>]`, `[subagents.<n>]` in `config.toml`, `[servers.<n>]` in `mcp.toml`; `agents`
-missing = every agent, an empty list = none). Scope edits keep the files' comments.
+Memory (indexed curated notes and episodes, `MEMORY.md` first), MCP and Config (`config.toml`,
+`mcp.toml`). `enter` opens the file in `$VISUAL` / `$EDITOR` (default `vi`); afterwards frag
+reloads the config and renders again. `1` / `2` give or take a skill, subagent or shared MCP
+server from Claude / Codex (`[skills.<n>]`, `[subagents.<n>]` in `config.toml`, `[servers.<n>]`
+in `mcp.toml`; `agents` missing = every agent, an empty list = none). Scope edits keep the
+files' comments.
+
+On the **Memory** tab, `f` cycles the view filter (`curated` -> `all` -> `stale`), `p` toggles
+`pinned` on the selected note, `P` promotes a local episode into git-tracked curated memory, and
+`x` archives or restores the selected note. Selecting a note renders a read-only preview with its
+metadata (`kind`, `scope`, `agent`, `status`, `pinned`/retention, `tags`, outgoing `[[wikilinks]]`
+and backlinks) and scrubbed body without recording an access in `memory_access_log`.
 
 - **Subagents** are `agents/*.md` and `agents/claude/*.md`. Claude gets them in its plugin;
   Codex has no subagent files, so its instructions list them like skills (name, description,
@@ -786,12 +810,61 @@ rewrites stays current), plugins (Claude's plugin store copied into frag's Claud
 with its paths pointed at the copy and the same plugins enabled; Codex's plugins) and sessions (copied
 copy-on-write into frag's homes; the index points at the copies). Nothing copied means empty
 homes. It only copies: the originals stay as they are, and existing shared files are kept.
+Interactive setup also asks whether to enable automatic session memory capture and LLM
+extraction (`[memory] auto_capture`, `llm_extract`), runs a silent 300 ms loopback probe against
+local Ollama (`127.0.0.1:11434`) and LM Studio (`127.0.0.1:1234`) servers to offer optional
+`[memory.embeddings]` configuration when an embedding model is found, and performs an initial
+`memory::index::sync` when embeddings are enabled.
 Afterwards each agent needs one login in its frag home: `frag login` lists the agents frag runs
 with their login state and starts the chosen agent's own interactive login (`frag login claude`
 goes straight there). `frag claude` / `frag codex` start a new frag session in the current folder;
 with arguments they run the agent itself in frag's home (`frag claude plugin install x`,
 `frag codex login status`). `frag setup --agents claude,codex
 --copy all --yes` runs it without questions.
+
+### 16.3 Memory system
+
+frag shares a structured, searchable memory layer across all agents without relying on native
+agent hooks (N1):
+
+- **Two-tier storage**:
+  - *Curated wiki* (`~/.config/frag/memory/**/*.md`, git-tracked): durable facts, decisions,
+    gotchas, procedures, rules, and `MEMORY.md` index; default `pinned: true`.
+  - *Local episodes* (`~/.local/share/frag/memory/episodes/`, mode `0700`, outside git):
+    auto-captured session episodes; default `pinned: false`. Setting `episodes_in_config = true`
+    stores them under `~/.config/frag/memory/auto/episodes` instead.
+- **YAML frontmatter & links**: optional leading YAML frontmatter supports `id`, `name`,
+  `description`, `kind` (`fact|decision|gotcha|procedure|rule|episode`), `scope`
+  (`global|project|project:<slug>`), `projects`, `tags`, `agent` (`any|claude|codex|agy`),
+  `pinned`, `status` (`active|archived|superseded`), `supersedes`, `origin_session`, `created`,
+  `modified`, and `expires_at`. Existing Markdown notes without frontmatter or with extra YAML
+  keys / nested `metadata:` blocks stay backward-compatible and lossless on updates. Both
+  `[[wikilinks]]` and Markdown links are extracted into `memory_links`.
+- **Derived SQLite index (Schema v6)**: `memory_pages`, `memory_tags`, `memory_projects`,
+  `memory_links`, `memory_access_log`, `memory_capture`, and `memory_fts` (`porter unicode61`
+  with ASCII/diacritic folding so Slovak/unaccented queries match accented notes and vice versa).
+  Always derived from disk and rebuildable via `frag memory reindex`.
+- **Hybrid scoring & decay**: `memory::index::query` combines FTS5 BM25 with optional cosine
+  similarity from a local OpenAI-compatible `/v1/embeddings` client (`src/memory/embed.rs` over
+  `std::net::TcpStream`, loopback-only unless `[memory.embeddings] allow_remote = true`, silent
+  fallback to FTS5 when disabled or unreachable), project/agent scope weights, 1-hop
+  `[[wikilinks]]` expansion, and salience/exponential time decay (`half_life_days = 45` for
+  episodes, `2x` for curated notes; `cold_threshold = 0.20`). Archived local episodes older
+  than `hard_delete_after_days = 180` are eligible for hard deletion during `frag memory sweep
+  --apply`; `pinned`, `rule`, and `procedure` notes are exempt from decay and archiving, and
+  curated git-tracked files are never hard-deleted.
+- **Privacy scrubber (`src/memory/privacy.rs`)**: redacts provider keys (`sk-ant-`, `sk-`, `gh*`,
+  `github_pat_`, `AIza`, `xox*`, `AKIA`), `Bearer`/`Basic` authorization headers, PEM private
+  keys, credentialed URLs, env/config secrets, and custom `[memory] redact_patterns` before
+  indexing, writing via `memory_write`, or capturing episodes.
+- **Hookless automatic capture & maintenance**: deterministic zero-LLM episode capture runs on
+  interactive agent exit and after 5 minutes of session idle in `frag watch`. When
+  `memory.llm_extract = "auto"` (configurable to `"manual"` or `"off"`) and a session reaches
+  `min_llm_turns` (default 4), frag spawns a detached background `frag memory capture --session
+  <id> --llm --quiet` worker guarded by a per-session `flock` and executed via hardened
+  `summary::run_prompt`. `frag memory consolidate` deduplicates or LLM-promotes active episodes
+  into curated notes, and `frag memory sweep` evaluates decay/expiry in dry-run mode by default
+  (`--apply` executes archiving and local episode deletion).
 
 ## 17. Initial content (seed)
 
@@ -820,8 +893,12 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 ## 18. Safety and privacy
 
 - `frag.db` holds full transcripts, secrets included: mode 0600, never in git, never sent anywhere.
-- The only network use is the agent CLIs themselves and the optional `transfer.summary_command`,
-  which sends the overflow dialog to the chosen model provider.
+- The only network use is the agent CLIs themselves, the optional `transfer.summary_command`,
+  which sends the overflow dialog to the chosen model provider, and the optional
+  `[memory.embeddings]` client (loopback-only by default unless `allow_remote = true`).
+- `src/memory/privacy.rs` scrubs secrets (API keys, auth headers, PEM keys, credentialed URLs,
+  env secrets, and `[memory] redact_patterns`) before memory notes are written, captured, or
+  indexed (§16.3).
 - `frag rm` moves the frag session to trash (frag records only by default).
 - Native deletion (`frag rm --native`, or the option in the TUI delete dialog) happens only after
   an explicit interactive confirmation that lists every native file (D5). There is no `--yes`
@@ -880,6 +957,20 @@ agents = ["codex"]
 
 [trash]
 purge_after_days = 30
+
+[memory]
+auto_capture = true
+llm_extract = "auto"          # auto | manual | off
+min_turns = 2
+min_llm_turns = 4
+half_life_days = 45.0
+cold_threshold = 0.20
+hard_delete_after_days = 180
+
+# Optional local semantic embeddings (Ollama / LM Studio)
+# [memory.embeddings]
+# endpoint = "http://127.0.0.1:11434/v1/embeddings"
+# model = "bge-m3"
 ```
 
 ## 20. Reference material to reuse

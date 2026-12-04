@@ -184,7 +184,7 @@ pub enum Pending {
     /// Writes a prepared transfer into the target agent and opens it.
     Launch(Box<Ready>),
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
-    Edit { path: PathBuf, tab: Tab, sel: usize },
+    Edit { path: PathBuf, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter },
 }
 
 // ---------- settings ----------
@@ -196,17 +196,26 @@ pub struct SettingsForm {
     pub entries: Vec<settings::Entry>,
     /// A native MCP server waiting for a second `y` to be copied.
     pub copy: Option<usize>,
+    pub memory_filter: settings::MemoryFilter,
 }
 
 impl SettingsForm {
     pub fn new(ctx: &Ctx, cwd: &str, tab: Tab, sel: usize) -> Self {
-        let mut f = SettingsForm { tab, sel, entries: Vec::new(), copy: None };
+        Self::with_filter(ctx, cwd, tab, sel, settings::MemoryFilter::default())
+    }
+
+    pub fn with_filter(ctx: &Ctx, cwd: &str, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter) -> Self {
+        let mut f = SettingsForm { tab, sel, entries: Vec::new(), copy: None, memory_filter };
         f.reload(ctx, cwd);
         f
     }
 
     fn reload(&mut self, ctx: &Ctx, cwd: &str) {
-        self.entries = settings::entries(&ctx.paths, &ctx.cfg, self.tab, Path::new(cwd));
+        self.entries = if self.tab == Tab::Memory {
+            settings::memory_entries(&ctx.store, &ctx.paths, &ctx.cfg, self.memory_filter)
+        } else {
+            settings::entries(&ctx.paths, &ctx.cfg, self.tab, Path::new(cwd))
+        };
         self.sel = self.sel.min(self.entries.len().saturating_sub(1));
         self.copy = None;
     }
@@ -1143,8 +1152,8 @@ impl App {
 
     /// Runs a launch in the real terminal (the caller has suspended the TUI), then refreshes.
     pub fn execute(&mut self, p: Pending) {
-        if let Pending::Edit { path, tab, sel } = p {
-            return self.edit(&path, tab, sel);
+        if let Pending::Edit { path, tab, sel, memory_filter } = p {
+            return self.edit(&path, tab, sel, memory_filter);
         }
         let res = self.run_pending(&p);
         match res {
@@ -1685,6 +1694,10 @@ impl App {
     }
 
     fn settings_key(&mut self, mut f: SettingsForm, k: KeyEvent) {
+        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            self.dialog = Some(Dialog::Settings(f));
+            return;
+        }
         let n = f.entries.len();
         let tab_at = |d: isize| {
             let i = Tab::ALL.iter().position(|t| *t == f.tab).unwrap_or(0) as isize;
@@ -1712,12 +1725,69 @@ impl App {
             }
             KeyCode::Enter | KeyCode::Char('e') => match f.entries.get(f.sel) {
                 Some(e) if e.path.is_some() => {
-                    self.pending = Some(Pending::Edit { path: e.path.clone().unwrap(), tab: f.tab, sel: f.sel });
+                    self.pending = Some(Pending::Edit {
+                        path: e.path.clone().unwrap(),
+                        tab: f.tab,
+                        sel: f.sel,
+                        memory_filter: f.memory_filter,
+                    });
                     return;
                 }
                 Some(_) => self.error("an agent's own server: frag does not change it; y copies it for every agent"),
                 None => {}
             },
+            KeyCode::Char('f') if f.tab == Tab::Memory => {
+                f.memory_filter = f.memory_filter.next();
+                f.sel = 0;
+                f.reload(&self.ctx, &self.cwd);
+                self.info(format!("memory filter: {}", f.memory_filter.label()));
+            }
+            KeyCode::Char('p') if f.tab == Tab::Memory => {
+                if let Some(settings::Kind::Memory { rel_path, pinned, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) {
+                    let sig = if pinned { "unpin" } else { "pin" };
+                    match crate::memory::index::apply_feedback(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path, sig) {
+                        Ok(msg) => {
+                            f.reload(&self.ctx, &self.cwd);
+                            if let Some(pos) = f.entries.iter().position(|e| {
+                                matches!(&e.kind, settings::Kind::Memory { rel_path: rp, .. } if rp == &rel_path)
+                            }) {
+                                f.sel = pos;
+                            }
+                            self.info(msg);
+                        }
+                        Err(err) => self.error(format!("{err:#}")),
+                    }
+                }
+            }
+            KeyCode::Char('P') if f.tab == Tab::Memory => {
+                match f.entries.get(f.sel).map(|e| e.kind.clone()) {
+                    Some(settings::Kind::Memory { rel_path, is_episode: true, .. }) => {
+                        match crate::memory::index::promote_episode(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path) {
+                            Ok(res) => {
+                                f.reload(&self.ctx, &self.cwd);
+                                self.info(format!("promoted to {}", res.rel_path));
+                            }
+                            Err(err) => self.error(format!("{err:#}")),
+                        }
+                    }
+                    Some(settings::Kind::Memory { is_episode: false, .. }) => {
+                        self.info("already in curated memory");
+                    }
+                    _ => {}
+                }
+            }
+            KeyCode::Char('x') if f.tab == Tab::Memory => {
+                if let Some(settings::Kind::Memory { rel_path, archived, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) {
+                    let sig = if archived { "restore" } else { "archive" };
+                    match crate::memory::index::apply_feedback(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path, sig) {
+                        Ok(msg) => {
+                            f.reload(&self.ctx, &self.cwd);
+                            self.info(msg);
+                        }
+                        Err(err) => self.error(format!("{err:#}")),
+                    }
+                }
+            }
             KeyCode::Char(c @ ('1' | '2' | '3')) => {
                 let i = (c as u8 - b'1') as usize;
                 let agent = AgentKind::ALL[i];
@@ -1760,7 +1830,7 @@ impl App {
     }
 
     /// Runs the editor on a shared-layer file (a missing MCP file starts from its template).
-    fn edit(&mut self, path: &Path, tab: Tab, sel: usize) {
+    fn edit(&mut self, path: &Path, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter) {
         let res = (|| -> Result<bool> {
             settings::ensure_file(&self.ctx.paths, path)?;
             let ed = std::env::var("VISUAL")
@@ -1778,7 +1848,7 @@ impl App {
             Ok(false) => self.error("the editor exited with an error"),
             Err(e) => self.error(format!("{e:#}")),
         }
-        self.dialog = Some(Dialog::Settings(SettingsForm::new(&self.ctx, &self.cwd, tab, sel)));
+        self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(&self.ctx, &self.cwd, tab, sel, memory_filter)));
     }
 
     fn progress_key(&mut self, mut f: Box<ProgressForm>, k: KeyEvent) {

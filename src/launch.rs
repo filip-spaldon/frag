@@ -276,7 +276,93 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
             .execute("UPDATE launches SET native_id=?2 WHERE id=?1", params![launch_row, n.0])?;
         out.native_id = Some(n.0);
     }
+    if !spec.print && ctx.cfg.memory.auto_capture && out.segment_id.is_some() {
+        maybe_capture_after_launch(ctx, &spec.session_id);
+    }
     Ok(out)
+}
+
+fn maybe_capture_after_launch(ctx: &Ctx, session_id: &str) {
+    if let Err(e) = crate::memory::capture::capture_session_zero_llm(&ctx.store, &ctx.paths, &ctx.cfg, session_id) {
+        eprintln!("frag: memory capture warning: {e:#}");
+    }
+    match should_spawn_llm_capture(ctx, session_id) {
+        Ok(true) => spawn_llm_capture_bg(session_id),
+        Ok(false) => {}
+        Err(e) => eprintln!("frag: memory capture warning: {e:#}"),
+    }
+}
+
+fn should_spawn_llm_capture(ctx: &Ctx, session_id: &str) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    if !ctx.cfg.memory.llm_extract.eq_ignore_ascii_case("auto") {
+        return Ok(false);
+    }
+    let session = ctx.store.session(session_id)?;
+    if session.status == "trashed" || session.hidden.is_some() {
+        return Ok(false);
+    }
+    if session.turns < ctx.cfg.memory.min_llm_turns as i64 {
+        return Ok(false);
+    }
+    let max_item_id: i64 = ctx.store.conn.query_row(
+        "SELECT COALESCE(MAX(i.id), 0)
+         FROM items i
+         JOIN segments g ON g.id = i.segment_id
+         WHERE g.session_id = ?1",
+        [session_id],
+        |r| r.get(0),
+    )?;
+    if max_item_id <= 0 {
+        return Ok(false);
+    }
+    let prev: Option<(String, i64)> = ctx
+        .store
+        .conn
+        .query_row(
+            "SELECT method, last_item_id FROM memory_capture WHERE session_id = ?1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match prev {
+        None => true,
+        Some((method, last_item_id)) => method != "llm" || last_item_id < max_item_id,
+    })
+}
+
+fn build_llm_capture_command(exe: &Path, session_id: &str) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(exe);
+    // Inherit XDG_* env vars from this process; detach process group so terminal signals do not kill it.
+    cmd.args(["memory", "capture", "--session", session_id, "--llm", "--quiet"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    cmd
+}
+
+fn spawn_and_reap(mut cmd: std::process::Command) -> Result<()> {
+    let mut child = cmd.spawn().context("spawning background memory capture")?;
+    // Reap in a detached thread so long-running TUI never leaks zombie children.
+    let _ = std::thread::Builder::new().name("frag-llm-reap".into()).spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn spawn_llm_capture_bg(session_id: &str) {
+    #[cfg(not(test))]
+    {
+        if let Err(e) = frag_exe().and_then(|exe| spawn_and_reap(build_llm_capture_command(&exe, session_id))) {
+            eprintln!("frag: memory capture warning: {e:#}");
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = session_id;
+    }
 }
 
 
@@ -545,5 +631,85 @@ mod tests {
         assert!(out.starts_with("frag: "));
         assert!(out.ends_with('…'));
         assert!(out.chars().count() <= "frag: ".len() + MAX_TMUX_TITLE);
+    }
+
+    #[test]
+    fn auto_capture_hooks_and_llm_spawn_gate() {
+        use crate::model::{ItemKind, ParsedItem, SegmentMeta};
+        use crate::store::SegmentUpsert;
+
+        let d = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.memory.min_turns = 2;
+        cfg.memory.min_llm_turns = 3;
+        cfg.memory.llm_extract = "manual".into();
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let meta = SegmentMeta::default();
+        let seg = store
+            .upsert_segment(&SegmentUpsert {
+                agent: AgentKind::Claude,
+                native_id: "cap1",
+                transcript_path: "/cap1",
+                cwd: &d.path().join("Projects/demo").to_string_lossy(),
+                meta: &meta,
+            })
+            .unwrap();
+        let items = vec![
+            ParsedItem { source_ref: "u1".into(), kind: ItemKind::User, text: Some("first question".into()), tool: None, ts: Some(100), starts_turn: true },
+            ParsedItem { source_ref: "a1".into(), kind: ItemKind::Assistant, text: Some("first answer".into()), tool: None, ts: Some(110), starts_turn: false },
+            ParsedItem { source_ref: "u2".into(), kind: ItemKind::User, text: Some("second question".into()), tool: None, ts: Some(200), starts_turn: true },
+            ParsedItem { source_ref: "a2".into(), kind: ItemKind::Assistant, text: Some("second answer".into()), tool: None, ts: Some(210), starts_turn: false },
+            ParsedItem { source_ref: "u3".into(), kind: ItemKind::User, text: Some("third question".into()), tool: None, ts: Some(300), starts_turn: true },
+            ParsedItem { source_ref: "a3".into(), kind: ItemKind::Assistant, text: Some("third answer".into()), tool: None, ts: Some(310), starts_turn: false },
+        ];
+        store.insert_items(&seg, &items).unwrap();
+        store.refresh_segment_stats(&seg).unwrap();
+        let sid = store.ensure_session_for_segment(&seg).unwrap();
+        let mut ctx = Ctx { paths, cfg, store };
+
+        // Manual mode: zero-LLM episode runs, LLM gate stays false.
+        maybe_capture_after_launch(&ctx, &sid);
+        assert!(!should_spawn_llm_capture(&ctx, &sid).unwrap());
+        let (method, last_id): (String, i64) = ctx
+            .store
+            .conn
+            .query_row("SELECT method, last_item_id FROM memory_capture WHERE session_id = ?1", [&sid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(method, "zero_llm");
+        assert!(last_id > 0);
+
+        // Auto mode: method is still zero_llm, so LLM capture should spawn.
+        ctx.cfg.memory.llm_extract = "auto".into();
+        assert!(should_spawn_llm_capture(&ctx, &sid).unwrap());
+
+        // Mark already LLM-captured at current last_item_id -> gate returns false.
+        ctx.store
+            .conn
+            .execute("UPDATE memory_capture SET method = 'llm', last_item_id = ?2 WHERE session_id = ?1", params![sid, last_id])
+            .unwrap();
+        assert!(!should_spawn_llm_capture(&ctx, &sid).unwrap());
+
+        // New item arrives -> gate returns true again.
+        ctx.store
+            .insert_items(&seg, &[ParsedItem { source_ref: "u4".into(), kind: ItemKind::User, text: Some("fourth".into()), tool: None, ts: Some(400), starts_turn: true }])
+            .unwrap();
+        ctx.store.refresh_segment_stats(&seg).unwrap();
+        assert!(should_spawn_llm_capture(&ctx, &sid).unwrap());
+
+        // Hidden or trashed session -> gate returns false.
+        ctx.store.conn.execute("UPDATE sessions SET hidden = 'noise' WHERE id = ?1", [&sid]).unwrap();
+        assert!(!should_spawn_llm_capture(&ctx, &sid).unwrap());
+        ctx.store.conn.execute("UPDATE sessions SET hidden = NULL, status = 'trashed' WHERE id = ?1", [&sid]).unwrap();
+        assert!(!should_spawn_llm_capture(&ctx, &sid).unwrap());
+
+        // Detached command builds expected arguments.
+        let cmd = build_llm_capture_command(Path::new("/bin/frag"), &sid);
+        let argv: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(argv, ["memory", "capture", "--session", sid.as_str(), "--llm", "--quiet"]);
+
+        // Spawning and reaping a short-lived child succeeds without blocking or error.
+        spawn_and_reap(std::process::Command::new("true")).unwrap();
     }
 }

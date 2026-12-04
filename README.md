@@ -62,12 +62,53 @@ frag doctor                            # versions, formats, protected paths
 
 In the TUI press `?` for all keys, `,` for settings, `n` for a new session, `t` to transfer.
 
+## Memory
+
+Out of the box, frag gives Claude, Codex and Agy a shared memory system with zero extra setup:
+
+- **Curated Markdown wiki** in `~/.config/frag/memory/` (git-tracked, pinned by default) plus
+  **local session episodes** in `~/.local/share/frag/memory/episodes/` (mode `0700`, outside git).
+- **Derived SQLite FTS5 / graph / decay index** inside `frag.db`, with diacritic-insensitive
+  matching, `[[wikilinks]]` 1-hop expansion, salience/time decay and automatic secret redaction.
+- **Automatic work capture** on interactive agent exit and `frag watch` idle (zero-LLM episode
+  plus detached background extraction when enabled), shared across agents via MCP tools
+  (`memory_query`, `memory_read`, `memory_write`, `memory_feedback`).
+
+Useful commands:
+
+```sh
+frag memory search <query>             # project-aware hybrid search
+frag memory ls [--stale]               # list indexed notes and retention
+frag memory capture [--llm]            # capture episodes from sessions
+frag memory consolidate [--llm]        # deduplicate or promote episodes
+frag memory sweep [--apply]            # dry-run decay/expiry (or --apply)
+frag memory reindex                    # rebuild index from Markdown files
+frag memory stats                      # index counts and broken wikilinks
+```
+
+### Optional semantic embeddings (Ollama / LM Studio)
+
+Keyword + graph + decay search works without an embedding model. To blend semantic vector
+similarity (silently falling back to FTS5 if the server is stopped):
+
+1. Pull an embedding model (or load one in LM Studio on `127.0.0.1:1234`):
+   ```sh
+   ollama pull bge-m3
+   ```
+2. Add to `~/.config/frag/config.toml` (loopback-only by default):
+   ```toml
+   [memory.embeddings]
+   endpoint = "http://127.0.0.1:11434/v1/embeddings"
+   model = "bge-m3"
+   ```
+
 ## Data locations
 
 | Path | Content | In git |
 |---|---|---|
 | `~/.config/frag` | shared layer: instructions, skills, memory, MCP, settings | yes, your own repo |
-| `~/.local/share/frag/frag.db` | session index and full-text search | no |
+| `~/.local/share/frag/frag.db` | session index, memory index and full-text search | no |
+| `~/.local/share/frag/memory/episodes` | auto-captured local session episodes | no |
 | `~/.local/share/frag/env/<agent>` | frag's agent homes, including logins and transcripts | no |
 
 The index and agent homes contain full transcripts, which may include secrets from command

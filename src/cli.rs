@@ -4,6 +4,7 @@ use crate::config::{Config, Paths};
 use crate::adapters;
 use crate::ingest;
 use crate::launch::{self, LaunchSpec, PLACEHOLDER_TITLE};
+use crate::memory::{self, MemoryTier, QueryOpts};
 use crate::render;
 use crate::trash;
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
@@ -11,6 +12,7 @@ use crate::store::{SegmentRow, SessionFilter, SessionRow, Store, Visibility};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 pub struct Ctx {
     pub paths: Paths,
@@ -544,9 +546,9 @@ pub fn rm(session: String, native: bool) -> Result<()> {
 
 pub fn watch() -> Result<()> {
     use notify::{RecursiveMode, Watcher};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     let mut ctx = Ctx::open()?;
     match trash::purge_expired(&ctx.store, &ctx.paths, &ctx.cfg) {
         Ok(n) if n > 0 => println!("purged {n} expired trashed session(s)"),
@@ -554,11 +556,16 @@ pub fn watch() -> Result<()> {
         Err(e) => eprintln!("frag: trash purge failed: {e:#}"),
     }
     ctx.refresh()?;
+    if let Err(e) = memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg) {
+        eprintln!("frag: memory sync failed: {e:#}");
+    }
     let roots = [
         (AgentKind::Claude, ctx.paths.claude_root().join("projects")),
         (AgentKind::Codex, ctx.paths.codex_root().join("sessions")),
         (AgentKind::Agy, adapters::agy::conversations(&ctx.paths.agy_root())),
     ];
+    let mem_dir = ctx.paths.memory_dir();
+    let ep_dir = ctx.paths.effective_episodes_dir(&ctx.cfg);
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(tx)?;
     for (_, r) in &roots {
@@ -569,13 +576,27 @@ pub fn watch() -> Result<()> {
             eprintln!("frag: {} does not exist, not watched", r.display());
         }
     }
+    for r in [&mem_dir, &ep_dir] {
+        if *r == ep_dir && ep_dir.starts_with(&mem_dir) && mem_dir.exists() {
+            continue;
+        }
+        if r.exists() {
+            watcher.watch(r, RecursiveMode::Recursive)?;
+            println!("watching {}", r.display());
+        }
+    }
     let noise_res = crate::noise::compile(&ctx.cfg.noise.extra_patterns);
     let mut pending: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut pending_mem = false;
+    let mut last_activity: HashMap<String, Instant> = HashMap::new();
+    let idle_limit = Duration::from_secs(300);
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(Ok(ev)) => {
                 for p in ev.paths {
-                    if p.extension().is_some_and(|e| e == "jsonl" || e == "db") {
+                    if p.extension().is_some_and(|e| e == "md") && (p.starts_with(&mem_dir) || p.starts_with(&ep_dir)) {
+                        pending_mem = true;
+                    } else if p.extension().is_some_and(|e| e == "jsonl" || e == "db") {
                         pending.insert(p);
                     } else if let Some(name) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".db-wal")) {
                         pending.insert(p.with_file_name(format!("{name}.db")));
@@ -594,12 +615,366 @@ pub fn watch() -> Result<()> {
             }
             let ad = adapters::adapter(*kind, &ctx.paths);
             match ingest::ingest_file_with(&ctx.store, ad.as_ref(), &p, &noise_res) {
-                Ok(r) if r.changed => println!("{} ingested {} (+{} items)", chrono::Local::now().format("%H:%M:%S"), p.display(), r.items_inserted),
+                Ok(r) if r.changed => {
+                    println!("{} ingested {} (+{} items)", chrono::Local::now().format("%H:%M:%S"), p.display(), r.items_inserted);
+                    if ctx.cfg.memory.auto_capture
+                        && let Ok(Some(seg)) = ctx.store.segment_by_path(&p.to_string_lossy())
+                        && let Some(sid) = seg.session_id
+                    {
+                        last_activity.insert(sid, Instant::now());
+                    }
+                }
                 Ok(_) => {}
                 Err(e) => eprintln!("frag: {}: {e:#}", p.display()),
             }
         }
+        if pending_mem {
+            pending_mem = false;
+            match memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg) {
+                Ok(r) if r.indexed > 0 || r.removed > 0 || r.embedded > 0 => {
+                    println!(
+                        "{} memory sync (indexed {}, removed {}, embedded {})",
+                        chrono::Local::now().format("%H:%M:%S"),
+                        r.indexed,
+                        r.removed,
+                        r.embedded
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("frag: memory sync failed: {e:#}"),
+            }
+        }
+        if ctx.cfg.memory.auto_capture && !last_activity.is_empty() {
+            let now = Instant::now();
+            let ready: Vec<String> = last_activity
+                .iter()
+                .filter(|(_, ts)| now.duration_since(**ts) >= idle_limit)
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            for sid in ready {
+                last_activity.remove(&sid);
+                match memory::capture::capture_session_zero_llm(&ctx.store, &ctx.paths, &ctx.cfg, &sid) {
+                    Ok(Some(ep)) => println!(
+                        "{} captured memory episode {} ({})",
+                        chrono::Local::now().format("%H:%M:%S"),
+                        short(&sid),
+                        ep.display()
+                    ),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("frag: memory capture {}: {e:#}", short(&sid)),
+                }
+            }
+        }
     }
+}
+
+pub fn memory_search(query: Vec<String>, scope: String, kind: Option<String>, all: bool, json: bool) -> Result<()> {
+    let ctx = Ctx::open()?;
+    memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg)?;
+    let effective_scope = if all && scope == "auto" { "all".to_string() } else { scope };
+    let opts = QueryOpts {
+        query: query.join(" "),
+        cwd: std::env::current_dir().ok(),
+        scope: effective_scope,
+        agent: None,
+        kind,
+        limit: 20,
+        include_stale: all,
+        include_archive: all,
+        log_access: false,
+    };
+    let hits = memory::index::query(&ctx.store, &ctx.paths, &ctx.cfg, &opts)?;
+    if json {
+        let v: Vec<_> = hits
+            .iter()
+            .map(|h| {
+                json!({
+                    "id": h.id,
+                    "path": h.path,
+                    "tier": h.tier.as_str(),
+                    "title": h.title,
+                    "description": h.description,
+                    "kind": h.kind,
+                    "scope": h.scope,
+                    "agent": h.agent,
+                    "pinned": h.pinned,
+                    "status": h.status,
+                    "score": h.score,
+                    "retention": h.retention,
+                    "snippet": h.snippet,
+                    "linked_from": h.linked_from,
+                    "links": h.links,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    for h in &hits {
+        let mark = if h.pinned { "  [pin]" } else { "" };
+        println!(
+            "{:<14} {:<8} {:<9} {:<18} {:.2}  {}  ({}){mark}",
+            plain(&h.id),
+            h.tier.as_str(),
+            plain(&h.kind),
+            plain(&h.scope),
+            h.score,
+            plain(&truncate(&h.title, 44)),
+            plain(&h.path),
+        );
+        if !h.snippet.is_empty() {
+            println!("  {}", plain(&truncate(&h.snippet, 120)));
+        }
+    }
+    Ok(())
+}
+
+pub fn memory_ls(scope: Option<String>, tier: Option<String>, stale: bool, json: bool) -> Result<()> {
+    let ctx = Ctx::open()?;
+    memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg)?;
+    let tier_filter = tier
+        .as_deref()
+        .map(|t| MemoryTier::parse(t).with_context(|| format!("unknown tier '{t}' (curated|episode)")))
+        .transpose()?;
+    let rows = memory::index::list_pages(&ctx.store, &ctx.cfg, scope.as_deref(), tier_filter, stale)?;
+    if json {
+        let v: Vec<_> = rows
+            .iter()
+            .map(|h| {
+                json!({
+                    "id": h.id,
+                    "path": h.path,
+                    "tier": h.tier.as_str(),
+                    "title": h.title,
+                    "description": h.description,
+                    "kind": h.kind,
+                    "scope": h.scope,
+                    "agent": h.agent,
+                    "pinned": h.pinned,
+                    "status": h.status,
+                    "retention": h.retention,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    for h in &rows {
+        let mut marks = String::new();
+        if h.pinned {
+            marks.push_str("  [pin]");
+        }
+        if h.status != "active" {
+            marks.push_str(&format!("  [{}]", plain(&h.status)));
+        }
+        println!(
+            "{:<14} {:<8} {:<9} {:<18} ret={:.2}  {}  ({}){marks}",
+            plain(&h.id),
+            h.tier.as_str(),
+            plain(&h.kind),
+            plain(&h.scope),
+            h.retention,
+            plain(&truncate(&h.title, 44)),
+            plain(&h.path),
+        );
+    }
+    Ok(())
+}
+
+pub fn memory_show(id: String) -> Result<()> {
+    let ctx = Ctx::open()?;
+    memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg)?;
+    let note = memory::index::read_note(&ctx.store, &ctx.paths, &ctx.cfg, &id, false)?;
+    println!("# {} ({})", plain(&note.hit.title), plain(&note.hit.id));
+    println!("path: {}", plain(&note.hit.path));
+    println!(
+        "tier: {}  kind: {}  scope: {}  status: {}  pinned: {}  retention: {:.2}",
+        note.hit.tier.as_str(),
+        plain(&note.hit.kind),
+        plain(&note.hit.scope),
+        plain(&note.hit.status),
+        note.hit.pinned,
+        note.hit.retention,
+    );
+    if !note.tags.is_empty() {
+        let tags: Vec<_> = note.tags.iter().map(|t| plain(t).into_owned()).collect();
+        println!("tags: {}", tags.join(", "));
+    }
+    if !note.projects.is_empty() {
+        let projects: Vec<_> = note.projects.iter().map(|p| plain(p).into_owned()).collect();
+        println!("projects: {}", projects.join(", "));
+    }
+    if let Some(ref origin) = note.origin_session {
+        println!("origin_session: {}", plain(origin));
+    }
+    if !note.outgoing.is_empty() {
+        let links: Vec<_> = note.outgoing.iter().map(|l| plain(l).into_owned()).collect();
+        println!("links: {}", links.join(", "));
+    }
+    if !note.backlinks.is_empty() {
+        let back: Vec<_> = note.backlinks.iter().map(|l| plain(l).into_owned()).collect();
+        println!("backlinks: {}", back.join(", "));
+    }
+    println!("\n{}", plain(&note.body));
+    Ok(())
+}
+
+pub fn memory_capture(session: Option<String>, all: bool, llm: bool, dry_run: bool, quiet: bool) -> Result<()> {
+    let _ = all;
+    let mut ctx = Ctx::open()?;
+    let cancel = AtomicBool::new(false);
+    if let Some(s) = session {
+        let sid = ctx.store.resolve_session(&s)?;
+        if dry_run {
+            if llm {
+                let rep = memory::capture::extract_session_llm(&ctx.store, &ctx.paths, &ctx.cfg, &sid, &cancel, true)?;
+                if !quiet {
+                    println!(
+                        "capture (dry-run): session {}, notes created {}, superseded {}, skipped {}",
+                        short(&sid),
+                        rep.notes_created,
+                        rep.notes_superseded,
+                        rep.skipped
+                    );
+                }
+                for e in &rep.errors {
+                    eprintln!("frag: capture error: {}", plain(e));
+                }
+            } else {
+                let sess = ctx.store.session(&sid)?;
+                if !quiet {
+                    println!(
+                        "capture (dry-run): session {} ({} turns, status={})",
+                        short(&sid),
+                        sess.turns,
+                        sess.status
+                    );
+                }
+            }
+            return Ok(());
+        }
+        let ep = memory::capture::capture_session_zero_llm(&ctx.store, &ctx.paths, &ctx.cfg, &sid)?;
+        if !quiet {
+            match &ep {
+                Some(p) => println!("captured episode {} -> {}", short(&sid), p.display()),
+                None => println!("capture: {} up to date or skipped", short(&sid)),
+            }
+        }
+        if llm {
+            let rep = memory::capture::extract_session_llm(&ctx.store, &ctx.paths, &ctx.cfg, &sid, &cancel, false)?;
+            if !quiet {
+                println!(
+                    "llm extract {}: created {}, superseded {}, skipped {}",
+                    short(&sid),
+                    rep.notes_created,
+                    rep.notes_superseded,
+                    rep.skipped
+                );
+            }
+            for e in &rep.errors {
+                eprintln!("frag: capture error: {}", plain(e));
+            }
+        }
+        return Ok(());
+    }
+
+    ctx.refresh()?;
+    if dry_run {
+        memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg)?;
+        let st = memory::index::stats(&ctx.store, &ctx.cfg)?;
+        if !quiet {
+            println!("capture (dry-run): {} pending uncaptured session(s)", st.uncaptured_sessions);
+        }
+        return Ok(());
+    }
+
+    let rep = memory::capture::capture_all_pending(&ctx.store, &ctx.paths, &ctx.cfg, llm, &cancel)?;
+    if !quiet {
+        println!(
+            "capture: checked {}, episodes {}, notes created {}, superseded {}, skipped {}",
+            rep.sessions_checked,
+            rep.episodes_written,
+            rep.notes_created,
+            rep.notes_superseded,
+            rep.skipped
+        );
+    }
+    for e in &rep.errors {
+        eprintln!("frag: capture error: {}", plain(e));
+    }
+    Ok(())
+}
+
+pub fn memory_consolidate(project: Option<String>, llm: bool, dry_run: bool) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let cancel = AtomicBool::new(false);
+    let rep = memory::capture::consolidate_project(&ctx.store, &ctx.paths, &ctx.cfg, project.as_deref(), llm, dry_run, &cancel)?;
+    let mode = if dry_run { " (dry-run)" } else { "" };
+    println!(
+        "consolidate{mode}: checked {} episode(s), created {}, archived/superseded {}, skipped {}",
+        rep.sessions_checked,
+        rep.notes_created,
+        rep.notes_superseded,
+        rep.skipped
+    );
+    for e in &rep.errors {
+        eprintln!("frag: consolidate error: {}", plain(e));
+    }
+    Ok(())
+}
+
+pub fn memory_sweep(apply: bool) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let rep = memory::capture::sweep(&ctx.store, &ctx.paths, &ctx.cfg, !apply)?;
+    if rep.archived.is_empty() && rep.deleted.is_empty() {
+        println!("sweep: nothing to archive or delete");
+        return Ok(());
+    }
+    let verb_arch = if rep.dry_run { "would archive" } else { "archived" };
+    for (path, ret) in &rep.archived {
+        println!("{verb_arch}: {} (retention {ret:.2})", plain(path));
+    }
+    let verb_del = if rep.dry_run { "would delete" } else { "deleted" };
+    for path in &rep.deleted {
+        println!("{verb_del}: {}", plain(path));
+    }
+    if rep.dry_run {
+        println!("Run with --apply to execute.");
+    }
+    Ok(())
+}
+
+pub fn memory_reindex() -> Result<()> {
+    let ctx = Ctx::open()?;
+    let rep = memory::index::reindex(&ctx.store, &ctx.paths, &ctx.cfg)?;
+    println!(
+        "reindexed: scanned {}, indexed {}, removed {}, embedded {}",
+        rep.scanned, rep.indexed, rep.removed, rep.embedded
+    );
+    Ok(())
+}
+
+pub fn memory_stats() -> Result<()> {
+    let ctx = Ctx::open()?;
+    memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg)?;
+    let st = memory::index::stats(&ctx.store, &ctx.cfg)?;
+    println!(
+        "curated: {}  episodes: {}  pinned: {}  archived: {}  superseded: {}",
+        st.curated, st.episodes, st.pinned, st.archived, st.superseded
+    );
+    if ctx.cfg.memory.embeddings.to_embed_config().enabled() {
+        println!("embedded: {} / {}", st.embedded, st.curated + st.episodes);
+    }
+    println!("uncaptured sessions: {}", st.uncaptured_sessions);
+    if st.broken_links.is_empty() {
+        println!("broken wikilinks: 0");
+    } else {
+        println!("broken wikilinks: {}", st.broken_links.len());
+        for (from, target) in st.broken_links.iter().take(10) {
+            println!("  {} -> {}", plain(from), plain(target));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

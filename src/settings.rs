@@ -3,8 +3,10 @@
 //! read, never written.
 
 use crate::config::{Config, Paths};
+use crate::memory::{self, MemoryTier};
 use crate::model::AgentKind;
 use crate::render;
+use crate::store::Store;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,6 +43,32 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MemoryFilter {
+    #[default]
+    Curated,
+    All,
+    Stale,
+}
+
+impl MemoryFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            MemoryFilter::Curated => "curated",
+            MemoryFilter::All => "all (+episodes)",
+            MemoryFilter::Stale => "stale/archived",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            MemoryFilter::Curated => MemoryFilter::All,
+            MemoryFilter::All => MemoryFilter::Stale,
+            MemoryFilter::Stale => MemoryFilter::Curated,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     File,
@@ -49,6 +77,17 @@ pub enum Kind {
     SharedMcp(String),
     /// A server from an agent's own config: shown, copied, never edited.
     NativeMcp(AgentKind, String),
+    /// An indexed shared memory page (curated note or episode).
+    Memory {
+        id: String,
+        rel_path: String,
+        kind: String,
+        scope: String,
+        pinned: bool,
+        is_episode: bool,
+        archived: bool,
+        retention: f64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +160,136 @@ fn memory_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(p);
         }
     }
+}
+
+fn raw_memory_entries(paths: &Paths) -> Vec<Entry> {
+    let dir = paths.memory_dir();
+    let mut files = Vec::new();
+    memory_files(&dir, &mut files);
+    // The index first.
+    files.sort_by_key(|p| (p.file_name().is_none_or(|n| n != "MEMORY.md"), p.clone()));
+    files
+        .into_iter()
+        .map(|p| {
+            let rel = p.strip_prefix(&dir).unwrap_or(&p).display().to_string();
+            Entry::file(&rel, &describe(&p), p)
+        })
+        .collect()
+}
+
+/// Syncs and lists indexed memory pages for the Settings `Memory` tab.
+pub fn memory_entries(store: &Store, paths: &Paths, cfg: &Config, filter: MemoryFilter) -> Vec<Entry> {
+    if memory::index::sync_local(store, paths, cfg).is_err() {
+        return raw_memory_entries(paths);
+    }
+    let (tier, include_stale) = match filter {
+        MemoryFilter::Curated => (Some(MemoryTier::Curated), false),
+        MemoryFilter::All => (None, false),
+        MemoryFilter::Stale => (None, true),
+    };
+    let Ok(mut hits) = memory::index::list_pages(store, cfg, None, tier, include_stale) else {
+        return raw_memory_entries(paths);
+    };
+    match filter {
+        MemoryFilter::Curated | MemoryFilter::All => {
+            hits.sort_by_key(|h| h.path != "MEMORY.md");
+        }
+        MemoryFilter::Stale => {
+            hits.retain(|h| {
+                h.status != "active"
+                    || (!h.pinned
+                        && !h.kind.eq_ignore_ascii_case("rule")
+                        && !h.kind.eq_ignore_ascii_case("procedure")
+                        && h.retention < cfg.memory.cold_threshold)
+            });
+        }
+    }
+    hits.into_iter()
+        .map(|h| {
+            let abs_path = match h.tier {
+                MemoryTier::Curated => paths.memory_dir().join(&h.path),
+                MemoryTier::Episode => {
+                    let sub = h.path.strip_prefix("episodes/").unwrap_or(&h.path);
+                    paths.effective_episodes_dir(cfg).join(sub)
+                }
+            };
+            let is_episode = h.tier == MemoryTier::Episode;
+            let archived = h.status != "active";
+            let scope_short = h.scope.strip_prefix("project:").unwrap_or(&h.scope);
+            let pin_or_ret = if h.pinned {
+                "★".to_string()
+            } else {
+                format!("{:.0}%", (h.retention.clamp(0.0, 1.0) * 100.0).round())
+            };
+            let desc = if !h.description.is_empty() {
+                one_line(&h.description)
+            } else {
+                one_line(&h.title)
+            };
+            let detail = if desc.is_empty() {
+                format!("[{}] {scope_short} · {pin_or_ret}", h.kind)
+            } else {
+                format!("[{}] {scope_short} · {pin_or_ret} · {desc}", h.kind)
+            };
+            let note = if h.status == "archived" {
+                Some("archived · press x to restore".into())
+            } else if h.status == "superseded" {
+                Some("superseded · press x to restore".into())
+            } else if is_episode {
+                Some("episode · press P to promote to git memory".into())
+            } else {
+                None
+            };
+            Entry {
+                name: h.path.clone(),
+                detail,
+                path: Some(abs_path),
+                scope: None,
+                kind: Kind::Memory {
+                    id: h.id,
+                    rel_path: h.path,
+                    kind: h.kind,
+                    scope: h.scope,
+                    pinned: h.pinned,
+                    is_episode,
+                    archived,
+                    retention: h.retention,
+                },
+                note,
+            }
+        })
+        .collect()
+}
+
+/// Renders a read-only preview of an indexed memory page without logging an access.
+pub fn memory_preview(store: &Store, paths: &Paths, cfg: &Config, rel_path: &str) -> Option<String> {
+    let d = memory::index::read_note(store, paths, cfg, rel_path, false).ok()?;
+    let h = &d.hit;
+    let state = if h.pinned {
+        "pinned: ★".to_string()
+    } else {
+        format!("retention: {:.0}%", (h.retention.clamp(0.0, 1.0) * 100.0).round())
+    };
+    let mut out = vec![format!(
+        "kind: {} · scope: {} · agent: {} · status: {} · {}",
+        h.kind, h.scope, h.agent, h.status, state
+    )];
+    if !d.tags.is_empty() {
+        out.push(format!("tags: {}", d.tags.join(", ")));
+    }
+    if !d.outgoing.is_empty() || !d.backlinks.is_empty() {
+        let mut parts = Vec::new();
+        if !d.outgoing.is_empty() {
+            parts.push(format!("links: {}", d.outgoing.join(", ")));
+        }
+        if !d.backlinks.is_empty() {
+            parts.push(format!("backlinks: {}", d.backlinks.join(", ")));
+        }
+        out.push(parts.join(" · "));
+    }
+    out.push(String::new());
+    out.push(d.body);
+    Some(out.join("\n"))
 }
 
 /// The rows of a tab. `cwd` picks the project-scoped MCP servers of Claude.
@@ -201,20 +370,7 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
             }
             out
         }
-        Tab::Memory => {
-            let dir = paths.memory_dir();
-            let mut files = Vec::new();
-            memory_files(&dir, &mut files);
-            // The index first.
-            files.sort_by_key(|p| (p.file_name().is_none_or(|n| n != "MEMORY.md"), p.clone()));
-            files
-                .into_iter()
-                .map(|p| {
-                    let rel = p.strip_prefix(&dir).unwrap_or(&p).display().to_string();
-                    Entry::file(&rel, &describe(&p), p)
-                })
-                .collect()
-        }
+        Tab::Memory => raw_memory_entries(paths),
         Tab::Mcp => {
             let mut out = Vec::new();
             let natives: Vec<(AgentKind, BTreeMap<String, McpServer>)> = AGENTS.iter().map(|&a| (a, native_mcp(paths, a, cwd))).collect();

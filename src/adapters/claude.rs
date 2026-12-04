@@ -517,13 +517,25 @@ impl Adapter for ClaudeAdapter {
             c.arg("--settings").arg(serde_json::json!({"autoMemoryDirectory": m.to_string_lossy()}).to_string());
         }
         if req.injection.frag_bin.is_some() {
-            // Read-only history tools run without a permission prompt (per launch, no settings written).
-            let tools = ["history_sessions", "history_search", "history_show", "history_tool_output", "history_transfer"]
-                .map(|t| format!("mcp__frag__{t}"))
-                .join(",");
+            // Frag history and shared memory tools run without a permission prompt (per launch, no settings written).
+            let tools = [
+                "history_sessions",
+                "history_search",
+                "history_show",
+                "history_tool_output",
+                "history_transfer",
+                "memory_query",
+                "memory_read",
+                "memory_write",
+                "memory_feedback",
+            ]
+            .map(|t| format!("mcp__frag__{t}"))
+            .join(",");
             c.arg("--allowedTools").arg(tools);
         }
         c.env("FRAG_SESSION_ID", &req.frag_session);
+        c.env("FRAG_AGENT", "claude");
+        c.env("FRAG_CWD", &req.cwd);
         // frag's own Claude home: the user's ~/.claude stays out of it.
         c.env("CLAUDE_CONFIG_DIR", &self.root);
         Ok(c)
@@ -778,6 +790,12 @@ mod tests {
         assert!(v.contains(&r#"{"autoMemoryDirectory":"/m"}"#.to_string()));
         assert_eq!(c.get_current_dir(), Some(Path::new("/w")));
         assert!(c.get_envs().any(|(k, v)| k == "FRAG_SESSION_ID" && v == Some(std::ffi::OsStr::new("FS"))));
+        assert!(c.get_envs().any(|(k, v)| k == "FRAG_AGENT" && v == Some(std::ffi::OsStr::new("claude"))));
+        assert!(c.get_envs().any(|(k, v)| k == "FRAG_CWD" && v == Some(std::ffi::OsStr::new("/w"))));
+        let allowed = &v[v.iter().position(|x| x == "--allowedTools").unwrap() + 1];
+        for tool in ["memory_query", "memory_read", "memory_write", "memory_feedback"] {
+            assert!(allowed.contains(&format!("mcp__frag__{tool}")), "missing {tool} in {allowed}");
+        }
 
         let v = args(&a.launch_command(&req(Some("abc"), false, None), &cfg.agents.claude).unwrap());
         assert_eq!(&v[..2], ["--resume", "abc"]);

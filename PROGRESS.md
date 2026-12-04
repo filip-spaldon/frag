@@ -260,3 +260,29 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     (title capped at 24 chars with `…`, sanitized), updates it on the 5 s poll when a session
     gains or changes its title, and restores `automatic-rename on` (or the user's manual window
     name) on exit. 156 tests, clippy 0.
+- 2026-12-04 Memory system upgrade (two-tier Markdown wiki + local episodes, MCP tools, auto-capture, optional local embeddings):
+  - Core memory engine (`src/memory/{mod,frontmatter,privacy,embed,index,capture}.rs`) and Store
+    Schema v6 (`memory_pages`, `memory_tags`, `memory_projects`, `memory_links`,
+    `memory_access_log`, `memory_capture`, `memory_fts` with `porter unicode61` + diacritic
+    folding). Supports curated git-tracked Markdown in `~/.config/frag/memory/` (default
+    `pinned: true`) and local episodes in `~/.local/share/frag/memory/episodes/` (`0700`, outside
+    git, default `pinned: false`), lossless YAML frontmatter updates, backward compatibility with
+    existing notes, `[[wikilinks]]` 1-hop expansion, salience/time decay (`half_life_days = 45`,
+    `cold_threshold = 0.20`, `hard_delete_after_days = 180`), and secret redaction via
+    `memory::privacy::Scrubber`.
+  - Hybrid search & optional local OpenAI-compatible `/v1/embeddings` client (`src/memory/embed.rs`
+    over `std::net::TcpStream` for Ollama `:11434` / LM Studio `:1234`, loopback-only by default,
+    silent FTS5 fallback when unavailable).
+  - CLI `frag memory {search|ls|show|capture|consolidate|sweep|reindex|stats}` and MCP tools
+    (`memory_query`, `memory_read`, `memory_write`, `memory_feedback`), all output-capped and
+    auto-scoped from `FRAG_CWD` / `FRAG_AGENT`.
+  - Hookless automatic capture: deterministic zero-LLM episode capture on interactive agent exit
+    and `frag watch` 5m idle, plus detached background LLM extraction (`llm_extract = "auto"`,
+    `min_llm_turns = 4`) via hardened `summary::run_prompt` and per-session `flock`.
+  - TUI Settings Memory tab (`f` filter `curated|all|stale`, `p` pin, `P` promote episode to git
+    memory, `x` archive/restore, metadata/links preview without access logging) and `frag setup`
+    onboarding (auto-capture prompt, 300ms silent local Ollama/LM Studio probe, initial
+    `memory::index::sync`).
+  - Code review hardening across `embed.rs` (loopback DNS/IP checks, redirect/chunk-trailer caps,
+    wall-clock deadlines), `privacy.rs`, `capture.rs` (dry-run/apply sweep parity, symlink-safe
+    episode cleanup, per-session `flock`), and `index.rs`. 220 tests, clippy 0.

@@ -71,6 +71,7 @@ pub struct Plan {
 pub fn cmd(agents: Option<String>, copy: Option<String>, yes: bool) -> Result<()> {
     let ctx = Ctx::open()?;
     let interactive = std::io::stdin().is_terminal() && !yes;
+    let ask_memory = interactive && copy.is_none();
     let agents = match agents {
         Some(a) => a.split(',').map(|x| AgentKind::parse(x.trim()).with_context(|| format!("unknown agent '{x}'"))).collect::<Result<Vec<_>>>()?,
         None if interactive => ask_agents()?,
@@ -85,6 +86,9 @@ pub fn cmd(agents: Option<String>, copy: Option<String>, yes: bool) -> Result<()
         None => Item::ALL.to_vec(),
     };
     run(&ctx, &Plan { agents: agents.clone(), items }, &mut |l| println!("{l}"))?;
+    if ask_memory {
+        setup_memory_interactive(&ctx)?;
+    }
     if interactive {
         for a in agents {
             if ask(&format!("Log in to frag's {} now?", a.name()), true)? {
@@ -277,6 +281,11 @@ pub fn login(paths: &Paths, agent: AgentKind) -> Result<()> {
 }
 
 pub fn run(ctx: &Ctx, plan: &Plan, say: &mut dyn FnMut(String)) -> Result<()> {
+    run_inner(ctx, plan, say)?;
+    Ok(())
+}
+
+fn run_inner(ctx: &Ctx, plan: &Plan, say: &mut dyn FnMut(String)) -> Result<()> {
     let paths = &ctx.paths;
     paths.ensure()?;
     fs::create_dir_all(&paths.config_dir)?;
@@ -295,21 +304,72 @@ pub fn run(ctx: &Ctx, plan: &Plan, say: &mut dyn FnMut(String)) -> Result<()> {
         };
         say(format!("{}: {n}", item.name()));
     }
+    ensure_memory_index_file(paths)?;
     let cfg = crate::config::Config::load(paths)?;
     crate::render::render(paths, &cfg)?;
     if plan.items.contains(&Item::Sessions) {
         crate::ingest::run(&ctx.store, paths, &cfg, false)?;
     }
+    if let Err(e) = crate::memory::index::sync(&ctx.store, paths, &cfg) {
+        eprintln!("frag: memory index sync warning: {e:#}");
+    }
     Ok(())
 }
 
-fn write_agents(paths: &Paths, agents: &[AgentKind]) -> Result<()> {
+fn ensure_memory_index_file(paths: &Paths) -> Result<()> {
+    let mem_dir = paths.memory_dir();
+    fs::create_dir_all(&mem_dir)?;
+    let index_path = mem_dir.join("MEMORY.md");
+    if !index_path.exists() {
+        fs::write(
+            &index_path,
+            "# Shared memory index\n\nManaged by frag. Use memory_query / memory_write or edit notes here.\n",
+        )?;
+    }
+    Ok(())
+}
+
+fn setup_memory_interactive(ctx: &Ctx) -> Result<()> {
+    let auto_capture = ask("Enable automatic memory capture & LLM extraction from sessions?", true)?;
+    let llm_extract = if auto_capture { "auto" } else { "off" };
+    let servers = crate::memory::embed::probe_local_servers();
+    let candidate = servers.iter().find(|s| s.suggested_model.is_some()).or_else(|| servers.first());
+    let mut embeddings: Option<(&str, &str)> = None;
+    match candidate {
+        Some(srv) => {
+            if let Some(model) = srv.suggested_model.as_deref() {
+                if ask(&format!("Detected {} at {} — enable semantic memory embeddings?", srv.kind, srv.endpoint), true)? {
+                    embeddings = Some((&srv.endpoint, model));
+                }
+            } else {
+                println!(
+                    "Detected {} at {} (no embedding model found; set [memory.embeddings] in config.toml if needed)",
+                    srv.kind, srv.endpoint
+                );
+            }
+        }
+        None => {
+            println!("Semantic embeddings: optional (run Ollama or LM Studio later and set [memory.embeddings] in config.toml)");
+        }
+    }
+    write_memory_config(&ctx.paths, auto_capture, llm_extract, embeddings)?;
+    if embeddings.is_some() {
+        let cfg = crate::config::Config::load(&ctx.paths)?;
+        if let Err(e) = crate::memory::index::sync(&ctx.store, &ctx.paths, &cfg) {
+            eprintln!("frag: memory index sync warning: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+fn edit_config_toml(paths: &Paths, update: impl FnOnce(&mut toml_edit::DocumentMut, &Path) -> Result<()>) -> Result<()> {
+    fs::create_dir_all(&paths.config_dir)?;
     let f = paths.config_dir.join("config.toml");
-    let mut doc: toml_edit::DocumentMut = fs::read_to_string(&f).unwrap_or_default().parse().with_context(|| format!("parsing {}", f.display()))?;
-    let list: toml_edit::Array = agents.iter().map(|a| a.as_str()).collect();
-    let t = doc.entry("frag").or_insert(toml_edit::table());
-    let t = t.as_table_like_mut().with_context(|| format!("{}: `frag` is not a table", f.display()))?;
-    t.insert("agents", toml_edit::value(list));
+    let mut doc: toml_edit::DocumentMut = fs::read_to_string(&f)
+        .unwrap_or_default()
+        .parse()
+        .with_context(|| format!("parsing {}", f.display()))?;
+    update(&mut doc, &f)?;
     let text = doc.to_string();
     if fs::read_to_string(&f).is_ok_and(|current| current == text) {
         return Ok(());
@@ -322,6 +382,39 @@ fn write_agents(paths: &Paths, agents: &[AgentKind]) -> Result<()> {
     }
     fs::write(&f, text)?;
     Ok(())
+}
+
+fn write_agents(paths: &Paths, agents: &[AgentKind]) -> Result<()> {
+    edit_config_toml(paths, |doc, f| {
+        let list: toml_edit::Array = agents.iter().map(|a| a.as_str()).collect();
+        let t = doc.entry("frag").or_insert(toml_edit::table());
+        let t = t.as_table_like_mut().with_context(|| format!("{}: `frag` is not a table", f.display()))?;
+        t.insert("agents", toml_edit::value(list));
+        Ok(())
+    })
+}
+
+fn write_memory_config(
+    paths: &Paths,
+    auto_capture: bool,
+    llm_extract: &str,
+    embeddings: Option<(&str, &str)>,
+) -> Result<()> {
+    edit_config_toml(paths, |doc, f| {
+        let mem = doc.entry("memory").or_insert(toml_edit::table());
+        let mem = mem.as_table_like_mut().with_context(|| format!("{}: `memory` is not a table", f.display()))?;
+        mem.insert("auto_capture", toml_edit::value(auto_capture));
+        mem.insert("llm_extract", toml_edit::value(llm_extract));
+        if let Some((endpoint, model)) = embeddings {
+            let emb = mem.entry("embeddings").or_insert(toml_edit::table());
+            let emb = emb
+                .as_table_like_mut()
+                .with_context(|| format!("{}: `memory.embeddings` is not a table", f.display()))?;
+            emb.insert("endpoint", toml_edit::value(endpoint));
+            emb.insert("model", toml_edit::value(model));
+        }
+        Ok(())
+    })
 }
 
 fn copy_instructions(paths: &Paths, has: &dyn Fn(AgentKind) -> bool) -> Result<String> {
@@ -910,5 +1003,56 @@ mod tests {
         assert!(copied.contains(&dst.join("cache/m/p").to_string_lossy().into_owned()), "{copied}");
         // Original user directory must remain untouched.
         assert_eq!(fs::read_to_string(real_plugins.join("installed_plugins.json")).unwrap(), orig_json);
+    }
+
+    #[test]
+    fn write_memory_config_preserves_comments_and_existing_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let cfg_path = paths.config_dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            "# Top comment\n[frag]\nagents = [\"claude\"]\n\n# Memory section comment\n[memory]\nmin_turns = 5\n",
+        )
+        .unwrap();
+
+        write_memory_config(
+            &paths,
+            true,
+            "auto",
+            Some(("http://127.0.0.1:11434/v1/embeddings", "bge-m3")),
+        )
+        .unwrap();
+
+        let written = fs::read_to_string(&cfg_path).unwrap();
+        assert!(written.contains("# Top comment"), "{written}");
+        assert!(written.contains("# Memory section comment"), "{written}");
+        assert!(written.contains("min_turns = 5"), "{written}");
+        assert!(written.contains("auto_capture = true"), "{written}");
+        assert!(written.contains("llm_extract = \"auto\""), "{written}");
+        assert!(written.contains("endpoint = \"http://127.0.0.1:11434/v1/embeddings\""), "{written}");
+        assert!(written.contains("model = \"bge-m3\""), "{written}");
+
+        let loaded = Config::load(&paths).unwrap();
+        assert!(loaded.memory.auto_capture);
+        assert_eq!(loaded.memory.llm_extract, "auto");
+        assert_eq!(loaded.memory.min_turns, 5);
+        assert_eq!(loaded.memory.embeddings.endpoint, "http://127.0.0.1:11434/v1/embeddings");
+        assert_eq!(loaded.memory.embeddings.model, "bge-m3");
+    }
+
+    #[test]
+    fn setup_run_creates_minimal_memory_index_when_copy_none() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        let ctx = Ctx { paths: paths.clone(), cfg: Config::default(), store: Store::open_in_memory().unwrap() };
+
+        run(&ctx, &Plan { agents: vec![AgentKind::Claude], items: Vec::new() }, &mut |_| {}).unwrap();
+
+        let mem_idx = paths.memory_dir().join("MEMORY.md");
+        assert!(mem_idx.is_file());
+        let text = fs::read_to_string(&mem_idx).unwrap();
+        assert!(text.contains("# Shared memory index"), "{text}");
     }
 }

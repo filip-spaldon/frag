@@ -308,6 +308,8 @@ impl Adapter for AgyAdapter {
             .context("missing Antigravity profile home")?;
         let mut cmd = command(&cfg.binary, home);
         cmd.env("FRAG_SESSION_ID", &req.frag_session);
+        cmd.env("FRAG_AGENT", "agy");
+        cmd.env("FRAG_CWD", &req.cwd);
         if !req.cwd.as_os_str().is_empty() {
             cmd.current_dir(&req.cwd);
         }
@@ -564,6 +566,14 @@ mod tests {
         assert!(
             cmd.get_envs()
                 .any(|(k, v)| k == "HOME" && v.is_some_and(|p| p == "/test/frag/env/agy"))
+        );
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "FRAG_AGENT" && v.is_some_and(|p| p == "agy"))
+        );
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "FRAG_CWD" && v.is_some_and(|p| p == "/work"))
         );
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),

@@ -1,11 +1,14 @@
-//! MCP server over stdio (SPEC §11): read-only history tools for agents launched by frag.
-//! Newline-delimited JSON-RPC 2.0. Every output is hard-capped.
+//! MCP server over stdio (SPEC §11): session history and shared memory tools for agents launched
+//! by frag. Newline-delimited JSON-RPC 2.0. Every output is hard-capped.
 
-use crate::config::Paths;
+use crate::config::{Config, Paths};
+use crate::memory::{QueryOpts, WriteNoteReq, index as memory_index};
+use crate::model::AgentKind;
 use crate::store::{SessionFilter, Store};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 
 /// Conservative chars-per-token for mixed output (code, logs, prose).
 const CHARS_PER_TOKEN: usize = 3;
@@ -22,13 +25,21 @@ pub fn serve(session: Option<String>) -> Result<()> {
     };
     let paths = Paths::from_env()?;
     paths.ensure()?;
+    let cfg = Config::load(&paths)?;
     let store = Store::open(&paths.db)?;
+    let agent = std::env::var("FRAG_AGENT")
+        .ok()
+        .and_then(|v| AgentKind::parse(&v.trim().to_ascii_lowercase()))
+        .or_else(|| std::env::var_os("FRAG_AGY_MCP").map(|_| AgentKind::Agy));
+    let cwd = std::env::var_os("FRAG_CWD")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let agy_seed = if std::env::var_os("FRAG_AGY_MCP").is_some() {
         std::env::var("FRAG_AGY_SEED").ok().and_then(|id| uuid::Uuid::try_parse(&id).ok())
     } else {
         None
     };
-    let server = Server { store, paths, session, agy_seed };
+    let server = Server { store, paths, cfg, session, agent, cwd, agy_seed };
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -48,8 +59,11 @@ pub fn serve(session: Option<String>) -> Result<()> {
 pub struct Server {
     pub store: Store,
     pub paths: Paths,
+    pub cfg: Config,
     /// Current frag session (from `frag mcp --session <id>`).
     pub session: Option<String>,
+    pub agent: Option<AgentKind>,
+    pub cwd: Option<PathBuf>,
     agy_seed: Option<uuid::Uuid>,
 }
 
@@ -100,6 +114,50 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "page": {"type": "integer", "default": 0}
             }}
+        },
+        {
+            "name": "memory_query",
+            "description": "Search shared curated and episodic memory notes (project-aware, retention-ranked, diacritic-insensitive). Returns compact hits; use memory_read for full body.",
+            "inputSchema": {"type": "object", "required": ["query"], "properties": {
+                "query": {"type": "string"},
+                "scope": {"type": "string", "enum": ["auto", "project", "global", "all"], "default": "auto"},
+                "kind": {"type": "string", "enum": ["fact", "decision", "gotcha", "procedure", "rule", "episode"]},
+                "limit": {"type": "integer", "default": 8, "description": "Max hits (1..20)"},
+                "include_stale": {"type": "boolean", "default": false},
+                "include_archive": {"type": "boolean", "default": false},
+                "max_tokens": {"type": "integer", "default": 4000, "description": "Output cap, at most 20000"}
+            }}
+        },
+        {
+            "name": "memory_read",
+            "description": "Read full content and metadata of a memory note by id, relative path, or unique stem.",
+            "inputSchema": {"type": "object", "required": ["id"], "properties": {
+                "id": {"type": "string", "description": "Note id, relative path, or unique stem"},
+                "max_tokens": {"type": "integer", "default": 4000, "description": "Output cap, at most 20000"}
+            }}
+        },
+        {
+            "name": "memory_write",
+            "description": "Write a durable curated memory note (secrets are redacted automatically). Defaults to kind=fact, scope=project, pinned=true.",
+            "inputSchema": {"type": "object", "required": ["title", "body"], "properties": {
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "kind": {"type": "string", "enum": ["fact", "decision", "gotcha", "procedure", "rule"], "default": "fact"},
+                "scope": {"type": "string", "default": "project", "description": "project (default), global, or project:<slug>"},
+                "description": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "agent": {"type": "string", "enum": ["any", "claude", "codex", "agy"]},
+                "pinned": {"type": "boolean", "default": true},
+                "supersedes": {"type": "array", "items": {"type": "string"}}
+            }}
+        },
+        {
+            "name": "memory_feedback",
+            "description": "Record feedback or update lifecycle state of a memory note (helpful, not_helpful, pin, unpin, archive, restore).",
+            "inputSchema": {"type": "object", "required": ["id", "signal"], "properties": {
+                "id": {"type": "string", "description": "Note id, relative path, or unique stem"},
+                "signal": {"type": "string", "enum": ["helpful", "not_helpful", "pin", "unpin", "archive", "restore"]}
+            }}
         }
     ])
 }
@@ -113,7 +171,7 @@ impl Server {
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "frag", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Read-only history of frag sessions across agents. Turn numbers count a session's prompts (tN is the N-th user message); the transferred dialog leaves tool calls out, history_show lists them."
+                "instructions": "Session history (history_*) and shared memory (memory_query, memory_read, memory_write, memory_feedback) across frag agents. Turn numbers count a session's prompts (tN is the N-th user message); the transferred dialog leaves tool calls out, history_show lists them."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools() })),
@@ -135,6 +193,10 @@ impl Server {
             "history_show" => self.show(args),
             "history_tool_output" => self.tool_output(args),
             "history_transfer" => self.transfer(args),
+            "memory_query" => self.memory_query(args),
+            "memory_read" => self.memory_read(args),
+            "memory_write" => self.memory_write(args),
+            "memory_feedback" => self.memory_feedback(args),
             _ => Err(anyhow!("unknown tool {name}")),
         };
         match r {
@@ -380,6 +442,175 @@ impl Server {
         };
         Ok(format!("{text}\n\n{status}"))
     }
+
+    fn effective_cwd(&self) -> Option<PathBuf> {
+        if let Some(cwd) = self.cwd.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+            return Some(cwd.clone());
+        }
+        if let Some(sid) = self.session.as_deref()
+            && let Ok(resolved) = self.store.resolve_session(sid)
+            && let Ok(sess) = self.store.session(&resolved)
+            && !sess.cwd.trim().is_empty()
+        {
+            return Some(PathBuf::from(sess.cwd));
+        }
+        std::env::current_dir().ok()
+    }
+
+    fn memory_query(&self, args: &Value) -> Result<String> {
+        let q = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("query is required")?;
+        let scope = args["scope"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("auto").to_ascii_lowercase();
+        if !matches!(scope.as_str(), "auto" | "project" | "global" | "all") {
+            bail!("invalid scope '{scope}' (expected auto, project, global, or all)");
+        }
+        let kind = args["kind"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let limit = args["limit"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
+        let include_stale = args["include_stale"].as_bool().unwrap_or(false);
+        let include_archive = args["include_archive"].as_bool().unwrap_or(false);
+
+        memory_index::sync(&self.store, &self.paths, &self.cfg)?;
+        let hits = memory_index::query(
+            &self.store,
+            &self.paths,
+            &self.cfg,
+            &QueryOpts {
+                query: q.to_string(),
+                cwd: self.effective_cwd(),
+                scope,
+                agent: self.agent,
+                kind,
+                limit,
+                include_stale,
+                include_archive,
+                log_access: true,
+            },
+        )?;
+        if hits.is_empty() {
+            return Ok("no matches".into());
+        }
+        let mut out = Vec::with_capacity(hits.len());
+        for h in hits {
+            let desc = one_line(&h.description);
+            let mut line = if desc.is_empty() {
+                format!("[{}] ({}, {}, score {:.2}) {}", h.id, h.kind, h.scope, h.score, one_line(&h.title))
+            } else {
+                format!("[{}] ({}, {}, score {:.2}) {} — {}", h.id, h.kind, h.scope, h.score, one_line(&h.title), desc)
+            };
+            line.push_str(&format!("\n  path: {}  snippet: {}", h.path, snippet(&h.snippet)));
+            if let Some(parent) = &h.linked_from {
+                line.push_str(&format!("\n  linked from: {}", one_line(parent)));
+            }
+            if !h.links.is_empty() {
+                line.push_str(&format!("\n  links: {}", h.links.join(", ")));
+            }
+            out.push(line);
+        }
+        Ok(out.join("\n"))
+    }
+
+    fn memory_read(&self, args: &Value) -> Result<String> {
+        let id = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("id is required")?;
+        memory_index::sync(&self.store, &self.paths, &self.cfg)?;
+        let d = memory_index::read_note(&self.store, &self.paths, &self.cfg, id, true)?;
+        let mut out = format!(
+            "id: {}\npath: {}\ntitle: {}\nkind: {} | scope: {} | agent: {} | pinned: {} | status: {}\n",
+            d.hit.id,
+            d.hit.path,
+            one_line(&d.hit.title),
+            d.hit.kind,
+            d.hit.scope,
+            d.hit.agent,
+            d.hit.pinned,
+            d.hit.status,
+        );
+        if !d.tags.is_empty() {
+            out.push_str(&format!("tags: {}\n", d.tags.join(", ")));
+        }
+        if !d.outgoing.is_empty() {
+            out.push_str(&format!("links: {}\n", d.outgoing.join(", ")));
+        }
+        if !d.backlinks.is_empty() {
+            out.push_str(&format!("backlinks: {}\n", d.backlinks.join(", ")));
+        }
+        out.push('\n');
+        out.push_str(d.body.trim_end());
+        Ok(out)
+    }
+
+    fn memory_write(&self, args: &Value) -> Result<String> {
+        let title = args["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("title is required")?;
+        let body = args["body"].as_str().context("body is required")?;
+        if body.trim().is_empty() {
+            bail!("body is required");
+        }
+        let kind = args["kind"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("fact").to_ascii_lowercase();
+        if !matches!(kind.as_str(), "fact" | "decision" | "gotcha" | "procedure" | "rule") {
+            bail!("invalid kind '{kind}' (expected fact, decision, gotcha, procedure, or rule)");
+        }
+        let scope = args["scope"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("project").to_string();
+        let description = args["description"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let tags = string_list(&args["tags"], "tags")?;
+        let agent = match args["agent"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let lower = raw.to_ascii_lowercase();
+                if !matches!(lower.as_str(), "any" | "claude" | "codex" | "agy") {
+                    bail!("invalid agent '{raw}' (expected any, claude, codex, or agy)");
+                }
+                Some(lower)
+            }
+            None => None,
+        };
+        let pinned = args["pinned"].as_bool().unwrap_or(true);
+        let supersedes = string_list(&args["supersedes"], "supersedes")?;
+
+        if !supersedes.is_empty() {
+            memory_index::sync(&self.store, &self.paths, &self.cfg)?;
+        }
+        let req = WriteNoteReq {
+            title: title.to_string(),
+            body: body.to_string(),
+            kind,
+            scope,
+            cwd: self.effective_cwd(),
+            description,
+            tags,
+            agent,
+            pinned,
+            supersedes,
+            origin_session: self.session.clone(),
+        };
+        let res = memory_index::write_note(&self.store, &self.paths, &self.cfg, &req)?;
+        let mut out = format!("saved memory note\nid: {}\npath: {}", res.id, res.rel_path);
+        if !res.superseded.is_empty() {
+            out.push_str(&format!("\nsuperseded: {}", res.superseded.join(", ")));
+        }
+        if res.redacted > 0 {
+            out.push_str(&format!("\nwarning: redacted {} secret(s)", res.redacted));
+        }
+        Ok(out)
+    }
+
+    fn memory_feedback(&self, args: &Value) -> Result<String> {
+        let id = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("id is required")?;
+        let signal = args["signal"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("signal is required")?;
+        memory_index::sync(&self.store, &self.paths, &self.cfg)?;
+        memory_index::apply_feedback(&self.store, &self.paths, &self.cfg, id, signal)
+    }
+}
+
+fn string_list(v: &Value, field: &str) -> Result<Vec<String>> {
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = v.as_array().with_context(|| format!("{field} must be an array of strings"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().with_context(|| format!("{field} entries must be strings"))?.trim();
+        if !s.is_empty() {
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
 }
 
 struct TurnItem {
@@ -485,7 +716,7 @@ mod tests {
         store.apply_outputs(&seg, &[ToolOutput { call_id: "call2".into(), output: "x".repeat(50_000), is_error: true }]).unwrap();
         store.refresh_segment_stats(&seg).unwrap();
         let sid = store.ensure_session_for_segment(&seg).unwrap();
-        (Server { store, paths, session: Some(sid.clone()), agy_seed: None }, sid, dir)
+        (Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, agy_seed: None }, sid, dir)
     }
 
     fn text(v: &Value) -> String {
@@ -499,7 +730,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "frag");
         assert!(s.handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let list = s.handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
         let err = s.handle(&json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
         assert_eq!(err["error"]["code"], -32601);
     }
@@ -539,7 +770,7 @@ mod tests {
         store.refresh_segment_stats(&b).unwrap();
         let sid = store.ensure_session_for_segment(&a).unwrap();
         store.attach_segment(&b, &sid).unwrap();
-        let s = Server { store, paths, session: Some(sid), agy_seed: None };
+        let s = Server { store, paths, cfg: Config::default(), session: Some(sid), agent: None, cwd: None, agy_seed: None };
         let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3"}})));
         let at = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));
         assert!(at("t1 user: first") < at("t2 user: second") && at("t2 user: second") < at("t3 user: third"), "{out}");
@@ -558,7 +789,7 @@ mod tests {
         std::fs::write(s.paths.transfers.join(format!("{other}.pages.json")), r#"["secret"]"#).unwrap();
         let r = text(&s.call(&json!({"name":"history_transfer","arguments":{"session":other}})));
         assert!(!r.contains("secret"), "{r}");
-        let unbound = Server { store: Store::open_in_memory().unwrap(), paths: s.paths.clone(), session: None, agy_seed: None };
+        let unbound = Server { store: Store::open_in_memory().unwrap(), paths: s.paths.clone(), cfg: Config::default(), session: None, agent: None, cwd: None, agy_seed: None };
         assert_eq!(unbound.call(&json!({"name":"history_transfer","arguments":{"session":other}}))["isError"], true);
     }
 
@@ -604,5 +835,239 @@ mod tests {
         assert_eq!(parse_range("58").unwrap(), (58, 58));
         assert_eq!(parse_range("t120-t140").unwrap(), (120, 140));
         assert!(parse_range("9-3").is_err());
+    }
+
+    fn rpc_call(s: &Server, name: &str, arguments: Value) -> Value {
+        let resp = s
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }))
+            .unwrap();
+        resp["result"].clone()
+    }
+
+    fn extract_field(reply: &str, key: &str) -> String {
+        let prefix = format!("{key}: ");
+        reply
+            .lines()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing '{prefix}' in:\n{reply}"))
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn memory_write_redacts_secrets_and_supersedes() {
+        let (mut s, sid, dir) = server();
+        let proj = dir.path().join("Projects/alpha");
+        std::fs::create_dir_all(&proj).unwrap();
+        s.cwd = Some(proj);
+
+        let first = rpc_call(
+            &s,
+            "memory_write",
+            json!({
+                "title": "Old deploy token",
+                "body": "Temporary note before rotation.",
+                "kind": "fact",
+                "scope": "project",
+                "pinned": false
+            }),
+        );
+        assert_ne!(first["isError"], true, "{}", text(&first));
+        let first_id = extract_field(&text(&first), "id");
+        let first_path = extract_field(&text(&first), "path");
+
+        let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+        let written = rpc_call(
+            &s,
+            "memory_write",
+            json!({
+                "title": "Deploy token handling",
+                "body": format!("Never commit {secret}; load from env instead."),
+                "kind": "gotcha",
+                "scope": "project",
+                "description": "Token hygiene for alpha",
+                "tags": ["deploy", "security"],
+                "pinned": true,
+                "supersedes": [first_id]
+            }),
+        );
+        assert_ne!(written["isError"], true, "{}", text(&written));
+        let reply = text(&written);
+        assert!(reply.contains("warning: redacted 1 secret(s)"), "{reply}");
+        assert!(reply.contains(&format!("superseded: {first_path}")), "{reply}");
+
+        let new_path = extract_field(&reply, "path");
+        let on_disk = std::fs::read_to_string(s.paths.memory_dir().join(&new_path)).unwrap();
+        assert!(!on_disk.contains(secret), "secret leaked to disk: {on_disk}");
+        assert!(on_disk.contains("[REDACTED]"), "expected redaction marker: {on_disk}");
+        assert!(on_disk.contains(&sid), "origin_session missing: {on_disk}");
+    }
+
+    #[test]
+    fn memory_query_scopes_agent_filter_and_diacritics() {
+        let (mut s, _, dir) = server();
+        let proj_a = dir.path().join("Projects/alpha");
+        let proj_b = dir.path().join("Projects/beta");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        s.cwd = Some(proj_a.clone());
+        let a_res = rpc_call(
+            &s,
+            "memory_write",
+            json!({
+                "title": "Prehľad úložiska alpha",
+                "body": "Používa zdieľané úložisko pre rýchly štart. See [[global-note]].",
+                "kind": "decision",
+                "scope": "project",
+                "description": "Nastavenie úložiska",
+                "tags": ["storage"]
+            }),
+        );
+        assert_ne!(a_res["isError"], true, "{}", text(&a_res));
+
+        let claude_only = rpc_call(
+            &s,
+            "memory_write",
+            json!({
+                "title": "Claude specific úložisko hint",
+                "body": "Only Claude needs this úložisko flag.",
+                "kind": "fact",
+                "scope": "project",
+                "agent": "claude"
+            }),
+        );
+        assert_ne!(claude_only["isError"], true, "{}", text(&claude_only));
+
+        s.cwd = Some(proj_b);
+        let b_res = rpc_call(
+            &s,
+            "memory_write",
+            json!({
+                "title": "Beta úložisko note",
+                "body": "Beta uses a separate úložisko backend.",
+                "kind": "fact",
+                "scope": "project"
+            }),
+        );
+        assert_ne!(b_res["isError"], true, "{}", text(&b_res));
+
+        let g_res = rpc_call(
+            &s,
+            "memory_write",
+            json!({
+                "title": "Global note",
+                "body": "Global reference for úložisko conventions.",
+                "kind": "rule",
+                "scope": "global"
+            }),
+        );
+        assert_ne!(g_res["isError"], true, "{}", text(&g_res));
+
+        // Query in project alpha as Codex: diacritic-insensitive match, project-scoped, excludes Claude-only and beta.
+        s.cwd = Some(proj_a);
+        s.agent = Some(AgentKind::Codex);
+        let proj_hits = text(&rpc_call(
+            &s,
+            "memory_query",
+            json!({"query": "prehlad uloziska", "scope": "project"}),
+        ));
+        assert!(proj_hits.contains("Prehľad úložiska alpha"), "{proj_hits}");
+        assert!(proj_hits.contains("path: projects/alpha/"), "{proj_hits}");
+        assert!(proj_hits.contains("snippet:"), "{proj_hits}");
+        assert!(proj_hits.contains("links: notes/global-note.md"), "{proj_hits}");
+        assert!(!proj_hits.contains("Claude specific"), "agent filter failed: {proj_hits}");
+        assert!(!proj_hits.contains("Beta úložisko"), "project scope failed: {proj_hits}");
+
+        // Global scope returns only global notes.
+        let global_hits = text(&rpc_call(
+            &s,
+            "memory_query",
+            json!({"query": "ulozisko", "scope": "global"}),
+        ));
+        assert!(global_hits.contains("Global note"), "{global_hits}");
+        assert!(!global_hits.contains("Prehľad úložiska alpha"), "{global_hits}");
+
+        // Switching agent to Claude surfaces the Claude-only note.
+        s.agent = Some(AgentKind::Claude);
+        let claude_hits = text(&rpc_call(
+            &s,
+            "memory_query",
+            json!({"query": "ulozisko", "scope": "project"}),
+        ));
+        assert!(claude_hits.contains("Claude specific úložisko hint"), "{claude_hits}");
+    }
+
+    #[test]
+    fn memory_read_and_feedback_lifecycle() {
+        let (mut s, _, dir) = server();
+        let proj = dir.path().join("Projects/gamma");
+        std::fs::create_dir_all(&proj).unwrap();
+        s.cwd = Some(proj);
+
+        let target = rpc_call(
+            &s,
+            "memory_write",
+            json!({
+                "title": "Build checklist",
+                "body": "Run cargo test --offline before install.",
+                "kind": "procedure",
+                "scope": "project",
+                "tags": ["rust", "ci"],
+                "pinned": true
+            }),
+        );
+        let target_id = extract_field(&text(&target), "id");
+        let target_path = extract_field(&text(&target), "path");
+
+        let linker = rpc_call(
+            &s,
+            "memory_write",
+            json!({
+                "title": "Release steps",
+                "body": "Follow [[build-checklist]] before tagging.",
+                "kind": "procedure",
+                "scope": "project"
+            }),
+        );
+        let linker_path = extract_field(&text(&linker), "path");
+
+        // memory_read shows compact header including tags, backlinks, and body.
+        let read_out = text(&rpc_call(&s, "memory_read", json!({"id": target_id})));
+        assert!(read_out.contains(&format!("id: {target_id}")), "{read_out}");
+        assert!(read_out.contains(&format!("path: {target_path}")), "{read_out}");
+        assert!(read_out.contains("kind: procedure | scope: project:gamma | agent: any | pinned: true | status: active"), "{read_out}");
+        assert!(read_out.contains("tags: ci, rust"), "{read_out}");
+        assert!(read_out.contains(&format!("backlinks: {linker_path}")), "{read_out}");
+        assert!(read_out.contains("Run cargo test --offline before install."), "{read_out}");
+
+        // memory_feedback: helpful, unpin, archive, restore.
+        let helpful = rpc_call(&s, "memory_feedback", json!({"id": target_id, "signal": "helpful"}));
+        assert_ne!(helpful["isError"], true, "{}", text(&helpful));
+        assert!(text(&helpful).contains("salience 1.25"), "{}", text(&helpful));
+
+        let unpin = rpc_call(&s, "memory_feedback", json!({"id": target_id, "signal": "unpin"}));
+        assert_ne!(unpin["isError"], true, "{}", text(&unpin));
+        assert!(text(&rpc_call(&s, "memory_read", json!({"id": target_id}))).contains("pinned: false"));
+
+        let arch = rpc_call(&s, "memory_feedback", json!({"id": target_id, "signal": "archive"}));
+        assert_ne!(arch["isError"], true, "{}", text(&arch));
+        let hidden = text(&rpc_call(&s, "memory_query", json!({"query": "checklist"})));
+        assert!(!hidden.contains(&target_id), "archived note leaked: {hidden}");
+        let shown = text(&rpc_call(&s, "memory_query", json!({"query": "checklist", "include_archive": true})));
+        assert!(shown.contains(&target_id), "include_archive missed note: {shown}");
+
+        let restored = rpc_call(&s, "memory_feedback", json!({"id": target_id, "signal": "restore"}));
+        assert_ne!(restored["isError"], true, "{}", text(&restored));
+        let back = text(&rpc_call(&s, "memory_query", json!({"query": "checklist"})));
+        assert!(back.contains(&target_id), "restored note missing: {back}");
+
+        let bad = rpc_call(&s, "memory_feedback", json!({"id": target_id, "signal": "bogus"}));
+        assert_eq!(bad["isError"], true);
     }
 }

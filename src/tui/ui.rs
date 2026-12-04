@@ -1120,61 +1120,137 @@ pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
 /// `,`: tabs over the shared layer, the rows of the current one with who gets each, and a
 /// look at the chosen file.
 fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
-    let r = centered(area, 110, area.height.saturating_sub(2));
+    let h = if area.height <= 10 { area.height } else { area.height.saturating_sub(2) };
+    let r = centered(area, 110, h);
     f.render_widget(Clear, r);
-    let block = frame("Settings", false);
+    let pad = u16::from(r.height > 10);
+    let block = frame("Settings", false).padding(Padding::new(2, 2, pad, 0));
     let inner = block.inner(r);
     f.render_widget(block, r);
     let w = inner.width as usize;
-    let mut tabs: Vec<Span> = Vec::new();
-    for t in settings::Tab::ALL {
-        let on = t == st.tab;
-        tabs.push(Span::styled(format!(" {} ", t.title()), if on { theme::selected().add_modifier(Modifier::BOLD) } else { theme::dim() }));
-        tabs.push(Span::raw(" "));
+    let ih = inner.height as usize;
+    if w == 0 || ih == 0 {
+        return;
     }
-    let mut v: Vec<Line> = vec![Line::from(tabs), Line::raw("")];
+    let tab_spans: Vec<Span<'static>> = settings::Tab::ALL
+        .iter()
+        .map(|&t| {
+            let on = t == st.tab;
+            Span::styled(
+                format!(" {} ", t.title()),
+                if on { theme::selected().add_modifier(Modifier::BOLD) } else { theme::dim() },
+            )
+        })
+        .collect();
+    let active_tab = settings::Tab::ALL.iter().position(|&t| t == st.tab).unwrap_or(0);
+    let mut tab_start = 0;
+    while tab_start < active_tab {
+        let prefix = usize::from(tab_start > 0) * 2;
+        let used: usize = prefix
+            + tab_spans[tab_start..=active_tab].iter().map(Span::width).sum::<usize>()
+            + (active_tab - tab_start);
+        if used <= w {
+            break;
+        }
+        tab_start += 1;
+    }
+    let mut tabs: Vec<Span<'static>> = Vec::new();
+    if tab_start > 0 {
+        tabs.push(Span::styled("‹ ", theme::dim()));
+    }
+    for (idx, sp) in tab_spans.into_iter().enumerate().skip(tab_start) {
+        if idx > tab_start {
+            tabs.push(Span::raw(" "));
+        }
+        tabs.push(sp);
+    }
+    let mut v: Vec<Line> = vec![Line::from(tabs)];
+    let top_gap = usize::from(ih > 6);
+    if top_gap > 0 {
+        v.push(Line::raw(""));
+    }
     let scoped = st.entries.iter().any(|e| e.scope.is_some());
-    let name_w = (w / 3).clamp(12, 30);
+    let name_w = (w / 3).clamp(12, 30).min(w.saturating_sub(4).max(1));
     let scope_w = if scoped { 23 } else { 0 };
     let detail_w = w.saturating_sub(2 + name_w + scope_w + 1);
     if scoped {
         v.push(Line::from(vec![Span::styled(format!("  {:<name_w$}{:<8}{:<8}{:<7} {}", "Name", "Claude", "Codex", "Agy", "What"), theme::dim())]));
+    } else if st.tab == settings::Tab::Memory {
+        let count = st.entries.len();
+        let count_s = if count == 1 { "1 note".to_string() } else { format!("{count} notes") };
+        let label = st.memory_filter.label();
+        let header = truncate(&format!("  Filter: {label} · {count_s}"), w);
+        if let Some(rest) = header.strip_prefix("  Filter: ") {
+            if let Some((lbl, tail)) = rest.split_once(" · ") {
+                v.push(Line::from(vec![
+                    Span::styled("  Filter: ", theme::dim()),
+                    Span::styled(lbl.to_string(), theme::key()),
+                    Span::styled(format!(" · {tail}"), theme::dim()),
+                ]));
+            } else {
+                v.push(Line::styled(header, theme::key()));
+            }
+        } else {
+            v.push(Line::styled(header, theme::dim()));
+        }
     }
     // The keys, the copy question and the preview take the bottom.
-    let preview_h = if inner.height > 22 { 8 } else { 0 };
+    let preview_h = if ih > 22 { 8 } else { 0 };
     let ask = usize::from(st.copy.is_some());
-    let list_h = (inner.height as usize).saturating_sub(v.len() + 3 + preview_h + ask);
+    let bot_gap = usize::from(ih > 6);
+    let hints_h = usize::from(ih >= 2);
+    let bottom_h = preview_h + ask + bot_gap + hints_h;
+    let list_h = ih.saturating_sub(v.len() + bottom_h);
     let start = st.sel.saturating_sub(list_h.saturating_sub(1));
-    if st.entries.is_empty() {
-        v.push(Line::styled("  nothing here yet", theme::dim()));
-    }
-    for (i, e) in st.entries.iter().enumerate().skip(start).take(list_h.max(1)) {
-        let mut spans = vec![Span::styled(format!("{:<name_w$}", truncate(&e.name, name_w - 1)), if i == st.sel { bold() } else { plain() })];
-        if scoped {
-            match e.scope {
-                Some(sc) => {
-                    for (k, a) in settings::AGENTS.iter().enumerate() {
-                        spans.push(Span::raw("  "));
-                        spans.push(if sc[k] { Span::styled("✓", theme::agent(*a)) } else { Span::styled("·", line()) });
-                        spans.push(Span::raw(if k == 2 { "    " } else { "     " }));
+    if list_h > 0 {
+        if st.entries.is_empty() {
+            v.push(Line::styled("  nothing here yet", theme::dim()));
+        } else {
+            for (i, e) in st.entries.iter().enumerate().skip(start).take(list_h) {
+                let mut spans = vec![Span::styled(
+                    format!("{:<name_w$}", truncate(&e.name, name_w.saturating_sub(1))),
+                    if i == st.sel { bold() } else { plain() },
+                )];
+                if scoped {
+                    match e.scope {
+                        Some(sc) => {
+                            for (k, a) in settings::AGENTS.iter().enumerate() {
+                                spans.push(Span::raw("  "));
+                                spans.push(if sc[k] { Span::styled("✓", theme::agent(*a)) } else { Span::styled("·", line()) });
+                                spans.push(Span::raw(if k == 2 { "    " } else { "     " }));
+                            }
+                        }
+                        None => spans.push(Span::raw(" ".repeat(scope_w))),
                     }
                 }
-                None => spans.push(Span::raw(" ".repeat(scope_w))),
+                let detail = match &e.note {
+                    Some(n) => format!("{} · {n}", e.detail),
+                    None => e.detail.clone(),
+                };
+                spans.push(Span::styled(truncate(&detail, detail_w), if e.note.is_some() { theme::warn() } else { theme::dim() }));
+                v.push(row_line(spans, i == st.sel, w));
             }
         }
-        let detail = match &e.note {
-            Some(n) => format!("{} · {n}", e.detail),
-            None => e.detail.clone(),
-        };
-        spans.push(Span::styled(truncate(&detail, detail_w), if e.note.is_some() { theme::warn() } else { theme::dim() }));
-        v.push(row_line(spans, i == st.sel, w));
     }
     let used = v.len();
-    v.extend(std::iter::repeat_n(Line::raw(""), (inner.height as usize).saturating_sub(used + 2 + preview_h + ask)));
+    v.extend(std::iter::repeat_n(Line::raw(""), ih.saturating_sub(used + bottom_h)));
     let sel = st.entries.get(st.sel);
     if preview_h > 0 {
         v.push(Line::styled("─".repeat(w), line()));
         let text: Vec<String> = match sel {
+            Some(e) if matches!(e.kind, settings::Kind::Memory { .. }) => {
+                let rel = match &e.kind {
+                    settings::Kind::Memory { rel_path, .. } => rel_path.as_str(),
+                    _ => unreachable!(),
+                };
+                if let Some(body) = settings::memory_preview(&app.ctx.store, &app.ctx.paths, &app.ctx.cfg, rel) {
+                    body.lines().take(preview_h - 1).map(str::to_string).collect()
+                } else if e.path.as_ref().is_some_and(|p| p.is_file()) {
+                    std::fs::read_to_string(e.path.as_ref().unwrap()).unwrap_or_default().lines().take(preview_h - 1).map(str::to_string).collect()
+                } else {
+                    Vec::new()
+                }
+            }
             Some(e) if e.path.as_ref().is_some_and(|p| p.file_name().is_some_and(|n| n == "mcp.local.toml")) => {
                 vec!["(secrets hidden — press enter to edit)".into()]
             }
@@ -1198,21 +1274,42 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         let values = if secrets.is_empty() { String::new() } else { format!(" The values of {} go to mcp.local.toml (this machine, not in git).", secrets.join(", ")) };
         v.push(Line::styled(truncate(&format!("y again copies {} to ~/.config/frag/mcp.toml for every agent.{values}", e.name), w), theme::warn()));
     }
-    v.push(Line::raw(""));
-    let mut keys = vec![("←→", "Tab", 1), ("↑↓", "Move", 2)];
-    if sel.is_some_and(|e| e.path.is_some()) {
-        keys.push(("enter", "Edit", 0));
+    if bot_gap > 0 {
+        v.push(Line::raw(""));
     }
-    if sel.is_some_and(|e| e.scope.is_some()) {
-        keys.push(("1", "Claude", 0));
-        keys.push(("2", "Codex", 0));
-        keys.push(("3", "Agy", 0));
+    if hints_h > 0 {
+        let mut keys = if st.tab == settings::Tab::Memory {
+            vec![("←→", "Tab", 3), ("↑↓", "Move", 3), ("f", "Filter", 1)]
+        } else {
+            vec![("←→", "Tab", 1), ("↑↓", "Move", 2)]
+        };
+        if st.tab == settings::Tab::Memory {
+            if let Some(settings::Kind::Memory { pinned, is_episode, archived, .. }) = sel.map(|e| &e.kind) {
+                keys.push(("p", if *pinned { "Unpin" } else { "Pin" }, 1));
+                if *is_episode {
+                    keys.push(("P", "Promote", 2));
+                }
+                keys.push(("x", if *archived { "Restore" } else { "Archive" }, 1));
+            }
+            if sel.is_some_and(|e| e.path.is_some()) {
+                keys.push(("enter", "Edit", 2));
+            }
+        } else {
+            if sel.is_some_and(|e| e.path.is_some()) {
+                keys.push(("enter", "Edit", 0));
+            }
+            if sel.is_some_and(|e| e.scope.is_some()) {
+                keys.push(("1", "Claude", 0));
+                keys.push(("2", "Codex", 0));
+                keys.push(("3", "Agy", 0));
+            }
+            if sel.is_some_and(|e| matches!(e.kind, settings::Kind::NativeMcp(..))) {
+                keys.push(("y", "Copy for every agent", 0));
+            }
+        }
+        keys.push(("esc", "Close", 0));
+        v.push(Line::from(fit_hints(&keys, w)));
     }
-    if sel.is_some_and(|e| matches!(e.kind, settings::Kind::NativeMcp(..))) {
-        keys.push(("y", "Copy for every agent", 0));
-    }
-    keys.push(("esc", "Close", 0));
-    v.push(Line::from(fit_hints(&keys, w)));
     f.render_widget(Paragraph::new(v), inner);
 }
 

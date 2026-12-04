@@ -345,35 +345,75 @@ fn run_command(
     Ok(text)
 }
 
-/// Summarizes a dialog with the configured command, then the fallback, reporting progress to
-/// `on`. `None` when both fail; `Cancelled` when `cancel` is set.
-pub fn summarize(dialog: &str, paths: &Paths, cfg: &Config, cancel: &AtomicBool, on: &mut dyn FnMut(Live)) -> Result<Option<Summary>> {
+/// Returned by `run_prompt` when every configured command fails (or none is set), so `summarize`
+/// can map command exhaustion to `Ok(None)` while still propagating setup and cancel errors.
+#[derive(Debug)]
+struct AllCommandsFailed(Option<anyhow::Error>);
+
+impl std::fmt::Display for AllCommandsFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(_) => f.write_str("all summary commands failed"),
+            None => f.write_str("no summary command configured"),
+        }
+    }
+}
+
+impl std::error::Error for AllCommandsFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.as_ref().map(|e| e.as_ref())
+    }
+}
+
+/// Runs an arbitrary locked-down prompt through the configured summary command (with fallback),
+/// using frag's own agent homes and tool lockdown (no tools, no MCP, no session persistence).
+pub fn run_prompt(
+    paths: &Paths,
+    cfg: &Config,
+    prompt_text: &str,
+    cancel: &AtomicBool,
+    on_live: &mut dyn FnMut(Live),
+) -> Result<Summary> {
     let dir = paths.data_dir.join("summaries");
     std::fs::create_dir_all(&dir)?;
-    let p = prompt(dialog);
+    let mut last_err = None;
     for cmd in [&cfg.transfer.summary_command, &cfg.transfer.fallback_summary_command] {
         if cmd.is_empty() {
             continue;
         }
         let label = label_of(cmd);
-        on(Live::Start(label.clone()));
-        // The summarizer runs in frag's own agent home, like every frag launch.
+        on_live(Live::Start(label.clone()));
+        // The runner uses frag's own agent home, like every frag launch.
         let base = cmd.first().map(|b| Path::new(b).file_name().and_then(|s| s.to_str()).unwrap_or("").to_string()).unwrap_or_default();
         let envs: Vec<(&str, std::path::PathBuf)> = match base.as_str() {
             "claude" => vec![("CLAUDE_CONFIG_DIR", paths.claude_root())],
             "codex" => vec![("CODEX_HOME", paths.codex_root())],
             _ => Vec::new(),
         };
-        match run_command(cmd, &p, &dir, &envs, TIMEOUT, cancel, &mut |chars, elapsed| on(Live::Progress { chars, elapsed })) {
-            Ok(text) => return Ok(Some(Summary { text, model: model_of(cmd) })),
+        match run_command(cmd, prompt_text, &dir, &envs, TIMEOUT, cancel, &mut |chars, elapsed| {
+            on_live(Live::Progress { chars, elapsed })
+        }) {
+            Ok(text) => return Ok(Summary { text, model: model_of(cmd) }),
             Err(e) if e.is::<Cancelled>() => return Err(e),
             Err(e) => {
                 let error = format!("{e:#}").lines().next().unwrap_or("").to_string();
-                on(Live::Failed { label, error });
+                on_live(Live::Failed { label, error });
+                last_err = Some(e);
             }
         }
     }
-    Ok(None)
+    Err(anyhow::Error::new(AllCommandsFailed(last_err)))
+}
+
+/// Summarizes a dialog with the configured command, then the fallback, reporting progress to
+/// `on`. `None` when both fail; `Cancelled` when `cancel` is set.
+pub fn summarize(dialog: &str, paths: &Paths, cfg: &Config, cancel: &AtomicBool, on: &mut dyn FnMut(Live)) -> Result<Option<Summary>> {
+    let p = prompt(dialog);
+    match run_prompt(paths, cfg, &p, cancel, on) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.is::<AllCommandsFailed>() => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -511,5 +551,46 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"T
         assert_eq!(model_of(&["claude".into(), "-p".into(), "--model".into(), "haiku".into()]), "haiku");
         assert_eq!(label_of(&["claude".into(), "-p".into(), "--model".into(), "haiku".into()]), "claude haiku");
         assert_eq!(label_of(&["/usr/bin/codex".into(), "exec".into()]), "codex exec");
+    }
+
+    #[test]
+    fn run_prompt_uses_fallback_and_reports_live() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(home.path());
+        let mut cfg = Config::default();
+        let sv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        cfg.transfer.summary_command = sv(&["sh", "-c", "exit 2"]);
+        cfg.transfer.fallback_summary_command = sv(&["sh", "-c", "cat", "sh", "--model", "fb"]);
+        let no = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let out = run_prompt(&paths, &cfg, "custom prompt", &no, &mut |ev| events.push(ev)).unwrap();
+        assert_eq!(out.text, "custom prompt");
+        assert_eq!(out.model, "fb");
+        assert!(paths.data_dir.join("summaries").is_dir());
+        assert!(matches!(events.first(), Some(Live::Start(_))));
+        assert!(events.iter().any(|e| matches!(e, Live::Failed { .. })));
+    }
+
+    #[test]
+    fn summarize_delegates_and_handles_exhaustion_and_cancel() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(home.path());
+        let mut cfg = Config::default();
+        let sv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        cfg.transfer.summary_command = sv(&["sh", "-c", "exit 1"]);
+        cfg.transfer.fallback_summary_command = sv(&["sh", "-c", "exit 1"]);
+        let no = AtomicBool::new(false);
+        assert!(run_prompt(&paths, &cfg, "p", &no, &mut |_| {}).is_err());
+        assert!(summarize("hello", &paths, &cfg, &no, &mut |_| {}).unwrap().is_none());
+
+        cfg.transfer.summary_command = sv(&["sh", "-c", "cat"]);
+        cfg.transfer.fallback_summary_command.clear();
+        let some = summarize("dialog text", &paths, &cfg, &no, &mut |_| {}).unwrap().unwrap();
+        assert!(some.text.contains("<conversation>\ndialog text\n</conversation>"));
+
+        let yes = AtomicBool::new(true);
+        cfg.transfer.summary_command = sv(&["sh", "-c", "sleep 5"]);
+        let err = summarize("dialog", &paths, &cfg, &yes, &mut |_| {}).unwrap_err();
+        assert!(err.is::<Cancelled>());
     }
 }

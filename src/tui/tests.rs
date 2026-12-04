@@ -1021,3 +1021,180 @@ fn codex_home_model_newer_than_the_last_segment_wins() {
     cfg.apply_last_used(&f.app.ctx.store, &f.app.ctx.paths);
     assert_eq!(cfg.agents.codex.default_model, "m-1");
 }
+
+fn seed_memory_notes(f: &Fx) {
+    let mem = f.app.ctx.paths.memory_dir();
+    let ep_dir = f.app.ctx.paths.effective_episodes_dir(&f.app.ctx.cfg);
+    std::fs::create_dir_all(mem.join("gotchas")).unwrap();
+    std::fs::create_dir_all(&ep_dir).unwrap();
+    std::fs::write(
+        mem.join("MEMORY.md"),
+        "---\nid: mem_index\nname: Memory Index\ndescription: Top-level memory index\nkind: rule\nscope: global\npinned: true\nstatus: active\n---\n\nSee [[gotchas/clippy.md]].\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mem.join("gotchas/clippy.md"),
+        "---\nid: mem_clippy\nname: Avoid cargo fmt\ndescription: Never run cargo fmt on frag\nkind: gotcha\nscope: project:frag\ntags: [rust, tui]\npinned: true\nstatus: active\n---\n\nFormat only edited lines.\x1b[31m\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ep_dir.join("ep-1.md"),
+        "---\nid: ep_1\nname: Episode trap\ndescription: Episode workaround note\nkind: episode\nscope: project:frag\npinned: false\nstatus: active\n---\n\nGotcha: always check retention.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mem.join("old-note.md"),
+        "---\nid: mem_old\nname: Old Note\ndescription: Archived note\nkind: fact\nscope: global\npinned: false\nstatus: archived\n---\n\nRetired.\n",
+    )
+    .unwrap();
+}
+
+fn open_memory_tab(app: &mut App) {
+    app.on_key(ch(','));
+    for _ in 0..4 {
+        app.on_key(code(KeyCode::Right));
+    }
+    let Some(Dialog::Settings(st)) = &app.dialog else { panic!("expected settings dialog") };
+    assert_eq!(st.tab, crate::settings::Tab::Memory);
+}
+
+#[test]
+fn memory_tab_lists_indexed_notes_and_renders_all_sizes() {
+    let mut f = fx();
+    seed_memory_notes(&f);
+    open_memory_tab(&mut f.app);
+    {
+        let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!() };
+        assert_eq!(st.memory_filter, crate::settings::MemoryFilter::Curated);
+        let names: Vec<&str> = st.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["MEMORY.md", "gotchas/clippy.md"]);
+        assert!(st.entries[1].detail.contains("[gotcha] frag · ★ · Never run cargo fmt on frag"), "{}", st.entries[1].detail);
+    }
+    // Select gotchas/clippy.md so preview loads it (with control chars in body).
+    f.app.on_key(code(KeyCode::Down));
+    for (w, h) in [(120u16, 30u16), (60, 16), (160, 8), (50, 30)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("Memory"), "{w}x{h}:\n{out}");
+        assert!(out.contains("Filter: curated"), "{w}x{h}:\n{out}");
+        assert!(out.contains("esc Close") || out.contains("esc"), "{w}x{h}:\n{out}");
+        assert!(!out.contains('\x1b'), "{w}x{h} must sanitize control chars:\n{out}");
+    }
+    let wide = render(&mut f.app, 120, 30);
+    assert!(wide.contains("kind: gotcha") && wide.contains("tags: rust, tui") && wide.contains("backlinks: MEMORY.md"), "{wide}");
+    // Previewing never mutates memory_access_log.
+    let logs: i64 = f.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM memory_access_log", [], |r| r.get(0)).unwrap();
+    assert_eq!(logs, 0);
+}
+
+#[test]
+fn memory_tab_f_cycles_filters() {
+    let mut f = fx();
+    seed_memory_notes(&f);
+    open_memory_tab(&mut f.app);
+    // Ctrl+f must be ignored.
+    f.app.on_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!() };
+    assert_eq!(st.memory_filter, crate::settings::MemoryFilter::Curated);
+
+    f.app.on_key(ch('f'));
+    {
+        let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!() };
+        assert_eq!(st.memory_filter, crate::settings::MemoryFilter::All);
+        assert!(st.entries.iter().any(|e| e.name == "episodes/ep-1.md"));
+        assert!(!st.entries.iter().any(|e| e.name == "old-note.md"));
+        assert_eq!(f.app.msg.as_ref().map(|m| m.text.as_str()), Some("memory filter: all (+episodes)"));
+    }
+
+    f.app.on_key(ch('f'));
+    {
+        let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!() };
+        assert_eq!(st.memory_filter, crate::settings::MemoryFilter::Stale);
+        let names: Vec<&str> = st.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["old-note.md"]);
+        assert_eq!(f.app.msg.as_ref().map(|m| m.text.as_str()), Some("memory filter: stale/archived"));
+    }
+
+    f.app.on_key(ch('f'));
+    let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!() };
+    assert_eq!(st.memory_filter, crate::settings::MemoryFilter::Curated);
+}
+
+#[test]
+fn memory_tab_p_toggles_pinned_on_disk_and_ui() {
+    let mut f = fx();
+    seed_memory_notes(&f);
+    open_memory_tab(&mut f.app);
+    f.app.on_key(code(KeyCode::Down)); // gotchas/clippy.md
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("p Unpin"), "{out}");
+
+    f.app.on_key(ch('p'));
+    let clippy_path = f.app.ctx.paths.memory_dir().join("gotchas/clippy.md");
+    let raw = std::fs::read_to_string(&clippy_path).unwrap();
+    assert!(raw.contains("pinned: false"), "{raw}");
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("p Pin") && out.contains("100%"), "{out}");
+
+    f.app.on_key(ch('p'));
+    let raw = std::fs::read_to_string(&clippy_path).unwrap();
+    assert!(raw.contains("pinned: true"), "{raw}");
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("p Unpin"), "{out}");
+}
+
+#[test]
+fn memory_tab_x_archives_and_restores_note() {
+    let mut f = fx();
+    seed_memory_notes(&f);
+    open_memory_tab(&mut f.app);
+    f.app.on_key(code(KeyCode::Down)); // gotchas/clippy.md
+    f.app.on_key(ch('x'));
+    let clippy_path = f.app.ctx.paths.memory_dir().join("gotchas/clippy.md");
+    assert!(std::fs::read_to_string(&clippy_path).unwrap().contains("status: archived"));
+    {
+        let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!() };
+        assert!(!st.entries.iter().any(|e| e.name == "gotchas/clippy.md"));
+    }
+
+    // Switch to Stale and restore it.
+    f.app.on_key(ch('f'));
+    f.app.on_key(ch('f'));
+    {
+        let Some(Dialog::Settings(st)) = &mut f.app.dialog else { panic!() };
+        st.sel = st.entries.iter().position(|e| e.name == "gotchas/clippy.md").unwrap();
+    }
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("x Restore") && out.contains("archived · press x to restore"), "{out}");
+    f.app.on_key(ch('x'));
+    assert!(std::fs::read_to_string(&clippy_path).unwrap().contains("status: active"));
+
+    f.app.on_key(ch('f'));
+    let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!() };
+    assert!(st.entries.iter().any(|e| e.name == "gotchas/clippy.md"));
+}
+
+#[test]
+fn memory_tab_shift_p_promotes_episode_to_curated() {
+    let mut f = fx();
+    seed_memory_notes(&f);
+    open_memory_tab(&mut f.app);
+    // Curated note flashes message instead of promoting.
+    f.app.on_key(ch('P'));
+    assert_eq!(f.app.msg.as_ref().map(|m| m.text.as_str()), Some("already in curated memory"));
+
+    // Switch to All, select episode, press P.
+    f.app.on_key(ch('f'));
+    {
+        let Some(Dialog::Settings(st)) = &mut f.app.dialog else { panic!() };
+        st.sel = st.entries.iter().position(|e| e.name == "episodes/ep-1.md").unwrap();
+    }
+    f.app.on_key(ch('P'));
+    let msg = f.app.msg.as_ref().map(|m| m.text.clone()).unwrap_or_default();
+    assert!(msg.starts_with("promoted to "), "{msg}");
+    let promoted_rel = msg.strip_prefix("promoted to ").unwrap();
+    assert!(f.app.ctx.paths.memory_dir().join(promoted_rel).is_file());
+    let ep_raw = std::fs::read_to_string(f.app.ctx.paths.effective_episodes_dir(&f.app.ctx.cfg).join("ep-1.md")).unwrap();
+    assert!(ep_raw.contains("status: archived"), "{ep_raw}");
+    let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!() };
+    assert!(st.entries.iter().any(|e| e.name == promoted_rel));
+}

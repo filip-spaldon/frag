@@ -10,6 +10,7 @@ mod ingest;
 mod launch;
 mod markers;
 mod mcp;
+mod memory;
 mod model;
 mod noise;
 mod render;
@@ -133,6 +134,11 @@ enum Cmd {
     },
     /// Regenerate per-launch artifacts from ~/.config/frag
     Render,
+    /// Shared memory index, search, capture, and maintenance
+    Memory {
+        #[command(subcommand)]
+        cmd: MemoryCmd,
+    },
     /// Check versions, formats, argument sizes and protected paths
     Doctor {
         #[arg(long)]
@@ -175,6 +181,66 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum MemoryCmd {
+    /// Search indexed memory notes
+    Search {
+        query: Vec<String>,
+        #[arg(long, default_value = "auto")]
+        scope: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List indexed memory notes
+    Ls {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        tier: Option<String>,
+        #[arg(long)]
+        stale: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a memory note's metadata and body
+    Show { id: String },
+    /// Capture session episodes and optionally extract curated notes via LLM
+    Capture {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        llm: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// Deduplicate or LLM-consolidate active episodes into curated notes
+    Consolidate {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        llm: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Evaluate retention decay (dry-run unless --apply is passed)
+    Sweep {
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Rebuild the memory SQLite FTS5 index from Markdown files
+    Reindex,
+    /// Print memory index statistics and broken wikilinks
+    Stats,
+}
+
 fn main() -> Result<()> {
     // `frag ls | head` closes stdout early: exit quietly instead of panicking.
     let default_hook = std::panic::take_hook();
@@ -198,6 +264,16 @@ fn main() -> Result<()> {
         }
         Some(Cmd::Rm { session, native }) => cli::rm(session, native),
         Some(Cmd::Render) => cli::render_cmd(),
+        Some(Cmd::Memory { cmd }) => match cmd {
+            MemoryCmd::Search { query, scope, kind, all, json } => cli::memory_search(query, scope, kind, all, json),
+            MemoryCmd::Ls { scope, tier, stale, json } => cli::memory_ls(scope, tier, stale, json),
+            MemoryCmd::Show { id } => cli::memory_show(id),
+            MemoryCmd::Capture { session, all, llm, dry_run, quiet } => cli::memory_capture(session, all, llm, dry_run, quiet),
+            MemoryCmd::Consolidate { project, llm, dry_run } => cli::memory_consolidate(project, llm, dry_run),
+            MemoryCmd::Sweep { apply } => cli::memory_sweep(apply),
+            MemoryCmd::Reindex => cli::memory_reindex(),
+            MemoryCmd::Stats => cli::memory_stats(),
+        },
         Some(Cmd::Doctor { protected }) => doctor::run(protected),
         Some(Cmd::Watch) => cli::watch(),
         Some(Cmd::Setup { agents, copy, yes }) => setup::cmd(agents, copy, yes),
@@ -212,5 +288,49 @@ fn main() -> Result<()> {
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
         None => tui::run(),
         Some(Cmd::Mcp { session }) => mcp::serve(session),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_memory_subcommands_and_defaults() {
+        let cli = Cli::try_parse_from(["frag", "memory", "search", "auth", "bug"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Memory { cmd: MemoryCmd::Search { query, scope, kind, all, json } }) => {
+                assert_eq!(query, vec!["auth", "bug"]);
+                assert_eq!(scope, "auto");
+                assert!(kind.is_none());
+                assert!(!all);
+                assert!(!json);
+            }
+            _ => panic!("expected Memory Search"),
+        }
+
+        let cli = Cli::try_parse_from(["frag", "memory", "sweep"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Memory { cmd: MemoryCmd::Sweep { apply } }) => assert!(!apply),
+            _ => panic!("expected Memory Sweep"),
+        }
+
+        let cli = Cli::try_parse_from(["frag", "memory", "sweep", "--apply"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Memory { cmd: MemoryCmd::Sweep { apply } }) => assert!(apply),
+            _ => panic!("expected Memory Sweep --apply"),
+        }
+
+        let cli = Cli::try_parse_from(["frag", "memory", "capture", "--session", "abc", "--llm", "--quiet"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Memory { cmd: MemoryCmd::Capture { session, all, llm, dry_run, quiet } }) => {
+                assert_eq!(session.as_deref(), Some("abc"));
+                assert!(!all);
+                assert!(llm);
+                assert!(!dry_run);
+                assert!(quiet);
+            }
+            _ => panic!("expected Memory Capture"),
+        }
     }
 }

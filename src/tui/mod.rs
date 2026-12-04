@@ -68,12 +68,13 @@ pub fn run() -> Result<()> {
         let cfg = ctx.cfg.agent(agy).clone();
         std::thread::spawn(move || crate::adapters::agy::catalog::refresh(&root, &cfg, false).unwrap_or(false))
     });
+    let saved_termios = crate::pty::save_termios();
     enter(None)?;
     let res = (|| -> Result<()> {
         let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
         let mut app = App::new(ctx);
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
-        let res = event_loop(&mut term, &mut app, &mut model_refresh);
+        let res = event_loop(&mut term, &mut app, &mut model_refresh, saved_termios.as_ref());
         app.shutdown();
         res
     })();
@@ -89,7 +90,12 @@ fn refresh_with_status(term: &mut Term, app: &mut App, text: &str) -> Result<()>
     Ok(())
 }
 
-fn event_loop(term: &mut Term, app: &mut App, model_refresh: &mut Option<std::thread::JoinHandle<bool>>) -> Result<()> {
+fn event_loop(
+    term: &mut Term,
+    app: &mut App,
+    model_refresh: &mut Option<std::thread::JoinHandle<bool>>,
+    saved_termios: Option<&crate::pty::SavedTermios>,
+) -> Result<()> {
     while !app.quit {
         if model_refresh.as_ref().is_some_and(|job| job.is_finished())
             && model_refresh.take().unwrap().join().unwrap_or(false)
@@ -105,10 +111,33 @@ fn event_loop(term: &mut Term, app: &mut App, model_refresh: &mut Option<std::th
             continue;
         }
         if let Some(p) = app.pending.take() {
-            // Suspend: normal screen, cooked mode, visible cursor.
-            leave();
-            app.execute(p);
-            enter(Some(term))?;
+            if matches!(p, app::Pending::Edit { .. }) {
+                // Suspend: normal screen, cooked mode, visible cursor.
+                leave();
+                app.execute(p);
+                enter(Some(term))?;
+            } else {
+                // Stay inside Alternate Screen and proxy the agent through a PTY so the
+                // underlying main shell screen is never flashed or polluted.
+                app.busy = Some("syncing session…".into());
+                let mut child_exited = false;
+                let res = {
+                    let mut on_exit = || {
+                        child_exited = true;
+                        let _ = enable_raw_mode();
+                        let _ = term.clear();
+                        let _ = term.draw(|f| ui::draw_snapshot(f, app));
+                    };
+                    App::run_pending_in_pty(&app.ctx, &p, saved_termios, &mut on_exit)
+                };
+                if !child_exited {
+                    let _ = enable_raw_mode();
+                    let _ = term.clear();
+                }
+                app.apply_launch_outcome(res);
+                refresh_with_status(term, app, "syncing session…")?;
+                app.reopen_detail_if_open();
+            }
             continue;
         }
         if event::poll(Duration::from_millis(if animating { 33 } else { 500 }))?

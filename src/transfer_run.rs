@@ -608,6 +608,15 @@ impl Drop for RemoveSeed {
 /// Writes a prepared transfer (a new native session, or frag's pages for a seeded start) and
 /// launches the target agent.
 pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<LaunchOutcome> {
+    launch_prepared_with_pty(ctx, r, print, None)
+}
+
+pub fn launch_prepared_with_pty(
+    ctx: &Ctx,
+    r: &Ready,
+    print: Option<String>,
+    pty: Option<launch::PtyHooks<'_>>,
+) -> Result<LaunchOutcome> {
     adapters::validate_model_effort(Some(&r.model), Some(&r.effort))?;
     let (sid, target, p) = (r.sid.as_str(), r.target, &r.p);
     still_current(ctx, sid, p)?;
@@ -630,7 +639,9 @@ pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<La
             tx.commit()?;
             return Err(error);
         }
-        eprintln!("frag: wrote native {target} session {} ({} bytes)", w.native_id, w.bytes);
+        if pty.is_none() {
+            eprintln!("frag: wrote native {target} session {} ({} bytes)", w.native_id, w.bytes);
+        }
         let spec = LaunchSpec {
             session_id: sid.to_string(),
             agent: target,
@@ -643,7 +654,7 @@ pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<La
             covers: None,
             agy_seed: None,
         };
-        return launch::launch(ctx, &spec);
+        return launch::launch_with_pty(ctx, &spec, pty);
     }
     // Seeded: pages for `history_transfer`, then a fresh target session.
     let pages = paginate(&r.doc, p.cpt);
@@ -663,7 +674,9 @@ pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<La
     } else {
         std::fs::write(&file, serde_json::to_string(&pages)?)?;
     }
-    eprintln!("frag: seeded transfer: {} page(s) in {}", pages.len(), file.display());
+    if pty.is_none() {
+        eprintln!("frag: seeded transfer: {} page(s) in {}", pages.len(), file.display());
+    }
     let tool = match target {
         AgentKind::Claude => "mcp__frag__history_transfer",
         AgentKind::Codex | AgentKind::Agy => "history_transfer (MCP server `frag`)",
@@ -687,7 +700,7 @@ pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<La
         covers: Some(p.covers.clone()),
         agy_seed,
     };
-    launch::launch(ctx, &spec)
+    launch::launch_with_pty(ctx, &spec, pty)
 }
 
 /// A prepared transfer is written only while it is what the user saw: the session still

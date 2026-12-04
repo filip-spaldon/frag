@@ -151,7 +151,16 @@ fn live_exe(exe: PathBuf) -> PathBuf {
     exe
 }
 
+pub struct PtyHooks<'a> {
+    pub termios: Option<&'a crate::pty::SavedTermios>,
+    pub on_child_exit: &'a mut dyn FnMut(),
+}
+
 pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
+    launch_with_pty(ctx, spec, None)
+}
+
+pub fn launch_with_pty(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'_>>) -> Result<LaunchOutcome> {
     if let Some(id) = spec.resume_native.as_deref().filter(|id| !adapters::valid_native_id(id)) {
         bail!("not a session id: {id:?}");
     }
@@ -224,12 +233,33 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
     )?;
     let launch_row = ctx.store.conn.last_insert_rowid();
 
+    let in_pty = pty.is_some();
     let mut out = LaunchOutcome::default();
     if spec.print {
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         let o = cmd.output().with_context(|| format!("running {}", ctx.cfg.agent(spec.agent).binary))?;
         out.success = o.status.success();
         out.stdout = Some(String::from_utf8_lossy(&o.stdout).into_owned());
+    } else if let Some(hooks) = pty {
+        let mut tmux = TmuxWindow::enter(
+            ctx.store.session(&spec.session_id).ok().map(|s| s.title).as_deref().unwrap_or(""),
+        );
+        let mut poll_cb = || {
+            // Keep the index live; errors here are not fatal.
+            if let Ok(Some(n)) = find_native(ctx, ad.as_ref(), spec, &new_id, started, log_path) {
+                let _ = ingest_and_attach(ctx, ad.as_ref(), spec, &n, log_path, model.as_deref(), effort.as_deref());
+                if let Some(tw) = tmux.as_mut()
+                    && let Ok(s) = ctx.store.session(&spec.session_id)
+                {
+                    tw.set_title(&s.title);
+                }
+            }
+        };
+        let status = crate::pty::run(&mut cmd, hooks.termios, &mut poll_cb)
+            .with_context(|| format!("running {}", ctx.cfg.agent(spec.agent).binary))?;
+        (hooks.on_child_exit)();
+        drop(tmux);
+        out.success = status.success();
     } else {
         let mut child = cmd.spawn().with_context(|| format!("running {}", ctx.cfg.agent(spec.agent).binary))?;
         let mut tmux = TmuxWindow::enter(
@@ -277,19 +307,22 @@ pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
         out.native_id = Some(n.0);
     }
     if !spec.print && ctx.cfg.memory.auto_capture && out.segment_id.is_some() {
-        maybe_capture_after_launch(ctx, &spec.session_id);
+        maybe_capture_after_launch(ctx, &spec.session_id, !in_pty);
     }
     Ok(out)
 }
 
-fn maybe_capture_after_launch(ctx: &Ctx, session_id: &str) {
-    if let Err(e) = crate::memory::capture::capture_session_zero_llm(&ctx.store, &ctx.paths, &ctx.cfg, session_id) {
+fn maybe_capture_after_launch(ctx: &Ctx, session_id: &str, log_stderr: bool) {
+    if let Err(e) = crate::memory::capture::capture_session_zero_llm(&ctx.store, &ctx.paths, &ctx.cfg, session_id)
+        && log_stderr
+    {
         eprintln!("frag: memory capture warning: {e:#}");
     }
     match should_spawn_llm_capture(ctx, session_id) {
-        Ok(true) => spawn_llm_capture_bg(session_id),
+        Ok(true) => spawn_llm_capture_bg(session_id, log_stderr),
         Ok(false) => {}
-        Err(e) => eprintln!("frag: memory capture warning: {e:#}"),
+        Err(e) if log_stderr => eprintln!("frag: memory capture warning: {e:#}"),
+        Err(_) => {}
     }
 }
 
@@ -352,16 +385,18 @@ fn spawn_and_reap(mut cmd: std::process::Command) -> Result<()> {
     Ok(())
 }
 
-fn spawn_llm_capture_bg(session_id: &str) {
+fn spawn_llm_capture_bg(session_id: &str, log_stderr: bool) {
     #[cfg(not(test))]
     {
-        if let Err(e) = frag_exe().and_then(|exe| spawn_and_reap(build_llm_capture_command(&exe, session_id))) {
+        if let Err(e) = frag_exe().and_then(|exe| spawn_and_reap(build_llm_capture_command(&exe, session_id)))
+            && log_stderr
+        {
             eprintln!("frag: memory capture warning: {e:#}");
         }
     }
     #[cfg(test)]
     {
-        let _ = session_id;
+        let _ = (session_id, log_stderr);
     }
 }
 
@@ -670,7 +705,7 @@ mod tests {
         let mut ctx = Ctx { paths, cfg, store };
 
         // Manual mode: zero-LLM episode runs, LLM gate stays false.
-        maybe_capture_after_launch(&ctx, &sid);
+        maybe_capture_after_launch(&ctx, &sid, true);
         assert!(!should_spawn_llm_capture(&ctx, &sid).unwrap());
         let (method, last_id): (String, i64) = ctx
             .store

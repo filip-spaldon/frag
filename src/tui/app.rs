@@ -1062,34 +1062,55 @@ impl App {
         if let Pending::Edit { path, tab, sel, memory_filter } = p {
             return self.edit(&path, tab, sel, memory_filter);
         }
-        let res = self.run_pending(&p);
+        let res = Self::run_pending(&self.ctx, &p, None);
+        self.apply_launch_outcome(res);
+        self.refresh();
+        self.reopen_detail_if_open();
+    }
+
+    /// Runs an agent launch inside a PTY while the TUI remains in the alternate screen.
+    pub fn run_pending_in_pty(
+        ctx: &Ctx,
+        p: &Pending,
+        termios: Option<&crate::pty::SavedTermios>,
+        on_child_exit: &mut dyn FnMut(),
+    ) -> Result<launch::LaunchOutcome> {
+        Self::run_pending(ctx, p, Some(launch::PtyHooks { termios, on_child_exit }))
+    }
+
+    pub fn apply_launch_outcome(&mut self, res: Result<launch::LaunchOutcome>) {
         match res {
             Ok(out) if out.discarded => self.info("nothing was said, so no session was kept"),
             Ok(out) if out.success => self.info("back from the agent"),
             Ok(_) => self.error("the agent exited with an error"),
             Err(e) => self.error(format!("{e:#}")),
         }
-        self.refresh();
+    }
+
+    pub fn reopen_detail_if_open(&mut self) {
         if let Screen::Detail(d) = &self.screen {
             let id = d.session.id.clone();
             self.open_detail(&id, None);
         }
     }
 
-    fn run_pending(&self, p: &Pending) -> Result<launch::LaunchOutcome> {
-        let ctx = &self.ctx;
+    fn run_pending(ctx: &Ctx, p: &Pending, pty: Option<launch::PtyHooks<'_>>) -> Result<launch::LaunchOutcome> {
         match p {
             Pending::Resume { sid } => {
                 let segs = ctx.store.session_segments(sid)?;
                 let seg = segs.last().context("session has no segments")?;
-                cli::finish_quiet(ctx, sid, launch::launch(ctx, &cli::resume_spec(sid, seg, None, None, None)))
+                cli::finish_quiet(ctx, sid, launch::launch_with_pty(ctx, &cli::resume_spec(sid, seg, None, None, None), pty))
             }
-            Pending::ResumeSegment { sid, seg_id } => cli::resume_segment(ctx, sid, &current_segment(ctx, sid, seg_id)?, None, None, None),
+            Pending::ResumeSegment { sid, seg_id } => {
+                cli::resume_segment_with_pty(ctx, sid, &current_segment(ctx, sid, seg_id)?, None, None, None, pty)
+            }
             Pending::New { agent, cwd, title } => {
                 let (sid, spec) = cli::new_spec(ctx, *agent, None, None, cwd.clone(), title.as_deref(), None)?;
-                cli::finish_quiet(ctx, &sid, launch::launch(ctx, &spec))
+                cli::finish_quiet(ctx, &sid, launch::launch_with_pty(ctx, &spec, pty))
             }
-            Pending::Launch(r) => cli::finish_quiet(ctx, &r.sid, transfer_run::launch_prepared(ctx, r, None)),
+            Pending::Launch(r) => {
+                cli::finish_quiet(ctx, &r.sid, transfer_run::launch_prepared_with_pty(ctx, r, None, pty))
+            }
             Pending::Edit { .. } => unreachable!("handled by execute"),
         }
     }

@@ -425,7 +425,19 @@ pub fn resume_segment(
     effort: Option<String>,
     print: Option<String>,
 ) -> Result<launch::LaunchOutcome> {
-    let out = finish_quiet(ctx, sid, launch::launch(ctx, &resume_spec(sid, seg, model, effort, print)))?;
+    resume_segment_with_pty(ctx, sid, seg, model, effort, print, None)
+}
+
+pub fn resume_segment_with_pty(
+    ctx: &Ctx,
+    sid: &str,
+    seg: &SegmentRow,
+    model: Option<String>,
+    effort: Option<String>,
+    print: Option<String>,
+    pty: Option<launch::PtyHooks<'_>>,
+) -> Result<launch::LaunchOutcome> {
+    let out = finish_quiet(ctx, sid, launch::launch_with_pty(ctx, &resume_spec(sid, seg, model, effort, print), pty))?;
     let now = ctx.store.segment(&seg.id)?;
     if now.is_some_and(|s| s.session_id.as_deref() == Some(sid) && (out.success || s.turns > seg.turns)) {
         ctx.store.attach_segment(&seg.id, sid)?;

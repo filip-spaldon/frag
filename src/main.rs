@@ -13,6 +13,7 @@ mod mcp;
 mod memory;
 mod model;
 mod noise;
+mod pty;
 mod render;
 mod settings;
 mod setup;

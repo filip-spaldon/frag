@@ -437,8 +437,17 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
 - **Live**: an inotify watcher on both roots runs whenever frag runs, including while a launched
   agent holds the terminal (frag waits as its parent process).
 - **On agent exit**: a final ingest of that transcript, deterministic zero-LLM memory episode
-  capture (plus detached background LLM extraction when `memory.llm_extract = "auto"` and
-  `turns >= min_llm_turns`; §16.3), then a UI refresh.
+  capture (local FTS5 sync only so exit never blocks on HTTP embeddings, plus detached background
+  LLM extraction when `memory.llm_extract = "auto"` and `turns >= min_llm_turns`; §16.3), then a
+  UI refresh.
+- **TUI alternate-screen PTY relay (`src/pty.rs`)**: when an interactive agent is launched from
+  the TUI, frag keeps the outer terminal in alternate screen and runs the child inside a PTY
+  proxy (`openpty`, `SIGWINCH` forwarding, and an alternate-screen sequence filter that neutralizes
+  `1049`/`1047`/`47` toggles). Exiting an agent immediately resets terminal modes and draws the
+  frag TUI (`syncing session…`) before post-exit ingest/refresh, so the underlying shell screen
+  never flashes and no agent exit/resume banners leak into the main terminal when quitting frag.
+  Direct CLI launches (`frag new`, `frag resume`, `frag claude|codex|agy`) still inherit the
+  terminal directly.
 - **tmux window title**: during an interactive launch inside tmux (`$TMUX` + `$TMUX_PANE`), frag
   renames that pane's window to `frag: <title>` (sanitized, truncated to 24 chars of title, or
   `frag` while untitled), updates it on the 5 s poll if the title changes, and restores

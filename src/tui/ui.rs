@@ -32,18 +32,52 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_detail(f, top, body, app);
     } else {
         draw_tabs(f, top, app);
-        if app.search.is_some() {
-            draw_search(f, body, app);
+        if let Some(s) = &app.search {
+            let mut scroll = s.scroll;
+            draw_search(f, body, app, &mut scroll);
+            if let Some(s) = &mut app.search {
+                s.scroll = scroll;
+            }
         } else {
             if app.view == View::Hidden {
                 draw_hidden_note(f, gap);
             }
-            draw_list(f, body, app);
+            let mut table = app.table;
+            draw_list(f, body, app, &mut table);
+            app.table = table;
         }
     }
     draw_footer(f, foot, app);
     if let Some(d) = &app.dialog {
         // Dim everything behind the dialog.
+        let all = f.area();
+        f.buffer_mut().set_style(all, Style::new().add_modifier(Modifier::DIM));
+        draw_dialog(f, d, app);
+    }
+}
+
+/// Draws the current TUI state without mutating scroll caches (used during PTY handoff).
+pub fn draw_snapshot(f: &mut Frame, app: &App) {
+    let gap_h = u16::from(!compact(f.area()) || app.view == View::Hidden);
+    let [top, gap, body, foot] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(gap_h), Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
+    if matches!(app.screen, Screen::Detail(_)) {
+        draw_detail_snapshot(f, top, body, app);
+    } else {
+        draw_tabs(f, top, app);
+        if let Some(s) = &app.search {
+            let mut scroll = s.scroll;
+            draw_search(f, body, app, &mut scroll);
+        } else {
+            if app.view == View::Hidden {
+                draw_hidden_note(f, gap);
+            }
+            let mut table = app.table;
+            draw_list(f, body, app, &mut table);
+        }
+    }
+    draw_footer(f, foot, app);
+    if let Some(d) = &app.dialog {
         let all = f.area();
         f.buffer_mut().set_style(all, Style::new().add_modifier(Modifier::DIM));
         draw_dialog(f, d, app);
@@ -286,7 +320,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
 
 // ---------- session list ----------
 
-fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
+fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::widgets::TableState) {
     let hidden = app.view == View::Hidden;
     let tight = compact(f.area());
     let block = pane(if hidden { "Hidden sessions" } else { "Sessions" }, false);
@@ -385,15 +419,15 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
         })
         .collect();
     let table = Table::new(rows, widths.into_iter().map(|c| Constraint::Length(c as u16))).header(header).column_spacing(2);
-    app.table.select(if app.sessions.is_empty() { None } else { Some(app.sel) });
-    f.render_stateful_widget(table, inner, &mut app.table);
+    table_state.select(if app.sessions.is_empty() { None } else { Some(app.sel) });
+    f.render_stateful_widget(table, inner, table_state);
     if inner.height > 1 && !tight {
         f.render_widget(Paragraph::new(Span::styled("─".repeat(w), line())), Rect { y: inner.y + 1, height: 1, ..inner });
     }
 
     let n = app.sessions.len();
     let visible = (inner.height as usize).saturating_sub(if tight { 1 } else { 2 });
-    let first = app.table.offset();
+    let first = table_state.offset();
     let range = format!("{}–{} of {n}", first + 1, (first + visible).min(n));
     // Without a bottom border the range goes to the right of the top one.
     let block = match (n > 0 && visible > 0, tight) {
@@ -412,12 +446,12 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
 
 // ---------- search ----------
 
-fn draw_search(f: &mut Frame, area: Rect, app: &mut App) {
+fn draw_search(f: &mut Frame, area: Rect, app: &App, scroll: &mut usize) {
     let now = now_ms();
     let view = app.view.title();
     let paths = app.ctx.paths.clone();
     let tight = compact(f.area());
-    let Some(s) = &mut app.search else { return };
+    let Some(s) = &app.search else { return };
     let [input, list] = Layout::vertical([Constraint::Length(if tight { 1 } else { 3 }), Constraint::Min(1)]).areas(area);
 
     let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -476,13 +510,13 @@ fn draw_search(f: &mut Frame, area: Rect, app: &mut App) {
         lines.push(hit_line(h, i == s.sel, w, now));
     }
     let h = (body.height as usize).max(1);
-    if sel_top < s.scroll {
-        s.scroll = sel_top;
+    if sel_top < *scroll {
+        *scroll = sel_top;
     }
-    if sel_line >= s.scroll + h {
-        s.scroll = sel_line + 1 - h;
+    if sel_line >= *scroll + h {
+        *scroll = sel_line + 1 - h;
     }
-    f.render_widget(Paragraph::new(lines).scroll((s.scroll as u16, 0)), body);
+    f.render_widget(Paragraph::new(lines).scroll((*scroll as u16, 0)), body);
     let block = match (s.hits.is_empty(), tight) {
         (true, _) => block,
         (false, false) => block.title_bottom(edge(format!("match {} of {}", s.sel + 1, s.hits.len()))),
@@ -544,13 +578,30 @@ fn hit_line(h: &SearchHit, on: bool, w: usize, now: i64) -> Line<'static> {
 // ---------- detail ----------
 
 fn draw_detail(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
+    let Screen::Detail(d) = &app.screen else { return };
+    let (conv, block, tight) = draw_detail_chrome(f, top, body, app, d);
+    let inner = block.inner(conv);
+    let Screen::Detail(d) = &mut app.screen else { return };
+    d.view_h = inner.height as usize;
+    d.ensure_lines(inner.width as usize);
+    d.scroll = d.scroll.min(d.lines.len().saturating_sub(d.view_h));
+    draw_detail_conv(f, conv, block, tight, &d.lines, d.scroll, d.view_h);
+}
+
+fn draw_detail_snapshot(f: &mut Frame, top: Rect, body: Rect, app: &App) {
+    let Screen::Detail(d) = &app.screen else { return };
+    let (conv, block, tight) = draw_detail_chrome(f, top, body, app, d);
+    let view_h = block.inner(conv).height as usize;
+    let scroll = d.scroll.min(d.lines.len().saturating_sub(view_h));
+    draw_detail_conv(f, conv, block, tight, &d.lines, scroll, view_h);
+}
+
+fn draw_detail_chrome(f: &mut Frame, top: Rect, body: Rect, app: &App, d: &Detail) -> (Rect, Block<'static>, bool) {
     let now = now_ms();
     let view = app.view.title();
     let paths = app.ctx.paths.clone();
-    let Screen::Detail(d) = &app.screen else { return };
     let (dialog, markers, io) = app.tokens(&d.session);
     let total = cli::size_tokens(&app.ctx.cfg, &d.session);
-    let Screen::Detail(d) = &mut app.screen else { return };
     let s = &d.session;
     let started = d.segs.iter().filter_map(|g| g.started_at).min().unwrap_or(s.created_at);
 
@@ -628,17 +679,26 @@ fn draw_detail(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
     let tight = compact(f.area());
     let block = pane("Conversation", false).title(edge_spans(note));
     let block = if tight { block.borders(ratatui::widgets::Borders::TOP) } else { block };
+    (conv, block, tight)
+}
+
+fn draw_detail_conv(
+    f: &mut Frame,
+    conv: Rect,
+    block: Block<'static>,
+    tight: bool,
+    lines: &[DLine],
+    scroll: usize,
+    view_h: usize,
+) {
     let inner = block.inner(conv);
-    d.view_h = inner.height as usize;
-    d.ensure_lines(inner.width as usize);
-    d.scroll = d.scroll.min(d.lines.len().saturating_sub(d.view_h));
     let w = inner.width as usize;
-    let shown: Vec<Line> = d.lines.iter().skip(d.scroll).take(d.view_h).map(|l| dialog_line(l, w)).collect();
-    let block = match (d.lines.len() > d.view_h, tight) {
+    let shown: Vec<Line> = lines.iter().skip(scroll).take(view_h).map(|l| dialog_line(l, w)).collect();
+    let block = match (lines.len() > view_h, tight) {
         (false, _) => block,
-        (true, false) => block.title_bottom(edge(format!("{}%", d.scroll * 100 / (d.lines.len() - d.view_h)))),
+        (true, false) => block.title_bottom(edge(format!("{}%", scroll * 100 / (lines.len() - view_h)))),
         // No bottom border: the position goes to the top one.
-        (true, true) => block.title(edge(format!("{}%", d.scroll * 100 / (d.lines.len() - d.view_h))).right_aligned()),
+        (true, true) => block.title(edge(format!("{}%", scroll * 100 / (lines.len() - view_h))).right_aligned()),
     };
     f.render_widget(block, conv);
     f.render_widget(Paragraph::new(shown), inner);

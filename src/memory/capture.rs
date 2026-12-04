@@ -263,7 +263,7 @@ pub fn capture_session_zero_llm(
         tx.commit()?;
     }
 
-    index::sync(store, paths, cfg)?;
+    index::sync_local(store, paths, cfg)?;
     Ok(Some(episode_path))
 }
 

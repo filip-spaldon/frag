@@ -296,3 +296,11 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   - Added session rename in store (`Store::rename_session`, sets `named=1` without touching native
     transcripts), CLI (`frag rename <session> <title...>`), and TUI (`e` in list and detail views
     -> `Dialog::Rename`, `ctrl+u` clears, `enter` saves). 221 tests, clippy 0.
+- 2026-12-04 Alternate-screen PTY relay for TUI-launched agents (`src/pty.rs`):
+  - TUI agent launches stay inside frag's alternate screen via a pure-`libc` PTY proxy with
+    `SIGWINCH` forwarding and `AltScreenFilter` neutralizing `1049`/`1047`/`47` toggles, so exiting
+    an agent transitions directly back into frag (`syncing session…`) with zero shell flash and
+    quitting frag leaves zero agent resume banners in the main terminal.
+  - `capture_session_zero_llm` switched to `index::sync_local` so agent exit never blocks on local
+    Ollama HTTP embeddings. Verified end-to-end in tmux with a mock fullscreen agent. 230 tests,
+    clippy 0.

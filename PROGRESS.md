@@ -304,3 +304,4 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   - `capture_session_zero_llm` switched to `index::sync_local` so agent exit never blocks on local
     Ollama HTTP embeddings. Verified end-to-end in tmux with a mock fullscreen agent. 230 tests,
     clippy 0.
+- 2026-12-05 Release v0.5.5 (version bump, GitHub release with Linux x86_64 binary).

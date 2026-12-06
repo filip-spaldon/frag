@@ -305,3 +305,16 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     Ollama HTTP embeddings. Verified end-to-end in tmux with a mock fullscreen agent. 230 tests,
     clippy 0.
 - 2026-12-05 Release v0.5.5 (version bump, GitHub release with Linux x86_64 binary).
+- 2026-12-06 Standalone Usage window & customizable keybindings:
+  - Added `src/usage.rs`, `Store::agent_usage_stats`, and `frag usage [agent] [--cached] [--json]`
+    CLI: fetches live quotas directly from frag's isolated agent homes (`env/claude` OAuth API,
+    `env/codex` `app-server` RPC, `env/agy` `agy -p /usage`) with atomic cache
+    (`~/.local/share/frag/usage-cache.json`) + instant offline `frag.db` stats (today/7d/all-time
+    tokens, sessions, prompts, 7-day chart/sparkline, top models).
+  - Added TUI `Dialog::Usage` (`u` by default) with `Overview` + per-agent tabs, async background
+    refresh spinner, and responsive wide/compact layouts (`120x30`, `60x16`, `160x8`).
+  - Added `[keys]` in `src/config.rs` (`KeysCfg`, `KeyAction`, conflict detection, `ctrl+`/`alt+`/
+    named keys) and Settings `Keys` tab (`enter` interactive key capture, `x` reset to default,
+    saved via `toml_edit` to `config.toml`), wired into main list dispatch, footer hints, and
+    `Dialog::Help`. 236 tests, clippy 0.
+- 2026-12-06 Release v0.6.0 (version bump, GitHub release with Linux x86_64 binary).

@@ -1,6 +1,6 @@
 [package]
 name = "frag"
-version = "0.5.5"
+version = "0.6.0"
 edition = "2024"
 description = "Session hub for AI coding agents: shared history, skills and memory across Claude Code, Codex and Antigravity"
 license = "MIT"

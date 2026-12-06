@@ -11,7 +11,9 @@ use crate::summary::Cancelled;
 use crate::transfer_run::{self, Event as JobEvent, Preview, Ready, Step, TransferSpec};
 use crate::standing;
 use crate::trash;
+use crate::config::{KeyAction, format_key_event};
 use crate::settings::{self, Tab};
+use crate::usage::{self, UsageSnapshot};
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
@@ -197,6 +199,8 @@ pub struct SettingsForm {
     /// A native MCP server waiting for a second `y` to be copied.
     pub copy: Option<usize>,
     pub memory_filter: settings::MemoryFilter,
+    /// When `Some`, the next key press replaces this action's keybinding.
+    pub capturing_key: Option<KeyAction>,
 }
 
 impl SettingsForm {
@@ -205,7 +209,7 @@ impl SettingsForm {
     }
 
     pub fn with_filter(ctx: &Ctx, cwd: &str, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter) -> Self {
-        let mut f = SettingsForm { tab, sel, entries: Vec::new(), copy: None, memory_filter };
+        let mut f = SettingsForm { tab, sel, entries: Vec::new(), copy: None, memory_filter, capturing_key: None };
         f.reload(ctx, cwd);
         f
     }
@@ -218,6 +222,91 @@ impl SettingsForm {
         };
         self.sel = self.sel.min(self.entries.len().saturating_sub(1));
         self.copy = None;
+        self.capturing_key = None;
+    }
+}
+
+// ---------- usage ----------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UsageTab {
+    Overview,
+    Agent(AgentKind),
+}
+
+impl UsageTab {
+    pub fn all(cfg: &crate::config::Config) -> Vec<UsageTab> {
+        let mut v = vec![UsageTab::Overview];
+        for a in cfg.enabled_agents() {
+            v.push(UsageTab::Agent(a));
+        }
+        v
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            UsageTab::Overview => "Overview",
+            UsageTab::Agent(a) => a.name(),
+        }
+    }
+}
+
+pub struct UsageForm {
+    pub tab: UsageTab,
+    pub snapshot: UsageSnapshot,
+    pub refreshing: bool,
+    pub started: Instant,
+    rx: Option<mpsc::Receiver<UsageSnapshot>>,
+}
+
+impl UsageForm {
+    pub fn new(ctx: &Ctx) -> Self {
+        let now = now_ms();
+        let snapshot = usage::load_snapshot(&ctx.paths, &ctx.store, &ctx.cfg, now);
+        let stale = snapshot.updated_at_ms == 0 || now.saturating_sub(snapshot.updated_at_ms) > usage::AUTO_REFRESH_AFTER_MS;
+        let mut f = UsageForm {
+            tab: UsageTab::Overview,
+            snapshot,
+            refreshing: false,
+            started: Instant::now(),
+            rx: None,
+        };
+        if stale && ctx.store.path().is_some() {
+            f.trigger_refresh(ctx);
+        }
+        f
+    }
+
+    pub fn trigger_refresh(&mut self, ctx: &Ctx) {
+        if self.refreshing {
+            return;
+        }
+        let Some(reopened) = ctx.reopen() else { return };
+        let Ok(bg_ctx) = reopened else { return };
+        let (tx, rx) = mpsc::channel();
+        self.refreshing = true;
+        self.started = Instant::now();
+        self.rx = Some(rx);
+        std::thread::spawn(move || {
+            let snap = usage::refresh_snapshot(&bg_ctx.paths, &bg_ctx.store, &bg_ctx.cfg, None);
+            let _ = tx.send(snap);
+        });
+    }
+
+    pub fn poll(&mut self) {
+        let Some(rx) = &self.rx else { return };
+        match rx.try_recv() {
+            Ok(snap) => {
+                self.snapshot = snap;
+                self.refreshing = false;
+                self.rx = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.refreshing = false;
+                self.rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
     }
 }
 
@@ -651,6 +740,7 @@ impl Drop for ProgressForm {
 
 pub enum Dialog {
     Settings(SettingsForm),
+    Usage(Box<UsageForm>),
     Progress(Box<ProgressForm>),
     Continue(ContinueForm),
     New(NewForm),
@@ -1138,14 +1228,98 @@ impl App {
     }
 
     fn list_key(&mut self, k: KeyEvent) {
+        let n = self.sessions.len();
+        let keys = &self.ctx.cfg.keys;
+        if keys.matches(KeyAction::Quit, k) {
+            self.quit = true;
+            return;
+        }
+        if keys.matches(KeyAction::Help, k) {
+            self.dialog = Some(Dialog::Help);
+            return;
+        }
+        if keys.matches(KeyAction::Settings, k) {
+            self.dialog = Some(Dialog::Settings(SettingsForm::new(&self.ctx, &self.cwd, Tab::Instructions, 0)));
+            return;
+        }
+        if keys.matches(KeyAction::Usage, k) {
+            self.dialog = Some(Dialog::Usage(Box::new(UsageForm::new(&self.ctx))));
+            return;
+        }
+        if keys.matches(KeyAction::Transfer, k) {
+            self.open_transfer();
+            return;
+        }
+        if keys.matches(KeyAction::New, k) {
+            self.dialog = Some(Dialog::New(NewForm::new(&self.ctx, &self.cwd)));
+            return;
+        }
+        if keys.matches(KeyAction::Rename, k) {
+            self.open_rename();
+            return;
+        }
+        if keys.matches(KeyAction::Search, k) {
+            self.search = Some(Search::new());
+            return;
+        }
+        if keys.matches(KeyAction::Filter, k) {
+            self.filter = self.filter.next(&self.ctx.cfg);
+            self.reload();
+            return;
+        }
+        if keys.matches(KeyAction::View, k)
+            || (!k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && k.code == KeyCode::Char('A') && keys.get(KeyAction::View) == "tab")
+        {
+            self.view = self.view.next();
+            if self.sort.col == SortCol::Hidden && self.view != View::Hidden {
+                self.sort = Sort::default();
+            }
+            self.sel = 0;
+            self.reload();
+            return;
+        }
+        if keys.matches(KeyAction::Sort, k) {
+            let cols: Vec<SortCol> = SortCol::ALL.into_iter().filter(|c| *c != SortCol::Hidden || self.view == View::Hidden).collect();
+            let i = cols.iter().position(|c| *c == self.sort.col).map_or(0, |i| (i + 1) % cols.len());
+            self.sort = Sort { col: cols[i], desc: cols[i].desc_first() };
+            self.resort();
+            return;
+        }
+        if keys.matches(KeyAction::SortDir, k) {
+            self.sort.desc = !self.sort.desc;
+            self.resort();
+            return;
+        }
+        if keys.matches(KeyAction::Details, k) {
+            if let Some(id) = self.selected().map(|s| s.id.clone()) {
+                self.open_detail(&id, None);
+            }
+            return;
+        }
+        if keys.matches(KeyAction::Archive, k) {
+            self.set_status("archived");
+            return;
+        }
+        if keys.matches(KeyAction::Reopen, k) {
+            self.reopen_selected();
+            return;
+        }
+        if keys.matches(KeyAction::Delete, k) {
+            self.open_delete();
+            return;
+        }
+        if keys.matches(KeyAction::Pick, k) {
+            self.open_pick();
+            return;
+        }
+        if keys.matches(KeyAction::Refresh, k) {
+            self.want_refresh = true;
+            return;
+        }
         if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return;
         }
-        let n = self.sessions.len();
         match k.code {
-            KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('?') => self.dialog = Some(Dialog::Help),
-            KeyCode::Char(',') => self.dialog = Some(Dialog::Settings(SettingsForm::new(&self.ctx, &self.cwd, Tab::Instructions, 0))),
             KeyCode::Down | KeyCode::Char('j') => self.sel = (self.sel + 1).min(n.saturating_sub(1)),
             KeyCode::Up | KeyCode::Char('k') => self.sel = self.sel.saturating_sub(1),
             KeyCode::PageDown => self.sel = (self.sel + 10).min(n.saturating_sub(1)),
@@ -1153,42 +1327,6 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => self.sel = 0,
             KeyCode::Char('G') | KeyCode::End => self.sel = n.saturating_sub(1),
             KeyCode::Enter => self.act_resume(),
-            KeyCode::Char('t') => self.open_transfer(),
-            KeyCode::Char('n') => self.dialog = Some(Dialog::New(NewForm::new(&self.ctx, &self.cwd))),
-            KeyCode::Char('e') => self.open_rename(),
-            KeyCode::Char('/') => self.search = Some(Search::new()),
-            KeyCode::Char('f') => {
-                self.filter = self.filter.next(&self.ctx.cfg);
-                self.reload();
-            }
-            KeyCode::Char('A') | KeyCode::Tab => {
-                self.view = self.view.next();
-                if self.sort.col == SortCol::Hidden && self.view != View::Hidden {
-                    self.sort = Sort::default();
-                }
-                self.sel = 0;
-                self.reload();
-            }
-            KeyCode::Char('s') => {
-                let cols: Vec<SortCol> = SortCol::ALL.into_iter().filter(|c| *c != SortCol::Hidden || self.view == View::Hidden).collect();
-                let i = cols.iter().position(|c| *c == self.sort.col).map_or(0, |i| (i + 1) % cols.len());
-                self.sort = Sort { col: cols[i], desc: cols[i].desc_first() };
-                self.resort();
-            }
-            KeyCode::Char('S') => {
-                self.sort.desc = !self.sort.desc;
-                self.resort();
-            }
-            KeyCode::Char('v') => {
-                if let Some(id) = self.selected().map(|s| s.id.clone()) {
-                    self.open_detail(&id, None);
-                }
-            }
-            KeyCode::Char('a') => self.set_status("archived"),
-            KeyCode::Char('r') => self.reopen_selected(),
-            KeyCode::Char('d') => self.open_delete(),
-            KeyCode::Char('m') => self.open_pick(),
-            KeyCode::Char('R') => self.want_refresh = true,
             _ => {}
         }
     }
@@ -1473,11 +1611,12 @@ impl App {
         let mut d = match self.dialog.take() {
             Some(Dialog::Progress(f)) => return self.progress_key(f, k),
             Some(Dialog::Settings(f)) => return self.settings_key(f, k),
+            Some(Dialog::Usage(f)) => return self.usage_key(f, k),
             Some(d) => d,
             None => return,
         };
         let out = match &mut d {
-            Dialog::Progress(_) | Dialog::Settings(_) => Outcome::Keep,
+            Dialog::Progress(_) | Dialog::Settings(_) | Dialog::Usage(_) => Outcome::Keep,
             Dialog::Help => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter) {
                     Outcome::Close
@@ -1602,7 +1741,7 @@ impl App {
                 }
                 self.reload();
             }
-            Dialog::Help | Dialog::Progress(_) | Dialog::Settings(_) => {}
+            Dialog::Help | Dialog::Progress(_) | Dialog::Settings(_) | Dialog::Usage(_) => {}
         }
     }
 
@@ -1653,9 +1792,67 @@ impl App {
         self.dialog = Some(Dialog::Progress(Box::new(f)));
     }
 
+    fn usage_key(&mut self, mut f: Box<UsageForm>, k: KeyEvent) {
+        if k.code == KeyCode::Esc || k.code == KeyCode::Char('q') || self.ctx.cfg.keys.matches(KeyAction::Usage, k) {
+            return;
+        }
+        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            self.dialog = Some(Dialog::Usage(f));
+            return;
+        }
+        let tabs = UsageTab::all(&self.ctx.cfg);
+        let tab_at = |d: isize| {
+            let i = tabs.iter().position(|t| *t == f.tab).unwrap_or(0) as isize;
+            tabs[(i + d).rem_euclid(tabs.len() as isize) as usize]
+        };
+        match k.code {
+            KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => f.tab = tab_at(1),
+            KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') => f.tab = tab_at(-1),
+            KeyCode::Char(c @ ('1'..='4')) => {
+                let idx = (c as u8 - b'1') as usize;
+                if let Some(&t) = tabs.get(idx) {
+                    f.tab = t;
+                }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                f.trigger_refresh(&self.ctx);
+                if f.refreshing {
+                    self.info("refreshing live quotas…");
+                }
+            }
+            _ => {}
+        }
+        self.dialog = Some(Dialog::Usage(f));
+    }
+
     fn settings_key(&mut self, mut f: SettingsForm, k: KeyEvent) {
+        if let Some(action) = f.capturing_key {
+            if k.code == KeyCode::Esc {
+                f.capturing_key = None;
+                self.info("cancelled");
+            } else if let Some(spec) = format_key_event(k) {
+                match settings::set_keybind(&self.ctx.paths, &mut self.ctx.cfg, action, Some(&spec)) {
+                    Ok(()) => {
+                        f.capturing_key = None;
+                        f.reload(&self.ctx, &self.cwd);
+                        self.info(format!("{} bound to {spec}", action.title()));
+                    }
+                    Err(err) => {
+                        f.capturing_key = None;
+                        self.error(format!("{err:#}"));
+                    }
+                }
+            } else {
+                self.error("unsupported key (use a letter, punctuation, tab, f1-f12, or ctrl+/alt+)");
+            }
+            self.dialog = Some(Dialog::Settings(f));
+            return;
+        }
         if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             self.dialog = Some(Dialog::Settings(f));
+            return;
+        }
+        if self.ctx.cfg.keys.matches(KeyAction::Settings, k) {
             return;
         }
         let n = f.entries.len();
@@ -1684,6 +1881,11 @@ impl App {
                 f.copy = None;
             }
             KeyCode::Enter | KeyCode::Char('e') => match f.entries.get(f.sel) {
+                Some(e) if matches!(e.kind, settings::Kind::Keybind { .. }) => {
+                    if let settings::Kind::Keybind { action, .. } = e.kind {
+                        f.capturing_key = Some(action);
+                    }
+                }
                 Some(e) if e.path.is_some() => {
                     self.pending = Some(Pending::Edit {
                         path: e.path.clone().unwrap(),
@@ -1696,6 +1898,17 @@ impl App {
                 Some(_) => self.error("an agent's own server: frag does not change it; y copies it for every agent"),
                 None => {}
             },
+            KeyCode::Char('x') | KeyCode::Backspace if f.tab == Tab::Keys => {
+                if let Some(settings::Kind::Keybind { action, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) {
+                    match settings::set_keybind(&self.ctx.paths, &mut self.ctx.cfg, action, None) {
+                        Ok(()) => {
+                            f.reload(&self.ctx, &self.cwd);
+                            self.info(format!("{} reset to default ({})", action.title(), action.default_key()));
+                        }
+                        Err(err) => self.error(format!("{err:#}")),
+                    }
+                }
+            }
             KeyCode::Char('f') if f.tab == Tab::Memory => {
                 f.memory_filter = f.memory_filter.next();
                 f.sel = 0;
@@ -1843,6 +2056,10 @@ impl App {
             Some(Dialog::Progress(f)) => {
                 f.poll();
                 f.running()
+            }
+            Some(Dialog::Usage(f)) => {
+                f.poll();
+                f.refreshing
             }
             _ => false,
         }

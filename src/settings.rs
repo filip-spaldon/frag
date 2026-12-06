@@ -2,7 +2,7 @@
 //! of every agent. frag edits only its own files (`~/.config/frag`); the agents' own configs are
 //! read, never written.
 
-use crate::config::{Config, Paths};
+use crate::config::{Config, KeyAction, Paths};
 use crate::memory::{self, MemoryTier};
 use crate::model::AgentKind;
 use crate::render;
@@ -24,11 +24,21 @@ pub enum Tab {
     Plugins,
     Memory,
     Mcp,
+    Keys,
     Config,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [Tab::Instructions, Tab::Skills, Tab::Subagents, Tab::Plugins, Tab::Memory, Tab::Mcp, Tab::Config];
+    pub const ALL: [Tab; 8] = [
+        Tab::Instructions,
+        Tab::Skills,
+        Tab::Subagents,
+        Tab::Plugins,
+        Tab::Memory,
+        Tab::Mcp,
+        Tab::Keys,
+        Tab::Config,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -38,6 +48,7 @@ impl Tab {
             Tab::Plugins => "Plugins",
             Tab::Memory => "Memory",
             Tab::Mcp => "MCP",
+            Tab::Keys => "Keys",
             Tab::Config => "Config",
         }
     }
@@ -87,6 +98,12 @@ pub enum Kind {
         is_episode: bool,
         archived: bool,
         retention: f64,
+    },
+    /// A configurable TUI keybinding stored in `config.toml` under `[keys]`.
+    Keybind {
+        action: KeyAction,
+        current: String,
+        default: String,
     },
 }
 
@@ -426,6 +443,26 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
             }
             out
         }
+        Tab::Keys => KeyAction::ALL
+            .into_iter()
+            .map(|action| {
+                let current = cfg.keys.get(action).to_string();
+                let default = action.default_key().to_string();
+                let detail = if current == default {
+                    format!("[{current}]")
+                } else {
+                    format!("[{current}]  (default: {default})")
+                };
+                Entry {
+                    name: action.title().into(),
+                    detail,
+                    path: None,
+                    scope: None,
+                    kind: Kind::Keybind { action, current, default },
+                    note: None,
+                }
+            })
+            .collect(),
         Tab::Config => vec![
             Entry::file("config.toml", "transfers, agents, scopes, trash", c.join("config.toml")),
             Entry::file("mcp.toml", "shared MCP servers for every agent", mcp_file(paths)),
@@ -458,6 +495,36 @@ pub(crate) fn write_scope(file: &Path, section: &str, name: &str, scope: [bool; 
         t.insert("agents", toml_edit::value(list));
     }
     fs::write(file, doc.to_string()).with_context(|| format!("writing {}", file.display()))
+}
+
+/// Writes one `[keys]` override in `config.toml` (or removes it when `spec` matches the default
+/// or is `None`) and updates `cfg.keys` in memory.
+pub fn set_keybind(paths: &Paths, cfg: &mut Config, action: KeyAction, spec: Option<&str>) -> Result<()> {
+    let target = spec.unwrap_or_else(|| action.default_key()).trim();
+    if crate::config::parse_key_spec(target).is_none() {
+        bail!("unsupported key '{target}'");
+    }
+    if let Some(other) = cfg.keys.conflict(action, target) {
+        bail!("key '{target}' is already bound to {}", other.title());
+    }
+    let file = paths.config_dir.join("config.toml");
+    let text = fs::read_to_string(&file).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {}", file.display()))?;
+    if target == action.default_key() {
+        if let Some(t) = doc.get_mut("keys").and_then(|v| v.as_table_like_mut()) {
+            t.remove(action.toml_key());
+        }
+    } else {
+        let sec = doc.entry("keys").or_insert(toml_edit::table());
+        let t = sec.as_table_like_mut().with_context(|| format!("{}: `keys` is not a table", file.display()))?;
+        t.insert(action.toml_key(), toml_edit::value(target));
+    }
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&file, doc.to_string()).with_context(|| format!("writing {}", file.display()))?;
+    cfg.keys.set(action, target.to_string());
+    Ok(())
 }
 
 /// Gives or takes an entry from `agent`; writes `config.toml` or `mcp.toml`.

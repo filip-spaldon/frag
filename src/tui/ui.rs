@@ -3,7 +3,7 @@
 use super::app::*;
 use super::theme::{self, accent, bold, key, line, plain};
 use crate::cli::{self, home_rel, truncate};
-use crate::config::Paths;
+use crate::config::{KeyAction, Paths};
 use crate::launch::PLACEHOLDER_TITLE;
 use crate::model::{AgentKind, ItemKind, now_ms};
 use crate::store::{SearchHit, SegmentRow, SessionRow};
@@ -290,27 +290,29 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             w,
         ))
     } else {
+        let k = &app.ctx.cfg.keys;
         let status = match app.view {
-            View::Active => ("a", "Archive"),
-            View::Archived => ("r", "Reopen"),
-            View::Hidden => ("r", "Show again"),
-            View::Trashed => ("r", "Restore"),
+            View::Active => (k.get(KeyAction::Archive), "Archive"),
+            View::Archived => (k.get(KeyAction::Reopen), "Reopen"),
+            View::Hidden => (k.get(KeyAction::Reopen), "Show again"),
+            View::Trashed => (k.get(KeyAction::Reopen), "Restore"),
         };
         Line::from(fit_hints(
             &[
                 ("enter", "Continue", 0),
-                ("t", "Transfer", 2),
-                ("n", "New", 1),
-                ("/", "Search", 1),
-                ("v", "Details", 2),
-                ("e", "Rename", 5),
-                ("s", "Sort", 3),
-                ("f", "Filter", 3),
-                ("tab", "View", 2),
+                (k.get(KeyAction::Transfer), "Transfer", 2),
+                (k.get(KeyAction::New), "New", 1),
+                (k.get(KeyAction::Search), "Search", 1),
+                (k.get(KeyAction::Details), "Details", 2),
+                (k.get(KeyAction::Rename), "Rename", 5),
+                (k.get(KeyAction::Sort), "Sort", 3),
+                (k.get(KeyAction::Filter), "Filter", 3),
+                (k.get(KeyAction::View), "View", 2),
                 (status.0, status.1, 4),
-                ("d", "Delete", 4),
-                (",", "Settings", 4),
-                ("q", "Quit", 0),
+                (k.get(KeyAction::Delete), "Delete", 4),
+                (k.get(KeyAction::Usage), "Usage", 3),
+                (k.get(KeyAction::Settings), "Settings", 4),
+                (k.get(KeyAction::Quit), "Quit", 0),
             ],
             w,
         ))
@@ -856,30 +858,40 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::Transfer(t) => return draw_transfer(f, t, area),
         Dialog::Progress(p) => return draw_progress(f, p, area),
         Dialog::Settings(st) => return draw_settings(f, st, app, area),
+        Dialog::Usage(u) => return draw_usage(f, u, app, area),
         Dialog::Help => {
-            let keys = [
-                ("↑↓  j k", "Move"),
-                ("g  G", "Top / bottom"),
-                ("enter", "Continue (asks which agent when it is in both)"),
-                ("t", "Continue in another agent"),
-                ("n", "New session"),
-                ("e", "Rename session"),
-                ("/", "Search, live: enter continues, tab shows details"),
-                ("f", "Filter: all / agent / this folder"),
-                ("s  S", "Sort by the next column / reverse the order"),
-                (",", "Settings: instructions, skills, subagents, memory, MCP"),
-                ("tab  A", "Views: Active / Archived / Hidden / Trash"),
-                ("v", "Details (o shows tool outputs)"),
-                ("a  r", "Archive / reopen (r also restores trashed files"),
-                ("", "and shows a hidden session again)"),
-                ("d", "Delete: move to the trash, optionally the native files"),
-                ("m", "Attach a segment to another session"),
-                ("R", "Re-index"),
-                ("q  esc", "Quit / back, close"),
+            let k = &app.ctx.cfg.keys;
+            let sort_pair = format!("{}  {}", k.get(KeyAction::Sort), k.get(KeyAction::SortDir));
+            let ar_pair = format!("{}  {}", k.get(KeyAction::Archive), k.get(KeyAction::Reopen));
+            let quit_pair = format!("{}  esc", k.get(KeyAction::Quit));
+            let view_pair = if k.get(KeyAction::View) == "tab" { "tab  A".into() } else { k.get(KeyAction::View).to_string() };
+            let keys: Vec<(String, &'static str)> = vec![
+                ("↑↓  j k".into(), "Move"),
+                ("g  G".into(), "Top / bottom"),
+                ("enter".into(), "Continue (asks which agent when it is in both)"),
+                (k.get(KeyAction::Transfer).into(), "Continue in another agent"),
+                (k.get(KeyAction::New).into(), "New session"),
+                (k.get(KeyAction::Rename).into(), "Rename session"),
+                (k.get(KeyAction::Search).into(), "Search, live: enter continues, tab shows details"),
+                (k.get(KeyAction::Filter).into(), "Filter: all / agent / this folder"),
+                (sort_pair, "Sort by the next column / reverse the order"),
+                (k.get(KeyAction::Usage).into(), "Usage & live quotas for every agent"),
+                (k.get(KeyAction::Settings).into(), "Settings: instructions, skills, subagents, memory, MCP, keys"),
+                (view_pair, "Views: Active / Archived / Hidden / Trash"),
+                (k.get(KeyAction::Details).into(), "Details (o shows tool outputs)"),
+                (ar_pair, "Archive / reopen (reopen also restores trashed files"),
+                (String::new(), "and shows a hidden session again)"),
+                (k.get(KeyAction::Delete).into(), "Delete: move to the trash, optionally the native files"),
+                (k.get(KeyAction::Pick).into(), "Attach a segment to another session"),
+                (k.get(KeyAction::Refresh).into(), "Re-index"),
+                (quit_pair, "Quit / back, close"),
             ];
             let n = keys.len() as u16;
-            let lines = keys.into_iter().map(|(k, what)| Line::from(vec![Span::styled(format!("{k:<10}"), key()), Span::raw(what)])).collect();
-            ("Keys", false, lines, 72, n + 3)
+            let lines = keys
+                .into_iter()
+                .map(|(k, what)| Line::from(vec![Span::styled(format!("{k:<12}"), key()), Span::raw(what)]))
+                .collect();
+            ("Keys", false, lines, 74, n + 3)
         }
         Dialog::New(n) => {
             let state = folder_state(&app.ctx.paths.home, &n.cwd);
@@ -1220,6 +1232,16 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             Some(e) if e.path.as_ref().is_some_and(|p| p.is_file()) => {
                 std::fs::read_to_string(e.path.as_ref().unwrap()).unwrap_or_default().lines().take(preview_h - 1).map(str::to_string).collect()
             }
+            Some(e) if matches!(e.kind, settings::Kind::Keybind { .. }) => {
+                if let settings::Kind::Keybind { action, current, default } = &e.kind {
+                    vec![
+                        format!("Action: {} ([keys].{} in config.toml)", action.title(), action.toml_key()),
+                        format!("Current: {current}   Default: {default}   (enter rebinds, x resets to default)"),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
             Some(e) if e.path.is_some() => vec!["(no file yet: enter creates it)".into()],
             Some(e) => vec![e.detail.clone(), "An agent's own server: frag reads it and never changes it. y copies it into mcp.toml, so every agent gets it.".into()],
             None => Vec::new(),
@@ -1228,7 +1250,12 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             v.push(Line::styled(truncate(&l.replace('\t', "    "), w), theme::dim()));
         }
     }
-    if let Some(e) = sel.filter(|_| st.copy.is_some()) {
+    if let Some(action) = st.capturing_key {
+        v.push(Line::styled(
+            truncate(&format!("Press new key for {} (esc to cancel)…", action.title()), w),
+            theme::warn().add_modifier(Modifier::BOLD),
+        ));
+    } else if let Some(e) = sel.filter(|_| st.copy.is_some()) {
         let agent = match e.kind {
             settings::Kind::NativeMcp(a, _) => a,
             _ => AgentKind::Claude,
@@ -1257,6 +1284,13 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             if sel.is_some_and(|e| e.path.is_some()) {
                 keys.push(("enter", "Edit", 2));
             }
+        } else if st.tab == settings::Tab::Keys {
+            if st.capturing_key.is_some() {
+                keys = vec![("any key", "Bind", 0), ("esc", "Cancel", 0)];
+            } else {
+                keys.push(("enter", "Rebind", 0));
+                keys.push(("x", "Reset default", 1));
+            }
         } else {
             if sel.is_some_and(|e| e.path.is_some()) {
                 keys.push(("enter", "Edit", 0));
@@ -1274,6 +1308,266 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         v.push(Line::from(fit_hints(&keys, w)));
     }
     f.render_widget(Paragraph::new(v), inner);
+}
+
+fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
+    let h = if area.height <= 10 { area.height } else { area.height.saturating_sub(2) };
+    let r = centered(area, 110, h);
+    f.render_widget(Clear, r);
+    let pad = u16::from(r.height > 10);
+    let now = now_ms();
+    let title = if u.refreshing {
+        let spin = SPIN[((u.started.elapsed().as_millis() / 90) as usize) % SPIN.len()];
+        format!("Usage {spin} refreshing")
+    } else if u.snapshot.updated_at_ms > 0 {
+        format!("Usage · {}", theme::last_active(Some(u.snapshot.updated_at_ms), now))
+    } else {
+        "Usage".into()
+    };
+    let block = frame(&title, false).padding(Padding::new(2, 2, pad, 0));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let w = inner.width as usize;
+    let ih = inner.height as usize;
+    if w == 0 || ih == 0 {
+        return;
+    }
+
+    let tabs = UsageTab::all(&app.ctx.cfg);
+    let mut tab_line: Vec<Span<'static>> = Vec::new();
+    for (i, &t) in tabs.iter().enumerate() {
+        if i > 0 {
+            tab_line.push(Span::raw(" "));
+        }
+        let on = t == u.tab;
+        tab_line.push(Span::styled(
+            format!(" {} ", t.title()),
+            if on { theme::selected().add_modifier(Modifier::BOLD) } else { theme::dim() },
+        ));
+    }
+
+    let mut v: Vec<Line<'static>> = vec![Line::from(tab_line)];
+    if ih > 8 {
+        v.push(Line::raw(""));
+    }
+
+    let body_budget = ih.saturating_sub(if ih > 8 { 4 } else { 2 });
+    let mut body: Vec<Line<'static>> = Vec::new();
+
+    match u.tab {
+        UsageTab::Overview => {
+            let narrow = w < 72;
+            for (idx, a) in u.snapshot.agents.iter().enumerate() {
+                if idx > 0 && !narrow && ih > 16 {
+                    body.push(Line::styled("┄".repeat(w.min(104)), line()));
+                }
+                let mut head: Vec<Span<'static>> = vec![Span::styled(a.agent.name().to_string(), theme::agent(a.agent).add_modifier(Modifier::BOLD))];
+                if let Some(t) = a.live.tier.as_deref().filter(|s| !s.is_empty()) {
+                    head.push(Span::styled(format!(" · {t}"), theme::dim()));
+                }
+                if !narrow
+                    && let Some(acc) = a.live.account.as_deref().filter(|s| !s.is_empty())
+                {
+                    head.push(Span::styled(format!(" · {acc}"), theme::dim()));
+                }
+                if let Some(cr) = a.live.reset_credits.filter(|&c| c > 0) {
+                    head.push(Span::styled(format!(" · {cr} cr"), theme::ok()));
+                }
+                if !narrow {
+                    let badge = if a.live.limits.is_empty() {
+                        a.live.status.clone().unwrap_or_else(|| "no limits".into())
+                    } else if a.live.stale {
+                        format!("{} · stale", a.live.source)
+                    } else {
+                        format!("{} · live", a.live.source)
+                    };
+                    let used_w: usize = head.iter().map(Span::width).sum();
+                    let pad_n = w.saturating_sub(used_w + badge.chars().count());
+                    if pad_n >= 2 {
+                        head.push(Span::raw(" ".repeat(pad_n)));
+                        let badge_style = if a.live.limits.is_empty() || a.live.stale { theme::warn() } else { theme::ok() };
+                        head.push(Span::styled(badge, badge_style));
+                    }
+                }
+                body.push(Line::from(head));
+
+                if a.live.limits.is_empty() {
+                    let msg = a.live.status.as_deref().unwrap_or("no live limits");
+                    body.push(Line::styled(format!("  {msg}"), theme::dim()));
+                } else if narrow {
+                    let mut row: Vec<Span<'static>> = Vec::new();
+                    for (wi, win) in a.live.limits.iter().take(2).enumerate() {
+                        if wi > 0 {
+                            row.push(Span::raw("  "));
+                        }
+                        let short = short_window_label(&win.label);
+                        row.push(Span::raw(format!("{short} ")));
+                        row.extend(quota_bar(win.percent, 8));
+                        let pct = (win.percent * 100.0).round() as u32;
+                        row.push(Span::styled(format!(" {pct:>3}%"), quota_style(win.percent)));
+                        let rst = crate::usage::format_reset(win.resets_at_ms, now, true);
+                        if !rst.is_empty() {
+                            row.push(Span::styled(format!(" {rst}"), theme::dim()));
+                        }
+                    }
+                    body.push(Line::from(row));
+                    for extra in a.live.limits.iter().skip(2) {
+                        let short = short_window_label(&extra.label);
+                        let mut erow = vec![Span::raw(format!("{short} "))];
+                        erow.extend(quota_bar(extra.percent, 8));
+                        let pct = (extra.percent * 100.0).round() as u32;
+                        erow.push(Span::styled(format!(" {pct:>3}%"), quota_style(extra.percent)));
+                        let rst = crate::usage::format_reset(extra.resets_at_ms, now, true);
+                        if !rst.is_empty() {
+                            erow.push(Span::styled(format!(" {rst}"), theme::dim()));
+                        }
+                        body.push(Line::from(erow));
+                    }
+                } else {
+                    for win in &a.live.limits {
+                        let mut row: Vec<Span<'static>> = vec![Span::raw(format!("{:<15}", truncate(&win.label, 14)))];
+                        row.extend(quota_bar(win.percent, 20));
+                        let pct = (win.percent * 100.0).round() as u32;
+                        row.push(Span::styled(format!(" {:>3}%  ", pct), quota_style(win.percent)));
+                        let rst = crate::usage::format_reset(win.resets_at_ms, now, false);
+                        let rst_style = if win.percent >= 0.95 { theme::err() } else { theme::dim() };
+                        row.push(Span::styled(rst, rst_style));
+                        body.push(Line::from(row));
+                    }
+                }
+
+                if !narrow {
+                    let spark = crate::usage::sparkline(&a.local.recent_days);
+                    let stats = format!(
+                        "Today: {} tok · {} sess   7d: {} tok · {} sess   All: {} sess · {} prompts   7d: ",
+                        crate::usage::fmt_tokens(a.local.today_tokens),
+                        a.local.today_sessions,
+                        crate::usage::fmt_tokens(a.local.week_tokens),
+                        a.local.week_sessions,
+                        a.local.total_sessions,
+                        a.local.total_prompts,
+                    );
+                    body.push(Line::from(vec![
+                        Span::styled(truncate(&stats, w.saturating_sub(8)), theme::dim()),
+                        Span::styled(spark, accent()),
+                    ]));
+                }
+            }
+        }
+        UsageTab::Agent(agent) => {
+            if let Some(a) = u.snapshot.agents.iter().find(|x| x.agent == agent) {
+                let mut head: Vec<Span<'static>> = vec![Span::styled(a.agent.name().to_string(), theme::agent(a.agent).add_modifier(Modifier::BOLD))];
+                if let Some(t) = a.live.tier.as_deref().filter(|s| !s.is_empty()) {
+                    head.push(Span::styled(format!(" · {t}"), theme::dim()));
+                }
+                if let Some(acc) = a.live.account.as_deref().filter(|s| !s.is_empty()) {
+                    head.push(Span::styled(format!(" · {acc}"), theme::dim()));
+                }
+                body.push(Line::from(head));
+                body.push(Line::styled(format!("Home: {}", a.home), theme::dim()));
+                body.push(Line::raw(""));
+
+                if a.live.limits.is_empty() {
+                    body.push(Line::styled(a.live.status.as_deref().unwrap_or("no live limits").to_string(), theme::warn()));
+                } else {
+                    for win in &a.live.limits {
+                        let mut row: Vec<Span<'static>> = vec![Span::raw(format!("{:<15}", truncate(&win.label, 14)))];
+                        row.extend(quota_bar(win.percent, 20));
+                        let pct = (win.percent * 100.0).round() as u32;
+                        row.push(Span::styled(format!(" {:>3}%  ", pct), quota_style(win.percent)));
+                        let rst = crate::usage::format_reset(win.resets_at_ms, now, false);
+                        row.push(Span::styled(rst, if win.percent >= 0.95 { theme::err() } else { theme::dim() }));
+                        body.push(Line::from(row));
+                    }
+                    if let Some(st) = &a.live.status {
+                        body.push(Line::styled(format!("Note: {st}"), theme::warn()));
+                    }
+                }
+
+                body.push(Line::raw(""));
+                body.push(Line::from(vec![Span::styled("Last 7 days ", bold()), Span::styled("(frag.db)", theme::dim())]));
+                let max_day = a.local.recent_days.iter().map(|d| d.tokens).max().unwrap_or(0);
+                for d in a.local.recent_days.iter().rev() {
+                    let short_date = d.date.get(5..).unwrap_or(&d.date);
+                    let fill = if max_day > 0 { ((d.tokens as f64 / max_day as f64) * 14.0).round() as usize } else { 0 };
+                    let bar = if fill == 0 {
+                        Span::styled("·".repeat(14), theme::track())
+                    } else {
+                        Span::styled(format!("{:<14}", "█".repeat(fill)), theme::agent(a.agent))
+                    };
+                    body.push(Line::from(vec![
+                        Span::styled(format!("{short_date}  "), theme::dim()),
+                        bar,
+                        Span::raw(format!("  {:>6} tok · {} sess", crate::usage::fmt_tokens(d.tokens), d.sessions)),
+                    ]));
+                }
+
+                if !a.local.top_models.is_empty() {
+                    body.push(Line::raw(""));
+                    body.push(Line::from(vec![Span::styled("Top models ", bold()), Span::styled("(all time)", theme::dim())]));
+                    let tot = a.local.top_models.iter().map(|m| m.tokens).sum::<i64>().max(1);
+                    for m in &a.local.top_models {
+                        let share = ((m.tokens as f64 / tot as f64) * 100.0).round() as u32;
+                        body.push(Line::from(vec![
+                            Span::raw(format!("{:<26}", truncate(&m.model, 25))),
+                            Span::styled(format!("{:>4} sess  ", m.sessions), theme::dim()),
+                            Span::raw(format!("{:>6} tok  ", crate::usage::fmt_tokens(m.tokens))),
+                            Span::styled(format!("{:>3}%", share), theme::agent(a.agent)),
+                        ]));
+                    }
+                }
+            } else {
+                body.push(Line::styled("agent not enabled", theme::dim()));
+            }
+        }
+    }
+
+    let shown = body.len().min(body_budget);
+    v.extend(body.into_iter().take(shown));
+    for _ in shown..body_budget {
+        v.push(Line::raw(""));
+    }
+
+    if ih > 8 {
+        v.push(Line::raw(""));
+    }
+    let hints_line = fit_hints(&[("←→", "Tab", 1), ("1-4", "Agent", 2), ("r", "Refresh", 0), ("esc", "Close", 0)], w);
+    v.push(Line::from(hints_line));
+    f.render_widget(Paragraph::new(v), inner);
+}
+
+fn quota_style(percent: f64) -> Style {
+    if percent >= 0.95 {
+        theme::err()
+    } else if percent >= 0.75 {
+        theme::warn()
+    } else {
+        theme::ok()
+    }
+}
+
+fn quota_bar(percent: f64, width: usize) -> Vec<Span<'static>> {
+    let filled = ((percent.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
+    let empty = width.saturating_sub(filled);
+    let fill_glyph = "█";
+    let empty_glyph = if theme::colored() { "█" } else { "░" };
+    vec![
+        Span::styled(fill_glyph.repeat(filled), quota_style(percent)),
+        Span::styled(empty_glyph.repeat(empty), theme::track()),
+    ]
+}
+
+fn short_window_label(label: &str) -> &str {
+    let l = label.to_lowercase();
+    if l.contains("5h") || l.contains("session") {
+        "5h"
+    } else if l.contains("claude") || l.contains("gpt") {
+        "CG"
+    } else if l.contains("7d") || l.contains("week") {
+        "7d"
+    } else {
+        "Lim"
+    }
 }
 
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];

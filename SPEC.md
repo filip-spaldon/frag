@@ -728,6 +728,17 @@ back.
 frag's store and marks it named (`sessions.named = 1`) so transcript sync does not overwrite it,
 leaving native transcript files untouched. `ctrl+u` clears the input field in the TUI dialog.
 
+**Usage & quotas** (`u`, or `frag usage`): standalone modal with `Overview` and per-agent tabs
+(`Claude`, `Codex`, `Agy`). Displays live subscription quotas fetched directly from each agent's
+frag-isolated home (`env/claude` OAuth API, `env/codex` `app-server` RPC, `env/agy` `agy -p /usage`)
+cached in `~/.local/share/frag/usage-cache.json` (background refresh on open when older than 2 min,
+or manually via `r`), alongside instant offline stats from `frag.db` (today/7d/all-time tokens,
+sessions, prompts, 7-day sparkline/bars, top models).
+
+**Custom keybindings** (`[keys]` in `config.toml`, editable in Settings -> `Keys` tab): every main
+list action can be rebound interactively (`enter` captures the next key, rejects duplicates, `x`
+resets to default) and takes effect immediately across dispatch, footer hints, and the Help modal.
+
 **Launch**: frag leaves the alternate screen, runs the agent with inherited stdio, ingests while
 it runs, and returns to the TUI when the agent exits.
 
@@ -747,6 +758,7 @@ frag rename <session> <title...>       # set session title in frag (sets named=1
 frag rm <session> [--native]           # to trash; --native also moves native files (interactive confirmation)
 frag attach <segment> <session>
 frag index [--full]                    # rescan native transcripts
+frag usage [agent] [--cached] [--json] # live subscription quotas + local frag.db stats
 frag memory {search|ls|show|capture|consolidate|sweep|reindex|stats}
                                        # shared memory search, capture, decay & index maintenance
 frag mcp                               # MCP server (stdio), spawned by launched agents

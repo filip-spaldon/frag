@@ -150,6 +150,8 @@ pub struct Config {
     pub noise: NoiseCfg,
     #[serde(default)]
     pub memory: MemoryCfg,
+    #[serde(default)]
+    pub keys: KeysCfg,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -270,6 +272,324 @@ impl EmbeddingsCfg {
             timeout_ms: self.timeout_ms,
             allow_remote: self.allow_remote,
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyAction {
+    New,
+    Transfer,
+    Rename,
+    Search,
+    Filter,
+    View,
+    Sort,
+    SortDir,
+    Details,
+    Usage,
+    Archive,
+    Reopen,
+    Delete,
+    Pick,
+    Refresh,
+    Settings,
+    Help,
+    Quit,
+}
+
+impl KeyAction {
+    pub const ALL: [KeyAction; 18] = [
+        KeyAction::New,
+        KeyAction::Transfer,
+        KeyAction::Rename,
+        KeyAction::Search,
+        KeyAction::Filter,
+        KeyAction::View,
+        KeyAction::Sort,
+        KeyAction::SortDir,
+        KeyAction::Details,
+        KeyAction::Usage,
+        KeyAction::Archive,
+        KeyAction::Reopen,
+        KeyAction::Delete,
+        KeyAction::Pick,
+        KeyAction::Refresh,
+        KeyAction::Settings,
+        KeyAction::Help,
+        KeyAction::Quit,
+    ];
+
+    pub fn toml_key(self) -> &'static str {
+        match self {
+            KeyAction::New => "new",
+            KeyAction::Transfer => "transfer",
+            KeyAction::Rename => "rename",
+            KeyAction::Search => "search",
+            KeyAction::Filter => "filter",
+            KeyAction::View => "view",
+            KeyAction::Sort => "sort",
+            KeyAction::SortDir => "sort_dir",
+            KeyAction::Details => "details",
+            KeyAction::Usage => "usage",
+            KeyAction::Archive => "archive",
+            KeyAction::Reopen => "reopen",
+            KeyAction::Delete => "delete",
+            KeyAction::Pick => "pick",
+            KeyAction::Refresh => "refresh",
+            KeyAction::Settings => "settings",
+            KeyAction::Help => "help",
+            KeyAction::Quit => "quit",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            KeyAction::New => "New session",
+            KeyAction::Transfer => "Transfer",
+            KeyAction::Rename => "Rename session",
+            KeyAction::Search => "Search",
+            KeyAction::Filter => "Filter",
+            KeyAction::View => "Switch view",
+            KeyAction::Sort => "Sort column",
+            KeyAction::SortDir => "Reverse sort",
+            KeyAction::Details => "Session details",
+            KeyAction::Usage => "Usage & quotas",
+            KeyAction::Archive => "Archive",
+            KeyAction::Reopen => "Reopen / restore",
+            KeyAction::Delete => "Delete",
+            KeyAction::Pick => "Pick folder",
+            KeyAction::Refresh => "Refresh index",
+            KeyAction::Settings => "Settings",
+            KeyAction::Help => "Help",
+            KeyAction::Quit => "Quit",
+        }
+    }
+
+    pub fn default_key(self) -> &'static str {
+        match self {
+            KeyAction::New => "n",
+            KeyAction::Transfer => "t",
+            KeyAction::Rename => "e",
+            KeyAction::Search => "/",
+            KeyAction::Filter => "f",
+            KeyAction::View => "tab",
+            KeyAction::Sort => "s",
+            KeyAction::SortDir => "S",
+            KeyAction::Details => "v",
+            KeyAction::Usage => "u",
+            KeyAction::Archive => "a",
+            KeyAction::Reopen => "r",
+            KeyAction::Delete => "d",
+            KeyAction::Pick => "m",
+            KeyAction::Refresh => "R",
+            KeyAction::Settings => ",",
+            KeyAction::Help => "?",
+            KeyAction::Quit => "q",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct KeysCfg {
+    pub new: String,
+    pub transfer: String,
+    pub rename: String,
+    pub search: String,
+    pub filter: String,
+    pub view: String,
+    pub sort: String,
+    pub sort_dir: String,
+    pub details: String,
+    pub usage: String,
+    pub archive: String,
+    pub reopen: String,
+    pub delete: String,
+    pub pick: String,
+    pub refresh: String,
+    pub settings: String,
+    pub help: String,
+    pub quit: String,
+}
+
+impl Default for KeysCfg {
+    fn default() -> Self {
+        KeysCfg {
+            new: KeyAction::New.default_key().into(),
+            transfer: KeyAction::Transfer.default_key().into(),
+            rename: KeyAction::Rename.default_key().into(),
+            search: KeyAction::Search.default_key().into(),
+            filter: KeyAction::Filter.default_key().into(),
+            view: KeyAction::View.default_key().into(),
+            sort: KeyAction::Sort.default_key().into(),
+            sort_dir: KeyAction::SortDir.default_key().into(),
+            details: KeyAction::Details.default_key().into(),
+            usage: KeyAction::Usage.default_key().into(),
+            archive: KeyAction::Archive.default_key().into(),
+            reopen: KeyAction::Reopen.default_key().into(),
+            delete: KeyAction::Delete.default_key().into(),
+            pick: KeyAction::Pick.default_key().into(),
+            refresh: KeyAction::Refresh.default_key().into(),
+            settings: KeyAction::Settings.default_key().into(),
+            help: KeyAction::Help.default_key().into(),
+            quit: KeyAction::Quit.default_key().into(),
+        }
+    }
+}
+
+impl KeysCfg {
+    pub fn get(&self, a: KeyAction) -> &str {
+        match a {
+            KeyAction::New => &self.new,
+            KeyAction::Transfer => &self.transfer,
+            KeyAction::Rename => &self.rename,
+            KeyAction::Search => &self.search,
+            KeyAction::Filter => &self.filter,
+            KeyAction::View => &self.view,
+            KeyAction::Sort => &self.sort,
+            KeyAction::SortDir => &self.sort_dir,
+            KeyAction::Details => &self.details,
+            KeyAction::Usage => &self.usage,
+            KeyAction::Archive => &self.archive,
+            KeyAction::Reopen => &self.reopen,
+            KeyAction::Delete => &self.delete,
+            KeyAction::Pick => &self.pick,
+            KeyAction::Refresh => &self.refresh,
+            KeyAction::Settings => &self.settings,
+            KeyAction::Help => &self.help,
+            KeyAction::Quit => &self.quit,
+        }
+    }
+
+    pub fn set(&mut self, a: KeyAction, spec: String) {
+        let slot = match a {
+            KeyAction::New => &mut self.new,
+            KeyAction::Transfer => &mut self.transfer,
+            KeyAction::Rename => &mut self.rename,
+            KeyAction::Search => &mut self.search,
+            KeyAction::Filter => &mut self.filter,
+            KeyAction::View => &mut self.view,
+            KeyAction::Sort => &mut self.sort,
+            KeyAction::SortDir => &mut self.sort_dir,
+            KeyAction::Details => &mut self.details,
+            KeyAction::Usage => &mut self.usage,
+            KeyAction::Archive => &mut self.archive,
+            KeyAction::Reopen => &mut self.reopen,
+            KeyAction::Delete => &mut self.delete,
+            KeyAction::Pick => &mut self.pick,
+            KeyAction::Refresh => &mut self.refresh,
+            KeyAction::Settings => &mut self.settings,
+            KeyAction::Help => &mut self.help,
+            KeyAction::Quit => &mut self.quit,
+        };
+        *slot = spec;
+    }
+
+    /// Returns whether `k` triggers `action`. Falls back to the default key if a user-edited
+    /// spec in `config.toml` cannot be parsed.
+    pub fn matches(&self, action: KeyAction, k: crossterm::event::KeyEvent) -> bool {
+        let spec = self.get(action);
+        let parsed = parse_key_spec(spec).or_else(|| parse_key_spec(action.default_key()));
+        let Some((code, mods)) = parsed else { return false };
+        key_matches(code, mods, k)
+    }
+
+    /// Returns another action already bound to the same key spec, if any.
+    pub fn conflict(&self, action: KeyAction, spec: &str) -> Option<KeyAction> {
+        let target = parse_key_spec(spec)?;
+        KeyAction::ALL
+            .into_iter()
+            .filter(|&other| other != action)
+            .find(|&other| parse_key_spec(self.get(other)) == Some(target))
+    }
+}
+
+pub fn parse_key_spec(spec: &str) -> Option<(crossterm::event::KeyCode, crossterm::event::KeyModifiers)> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let s = spec.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut mods = KeyModifiers::NONE;
+    let mut rest = s;
+    loop {
+        if let Some(r) = rest.strip_prefix("ctrl+").or_else(|| rest.strip_prefix("Ctrl+")).or_else(|| rest.strip_prefix("C-")) {
+            mods |= KeyModifiers::CONTROL;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("alt+").or_else(|| rest.strip_prefix("Alt+")).or_else(|| rest.strip_prefix("M-")) {
+            mods |= KeyModifiers::ALT;
+            rest = r;
+        } else {
+            break;
+        }
+    }
+    let code = match rest.to_lowercase().as_str() {
+        "tab" => KeyCode::Tab,
+        "enter" => KeyCode::Enter,
+        "esc" => KeyCode::Esc,
+        "space" => KeyCode::Char(' '),
+        "backspace" => KeyCode::Backspace,
+        "delete" | "del" => KeyCode::Delete,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "pageup" | "pgup" => KeyCode::PageUp,
+        "pagedown" | "pgdn" => KeyCode::PageDown,
+        s if s.starts_with('f') && (2..=3).contains(&s.len()) && s[1..].chars().all(|c| c.is_ascii_digit()) => {
+            let n: u8 = s[1..].parse().ok()?;
+            if (1..=12).contains(&n) { KeyCode::F(n) } else { return None }
+        }
+        _ => {
+            let mut chars = rest.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() || c.is_control() {
+                return None;
+            }
+            if mods.contains(KeyModifiers::CONTROL) {
+                KeyCode::Char(c.to_ascii_lowercase())
+            } else {
+                KeyCode::Char(c)
+            }
+        }
+    };
+    Some((code, mods))
+}
+
+pub fn format_key_event(k: crossterm::event::KeyEvent) -> Option<String> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let mut prefix = String::new();
+    if k.modifiers.contains(KeyModifiers::CONTROL) {
+        prefix.push_str("ctrl+");
+    }
+    if k.modifiers.contains(KeyModifiers::ALT) {
+        prefix.push_str("alt+");
+    }
+    let body = match k.code {
+        KeyCode::Char(' ') => "space".into(),
+        KeyCode::Char(c) if !c.is_control() => {
+            if k.modifiers.contains(KeyModifiers::CONTROL) {
+                c.to_ascii_lowercase().to_string()
+            } else {
+                c.to_string()
+            }
+        }
+        KeyCode::Tab => "tab".into(),
+        KeyCode::Backspace => "backspace".into(),
+        KeyCode::Delete => "del".into(),
+        KeyCode::F(n) if (1..=12).contains(&n) => format!("f{n}"),
+        _ => return None,
+    };
+    Some(format!("{prefix}{body}"))
+}
+
+fn key_matches(code: crossterm::event::KeyCode, mods: crossterm::event::KeyModifiers, k: crossterm::event::KeyEvent) -> bool {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let actual_mods = k.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT);
+    if actual_mods != mods {
+        return false;
+    }
+    match (code, k.code) {
+        (KeyCode::Char(a), KeyCode::Char(b)) if mods.contains(KeyModifiers::CONTROL) => a.eq_ignore_ascii_case(&b),
+        (a, b) => a == b,
     }
 }
 
@@ -434,6 +754,10 @@ impl Config {
     /// Whether frag runs this agent (`[frag] agents`).
     pub fn agent_enabled(&self, kind: AgentKind) -> bool {
         self.frag.agents.iter().any(|a| a == kind.as_str())
+    }
+
+    pub fn enabled_agents(&self) -> Vec<AgentKind> {
+        AgentKind::ALL.into_iter().filter(|&a| self.agent_enabled(a)).collect()
     }
 
     pub fn agent(&self, kind: AgentKind) -> &AgentCfg {

@@ -1572,6 +1572,100 @@ fn segment_from_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
     })
 }
 
+impl Store {
+    /// Local usage statistics for one agent, aggregated from `segments` (excluding trashed sessions).
+    pub fn agent_usage_stats(&self, agent: AgentKind, chars_per_token: f64, now: i64) -> Result<crate::usage::LocalStats> {
+        use chrono::{Duration, Local, TimeZone, Utc};
+        use std::collections::HashMap;
+
+        let now_local = Utc
+            .timestamp_millis_opt(now)
+            .single()
+            .map(|t| t.with_timezone(&Local))
+            .unwrap_or_else(Local::now);
+        let today = now_local.date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let dates: Vec<String> = (0..7)
+            .rev()
+            .map(|d| (today - Duration::days(d)).format("%Y-%m-%d").to_string())
+            .collect();
+        let mut day_map: HashMap<String, (i64, usize)> = dates.iter().map(|d| (d.clone(), (0, 0))).collect();
+        let mut model_map: HashMap<String, (usize, i64)> = HashMap::new();
+
+        let mut stmt = self.conn.prepare(
+            "SELECT g.model, COALESCE(g.last_activity_at, g.started_at), g.dialog_chars + g.marker_chars, g.turns
+             FROM segments g
+             LEFT JOIN sessions s ON s.id = g.session_id
+             WHERE g.agent = ?1 AND COALESCE(s.status, 'active') != 'trashed'",
+        )?;
+        let rows = stmt.query_map([agent.as_str()], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+
+        let mut total_sessions = 0usize;
+        let mut total_prompts = 0usize;
+        let mut total_tokens = 0i64;
+        for row in rows {
+            let (model, ts, chars, turns) = row?;
+            let toks = crate::model::est_tokens(chars, chars_per_token);
+            total_sessions += 1;
+            total_prompts += turns.max(0) as usize;
+            total_tokens += toks;
+
+            if let Some(ms) = ts
+                && let Some(dt) = Utc.timestamp_millis_opt(ms).single()
+            {
+                let key = dt.with_timezone(&Local).date_naive().format("%Y-%m-%d").to_string();
+                if let Some(entry) = day_map.get_mut(&key) {
+                    entry.0 += toks;
+                    entry.1 += 1;
+                }
+            }
+
+            if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+                let entry = model_map.entry(m).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += toks;
+            }
+        }
+
+        let (today_tokens, today_sessions) = day_map.get(&today_str).copied().unwrap_or((0, 0));
+        let mut week_tokens = 0i64;
+        let mut week_sessions = 0usize;
+        let mut recent_days = Vec::with_capacity(7);
+        for d in dates {
+            let (t, s) = day_map.get(&d).copied().unwrap_or((0, 0));
+            week_tokens += t;
+            week_sessions += s;
+            recent_days.push(crate::usage::DayBucket { date: d, tokens: t, sessions: s });
+        }
+
+        let mut top_models: Vec<crate::usage::ModelStat> = model_map
+            .into_iter()
+            .map(|(model, (sessions, tokens))| crate::usage::ModelStat { model, sessions, tokens })
+            .collect();
+        top_models.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| b.sessions.cmp(&a.sessions)).then_with(|| a.model.cmp(&b.model)));
+        top_models.truncate(6);
+
+        Ok(crate::usage::LocalStats {
+            today_tokens,
+            today_sessions,
+            week_tokens,
+            week_sessions,
+            total_sessions,
+            total_prompts,
+            total_tokens,
+            recent_days,
+            top_models,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

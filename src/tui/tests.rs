@@ -1201,3 +1201,82 @@ fn memory_tab_shift_p_promotes_episode_to_curated() {
     let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!() };
     assert!(st.entries.iter().any(|e| e.name == promoted_rel));
 }
+
+#[test]
+fn usage_dialog_opens_switches_tabs_and_renders_responsive() {
+    let mut f = fx();
+    f.app.on_key(ch('u'));
+    assert!(matches!(f.app.dialog, Some(Dialog::Usage(_))));
+    let wide = render(&mut f.app, 120, 30);
+    assert!(wide.contains("Usage") && wide.contains("Overview") && wide.contains("Claude"), "{wide}");
+
+    // Switch to Claude tab and check detail rendering.
+    f.app.on_key(code(KeyCode::Right));
+    let claude = render(&mut f.app, 120, 30);
+    assert!(claude.contains("Last 7 days") && claude.contains("Home:"), "{claude}");
+
+    // Compact sizes must not panic or clip chrome.
+    f.app.on_key(ch('1'));
+    let narrow = render(&mut f.app, 60, 16);
+    assert!(narrow.contains("Usage"), "{narrow}");
+    let strip = render(&mut f.app, 160, 8);
+    assert!(strip.contains("Usage"), "{strip}");
+
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.dialog.is_none());
+}
+
+#[test]
+fn settings_keys_tab_rebinds_and_resets_keybinding() {
+    let mut f = fx();
+    f.app.on_key(ch(','));
+    loop {
+        if matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Keys) {
+            break;
+        }
+        f.app.on_key(code(KeyCode::Right));
+    }
+    // Select "Usage & quotas" and rebind from 'u' to 'U'.
+    {
+        let Some(Dialog::Settings(st)) = &mut f.app.dialog else { panic!() };
+        st.sel = st.entries.iter().position(|e| e.name == "Usage & quotas").unwrap();
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    let capture_ui = render(&mut f.app, 120, 30);
+    assert!(capture_ui.contains("Press new key for Usage & quotas"), "{capture_ui}");
+
+    // Conflict with 'n' (New session) is rejected.
+    f.app.on_key(ch('n'));
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.err && m.text.contains("already bound")));
+    assert_eq!(f.app.ctx.cfg.keys.get(crate::config::KeyAction::Usage), "u");
+
+    // Rebind to 'U' succeeds, writes config.toml, and works from the main list.
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(ch('U'));
+    assert_eq!(f.app.ctx.cfg.keys.get(crate::config::KeyAction::Usage), "U");
+    let raw = std::fs::read_to_string(f.app.ctx.paths.config_dir.join("config.toml")).unwrap();
+    assert!(raw.contains("usage = \"U\""), "{raw}");
+
+    // Close settings, verify old 'u' no longer opens Usage, new 'U' does.
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.on_key(ch('u'));
+    assert!(f.app.dialog.is_none());
+    f.app.on_key(ch('U'));
+    assert!(matches!(f.app.dialog, Some(Dialog::Usage(_))));
+    f.app.on_key(code(KeyCode::Esc));
+
+    // Reopen Keys tab and reset 'Usage & quotas' with 'x'.
+    f.app.on_key(ch(','));
+    loop {
+        if matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Keys) {
+            break;
+        }
+        f.app.on_key(code(KeyCode::Right));
+    }
+    {
+        let Some(Dialog::Settings(st)) = &mut f.app.dialog else { panic!() };
+        st.sel = st.entries.iter().position(|e| e.name == "Usage & quotas").unwrap();
+    }
+    f.app.on_key(ch('x'));
+    assert_eq!(f.app.ctx.cfg.keys.get(crate::config::KeyAction::Usage), "u");
+}

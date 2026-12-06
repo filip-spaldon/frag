@@ -24,6 +24,7 @@ mod transfer;
 mod transfer_run;
 mod trash;
 mod tui;
+mod usage;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -134,6 +135,16 @@ enum Cmd {
     Mcp {
         #[arg(long)]
         session: Option<String>,
+    },
+    /// Show live subscription quotas and local usage stats for each agent
+    Usage {
+        /// Optional agent filter (claude | codex | agy)
+        agent: Option<String>,
+        /// Use cached quotas without querying live endpoints
+        #[arg(long)]
+        cached: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Regenerate per-launch artifacts from ~/.config/frag
     Render,
@@ -267,6 +278,7 @@ fn main() -> Result<()> {
             cli::resume(session, agent, model, effort, mode, print, dry_run, budget)
         }
         Some(Cmd::Rm { session, native }) => cli::rm(session, native),
+        Some(Cmd::Usage { agent, cached, json }) => cli::usage(agent, cached, json),
         Some(Cmd::Render) => cli::render_cmd(),
         Some(Cmd::Memory { cmd }) => match cmd {
             MemoryCmd::Search { query, scope, kind, all, json } => cli::memory_search(query, scope, kind, all, json),

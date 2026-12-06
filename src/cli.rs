@@ -997,6 +997,78 @@ pub fn memory_stats() -> Result<()> {
     Ok(())
 }
 
+pub fn usage(agent: Option<String>, cached: bool, json: bool) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let filter = match agent {
+        Some(s) => Some(AgentKind::parse(&s).with_context(|| format!("unknown agent '{s}'"))?),
+        None => None,
+    };
+    let now = now_ms();
+    let snap = if cached {
+        let mut s = crate::usage::load_snapshot(&ctx.paths, &ctx.store, &ctx.cfg, now);
+        if let Some(a) = filter {
+            s.agents.retain(|u| u.agent == a);
+        }
+        s
+    } else {
+        crate::usage::refresh_snapshot(&ctx.paths, &ctx.store, &ctx.cfg, filter)
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&snap)?);
+        return Ok(());
+    }
+
+    for (i, u) in snap.agents.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        let mut head = u.agent.name().to_string();
+        if let Some(t) = &u.live.tier
+            && !t.is_empty()
+        {
+            head.push_str(&format!(" ({t})"));
+        }
+        if let Some(a) = &u.live.account {
+            head.push_str(&format!(" · {a}"));
+        }
+        if let Some(c) = u.live.reset_credits {
+            head.push_str(&format!(" · {c} reset credits"));
+        }
+        println!("{head}");
+        if u.live.limits.is_empty() {
+            if let Some(st) = &u.live.status {
+                println!("  limits: {st}");
+            } else {
+                println!("  limits: none");
+            }
+        } else {
+            for w in &u.live.limits {
+                let filled = ((w.percent * 20.0).round() as usize).min(20);
+                let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
+                let pct = (w.percent * 100.0).round() as u32;
+                let reset = crate::usage::format_reset(w.resets_at_ms, now, false);
+                let stale = if u.live.stale { " [stale]" } else { "" };
+                println!("  {:<15} {bar} {:>3}%  {reset}{stale}", w.label, pct);
+            }
+            if let Some(st) = &u.live.status {
+                println!("  note: {st}");
+            }
+        }
+        println!(
+            "  local: today {} tok ({} sess) | 7d {} tok ({} sess) | all {} sess ({} prompts)  {}",
+            crate::usage::fmt_tokens(u.local.today_tokens),
+            u.local.today_sessions,
+            crate::usage::fmt_tokens(u.local.week_tokens),
+            u.local.week_sessions,
+            u.local.total_sessions,
+            u.local.total_prompts,
+            crate::usage::sparkline(&u.local.recent_days),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -30,7 +30,7 @@ conversation carried over.
 
 ## Requirements
 
-- Linux (macOS is untested)
+- Linux or macOS (Apple Silicon and Intel)
 - A recent stable Rust toolchain (edition 2024) to build from source
 - At least one of: `claude` (Claude Code), `codex` (Codex CLI), `agy` (Antigravity CLI)
 
@@ -40,7 +40,7 @@ conversation carried over.
 cargo install --git https://github.com/filip-spaldon/frag
 ```
 
-Or download the Linux x86_64 binary from the
+Or download a prebuilt binary (Linux `x86_64`, macOS `aarch64` / `x86_64`) from the
 [releases](https://github.com/filip-spaldon/frag/releases) and put it on your `PATH`.
 
 ## Getting started

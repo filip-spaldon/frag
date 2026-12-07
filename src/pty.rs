@@ -492,17 +492,33 @@ fn drain_master(
 fn open_pty(orig: Option<&SavedTermios>) -> Result<(OwnedFd, OwnedFd)> {
     let mut master_raw: libc::c_int = -1;
     let mut slave_raw: libc::c_int = -1;
-    let termios_ptr = orig.map_or(ptr::null(), |t| &t.0 as *const libc::termios);
-    let ws = query_winsize();
+    #[allow(unused_mut)] // `openpty` takes `*mut` on macOS/BSD and `*const` on Linux.
+    let mut termios_copy = orig.map(|t| t.0);
+    #[allow(unused_mut)]
+    let mut ws = query_winsize();
     // SAFETY: pointers are valid; `openpty` populates `master_raw` and `slave_raw` on success.
+    // Linux takes `*const` pointers while macOS/BSD take `*mut` pointers.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
     let rc = unsafe {
-        libc::openpty(
-            &mut master_raw,
-            &mut slave_raw,
-            ptr::null_mut(),
-            termios_ptr,
-            &ws,
-        )
+        let termios_ptr = termios_copy.as_mut().map_or(ptr::null_mut(), |t| t as *mut libc::termios);
+        libc::openpty(&mut master_raw, &mut slave_raw, ptr::null_mut(), termios_ptr, &mut ws)
+    };
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    let rc = unsafe {
+        let termios_ptr = termios_copy.as_ref().map_or(ptr::null(), |t| t as *const libc::termios);
+        libc::openpty(&mut master_raw, &mut slave_raw, ptr::null_mut(), termios_ptr, &ws)
     };
     if rc != 0 {
         return Err(std::io::Error::last_os_error()).context("openpty failed");
@@ -519,8 +535,8 @@ fn open_pty(orig: Option<&SavedTermios>) -> Result<(OwnedFd, OwnedFd)> {
 fn query_winsize() -> libc::winsize {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: `TIOCGWINSZ` writes a `libc::winsize`.
-    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0
-        || unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ as _, &mut ws) } == 0
+        || unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ as _, &mut ws) } == 0;
     if !ok || ws.ws_col == 0 || ws.ws_row == 0 {
         ws.ws_col = 80;
         ws.ws_row = 24;
@@ -534,7 +550,7 @@ fn sync_winsize(master_fd: RawFd) {
     let ws = query_winsize();
     // SAFETY: `TIOCSWINSZ` reads `ws`.
     unsafe {
-        let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
+        let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ as _, &ws);
     }
 }
 

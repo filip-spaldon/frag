@@ -318,3 +318,12 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     saved via `toml_edit` to `config.toml`), wired into main list dispatch, footer hints, and
     `Dialog::Help`. 236 tests, clippy 0.
 - 2026-12-06 Release v0.6.0 (version bump, GitHub release with Linux x86_64 binary).
+- 2026-12-07 macOS support & multi-platform CI/release workflows:
+  - Fixed `libc::openpty` pointer mutability on macOS/BSD (`*mut termios` / `*mut winsize`) and
+    portable `TIOCGWINSZ`/`TIOCSWINSZ` casts in `src/pty.rs`.
+  - Replaced Linux-only `/proc/{pid}/stat` check in `summary::tests::cancel_kills_grandchild` with a
+    portable `ps -o state=` fallback on non-Linux.
+  - Added macOS login Keychain fallback (`Claude Code-credentials-<sha256(CLAUDE_CONFIG_DIR)[..8]>`,
+    plain JSON + hex-decoded output) in `src/usage.rs` while preserving frag's strict isolation.
+  - Added `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-15`) and `.github/workflows/release.yml`
+    (`x86_64-linux`, `aarch64-macos`, `x86_64-macos`). 237 tests, clippy 0.

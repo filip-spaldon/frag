@@ -730,10 +730,11 @@ leaving native transcript files untouched. `ctrl+u` clears the input field in th
 
 **Usage & quotas** (`u`, or `frag usage`): standalone modal with `Overview` and per-agent tabs
 (`Claude`, `Codex`, `Agy`). Displays live subscription quotas fetched directly from each agent's
-frag-isolated home (`env/claude` OAuth API, `env/codex` `app-server` RPC, `env/agy` `agy -p /usage`)
-cached in `~/.local/share/frag/usage-cache.json` (background refresh on open when older than 2 min,
-or manually via `r`), alongside instant offline stats from `frag.db` (today/7d/all-time tokens,
-sessions, prompts, 7-day sparkline/bars, top models).
+frag-isolated home (`env/claude` OAuth API — reading `.credentials.json` or, on macOS, the
+`CLAUDE_CONFIG_DIR`-scoped login Keychain entry — `env/codex` `app-server` RPC, `env/agy`
+`agy -p /usage`) cached in `~/.local/share/frag/usage-cache.json` (background refresh on open when
+older than 2 min, or manually via `r`), alongside instant offline stats from `frag.db` (today/7d/
+all-time tokens, sessions, prompts, 7-day sparkline/bars, top models).
 
 **Custom keybindings** (`[keys]` in `config.toml`, editable in Settings -> `Keys` tab): every main
 list action can be rebound interactively (`enter` captures the next key, rejects duplicates, `x`

@@ -523,15 +523,33 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"T
         assert!(e.is::<Cancelled>());
         let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
         let gone = (0..40).any(|_| {
-            let st = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-            // Gone, or a zombie waiting for its new parent.
-            let dead = st.is_empty() || st.rsplit(')').next().is_some_and(|r| r.trim_start().starts_with('Z'));
+            let dead = process_dead_or_zombie(&pid);
             if !dead {
                 std::thread::sleep(Duration::from_millis(50));
             }
             dead
         });
         assert!(gone, "sleep {pid} still runs");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_dead_or_zombie(pid: &str) -> bool {
+        let st = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        // Gone, or a zombie waiting for its new parent.
+        st.is_empty() || st.rsplit(')').next().is_some_and(|r| r.trim_start().starts_with('Z'))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn process_dead_or_zombie(pid: &str) -> bool {
+        let Ok(out) = Command::new("ps").args(["-o", "state=", "-p", pid]).output() else {
+            return true;
+        };
+        if !out.status.success() {
+            return true;
+        }
+        let st = String::from_utf8_lossy(&out.stdout);
+        let st = st.trim();
+        st.is_empty() || st.starts_with('Z')
     }
 
     #[test]

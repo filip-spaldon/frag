@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and attach binaries to (e.g. v0.6.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.asset_target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_target: x86_64-linux
+          - os: macos-15
+            target: aarch64-apple-darwin
+            asset_target: aarch64-macos
+          - os: macos-15
+            target: x86_64-apple-darwin
+            asset_target: x86_64-macos
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package tarball and sha256
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          ASSET_TARGET: ${{ matrix.asset_target }}
+        run: |
+          set -euo pipefail
+          STAGE=$(mktemp -d)
+          cp "target/${TARGET}/release/frag" "${STAGE}/frag"
+          ARCHIVE="frag-${TAG}-${ASSET_TARGET}.tar.gz"
+          tar -czf "${ARCHIVE}" -C "${STAGE}" frag
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          else
+            shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          fi
+          rm -rf "${STAGE}"
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          ASSET_TARGET: ${{ matrix.asset_target }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="frag-${TAG}-${ASSET_TARGET}.tar.gz"
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --title "${TAG}" --generate-notes || true
+          fi
+          gh release upload "${TAG}" "${ARCHIVE}" "${ARCHIVE}.sha256" --clobber

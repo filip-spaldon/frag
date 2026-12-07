@@ -904,7 +904,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             ];
             if n.create {
                 let p = folder_path(&app.ctx.paths.home, &n.cwd).map(|p| p.display().to_string()).unwrap_or_default();
-                v.push(Line::styled(format!("Folder {} does not exist. Create it?", truncate_left(&p, iw.saturating_sub(30).clamp(8, 50))), bold()));
+                v.push(Line::styled(format!("Folder {} does not exist. Create it?", truncate_left(&p, iw.saturating_sub(34).clamp(8, 50))), bold()));
                 v.push(Line::from(fit_hints(&[("y enter", "Create and start", 0), ("n esc", "Back", 0)], iw)));
             } else {
                 v.push(Line::from(fit_hints(&[("tab ↑↓", "Field", 1), ("←→", "Change", 2), ("enter", "Start", 0), ("esc", "Cancel", 0)], iw)));

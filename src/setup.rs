@@ -471,9 +471,9 @@ fn skill_dirs(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Copies a folder, following links (`cp -rL`).
+/// Copies a folder, following links (`cp -RL`).
 fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    let st = Command::new("cp").arg("-rL").arg(src).arg(dst).status().context("running cp")?;
+    let st = Command::new("cp").arg("-RL").arg(src).arg(dst).status().context("running cp")?;
     if !st.success() {
         bail!("copying {} failed", src.display());
     }
@@ -891,7 +891,26 @@ fn grew_from(copy: &Path, src: &Path) -> bool {
 }
 
 fn cp_reflink(src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
     let st = Command::new("cp").args(["-a", "--reflink=auto"]).arg(src).arg(dst).status().context("running cp")?;
+    #[cfg(target_os = "macos")]
+    let st = {
+        // APFS copy-on-write clone (`-c`); fall back to plain `cp -a` across filesystems.
+        let clone = Command::new("cp")
+            .args(["-ac"])
+            .arg(src)
+            .arg(dst)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .context("running cp")?;
+        if clone.success() {
+            clone
+        } else {
+            Command::new("cp").arg("-a").arg(src).arg(dst).status().context("running cp")?
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let st = Command::new("cp").arg("-a").arg(src).arg(dst).status().context("running cp")?;
     if !st.success() {
         bail!("copying {} failed", src.display());
     }

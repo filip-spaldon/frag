@@ -317,7 +317,7 @@ fn read_claude_credentials(root: &Path) -> Option<Value> {
     }
     #[cfg(target_os = "macos")]
     {
-        return read_claude_keychain_credentials(root);
+        read_claude_keychain_credentials(root)
     }
     #[cfg(not(target_os = "macos"))]
     {

@@ -325,5 +325,5 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     portable `ps -o state=` fallback on non-Linux.
   - Added macOS login Keychain fallback (`Claude Code-credentials-<sha256(CLAUDE_CONFIG_DIR)[..8]>`,
     plain JSON + hex-decoded output) in `src/usage.rs` while preserving frag's strict isolation.
-  - Added `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-15`) and `.github/workflows/release.yml`
+  - Added `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-latest`) and `.github/workflows/release.yml`
     (`x86_64-linux`, `aarch64-macos`, `x86_64-macos`). 237 tests, clippy 0.

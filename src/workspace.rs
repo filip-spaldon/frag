@@ -2709,7 +2709,7 @@ mod tests {
             PublishNoteInput {
                 title: "Leak test".into(),
                 description: "Desc".into(),
-                body: format!("Using {secret}\nPath: /home/filippaldo/Projects/frag"),
+                body: format!("Using {secret}\nPath: /home/alice/Projects/frag"),
                 kind: "fact".into(),
                 topics: vec!["security".into()],
                 tags: vec![],
@@ -2739,7 +2739,7 @@ mod tests {
             PublishNoteInput {
                 title: "Clean test".into(),
                 description: String::new(),
-                body: format!("origin_session: abc123\nUsing {secret}\nPath: /home/filippaldo/Projects/frag"),
+                body: format!("origin_session: abc123\nUsing {secret}\nPath: /home/alice/Projects/frag"),
                 kind: "fact".into(),
                 topics: vec!["security".into()],
                 tags: vec![],
@@ -2754,7 +2754,7 @@ mod tests {
         assert_eq!(out.redacted_count, 1);
         assert!(out.stripped_count >= 2);
         assert!(!out.sanitized_body.contains(secret));
-        assert!(!out.sanitized_body.contains("/home/filippaldo"));
+        assert!(!out.sanitized_body.contains("/home/alice"));
         assert!(!out.sanitized_body.contains("origin_session"));
         assert!(out.sanitized_body.contains("[REDACTED:anthropic_key]"));
         assert!(out.sanitized_body.contains("<home>/Projects/frag"));

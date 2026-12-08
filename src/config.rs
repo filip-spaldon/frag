@@ -930,20 +930,42 @@ impl Config {
 }
 
 fn write_private_file(path: &Path, text: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("private");
+    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let tmp = parent.join(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        f.write_all(text.as_bytes())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        f.flush()
+            .with_context(|| format!("flushing {}", tmp.display()))?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting permissions on {}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    f.set_permissions(fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("setting permissions on {}", path.display()))?;
-    f.write_all(text.as_bytes())
-        .with_context(|| format!("writing {}", path.display()))
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err)
+            .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()));
+    }
+    Ok(())
 }
 
 #[allow(dead_code)] // Phase 1; wired in Phase 2
@@ -1243,6 +1265,52 @@ mod tests {
         let after_rm = load_workspace_tokens(&paths);
         assert!(!after_rm.contains_key("team-a"));
         assert_eq!(after_rm.get("team-b").map(String::as_str), Some("tok_beta"));
+    }
+
+    #[test]
+    fn write_private_file_replaces_symlink_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "keep_me_untouched\n").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let tok_file = paths.workspace_tokens_file();
+        std::os::unix::fs::symlink(&victim, &tok_file).unwrap();
+
+        write_private_file(&tok_file, "team-a = \"tok_secret\"\n").unwrap();
+
+        let meta = fs::symlink_metadata(&tok_file).unwrap();
+        assert!(!meta.file_type().is_symlink());
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&tok_file).unwrap(), "team-a = \"tok_secret\"\n");
+
+        // Original symlink target must remain unmodified with original permissions.
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep_me_untouched\n");
+        assert_eq!(fs::metadata(&victim).unwrap().permissions().mode() & 0o777, 0o644);
+
+        // No stray temp files remain in config_dir.
+        let entries: Vec<String> = fs::read_dir(&paths.config_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().and_then(|d| d.file_name().into_string().ok()))
+            .collect();
+        assert_eq!(entries, vec!["workspaces.local.toml".to_string()]);
+
+        // Also verify save_workspace_token replaces a symlink without writing through it.
+        let decoy = dir.path().join("decoy.toml");
+        fs::write(&decoy, "decoy = \"orig\"\n").unwrap();
+        fs::remove_file(&tok_file).unwrap();
+        std::os::unix::fs::symlink(&decoy, &tok_file).unwrap();
+
+        save_workspace_token(&paths, "team-c", "tok_gamma").unwrap();
+        assert!(!fs::symlink_metadata(&tok_file).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&decoy).unwrap(), "decoy = \"orig\"\n");
+        let loaded = load_workspace_tokens(&paths);
+        assert_eq!(loaded.get("team-c").map(String::as_str), Some("tok_gamma"));
+        assert_eq!(loaded.get("decoy").map(String::as_str), Some("orig"));
     }
 
     #[test]

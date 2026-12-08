@@ -13,17 +13,146 @@ use crate::store::{
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use frag_privacy::CustomRule;
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::ServerName;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_postgres::config::{SslMode, SslNegotiation};
 use tokio_postgres::error::SqlState;
+use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
 use tokio_postgres::{Config as PgConfig, NoTls, Row};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream as RustlsClientStream;
 
 const MIGRATION_001: &str = include_str!("../migrations/001_init.sql");
 const PGVECTOR_DIM: usize = 1024;
 const POOL_MAX_SIZE: usize = 16;
+
+#[derive(Clone)]
+struct MakeRustlsConnect {
+    config: Arc<ClientConfig>,
+}
+
+impl MakeRustlsConnect {
+    fn new(direct_alpn: bool) -> Result<Self> {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut config = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        if direct_alpn {
+            config.alpn_protocols = vec![b"postgresql".to_vec()];
+        }
+        Ok(Self {
+            config: Arc::new(config),
+        })
+    }
+}
+
+struct RustlsConnect {
+    hostname: ServerName<'static>,
+    connector: TlsConnector,
+}
+
+struct RustlsConnectFuture<S>(tokio_rustls::Connect<S>);
+
+impl<S> Future for RustlsConnectFuture<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    type Output = io::Result<PgRustlsStream<S>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx).map_ok(PgRustlsStream)
+    }
+}
+
+struct PgRustlsStream<S>(RustlsClientStream<S>);
+
+impl<S> AsyncRead for PgRustlsStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl<S> AsyncWrite for PgRustlsStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl<S> TlsStream for PgRustlsStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    fn channel_binding(&self) -> ChannelBinding {
+        ChannelBinding::none()
+    }
+}
+
+impl<S> MakeTlsConnect<S> for MakeRustlsConnect
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    type Stream = PgRustlsStream<S>;
+    type TlsConnect = RustlsConnect;
+    type Error = rustls_pki_types::InvalidDnsNameError;
+
+    fn make_tls_connect(
+        &mut self,
+        hostname: &str,
+    ) -> std::result::Result<Self::TlsConnect, Self::Error> {
+        let server_name = ServerName::try_from(hostname.to_owned())?;
+        Ok(RustlsConnect {
+            hostname: server_name,
+            connector: TlsConnector::from(Arc::clone(&self.config)),
+        })
+    }
+}
+
+impl<S> TlsConnect<S> for RustlsConnect
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    type Stream = PgRustlsStream<S>;
+    type Error = io::Error;
+    type Future = RustlsConnectFuture<S>;
+
+    fn connect(self, stream: S) -> Self::Future {
+        RustlsConnectFuture(self.connector.connect(self.hostname, stream))
+    }
+}
 
 /// PostgreSQL-backed [`HubStore`] with automatic schema migration and optional `pgvector` HNSW search.
 pub struct PgStore {
@@ -40,7 +169,13 @@ impl PgStore {
         let mgr_cfg = ManagerConfig {
             recycling_method: RecyclingMethod::Fast,
         };
-        let mgr = Manager::from_config(pg_cfg, NoTls, mgr_cfg);
+        let mgr = if pg_cfg.get_ssl_mode() == SslMode::Disable {
+            Manager::from_config(pg_cfg, NoTls, mgr_cfg)
+        } else {
+            let tls = MakeRustlsConnect::new(pg_cfg.get_ssl_negotiation() == SslNegotiation::Direct)
+                .context("initializing PostgreSQL TLS configuration")?;
+            Manager::from_config(pg_cfg, tls, mgr_cfg)
+        };
         let pool = Pool::builder(mgr)
             .max_size(POOL_MAX_SIZE)
             .runtime(Runtime::Tokio1)
@@ -82,13 +217,32 @@ impl PgStore {
     fn map_pg_err(err: tokio_postgres::Error) -> StoreError {
         if let Some(db_err) = err.as_db_error() {
             if *db_err.code() == SqlState::UNIQUE_VIOLATION {
-                return StoreError::AlreadyExists(db_err.message().to_string());
+                tracing::warn!(
+                    code = %db_err.code().code(),
+                    constraint = ?db_err.constraint(),
+                    "postgres unique violation: {}",
+                    db_err.message()
+                );
+                return StoreError::AlreadyExists("database conflict".into());
             }
             if *db_err.code() == SqlState::FOREIGN_KEY_VIOLATION {
-                return StoreError::NotFound(db_err.message().to_string());
+                tracing::warn!(
+                    code = %db_err.code().code(),
+                    constraint = ?db_err.constraint(),
+                    "postgres foreign key violation: {}",
+                    db_err.message()
+                );
+                return StoreError::NotFound("referenced resource not found".into());
             }
+            tracing::warn!(
+                code = %db_err.code().code(),
+                "postgres database error: {}",
+                db_err.message()
+            );
+            return StoreError::Internal(anyhow!("database error"));
         }
-        StoreError::Internal(anyhow!("postgres query failed: {err}"))
+        tracing::warn!("postgres driver error: {err}");
+        StoreError::Internal(anyhow!("database error"))
     }
 
     fn format_vector_literal(&self, vec: Option<&[f32]>) -> Option<String> {
@@ -765,34 +919,42 @@ impl HubStore for PgStore {
             .filter(|s| !s.is_empty())
             .map(|q| format!("%{q}%"));
         let limit_i64 = if filter.limit == 0 {
-            200i64
+            if filter.since.is_some() { 1000i64 } else { 200i64 }
         } else {
-            filter.limit as i64
+            (filter.limit as i64).clamp(1, 1000)
         };
+        let order_clause = if filter.since.is_some() {
+            "ORDER BY updated_at ASC, id ASC"
+        } else {
+            "ORDER BY updated_at DESC, id ASC"
+        };
+        let sql = format!(
+            "SELECT id, workspace_id, title, description, body, kind, topics, tags, projects,
+                    status, author, confirmations, version, supersedes, verified_at, created_at, updated_at
+             FROM notes
+             WHERE workspace_id = $1
+               AND (
+                   ($2::text IS NULL AND status != 'archived')
+                   OR $2 = 'all'
+                   OR status = $2
+               )
+               AND ($3::text IS NULL OR $3 = ANY(topics))
+               AND ($4::timestamptz IS NULL OR updated_at > $4)
+               AND (
+                   $5::text IS NULL
+                   OR title ILIKE $5
+                   OR description ILIKE $5
+                   OR body ILIKE $5
+                   OR array_to_string(tags, ' ') ILIKE $5
+                   OR array_to_string(topics, ' ') ILIKE $5
+               )
+             {order_clause}
+             LIMIT $6"
+        );
 
         let rows = client
             .query(
-                "SELECT id, workspace_id, title, description, body, kind, topics, tags, projects,
-                        status, author, confirmations, version, supersedes, verified_at, created_at, updated_at
-                 FROM notes
-                 WHERE workspace_id = $1
-                   AND (
-                       ($2::text IS NULL AND status != 'archived')
-                       OR $2 = 'all'
-                       OR status = $2
-                   )
-                   AND ($3::text IS NULL OR $3 = ANY(topics))
-                   AND ($4::timestamptz IS NULL OR updated_at > $4)
-                   AND (
-                       $5::text IS NULL
-                       OR title ILIKE $5
-                       OR description ILIKE $5
-                       OR body ILIKE $5
-                       OR array_to_string(tags, ' ') ILIKE $5
-                       OR array_to_string(topics, ' ') ILIKE $5
-                   )
-                 ORDER BY updated_at DESC, id ASC
-                 LIMIT $6",
+                &sql,
                 &[&ws_id, &status_mode, &topic, &filter.since, &q_like, &limit_i64],
             )
             .await
@@ -824,6 +986,14 @@ impl HubStore for PgStore {
     ) -> Result<(NoteRecord, bool), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(Self::map_pg_err)?;
+
+        // Serialize dedup SELECT + INSERT per workspace so concurrent requests cannot insert duplicates.
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            &[&input.workspace_id],
+        )
+        .await
+        .map_err(Self::map_pg_err)?;
 
         // 1. Exact normalized title dedup (active notes of same kind not superseded here).
         let title_match = tx
@@ -1444,7 +1614,7 @@ impl HubStore for PgStore {
             .query(
                 "SELECT id, workspace_id, title, summary, topics, shared_by, access_mode,
                         locked_by, lock_token, lock_expires_at, version, turns, tools_included,
-                        created_at, updated_at
+                        created_at, updated_at, now() AS db_now
                  FROM shared_sessions
                  WHERE workspace_id = $1
                    AND ($2::text IS NULL OR $2 = ANY(topics))
@@ -1453,10 +1623,10 @@ impl HubStore for PgStore {
             )
             .await
             .map_err(Self::map_pg_err)?;
-        let now = Utc::now();
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            out.push(Self::row_to_session(row)?.to_summary(now));
+            let db_now: DateTime<Utc> = row.get("db_now");
+            out.push(Self::row_to_session(row)?.to_summary(db_now));
         }
         Ok(out)
     }
@@ -1471,17 +1641,19 @@ impl HubStore for PgStore {
             .query_opt(
                 "SELECT id, workspace_id, title, summary, topics, shared_by, access_mode,
                         locked_by, lock_token, lock_expires_at, version, turns, tools_included,
-                        created_at, updated_at
+                        created_at, updated_at, now() AS db_now
                  FROM shared_sessions
                  WHERE workspace_id = $1 AND id = $2",
                 &[&ws_id, &session_id],
             )
             .await
             .map_err(Self::map_pg_err)?;
-        let now = Utc::now();
         match row {
             None => Ok(None),
-            Some(r) => Ok(Some(Self::row_to_session(&r)?.to_record(now))),
+            Some(r) => {
+                let db_now: DateTime<Utc> = r.get("db_now");
+                Ok(Some(Self::row_to_session(&r)?.to_record(db_now)))
+            }
         }
     }
 
@@ -1505,7 +1677,7 @@ impl HubStore for PgStore {
                  )
                  RETURNING id, workspace_id, title, summary, topics, shared_by, access_mode,
                            locked_by, lock_token, lock_expires_at, version, turns, tools_included,
-                           created_at, updated_at",
+                           created_at, updated_at, now() AS db_now",
                 &[
                     &session.id,
                     &session.workspace_id,
@@ -1522,7 +1694,8 @@ impl HubStore for PgStore {
             )
             .await
             .map_err(Self::map_pg_err)?;
-        Ok(Self::row_to_session(&row)?.to_record(Utc::now()))
+        let db_now: DateTime<Utc> = row.get("db_now");
+        Ok(Self::row_to_session(&row)?.to_record(db_now))
     }
 
     async fn acquire_session_lock(
@@ -1535,9 +1708,9 @@ impl HubStore for PgStore {
         ttl_secs: u64,
     ) -> Result<LockGrant, StoreError> {
         let client = self.client().await?;
-        let expires_at = Utc::now() + Duration::seconds(ttl_secs as i64);
+        let ttl_secs_f64 = ttl_secs as f64;
 
-        // Atomic single-statement exclusive lease acquisition / renewal.
+        // Atomic single-statement exclusive lease acquisition / renewal using PostgreSQL clock.
         let row = client
             .query_opt(
                 "UPDATE shared_sessions
@@ -1546,20 +1719,20 @@ impl HubStore for PgStore {
                          WHEN locked_by = $1 AND lock_token = $6 THEN lock_token
                          ELSE $2
                      END,
-                     lock_expires_at = $3
+                     lock_expires_at = now() + make_interval(secs => $3::double precision)
                  WHERE id = $4
                    AND workspace_id = $5
                    AND access_mode = 'rw'
                    AND (
                        locked_by IS NULL
-                       OR lock_expires_at < now()
+                       OR lock_expires_at <= now()
                        OR (locked_by = $1 AND lock_token = $6)
                    )
                  RETURNING locked_by, lock_token, lock_expires_at, version",
                 &[
                     &actor,
                     &new_lock_token,
-                    &expires_at,
+                    &ttl_secs_f64,
                     &session_id,
                     &ws_id,
                     &provided_lock_token,
@@ -1579,7 +1752,7 @@ impl HubStore for PgStore {
 
         let current = client
             .query_opt(
-                "SELECT access_mode, locked_by, lock_expires_at
+                "SELECT access_mode, locked_by, lock_expires_at, now() AS db_now
                  FROM shared_sessions
                  WHERE id = $1 AND workspace_id = $2",
                 &[&session_id, &ws_id],
@@ -1596,9 +1769,10 @@ impl HubStore for PgStore {
             return Err(StoreError::Forbidden("session is read-only".into()));
         }
         let holder: String = r.get::<_, Option<String>>("locked_by").unwrap_or_default();
+        let db_now: DateTime<Utc> = r.get("db_now");
         let exp: DateTime<Utc> = r
             .get::<_, Option<DateTime<Utc>>>("lock_expires_at")
-            .unwrap_or_else(Utc::now);
+            .unwrap_or(db_now);
         Err(StoreError::SessionLocked {
             locked_by: holder,
             lock_expires_at: exp,
@@ -1694,24 +1868,23 @@ impl HubStore for PgStore {
                      turns = COALESCE($4, turns),
                      tools_included = COALESCE($5, tools_included),
                      version = version + 1,
-                     updated_at = $6
-                 WHERE id = $7
-                   AND workspace_id = $8
+                     updated_at = now()
+                 WHERE id = $6
+                   AND workspace_id = $7
                    AND access_mode = 'rw'
-                   AND locked_by = $9
-                   AND lock_token = $10
-                   AND lock_expires_at > $6
-                   AND version = $11
+                   AND locked_by = $8
+                   AND lock_token = $9
+                   AND lock_expires_at > now()
+                   AND version = $10
                  RETURNING id, workspace_id, title, summary, topics, shared_by, access_mode,
                            locked_by, lock_token, lock_expires_at, version, turns, tools_included,
-                           created_at, updated_at",
+                           created_at, updated_at, now() AS db_now",
                 &[
                     &update.title,
                     &update.summary,
                     &update.topics,
                     &turns_val,
                     &update.tools_included,
-                    &update.now,
                     &session_id,
                     &ws_id,
                     &actor,
@@ -1723,12 +1896,14 @@ impl HubStore for PgStore {
             .map_err(Self::map_pg_err)?;
 
         if let Some(r) = row {
-            return Ok(Self::row_to_session(&r)?.to_record(update.now));
+            let db_now: DateTime<Utc> = r.get("db_now");
+            return Ok(Self::row_to_session(&r)?.to_record(db_now));
         }
 
         let current = client
             .query_opt(
-                "SELECT access_mode, locked_by, lock_token, lock_expires_at, version
+                "SELECT access_mode, locked_by, lock_token, lock_expires_at, version,
+                        (lock_expires_at IS NOT NULL AND lock_expires_at > now()) AS lock_active
                  FROM shared_sessions
                  WHERE id = $1 AND workspace_id = $2",
                 &[&session_id, &ws_id],
@@ -1750,9 +1925,10 @@ impl HubStore for PgStore {
         let lock_token: Option<String> = r.get("lock_token");
         let lock_expires_at: Option<DateTime<Utc>> = r.get("lock_expires_at");
         let version: i64 = r.get("version");
+        let lock_active: bool = r.get("lock_active");
 
         match (locked_by, lock_expires_at) {
-            (Some(holder), Some(exp)) if exp > update.now => {
+            (Some(holder), Some(exp)) if lock_active => {
                 if holder != actor {
                     Err(StoreError::SessionLocked {
                         locked_by: holder,
@@ -1770,5 +1946,40 @@ impl HubStore for PgStore {
                 "active session lock required before editing".into(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rustls_connector_builds_and_accepts_dns_and_ip() {
+        let mut tls = MakeRustlsConnect::new(false).expect("build rustls connector");
+        assert!(
+            <MakeRustlsConnect as MakeTlsConnect<tokio::net::TcpStream>>::make_tls_connect(
+                &mut tls,
+                "db.example.com"
+            )
+            .is_ok()
+        );
+        assert!(
+            <MakeRustlsConnect as MakeTlsConnect<tokio::net::TcpStream>>::make_tls_connect(
+                &mut tls,
+                "127.0.0.1"
+            )
+            .is_ok()
+        );
+
+        let direct = MakeRustlsConnect::new(true).expect("build direct ALPN rustls connector");
+        assert_eq!(direct.config.alpn_protocols, vec![b"postgresql".to_vec()]);
+    }
+
+    #[test]
+    fn dsn_parses_sslmode_require() {
+        let cfg: PgConfig = "postgres://frag:pass@db.example.com:5432/frag?sslmode=require"
+            .parse()
+            .expect("valid pg dsn");
+        assert_eq!(cfg.get_ssl_mode(), SslMode::Require);
     }
 }

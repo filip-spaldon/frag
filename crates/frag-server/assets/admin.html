@@ -654,6 +654,10 @@
           <label for="setup-pass2">Confirm password</label>
           <input type="password" id="setup-pass2" autocomplete="new-password" placeholder="Repeat password">
         </div>
+        <div class="field">
+          <label for="setup-bootstrap-secret">Bootstrap secret (if FRAG_BOOTSTRAP_SECRET is set on server)</label>
+          <input type="password" id="setup-bootstrap-secret" autocomplete="off" placeholder="Optional server bootstrap secret">
+        </div>
         <div style="display:flex; justify-content:flex-end">
           <button type="button" class="btn primary" id="setup-next-1">Continue</button>
         </div>
@@ -764,9 +768,10 @@
     <div class="ws-box">
       <div class="ws-label">
         <span>Team workspace</span>
-        <button type="button" class="btn ghost sm hidden" id="btn-new-ws" style="padding:1px 6px">+ New</button>
+        <button type="button" class="btn ghost sm hidden global-admin-only" id="btn-new-ws" style="padding:1px 6px">+ New</button>
       </div>
       <select id="ws-select" class="ws-select"></select>
+      <div id="ws-static-name" class="hidden mono" style="font-size:13.5px; font-weight:500; padding:4px 0"></div>
     </div>
 
     <nav class="nav" id="sidebar-nav">
@@ -794,8 +799,8 @@
         <div class="nav-row"><span>Audit Log</span></div>
         <div class="nav-desc">Writes &amp; blocked secret attempts</div>
       </button>
-      <div class="nav-sep admin-only"></div>
-      <button type="button" class="nav-item admin-only" data-view="system">
+      <div class="nav-sep global-admin-only"></div>
+      <button type="button" class="nav-item global-admin-only" data-view="system">
         <div class="nav-row"><span>Database &amp; Embedder</span></div>
         <div class="nav-desc">Server storage &amp; vector index</div>
       </button>
@@ -1061,8 +1066,10 @@
             <div style="display:flex; gap:6px; flex-wrap:wrap" id="audit-filter-btns">
               <button type="button" class="btn sm primary" data-audit="">All</button>
               <button type="button" class="btn sm" data-audit="secret_rejected">Blocked secrets</button>
-              <button type="button" class="btn sm" data-audit="write">Writes</button>
-              <button type="button" class="btn sm" data-audit="token">Tokens</button>
+              <button type="button" class="btn sm" data-audit="notes">Notes</button>
+              <button type="button" class="btn sm" data-audit="sessions">Sessions</button>
+              <button type="button" class="btn sm" data-audit="tokens">Tokens</button>
+              <button type="button" class="btn sm" data-audit="workspaces">Workspaces</button>
             </div>
           </div>
           <table>
@@ -1224,11 +1231,19 @@
   }
 
   function canEdit() {
-    return state.me && (state.me.role === 'admin' || state.me.role === 'rw');
+    return Boolean(state.me && (state.me.role === 'admin' || state.me.role === 'rw'));
+  }
+
+  function isGlobalAdmin() {
+    return Boolean(state.me && state.me.role === 'admin' && !state.me.workspace_id);
+  }
+
+  function isWorkspaceAdmin() {
+    return Boolean(state.me && state.me.role === 'admin');
   }
 
   function isAdmin() {
-    return state.me && state.me.role === 'admin';
+    return isWorkspaceAdmin();
   }
 
   function currentUser() {
@@ -1301,6 +1316,7 @@
     activeSessId: null,
     activeSessionDetail: null,
     sessionEditing: false,
+    sessionLocks: {},
     tokens: [],
     audit: [],
     auditFilter: '',
@@ -1392,9 +1408,12 @@
     try {
       const h = await apiFetch('/health', { skipAuthRedirect: true });
       const parts = [];
-      if (h.status) parts.push(`Status: ${h.status}`);
-      if (h.database) parts.push(`DB: ${h.database}`);
-      if (h.embedder) parts.push(`Embedder: ${h.embedder}`);
+      const dbKind = h.db || h.database;
+      if (dbKind) parts.push(`DB: ${dbKind}${h.pgvector ? ' + pgvector' : ''}`);
+      const embLabel = h.embedder && typeof h.embedder === 'object'
+        ? (h.embedder.configured ? h.embedder.model : 'disabled')
+        : (h.embedder || 'disabled');
+      parts.push(`Embedder: ${embLabel}`);
       box.innerHTML = `<span class="tag ok">Healthy</span> <span style="margin-left:6px">${esc(parts.join(' · ') || 'OK')}</span>`;
     } catch (err) {
       box.innerHTML = `<span class="tag warn">Health check: ${esc(err.message)}</span>`;
@@ -1406,10 +1425,14 @@
     errEl.classList.add('hidden');
     const username = $('setup-user').value.trim();
     const password = $('setup-pass').value;
+    const bootstrapSecret = ($('setup-bootstrap-secret') ? $('setup-bootstrap-secret').value : '').trim();
     const workspace_id = $('setup-ws-id').value.trim();
     const workspace_name = $('setup-ws-name').value.trim() || workspace_id;
     const secret_policy = $('setup-policy').value;
     const auto_publish = $('setup-autopub').value;
+
+    const payload = { username, password, workspace_id, workspace_name, secret_policy, auto_publish };
+    if (bootstrapSecret) payload.bootstrap_secret = bootstrapSecret;
 
     const btn = $('setup-submit');
     btn.disabled = true;
@@ -1417,8 +1440,9 @@
       await apiFetch('/admin/api/setup', {
         method: 'POST',
         skipAuthRedirect: true,
-        body: { username, password, workspace_id, workspace_name, secret_policy, auto_publish }
+        body: payload
       });
+      if ($('setup-bootstrap-secret')) $('setup-bootstrap-secret').value = '';
       toast('Initial setup completed');
       await bootstrap();
     } catch (err) {
@@ -1429,7 +1453,14 @@
     }
   }
 
+  function clearTransientSecrets() {
+    if ($('tok-cmd')) $('tok-cmd').textContent = '';
+    if ($('tok-created')) $('tok-created').classList.add('hidden');
+    state.sessionLocks = {};
+  }
+
   function showLoginScreen(bannerMsg) {
+    clearTransientSecrets();
     showAuthCard('login');
     const errEl = $('login-err');
     if (bannerMsg) {
@@ -1500,8 +1531,14 @@
     try {
       await apiFetch('/admin/api/logout', { method: 'POST', skipAuthRedirect: true });
     } catch (_) {}
+    clearTransientSecrets();
     state.me = null;
     state.workspaces = [];
+    state.activeSessionDetail = null;
+    state.activeSessId = null;
+    state.tokens = [];
+    state.audit = [];
+    state.system = null;
     showLoginScreen();
     toast('Signed out');
   }
@@ -1525,7 +1562,7 @@
     applyRoleVisibility();
     await Promise.all([loadHealth(), loadWorkspaces()]);
 
-    if (isAdmin()) {
+    if (isGlobalAdmin()) {
       loadSystem().catch(() => {});
     }
 
@@ -1535,20 +1572,26 @@
   }
 
   function getAllowedViews() {
-    if (isAdmin()) return ['overview', 'knowledge', 'sessions', 'firewall', 'tokens', 'audit', 'system'];
-    return ['overview', 'knowledge', 'sessions', 'firewall'];
+    const views = ['overview', 'knowledge', 'sessions', 'firewall'];
+    if (isWorkspaceAdmin()) views.push('tokens', 'audit');
+    if (isGlobalAdmin()) views.push('system');
+    return views;
   }
 
   function applyRoleVisibility() {
-    const admin = isAdmin();
+    const wsAdmin = isWorkspaceAdmin();
+    const globalAdmin = isGlobalAdmin();
     const edit = canEdit();
     document.querySelectorAll('.admin-only').forEach((el) => {
-      el.classList.toggle('hidden', !admin);
+      el.classList.toggle('hidden', !wsAdmin);
+    });
+    document.querySelectorAll('.global-admin-only').forEach((el) => {
+      el.classList.toggle('hidden', !globalAdmin);
     });
     document.querySelectorAll('.rw-or-admin').forEach((el) => {
       el.classList.toggle('hidden', !edit);
     });
-    if ($('btn-new-ws')) $('btn-new-ws').classList.toggle('hidden', !admin);
+    if ($('btn-new-ws')) $('btn-new-ws').classList.toggle('hidden', !globalAdmin);
     if ($('kb-new-btn')) $('kb-new-btn').classList.toggle('hidden', !edit);
   }
 
@@ -1557,11 +1600,14 @@
       const h = await apiFetch('/health');
       state.health = h;
       const dot = $('health-dot');
-      const ok = !h.status || h.status === 'ok' || h.status === 'healthy';
+      const ok = h.ok !== false && (!h.status || h.status === 'ok' || h.status === 'healthy');
       dot.className = 'dot' + (ok ? '' : ' warn');
       const parts = [];
-      if (h.database) parts.push(h.database);
-      if (h.embedder_model || h.model) parts.push(h.embedder_model || h.model);
+      if (h.db || h.database) parts.push(h.db || h.database);
+      const embModel = h.embedder && typeof h.embedder === 'object'
+        ? (h.embedder.configured ? h.embedder.model : 'FTS only')
+        : (h.embedder_model || h.model);
+      if (embModel) parts.push(embModel);
       $('health-summary').textContent = parts.length ? parts.join(' · ') : 'Server healthy';
     } catch (_) {
       $('health-dot').className = 'dot err';
@@ -1571,27 +1617,31 @@
 
   async function loadWorkspaces() {
     let list = [];
-    try {
-      const res = await apiFetch('/admin/api/workspaces');
-      list = pickArray(res, ['workspaces', 'items', 'data']);
-    } catch (err) {
-      if (err.status === 403 && state.me) {
-        if (Array.isArray(state.me.workspaces) && state.me.workspaces.length) {
-          list = state.me.workspaces.map((w) => typeof w === 'string' ? { id: w, name: w } : w);
-        } else if (state.me.workspace_id) {
-          list = [{ id: state.me.workspace_id, name: state.me.workspace_name || state.me.workspace_id }];
-        }
-      } else {
+    if (isGlobalAdmin()) {
+      try {
+        const res = await apiFetch('/admin/api/workspaces');
+        list = pickArray(res, ['workspaces', 'items', 'data']);
+      } catch (err) {
         toast('Failed to load workspaces: ' + err.message);
       }
     }
-    if (!list.length && state.me && state.me.workspace_id) {
-      list = [{ id: state.me.workspace_id, name: state.me.workspace_name || state.me.workspace_id }];
+    if (!list.length && state.me) {
+      if (Array.isArray(state.me.workspaces) && state.me.workspaces.length) {
+        list = state.me.workspaces.map((w) => typeof w === 'string' ? { id: w, name: w } : w);
+      } else if (state.me.workspace_id) {
+        list = [{ id: state.me.workspace_id, name: state.me.workspace_name || state.me.workspace_id }];
+      }
     }
     state.workspaces = list;
     const sel = $('ws-select');
+    const staticEl = $('ws-static-name');
     if (!list.length) {
       sel.innerHTML = '<option value="">No workspaces</option>';
+      sel.classList.add('hidden');
+      if (staticEl) {
+        staticEl.textContent = 'No workspaces';
+        staticEl.classList.remove('hidden');
+      }
       state.activeWs = '';
       return;
     }
@@ -1604,6 +1654,14 @@
       return `<option value="${esc(w.id)}">${esc(label)}</option>`;
     }).join('');
     sel.value = state.activeWs;
+
+    const showSwitcher = isGlobalAdmin() && list.length > 1;
+    sel.classList.toggle('hidden', !showSwitcher);
+    if (staticEl) {
+      const cur = list.find((w) => w.id === state.activeWs) || list[0];
+      staticEl.textContent = cur.name && cur.name !== cur.id ? `${cur.id} (${cur.name})` : cur.id;
+      staticEl.classList.toggle('hidden', showSwitcher);
+    }
     updateWorkspaceLabels();
   }
 
@@ -1626,6 +1684,7 @@
   }
 
   async function switchWorkspace(wsId) {
+    clearTransientSecrets();
     state.activeWs = wsId;
     localStorage.setItem('frag_admin_ws', wsId);
     state.activeTopic = 'all';
@@ -1634,6 +1693,7 @@
     state.noteFindings = null;
     state.activeSessId = null;
     state.activeSessionDetail = null;
+    state.sessionEditing = false;
     updateWorkspaceLabels();
     await loadCurrentView();
     toast('Switched workspace to ' + wsId);
@@ -1661,9 +1721,9 @@
     else if (v === 'knowledge') await loadKnowledge();
     else if (v === 'sessions') await loadSessions();
     else if (v === 'firewall') await loadFirewallView();
-    else if (v === 'tokens' && isAdmin()) await loadTokens();
-    else if (v === 'audit' && isAdmin()) await loadAudit();
-    else if (v === 'system' && isAdmin()) await loadSystem();
+    else if (v === 'tokens' && isWorkspaceAdmin()) await loadTokens();
+    else if (v === 'audit' && isWorkspaceAdmin()) await loadAudit();
+    else if (v === 'system' && isGlobalAdmin()) await loadSystem();
   }
 
   /* ==================== OVERVIEW ==================== */
@@ -1678,12 +1738,14 @@
     const tasks = [
       apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/topics`).catch(() => []),
       apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/notes`).catch(() => []),
-      apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions`).catch(() => [])
+      apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions`).catch(() => []),
+      isWorkspaceAdmin()
+        ? apiFetch(`/admin/api/workspaces/${encodeURIComponent(state.activeWs)}/audit?action=secret_rejected`).catch(() => [])
+        : Promise.resolve([]),
+      isGlobalAdmin()
+        ? apiFetch('/admin/api/system').catch(() => null)
+        : Promise.resolve(null)
     ];
-    if (isAdmin()) {
-      tasks.push(apiFetch(`/admin/api/workspaces/${encodeURIComponent(state.activeWs)}/audit?action=secret_rejected`).catch(() => []));
-      tasks.push(apiFetch('/admin/api/system').catch(() => null));
-    }
     const [topicsRaw, notesRaw, sessRaw, auditSecRaw, sysRaw] = await Promise.all(tasks);
     state.topics = pickArray(topicsRaw, ['topics', 'items', 'data']);
     state.notes = pickArray(notesRaw, ['notes', 'items', 'data']);
@@ -2205,8 +2267,9 @@
 
     const canLock = canEdit() && mode === 'rw' && !locked;
     const canRelease = canEdit() && mode === 'rw' && lockedByMe;
-    const canForceUnlock = isAdmin() && locked;
+    const canForceUnlock = isWorkspaceAdmin() && locked;
     const canEditSess = canEdit() && mode === 'rw' && (!locked || lockedByMe);
+    const hasLocalLock = Boolean(state.sessionLocks[sess.id] && state.sessionLocks[sess.id].lock_token);
 
     det.innerHTML = `
       <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap">
@@ -2231,9 +2294,16 @@
 
       ${state.sessionEditing ? `
         <div class="note-card-mini" style="display:flex; flex-direction:column; gap:10px">
+          ${!hasLocalLock ? `<div class="alert warn" style="margin-bottom:0">Acquire the session lock first before saving changes.</div>` : ''}
+          <div id="sess-edit-err" class="alert err hidden" style="margin-bottom:0"></div>
           <div class="field" style="margin:0"><label>Title</label><input type="text" id="sess-ed-title" value="${esc(sess.title || '')}"></div>
           <div class="field" style="margin:0"><label>Summary</label><textarea id="sess-ed-summary" style="min-height:90px">${esc(sess.summary || '')}</textarea></div>
-          <div style="display:flex; justify-content:flex-end"><button type="button" class="btn primary sm" id="btn-sess-save">Save session</button></div>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px">
+            <label style="font-size:12px; color:var(--ink-2); display:flex; align-items:center; gap:6px; cursor:pointer">
+              <input type="checkbox" id="sess-ed-redact"> Auto-redact detected secrets
+            </label>
+            <button type="button" class="btn primary sm" id="btn-sess-save">Save session</button>
+          </div>
         </div>
       ` : (sess.summary ? `
         <div class="note-card-mini">
@@ -2265,10 +2335,17 @@
 
   async function lockSession(id) {
     try {
-      await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions/${encodeURIComponent(id)}/lock`, {
+      const existingToken = state.sessionLocks[id] && state.sessionLocks[id].lock_token;
+      const grant = await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions/${encodeURIComponent(id)}/lock`, {
         method: 'POST',
-        body: {}
+        body: existingToken ? { lock_token: existingToken } : {}
       });
+      if (grant && grant.lock_token) {
+        state.sessionLocks[id] = {
+          lock_token: grant.lock_token,
+          version: grant.version
+        };
+      }
       toast('Lock acquired');
       await loadSessions();
     } catch (err) {
@@ -2278,10 +2355,14 @@
 
   async function unlockSession(id, force) {
     try {
+      const body = force
+        ? { force: true }
+        : { lock_token: state.sessionLocks[id]?.lock_token || null, force: false };
       await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions/${encodeURIComponent(id)}/unlock`, {
         method: 'POST',
-        body: { force: Boolean(force) }
+        body
       });
+      delete state.sessionLocks[id];
       toast(force ? 'Session force-unlocked' : 'Lock released');
       await loadSessions();
     } catch (err) {
@@ -2290,18 +2371,45 @@
   }
 
   async function saveSessionEdit(id) {
+    const lock = state.sessionLocks[id];
+    const errEl = $('sess-edit-err');
+    if (errEl) errEl.classList.add('hidden');
+    if (!lock || !lock.lock_token) {
+      const msg = 'Acquire the session lock first before saving changes.';
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.classList.remove('hidden');
+      }
+      toast(msg);
+      return;
+    }
+
+    const sess = state.activeSessionDetail || state.sessions.find((s) => s.id === id) || {};
+    const turns = parseSessionTurns(sess);
+    const redact = Boolean($('sess-ed-redact') && $('sess-ed-redact').checked);
     try {
-      await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions/${encodeURIComponent(id)}`, {
+      const updated = await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions/${encodeURIComponent(id)}`, {
         method: 'PUT',
         body: {
+          lock_token: lock.lock_token,
+          expected_version: lock.version ?? sess.version,
           title: $('sess-ed-title').value.trim(),
-          summary: $('sess-ed-summary').value
+          summary: $('sess-ed-summary').value,
+          turns,
+          redact
         }
       });
+      if (updated && updated.version !== undefined && state.sessionLocks[id]) {
+        state.sessionLocks[id].version = updated.version;
+      }
       state.sessionEditing = false;
       toast('Session updated');
       await loadSessions();
     } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message || 'Update failed';
+        errEl.classList.remove('hidden');
+      }
       toast('Update failed: ' + err.message);
     }
   }
@@ -2562,12 +2670,22 @@
   }
 
   /* ==================== AUDIT LOG ==================== */
+  const AUDIT_FILTER_GROUPS = {
+    notes: new Set(['note_created', 'note_confirmed', 'note_updated', 'note_verified', 'note_archived']),
+    sessions: new Set(['session_shared', 'session_locked', 'session_unlocked', 'session_force_unlocked', 'session_updated']),
+    tokens: new Set(['token_created', 'token_revoked']),
+    workspaces: new Set(['workspace_created', 'workspace_updated'])
+  };
+
   async function loadAudit() {
-    if (!isAdmin() || !state.activeWs) return;
-    const q = state.auditFilter ? `?action=${encodeURIComponent(state.auditFilter)}` : '';
+    if (!isWorkspaceAdmin() || !state.activeWs) return;
+    const f = state.auditFilter;
+    const groupSet = AUDIT_FILTER_GROUPS[f] || null;
+    const q = !f ? '' : (groupSet ? '?limit=500' : `?action=${encodeURIComponent(f)}`);
     try {
       const res = await apiFetch(`/admin/api/workspaces/${encodeURIComponent(state.activeWs)}/audit${q}`);
-      state.audit = pickArray(res, ['entries', 'events', 'audit', 'items', 'data']);
+      const rows = pickArray(res, ['entries', 'events', 'audit', 'items', 'data']);
+      state.audit = groupSet ? rows.filter((r) => groupSet.has(r.action)) : rows;
     } catch (err) {
       state.audit = [];
       toast('Failed to load audit log: ' + err.message);
@@ -2589,8 +2707,11 @@
       const actor = r.actor || r.username || r.user || 'system';
       const action = r.action || r.event || 'event';
       const detail = r.detail || r.metadata || r.message || '';
-      const cls = action.includes('reject') || action.includes('secret') ? 'err'
-        : action.includes('write') || action.includes('verify') ? 'ok' : 'accent';
+      const cls = action === 'secret_rejected' || action.includes('reject') || action.includes('secret') || action.includes('revok') || action.includes('force_unlock')
+        ? 'err'
+        : (action.startsWith('note_') || action === 'session_shared' || action === 'session_updated' || action === 'workspace_created')
+          ? 'ok'
+          : 'accent';
       return `
         <tr>
           <td class="mono" style="color:var(--ink-3); font-size:12.5px; white-space:nowrap">${esc(time)}</td>
@@ -2604,7 +2725,7 @@
 
   /* ==================== SYSTEM (DATABASE & EMBEDDER) ==================== */
   async function loadSystem() {
-    if (!isAdmin()) return;
+    if (!isGlobalAdmin()) return;
     try {
       const sys = await apiFetch('/admin/api/system');
       state.system = sys;

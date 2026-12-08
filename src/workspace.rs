@@ -1188,71 +1188,77 @@ pub fn sync_workspace_with_token(
         }
     }
 
-    // Fetch notes (either per subscribed topic or full workspace).
+    const NOTES_PAGE_LIMIT: usize = 1000;
+    let topic_filters: Vec<Option<&str>> = if ws.topics.is_empty() {
+        vec![None]
+    } else {
+        ws.topics.iter().map(|t| Some(t.as_str())).collect()
+    };
+
+    // Fetch notes (either per subscribed topic or full workspace), paginating forward.
     let mut seen_note_ids = HashSet::new();
     let mut notes_synced = 0usize;
     let mut max_cursor = runtime.last_notes_cursor.clone();
 
-    if ws.topics.is_empty() {
-        let mut path = format!("/v1/workspaces/{}/notes?status=all&limit=1000", pct_encode(&ws_id));
-        if let Some(ref cur) = runtime.last_notes_cursor
-            && !cur.is_empty()
-        {
-            path.push_str(&format!("&since={}", pct_encode(cur)));
-        }
-        let (st, body) = curl_request(target, "GET", &path, None)?;
-        ensure_success(st, &body)?;
-        let resp: Value = serde_json::from_str(&body).context("parsing workspace notes response")?;
-        let notes: Vec<RemoteNoteRecord> = resp
-            .get("notes")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        for note in &notes {
-            if seen_note_ids.insert(note.id.clone()) {
-                cache_remote_note(store, &ws_id, note)?;
-                notes_synced += 1;
-            }
-        }
-        if let Some(cur) = resp.get("cursor").and_then(Value::as_str)
-            && !cur.is_empty()
-        {
-            max_cursor = Some(cur.to_string());
-        }
-    } else {
-        for topic in &ws.topics {
+    for topic in topic_filters {
+        let mut page_since = runtime
+            .last_notes_cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        loop {
             let mut path = format!(
-                "/v1/workspaces/{}/notes?status=all&limit=1000&topic={}",
-                pct_encode(&ws_id),
-                pct_encode(topic)
+                "/v1/workspaces/{}/notes?status=all&order=asc&limit={NOTES_PAGE_LIMIT}",
+                pct_encode(&ws_id)
             );
-            if let Some(ref cur) = runtime.last_notes_cursor
-                && !cur.is_empty()
-            {
+            if let Some(t) = topic {
+                path.push_str(&format!("&topic={}", pct_encode(t)));
+            }
+            if let Some(ref cur) = page_since {
                 path.push_str(&format!("&since={}", pct_encode(cur)));
             }
             let (st, body) = curl_request(target, "GET", &path, None)?;
             ensure_success(st, &body)?;
-            let resp: Value = serde_json::from_str(&body).context("parsing workspace notes response")?;
+            let resp: Value =
+                serde_json::from_str(&body).context("parsing workspace notes response")?;
             let notes: Vec<RemoteNoteRecord> = resp
                 .get("notes")
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?
                 .unwrap_or_default();
+
+            let mut batch_max_updated: Option<String> = None;
             for note in &notes {
+                batch_max_updated = pick_newer_rfc3339(batch_max_updated, &note.updated_at);
                 if seen_note_ids.insert(note.id.clone()) {
                     cache_remote_note(store, &ws_id, note)?;
                     notes_synced += 1;
                 }
             }
-            if let Some(cur) = resp.get("cursor").and_then(Value::as_str)
-                && !cur.is_empty()
-                && max_cursor.as_deref().is_none_or(|prev| cur > prev)
-            {
-                max_cursor = Some(cur.to_string());
+            if let Some(ref bm) = batch_max_updated {
+                max_cursor = pick_newer_rfc3339(max_cursor, bm);
             }
+            if let Some(cur) = resp.get("cursor").and_then(Value::as_str) {
+                max_cursor = pick_newer_rfc3339(max_cursor, cur);
+            }
+
+            if notes.len() < NOTES_PAGE_LIMIT {
+                break;
+            }
+            let Some(next_since) = batch_max_updated else {
+                break;
+            };
+            let advanced = match page_since.as_deref() {
+                None => true,
+                Some(prev) => parse_rfc3339_gt(&next_since, prev),
+            };
+            if !advanced {
+                break;
+            }
+            page_since = Some(next_since);
         }
     }
 
@@ -1278,6 +1284,7 @@ pub fn sync_workspace_with_token(
                 row.workspace != ws_id
                     || row.version != sum.version
                     || row.updated_at != updated_ms
+                    || turns_json_is_empty(&row.turns_json)
             }
         };
         if needs_full {
@@ -1612,6 +1619,9 @@ pub fn try_auto_publish_note(
     let Ok((status, resp_body)) = curl_request(target, "POST", &path, Some(&req_body)) else {
         return AutoPublishOutcome::Skipped;
     };
+    if status == 422 {
+        return AutoPublishOutcome::QuarantinedSecrets;
+    }
     if !(200..300).contains(&status) {
         return AutoPublishOutcome::Skipped;
     }
@@ -2003,9 +2013,9 @@ pub fn list_remote_sessions(
         .unwrap_or_default();
 
     for sum in &sessions {
-        let updated_ms = parse_rfc3339_ms(&sum.updated_at).unwrap_or_else(now_ms);
         let locked_ms = sum.lock_expires_at.as_deref().and_then(parse_rfc3339_ms);
         if let Some(mut existing) = store.get_shared_session_cache(&sum.id)? {
+            let has_turns = existing.workspace == ws_id && !turns_json_is_empty(&existing.turns_json);
             existing.workspace = ws_id.clone();
             existing.title = sum.title.clone();
             existing.summary = sum.summary.clone();
@@ -2014,9 +2024,12 @@ pub fn list_remote_sessions(
             existing.access_mode = sum.access_mode.clone();
             existing.locked_by = sum.locked_by.clone();
             existing.lock_expires_at = locked_ms;
-            existing.version = sum.version;
             existing.tools_included = sum.tools_included;
-            existing.updated_at = updated_ms;
+            if !has_turns {
+                existing.turns_json = "[]".to_string();
+                existing.version = 0;
+                existing.updated_at = 0;
+            }
             store.upsert_shared_session_cache(&existing)?;
         } else {
             store.upsert_shared_session_cache(&SharedSessionCacheRow {
@@ -2029,10 +2042,10 @@ pub fn list_remote_sessions(
                 access_mode: sum.access_mode.clone(),
                 locked_by: sum.locked_by.clone(),
                 lock_expires_at: locked_ms,
-                version: sum.version,
+                version: 0,
                 turns_json: "[]".to_string(),
                 tools_included: sum.tools_included,
-                updated_at: updated_ms,
+                updated_at: 0,
             })?;
         }
     }
@@ -2422,6 +2435,7 @@ pub fn server_init(dir: &Path, external_pg: bool) -> Result<ServerInitReport> {
     environment:
       FRAG_BIND: 0.0.0.0:8787
       FRAG_DATABASE_URL: ${FRAG_DATABASE_URL}
+      FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:-}
       FRAG_EMBED_URL: ${FRAG_EMBED_URL:-}
       FRAG_EMBED_MODEL: ${FRAG_EMBED_MODEL:-bge-m3}
       FRAG_EMBED_API_KEY: ${FRAG_EMBED_API_KEY:-}
@@ -2466,6 +2480,7 @@ volumes:
     environment:
       FRAG_BIND: 0.0.0.0:8787
       FRAG_DATABASE_URL: postgres://${FRAG_PG_USER:-frag}:${FRAG_PG_PASSWORD}@postgres:5432/${FRAG_PG_DB:-frag}
+      FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:-}
       FRAG_EMBED_URL: ${FRAG_EMBED_URL:-}
       FRAG_EMBED_MODEL: ${FRAG_EMBED_MODEL:-bge-m3}
       FRAG_EMBED_API_KEY: ${FRAG_EMBED_API_KEY:-}
@@ -2553,6 +2568,42 @@ pub fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(raw.trim())
         .ok()
         .map(|dt| dt.timestamp_millis())
+}
+
+fn turns_json_is_empty(turns_json: &str) -> bool {
+    let trimmed = turns_json.trim();
+    trimmed.is_empty()
+        || (trimmed.starts_with('[')
+            && trimmed.ends_with(']')
+            && trimmed[1..trimmed.len() - 1].trim().is_empty())
+}
+
+fn parse_rfc3339_gt(candidate: &str, current: &str) -> bool {
+    match (
+        DateTime::parse_from_rfc3339(candidate.trim()),
+        DateTime::parse_from_rfc3339(current.trim()),
+    ) {
+        (Ok(c), Ok(p)) => c > p,
+        _ => false,
+    }
+}
+
+fn pick_newer_rfc3339(current: Option<String>, candidate: &str) -> Option<String> {
+    let cand = candidate.trim();
+    if cand.is_empty() {
+        return current;
+    }
+    let Ok(cand_dt) = DateTime::parse_from_rfc3339(cand) else {
+        return current;
+    };
+    match current {
+        None => Some(cand.to_string()),
+        Some(ref prev) => match DateTime::parse_from_rfc3339(prev.trim()) {
+            Ok(prev_dt) if cand_dt > prev_dt => Some(cand.to_string()),
+            Ok(_) => current,
+            Err(_) => Some(cand.to_string()),
+        },
+    }
 }
 
 fn ms_to_rfc3339(ms: i64) -> String {
@@ -2721,6 +2772,7 @@ mod tests {
         let compose = fs::read_to_string(&rep.compose_file).unwrap();
         assert!(compose.contains("pgvector/pgvector:pg17"));
         assert!(compose.contains("frag-server"));
+        assert!(compose.contains("FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:-}"));
 
         let env_txt = fs::read_to_string(&rep.env_file).unwrap();
         assert!(env_txt.contains("FRAG_PG_PASSWORD="));
@@ -2743,6 +2795,7 @@ mod tests {
         let ext_compose = fs::read_to_string(&ext_rep.compose_file).unwrap();
         assert!(!ext_compose.contains("pgvector/pgvector"));
         assert!(ext_compose.contains("FRAG_DATABASE_URL"));
+        assert!(ext_compose.contains("FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:-}"));
     }
 
     #[test]
@@ -2778,5 +2831,428 @@ mod tests {
         assert!(remove_lock_lease(&paths, "eng", "s1").unwrap());
         assert!(get_lock_lease(&paths, "eng", "s1").unwrap().is_none());
         assert!(!remove_lock_lease(&paths, "eng", "s1").unwrap());
+    }
+
+    struct MockHttpServer {
+        addr: std::net::SocketAddr,
+        done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockHttpServer {
+        fn spawn<F>(handler: F) -> Self
+        where
+            F: FnMut(&str, &str) -> (u16, String) + Send + 'static,
+        {
+            use std::io::{BufRead, BufReader, Read, Write as _};
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, Mutex};
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let done_bg = Arc::clone(&done);
+            let reqs_bg = Arc::clone(&requests);
+
+            let handle = std::thread::spawn(move || {
+                let mut handler = handler;
+                for stream_res in listener.incoming() {
+                    if done_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream_res else {
+                        break;
+                    };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = hdr.trim();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if content_len > 0 {
+                        let mut sink = vec![0u8; content_len];
+                        let _ = reader.read_exact(&mut sink);
+                    }
+                    reqs_bg.lock().unwrap().push((method.clone(), path.clone()));
+                    let (status, body) = handler(&method, &path);
+                    let resp = format!(
+                        "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+
+            Self {
+                addr,
+                done,
+                requests,
+                handle: Some(handle),
+            }
+        }
+
+        fn finish(mut self) -> Vec<(String, String)> {
+            use std::sync::atomic::Ordering;
+            self.done.store(true, Ordering::Release);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MockHttpServer {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering;
+            self.done.store(true, Ordering::Release);
+            if self.handle.is_some() {
+                let _ = std::net::TcpStream::connect(self.addr);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn try_auto_publish_note_maps_http_422_to_quarantined_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let server = MockHttpServer::spawn(|method, path| {
+            if method == "POST" && path == "/v1/workspaces/eng/notes" {
+                (
+                    422,
+                    r#"{"error":"secret_detected","findings":[{"rule":"org_custom","line":1}]}"#
+                        .to_string(),
+                )
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+
+        let ws = RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", server.addr),
+            role: "rw".into(),
+            auto_publish: AutoPublishMode::Live,
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        let cfg = Config::load(&paths).unwrap();
+
+        let outcome = try_auto_publish_note(
+            &store,
+            &paths,
+            &cfg,
+            &ws,
+            PublishNoteInput {
+                title: "Custom org secret".into(),
+                description: String::new(),
+                body: "internal value ORG-CUSTOM-MARKER".into(),
+                kind: "fact".into(),
+                topics: vec!["security".into()],
+                tags: vec![],
+                projects: vec![],
+                supersedes: vec![],
+                redact: false,
+            },
+        );
+        let reqs = server.finish();
+        assert_eq!(reqs, vec![("POST".into(), "/v1/workspaces/eng/notes".into())]);
+        assert_eq!(outcome, AutoPublishOutcome::QuarantinedSecrets);
+    }
+
+    #[test]
+    fn list_remote_sessions_does_not_poison_sync_workspace_cache() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let server_version = Arc::new(Mutex::new(1i64));
+        let ver_bg = Arc::clone(&server_version);
+        let server = MockHttpServer::spawn(move |_method, path| {
+            let ver = *ver_bg.lock().unwrap();
+            let updated_at = if ver == 1 {
+                "2026-12-08T10:00:00Z"
+            } else {
+                "2026-12-08T11:00:00Z"
+            };
+            if path == "/admin/api/workspaces" {
+                (403, r#"{"error":"forbidden"}"#.to_string())
+            } else if path.starts_with("/v1/workspaces/eng/notes") {
+                (200, r#"{"notes":[],"cursor":""}"#.to_string())
+            } else if path == "/v1/workspaces/eng/sessions" {
+                (
+                    200,
+                    json!({
+                        "sessions": [{
+                            "id": "sh_1",
+                            "workspace_id": "eng",
+                            "title": format!("Session v{ver}"),
+                            "summary": "sum",
+                            "topics": ["rust"],
+                            "shared_by": "alice",
+                            "access_mode": "rw",
+                            "locked_by": null,
+                            "lock_expires_at": null,
+                            "version": ver,
+                            "turn_count": 2,
+                            "tools_included": false,
+                            "created_at": "2026-12-08T09:00:00Z",
+                            "updated_at": updated_at
+                        }]
+                    })
+                    .to_string(),
+                )
+            } else if path == "/v1/workspaces/eng/sessions/sh_1" {
+                (
+                    200,
+                    json!({
+                        "id": "sh_1",
+                        "workspace_id": "eng",
+                        "title": format!("Session v{ver}"),
+                        "summary": "sum",
+                        "topics": ["rust"],
+                        "shared_by": "alice",
+                        "access_mode": "rw",
+                        "locked_by": null,
+                        "lock_expires_at": null,
+                        "version": ver,
+                        "turns": [
+                            {"role": "user", "text": format!("hello v{ver}")},
+                            {"role": "assistant", "text": format!("world v{ver}")}
+                        ],
+                        "tools_included": false,
+                        "created_at": "2026-12-08T09:00:00Z",
+                        "updated_at": updated_at
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+
+        let ws = RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", server.addr),
+            role: "rw".into(),
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        let cfg = Config::load(&paths).unwrap();
+
+        // 1. Listing remote sessions before sync must store summary with version=0, updated_at=0.
+        let listed = list_remote_sessions(&store, &paths, &cfg, "eng", None).unwrap();
+        assert_eq!(listed.len(), 1);
+        let row_after_list = store.get_shared_session_cache("sh_1").unwrap().unwrap();
+        assert_eq!(row_after_list.version, 0);
+        assert_eq!(row_after_list.updated_at, 0);
+        assert_eq!(row_after_list.turns_json, "[]");
+
+        // 2. sync_workspace fetches full v1 turns.
+        sync_workspace_with_token(&store, &paths, &ws, "frag_ws_testtoken1234567890").unwrap();
+        let row_v1 = store.get_shared_session_cache("sh_1").unwrap().unwrap();
+        assert_eq!(row_v1.version, 1);
+        assert!(row_v1.turns_json.contains("hello v1"));
+
+        // 3. Server bumps to v2; list_remote_sessions updates summary metadata without clobbering turns or bumping version.
+        *server_version.lock().unwrap() = 2;
+        list_remote_sessions(&store, &paths, &cfg, "eng", None).unwrap();
+        let row_after_v2_list = store.get_shared_session_cache("sh_1").unwrap().unwrap();
+        assert_eq!(row_after_v2_list.version, 1);
+        assert!(row_after_v2_list.turns_json.contains("hello v1"));
+        assert_eq!(row_after_v2_list.title, "Session v2");
+
+        // 4. sync_workspace sees version 1 != 2 and fetches v2 turns.
+        sync_workspace_with_token(&store, &paths, &ws, "frag_ws_testtoken1234567890").unwrap();
+        let row_v2 = store.get_shared_session_cache("sh_1").unwrap().unwrap();
+        assert_eq!(row_v2.version, 2);
+        assert!(row_v2.turns_json.contains("hello v2"));
+
+        // 5. Even if a legacy cache row is poisoned (matching version & updated_at, empty turns_json),
+        //    sync_workspace still fetches full turns.
+        let mut poisoned = row_v2.clone();
+        poisoned.turns_json = "[]".into();
+        store.upsert_shared_session_cache(&poisoned).unwrap();
+        sync_workspace_with_token(&store, &paths, &ws, "frag_ws_testtoken1234567890").unwrap();
+        let healed = store.get_shared_session_cache("sh_1").unwrap().unwrap();
+        assert!(healed.turns_json.contains("hello v2"));
+
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn sync_workspace_notes_delta_paginates_and_compares_rfc3339_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let make_note = |id: &str, updated_at: &str| {
+            json!({
+                "id": id,
+                "workspace_id": "eng",
+                "title": format!("Title {id}"),
+                "description": "",
+                "body": format!("Body {id}"),
+                "kind": "fact",
+                "topics": ["rust"],
+                "tags": [],
+                "projects": [],
+                "status": "active",
+                "author": "alice",
+                "confirmations": 1,
+                "version": 1,
+                "supersedes": [],
+                "verified_at": null,
+                "created_at": "2026-12-08T10:00:00Z",
+                "updated_at": updated_at
+            })
+        };
+
+        let mut page1_notes = Vec::with_capacity(1000);
+        for i in 0..999 {
+            page1_notes.push(make_note(&format!("n_{i:04}"), "2026-12-08T12:00:00Z"));
+        }
+        // Notice: lexicographically "2026-12-08T12:00:00Z" > "2026-12-08T12:00:01.123456Z" ('Z' > '.'),
+        // so RFC3339 parsing is required to advance to 12:00:01.123456Z.
+        page1_notes.push(make_note("n_0999", "2026-12-08T12:00:01.123456Z"));
+        let page1_body = json!({
+            "notes": page1_notes,
+            "cursor": "2026-12-08T12:00:01.123456Z"
+        })
+        .to_string();
+
+        let page2_body = json!({
+            "notes": [
+                make_note("n_1000", "2026-12-08T12:00:02.500Z"),
+                make_note("n_1001", "2026-12-08T12:00:02Z"),
+            ],
+            "cursor": "2026-12-08T12:00:02.500Z"
+        })
+        .to_string();
+
+        let topic_b_body = json!({
+            "notes": [
+                make_note("n_b001", "2026-12-08T12:00:00Z")
+            ],
+            "cursor": "2026-12-08T12:00:00Z"
+        })
+        .to_string();
+
+        let server = MockHttpServer::spawn(move |_method, path| {
+            if path == "/admin/api/workspaces" {
+                (403, r#"{"error":"forbidden"}"#.to_string())
+            } else if path.starts_with("/v1/workspaces/eng/notes") {
+                if path.contains("topic=topic-b") {
+                    (200, topic_b_body.clone())
+                } else if path.contains("since=2026-12-08T12%3A00%3A01.123456Z") {
+                    (200, page2_body.clone())
+                } else {
+                    (200, page1_body.clone())
+                }
+            } else if path == "/v1/workspaces/eng/sessions" {
+                (200, r#"{"sessions":[]}"#.to_string())
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+
+        let ws = RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", server.addr),
+            role: "rw".into(),
+            topics: vec!["topic-a".into(), "topic-b".into()],
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+
+        let rep = sync_workspace_with_token(&store, &paths, &ws, "frag_ws_testtoken1234567890").unwrap();
+        assert_eq!(rep.notes_synced, 1003);
+
+        let rt = load_workspace_state(&paths, "eng");
+        assert_eq!(
+            rt.last_notes_cursor.as_deref(),
+            Some("2026-12-08T12:00:02.500Z")
+        );
+
+        let reqs = server.finish();
+        let note_reqs: Vec<&str> = reqs
+            .iter()
+            .filter(|(_, p)| p.starts_with("/v1/workspaces/eng/notes"))
+            .map(|(_, p)| p.as_str())
+            .collect();
+        assert_eq!(note_reqs.len(), 3);
+        assert!(note_reqs[0].contains("order=asc"));
+        assert!(note_reqs[0].contains("limit=1000"));
+        assert!(note_reqs[1].contains("since=2026-12-08T12%3A00%3A01.123456Z"));
+
+        // Infinite-loop guard: if a full page of 1000 notes fails to advance `since`, stop cleanly.
+        let mut stuck_notes = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            stuck_notes.push(make_note(&format!("s_{i:04}"), "2026-12-08T13:00:00Z"));
+        }
+        let stuck_body = json!({
+            "notes": stuck_notes,
+            "cursor": "2026-12-08T13:00:00Z"
+        })
+        .to_string();
+        let stuck_server = MockHttpServer::spawn(move |_method, path| {
+            if path == "/admin/api/workspaces" {
+                (403, r#"{"error":"forbidden"}"#.to_string())
+            } else if path.starts_with("/v1/workspaces/eng2/notes") {
+                (200, stuck_body.clone())
+            } else if path == "/v1/workspaces/eng2/sessions" {
+                (200, r#"{"sessions":[]}"#.to_string())
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+        let ws2 = RemoteWorkspaceCfg {
+            name: "eng2".into(),
+            url: format!("http://{}", stuck_server.addr),
+            role: "rw".into(),
+            ..Default::default()
+        };
+        let rep2 = sync_workspace_with_token(&store, &paths, &ws2, "frag_ws_testtoken1234567890").unwrap();
+        assert_eq!(rep2.notes_synced, 1000);
+        let stuck_reqs = stuck_server.finish();
+        let stuck_note_reqs = stuck_reqs
+            .iter()
+            .filter(|(_, p)| p.starts_with("/v1/workspaces/eng2/notes"))
+            .count();
+        assert_eq!(stuck_note_reqs, 2);
     }
 }

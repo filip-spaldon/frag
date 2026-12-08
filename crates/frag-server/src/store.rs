@@ -908,9 +908,18 @@ impl HubStore for InMemoryStore {
             .cloned()
             .collect();
 
-        notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
-        if filter.limit > 0 && notes.len() > filter.limit {
-            notes.truncate(filter.limit);
+        if filter.since.is_some() {
+            notes.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.id.cmp(&b.id)));
+        } else {
+            notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+        }
+        let effective_limit = if filter.limit == 0 {
+            if filter.since.is_some() { 1000 } else { 200 }
+        } else {
+            filter.limit.min(1000)
+        };
+        if notes.len() > effective_limit {
+            notes.truncate(effective_limit);
         }
         Ok(notes)
     }

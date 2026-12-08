@@ -3,7 +3,7 @@
 
 use crate::auth::{
     LoginRateLimiter, SESSION_COOKIE_NAME, SESSION_TTL_SECS, build_clear_session_cookie,
-    build_session_cookie, client_ip_from_headers, extract_bearer, extract_cookie,
+    build_session_cookie, client_ip_from_request, constant_time_eq, extract_bearer, extract_cookie,
     generate_lock_token, generate_session_token, generate_workspace_token, hash_password,
     sha256_hex, verify_dummy_password, verify_password,
 };
@@ -18,8 +18,13 @@ use crate::store::{
     HubStore, NewNoteInput, NoteFilter, NoteUpdateInput, SearchQuery, SessionUpdateInput,
     StoreError, WorkspacePatch,
 };
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::header::{CONTENT_TYPE, HOST, RETRY_AFTER, SET_COOKIE};
+use axum::extract::connect_info::MockConnectInfo;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::http::header::{
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, RETRY_AFTER, SET_COOKIE,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -28,6 +33,8 @@ use chrono::{DateTime, Duration, Utc};
 use frag_privacy::{CustomRule, Finding, Firewall, ScanOptions, ScanPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::convert::Infallible;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -46,19 +53,115 @@ pub struct AppState {
     pub public_url: Option<String>,
     pub bind_addr: String,
     pub no_admin_ui: bool,
+    pub bootstrap_secret: Option<String>,
+    pub trust_proxy: bool,
+}
+
+struct MaybeConnectInfo(Option<SocketAddr>);
+
+impl<S> FromRequestParts<S> for MaybeConnectInfo
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        if let Some(ConnectInfo(addr)) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
+            return Ok(Self(Some(*addr)));
+        }
+        if let Some(MockConnectInfo(addr)) = parts.extensions.get::<MockConnectInfo<SocketAddr>>() {
+            return Ok(Self(Some(*addr)));
+        }
+        Ok(Self(None))
+    }
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_valid_rfc_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates an HTTP `Host` header value as strict RFC hostname / IPv4 / `[IPv6]` with optional `:port`.
+fn is_valid_host_header(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 255 {
+        return false;
+    }
+    if !raw.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        || raw
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return false;
+    }
+
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        if after.is_empty() {
+            return true;
+        }
+        return after.strip_prefix(':').is_some_and(is_valid_port);
+    }
+
+    if raw.contains('[') || raw.contains(']') {
+        return false;
+    }
+    match raw.split_once(':') {
+        Some((host, port)) => !port.contains(':') && is_valid_port(port) && is_valid_rfc_hostname(host),
+        None => is_valid_rfc_hostname(raw),
+    }
 }
 
 impl AppState {
     fn secure_cookies(&self, headers: &HeaderMap) -> bool {
         if let Some(url) = &self.public_url
-            && url.starts_with("https://")
+            && url.trim().starts_with("https://")
         {
             return true;
         }
-        headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+        if self.trust_proxy {
+            return headers
+                .get_all("x-forwarded-proto")
+                .iter()
+                .rev()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.rsplit(','))
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .is_some_and(|p| p.eq_ignore_ascii_case("https"));
+        }
+        false
     }
 
     fn effective_base_url(&self, headers: &HeaderMap) -> String {
@@ -72,7 +175,7 @@ impl AppState {
             .get(HOST)
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|h| !h.is_empty())
+            .filter(|h| is_valid_host_header(h))
         {
             let scheme = if self.secure_cookies(headers) {
                 "https"
@@ -388,13 +491,15 @@ async fn admin_ui_handler(State(state): State<AppState>) -> Response {
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
     resp.headers_mut().insert(
-        axum::http::header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
+        ),
     );
-    resp.headers_mut().insert(
-        axum::http::header::X_FRAME_OPTIONS,
-        HeaderValue::from_static("DENY"),
-    );
+    resp.headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp.headers_mut()
+        .insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     resp
 }
 
@@ -405,7 +510,10 @@ async fn health_handler(State(state): State<AppState>) -> Result<Json<Value>, Ap
         "ok": true,
         "db": state.store.db_kind(),
         "pgvector": state.store.has_pgvector(),
-        "embedder": emb,
+        "embedder": {
+            "configured": emb.configured,
+            "model": emb.model
+        },
         "setup_complete": setup_complete
     })))
 }
@@ -416,6 +524,8 @@ async fn health_handler(State(state): State<AppState>) -> Result<Json<Value>, Ap
 struct SetupRequest {
     username: String,
     password: String,
+    #[serde(default)]
+    bootstrap_secret: Option<String>,
     #[serde(default)]
     workspace_id: Option<String>,
     #[serde(default)]
@@ -436,6 +546,24 @@ async fn setup_handler(
             "setup_already_complete",
             "initial setup has already been completed",
         ));
+    }
+
+    if let Some(expected) = state.bootstrap_secret.as_deref() {
+        let body_ok = req
+            .bootstrap_secret
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| constant_time_eq(s, expected));
+        let header_ok = headers
+            .get("x-frag-bootstrap")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .is_some_and(|s| constant_time_eq(s, expected));
+        if !(body_ok | header_ok) {
+            return Err(ApiError::forbidden(
+                "valid bootstrap secret required for initial setup",
+            ));
+        }
     }
 
     let username = req.username.trim().to_string();
@@ -560,12 +688,14 @@ struct LoginRequest {
 
 async fn login_handler(
     State(state): State<AppState>,
+    MaybeConnectInfo(peer): MaybeConnectInfo,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Response, ApiError> {
-    let ip = client_ip_from_headers(&headers, None);
+    let ip = client_ip_from_request(&headers, peer, state.trust_proxy);
     let username = req.username.trim();
-    if let Err(retry) = state.rate_limiter.check(&ip, username) {
+    let rate_id = format!("user:{}", username.to_ascii_lowercase());
+    if let Err(retry) = state.rate_limiter.check(&ip, &rate_id) {
         return Err(ApiError::rate_limited(retry));
     }
 
@@ -579,11 +709,11 @@ async fn login_handler(
     };
 
     if !valid {
-        state.rate_limiter.record_failure(&ip, username);
+        state.rate_limiter.record_failure(&ip, &rate_id);
         return Err(ApiError::unauthorized("invalid username or password"));
     }
 
-    state.rate_limiter.record_success(&ip, username);
+    state.rate_limiter.record_success(&ip, &rate_id);
     let now = Utc::now();
     let (raw_cookie, session_hash) = generate_session_token();
     state
@@ -617,33 +747,40 @@ struct TokenLoginRequest {
 
 async fn token_login_handler(
     State(state): State<AppState>,
+    MaybeConnectInfo(peer): MaybeConnectInfo,
     headers: HeaderMap,
     Json(req): Json<TokenLoginRequest>,
 ) -> Result<Response, ApiError> {
-    let ip = client_ip_from_headers(&headers, None);
-    if let Err(retry) = state.rate_limiter.check(&ip, "token-login") {
+    let ip = client_ip_from_request(&headers, peer, state.trust_proxy);
+    let raw = req.token.trim();
+    let tok_prefix: String = raw.chars().take(12).collect();
+    let rate_id = if tok_prefix.is_empty() {
+        "token:empty".to_string()
+    } else {
+        format!("token:{}", &sha256_hex(&tok_prefix)[..16])
+    };
+    if let Err(retry) = state.rate_limiter.check(&ip, &rate_id) {
         return Err(ApiError::rate_limited(retry));
     }
 
-    let raw = req.token.trim();
     if raw.is_empty() {
-        state.rate_limiter.record_failure(&ip, "token-login");
+        state.rate_limiter.record_failure(&ip, &rate_id);
         return Err(ApiError::unauthorized("invalid workspace token"));
     }
 
     let hash = sha256_hex(raw);
     let Some(tok) = state.store.find_token_by_hash(&hash).await? else {
-        state.rate_limiter.record_failure(&ip, "token-login");
+        state.rate_limiter.record_failure(&ip, &rate_id);
         return Err(ApiError::unauthorized("invalid workspace token"));
     };
 
     let now = Utc::now();
     if !tok.is_active(now) {
-        state.rate_limiter.record_failure(&ip, "token-login");
+        state.rate_limiter.record_failure(&ip, &rate_id);
         return Err(ApiError::unauthorized("token revoked or expired"));
     }
 
-    state.rate_limiter.record_success(&ip, "token-login");
+    state.rate_limiter.record_success(&ip, &rate_id);
     let _ = state.store.touch_token_last_used(&tok.id, now).await;
 
     let session_exp = match tok.expires_at {
@@ -1163,6 +1300,7 @@ async fn list_notes_handler(
         None => None,
     };
 
+    let default_limit = if since.is_some() { 1000 } else { 200 };
     let notes = state
         .store
         .list_notes(
@@ -1172,7 +1310,7 @@ async fn list_notes_handler(
                 status: q.status,
                 since,
                 q: q.q,
-                limit: q.limit.unwrap_or(200).clamp(1, 1000),
+                limit: q.limit.unwrap_or(default_limit).clamp(1, 1000),
             },
         )
         .await?;
@@ -1181,7 +1319,7 @@ async fn list_notes_handler(
         .iter()
         .map(|n| n.updated_at)
         .max()
-        .map(|ts| ts.to_rfc3339())
+        .map(|ts| ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
         .unwrap_or_default();
 
     Ok(Json(json!({ "notes": notes, "cursor": cursor })))
@@ -1487,15 +1625,20 @@ async fn update_note_handler(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("note '{id}' not found")))?;
 
-    if let Some(ref st) = req.status
-        && !matches!(
+    if let Some(ref st) = req.status {
+        if !auth.role.is_admin() {
+            return Err(ApiError::forbidden(
+                "admin role required to change note status",
+            ));
+        }
+        if !matches!(
             st.as_str(),
             "active" | "pending_review" | "superseded" | "archived"
-        )
-    {
-        return Err(ApiError::bad_request(
-            "status must be 'active', 'pending_review', 'superseded', or 'archived'",
-        ));
+        ) {
+            return Err(ApiError::bad_request(
+                "status must be 'active', 'pending_review', 'superseded', or 'archived'",
+            ));
+        }
     }
 
     let merged_topics = match (req.topics, req.topic) {
@@ -2164,8 +2307,8 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    fn test_app(no_admin_ui: bool) -> Router {
-        let state = AppState {
+    fn test_state(no_admin_ui: bool) -> AppState {
+        AppState {
             store: Arc::new(InMemoryStore::new()),
             embedder: Arc::new(Embedder::disabled("bge-m3")),
             rate_limiter: Arc::new(LoginRateLimiter::new(
@@ -2175,8 +2318,13 @@ mod tests {
             public_url: Some("https://hub.example.test".to_string()),
             bind_addr: "127.0.0.1:8787".to_string(),
             no_admin_ui,
-        };
-        build_router(state)
+            bootstrap_secret: None,
+            trust_proxy: false,
+        }
+    }
+
+    fn test_app(no_admin_ui: bool) -> Router {
+        build_router(test_state(no_admin_ui))
     }
 
     async fn send(
@@ -3347,5 +3495,456 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(reidx["reindexed"], 0);
+    }
+
+    async fn send_custom(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        extra_headers: &[(&str, &str)],
+        peer: Option<SocketAddr>,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (k, v) in extra_headers {
+            builder = builder.header(*k, *v);
+        }
+        let mut req = match body {
+            Some(v) => builder
+                .header("content-type", "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        if let Some(addr) = peer {
+            req.extensions_mut().insert(ConnectInfo(addr));
+        }
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() })
+        });
+        (status, headers, json)
+    }
+
+    #[tokio::test]
+    async fn test_9_rbac_rw_cannot_change_note_status_via_put() {
+        let app = test_app(false);
+        let admin_cookie = setup_admin_and_ws(&app, "review-ws").await;
+        let (st, _, _) = send(
+            &app,
+            Method::PATCH,
+            "/admin/api/workspaces/review-ws",
+            None,
+            Some(&admin_cookie),
+            Some(json!({ "auto_publish": "review" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (rw_tok, _) = create_token(&app, &admin_cookie, "review-ws", "dev", "rw").await;
+        let rw_auth = format!("Bearer {rw_tok}");
+
+        // Non-admin rw creates a note -> starts as pending_review
+        let (st, _, note) = send(
+            &app,
+            Method::POST,
+            "/v1/workspaces/review-ws/notes",
+            Some(&rw_auth),
+            None,
+            Some(json!({ "title": "Pending draft", "body": "Needs review." })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(note["status"], "pending_review");
+        let note_id = note["id"].as_str().unwrap();
+
+        // Regression: rw MUST NOT promote pending_review -> active via PUT (403 Forbidden)
+        let (st, _, _) = send(
+            &app,
+            Method::PUT,
+            &format!("/v1/workspaces/review-ws/notes/{note_id}"),
+            Some(&rw_auth),
+            None,
+            Some(json!({ "expected_version": 1, "status": "active" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // rw MUST NOT set status to any value via PUT (even pending_review or archived)
+        let (st, _, _) = send(
+            &app,
+            Method::PUT,
+            &format!("/v1/workspaces/review-ws/notes/{note_id}"),
+            Some(&rw_auth),
+            None,
+            Some(json!({ "expected_version": 1, "status": "archived" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Verify note remained pending_review at version 1
+        let (st, _, current) = send(
+            &app,
+            Method::GET,
+            &format!("/v1/workspaces/review-ws/notes/{note_id}"),
+            Some(&rw_auth),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(current["status"], "pending_review");
+        assert_eq!(current["version"], 1);
+
+        // rw CAN still edit content without supplying status (status stays pending_review)
+        let (st, _, edited) = send(
+            &app,
+            Method::PUT,
+            &format!("/v1/workspaces/review-ws/notes/{note_id}"),
+            Some(&rw_auth),
+            None,
+            Some(json!({ "expected_version": 1, "body": "Revised draft." })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(edited["status"], "pending_review");
+        assert_eq!(edited["version"], 2);
+
+        // Admin CAN transition status via PUT
+        let (st, _, promoted) = send(
+            &app,
+            Method::PUT,
+            &format!("/v1/workspaces/review-ws/notes/{note_id}"),
+            None,
+            Some(&admin_cookie),
+            Some(json!({ "expected_version": 2, "status": "active" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(promoted["status"], "active");
+        assert_eq!(promoted["version"], 3);
+    }
+
+    #[tokio::test]
+    async fn test_10_bootstrap_secret_enforced_on_setup() {
+        let mut st_body = test_state(false);
+        st_body.bootstrap_secret = Some("top-secret-bootstrap-42".to_string());
+        let app_body = build_router(st_body);
+
+        // Missing secret -> 403 Forbidden
+        let (st, _, _) = send(
+            &app_body,
+            Method::POST,
+            "/admin/api/setup",
+            None,
+            None,
+            Some(json!({ "username": "root", "password": "strongpassword123" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Wrong secret in JSON body -> 403 Forbidden
+        let (st, _, _) = send(
+            &app_body,
+            Method::POST,
+            "/admin/api/setup",
+            None,
+            None,
+            Some(json!({
+                "username": "root",
+                "password": "strongpassword123",
+                "bootstrap_secret": "wrong-secret"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Wrong secret in header -> 403 Forbidden
+        let (st, _, _) = send_custom(
+            &app_body,
+            Method::POST,
+            "/admin/api/setup",
+            &[("x-frag-bootstrap", "wrong-secret")],
+            None,
+            Some(json!({ "username": "root", "password": "strongpassword123" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Matching secret in JSON body -> 201 Created
+        let (st, _, body) = send(
+            &app_body,
+            Method::POST,
+            "/admin/api/setup",
+            None,
+            None,
+            Some(json!({
+                "username": "root",
+                "password": "strongpassword123",
+                "bootstrap_secret": "top-secret-bootstrap-42"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(body["username"], "root");
+
+        // Matching secret in X-Frag-Bootstrap header -> 201 Created on fresh server
+        let mut st_hdr = test_state(false);
+        st_hdr.bootstrap_secret = Some("header-secret-99".to_string());
+        let app_hdr = build_router(st_hdr);
+
+        let (st, _, body) = send_custom(
+            &app_hdr,
+            Method::POST,
+            "/admin/api/setup",
+            &[("x-frag-bootstrap", "header-secret-99")],
+            None,
+            Some(json!({ "username": "admin", "password": "strongpassword123" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(body["username"], "admin");
+    }
+
+    #[tokio::test]
+    async fn test_11_rate_limit_proxy_trust_and_global_buckets() {
+        // trust_proxy=false ignores spoofed X-Forwarded-For headers
+        let mut st_untrusted = test_state(false);
+        st_untrusted.rate_limiter = Arc::new(LoginRateLimiter::new(
+            2,
+            std::time::Duration::from_secs(60),
+        ));
+        st_untrusted.trust_proxy = false;
+        let app_untrusted = build_router(st_untrusted);
+        let _ = setup_admin_and_ws(&app_untrusted, "rl").await;
+        let peer: SocketAddr = "10.10.0.5:50000".parse().unwrap();
+
+        for i in 0..2 {
+            let xff = format!("198.51.100.{i}");
+            let (st, _, _) = send_custom(
+                &app_untrusted,
+                Method::POST,
+                "/admin/api/login",
+                &[("x-forwarded-for", &xff)],
+                Some(peer),
+                Some(json!({ "username": "root", "password": "bad-password" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+        }
+        // 3rd attempt with a new spoofed XFF still hits rate limit on real peer IP
+        let (st, _, _) = send_custom(
+            &app_untrusted,
+            Method::POST,
+            "/admin/api/login",
+            &[("x-forwarded-for", "203.0.113.77")],
+            Some(peer),
+            Some(json!({ "username": "root", "password": "supersecretpassword" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+        // trust_proxy=true uses rightmost XFF IP AND enforces global username + token-prefix buckets
+        let mut st_trusted = test_state(false);
+        st_trusted.rate_limiter = Arc::new(LoginRateLimiter::new(
+            2,
+            std::time::Duration::from_secs(60),
+        ));
+        st_trusted.trust_proxy = true;
+        let app_trusted = build_router(st_trusted);
+        let _ = setup_admin_and_ws(&app_trusted, "rl2").await;
+
+        // Distributed brute force on username "root" across 6 distinct IPs (global limit = 2 * 3 = 6)
+        for i in 1..=6 {
+            let xff = format!("1.1.1.{i}, 203.0.113.{i}");
+            let (st, _, _) = send_custom(
+                &app_trusted,
+                Method::POST,
+                "/admin/api/login",
+                &[("x-forwarded-for", &xff)],
+                Some(peer),
+                Some(json!({ "username": "root", "password": "bad-password" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+        }
+        // 7th distinct IP targeting same username is blocked by global username bucket
+        let (st, _, _) = send_custom(
+            &app_trusted,
+            Method::POST,
+            "/admin/api/login",
+            &[("x-forwarded-for", "203.0.113.99")],
+            Some(peer),
+            Some(json!({ "username": "root", "password": "supersecretpassword" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+        // Distributed brute force on same token prefix across 6 distinct IPs
+        for i in 10..16 {
+            let xff = format!("198.51.100.{i}");
+            let tok = format!("frag_ws_abcd_guess_{i:04}");
+            let (st, _, _) = send_custom(
+                &app_trusted,
+                Method::POST,
+                "/admin/api/token-login",
+                &[("x-forwarded-for", &xff)],
+                Some(peer),
+                Some(json!({ "token": tok })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+        }
+        // 7th distinct IP targeting same token prefix is blocked globally
+        let (st, _, _) = send_custom(
+            &app_trusted,
+            Method::POST,
+            "/admin/api/token-login",
+            &[("x-forwarded-for", "198.51.100.99")],
+            Some(peer),
+            Some(json!({ "token": "frag_ws_abcd_guess_9999" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn test_12_health_hides_embedder_endpoint_csp_and_host_validation() {
+        let mut st_cfg = test_state(false);
+        st_cfg.embedder = Arc::new(
+            Embedder::new(
+                Some("http://ollama.internal:11434".to_string()),
+                "bge-m3".to_string(),
+                None,
+            )
+            .unwrap(),
+        );
+        st_cfg.public_url = None;
+        st_cfg.trust_proxy = false;
+        let app = build_router(st_cfg.clone());
+
+        // /health must NEVER expose embedder.endpoint
+        let (st, _, health) = send(&app, Method::GET, "/health", None, None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(health["embedder"]["configured"], true);
+        assert_eq!(health["embedder"]["model"], "bge-m3");
+        assert!(
+            health["embedder"].get("endpoint").is_none(),
+            "/health leaked embedder.endpoint: {health}"
+        );
+
+        // / and /admin serve exact CSP, X-Frame-Options, and X-Content-Type-Options
+        for path in ["/", "/admin"] {
+            let (st, hdrs, _) = send(&app, Method::GET, path, None, None, None).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(
+                hdrs.get(CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap(),
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
+            );
+            assert_eq!(hdrs.get(X_FRAME_OPTIONS).unwrap(), "DENY");
+            assert_eq!(hdrs.get(X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+        }
+
+        // Host header validation and X-Forwarded-Proto trust checks
+        assert!(is_valid_host_header("hub.example.com"));
+        assert!(is_valid_host_header("hub.example.com:8787"));
+        assert!(is_valid_host_header("127.0.0.1:8787"));
+        assert!(is_valid_host_header("[::1]:8787"));
+        assert!(!is_valid_host_header("evil.com/path"));
+        assert!(!is_valid_host_header("user@evil.com"));
+        assert!(!is_valid_host_header("evil.com; rm -rf /"));
+        assert!(!is_valid_host_header("evil.com:99999"));
+        assert!(!is_valid_host_header("evil.com:0"));
+        assert!(!is_valid_host_header("-bad.example.com"));
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(HOST, HeaderValue::from_static("team.example.com:8443"));
+        hdrs.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        // trust_proxy=false ignores X-Forwarded-Proto
+        assert_eq!(
+            st_cfg.effective_base_url(&hdrs),
+            "http://team.example.com:8443"
+        );
+        // Malicious Host falls back to bind_addr
+        let mut bad_hdrs = HeaderMap::new();
+        bad_hdrs.insert(HOST, HeaderValue::from_static("evil.com/inject@foo"));
+        assert_eq!(st_cfg.effective_base_url(&bad_hdrs), "http://127.0.0.1:8787");
+
+        // trust_proxy=true honors X-Forwarded-Proto
+        let mut st_trusted = st_cfg;
+        st_trusted.trust_proxy = true;
+        assert_eq!(
+            st_trusted.effective_base_url(&hdrs),
+            "https://team.example.com:8443"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_13_list_notes_since_paginates_ascending_without_skips() {
+        let state = test_state(false);
+        let store = Arc::clone(&state.store);
+        let app = build_router(state);
+        let admin_cookie = setup_admin_and_ws(&app, "sync").await;
+        let (ro_tok, _) = create_token(&app, &admin_cookie, "sync", "reader", "ro").await;
+        let ro_auth = format!("Bearer {ro_tok}");
+
+        let base = Utc::now() - Duration::seconds(30);
+        let t1 = base + Duration::milliseconds(100);
+        let t2 = base + Duration::milliseconds(200);
+        let t3 = base + Duration::milliseconds(300);
+
+        for (id, title, ts) in [("n1", "First", t1), ("n2", "Second", t2), ("n3", "Third", t3)] {
+            store
+                .create_or_dedup_note(NewNoteInput {
+                    id: id.to_string(),
+                    workspace_id: "sync".to_string(),
+                    title: title.to_string(),
+                    description: String::new(),
+                    body: format!("Body {title}"),
+                    kind: "fact".to_string(),
+                    topics: vec!["ops".to_string()],
+                    tags: Vec::new(),
+                    projects: Vec::new(),
+                    status: "active".to_string(),
+                    author: "root".to_string(),
+                    supersedes: Vec::new(),
+                    embedding: None,
+                    embedding_model: None,
+                    now: ts,
+                })
+                .await
+                .unwrap();
+        }
+
+        // Page 1 with since=base & limit=2 returns oldest two (n1, n2) in ASC order
+        let url1 = format!(
+            "/v1/workspaces/sync/notes?since={}&limit=2",
+            base.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+        );
+        let (st, _, page1) = send(&app, Method::GET, &url1, Some(&ro_auth), None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let ids1: Vec<&str> = page1["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids1, vec!["n1", "n2"]);
+        let cursor1 = page1["cursor"].as_str().unwrap();
+
+        // Page 2 with since=cursor1 returns remaining note (n3) without skipping anything
+        let url2 = format!("/v1/workspaces/sync/notes?since={cursor1}&limit=2");
+        let (st, _, page2) = send(&app, Method::GET, &url2, Some(&ro_auth), None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let ids2: Vec<&str> = page2["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids2, vec!["n3"]);
     }
 }

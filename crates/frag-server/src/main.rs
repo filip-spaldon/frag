@@ -14,6 +14,7 @@ use crate::pg::PgStore;
 use crate::store::{HubStore, InMemoryStore};
 use anyhow::{Context, Result};
 use clap::Parser;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::info;
@@ -48,6 +49,14 @@ struct Args {
     /// Public base URL advertised in `frag workspace join` commands.
     #[arg(long, env = "FRAG_PUBLIC_URL")]
     public_url: Option<String>,
+
+    /// Optional shared secret required by POST /admin/api/setup before initial admin creation.
+    #[arg(long, env = "FRAG_BOOTSTRAP_SECRET")]
+    bootstrap_secret: Option<String>,
+
+    /// Trust X-Forwarded-For and X-Forwarded-Proto headers from a reverse proxy.
+    #[arg(long, env = "FRAG_TRUST_PROXY", default_value_t = false)]
+    trust_proxy: bool,
 
     /// Disable the built-in Admin Web UI (`GET /` and `GET /admin` return 404).
     #[arg(long, env = "FRAG_NO_ADMIN_UI", default_value_t = false)]
@@ -104,6 +113,11 @@ async fn main() -> Result<()> {
         info!("central embedder not configured; hybrid search running in lexical mode");
     }
 
+    let bootstrap_secret = args
+        .bootstrap_secret
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let state = AppState {
         store,
         embedder,
@@ -111,8 +125,11 @@ async fn main() -> Result<()> {
         public_url: args.public_url,
         bind_addr: args.bind.clone(),
         no_admin_ui: args.no_admin_ui,
+        bootstrap_secret,
+        trust_proxy: args.trust_proxy,
     };
 
+    let bootstrap_protected = state.bootstrap_secret.is_some();
     let app = build_router(state);
     let listener = TcpListener::bind(&args.bind)
         .await
@@ -120,13 +137,18 @@ async fn main() -> Result<()> {
     info!(
         bind = %args.bind,
         admin_ui = !args.no_admin_ui,
+        trust_proxy = args.trust_proxy,
+        bootstrap_secret = bootstrap_protected,
         "frag-server listening"
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("serving HTTP requests")?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("serving HTTP requests")?;
 
     info!("frag-server shut down cleanly");
     Ok(())

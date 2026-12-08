@@ -9,6 +9,7 @@ use axum::http::HeaderMap;
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -17,6 +18,7 @@ pub const SESSION_COOKIE_NAME: &str = "frag_session";
 pub const SESSION_TTL_SECS: u64 = 86_400; // 24 hours
 pub const DEFAULT_RATE_LIMIT_MAX_FAILURES: usize = 5;
 pub const DEFAULT_RATE_LIMIT_WINDOW_SECS: u64 = 60;
+pub const DEFAULT_MAX_BUCKETS: usize = 10_000;
 
 fn argon2_instance() -> Argon2<'static> {
     // OWASP Argon2id baseline: 19 MiB memory, 2 iterations, 1 lane.
@@ -157,33 +159,67 @@ pub fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-/// Extracts a best-effort client identifier for login rate limiting.
-pub fn client_ip_from_headers(headers: &HeaderMap, fallback: Option<&str>) -> String {
-    if let Some(forwarded) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return forwarded.to_string();
+fn parse_ip_token(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
     }
-    if let Some(real_ip) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return real_ip.to_string();
-    }
-    fallback.unwrap_or("local").to_string()
+    let ip = s
+        .parse::<IpAddr>()
+        .or_else(|_| s.parse::<SocketAddr>().map(|sa| sa.ip()))
+        .or_else(|_| {
+            s.strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+                .ok_or(())
+                .and_then(|inner| inner.parse::<IpAddr>().map_err(|_| ()))
+        })
+        .ok()?;
+    Some(ip.to_canonical().to_string())
 }
 
-/// Sliding-window login rate limiter keyed by both `(ip, identity)` and `ip`.
+/// Extracts the client IP for rate limiting.
+///
+/// Only reads proxy headers (`X-Forwarded-For` rightmost non-empty valid IP, then `X-Real-IP`)
+/// when `trust_proxy` is `true`. Otherwise uses the TCP peer address from `ConnectInfo`, falling
+/// back to `"test"` only when `ConnectInfo` is absent (unit tests).
+pub fn client_ip_from_request(
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+    trust_proxy: bool,
+) -> String {
+    if trust_proxy {
+        let rightmost_xff = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .rev()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.rsplit(','))
+            .map(str::trim)
+            .find(|s| !s.is_empty());
+        if let Some(ip) = rightmost_xff.and_then(parse_ip_token) {
+            return ip;
+        }
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_ip_token)
+        {
+            return ip;
+        }
+    }
+    peer_addr
+        .map(|addr| addr.ip().to_canonical().to_string())
+        .unwrap_or_else(|| "test".to_string())
+}
+
+/// Sliding-window login rate limiter keyed by `(ip, identity)`, `ip`, and global `identity`,
+/// with a strict hard cap on tracked buckets to prevent memory exhaustion.
 #[derive(Debug)]
 pub struct LoginRateLimiter {
     max_failures: usize,
     max_ip_failures: usize,
+    max_identity_failures: usize,
+    max_buckets: usize,
     window: Duration,
     buckets: Mutex<HashMap<String, VecDeque<Instant>>>,
 }
@@ -203,17 +239,41 @@ impl LoginRateLimiter {
         Self {
             max_failures,
             max_ip_failures: max_failures.saturating_mul(4).max(max_failures),
+            max_identity_failures: max_failures.saturating_mul(3).max(max_failures),
+            max_buckets: DEFAULT_MAX_BUCKETS,
             window,
             buckets: Mutex::new(HashMap::new()),
         }
     }
 
+    #[cfg(test)]
+    pub fn with_max_buckets(mut self, max_buckets: usize) -> Self {
+        self.max_buckets = max_buckets.max(1);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn bucket_count(&self) -> usize {
+        self.buckets
+            .lock()
+            .expect("rate limiter mutex poisoned")
+            .len()
+    }
+
+    fn normalize_identity(identity: &str) -> String {
+        identity.trim().to_ascii_lowercase()
+    }
+
     fn key_pair(ip: &str, identity: &str) -> String {
-        format!("pair:{ip}:{}", identity.trim().to_ascii_lowercase())
+        format!("pair:{ip}:{}", Self::normalize_identity(identity))
     }
 
     fn key_ip(ip: &str) -> String {
         format!("ip:{ip}")
+    }
+
+    fn key_identity(identity: &str) -> String {
+        format!("id:{}", Self::normalize_identity(identity))
     }
 
     fn prune(queue: &mut VecDeque<Instant>, now: Instant, window: Duration) {
@@ -226,17 +286,55 @@ impl LoginRateLimiter {
         }
     }
 
-    /// Returns `Err(retry_after_secs)` if the caller has exceeded the failure budget.
+    fn evict_for_insert(
+        guard: &mut HashMap<String, VecDeque<Instant>>,
+        now: Instant,
+        window: Duration,
+        max_buckets: usize,
+    ) {
+        if guard.len() < max_buckets {
+            return;
+        }
+        guard.retain(|_, q| {
+            Self::prune(q, now, window);
+            !q.is_empty()
+        });
+        if guard.len() < max_buckets {
+            return;
+        }
+        let overflow = guard.len() - max_buckets + 1;
+        let evict_count = (max_buckets / 10).max(overflow).min(guard.len());
+        let mut entries: Vec<(Instant, String)> = guard
+            .iter()
+            .map(|(k, q)| (q.back().copied().unwrap_or(now), k.clone()))
+            .collect();
+        let pivot = evict_count.saturating_sub(1);
+        entries.select_nth_unstable_by_key(pivot, |(ts, _)| *ts);
+        for (_, key) in entries.into_iter().take(evict_count) {
+            guard.remove(&key);
+        }
+    }
+
+    /// Returns `Err(retry_after_secs)` if the caller has exceeded the failure budget
+    /// on `(ip, identity)`, per-IP, or global per-identity buckets.
     pub fn check(&self, ip: &str, identity: &str) -> Result<(), u64> {
         let now = Instant::now();
         let mut guard = self.buckets.lock().expect("rate limiter mutex poisoned");
         let pair_key = Self::key_pair(ip, identity);
         let ip_key = Self::key_ip(ip);
+        let id_key = Self::key_identity(identity);
 
-        for (key, limit) in [(&pair_key, self.max_failures), (&ip_key, self.max_ip_failures)] {
+        for (key, limit) in [
+            (&pair_key, self.max_failures),
+            (&ip_key, self.max_ip_failures),
+            (&id_key, self.max_identity_failures),
+        ] {
+            let mut empty = false;
             if let Some(q) = guard.get_mut(key) {
                 Self::prune(q, now, self.window);
-                if q.len() >= limit
+                if q.is_empty() {
+                    empty = true;
+                } else if q.len() >= limit
                     && let Some(&oldest) = q.front()
                 {
                     let elapsed = now.saturating_duration_since(oldest);
@@ -244,27 +342,35 @@ impl LoginRateLimiter {
                     return Err(remaining);
                 }
             }
+            if empty {
+                guard.remove(key);
+            }
         }
         Ok(())
     }
 
-    /// Records a failed authentication attempt for both `(ip, identity)` and `ip`.
+    /// Records a failed authentication attempt for `(ip, identity)`, `ip`, and global `identity`.
     pub fn record_failure(&self, ip: &str, identity: &str) {
         let now = Instant::now();
         let mut guard = self.buckets.lock().expect("rate limiter mutex poisoned");
 
-        // Bound map growth under credential-stuffing attacks.
-        if guard.len() > 10_000 {
-            guard.retain(|_, q| {
+        for (key, limit) in [
+            (Self::key_pair(ip, identity), self.max_failures),
+            (Self::key_ip(ip), self.max_ip_failures),
+            (Self::key_identity(identity), self.max_identity_failures),
+        ] {
+            if let Some(q) = guard.get_mut(&key) {
                 Self::prune(q, now, self.window);
-                !q.is_empty()
-            });
-        }
-
-        for key in [Self::key_pair(ip, identity), Self::key_ip(ip)] {
-            let q = guard.entry(key).or_default();
-            Self::prune(q, now, self.window);
-            q.push_back(now);
+                if q.len() >= limit {
+                    q.pop_front();
+                }
+                q.push_back(now);
+            } else {
+                Self::evict_for_insert(&mut guard, now, self.window, self.max_buckets);
+                let mut q = VecDeque::with_capacity(1);
+                q.push_back(now);
+                guard.insert(key, q);
+            }
         }
     }
 
@@ -272,5 +378,82 @@ impl LoginRateLimiter {
     pub fn record_success(&self, ip: &str, identity: &str) {
         let mut guard = self.buckets.lock().expect("rate limiter mutex poisoned");
         guard.remove(&Self::key_pair(ip, identity));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn client_ip_ignores_proxy_headers_unless_trusted() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.5"),
+        );
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.7"));
+        let peer: SocketAddr = "10.0.0.2:41234".parse().unwrap();
+
+        assert_eq!(
+            client_ip_from_request(&headers, Some(peer), false),
+            "10.0.0.2"
+        );
+        assert_eq!(client_ip_from_request(&headers, None, false), "test");
+        // Trusted proxy reads rightmost non-empty X-Forwarded-For entry.
+        assert_eq!(
+            client_ip_from_request(&headers, Some(peer), true),
+            "203.0.113.5"
+        );
+
+        // Invalid rightmost X-Forwarded-For falls back to X-Real-IP, not spoofed leftmost XFF.
+        let mut bad_xff = HeaderMap::new();
+        bad_xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, not-an-ip"),
+        );
+        bad_xff.insert("x-real-ip", HeaderValue::from_static("198.51.100.7"));
+        assert_eq!(
+            client_ip_from_request(&bad_xff, Some(peer), true),
+            "198.51.100.7"
+        );
+    }
+
+    #[test]
+    fn rate_limiter_enforces_global_identity_ip_and_hard_bucket_cap() {
+        // Global per-identity bucket blocks distributed brute-force from many distinct IPs.
+        let limiter = LoginRateLimiter::new(2, Duration::from_secs(60));
+        // max_identity_failures = 2 * 3 = 6
+        for i in 0..6 {
+            let ip = format!("198.51.100.{i}");
+            assert!(limiter.check(&ip, "admin").is_ok());
+            limiter.record_failure(&ip, "admin");
+        }
+        // A brand-new IP trying the same username is blocked globally.
+        assert!(limiter.check("203.0.113.99", "admin").is_err());
+        // Different username from a clean IP is still allowed.
+        assert!(limiter.check("203.0.113.99", "alice").is_ok());
+
+        // Per-IP bucket blocks credential stuffing across distinct usernames.
+        let ip_limiter = LoginRateLimiter::new(2, Duration::from_secs(60));
+        // max_ip_failures = 2 * 4 = 8
+        for i in 0..8 {
+            let user = format!("user{i}");
+            assert!(ip_limiter.check("10.1.2.3", &user).is_ok());
+            ip_limiter.record_failure("10.1.2.3", &user);
+        }
+        assert!(ip_limiter.check("10.1.2.3", "fresh-user").is_err());
+
+        // Hard bucket cap prevents OOM under high-cardinality spray attacks.
+        let capped = LoginRateLimiter::new(5, Duration::from_secs(60)).with_max_buckets(25);
+        for i in 0..200 {
+            capped.record_failure(&format!("10.0.{}.{}", i / 256, i % 256), &format!("u{i}"));
+            assert!(
+                capped.bucket_count() <= 25,
+                "bucket count {} exceeded cap 25",
+                capped.bucket_count()
+            );
+        }
     }
 }

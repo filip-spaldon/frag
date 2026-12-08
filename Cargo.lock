@@ -821,16 +821,20 @@ dependencies = [
  "rand_core 0.6.4",
  "regex",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
  "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

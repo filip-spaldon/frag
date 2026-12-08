@@ -547,7 +547,7 @@ fn inspect_entropy_chunk(state: &mut ScanState<'_>, start: usize, end: usize) {
     // already-redacted markers are never split into high-entropy fragments.
     if chunk.starts_with("[REDACTED")
         || is_url_like(chunk)
-        || chunk.contains('/')
+        || is_path_like(chunk)
         || is_windows_path(chunk)
     {
         return;
@@ -601,6 +601,7 @@ fn inspect_entropy_chunk(state: &mut ScanState<'_>, start: usize, end: usize) {
         || !tok.bytes().all(|b| (0x21..=0x7e).contains(&b))
         || tok.starts_with("[REDACTED")
         || is_redacted_marker(tok)
+        || is_path_like(tok)
         || is_pure_hex(tok)
         || is_uuid(tok)
         || tok.strip_prefix("urn:uuid:").is_some_and(is_uuid)
@@ -666,6 +667,33 @@ fn is_url_like(s: &str) -> bool {
     s.contains("://")
 }
 
+fn is_path_like(s: &str) -> bool {
+    if !s.contains('/') {
+        return false;
+    }
+    if s.starts_with('/')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with("~/")
+        || s.contains("://")
+    {
+        return true;
+    }
+    const PATH_SEGMENTS: &[&str] = &[
+        "/src/", "/home/", "/Users/", "/etc/", "/var/", "/usr/", "/tmp/",
+    ];
+    if PATH_SEGMENTS.iter().any(|seg| s.contains(seg)) {
+        return true;
+    }
+    let trimmed = s.trim_end_matches(['.', ':', ']', '!', '?', '*', '~']);
+    const PATH_EXTENSIONS: &[&str] = &[
+        ".rs", ".md", ".json", ".toml", ".txt", ".html", ".js", ".ts", ".py", ".go", ".yml",
+        ".yaml", ".sh", ".css", ".sql",
+    ];
+    let lower = trimmed.to_ascii_lowercase();
+    PATH_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
+
 fn is_windows_path(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
@@ -723,11 +751,13 @@ fn mask_value(raw: &str) -> String {
         .chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect();
-    if chars.len() <= 10 {
-        return "****".to_string();
-    }
-    let prefix: String = chars[..4].iter().collect();
-    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    let keep = match chars.len() {
+        0..=10 => return "****".to_string(),
+        11..=15 => 2,
+        _ => 4,
+    };
+    let prefix: String = chars[..keep].iter().collect();
+    let suffix: String = chars[chars.len() - keep..].iter().collect();
     format!("{prefix}****{suffix}")
 }
 
@@ -1075,6 +1105,26 @@ let p4 = secret_key = Vec<String>;
     }
 
     #[test]
+    fn high_entropy_detects_base64_containing_slash() {
+        let fw = Firewall::new(ScanOptions {
+            detect_high_entropy: true,
+            ..ScanOptions::default()
+        });
+        let b64_secret = "k9M2pQ7x/W4vN8bF3+cH6jR1tY5zA0eL9d/xK==";
+        let report = fw.scan(&format!("blob: {b64_secret}"), ScanPolicy::Strict);
+        assert!(!report.allowed);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].rule, "high_entropy");
+        assert_eq!(report.findings[0].category, FindingCategory::HighEntropy);
+        assert_eq!(report.sanitized, "blob: [REDACTED:high_entropy]");
+
+        let env_report = fw.scan(&format!("OPAQUE_B64={b64_secret}"), ScanPolicy::Redact);
+        assert!(env_report.allowed);
+        assert_eq!(env_report.findings.len(), 1);
+        assert_eq!(env_report.sanitized, "OPAQUE_B64=[REDACTED:high_entropy]");
+    }
+
+    #[test]
     fn high_entropy_skips_git_sha_and_sha256_hashes() {
         let fw = Firewall::new(ScanOptions {
             detect_high_entropy: true,
@@ -1130,7 +1180,12 @@ http://localhost:8080/callback?state=7kM9pQ2xW4vN8bF3cH6jR1tY5zA0eL9d
         });
         let input = "\
 /workspace/frag/7kM9pQ2xW4vN8bF3cH6jR1tY5zA0eL9d.rs
+./7kM9pQ2xW4vN8bF3cH6jR1tY5zA0eL9d
+../7kM9pQ2xW4vN8bF3cH6jR1tY5zA0eL9d
+~/7kM9pQ2xW4vN8bF3cH6jR1tY5zA0eL9d
+repo/src/7kM9pQ2xW4vN8bF3cH6jR1tY5zA0eL9d
 src/memory/7kM9pQ2xW4vN8bF3cH6jR1tY5zA0eL9d.md
+config/7kM9pQ2xW4vN8bF3cH6jR1tY5zA0eL9d.toml
 C:\\Projects\\frag\\7kM9pQ2xW4vN8bF3cH6jR1tY5zA0eL9d.rs
 ";
         let report = fw.scan(input, ScanPolicy::Strict);
@@ -1236,7 +1291,7 @@ Body text
         assert_eq!(report.stripped[0].rule, "origin_session");
         assert_eq!(report.stripped[0].line, 3);
         assert_eq!(report.stripped[0].category, FindingCategory::LocalLeak);
-        assert_eq!(report.stripped[0].masked, "5591****2ad0");
+        assert_eq!(report.stripped[0].masked, "55****d0");
         assert!(!report.stripped[0].masked.contains("55911d822ad0"));
         assert_eq!(
             report.sanitized,
@@ -1279,8 +1334,16 @@ Body text
         assert!(!mask_value(short).contains(short));
 
         let eleven = "12345678901";
-        assert_eq!(mask_value(eleven), "1234****8901");
+        assert_eq!(mask_value(eleven), "12****01");
         assert!(!mask_value(eleven).contains(eleven));
+
+        let fifteen = "123456789012345";
+        assert_eq!(mask_value(fifteen), "12****45");
+        assert!(!mask_value(fifteen).contains(fifteen));
+
+        let sixteen = "1234567890123456";
+        assert_eq!(mask_value(sixteen), "1234****3456");
+        assert!(!mask_value(sixteen).contains(sixteen));
 
         let fw = full_firewall();
         let secrets = [

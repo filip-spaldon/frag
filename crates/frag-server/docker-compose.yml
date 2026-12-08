@@ -41,6 +41,7 @@ services:
       FRAG_EMBED_URL: ${FRAG_EMBED_URL:-}
       FRAG_EMBED_MODEL: ${FRAG_EMBED_MODEL:-bge-m3}
       FRAG_PUBLIC_URL: ${FRAG_PUBLIC_URL:-http://127.0.0.1:8787}
+      FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:-}
       RUST_LOG: ${RUST_LOG:-frag_server=info}
 
 volumes:

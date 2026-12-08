@@ -1,0 +1,2882 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>frag hub — Team Workspace Admin</title>
+<style>
+  :root {
+    --bg: #11141c;
+    --surface: #171b26;
+    --surface-2: #1d2230;
+    --surface-hover: #23293a;
+    --rule: #272e40;
+    --rule-strong: #364059;
+    --ink: #e8ecf4;
+    --ink-2: #a5b0c7;
+    --ink-3: #6e7991;
+    --accent: #5e81ff;
+    --accent-soft: rgba(94, 129, 255, 0.14);
+    --accent-ink: #ffffff;
+    --ok: #2ebd85;
+    --ok-soft: rgba(46, 189, 133, 0.13);
+    --warn: #e5a93c;
+    --warn-soft: rgba(229, 169, 60, 0.14);
+    --err: #f05d72;
+    --err-soft: rgba(240, 93, 114, 0.14);
+    --radius-sm: 4px;
+    --radius-md: 6px;
+    --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  }
+
+  body.light {
+    --bg: #f2f4f8;
+    --surface: #ffffff;
+    --surface-2: #f7f8fb;
+    --surface-hover: #eef1f7;
+    --rule: #dce1eb;
+    --rule-strong: #c2cadb;
+    --ink: #141923;
+    --ink-2: #4b5568;
+    --ink-3: #78839a;
+    --accent: #274bdb;
+    --accent-soft: rgba(39, 75, 219, 0.10);
+    --accent-ink: #ffffff;
+    --ok: #0f7b55;
+    --ok-soft: rgba(15, 123, 85, 0.10);
+    --warn: #a15c07;
+    --warn-soft: rgba(161, 92, 7, 0.10);
+    --err: #c81e3a;
+    --err-soft: rgba(200, 30, 58, 0.10);
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .hidden { display: none !important; }
+  .mono { font-family: var(--font-mono); }
+
+  /* Buttons & Inputs */
+  .btn {
+    border: 1px solid var(--rule-strong);
+    background: var(--surface-2);
+    color: var(--ink);
+    border-radius: var(--radius-sm);
+    padding: 6px 12px;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-hover); }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  .btn.danger { color: var(--err); border-color: var(--err-soft); background: var(--err-soft); }
+  .btn.danger:hover:not(:disabled) { border-color: var(--err); }
+  .btn.ok { color: var(--ok); border-color: var(--ok-soft); background: var(--ok-soft); }
+  .btn.ok:hover:not(:disabled) { border-color: var(--ok); }
+  .btn.sm { padding: 4px 9px; font-size: 12px; }
+  .btn.ghost { border-color: transparent; background: transparent; color: var(--ink-2); }
+  .btn.ghost:hover:not(:disabled) { background: var(--surface-hover); color: var(--ink); }
+
+  input[type="text"], input[type="password"], select, textarea {
+    background: var(--bg);
+    color: var(--ink);
+    border: 1px solid var(--rule-strong);
+    border-radius: var(--radius-sm);
+    padding: 7px 10px;
+    font-family: inherit;
+    font-size: 13.5px;
+    width: 100%;
+  }
+  input:focus, textarea:focus, select:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-color: var(--accent);
+  }
+
+  .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 14px; }
+  .field label { font-size: 13px; font-weight: 500; color: var(--ink-2); }
+  .field .hint { font-size: 12px; color: var(--ink-3); }
+
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    padding: 2px 8px;
+    border-radius: var(--radius-sm);
+    font-weight: 500;
+    background: var(--surface-2);
+    color: var(--ink-2);
+    border: 1px solid var(--rule);
+    white-space: nowrap;
+  }
+  .tag.ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+  .tag.warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+  .tag.err { background: var(--err-soft); color: var(--err); border-color: transparent; }
+  .tag.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+
+  /* Auth & Setup Screen */
+  .auth-screen {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  .auth-topbar {
+    position: fixed;
+    top: 16px;
+    right: 20px;
+  }
+  .auth-card {
+    width: 100%;
+    max-width: 480px;
+    background: var(--surface);
+    border: 1px solid var(--rule-strong);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+  }
+  .auth-card.wide { max-width: 620px; }
+  .auth-head {
+    padding: 20px 24px 16px;
+    border-bottom: 1px solid var(--rule);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .auth-body { padding: 22px 24px 24px; }
+  .auth-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    border-bottom: 1px solid var(--rule);
+    background: var(--surface-2);
+  }
+  .auth-tab {
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    padding: 11px 14px;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+  }
+  .auth-tab.active {
+    color: var(--accent);
+    background: var(--surface);
+    border-bottom-color: var(--accent);
+    font-weight: 600;
+  }
+  .alert {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    margin-bottom: 14px;
+    border: 1px solid transparent;
+  }
+  .alert.err { background: var(--err-soft); color: var(--err); border-color: var(--err); }
+  .alert.ok { background: var(--ok-soft); color: var(--ok); border-color: var(--ok); }
+  .alert.warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
+
+  /* Shell Layout */
+  .shell {
+    display: grid;
+    grid-template-columns: 260px 1fr;
+    min-height: 100vh;
+  }
+
+  aside.sidebar {
+    background: var(--surface);
+    border-right: 1px solid var(--rule);
+    display: flex;
+    flex-direction: column;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+  }
+
+  .brand {
+    padding: 18px 18px 15px;
+    border-bottom: 1px solid var(--rule);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .brand-mark {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+    font-size: 15px;
+    letter-spacing: -0.01em;
+  }
+  .brand-glyph {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    background: var(--accent);
+    color: var(--accent-ink);
+    display: grid;
+    place-items: center;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 700;
+  }
+  .env-pill {
+    font-size: 11px;
+    color: var(--ok);
+    background: var(--ok-soft);
+    padding: 2px 7px;
+    border-radius: 99px;
+    font-weight: 500;
+  }
+
+  .ws-box {
+    padding: 13px 14px 11px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .ws-label {
+    font-size: 12px;
+    color: var(--ink-3);
+    margin-bottom: 6px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .ws-select {
+    width: 100%;
+    background: var(--surface-2);
+    color: var(--ink);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-sm);
+    padding: 7px 10px;
+    font-family: inherit;
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  nav.nav {
+    padding: 10px;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    overflow-y: auto;
+  }
+  .nav-item {
+    display: flex;
+    flex-direction: column;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    font-family: inherit;
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+    width: 100%;
+  }
+  .nav-item:hover { background: var(--surface-hover); color: var(--ink); }
+  .nav-item.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .nav-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    width: 100%;
+    gap: 6px;
+  }
+  .nav-desc {
+    font-size: 11.5px;
+    font-weight: 400;
+    color: var(--ink-3);
+    margin-top: 2px;
+  }
+  .nav-item.active .nav-desc { color: var(--ink-2); }
+  .nav-count {
+    font-size: 11.5px;
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .nav-badge-err {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: var(--err-soft);
+    color: var(--err);
+    font-weight: 600;
+  }
+  .nav-sep { height: 1px; background: var(--rule); margin: 7px 6px; }
+
+  .sidebar-foot {
+    padding: 12px 14px;
+    border-top: 1px solid var(--rule);
+    font-size: 12px;
+    color: var(--ink-3);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .foot-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .status-dot { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-2); font-size: 11.5px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+
+  /* Main */
+  main.main { display: flex; flex-direction: column; min-width: 0; }
+  .topbar {
+    min-height: 58px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--rule);
+    padding: 10px 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  .topbar-title { font-size: 16px; font-weight: 600; }
+  .topbar-sub { font-size: 12.5px; color: var(--ink-3); margin-left: 10px; }
+  .topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .content { padding: 24px 28px 52px; max-width: 1180px; width: 100%; }
+
+  .explain-bar {
+    background: var(--surface-2);
+    border: 1px solid var(--rule);
+    border-left: 3px solid var(--accent);
+    border-radius: var(--radius-sm);
+    padding: 11px 15px;
+    margin-bottom: 18px;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+  .explain-bar strong { color: var(--ink); }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-md);
+  }
+  .panel-head {
+    padding: 13px 18px;
+    border-bottom: 1px solid var(--rule);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .panel-head h2 { margin: 0; font-size: 14.5px; font-weight: 600; }
+  .panel-body { padding: 16px 18px; }
+
+  .metrics-strip {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-md);
+    margin-bottom: 20px;
+  }
+  .metric { padding: 14px 18px; border-right: 1px solid var(--rule); }
+  .metric:last-child { border-right: none; }
+  .metric-label { font-size: 12.5px; color: var(--ink-3); }
+  .metric-val { font-size: 21px; font-weight: 600; margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .metric-note { font-size: 12px; color: var(--ink-2); margin-top: 2px; }
+
+  .grid-2 { display: grid; grid-template-columns: 1.35fr 1fr; gap: 18px; align-items: start; }
+  .grid-2-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th { text-align: left; font-weight: 500; color: var(--ink-3); font-size: 12px; padding: 10px 14px; border-bottom: 1px solid var(--rule); }
+  td { padding: 11px 14px; border-bottom: 1px solid var(--rule); vertical-align: middle; }
+  tr:last-child td { border-bottom: none; }
+  tr.clickable:hover td { background: var(--surface-hover); cursor: pointer; }
+
+  /* Split Browser (Knowledge & Sessions) */
+  .kb-split {
+    display: grid;
+    grid-template-columns: 360px 1fr;
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-md);
+    min-height: 540px;
+    overflow: hidden;
+  }
+  .kb-list { border-right: 1px solid var(--rule); display: flex; flex-direction: column; min-width: 0; }
+  .kb-search { padding: 12px; border-bottom: 1px solid var(--rule); display: flex; flex-direction: column; gap: 8px; }
+  .topic-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  .topic-pill {
+    font-size: 12px; padding: 3px 8px; border-radius: var(--radius-sm);
+    border: 1px solid var(--rule); background: transparent; color: var(--ink-2); cursor: pointer; font-family: inherit;
+  }
+  .topic-pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 500; }
+  .note-row { padding: 12px 14px; border-bottom: 1px solid var(--rule); cursor: pointer; }
+  .note-row:hover { background: var(--surface-hover); }
+  .note-row.active { background: var(--accent-soft); border-left: 3px solid var(--accent); padding-left: 11px; }
+  .note-row-title { font-weight: 600; font-size: 13.5px; margin-bottom: 4px; word-break: break-word; }
+  .note-row-meta { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--ink-3); flex-wrap: wrap; }
+  .kb-detail { padding: 20px 24px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .kb-detail textarea { width: 100%; min-height: 230px; font-family: var(--font-mono); font-size: 13px; line-height: 1.55; resize: vertical; }
+
+  .chat-bubble {
+    background: var(--bg);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    font-size: 13px;
+    color: var(--ink-2);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .chat-who { font-weight: 600; font-size: 11.5px; color: var(--ink); margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.03em; }
+  .note-card-mini {
+    background: var(--surface-2);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    font-size: 13px;
+  }
+  .note-card-mini strong { display: block; margin-bottom: 4px; font-size: 13px; }
+  .note-body-ro {
+    background: var(--bg);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-sm);
+    padding: 14px 16px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--ink);
+  }
+
+  /* Secret Findings Inline Banner */
+  .secret-banner {
+    background: var(--err-soft);
+    border: 1px solid var(--err);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .secret-banner-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    color: var(--err);
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .finding-item {
+    padding: 8px 10px;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    margin-bottom: 7px;
+    font-size: 12.5px;
+  }
+  .finding-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; gap: 8px; }
+
+  /* Secret Firewall Tester */
+  .firewall-box {
+    background: var(--surface);
+    border: 1px solid var(--rule-strong);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    margin-bottom: 20px;
+  }
+  .firewall-head {
+    padding: 13px 18px;
+    border-bottom: 1px solid var(--rule);
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
+  }
+  .firewall-grid { display: grid; grid-template-columns: 1fr 1fr; }
+  .fw-col { padding: 16px 18px; min-width: 0; }
+  .fw-col:first-child { border-right: 1px solid var(--rule); }
+  .fw-textarea { width: 100%; min-height: 195px; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.55; resize: vertical; }
+  .verdict-banner {
+    padding: 10px 12px; border-radius: var(--radius-sm); font-weight: 600; font-size: 13px;
+    display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 8px;
+  }
+  .verdict-banner.reject { background: var(--err-soft); color: var(--err); }
+  .verdict-banner.pass { background: var(--ok-soft); color: var(--ok); }
+  .sanitized-pre {
+    background: var(--bg); border: 1px solid var(--rule); border-radius: var(--radius-sm);
+    padding: 10px 12px; font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap;
+    word-break: break-word; color: var(--ink-2); margin: 8px 0 0; max-height: 180px; overflow: auto;
+  }
+
+  .cmd-box {
+    background: var(--bg); border: 1px solid var(--rule-strong); border-radius: var(--radius-sm);
+    padding: 11px 14px; font-family: var(--font-mono); font-size: 12.5px;
+    display: flex; justify-content: space-between; align-items: center; gap: 12px; word-break: break-all;
+  }
+
+  /* Wizard */
+  .wizard-steps { display: grid; grid-template-columns: repeat(3, 1fr); border-bottom: 1px solid var(--rule); background: var(--surface-2); }
+  .w-step { padding: 11px 14px; font-size: 12.5px; color: var(--ink-3); border-right: 1px solid var(--rule); display: flex; align-items: center; gap: 7px; }
+  .w-step:last-child { border-right: none; }
+  .w-step.active { color: var(--accent); font-weight: 600; background: var(--surface); }
+  .w-step.done { color: var(--ok); }
+  .w-num { width: 19px; height: 19px; border-radius: 50%; border: 1px solid currentColor; display: grid; place-items: center; font-size: 11px; flex-shrink: 0; }
+
+  /* Modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.58);
+    display: grid; place-items: center; padding: 20px; z-index: 40;
+  }
+  .modal {
+    width: 100%; max-width: 520px; background: var(--surface);
+    border: 1px solid var(--rule-strong); border-radius: var(--radius-md); overflow: hidden;
+  }
+  .modal-head {
+    padding: 14px 18px; border-bottom: 1px solid var(--rule);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .modal-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
+  .modal-body { padding: 18px; max-height: 78vh; overflow-y: auto; }
+  .modal-foot {
+    padding: 12px 18px; border-top: 1px solid var(--rule);
+    display: flex; justify-content: flex-end; gap: 8px; background: var(--surface-2);
+  }
+
+  .toast {
+    position: fixed; bottom: 20px; right: 24px; background: var(--ink); color: var(--bg);
+    padding: 9px 14px; border-radius: var(--radius-sm); font-size: 13px; font-weight: 500;
+    opacity: 0; pointer-events: none; transition: opacity 0.16s ease; z-index: 60;
+    max-width: 420px;
+  }
+  .toast.show { opacity: 1; }
+
+  .empty-state {
+    padding: 28px 20px;
+    text-align: center;
+    color: var(--ink-3);
+    font-size: 13.5px;
+  }
+
+  .kv-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--rule);
+    font-size: 13px;
+  }
+  .kv-row:last-child { border-bottom: none; }
+
+  @media (max-width: 980px) {
+    .shell { grid-template-columns: 1fr; }
+    aside.sidebar { position: static; height: auto; }
+    .metrics-strip { grid-template-columns: repeat(2, 1fr); }
+    .grid-2, .grid-2-eq, .kb-split, .firewall-grid { grid-template-columns: 1fr; }
+    .fw-col:first-child { border-right: none; border-bottom: 1px solid var(--rule); }
+    .kb-list { border-right: none; border-bottom: 1px solid var(--rule); max-height: 300px; }
+  }
+</style>
+</head>
+<body>
+
+<!-- ==================== BOOT / AUTH SCREEN ==================== -->
+<div id="auth-screen" class="auth-screen">
+  <div class="auth-topbar">
+    <button class="btn sm" id="auth-theme-btn">Light</button>
+  </div>
+
+  <!-- Loading state -->
+  <div id="auth-loading" class="auth-card">
+    <div class="auth-head">
+      <div class="brand-mark"><span class="brand-glyph">f</span><span>frag hub</span></div>
+      <span class="tag">Connecting</span>
+    </div>
+    <div class="auth-body" style="color:var(--ink-2)">Checking server session and setup status...</div>
+  </div>
+
+  <!-- First-Run Setup Wizard -->
+  <div id="setup-card" class="auth-card wide hidden">
+    <div class="auth-head">
+      <div class="brand-mark"><span class="brand-glyph">f</span><span>frag hub — First-Run Setup</span></div>
+      <span class="env-pill">Initial setup</span>
+    </div>
+    <div class="wizard-steps" id="setup-steps">
+      <div class="w-step active" data-step="1"><span class="w-num">1</span>Admin account</div>
+      <div class="w-step" data-step="2"><span class="w-num">2</span>Workspace</div>
+      <div class="w-step" data-step="3"><span class="w-num">3</span>Server &amp; Finish</div>
+    </div>
+    <div class="auth-body">
+      <div id="setup-err" class="alert err hidden"></div>
+
+      <div id="setup-step-1">
+        <h2 style="margin:0 0 6px; font-size:17px">Create administrator account</h2>
+        <p style="margin:0 0 16px; color:var(--ink-2); font-size:13px">Runs once on first start. Password is hashed with Argon2id on the server.</p>
+        <div class="field">
+          <label for="setup-user">Admin username</label>
+          <input type="text" id="setup-user" autocomplete="username" placeholder="e.g. admin">
+        </div>
+        <div class="field">
+          <label for="setup-pass">Password</label>
+          <input type="password" id="setup-pass" autocomplete="new-password" placeholder="Minimum 8 characters">
+        </div>
+        <div class="field">
+          <label for="setup-pass2">Confirm password</label>
+          <input type="password" id="setup-pass2" autocomplete="new-password" placeholder="Repeat password">
+        </div>
+        <div style="display:flex; justify-content:flex-end">
+          <button type="button" class="btn primary" id="setup-next-1">Continue</button>
+        </div>
+      </div>
+
+      <div id="setup-step-2" class="hidden">
+        <h2 style="margin:0 0 6px; font-size:17px">Create first team workspace</h2>
+        <p style="margin:0 0 16px; color:var(--ink-2); font-size:13px">Private chats stay in each person's local SQLite; only distilled topic notes &amp; opt-in shared sessions live here.</p>
+        <div class="field">
+          <label for="setup-ws-id">Workspace ID (slug)</label>
+          <input type="text" id="setup-ws-id" class="mono" value="team" placeholder="e.g. frag-team">
+          <span class="hint">Lowercase letters, digits, hyphens.</span>
+        </div>
+        <div class="field">
+          <label for="setup-ws-name">Workspace display name</label>
+          <input type="text" id="setup-ws-name" value="Team Workspace" placeholder="e.g. Engineering Team">
+        </div>
+        <div class="field">
+          <label for="setup-policy">Secret filter policy</label>
+          <select id="setup-policy">
+            <option value="strict">Strict reject (HTTP 422 on any detected secret)</option>
+            <option value="redact">Auto-redact (replace matched secrets with [REDACTED])</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="setup-autopub">Auto-publish mode</label>
+          <select id="setup-autopub">
+            <option value="live">Live — auto-publish distilled rules &amp; decisions after Secret Filter</option>
+            <option value="review">Review — queue auto-extracted notes as pending_review</option>
+            <option value="manual">Manual — publish only via explicit CLI/MCP or Web UI</option>
+          </select>
+        </div>
+        <div style="display:flex; justify-content:space-between">
+          <button type="button" class="btn" id="setup-back-2">Back</button>
+          <button type="button" class="btn primary" id="setup-next-2">Continue</button>
+        </div>
+      </div>
+
+      <div id="setup-step-3" class="hidden">
+        <h2 style="margin:0 0 6px; font-size:17px">Review &amp; initialize server</h2>
+        <p style="margin:0 0 14px; color:var(--ink-2); font-size:13px">Verify server health and commit initial configuration.</p>
+        <div id="setup-health-box" class="note-card-mini" style="margin-bottom:14px">
+          <strong>Server &amp; Database Status</strong>
+          <div id="setup-health-text" style="color:var(--ink-2)">Checking /health...</div>
+        </div>
+        <div class="note-card-mini" style="margin-bottom:16px">
+          <strong>Configuration summary</strong>
+          <div id="setup-summary" style="color:var(--ink-2); margin-top:4px"></div>
+        </div>
+        <div style="display:flex; justify-content:space-between">
+          <button type="button" class="btn" id="setup-back-3">Back</button>
+          <button type="button" class="btn primary" id="setup-submit">Complete setup</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Login Card (2 tabs: Admin login + Workspace token login) -->
+  <div id="login-card" class="auth-card hidden">
+    <div class="auth-head">
+      <div class="brand-mark"><span class="brand-glyph">f</span><span>frag hub</span></div>
+      <span class="tag accent">Sign in</span>
+    </div>
+    <div class="auth-tabs" role="tablist">
+      <button type="button" class="auth-tab active" data-auth-tab="admin" id="tab-auth-admin">Admin login</button>
+      <button type="button" class="auth-tab" data-auth-tab="token" id="tab-auth-token">Workspace token</button>
+    </div>
+    <div class="auth-body">
+      <div id="login-err" class="alert err hidden"></div>
+
+      <form id="form-admin-login">
+        <div class="field">
+          <label for="login-user">Username</label>
+          <input type="text" id="login-user" autocomplete="username" required>
+        </div>
+        <div class="field">
+          <label for="login-pass">Password</label>
+          <input type="password" id="login-pass" autocomplete="current-password" required>
+        </div>
+        <button type="submit" class="btn primary" style="width:100%" id="btn-admin-login">Sign in as admin</button>
+      </form>
+
+      <form id="form-token-login" class="hidden">
+        <div class="explain-bar" style="margin-bottom:14px">
+          Sign in with your scoped <span class="mono">frag_ws_...</span> workspace token (<span class="mono">ro</span>, <span class="mono">rw</span>, or <span class="mono">admin</span>).
+        </div>
+        <div class="field">
+          <label for="login-token">Workspace token</label>
+          <input type="password" id="login-token" class="mono" placeholder="frag_ws_..." required>
+        </div>
+        <button type="submit" class="btn primary" style="width:100%" id="btn-token-login">Sign in with token</button>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== MAIN APP SHELL ==================== -->
+<div id="app-shell" class="shell hidden">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">
+        <span class="brand-glyph">f</span>
+        <span>frag hub</span>
+      </div>
+      <span class="env-pill" id="role-pill">admin</span>
+    </div>
+
+    <div class="ws-box">
+      <div class="ws-label">
+        <span>Team workspace</span>
+        <button type="button" class="btn ghost sm hidden" id="btn-new-ws" style="padding:1px 6px">+ New</button>
+      </div>
+      <select id="ws-select" class="ws-select"></select>
+    </div>
+
+    <nav class="nav" id="sidebar-nav">
+      <button type="button" class="nav-item active" data-view="overview">
+        <div class="nav-row"><span>Overview</span></div>
+        <div class="nav-desc">Workspace health, topics &amp; boundary</div>
+      </button>
+      <button type="button" class="nav-item" data-view="knowledge">
+        <div class="nav-row"><span>Knowledge &amp; Topics</span><span id="nav-note-count" class="nav-count">0</span></div>
+        <div class="nav-desc">Distilled notes shared across agents</div>
+      </button>
+      <button type="button" class="nav-item" data-view="sessions">
+        <div class="nav-row"><span>Shared Sessions</span><span id="nav-sess-count" class="nav-count">0</span></div>
+        <div class="nav-desc">Opt-in RO/RW snapshots &amp; locks</div>
+      </button>
+      <button type="button" class="nav-item" data-view="firewall">
+        <div class="nav-row"><span>Secret Filter</span><span id="nav-policy-badge" class="nav-badge-err">Strict</span></div>
+        <div class="nav-desc">Blocks tokens, passwords &amp; paths</div>
+      </button>
+      <button type="button" class="nav-item admin-only" data-view="tokens">
+        <div class="nav-row"><span>Access &amp; Tokens</span><span id="nav-tok-count" class="nav-count">0</span></div>
+        <div class="nav-desc">Scoped ro / rw / admin access</div>
+      </button>
+      <button type="button" class="nav-item admin-only" data-view="audit">
+        <div class="nav-row"><span>Audit Log</span></div>
+        <div class="nav-desc">Writes &amp; blocked secret attempts</div>
+      </button>
+      <div class="nav-sep admin-only"></div>
+      <button type="button" class="nav-item admin-only" data-view="system">
+        <div class="nav-row"><span>Database &amp; Embedder</span></div>
+        <div class="nav-desc">Server storage &amp; vector index</div>
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="foot-row">
+        <span class="status-dot"><span class="dot" id="health-dot"></span><span id="health-summary">Server connected</span></span>
+      </div>
+      <div class="foot-row">
+        <span id="user-badge" style="color:var(--ink-2); font-weight:500">@user</span>
+        <span class="mono" style="font-size:11px" id="host-label"></span>
+      </div>
+      <div class="foot-row">
+        <button type="button" class="btn sm" id="theme-btn">Light</button>
+        <button type="button" class="btn sm ghost" id="btn-logout">Sign out</button>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div>
+        <span id="page-title" class="topbar-title">Overview</span>
+        <span id="page-sub" class="topbar-sub"></span>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" class="btn sm" id="top-refresh-btn">Refresh</button>
+        <button type="button" class="btn sm" id="top-test-fw-btn">Test secret filter</button>
+        <button type="button" class="btn primary sm admin-only" id="top-invite-btn">Invite teammate</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- ==================== VIEW: OVERVIEW ==================== -->
+      <section id="view-overview">
+        <div class="explain-bar">
+          <strong>What this screen is for:</strong> Private sessions always stay on each teammate's laptop in local SQLite. Only distilled topic notes and explicitly shared session snapshots live in this workspace.
+        </div>
+
+        <div class="metrics-strip">
+          <div class="metric">
+            <div class="metric-label">Shared notes</div>
+            <div class="metric-val" id="m-notes">—</div>
+            <div class="metric-note" id="m-topics">0 active topics</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Shared sessions</div>
+            <div class="metric-val" id="m-sessions">—</div>
+            <div class="metric-note" id="m-sessions-sub">RO &amp; RW snapshots</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Vector index</div>
+            <div class="metric-val" id="m-embed">—</div>
+            <div class="metric-note" id="m-embed-sub">Central embedder</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label" id="m-sec-label">Blocked secrets</div>
+            <div class="metric-val" id="m-sec-val" style="color:var(--ok)">—</div>
+            <div class="metric-note" id="m-sec-sub">Gate 2 server filter</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Topics in <span class="mono" id="ov-ws-name">—</span></h2>
+              <button type="button" class="btn sm" id="ov-open-kb-btn">Open knowledge browser</button>
+            </div>
+            <table>
+              <thead>
+                <tr><th>Topic</th><th>Notes</th><th>Verified</th><th>Last update</th></tr>
+              </thead>
+              <tbody id="ov-topics-body"></tbody>
+            </table>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Privacy boundary &amp; policy</h2>
+              <span class="tag ok" id="ov-policy-tag">Enforced</span>
+            </div>
+            <div class="panel-body" id="ov-policy-body"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW: KNOWLEDGE ==================== -->
+      <section id="view-knowledge" class="hidden">
+        <div class="explain-bar">
+          <strong>What this screen is for:</strong> Every note here is distilled team knowledge (never raw private chat). When teammates query <code>frag mcp</code>, relevant notes are retrieved from here; pending notes can be reviewed and verified.
+        </div>
+        <div class="kb-split">
+          <div class="kb-list">
+            <div class="kb-search">
+              <div style="display:flex; gap:6px">
+                <input type="text" id="kb-q" placeholder="Search notes by title, body, topic...">
+                <button type="button" class="btn primary sm rw-or-admin hidden" id="kb-new-btn" style="white-space:nowrap">+ New</button>
+              </div>
+              <div class="topic-pills" id="kb-topics"></div>
+            </div>
+            <div id="kb-rows" style="overflow-y:auto; flex:1"></div>
+          </div>
+          <div class="kb-detail" id="kb-detail"></div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW: SHARED SESSIONS ==================== -->
+      <section id="view-sessions" class="hidden">
+        <div class="explain-bar">
+          <strong>What this screen is for:</strong> Opt-in, secret-scrubbed session snapshots shared with the workspace. <code>RO</code> snapshots are immutable; <code>RW</code> sessions support timed editing locks and admin force-unlock.
+        </div>
+        <div class="kb-split">
+          <div class="kb-list">
+            <div class="kb-search">
+              <div style="font-size:12px; color:var(--ink-3)">Shared sessions in <span class="mono" id="sess-ws-label">—</span></div>
+            </div>
+            <div id="sess-rows" style="overflow-y:auto; flex:1"></div>
+          </div>
+          <div class="kb-detail" id="sess-detail"></div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW: SECRET FILTER ==================== -->
+      <section id="view-firewall" class="hidden">
+        <div class="explain-bar">
+          <strong>What this screen is for:</strong> Gate 2 server Secret Filter using <code>frag-privacy</code>. Test any snippet live against this workspace's rules before publishing, or configure workspace policy and custom regexes (admin only).
+        </div>
+
+        <div class="firewall-box">
+          <div class="firewall-head">
+            <div>
+              <strong style="font-size:14.5px">Live secret filter tester</strong>
+              <span style="color:var(--ink-3); font-size:12.5px; margin-left:8px">Calls server <span class="mono">firewall/test</span> with workspace rules</span>
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap" id="fw-sample-btns">
+              <button type="button" class="btn sm" data-sample="secret">Sample: Token + key</button>
+              <button type="button" class="btn sm" data-sample="path">Sample: Local path</button>
+              <button type="button" class="btn sm" data-sample="pg">Sample: Postgres DSN</button>
+              <button type="button" class="btn sm" data-sample="clean">Sample: Clean note</button>
+            </div>
+          </div>
+          <div class="firewall-grid">
+            <div class="fw-col">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; gap:8px">
+                <span style="font-size:12.5px; color:var(--ink-2); font-weight:500">Input payload</span>
+                <label style="font-size:12px; color:var(--ink-2); display:flex; align-items:center; gap:5px; cursor:pointer">
+                  <input type="checkbox" id="fw-redact-flag"> Simulate <span class="mono">--redact</span>
+                </label>
+              </div>
+              <textarea id="fw-input" class="fw-textarea" placeholder="Paste text to test against the server Secret Filter..."></textarea>
+            </div>
+            <div class="fw-col">
+              <div id="fw-verdict"></div>
+              <div id="fw-findings"></div>
+              <div id="fw-sanitized-wrap"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2-eq admin-only" id="fw-admin-settings">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Workspace protection policy</h2>
+              <button type="button" class="btn primary sm" id="fw-save-policy-btn">Save policy</button>
+            </div>
+            <div class="panel-body">
+              <div class="field">
+                <label for="fw-autopub-sel">Automatic capture / publish mode</label>
+                <select id="fw-autopub-sel">
+                  <option value="live">Live — auto-publish after Secret Filter</option>
+                  <option value="review">Review — stage as pending_review for approval</option>
+                  <option value="manual">Manual — explicit publish only</option>
+                </select>
+              </div>
+              <div class="field" style="margin-bottom:0">
+                <label for="fw-policy-sel">When a secret is detected</label>
+                <select id="fw-policy-sel">
+                  <option value="strict">Strict reject — block write (HTTP 422)</option>
+                  <option value="redact">Auto-redact — replace matched spans with [REDACTED]</option>
+                </select>
+                <span class="hint">Changes apply immediately to Gate 2 server enforcement and the live tester above.</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><h2>Custom team regexes</h2></div>
+            <div class="panel-body">
+              <div style="display:flex; gap:8px; margin-bottom:12px">
+                <input type="text" id="custom-rx-name" placeholder="Rule name" style="width:150px">
+                <input type="text" id="custom-rx-pat" placeholder="Regex (e.g. 10\.20\.\d+\.\d+)" style="flex:1" class="mono">
+                <button type="button" class="btn primary sm" id="custom-rx-add-btn">Add</button>
+              </div>
+              <div id="custom-rules-list" style="display:flex; flex-direction:column; gap:6px"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW: ACCESS & TOKENS ==================== -->
+      <section id="view-tokens" class="hidden">
+        <div class="explain-bar">
+          <strong>What this screen is for:</strong> Issue scoped workspace tokens (<span class="mono">ro</span>, <span class="mono">rw</span>, <span class="mono">admin</span>) for teammates and CI agents without sharing database credentials.
+        </div>
+        <div class="panel" style="margin-bottom:18px">
+          <div class="panel-head"><h2>Create invite token for <span class="mono" id="tok-ws-label">—</span></h2></div>
+          <div class="panel-body">
+            <form id="form-create-token" style="display:grid; grid-template-columns: 1fr 180px 140px auto; gap:10px; align-items:end">
+              <div class="field" style="margin:0">
+                <label for="tok-user">Teammate / label</label>
+                <input type="text" id="tok-user" placeholder="e.g. alice" required>
+              </div>
+              <div class="field" style="margin:0">
+                <label for="tok-role">Permission</label>
+                <select id="tok-role">
+                  <option value="rw">rw (read + publish)</option>
+                  <option value="ro">ro (read-only)</option>
+                  <option value="admin">admin (full workspace)</option>
+                </select>
+              </div>
+              <div class="field" style="margin:0">
+                <label for="tok-exp">Expires</label>
+                <select id="tok-exp">
+                  <option value="90">90 days</option>
+                  <option value="30">30 days</option>
+                  <option value="365">1 year</option>
+                  <option value="never">No expiry</option>
+                </select>
+              </div>
+              <button type="submit" class="btn primary" id="tok-create-btn">Create token</button>
+            </form>
+            <div id="tok-created" class="hidden" style="margin-top:14px">
+              <div style="font-size:12.5px; color:var(--warn); margin-bottom:6px; font-weight:500">Shown once — copy the token or join command now:</div>
+              <div class="cmd-box">
+                <span id="tok-cmd"></span>
+                <button type="button" class="btn sm" id="tok-copy-btn">Copy command</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Active tokens</h2>
+            <span style="font-size:12px; color:var(--ink-3)">ro = read-only · rw = read/write · admin = settings &amp; tokens</span>
+          </div>
+          <table>
+            <thead><tr><th>Member / Label</th><th>Role</th><th>Token prefix</th><th>Expires</th><th>Last active</th><th></th></tr></thead>
+            <tbody id="tokens-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW: AUDIT LOG ==================== -->
+      <section id="view-audit" class="hidden">
+        <div class="explain-bar">
+          <strong>What this screen is for:</strong> Metadata-only security trail of note writes, session actions, token management, and blocked secret attempts (raw secrets are never logged).
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Audit log</h2>
+            <div style="display:flex; gap:6px; flex-wrap:wrap" id="audit-filter-btns">
+              <button type="button" class="btn sm primary" data-audit="">All</button>
+              <button type="button" class="btn sm" data-audit="secret_rejected">Blocked secrets</button>
+              <button type="button" class="btn sm" data-audit="write">Writes</button>
+              <button type="button" class="btn sm" data-audit="token">Tokens</button>
+            </div>
+          </div>
+          <table>
+            <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Detail (metadata only)</th></tr></thead>
+            <tbody id="audit-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW: DATABASE & EMBEDDER ==================== -->
+      <section id="view-system" class="hidden">
+        <div class="explain-bar">
+          <strong>What this screen is for:</strong> Inspect database connectivity, vector index coverage, and central embedder status, or trigger a full vector reindex.
+        </div>
+        <div class="grid-2-eq">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Database &amp; Storage</h2>
+              <span class="tag ok" id="sys-db-tag">Checking</span>
+            </div>
+            <div class="panel-body" id="sys-db-body"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Central Embedder</h2>
+              <span class="tag ok" id="sys-emb-tag">Checking</span>
+            </div>
+            <div class="panel-body">
+              <div id="sys-emb-body" style="margin-bottom:14px"></div>
+              <div style="display:flex; gap:8px; flex-wrap:wrap">
+                <button type="button" class="btn" id="sys-refresh-btn">Refresh status</button>
+                <button type="button" class="btn primary" id="sys-reindex-btn">Reindex vectors</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<!-- ==================== NEW WORKSPACE MODAL ==================== -->
+<div id="modal-new-ws" class="modal-backdrop hidden">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-ws-title">
+    <div class="modal-head">
+      <h3 id="modal-ws-title">Create team workspace</h3>
+      <button type="button" class="btn ghost sm" id="modal-ws-close">Close</button>
+    </div>
+    <form id="form-new-ws">
+      <div class="modal-body">
+        <div id="new-ws-err" class="alert err hidden"></div>
+        <div class="field">
+          <label for="new-ws-id">Workspace ID (slug)</label>
+          <input type="text" id="new-ws-id" class="mono" placeholder="e.g. backend-core" required>
+        </div>
+        <div class="field">
+          <label for="new-ws-name">Display name</label>
+          <input type="text" id="new-ws-name" placeholder="e.g. Backend Core" required>
+        </div>
+        <div class="field">
+          <label for="new-ws-policy">Secret policy</label>
+          <select id="new-ws-policy">
+            <option value="strict">strict (HTTP 422 on secret)</option>
+            <option value="redact">redact (auto-redact secrets)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="new-ws-autopub">Auto-publish mode</label>
+          <select id="new-ws-autopub">
+            <option value="live">live</option>
+            <option value="review">review</option>
+            <option value="manual">manual</option>
+          </select>
+        </div>
+        <div class="field" style="margin-bottom:0">
+          <label for="new-ws-patterns">Extra regex patterns (optional, one <span class="mono">name: regex</span> per line)</label>
+          <textarea id="new-ws-patterns" class="mono" rows="3" placeholder="internal_ip: \b10\.20\.\d{1,3}\.\d{1,3}\b"></textarea>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="modal-ws-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="modal-ws-submit">Create workspace</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+(() => {
+  'use strict';
+
+  /* ==================== HELPERS ==================== */
+  function esc(val) {
+    if (val === null || val === undefined) return '';
+    return String(val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function $(id) { return document.getElementById(id); }
+
+  function toast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.remove('show'), 2600);
+  }
+
+  function pickArray(data, keys) {
+    if (Array.isArray(data)) return data;
+    if (data && typeof data === 'object') {
+      for (const k of keys) {
+        if (Array.isArray(data[k])) return data[k];
+      }
+    }
+    return [];
+  }
+
+  function parseTimestamp(ts) {
+    if (ts === null || ts === undefined || ts === '') return null;
+    if (typeof ts === 'number') {
+      return new Date(ts < 1e12 ? ts * 1000 : ts);
+    }
+    const num = Number(ts);
+    if (!Number.isNaN(num) && /^\d+$/.test(String(ts).trim())) {
+      return new Date(num < 1e12 ? num * 1000 : num);
+    }
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  function fmtTime(ts) {
+    const d = parseTimestamp(ts);
+    if (!d) return ts ? String(ts) : '—';
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
+  }
+
+  function fmtHHMM(ts) {
+    const d = parseTimestamp(ts);
+    if (!d) return ts ? String(ts) : '—';
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+
+  function roleRank(role) {
+    if (role === 'admin') return 3;
+    if (role === 'rw') return 2;
+    return 1;
+  }
+
+  function canEdit() {
+    return state.me && (state.me.role === 'admin' || state.me.role === 'rw');
+  }
+
+  function isAdmin() {
+    return state.me && state.me.role === 'admin';
+  }
+
+  function currentUser() {
+    if (!state.me) return '';
+    return state.me.username || state.me.user || state.me.actor || state.me.label || state.me.role || '';
+  }
+
+  async function apiFetch(url, opts = {}) {
+    const headers = Object.assign({ Accept: 'application/json' }, opts.headers || {});
+    if (opts.body !== undefined && typeof opts.body !== 'string') {
+      headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(url, Object.assign({ credentials: 'same-origin' }, opts, { headers }));
+    let data = null;
+    const ct = res.headers.get('content-type') || '';
+    const text = await res.text();
+    if (text) {
+      if (ct.includes('json') || text.trim().startsWith('{') || text.trim().startsWith('[')) {
+        try { data = JSON.parse(text); } catch (_) { data = { message: text }; }
+      } else {
+        data = { message: text };
+      }
+    }
+    if (res.status === 401 && !opts.skipAuthRedirect) {
+      state.me = null;
+      showLoginScreen('Session expired — please sign in again.');
+      throw new ApiError(res.status, data, 'Unauthorized');
+    }
+    if (!res.ok) {
+      const msg = (data && (data.message || data.error)) || `HTTP ${res.status}`;
+      throw new ApiError(res.status, data, msg);
+    }
+    return data;
+  }
+
+  class ApiError extends Error {
+    constructor(status, data, message) {
+      super(message);
+      this.status = status;
+      this.data = data;
+    }
+  }
+
+  /* ==================== STATE ==================== */
+  const VIEW_META = {
+    overview:  ['Overview', 'Workspace health, shared topics, and privacy boundary'],
+    knowledge: ['Knowledge & Topics', 'Distilled team notes served to agents via MCP'],
+    sessions:  ['Shared Sessions', 'Opt-in RO/RW snapshots with timed editing locks'],
+    firewall:  ['Secret Filter', 'Gate 2 server scanner blocking secrets and stripping local paths'],
+    tokens:    ['Access & Tokens', 'Scoped ro / rw / admin tokens for teammates'],
+    audit:     ['Audit Log', 'Metadata-only trail of writes, tokens, and blocked secrets'],
+    system:    ['Database & Embedder', 'Server storage, pgvector index, and central embedder']
+  };
+
+  const state = {
+    me: null,
+    health: null,
+    workspaces: [],
+    activeWs: localStorage.getItem('frag_admin_ws') || '',
+    activeView: 'overview',
+    topics: [],
+    notes: [],
+    activeTopic: 'all',
+    activeNoteId: null,
+    noteCreating: false,
+    noteDraft: null,
+    noteFindings: null,
+    sessions: [],
+    activeSessId: null,
+    activeSessionDetail: null,
+    sessionEditing: false,
+    tokens: [],
+    audit: [],
+    auditFilter: '',
+    system: null,
+    setupStep: 1,
+    fwTimer: null,
+    kbSearchTimer: null
+  };
+
+  /* ==================== THEME ==================== */
+  function applyTheme(theme) {
+    const isLight = theme === 'light';
+    document.body.classList.toggle('light', isLight);
+    const label = isLight ? 'Dark' : 'Light';
+    if ($('theme-btn')) $('theme-btn').textContent = label;
+    if ($('auth-theme-btn')) $('auth-theme-btn').textContent = label;
+    localStorage.setItem('frag_admin_theme', isLight ? 'light' : 'dark');
+  }
+
+  function toggleTheme() {
+    applyTheme(document.body.classList.contains('light') ? 'dark' : 'light');
+  }
+
+  /* ==================== AUTH & SETUP BOOTSTRAP ==================== */
+  async function bootstrap() {
+    showAuthCard('loading');
+    try {
+      const me = await apiFetch('/admin/api/me', { skipAuthRedirect: true });
+      state.me = me;
+      if (!me.setup_complete) {
+        showSetupScreen();
+        return;
+      }
+      if (!me.authenticated) {
+        showLoginScreen();
+        return;
+      }
+      await enterApp();
+    } catch (err) {
+      $('auth-loading').querySelector('.auth-body').innerHTML =
+        `<div class="alert err">Failed to reach server (${esc(err.message)}).</div>` +
+        `<button type="button" class="btn primary" id="retry-boot-btn">Retry</button>`;
+      $('retry-boot-btn').addEventListener('click', bootstrap);
+    }
+  }
+
+  function showAuthCard(mode) {
+    $('app-shell').classList.add('hidden');
+    $('auth-screen').classList.remove('hidden');
+    $('auth-loading').classList.toggle('hidden', mode !== 'loading');
+    $('setup-card').classList.toggle('hidden', mode !== 'setup');
+    $('login-card').classList.toggle('hidden', mode !== 'login');
+  }
+
+  function showSetupScreen() {
+    showAuthCard('setup');
+    state.setupStep = 1;
+    renderSetupStep();
+  }
+
+  function renderSetupStep() {
+    $('setup-err').classList.add('hidden');
+    document.querySelectorAll('#setup-steps .w-step').forEach((el) => {
+      const s = Number(el.dataset.step);
+      el.classList.toggle('active', s === state.setupStep);
+      el.classList.toggle('done', s < state.setupStep);
+    });
+    for (let i = 1; i <= 3; i++) {
+      $('setup-step-' + i).classList.toggle('hidden', i !== state.setupStep);
+    }
+    if (state.setupStep === 3) {
+      const wsId = $('setup-ws-id').value.trim();
+      const wsName = $('setup-ws-name').value.trim() || wsId;
+      const user = $('setup-user').value.trim();
+      const pol = $('setup-policy').value;
+      const ap = $('setup-autopub').value;
+      $('setup-summary').innerHTML = `
+        <div>Admin: <strong class="mono">${esc(user)}</strong></div>
+        <div>Workspace: <strong class="mono">${esc(wsId)}</strong> (${esc(wsName)})</div>
+        <div>Secret policy: <span class="tag">${esc(pol)}</span> · Auto-publish: <span class="tag">${esc(ap)}</span></div>
+      `;
+      loadSetupHealth();
+    }
+  }
+
+  async function loadSetupHealth() {
+    const box = $('setup-health-text');
+    box.textContent = 'Checking /health...';
+    try {
+      const h = await apiFetch('/health', { skipAuthRedirect: true });
+      const parts = [];
+      if (h.status) parts.push(`Status: ${h.status}`);
+      if (h.database) parts.push(`DB: ${h.database}`);
+      if (h.embedder) parts.push(`Embedder: ${h.embedder}`);
+      box.innerHTML = `<span class="tag ok">Healthy</span> <span style="margin-left:6px">${esc(parts.join(' · ') || 'OK')}</span>`;
+    } catch (err) {
+      box.innerHTML = `<span class="tag warn">Health check: ${esc(err.message)}</span>`;
+    }
+  }
+
+  async function submitSetup() {
+    const errEl = $('setup-err');
+    errEl.classList.add('hidden');
+    const username = $('setup-user').value.trim();
+    const password = $('setup-pass').value;
+    const workspace_id = $('setup-ws-id').value.trim();
+    const workspace_name = $('setup-ws-name').value.trim() || workspace_id;
+    const secret_policy = $('setup-policy').value;
+    const auto_publish = $('setup-autopub').value;
+
+    const btn = $('setup-submit');
+    btn.disabled = true;
+    try {
+      await apiFetch('/admin/api/setup', {
+        method: 'POST',
+        skipAuthRedirect: true,
+        body: { username, password, workspace_id, workspace_name, secret_policy, auto_publish }
+      });
+      toast('Initial setup completed');
+      await bootstrap();
+    } catch (err) {
+      errEl.textContent = err.message || 'Setup failed';
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function showLoginScreen(bannerMsg) {
+    showAuthCard('login');
+    const errEl = $('login-err');
+    if (bannerMsg) {
+      errEl.textContent = bannerMsg;
+      errEl.classList.remove('hidden');
+    } else {
+      errEl.classList.add('hidden');
+    }
+  }
+
+  function switchLoginTab(tab) {
+    const isAdminTab = tab === 'admin';
+    $('tab-auth-admin').classList.toggle('active', isAdminTab);
+    $('tab-auth-token').classList.toggle('active', !isAdminTab);
+    $('form-admin-login').classList.toggle('hidden', !isAdminTab);
+    $('form-token-login').classList.toggle('hidden', isAdminTab);
+    $('login-err').classList.add('hidden');
+  }
+
+  async function submitAdminLogin(e) {
+    e.preventDefault();
+    const errEl = $('login-err');
+    errEl.classList.add('hidden');
+    const btn = $('btn-admin-login');
+    btn.disabled = true;
+    try {
+      await apiFetch('/admin/api/login', {
+        method: 'POST',
+        skipAuthRedirect: true,
+        body: {
+          username: $('login-user').value.trim(),
+          password: $('login-pass').value
+        }
+      });
+      $('login-pass').value = '';
+      await bootstrap();
+    } catch (err) {
+      errEl.textContent = err.message || 'Invalid username or password';
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function submitTokenLogin(e) {
+    e.preventDefault();
+    const errEl = $('login-err');
+    errEl.classList.add('hidden');
+    const btn = $('btn-token-login');
+    btn.disabled = true;
+    try {
+      await apiFetch('/admin/api/token-login', {
+        method: 'POST',
+        skipAuthRedirect: true,
+        body: { token: $('login-token').value.trim() }
+      });
+      $('login-token').value = '';
+      await bootstrap();
+    } catch (err) {
+      errEl.textContent = err.message || 'Invalid or expired workspace token';
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function logout() {
+    try {
+      await apiFetch('/admin/api/logout', { method: 'POST', skipAuthRedirect: true });
+    } catch (_) {}
+    state.me = null;
+    state.workspaces = [];
+    showLoginScreen();
+    toast('Signed out');
+  }
+
+  /* ==================== APP INITIALIZATION ==================== */
+  async function enterApp() {
+    $('auth-screen').classList.add('hidden');
+    $('app-shell').classList.remove('hidden');
+    $('host-label').textContent = window.location.host;
+
+    const role = (state.me && state.me.role) || 'ro';
+    const rolePill = $('role-pill');
+    rolePill.textContent = role;
+    rolePill.className = 'env-pill';
+    if (role === 'ro') rolePill.style.color = 'var(--ink-2)';
+    else if (role === 'rw') rolePill.style.color = 'var(--accent)';
+    else rolePill.style.color = 'var(--ok)';
+
+    $('user-badge').textContent = '@' + (currentUser() || role);
+
+    applyRoleVisibility();
+    await Promise.all([loadHealth(), loadWorkspaces()]);
+
+    if (isAdmin()) {
+      loadSystem().catch(() => {});
+    }
+
+    const allowedViews = getAllowedViews();
+    const initialView = allowedViews.includes(state.activeView) ? state.activeView : 'overview';
+    await showView(initialView);
+  }
+
+  function getAllowedViews() {
+    if (isAdmin()) return ['overview', 'knowledge', 'sessions', 'firewall', 'tokens', 'audit', 'system'];
+    return ['overview', 'knowledge', 'sessions', 'firewall'];
+  }
+
+  function applyRoleVisibility() {
+    const admin = isAdmin();
+    const edit = canEdit();
+    document.querySelectorAll('.admin-only').forEach((el) => {
+      el.classList.toggle('hidden', !admin);
+    });
+    document.querySelectorAll('.rw-or-admin').forEach((el) => {
+      el.classList.toggle('hidden', !edit);
+    });
+    if ($('btn-new-ws')) $('btn-new-ws').classList.toggle('hidden', !admin);
+    if ($('kb-new-btn')) $('kb-new-btn').classList.toggle('hidden', !edit);
+  }
+
+  async function loadHealth() {
+    try {
+      const h = await apiFetch('/health');
+      state.health = h;
+      const dot = $('health-dot');
+      const ok = !h.status || h.status === 'ok' || h.status === 'healthy';
+      dot.className = 'dot' + (ok ? '' : ' warn');
+      const parts = [];
+      if (h.database) parts.push(h.database);
+      if (h.embedder_model || h.model) parts.push(h.embedder_model || h.model);
+      $('health-summary').textContent = parts.length ? parts.join(' · ') : 'Server healthy';
+    } catch (_) {
+      $('health-dot').className = 'dot err';
+      $('health-summary').textContent = 'Health check failed';
+    }
+  }
+
+  async function loadWorkspaces() {
+    let list = [];
+    try {
+      const res = await apiFetch('/admin/api/workspaces');
+      list = pickArray(res, ['workspaces', 'items', 'data']);
+    } catch (err) {
+      if (err.status === 403 && state.me) {
+        if (Array.isArray(state.me.workspaces) && state.me.workspaces.length) {
+          list = state.me.workspaces.map((w) => typeof w === 'string' ? { id: w, name: w } : w);
+        } else if (state.me.workspace_id) {
+          list = [{ id: state.me.workspace_id, name: state.me.workspace_name || state.me.workspace_id }];
+        }
+      } else {
+        toast('Failed to load workspaces: ' + err.message);
+      }
+    }
+    if (!list.length && state.me && state.me.workspace_id) {
+      list = [{ id: state.me.workspace_id, name: state.me.workspace_name || state.me.workspace_id }];
+    }
+    state.workspaces = list;
+    const sel = $('ws-select');
+    if (!list.length) {
+      sel.innerHTML = '<option value="">No workspaces</option>';
+      state.activeWs = '';
+      return;
+    }
+    if (!state.activeWs || !list.some((w) => w.id === state.activeWs)) {
+      state.activeWs = list[0].id;
+    }
+    localStorage.setItem('frag_admin_ws', state.activeWs);
+    sel.innerHTML = list.map((w) => {
+      const label = w.name && w.name !== w.id ? `${w.id} (${w.name})` : w.id;
+      return `<option value="${esc(w.id)}">${esc(label)}</option>`;
+    }).join('');
+    sel.value = state.activeWs;
+    updateWorkspaceLabels();
+  }
+
+  function activeWorkspaceObj() {
+    return state.workspaces.find((w) => w.id === state.activeWs) || null;
+  }
+
+  function updateWorkspaceLabels() {
+    const ws = state.activeWs || '—';
+    const wsObj = activeWorkspaceObj();
+    if ($('ov-ws-name')) $('ov-ws-name').textContent = ws;
+    if ($('sess-ws-label')) $('sess-ws-label').textContent = ws;
+    if ($('tok-ws-label')) $('tok-ws-label').textContent = ws;
+    const pol = (wsObj && wsObj.secret_policy) || 'strict';
+    const badge = $('nav-policy-badge');
+    if (badge) {
+      badge.textContent = pol === 'redact' ? 'Redact' : 'Strict';
+      badge.className = pol === 'redact' ? 'tag warn' : 'nav-badge-err';
+    }
+  }
+
+  async function switchWorkspace(wsId) {
+    state.activeWs = wsId;
+    localStorage.setItem('frag_admin_ws', wsId);
+    state.activeTopic = 'all';
+    state.activeNoteId = null;
+    state.noteCreating = false;
+    state.noteFindings = null;
+    state.activeSessId = null;
+    state.activeSessionDetail = null;
+    updateWorkspaceLabels();
+    await loadCurrentView();
+    toast('Switched workspace to ' + wsId);
+  }
+
+  /* ==================== NAVIGATION ==================== */
+  async function showView(name) {
+    if (!getAllowedViews().includes(name)) name = 'overview';
+    state.activeView = name;
+    Object.keys(VIEW_META).forEach((v) => {
+      const sec = $('view-' + v);
+      if (sec) sec.classList.toggle('hidden', v !== name);
+    });
+    document.querySelectorAll('#sidebar-nav .nav-item[data-view]').forEach((el) => {
+      el.classList.toggle('active', el.dataset.view === name);
+    });
+    $('page-title').textContent = VIEW_META[name][0];
+    $('page-sub').textContent = VIEW_META[name][1];
+    await loadCurrentView();
+  }
+
+  async function loadCurrentView() {
+    const v = state.activeView;
+    if (v === 'overview') await loadOverview();
+    else if (v === 'knowledge') await loadKnowledge();
+    else if (v === 'sessions') await loadSessions();
+    else if (v === 'firewall') await loadFirewallView();
+    else if (v === 'tokens' && isAdmin()) await loadTokens();
+    else if (v === 'audit' && isAdmin()) await loadAudit();
+    else if (v === 'system' && isAdmin()) await loadSystem();
+  }
+
+  /* ==================== OVERVIEW ==================== */
+  async function loadOverview() {
+    if (!state.activeWs) {
+      $('ov-topics-body').innerHTML = '<tr><td colspan="4" class="empty-state">No workspace selected.</td></tr>';
+      return;
+    }
+    updateWorkspaceLabels();
+    const wsObj = activeWorkspaceObj() || {};
+
+    const tasks = [
+      apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/topics`).catch(() => []),
+      apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/notes`).catch(() => []),
+      apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions`).catch(() => [])
+    ];
+    if (isAdmin()) {
+      tasks.push(apiFetch(`/admin/api/workspaces/${encodeURIComponent(state.activeWs)}/audit?action=secret_rejected`).catch(() => []));
+      tasks.push(apiFetch('/admin/api/system').catch(() => null));
+    }
+    const [topicsRaw, notesRaw, sessRaw, auditSecRaw, sysRaw] = await Promise.all(tasks);
+    state.topics = pickArray(topicsRaw, ['topics', 'items', 'data']);
+    state.notes = pickArray(notesRaw, ['notes', 'items', 'data']);
+    state.sessions = pickArray(sessRaw, ['sessions', 'items', 'data']);
+    if (sysRaw) state.system = sysRaw;
+
+    const noteCount = wsObj.note_count ?? state.notes.length;
+    const topicCount = wsObj.topic_count ?? state.topics.length;
+    const pendingCount = state.notes.filter((n) => n.status === 'pending_review' || n.verified === false).length;
+    $('m-notes').textContent = String(noteCount);
+    $('m-topics').textContent = `${topicCount} active topic${topicCount === 1 ? '' : 's'}${pendingCount ? ` · ${pendingCount} pending review` : ''}`;
+    $('nav-note-count').textContent = String(state.notes.length);
+
+    const sessCount = wsObj.session_count ?? state.sessions.length;
+    const rwCount = state.sessions.filter((s) => s.access_mode === 'rw').length;
+    const roCount = state.sessions.length - rwCount;
+    $('m-sessions').textContent = String(sessCount);
+    $('m-sessions-sub').textContent = `${roCount} RO · ${rwCount} RW`;
+    $('nav-sess-count').textContent = String(state.sessions.length);
+
+    const sys = state.system || state.health || {};
+    const embModel = sys.embedder_model || (sys.embedder && sys.embedder.model) || sys.model || 'FTS / Active';
+    const embPct = sys.embedded_percent !== undefined ? `${sys.embedded_percent}%` : (sys.embedder_status || sys.status || 'Ready');
+    $('m-embed').textContent = String(embPct);
+    $('m-embed-sub').textContent = String(embModel);
+
+    if (isAdmin()) {
+      const secArr = pickArray(auditSecRaw, ['entries', 'events', 'audit', 'items', 'data']);
+      const blockedCount = wsObj.blocked_secrets_30d ?? secArr.length;
+      $('m-sec-label').textContent = 'Blocked secrets';
+      $('m-sec-val').textContent = String(blockedCount);
+      $('m-sec-sub').textContent = 'Stopped at Gate 2 server filter';
+    } else {
+      $('m-sec-label').textContent = 'Access role';
+      $('m-sec-val').textContent = (state.me && state.me.role ? state.me.role.toUpperCase() : 'RO');
+      $('m-sec-sub').textContent = canEdit() ? 'Can publish & verify notes' : 'Read-only workspace access';
+    }
+
+    // Topics table
+    const tbody = $('ov-topics-body');
+    if (!state.topics.length) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty-state">No topics in this workspace yet.</td></tr>';
+    } else {
+      tbody.innerHTML = state.topics.map((t) => {
+        const slug = t.slug || t.topic || t.name || '';
+        const count = t.notes ?? t.note_count ?? t.count ?? 0;
+        const ver = t.verified !== undefined ? t.verified : (t.verified_count !== undefined ? `${t.verified_count}/${count}` : '—');
+        const upd = fmtTime(t.updated_at || t.updated || t.last_updated);
+        return `
+          <tr class="clickable" data-topic-jump="${esc(slug)}">
+            <td class="mono" style="font-size:13px">${esc(slug)}</td>
+            <td>${esc(count)}</td>
+            <td><span class="tag ok">${esc(ver)}</span></td>
+            <td style="color:var(--ink-3)">${esc(upd)}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    // Policy & boundary summary
+    const pol = wsObj.secret_policy || 'strict';
+    const autoPub = wsObj.auto_publish || 'live';
+    const extraCount = Array.isArray(wsObj.extra_patterns) ? wsObj.extra_patterns.length : 0;
+    $('ov-policy-tag').textContent = pol === 'redact' ? 'Auto-redact' : 'Strict (422)';
+    $('ov-policy-tag').className = 'tag ' + (pol === 'redact' ? 'warn' : 'ok');
+    $('ov-policy-body').innerHTML = `
+      <div class="kv-row">
+        <span style="color:var(--ink-2)">Workspace ID</span>
+        <span class="mono">${esc(state.activeWs)}</span>
+      </div>
+      <div class="kv-row">
+        <span style="color:var(--ink-2)">Private chat history</span>
+        <span class="tag">Local SQLite only</span>
+      </div>
+      <div class="kv-row">
+        <span style="color:var(--ink-2)">Secret filter policy</span>
+        <span class="tag ${pol === 'redact' ? 'warn' : 'err'}">${esc(pol)}</span>
+      </div>
+      <div class="kv-row">
+        <span style="color:var(--ink-2)">Auto-publish mode</span>
+        <span class="tag accent">${esc(autoPub)}</span>
+      </div>
+      <div class="kv-row">
+        <span style="color:var(--ink-2)">Custom workspace regexes</span>
+        <span class="mono">${esc(extraCount)}</span>
+      </div>
+      <div class="kv-row">
+        <span style="color:var(--ink-2)">Personal paths &amp; origin_session</span>
+        <span class="tag ok">Auto-stripped</span>
+      </div>
+    `;
+  }
+
+  /* ==================== KNOWLEDGE & TOPICS ==================== */
+  async function loadKnowledge() {
+    if (!state.activeWs) return;
+    const q = ($('kb-q').value || '').trim();
+    const params = new URLSearchParams();
+    if (state.activeTopic && state.activeTopic !== 'all' && state.activeTopic !== '__pending__') {
+      params.set('topic', state.activeTopic);
+    }
+    if (q) params.set('q', q);
+
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const [topicsRaw, notesRaw] = await Promise.all([
+      apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/topics`).catch(() => []),
+      apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/notes${qs}`).catch(() => [])
+    ]);
+    state.topics = pickArray(topicsRaw, ['topics', 'items', 'data']);
+    state.notes = pickArray(notesRaw, ['notes', 'items', 'data']);
+    $('nav-note-count').textContent = String(state.notes.length);
+    renderKnowledge();
+  }
+
+  function isNotePending(n) {
+    return n.status === 'pending_review' || n.verified === false;
+  }
+
+  function renderKnowledge() {
+    const topicSlugs = state.topics.map((t) => t.slug || t.topic || t.name).filter(Boolean);
+    const pendingCount = state.notes.filter(isNotePending).length;
+    const pills = [
+      `<button type="button" class="topic-pill ${state.activeTopic === 'all' ? 'active' : ''}" data-topic="all">All topics</button>`
+    ];
+    if (pendingCount > 0 || state.activeTopic === '__pending__') {
+      pills.push(`<button type="button" class="topic-pill ${state.activeTopic === '__pending__' ? 'active' : ''}" data-topic="__pending__">Pending review (${pendingCount})</button>`);
+    }
+    for (const slug of topicSlugs) {
+      pills.push(`<button type="button" class="topic-pill ${state.activeTopic === slug ? 'active' : ''}" data-topic="${esc(slug)}">${esc(slug)}</button>`);
+    }
+    $('kb-topics').innerHTML = pills.join('');
+
+    let filtered = state.notes;
+    if (state.activeTopic === '__pending__') {
+      filtered = state.notes.filter(isNotePending);
+    }
+
+    if (!state.noteCreating) {
+      if (!state.activeNoteId || !filtered.some((n) => n.id === state.activeNoteId)) {
+        state.activeNoteId = filtered[0] ? filtered[0].id : null;
+      }
+    }
+
+    const rowsEl = $('kb-rows');
+    if (!filtered.length) {
+      rowsEl.innerHTML = '<div class="empty-state">No notes match this filter.</div>';
+    } else {
+      rowsEl.innerHTML = filtered.map((n) => {
+        const topic = n.topic || (Array.isArray(n.topics) ? n.topics[0] : '') || 'general';
+        const kind = n.kind || 'note';
+        const author = n.author || n.created_by || 'unknown';
+        const pending = isNotePending(n);
+        const active = !state.noteCreating && n.id === state.activeNoteId;
+        return `
+          <div class="note-row ${active ? 'active' : ''}" data-note-id="${esc(n.id)}">
+            <div class="note-row-title">${esc(n.title || '(untitled)')}</div>
+            <div class="note-row-meta">
+              <span class="tag">${esc(kind)}</span>
+              <span class="mono">${esc(topic)}</span>
+              <span>@${esc(author)}</span>
+              ${pending ? '<span class="tag warn">pending_review</span>' : '<span style="color:var(--ok)">Verified</span>'}
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    renderNoteDetail(filtered);
+  }
+
+  function renderFindingsBannerHtml(findings) {
+    if (!findings || !findings.length) return '';
+    return `
+      <div class="secret-banner" id="note-secret-banner">
+        <div class="secret-banner-head">
+          <span>Blocked (HTTP 422 secret_detected) — ${findings.length} finding(s) detected by Gate 2 Secret Filter</span>
+          <button type="button" class="btn danger sm" id="btn-retry-redact">Retry with --redact</button>
+        </div>
+        <div>
+          ${findings.map((f) => `
+            <div class="finding-item" style="margin-bottom:4px">
+              <div class="finding-top">
+                <span class="tag err mono">${esc(f.rule || 'secret')}</span>
+                <span class="mono" style="color:var(--ink-3)">${esc(f.category || '')}${f.line ? ' · line ' + esc(f.line) : ''}</span>
+              </div>
+              <div class="mono" style="color:var(--ink-2)">match: ${esc(f.masked || '[REDACTED]')}</div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderNoteDetail(filtered) {
+    const det = $('kb-detail');
+    const editable = canEdit();
+
+    if (state.noteCreating) {
+      const d = state.noteDraft || { title: '', topic: state.activeTopic !== 'all' && state.activeTopic !== '__pending__' ? state.activeTopic : '', kind: 'decision', body: '' };
+      det.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px">
+          <h2 style="margin:0; font-size:17px">New team note</h2>
+          <button type="button" class="btn sm" id="btn-cancel-new-note">Cancel</button>
+        </div>
+        ${renderFindingsBannerHtml(state.noteFindings)}
+        <div style="display:grid; grid-template-columns: 1fr 160px 140px; gap:10px">
+          <div class="field" style="margin:0"><label>Title</label><input type="text" id="note-ed-title" value="${esc(d.title)}" placeholder="Short descriptive title"></div>
+          <div class="field" style="margin:0"><label>Topic</label><input type="text" id="note-ed-topic" class="mono" value="${esc(d.topic)}" placeholder="e.g. macos-ci"></div>
+          <div class="field" style="margin:0"><label>Kind</label>
+            <select id="note-ed-kind">
+              ${['rule', 'decision', 'gotcha', 'procedure', 'reference', 'note'].map((k) => `<option value="${k}" ${d.kind === k ? 'selected' : ''}>${k}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="field" style="margin:0">
+          <label>Body (Markdown)</label>
+          <textarea id="note-ed-body" placeholder="Distilled team knowledge (scanned by Secret Filter)...">${esc(d.body)}</textarea>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center">
+          <span style="font-size:12px; color:var(--ink-3)">Runs Gate 2 Secret Filter and indexes centrally.</span>
+          <button type="button" class="btn primary" id="btn-create-note-submit">Publish note</button>
+        </div>
+      `;
+      bindNoteEditorEvents(null);
+      return;
+    }
+
+    const note = filtered.find((n) => n.id === state.activeNoteId);
+    if (!note) {
+      det.innerHTML = `<div class="empty-state">${editable ? 'Select a note or click <strong>+ New</strong> to publish distilled team knowledge.' : 'Select a note to read.'}</div>`;
+      return;
+    }
+
+    const topic = note.topic || (Array.isArray(note.topics) ? note.topics[0] : '') || 'general';
+    const kind = note.kind || 'note';
+    const author = note.author || note.created_by || 'unknown';
+    const updated = fmtTime(note.updated_at || note.updated || note.created_at);
+    const bodyText = note.body !== undefined ? note.body : (note.content || '');
+    const pending = isNotePending(note);
+
+    if (!editable) {
+      det.innerHTML = `
+        <div>
+          <h2 style="margin:0 0 8px; font-size:17px">${esc(note.title || '(untitled)')}</h2>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:12.5px; color:var(--ink-3)">
+            <span class="tag accent">${esc(kind)}</span>
+            <span class="tag mono">${esc(topic)}</span>
+            ${pending ? '<span class="tag warn">pending_review</span>' : '<span class="tag ok">Verified</span>'}
+            <span>Author: @${esc(author)}</span>
+            <span>Updated ${esc(updated)}</span>
+            <span class="mono">${esc(note.id)}</span>
+          </div>
+        </div>
+        <div class="note-body-ro">${esc(bodyText)}</div>
+      `;
+      return;
+    }
+
+    const draft = (state.noteDraft && state.noteDraft.id === note.id)
+      ? state.noteDraft
+      : { id: note.id, title: note.title || '', topic, kind, body: bodyText };
+
+    det.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap">
+        <div>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:12.5px; color:var(--ink-3)">
+            <span class="tag accent">${esc(kind)}</span>
+            <span class="tag mono">${esc(topic)}</span>
+            ${pending ? '<span class="tag warn">pending_review</span>' : '<span class="tag ok">Verified</span>'}
+            <span>Author: @${esc(author)}</span>
+            <span>Updated ${esc(updated)}</span>
+            <span class="mono">${esc(note.id)}</span>
+          </div>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap">
+          ${pending ? `<button type="button" class="btn ok sm" id="btn-verify-note">Verify &amp; Approve</button>` : ''}
+          <button type="button" class="btn danger sm" id="btn-archive-note">Archive</button>
+          <button type="button" class="btn primary sm" id="btn-save-note">Save note</button>
+        </div>
+      </div>
+      ${renderFindingsBannerHtml(state.noteFindings)}
+      <div style="display:grid; grid-template-columns: 1fr 150px 130px; gap:10px">
+        <div class="field" style="margin:0"><label>Title</label><input type="text" id="note-ed-title" value="${esc(draft.title)}"></div>
+        <div class="field" style="margin:0"><label>Topic</label><input type="text" id="note-ed-topic" class="mono" value="${esc(draft.topic)}"></div>
+        <div class="field" style="margin:0"><label>Kind</label>
+          <select id="note-ed-kind">
+            ${['rule', 'decision', 'gotcha', 'procedure', 'reference', 'note'].map((k) => `<option value="${k}" ${draft.kind === k ? 'selected' : ''}>${k}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <textarea id="note-ed-body">${esc(draft.body)}</textarea>
+      <div style="font-size:12px; color:var(--ink-3)">Saving runs the server Secret Filter before committing and recomputes vector embeddings.</div>
+    `;
+    bindNoteEditorEvents(note.id);
+  }
+
+  function readNoteForm(noteId) {
+    return {
+      id: noteId || null,
+      title: ($('note-ed-title') ? $('note-ed-title').value : '').trim(),
+      topic: ($('note-ed-topic') ? $('note-ed-topic').value : '').trim(),
+      kind: $('note-ed-kind') ? $('note-ed-kind').value : 'note',
+      body: $('note-ed-body') ? $('note-ed-body').value : ''
+    };
+  }
+
+  function bindNoteEditorEvents(noteId) {
+    if ($('btn-cancel-new-note')) {
+      $('btn-cancel-new-note').addEventListener('click', () => {
+        state.noteCreating = false;
+        state.noteDraft = null;
+        state.noteFindings = null;
+        renderKnowledge();
+      });
+    }
+    if ($('btn-create-note-submit')) {
+      $('btn-create-note-submit').addEventListener('click', () => submitNote(null, false));
+    }
+    if ($('btn-save-note')) {
+      $('btn-save-note').addEventListener('click', () => submitNote(noteId, false));
+    }
+    if ($('btn-retry-redact')) {
+      $('btn-retry-redact').addEventListener('click', () => submitNote(noteId, true));
+    }
+    if ($('btn-verify-note')) {
+      $('btn-verify-note').addEventListener('click', () => verifyNote(noteId));
+    }
+    if ($('btn-archive-note')) {
+      $('btn-archive-note').addEventListener('click', () => archiveNote(noteId));
+    }
+  }
+
+  async function submitNote(noteId, redact) {
+    const form = readNoteForm(noteId);
+    if (!form.title || !form.body.trim()) {
+      toast('Title and body are required');
+      return;
+    }
+    state.noteDraft = form;
+    const payload = {
+      title: form.title,
+      topic: form.topic || 'general',
+      kind: form.kind || 'note',
+      body: form.body
+    };
+    if (redact) payload.redact = true;
+
+    try {
+      let saved;
+      if (noteId) {
+        saved = await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/notes/${encodeURIComponent(noteId)}`, {
+          method: 'PUT',
+          body: payload
+        });
+      } else {
+        saved = await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/notes`, {
+          method: 'POST',
+          body: payload
+        });
+      }
+      state.noteCreating = false;
+      state.noteDraft = null;
+      state.noteFindings = null;
+      if (saved && saved.id) state.activeNoteId = saved.id;
+      toast(redact ? 'Saved with --redact' : 'Note saved');
+      await loadKnowledge();
+    } catch (err) {
+      if (err.status === 422) {
+        const d = err.data || {};
+        const findings = d.findings || (d.scan_report && d.scan_report.findings) || (d.report && d.report.findings) || [];
+        state.noteFindings = findings.length ? findings : [{ rule: d.error || 'secret_detected', line: 0, masked: d.message || 'Secret detected', category: 'secret' }];
+        renderNoteDetail(state.notes);
+        toast('Blocked (HTTP 422 secret_detected)');
+      } else {
+        toast('Failed to save note: ' + err.message);
+      }
+    }
+  }
+
+  async function verifyNote(noteId) {
+    try {
+      await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/notes/${encodeURIComponent(noteId)}/verify`, {
+        method: 'POST',
+        body: {}
+      });
+      toast('Note verified');
+      await loadKnowledge();
+    } catch (err) {
+      toast('Verify failed: ' + err.message);
+    }
+  }
+
+  async function archiveNote(noteId) {
+    if (!confirm('Archive this note? It will be hidden from active team search.')) return;
+    try {
+      await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/notes/${encodeURIComponent(noteId)}`, {
+        method: 'DELETE'
+      });
+      state.activeNoteId = null;
+      state.noteDraft = null;
+      state.noteFindings = null;
+      toast('Note archived');
+      await loadKnowledge();
+    } catch (err) {
+      toast('Archive failed: ' + err.message);
+    }
+  }
+
+  /* ==================== SHARED SESSIONS ==================== */
+  async function loadSessions() {
+    if (!state.activeWs) return;
+    try {
+      const res = await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions`);
+      state.sessions = pickArray(res, ['sessions', 'items', 'data']);
+    } catch (err) {
+      state.sessions = [];
+      toast('Failed to load sessions: ' + err.message);
+    }
+    $('nav-sess-count').textContent = String(state.sessions.length);
+
+    if (!state.activeSessId || !state.sessions.some((s) => s.id === state.activeSessId)) {
+      state.activeSessId = state.sessions[0] ? state.sessions[0].id : null;
+    }
+    renderSessionList();
+    if (state.activeSessId) {
+      await loadSessionDetail(state.activeSessId);
+    } else {
+      state.activeSessionDetail = null;
+      renderSessionDetail();
+    }
+  }
+
+  function isSessionLocked(s) {
+    if (!s || !s.locked_by) return false;
+    if (!s.lock_expires_at) return true;
+    const exp = parseTimestamp(s.lock_expires_at);
+    return !exp || exp.getTime() > Date.now();
+  }
+
+  function sessionLockBadgeHtml(s) {
+    const mode = (s.access_mode || 'ro').toLowerCase();
+    if (mode !== 'rw') return '';
+    if (isSessionLocked(s)) {
+      const until = s.lock_expires_at ? ` until ${fmtHHMM(s.lock_expires_at)}` : '';
+      return `<span class="tag warn">Locked by @${esc(s.locked_by)}${esc(until)}</span>`;
+    }
+    return '<span class="tag ok">Unlocked</span>';
+  }
+
+  function renderSessionList() {
+    const el = $('sess-rows');
+    if (!state.sessions.length) {
+      el.innerHTML = '<div class="empty-state">No sessions shared in this workspace yet.</div>';
+      return;
+    }
+    el.innerHTML = state.sessions.map((s) => {
+      const mode = (s.access_mode || 'ro').toUpperCase();
+      const modeCls = mode === 'RW' ? 'accent' : 'ok';
+      const topic = s.topic || (Array.isArray(s.topics) ? s.topics[0] : '') || '';
+      const by = s.shared_by || s.owner || 'unknown';
+      const upd = fmtTime(s.updated_at || s.shared_at);
+      return `
+        <div class="note-row ${s.id === state.activeSessId ? 'active' : ''}" data-sess-id="${esc(s.id)}">
+          <div class="note-row-title">${esc(s.title || s.id)}</div>
+          <div class="note-row-meta">
+            <span class="tag ${modeCls}">${esc(mode)}</span>
+            ${sessionLockBadgeHtml(s)}
+            ${topic ? `<span class="mono">${esc(topic)}</span>` : ''}
+            <span>@${esc(by)}</span>
+            <span>${esc(upd)}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  async function loadSessionDetail(id) {
+    state.activeSessId = id;
+    state.sessionEditing = false;
+    renderSessionList();
+    const det = $('sess-detail');
+    det.innerHTML = '<div style="color:var(--ink-3)">Loading session turns...</div>';
+    try {
+      const detail = await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions/${encodeURIComponent(id)}`);
+      state.activeSessionDetail = detail;
+    } catch (err) {
+      state.activeSessionDetail = state.sessions.find((s) => s.id === id) || null;
+      toast('Could not load full session: ' + err.message);
+    }
+    renderSessionDetail();
+  }
+
+  function parseSessionTurns(sess) {
+    if (Array.isArray(sess.turns)) return sess.turns;
+    if (typeof sess.turns_json === 'string' && sess.turns_json.trim()) {
+      try {
+        const parsed = JSON.parse(sess.turns_json);
+        if (Array.isArray(parsed)) return parsed;
+      } catch (_) {}
+    }
+    return [];
+  }
+
+  function renderSessionDetail() {
+    const det = $('sess-detail');
+    const sess = state.activeSessionDetail;
+    if (!sess) {
+      det.innerHTML = '<div class="empty-state">Select a shared session to inspect its turns.</div>';
+      return;
+    }
+    const mode = (sess.access_mode || 'ro').toLowerCase();
+    const locked = isSessionLocked(sess);
+    const lockedByMe = locked && sess.locked_by === currentUser();
+    const turns = parseSessionTurns(sess);
+    const turnsCount = sess.turns_count ?? turns.length;
+    const topic = sess.topic || (Array.isArray(sess.topics) ? sess.topics.join(', ') : '') || 'general';
+    const by = sess.shared_by || sess.owner || 'unknown';
+    const upd = fmtTime(sess.updated_at || sess.shared_at);
+
+    const canLock = canEdit() && mode === 'rw' && !locked;
+    const canRelease = canEdit() && mode === 'rw' && lockedByMe;
+    const canForceUnlock = isAdmin() && locked;
+    const canEditSess = canEdit() && mode === 'rw' && (!locked || lockedByMe);
+
+    det.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap">
+        <div>
+          <h2 style="margin:0 0 6px; font-size:17px">${esc(sess.title || sess.id)}</h2>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:12.5px; color:var(--ink-3)">
+            <span class="tag ${mode === 'rw' ? 'accent' : 'ok'}">${esc(mode.toUpperCase())}</span>
+            ${sessionLockBadgeHtml(sess)}
+            <span class="tag mono">${esc(topic)}</span>
+            <span>Shared by @${esc(by)} (${esc(upd)})</span>
+            <span>${esc(turnsCount)} turn${turnsCount === 1 ? '' : 's'}${sess.tools_included ? '' : ' · raw tools stripped'}</span>
+            <span class="mono">${esc(sess.id)}</span>
+          </div>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap">
+          ${canLock ? `<button type="button" class="btn sm" id="btn-sess-lock">Acquire lock</button>` : ''}
+          ${canRelease ? `<button type="button" class="btn sm" id="btn-sess-unlock">Release lock</button>` : ''}
+          ${canForceUnlock ? `<button type="button" class="btn danger sm" id="btn-sess-force-unlock">Force unlock</button>` : ''}
+          ${canEditSess ? `<button type="button" class="btn primary sm" id="btn-sess-edit-toggle">${state.sessionEditing ? 'Cancel edit' : 'Edit summary'}</button>` : ''}
+        </div>
+      </div>
+
+      ${state.sessionEditing ? `
+        <div class="note-card-mini" style="display:flex; flex-direction:column; gap:10px">
+          <div class="field" style="margin:0"><label>Title</label><input type="text" id="sess-ed-title" value="${esc(sess.title || '')}"></div>
+          <div class="field" style="margin:0"><label>Summary</label><textarea id="sess-ed-summary" style="min-height:90px">${esc(sess.summary || '')}</textarea></div>
+          <div style="display:flex; justify-content:flex-end"><button type="button" class="btn primary sm" id="btn-sess-save">Save session</button></div>
+        </div>
+      ` : (sess.summary ? `
+        <div class="note-card-mini">
+          <strong>Summary</strong>
+          <div style="color:var(--ink-2); white-space:pre-wrap">${esc(sess.summary)}</div>
+        </div>
+      ` : '')}
+
+      <div style="display:flex; flex-direction:column; gap:8px">
+        ${turns.length ? turns.map((t, idx) => {
+          const who = t.who || t.role || t.speaker || `Turn ${idx + 1}`;
+          const text = t.text !== undefined ? t.text : (t.content || '');
+          return `<div class="chat-bubble"><div class="chat-who">${esc(who)}</div>${esc(text)}</div>`;
+        }).join('') : '<div class="empty-state">No turns in this session snapshot.</div>'}
+      </div>
+    `;
+
+    if ($('btn-sess-lock')) $('btn-sess-lock').addEventListener('click', () => lockSession(sess.id));
+    if ($('btn-sess-unlock')) $('btn-sess-unlock').addEventListener('click', () => unlockSession(sess.id, false));
+    if ($('btn-sess-force-unlock')) $('btn-sess-force-unlock').addEventListener('click', () => unlockSession(sess.id, true));
+    if ($('btn-sess-edit-toggle')) {
+      $('btn-sess-edit-toggle').addEventListener('click', () => {
+        state.sessionEditing = !state.sessionEditing;
+        renderSessionDetail();
+      });
+    }
+    if ($('btn-sess-save')) $('btn-sess-save').addEventListener('click', () => saveSessionEdit(sess.id));
+  }
+
+  async function lockSession(id) {
+    try {
+      await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions/${encodeURIComponent(id)}/lock`, {
+        method: 'POST',
+        body: {}
+      });
+      toast('Lock acquired');
+      await loadSessions();
+    } catch (err) {
+      toast('Lock failed: ' + err.message);
+    }
+  }
+
+  async function unlockSession(id, force) {
+    try {
+      await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions/${encodeURIComponent(id)}/unlock`, {
+        method: 'POST',
+        body: { force: Boolean(force) }
+      });
+      toast(force ? 'Session force-unlocked' : 'Lock released');
+      await loadSessions();
+    } catch (err) {
+      toast('Unlock failed: ' + err.message);
+    }
+  }
+
+  async function saveSessionEdit(id) {
+    try {
+      await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/sessions/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        body: {
+          title: $('sess-ed-title').value.trim(),
+          summary: $('sess-ed-summary').value
+        }
+      });
+      state.sessionEditing = false;
+      toast('Session updated');
+      await loadSessions();
+    } catch (err) {
+      toast('Update failed: ' + err.message);
+    }
+  }
+
+  /* ==================== SECRET FILTER ==================== */
+  const FW_SAMPLES = {
+    secret: 'topic: deploy\nAPI_KEY=ghp_ExampleSecretToken9xK2mP7qR4vW8zL\nFallback: sk-ant-api03-examplekey1234567890abcd',
+    path: 'origin_session: 55911d822ad0\ntopic: macos-ci\nVerified offline build at /home/alice/Projects/frag:\ncp -ac falls back to cp -a across volumes.',
+    pg: 'topic: database\nPrimary DSN:\npostgres://frag_admin:ExamplePass99@pg.internal:5432/frag?sslmode=require',
+    clean: 'topic: memory-engine\nKeep EMBED_BATCH_SIZE=4 and EMBED_MAX_CHARS=4000 for bge-m3 on CPU so requests stay under 2s.'
+  };
+
+  async function loadFirewallView() {
+    if (!state.activeWs) return;
+    const wsObj = activeWorkspaceObj() || {};
+    if (isAdmin()) {
+      $('fw-policy-sel').value = wsObj.secret_policy || 'strict';
+      $('fw-autopub-sel').value = wsObj.auto_publish || 'live';
+      renderCustomRules();
+    }
+    if (!$('fw-input').value.trim()) {
+      $('fw-input').value = FW_SAMPLES.clean;
+    }
+    await runFirewallTest();
+  }
+
+  function scheduleFirewallTest() {
+    clearTimeout(state.fwTimer);
+    state.fwTimer = setTimeout(runFirewallTest, 250);
+  }
+
+  async function runFirewallTest() {
+    if (!state.activeWs) return;
+    const text = $('fw-input').value;
+    const redact = $('fw-redact-flag').checked;
+    const vEl = $('fw-verdict');
+    const fEl = $('fw-findings');
+    const sEl = $('fw-sanitized-wrap');
+
+    try {
+      const report = await apiFetch(`/admin/api/workspaces/${encodeURIComponent(state.activeWs)}/firewall/test`, {
+        method: 'POST',
+        body: { text, redact, policy: redact ? 'redact' : 'strict' }
+      });
+      const allowed = Boolean(report.allowed);
+      const findings = Array.isArray(report.findings) ? report.findings : [];
+      const stripped = Array.isArray(report.stripped) ? report.stripped : [];
+      const sanitized = report.sanitized !== undefined ? report.sanitized : '';
+
+      if (!allowed) {
+        vEl.innerHTML = `<div class="verdict-banner reject"><span>Rejected — HTTP 422 secret_detected</span><span>${findings.length} finding(s)</span></div>`;
+      } else if (findings.length > 0) {
+        vEl.innerHTML = `<div class="verdict-banner pass"><span>Allowed (redacted) — HTTP 200 OK</span><span>${findings.length} redacted · ${stripped.length} stripped</span></div>`;
+      } else {
+        vEl.innerHTML = `<div class="verdict-banner pass"><span>Allowed — Clean for storage</span><span>${stripped.length} auto-stripped</span></div>`;
+      }
+
+      const items = [
+        ...findings.map((f) => `
+          <div class="finding-item">
+            <div class="finding-top">
+              <span class="tag err mono">${esc(f.rule)}</span>
+              <span class="mono" style="color:var(--ink-3)">${esc(f.category || 'secret')} · line ${esc(f.line)}</span>
+            </div>
+            <div class="mono" style="color:var(--ink-2)">masked: ${esc(f.masked)}</div>
+          </div>
+        `),
+        ...stripped.map((s) => `
+          <div class="finding-item">
+            <div class="finding-top">
+              <span class="tag accent mono">${esc(s.rule)}</span>
+              <span class="mono" style="color:var(--ink-3)">${esc(s.category || 'local_leak')} · line ${esc(s.line)}</span>
+            </div>
+            <div style="color:var(--ink-2)">Auto-stripped: <span class="mono">${esc(s.masked || '')}</span></div>
+          </div>
+        `)
+      ];
+      fEl.innerHTML = items.length ? items.join('') : '<div style="font-size:13px; color:var(--ink-3); margin-bottom:10px">No secrets or local leak patterns detected.</div>';
+
+      if (allowed) {
+        sEl.innerHTML = `<div style="font-size:12px; color:var(--ink-3); margin-top:8px">Sanitized output:</div><pre class="sanitized-pre">${esc(sanitized)}</pre>`;
+      } else {
+        sEl.innerHTML = `<div style="font-size:12px; color:var(--err); margin-top:8px">Write blocked (allowed = false). Remove secrets or tick Simulate --redact to preview redacted output.</div>`;
+      }
+    } catch (err) {
+      vEl.innerHTML = `<div class="verdict-banner reject"><span>Tester error</span><span>${esc(err.message)}</span></div>`;
+      fEl.innerHTML = '';
+      sEl.innerHTML = '';
+    }
+  }
+
+  function renderCustomRules() {
+    const wsObj = activeWorkspaceObj() || {};
+    const rules = Array.isArray(wsObj.extra_patterns) ? wsObj.extra_patterns : [];
+    const listEl = $('custom-rules-list');
+    if (!rules.length) {
+      listEl.innerHTML = '<div style="font-size:12.5px; color:var(--ink-3)">No custom workspace regexes configured.</div>';
+      return;
+    }
+    listEl.innerHTML = rules.map((r, idx) => {
+      const name = typeof r === 'string' ? `rule_${idx + 1}` : (r.name || `rule_${idx + 1}`);
+      const pat = typeof r === 'string' ? r : (r.pattern || '');
+      return `
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:7px 10px; border:1px solid var(--rule); border-radius:4px; background:var(--surface-2)">
+          <div style="min-width:0; overflow:hidden; text-overflow:ellipsis">
+            <strong style="font-size:12.5px">${esc(name)}</strong>
+            <span class="mono" style="font-size:12px; color:var(--ink-3); margin-left:8px">${esc(pat)}</span>
+          </div>
+          <button type="button" class="btn ghost sm" data-remove-rule="${idx}">Remove</button>
+        </div>
+      `;
+    }).join('');
+  }
+
+  async function saveWorkspacePolicy(overridePatterns) {
+    if (!isAdmin() || !state.activeWs) return;
+    const wsObj = activeWorkspaceObj() || {};
+    const secret_policy = $('fw-policy-sel').value;
+    const auto_publish = $('fw-autopub-sel').value;
+    const extra_patterns = overridePatterns !== undefined
+      ? overridePatterns
+      : (Array.isArray(wsObj.extra_patterns) ? wsObj.extra_patterns : []);
+
+    try {
+      const updated = await apiFetch(`/admin/api/workspaces/${encodeURIComponent(state.activeWs)}`, {
+        method: 'PATCH',
+        body: { secret_policy, auto_publish, extra_patterns }
+      });
+      if (updated && typeof updated === 'object') {
+        Object.assign(wsObj, updated);
+      } else {
+        wsObj.secret_policy = secret_policy;
+        wsObj.auto_publish = auto_publish;
+        wsObj.extra_patterns = extra_patterns;
+      }
+      updateWorkspaceLabels();
+      renderCustomRules();
+      await runFirewallTest();
+      toast('Workspace policy saved');
+    } catch (err) {
+      toast('Failed to save policy: ' + err.message);
+    }
+  }
+
+  async function addCustomRule() {
+    const name = $('custom-rx-name').value.trim();
+    const pattern = $('custom-rx-pat').value.trim();
+    if (!name || !pattern) {
+      toast('Rule name and regex pattern are required');
+      return;
+    }
+    try { new RegExp(pattern); } catch (err) {
+      toast('Invalid regex: ' + err.message);
+      return;
+    }
+    const wsObj = activeWorkspaceObj() || {};
+    const existing = Array.isArray(wsObj.extra_patterns) ? wsObj.extra_patterns.slice() : [];
+    existing.push({ name, pattern });
+    $('custom-rx-name').value = '';
+    $('custom-rx-pat').value = '';
+    await saveWorkspacePolicy(existing);
+  }
+
+  async function removeCustomRule(idx) {
+    const wsObj = activeWorkspaceObj() || {};
+    const existing = Array.isArray(wsObj.extra_patterns) ? wsObj.extra_patterns.slice() : [];
+    existing.splice(idx, 1);
+    await saveWorkspacePolicy(existing);
+  }
+
+  /* ==================== ACCESS & TOKENS ==================== */
+  async function loadTokens() {
+    if (!isAdmin() || !state.activeWs) return;
+    updateWorkspaceLabels();
+    try {
+      const res = await apiFetch(`/admin/api/workspaces/${encodeURIComponent(state.activeWs)}/tokens`);
+      state.tokens = pickArray(res, ['tokens', 'items', 'data']);
+    } catch (err) {
+      state.tokens = [];
+      toast('Failed to load tokens: ' + err.message);
+    }
+    $('nav-tok-count').textContent = String(state.tokens.length);
+    renderTokens();
+  }
+
+  function renderTokens() {
+    const tbody = $('tokens-body');
+    if (!state.tokens.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty-state">No tokens issued for this workspace yet.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = state.tokens.map((t) => {
+      const name = t.username || t.user || t.name || t.label || 'unnamed';
+      const role = t.role || 'ro';
+      const prefix = t.prefix || t.token_prefix || 'frag_ws_…';
+      const exp = t.expires_at ? fmtTime(t.expires_at) : (t.expires || 'No expiry');
+      const used = t.last_used_at ? fmtTime(t.last_used_at) : (t.used || 'Never');
+      const cls = role === 'admin' ? 'accent' : role === 'rw' ? 'ok' : '';
+      return `
+        <tr>
+          <td><strong>@${esc(name)}</strong></td>
+          <td><span class="tag ${cls}">${esc(role)}</span></td>
+          <td class="mono" style="font-size:12.5px; color:var(--ink-2)">${esc(prefix)}</td>
+          <td style="color:var(--ink-2)">${esc(exp)}</td>
+          <td style="color:var(--ink-3)">${esc(used)}</td>
+          <td style="text-align:right"><button type="button" class="btn danger sm" data-revoke-token="${esc(t.id)}">Revoke</button></td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  async function createToken(e) {
+    e.preventDefault();
+    const label = $('tok-user').value.trim();
+    const role = $('tok-role').value;
+    const expVal = $('tok-exp').value;
+    if (!label) return;
+
+    const btn = $('tok-create-btn');
+    btn.disabled = true;
+    try {
+      const body = {
+        label,
+        username: label,
+        role,
+        expires_days: expVal === 'never' ? null : Number(expVal)
+      };
+      const res = await apiFetch(`/admin/api/workspaces/${encodeURIComponent(state.activeWs)}/tokens`, {
+        method: 'POST',
+        body
+      });
+      const cmd = res.join_command || (res.token ? `frag workspace join ${window.location.origin} --workspace ${state.activeWs} --token ${res.token}` : '');
+      if (cmd) {
+        $('tok-cmd').textContent = cmd;
+        $('tok-created').classList.remove('hidden');
+      }
+      $('tok-user').value = '';
+      toast(`Created ${role} token for @${label}`);
+      await loadTokens();
+    } catch (err) {
+      toast('Failed to create token: ' + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function revokeToken(id) {
+    if (!confirm('Revoke this token immediately?')) return;
+    try {
+      await apiFetch(`/admin/api/workspaces/${encodeURIComponent(state.activeWs)}/tokens/${encodeURIComponent(id)}`, {
+        method: 'DELETE'
+      });
+      toast('Token revoked');
+      await loadTokens();
+    } catch (err) {
+      toast('Revoke failed: ' + err.message);
+    }
+  }
+
+  /* ==================== AUDIT LOG ==================== */
+  async function loadAudit() {
+    if (!isAdmin() || !state.activeWs) return;
+    const q = state.auditFilter ? `?action=${encodeURIComponent(state.auditFilter)}` : '';
+    try {
+      const res = await apiFetch(`/admin/api/workspaces/${encodeURIComponent(state.activeWs)}/audit${q}`);
+      state.audit = pickArray(res, ['entries', 'events', 'audit', 'items', 'data']);
+    } catch (err) {
+      state.audit = [];
+      toast('Failed to load audit log: ' + err.message);
+    }
+    renderAudit();
+  }
+
+  function renderAudit() {
+    document.querySelectorAll('#audit-filter-btns [data-audit]').forEach((btn) => {
+      btn.classList.toggle('primary', btn.dataset.audit === state.auditFilter);
+    });
+    const tbody = $('audit-body');
+    if (!state.audit.length) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty-state">No audit events recorded for this filter.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = state.audit.map((r) => {
+      const time = fmtTime(r.created_at || r.timestamp || r.time);
+      const actor = r.actor || r.username || r.user || 'system';
+      const action = r.action || r.event || 'event';
+      const detail = r.detail || r.metadata || r.message || '';
+      const cls = action.includes('reject') || action.includes('secret') ? 'err'
+        : action.includes('write') || action.includes('verify') ? 'ok' : 'accent';
+      return `
+        <tr>
+          <td class="mono" style="color:var(--ink-3); font-size:12.5px; white-space:nowrap">${esc(time)}</td>
+          <td>@${esc(actor)}</td>
+          <td><span class="tag ${cls}">${esc(action)}</span></td>
+          <td style="color:var(--ink-2)">${esc(typeof detail === 'object' ? JSON.stringify(detail) : detail)}</td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  /* ==================== SYSTEM (DATABASE & EMBEDDER) ==================== */
+  async function loadSystem() {
+    if (!isAdmin()) return;
+    try {
+      const sys = await apiFetch('/admin/api/system');
+      state.system = sys;
+      renderSystem(sys);
+    } catch (err) {
+      $('sys-db-tag').textContent = 'Error';
+      $('sys-db-tag').className = 'tag err';
+      $('sys-db-body').innerHTML = `<div class="alert err">${esc(err.message)}</div>`;
+    }
+  }
+
+  function renderSystem(sys) {
+    const dbOk = sys.database_ok !== false && sys.db_connected !== false;
+    $('sys-db-tag').textContent = dbOk ? 'Connected' : 'Degraded';
+    $('sys-db-tag').className = 'tag ' + (dbOk ? 'ok' : 'err');
+
+    const dbRows = [
+      ['Backend', sys.database || sys.db_backend || 'Configured'],
+      ['Endpoint / DSN', sys.db_endpoint || sys.database_url || 'Server managed'],
+      ['Extensions', Array.isArray(sys.extensions) ? sys.extensions.join(', ') : (sys.extensions || '—')],
+      ['Total notes', sys.total_notes ?? sys.notes_total ?? '—'],
+      ['Embedded notes', sys.embedded_notes ?? sys.vectors_total ?? '—'],
+      ['Pending embeddings', sys.pending_embeddings ?? '0']
+    ];
+    $('sys-db-body').innerHTML = dbRows.map(([k, v]) => `
+      <div class="kv-row">
+        <span style="color:var(--ink-2)">${esc(k)}</span>
+        <span class="mono" style="font-size:12.5px">${esc(v)}</span>
+      </div>
+    `).join('');
+
+    const embEnabled = sys.embedder_enabled !== false && (sys.embedder_url || sys.embedder_model || sys.embedder);
+    const embHealthy = sys.embedder_healthy !== false && embEnabled;
+    $('sys-emb-tag').textContent = !embEnabled ? 'Disabled (FTS only)' : (embHealthy ? 'Healthy' : 'Unreachable');
+    $('sys-emb-tag').className = 'tag ' + (!embEnabled ? 'warn' : (embHealthy ? 'ok' : 'err'));
+
+    const embRows = [
+      ['Provider URL', sys.embedder_url || (sys.embedder && sys.embedder.url) || 'Disabled'],
+      ['Model', sys.embedder_model || (sys.embedder && sys.embedder.model) || '—'],
+      ['Dimensions', sys.embedder_dims || sys.dimensions || '—'],
+      ['Status', sys.embedder_status || (embHealthy ? 'Ready' : 'Offline')]
+    ];
+    $('sys-emb-body').innerHTML = embRows.map(([k, v]) => `
+      <div class="kv-row">
+        <span style="color:var(--ink-2)">${esc(k)}</span>
+        <span class="mono" style="font-size:12.5px">${esc(v)}</span>
+      </div>
+    `).join('');
+  }
+
+  async function reindexVectors() {
+    const btn = $('sys-reindex-btn');
+    btn.disabled = true;
+    try {
+      const res = await apiFetch('/admin/api/system/reindex', { method: 'POST', body: {} });
+      toast((res && res.message) || 'Reindex completed');
+      await loadSystem();
+    } catch (err) {
+      toast('Reindex failed: ' + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  /* ==================== NEW WORKSPACE MODAL ==================== */
+  function openNewWsModal() {
+    $('new-ws-err').classList.add('hidden');
+    $('new-ws-id').value = '';
+    $('new-ws-name').value = '';
+    $('new-ws-policy').value = 'strict';
+    $('new-ws-autopub').value = 'live';
+    $('new-ws-patterns').value = '';
+    $('modal-new-ws').classList.remove('hidden');
+  }
+
+  function closeNewWsModal() {
+    $('modal-new-ws').classList.add('hidden');
+  }
+
+  function parseExtraPatternsInput(raw) {
+    return raw.split('\n').map((l) => l.trim()).filter(Boolean).map((line, i) => {
+      const idx = line.indexOf(':');
+      if (idx > 0) {
+        return { name: line.slice(0, idx).trim(), pattern: line.slice(idx + 1).trim() };
+      }
+      return { name: `custom_${i + 1}`, pattern: line };
+    }).filter((r) => r.pattern);
+  }
+
+  async function submitNewWorkspace(e) {
+    e.preventDefault();
+    const errEl = $('new-ws-err');
+    errEl.classList.add('hidden');
+    const id = $('new-ws-id').value.trim();
+    const name = $('new-ws-name').value.trim() || id;
+    const secret_policy = $('new-ws-policy').value;
+    const auto_publish = $('new-ws-autopub').value;
+    const extra_patterns = parseExtraPatternsInput($('new-ws-patterns').value);
+
+    const btn = $('modal-ws-submit');
+    btn.disabled = true;
+    try {
+      await apiFetch('/admin/api/workspaces', {
+        method: 'POST',
+        body: { id, name, secret_policy, auto_publish, extra_patterns }
+      });
+      closeNewWsModal();
+      await loadWorkspaces();
+      await switchWorkspace(id);
+      toast(`Workspace ${id} created`);
+    } catch (err) {
+      errEl.textContent = err.message || 'Failed to create workspace';
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  /* ==================== EVENT WIRING ==================== */
+  function bindEvents() {
+    $('theme-btn').addEventListener('click', toggleTheme);
+    $('auth-theme-btn').addEventListener('click', toggleTheme);
+    $('btn-logout').addEventListener('click', logout);
+
+    // Setup wizard
+    $('setup-next-1').addEventListener('click', () => {
+      const u = $('setup-user').value.trim();
+      const p1 = $('setup-pass').value;
+      const p2 = $('setup-pass2').value;
+      const errEl = $('setup-err');
+      if (!u) { errEl.textContent = 'Admin username is required.'; errEl.classList.remove('hidden'); return; }
+      if (p1.length < 8) { errEl.textContent = 'Password must be at least 8 characters.'; errEl.classList.remove('hidden'); return; }
+      if (p1 !== p2) { errEl.textContent = 'Passwords do not match.'; errEl.classList.remove('hidden'); return; }
+      state.setupStep = 2;
+      renderSetupStep();
+    });
+    $('setup-back-2').addEventListener('click', () => { state.setupStep = 1; renderSetupStep(); });
+    $('setup-next-2').addEventListener('click', () => {
+      const wsId = $('setup-ws-id').value.trim();
+      const errEl = $('setup-err');
+      if (!/^[a-z0-9][a-z0-9_-]*$/.test(wsId)) {
+        errEl.textContent = 'Workspace ID must start with a lowercase letter or digit and contain only [a-z0-9_-].';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      state.setupStep = 3;
+      renderSetupStep();
+    });
+    $('setup-back-3').addEventListener('click', () => { state.setupStep = 2; renderSetupStep(); });
+    $('setup-submit').addEventListener('click', submitSetup);
+
+    // Login
+    $('tab-auth-admin').addEventListener('click', () => switchLoginTab('admin'));
+    $('tab-auth-token').addEventListener('click', () => switchLoginTab('token'));
+    $('form-admin-login').addEventListener('submit', submitAdminLogin);
+    $('form-token-login').addEventListener('submit', submitTokenLogin);
+
+    // Sidebar & Topbar
+    $('ws-select').addEventListener('change', (e) => switchWorkspace(e.target.value));
+    $('sidebar-nav').addEventListener('click', (e) => {
+      const btn = e.target.closest('.nav-item[data-view]');
+      if (btn) showView(btn.dataset.view);
+    });
+    $('top-refresh-btn').addEventListener('click', async () => {
+      await Promise.all([loadHealth(), loadWorkspaces()]);
+      await loadCurrentView();
+      toast('Refreshed');
+    });
+    $('top-test-fw-btn').addEventListener('click', () => showView('firewall'));
+    $('top-invite-btn').addEventListener('click', () => showView('tokens'));
+    $('ov-open-kb-btn').addEventListener('click', () => showView('knowledge'));
+
+    // Overview topics jump
+    $('ov-topics-body').addEventListener('click', (e) => {
+      const tr = e.target.closest('tr[data-topic-jump]');
+      if (!tr) return;
+      state.activeTopic = tr.dataset.topicJump;
+      showView('knowledge');
+    });
+
+    // Knowledge
+    $('kb-q').addEventListener('input', () => {
+      clearTimeout(state.kbSearchTimer);
+      state.kbSearchTimer = setTimeout(loadKnowledge, 200);
+    });
+    $('kb-topics').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-topic]');
+      if (!btn) return;
+      state.activeTopic = btn.dataset.topic;
+      state.noteCreating = false;
+      state.noteDraft = null;
+      state.noteFindings = null;
+      loadKnowledge();
+    });
+    $('kb-rows').addEventListener('click', (e) => {
+      const row = e.target.closest('[data-note-id]');
+      if (!row) return;
+      state.noteCreating = false;
+      state.noteDraft = null;
+      state.noteFindings = null;
+      state.activeNoteId = row.dataset.noteId;
+      renderKnowledge();
+    });
+    $('kb-new-btn').addEventListener('click', () => {
+      state.noteCreating = true;
+      state.noteDraft = null;
+      state.noteFindings = null;
+      renderKnowledge();
+    });
+
+    // Sessions
+    $('sess-rows').addEventListener('click', (e) => {
+      const row = e.target.closest('[data-sess-id]');
+      if (!row) return;
+      loadSessionDetail(row.dataset.sessId);
+    });
+
+    // Secret Filter
+    $('fw-input').addEventListener('input', scheduleFirewallTest);
+    $('fw-redact-flag').addEventListener('change', runFirewallTest);
+    $('fw-sample-btns').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-sample]');
+      if (!btn) return;
+      $('fw-input').value = FW_SAMPLES[btn.dataset.sample] || '';
+      runFirewallTest();
+    });
+    $('fw-save-policy-btn').addEventListener('click', () => saveWorkspacePolicy());
+    $('custom-rx-add-btn').addEventListener('click', addCustomRule);
+    $('custom-rules-list').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-remove-rule]');
+      if (btn) removeCustomRule(Number(btn.dataset.removeRule));
+    });
+
+    // Tokens
+    $('form-create-token').addEventListener('submit', createToken);
+    $('tok-copy-btn').addEventListener('click', () => {
+      const cmd = $('tok-cmd').textContent;
+      if (navigator.clipboard) navigator.clipboard.writeText(cmd).catch(() => {});
+      toast('Copied join command');
+    });
+    $('tokens-body').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-revoke-token]');
+      if (btn) revokeToken(btn.dataset.revokeToken);
+    });
+
+    // Audit
+    $('audit-filter-btns').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-audit]');
+      if (!btn) return;
+      state.auditFilter = btn.dataset.audit;
+      loadAudit();
+    });
+
+    // System
+    $('sys-refresh-btn').addEventListener('click', loadSystem);
+    $('sys-reindex-btn').addEventListener('click', reindexVectors);
+
+    // New Workspace modal
+    $('btn-new-ws').addEventListener('click', openNewWsModal);
+    $('modal-ws-close').addEventListener('click', closeNewWsModal);
+    $('modal-ws-cancel').addEventListener('click', closeNewWsModal);
+    $('modal-new-ws').addEventListener('click', (e) => {
+      if (e.target === $('modal-new-ws')) closeNewWsModal();
+    });
+    $('form-new-ws').addEventListener('submit', submitNewWorkspace);
+  }
+
+  /* ==================== INIT ==================== */
+  applyTheme(localStorage.getItem('frag_admin_theme') || 'dark');
+  bindEvents();
+  bootstrap();
+})();
+</script>
+</body>
+</html>

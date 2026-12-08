@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/frag-privacy"]
+members = [".", "crates/frag-privacy", "crates/frag-server"]
 default-members = ["."]
 
 [package]

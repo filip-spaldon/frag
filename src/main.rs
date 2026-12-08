@@ -25,6 +25,7 @@ mod transfer_run;
 mod trash;
 mod tui;
 mod usage;
+mod workspace;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -153,6 +154,21 @@ enum Cmd {
         #[command(subcommand)]
         cmd: MemoryCmd,
     },
+    /// Manage remote team workspaces (join, ls, sync, rm)
+    Workspace {
+        #[command(subcommand)]
+        cmd: WorkspaceCmd,
+    },
+    /// Share, pull, lock, and push collaborative team sessions
+    Session {
+        #[command(subcommand)]
+        cmd: SessionCmd,
+    },
+    /// Self-hosted frag-server deployment helpers
+    Server {
+        #[command(subcommand)]
+        cmd: ServerCmd,
+    },
     /// Check versions, formats, argument sizes and protected paths
     Doctor {
         #[arg(long)]
@@ -202,6 +218,10 @@ enum MemoryCmd {
         query: Vec<String>,
         #[arg(long, default_value = "auto")]
         scope: String,
+        #[arg(long, default_value = "auto")]
+        workspace: String,
+        #[arg(long)]
+        topic: Option<String>,
         #[arg(long)]
         kind: Option<String>,
         #[arg(long)]
@@ -222,6 +242,29 @@ enum MemoryCmd {
     },
     /// Print a memory note's metadata and body
     Show { id: String },
+    /// Publish a curated note (id, path, or .md file) to a remote workspace
+    Publish {
+        note: String,
+        #[arg(long)]
+        workspace: String,
+        #[arg(long = "topic", value_delimiter = ',')]
+        topic: Vec<String>,
+        #[arg(long)]
+        redact: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List memory topics in a remote workspace or local cache
+    Topics {
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+    /// Show structured topic brief (rules, decisions, gotchas, procedures, facts)
+    Topic {
+        slug: String,
+        #[arg(long)]
+        workspace: Option<String>,
+    },
     /// Capture session episodes and optionally extract curated notes via LLM
     Capture {
         #[arg(long)]
@@ -255,6 +298,102 @@ enum MemoryCmd {
     Stats,
 }
 
+#[derive(Subcommand)]
+enum WorkspaceCmd {
+    /// List configured remote workspaces
+    Ls,
+    /// Join a remote team workspace
+    Join {
+        url: String,
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long, value_delimiter = ',')]
+        topics: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        projects: Vec<String>,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        allow_insecure_http: bool,
+    },
+    /// Sync notes and shared session headers from remote workspaces
+    Sync { name: Option<String> },
+    /// Remove a remote workspace configuration and local cached data
+    Rm { name: String },
+}
+
+#[derive(Subcommand)]
+enum SessionCmd {
+    /// Share a local session snapshot to a remote workspace
+    Share {
+        sid: String,
+        #[arg(long)]
+        workspace: String,
+        #[arg(long, default_value = "ro")]
+        mode: String,
+        #[arg(long = "topic", value_delimiter = ',')]
+        topic: Vec<String>,
+        #[arg(long)]
+        include_tools: bool,
+        #[arg(long)]
+        redact: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List shared session snapshots in a remote workspace
+    Ls {
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        topic: Option<String>,
+    },
+    /// Pull a remote shared session snapshot into a local resumable session
+    Pull {
+        snap_id: String,
+        #[arg(long)]
+        workspace: String,
+    },
+    /// Acquire or renew an exclusive lock lease on a shared rw session
+    Lock {
+        snap_id: String,
+        #[arg(long)]
+        workspace: String,
+        #[arg(long, default_value_t = 900)]
+        ttl: u64,
+    },
+    /// Release a lock lease on a shared rw session
+    Unlock {
+        snap_id: String,
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Push updated turns from a locked local session back to a shared rw session
+    Push {
+        snap_id: String,
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        redact: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServerCmd {
+    /// Generate docker-compose.yml and 0600 .env for a self-hosted frag-server
+    Init {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        external_pg: bool,
+    },
+}
+
 fn main() -> Result<()> {
     // `frag ls | head` closes stdout early: exit quietly instead of panicking.
     let default_hook = std::panic::take_hook();
@@ -281,14 +420,50 @@ fn main() -> Result<()> {
         Some(Cmd::Usage { agent, cached, json }) => cli::usage(agent, cached, json),
         Some(Cmd::Render) => cli::render_cmd(),
         Some(Cmd::Memory { cmd }) => match cmd {
-            MemoryCmd::Search { query, scope, kind, all, json } => cli::memory_search(query, scope, kind, all, json),
+            MemoryCmd::Search { query, scope, workspace, topic, kind, all, json } => {
+                cli::memory_search(query, scope, workspace, topic, kind, all, json)
+            }
             MemoryCmd::Ls { scope, tier, stale, json } => cli::memory_ls(scope, tier, stale, json),
             MemoryCmd::Show { id } => cli::memory_show(id),
+            MemoryCmd::Publish { note, workspace, topic, redact, dry_run } => {
+                cli::memory_publish(note, workspace, topic, redact, dry_run)
+            }
+            MemoryCmd::Topics { workspace } => cli::memory_topics(workspace),
+            MemoryCmd::Topic { slug, workspace } => cli::memory_topic(slug, workspace),
             MemoryCmd::Capture { session, all, llm, dry_run, quiet } => cli::memory_capture(session, all, llm, dry_run, quiet),
             MemoryCmd::Consolidate { project, llm, dry_run } => cli::memory_consolidate(project, llm, dry_run),
             MemoryCmd::Sweep { apply } => cli::memory_sweep(apply),
             MemoryCmd::Reindex => cli::memory_reindex(),
             MemoryCmd::Stats => cli::memory_stats(),
+        },
+        Some(Cmd::Workspace { cmd }) => match cmd {
+            WorkspaceCmd::Ls => cli::workspace_ls(),
+            WorkspaceCmd::Join {
+                url,
+                workspace,
+                token,
+                topics,
+                projects,
+                ca_cert,
+                allow_insecure_http,
+            } => cli::workspace_join(url, workspace, token, topics, projects, ca_cert, allow_insecure_http),
+            WorkspaceCmd::Sync { name } => cli::workspace_sync(name),
+            WorkspaceCmd::Rm { name } => cli::workspace_rm(name),
+        },
+        Some(Cmd::Session { cmd }) => match cmd {
+            SessionCmd::Share { sid, workspace, mode, topic, include_tools, redact, dry_run } => {
+                cli::session_share(sid, workspace, mode, topic, include_tools, redact, dry_run)
+            }
+            SessionCmd::Ls { workspace, topic } => cli::session_ls(workspace, topic),
+            SessionCmd::Pull { snap_id, workspace } => cli::session_pull(snap_id, workspace),
+            SessionCmd::Lock { snap_id, workspace, ttl } => cli::session_lock(snap_id, workspace, ttl),
+            SessionCmd::Unlock { snap_id, workspace, force } => cli::session_unlock(snap_id, workspace, force),
+            SessionCmd::Push { snap_id, workspace, session, redact } => {
+                cli::session_push(snap_id, workspace, session, redact)
+            }
+        },
+        Some(Cmd::Server { cmd }) => match cmd {
+            ServerCmd::Init { dir, external_pg } => cli::server_init(dir, external_pg),
         },
         Some(Cmd::Doctor { protected }) => doctor::run(protected),
         Some(Cmd::Watch) => cli::watch(),
@@ -315,9 +490,11 @@ mod tests {
     fn parses_memory_subcommands_and_defaults() {
         let cli = Cli::try_parse_from(["frag", "memory", "search", "auth", "bug"]).unwrap();
         match cli.cmd {
-            Some(Cmd::Memory { cmd: MemoryCmd::Search { query, scope, kind, all, json } }) => {
+            Some(Cmd::Memory { cmd: MemoryCmd::Search { query, scope, workspace, topic, kind, all, json } }) => {
                 assert_eq!(query, vec!["auth", "bug"]);
                 assert_eq!(scope, "auto");
+                assert_eq!(workspace, "auto");
+                assert!(topic.is_none());
                 assert!(kind.is_none());
                 assert!(!all);
                 assert!(!json);
@@ -347,6 +524,165 @@ mod tests {
                 assert!(quiet);
             }
             _ => panic!("expected Memory Capture"),
+        }
+    }
+
+    #[test]
+    fn parses_workspace_session_publish_and_server_commands() {
+        let cli = Cli::try_parse_from([
+            "frag",
+            "workspace",
+            "join",
+            "https://frag.example.com",
+            "--workspace",
+            "acme",
+            "--token",
+            "frag_ws_abc",
+            "--topics",
+            "auth,deploy",
+            "--projects",
+            "api",
+            "--ca-cert",
+            "/tmp/ca.pem",
+            "--allow-insecure-http",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Some(Cmd::Workspace {
+                cmd:
+                    WorkspaceCmd::Join {
+                        url,
+                        workspace,
+                        token,
+                        topics,
+                        projects,
+                        ca_cert,
+                        allow_insecure_http,
+                    },
+            }) => {
+                assert_eq!(url, "https://frag.example.com");
+                assert_eq!(workspace, "acme");
+                assert_eq!(token, "frag_ws_abc");
+                assert_eq!(topics, vec!["auth", "deploy"]);
+                assert_eq!(projects, vec!["api"]);
+                assert_eq!(ca_cert.as_deref(), Some(std::path::Path::new("/tmp/ca.pem")));
+                assert!(allow_insecure_http);
+            }
+            _ => panic!("expected Workspace Join"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "frag",
+            "memory",
+            "publish",
+            "note-123",
+            "--workspace",
+            "acme",
+            "--topic",
+            "auth",
+            "--redact",
+            "--dry-run",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Some(Cmd::Memory {
+                cmd:
+                    MemoryCmd::Publish {
+                        note,
+                        workspace,
+                        topic,
+                        redact,
+                        dry_run,
+                    },
+            }) => {
+                assert_eq!(note, "note-123");
+                assert_eq!(workspace, "acme");
+                assert_eq!(topic, vec!["auth"]);
+                assert!(redact);
+                assert!(dry_run);
+            }
+            _ => panic!("expected Memory Publish"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "frag",
+            "session",
+            "share",
+            "sess-1",
+            "--workspace",
+            "acme",
+            "--mode",
+            "rw",
+            "--topic",
+            "deploy",
+            "--include-tools",
+            "--redact",
+            "--dry-run",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Some(Cmd::Session {
+                cmd:
+                    SessionCmd::Share {
+                        sid,
+                        workspace,
+                        mode,
+                        topic,
+                        include_tools,
+                        redact,
+                        dry_run,
+                    },
+            }) => {
+                assert_eq!(sid, "sess-1");
+                assert_eq!(workspace, "acme");
+                assert_eq!(mode, "rw");
+                assert_eq!(topic, vec!["deploy"]);
+                assert!(include_tools);
+                assert!(redact);
+                assert!(dry_run);
+            }
+            _ => panic!("expected Session Share"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "frag",
+            "session",
+            "lock",
+            "snap-9",
+            "--workspace",
+            "acme",
+            "--ttl",
+            "300",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Some(Cmd::Session {
+                cmd: SessionCmd::Lock { snap_id, workspace, ttl },
+            }) => {
+                assert_eq!(snap_id, "snap-9");
+                assert_eq!(workspace, "acme");
+                assert_eq!(ttl, 300);
+            }
+            _ => panic!("expected Session Lock"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "frag",
+            "server",
+            "init",
+            "--dir",
+            "/opt/frag-srv",
+            "--external-pg",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Some(Cmd::Server {
+                cmd: ServerCmd::Init { dir, external_pg },
+            }) => {
+                assert_eq!(dir.as_deref(), Some(std::path::Path::new("/opt/frag-srv")));
+                assert!(external_pg);
+            }
+            _ => panic!("expected Server Init"),
         }
     }
 }

@@ -37,6 +37,9 @@ pub struct QueryOpts {
     pub scope: String,
     pub agent: Option<AgentKind>,
     pub kind: Option<String>,
+    pub topic: Option<String>,
+    /// `auto` | `personal` | `all` | `<workspace_name>`
+    pub workspace: String,
     pub limit: usize,
     pub include_stale: bool,
     pub include_archive: bool,
@@ -51,6 +54,8 @@ impl Default for QueryOpts {
             scope: "auto".to_string(),
             agent: None,
             kind: None,
+            topic: None,
+            workspace: "auto".to_string(),
             limit: 10,
             include_stale: false,
             include_archive: false,
@@ -69,6 +74,9 @@ pub struct QueryHit {
     pub kind: String,
     pub scope: String,
     pub agent: String,
+    pub workspace: String,
+    pub author: String,
+    pub confirmations: i32,
     pub pinned: bool,
     pub status: String,
     pub score: f64,
@@ -83,6 +91,7 @@ pub struct NoteDetail {
     pub hit: QueryHit,
     pub body: String,
     pub tags: Vec<String>,
+    pub topics: Vec<String>,
     pub projects: Vec<String>,
     pub outgoing: Vec<String>,
     pub backlinks: Vec<String>,
@@ -90,7 +99,7 @@ pub struct NoteDetail {
     pub abs_path: PathBuf,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct WriteNoteReq {
     pub title: String,
     pub body: String,
@@ -99,6 +108,7 @@ pub struct WriteNoteReq {
     pub cwd: Option<PathBuf>,
     pub description: Option<String>,
     pub tags: Vec<String>,
+    pub topics: Vec<String>,
     pub agent: Option<String>,
     pub pinned: bool,
     pub supersedes: Vec<String>,
@@ -155,10 +165,14 @@ struct ParsedPage {
     origin_session: Option<String>,
     tags: Vec<String>,
     tags_text: String,
+    topics: Vec<String>,
     projects: Vec<String>,
     links: Vec<String>,
     body: String,
     folded_text: String,
+    author: String,
+    confirmations: i32,
+    verified_at: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -179,6 +193,10 @@ struct PageRow {
     expires_at: Option<i64>,
     origin_session: Option<String>,
     body: String,
+    workspace: String,
+    author: String,
+    confirmations: i32,
+    verified_at: Option<i64>,
 }
 
 struct SyncMode<'a> {
@@ -329,7 +347,7 @@ fn sync_inner(
 }
 
 fn load_existing_meta(conn: &Connection) -> Result<HashMap<String, (i64, i64)>> {
-    let mut st = conn.prepare("SELECT path, mtime, size FROM memory_pages")?;
+    let mut st = conn.prepare("SELECT path, mtime, size FROM memory_pages WHERE workspace = 'personal'")?;
     let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?;
     let mut map = HashMap::new();
     for row in rows {
@@ -578,6 +596,12 @@ fn parse_page(file: &DiscoveredFile, raw: &str) -> ParsedPage {
     }
     let tags_text = tags.join(" ");
 
+    let mut topics = Vec::new();
+    for t in &meta.topics {
+        push_ci_unique(&mut topics, t.trim());
+    }
+    let topics_text = topics.join(" ");
+
     let id = meta
         .id
         .as_deref()
@@ -600,8 +624,19 @@ fn parse_page(file: &DiscoveredFile, raw: &str) -> ParsedPage {
         .expires_at
         .as_deref()
         .and_then(frontmatter::parse_timestamp_ms);
+    let verified_at = meta
+        .verified
+        .as_deref()
+        .and_then(frontmatter::parse_timestamp_ms);
+    let author = meta
+        .author
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let confirmations = meta.confirmations.unwrap_or(1) as i32;
 
-    let semantic_text = format!("{title}\n{description}\n{tags_text}\n{}", doc.body);
+    let semantic_text = format!("{title}\n{description}\n{tags_text}\n{topics_text}\n{}", doc.body);
     let content_hash = fnv1a_128_hex(semantic_text.as_bytes());
     let folded_text = frontmatter::fold_text(&semantic_text);
 
@@ -626,10 +661,14 @@ fn parse_page(file: &DiscoveredFile, raw: &str) -> ParsedPage {
         origin_session: meta.origin_session.clone(),
         tags,
         tags_text,
+        topics,
         projects,
         links: doc.links,
         body: doc.body,
         folded_text,
+        author,
+        confirmations,
+        verified_at,
     }
 }
 
@@ -718,8 +757,8 @@ fn upsert_page(conn: &Connection, p: &ParsedPage) -> Result<()> {
         "INSERT INTO memory_pages (
            path, id, tier, title, description, kind, scope, agent, status, pinned, is_index,
            created_at, modified_at, expires_at, mtime, size, content_hash, origin_session,
-           tags_text, body, folded_text
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+           tags_text, body, folded_text, workspace, author, confirmations, remote_version, verified_at
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,'personal',?22,?23,0,?24)
          ON CONFLICT(path) DO UPDATE SET
            id = excluded.id,
            tier = excluded.tier,
@@ -741,6 +780,10 @@ fn upsert_page(conn: &Connection, p: &ParsedPage) -> Result<()> {
            tags_text = excluded.tags_text,
            body = excluded.body,
            folded_text = excluded.folded_text,
+           workspace = 'personal',
+           author = excluded.author,
+           confirmations = excluded.confirmations,
+           verified_at = excluded.verified_at,
            embedding = CASE WHEN memory_pages.content_hash = excluded.content_hash THEN memory_pages.embedding ELSE NULL END,
            embedding_model = CASE WHEN memory_pages.content_hash = excluded.content_hash THEN memory_pages.embedding_model ELSE NULL END",
         params![
@@ -765,6 +808,9 @@ fn upsert_page(conn: &Connection, p: &ParsedPage) -> Result<()> {
             p.tags_text,
             p.body,
             p.folded_text,
+            p.author,
+            i64::from(p.confirmations),
+            p.verified_at,
         ],
     )?;
 
@@ -773,6 +819,14 @@ fn upsert_page(conn: &Connection, p: &ParsedPage) -> Result<()> {
         conn.execute(
             "INSERT OR IGNORE INTO memory_tags (page_path, tag) VALUES (?1, ?2)",
             params![p.rel_path, tag],
+        )?;
+    }
+
+    conn.execute("DELETE FROM memory_topics WHERE page_path = ?1", [&p.rel_path])?;
+    for topic in &p.topics {
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_topics (page_path, topic) VALUES (?1, ?2)",
+            params![p.rel_path, topic],
         )?;
     }
 
@@ -889,7 +943,8 @@ fn sync_embeddings(store: &Store, embed_cfg: &embed::EmbedConfig) -> Result<usiz
     let pending: Vec<(String, String)> = {
         let mut st = store.conn.prepare(
             "SELECT path, title, description, tags_text, body FROM memory_pages
-             WHERE embedding IS NULL OR embedding_model IS NULL OR embedding_model != ?1
+             WHERE workspace = 'personal'
+               AND (embedding IS NULL OR embedding_model IS NULL OR embedding_model != ?1)
              ORDER BY (status != 'active'), path",
         )?;
         let rows = st.query_map([model], |r| {
@@ -952,7 +1007,7 @@ pub fn retention_score(
 }
 
 /// Searches indexed memory pages using safe FTS5 BM25, optional embedding blending,
-/// project-scope weighting, retention decay, and 1-hop link expansion.
+/// project-scope weighting, retention decay, 1-hop link expansion, and remote workspace RRF merge.
 pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Result<Vec<QueryHit>> {
     let limit = if opts.limit == 0 { 10 } else { opts.limit };
     let now = now_ms();
@@ -963,6 +1018,7 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
         return Ok(Vec::new());
     }
 
+    let auto_remote_names = resolve_auto_remote_names(cfg, proj_scope.as_ref());
     let fts_limit = (limit * 8).max(64) as i64;
     let fts_and = build_fts_query(&tokens, " AND ");
     let fts_or = build_fts_query(&tokens, " OR ");
@@ -986,6 +1042,7 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
                 &store.conn,
                 &page,
                 proj_scope.as_ref(),
+                &auto_remote_names,
                 opts,
                 cfg,
                 now,
@@ -1063,6 +1120,7 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
                     &store.conn,
                     &page,
                     proj_scope.as_ref(),
+                    &auto_remote_names,
                     opts,
                     cfg,
                     now,
@@ -1090,9 +1148,6 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
     }
 
     let chosen = if !primary.is_empty() { primary } else { index_hits };
-    if chosen.is_empty() {
-        return Ok(Vec::new());
-    }
 
     let mut scored: Vec<(QueryHit, i64)> = chosen
         .into_iter()
@@ -1135,6 +1190,7 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
                 &store.conn,
                 &page,
                 proj_scope.as_ref(),
+                &auto_remote_names,
                 opts,
                 cfg,
                 now,
@@ -1168,16 +1224,40 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.0.path.cmp(&b.0.path))
     });
-    scored.truncate(limit);
 
-    let mut hits: Vec<QueryHit> = scored.into_iter().map(|(h, _)| h).collect();
-    for hit in &mut hits {
+    let mut local_hits: Vec<QueryHit> = scored.into_iter().map(|(h, _)| h).collect();
+    for hit in local_hits.iter_mut().take(limit) {
         hit.links = load_outgoing_links(&store.conn, &hit.path)?;
     }
 
+    // Live remote workspace search (best-effort, silently falls back to cached SQLite rows).
+    let remote_lists = fetch_remote_query_lists(paths, cfg, proj_scope.as_ref(), opts, limit);
+    let mut hits = if remote_lists.is_empty() {
+        local_hits.truncate(limit);
+        local_hits
+    } else {
+        let mut merged = rrf_merge_hits(local_hits, remote_lists, limit);
+        for hit in &mut merged {
+            if hit.links.is_empty() && hit.workspace == "personal" {
+                hit.links = load_outgoing_links(&store.conn, &hit.path)?;
+            }
+        }
+        merged
+    };
+
     if opts.log_access && !hits.is_empty() {
         let tx = store.immediate_tx()?;
-        for hit in hits.iter().take(ACCESS_LOG_HIT_LIMIT) {
+        for hit in hits.iter_mut().take(ACCESS_LOG_HIT_LIMIT) {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM memory_pages WHERE path = ?1)",
+                    [&hit.path],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !exists {
+                continue;
+            }
             let sig = if hit.linked_from.is_some() { "link_hop" } else { "query_hit" };
             tx.execute(
                 "INSERT INTO memory_access_log (page_path, ts, signal) VALUES (?1, ?2, ?3)",
@@ -1192,6 +1272,188 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
     }
 
     Ok(hits)
+}
+
+fn resolve_auto_remote_names(cfg: &Config, proj_scope: Option<&ProjectScope>) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let keys: Vec<String> = proj_scope.map(|p| p.keys.clone()).unwrap_or_default();
+    for ws in cfg.workspaces_for_project(&keys) {
+        names.insert(ws.name.to_ascii_lowercase());
+    }
+    let active = cfg.workspaces.active.trim();
+    if !active.is_empty() && !active.eq_ignore_ascii_case("personal") {
+        names.insert(active.to_ascii_lowercase());
+    }
+    names
+}
+
+fn fetch_remote_query_lists(
+    paths: &Paths,
+    cfg: &Config,
+    proj_scope: Option<&ProjectScope>,
+    opts: &QueryOpts,
+    limit: usize,
+) -> Vec<Vec<QueryHit>> {
+    let ws_req = opts.workspace.trim();
+    if ws_req.eq_ignore_ascii_case("personal") || cfg.workspaces.remote.is_empty() {
+        return Vec::new();
+    }
+
+    let targets: Vec<&crate::config::RemoteWorkspaceCfg> = match ws_req.to_ascii_lowercase().as_str() {
+        "all" => cfg.workspaces.remote.iter().collect(),
+        "auto" | "" => {
+            let keys = proj_scope.map(|p| p.keys.as_slice()).unwrap_or(&[]);
+            let mut matched = cfg.workspaces_for_project(keys);
+            let active = cfg.workspaces.active.trim();
+            if !active.is_empty()
+                && !active.eq_ignore_ascii_case("personal")
+                && let Some(active_ws) = cfg.workspaces.remote.iter().find(|w| w.name.eq_ignore_ascii_case(active))
+                && !matched.iter().any(|m| m.name == active_ws.name)
+            {
+                matched.push(active_ws);
+            }
+            matched
+        }
+        specific => cfg
+            .workspaces
+            .remote
+            .iter()
+            .filter(|w| w.name.eq_ignore_ascii_case(specific))
+            .collect(),
+    };
+
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let tokens = crate::config::load_workspace_tokens(paths);
+    let project_hint = proj_scope.map(|p| p.slug.as_str()).filter(|s| *s != "global");
+    let mut lists = Vec::new();
+
+    for ws in targets {
+        let Some(token) = tokens.get(&ws.name).filter(|t| !t.trim().is_empty()) else {
+            continue;
+        };
+        let Ok(raw_hits) = crate::workspace::search_workspace(
+            ws,
+            token,
+            &opts.query,
+            opts.topic.as_deref(),
+            project_hint,
+            limit,
+        ) else {
+            continue;
+        };
+
+        let mut converted = Vec::new();
+        for rh in raw_hits {
+            if let Some(req_kind) = opts.kind.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                && !rh.kind.eq_ignore_ascii_case(req_kind)
+            {
+                continue;
+            }
+            let snippet = if rh.snippet.trim().is_empty() {
+                rh.description.clone()
+            } else {
+                rh.snippet.clone()
+            };
+            converted.push(QueryHit {
+                path: format!("remote/{}/{}", rh.workspace_id, rh.id),
+                id: rh.id,
+                tier: MemoryTier::Curated,
+                title: rh.title,
+                description: rh.description,
+                kind: rh.kind.clone(),
+                scope: format!("ws:{}", rh.workspace_id),
+                agent: "any".to_string(),
+                workspace: rh.workspace_id,
+                author: rh.author,
+                confirmations: rh.confirmations,
+                pinned: rh.verified_at.is_some() || rh.kind.eq_ignore_ascii_case("rule"),
+                status: "active".to_string(),
+                score: rh.score,
+                retention: 1.0,
+                snippet,
+                linked_from: None,
+                links: Vec::new(),
+            });
+        }
+        if !converted.is_empty() {
+            lists.push(converted);
+        }
+    }
+
+    lists
+}
+
+fn rrf_merge_hits(
+    local_hits: Vec<QueryHit>,
+    remote_lists: Vec<Vec<QueryHit>>,
+    limit: usize,
+) -> Vec<QueryHit> {
+    const RRF_K: f64 = 60.0;
+    const RRF_SCALE: f64 = 61.0;
+
+    let mut by_key: HashMap<(String, String), (QueryHit, f64)> = HashMap::new();
+    let hit_key = |h: &QueryHit| -> (String, String) {
+        if h.workspace == "personal" {
+            ("personal".to_string(), h.path.clone())
+        } else {
+            (h.workspace.to_ascii_lowercase(), h.id.clone())
+        }
+    };
+
+    for (rank, hit) in local_hits.into_iter().enumerate() {
+        let contrib = RRF_SCALE / (RRF_K + (rank as f64) + 1.0);
+        let key = hit_key(&hit);
+        by_key
+            .entry(key)
+            .and_modify(|(_, sc)| *sc += contrib)
+            .or_insert((hit, contrib));
+    }
+
+    for list in remote_lists {
+        for (rank, hit) in list.into_iter().enumerate() {
+            let contrib = RRF_SCALE / (RRF_K + (rank as f64) + 1.0);
+            let key = hit_key(&hit);
+            match by_key.get_mut(&key) {
+                Some((existing, sc)) => {
+                    *sc += contrib;
+                    // Prefer fresh remote snippet/author/confirmations while keeping local links.
+                    let saved_links = std::mem::take(&mut existing.links);
+                    let saved_hop = existing.linked_from.take();
+                    *existing = hit;
+                    existing.links = saved_links;
+                    existing.linked_from = saved_hop;
+                }
+                None => {
+                    by_key.insert(key, (hit, contrib));
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<QueryHit> = by_key
+        .into_values()
+        .map(|(mut hit, score)| {
+            hit.score = score;
+            hit
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| {
+                b.kind
+                    .eq_ignore_ascii_case("rule")
+                    .cmp(&a.kind.eq_ignore_ascii_case("rule"))
+            })
+            .then_with(|| b.confirmations.cmp(&a.confirmations))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    out.truncate(limit);
+    out
 }
 
 fn query_tokens(raw: &str) -> Vec<String> {
@@ -1235,7 +1497,7 @@ fn run_fts_candidates(conn: &Connection, fts_expr: &str, limit: i64) -> Result<V
     let mut st = conn.prepare(
         "SELECT p.path, p.id, p.tier, p.title, p.description, p.kind, p.scope, p.agent,
                 p.status, p.pinned, p.is_index, p.salience, p.modified_at, p.expires_at,
-                p.origin_session, p.body,
+                p.origin_session, p.body, p.workspace, p.author, p.confirmations, p.verified_at,
                 bm25(memory_fts, 4.0, 2.0, 2.5, 1.0) AS rank,
                 snippet(memory_fts, 3, '[', ']', '...', 24) AS snip
          FROM memory_fts
@@ -1246,8 +1508,8 @@ fn run_fts_candidates(conn: &Connection, fts_expr: &str, limit: i64) -> Result<V
     )?;
     let rows = st.query_map(params![fts_expr, limit], |r| {
         let page = page_from_row(r)?;
-        let rank: f64 = r.get(16)?;
-        let snip: String = r.get::<_, Option<String>>(17)?.unwrap_or_default();
+        let rank: f64 = r.get(20)?;
+        let snip: String = r.get::<_, Option<String>>(21)?.unwrap_or_default();
         Ok((page, rank, snip))
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1257,13 +1519,13 @@ fn load_embedded_pages(conn: &Connection, model: &str) -> Result<Vec<(PageRow, V
     let mut st = conn.prepare(
         "SELECT path, id, tier, title, description, kind, scope, agent,
                 status, pinned, is_index, salience, modified_at, expires_at,
-                origin_session, body, embedding
+                origin_session, body, workspace, author, confirmations, verified_at, embedding
          FROM memory_pages
          WHERE embedding IS NOT NULL AND embedding_model = ?1",
     )?;
     let rows = st.query_map([model], |r| {
         let page = page_from_row(r)?;
-        let blob: Vec<u8> = r.get(16)?;
+        let blob: Vec<u8> = r.get(20)?;
         Ok((page, blob))
     })?;
     let mut out = Vec::new();
@@ -1294,20 +1556,50 @@ fn page_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PageRow> {
         expires_at: r.get(13)?,
         origin_session: r.get(14)?,
         body: r.get(15)?,
+        workspace: r.get(16)?,
+        author: r.get(17)?,
+        confirmations: r.get::<_, i64>(18)? as i32,
+        verified_at: r.get(19)?,
     })
+}
+
+fn workspace_matches_filter(
+    req_ws: &str,
+    page_ws: &str,
+    auto_remote_names: &HashSet<String>,
+) -> bool {
+    let trimmed = req_ws.trim();
+    if trimmed.eq_ignore_ascii_case("personal") || trimmed.is_empty() {
+        return page_ws == "personal";
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return page_ws == "personal" || auto_remote_names.contains(&page_ws.to_ascii_lowercase());
+    }
+    page_ws.eq_ignore_ascii_case(trimmed)
 }
 
 fn evaluate_page_eligibility(
     conn: &Connection,
     page: &PageRow,
     proj_scope: Option<&ProjectScope>,
+    auto_remote_names: &HashSet<String>,
     opts: &QueryOpts,
     cfg: &Config,
     now: i64,
 ) -> Result<Option<(f64, f64)>> {
+    // Workspace filter
+    if !workspace_matches_filter(&opts.workspace, &page.workspace, auto_remote_names) {
+        return Ok(None);
+    }
+
     // Status filter
     match page.status.as_str() {
-        "superseded" if !opts.include_stale && !opts.include_archive => return Ok(None),
+        "superseded" | "pending_review" if !opts.include_stale && !opts.include_archive => {
+            return Ok(None);
+        }
         "archived" if !opts.include_archive => return Ok(None),
         _ => {}
     }
@@ -1332,22 +1624,71 @@ fn evaluate_page_eligibility(
         return Ok(None);
     }
 
+    // Topic filter
+    if let Some(req_topic) = opts.topic.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        let topics = load_page_topics(conn, &page.path)?;
+        if !topics.iter().any(|t| t.eq_ignore_ascii_case(req_topic)) {
+            return Ok(None);
+        }
+    }
+
     // Scope filter & multiplier
     let page_projects = load_page_projects(conn, &page.path)?;
-    let Some(scope_mult) = compute_scope_mult(&opts.scope, page, &page_projects, proj_scope) else {
-        return Ok(None);
+    let scope_mult = if page.workspace == "personal" {
+        let Some(mult) = compute_scope_mult(&opts.scope, page, &page_projects, proj_scope) else {
+            return Ok(None);
+        };
+        mult
+    } else {
+        if opts.scope.trim().eq_ignore_ascii_case("global")
+            && opts.workspace.trim().eq_ignore_ascii_case("auto")
+            && !page_projects.is_empty()
+        {
+            return Ok(None);
+        }
+        if proj_scope.is_some_and(|ps| page_matches_project(page, &page_projects, ps)) {
+            1.4
+        } else {
+            1.15
+        }
     };
 
     // Retention & cold threshold
-    let retention = compute_page_retention(conn, page, cfg, now)?;
-    let exempt = page.pinned
-        || page.kind.eq_ignore_ascii_case("rule")
-        || page.kind.eq_ignore_ascii_case("procedure");
-    if !opts.include_stale && !exempt && retention < cfg.memory.cold_threshold {
-        return Ok(None);
-    }
+    let retention = if page.workspace == "personal" {
+        let ret = compute_page_retention(conn, page, cfg, now)?;
+        let exempt = page.pinned
+            || page.kind.eq_ignore_ascii_case("rule")
+            || page.kind.eq_ignore_ascii_case("procedure");
+        if !opts.include_stale && !exempt && ret < cfg.memory.cold_threshold {
+            return Ok(None);
+        }
+        ret
+    } else {
+        let base = compute_page_retention(conn, page, cfg, now)?;
+        let conf_boost = (1.0 + 0.05 * f64::from((page.confirmations - 1).max(0))).min(1.5);
+        let exempt = page.pinned
+            || page.verified_at.is_some()
+            || page.kind.eq_ignore_ascii_case("rule")
+            || page.kind.eq_ignore_ascii_case("procedure");
+        if exempt {
+            base.max(1.0) * conf_boost
+        } else {
+            if !opts.include_stale && base < cfg.memory.cold_threshold {
+                return Ok(None);
+            }
+            base * conf_boost
+        }
+    };
 
     Ok(Some((scope_mult, retention)))
+}
+
+fn load_page_topics(conn: &Connection, path: &str) -> Result<Vec<String>> {
+    let mut st = conn.prepare_cached(
+        "SELECT topic FROM memory_topics WHERE page_path = ?1 ORDER BY topic",
+    )?;
+    let rows = st.query_map([path], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 fn compute_scope_mult(
@@ -1491,7 +1832,7 @@ fn load_page_by_path(conn: &Connection, path: &str) -> Result<Option<PageRow>> {
         .query_row(
             "SELECT path, id, tier, title, description, kind, scope, agent,
                     status, pinned, is_index, salience, modified_at, expires_at,
-                    origin_session, body
+                    origin_session, body, workspace, author, confirmations, verified_at
              FROM memory_pages WHERE path = ?1",
             [path],
             page_from_row,
@@ -1533,6 +1874,9 @@ fn page_to_hit(
         kind: page.kind,
         scope: page.scope,
         agent: page.agent,
+        workspace: page.workspace,
+        author: page.author,
+        confirmations: page.confirmations,
         pinned: page.pinned,
         status: page.status,
         score,
@@ -1591,7 +1935,7 @@ fn resolve_page_row(store: &Store, paths: &Paths, cfg: &Config, id_or_path: &str
         .query_row(
             "SELECT path, id, tier, title, description, kind, scope, agent,
                     status, pinned, is_index, salience, modified_at, expires_at,
-                    origin_session, body
+                    origin_session, body, workspace, author, confirmations, verified_at
              FROM memory_pages WHERE id = ?1 LIMIT 1",
             [clean],
             page_from_row,
@@ -1661,6 +2005,7 @@ pub fn read_note(
 
     let retention = compute_page_retention(&store.conn, &page, cfg, now)?;
     let tags = load_page_tags(&store.conn, &page.path)?;
+    let topics = load_page_topics(&store.conn, &page.path)?;
     let projects = load_page_projects(&store.conn, &page.path)?;
     let outgoing = load_outgoing_links(&store.conn, &page.path)?;
     let backlinks = load_backlinks(&store.conn, &page.path)?;
@@ -1674,6 +2019,7 @@ pub fn read_note(
         hit,
         body,
         tags,
+        topics,
         projects,
         outgoing,
         backlinks,
@@ -1728,6 +2074,10 @@ pub fn write_note(
     for t in &req.tags {
         push_ci_unique(&mut clean_tags, t.trim());
     }
+    let mut clean_topics = Vec::new();
+    for t in &req.topics {
+        push_ci_unique(&mut clean_topics, t.trim());
+    }
     let agent = req
         .agent
         .as_deref()
@@ -1743,6 +2093,7 @@ pub fn write_note(
         scope: Some(scope),
         projects,
         tags: clean_tags,
+        topics: clean_topics,
         agent,
         pinned: Some(req.pinned),
         status: Some(MemoryStatus::Active.as_str().to_string()),
@@ -1912,11 +2263,17 @@ pub fn apply_feedback(
             Ok(format!("{}: {} (salience {:.2})", page.path, sig, next))
         }
         "pin" | "unpin" => {
+            if page.workspace != "personal" {
+                bail!("cannot modify remote workspace note '{}' locally", page.id);
+            }
             let val = if sig == "pin" { "true" } else { "false" };
             update_note_frontmatter(store, paths, cfg, &page, &[("pinned", Some(val))])?;
             Ok(format!("{}: pinned={val}", page.path))
         }
         "archive" | "restore" => {
+            if page.workspace != "personal" {
+                bail!("cannot modify remote workspace note '{}' locally", page.id);
+            }
             let val = if sig == "archive" { "archived" } else { "active" };
             let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             update_note_frontmatter(
@@ -1993,6 +2350,7 @@ pub fn promote_episode(
         cwd: None,
         description: (!detail.hit.description.is_empty()).then_some(detail.hit.description.clone()),
         tags: detail.tags.clone(),
+        topics: detail.topics.clone(),
         agent: (detail.hit.agent != "any").then_some(detail.hit.agent.clone()),
         pinned: true,
         supersedes: Vec::new(),
@@ -2020,11 +2378,11 @@ pub fn stats(store: &Store, cfg: &Config) -> Result<MemoryStats> {
     let count_sql = |sql: &str| -> Result<usize> {
         Ok(store.conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
     };
-    let curated = count_sql("SELECT COUNT(*) FROM memory_pages WHERE tier = 'curated'")?;
-    let episodes = count_sql("SELECT COUNT(*) FROM memory_pages WHERE tier = 'episode'")?;
-    let archived = count_sql("SELECT COUNT(*) FROM memory_pages WHERE status = 'archived'")?;
-    let superseded = count_sql("SELECT COUNT(*) FROM memory_pages WHERE status = 'superseded'")?;
-    let pinned = count_sql("SELECT COUNT(*) FROM memory_pages WHERE pinned = 1")?;
+    let curated = count_sql("SELECT COUNT(*) FROM memory_pages WHERE workspace = 'personal' AND tier = 'curated'")?;
+    let episodes = count_sql("SELECT COUNT(*) FROM memory_pages WHERE workspace = 'personal' AND tier = 'episode'")?;
+    let archived = count_sql("SELECT COUNT(*) FROM memory_pages WHERE workspace = 'personal' AND status = 'archived'")?;
+    let superseded = count_sql("SELECT COUNT(*) FROM memory_pages WHERE workspace = 'personal' AND status = 'superseded'")?;
+    let pinned = count_sql("SELECT COUNT(*) FROM memory_pages WHERE workspace = 'personal' AND pinned = 1")?;
 
     let broken_links = {
         let mut st = store.conn.prepare(
@@ -2037,12 +2395,12 @@ pub fn stats(store: &Store, cfg: &Config) -> Result<MemoryStats> {
     let embed_cfg = cfg.memory.embeddings.to_embed_config();
     let embedded = if embed_cfg.enabled() {
         store.conn.query_row(
-            "SELECT COUNT(*) FROM memory_pages WHERE embedding IS NOT NULL AND embedding_model = ?1",
+            "SELECT COUNT(*) FROM memory_pages WHERE workspace = 'personal' AND embedding IS NOT NULL AND embedding_model = ?1",
             [embed_cfg.model.trim()],
             |r| r.get::<_, i64>(0),
         )? as usize
     } else {
-        count_sql("SELECT COUNT(*) FROM memory_pages WHERE embedding IS NOT NULL")?
+        count_sql("SELECT COUNT(*) FROM memory_pages WHERE workspace = 'personal' AND embedding IS NOT NULL")?
     };
 
     let uncaptured_sessions = store.conn.query_row(
@@ -2080,8 +2438,9 @@ pub fn list_pages(
     let mut st = store.conn.prepare(
         "SELECT path, id, tier, title, description, kind, scope, agent,
                 status, pinned, is_index, salience, modified_at, expires_at,
-                origin_session, body
+                origin_session, body, workspace, author, confirmations, verified_at
          FROM memory_pages
+         WHERE workspace = 'personal'
          ORDER BY pinned DESC, modified_at DESC, path ASC",
     )?;
     let pages: Vec<PageRow> = st
@@ -2366,6 +2725,7 @@ mod tests {
                 include_stale: false,
                 include_archive: false,
                 log_access: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2391,6 +2751,7 @@ mod tests {
                 include_stale: false,
                 include_archive: false,
                 log_access: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2421,6 +2782,7 @@ mod tests {
                 pinned: true,
                 supersedes: vec![],
                 origin_session: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2441,6 +2803,7 @@ mod tests {
                 pinned: false,
                 supersedes: vec![],
                 origin_session: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2462,6 +2825,7 @@ mod tests {
                 pinned: true,
                 supersedes: vec![pinned_res.id.clone(), unpinned_res.id.clone()],
                 origin_session: Some("sess-1".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2718,6 +3082,7 @@ mod tests {
                 pinned: true,
                 supersedes: vec![],
                 origin_session: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2740,6 +3105,7 @@ mod tests {
                 pinned: true,
                 supersedes: vec![],
                 origin_session: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2905,5 +3271,250 @@ mod tests {
             let mode = fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn remote_workspace_topic_provenance_and_sync_preservation() {
+        let (_dir, paths, mut cfg, store) = test_env();
+        let repo = _dir.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        // Bind a remote workspace "team" to project "repo".
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "team".into(),
+            url: "https://frag.example.com".into(),
+            topics: vec!["deploy".into()],
+            projects: vec!["repo".into()],
+            auto_sync_mins: 5,
+            role: "rw".into(),
+            auto_publish: crate::config::AutoPublishMode::Live,
+            ca_cert: None,
+            allow_insecure_http: false,
+        });
+
+        // Write a local personal note with a topic.
+        let local_note = write_note(
+            &store,
+            &paths,
+            &cfg,
+            &WriteNoteReq {
+                title: "Personal Deploy Note".into(),
+                body: "Deploy runs via systemd unit.".into(),
+                kind: "fact".into(),
+                scope: "project".into(),
+                cwd: Some(repo.clone()),
+                topics: vec!["deploy".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let now_rfc = chrono::Utc::now().to_rfc3339();
+        // Cache a remote team rule & a second non-matching workspace note directly via store cache.
+        crate::workspace::cache_remote_note(
+            &store,
+            "team",
+            &crate::workspace::RemoteNoteRecord {
+                id: "remote-rule-1".into(),
+                workspace_id: "ws-team".into(),
+                title: "Car Wheels Rule".into(),
+                description: "Mandatory safety invariant".into(),
+                body: "Car always has 4 wheels during deploy checks.".into(),
+                kind: "rule".into(),
+                topics: vec!["deploy".into(), "architecture".into()],
+                tags: vec!["invariant".into()],
+                projects: vec!["repo".into()],
+                status: "active".into(),
+                author: "alice".into(),
+                confirmations: 5,
+                version: 1,
+                supersedes: vec![],
+                verified_at: Some(now_rfc.clone()),
+                created_at: now_rfc.clone(),
+                updated_at: now_rfc.clone(),
+            },
+        )
+        .unwrap();
+        crate::workspace::cache_remote_note(
+            &store,
+            "other",
+            &crate::workspace::RemoteNoteRecord {
+                id: "other-note-1".into(),
+                workspace_id: "ws-other".into(),
+                title: "Other Team Wheels".into(),
+                description: "".into(),
+                body: "Deploy notes for another project.".into(),
+                kind: "fact".into(),
+                topics: vec!["billing".into()],
+                tags: vec![],
+                projects: vec![],
+                status: "active".into(),
+                author: "bob".into(),
+                confirmations: 1,
+                version: 1,
+                supersedes: vec![],
+                verified_at: None,
+                created_at: now_rfc.clone(),
+                updated_at: now_rfc,
+            },
+        )
+        .unwrap();
+
+        // Running local sync must NOT purge cached remote notes (`workspace != 'personal'`).
+        fs::remove_file(&local_note.path).unwrap();
+        sync(&store, &paths, &cfg).unwrap();
+        let cached_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM memory_pages WHERE workspace != 'personal'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cached_count, 2);
+
+        // `workspace = "personal"` excludes remote notes.
+        let p_hits = query(
+            &store,
+            &paths,
+            &cfg,
+            &QueryOpts {
+                query: "wheels deploy".into(),
+                cwd: Some(repo.clone()),
+                workspace: "personal".into(),
+                limit: 10,
+                log_access: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(p_hits.is_empty());
+
+        // `workspace = "auto"` matches bound `team` workspace for `repo`, excludes unbound `other`.
+        let auto_hits = query(
+            &store,
+            &paths,
+            &cfg,
+            &QueryOpts {
+                query: "deploy".into(),
+                cwd: Some(repo.clone()),
+                workspace: "auto".into(),
+                limit: 10,
+                log_access: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(auto_hits.len(), 1);
+        assert_eq!(auto_hits[0].workspace, "team");
+        assert_eq!(auto_hits[0].author, "alice");
+        assert_eq!(auto_hits[0].kind, "rule");
+        assert_eq!(auto_hits[0].confirmations, 5);
+
+        // `topic` filter matches `deploy`, misses `billing` on `team`.
+        let miss_topic = query(
+            &store,
+            &paths,
+            &cfg,
+            &QueryOpts {
+                query: "deploy".into(),
+                cwd: Some(repo.clone()),
+                workspace: "team".into(),
+                topic: Some("billing".into()),
+                limit: 10,
+                log_access: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(miss_topic.is_empty());
+
+        // `workspace = "all"` sees both cached workspaces when topic matches or is None.
+        let all_hits = query(
+            &store,
+            &paths,
+            &cfg,
+            &QueryOpts {
+                query: "deploy".into(),
+                cwd: Some(repo),
+                workspace: "all".into(),
+                limit: 10,
+                log_access: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(all_hits.len(), 2);
+    }
+
+    #[test]
+    fn rrf_merge_dedups_and_preserves_links() {
+        let local = vec![QueryHit {
+            path: "_remote/team/n1.md".into(),
+            id: "n1".into(),
+            tier: MemoryTier::Curated,
+            title: "Cached".into(),
+            description: "".into(),
+            kind: "fact".into(),
+            scope: "global".into(),
+            agent: "any".into(),
+            workspace: "team".into(),
+            author: "old".into(),
+            confirmations: 1,
+            pinned: false,
+            status: "active".into(),
+            score: 0.4,
+            retention: 1.0,
+            snippet: "old snippet".into(),
+            linked_from: Some("hub".into()),
+            links: vec!["notes/a.md".into()],
+        }];
+        let remote = vec![vec![
+            QueryHit {
+                path: "_remote/team/n1.md".into(),
+                id: "n1".into(),
+                tier: MemoryTier::Curated,
+                title: "Fresh".into(),
+                description: "desc".into(),
+                kind: "rule".into(),
+                scope: "global".into(),
+                agent: "any".into(),
+                workspace: "team".into(),
+                author: "alice".into(),
+                confirmations: 4,
+                pinned: false,
+                status: "active".into(),
+                score: 0.9,
+                retention: 1.0,
+                snippet: "fresh snippet".into(),
+                linked_from: None,
+                links: vec![],
+            },
+            QueryHit {
+                path: "_remote/team/n2.md".into(),
+                id: "n2".into(),
+                tier: MemoryTier::Curated,
+                title: "Second".into(),
+                description: "".into(),
+                kind: "fact".into(),
+                scope: "global".into(),
+                agent: "any".into(),
+                workspace: "team".into(),
+                author: "bob".into(),
+                confirmations: 1,
+                pinned: false,
+                status: "active".into(),
+                score: 0.7,
+                retention: 1.0,
+                snippet: "second".into(),
+                linked_from: None,
+                links: vec![],
+            },
+        ]];
+
+        let merged = rrf_merge_hits(local, remote, 10);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "n1");
+        assert_eq!(merged[0].author, "alice");
+        assert_eq!(merged[0].confirmations, 4);
+        assert_eq!(merged[0].links, vec!["notes/a.md"]);
+        assert_eq!(merged[0].linked_from.as_deref(), Some("hub"));
+        assert!(merged[0].score > merged[1].score);
     }
 }

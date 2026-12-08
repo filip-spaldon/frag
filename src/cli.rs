@@ -1,12 +1,13 @@
 //! Non-interactive commands: index, ls, search, show, archive, reopen, attach.
 
-use crate::config::{Config, Paths};
+use crate::config::{self, Config, Paths};
 use crate::adapters;
 use crate::ingest;
 use crate::launch::{self, LaunchSpec, PLACEHOLDER_TITLE};
 use crate::memory::{self, MemoryTier, QueryOpts};
 use crate::render;
 use crate::trash;
+use crate::workspace::{self, JoinOpts, PublishNoteInput, ShareSessionOpts};
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{SegmentRow, SessionFilter, SessionRow, Store, Visibility};
 use anyhow::{Context, Result, bail};
@@ -688,7 +689,15 @@ pub fn watch() -> Result<()> {
     }
 }
 
-pub fn memory_search(query: Vec<String>, scope: String, kind: Option<String>, all: bool, json: bool) -> Result<()> {
+pub fn memory_search(
+    query: Vec<String>,
+    scope: String,
+    workspace: String,
+    topic: Option<String>,
+    kind: Option<String>,
+    all: bool,
+    json: bool,
+) -> Result<()> {
     let ctx = Ctx::open()?;
     memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg)?;
     let effective_scope = if all && scope == "auto" { "all".to_string() } else { scope };
@@ -698,6 +707,8 @@ pub fn memory_search(query: Vec<String>, scope: String, kind: Option<String>, al
         scope: effective_scope,
         agent: None,
         kind,
+        topic,
+        workspace,
         limit: 20,
         include_stale: all,
         include_archive: all,
@@ -717,6 +728,9 @@ pub fn memory_search(query: Vec<String>, scope: String, kind: Option<String>, al
                     "kind": h.kind,
                     "scope": h.scope,
                     "agent": h.agent,
+                    "workspace": h.workspace,
+                    "author": h.author,
+                    "confirmations": h.confirmations,
                     "pinned": h.pinned,
                     "status": h.status,
                     "score": h.score,
@@ -731,7 +745,17 @@ pub fn memory_search(query: Vec<String>, scope: String, kind: Option<String>, al
         return Ok(());
     }
     for h in &hits {
-        let mark = if h.pinned { "  [pin]" } else { "" };
+        let mut mark = String::new();
+        if h.kind.eq_ignore_ascii_case("rule") {
+            mark.push_str("  [TEAM RULE]");
+        }
+        if !h.workspace.eq_ignore_ascii_case("personal") {
+            let author = if h.author.trim().is_empty() { "member" } else { h.author.trim() };
+            mark.push_str(&format!("  [ws:{} · @{}]", plain(&h.workspace), plain(author)));
+        }
+        if h.pinned {
+            mark.push_str("  [pin]");
+        }
         println!(
             "{:<14} {:<8} {:<9} {:<18} {:.2}  {}  ({}){mark}",
             plain(&h.id),
@@ -816,6 +840,19 @@ pub fn memory_show(id: String) -> Result<()> {
         note.hit.pinned,
         note.hit.retention,
     );
+    if !note.hit.workspace.eq_ignore_ascii_case("personal") || !note.hit.author.trim().is_empty() {
+        let author = if note.hit.author.trim().is_empty() { "member" } else { note.hit.author.trim() };
+        println!(
+            "workspace: {}  author: @{}  confirmations: {}",
+            plain(&note.hit.workspace),
+            plain(author),
+            note.hit.confirmations
+        );
+    }
+    if !note.topics.is_empty() {
+        let topics: Vec<_> = note.topics.iter().map(|t| plain(t).into_owned()).collect();
+        println!("topics: {}", topics.join(", "));
+    }
     if !note.tags.is_empty() {
         let tags: Vec<_> = note.tags.iter().map(|t| plain(t).into_owned()).collect();
         println!("tags: {}", tags.join(", "));
@@ -1066,6 +1103,503 @@ pub fn usage(agent: Option<String>, cached: bool, json: bool) -> Result<()> {
             crate::usage::sparkline(&u.local.recent_days),
         );
     }
+    Ok(())
+}
+
+pub fn workspace_ls() -> Result<()> {
+    let ctx = Ctx::open()?;
+    if ctx.cfg.workspaces.remote.is_empty() {
+        println!("no remote workspaces configured (run `frag workspace join <url> --workspace <id> --token <tok>`)");
+        return Ok(());
+    }
+    let tokens = config::load_workspace_tokens(&ctx.paths);
+    for ws in &ctx.cfg.workspaces.remote {
+        let active = if ctx.cfg.workspaces.active.eq_ignore_ascii_case(&ws.name) {
+            "*"
+        } else {
+            " "
+        };
+        let tok_state = if tokens.get(&ws.name).is_some_and(|t| !t.trim().is_empty()) {
+            "token:ok"
+        } else {
+            "token:missing"
+        };
+        let topics = if ws.topics.is_empty() { "-".to_string() } else { ws.topics.join(",") };
+        let projects = if ws.projects.is_empty() { "-".to_string() } else { ws.projects.join(",") };
+        println!(
+            "{active} {:<16} role={:<5} publish={:<6} {tok_state:<13} topics={:<16} projects={:<16} {}",
+            plain(&ws.name),
+            plain(&ws.role),
+            ws.auto_publish.as_str(),
+            plain(&topics),
+            plain(&projects),
+            plain(&ws.url),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn workspace_join(
+    url: String,
+    workspace: String,
+    token: String,
+    topics: Vec<String>,
+    projects: Vec<String>,
+    ca_cert: Option<PathBuf>,
+    allow_insecure_http: bool,
+) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let res = workspace::join_workspace(
+        &ctx.store,
+        &ctx.paths,
+        &ctx.cfg,
+        JoinOpts {
+            url,
+            workspace,
+            token,
+            topics,
+            projects,
+            ca_cert: ca_cert.map(|p| p.to_string_lossy().into_owned()),
+            allow_insecure_http,
+        },
+    )?;
+    println!(
+        "joined workspace '{}' at {} (role={}, actor=@{}, auto_publish={}) — synced {} notes, {} shared sessions",
+        plain(&res.workspace),
+        plain(&res.url),
+        plain(&res.role),
+        plain(&res.actor),
+        res.auto_publish.as_str(),
+        res.notes_synced,
+        res.sessions_synced,
+    );
+    Ok(())
+}
+
+pub fn workspace_sync(name: Option<String>) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let reports = workspace::sync_all_workspaces(&ctx.store, &ctx.paths, &ctx.cfg, name.as_deref())?;
+    if reports.is_empty() {
+        println!("no remote workspaces configured");
+        return Ok(());
+    }
+    for r in reports {
+        println!(
+            "{:<16} notes_synced={}  sessions_synced={}",
+            plain(&r.workspace),
+            r.notes_synced,
+            r.sessions_synced,
+        );
+    }
+    Ok(())
+}
+
+pub fn workspace_rm(name: String) -> Result<()> {
+    let ctx = Ctx::open()?;
+    workspace::remove_workspace(&ctx.store, &ctx.paths, &ctx.cfg, &name)?;
+    println!("removed workspace '{}'", plain(&name));
+    Ok(())
+}
+
+pub fn memory_publish(
+    note: String,
+    ws_name: String,
+    topics: Vec<String>,
+    redact: bool,
+    dry_run: bool,
+) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let input = resolve_publish_note_input(&ctx, &note, topics, redact)?;
+    let out = workspace::publish_note(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, input, dry_run)?;
+    if out.dry_run {
+        println!("[dry-run] workspace={} title=\"{}\"", plain(&ws_name), plain(&out.sanitized_title));
+        println!("redacted={} stripped={}", out.redacted_count, out.stripped_count);
+        println!("---\n{}", plain(&out.sanitized_body));
+        return Ok(());
+    }
+    let rec = out.note.context("server did not return published note")?;
+    let author = if rec.author.trim().is_empty() { "member" } else { rec.author.trim() };
+    println!(
+        "published {} to workspace '{}' (status={}, author=@{}, topics={}, redacted={}, stripped={})",
+        plain(&rec.id),
+        plain(&ws_name),
+        plain(&rec.status),
+        plain(author),
+        if rec.topics.is_empty() { "-".to_string() } else { rec.topics.join(",") },
+        out.redacted_count,
+        out.stripped_count,
+    );
+    Ok(())
+}
+
+fn resolve_publish_note_input(
+    ctx: &Ctx,
+    note: &str,
+    cli_topics: Vec<String>,
+    redact: bool,
+) -> Result<PublishNoteInput> {
+    let clean_cli_topics: Vec<String> = cli_topics
+        .into_iter()
+        .map(|t| memory::slugify(&t))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let path = std::path::Path::new(note);
+    if path.is_file() {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading note file {}", path.display()))?;
+        let parsed = memory::frontmatter::parse(&raw);
+        let fallback_title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled note")
+            .to_string();
+        let first_h1 = parsed.body.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("# ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let title = parsed
+            .meta
+            .name
+            .filter(|s| !s.trim().is_empty())
+            .or(first_h1)
+            .unwrap_or(fallback_title);
+        let mut topics = parsed.meta.topics;
+        for t in clean_cli_topics {
+            if !topics.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                topics.push(t);
+            }
+        }
+        let mut projects = parsed.meta.projects;
+        if let Some(ref sc) = parsed.meta.scope
+            && let Some(p) = sc.strip_prefix("project:")
+            && !projects.iter().any(|x| x.eq_ignore_ascii_case(p))
+        {
+            projects.push(p.to_string());
+        }
+        return Ok(PublishNoteInput {
+            title,
+            description: parsed.meta.description.unwrap_or_default(),
+            body: parsed.body,
+            kind: parsed.meta.kind.unwrap_or_else(|| "fact".to_string()),
+            topics,
+            tags: parsed.meta.tags,
+            projects,
+            supersedes: parsed.meta.supersedes,
+            redact,
+        });
+    }
+
+    memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg)?;
+    let detail = memory::index::read_note(&ctx.store, &ctx.paths, &ctx.cfg, note, false)?;
+    let mut topics = detail.topics;
+    for t in clean_cli_topics {
+        if !topics.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+            topics.push(t);
+        }
+    }
+    let mut projects = detail.projects;
+    if let Some(p) = detail.hit.scope.strip_prefix("project:")
+        && !projects.iter().any(|x| x.eq_ignore_ascii_case(p))
+    {
+        projects.push(p.to_string());
+    }
+    Ok(PublishNoteInput {
+        title: detail.hit.title,
+        description: detail.hit.description,
+        body: detail.body,
+        kind: detail.hit.kind,
+        topics,
+        tags: detail.tags,
+        projects,
+        supersedes: Vec::new(),
+        redact,
+    })
+}
+
+pub fn memory_topics(ws_opt: Option<String>) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let tokens = config::load_workspace_tokens(&ctx.paths);
+    let target_ws = ws_opt.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let list = if let Some(name) = target_ws {
+        if name.eq_ignore_ascii_case("personal") {
+            workspace::local_topics_summary(&ctx.store, Some("personal"))?
+        } else if let Some(ws) = ctx
+            .cfg
+            .workspaces
+            .remote
+            .iter()
+            .find(|w| w.name.eq_ignore_ascii_case(name))
+            && let Some(tok) = tokens.get(&ws.name)
+        {
+            match workspace::list_workspace_topics(ws, tok) {
+                Ok(remote) => remote,
+                Err(_) => workspace::local_topics_summary(&ctx.store, Some(&ws.name))?,
+            }
+        } else {
+            workspace::local_topics_summary(&ctx.store, Some(name))?
+        }
+    } else if let Some(ws) = ctx.cfg.workspaces.remote.first()
+        && let Some(tok) = tokens.get(&ws.name)
+    {
+        match workspace::list_workspace_topics(ws, tok) {
+            Ok(remote) => remote,
+            Err(_) => workspace::local_topics_summary(&ctx.store, None)?,
+        }
+    } else {
+        workspace::local_topics_summary(&ctx.store, None)?
+    };
+
+    if list.is_empty() {
+        println!("no topics found");
+        return Ok(());
+    }
+    for t in list {
+        println!(
+            "{:<20} notes={}  verified={}  sessions={}",
+            plain(&t.slug),
+            t.note_count,
+            t.verified_count,
+            t.session_count,
+        );
+    }
+    Ok(())
+}
+
+pub fn memory_topic(slug: String, ws_opt: Option<String>) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let tokens = config::load_workspace_tokens(&ctx.paths);
+    let target_ws = ws_opt.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let remote_cfg = target_ws
+        .and_then(|name| {
+            if name.eq_ignore_ascii_case("personal") {
+                None
+            } else {
+                ctx.cfg
+                    .workspaces
+                    .remote
+                    .iter()
+                    .find(|w| w.name.eq_ignore_ascii_case(name))
+            }
+        })
+        .or_else(|| {
+            if target_ws.is_some() {
+                None
+            } else {
+                ctx.cfg.workspaces.remote.first()
+            }
+        });
+
+    let brief = if let Some(ws) = remote_cfg
+        && let Some(tok) = tokens.get(&ws.name)
+    {
+        match workspace::fetch_topic_brief(&ctx.store, ws, tok, &slug) {
+            Ok(b) => b,
+            Err(err) => {
+                let cached = workspace::local_topic_brief(&ctx.store, Some(&ws.name), &slug)?;
+                if cached.is_empty() {
+                    return Err(err);
+                }
+                cached
+            }
+        }
+    } else {
+        workspace::local_topic_brief(&ctx.store, target_ws, &slug)?
+    };
+
+    if brief.is_empty() {
+        println!("no notes found for topic '{}'", plain(&slug));
+        return Ok(());
+    }
+    println!("# Topic: {}", plain(&brief.topic));
+    for (heading, notes) in [
+        ("Rules / Invariants", &brief.rules),
+        ("Decisions", &brief.decisions),
+        ("Gotchas", &brief.gotchas),
+        ("Procedures", &brief.procedures),
+        ("Facts", &brief.facts),
+    ] {
+        if notes.is_empty() {
+            continue;
+        }
+        println!("\n## {heading}");
+        for n in notes {
+            let author = if n.author.trim().is_empty() { "member" } else { n.author.trim() };
+            let ver = if n.verified_at.is_some() { " [verified]" } else { "" };
+            println!(
+                "  [{}] @{}{ver} (c={}) — {}",
+                plain(&n.id),
+                plain(author),
+                n.confirmations,
+                plain(&n.title)
+            );
+            if !n.description.trim().is_empty() {
+                println!("    {}", plain(&n.description));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn session_share(
+    sid: String,
+    ws_name: String,
+    mode: String,
+    topics: Vec<String>,
+    include_tools: bool,
+    redact: bool,
+    dry_run: bool,
+) -> Result<()> {
+    let mut ctx = Ctx::open()?;
+    ctx.refresh()?;
+    let resolved = ctx.store.resolve_session(&sid)?;
+    let out = workspace::share_session(
+        &ctx.store,
+        &ctx.paths,
+        &ctx.cfg,
+        ShareSessionOpts {
+            session: resolved,
+            workspace: ws_name.clone(),
+            mode,
+            topics,
+            include_tools,
+            redact,
+            dry_run,
+        },
+    )?;
+    if out.dry_run {
+        println!(
+            "[dry-run] workspace={} turns={} redacted={} stripped={}",
+            plain(&ws_name),
+            out.turn_count,
+            out.redacted_count,
+            out.stripped_count
+        );
+        return Ok(());
+    }
+    let rec = out.record.context("missing created shared session record")?;
+    println!(
+        "shared session {} -> workspace '{}' as {} (mode={}, v{}, turns={}, redacted={}, stripped={})",
+        short(&sid),
+        plain(&ws_name),
+        plain(&rec.id),
+        plain(&rec.access_mode),
+        rec.version,
+        out.turn_count,
+        out.redacted_count,
+        out.stripped_count,
+    );
+    Ok(())
+}
+
+pub fn session_ls(ws_name: String, topic: Option<String>) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let rows = workspace::list_remote_sessions(
+        &ctx.store,
+        &ctx.paths,
+        &ctx.cfg,
+        &ws_name,
+        topic.as_deref(),
+    )?;
+    if rows.is_empty() {
+        println!("no shared sessions in workspace '{}'", plain(&ws_name));
+        return Ok(());
+    }
+    for r in rows {
+        let lock = r
+            .locked_by
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|u| format!("locked:@{u}"))
+            .unwrap_or_else(|| "unlocked".to_string());
+        println!(
+            "{:<16} {:<3} v{:<3} {:>3}t  {:<18} @{:<12} {}",
+            plain(&r.id),
+            plain(&r.access_mode),
+            r.version,
+            r.turn_count,
+            plain(&lock),
+            plain(if r.shared_by.is_empty() { "member" } else { &r.shared_by }),
+            plain(&truncate(&r.title, 48)),
+        );
+    }
+    Ok(())
+}
+
+pub fn session_pull(snap_id: String, ws_name: String) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let res = workspace::pull_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id)?;
+    println!(
+        "pulled {} (v{}, mode={}) from workspace '{}' -> local session {} (use `frag resume {}`)",
+        plain(&res.record.id),
+        res.record.version,
+        plain(&res.record.access_mode),
+        plain(&ws_name),
+        short(&res.local_session_id),
+        short(&res.local_session_id),
+    );
+    Ok(())
+}
+
+pub fn session_lock(snap_id: String, ws_name: String, ttl_secs: u64) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let grant = workspace::lock_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id, ttl_secs)?;
+    println!(
+        "locked {} in workspace '{}' by @{} (v{}, expires {})",
+        plain(&snap_id),
+        plain(&ws_name),
+        plain(&grant.locked_by),
+        grant.version,
+        plain(&grant.lock_expires_at),
+    );
+    Ok(())
+}
+
+pub fn session_unlock(snap_id: String, ws_name: String, force: bool) -> Result<()> {
+    let ctx = Ctx::open()?;
+    workspace::unlock_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id, force)?;
+    println!("unlocked {} in workspace '{}'", plain(&snap_id), plain(&ws_name));
+    Ok(())
+}
+
+pub fn session_push(snap_id: String, ws_name: String, session_id: String, redact: bool) -> Result<()> {
+    let mut ctx = Ctx::open()?;
+    ctx.refresh()?;
+    let resolved = ctx.store.resolve_session(&session_id)?;
+    let updated = workspace::push_session(
+        &ctx.store,
+        &ctx.paths,
+        &ctx.cfg,
+        &ws_name,
+        &snap_id,
+        &resolved,
+        redact,
+    )?;
+    println!(
+        "pushed local session {} -> {} in workspace '{}' (v{}, {} turns)",
+        short(&resolved),
+        plain(&updated.id),
+        plain(&ws_name),
+        updated.version,
+        updated.turns.len(),
+    );
+    Ok(())
+}
+
+pub fn server_init(dir: Option<PathBuf>, external_pg: bool) -> Result<()> {
+    let target = dir.unwrap_or_else(|| PathBuf::from("frag-server"));
+    let report = workspace::server_init(&target, external_pg)?;
+    let db_mode = if report.external_pg { "external-pg" } else { "embedded-pg" };
+    println!("initialized frag-server ({db_mode}) in {}", report.dir.display());
+    println!("  compose: {}", report.compose_file.display());
+    println!("  env:     {} (0600)", report.env_file.display());
+    println!("  guide:   {}", report.readme_file.display());
     Ok(())
 }
 

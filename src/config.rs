@@ -1068,18 +1068,25 @@ pub fn remove_remote_workspace(paths: &Paths, name: &str) -> Result<()> {
         .parse()
         .with_context(|| format!("parsing {}", file.display()))?;
     let mut changed = false;
-    if let Some(arr) = doc
+    if let Some(ws_tbl) = doc
         .get_mut("workspaces")
         .and_then(|v| v.as_table_like_mut())
-        .and_then(|t| t.get_mut("remote"))
-        .and_then(|r| r.as_array_of_tables_mut())
     {
-        let mut idx = arr.len();
-        while idx > 0 {
-            idx -= 1;
-            if arr.get(idx).and_then(|t| t.get("name")).and_then(|v| v.as_str()) == Some(name) {
-                arr.remove(idx);
-                changed = true;
+        if ws_tbl.get("active").and_then(|v| v.as_str()) == Some(name) {
+            ws_tbl.insert("active", toml_edit::value("personal"));
+            changed = true;
+        }
+        if let Some(arr) = ws_tbl
+            .get_mut("remote")
+            .and_then(|r| r.as_array_of_tables_mut())
+        {
+            let mut idx = arr.len();
+            while idx > 0 {
+                idx -= 1;
+                if arr.get(idx).and_then(|t| t.get("name")).and_then(|v| v.as_str()) == Some(name) {
+                    arr.remove(idx);
+                    changed = true;
+                }
             }
         }
     }

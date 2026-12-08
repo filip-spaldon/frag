@@ -705,6 +705,7 @@ pub fn sweep(
             "SELECT path, tier, kind, salience, modified_at, expires_at
              FROM memory_pages
              WHERE status = 'active'
+               AND workspace = 'personal'
                AND pinned = 0
                AND is_index = 0
                AND lower(kind) NOT IN ('rule', 'procedure')
@@ -729,7 +730,7 @@ pub fn sweep(
         let mut st = store.conn.prepare(
             "SELECT path, modified_at
              FROM memory_pages
-             WHERE tier = 'episode' AND status = 'archived' AND pinned = 0
+             WHERE tier = 'episode' AND status = 'archived' AND workspace = 'personal' AND pinned = 0
              ORDER BY path ASC",
         )?;
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
@@ -850,7 +851,7 @@ fn load_existing_memory_catalog(
     let mut st = store.conn.prepare(
         "SELECT path, id, title, description, scope
          FROM memory_pages
-         WHERE status = 'active' AND is_index = 0 AND lower(kind) != 'episode'
+         WHERE status = 'active' AND workspace = 'personal' AND is_index = 0 AND lower(kind) != 'episode'
          ORDER BY pinned DESC, modified_at DESC, path ASC",
     )?;
     let rows: Vec<(String, String, String, String, String)> = st
@@ -1616,6 +1617,54 @@ Each element must have:
 }
 
 #[allow(clippy::too_many_arguments)]
+fn auto_publish_candidate(
+    store: &Store,
+    paths: &Paths,
+    cfg: &Config,
+    cand: &ExtractCandidate,
+    scope: &str,
+    cwd: Option<&Path>,
+) -> bool {
+    let mut project_keys = cwd
+        .map(|d| resolve_project(d, &paths.home).keys)
+        .unwrap_or_default();
+    if let Some(proj) = scope.strip_prefix("project:")
+        && !project_keys.iter().any(|k| k.eq_ignore_ascii_case(proj))
+    {
+        project_keys.push(proj.to_string());
+    }
+
+    let matched = cfg.workspaces_for_project(&project_keys);
+    for ws in matched {
+        if scope == "global" && !ws.projects.is_empty() {
+            continue;
+        }
+        let projects = scope
+            .strip_prefix("project:")
+            .map(|p| vec![p.to_string()])
+            .unwrap_or_default();
+        let input = crate::workspace::PublishNoteInput {
+            title: cand.title.clone(),
+            description: cand.description.clone(),
+            body: cand.body.clone(),
+            kind: cand.kind.clone(),
+            topics: ws.topics.clone(),
+            tags: cand.tags.clone(),
+            projects,
+            supersedes: Vec::new(),
+            redact: false,
+        };
+        if matches!(
+            crate::workspace::try_auto_publish_note(store, paths, cfg, ws, input),
+            crate::workspace::AutoPublishOutcome::QuarantinedSecrets
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_candidates(
     store: &Store,
     paths: &Paths,
@@ -1635,6 +1684,11 @@ fn apply_candidates(
                     report.notes_created += 1;
                     continue;
                 }
+                let quarantined = auto_publish_candidate(store, paths, cfg, cand, &scope, cwd);
+                let mut tags = cand.tags.clone();
+                if quarantined && !tags.iter().any(|t| t.eq_ignore_ascii_case("quarantined")) {
+                    tags.push("quarantined".to_string());
+                }
                 let req = index::WriteNoteReq {
                     title: cand.title.clone(),
                     body: cand.body.clone(),
@@ -1642,7 +1696,8 @@ fn apply_candidates(
                     scope,
                     cwd: cwd.map(Path::to_path_buf),
                     description: (!cand.description.is_empty()).then_some(cand.description.clone()),
-                    tags: cand.tags.clone(),
+                    topics: Vec::new(),
+                    tags,
                     agent: None,
                     pinned: false,
                     supersedes: Vec::new(),
@@ -1666,6 +1721,11 @@ fn apply_candidates(
                     }
                     continue;
                 }
+                let quarantined = auto_publish_candidate(store, paths, cfg, cand, &scope, cwd);
+                let mut tags = cand.tags.clone();
+                if quarantined && !tags.iter().any(|t| t.eq_ignore_ascii_case("quarantined")) {
+                    tags.push("quarantined".to_string());
+                }
                 let req = index::WriteNoteReq {
                     title: cand.title.clone(),
                     body: cand.body.clone(),
@@ -1673,7 +1733,8 @@ fn apply_candidates(
                     scope,
                     cwd: cwd.map(Path::to_path_buf),
                     description: (!cand.description.is_empty()).then_some(cand.description.clone()),
-                    tags: cand.tags.clone(),
+                    topics: Vec::new(),
+                    tags,
                     agent: None,
                     pinned: false,
                     supersedes: vec![target_id.clone()],
@@ -2228,6 +2289,7 @@ mod tests {
                 scope: "project:frag".into(),
                 cwd: Some(repo.clone()),
                 description: None,
+                topics: vec![],
                 tags: vec![],
                 agent: None,
                 pinned: true,
@@ -2249,6 +2311,7 @@ mod tests {
                 scope: "project:frag".into(),
                 cwd: Some(repo.clone()),
                 description: None,
+                topics: vec![],
                 tags: vec![],
                 agent: None,
                 pinned: false,
@@ -2647,5 +2710,69 @@ mod tests {
         drop(held_lock);
         // Once released, lock can be acquired again.
         assert!(try_acquire_session_lock(&paths, &short_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn auto_publish_quarantines_secrets_without_network_io() {
+        let (_dir, paths, mut cfg, store) = test_env();
+        let repo = _dir.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "team".into(),
+            url: format!("http://127.0.0.1:{port}"),
+            topics: vec!["ops".into()],
+            projects: vec!["repo".into()],
+            auto_sync_mins: 5,
+            role: "rw".into(),
+            auto_publish: crate::config::AutoPublishMode::Live,
+            ca_cert: None,
+            allow_insecure_http: false,
+        });
+        crate::config::save_workspace_token(&paths, "team", "frag_ws_testtoken").unwrap();
+
+        let cand = ExtractCandidate {
+            action: "create".into(),
+            target_id: None,
+            kind: "fact".into(),
+            scope: "project:repo".into(),
+            title: "CI Token Setup".into(),
+            description: "Token config".into(),
+            tags: vec!["ci".into()],
+            body: "Configure CI with ghp_1234567890abcdefghijklmnopqrstuvwxyz before deploy.".into(),
+        };
+
+        let mut report = CaptureReport::default();
+        apply_candidates(
+            &store,
+            &paths,
+            &cfg,
+            &[cand],
+            "project:repo",
+            Some(&repo),
+            Some("sess-1"),
+            false,
+            &mut report,
+        );
+
+        assert_eq!(report.notes_created, 1);
+        assert!(report.errors.is_empty());
+
+        // Gate 1 Strict MUST have aborted before any curl connection.
+        assert!(matches!(
+            listener.accept(),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+
+        // Note must remain local only with `quarantined` tag.
+        let pages = index::list_pages(&store, &cfg, None, None, false).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].workspace, "personal");
+        let detail = index::read_note(&store, &paths, &cfg, &pages[0].path, false).unwrap();
+        assert!(detail.tags.iter().any(|t| t == "quarantined"));
     }
 }

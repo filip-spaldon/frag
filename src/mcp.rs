@@ -1,10 +1,14 @@
 //! MCP server over stdio (SPEC §11): session history and shared memory tools for agents launched
 //! by frag. Newline-delimited JSON-RPC 2.0. Every output is hard-capped.
 
-use crate::config::{Config, Paths};
-use crate::memory::{QueryOpts, WriteNoteReq, index as memory_index};
+use crate::config::{self, AccessRole, AutoPublishMode, Config, Paths};
+use crate::memory::{QueryOpts, WriteNoteReq, index as memory_index, resolve_project};
 use crate::model::AgentKind;
-use crate::store::{SessionFilter, Store};
+use crate::store::{SessionFilter, SharedSessionCacheRow, Store};
+use crate::workspace::{
+    self, PublishNoteInput, RemoteNoteRecord, RemoteSessionRecord, RemoteSessionSummary,
+    RemoteSessionTurn, RemoteTopicBrief,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -117,10 +121,12 @@ fn tools() -> Value {
         },
         {
             "name": "memory_query",
-            "description": "Search shared curated and episodic memory notes (project-aware, retention-ranked, diacritic-insensitive). Returns compact hits; use memory_read for full body.",
+            "description": "Search shared curated and episodic memory notes (project-aware, workspace-aware, retention-ranked, diacritic-insensitive). Returns compact hits; use memory_read for full body.",
             "inputSchema": {"type": "object", "required": ["query"], "properties": {
                 "query": {"type": "string"},
                 "scope": {"type": "string", "enum": ["auto", "project", "global", "all"], "default": "auto"},
+                "workspace": {"type": "string", "default": "auto", "description": "auto (personal + bound team workspaces), personal, all, or workspace name"},
+                "topic": {"type": "string", "description": "Optional topic slug filter"},
                 "kind": {"type": "string", "enum": ["fact", "decision", "gotcha", "procedure", "rule", "episode"]},
                 "limit": {"type": "integer", "default": 8, "description": "Max hits (1..20)"},
                 "include_stale": {"type": "boolean", "default": false},
@@ -138,12 +144,14 @@ fn tools() -> Value {
         },
         {
             "name": "memory_write",
-            "description": "Write a durable curated memory note (secrets are redacted automatically). Defaults to kind=fact, scope=project, pinned=true.",
+            "description": "Write a durable curated memory note (personal local file or remote team workspace via Gate 1 privacy firewall). Defaults to kind=fact, scope=project, workspace=personal, pinned=true.",
             "inputSchema": {"type": "object", "required": ["title", "body"], "properties": {
                 "title": {"type": "string"},
                 "body": {"type": "string"},
                 "kind": {"type": "string", "enum": ["fact", "decision", "gotcha", "procedure", "rule"], "default": "fact"},
                 "scope": {"type": "string", "default": "project", "description": "project (default), global, or project:<slug>"},
+                "workspace": {"type": "string", "default": "personal", "description": "personal (default), auto (bound writable workspace for cwd), or remote workspace name"},
+                "topics": {"type": "array", "items": {"type": "string"}, "description": "Topic slugs (used for topic briefs and remote workspace notes)"},
                 "description": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "agent": {"type": "string", "enum": ["any", "claude", "codex", "agy"]},
@@ -158,6 +166,33 @@ fn tools() -> Value {
                 "id": {"type": "string", "description": "Note id, relative path, or unique stem"},
                 "signal": {"type": "string", "enum": ["helpful", "not_helpful", "pin", "unpin", "archive", "restore"]}
             }}
+        },
+        {
+            "name": "memory_topic",
+            "description": "Return a structured topic brief (team rules/invariants, decisions, gotchas, procedures, facts).",
+            "inputSchema": {"type": "object", "required": ["topic"], "properties": {
+                "topic": {"type": "string", "description": "Topic slug"},
+                "workspace": {"type": "string", "description": "Optional workspace name (defaults to bound workspace or local cache)"},
+                "max_tokens": {"type": "integer", "default": 4000, "description": "Output cap, at most 20000"}
+            }}
+        },
+        {
+            "name": "workspace_sessions",
+            "description": "List shared session snapshots in a remote team workspace (read-only view; never modifies private chats).",
+            "inputSchema": {"type": "object", "required": ["workspace"], "properties": {
+                "workspace": {"type": "string", "description": "Remote workspace name"},
+                "topic": {"type": "string", "description": "Optional topic slug filter"},
+                "max_tokens": {"type": "integer", "default": 4000, "description": "Output cap, at most 20000"}
+            }}
+        },
+        {
+            "name": "workspace_session_read",
+            "description": "Read a shared session snapshot (turns, summary, lock status) from a remote team workspace or local cache.",
+            "inputSchema": {"type": "object", "required": ["workspace", "id"], "properties": {
+                "workspace": {"type": "string", "description": "Remote workspace name"},
+                "id": {"type": "string", "description": "Shared session snapshot id"},
+                "max_tokens": {"type": "integer", "default": 4000, "description": "Output cap, at most 20000"}
+            }}
         }
     ])
 }
@@ -171,7 +206,7 @@ impl Server {
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "frag", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Session history (history_*) and shared memory (memory_query, memory_read, memory_write, memory_feedback) across frag agents. Turn numbers count a session's prompts (tN is the N-th user message); the transferred dialog leaves tool calls out, history_show lists them."
+                "instructions": "Session history (history_*), shared/team memory (memory_query, memory_read, memory_write, memory_feedback, memory_topic), and read-only team shared sessions (workspace_sessions, workspace_session_read) across frag agents. Turn numbers count a session's prompts (tN is the N-th user message); the transferred dialog leaves tool calls out, history_show lists them."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools() })),
@@ -197,6 +232,9 @@ impl Server {
             "memory_read" => self.memory_read(args),
             "memory_write" => self.memory_write(args),
             "memory_feedback" => self.memory_feedback(args),
+            "memory_topic" => self.memory_topic(args),
+            "workspace_sessions" => self.workspace_sessions(args),
+            "workspace_session_read" => self.workspace_session_read(args),
             _ => Err(anyhow!("unknown tool {name}")),
         };
         match r {
@@ -463,6 +501,8 @@ impl Server {
         if !matches!(scope.as_str(), "auto" | "project" | "global" | "all") {
             bail!("invalid scope '{scope}' (expected auto, project, global, or all)");
         }
+        let workspace = args["workspace"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("auto").to_string();
+        let topic = args["topic"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let kind = args["kind"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let limit = args["limit"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
         let include_stale = args["include_stale"].as_bool().unwrap_or(false);
@@ -479,6 +519,8 @@ impl Server {
                 scope,
                 agent: self.agent,
                 kind,
+                topic,
+                workspace,
                 limit,
                 include_stale,
                 include_archive,
@@ -491,10 +533,21 @@ impl Server {
         let mut out = Vec::with_capacity(hits.len());
         for h in hits {
             let desc = one_line(&h.description);
-            let mut line = if desc.is_empty() {
-                format!("[{}] ({}, {}, score {:.2}) {}", h.id, h.kind, h.scope, h.score, one_line(&h.title))
+            let rule_badge = if h.kind.eq_ignore_ascii_case("rule") {
+                "[TEAM RULE / INVARIANT] "
             } else {
-                format!("[{}] ({}, {}, score {:.2}) {} — {}", h.id, h.kind, h.scope, h.score, one_line(&h.title), desc)
+                ""
+            };
+            let ws_badge = if !h.workspace.eq_ignore_ascii_case("personal") {
+                let author = if h.author.trim().is_empty() { "member" } else { h.author.trim() };
+                format!(" [ws:{} · @{author}]", h.workspace)
+            } else {
+                String::new()
+            };
+            let mut line = if desc.is_empty() {
+                format!("{rule_badge}[{}]{ws_badge} ({}, {}, score {:.2}) {}", h.id, h.kind, h.scope, h.score, one_line(&h.title))
+            } else {
+                format!("{rule_badge}[{}]{ws_badge} ({}, {}, score {:.2}) {} — {}", h.id, h.kind, h.scope, h.score, one_line(&h.title), desc)
             };
             line.push_str(&format!("\n  path: {}  snippet: {}", h.path, snippet(&h.snippet)));
             if let Some(parent) = &h.linked_from {
@@ -523,6 +576,16 @@ impl Server {
             d.hit.pinned,
             d.hit.status,
         );
+        if !d.hit.workspace.eq_ignore_ascii_case("personal") || !d.hit.author.trim().is_empty() {
+            let author = if d.hit.author.trim().is_empty() { "member" } else { d.hit.author.trim() };
+            out.push_str(&format!(
+                "workspace: {} | author: @{} | confirmations: {}\n",
+                d.hit.workspace, author, d.hit.confirmations
+            ));
+        }
+        if !d.topics.is_empty() {
+            out.push_str(&format!("topics: {}\n", d.topics.join(", ")));
+        }
         if !d.tags.is_empty() {
             out.push_str(&format!("tags: {}\n", d.tags.join(", ")));
         }
@@ -548,6 +611,12 @@ impl Server {
             bail!("invalid kind '{kind}' (expected fact, decision, gotcha, procedure, or rule)");
         }
         let scope = args["scope"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("project").to_string();
+        let workspace_arg = args["workspace"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("personal");
+        let topics = string_list(&args["topics"], "topics")?;
         let description = args["description"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let tags = string_list(&args["tags"], "tags")?;
         let agent = match args["agent"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -563,6 +632,68 @@ impl Server {
         let pinned = args["pinned"].as_bool().unwrap_or(true);
         let supersedes = string_list(&args["supersedes"], "supersedes")?;
 
+        let remote_ws: Option<String> = if workspace_arg.eq_ignore_ascii_case("personal") {
+            None
+        } else if workspace_arg.eq_ignore_ascii_case("auto") {
+            self.effective_cwd().and_then(|dir| {
+                let proj = resolve_project(&dir, &self.paths.home);
+                self.cfg
+                    .workspaces_for_project(&proj.keys)
+                    .into_iter()
+                    .find(|w| {
+                        w.auto_publish != AutoPublishMode::Manual
+                            && matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin))
+                    })
+                    .map(|w| w.name.clone())
+            })
+        } else {
+            Some(workspace_arg.to_string())
+        };
+
+        if let Some(ws_name) = remote_ws {
+            let projects = if let Some(proj) = scope.strip_prefix("project:") {
+                vec![proj.to_string()]
+            } else if scope.eq_ignore_ascii_case("project") {
+                self.effective_cwd()
+                    .map(|d| resolve_project(&d, &self.paths.home).slug)
+                    .filter(|s| !s.is_empty())
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let outcome = workspace::publish_note(
+                &self.store,
+                &self.paths,
+                &self.cfg,
+                &ws_name,
+                PublishNoteInput {
+                    title: title.to_string(),
+                    description: description.unwrap_or_default(),
+                    body: body.to_string(),
+                    kind,
+                    topics,
+                    tags,
+                    projects,
+                    supersedes,
+                    redact: false,
+                },
+                false,
+            )?;
+            let note = outcome.note.context("missing published remote note record")?;
+            let mut out = format!(
+                "published note to workspace '{}'\nid: {}\nstatus: {}\nauthor: @{}",
+                ws_name, note.id, note.status, note.author
+            );
+            if !note.topics.is_empty() {
+                out.push_str(&format!("\ntopics: {}", note.topics.join(", ")));
+            }
+            if outcome.stripped_count > 0 {
+                out.push_str(&format!("\nstripped: {} local path/session item(s)", outcome.stripped_count));
+            }
+            return Ok(out);
+        }
+
         if !supersedes.is_empty() {
             memory_index::sync(&self.store, &self.paths, &self.cfg)?;
         }
@@ -573,6 +704,7 @@ impl Server {
             scope,
             cwd: self.effective_cwd(),
             description,
+            topics,
             tags,
             agent,
             pinned,
@@ -596,6 +728,281 @@ impl Server {
         memory_index::sync(&self.store, &self.paths, &self.cfg)?;
         memory_index::apply_feedback(&self.store, &self.paths, &self.cfg, id, signal)
     }
+
+    fn memory_topic(&self, args: &Value) -> Result<String> {
+        let topic = args["topic"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("topic is required")?;
+        let ws_opt = args["workspace"].as_str().map(str::trim).filter(|s| !s.is_empty());
+
+        let remote_cfg = ws_opt.and_then(|name| {
+            if name.eq_ignore_ascii_case("personal") {
+                None
+            } else {
+                self.cfg
+                    .workspaces
+                    .remote
+                    .iter()
+                    .find(|w| w.name.eq_ignore_ascii_case(name))
+            }
+        }).or_else(|| {
+            if ws_opt.is_some() {
+                None
+            } else {
+                self.effective_cwd()
+                    .and_then(|d| {
+                        let proj = resolve_project(&d, &self.paths.home);
+                        self.cfg.workspaces_for_project(&proj.keys).into_iter().next()
+                    })
+                    .or_else(|| self.cfg.workspaces.remote.first())
+            }
+        });
+
+        let brief = if let Some(ws) = remote_cfg {
+            let tokens = config::load_workspace_tokens(&self.paths);
+            if let Some(tok) = tokens.get(&ws.name) {
+                match workspace::fetch_topic_brief(&self.store, ws, tok, topic) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        let cached = workspace::local_topic_brief(&self.store, Some(&ws.name), topic)?;
+                        if cached.is_empty() {
+                            return Err(err);
+                        }
+                        cached
+                    }
+                }
+            } else {
+                workspace::local_topic_brief(&self.store, Some(&ws.name), topic)?
+            }
+        } else {
+            workspace::local_topic_brief(&self.store, ws_opt, topic)?
+        };
+
+        if brief.is_empty() {
+            return Ok(format!("no notes found for topic '{topic}'"));
+        }
+        Ok(format_topic_brief(&brief, ws_opt))
+    }
+
+    fn workspace_sessions(&self, args: &Value) -> Result<String> {
+        let ws_name = args["workspace"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("workspace is required")?;
+        let topic = args["topic"].as_str().map(str::trim).filter(|s| !s.is_empty());
+
+        let has_remote_token = self
+            .cfg
+            .workspaces
+            .remote
+            .iter()
+            .any(|w| w.name.eq_ignore_ascii_case(ws_name))
+            && config::load_workspace_tokens(&self.paths).contains_key(ws_name);
+
+        let rows: Vec<RemoteSessionSummary> = if has_remote_token {
+            match workspace::list_remote_sessions(&self.store, &self.paths, &self.cfg, ws_name, topic) {
+                Ok(list) => list,
+                Err(err) => {
+                    let cached = cached_session_summaries(&self.store, ws_name, topic)?;
+                    if cached.is_empty() {
+                        return Err(err);
+                    }
+                    cached
+                }
+            }
+        } else {
+            cached_session_summaries(&self.store, ws_name, topic)?
+        };
+
+        if rows.is_empty() {
+            return Ok(format!("no shared sessions in workspace '{ws_name}'"));
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let lock_str = match r.locked_by.as_deref() {
+                Some(by) if !by.is_empty() => format!("locked:@{by}"),
+                _ => "unlocked".to_string(),
+            };
+            let author = if r.shared_by.is_empty() { "member" } else { &r.shared_by };
+            let topics_str = if r.topics.is_empty() {
+                "-".to_string()
+            } else {
+                r.topics.join(",")
+            };
+            let mut line = format!(
+                "{} | {} | {} | @{author} | v{} | {} turns | {} | topics: {}",
+                r.id, r.access_mode, one_line(&r.title), r.version, r.turn_count, lock_str, topics_str
+            );
+            let sum = one_line(&r.summary);
+            if !sum.is_empty() {
+                line.push_str(&format!("\n  summary: {}", snippet(&sum)));
+            }
+            out.push(line);
+        }
+        Ok(out.join("\n"))
+    }
+
+    fn workspace_session_read(&self, args: &Value) -> Result<String> {
+        let ws_name = args["workspace"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("workspace is required")?;
+        let id = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("id is required")?;
+
+        let has_remote_token = self
+            .cfg
+            .workspaces
+            .remote
+            .iter()
+            .any(|w| w.name.eq_ignore_ascii_case(ws_name))
+            && config::load_workspace_tokens(&self.paths).contains_key(ws_name);
+
+        let rec: RemoteSessionRecord = if has_remote_token {
+            match workspace::fetch_remote_session(&self.store, &self.paths, &self.cfg, ws_name, id) {
+                Ok(r) => r,
+                Err(err) => {
+                    if let Some(row) = self
+                        .store
+                        .get_shared_session_cache(id)?
+                        .filter(|r| r.workspace.eq_ignore_ascii_case(ws_name))
+                    {
+                        cache_row_to_record(&row)?
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        } else {
+            let row = self
+                .store
+                .get_shared_session_cache(id)?
+                .filter(|r| r.workspace.eq_ignore_ascii_case(ws_name))
+                .with_context(|| format!("shared session '{id}' not found in workspace '{ws_name}'"))?;
+            cache_row_to_record(&row)?
+        };
+
+        let author = if rec.shared_by.is_empty() { "member" } else { &rec.shared_by };
+        let lock_line = match rec.locked_by.as_deref() {
+            Some(by) if !by.is_empty() => format!("locked by @{by}"),
+            _ => "unlocked".to_string(),
+        };
+        let mut out = format!(
+            "id: {}\nworkspace: {}\ntitle: {}\nmode: {} | shared_by: @{} | version: {} | lock: {} | tools_included: {}\n",
+            rec.id,
+            ws_name,
+            one_line(&rec.title),
+            rec.access_mode,
+            author,
+            rec.version,
+            lock_line,
+            rec.tools_included
+        );
+        if !rec.topics.is_empty() {
+            out.push_str(&format!("topics: {}\n", rec.topics.join(", ")));
+        }
+        if !rec.summary.trim().is_empty() {
+            out.push_str(&format!("summary: {}\n", one_line(&rec.summary)));
+        }
+        out.push('\n');
+        let mut turn_num = 0usize;
+        for t in &rec.turns {
+            if t.role.eq_ignore_ascii_case("user") || turn_num == 0 {
+                turn_num += 1;
+            }
+            out.push_str(&format!("--- t{turn_num} {} ---\n{}\n", t.role, t.text.trim_end()));
+        }
+        Ok(out)
+    }
+}
+
+fn format_topic_brief(brief: &RemoteTopicBrief, workspace: Option<&str>) -> String {
+    let mut out = match workspace {
+        Some(ws) if !ws.trim().is_empty() => format!("Topic: {} (workspace: {})\n", brief.topic, ws.trim()),
+        _ => format!("Topic: {}\n", brief.topic),
+    };
+    let append_section = |out: &mut String, heading: &str, notes: &[RemoteNoteRecord]| {
+        if notes.is_empty() {
+            return;
+        }
+        out.push_str(&format!("\n{heading}\n"));
+        for n in notes {
+            let author = if n.author.trim().is_empty() { "member" } else { n.author.trim() };
+            let verified = if n.verified_at.is_some() { " [verified]" } else { "" };
+            let conf = if n.confirmations > 1 {
+                format!(" ({} confirmations)", n.confirmations)
+            } else {
+                String::new()
+            };
+            let desc = one_line(&n.description);
+            let detail = if desc.is_empty() {
+                snippet(&one_line(&n.body))
+            } else {
+                desc
+            };
+            out.push_str(&format!(
+                "- [{}] @{author}{verified}{conf}: {} — {}\n",
+                n.id,
+                one_line(&n.title),
+                detail
+            ));
+        }
+    };
+    append_section(&mut out, "[TEAM RULES / INVARIANTS]", &brief.rules);
+    append_section(&mut out, "[DECISIONS]", &brief.decisions);
+    append_section(&mut out, "[GOTCHAS / PITFALLS]", &brief.gotchas);
+    append_section(&mut out, "[PROCEDURES]", &brief.procedures);
+    append_section(&mut out, "[FACTS]", &brief.facts);
+    out.trim_end().to_string()
+}
+
+fn cached_session_summaries(
+    store: &Store,
+    ws_name: &str,
+    topic: Option<&str>,
+) -> Result<Vec<RemoteSessionSummary>> {
+    let rows = store.list_shared_sessions_cache(Some(ws_name))?;
+    let wanted_topic = topic.map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty());
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let topics: Vec<String> = serde_json::from_str(&row.topics_json).unwrap_or_default();
+        if let Some(ref wt) = wanted_topic
+            && !topics.iter().any(|t| t.eq_ignore_ascii_case(wt))
+        {
+            continue;
+        }
+        let turns: Vec<RemoteSessionTurn> = serde_json::from_str(&row.turns_json).unwrap_or_default();
+        out.push(RemoteSessionSummary {
+            id: row.id,
+            workspace_id: row.workspace,
+            title: row.title,
+            summary: row.summary,
+            topics,
+            shared_by: row.shared_by,
+            access_mode: row.access_mode,
+            locked_by: row.locked_by,
+            lock_expires_at: row.lock_expires_at.map(|ms| ms.to_string()),
+            version: row.version,
+            turn_count: turns.len(),
+            tools_included: row.tools_included,
+            created_at: row.updated_at.to_string(),
+            updated_at: row.updated_at.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn cache_row_to_record(row: &SharedSessionCacheRow) -> Result<RemoteSessionRecord> {
+    let topics: Vec<String> = serde_json::from_str(&row.topics_json).unwrap_or_default();
+    let turns: Vec<RemoteSessionTurn> = serde_json::from_str(&row.turns_json)
+        .context("decoding cached shared session turns")?;
+    Ok(RemoteSessionRecord {
+        id: row.id.clone(),
+        workspace_id: row.workspace.clone(),
+        title: row.title.clone(),
+        summary: row.summary.clone(),
+        topics,
+        shared_by: row.shared_by.clone(),
+        access_mode: row.access_mode.clone(),
+        locked_by: row.locked_by.clone(),
+        lock_expires_at: row.lock_expires_at.map(|ms| ms.to_string()),
+        version: row.version,
+        turns,
+        tools_included: row.tools_included,
+        created_at: row.updated_at.to_string(),
+        updated_at: row.updated_at.to_string(),
+    })
 }
 
 fn string_list(v: &Value, field: &str) -> Result<Vec<String>> {
@@ -730,7 +1137,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "frag");
         assert!(s.handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let list = s.handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
         let err = s.handle(&json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
         assert_eq!(err["error"]["code"], -32601);
     }
@@ -1069,5 +1476,163 @@ mod tests {
 
         let bad = rpc_call(&s, "memory_feedback", json!({"id": target_id, "signal": "bogus"}));
         assert_eq!(bad["isError"], true);
+    }
+
+    #[test]
+    fn mcp_workspace_query_topic_write_and_shared_sessions() {
+        let (mut s, _, dir) = server();
+        let proj = dir.path().join("Projects/cars");
+        std::fs::create_dir_all(&proj).unwrap();
+        s.cwd = Some(proj);
+
+        s.cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "auto-team".into(),
+            url: "https://team.example.com".into(),
+            topics: vec!["vehicle".into()],
+            projects: vec!["cars".into()],
+            auto_sync_mins: 5,
+            role: "ro".into(),
+            auto_publish: AutoPublishMode::Live,
+            ca_cert: None,
+            allow_insecure_http: false,
+        });
+        config::save_workspace_token(&s.paths, "auto-team", "frag_ws_readonly").unwrap();
+
+        // Cache a remote rule note so memory_query and memory_topic work in-memory.
+        workspace::cache_remote_note(
+            &s.store,
+            "auto-team",
+            &RemoteNoteRecord {
+                id: "rule-4-wheels".into(),
+                workspace_id: "auto-team".into(),
+                title: "Wheels Count Invariant".into(),
+                description: "Car always has 4 wheels".into(),
+                body: "Never design a 3-wheel car unless explicitly exempted.".into(),
+                kind: "rule".into(),
+                topics: vec!["vehicle".into()],
+                tags: vec!["safety".into()],
+                projects: vec!["cars".into()],
+                status: "active".into(),
+                author: "alice".into(),
+                confirmations: 3,
+                version: 2,
+                supersedes: vec![],
+                verified_at: Some("2026-02-01T00:00:00Z".into()),
+                created_at: "2026-02-01T00:00:00Z".into(),
+                updated_at: "2026-02-01T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+
+        // memory_query emphasizes kind=rule + remote workspace attribution.
+        let q_out = text(&rpc_call(
+            &s,
+            "memory_query",
+            json!({"query": "wheels", "workspace": "auto", "topic": "vehicle"}),
+        ));
+        assert!(q_out.contains("[TEAM RULE / INVARIANT]"), "{q_out}");
+        assert!(q_out.contains("[ws:auto-team · @alice]"), "{q_out}");
+
+        // memory_topic returns structured topic brief from cached remote workspace.
+        let topic_out = text(&rpc_call(
+            &s,
+            "memory_topic",
+            json!({"topic": "vehicle", "workspace": "auto-team"}),
+        ));
+        assert!(topic_out.contains("Topic: vehicle (workspace: auto-team)"), "{topic_out}");
+        assert!(topic_out.contains("[TEAM RULES / INVARIANTS]"), "{topic_out}");
+        assert!(topic_out.contains("@alice [verified] (3 confirmations)"), "{topic_out}");
+        assert!(topic_out.contains("Wheels Count Invariant"), "{topic_out}");
+
+        // memory_write to ro workspace rejects clearly before network I/O.
+        let ro_err = rpc_call(
+            &s,
+            "memory_write",
+            json!({
+                "title": "Should Fail",
+                "body": "Cannot publish with ro role.",
+                "workspace": "auto-team",
+                "topics": ["vehicle"]
+            }),
+        );
+        assert_eq!(ro_err["isError"], true);
+        assert!(text(&ro_err).contains("read-only (ro)"), "{}", text(&ro_err));
+
+        // memory_write Gate 1 rejects secret on rw workspace before any HTTP request.
+        s.cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "rw-team".into(),
+            url: "https://team.example.com".into(),
+            topics: vec!["vehicle".into()],
+            projects: vec!["cars".into()],
+            auto_sync_mins: 5,
+            role: "rw".into(),
+            auto_publish: AutoPublishMode::Live,
+            ca_cert: None,
+            allow_insecure_http: false,
+        });
+        config::save_workspace_token(&s.paths, "rw-team", "frag_ws_rwtoken").unwrap();
+        let sec_err = rpc_call(
+            &s,
+            "memory_write",
+            json!({
+                "title": "Secret Leak",
+                "body": "token ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+                "workspace": "rw-team",
+                "topics": ["vehicle"]
+            }),
+        );
+        assert_eq!(sec_err["isError"], true);
+        assert!(!text(&sec_err).contains("ghp_1234567890"), "{}", text(&sec_err));
+
+        // Cache a shared session snapshot directly in Store::open_in_memory() for an unconfigured workspace name.
+        workspace::cache_remote_session_record(
+            &s.store,
+            "cache-team",
+            &RemoteSessionRecord {
+                id: "snap-101".into(),
+                workspace_id: "cache-team".into(),
+                title: "Suspension Tuning".into(),
+                summary: "Agreed on 4 wheels and coilovers.".into(),
+                topics: vec!["vehicle".into()],
+                shared_by: "bob".into(),
+                access_mode: "rw".into(),
+                locked_by: Some("alice".into()),
+                lock_expires_at: Some("2026-02-01T01:00:00Z".into()),
+                version: 3,
+                turns: vec![
+                    RemoteSessionTurn {
+                        role: "user".into(),
+                        text: "Check wheel rule".into(),
+                        ts: None,
+                    },
+                    RemoteSessionTurn {
+                        role: "assistant".into(),
+                        text: "Verified 4 wheels invariant.".into(),
+                        ts: None,
+                    },
+                ],
+                tools_included: false,
+                created_at: "2026-02-01T00:00:00Z".into(),
+                updated_at: "2026-02-01T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+
+        let ls_out = text(&rpc_call(
+            &s,
+            "workspace_sessions",
+            json!({"workspace": "cache-team", "topic": "vehicle"}),
+        ));
+        assert!(ls_out.contains("snap-101 | rw | Suspension Tuning | @bob | v3 | 2 turns | locked:@alice"), "{ls_out}");
+
+        let read_out = text(&rpc_call(
+            &s,
+            "workspace_session_read",
+            json!({"workspace": "cache-team", "id": "snap-101"}),
+        ));
+        assert!(read_out.contains("id: snap-101"), "{read_out}");
+        assert!(read_out.contains("mode: rw | shared_by: @bob | version: 3 | lock: locked by @alice"), "{read_out}");
+        assert!(read_out.contains("Check wheel rule"), "{read_out}");
+        assert!(read_out.contains("Verified 4 wheels invariant."), "{read_out}");
     }
 }

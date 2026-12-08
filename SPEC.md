@@ -426,10 +426,13 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
 | `history_show` | `turns` (`"58"` or `"120-140"`), `session?`, `include_tools=true`, `max_tokens` | turn items, tool outputs truncated to fit |
 | `history_tool_output` | `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
 | `history_transfer` | `page=0` | seeded-mode transfer pages, `done` flag |
-| `memory_query` | `query`, `scope="auto"`, `kind?`, `limit=8`, `include_stale=false`, `include_archive=false`, `max_tokens` | compact ranked hits (`id`, `path`, `kind`, `scope`, `score`, `snippet`) |
+| `memory_query` | `query`, `scope="auto"`, `workspace="auto"`, `topic?`, `kind?`, `limit=8`, `include_stale=false`, `include_archive=false`, `max_tokens` | compact ranked hits (`id`, `path`, `workspace`, `kind`, `scope`, `score`, `snippet`) |
 | `memory_read` | `id`, `max_tokens` | full note body, metadata, tags, outgoing links and backlinks |
 | `memory_write` | `title`, `body`, `kind="fact"`, `scope="project"`, `description?`, `tags?`, `agent?`, `pinned=true`, `supersedes?` | created/updated curated note path and id (secrets redacted) |
 | `memory_feedback` | `id`, `signal` (`helpful\|not_helpful\|pin\|unpin\|archive\|restore`) | updated retention/status confirmation |
+| `memory_topic` | `topic`, `workspace="auto"`, `max_tokens` | structured topic brief (`rules`, `decisions`, `gotchas`, `procedures`, `facts`) |
+| `workspace_sessions` | `workspace?`, `topic?`, `limit=20` | read-only list of cached/remote shared session headers |
+| `workspace_session_read` | `id`, `workspace?`, `turns?`, `max_tokens` | read-only shared session turns from cache or remote hub |
 
 ## 12. Ingest and sync
 
@@ -484,6 +487,9 @@ Store upgrade v6 adds the derived memory index tables (`memory_pages`, `memory_t
 `memory_projects`, `memory_links`, `memory_access_log`, `memory_capture`, and `memory_fts` with
 `porter unicode61` tokenization and diacritic folding; §16.3). All `memory_*` tables are additive
 and rebuildable from the Markdown memory files via `frag memory reindex`.
+Store upgrade v7 adds workspace provenance columns (`workspace`, `author`, `confirmations`,
+`remote_version`, `verified_at`) to `memory_pages`, `memory_topics`, and `shared_sessions_cache`
+for local caching of remote team workspaces (§16.4).
 `summaries.upto_item` holds a fingerprint (FNV-1a) of the summarized dialog,
 so turns that later fall into that part never reuse a summary; `segments.covers` (JSON
 `{segment id: last ord}`) is what a frag transfer gave the segment.
@@ -760,8 +766,13 @@ frag rm <session> [--native]           # to trash; --native also moves native fi
 frag attach <segment> <session>
 frag index [--full]                    # rescan native transcripts
 frag usage [agent] [--cached] [--json] # live subscription quotas + local frag.db stats
-frag memory {search|ls|show|capture|consolidate|sweep|reindex|stats}
-                                       # shared memory search, capture, decay & index maintenance
+frag memory {search|ls|show|publish|topics|topic|capture|consolidate|sweep|reindex|stats}
+                                       # shared memory search, team publish, capture, decay & index
+frag workspace {ls|join|sync|rm}       # manage remote team workspaces
+frag session {share|ls|pull|lock|unlock|push}
+                                       # share & collaborate on sessions across a team workspace
+frag server init [--dir D] [--external-pg]
+                                       # generate docker-compose.yml and 0600 .env for frag-server
 frag mcp                               # MCP server (stdio), spawned by launched agents
 frag render                            # regenerate generated/
 frag doctor [--protected]              # versions, unknown records, arg sizes, protected-path checksums
@@ -793,11 +804,16 @@ server from Claude / Codex (`[skills.<n>]`, `[subagents.<n>]` in `config.toml`, 
 in `mcp.toml`; `agents` missing = every agent, an empty list = none). Scope edits keep the
 files' comments.
 
-On the **Memory** tab, `f` cycles the view filter (`curated` -> `all` -> `stale`), `p` toggles
-`pinned` on the selected note, `P` promotes a local episode into git-tracked curated memory, and
-`x` archives or restores the selected note. Selecting a note renders a read-only preview with its
-metadata (`kind`, `scope`, `agent`, `status`, `pinned`/retention, `tags`, outgoing `[[wikilinks]]`
-and backlinks) and scrubbed body without recording an access in `memory_access_log`.
+On the **Memory** tab, `f` cycles the view filter (`curated` -> `all (+episodes)` -> `team` ->
+`stale/archived`), `p` toggles `pinned` on a personal note, `P` promotes a local episode into
+git-tracked curated memory, `x` archives or restores a personal note, `S` opens the Publish
+modal (workspace selector, topics input, live Gate 1 `frag-privacy` secret scan with `x`
+`--redact` toggle) when an `rw`/`admin` workspace is configured, and `R` syncs remote team
+workspaces into the local `frag.db` cache. Selecting a note renders a read-only preview with its
+metadata (`workspace`/`kind`, `scope`, `agent`, `status`, `pinned`/retention, `topics`, `tags`,
+outgoing `[[wikilinks]]` and backlinks) and scrubbed body without recording an access in
+`memory_access_log`. Remote notes (`team` filter) show `[ws:<workspace>]` (plus `[RULE]` and
+`★` badges) and are read-only locally (`path: None`).
 
 - **Subagents** are `agents/*.md` and `agents/claude/*.md`. Claude gets them in its plugin;
   Codex has no subagent files, so its instructions list them like skills (name, description,
@@ -884,6 +900,41 @@ agent hooks (N1):
   into curated notes, and `frag memory sweep` evaluates decay/expiry in dry-run mode by default
   (`--apply` executes archiving and local episode deletion).
 
+### 16.4 Team Workspaces (`frag-server` & `frag-privacy`)
+
+frag layers optional shared team workspaces on top of the `personal` local store without changing
+the non-invasive model:
+
+- **Workspace model & RBAC**: `personal` remains the local Markdown + SQLite layer. Remote team
+  workspaces (`[[workspaces.remote]]` in `config.toml`) connect to a self-hosted `frag-server`
+  (`crates/frag-server`, Axum + PostgreSQL with `pgvector` HNSW + `tsvector` FTS hybrid search)
+  under `ro`, `rw`, or `admin` bearer-token roles. Bearer tokens live in `workspaces.local.toml`
+  (mode `0600`), sync cursors and workspace regexes in `workspaces-state.json` (`0600`), and
+  shared session leases in `session-locks.json` (`0600`).
+- **Dual-gate privacy firewall (`crates/frag-privacy`)**:
+  - *Gate 1 (client pre-flight)*: `scan_note_gate1` / `scan_session_gate1` runs before any HTTP
+    request. In `Strict` mode (default), any detected provider key, credentialed URL, PEM block,
+    high-entropy token, or custom workspace pattern aborts locally with rule + line only (never
+    raw secrets); `--redact` replaces findings with `[REDACTED:<category>]` and strips local paths
+    and `origin_session`.
+  - *Gate 2 (server)*: `frag-server` independently re-scans every write and rejects unredacted
+    secrets with `422 secret_detected` plus an audit/quarantine log entry.
+- **Auto-capture & sync**: `frag workspace join <url> --workspace <id> --token <tok>` verifies the
+  token, stores policy metadata, and runs initial sync (`frag workspace sync` refreshes
+  incremental notes into `memory_pages` and session headers into `shared_sessions_cache`). When
+  `auto_publish` is `live` or `review` on a writable project-matched workspace, background
+  extraction runs Gate 1 `Strict` before publishing, silently quarantining notes with secrets.
+- **RO/RW shared sessions**: `frag session share <sid> --workspace <ws> [--mode ro|rw]` uploads
+  a sanitized transcript snapshot (`ro` read-only reference or `rw` collaborative handoff).
+  `frag session pull` imports a snapshot into a local resumable frag session (`origin =
+  external`). Collaborative `rw` sessions enforce exclusive server-side TTL lock leases
+  (`frag session lock|unlock|push`; `423 Locked` on contention, `409 Conflict` on stale version).
+- **Embedded Admin Web UI & deployment**: `frag-server` serves an embedded zero-CDN HTML/CSS/JS
+  Admin Web UI at `/admin` (accessible dark/light theme) for first-run bootstrap, member & token
+  management, workspace `secret_policy` / `auto_publish` / `extra_patterns` configuration, note
+  verification/quarantine review, and audit logs. `frag server init` generates a ready-to-run
+  `docker-compose.yml` (with `pgvector/pgvector:pg17` or `--external-pg`) and `0600` `.env`.
+
 ## 17. Initial content (seed)
 
 Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `caveman*` and
@@ -914,9 +965,13 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 - The only network use is the agent CLIs themselves, the optional `transfer.summary_command`,
   which sends the overflow dialog to the chosen model provider, and the optional
   `[memory.embeddings]` client (loopback-only by default unless `allow_remote = true`).
-- `src/memory/privacy.rs` scrubs secrets (API keys, auth headers, PEM keys, credentialed URLs,
-  env secrets, and `[memory] redact_patterns`) before memory notes are written, captured, or
-  indexed (§16.3).
+- `src/memory/privacy.rs` and `crates/frag-privacy` scrub/block secrets (API keys, auth headers,
+  PEM keys, credentialed URLs, env secrets, high-entropy strings, and `[memory] redact_patterns` /
+  workspace `extra_patterns`) before memory notes are indexed or uploaded to a remote workspace
+  (dual-gate Gate 1 client + Gate 2 server; Gate 1/2 errors report rule + line only, never raw
+  secrets). Remote workspace tokens (`workspaces.local.toml`), sync state, and session lock leases
+  are stored with mode `0600`, and remote URLs require `https://` outside loopback unless
+  `--allow-insecure-http` is explicitly configured.
 - `frag rm` moves the frag session to trash (frag records only by default).
 - Native deletion (`frag rm --native`, or the option in the TUI delete dialog) happens only after
   an explicit interactive confirmation that lists every native file (D5). There is no `--yes`

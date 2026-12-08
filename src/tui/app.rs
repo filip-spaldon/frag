@@ -11,9 +11,10 @@ use crate::summary::Cancelled;
 use crate::transfer_run::{self, Event as JobEvent, Preview, Ready, Step, TransferSpec};
 use crate::standing;
 use crate::trash;
-use crate::config::{KeyAction, format_key_event};
+use crate::config::{AccessRole, KeyAction, format_key_event};
 use crate::settings::{self, Tab};
 use crate::usage::{self, UsageSnapshot};
+use crate::workspace::{self, PublishNoteInput};
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
@@ -201,6 +202,105 @@ pub struct SettingsForm {
     pub memory_filter: settings::MemoryFilter,
     /// When `Some`, the next key press replaces this action's keybinding.
     pub capturing_key: Option<KeyAction>,
+}
+
+/// Live Gate 1 (`frag-privacy`) pre-flight status shown in the Publish dialog.
+#[derive(Clone, Debug, Default)]
+pub struct Gate1Status {
+    pub clean: bool,
+    pub findings_summary: Option<String>,
+    pub redacted_count: usize,
+    pub stripped_count: usize,
+}
+
+/// Confirmation modal for publishing a personal note/episode to a writable team workspace.
+pub struct PublishForm {
+    pub title: String,
+    pub description: String,
+    pub body: String,
+    pub kind: String,
+    pub tags: Vec<String>,
+    pub projects: Vec<String>,
+    pub workspaces: Vec<String>,
+    pub ws_sel: usize,
+    pub topics_input: String,
+    pub redact: bool,
+    /// `0` = Workspace selector (`←→`), `1` = Topics text input.
+    pub field: usize,
+    pub scan: Gate1Status,
+    pub error: Option<String>,
+    pub return_tab: Tab,
+    pub return_sel: usize,
+    pub return_filter: settings::MemoryFilter,
+}
+
+impl PublishForm {
+    pub fn selected_workspace(&self) -> &str {
+        self.workspaces
+            .get(self.ws_sel)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn parsed_topics(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in self.topics_input.split(',') {
+            let slug = crate::memory::slugify(raw);
+            if !slug.is_empty() && !out.contains(&slug) {
+                out.push(slug);
+            }
+        }
+        out
+    }
+
+    pub fn to_input(&self, redact: bool) -> PublishNoteInput {
+        PublishNoteInput {
+            title: self.title.clone(),
+            description: self.description.clone(),
+            body: self.body.clone(),
+            kind: self.kind.clone(),
+            topics: self.parsed_topics(),
+            tags: self.tags.clone(),
+            projects: self.projects.clone(),
+            supersedes: Vec::new(),
+            redact,
+        }
+    }
+
+    pub fn recompute_scan(&mut self, ctx: &Ctx) {
+        let ws_name = self.selected_workspace();
+        let meta = workspace::load_workspace_state(&ctx.paths, ws_name);
+        let fw = workspace::build_firewall(&meta.extra_patterns, &ctx.cfg.memory.redact_patterns);
+        match workspace::scan_note_gate1(&fw, &self.to_input(false)) {
+            Ok((_, redacted, stripped)) => {
+                self.scan = Gate1Status {
+                    clean: true,
+                    findings_summary: None,
+                    redacted_count: redacted,
+                    stripped_count: stripped,
+                };
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let summary = msg
+                    .strip_prefix("Gate 1 firewall blocked upload (strict mode): ")
+                    .and_then(|s| s.strip_suffix("; remove secrets or pass --redact"))
+                    .unwrap_or(&msg)
+                    .to_string();
+                let (redacted_count, stripped_count) =
+                    match workspace::scan_note_gate1(&fw, &self.to_input(true)) {
+                        Ok((_, r, s)) => (r, s),
+                        Err(_) => (0, 0),
+                    };
+                self.scan = Gate1Status {
+                    clean: false,
+                    findings_summary: Some(summary),
+                    redacted_count,
+                    stripped_count,
+                };
+            }
+        }
+    }
 }
 
 impl SettingsForm {
@@ -740,6 +840,7 @@ impl Drop for ProgressForm {
 
 pub enum Dialog {
     Settings(SettingsForm),
+    Publish(PublishForm),
     Usage(Box<UsageForm>),
     Progress(Box<ProgressForm>),
     Continue(ContinueForm),
@@ -1611,12 +1712,13 @@ impl App {
         let mut d = match self.dialog.take() {
             Some(Dialog::Progress(f)) => return self.progress_key(f, k),
             Some(Dialog::Settings(f)) => return self.settings_key(f, k),
+            Some(Dialog::Publish(f)) => return self.publish_key(f, k),
             Some(Dialog::Usage(f)) => return self.usage_key(f, k),
             Some(d) => d,
             None => return,
         };
         let out = match &mut d {
-            Dialog::Progress(_) | Dialog::Settings(_) | Dialog::Usage(_) => Outcome::Keep,
+            Dialog::Progress(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) => Outcome::Keep,
             Dialog::Help => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter) {
                     Outcome::Close
@@ -1741,7 +1843,7 @@ impl App {
                 }
                 self.reload();
             }
-            Dialog::Help | Dialog::Progress(_) | Dialog::Settings(_) | Dialog::Usage(_) => {}
+            Dialog::Help | Dialog::Progress(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) => {}
         }
     }
 
@@ -1895,6 +1997,9 @@ impl App {
                     });
                     return;
                 }
+                Some(e) if matches!(e.kind, settings::Kind::Memory { .. }) => {
+                    self.info("remote team note: read-only local cache");
+                }
                 Some(_) => self.error("an agent's own server: frag does not change it; y copies it for every agent"),
                 None => {}
             },
@@ -1916,24 +2021,31 @@ impl App {
                 self.info(format!("memory filter: {}", f.memory_filter.label()));
             }
             KeyCode::Char('p') if f.tab == Tab::Memory => {
-                if let Some(settings::Kind::Memory { rel_path, pinned, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) {
-                    let sig = if pinned { "unpin" } else { "pin" };
-                    match crate::memory::index::apply_feedback(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path, sig) {
-                        Ok(msg) => {
-                            f.reload(&self.ctx, &self.cwd);
-                            if let Some(pos) = f.entries.iter().position(|e| {
-                                matches!(&e.kind, settings::Kind::Memory { rel_path: rp, .. } if rp == &rel_path)
-                            }) {
-                                f.sel = pos;
+                if let Some(settings::Kind::Memory { rel_path, pinned, workspace, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) {
+                    if workspace != "personal" {
+                        self.info("remote team note: read-only locally");
+                    } else {
+                        let sig = if pinned { "unpin" } else { "pin" };
+                        match crate::memory::index::apply_feedback(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path, sig) {
+                            Ok(msg) => {
+                                f.reload(&self.ctx, &self.cwd);
+                                if let Some(pos) = f.entries.iter().position(|e| {
+                                    matches!(&e.kind, settings::Kind::Memory { rel_path: rp, .. } if rp == &rel_path)
+                                }) {
+                                    f.sel = pos;
+                                }
+                                self.info(msg);
                             }
-                            self.info(msg);
+                            Err(err) => self.error(format!("{err:#}")),
                         }
-                        Err(err) => self.error(format!("{err:#}")),
                     }
                 }
             }
             KeyCode::Char('P') if f.tab == Tab::Memory => {
                 match f.entries.get(f.sel).map(|e| e.kind.clone()) {
+                    Some(settings::Kind::Memory { workspace, .. }) if workspace != "personal" => {
+                        self.info("remote team note: already in team workspace");
+                    }
                     Some(settings::Kind::Memory { rel_path, is_episode: true, .. }) => {
                         match crate::memory::index::promote_episode(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path) {
                             Ok(res) => {
@@ -1950,14 +2062,95 @@ impl App {
                 }
             }
             KeyCode::Char('x') if f.tab == Tab::Memory => {
-                if let Some(settings::Kind::Memory { rel_path, archived, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) {
-                    let sig = if archived { "restore" } else { "archive" };
-                    match crate::memory::index::apply_feedback(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path, sig) {
-                        Ok(msg) => {
-                            f.reload(&self.ctx, &self.cwd);
-                            self.info(msg);
+                if let Some(settings::Kind::Memory { rel_path, archived, workspace, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) {
+                    if workspace != "personal" {
+                        self.info("remote team note: read-only locally");
+                    } else {
+                        let sig = if archived { "restore" } else { "archive" };
+                        match crate::memory::index::apply_feedback(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path, sig) {
+                            Ok(msg) => {
+                                f.reload(&self.ctx, &self.cwd);
+                                self.info(msg);
+                            }
+                            Err(err) => self.error(format!("{err:#}")),
                         }
-                        Err(err) => self.error(format!("{err:#}")),
+                    }
+                }
+            }
+            KeyCode::Char('S') if f.tab == Tab::Memory => {
+                if let Some(settings::Kind::Memory { rel_path, workspace, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) {
+                    if workspace != "personal" {
+                        self.info("select a personal note to publish");
+                    } else {
+                        let workspaces: Vec<String> = self
+                            .ctx
+                            .cfg
+                            .workspaces
+                            .remote
+                            .iter()
+                            .filter(|w| matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin)))
+                            .map(|w| w.name.clone())
+                            .collect();
+                        if workspaces.is_empty() {
+                            self.error("no rw team workspace configured (run `frag workspace join`)");
+                        } else {
+                            match crate::memory::index::read_note(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path, false) {
+                                Ok(detail) => {
+                                    let title = if detail.hit.title.trim().is_empty() {
+                                        rel_path.clone()
+                                    } else {
+                                        detail.hit.title.clone()
+                                    };
+                                    let mut projects = detail.projects;
+                                    if let Some(p) = detail.hit.scope.strip_prefix("project:")
+                                        && !projects.iter().any(|x| x.eq_ignore_ascii_case(p))
+                                    {
+                                        projects.push(p.to_string());
+                                    }
+                                    let topics_input = detail.topics.join(", ");
+                                    let mut pub_form = PublishForm {
+                                        title,
+                                        description: detail.hit.description,
+                                        body: detail.body,
+                                        kind: detail.hit.kind,
+                                        tags: detail.tags,
+                                        projects,
+                                        workspaces,
+                                        ws_sel: 0,
+                                        topics_input,
+                                        redact: false,
+                                        field: 0,
+                                        scan: Gate1Status::default(),
+                                        error: None,
+                                        return_tab: f.tab,
+                                        return_sel: f.sel,
+                                        return_filter: f.memory_filter,
+                                    };
+                                    pub_form.recompute_scan(&self.ctx);
+                                    self.dialog = Some(Dialog::Publish(pub_form));
+                                    return;
+                                }
+                                Err(err) => self.error(format!("{err:#}")),
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('R') if f.tab == Tab::Memory => {
+                if self.ctx.cfg.workspaces.remote.is_empty() {
+                    self.info("no remote workspaces configured (run `frag workspace join`)");
+                } else {
+                    match workspace::sync_all_workspaces(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, None) {
+                        Ok(reports) => {
+                            f.reload(&self.ctx, &self.cwd);
+                            let notes: usize = reports.iter().map(|r| r.notes_synced).sum();
+                            let sessions: usize = reports.iter().map(|r| r.sessions_synced).sum();
+                            self.info(format!(
+                                "synced {} workspace(s): {notes} note(s), {sessions} session(s)",
+                                reports.len()
+                            ));
+                        }
+                        Err(err) => self.error(format!("sync failed: {err:#}")),
                     }
                 }
             }
@@ -1993,6 +2186,95 @@ impl App {
             _ => {}
         }
         self.dialog = Some(Dialog::Settings(f));
+    }
+
+    fn publish_key(&mut self, mut f: PublishForm, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => {
+                self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(
+                    &self.ctx,
+                    &self.cwd,
+                    f.return_tab,
+                    f.return_sel,
+                    f.return_filter,
+                )));
+                return;
+            }
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                f.field = 1 - f.field;
+            }
+            KeyCode::Left if f.field == 0 => {
+                if !f.workspaces.is_empty() {
+                    f.ws_sel = (f.ws_sel + f.workspaces.len() - 1) % f.workspaces.len();
+                    f.error = None;
+                    f.recompute_scan(&self.ctx);
+                }
+            }
+            KeyCode::Right if f.field == 0 => {
+                if !f.workspaces.is_empty() {
+                    f.ws_sel = (f.ws_sel + 1) % f.workspaces.len();
+                    f.error = None;
+                    f.recompute_scan(&self.ctx);
+                }
+            }
+            KeyCode::Char('x') if f.field != 1 || k.modifiers.contains(KeyModifiers::CONTROL) => {
+                f.redact = !f.redact;
+                f.error = None;
+                f.recompute_scan(&self.ctx);
+            }
+            KeyCode::Char('u') if f.field == 1 && k.modifiers.contains(KeyModifiers::CONTROL) => {
+                f.topics_input.clear();
+                f.error = None;
+                f.recompute_scan(&self.ctx);
+            }
+            KeyCode::Backspace if f.field == 1 => {
+                f.topics_input.pop();
+                f.error = None;
+                f.recompute_scan(&self.ctx);
+            }
+            KeyCode::Char(c)
+                if f.field == 1
+                    && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                f.topics_input.push(c);
+                f.error = None;
+                f.recompute_scan(&self.ctx);
+            }
+            KeyCode::Enter => {
+                let ws_name = f.selected_workspace().to_string();
+                let input = f.to_input(f.redact);
+                match workspace::publish_note(
+                    &self.ctx.store,
+                    &self.ctx.paths,
+                    &self.ctx.cfg,
+                    &ws_name,
+                    input,
+                    false,
+                ) {
+                    Ok(out) => {
+                        let note_id = out.note.as_ref().map(|n| n.id.as_str()).unwrap_or("note");
+                        self.info(format!(
+                            "published {note_id} to {ws_name} (redacted={})",
+                            out.redacted_count
+                        ));
+                        self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(
+                            &self.ctx,
+                            &self.cwd,
+                            f.return_tab,
+                            f.return_sel,
+                            f.return_filter,
+                        )));
+                        return;
+                    }
+                    Err(err) => {
+                        f.error = Some(format!("{err:#}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.dialog = Some(Dialog::Publish(f));
     }
 
     /// Loads `config.toml` again and regenerates what the agents get.

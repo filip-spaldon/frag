@@ -3,7 +3,7 @@
 use super::app::*;
 use super::theme::{self, accent, bold, key, line, plain};
 use crate::cli::{self, home_rel, truncate};
-use crate::config::{KeyAction, Paths};
+use crate::config::{AccessRole, KeyAction, Paths};
 use crate::launch::PLACEHOLDER_TITLE;
 use crate::model::{AgentKind, ItemKind, now_ms};
 use crate::store::{SearchHit, SegmentRow, SessionRow};
@@ -858,6 +858,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::Transfer(t) => return draw_transfer(f, t, area),
         Dialog::Progress(p) => return draw_progress(f, p, area),
         Dialog::Settings(st) => return draw_settings(f, st, app, area),
+        Dialog::Publish(p) => return draw_publish(f, p, area),
         Dialog::Usage(u) => return draw_usage(f, u, app, area),
         Dialog::Help => {
             let k = &app.ctx.cfg.keys;
@@ -1274,12 +1275,24 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             vec![("←→", "Tab", 1), ("↑↓", "Move", 2)]
         };
         if st.tab == settings::Tab::Memory {
-            if let Some(settings::Kind::Memory { pinned, is_episode, archived, .. }) = sel.map(|e| &e.kind) {
+            let has_remote = !app.ctx.cfg.workspaces.remote.is_empty();
+            let has_rw = app.ctx.cfg.workspaces.remote.iter().any(|w| {
+                matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin))
+            });
+            if let Some(settings::Kind::Memory { pinned, is_episode, archived, workspace, .. }) = sel.map(|e| &e.kind)
+                && workspace == "personal"
+            {
                 keys.push(("p", if *pinned { "Unpin" } else { "Pin" }, 1));
                 if *is_episode {
                     keys.push(("P", "Promote", 2));
                 }
                 keys.push(("x", if *archived { "Restore" } else { "Archive" }, 1));
+                if has_rw {
+                    keys.push(("S", "Publish", 1));
+                }
+            }
+            if has_remote {
+                keys.push(("R", "Sync", 2));
             }
             if sel.is_some_and(|e| e.path.is_some()) {
                 keys.push(("enter", "Edit", 2));
@@ -1307,6 +1320,81 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         keys.push(("esc", "Close", 0));
         v.push(Line::from(fit_hints(&keys, w)));
     }
+    f.render_widget(Paragraph::new(v), inner);
+}
+
+fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {
+    let danger = !p.scan.clean && !p.redact;
+    let extra_err = u16::from(p.error.is_some());
+    let desired_h = if area.height <= 10 { area.height } else { (10 + extra_err).min(area.height) };
+    let r = centered(area, 78, desired_h);
+    f.render_widget(Clear, r);
+    let pad = u16::from(r.height > 10);
+    let block = frame("Publish to team workspace", danger).padding(Padding::new(2, 2, pad, 0));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let w = inner.width as usize;
+    let ih = inner.height as usize;
+    if w == 0 || ih == 0 {
+        return;
+    }
+    let note_label = format!("[{}] {}", p.kind, p.title);
+    let ws_val = p.selected_workspace().to_string();
+    let topic_max = w.saturating_sub(16);
+    let topics_val = truncate(&p.topics_input, topic_max);
+
+    let gate_line = if p.scan.clean {
+        let msg = if p.scan.stripped_count > 0 {
+            format!("Gate 1: clean ({} path/origin stripped)", p.scan.stripped_count)
+        } else {
+            "Gate 1: clean (no secrets detected)".to_string()
+        };
+        Line::from(vec![
+            Span::styled("✓ ", theme::ok()),
+            Span::styled(truncate(&msg, w.saturating_sub(2)), theme::ok()),
+        ])
+    } else if p.redact {
+        let detail = p.scan.findings_summary.as_deref().unwrap_or("secret detected");
+        let msg = format!("Gate 1: {} secret(s) will be REDACTED ({detail})", p.scan.redacted_count);
+        Line::from(vec![
+            Span::styled("! ", theme::warn()),
+            Span::styled(truncate(&msg, w.saturating_sub(2)), theme::warn()),
+        ])
+    } else {
+        let detail = p.scan.findings_summary.as_deref().unwrap_or("secret detected");
+        let msg = format!("Gate 1 BLOCKED: {detail} (x toggles --redact)");
+        Line::from(vec![
+            Span::styled("✗ ", theme::err()),
+            Span::styled(truncate(&msg, w.saturating_sub(2)), theme::err()),
+        ])
+    };
+
+    let mut v = vec![
+        Line::from(vec![
+            Span::styled("  Note      ", theme::dim()),
+            Span::styled(truncate(&note_label, w.saturating_sub(12)), bold()),
+        ]),
+        field("Workspace", ws_val, p.field == 0, false),
+        field("Topics", topics_val, p.field == 1, true),
+        gate_line,
+    ];
+    if let Some(err) = &p.error {
+        v.push(Line::styled(truncate(err, w), theme::err()));
+    }
+    if ih > v.len() + 1 {
+        v.push(Line::raw(""));
+    }
+    let redact_label = if p.redact { "Redact: ON" } else { "Redact: OFF" };
+    v.push(Line::from(fit_hints(
+        &[
+            ("tab ↑↓", "Field", 2),
+            ("←→", "Workspace", 1),
+            ("x", redact_label, 0),
+            ("enter", "Publish", 0),
+            ("esc", "Back", 0),
+        ],
+        w,
+    )));
     f.render_widget(Paragraph::new(v), inner);
 }
 

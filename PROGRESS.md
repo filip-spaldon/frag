@@ -328,3 +328,21 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   - Added `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-latest`) and `.github/workflows/release.yml`
     (`x86_64-linux`, `aarch64-macos`, `x86_64-macos`). 237 tests, clippy 0.
 - 2026-12-07 Release v0.7.0-beta.1 (macOS support beta; Linux x86_64 + macOS arm64/x86_64 binaries).
+- 2026-12-08 Team Workspaces (`frag-privacy`, `frag-server`, workspace sync/publish/sessions, TUI):
+  - Added Cargo workspace crates `crates/frag-privacy` (dual-gate secret firewall with `Strict`/
+    `Redact` policies, entropy + custom regex scanning, local path stripping) and
+    `crates/frag-server` (Axum + PostgreSQL/`pgvector` HNSW + `tsvector` hub, `ro`/`rw`/`admin`
+    RBAC, Gate 2 upload firewall + audit log, exclusive `rw` session locks, and embedded zero-CDN
+    dark/light Admin Web UI at `/admin`).
+  - Added Store v7 migration (`workspace`/`author`/`confirmations`/`remote_version`/`verified_at` on
+    `memory_pages`, `memory_topics`, `shared_sessions_cache`), `src/workspace.rs` client, CLI
+    `frag workspace {ls|join|sync|rm}`, `frag memory {publish|topics|topic}`, `frag session
+    {share|ls|pull|lock|unlock|push}`, `frag server init`, and MCP `memory_topic` /
+    `workspace_sessions` / `workspace_session_read`.
+  - Integrated Team Workspaces into TUI `Settings -> Memory`: `MemoryFilter::Team` (`team` filter
+    with `[ws:<workspace>]` / `[RULE]` / `★` badges and read-only `frag.db` cache preview),
+    `S` Publish modal (`Dialog::Publish` with workspace selector, topic input, live Gate 1 scan +
+    `x` `--redact` toggle), `R` Sync shortcut, and updated `.github/workflows/ci.yml` to run
+    `--workspace` tests and clippy. 298 workspace tests (253 `frag`, 36 `frag-privacy`, 9
+    `frag-server`), clippy 0. Open: end-to-end Docker PostgreSQL/`pgvector` test against live
+    `frag-server`.

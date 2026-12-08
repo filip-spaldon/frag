@@ -59,6 +59,7 @@ pub enum MemoryFilter {
     #[default]
     Curated,
     All,
+    Team,
     Stale,
 }
 
@@ -67,6 +68,7 @@ impl MemoryFilter {
         match self {
             MemoryFilter::Curated => "curated",
             MemoryFilter::All => "all (+episodes)",
+            MemoryFilter::Team => "team",
             MemoryFilter::Stale => "stale/archived",
         }
     }
@@ -74,7 +76,8 @@ impl MemoryFilter {
     pub fn next(self) -> Self {
         match self {
             MemoryFilter::Curated => MemoryFilter::All,
-            MemoryFilter::All => MemoryFilter::Stale,
+            MemoryFilter::All => MemoryFilter::Team,
+            MemoryFilter::Team => MemoryFilter::Stale,
             MemoryFilter::Stale => MemoryFilter::Curated,
         }
     }
@@ -94,6 +97,7 @@ pub enum Kind {
         rel_path: String,
         kind: String,
         scope: String,
+        workspace: String,
         pinned: bool,
         is_episode: bool,
         archived: bool,
@@ -194,14 +198,96 @@ fn raw_memory_entries(paths: &Paths) -> Vec<Entry> {
         .collect()
 }
 
+/// Lists cached remote team workspace notes from `frag.db` (`workspace != 'personal'`).
+fn team_memory_entries(store: &Store) -> Vec<Entry> {
+    let Ok(mut st) = store.conn.prepare(
+        "SELECT path, id, title, description, kind, scope, status, pinned, workspace, author, body
+         FROM memory_pages
+         WHERE workspace != 'personal'
+         ORDER BY pinned DESC, modified_at DESC, path ASC",
+    ) else {
+        return Vec::new();
+    };
+    let rows = st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, i64>(7)? != 0,
+            r.get::<_, String>(8)?,
+            r.get::<_, String>(9)?,
+            r.get::<_, String>(10)?,
+        ))
+    });
+    let Ok(rows) = rows else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (path, id, title, description, kind, scope, status, pinned, workspace, author, body) = row;
+        let title_clean = one_line(&title);
+        let name = if title_clean.is_empty() { id.clone() } else { title_clean };
+        let kind_badge = if kind.eq_ignore_ascii_case("rule") {
+            "[RULE]".to_string()
+        } else {
+            format!("[{kind}]")
+        };
+        let mut meta = vec![format!("[ws:{workspace}] {kind_badge}")];
+        if pinned {
+            meta.push("★".to_string());
+        }
+        let author_trim = author.trim();
+        if !author_trim.is_empty() {
+            meta.push(format!("@{author_trim}"));
+        }
+        let desc_raw = if !description.trim().is_empty() {
+            description
+        } else {
+            body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string()
+        };
+        let desc = one_line(&desc_raw);
+        if !desc.is_empty() {
+            meta.push(desc);
+        }
+        let archived = status != "active";
+        out.push(Entry {
+            name,
+            detail: meta.join(" · "),
+            path: None,
+            scope: None,
+            kind: Kind::Memory {
+                id,
+                rel_path: path,
+                kind,
+                scope,
+                workspace,
+                pinned,
+                is_episode: false,
+                archived,
+                retention: 1.0,
+            },
+            note: archived.then_some(status),
+        });
+    }
+    out
+}
+
 /// Syncs and lists indexed memory pages for the Settings `Memory` tab.
 pub fn memory_entries(store: &Store, paths: &Paths, cfg: &Config, filter: MemoryFilter) -> Vec<Entry> {
+    if filter == MemoryFilter::Team {
+        return team_memory_entries(store);
+    }
     if memory::index::sync_local(store, paths, cfg).is_err() {
         return raw_memory_entries(paths);
     }
     let (tier, include_stale) = match filter {
         MemoryFilter::Curated => (Some(MemoryTier::Curated), false),
         MemoryFilter::All => (None, false),
+        MemoryFilter::Team => unreachable!(),
         MemoryFilter::Stale => (None, true),
     };
     let Ok(mut hits) = memory::index::list_pages(store, cfg, None, tier, include_stale) else {
@@ -211,6 +297,7 @@ pub fn memory_entries(store: &Store, paths: &Paths, cfg: &Config, filter: Memory
         MemoryFilter::Curated | MemoryFilter::All => {
             hits.sort_by_key(|h| h.path != "MEMORY.md");
         }
+        MemoryFilter::Team => {}
         MemoryFilter::Stale => {
             hits.retain(|h| {
                 h.status != "active"
@@ -267,6 +354,7 @@ pub fn memory_entries(store: &Store, paths: &Paths, cfg: &Config, filter: Memory
                     rel_path: h.path,
                     kind: h.kind,
                     scope: h.scope,
+                    workspace: h.workspace,
                     pinned: h.pinned,
                     is_episode,
                     archived,
@@ -284,13 +372,31 @@ pub fn memory_preview(store: &Store, paths: &Paths, cfg: &Config, rel_path: &str
     let h = &d.hit;
     let state = if h.pinned {
         "pinned: ★".to_string()
+    } else if h.workspace != "personal" {
+        "pinned: no".to_string()
     } else {
         format!("retention: {:.0}%", (h.retention.clamp(0.0, 1.0) * 100.0).round())
     };
-    let mut out = vec![format!(
-        "kind: {} · scope: {} · agent: {} · status: {} · {}",
-        h.kind, h.scope, h.agent, h.status, state
-    )];
+    let head = if h.workspace != "personal" {
+        let author = if h.author.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" · author: @{}", h.author.trim())
+        };
+        format!(
+            "workspace: {} · kind: {}{} · status: {} · {}",
+            h.workspace, h.kind, author, h.status, state
+        )
+    } else {
+        format!(
+            "kind: {} · scope: {} · agent: {} · status: {} · {}",
+            h.kind, h.scope, h.agent, h.status, state
+        )
+    };
+    let mut out = vec![head];
+    if !d.topics.is_empty() {
+        out.push(format!("topics: {}", d.topics.join(", ")));
+    }
     if !d.tags.is_empty() {
         out.push(format!("tags: {}", d.tags.join(", ")));
     }
@@ -305,7 +411,7 @@ pub fn memory_preview(store: &Store, paths: &Paths, cfg: &Config, rel_path: &str
         out.push(parts.join(" · "));
     }
     out.push(String::new());
-    out.push(d.body);
+    out.push(if d.body.trim().is_empty() { h.snippet.clone() } else { d.body });
     Some(out.join("\n"))
 }
 

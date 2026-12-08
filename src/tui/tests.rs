@@ -1111,6 +1111,13 @@ fn memory_tab_f_cycles_filters() {
     f.app.on_key(ch('f'));
     {
         let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!() };
+        assert_eq!(st.memory_filter, crate::settings::MemoryFilter::Team);
+        assert_eq!(f.app.msg.as_ref().map(|m| m.text.as_str()), Some("memory filter: team"));
+    }
+
+    f.app.on_key(ch('f'));
+    {
+        let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!() };
         assert_eq!(st.memory_filter, crate::settings::MemoryFilter::Stale);
         let names: Vec<&str> = st.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["old-note.md"]);
@@ -1159,7 +1166,8 @@ fn memory_tab_x_archives_and_restores_note() {
         assert!(!st.entries.iter().any(|e| e.name == "gotchas/clippy.md"));
     }
 
-    // Switch to Stale and restore it.
+    // Switch to Stale (Curated -> All -> Team -> Stale) and restore it.
+    f.app.on_key(ch('f'));
     f.app.on_key(ch('f'));
     f.app.on_key(ch('f'));
     {
@@ -1279,4 +1287,158 @@ fn settings_keys_tab_rebinds_and_resets_keybinding() {
     }
     f.app.on_key(ch('x'));
     assert_eq!(f.app.ctx.cfg.keys.get(crate::config::KeyAction::Usage), "u");
+}
+
+#[test]
+fn memory_tab_team_filter_lists_and_previews_cached_notes() {
+    let mut f = fx();
+    seed_memory_notes(&f);
+    crate::workspace::cache_remote_note(
+        &f.app.ctx.store,
+        "acme-team",
+        &crate::workspace::RemoteNoteRecord {
+            id: "note-rule-1".into(),
+            workspace_id: "acme-team".into(),
+            title: "Use WAL mode".into(),
+            description: "Always enable SQLite WAL".into(),
+            body: "SQLite databases must enable WAL mode at open time.".into(),
+            kind: "rule".into(),
+            topics: vec!["sqlite".into()],
+            tags: vec!["db".into()],
+            projects: vec!["frag".into()],
+            status: "active".into(),
+            author: "alice".into(),
+            confirmations: 2,
+            version: 1,
+            supersedes: Vec::new(),
+            verified_at: Some("2026-12-08T10:00:00Z".into()),
+            created_at: "2026-12-08T10:00:00Z".into(),
+            updated_at: "2026-12-08T10:00:00Z".into(),
+        },
+    )
+    .unwrap();
+
+    open_memory_tab(&mut f.app);
+    f.app.on_key(ch('f')); // All
+    f.app.on_key(ch('f')); // Team
+    {
+        let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!() };
+        assert_eq!(st.memory_filter, crate::settings::MemoryFilter::Team);
+        assert_eq!(st.entries.len(), 1);
+        assert_eq!(st.entries[0].name, "Use WAL mode");
+        assert!(st.entries[0].path.is_none());
+        assert!(st.entries[0].detail.starts_with("[ws:acme-team] [RULE]"), "{}", st.entries[0].detail);
+        assert!(st.entries[0].detail.contains("★"), "{}", st.entries[0].detail);
+    }
+
+    // Enter must not launch $EDITOR on a remote-cached note without a local file.
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("read-only")));
+
+    let wide = render(&mut f.app, 120, 30);
+    assert!(wide.contains("Filter: team"), "{wide}");
+    assert!(wide.contains("[ws:acme-team] [RULE]"), "{wide}");
+    assert!(wide.contains("workspace: acme-team"), "{wide}");
+    assert!(wide.contains("SQLite databases must enable WAL mode"), "{wide}");
+
+    let compact = render(&mut f.app, 60, 16);
+    assert!(compact.contains("Use WAL mode"), "{compact}");
+}
+
+#[test]
+fn memory_tab_publish_without_rw_workspace_flashes_message() {
+    let mut f = fx();
+    seed_memory_notes(&f);
+    open_memory_tab(&mut f.app);
+
+    // 1. No remote workspaces configured.
+    f.app.on_key(ch('S'));
+    assert!(matches!(f.app.dialog, Some(Dialog::Settings(_))));
+    assert_eq!(
+        f.app.msg.as_ref().map(|m| m.text.as_str()),
+        Some("no rw team workspace configured (run `frag workspace join`)")
+    );
+
+    // 2. Only a read-only (ro) workspace configured.
+    f.app.ctx.cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+        name: "ro-team".into(),
+        url: "https://hub.example.com".into(),
+        role: "ro".into(),
+        ..Default::default()
+    });
+    f.app.msg = None;
+    f.app.on_key(ch('S'));
+    assert!(matches!(f.app.dialog, Some(Dialog::Settings(_))));
+    assert_eq!(
+        f.app.msg.as_ref().map(|m| m.text.as_str()),
+        Some("no rw team workspace configured (run `frag workspace join`)")
+    );
+}
+
+#[test]
+fn memory_tab_publish_dialog_gate1_secret_warning_and_responsive_render() {
+    let mut f = fx();
+    seed_memory_notes(&f);
+    // Write a personal note containing an Anthropic-style secret so Gate 1 triggers.
+    let secret_note = f.app.ctx.paths.memory_dir().join("gotchas/api-leak.md");
+    std::fs::write(
+        &secret_note,
+        "---\nid: mem_secret\nname: Key Leak\ndescription: Contains secret\nkind: gotcha\nscope: project:frag\ntopics: [auth]\n---\n\nToken: sk-ant-api03-testsecretkeyvalue1234567890abcdef\n",
+    )
+    .unwrap();
+    f.app.ctx.cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+        name: "eng-team".into(),
+        url: "https://hub.example.com".into(),
+        role: "rw".into(),
+        ..Default::default()
+    });
+    f.app.ctx.cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+        name: "ops-admin".into(),
+        url: "https://hub.example.com".into(),
+        role: "admin".into(),
+        ..Default::default()
+    });
+
+    open_memory_tab(&mut f.app);
+    // Hints on Memory tab show S Publish and R Sync when writable/remote workspaces exist.
+    let settings_wide = render(&mut f.app, 120, 30);
+    assert!(settings_wide.contains("S Publish") && settings_wide.contains("R Sync"), "{settings_wide}");
+
+    {
+        let Some(Dialog::Settings(st)) = &mut f.app.dialog else { panic!() };
+        st.sel = st.entries.iter().position(|e| e.name == "gotchas/api-leak.md").unwrap();
+    }
+    f.app.on_key(ch('S'));
+    {
+        let Some(Dialog::Publish(p)) = &f.app.dialog else { panic!("expected Publish dialog") };
+        assert_eq!(p.selected_workspace(), "eng-team");
+        assert!(!p.scan.clean);
+        assert!(!p.redact);
+        assert!(p.scan.findings_summary.is_some());
+    }
+
+    // Strict Gate 1 warning renders cleanly at 120x30, 60x16, and 160x8.
+    for (w, h) in [(120u16, 30u16), (60, 16), (160, 8)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("Publish to team workspace"), "{w}x{h}:\n{out}");
+        assert!(out.contains("Gate 1 BLOCKED"), "{w}x{h}:\n{out}");
+        assert!(!out.contains("sk-ant-api03"), "{w}x{h} must never expose raw secret:\n{out}");
+    }
+
+    // Cycle workspace with Right arrow, then toggle --redact with 'x'.
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(ch('x'));
+    {
+        let Some(Dialog::Publish(p)) = &f.app.dialog else { panic!() };
+        assert_eq!(p.selected_workspace(), "ops-admin");
+        assert!(p.redact);
+    }
+    let redacted_out = render(&mut f.app, 120, 30);
+    assert!(redacted_out.contains("REDACTED") && redacted_out.contains("ops-admin"), "{redacted_out}");
+
+    // Esc returns to Settings -> Memory.
+    f.app.on_key(code(KeyCode::Esc));
+    let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!("expected Settings dialog") };
+    assert_eq!(st.tab, crate::settings::Tab::Memory);
 }

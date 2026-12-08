@@ -13,11 +13,15 @@ pub struct Meta {
     pub scope: Option<String>,
     pub projects: Vec<String>,
     pub tags: Vec<String>,
+    pub topics: Vec<String>,
     pub agent: Option<String>,
     pub pinned: Option<bool>,
     pub status: Option<String>,
     pub supersedes: Vec<String>,
     pub origin_session: Option<String>,
+    pub author: Option<String>,
+    pub verified: Option<String>,
+    pub confirmations: Option<u32>,
     pub created: Option<String>,
     pub modified: Option<String>,
     pub expires_at: Option<String>,
@@ -58,6 +62,7 @@ pub fn render(meta: &Meta, body: &str) -> String {
     push_opt(&mut lines, "scope", &meta.scope);
     push_list(&mut lines, "projects", &meta.projects);
     push_list(&mut lines, "tags", &meta.tags);
+    push_list(&mut lines, "topics", &meta.topics);
     push_opt(&mut lines, "agent", &meta.agent);
     if let Some(pinned) = meta.pinned {
         lines.push(format!("pinned: {pinned}"));
@@ -65,6 +70,11 @@ pub fn render(meta: &Meta, body: &str) -> String {
     push_opt(&mut lines, "status", &meta.status);
     push_list(&mut lines, "supersedes", &meta.supersedes);
     push_opt(&mut lines, "origin_session", &meta.origin_session);
+    push_opt(&mut lines, "author", &meta.author);
+    push_opt(&mut lines, "verified", &meta.verified);
+    if let Some(confirmations) = meta.confirmations {
+        lines.push(format!("confirmations: {confirmations}"));
+    }
     push_opt(&mut lines, "created", &meta.created);
     push_opt(&mut lines, "modified", &meta.modified);
     push_opt(&mut lines, "expires_at", &meta.expires_at);
@@ -462,7 +472,7 @@ fn parse_nested_metadata(lines: &[&str], meta: &mut Meta) {
 }
 
 fn is_list_key(key: &str) -> bool {
-    matches!(key, "projects" | "tags" | "supersedes")
+    matches!(key, "projects" | "tags" | "supersedes" | "topics")
 }
 
 fn assign_scalar(meta: &mut Meta, key: &str, val: &str) {
@@ -482,6 +492,13 @@ fn assign_scalar(meta: &mut Meta, key: &str, val: &str) {
         }
         "status" => meta.status = Some(val.to_string()),
         "origin_session" | "originSessionId" => meta.origin_session = Some(val.to_string()),
+        "author" => meta.author = Some(val.to_string()),
+        "verified" => meta.verified = Some(val.to_string()),
+        "confirmations" => {
+            if let Ok(n) = val.trim().parse::<u32>() {
+                meta.confirmations = Some(n);
+            }
+        }
         "created" => meta.created = Some(val.to_string()),
         "modified" => meta.modified = Some(val.to_string()),
         "expires_at" => meta.expires_at = Some(val.to_string()),
@@ -494,6 +511,7 @@ fn assign_list(meta: &mut Meta, key: &str, items: Vec<String>) {
         "projects" => meta.projects = items,
         "tags" => meta.tags = items,
         "supersedes" => meta.supersedes = items,
+        "topics" => meta.topics = items,
         _ => {}
     }
 }
@@ -714,6 +732,10 @@ fn push_list(lines: &mut Vec<String>, key: &str, items: &[String]) {
 fn format_update_value(key: &str, val: &str) -> String {
     if key == "pinned" && (val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("false")) {
         val.to_ascii_lowercase()
+    } else if key == "confirmations"
+        && let Ok(n) = val.trim().parse::<u32>()
+    {
+        n.to_string()
     } else {
         yaml_scalar(val)
     }
@@ -1074,14 +1096,46 @@ After fence: [[after]].
             created: Some("2026-12-04T19:25:48Z".into()),
             modified: Some("2026-12-04".into()),
             expires_at: None,
+            ..Default::default()
         };
         let body = "Body with [[link]].\n";
         let rendered = render(&meta, body);
         assert!(!rendered.contains("expires_at:"));
+        assert!(!rendered.contains("topics:"));
+        assert!(!rendered.contains("author:"));
+        assert!(!rendered.contains("verified:"));
+        assert!(!rendered.contains("confirmations:"));
         let reparsed = parse(&rendered);
         assert_eq!(reparsed.meta, meta);
         assert_eq!(reparsed.body, body);
         assert_eq!(reparsed.links, vec!["link"]);
+    }
+
+    #[test]
+    fn workspace_fields_round_trip() {
+        let meta = Meta {
+            id: Some("ws_1".into()),
+            name: Some("Shared workspace note".into()),
+            topics: vec!["rust".into(), "team, sync".into()],
+            author: Some("filip".into()),
+            verified: Some("2026-12-08T21:00:00Z".into()),
+            confirmations: Some(3),
+            ..Default::default()
+        };
+        let body = "Shared knowledge.\n";
+        let rendered = render(&meta, body);
+        assert!(rendered.contains("topics: [rust, \"team, sync\"]\n"));
+        assert!(rendered.contains("author: filip\n"));
+        assert!(rendered.contains("verified: 2026-12-08T21:00:00Z\n"));
+        assert!(rendered.contains("confirmations: 3\n"));
+        let reparsed = parse(&rendered);
+        assert_eq!(reparsed.meta, meta);
+        assert_eq!(reparsed.body, body);
+
+        // Bulleted topics and partial updates also work cleanly.
+        let bullet_doc = parse("---\ntopics:\n  - sqlite\n  - workspaces\nconfirmations: 2\n---\n\nText\n");
+        assert_eq!(bullet_doc.meta.topics, vec!["sqlite", "workspaces"]);
+        assert_eq!(bullet_doc.meta.confirmations, Some(2));
     }
 
     #[test]

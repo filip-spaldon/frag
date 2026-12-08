@@ -1751,6 +1751,7 @@ pub fn write_note(
         created: Some(now_iso.clone()),
         modified: Some(now_iso.clone()),
         expires_at: None,
+        ..Default::default()
     };
 
     let body_final = if body_scrubbed.is_empty() || body_scrubbed.ends_with('\n') {

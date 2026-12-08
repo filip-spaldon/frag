@@ -2,10 +2,12 @@
 
 use crate::model::AgentKind;
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -96,6 +98,11 @@ impl Paths {
         self.config_dir.join("skills")
     }
 
+    #[allow(dead_code)] // Phase 1; wired in Phase 2
+    pub fn workspace_tokens_file(&self) -> PathBuf {
+        self.config_dir.join("workspaces.local.toml")
+    }
+
     /// frag's own Claude Code home (`CLAUDE_CONFIG_DIR` of launched agents): its settings,
     /// login and sessions. The user's own `~/.claude` is never used by frag-launched agents.
     pub fn claude_root(&self) -> PathBuf {
@@ -152,6 +159,9 @@ pub struct Config {
     pub memory: MemoryCfg,
     #[serde(default)]
     pub keys: KeysCfg,
+    #[serde(default)]
+    #[allow(dead_code)] // Phase 1; wired in Phase 2
+    pub workspaces: WorkspacesCfg,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -261,6 +271,127 @@ pub struct EmbeddingsCfg {
     pub model: String,
     pub timeout_ms: u64,
     pub allow_remote: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[allow(dead_code)] // Phase 1; wired in Phase 2
+pub enum AccessRole {
+    Ro,
+    Rw,
+    Admin,
+}
+
+impl AccessRole {
+    #[allow(dead_code)] // Phase 1; wired in Phase 2
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccessRole::Ro => "ro",
+            AccessRole::Rw => "rw",
+            AccessRole::Admin => "admin",
+        }
+    }
+
+    #[allow(dead_code)] // Phase 1; wired in Phase 2
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ro" => Some(AccessRole::Ro),
+            "rw" => Some(AccessRole::Rw),
+            "admin" => Some(AccessRole::Admin),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AccessRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[allow(dead_code)] // Phase 1; wired in Phase 2
+pub enum AutoPublishMode {
+    #[default]
+    Live,
+    Review,
+    Manual,
+}
+
+impl AutoPublishMode {
+    #[allow(dead_code)] // Phase 1; wired in Phase 2
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AutoPublishMode::Live => "live",
+            AutoPublishMode::Review => "review",
+            AutoPublishMode::Manual => "manual",
+        }
+    }
+
+    #[allow(dead_code)] // Phase 1; wired in Phase 2
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "live" => Some(AutoPublishMode::Live),
+            "review" => Some(AutoPublishMode::Review),
+            "manual" => Some(AutoPublishMode::Manual),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AutoPublishMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(dead_code)] // Phase 1; wired in Phase 2
+pub struct RemoteWorkspaceCfg {
+    pub name: String,
+    pub url: String,
+    pub topics: Vec<String>,
+    pub projects: Vec<String>,
+    pub auto_sync_mins: u32,
+    pub role: String,
+    pub auto_publish: AutoPublishMode,
+    pub ca_cert: Option<String>,
+    pub allow_insecure_http: bool,
+}
+
+impl Default for RemoteWorkspaceCfg {
+    fn default() -> Self {
+        RemoteWorkspaceCfg {
+            name: String::new(),
+            url: String::new(),
+            topics: Vec::new(),
+            projects: Vec::new(),
+            auto_sync_mins: 5,
+            role: AccessRole::Ro.as_str().to_string(),
+            auto_publish: AutoPublishMode::Live,
+            ca_cert: None,
+            allow_insecure_http: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(dead_code)] // Phase 1; wired in Phase 2
+pub struct WorkspacesCfg {
+    pub active: String,
+    pub remote: Vec<RemoteWorkspaceCfg>,
+}
+
+impl Default for WorkspacesCfg {
+    fn default() -> Self {
+        WorkspacesCfg {
+            active: "personal".into(),
+            remote: Vec::new(),
+        }
+    }
 }
 
 impl EmbeddingsCfg {
@@ -777,6 +908,185 @@ impl Config {
     pub fn subagent_enabled(&self, name: &str, kind: AgentKind) -> bool {
         scoped(self.subagents.get(name), kind)
     }
+
+    /// Remote workspaces matching any of `project_keys` (or global workspaces with empty `projects`).
+    #[allow(dead_code)] // Phase 1; wired in Phase 2
+    pub fn workspaces_for_project(&self, project_keys: &[String]) -> Vec<&RemoteWorkspaceCfg> {
+        self.workspaces
+            .remote
+            .iter()
+            .filter(|ws| {
+                ws.projects.is_empty()
+                    || ws.projects.iter().any(|wp| {
+                        let wp_trim = wp.trim();
+                        !wp_trim.is_empty()
+                            && project_keys
+                                .iter()
+                                .any(|pk| wp_trim.eq_ignore_ascii_case(pk.trim()))
+                    })
+            })
+            .collect()
+    }
+}
+
+fn write_private_file(path: &Path, text: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("setting permissions on {}", path.display()))?;
+    f.write_all(text.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+#[allow(dead_code)] // Phase 1; wired in Phase 2
+pub fn load_workspace_tokens(paths: &Paths) -> BTreeMap<String, String> {
+    let file = paths.workspace_tokens_file();
+    let Ok(text) = fs::read_to_string(&file) else {
+        return BTreeMap::new();
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(&text) else {
+        return BTreeMap::new();
+    };
+    table
+        .into_iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+        .collect()
+}
+
+#[allow(dead_code)] // Phase 1; wired in Phase 2
+pub fn save_workspace_token(paths: &Paths, workspace: &str, token: &str) -> Result<()> {
+    let name = workspace.trim();
+    if name.is_empty() {
+        anyhow::bail!("workspace name cannot be empty");
+    }
+    let file = paths.workspace_tokens_file();
+    let text = fs::read_to_string(&file).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("parsing {}", file.display()))?;
+    doc.insert(name, toml_edit::value(token));
+    write_private_file(&file, &doc.to_string())
+}
+
+#[allow(dead_code)] // Phase 1; wired in Phase 2
+pub fn remove_workspace_token(paths: &Paths, workspace: &str) -> Result<()> {
+    let file = paths.workspace_tokens_file();
+    if !file.exists() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("parsing {}", file.display()))?;
+    doc.remove(workspace.trim());
+    write_private_file(&file, &doc.to_string())
+}
+
+fn populate_remote_workspace_table(t: &mut toml_edit::Table, ws: &RemoteWorkspaceCfg) {
+    t.insert("name", toml_edit::value(ws.name.as_str()));
+    t.insert("url", toml_edit::value(ws.url.as_str()));
+    let topics: toml_edit::Array = ws.topics.iter().map(String::as_str).collect();
+    t.insert("topics", toml_edit::value(topics));
+    let projects: toml_edit::Array = ws.projects.iter().map(String::as_str).collect();
+    t.insert("projects", toml_edit::value(projects));
+    t.insert("auto_sync_mins", toml_edit::value(i64::from(ws.auto_sync_mins)));
+    t.insert("role", toml_edit::value(ws.role.as_str()));
+    t.insert("auto_publish", toml_edit::value(ws.auto_publish.as_str()));
+    match ws.ca_cert.as_deref() {
+        Some(cert) if !cert.is_empty() => {
+            t.insert("ca_cert", toml_edit::value(cert));
+        }
+        _ => {
+            t.remove("ca_cert");
+        }
+    }
+    t.insert("allow_insecure_http", toml_edit::value(ws.allow_insecure_http));
+}
+
+#[allow(dead_code)] // Phase 1; wired in Phase 2
+pub fn save_remote_workspace(paths: &Paths, ws: &RemoteWorkspaceCfg) -> Result<()> {
+    if ws.name.trim().is_empty() {
+        anyhow::bail!("remote workspace name cannot be empty");
+    }
+    fs::create_dir_all(&paths.config_dir)
+        .with_context(|| format!("creating {}", paths.config_dir.display()))?;
+    let file = paths.config_dir.join("config.toml");
+    let text = fs::read_to_string(&file).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("parsing {}", file.display()))?;
+    let ws_item = doc.entry("workspaces").or_insert(toml_edit::table());
+    if let Some(t) = ws_item.as_table_mut()
+        && t.is_empty()
+    {
+        t.set_implicit(true);
+    }
+    let ws_table = ws_item
+        .as_table_like_mut()
+        .with_context(|| format!("{}: `workspaces` is not a table", file.display()))?;
+    if !ws_table.contains_key("remote") {
+        ws_table.insert(
+            "remote",
+            toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()),
+        );
+    }
+    let remote_item = ws_table
+        .get_mut("remote")
+        .with_context(|| format!("{}: missing `workspaces.remote`", file.display()))?;
+    let arr = remote_item
+        .as_array_of_tables_mut()
+        .with_context(|| format!("{}: `workspaces.remote` is not an array of tables", file.display()))?;
+    if let Some(existing) = arr
+        .iter_mut()
+        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(ws.name.as_str()))
+    {
+        populate_remote_workspace_table(existing, ws);
+    } else {
+        let mut tbl = toml_edit::Table::new();
+        populate_remote_workspace_table(&mut tbl, ws);
+        arr.push(tbl);
+    }
+    fs::write(&file, doc.to_string()).with_context(|| format!("writing {}", file.display()))
+}
+
+#[allow(dead_code)] // Phase 1; wired in Phase 2
+pub fn remove_remote_workspace(paths: &Paths, name: &str) -> Result<()> {
+    let file = paths.config_dir.join("config.toml");
+    if !file.exists() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("parsing {}", file.display()))?;
+    let mut changed = false;
+    if let Some(arr) = doc
+        .get_mut("workspaces")
+        .and_then(|v| v.as_table_like_mut())
+        .and_then(|t| t.get_mut("remote"))
+        .and_then(|r| r.as_array_of_tables_mut())
+    {
+        let mut idx = arr.len();
+        while idx > 0 {
+            idx -= 1;
+            if arr.get(idx).and_then(|t| t.get("name")).and_then(|v| v.as_str()) == Some(name) {
+                arr.remove(idx);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        fs::write(&file, doc.to_string()).with_context(|| format!("writing {}", file.display()))?;
+    }
+    Ok(())
 }
 
 fn scoped(s: Option<&SkillCfg>, kind: AgentKind) -> bool {
@@ -897,6 +1207,104 @@ mod tests {
         assert!(ecfg.enabled());
         assert_eq!(ecfg.model, "bge-m3");
         assert_eq!(ecfg.timeout_ms, 2000);
+    }
+
+    #[test]
+    fn workspace_tokens_permissions_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        assert!(load_workspace_tokens(&paths).is_empty());
+
+        save_workspace_token(&paths, "team-a", "tok_alpha").unwrap();
+        save_workspace_token(&paths, "team-b", "tok_beta").unwrap();
+
+        let tok_file = paths.workspace_tokens_file();
+        let mode = fs::metadata(&tok_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Pre-existing looser permissions are tightened back to 0600 on update.
+        fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o644)).unwrap();
+        save_workspace_token(&paths, "team-a", "tok_alpha_v2").unwrap();
+        let mode_after = fs::metadata(&tok_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after, 0o600);
+
+        let loaded = load_workspace_tokens(&paths);
+        assert_eq!(loaded.get("team-a").map(String::as_str), Some("tok_alpha_v2"));
+        assert_eq!(loaded.get("team-b").map(String::as_str), Some("tok_beta"));
+
+        remove_workspace_token(&paths, "team-a").unwrap();
+        let after_rm = load_workspace_tokens(&paths);
+        assert!(!after_rm.contains_key("team-a"));
+        assert_eq!(after_rm.get("team-b").map(String::as_str), Some("tok_beta"));
+    }
+
+    #[test]
+    fn workspaces_config_save_remove_and_for_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        let def = Config::load(&paths).unwrap();
+        assert_eq!(def.workspaces.active, "personal");
+        assert!(def.workspaces.remote.is_empty());
+
+        assert_eq!(AccessRole::parse("RW"), Some(AccessRole::Rw));
+        assert_eq!(AccessRole::Admin.as_str(), "admin");
+        assert_eq!(AutoPublishMode::default(), AutoPublishMode::Live);
+        assert_eq!(AutoPublishMode::parse("Review"), Some(AutoPublishMode::Review));
+
+        let global_ws = RemoteWorkspaceCfg {
+            name: "global-ws".into(),
+            url: "https://sync.example.com".into(),
+            topics: vec!["rust".into()],
+            projects: Vec::new(),
+            auto_sync_mins: 10,
+            role: "rw".into(),
+            auto_publish: AutoPublishMode::Review,
+            ca_cert: Some("/etc/ssl/team.pem".into()),
+            allow_insecure_http: false,
+        };
+        let proj_ws = RemoteWorkspaceCfg {
+            name: "frag-team".into(),
+            url: "http://127.0.0.1:8080".into(),
+            topics: vec!["frag".into(), "sqlite".into()],
+            projects: vec!["frag".into()],
+            auto_sync_mins: 5,
+            role: "admin".into(),
+            auto_publish: AutoPublishMode::Manual,
+            ca_cert: None,
+            allow_insecure_http: true,
+        };
+        save_remote_workspace(&paths, &global_ws).unwrap();
+        save_remote_workspace(&paths, &proj_ws).unwrap();
+
+        let mut updated_global = global_ws.clone();
+        updated_global.ca_cert = None;
+        updated_global.auto_sync_mins = 15;
+        save_remote_workspace(&paths, &updated_global).unwrap();
+
+        let cfg = Config::load(&paths).unwrap();
+        assert_eq!(cfg.workspaces.active, "personal");
+        assert_eq!(cfg.workspaces.remote.len(), 2);
+        assert_eq!(cfg.workspaces.remote[0], updated_global);
+        assert_eq!(cfg.workspaces.remote[1], proj_ws);
+
+        let for_frag: Vec<&str> = cfg
+            .workspaces_for_project(&["FRAG".into()])
+            .into_iter()
+            .map(|w| w.name.as_str())
+            .collect();
+        assert_eq!(for_frag, vec!["global-ws", "frag-team"]);
+
+        let for_other: Vec<&str> = cfg
+            .workspaces_for_project(&["other".into()])
+            .into_iter()
+            .map(|w| w.name.as_str())
+            .collect();
+        assert_eq!(for_other, vec!["global-ws"]);
+
+        remove_remote_workspace(&paths, "global-ws").unwrap();
+        let cfg_after = Config::load(&paths).unwrap();
+        assert_eq!(cfg_after.workspaces.remote.len(), 1);
+        assert_eq!(cfg_after.workspaces.remote[0].name, "frag-team");
     }
 
 }

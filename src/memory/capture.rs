@@ -224,6 +224,7 @@ pub fn capture_session_zero_llm(
         created: Some(created_iso),
         modified: Some(now_iso),
         expires_at: None,
+        ..Default::default()
     };
 
     let scrubbed_cwd = scrub_text(&scrubber, session.cwd.trim());

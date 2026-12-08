@@ -534,6 +534,7 @@ dependencies = [
  "chrono",
  "clap",
  "crossterm",
+ "frag-privacy",
  "libc",
  "notify",
  "ratatui",
@@ -545,6 +546,14 @@ dependencies = [
  "toml",
  "toml_edit",
  "uuid",
+]
+
+[[package]]
+name = "frag-privacy"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
 ]
 
 [[package]]

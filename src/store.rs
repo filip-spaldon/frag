@@ -166,7 +166,12 @@ CREATE TABLE IF NOT EXISTS memory_pages (
   body             TEXT NOT NULL,
   folded_text      TEXT NOT NULL,
   embedding        BLOB,
-  embedding_model  TEXT
+  embedding_model  TEXT,
+  workspace        TEXT NOT NULL DEFAULT 'personal',
+  author           TEXT NOT NULL DEFAULT '',
+  confirmations    INTEGER NOT NULL DEFAULT 1,
+  remote_version   INTEGER NOT NULL DEFAULT 0,
+  verified_at      INTEGER
 );
 CREATE INDEX IF NOT EXISTS memory_pages_id ON memory_pages(id);
 CREATE INDEX IF NOT EXISTS memory_pages_scope ON memory_pages(scope, status);
@@ -225,8 +230,34 @@ CREATE TRIGGER IF NOT EXISTS memory_au AFTER UPDATE OF title, description, tags_
 END;
 "#;
 
+const WORKSPACE_SCHEMA: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_memory_pages_workspace ON memory_pages(workspace, status);
+CREATE TABLE IF NOT EXISTS memory_topics (
+  page_path TEXT NOT NULL REFERENCES memory_pages(path) ON DELETE CASCADE,
+  topic     TEXT NOT NULL,
+  PRIMARY KEY (page_path, topic)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_topics_topic ON memory_topics(topic);
+CREATE TABLE IF NOT EXISTS shared_sessions_cache (
+  id              TEXT PRIMARY KEY,
+  workspace       TEXT NOT NULL,
+  title           TEXT NOT NULL,
+  summary         TEXT NOT NULL DEFAULT '',
+  topics_json     TEXT NOT NULL DEFAULT '[]',
+  shared_by       TEXT NOT NULL DEFAULT '',
+  access_mode     TEXT NOT NULL DEFAULT 'ro' CHECK (access_mode IN ('ro','rw')),
+  locked_by       TEXT,
+  lock_expires_at INTEGER,
+  version         INTEGER NOT NULL DEFAULT 1,
+  turns_json      TEXT NOT NULL DEFAULT '[]',
+  tools_included  INTEGER NOT NULL DEFAULT 0,
+  updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shared_sessions_cache_ws ON shared_sessions_cache(workspace, updated_at DESC);
+"#;
+
 /// `PRAGMA user_version` of the current schema. 0 = a store created before versioning (v1).
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// v1 -> v2: session visibility (`hidden`, `keep`), segment `source`, and the fixed user/injected
 /// classification. Items of segments whose transcript still exists are dropped, so the next
@@ -321,8 +352,23 @@ fn upgrade(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
         // v6: purely additive memory index, links, access log, capture state, and FTS5.
         tx.execute_batch(MEMORY_SCHEMA)?;
     }
+    if now < 7 {
+        migrate_v7(&tx)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// v6 -> v7: workspace attribution columns on `memory_pages`, `memory_topics`, and local
+/// `shared_sessions_cache`.
+fn migrate_v7(conn: &Connection) -> Result<()> {
+    add_column(conn, "memory_pages", "workspace", "TEXT NOT NULL DEFAULT 'personal'")?;
+    add_column(conn, "memory_pages", "author", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "memory_pages", "confirmations", "INTEGER NOT NULL DEFAULT 1")?;
+    add_column(conn, "memory_pages", "remote_version", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "memory_pages", "verified_at", "INTEGER")?;
+    conn.execute_batch(WORKSPACE_SCHEMA)?;
     Ok(())
 }
 
@@ -471,6 +517,24 @@ pub struct SearchHit {
     pub ts: Option<i64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Phase 1; wired in Phase 2
+pub struct SharedSessionCacheRow {
+    pub id: String,
+    pub workspace: String,
+    pub title: String,
+    pub summary: String,
+    pub topics_json: String,
+    pub shared_by: String,
+    pub access_mode: String,
+    pub locked_by: Option<String>,
+    pub lock_expires_at: Option<i64>,
+    pub version: i64,
+    pub turns_json: String,
+    pub tools_included: bool,
+    pub updated_at: i64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SessionFilter {
     pub agent: Option<AgentKind>,
@@ -568,6 +632,7 @@ impl Store {
         if !existed {
             conn.execute_batch(SCHEMA)?;
             conn.execute_batch(MEMORY_SCHEMA)?;
+            conn.execute_batch(WORKSPACE_SCHEMA)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else {
             conn.execute_batch(SCHEMA)?;
@@ -575,6 +640,7 @@ impl Store {
                 upgrade(&conn, path, version)?;
             } else {
                 conn.execute_batch(MEMORY_SCHEMA)?;
+                conn.execute_batch(WORKSPACE_SCHEMA)?;
             }
         }
         Ok(Store { conn, path: path.map(Path::to_path_buf) })
@@ -1664,6 +1730,122 @@ impl Store {
             top_models,
         })
     }
+
+    #[allow(dead_code)] // Phase 1; wired in Phase 2
+    pub fn upsert_shared_session_cache(&self, row: &SharedSessionCacheRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO shared_sessions_cache (
+               id, workspace, title, summary, topics_json, shared_by, access_mode,
+               locked_by, lock_expires_at, version, turns_json, tools_included, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(id) DO UPDATE SET
+               workspace = excluded.workspace,
+               title = excluded.title,
+               summary = excluded.summary,
+               topics_json = excluded.topics_json,
+               shared_by = excluded.shared_by,
+               access_mode = excluded.access_mode,
+               locked_by = excluded.locked_by,
+               lock_expires_at = excluded.lock_expires_at,
+               version = excluded.version,
+               turns_json = excluded.turns_json,
+               tools_included = excluded.tools_included,
+               updated_at = excluded.updated_at",
+            params![
+                row.id,
+                row.workspace,
+                row.title,
+                row.summary,
+                row.topics_json,
+                row.shared_by,
+                row.access_mode,
+                row.locked_by,
+                row.lock_expires_at,
+                row.version,
+                row.turns_json,
+                i64::from(row.tools_included),
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Phase 1; wired in Phase 2
+    pub fn list_shared_sessions_cache(&self, workspace: Option<&str>) -> Result<Vec<SharedSessionCacheRow>> {
+        if let Some(ws) = workspace {
+            let mut st = self.conn.prepare(&format!(
+                "{SHARED_SESSION_SELECT} WHERE workspace = ?1 ORDER BY updated_at DESC, id ASC"
+            ))?;
+            let rows = st.query_map([ws], shared_session_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        } else {
+            let mut st = self.conn.prepare(&format!(
+                "{SHARED_SESSION_SELECT} ORDER BY updated_at DESC, id ASC"
+            ))?;
+            let rows = st.query_map([], shared_session_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        }
+    }
+
+    #[allow(dead_code)] // Phase 1; wired in Phase 2
+    pub fn get_shared_session_cache(&self, id: &str) -> Result<Option<SharedSessionCacheRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("{SHARED_SESSION_SELECT} WHERE id = ?1"),
+                [id],
+                shared_session_from_row,
+            )
+            .optional()?)
+    }
+
+    #[allow(dead_code)] // Phase 1; wired in Phase 2
+    pub fn set_memory_topics(&self, page_path: &str, topics: &[String]) -> Result<()> {
+        let tx = self.immediate_tx()?;
+        tx.execute("DELETE FROM memory_topics WHERE page_path = ?1", [page_path])?;
+        for topic in topics {
+            let clean = topic.trim();
+            if !clean.is_empty() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO memory_topics (page_path, topic) VALUES (?1, ?2)",
+                    params![page_path, clean],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Phase 1; wired in Phase 2
+    pub fn list_memory_topics(&self, page_path: &str) -> Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT topic FROM memory_topics WHERE page_path = ?1 ORDER BY topic")?;
+        let rows = st.query_map([page_path], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+const SHARED_SESSION_SELECT: &str = "SELECT id, workspace, title, summary, topics_json, shared_by,
+    access_mode, locked_by, lock_expires_at, version, turns_json, tools_included, updated_at
+    FROM shared_sessions_cache";
+
+fn shared_session_from_row(r: &rusqlite::Row) -> rusqlite::Result<SharedSessionCacheRow> {
+    Ok(SharedSessionCacheRow {
+        id: r.get(0)?,
+        workspace: r.get(1)?,
+        title: r.get(2)?,
+        summary: r.get(3)?,
+        topics_json: r.get(4)?,
+        shared_by: r.get(5)?,
+        access_mode: r.get(6)?,
+        locked_by: r.get(7)?,
+        lock_expires_at: r.get(8)?,
+        version: r.get(9)?,
+        turns_json: r.get(10)?,
+        tools_included: r.get::<_, i64>(11)? != 0,
+        updated_at: r.get(12)?,
+    })
 }
 
 #[cfg(test)]
@@ -1944,10 +2126,15 @@ mod tests {
             .unwrap();
             st.refresh_segment_stats(&seg).unwrap();
             sid = st.ensure_session_for_segment(&seg).unwrap();
-            // Simulate a v5 database without memory_* tables.
+            // Simulate a v5 database without memory_* or v7 workspace tables.
             st.conn
                 .execute_batch(
-                    "DROP TRIGGER IF EXISTS memory_ai;
+                    "DROP INDEX IF EXISTS idx_shared_sessions_cache_ws;
+                     DROP TABLE IF EXISTS shared_sessions_cache;
+                     DROP INDEX IF EXISTS idx_memory_topics_topic;
+                     DROP TABLE IF EXISTS memory_topics;
+                     DROP INDEX IF EXISTS idx_memory_pages_workspace;
+                     DROP TRIGGER IF EXISTS memory_ai;
                      DROP TRIGGER IF EXISTS memory_ad;
                      DROP TRIGGER IF EXISTS memory_au;
                      DROP TABLE IF EXISTS memory_fts;
@@ -2033,5 +2220,102 @@ mod tests {
 
         assert!(st.rename_session(&sid, "   \n\t\x00  ").is_err());
         assert!(st.rename_session("missing-sid", "Valid title").is_err());
+    }
+
+    #[test]
+    fn migrates_a_v6_store_to_v7_preserving_memory_pages() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("frag.db");
+        let (sid, seg);
+        {
+            let st = Store::open(&db).unwrap();
+            let meta = SegmentMeta { title: Some("v6 session".into()), ..Default::default() };
+            seg = st
+                .upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "s6", transcript_path: "/s6", cwd: "/w", meta: &meta })
+                .unwrap();
+            st.insert_items(&seg, &[at("1", ItemKind::User, "hello v6", true, 1000)]).unwrap();
+            st.refresh_segment_stats(&seg).unwrap();
+            sid = st.ensure_session_for_segment(&seg).unwrap();
+            st.conn
+                .execute(
+                    "INSERT INTO memory_pages (path, id, tier, title, description, kind, scope, agent, status, pinned, is_index, created_at, modified_at, mtime, size, content_hash, body, folded_text)
+                     VALUES ('notes/v6.md', 'm_v6', 'curated', 'V6 Note', 'desc', 'fact', 'global', 'any', 'active', 1, 0, 10, 20, 30, 42, 'h_v6', 'body v6', 'body v6')",
+                    [],
+                )
+                .unwrap();
+
+            // Simulate a v6 database by dropping v7 columns, indexes, and tables.
+            st.conn
+                .execute_batch(
+                    "DROP INDEX IF EXISTS idx_shared_sessions_cache_ws;
+                     DROP TABLE IF EXISTS shared_sessions_cache;
+                     DROP INDEX IF EXISTS idx_memory_topics_topic;
+                     DROP TABLE IF EXISTS memory_topics;
+                     DROP INDEX IF EXISTS idx_memory_pages_workspace;
+                     ALTER TABLE memory_pages DROP COLUMN verified_at;
+                     ALTER TABLE memory_pages DROP COLUMN remote_version;
+                     ALTER TABLE memory_pages DROP COLUMN confirmations;
+                     ALTER TABLE memory_pages DROP COLUMN author;
+                     ALTER TABLE memory_pages DROP COLUMN workspace;
+                     PRAGMA user_version = 6;",
+                )
+                .unwrap();
+        }
+
+        let st = Store::open(&db).unwrap();
+        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 7);
+        assert_eq!(st.session(&sid).unwrap().title, "v6 session");
+        assert_eq!(st.segment(&seg).unwrap().unwrap().turns, 1);
+
+        let (title, workspace, author, confirmations, remote_version, verified_at): (String, String, String, i64, i64, Option<i64>) = st
+            .conn
+            .query_row(
+                "SELECT title, workspace, author, confirmations, remote_version, verified_at
+                 FROM memory_pages WHERE path = 'notes/v6.md'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "V6 Note");
+        assert_eq!(workspace, "personal");
+        assert_eq!(author, "");
+        assert_eq!(confirmations, 1);
+        assert_eq!(remote_version, 0);
+        assert_eq!(verified_at, None);
+
+        // memory_topics is usable and cascades when memory_pages row is deleted.
+        st.set_memory_topics("notes/v6.md", &["sqlite".into(), "rust".into(), " ".into(), "rust".into()]).unwrap();
+        assert_eq!(st.list_memory_topics("notes/v6.md").unwrap(), vec!["rust", "sqlite"]);
+
+        // shared_sessions_cache is usable for upsert/get/list.
+        let cached = SharedSessionCacheRow {
+            id: "sh_1".into(),
+            workspace: "team-ws".into(),
+            title: "Shared debug".into(),
+            summary: "Found WAL bug".into(),
+            topics_json: "[\"sqlite\"]".into(),
+            shared_by: "alice".into(),
+            access_mode: "rw".into(),
+            locked_by: Some("bob".into()),
+            lock_expires_at: Some(9_999),
+            version: 2,
+            turns_json: "[{\"turn\":1}]".into(),
+            tools_included: true,
+            updated_at: 5_000,
+        };
+        st.upsert_shared_session_cache(&cached).unwrap();
+        assert_eq!(st.get_shared_session_cache("sh_1").unwrap(), Some(cached.clone()));
+        assert_eq!(st.list_shared_sessions_cache(Some("team-ws")).unwrap(), vec![cached]);
+        assert!(st.list_shared_sessions_cache(Some("other-ws")).unwrap().is_empty());
+
+        st.conn.execute("DELETE FROM memory_pages WHERE path = 'notes/v6.md'", []).unwrap();
+        assert!(st.list_memory_topics("notes/v6.md").unwrap().is_empty());
+
+        let bak_exists = std::fs::read_dir(d.path()).unwrap().any(|e| {
+            let n = e.unwrap().file_name().to_string_lossy().into_owned();
+            n.starts_with("frag.db.v6-") && n.ends_with(".bak")
+        });
+        assert!(bak_exists, "expected v6 backup before migration");
     }
 }

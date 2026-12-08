@@ -1,0 +1,10 @@
+[package]
+name = "frag-privacy"
+version = "0.1.0"
+edition = "2024"
+description = "Dual-gate secret and data-safety firewall for frag"
+license = "MIT"
+
+[dependencies]
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }

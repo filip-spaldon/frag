@@ -327,3 +327,4 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     plain JSON + hex-decoded output) in `src/usage.rs` while preserving frag's strict isolation.
   - Added `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-latest`) and `.github/workflows/release.yml`
     (`x86_64-linux`, `aarch64-macos`, `x86_64-macos`). 237 tests, clippy 0.
+- 2026-12-07 Release v0.7.0-beta.1 (macOS support beta; Linux x86_64 + macOS arm64/x86_64 binaries).

@@ -439,13 +439,13 @@ enum SessionCmd {
         #[arg(long)]
         force: bool,
     },
-    /// Push updated turns from a locked local session back to a shared rw session
+    /// Push updated turns from a locked local session back to a shared rw session (or recover a secret_blocked first push)
     Push {
         snap_id: String,
         #[arg(long)]
         workspace: String,
         #[arg(long)]
-        session: String,
+        session: Option<String>,
         #[arg(long)]
         redact: bool,
     },

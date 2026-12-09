@@ -487,7 +487,7 @@ pub fn load_workspace_state(paths: &Paths, workspace: &str) -> WorkspaceRuntimeM
         .unwrap_or_default()
 }
 
-fn save_workspace_state(
+pub(crate) fn save_workspace_state(
     paths: &Paths,
     workspace: &str,
     meta: WorkspaceRuntimeMeta,
@@ -1048,7 +1048,7 @@ pub struct SanitizedSession {
 
 /// Runs Gate 1 (`frag_privacy::Firewall`) on session fields and every turn BEFORE any HTTP call.
 /// Returns `Ok(Ok(sanitized))` on clean, `Ok(Err(findings))` on strict secret hit, or `Err` on validation error.
-fn scan_session_gate1_detailed(
+pub fn scan_session_gate1_detailed(
     fw: &Firewall,
     title: &str,
     summary: &str,
@@ -1072,7 +1072,11 @@ fn scan_session_gate1_detailed(
         redacted_count += rep.findings.len();
         if !rep.allowed {
             for f in &rep.findings {
-                blocked.push(format!("{field}: {} (line {})", f.rule, f.line));
+                if f.masked.is_empty() {
+                    blocked.push(format!("{field}: {} (line {})", f.rule, f.line));
+                } else {
+                    blocked.push(format!("{field}: {} ({}, line {})", f.rule, f.masked, f.line));
+                }
             }
         }
         rep.sanitized
@@ -1494,6 +1498,11 @@ pub fn remove_workspace(store: &Store, paths: &Paths, cfg: &Config, name: &str) 
     config::remove_workspace_token(paths, trimmed)?;
     remove_workspace_leases(paths, trimmed)?;
     remove_workspace_state(paths, trimmed)?;
+    if let Ok(ws_id) = validate_ws_name(trimmed) {
+        let _ = remove_path_if_exists(&paths.workspace_dir(&ws_id));
+        let _ = remove_path_if_exists(&paths.workspace_env_root(&ws_id));
+        let _ = remove_path_if_exists(&paths.generated.join("ws").join(&ws_id));
+    }
 
     let tx = store.immediate_tx()?;
     tx.execute("DELETE FROM memory_pages WHERE workspace = ?1", [trimmed])?;
@@ -2581,6 +2590,40 @@ pub fn unlock_session(
     Ok(())
 }
 
+fn push_via_live_sync(
+    store: &Store,
+    paths: &Paths,
+    cfg: &Config,
+    sid: &str,
+    redact: bool,
+) -> Result<RemoteSessionRecord> {
+    if redact {
+        store.set_session_redact_on_push(sid, true)?;
+    }
+    match sync_local_shared_session_inner(store, paths, cfg, sid)? {
+        (LivePushOutcome::Pushed { .. }, Some(rec)) => Ok(rec),
+        (LivePushOutcome::SecretBlocked { findings }, _) => bail!(
+            "secret detected ({}); remove secrets or pass --redact",
+            findings.join(", ")
+        ),
+        (LivePushOutcome::Conflict { remote_version, locked_by }, _) => bail!(
+            "session conflict at v{remote_version}{}",
+            locked_by
+                .map(|h| format!(" (locked by @{h})"))
+                .unwrap_or_default()
+        ),
+        (LivePushOutcome::SkippedPrivate, _) => bail!(
+            "local session '{}' is private; run `frag session share` first",
+            &sid[..8.min(sid.len())]
+        ),
+        (LivePushOutcome::UpToDate, _) => bail!(
+            "local session '{}' has no pending turns to push",
+            &sid[..8.min(sid.len())]
+        ),
+        _ => bail!("failed to push local session '{}'", &sid[..8.min(sid.len())]),
+    }
+}
+
 pub fn push_session(
     store: &Store,
     paths: &Paths,
@@ -2598,14 +2641,31 @@ pub fn push_session(
         );
     }
     let ws_id = validate_path_segment("workspace", &ws.name)?;
+    let sid = store.resolve_session(session_id)?;
+    let local_sess = store.session(&sid)?;
+
+    let is_first_push_recovery = local_sess.remote_snap_id.is_none()
+        && local_sess.workspace.eq_ignore_ascii_case(&ws_id)
+        && (snap_id.trim().is_empty() || snap_id == sid || sid.starts_with(snap_id));
+    if is_first_push_recovery {
+        return push_via_live_sync(store, paths, cfg, &sid, redact);
+    }
+
     let clean_snap = validate_path_segment("session id", snap_id)?;
 
-    let mut lease = get_lock_lease(paths, &ws_id, &clean_snap)?
-        .with_context(|| {
-            format!(
-                "no active lock lease for session '{clean_snap}' in workspace '{ws_id}'; run `frag session lock {clean_snap} --workspace {ws_id}` first"
-            )
-        })?;
+    let lease_opt = get_lock_lease(paths, &ws_id, &clean_snap)?;
+    if lease_opt.is_none()
+        && local_sess.workspace.eq_ignore_ascii_case(&ws_id)
+        && local_sess.remote_snap_id.as_deref() == Some(clean_snap.as_str())
+        && (local_sess.sync_status == "secret_blocked" || local_sess.share_mode == "ro")
+    {
+        return push_via_live_sync(store, paths, cfg, &sid, redact);
+    }
+    let mut lease = lease_opt.with_context(|| {
+        format!(
+            "no active lock lease for session '{clean_snap}' in workspace '{ws_id}'; run `frag session lock {clean_snap} --workspace {ws_id}` first"
+        )
+    })?;
 
     let cached = store.get_shared_session_cache(&clean_snap)?;
     let include_tools = cached.as_ref().is_some_and(|c| c.tools_included);
@@ -2614,7 +2674,7 @@ pub fn push_session(
         .and_then(|c| serde_json::from_str(&c.topics_json).ok())
         .unwrap_or_default();
 
-    let sid = store.resolve_session(session_id)?;
+    let max_item_id = store.session_max_item_id(&sid)?;
     let (title, summary, turns) = build_session_turns_from_store(store, &sid, include_tools)?;
 
     let fw = firewall_for_workspace(paths, cfg, &ws_id);
@@ -2643,6 +2703,34 @@ pub fn push_session(
     lease.version = updated.version;
     save_lock_lease(paths, lease)?;
     cache_remote_session_record(store, &ws_id, &updated)?;
+
+    let linked = store.session_by_remote_snap(&ws_id, &clean_snap)?;
+    let target_sess = if let Some(row) = linked {
+        Some(row)
+    } else if local_sess.workspace.eq_ignore_ascii_case(&ws_id) {
+        Some(local_sess)
+    } else {
+        None
+    };
+    if let Some(target) = target_sess {
+        let target_max = if target.id == sid {
+            max_item_id
+        } else {
+            store.session_max_item_id(&target.id)?
+        };
+        let share_mode = if target.share_mode == "ro" { "ro" } else { "rw" };
+        store.set_session_workspace_sync(
+            &target.id,
+            share_mode,
+            Some(&updated.id),
+            updated.version,
+            target_max,
+        )?;
+        store.set_session_sync_status(&target.id, "")?;
+        if redact {
+            store.set_session_redact_on_push(&target.id, true)?;
+        }
+    }
 
     Ok(updated)
 }
@@ -2806,6 +2894,12 @@ pub fn materialize_workspace_assets(
     let ws_id = validate_ws_name(ws)?;
 
     // Validate the entire bundle BEFORE writing anything to disk.
+    if bundle.instructions.content.len() > MAX_INSTRUCTIONS_BYTES {
+        bail!(
+            "workspace instructions exceed maximum size of {MAX_INSTRUCTIONS_BYTES} bytes (got {} bytes)",
+            bundle.instructions.content.len()
+        );
+    }
     let mut expected_skills: HashSet<String> = HashSet::with_capacity(bundle.skills.len());
     for skill in &bundle.skills {
         validate_skill_name(&skill.name)?;
@@ -2817,6 +2911,30 @@ pub fn materialize_workspace_assets(
 
     let ws_dir = paths.workspace_dir(&ws_id);
     ensure_real_dir(&ws_dir)?;
+
+    #[cfg(unix)]
+    let _sync_lock = {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let lock_path = ws_dir.join(".sync.lock");
+        if let Ok(md) = fs::symlink_metadata(&lock_path)
+            && (md.file_type().is_symlink() || md.is_dir())
+        {
+            remove_path_if_exists(&lock_path)?;
+        }
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .with_context(|| format!("opening {}", lock_path.display()))?;
+        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("locking workspace assets for '{ws_id}'"));
+        }
+        lock_file
+    };
 
     let inst_path = workspace_instructions_path(paths, &ws_id);
     if let Ok(md) = fs::symlink_metadata(&inst_path)
@@ -3246,15 +3364,24 @@ pub fn sync_local_shared_session(
     cfg: &Config,
     sid: &str,
 ) -> Result<LivePushOutcome> {
+    sync_local_shared_session_inner(store, paths, cfg, sid).map(|(outcome, _)| outcome)
+}
+
+fn sync_local_shared_session_inner(
+    store: &Store,
+    paths: &Paths,
+    cfg: &Config,
+    sid: &str,
+) -> Result<(LivePushOutcome, Option<RemoteSessionRecord>)> {
     let session = store.session(sid)?;
     if session.workspace == "personal"
         || session.share_mode == "private"
         || session.status == "trashed"
     {
-        return Ok(LivePushOutcome::SkippedPrivate);
+        return Ok((LivePushOutcome::SkippedPrivate, None));
     }
     if session.share_mode != "rw" && session.share_mode != "ro" {
-        return Ok(LivePushOutcome::SkippedPrivate);
+        return Ok((LivePushOutcome::SkippedPrivate, None));
     }
 
     let max_item_id = store.session_max_item_id(sid)?;
@@ -3263,7 +3390,7 @@ pub fn sync_local_shared_session(
             && max_item_id <= session.last_synced_item_id
             && session.sync_status.is_empty())
     {
-        return Ok(LivePushOutcome::UpToDate);
+        return Ok((LivePushOutcome::UpToDate, None));
     }
 
     let (ws, token) = find_remote_and_token(paths, cfg, &session.workspace)?;
@@ -3293,7 +3420,7 @@ pub fn sync_local_shared_session(
         Ok(s) => s,
         Err(findings) => {
             store.set_session_sync_status(sid, "secret_blocked")?;
-            return Ok(LivePushOutcome::SecretBlocked { findings });
+            return Ok((LivePushOutcome::SecretBlocked { findings }, None));
         }
     };
 
@@ -3314,7 +3441,7 @@ pub fn sync_local_shared_session(
             if status == 422 {
                 let findings = extract_server_422_findings(&resp_body);
                 store.set_session_sync_status(sid, "secret_blocked")?;
-                return Ok(LivePushOutcome::SecretBlocked { findings });
+                return Ok((LivePushOutcome::SecretBlocked { findings }, None));
             }
             ensure_success(status, &resp_body)?;
 
@@ -3337,19 +3464,23 @@ pub fn sync_local_shared_session(
                     }
                     Err(c) => {
                         store.set_session_sync_status(sid, "conflict")?;
-                        return Ok(LivePushOutcome::Conflict {
-                            remote_version: rec.version,
-                            locked_by: c.locked_by,
-                        });
+                        return Ok((
+                            LivePushOutcome::Conflict {
+                                remote_version: rec.version,
+                                locked_by: c.locked_by,
+                            },
+                            None,
+                        ));
                     }
                 }
             }
             store.set_session_sync_status(sid, "")?;
-            Ok(LivePushOutcome::Pushed {
-                snap_id: rec.id,
+            let outcome = LivePushOutcome::Pushed {
+                snap_id: rec.id.clone(),
                 version: rec.version,
                 created: true,
-            })
+            };
+            Ok((outcome, Some(rec)))
         }
         Some(snap_id) => {
             let clean_snap = validate_path_segment("session id", snap_id)?;
@@ -3368,10 +3499,13 @@ pub fn sync_local_shared_session(
                             .is_none_or(|me| remote.locked_by.as_deref() != Some(me));
                     if remote.version > session.remote_version || other_locked {
                         store.set_session_sync_status(sid, "conflict")?;
-                        return Ok(LivePushOutcome::Conflict {
-                            remote_version: remote.version,
-                            locked_by: remote.locked_by,
-                        });
+                        return Ok((
+                            LivePushOutcome::Conflict {
+                                remote_version: remote.version,
+                                locked_by: remote.locked_by,
+                            },
+                            None,
+                        ));
                     }
                     match lock_session_raw(store, paths, cfg, &ws_id, &clean_snap, 900)? {
                         Ok(grant) => {
@@ -3386,10 +3520,13 @@ pub fn sync_local_shared_session(
                         }
                         Err(c) => {
                             store.set_session_sync_status(sid, "conflict")?;
-                            return Ok(LivePushOutcome::Conflict {
-                                remote_version: remote.version,
-                                locked_by: c.locked_by.or(remote.locked_by),
-                            });
+                            return Ok((
+                                LivePushOutcome::Conflict {
+                                    remote_version: remote.version,
+                                    locked_by: c.locked_by.or(remote.locked_by),
+                                },
+                                None,
+                            ));
                         }
                     }
                 }
@@ -3433,10 +3570,10 @@ pub fn sync_local_shared_session(
             if status == 422 {
                 let findings = extract_server_422_findings(&resp_body);
                 store.set_session_sync_status(sid, "secret_blocked")?;
-                return Ok(LivePushOutcome::SecretBlocked { findings });
+                return Ok((LivePushOutcome::SecretBlocked { findings }, None));
             }
-            if status == 409 || status == 423 {
-                if status == 423 {
+            if status == 409 || status == 423 || (status == 403 && active_lease.is_some()) {
+                if status == 423 || status == 403 {
                     let _ = remove_lock_lease(paths, &ws_id, &clean_snap);
                 }
                 let val = serde_json::from_str::<Value>(&resp_body).ok();
@@ -3449,10 +3586,13 @@ pub fn sync_local_shared_session(
                     .and_then(|v| v.get("locked_by").and_then(Value::as_str))
                     .map(str::to_string);
                 store.set_session_sync_status(sid, "conflict")?;
-                return Ok(LivePushOutcome::Conflict {
-                    remote_version,
-                    locked_by,
-                });
+                return Ok((
+                    LivePushOutcome::Conflict {
+                        remote_version,
+                        locked_by,
+                    },
+                    None,
+                ));
             }
             ensure_success(status, &resp_body)?;
 
@@ -3471,11 +3611,12 @@ pub fn sync_local_shared_session(
             )?;
             store.set_session_sync_status(sid, "")?;
             cache_remote_session_record(store, &ws_id, &updated)?;
-            Ok(LivePushOutcome::Pushed {
-                snap_id: updated.id,
+            let outcome = LivePushOutcome::Pushed {
+                snap_id: updated.id.clone(),
                 version: updated.version,
                 created: false,
-            })
+            };
+            Ok((outcome, Some(updated)))
         }
     }
 }
@@ -3649,14 +3790,14 @@ volumes:
     } else {
         r#"services:
   postgres:
-    image: pgvector/pgvector:pg17
+    image: pgvector/pgvector:pg19
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${FRAG_PG_USER:-frag}
       POSTGRES_PASSWORD: ${FRAG_PG_PASSWORD}
       POSTGRES_DB: ${FRAG_PG_DB:-frag}
     volumes:
-      - frag_pgdata:/var/lib/postgresql/data
+      - frag_pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${FRAG_PG_USER:-frag} -d ${FRAG_PG_DB:-frag}"]
       interval: 5s
@@ -3971,7 +4112,9 @@ mod tests {
         assert!(rep.readme_file.is_file());
 
         let compose = fs::read_to_string(&rep.compose_file).unwrap();
-        assert!(compose.contains("pgvector/pgvector:pg17"));
+        assert!(compose.contains("pgvector/pgvector:pg19"));
+        assert!(compose.contains("frag_pgdata:/var/lib/postgresql"));
+        assert!(!compose.contains("/var/lib/postgresql/data"));
         assert!(compose.contains("frag-server"));
         assert!(compose.contains("FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:-}"));
 
@@ -5612,5 +5755,428 @@ mod tests {
         assert!(fs::read_dir(&decoy).unwrap().next().is_none());
 
         let _ = server.finish();
+    }
+
+    #[test]
+    fn push_session_redact_updates_sqlite_sync_state_and_recovers_first_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let put_saw_redact = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let post_saw_redact = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let put_flag = std::sync::Arc::clone(&put_saw_redact);
+        let post_flag = std::sync::Arc::clone(&post_saw_redact);
+
+        let server = MockHttpServer::spawn_full(move |method, path, _headers, body| {
+            let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            if method == "PUT" && path == "/v1/workspaces/eng/sessions/snap_existing" {
+                let text = v["turns"][0]["text"].as_str().unwrap_or("");
+                assert!(!text.contains("ghp_1234567890"), "raw secret leaked on PUT: {text}");
+                assert!(text.contains("[REDACTED:github_token]"), "expected redacted token: {text}");
+                if v["redact"] == true {
+                    *put_flag.lock().unwrap() = true;
+                }
+                (
+                    200,
+                    json!({
+                        "id": "snap_existing",
+                        "workspace_id": "eng",
+                        "title": "Existing Session",
+                        "summary": "Existing Session (1 turns)",
+                        "topics": [],
+                        "shared_by": "alice",
+                        "access_mode": "rw",
+                        "locked_by": "alice",
+                        "lock_expires_at": "2099-12-09T10:30:00Z",
+                        "version": 2,
+                        "turns": v["turns"],
+                        "tools_included": false,
+                        "created_at": "2026-12-09T10:00:00Z",
+                        "updated_at": "2026-12-09T10:05:00Z"
+                    })
+                    .to_string(),
+                )
+            } else if method == "POST" && path == "/v1/workspaces/eng/sessions" {
+                let text = v["turns"][0]["text"].as_str().unwrap_or("");
+                assert!(!text.contains("ghp_abcdef123456"), "raw secret leaked on POST: {text}");
+                assert!(text.contains("[REDACTED:github_token]"), "expected redacted token: {text}");
+                if v["redact"] == true {
+                    *post_flag.lock().unwrap() = true;
+                }
+                (
+                    201,
+                    json!({
+                        "id": "snap_recovered",
+                        "workspace_id": "eng",
+                        "title": "First Push Blocked",
+                        "summary": "First Push Blocked (1 turns)",
+                        "topics": [],
+                        "shared_by": "alice",
+                        "access_mode": "rw",
+                        "locked_by": null,
+                        "lock_expires_at": null,
+                        "version": 1,
+                        "turns": v["turns"],
+                        "tools_included": false,
+                        "created_at": "2026-12-09T10:00:00Z",
+                        "updated_at": "2026-12-09T10:05:00Z"
+                    })
+                    .to_string(),
+                )
+            } else if method == "POST" && path == "/v1/workspaces/eng/sessions/snap_recovered/lock" {
+                (
+                    200,
+                    json!({
+                        "lock_token": "tok_rec",
+                        "locked_by": "alice",
+                        "lock_expires_at": "2099-12-09T10:30:00Z",
+                        "version": 1
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, format!(r#"{{"unexpected":"{method} {path}"}}"#))
+            }
+        });
+
+        let ws = RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", server.addr),
+            role: "rw".into(),
+            allow_insecure_http: true,
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        let cfg = Config::load(&paths).unwrap();
+
+        // Part 1: Existing snap_id with sync_status = "secret_blocked"
+        let sid1 = store.create_session_in("Existing Session", "/w", "frag", "eng", "rw").unwrap();
+        let seg1 = store
+            .upsert_segment(&crate::store::SegmentUpsert {
+                agent: AgentKind::Claude,
+                native_id: "p1",
+                transcript_path: "/p1",
+                cwd: "/w",
+                meta: &SegmentMeta::default(),
+            })
+            .unwrap();
+        store
+            .insert_items(
+                &seg1,
+                &[ParsedItem {
+                    source_ref: "u1".into(),
+                    kind: ItemKind::User,
+                    text: Some("token ghp_1234567890abcdefghijklmnopqrstuvwxyz".into()),
+                    tool: None,
+                    ts: None,
+                    starts_turn: true,
+                }],
+            )
+            .unwrap();
+        store.attach_segment(&seg1, &sid1).unwrap();
+        store.set_session_workspace_sync(&sid1, "rw", Some("snap_existing"), 1, 0).unwrap();
+        store.set_session_sync_status(&sid1, "secret_blocked").unwrap();
+        save_lock_lease(
+            &paths,
+            SessionLockLease {
+                workspace: "eng".into(),
+                session_id: "snap_existing".into(),
+                lock_token: "tok_existing".into(),
+                locked_by: "alice".into(),
+                lock_expires_at: "2099-12-09T10:30:00Z".into(),
+                version: 1,
+            },
+        )
+        .unwrap();
+
+        let pushed1 = push_session(&store, &paths, &cfg, "eng", "snap_existing", &sid1, true).unwrap();
+        assert_eq!(pushed1.version, 2);
+        assert!(*put_saw_redact.lock().unwrap());
+        let row1 = store.session(&sid1).unwrap();
+        assert_eq!(row1.remote_version, 2);
+        assert_eq!(row1.last_synced_item_id, store.session_max_item_id(&sid1).unwrap());
+        assert_eq!(row1.sync_status, "");
+        assert!(row1.redact_on_push);
+
+        // Part 2: First-push secret_blocked session with remote_snap_id == None
+        let sid2 = store.create_session_in("First Push Blocked", "/w", "frag", "eng", "rw").unwrap();
+        let seg2 = store
+            .upsert_segment(&crate::store::SegmentUpsert {
+                agent: AgentKind::Claude,
+                native_id: "p2",
+                transcript_path: "/p2",
+                cwd: "/w",
+                meta: &SegmentMeta::default(),
+            })
+            .unwrap();
+        store
+            .insert_items(
+                &seg2,
+                &[ParsedItem {
+                    source_ref: "u1".into(),
+                    kind: ItemKind::User,
+                    text: Some("token ghp_abcdef1234567890abcdefghijklmnopqrst".into()),
+                    tool: None,
+                    ts: None,
+                    starts_turn: true,
+                }],
+            )
+            .unwrap();
+        store.attach_segment(&seg2, &sid2).unwrap();
+        store.set_session_sync_status(&sid2, "secret_blocked").unwrap();
+
+        let pushed2 = push_session(&store, &paths, &cfg, "eng", &sid2, &sid2, true).unwrap();
+        assert_eq!(pushed2.id, "snap_recovered");
+        assert_eq!(pushed2.version, 1);
+        assert!(*post_saw_redact.lock().unwrap());
+        let row2 = store.session(&sid2).unwrap();
+        assert_eq!(row2.remote_snap_id.as_deref(), Some("snap_recovered"));
+        assert_eq!(row2.remote_version, 1);
+        assert_eq!(row2.last_synced_item_id, store.session_max_item_id(&sid2).unwrap());
+        assert_eq!(row2.sync_status, "");
+        assert!(row2.redact_on_push);
+
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn materialize_workspace_assets_rejects_oversized_instructions_and_serializes_concurrent_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+
+        // 1. Oversized instructions (> 256 KiB) rejected BEFORE writing anything to disk.
+        let oversized = RemoteWorkspaceAssets {
+            instructions: RemoteWorkspaceInstructions {
+                workspace_id: "oversized".into(),
+                content: "a".repeat(MAX_INSTRUCTIONS_BYTES + 1),
+                version: 1,
+                ..Default::default()
+            },
+            skills: Vec::new(),
+            etag: "\"v1\"".into(),
+        };
+        let err = materialize_workspace_assets(&paths, "oversized", &oversized).unwrap_err();
+        assert!(err.to_string().contains("262144") || err.to_string().to_lowercase().contains("exceed"), "{err:#}");
+        assert!(
+            !paths.workspace_dir("oversized").exists(),
+            "oversized instructions must fail before touching disk"
+        );
+
+        // 2. Concurrent materializations across threads serialize cleanly under flock without staging races.
+        let bundle_a = RemoteWorkspaceAssets {
+            instructions: RemoteWorkspaceInstructions {
+                workspace_id: "race-ws".into(),
+                content: "Bundle A instructions".into(),
+                version: 1,
+                ..Default::default()
+            },
+            skills: vec![
+                RemoteWorkspaceSkill {
+                    name: "shared-skill".into(),
+                    description: "A".into(),
+                    version: 1,
+                    files: BTreeMap::from([
+                        ("SKILL.md".into(), "# Skill A\n".into()),
+                        ("refs/guide.md".into(), "guide A".into()),
+                    ]),
+                    ..Default::default()
+                },
+                RemoteWorkspaceSkill {
+                    name: "only-a".into(),
+                    description: "Only A".into(),
+                    version: 1,
+                    files: BTreeMap::from([("SKILL.md".into(), "# Only A\n".into())]),
+                    ..Default::default()
+                },
+            ],
+            etag: "\"va\"".into(),
+        };
+        let bundle_b = RemoteWorkspaceAssets {
+            instructions: RemoteWorkspaceInstructions {
+                workspace_id: "race-ws".into(),
+                content: "Bundle B instructions".into(),
+                version: 2,
+                ..Default::default()
+            },
+            skills: vec![
+                RemoteWorkspaceSkill {
+                    name: "shared-skill".into(),
+                    description: "B".into(),
+                    version: 2,
+                    files: BTreeMap::from([
+                        ("SKILL.md".into(), "# Skill B\n".into()),
+                        ("refs/guide.md".into(), "guide B".into()),
+                    ]),
+                    ..Default::default()
+                },
+                RemoteWorkspaceSkill {
+                    name: "only-b".into(),
+                    description: "Only B".into(),
+                    version: 2,
+                    files: BTreeMap::from([("SKILL.md".into(), "# Only B\n".into())]),
+                    ..Default::default()
+                },
+            ],
+            etag: "\"vb\"".into(),
+        };
+
+        let p1 = paths.clone();
+        let p2 = paths.clone();
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..20 {
+                materialize_workspace_assets(&p1, "race-ws", &bundle_a).unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..20 {
+                materialize_workspace_assets(&p2, "race-ws", &bundle_b).unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let meta = load_workspace_assets_meta(&paths, "race-ws");
+        assert!(meta.etag == "\"va\"" || meta.etag == "\"vb\"", "unexpected meta: {meta:?}");
+        let lock_path = paths.workspace_dir("race-ws").join(".sync.lock");
+        assert!(lock_path.is_file(), "expected .sync.lock file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Final directory state must be consistent with final metadata.
+        let inst = fs::read_to_string(workspace_instructions_path(&paths, "race-ws")).unwrap();
+        if meta.etag == "\"va\"" {
+            assert_eq!(inst, "Bundle A instructions");
+            assert!(workspace_skills_dir(&paths, "race-ws").join("only-a/SKILL.md").is_file());
+            assert!(!workspace_skills_dir(&paths, "race-ws").join("only-b").exists());
+        } else {
+            assert_eq!(inst, "Bundle B instructions");
+            assert!(workspace_skills_dir(&paths, "race-ws").join("only-b/SKILL.md").is_file());
+            assert!(!workspace_skills_dir(&paths, "race-ws").join("only-a").exists());
+        }
+    }
+
+    #[test]
+    fn sync_local_shared_session_evicts_lock_lease_on_403_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let server = MockHttpServer::spawn(|method, path| {
+            if method == "PUT" && path == "/v1/workspaces/eng/sessions/snap_403" {
+                (
+                    403,
+                    r#"{"error":"forbidden","message":"active session lock required before editing"}"#
+                        .into(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        });
+
+        let ws = RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", server.addr),
+            role: "rw".into(),
+            allow_insecure_http: true,
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        let cfg = Config::load(&paths).unwrap();
+
+        let sid = store.create_session_in("Force Unlocked", "/w", "frag", "eng", "rw").unwrap();
+        let seg = store
+            .upsert_segment(&crate::store::SegmentUpsert {
+                agent: AgentKind::Claude,
+                native_id: "fu1",
+                transcript_path: "/fu1",
+                cwd: "/w",
+                meta: &SegmentMeta::default(),
+            })
+            .unwrap();
+        store
+            .insert_items(
+                &seg,
+                &[ParsedItem {
+                    source_ref: "u1".into(),
+                    kind: ItemKind::User,
+                    text: Some("turn after force unlock".into()),
+                    tool: None,
+                    ts: None,
+                    starts_turn: true,
+                }],
+            )
+            .unwrap();
+        store.attach_segment(&seg, &sid).unwrap();
+        store.set_session_workspace_sync(&sid, "rw", Some("snap_403"), 1, 0).unwrap();
+        save_lock_lease(
+            &paths,
+            SessionLockLease {
+                workspace: "eng".into(),
+                session_id: "snap_403".into(),
+                lock_token: "stale_token".into(),
+                locked_by: "alice".into(),
+                lock_expires_at: "2099-12-09T10:30:00Z".into(),
+                version: 1,
+            },
+        )
+        .unwrap();
+
+        let out = sync_local_shared_session(&store, &paths, &cfg, &sid).unwrap();
+        assert_eq!(
+            out,
+            LivePushOutcome::Conflict {
+                remote_version: 1,
+                locked_by: None,
+            }
+        );
+        assert!(
+            get_lock_lease(&paths, "eng", "snap_403").unwrap().is_none(),
+            "403 while holding local lease must evict stale lock lease"
+        );
+        assert_eq!(store.session(&sid).unwrap().sync_status, "conflict");
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn remove_workspace_cleans_local_workspace_env_and_generated_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let ws = RemoteWorkspaceCfg {
+            name: "cleanup-ws".into(),
+            url: "https://example.test".into(),
+            role: "rw".into(),
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        config::save_workspace_token(&paths, "cleanup-ws", "frag_ws_cleanup").unwrap();
+        let cfg = Config::load(&paths).unwrap();
+
+        let ws_dir = paths.workspace_dir("cleanup-ws");
+        let env_dir = paths.workspace_env_root("cleanup-ws");
+        let gen_dir = paths.generated.join("ws").join("cleanup-ws");
+        fs::create_dir_all(ws_dir.join("skills")).unwrap();
+        fs::write(ws_dir.join("instructions.md"), "hi").unwrap();
+        fs::create_dir_all(env_dir.join("codex")).unwrap();
+        fs::write(env_dir.join("codex/AGENTS.md"), "hi").unwrap();
+        fs::create_dir_all(gen_dir.join("claude")).unwrap();
+        fs::write(gen_dir.join("claude/instructions.md"), "hi").unwrap();
+
+        remove_workspace(&store, &paths, &cfg, "cleanup-ws").unwrap();
+
+        assert!(!ws_dir.exists(), "workspaces/<ws> should be removed");
+        assert!(!env_dir.exists(), "env-ws/<ws> should be removed");
+        assert!(!gen_dir.exists(), "generated/ws/<ws> should be removed");
     }
 }

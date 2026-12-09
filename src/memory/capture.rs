@@ -269,7 +269,6 @@ pub fn capture_session_zero_llm(
                last_item_id = excluded.last_item_id,
                last_turns = excluded.last_turns,
                captured_at = excluded.captured_at,
-               method = 'zero_llm',
                episode_path = excluded.episode_path",
             params![session.id, max_item_id, session.turns, now, ep_path_str],
         )?;
@@ -527,22 +526,34 @@ pub fn extract_session_llm(
     );
 
     if !dry_run {
-        let now = now_ms();
-        let tx = store.immediate_tx()?;
-        tx.execute(
-            "INSERT INTO memory_capture (session_id, last_item_id, last_turns, captured_at, method, episode_path)
-             VALUES (?1, ?2, ?3, ?4, 'llm', NULL)
-             ON CONFLICT(session_id) DO UPDATE SET
-               last_item_id = MAX(memory_capture.last_item_id, excluded.last_item_id),
-               last_turns = MAX(memory_capture.last_turns, excluded.last_turns),
-               captured_at = excluded.captured_at,
-               method = 'llm'",
-            params![session.id, max_item_id, session.turns, now],
-        )?;
-        tx.commit()?;
+        record_llm_capture_watermark(store, &session.id, max_item_id, session.turns)?;
     }
 
     Ok(report)
+}
+
+pub(crate) fn record_llm_capture_watermark(
+    store: &Store,
+    session_id: &str,
+    max_item_id: i64,
+    turns: i64,
+) -> Result<()> {
+    let now = now_ms();
+    let tx = store.immediate_tx()?;
+    tx.execute(
+        "INSERT INTO memory_capture (session_id, last_item_id, last_turns, llm_last_item_id, llm_last_turns, captured_at, method, episode_path)
+         VALUES (?1, ?2, ?3, ?2, ?3, ?4, 'llm', NULL)
+         ON CONFLICT(session_id) DO UPDATE SET
+           last_item_id = MAX(memory_capture.last_item_id, excluded.last_item_id),
+           last_turns = MAX(memory_capture.last_turns, excluded.last_turns),
+           llm_last_item_id = MAX(memory_capture.llm_last_item_id, excluded.llm_last_item_id),
+           llm_last_turns = MAX(memory_capture.llm_last_turns, excluded.llm_last_turns),
+           captured_at = excluded.captured_at,
+           method = 'llm'",
+        params![session_id, max_item_id, turns, now],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Consolidates active episodes for one project (or all projects).

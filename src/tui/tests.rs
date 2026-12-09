@@ -850,7 +850,7 @@ fn esc_wins_over_a_queued_ready_and_a_lost_job_fails() {
 #[test]
 fn an_empty_continue_picker_does_not_panic() {
     let mut f = fx();
-    f.app.dialog = Some(Dialog::Continue(ContinueForm { sid: f.mixed_sid.clone(), title: "gone".into(), opts: vec![], sel: 0 }));
+    f.app.dialog = Some(Dialog::Continue(ContinueForm { sid: f.mixed_sid.clone(), title: "gone".into(), opts: vec![], sel: 0, acquired_rw_lock: None }));
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none());
 }
@@ -2460,5 +2460,372 @@ fn remote_workspace_sort_skips_hidden_columns_and_rw_preview_banner_accurate() {
         banner,
         "remote rw preview — press Enter on list to lock & edit, or f to fork privately"
     );
+}
+
+#[test]
+fn pick_scopes_targets_to_active_workspace() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "http://127.0.0.1:9", "rw");
+
+    // Create two local sessions in frag-team (each with a segment) alongside personal sessions from fx().
+    let t1 = f.app.ctx.store.create_session_in("Team One", "/w", "frag", "frag-team", "rw").unwrap();
+    let seg1 = f
+        .app
+        .ctx
+        .store
+        .upsert_segment(&SegmentUpsert {
+            agent: AgentKind::Claude,
+            native_id: "pick_t1",
+            transcript_path: "/pick_t1",
+            cwd: "/w",
+            meta: &SegmentMeta::default(),
+        })
+        .unwrap();
+    f.app.ctx.store.attach_segment(&seg1, &t1).unwrap();
+
+    let t2 = f.app.ctx.store.create_session_in("Team Two", "/w", "frag", "frag-team", "rw").unwrap();
+    let seg2 = f
+        .app
+        .ctx
+        .store
+        .upsert_segment(&SegmentUpsert {
+            agent: AgentKind::Codex,
+            native_id: "pick_t2",
+            transcript_path: "/pick_t2",
+            cwd: "/w",
+            meta: &SegmentMeta::default(),
+        })
+        .unwrap();
+    f.app.ctx.store.attach_segment(&seg2, &t2).unwrap();
+
+    // Switch to frag-team, select t1, press `m` -> Pick targets MUST only contain frag-team sessions.
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "frag-team");
+    f.app.sel = f
+        .app
+        .list_rows
+        .iter()
+        .position(|r| matches!(r, ListRow::Local { session, .. } if session.id == t1))
+        .unwrap();
+    f.app.on_key(ch('m'));
+    match &f.app.dialog {
+        Some(Dialog::Pick(p)) => {
+            assert_eq!(p.targets.len(), 1, "expected only t2 as target, got {:?}", p.targets.iter().map(|s| (&s.id, &s.workspace)).collect::<Vec<_>>());
+            assert_eq!(p.targets[0].id, t2);
+            assert!(p.targets.iter().all(|s| s.workspace == "frag-team"));
+        }
+        _ => panic!("expected Dialog::Pick"),
+    }
+
+    // Close and switch back to personal -> Pick targets MUST exclude frag-team sessions.
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "personal");
+    f.app.on_key(ch('m'));
+    match &f.app.dialog {
+        Some(Dialog::Pick(p)) => {
+            assert!(!p.targets.is_empty());
+            assert!(
+                p.targets.iter().all(|s| s.workspace == "personal"),
+                "remote sessions leaked into personal Pick: {:?}",
+                p.targets.iter().map(|s| (&s.id, &s.workspace)).collect::<Vec<_>>()
+            );
+        }
+        _ => panic!("expected Dialog::Pick in personal"),
+    }
+}
+
+#[test]
+fn secret_blocked_recovery_modal_shows_masked_gate1_findings_or_gate2_fallback() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "http://127.0.0.1:9", "rw");
+
+    // 1. Session with a local Gate 1 secret hit.
+    let raw_pat = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+    let s1 = f.app.ctx.store.create_session_in("Blocked Gate1", "/w", "frag", "frag-team", "rw").unwrap();
+    let seg1 = f
+        .app
+        .ctx
+        .store
+        .upsert_segment(&SegmentUpsert {
+            agent: AgentKind::Claude,
+            native_id: "rec_g1",
+            transcript_path: "/rec_g1",
+            cwd: "/w",
+            meta: &SegmentMeta::default(),
+        })
+        .unwrap();
+    f.app
+        .ctx
+        .store
+        .insert_items(
+            &seg1,
+            &[ParsedItem {
+                source_ref: "u1".into(),
+                kind: ItemKind::User,
+                text: Some(format!("my token is {raw_pat}")),
+                tool: None,
+                ts: Some(100),
+                starts_turn: true,
+            }],
+        )
+        .unwrap();
+    f.app.ctx.store.attach_segment(&seg1, &s1).unwrap();
+    f.app.ctx.store.set_session_sync_status(&s1, "secret_blocked").unwrap();
+
+    // 2. Session with no local Gate 1 hits (blocked by server Gate 2).
+    let s2 = f.app.ctx.store.create_session_in("Blocked Gate2", "/w", "frag", "frag-team", "rw").unwrap();
+    let seg2 = f
+        .app
+        .ctx
+        .store
+        .upsert_segment(&SegmentUpsert {
+            agent: AgentKind::Claude,
+            native_id: "rec_g2",
+            transcript_path: "/rec_g2",
+            cwd: "/w",
+            meta: &SegmentMeta::default(),
+        })
+        .unwrap();
+    f.app
+        .ctx
+        .store
+        .insert_items(
+            &seg2,
+            &[ParsedItem {
+                source_ref: "u1".into(),
+                kind: ItemKind::User,
+                text: Some("normal text flagged by custom server regex".into()),
+                tool: None,
+                ts: Some(100),
+                starts_turn: true,
+            }],
+        )
+        .unwrap();
+    f.app.ctx.store.attach_segment(&seg2, &s2).unwrap();
+    f.app.ctx.store.set_session_sync_status(&s2, "secret_blocked").unwrap();
+
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "frag-team");
+
+    // Open recovery modal on s1 -> must show rule + masked preview, never raw PAT.
+    f.app.sel = f
+        .app
+        .list_rows
+        .iter()
+        .position(|r| matches!(r, ListRow::Local { session, .. } if session.id == s1))
+        .unwrap();
+    f.app.on_key(ch('p'));
+    let screen1 = render(&mut f.app, 100, 24);
+    assert!(screen1.contains("github_token"), "missing Gate 1 rule in Recovery modal:\n{screen1}");
+    assert!(screen1.contains("ghp_****wxyz"), "missing masked preview in Recovery modal:\n{screen1}");
+    assert!(!screen1.contains(raw_pat), "raw secret leaked in Recovery modal:\n{screen1}");
+    f.app.on_key(code(KeyCode::Esc));
+
+    // Open recovery modal on s2 -> must show concise Gate 2 fallback message.
+    f.app.sel = f
+        .app
+        .list_rows
+        .iter()
+        .position(|r| matches!(r, ListRow::Local { session, .. } if session.id == s2))
+        .unwrap();
+    f.app.on_key(ch('p'));
+    let screen2 = render(&mut f.app, 100, 24);
+    assert!(screen2.contains("Gate 2"), "missing Gate 2 fallback in Recovery modal:\n{screen2}");
+}
+
+#[test]
+fn cancel_continue_dialog_releases_acquired_rw_lock() {
+    use std::io::{BufRead, BufReader, Read, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let locks = Arc::new(AtomicUsize::new(0));
+    let unlocks = Arc::new(AtomicUsize::new(0));
+    let locks_bg = Arc::clone(&locks);
+    let unlocks_bg = Arc::clone(&unlocks);
+
+    let server = std::thread::spawn(move || {
+        // Expect 3 requests: GET session, POST lock, POST unlock.
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            let mut cl = 0usize;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    cl = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body_buf = vec![0u8; cl];
+            if cl > 0 {
+                let _ = reader.read_exact(&mut body_buf);
+            }
+            let (status, resp) = if method == "GET" && path == "/v1/workspaces/frag-team/sessions/snap_multi" {
+                (
+                    200,
+                    serde_json::json!({
+                        "id": "snap_multi",
+                        "workspace_id": "frag-team",
+                        "title": "Multi Agent RW",
+                        "summary": "Multi Agent RW",
+                        "topics": [],
+                        "shared_by": "alice",
+                        "access_mode": "rw",
+                        "locked_by": null,
+                        "lock_expires_at": null,
+                        "version": 1,
+                        "turns": [{"role": "user", "text": "hello"}],
+                        "tools_included": false,
+                        "created_at": "2026-12-09T10:00:00Z",
+                        "updated_at": "2026-12-09T10:00:00Z"
+                    })
+                    .to_string(),
+                )
+            } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions/snap_multi/lock" {
+                locks_bg.fetch_add(1, Ordering::SeqCst);
+                (
+                    200,
+                    serde_json::json!({
+                        "lock_token": "tok_m7",
+                        "locked_by": "alice",
+                        "lock_expires_at": "2099-12-09T10:30:00Z",
+                        "version": 1
+                    })
+                    .to_string(),
+                )
+            } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions/snap_multi/unlock" {
+                let body_txt = String::from_utf8_lossy(&body_buf);
+                assert!(body_txt.contains("tok_m7"), "unlock must send acquired lock_token: {body_txt}");
+                unlocks_bg.fetch_add(1, Ordering::SeqCst);
+                (200, r#"{"ok":true}"#.to_string())
+            } else {
+                (404, "{}".to_string())
+            };
+            let http = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                resp.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+        }
+    });
+
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", &format!("http://{addr}"), "rw");
+    crate::config::save_workspace_token(&f.app.ctx.paths, "frag-team", "frag_ws_test_m7").unwrap();
+
+    // Multi-agent local rw session (Claude + Codex) linked to snap_multi v1.
+    let sid = f
+        .app
+        .ctx
+        .store
+        .create_session_in("Multi Agent RW", "/w", "frag", "frag-team", "rw")
+        .unwrap();
+    let seg_cl = f
+        .app
+        .ctx
+        .store
+        .upsert_segment(&SegmentUpsert {
+            agent: AgentKind::Claude,
+            native_id: "m7_cl",
+            transcript_path: "/m7_cl",
+            cwd: "/w",
+            meta: &SegmentMeta::default(),
+        })
+        .unwrap();
+    f.app
+        .ctx
+        .store
+        .insert_items(
+            &seg_cl,
+            &[ParsedItem {
+                source_ref: "u1".into(),
+                kind: ItemKind::User,
+                text: Some("hello".into()),
+                tool: None,
+                ts: Some(100),
+                starts_turn: true,
+            }],
+        )
+        .unwrap();
+    f.app.ctx.store.refresh_segment_stats(&seg_cl).unwrap();
+    f.app.ctx.store.attach_segment(&seg_cl, &sid).unwrap();
+
+    let seg_cx = f
+        .app
+        .ctx
+        .store
+        .upsert_segment(&SegmentUpsert {
+            agent: AgentKind::Codex,
+            native_id: "m7_cx",
+            transcript_path: "/m7_cx",
+            cwd: "/w",
+            meta: &SegmentMeta::default(),
+        })
+        .unwrap();
+    f.app
+        .ctx
+        .store
+        .insert_items(
+            &seg_cx,
+            &[ParsedItem {
+                source_ref: "u2".into(),
+                kind: ItemKind::User,
+                text: Some("follow up".into()),
+                tool: None,
+                ts: Some(200),
+                starts_turn: true,
+            }],
+        )
+        .unwrap();
+    f.app.ctx.store.refresh_segment_stats(&seg_cx).unwrap();
+    f.app.ctx.store.attach_segment(&seg_cx, &sid).unwrap();
+
+    let max_id = f.app.ctx.store.session_max_item_id(&sid).unwrap();
+    f.app
+        .ctx
+        .store
+        .set_session_workspace_sync(&sid, "rw", Some("snap_multi"), 1, max_id)
+        .unwrap();
+
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "frag-team");
+    f.app.sel = f
+        .app
+        .list_rows
+        .iter()
+        .position(|r| matches!(r, ListRow::Local { session, .. } if session.id == sid))
+        .unwrap();
+
+    // Press Enter -> acquires lock and opens Dialog::Continue because session has Claude + Codex.
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(f.app.dialog, Some(Dialog::Continue(_))), "expected Dialog::Continue");
+    assert_eq!(locks.load(Ordering::SeqCst), 1);
+    assert!(crate::workspace::has_active_lock_lease(&f.app.ctx.paths, "frag-team", "snap_multi"));
+
+    // Press Esc -> cancels ContinueForm AND releases acquired rw lock!
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.dialog.is_none());
+    assert_eq!(unlocks.load(Ordering::SeqCst), 1, "cancelling ContinueForm must unlock session");
+    assert!(
+        !crate::workspace::has_active_lock_lease(&f.app.ctx.paths, "frag-team", "snap_multi"),
+        "local lock lease must be removed on ContinueForm cancel"
+    );
+
+    server.join().unwrap();
 }
 

@@ -209,12 +209,14 @@ CREATE TABLE IF NOT EXISTS memory_access_log (
 );
 CREATE INDEX IF NOT EXISTS memory_access_log_page_ts ON memory_access_log(page_path, ts);
 CREATE TABLE IF NOT EXISTS memory_capture (
-  session_id   TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-  last_item_id INTEGER NOT NULL DEFAULT 0,
-  last_turns   INTEGER NOT NULL DEFAULT 0,
-  captured_at  INTEGER NOT NULL,
-  method       TEXT NOT NULL CHECK (method IN ('zero_llm','llm')),
-  episode_path TEXT
+  session_id       TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  last_item_id     INTEGER NOT NULL DEFAULT 0,
+  last_turns       INTEGER NOT NULL DEFAULT 0,
+  llm_last_item_id INTEGER NOT NULL DEFAULT 0,
+  llm_last_turns   INTEGER NOT NULL DEFAULT 0,
+  captured_at      INTEGER NOT NULL,
+  method           TEXT NOT NULL CHECK (method IN ('zero_llm','llm')),
+  episode_path     TEXT
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
   title, description, tags_text, folded_text,
@@ -383,19 +385,32 @@ fn migrate_v7(conn: &Connection) -> Result<()> {
     add_column(conn, "memory_pages", "confirmations", "INTEGER NOT NULL DEFAULT 1")?;
     add_column(conn, "memory_pages", "remote_version", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(conn, "memory_pages", "verified_at", "INTEGER")?;
+    add_column(conn, "memory_capture", "llm_last_item_id", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "memory_capture", "llm_last_turns", "INTEGER NOT NULL DEFAULT 0")?;
+    conn.execute(
+        "UPDATE memory_capture
+         SET llm_last_item_id = last_item_id, llm_last_turns = last_turns
+         WHERE method = 'llm' AND llm_last_item_id = 0 AND llm_last_turns = 0",
+        [],
+    )?;
     conn.execute_batch(WORKSPACE_SCHEMA)?;
     Ok(())
 }
 
 /// Consolidates pre-consolidation `v7` stores that already bumped `user_version = 7` before the
-/// 7 workspace/sync columns were added to `sessions`.
+/// 7 workspace/sync columns on `sessions` or `memory_capture.llm_last_*` watermarks were added.
 fn consolidate_v7(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
     let has_workspace: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='workspace')",
         [],
         |r| r.get(0),
     )?;
-    if has_workspace {
+    let has_llm_watermark: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memory_capture') WHERE name='llm_last_turns')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_workspace && has_llm_watermark {
         return Ok(());
     }
     let bak = match path {
@@ -404,7 +419,8 @@ fn consolidate_v7(conn: &Connection, path: Option<&Path>, version: i64) -> Resul
     };
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let still_missing: bool = tx.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='workspace')",
+        "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='workspace')
+             OR NOT EXISTS(SELECT 1 FROM pragma_table_info('memory_capture') WHERE name='llm_last_turns')",
         [],
         |r| r.get(0),
     )?;
@@ -2732,5 +2748,48 @@ mod tests {
             .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak"))
             .count();
         assert_eq!(bak_count, 1);
+    }
+
+    #[test]
+    fn consolidate_v7_adds_and_backfills_memory_capture_llm_watermarks() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("frag.db");
+        let sid;
+        {
+            let st = Store::open(&db).unwrap();
+            let meta = SegmentMeta { title: Some("v7 capture backfill".into()), ..Default::default() };
+            let seg = st
+                .upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "mc7", transcript_path: "/mc7", cwd: "/w", meta: &meta })
+                .unwrap();
+            st.insert_items(&seg, &[at("1", ItemKind::User, "hello", true, 1000)]).unwrap();
+            st.refresh_segment_stats(&seg).unwrap();
+            sid = st.ensure_session_for_segment(&seg).unwrap();
+
+            st.conn
+                .execute_batch(
+                    "ALTER TABLE memory_capture DROP COLUMN llm_last_turns;
+                     ALTER TABLE memory_capture DROP COLUMN llm_last_item_id;
+                     PRAGMA user_version = 7;",
+                )
+                .unwrap();
+            st.conn
+                .execute(
+                    "INSERT INTO memory_capture (session_id, last_item_id, last_turns, captured_at, method, episode_path)
+                     VALUES (?1, 42, 4, 1000, 'llm', NULL)",
+                    [&sid],
+                )
+                .unwrap();
+        }
+
+        let st = Store::open(&db).unwrap();
+        let (llm_item, llm_turns): (i64, i64) = st
+            .conn
+            .query_row(
+                "SELECT llm_last_item_id, llm_last_turns FROM memory_capture WHERE session_id = ?1",
+                [&sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((llm_item, llm_turns), (42, 4));
     }
 }

@@ -555,22 +555,10 @@ impl Server {
             bail!("invalid scope '{scope}' (expected auto, project, global, or all)");
         }
         let active_ws = self.active_workspace();
-        let workspace = match args["workspace"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            None => {
-                if !active_ws.eq_ignore_ascii_case("personal") {
-                    active_ws
-                } else {
-                    "auto".to_string()
-                }
-            }
-            Some(w) if w.eq_ignore_ascii_case("auto") => {
-                if !active_ws.eq_ignore_ascii_case("personal") {
-                    active_ws
-                } else {
-                    "auto".to_string()
-                }
-            }
-            Some(w) => w.to_string(),
+        let (workspace, active_workspace) = match args["workspace"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            None => ("auto".to_string(), Some(active_ws)),
+            Some(w) if w.eq_ignore_ascii_case("auto") => ("auto".to_string(), Some(active_ws)),
+            Some(w) => (w.to_string(), None),
         };
         let topic = args["topic"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let kind = args["kind"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
@@ -591,6 +579,7 @@ impl Server {
                 kind,
                 topic,
                 workspace,
+                active_workspace,
                 limit,
                 include_stale,
                 include_archive,
@@ -757,6 +746,9 @@ impl Server {
             } else {
                 Vec::new()
             };
+            let redact = workspace::load_workspace_state(&self.paths, &ws_name)
+                .secret_policy
+                .eq_ignore_ascii_case("redact");
             let outcome = match workspace::publish_note(
                 &self.store,
                 &self.paths,
@@ -771,7 +763,7 @@ impl Server {
                     tags,
                     projects,
                     supersedes,
-                    redact: false,
+                    redact,
                 },
                 false,
             ) {
@@ -2072,6 +2064,203 @@ mod tests {
         assert_eq!(ro_res["isError"], true);
         let ro_txt = text(&ro_res);
         assert!(ro_txt.contains("ro") && ro_txt.contains("personal"), "{ro_txt}");
+
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn memory_query_in_remote_workspace_includes_personal_and_excludes_other_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let cwd = dir.path().join("Projects/misc");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut cfg = Config::default();
+        // Configure team-b bound to this project to prove unrelated remote workspace is still excluded when active_ws = team-a.
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "team-b".into(),
+            url: "http://127.0.0.1:1".into(),
+            projects: vec!["misc".into()],
+            role: "rw".into(),
+            allow_insecure_http: true,
+            ..Default::default()
+        });
+
+        let s = Server {
+            store,
+            paths: paths.clone(),
+            cfg,
+            session: None,
+            agent: Some(AgentKind::Claude),
+            cwd: Some(cwd),
+            agy_seed: None,
+            workspace: Some("team-a".into()),
+        };
+
+        // Write a personal note and cache notes in team-a and team-b sharing a unique token.
+        let w_pers = rpc_call(
+            &s,
+            "memory_write",
+            json!({
+                "title": "Personal Quasar Note",
+                "body": "Personal convention for quasar_protocol handling.",
+                "workspace": "personal",
+                "scope": "global"
+            }),
+        );
+        assert_ne!(w_pers["isError"], true, "{}", text(&w_pers));
+
+        let now_rfc = chrono::Utc::now().to_rfc3339();
+        let make_remote = |ws: &str, id: &str, title: &str| workspace::RemoteNoteRecord {
+            id: id.into(),
+            workspace_id: ws.into(),
+            title: title.into(),
+            description: "Shared note".into(),
+            body: format!("Note in {ws} covering quasar_protocol rules."),
+            kind: "fact".into(),
+            topics: vec!["arch".into()],
+            tags: vec![],
+            projects: vec![],
+            status: "active".into(),
+            author: "alice".into(),
+            confirmations: 1,
+            version: 1,
+            supersedes: vec![],
+            verified_at: None,
+            created_at: now_rfc.clone(),
+            updated_at: now_rfc.clone(),
+        };
+        workspace::cache_remote_note(&s.store, "team-a", &make_remote("team-a", "n_a", "Team-A Quasar Note")).unwrap();
+        workspace::cache_remote_note(&s.store, "team-b", &make_remote("team-b", "n_b", "Team-B Quasar Note")).unwrap();
+
+        // Omitted workspace inside team-a: MUST include team-a AND personal, exclude team-b.
+        let mq_default = text(&rpc_call(&s, "memory_query", json!({"query": "quasar_protocol"})));
+        assert!(mq_default.contains("Team-A Quasar Note"), "missing team-a note: {mq_default}");
+        assert!(mq_default.contains("Personal Quasar Note"), "missing personal note: {mq_default}");
+        assert!(!mq_default.contains("Team-B Quasar Note"), "unrelated team-b leaked: {mq_default}");
+
+        // Explicit workspace="auto" inside team-a: same personal + team-a behavior, excluding team-b.
+        let mq_auto = text(&rpc_call(&s, "memory_query", json!({"query": "quasar_protocol", "workspace": "auto"})));
+        assert!(mq_auto.contains("Team-A Quasar Note"), "missing team-a note: {mq_auto}");
+        assert!(mq_auto.contains("Personal Quasar Note"), "missing personal note: {mq_auto}");
+        assert!(!mq_auto.contains("Team-B Quasar Note"), "unrelated team-b leaked: {mq_auto}");
+
+        // Explicit workspace="personal": personal-only.
+        let mq_pers = text(&rpc_call(&s, "memory_query", json!({"query": "quasar_protocol", "workspace": "personal"})));
+        assert!(mq_pers.contains("Personal Quasar Note"), "{mq_pers}");
+        assert!(!mq_pers.contains("Team-A Quasar Note"), "{mq_pers}");
+        assert!(!mq_pers.contains("Team-B Quasar Note"), "{mq_pers}");
+
+        // Explicit workspace="team-a": strictly team-a-only.
+        let mq_only_a = text(&rpc_call(&s, "memory_query", json!({"query": "quasar_protocol", "workspace": "team-a"})));
+        assert!(mq_only_a.contains("Team-A Quasar Note"), "{mq_only_a}");
+        assert!(!mq_only_a.contains("Personal Quasar Note"), "{mq_only_a}");
+        assert!(!mq_only_a.contains("Team-B Quasar Note"), "{mq_only_a}");
+    }
+
+    #[test]
+    fn memory_write_honors_workspace_redact_policy() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 16384];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            let payload: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+            assert_eq!(payload["redact"], true, "expected redact=true in POST body: {body_str}");
+            let sent_body = payload["body"].as_str().unwrap_or("");
+            assert!(
+                !sent_body.contains("ghp_1234567890"),
+                "raw secret must be redacted before upload: {sent_body}"
+            );
+            assert!(
+                sent_body.contains("[REDACTED:github_token]"),
+                "expected redacted marker in upload body: {sent_body}"
+            );
+            let resp = json!({
+                "id": "rn_redacted",
+                "workspace_id": "team-redact",
+                "title": payload["title"],
+                "description": payload["description"],
+                "body": sent_body,
+                "kind": "fact",
+                "topics": [],
+                "tags": [],
+                "projects": [],
+                "status": "active",
+                "author": "alice",
+                "confirmations": 1,
+                "version": 1,
+                "supersedes": [],
+                "created_at": "2026-02-01T00:00:00Z",
+                "updated_at": "2026-02-01T00:00:00Z"
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                resp.len()
+            );
+            let _ = stream.write_all(http.as_bytes());
+        });
+
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "team-redact".into(),
+            url: format!("http://127.0.0.1:{port}"),
+            role: "rw".into(),
+            auto_publish: AutoPublishMode::Live,
+            allow_insecure_http: true,
+            ..Default::default()
+        });
+        config::save_workspace_token(&paths, "team-redact", "frag_ws_redact_tok").unwrap();
+        workspace::save_workspace_state(
+            &paths,
+            "team-redact",
+            workspace::WorkspaceRuntimeMeta {
+                secret_policy: "redact".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let s = Server {
+            store,
+            paths: paths.clone(),
+            cfg,
+            session: None,
+            agent: Some(AgentKind::Claude),
+            cwd: Some(dir.path().to_path_buf()),
+            agy_seed: None,
+            workspace: Some("team-redact".into()),
+        };
+
+        let res = rpc_call(
+            &s,
+            "memory_write",
+            json!({
+                "title": "Token Rotation Note",
+                "body": "Old token ghp_1234567890abcdefghijklmnopqrstuvwxyz was rotated.",
+                "kind": "fact"
+            }),
+        );
+        assert_ne!(res["isError"], true, "expected clean redact+publish: {}", text(&res));
+        assert!(text(&res).contains("published note to workspace 'team-redact'"), "{}", text(&res));
+        let q_count = std::fs::read_dir(paths.quarantine_dir())
+            .map(|rd| rd.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(q_count, 0, "redact policy must not quarantine redacted note");
 
         server_thread.join().unwrap();
     }

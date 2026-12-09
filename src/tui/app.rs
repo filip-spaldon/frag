@@ -673,6 +673,7 @@ pub enum ShareSessionMode {
     },
     Recovery {
         sel: usize,
+        findings_summary: Option<String>,
     },
 }
 
@@ -841,6 +842,8 @@ pub struct ContinueForm {
     /// The agent the session went on in last first.
     pub opts: Vec<ContinueOpt>,
     pub sel: usize,
+    /// Remote rw lock `(workspace, snap_id)` acquired while opening this dialog; released on cancel.
+    pub acquired_rw_lock: Option<(String, String)>,
 }
 
 /// The session's segments after indexing their transcripts, so prompts and replies written
@@ -877,7 +880,7 @@ impl ContinueForm {
             });
             opts.push(ContinueOpt { agent, seg_id: s.id.clone(), model, effort: s.effort.clone(), prompts: st.prompts, replies: st.replies, plan });
         }
-        Ok(ContinueForm { sid: sid.to_string(), title: title.to_string(), opts, sel: 0 })
+        Ok(ContinueForm { sid: sid.to_string(), title: title.to_string(), opts, sel: 0, acquired_rw_lock: None })
     }
 }
 
@@ -2042,14 +2045,24 @@ impl App {
                 true,
                 false,
             ) {
-                Ok(PullOrResumeOutcome::Ready { session_id, fast_forwarded, remote_version, .. }) => {
+                Ok(PullOrResumeOutcome::Ready {
+                    session_id,
+                    remote_snap_id,
+                    fast_forwarded,
+                    remote_version,
+                    acquired_lock,
+                }) => {
                     if fast_forwarded {
                         self.reload();
                         self.info(format!("fast-forwarded to v{remote_version}"));
                     }
+                    let lock = acquired_lock.then(|| (self.workspace.clone(), remote_snap_id));
                     match self.ctx.store.session(&session_id) {
-                        Ok(target) => self.resume_session(&target),
-                        Err(e) => self.error(format!("{e:#}")),
+                        Ok(target) => self.resume_session_with_lock(&target, lock),
+                        Err(e) => {
+                            self.release_rw_lock(lock);
+                            self.error(format!("{e:#}"));
+                        }
                     }
                 }
                 Ok(PullOrResumeOutcome::LockedByOther { locked_by, .. }) => {
@@ -2115,11 +2128,33 @@ impl App {
             return;
         }
         if s.sync_status == "secret_blocked" {
+            let findings_summary = {
+                let meta = workspace::load_workspace_state(&self.ctx.paths, &s.workspace);
+                let fw = workspace::build_firewall(&meta.extra_patterns, &self.ctx.cfg.memory.redact_patterns);
+                let existing_cache = s
+                    .remote_snap_id
+                    .as_deref()
+                    .and_then(|id| self.ctx.store.get_shared_session_cache(id).ok().flatten());
+                let include_tools = existing_cache.as_ref().is_some_and(|c| c.tools_included);
+                let topics: Vec<String> = existing_cache
+                    .as_ref()
+                    .and_then(|c| serde_json::from_str(&c.topics_json).ok())
+                    .unwrap_or_default();
+                workspace::build_session_turns_from_store(&self.ctx.store, &s.id, include_tools)
+                    .ok()
+                    .and_then(|(title, summary, turns)| {
+                        workspace::scan_session_gate1_detailed(&fw, &title, &summary, &topics, &turns, false)
+                            .ok()
+                            .and_then(Result::err)
+                    })
+                    .filter(|findings| !findings.is_empty())
+                    .map(|findings| findings.join(", "))
+            };
             self.dialog = Some(Dialog::ShareSession(ShareSessionForm {
                 sid: s.id,
                 title: s.title,
                 workspace: s.workspace,
-                kind: ShareSessionMode::Recovery { sel: 0 },
+                kind: ShareSessionMode::Recovery { sel: 0, findings_summary },
                 error: None,
             }));
             return;
@@ -2169,12 +2204,24 @@ impl App {
         self.resume_session(&s);
     }
 
+    fn release_rw_lock(&self, lock: Option<(String, String)>) {
+        if let Some((ws, snap_id)) = lock {
+            let _ = workspace::unlock_session(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &ws, &snap_id, false);
+        }
+    }
+
     /// `enter` on a session (the list, or a search match): resume it, or ask where to continue.
     fn resume_session(&mut self, s: &SessionRow) {
+        self.resume_session_with_lock(s, None);
+    }
+
+    fn resume_session_with_lock(&mut self, s: &SessionRow, acquired_rw_lock: Option<(String, String)>) {
         if s.status == "trashed" {
+            self.release_rw_lock(acquired_rw_lock);
             return self.error("session is in the trash; press r to restore it first");
         }
         if s.chain.is_empty() {
+            self.release_rw_lock(acquired_rw_lock);
             return self.error("session has no segments");
         }
         if s.chain.len() > 1 {
@@ -2182,9 +2229,18 @@ impl App {
             match ContinueForm::new(&self.ctx, &id, &title) {
                 // One agent with several segments: nothing to choose. Its segment that misses
                 // nothing resumes; otherwise it catches up.
-                Ok(f) if f.opts.len() == 1 => self.confirm(Dialog::Continue(f)),
-                Ok(f) => self.dialog = Some(Dialog::Continue(f)),
-                Err(e) => self.error(format!("{e:#}")),
+                Ok(mut f) if f.opts.len() == 1 => {
+                    f.acquired_rw_lock = acquired_rw_lock;
+                    self.confirm(Dialog::Continue(f));
+                }
+                Ok(mut f) => {
+                    f.acquired_rw_lock = acquired_rw_lock;
+                    self.dialog = Some(Dialog::Continue(f));
+                }
+                Err(e) => {
+                    self.release_rw_lock(acquired_rw_lock);
+                    self.error(format!("{e:#}"));
+                }
             }
             return;
         }
@@ -2230,7 +2286,11 @@ impl App {
         }
         let mut targets = Vec::new();
         for st in ["active", "archived"] {
-            if let Ok(r) = self.ctx.store.list_sessions(&SessionFilter { statuses: vec![st.into()], ..Default::default() }) {
+            if let Ok(r) = self.ctx.store.list_sessions(&SessionFilter {
+                statuses: vec![st.into()],
+                workspace: Some(self.workspace.clone()),
+                ..Default::default()
+            }) {
                 targets.extend(r.into_iter().filter(|t| t.id != from));
             }
         }
@@ -2719,7 +2779,11 @@ impl App {
         };
         match out {
             Outcome::Keep => self.dialog = Some(d),
-            Outcome::Close => {}
+            Outcome::Close => {
+                if let Dialog::Continue(f) = d {
+                    self.release_rw_lock(f.acquired_rw_lock);
+                }
+            }
             Outcome::Done => self.confirm(d),
         }
     }
@@ -2728,6 +2792,7 @@ impl App {
         match d {
             Dialog::Continue(f) => {
                 let Some(o) = f.opts.get(f.sel).or(f.opts.last()) else {
+                    self.release_rw_lock(f.acquired_rw_lock);
                     return self.error("nothing to continue: the session has no segments");
                 };
                 let sid = f.sid.clone();
@@ -2856,12 +2921,15 @@ impl App {
                         true,
                         true,
                     ) {
-                        Ok(PullOrResumeOutcome::Ready { session_id, .. }) => {
+                        Ok(PullOrResumeOutcome::Ready { session_id, remote_snap_id, acquired_lock, .. }) => {
                             self.reload();
                             self.select_session(&session_id);
                             self.info("pulled latest remote & archived local");
+                            let lock = acquired_lock.then(|| (f.ws_name.clone(), remote_snap_id));
                             if let Ok(row) = self.ctx.store.session(&session_id) {
-                                self.resume_session(&row);
+                                self.resume_session_with_lock(&row, lock);
+                            } else {
+                                self.release_rw_lock(lock);
                             }
                         }
                         Ok(PullOrResumeOutcome::LockedByOther { locked_by, .. }) => {
@@ -2899,7 +2967,7 @@ impl App {
                 }
             }
             Dialog::ShareSession(mut f) => match &f.kind {
-                ShareSessionMode::Recovery { sel } => {
+                ShareSessionMode::Recovery { sel, .. } => {
                     if *sel == 0 {
                         if let Err(e) = self
                             .ctx
@@ -3788,7 +3856,7 @@ fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcom
     f.error = None;
     let mut recompute = false;
     let out = match &mut f.kind {
-        ShareSessionMode::Recovery { sel } => match k.code {
+        ShareSessionMode::Recovery { sel, .. } => match k.code {
             KeyCode::Esc | KeyCode::Char('q') => Outcome::Close,
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab | KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
                 *sel = 1 - *sel;

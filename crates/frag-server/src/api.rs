@@ -5088,4 +5088,48 @@ mod tests {
             "admin UI must not use inline onclick handlers under strict CSP"
         );
     }
+
+    #[tokio::test]
+    async fn admin_ui_assets_load_error_and_audit_filters() {
+        let app = test_app(false);
+        let (st, _, body) = send(&app, Method::GET, "/admin", None, None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let html = body["_raw"].as_str().expect("admin HTML body");
+
+        // I1: error state prevents empty overwrite when GET /assets fails
+        assert!(
+            html.contains("assetsLoadError"),
+            "missing state.assetsLoadError tracking"
+        );
+        assert!(
+            !html.contains("catch (err) {\n      state.assets = { instructions: {}, skills: [] };"),
+            "loadAssets() catch must not reset state.assets to an empty object"
+        );
+        assert!(
+            html.contains("assets-retry-btn"),
+            "missing retry button in assets error banner"
+        );
+        assert!(
+            html.contains("saveBtn.disabled = true")
+                || html.contains("$('assets-save-inst-btn').disabled = true"),
+            "must disable Save Instructions button on assets load error"
+        );
+        assert!(
+            html.contains("newSkillBtn.disabled = true")
+                || html.contains("$('assets-new-skill-btn').disabled = true"),
+            "must disable New Skill button on assets load error"
+        );
+
+        // M4: AUDIT_FILTER_GROUPS.workspaces includes asset actions & #nav-skill-count sync
+        assert!(
+            html.contains("'instructions.update'")
+                && html.contains("'skill.upsert'")
+                && html.contains("'skill.delete'"),
+            "AUDIT_FILTER_GROUPS.workspaces must include instructions.update, skill.upsert, skill.delete"
+        );
+        assert!(
+            !html.contains("onclick="),
+            "admin UI must not use inline onclick handlers under strict CSP"
+        );
+    }
 }

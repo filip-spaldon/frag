@@ -367,6 +367,13 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     `Sharing` field, `Enter` fast-forward/lock/`Dialog::Divergence`/`Dialog::PullRemote`/read-only
     remote preview (`f` private fork), `p` Share & Decision 2A `secret_blocked` recovery modal,
     Decision 1A workspace-isolated `/` search (with `[remote]` unpulled hits), `R` workspace sync,
-    and Settings `Workspaces` tab. 348 workspace tests (289 `frag`, 37 `frag-privacy`, 22
-    `frag-server`), clippy 0. Open: Copilot CLI Phase 5, optional Ollama semantic embeddings
-    enablement, live Docker PostgreSQL 19/`pgvector` smoke run against `frag-server`.
+    and Settings `Workspaces` tab.
+  - Whole-branch review hardening: `admin.html` error-safe asset load lock & audit filters, MCP
+    `memory_query` personal+workspace merge & `memory_write` `redact` policy support, separate
+    `memory_capture.{llm_last_turns,llm_last_item_id}` watermarks (consolidated into `v7`),
+    `frag server init` PG 19 template, `frag session push --redact` SQLite sync & first-push
+    recovery, `flock`-serialized asset materialization with 256 KiB cap, workspace-scoped TUI
+    `Pick` (`m`), `403` force-unlock lease eviction, `Recovery` masked Gate 1 findings, conflict
+    backoff, and `ContinueForm` cancel lock release. 361 workspace tests (301 `frag`, 37
+    `frag-privacy`, 23 `frag-server`), clippy 0. Open: Copilot CLI Phase 5, optional Ollama
+    semantic embeddings enablement.

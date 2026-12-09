@@ -1459,6 +1459,7 @@
     sessionEditing: false,
     sessionLocks: {},
     assets: null,
+    assetsLoadError: null,
     skillModal: { open: false, mode: 'create', skillName: '', extraFiles: [] },
     tokens: [],
     audit: [],
@@ -1841,6 +1842,8 @@
     state.activeSessionDetail = null;
     state.sessionEditing = false;
     state.assets = null;
+    state.assetsLoadError = null;
+    if ($('nav-skill-count')) $('nav-skill-count').textContent = '0';
     closeSkillModal();
     updateWorkspaceLabels();
     await loadCurrentView();
@@ -1893,13 +1896,17 @@
         : Promise.resolve([]),
       isGlobalAdmin()
         ? apiFetch('/admin/api/system').catch(() => null)
-        : Promise.resolve(null)
+        : Promise.resolve(null),
+      apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/assets`).catch(() => null)
     ];
-    const [topicsRaw, notesRaw, sessRaw, auditSecRaw, sysRaw] = await Promise.all(tasks);
+    const [topicsRaw, notesRaw, sessRaw, auditSecRaw, sysRaw, assetsRaw] = await Promise.all(tasks);
     state.topics = pickArray(topicsRaw, ['topics', 'items', 'data']);
     state.notes = pickArray(notesRaw, ['notes', 'items', 'data']);
     state.sessions = pickArray(sessRaw, ['sessions', 'items', 'data']);
     if (sysRaw) state.system = sysRaw;
+    if (assetsRaw && Array.isArray(assetsRaw.skills) && $('nav-skill-count')) {
+      $('nav-skill-count').textContent = String(assetsRaw.skills.length);
+    }
 
     const noteCount = wsObj.note_count ?? state.notes.length;
     const topicCount = wsObj.topic_count ?? state.topics.length;
@@ -2571,6 +2578,7 @@
 
   /* ==================== ASSETS (INSTRUCTIONS & SKILLS) ==================== */
   async function loadAssets() {
+    state.assetsLoadError = null;
     if (!state.activeWs) {
       state.assets = null;
       renderAssets();
@@ -2585,20 +2593,54 @@
     try {
       const bundle = await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/assets`);
       state.assets = bundle || { instructions: {}, skills: [] };
+      state.assetsLoadError = null;
+      const skills = Array.isArray(state.assets.skills) ? state.assets.skills : [];
+      if ($('nav-skill-count')) $('nav-skill-count').textContent = String(skills.length);
     } catch (err) {
-      state.assets = { instructions: {}, skills: [] };
-      toast('Failed to load workspace assets: ' + err.message);
+      state.assetsLoadError = (err && err.message) || 'Failed to load assets';
+      toast('Failed to load workspace assets: ' + state.assetsLoadError);
     }
-    const skills = Array.isArray(state.assets.skills) ? state.assets.skills : [];
-    if ($('nav-skill-count')) $('nav-skill-count').textContent = String(skills.length);
     renderAssets();
   }
 
   function renderAssetsInstructions() {
     const inst = (state.assets && state.assets.instructions) || {};
     const admin = isWorkspaceAdmin();
+    const loadErr = state.assetsLoadError;
     const ver = inst.version ?? 0;
     const metaEl = $('assets-inst-meta');
+    const banner = $('assets-inst-banner');
+    const ta = $('assets-inst-content');
+    const saveBtn = $('assets-save-inst-btn');
+    const newSkillBtn = $('assets-new-skill-btn');
+    const hint = $('assets-inst-hint');
+
+    if (loadErr) {
+      if (metaEl) {
+        metaEl.innerHTML = `<span class="tag err">Load failed</span><span>Unable to fetch current workspace assets</span>`;
+      }
+      if (banner) {
+        banner.innerHTML = `
+          <div class="alert err" style="margin-bottom:0; display:flex; justify-content:space-between; align-items:center; gap:10px">
+            <span>Failed to load workspace assets: ${esc(loadErr)}. Editing is disabled until assets reload cleanly.</span>
+            <button type="button" class="btn sm" id="assets-retry-btn">Retry</button>
+          </div>
+        `;
+        banner.classList.remove('hidden');
+      }
+      if (ta) {
+        ta.value = inst.content || '';
+        ta.readOnly = true;
+        ta.disabled = true;
+      }
+      if (saveBtn) saveBtn.disabled = true;
+      if (newSkillBtn) newSkillBtn.disabled = true;
+      if (hint) {
+        hint.textContent = 'Assets failed to load — click Retry above before editing.';
+      }
+      return;
+    }
+
     if (metaEl) {
       if (!state.activeWs) {
         metaEl.textContent = 'No workspace selected.';
@@ -2612,13 +2654,13 @@
         metaEl.innerHTML = `<span class="tag">v0</span><span>Not saved yet</span>`;
       }
     }
-    const ta = $('assets-inst-content');
     if (ta) {
       ta.value = inst.content || '';
-      ta.readOnly = !admin;
-      ta.disabled = !admin;
+      ta.readOnly = !admin || !state.activeWs;
+      ta.disabled = !admin || !state.activeWs;
     }
-    const hint = $('assets-inst-hint');
+    if (saveBtn) saveBtn.disabled = !admin || !state.activeWs;
+    if (newSkillBtn) newSkillBtn.disabled = !admin || !state.activeWs;
     if (hint) {
       hint.textContent = admin
         ? 'Max 256 KiB. Scanned by Gate 2 Secret Filter on save.'
@@ -2635,6 +2677,10 @@
 
     if (!state.activeWs) {
       tbody.innerHTML = '<tr><td colspan="6" class="empty-state">No workspace selected.</td></tr>';
+      return;
+    }
+    if (state.assetsLoadError) {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:var(--err)">Failed to load workspace skills: ${esc(state.assetsLoadError)}. Click <strong>Retry</strong> above to reload.</td></tr>`;
       return;
     }
     if (!skills.length) {
@@ -2667,7 +2713,7 @@
   }
 
   async function saveWorkspaceInstructions() {
-    if (!isWorkspaceAdmin() || !state.activeWs) return;
+    if (!isWorkspaceAdmin() || !state.activeWs || state.assetsLoadError) return;
     const banner = $('assets-inst-banner');
     banner.innerHTML = '';
     banner.classList.add('hidden');
@@ -2736,6 +2782,7 @@
   }
 
   function openSkillModal(mode, skillName) {
+    if (state.assetsLoadError) return;
     const admin = isWorkspaceAdmin();
     const resolvedMode = !admin ? 'view' : mode;
     const skills = (state.assets && Array.isArray(state.assets.skills)) ? state.assets.skills : [];
@@ -3148,7 +3195,7 @@
     notes: new Set(['note_created', 'note_confirmed', 'note_updated', 'note_verified', 'note_archived']),
     sessions: new Set(['session_shared', 'session_locked', 'session_unlocked', 'session_force_unlocked', 'session_updated']),
     tokens: new Set(['token_created', 'token_revoked']),
-    workspaces: new Set(['workspace_created', 'workspace_updated'])
+    workspaces: new Set(['workspace_created', 'workspace_updated', 'instructions.update', 'skill.upsert', 'skill.delete'])
   };
 
   async function loadAudit() {
@@ -3418,6 +3465,9 @@
     });
 
     // Assets (instructions & skills)
+    $('assets-inst-banner').addEventListener('click', (e) => {
+      if (e.target.closest('#assets-retry-btn')) loadAssets();
+    });
     $('assets-save-inst-btn').addEventListener('click', saveWorkspaceInstructions);
     $('assets-new-skill-btn').addEventListener('click', () => openSkillModal('create', null));
     $('assets-skills-body').addEventListener('click', (e) => {

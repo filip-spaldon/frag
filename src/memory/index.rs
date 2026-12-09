@@ -40,6 +40,10 @@ pub struct QueryOpts {
     pub topic: Option<String>,
     /// `auto` | `personal` | `all` | `<workspace_name>`
     pub workspace: String,
+    /// Optional explicit active workspace (e.g. from MCP session / `FRAG_WORKSPACE`).
+    /// When `workspace == "auto"` and this is a non-personal remote workspace `W`,
+    /// queries match both `"personal"` and `W` while excluding unrelated remote workspaces.
+    pub active_workspace: Option<String>,
     pub limit: usize,
     pub include_stale: bool,
     pub include_archive: bool,
@@ -56,6 +60,7 @@ impl Default for QueryOpts {
             kind: None,
             topic: None,
             workspace: "auto".to_string(),
+            active_workspace: None,
             limit: 10,
             include_stale: false,
             include_archive: false,
@@ -1018,7 +1023,9 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
         return Ok(Vec::new());
     }
 
-    let auto_remote_names = resolve_auto_remote_names(cfg, proj_scope.as_ref());
+    let active_ws = effective_active_workspace(opts);
+    let auto_remote_names =
+        resolve_auto_remote_names_with(cfg, proj_scope.as_ref(), active_ws.as_deref());
     let fts_limit = (limit * 8).max(64) as i64;
     let fts_and = build_fts_query(&tokens, " AND ");
     let fts_or = build_fts_query(&tokens, " OR ");
@@ -1281,8 +1288,11 @@ fn env_active_workspace() -> Option<String> {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("personal"))
 }
 
-fn resolve_auto_remote_names(cfg: &Config, proj_scope: Option<&ProjectScope>) -> HashSet<String> {
-    resolve_auto_remote_names_with(cfg, proj_scope, env_active_workspace().as_deref())
+fn effective_active_workspace(opts: &QueryOpts) -> Option<String> {
+    match opts.active_workspace.as_deref().map(str::trim) {
+        Some(w) if !w.is_empty() => (!w.eq_ignore_ascii_case("personal")).then(|| w.to_string()),
+        _ => env_active_workspace(),
+    }
 }
 
 fn resolve_auto_remote_names_with(
@@ -1290,13 +1300,16 @@ fn resolve_auto_remote_names_with(
     proj_scope: Option<&ProjectScope>,
     env_ws: Option<&str>,
 ) -> HashSet<String> {
+    if let Some(active) = env_ws
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("personal"))
+    {
+        return HashSet::from([active.to_ascii_lowercase()]);
+    }
     let mut names = HashSet::new();
     let keys: Vec<String> = proj_scope.map(|p| p.keys.clone()).unwrap_or_default();
     for ws in cfg.workspaces_for_project(&keys) {
         names.insert(ws.name.to_ascii_lowercase());
-    }
-    if let Some(active) = env_ws.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("personal")) {
-        names.insert(active.to_ascii_lowercase());
     }
     names
 }
@@ -1306,15 +1319,19 @@ fn select_auto_remote_targets<'a>(
     proj_scope: Option<&ProjectScope>,
     env_ws: Option<&str>,
 ) -> Vec<&'a crate::config::RemoteWorkspaceCfg> {
-    let keys = proj_scope.map(|p| p.keys.as_slice()).unwrap_or(&[]);
-    let mut matched = cfg.workspaces_for_project(keys);
-    if let Some(active) = env_ws.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("personal"))
-        && let Some(active_ws) = cfg.workspaces.remote.iter().find(|w| w.name.eq_ignore_ascii_case(active))
-        && !matched.iter().any(|m| m.name == active_ws.name)
+    if let Some(active) = env_ws
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("personal"))
     {
-        matched.push(active_ws);
+        return cfg
+            .workspaces
+            .remote
+            .iter()
+            .filter(|w| w.name.eq_ignore_ascii_case(active))
+            .collect();
     }
-    matched
+    let keys = proj_scope.map(|p| p.keys.as_slice()).unwrap_or(&[]);
+    cfg.workspaces_for_project(keys)
 }
 
 fn fetch_remote_query_lists(
@@ -1329,9 +1346,10 @@ fn fetch_remote_query_lists(
         return Vec::new();
     }
 
+    let active_ws = effective_active_workspace(opts);
     let targets: Vec<&crate::config::RemoteWorkspaceCfg> = match ws_req.to_ascii_lowercase().as_str() {
         "all" => cfg.workspaces.remote.iter().collect(),
-        "auto" | "" => select_auto_remote_targets(cfg, proj_scope, env_active_workspace().as_deref()),
+        "auto" | "" => select_auto_remote_targets(cfg, proj_scope, active_ws.as_deref()),
         specific => cfg
             .workspaces
             .remote

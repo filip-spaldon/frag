@@ -1322,7 +1322,11 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::ShareSession(s) => {
             let iw = (78u16.min(area.width) as usize).saturating_sub(6);
             match &s.kind {
-                ShareSessionMode::Recovery { sel } => {
+                ShareSessionMode::Recovery { sel, findings_summary } => {
+                    let detail_line = match findings_summary {
+                        Some(summary) => format!("Gate 1 detected: {summary}"),
+                        None => "Blocked by server Gate 2 secret filter (no local Gate 1 hits).".to_string(),
+                    };
                     let mut v = vec![
                         Line::styled(truncate(&s.title, iw), bold()),
                         Line::styled(
@@ -1332,6 +1336,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                             ),
                             theme::warn(),
                         ),
+                        Line::styled(truncate(&detail_line, iw), theme::err()),
                         Line::raw(""),
                         row_line(vec![Span::raw("Enable redact-on-push & retry sync")], *sel == 0, iw),
                         row_line(vec![Span::raw("Downgrade session to private")], *sel == 1, iw),

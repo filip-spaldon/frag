@@ -467,6 +467,7 @@ struct LiveSyncState {
     first_dirty_push_at: Option<Instant>,
     last_dirty_push_at: Option<Instant>,
     secret_blocked_at: Option<(i64, bool)>,
+    conflict_paused_at: Option<i64>,
     last_captured_item_id: i64,
     last_dirty_capture_at: Option<Instant>,
     last_lock_renew_at: Instant,
@@ -484,6 +485,7 @@ impl LiveSyncState {
             first_dirty_push_at: dirty_push.then_some(now),
             last_dirty_push_at: dirty_push.then_some(now),
             secret_blocked_at: None,
+            conflict_paused_at: None,
             last_captured_item_id: init_max_item_id,
             last_dirty_capture_at: None,
             last_lock_renew_at: now,
@@ -518,7 +520,9 @@ impl LiveSyncState {
         let secret_paused = view.sync_status == "secret_blocked"
             && (!view.redact_on_push
                 || self.secret_blocked_at == Some((self.latest_item_id, view.redact_on_push)));
-        if shared_mode && !secret_paused && self.latest_item_id > self.last_pushed_item_id {
+        let conflict_paused = view.sync_status == "conflict"
+            || self.conflict_paused_at == Some(self.latest_item_id);
+        if shared_mode && !secret_paused && !conflict_paused && self.latest_item_id > self.last_pushed_item_id {
             let debounce_ready = self
                 .last_dirty_push_at
                 .is_some_and(|t| now.saturating_duration_since(t) >= self.timings.turn_push_debounce);
@@ -559,6 +563,7 @@ impl LiveSyncState {
     fn record_push_succeeded(&mut self, pushed_item_id: i64, now: Instant) {
         self.last_pushed_item_id = self.last_pushed_item_id.max(pushed_item_id);
         self.secret_blocked_at = None;
+        self.conflict_paused_at = None;
         if self.latest_item_id <= self.last_pushed_item_id {
             self.first_dirty_push_at = None;
             self.last_dirty_push_at = None;
@@ -570,6 +575,14 @@ impl LiveSyncState {
 
     fn record_push_secret_blocked(&mut self, item_id: i64, redact_on_push: bool) {
         self.secret_blocked_at = Some((item_id, redact_on_push));
+    }
+
+    fn record_push_conflict(&mut self, item_id: i64) {
+        self.conflict_paused_at = Some(item_id);
+    }
+
+    fn clear_conflict_pause(&mut self) {
+        self.conflict_paused_at = None;
     }
 
     fn record_push_deferred(&mut self, now: Instant) {
@@ -667,6 +680,9 @@ impl LiveSyncWorker {
                     {
                         state.secret_blocked_at = None;
                     }
+                    if sess.sync_status != "conflict" {
+                        state.clear_conflict_pause();
+                    }
                     let has_lock_lease = sess.share_mode == "rw"
                         && sess
                             .remote_snap_id
@@ -693,8 +709,10 @@ impl LiveSyncWorker {
                             Ok(crate::workspace::LivePushOutcome::SecretBlocked { .. }) => {
                                 state.record_push_secret_blocked(target_item_id, view.redact_on_push);
                             }
-                            Ok(crate::workspace::LivePushOutcome::Conflict { .. })
-                            | Ok(crate::workspace::LivePushOutcome::SkippedPrivate)
+                            Ok(crate::workspace::LivePushOutcome::Conflict { .. }) => {
+                                state.record_push_conflict(target_item_id);
+                            }
+                            Ok(crate::workspace::LivePushOutcome::SkippedPrivate)
                             | Err(_) => {
                                 state.record_push_deferred(Instant::now());
                             }
@@ -812,24 +830,34 @@ fn should_spawn_llm_capture_for(store: &store::Store, cfg: &crate::config::Confi
     if session.status == "trashed" || session.hidden.is_some() {
         return Ok(false);
     }
-    if session.turns < cfg.memory.min_llm_turns as i64 {
+    let min_llm = cfg.memory.min_llm_turns as i64;
+    if session.turns < min_llm {
         return Ok(false);
     }
     let max_item_id = store.session_max_item_id(session_id)?;
     if max_item_id <= 0 {
         return Ok(false);
     }
-    let prev: Option<(String, i64)> = store
+    let prev: Option<(String, i64, i64, i64)> = store
         .conn
         .query_row(
-            "SELECT method, last_item_id FROM memory_capture WHERE session_id = ?1",
+            "SELECT method, last_item_id, llm_last_item_id, llm_last_turns FROM memory_capture WHERE session_id = ?1",
             [session_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
     Ok(match prev {
         None => true,
-        Some((method, last_item_id)) => method != "llm" || last_item_id < max_item_id,
+        Some((method, last_item_id, llm_last_item_id, llm_last_turns)) => {
+            let eff_llm_item = if llm_last_item_id > 0 {
+                llm_last_item_id
+            } else if method == "llm" {
+                last_item_id
+            } else {
+                0
+            };
+            max_item_id > eff_llm_item && (session.turns - llm_last_turns) >= min_llm
+        }
     })
 }
 
@@ -1378,5 +1406,131 @@ mod tests {
             .expect("workspace launch env prepared from local cache");
         let text = std::fs::read_to_string(ws_env.instructions_file.unwrap()).unwrap();
         assert!(text.contains("Cached offline rule."), "{text}");
+    }
+
+    #[test]
+    fn live_llm_capture_preserves_watermark_across_zero_llm_updates() {
+        use crate::model::{ItemKind, ParsedItem, SegmentMeta};
+        use crate::store::SegmentUpsert;
+
+        let d = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.memory.min_turns = 2;
+        cfg.memory.min_llm_turns = 4;
+        cfg.memory.llm_extract = "auto".into();
+
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let seg = store
+            .upsert_segment(&SegmentUpsert {
+                agent: AgentKind::Claude,
+                native_id: "wm1",
+                transcript_path: "/wm1",
+                cwd: &d.path().join("Projects/demo").to_string_lossy(),
+                meta: &SegmentMeta::default(),
+            })
+            .unwrap();
+        let add_turn = |turn: i64| {
+            store
+                .insert_items(
+                    &seg,
+                    &[
+                        ParsedItem {
+                            source_ref: format!("u{turn}"),
+                            kind: ItemKind::User,
+                            text: Some(format!("user turn {turn}")),
+                            tool: None,
+                            ts: Some(turn * 100),
+                            starts_turn: true,
+                        },
+                        ParsedItem {
+                            source_ref: format!("a{turn}"),
+                            kind: ItemKind::Assistant,
+                            text: Some(format!("assistant turn {turn}")),
+                            tool: None,
+                            ts: Some(turn * 100 + 10),
+                            starts_turn: false,
+                        },
+                    ],
+                )
+                .unwrap();
+            store.refresh_segment_stats(&seg).unwrap();
+        };
+        for t in 1..=4 {
+            add_turn(t);
+        }
+        let sid = store.ensure_session_for_segment(&seg).unwrap();
+
+        // Turn 4: zero-LLM runs, LLM capture has not run yet -> should trigger.
+        crate::memory::capture::capture_session_zero_llm(&store, &paths, &cfg, &sid).unwrap();
+        assert!(should_spawn_llm_capture_for(&store, &cfg, &sid).unwrap());
+
+        // Simulate LLM capture completing at turn 4.
+        let item_at_4 = store.session_max_item_id(&sid).unwrap();
+        crate::memory::capture::record_llm_capture_watermark(&store, &sid, item_at_4, 4).unwrap();
+        assert!(!should_spawn_llm_capture_for(&store, &cfg, &sid).unwrap());
+
+        // Turns 5, 6, 7: zero-LLM capture updates episode, MUST NOT trigger LLM capture yet.
+        for t in 5..=7 {
+            add_turn(t);
+            crate::memory::capture::capture_session_zero_llm(&store, &paths, &cfg, &sid).unwrap();
+            assert!(
+                !should_spawn_llm_capture_for(&store, &cfg, &sid).unwrap(),
+                "turn {t} ({t} - 4 < 4) must not trigger LLM capture after zero-LLM episode update"
+            );
+        }
+
+        // Turn 8 (8 - 4 >= 4): MUST trigger LLM capture.
+        add_turn(8);
+        crate::memory::capture::capture_session_zero_llm(&store, &paths, &cfg, &sid).unwrap();
+        assert!(
+            should_spawn_llm_capture_for(&store, &cfg, &sid).unwrap(),
+            "turn 8 (8 - 4 >= 4) must trigger LLM capture"
+        );
+    }
+
+    #[test]
+    fn live_sync_state_pauses_push_retries_on_conflict() {
+        let t0 = Instant::now();
+        let mut st = LiveSyncState::new(t0, 0, 0, LiveSyncTimings::default());
+        let rw_view = LiveSyncSessionView {
+            share_mode: "rw",
+            sync_status: "",
+            redact_on_push: false,
+            has_lock_lease: true,
+            auto_capture: true,
+        };
+        st.on_transcript_updated(10, t0 + Duration::from_secs(1));
+        assert!(st.evaluate(t0 + Duration::from_secs(21), &rw_view).push_turns);
+
+        // Push returns Conflict -> pause retries at item 10.
+        st.record_push_conflict(10);
+        let conflict_view = LiveSyncSessionView {
+            sync_status: "conflict",
+            ..rw_view
+        };
+        assert!(
+            !st.evaluate(t0 + Duration::from_secs(25), &conflict_view).push_turns,
+            "conflict must pause retries immediately"
+        );
+        assert!(
+            !st.evaluate(t0 + Duration::from_secs(120), &conflict_view).push_turns,
+            "conflict must not poll every 20s or 60s"
+        );
+        // Even if new items arrive while sync_status is still conflict, push remains paused while capture still runs.
+        st.on_transcript_updated(11, t0 + Duration::from_secs(125));
+        assert!(
+            !st.evaluate(t0 + Duration::from_secs(200), &conflict_view).push_turns,
+            "still paused while sync_status == conflict"
+        );
+        assert!(
+            st.evaluate(t0 + Duration::from_secs(200), &conflict_view).run_capture,
+            "live capture still runs while conflicted"
+        );
+
+        // Once conflict is resolved (sync_status cleared), push resumes.
+        st.clear_conflict_pause();
+        assert!(st.evaluate(t0 + Duration::from_secs(200), &rw_view).push_turns);
     }
 }

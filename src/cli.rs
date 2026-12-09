@@ -802,6 +802,7 @@ pub fn memory_search(
         kind,
         topic,
         workspace,
+        active_workspace: None,
         limit: 20,
         include_stale: all,
         include_archive: all,
@@ -1812,16 +1813,35 @@ pub fn session_unlock(snap_id: String, ws_name: String, force: bool) -> Result<(
     Ok(())
 }
 
-pub fn session_push(snap_id: String, ws_name: String, session_id: String, redact: bool) -> Result<()> {
+pub fn session_push(snap_id: String, ws_name: String, session_id: Option<String>, redact: bool) -> Result<()> {
     let mut ctx = Ctx::open()?;
     ctx.refresh()?;
-    let resolved = ctx.store.resolve_session(&session_id)?;
+    let (effective_snap, resolved) = match session_id {
+        Some(local_arg) => (snap_id, ctx.store.resolve_session(&local_arg)?),
+        None => {
+            if let Ok(local_sid) = ctx.store.resolve_session(&snap_id)
+                && let Ok(sess) = ctx.store.session(&local_sid)
+                && sess.workspace.eq_ignore_ascii_case(&ws_name)
+            {
+                let target_snap = sess.remote_snap_id.clone().unwrap_or_else(|| local_sid.clone());
+                (target_snap, local_sid)
+            } else if let Some(linked) = ctx.store.session_by_remote_snap(&ws_name, &snap_id)? {
+                (snap_id, linked.id)
+            } else {
+                bail!(
+                    "cannot resolve local session for '{}' in workspace '{}'; pass --session <local_sid>",
+                    plain(&snap_id),
+                    plain(&ws_name),
+                );
+            }
+        }
+    };
     let updated = workspace::push_session(
         &ctx.store,
         &ctx.paths,
         &ctx.cfg,
         &ws_name,
-        &snap_id,
+        &effective_snap,
         &resolved,
         redact,
     )?;

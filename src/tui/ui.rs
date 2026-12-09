@@ -221,10 +221,12 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
     };
     // `? Keys` stays on every width: the key line at the bottom does not repeat it.
     let running = app.bg.len();
-    let right = |label: bool, filter: Option<&str>, gap: usize| {
+    // The background count shortens (`2 bg`) before workspace pills or view tabs are dropped.
+    let right = |label: bool, filter: Option<&str>, gap: usize, long_bg: bool| {
         let mut v = Vec::new();
-        if running > 0 && filter.is_some() {
-            v.push(Span::styled(format!("{running} in background"), accent()));
+        if running > 0 {
+            let text = if long_bg { format!("{running} in background") } else { format!("{running} bg") };
+            v.push(Span::styled(text, accent()));
             v.push(Span::raw(" ".repeat(gap.max(2))));
         }
         if let Some(x) = filter {
@@ -239,20 +241,25 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
     };
     let tries = if has_ws {
         vec![
-            (head(true, true, true), right(true, Some(&filter), 4)),
-            (head(true, true, true), right(false, Some(&filter), 4)),
-            (head(true, false, true), right(false, Some(&filter), 2)),
-            (head(false, false, true), right(false, Some(&filter), 2)),
-            (head(false, false, false), right(false, Some(&filter), 2)),
-            (head(false, false, false), right(false, None, 0)),
+            (head(true, true, true), right(true, Some(&filter), 4, true)),
+            (head(true, true, true), right(false, Some(&filter), 4, true)),
+            (head(true, true, true), right(false, Some(&filter), 2, false)),
+            (head(false, true, true), right(false, Some(&filter), 2, false)),
+            (head(false, true, false), right(false, Some(&filter), 2, false)),
+            (head(false, true, false), right(false, None, 0, false)),
+            (head(true, false, true), right(false, Some(&filter), 2, false)),
+            (head(false, false, true), right(false, Some(&filter), 2, false)),
+            (head(false, false, false), right(false, Some(&filter), 2, false)),
+            (head(false, false, false), right(false, None, 0, false)),
         ]
     } else {
         vec![
-            (head(true, true, true), right(true, Some(&filter), 4)),
-            (head(true, true, true), right(false, Some(&filter), 4)),
-            (head(false, true, true), right(false, Some(&filter), 2)),
-            (head(false, false, false), right(false, Some(&filter), 2)),
-            (head(false, false, false), right(false, None, 0)),
+            (head(true, true, true), right(true, Some(&filter), 4, true)),
+            (head(true, true, true), right(false, Some(&filter), 4, true)),
+            (head(true, true, true), right(false, Some(&filter), 2, false)),
+            (head(false, true, true), right(false, Some(&filter), 2, false)),
+            (head(false, false, false), right(false, Some(&filter), 2, false)),
+            (head(false, false, false), right(false, None, 0, false)),
         ]
     };
     let fit = tries.iter().position(|(l, r)| width(l) + width(r) + 2 <= w).unwrap_or(tries.len() - 1);
@@ -361,6 +368,9 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             (k.get(KeyAction::Settings), "Settings", 4),
             (k.get(KeyAction::Quit), "Quit", 0),
         ]);
+        if app.selected().is_some_and(|s| app.bg_badge(&s.id).is_some()) {
+            items.insert(1, (k.get(KeyAction::Stop), "Stop", 1));
+        }
         let detach = k.detach_key().label();
         if !app.bg.is_empty() {
             items.insert(1, (detach.as_str(), "Detach (in an agent)", 3));
@@ -378,6 +388,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
 /// detached), `[open]` for one open in another frag window.
 fn session_badge(app: &App, sid: &str) -> Option<(&'static str, Style)> {
     match app.bg_badge(sid) {
+        Some(_) if app.bg_stopping(sid) => Some((" [bg …]", theme::warn())),
         Some(true) => Some((" [bg !]", theme::warn())),
         Some(false) => Some((" [bg]", accent())),
         None if app.active_sessions.contains(sid) => Some((" [open]", accent())),
@@ -1194,6 +1205,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("enter".into(), "Continue (asks which agent when it is in both)"),
                 (k.detach_key().label(), "In an agent: send it to the background ([bg]; enter returns)"),
                 (String::new(), "change it in Settings → Keys"),
+                (k.get(KeyAction::Stop).into(), "On a [bg] session: stop its agent"),
                 (k.get(KeyAction::Transfer).into(), "Continue in another agent"),
                 (k.get(KeyAction::New).into(), "New session"),
                 (k.get(KeyAction::Rename).into(), "Rename session"),
@@ -1460,6 +1472,15 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             v.push(hint_line(&[("k", "Stop all and quit"), ("esc n", "Cancel")]));
             let h = v.len() as u16 + 3;
             ("Quit", true, v, 90, h)
+        }
+        Dialog::StopAgent { sid } => {
+            let label = app.bg.iter().find(|a| a.link.is_sid(sid)).map(|a| a.label()).unwrap_or_default();
+            let mut v = vec![Line::styled(format!("Stop {}?", truncate(&label, 60)), bold())];
+            v.push(Line::raw("Its session syncs before it ends."));
+            v.push(Line::raw(""));
+            v.push(hint_line(&[("y enter", "Stop"), ("n esc", "Cancel")]));
+            let h = v.len() as u16 + 3;
+            ("Stop agent", true, v, 70, h)
         }
         Dialog::Delete(x) => {
             let mut v = vec![Line::styled(format!("Move session “{}” to the trash?", truncate(&x.title, 50)), bold())];

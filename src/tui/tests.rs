@@ -2913,6 +2913,30 @@ fn fake_bg(f: &mut Fx, sid: &str, title: &str) -> (std::sync::Arc<crate::bg::Lin
 }
 
 #[test]
+fn narrow_header_keeps_workspaces_and_shortens_background_count() {
+    let mut f = fx();
+    f.app.ctx.cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+        name: "frag-team".into(),
+        url: "https://hub.example.com".into(),
+        role: "rw".into(),
+        ..Default::default()
+    });
+    let sid = f.claude_sid.clone();
+    let (_link, _tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    for w in [60u16, 70, 80] {
+        let out = render(&mut f.app, w, 16);
+        let top = out.lines().next().unwrap_or_default();
+        assert!(top.contains("[Personal]") && top.contains("[frag-team]"), "{w}: {top}");
+        assert!(top.contains("1 bg") || top.contains("1 in background"), "{w}: {top}");
+    }
+    let out = render(&mut f.app, 60, 16);
+    let top = out.lines().next().unwrap_or_default();
+    assert!(top.contains("1 bg") && !top.contains("in background"), "{top}");
+    let out = render(&mut f.app, 160, 16);
+    assert!(out.lines().next().unwrap_or_default().contains("1 in background"), "{out}");
+}
+
+#[test]
 fn background_session_shows_bg_badge_and_count() {
     let mut f = fx();
     let sid = f.claude_sid.clone();
@@ -2980,6 +3004,81 @@ fn quit_with_background_agents_asks_then_stops_and_waits() {
     tx.send(Ok(crate::launch::LaunchOutcome { success: true, ..Default::default() })).unwrap();
     f.app.tick();
     assert!(f.app.quit && f.app.bg.is_empty());
+}
+
+#[test]
+fn stop_key_on_bg_session_confirms_then_stops_and_second_press_kills() {
+    let mut f = fx();
+    let sid = f.claude_sid.clone();
+    let (link, tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == sid).unwrap();
+    let before = f.app.sel;
+    f.app.on_key(ch('k'));
+    assert!(matches!(&f.app.dialog, Some(Dialog::StopAgent { sid: s }) if *s == sid));
+    for (w, h) in [(120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("Stop") && out.contains("Cancel"), "{w}x{h}\n{out}");
+    }
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Stop Fix the pelican bug (Claude)?") && out.contains("syncs before it ends"), "{out}");
+    f.app.on_key(ch('n'));
+    assert!(f.app.dialog.is_none() && crate::bg::stop_requested(&link).is_none());
+    assert_eq!(f.app.sel, before);
+    f.app.on_key(ch('k'));
+    f.app.on_key(ch('y'));
+    assert!(f.app.dialog.is_none() && !f.app.quit);
+    assert_eq!(crate::bg::stop_requested(&link), Some(libc::SIGTERM));
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("stopping Fix the pelican bug")));
+    let out = render(&mut f.app, 140, 20);
+    assert!(out.contains("[bg …]"), "{out}");
+    // Again: no dialog, SIGKILL at once.
+    f.app.on_key(ch('k'));
+    assert!(f.app.dialog.is_none());
+    assert_eq!(crate::bg::stop_requested(&link), Some(libc::SIGKILL));
+    // The thread ends: reported, not quitting.
+    link.finish();
+    tx.send(Ok(crate::launch::LaunchOutcome { success: true, ..Default::default() })).unwrap();
+    f.app.tick();
+    assert!(!f.app.quit && f.app.bg.is_empty());
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("ended")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+}
+
+#[test]
+fn stop_key_escalates_to_sigkill_after_three_seconds() {
+    let mut f = fx();
+    let sid = f.claude_sid.clone();
+    let (link, _tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    f.app.stop_agent(&sid);
+    f.app.tick();
+    assert_eq!(crate::bg::stop_requested(&link), Some(libc::SIGTERM));
+    f.app.bg[0].stopping = Some(std::time::Instant::now() - std::time::Duration::from_secs(4));
+    f.app.tick();
+    assert_eq!(crate::bg::stop_requested(&link), Some(libc::SIGKILL));
+}
+
+#[test]
+fn stop_key_on_non_bg_session_still_moves_up_and_scrolls() {
+    let mut f = fx();
+    let sid = f.claude_sid.clone();
+    let (_link, _tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    let other = f.app.sessions.iter().position(|s| s.id != sid).unwrap();
+    f.app.sel = other.max(1);
+    let before = f.app.sel;
+    f.app.on_key(ch('k'));
+    assert!(f.app.dialog.is_none());
+    assert_eq!(f.app.sel, before - 1);
+    // Detail of a non-bg session: k is scroll, not stop.
+    f.app.sel = other;
+    f.app.on_key(ch('v'));
+    assert!(matches!(f.app.screen, Screen::Detail(_)));
+    f.app.on_key(ch('k'));
+    assert!(f.app.dialog.is_none());
+    f.app.on_key(code(KeyCode::Esc));
+    // Detail of the bg session: k asks.
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == sid).unwrap();
+    f.app.on_key(ch('v'));
+    f.app.on_key(ch('k'));
+    assert!(matches!(f.app.dialog, Some(Dialog::StopAgent { .. })));
 }
 
 #[test]

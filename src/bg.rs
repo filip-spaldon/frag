@@ -342,6 +342,12 @@ pub fn stop(link: &Link) {
     link.signal(libc::SIGTERM);
 }
 
+/// The signal a stop was requested with, if any (`SIGTERM`, or `SIGKILL` after escalation).
+#[cfg(test)]
+pub fn stop_requested(link: &Link) -> Option<i32> {
+    link.lock().stop_signal
+}
+
 /// `SIGKILL` to the agent's process group.
 pub fn kill(link: &Link) {
     link.signal(libc::SIGKILL);

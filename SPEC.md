@@ -698,7 +698,10 @@ ends in the background is collected on the next tick (`<title> (Claude) ended`);
 (ingest, workspace flush, lease release, auto-capture) runs on its own thread. `q` or `ctrl+c`
 with background agents opens a dialog: `k` stops them all (`SIGTERM` to each process group,
 `SIGKILL` after 3 s), waits for their exit sync and then quits; `n` or `esc` cancels; a second
-`ctrl+c` while stopping quits at once. CLI launches (`frag claude|codex|agy`, `frag resume`) are
+`ctrl+c` while stopping quits at once. `k` (key action `stop`, rebindable) on a `[bg]` row or in its
+detail screen stops that one agent after a confirm (`y`/`enter`; `n`/`esc` cancels): `SIGTERM`, `SIGKILL`
+after 3 s, the row shows `[bg …]`, and a second `k` kills at once; the session syncs and is reported
+as ended. On any other row `k` keeps moving up (or scrolling). CLI launches (`frag claude|codex|agy`, `frag resume`) are
 unchanged and never detach.
 
 **Known conflicts.** `ctrl+b` was the first default; it collides with tmux prefix `C-b` and

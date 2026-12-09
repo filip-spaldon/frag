@@ -306,6 +306,10 @@ pub struct BgAgent {
     rx: mpsc::Receiver<Result<launch::LaunchOutcome>>,
     /// The list was reloaded once the agent started (a new session's row exists by then).
     announced: bool,
+    /// Stop was requested (SIGTERM) at this time; SIGKILL follows after 3 s.
+    pub stopping: Option<Instant>,
+    /// SIGKILL was sent.
+    killed: bool,
 }
 
 /// The agent the screen belongs to while it is not on the terminal: still starting (the event
@@ -1147,6 +1151,8 @@ pub enum Dialog {
     Help,
     /// `q` while agents run in the background: stop them all and quit, or cancel.
     QuitRunning,
+    /// Stop key on a `[bg]` session: stop that agent (its session syncs), or cancel.
+    StopAgent { sid: String },
 }
 
 enum Outcome {
@@ -1829,7 +1835,7 @@ impl App {
                 let _ = tx.send(res);
             })
             .context("starting the agent thread")?;
-        self.bg.push(BgAgent { link: link.clone(), handle: Some(handle), rx, announced: false });
+        self.bg.push(BgAgent { link: link.clone(), handle: Some(handle), rx, announced: false, stopping: None, killed: false });
         Ok(link)
     }
 
@@ -1895,7 +1901,7 @@ impl App {
     #[cfg(test)]
     pub fn add_bg_for_test(&mut self, link: Arc<bg::Link>) -> mpsc::Sender<Result<launch::LaunchOutcome>> {
         let (tx, rx) = mpsc::channel();
-        self.bg.push(BgAgent { link, handle: None, rx, announced: false });
+        self.bg.push(BgAgent { link, handle: None, rx, announced: false, stopping: None, killed: false });
         tx
     }
 
@@ -1916,6 +1922,52 @@ impl App {
 
     fn is_bg(&self, sid: &str) -> bool {
         self.bg.iter().any(|a| a.link.is_sid(sid))
+    }
+
+    /// True while the agent of `sid` was asked to stop and has not ended yet.
+    pub fn bg_stopping(&self, sid: &str) -> bool {
+        self.bg.iter().any(|a| a.link.is_sid(sid) && a.stopping.is_some())
+    }
+
+    /// The Stop key on a `[bg]` session: asks first; on one already stopping, kills at once.
+    fn request_stop(&mut self, sid: &str) {
+        let Some(a) = self.bg.iter_mut().find(|a| a.link.is_sid(sid)) else { return };
+        if a.stopping.is_none() {
+            self.dialog = Some(Dialog::StopAgent { sid: sid.to_string() });
+        } else if !a.killed {
+            a.killed = true;
+            bg::kill(&a.link);
+            let label = a.label();
+            self.info(format!("killing {label}…"));
+        }
+    }
+
+    /// Confirmed stop: SIGTERM now, SIGKILL from `tick` after 3 s. The launch thread then syncs
+    /// the session and `collect_bg` reports the end.
+    pub fn stop_agent(&mut self, sid: &str) {
+        let Some(a) = self.bg.iter_mut().find(|a| a.link.is_sid(sid)) else { return };
+        if a.stopping.is_none() {
+            a.stopping = Some(Instant::now());
+            bg::stop(&a.link);
+            let title = a.link.title();
+            let title = if title.is_empty() { launch::PLACEHOLDER_TITLE.to_string() } else { title };
+            self.info(format!("stopping {title}…"));
+        }
+    }
+
+    /// SIGKILL for agents that ignored a single stop for 3 s.
+    fn escalate_stops(&mut self) {
+        for a in &mut self.bg {
+            if !a.killed && a.stopping.is_some_and(|t| t.elapsed() >= Duration::from_secs(3)) {
+                a.killed = true;
+                bg::kill(&a.link);
+            }
+        }
+    }
+
+    /// The selected session when its agent runs in this window.
+    fn selected_bg_sid(&self) -> Option<String> {
+        self.selected().map(|s| s.id.clone()).filter(|id| self.is_bg(id))
     }
 
     /// After a detach: the list shows the session as `[bg]`, selected, so enter returns to it.
@@ -2138,6 +2190,13 @@ impl App {
         }
         if keys.matches(KeyAction::Help, k) {
             self.dialog = Some(Dialog::Help);
+            return;
+        }
+        if keys.matches(KeyAction::Stop, k)
+            && let Some(sid) = self.selected_bg_sid()
+        {
+            // Only on a [bg] row; elsewhere `k` still moves up.
+            self.request_stop(&sid);
             return;
         }
         if keys.matches(KeyAction::Settings, k) {
@@ -2863,6 +2922,14 @@ impl App {
         if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return;
         }
+        if let Screen::Detail(d) = &self.screen
+            && self.ctx.cfg.keys.matches(KeyAction::Stop, k)
+            && self.is_bg(&d.session.id)
+        {
+            let sid = d.session.id.clone();
+            self.request_stop(&sid);
+            return;
+        }
         let Screen::Detail(d) = &mut self.screen else { return };
         let page = d.view_h.saturating_sub(1).max(1) as isize;
         match k.code {
@@ -3180,6 +3247,11 @@ impl App {
             Dialog::Transfer(f) => transfer_key(f, k, &self.ctx),
             Dialog::Delete(f) => delete_key(f, k),
             Dialog::Pick(f) => pick_key(f, k),
+            Dialog::StopAgent { .. } => match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => Outcome::Done,
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Outcome::Close,
+                _ => Outcome::Keep,
+            },
         };
         match out {
             Outcome::Keep => self.dialog = Some(d),
@@ -3507,6 +3579,7 @@ impl App {
                 }
                 self.reload();
             }
+            Dialog::StopAgent { sid } => self.stop_agent(&sid),
             Dialog::Help | Dialog::QuitRunning | Dialog::Progress(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) => {}
         }
     }
@@ -4038,6 +4111,7 @@ impl App {
             }
             self.reopen_detail_if_open();
         }
+        self.escalate_stops();
         if let Some(q) = self.quitting {
             if self.bg.is_empty() || q.force_until.is_some_and(|t| Instant::now() >= t) {
                 self.quit = true;

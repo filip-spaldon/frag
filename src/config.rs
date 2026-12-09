@@ -444,12 +444,14 @@ pub enum KeyAction {
     Quit,
     Workspace,
     Share,
+    /// Stops the selected background agent; only acts on a `[bg]` session.
+    Stop,
     /// Raw-byte detach key inside a running agent; never matched by TUI dispatch.
     Detach,
 }
 
 impl KeyAction {
-    pub const ALL: [KeyAction; 21] = [
+    pub const ALL: [KeyAction; 22] = [
         KeyAction::New,
         KeyAction::Transfer,
         KeyAction::Rename,
@@ -470,6 +472,7 @@ impl KeyAction {
         KeyAction::Quit,
         KeyAction::Workspace,
         KeyAction::Share,
+        KeyAction::Stop,
         KeyAction::Detach,
     ];
 
@@ -495,6 +498,7 @@ impl KeyAction {
             KeyAction::Quit => "quit",
             KeyAction::Workspace => "workspace",
             KeyAction::Share => "share",
+            KeyAction::Stop => "stop",
             KeyAction::Detach => "detach",
         }
     }
@@ -521,6 +525,7 @@ impl KeyAction {
             KeyAction::Quit => "Quit",
             KeyAction::Workspace => "Switch workspace",
             KeyAction::Share => "Share / recovery",
+            KeyAction::Stop => "Stop background agent",
             KeyAction::Detach => "Detach agent (background)",
         }
     }
@@ -547,6 +552,7 @@ impl KeyAction {
             KeyAction::Quit => "q",
             KeyAction::Workspace => "w",
             KeyAction::Share => "p",
+            KeyAction::Stop => "k",
             KeyAction::Detach => "ctrl+]",
         }
     }
@@ -575,6 +581,7 @@ pub struct KeysCfg {
     pub quit: String,
     pub workspace: String,
     pub share: String,
+    pub stop: String,
     pub detach: String,
 }
 
@@ -601,6 +608,7 @@ impl Default for KeysCfg {
             quit: KeyAction::Quit.default_key().into(),
             workspace: KeyAction::Workspace.default_key().into(),
             share: KeyAction::Share.default_key().into(),
+            stop: KeyAction::Stop.default_key().into(),
             detach: KeyAction::Detach.default_key().into(),
         }
     }
@@ -629,6 +637,7 @@ impl KeysCfg {
             KeyAction::Quit => &self.quit,
             KeyAction::Workspace => &self.workspace,
             KeyAction::Share => &self.share,
+            KeyAction::Stop => &self.stop,
             KeyAction::Detach => &self.detach,
         }
     }
@@ -655,6 +664,7 @@ impl KeysCfg {
             KeyAction::Quit => &mut self.quit,
             KeyAction::Workspace => &mut self.workspace,
             KeyAction::Share => &mut self.share,
+            KeyAction::Stop => &mut self.stop,
             KeyAction::Detach => &mut self.detach,
         };
         *slot = spec;

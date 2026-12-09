@@ -409,3 +409,6 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     C-b and Claude Code's own `ctrl+b`, so the default is `ctrl+]`. Open: `workspace_sync_and_divergence_and_share_submit_round_trip` and
     `extract_session_llm_skips_when_session_lock_held` are flaky under parallel load (also on
     the previous commit).
+  - Stop key `k` (`KeyAction::Stop`, `stop`): on a `[bg]` row or its detail screen opens `Dialog::StopAgent` (`y`/`enter` stops, `n`/`esc` cancels); `SIGTERM`, `SIGKILL` after 3 s from `tick`, row shows `[bg …]`, a second press kills at once; elsewhere `k` still moves up/scrolls. 340 tests, clippy 0.
+  - Narrow header: the background count shortens to `N bg` before workspace pills or view tabs
+    are dropped (Personal view no longer loses the workspace pills).

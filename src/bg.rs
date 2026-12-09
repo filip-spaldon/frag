@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 
 /// How often the launch thread refreshes the index of a running agent.
 const POLL_EVERY: Duration = Duration::from_secs(5);
+/// Output right after a detach (a repaint after the focus change) does not count as work.
+const DETACH_GRACE: Duration = Duration::from_millis(1500);
+/// A detached agent quiet this long after working gets `[bg !]`.
+const QUIET_AFTER_WORK: Duration = Duration::from_secs(5);
 /// A partial escape sequence that could still become the detach key is released after this.
 const ESC_WAIT: Duration = Duration::from_millis(20);
 /// On detach: pop every kitty keyboard flag the agent pushed, reset the base flags, normal
@@ -51,6 +55,9 @@ struct Tracker {
     kitty_stack: Vec<u16>,
     focus: bool,
     bell: bool,
+    /// A desktop notification (OSC 9, 777 `notify`, 99): agents send these, not a bell, when a
+    /// turn ends or they need input while their terminal looks unfocused.
+    notify: bool,
     /// What a terminal answers to the queries in the output; sent only while detached (an
     /// attached agent gets the real terminal's answers).
     replies: Vec<u8>,
@@ -80,6 +87,15 @@ impl Tracker {
 impl vt100::Callbacks for Tracker {
     fn audible_bell(&mut self, _: &mut vt100::Screen) {
         self.bell = true;
+    }
+
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        match params {
+            // OSC 9 ; 4 is a progress bar (ConEmu, Ghostty), not a notification.
+            [b"9", b"4", ..] => {}
+            [b"9", ..] | [b"99", ..] | [b"777", b"notify", ..] => self.notify = true,
+            _ => {}
+        }
     }
 
     fn unhandled_csi(&mut self, screen: &mut vt100::Screen, i1: Option<u8>, _i2: Option<u8>, params: &[&[u16]], c: char) {
@@ -135,8 +151,13 @@ struct Inner {
     /// Filters agent output on its way to the real terminal while attached.
     filter: AltScreenFilter,
     attached: bool,
-    /// The agent rang the bell while detached.
+    /// The agent asked for attention while detached: a bell, a desktop notification, or it
+    /// went quiet after working (a turn ended).
     attention: bool,
+    /// When the agent was last detached, and when it last wrote after that (past a short
+    /// grace period that ignores the repaint a focus change can cause).
+    detached_at: Option<Instant>,
+    busy_since_detach: Option<Instant>,
     /// The strongest signal `stop`/`kill` asked for: an agent that has not started yet is not
     /// started, one that started meanwhile gets it at once.
     stop_signal: Option<libc::c_int>,
@@ -172,6 +193,8 @@ impl Link {
                 filter: AltScreenFilter::new(),
                 attached: false,
                 attention: false,
+                detached_at: None,
+                busy_since_detach: None,
                 stop_signal: None,
             }),
         }
@@ -226,6 +249,10 @@ impl Link {
         self.lock().sid.as_deref() == Some(sid)
     }
 
+    pub fn sid(&self) -> Option<String> {
+        self.lock().sid.clone()
+    }
+
     /// Marks the agent as ended. The launch thread calls it when it returns, so a launch that
     /// failed before its agent started still releases a waiting `attach`.
     pub fn finish(&self) {
@@ -250,6 +277,7 @@ impl Link {
         let mut g = self.lock();
         g.parser.process(chunk);
         let bell = std::mem::take(&mut g.parser.callbacks_mut().bell);
+        let notify = std::mem::take(&mut g.parser.callbacks_mut().notify);
         let replies = std::mem::take(&mut g.parser.callbacks_mut().replies);
         if !g.attached
             && !replies.is_empty()
@@ -265,7 +293,21 @@ impl Link {
                 let _ = pty::write_all_retry(out, scratch);
                 let _ = out.flush();
             }
-        } else if bell {
+        } else {
+            if bell || notify {
+                g.attention = true;
+            }
+            if g.detached_at.is_some_and(|t| t.elapsed() >= DETACH_GRACE) {
+                g.busy_since_detach = Some(Instant::now());
+            }
+        }
+    }
+
+    /// A detached agent that wrote output and then stayed quiet has likely finished its turn.
+    fn check_quiet(&self) {
+        let mut g = self.lock();
+        if !g.attached && g.busy_since_detach.is_some_and(|t| t.elapsed() >= QUIET_AFTER_WORK) {
+            g.busy_since_detach = None;
             g.attention = true;
         }
     }
@@ -464,6 +506,7 @@ fn pump(child: &mut Child, master_fd: RawFd, link: &Link, out: &mut dyn Write, o
                 }
             }
         }
+        link.check_quiet();
         if last_poll.elapsed() >= POLL_EVERY {
             last_poll = Instant::now();
             on_poll();
@@ -503,6 +546,14 @@ impl Drop for Attached<'_> {
     fn drop(&mut self) {
         let mut g = self.link.lock();
         g.attached = false;
+        g.detached_at = Some(Instant::now());
+        g.busy_since_detach = None;
+        // Tell an agent that tracks focus it is no longer watched, so it notifies when done.
+        if g.parser.callbacks().focus
+            && let Some(m) = &g.master
+        {
+            write_nonblocking(m.as_raw_fd(), b"\x1b[O");
+        }
         let mut out = StdoutFd;
         let _ = pty::write_all_retry(&mut out, DETACH_RESET);
         pty::reset_alt_screen();
@@ -534,6 +585,10 @@ pub fn attach(link: &Link, key: DetachKey, all: &[Arc<Link>]) -> Result<AttachEn
         g.filter = AltScreenFilter::new();
         g.attached = true;
         g.attention = false;
+        g.busy_since_detach = None;
+        if g.parser.callbacks().focus {
+            write_nonblocking(master.as_raw_fd(), b"\x1b[I");
+        }
         nudge(&g);
         (master, g.title.clone())
     };
@@ -741,6 +796,42 @@ mod tests {
         let (link, h) = spawn_host(sh(r#"printf 'a\007b'"#));
         assert!(h.join().unwrap().0.unwrap().success());
         assert!(link.attention());
+    }
+
+    #[test]
+    fn desktop_notification_while_detached_sets_attention_but_progress_does_not() {
+        let link = Link::new();
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+        link.feed(b"\x1b]9;4;1;50\x07", &mut scratch, &mut out);
+        assert!(!link.attention(), "OSC 9;4 is a progress bar");
+        link.feed(b"\x1b]9;Codex: turn complete\x07", &mut scratch, &mut out);
+        assert!(link.attention());
+        link.lock().attention = false;
+        link.feed(b"\x1b]777;notify;Claude;done\x1b\\", &mut scratch, &mut out);
+        assert!(link.attention());
+        link.lock().attention = false;
+        link.feed(b"\x1b]99;;hello\x1b\\", &mut scratch, &mut out);
+        assert!(link.attention());
+    }
+
+    #[test]
+    fn quiet_after_work_while_detached_sets_attention() {
+        let link = Link::new();
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+        // Output inside the grace period after a detach does not count as work.
+        link.lock().detached_at = Some(Instant::now());
+        link.feed(b"repaint", &mut scratch, &mut out);
+        assert!(link.lock().busy_since_detach.is_none());
+        link.lock().detached_at = Some(Instant::now() - DETACH_GRACE);
+        link.feed(b"working", &mut scratch, &mut out);
+        link.check_quiet();
+        assert!(!link.attention(), "still working");
+        link.lock().busy_since_detach = Some(Instant::now() - QUIET_AFTER_WORK);
+        link.check_quiet();
+        assert!(link.attention());
+        assert!(link.lock().busy_since_detach.is_none());
     }
 
     #[test]

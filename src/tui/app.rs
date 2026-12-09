@@ -310,6 +310,8 @@ pub struct BgAgent {
     pub stopping: Option<Instant>,
     /// SIGKILL was sent.
     killed: bool,
+    /// Workspace of the agent's session, known once the agent started.
+    pub workspace: Option<String>,
 }
 
 /// The agent the screen belongs to while it is not on the terminal: still starting (the event
@@ -1835,7 +1837,7 @@ impl App {
                 let _ = tx.send(res);
             })
             .context("starting the agent thread")?;
-        self.bg.push(BgAgent { link: link.clone(), handle: Some(handle), rx, announced: false, stopping: None, killed: false });
+        self.bg.push(BgAgent { link: link.clone(), handle: Some(handle), rx, announced: false, stopping: None, killed: false, workspace: None });
         Ok(link)
     }
 
@@ -1901,7 +1903,7 @@ impl App {
     #[cfg(test)]
     pub fn add_bg_for_test(&mut self, link: Arc<bg::Link>) -> mpsc::Sender<Result<launch::LaunchOutcome>> {
         let (tx, rx) = mpsc::channel();
-        self.bg.push(BgAgent { link, handle: None, rx, announced: false, stopping: None, killed: false });
+        self.bg.push(BgAgent { link, handle: None, rx, announced: false, stopping: None, killed: false, workspace: None });
         tx
     }
 
@@ -1918,6 +1920,26 @@ impl App {
     /// `Some(attention)` when `sid` runs in this window: `[bg]`, or `[bg !]` after a bell.
     pub fn bg_badge(&self, sid: &str) -> Option<bool> {
         self.bg.iter().find(|a| a.link.is_sid(sid)).map(|a| a.link.attention())
+    }
+
+    /// Background agents in the current workspace, and per other workspace (display name, count).
+    pub fn bg_by_workspace(&self) -> (usize, Vec<(String, usize)>) {
+        let mut here = 0;
+        let mut others: Vec<(String, usize)> = Vec::new();
+        for a in &self.bg {
+            let ws = a.workspace.as_deref().map(str::trim).filter(|w| !w.is_empty()).unwrap_or("personal");
+            let ws = if ws.eq_ignore_ascii_case("personal") { "personal" } else { ws };
+            if a.workspace.is_none() || ws == self.workspace {
+                here += 1;
+                continue;
+            }
+            let name = if ws == "personal" { "Personal".to_string() } else { ws.to_string() };
+            match others.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, c)) => *c += 1,
+                None => others.push((name, 1)),
+            }
+        }
+        (here, others)
     }
 
     fn is_bg(&self, sid: &str) -> bool {
@@ -4130,6 +4152,7 @@ impl App {
             if !a.announced && a.link.state() != bg::State::Starting {
                 a.announced = true;
                 started = true;
+                a.workspace = a.link.sid().and_then(|sid| self.ctx.store.session(&sid).ok()).map(|s| s.workspace);
             }
         }
         if started {

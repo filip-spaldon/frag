@@ -2913,6 +2913,29 @@ fn fake_bg(f: &mut Fx, sid: &str, title: &str) -> (std::sync::Arc<crate::bg::Lin
 }
 
 #[test]
+fn header_names_the_workspace_of_background_agents_and_footer_has_no_detach_hint() {
+    let mut f = fx();
+    f.app.ctx.cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+        name: "frag-team".into(),
+        url: "https://hub.example.com".into(),
+        role: "rw".into(),
+        ..Default::default()
+    });
+    let sid = f.claude_sid.clone();
+    let (_link, _tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    f.app.tick();
+    let out = render(&mut f.app, 180, 16);
+    let top = out.lines().next().unwrap_or_default().to_string();
+    assert!(top.contains("1 in background") && !top.contains("(Personal)"), "{top}");
+    assert!(!out.contains("Detach"), "detach hint lives in Help only: {out}");
+    f.app.workspace = "frag-team".into();
+    let out = render(&mut f.app, 180, 16);
+    let top = out.lines().next().unwrap_or_default().to_string();
+    assert!(top.contains("1 in background (Personal)"), "{top}");
+    assert_eq!(f.app.bg_by_workspace(), (0, vec![("Personal".to_string(), 1)]));
+}
+
+#[test]
 fn narrow_header_keeps_workspaces_and_shortens_background_count() {
     let mut f = fx();
     f.app.ctx.cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
@@ -3061,12 +3084,13 @@ fn stop_key_on_non_bg_session_still_moves_up_and_scrolls() {
     let mut f = fx();
     let sid = f.claude_sid.clone();
     let (_link, _tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    // Any non-bg row (the fixture's order may tie); `k` moves up, saturating at the top.
     let other = f.app.sessions.iter().position(|s| s.id != sid).unwrap();
-    f.app.sel = other.max(1);
+    f.app.sel = other;
     let before = f.app.sel;
     f.app.on_key(ch('k'));
     assert!(f.app.dialog.is_none());
-    assert_eq!(f.app.sel, before - 1);
+    assert_eq!(f.app.sel, before.saturating_sub(1));
     // Detail of a non-bg session: k is scroll, not stop.
     f.app.sel = other;
     f.app.on_key(ch('v'));

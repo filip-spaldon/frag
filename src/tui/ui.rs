@@ -221,11 +221,25 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
     };
     // `? Keys` stays on every width: the key line at the bottom does not repeat it.
     let running = app.bg.len();
+    // Where they run: "3 in background (1 here, 2 Personal)"; the short form is "3 bg".
+    let (here, others) = app.bg_by_workspace();
+    let long_count = if others.is_empty() {
+        format!("{running} in background")
+    } else if here == 0 && others.len() == 1 {
+        format!("{running} in background ({})", others[0].0)
+    } else {
+        let mut parts = Vec::new();
+        if here > 0 {
+            parts.push(format!("{here} here"));
+        }
+        parts.extend(others.iter().map(|(n, c)| format!("{c} {n}")));
+        format!("{running} in background ({})", parts.join(", "))
+    };
     // The background count shortens (`2 bg`) before workspace pills or view tabs are dropped.
     let right = |label: bool, filter: Option<&str>, gap: usize, long_bg: bool| {
         let mut v = Vec::new();
         if running > 0 {
-            let text = if long_bg { format!("{running} in background") } else { format!("{running} bg") };
+            let text = if long_bg { long_count.clone() } else { format!("{running} bg") };
             v.push(Span::styled(text, accent()));
             v.push(Span::raw(" ".repeat(gap.max(2))));
         }
@@ -370,12 +384,6 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         ]);
         if app.selected().is_some_and(|s| app.bg_badge(&s.id).is_some()) {
             items.insert(1, (k.get(KeyAction::Stop), "Stop", 1));
-        }
-        let detach = k.detach_key().label();
-        if !app.bg.is_empty() {
-            items.insert(1, (detach.as_str(), "Detach (in an agent)", 3));
-        } else {
-            items.push((detach.as_str(), "Detach (in an agent)", 6));
         }
         Line::from(fit_hints(&items, w))
     };

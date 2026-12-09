@@ -689,7 +689,12 @@ release another window's lease. Read-only history and the native CLIs remain ava
 a `vt100` virtual screen and a reader (`src/bg.rs`). The detach key (`ctrl+]` by default, see
 Custom keybindings) puts the agent in the background: it keeps running and frag returns to the
 list, where the session shows `[bg]`. Several agents can run at once. `[bg !]` means the agent
-rang the bell while detached. `enter` on a `[bg]` session reattaches: frag paints the saved
+asked for attention while detached: it rang the bell, sent a desktop notification (OSC 9 except
+the 9;4 progress bar, OSC 777 `notify`, OSC 99), or went quiet for 5 s after working. On detach
+an agent with focus reporting gets focus-out (`CSI O`), on reattach focus-in (`CSI I`), so agents
+that notify only when unfocused (Codex) do so. The header counts background agents and names the
+other workspaces they run in (`3 in background (1 here, 2 Personal)`, short `3 bg`); the detach
+key is listed in Help, not in the footer. `enter` on a `[bg]` session reattaches: frag paints the saved
 virtual screen at once, restores the agent's terminal modes (mouse, bracketed paste, focus
 reporting, kitty keyboard flags) and sends `SIGWINCH` to the agent's process group. Resizing the
 terminal resizes every running agent's PTY and virtual screen. The tmux window title follows the

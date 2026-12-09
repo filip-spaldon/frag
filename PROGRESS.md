@@ -412,3 +412,15 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   - Stop key `k` (`KeyAction::Stop`, `stop`): on a `[bg]` row or its detail screen opens `Dialog::StopAgent` (`y`/`enter` stops, `n`/`esc` cancels); `SIGTERM`, `SIGKILL` after 3 s from `tick`, row shows `[bg …]`, a second press kills at once; elsewhere `k` still moves up/scrolls. 340 tests, clippy 0.
   - Narrow header: the background count shortens to `N bg` before workspace pills or view tabs
     are dropped (Personal view no longer loses the workspace pills).
+  - The `ctrl+]` hint left the footer (Help only). The header names where background agents run
+    when they are outside the current workspace: `2 in background (Personal)`,
+    `3 in background (1 here, 2 Personal)`; short form `N bg`.
+  - `[bg !]` now also comes from desktop notifications (OSC 9 except 9;4 progress, OSC 777
+    `notify`, OSC 99) and from an agent that went quiet for 5 s after working while detached.
+    On detach frag sends focus-out (`CSI O`) to agents with focus reporting and focus-in on
+    reattach, so Codex (`notification_condition = unfocused`) notifies when its turn ends.
+  - 344 tests, clippy 0. Tests read the inherited `FRAG_SESSION_ID` / `FRAG_CWD` / `FRAG_AGENT`
+    (set when the test run itself happens inside a frag-launched agent) and then fail; run them
+    with those unset. Also flaky under parallel load, unrelated to this change:
+    `active_session_lock_blocks_second_acquire_and_releases_on_drop` (a concurrently forked test
+    child may briefly share the lock's open file description).

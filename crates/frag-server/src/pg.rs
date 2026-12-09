@@ -1,10 +1,13 @@
-//! PostgreSQL 17 + `pgvector` implementation of [`HubStore`].
+//! PostgreSQL 19 + `pgvector` implementation of [`HubStore`].
 
+use crate::auth::constant_time_eq;
 use crate::embed::cosine_similarity;
 use crate::model::{
     AdminUser, AuditEvent, LockGrant, NoteRecord, Role, SearchHit, SessionTurn,
     SharedSessionRecord, SharedSessionSummary, StoredSharedSession, SystemCounts, TokenRecord,
-    TokenSummary, TopicBrief, TopicSummary, WebSession, Workspace, WorkspaceSummary,
+    TokenSummary, TopicBrief, TopicSummary, WebSession, Workspace, WorkspaceAssetsBundle,
+    WorkspaceInstructions, WorkspaceSkill, WorkspaceSummary, compute_assets_etag,
+    default_workspace_instructions,
 };
 use crate::store::{
     DEDUP_COSINE_THRESHOLD, HubStore, NewNoteInput, NoteFilter, NoteUpdateInput, SearchQuery,
@@ -34,6 +37,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream as RustlsClientStream;
 
 const MIGRATION_001: &str = include_str!("../migrations/001_init.sql");
+const MIGRATION_002: &str = include_str!("../migrations/002_workspace_assets.sql");
 const PGVECTOR_DIM: usize = 1024;
 const POOL_MAX_SIZE: usize = 16;
 
@@ -161,7 +165,7 @@ pub struct PgStore {
 }
 
 impl PgStore {
-    /// Connects to PostgreSQL, executes `001_init.sql` idempotently, and probes `pgvector`.
+    /// Connects to PostgreSQL, executes SQL migrations idempotently, and probes `pgvector`.
     pub async fn connect(database_url: &str) -> Result<Self> {
         let pg_cfg: PgConfig = database_url
             .parse()
@@ -190,6 +194,10 @@ impl PgStore {
             .batch_execute(MIGRATION_001)
             .await
             .context("running 001_init.sql migration")?;
+        client
+            .batch_execute(MIGRATION_002)
+            .await
+            .context("running 002_workspace_assets.sql migration")?;
 
         let row = client
             .query_one(
@@ -365,6 +373,32 @@ impl PgStore {
             version: row.get("version"),
             turns,
             tools_included: row.get("tools_included"),
+            created_at: row.get("created_at"),
+            updated_at: row.get("updated_at"),
+        })
+    }
+
+    fn row_to_workspace_instructions(row: &Row) -> WorkspaceInstructions {
+        WorkspaceInstructions {
+            workspace_id: row.get("workspace_id"),
+            content: row.get("content"),
+            version: row.get("version"),
+            updated_by: row.get("updated_by"),
+            updated_at: row.get("updated_at"),
+        }
+    }
+
+    fn row_to_workspace_skill(row: &Row) -> Result<WorkspaceSkill, StoreError> {
+        let files_val: Value = row.get("files");
+        let files: BTreeMap<String, String> = serde_json::from_value(files_val)
+            .map_err(|e| StoreError::Internal(anyhow!("decoding workspace skill files: {e}")))?;
+        Ok(WorkspaceSkill {
+            workspace_id: row.get("workspace_id"),
+            name: row.get("name"),
+            description: row.get("description"),
+            files,
+            version: row.get("version"),
+            updated_by: row.get("updated_by"),
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),
         })
@@ -1858,6 +1892,8 @@ impl HubStore for PgStore {
                     .map_err(|e| StoreError::Internal(anyhow!("encoding turns: {e}")))
             })
             .transpose()?;
+        let can_write = update.caller_role.can_write();
+        let is_admin = update.caller_role.is_admin();
 
         let row = client
             .query_opt(
@@ -1871,11 +1907,22 @@ impl HubStore for PgStore {
                      updated_at = now()
                  WHERE id = $6
                    AND workspace_id = $7
-                   AND access_mode = 'rw'
-                   AND locked_by = $8
-                   AND lock_token = $9
-                   AND lock_expires_at > now()
-                   AND version = $10
+                   AND (
+                       (
+                           access_mode = 'rw'
+                           AND $11::boolean = TRUE
+                           AND locked_by = $8
+                           AND lock_token = $9
+                           AND lock_expires_at > now()
+                           AND $10::bigint IS NOT NULL
+                           AND version = $10
+                       )
+                       OR (
+                           access_mode = 'ro'
+                           AND ($12::boolean = TRUE OR ($11::boolean = TRUE AND shared_by = $8))
+                           AND ($10::bigint IS NULL OR version = $10)
+                       )
+                   )
                  RETURNING id, workspace_id, title, summary, topics, shared_by, access_mode,
                            locked_by, lock_token, lock_expires_at, version, turns, tools_included,
                            created_at, updated_at, now() AS db_now",
@@ -1890,6 +1937,8 @@ impl HubStore for PgStore {
                     &actor,
                     &update.lock_token,
                     &update.expected_version,
+                    &can_write,
+                    &is_admin,
                 ],
             )
             .await
@@ -1902,7 +1951,7 @@ impl HubStore for PgStore {
 
         let current = client
             .query_opt(
-                "SELECT access_mode, locked_by, lock_token, lock_expires_at, version,
+                "SELECT access_mode, shared_by, locked_by, lock_token, lock_expires_at, version,
                         (lock_expires_at IS NOT NULL AND lock_expires_at > now()) AS lock_active
                  FROM shared_sessions
                  WHERE id = $1 AND workspace_id = $2",
@@ -1917,24 +1966,47 @@ impl HubStore for PgStore {
         };
 
         let mode: String = r.get("access_mode");
+        let shared_by: String = r.get("shared_by");
+        let version: i64 = r.get("version");
+
+        if mode == "ro" {
+            let allowed = is_admin || (can_write && shared_by == actor);
+            if !allowed {
+                return Err(StoreError::Forbidden(
+                    "only the session owner or an admin can update a read-only session".into(),
+                ));
+            }
+            return Err(StoreError::VersionConflict {
+                current_version: version,
+            });
+        }
         if mode != "rw" {
             return Err(StoreError::Forbidden("session is read-only".into()));
+        }
+        if !can_write {
+            return Err(StoreError::Forbidden(
+                "write role (rw or admin) required".into(),
+            ));
         }
 
         let locked_by: Option<String> = r.get("locked_by");
         let lock_token: Option<String> = r.get("lock_token");
         let lock_expires_at: Option<DateTime<Utc>> = r.get("lock_expires_at");
-        let version: i64 = r.get("version");
         let lock_active: bool = r.get("lock_active");
 
         match (locked_by, lock_expires_at) {
             (Some(holder), Some(exp)) if lock_active => {
+                let token_matches = matches!(
+                    (update.lock_token.as_deref(), lock_token.as_deref()),
+                    (Some(provided), Some(stored))
+                        if !stored.is_empty() && constant_time_eq(provided, stored)
+                );
                 if holder != actor {
                     Err(StoreError::SessionLocked {
                         locked_by: holder,
                         lock_expires_at: exp,
                     })
-                } else if lock_token.as_deref() != Some(update.lock_token.as_str()) {
+                } else if !token_matches {
                     Err(StoreError::Forbidden("invalid lock_token".into()))
                 } else {
                     Err(StoreError::VersionConflict {
@@ -1946,6 +2018,113 @@ impl HubStore for PgStore {
                 "active session lock required before editing".into(),
             )),
         }
+    }
+
+    async fn get_workspace_assets(&self, ws_id: &str) -> Result<WorkspaceAssetsBundle, StoreError> {
+        if self.get_workspace(ws_id).await?.is_none() {
+            return Err(StoreError::NotFound(format!("workspace '{ws_id}' not found")));
+        }
+        let client = self.client().await?;
+        let inst_row = client
+            .query_opt(
+                "SELECT workspace_id, content, version, updated_by, updated_at
+                 FROM workspace_instructions
+                 WHERE workspace_id = $1",
+                &[&ws_id],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        let instructions = inst_row
+            .as_ref()
+            .map(Self::row_to_workspace_instructions)
+            .unwrap_or_else(|| default_workspace_instructions(ws_id));
+
+        let skill_rows = client
+            .query(
+                "SELECT workspace_id, name, description, files, version, updated_by, created_at, updated_at
+                 FROM workspace_skills
+                 WHERE workspace_id = $1
+                 ORDER BY name ASC",
+                &[&ws_id],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        let mut skills = Vec::with_capacity(skill_rows.len());
+        for row in &skill_rows {
+            skills.push(Self::row_to_workspace_skill(row)?);
+        }
+
+        let etag = compute_assets_etag(&instructions, &skills);
+        Ok(WorkspaceAssetsBundle {
+            instructions,
+            skills,
+            etag,
+        })
+    }
+
+    async fn upsert_workspace_instructions(
+        &self,
+        ws_id: &str,
+        content: String,
+        actor: &str,
+    ) -> Result<WorkspaceInstructions, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_one(
+                "INSERT INTO workspace_instructions (workspace_id, content, version, updated_by, updated_at)
+                 VALUES ($1, $2, 1, $3, now())
+                 ON CONFLICT (workspace_id) DO UPDATE
+                 SET content = EXCLUDED.content,
+                     version = workspace_instructions.version + 1,
+                     updated_by = EXCLUDED.updated_by,
+                     updated_at = now()
+                 RETURNING workspace_id, content, version, updated_by, updated_at",
+                &[&ws_id, &content, &actor],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        Ok(Self::row_to_workspace_instructions(&row))
+    }
+
+    async fn upsert_workspace_skill(
+        &self,
+        ws_id: &str,
+        name: String,
+        description: String,
+        files: BTreeMap<String, String>,
+        actor: &str,
+    ) -> Result<WorkspaceSkill, StoreError> {
+        let client = self.client().await?;
+        let files_val = serde_json::to_value(&files)
+            .map_err(|e| StoreError::Internal(anyhow!("encoding workspace skill files: {e}")))?;
+        let row = client
+            .query_one(
+                "INSERT INTO workspace_skills (workspace_id, name, description, files, version, updated_by, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, 1, $5, now(), now())
+                 ON CONFLICT (workspace_id, name) DO UPDATE
+                 SET description = EXCLUDED.description,
+                     files = EXCLUDED.files,
+                     version = workspace_skills.version + 1,
+                     updated_by = EXCLUDED.updated_by,
+                     updated_at = now()
+                 RETURNING workspace_id, name, description, files, version, updated_by, created_at, updated_at",
+                &[&ws_id, &name, &description, &files_val, &actor],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        Self::row_to_workspace_skill(&row)
+    }
+
+    async fn delete_workspace_skill(&self, ws_id: &str, name: &str) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        let affected = client
+            .execute(
+                "DELETE FROM workspace_skills WHERE workspace_id = $1 AND name = $2",
+                &[&ws_id, &name],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        Ok(affected > 0)
     }
 }
 

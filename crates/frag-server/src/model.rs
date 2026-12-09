@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use frag_privacy::CustomRule;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 /// Access control role for workspace tokens and authenticated sessions.
@@ -126,6 +128,81 @@ pub struct WorkspaceSummary {
     pub blocked_30d: u64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Shared workspace-level agent instructions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInstructions {
+    pub workspace_id: String,
+    pub content: String,
+    pub version: i64,
+    pub updated_by: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Shared workspace skill bundle (`SKILL.md` plus optional relative supporting files).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSkill {
+    pub workspace_id: String,
+    pub name: String,
+    pub description: String,
+    pub files: BTreeMap<String, String>,
+    pub version: i64,
+    pub updated_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Complete workspace assets bundle returned by `GET /v1/workspaces/{ws}/assets`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceAssetsBundle {
+    pub instructions: WorkspaceInstructions,
+    pub skills: Vec<WorkspaceSkill>,
+    pub etag: String,
+}
+
+/// Deterministic default `WorkspaceInstructions` returned when no row exists yet.
+pub fn default_workspace_instructions(ws_id: &str) -> WorkspaceInstructions {
+    WorkspaceInstructions {
+        workspace_id: ws_id.to_string(),
+        content: String::new(),
+        version: 0,
+        updated_by: String::new(),
+        updated_at: DateTime::<Utc>::UNIX_EPOCH,
+    }
+}
+
+/// Computes a deterministic quoted ETag (`"<sha256 hex>"`) over workspace instructions and skills.
+pub fn compute_assets_etag(
+    instructions: &WorkspaceInstructions,
+    skills: &[WorkspaceSkill],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ws:");
+    hasher.update(instructions.workspace_id.as_bytes());
+    hasher.update(b"\ninst:");
+    hasher.update(instructions.version.to_string().as_bytes());
+    hasher.update(b":");
+    hasher.update(instructions.updated_at.timestamp_millis().to_string().as_bytes());
+    hasher.update(b"\n");
+
+    let mut sorted: Vec<(&str, i64, i64)> = skills
+        .iter()
+        .map(|s| (s.name.as_str(), s.version, s.updated_at.timestamp_millis()))
+        .collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+
+    for (name, version, ts_ms) in sorted {
+        hasher.update(b"skill:");
+        hasher.update(name.as_bytes());
+        hasher.update(b":");
+        hasher.update(version.to_string().as_bytes());
+        hasher.update(b":");
+        hasher.update(ts_ms.to_string().as_bytes());
+        hasher.update(b"\n");
+    }
+
+    format!("\"{}\"", hex::encode(hasher.finalize()))
 }
 
 /// Internal workspace token record (stores SHA-256 hash only, never raw token).
@@ -549,4 +626,180 @@ pub fn normalize_string_list(items: Vec<String>, lowercase: bool) -> Vec<String>
         }
     }
     out
+}
+
+pub const MAX_INSTRUCTIONS_BYTES: usize = 256 * 1024;
+pub const MAX_SKILL_FILES: usize = 32;
+pub const MAX_SKILL_TOTAL_BYTES: usize = 512 * 1024;
+pub const MAX_SKILL_PATH_SEGMENTS: usize = 4;
+
+/// Validates a skill name strictly against `^[a-z0-9][a-z0-9_-]{0,63}$`.
+pub fn validate_skill_name(name: &str) -> Result<(), &'static str> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err("skill name must be 1..=64 characters");
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return Err("skill name must start with a lowercase ASCII letter or digit");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err("skill name may only contain lowercase ASCII letters, digits, '-' and '_'");
+    }
+    Ok(())
+}
+
+/// Validates a single relative POSIX path inside a workspace skill bundle.
+pub fn validate_skill_file_path(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("skill file path cannot be empty".to_string());
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err(format!("skill file path '{path}' must be relative"));
+    }
+    if path.ends_with('/') {
+        return Err(format!("skill file path '{path}' must not end with '/'"));
+    }
+    if path.contains('\\') {
+        return Err(format!("skill file path '{path}' must not contain backslashes"));
+    }
+    if path.contains('\0') || path.chars().any(char::is_control) {
+        return Err("skill file path must not contain null or control characters".to_string());
+    }
+
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.len() > MAX_SKILL_PATH_SEGMENTS {
+        return Err(format!(
+            "skill file path '{path}' exceeds maximum depth of {MAX_SKILL_PATH_SEGMENTS} segments"
+        ));
+    }
+    for seg in segments {
+        if seg.is_empty() {
+            return Err(format!("skill file path '{path}' contains an empty segment"));
+        }
+        if seg == "." || seg == ".." {
+            return Err(format!(
+                "skill file path '{path}' must not contain '.' or '..' components"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a skill file map (`SKILL.md` required, file count <= 32, total <= 512 KiB, safe paths).
+pub fn validate_skill_files(files: &BTreeMap<String, String>) -> Result<(), String> {
+    if files.len() > MAX_SKILL_FILES {
+        return Err(format!(
+            "skill bundle exceeds maximum of {MAX_SKILL_FILES} files"
+        ));
+    }
+    match files.get("SKILL.md") {
+        Some(content) if !content.trim().is_empty() => {}
+        _ => {
+            return Err("skill bundle must include a non-empty 'SKILL.md' file".to_string());
+        }
+    }
+
+    let mut total_bytes = 0usize;
+    let mut seen_lower: HashSet<String> = HashSet::with_capacity(files.len());
+    let mut dir_prefixes_lower: HashSet<String> = HashSet::new();
+
+    for (path, content) in files {
+        validate_skill_file_path(path)?;
+        let lower = path.to_ascii_lowercase();
+        if !seen_lower.insert(lower.clone()) {
+            return Err(format!(
+                "skill bundle contains duplicate paths differing only by case: '{path}'"
+            ));
+        }
+        total_bytes = total_bytes
+            .checked_add(content.len())
+            .ok_or_else(|| "skill bundle size overflow".to_string())?;
+        if total_bytes > MAX_SKILL_TOTAL_BYTES {
+            return Err("skill bundle exceeds maximum total size of 512 KiB".to_string());
+        }
+        let mut prefix = String::new();
+        let parts: Vec<&str> = lower.split('/').collect();
+        for seg in &parts[..parts.len().saturating_sub(1)] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            dir_prefixes_lower.insert(prefix.clone());
+        }
+    }
+
+    for lower in &seen_lower {
+        if dir_prefixes_lower.contains(lower) {
+            return Err(format!(
+                "skill bundle path '{lower}' conflicts with a directory prefix"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Extracts `description:` from leading YAML frontmatter (`--- ... ---`) of a `SKILL.md` file.
+pub fn extract_skill_frontmatter_description(skill_md: &str) -> Option<String> {
+    let text = skill_md.strip_prefix('\u{feff}').unwrap_or(skill_md);
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+
+    let mut frontmatter_lines = Vec::new();
+    let mut closed = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            closed = true;
+            break;
+        }
+        frontmatter_lines.push(line);
+    }
+    if !closed {
+        return None;
+    }
+
+    let mut idx = 0;
+    while idx < frontmatter_lines.len() {
+        let line = frontmatter_lines[idx];
+        if !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && let Some(rest) = line.strip_prefix("description:")
+        {
+            let val = rest.trim();
+            if val.is_empty() || matches!(val, ">" | "|" | ">-" | "|-" | ">+" | "|+") {
+                let mut parts = Vec::new();
+                idx += 1;
+                while idx < frontmatter_lines.len() {
+                    let next = frontmatter_lines[idx];
+                    if next.starts_with(' ') || next.starts_with('\t') {
+                        let t = next.trim();
+                        if !t.is_empty() {
+                            parts.push(t);
+                        }
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let joined = parts.join(" ");
+                return (!joined.is_empty()).then_some(joined);
+            }
+            let unquoted = if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+                || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+            {
+                val[1..val.len() - 1].trim()
+            } else {
+                val
+            };
+            return (!unquoted.is_empty()).then(|| unquoted.to_string());
+        }
+        idx += 1;
+    }
+    None
 }

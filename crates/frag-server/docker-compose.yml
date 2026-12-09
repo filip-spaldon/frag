@@ -1,17 +1,17 @@
 # All-in-one self-hosted frag-server stack:
-#   docker compose up -d                    # PostgreSQL 17 + pgvector + frag-server
+#   docker compose up -d                    # PostgreSQL 19 + pgvector + frag-server
 #   docker compose --profile embed up -d    # Also starts local Ollama for central embeddings
 
 services:
   postgres:
-    image: pgvector/pgvector:pg17
+    image: pgvector/pgvector:pg19
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${FRAG_PG_USER:-frag}
       POSTGRES_PASSWORD: ${FRAG_PG_PASSWORD:-frag_change_me}
       POSTGRES_DB: ${FRAG_PG_DB:-frag}
     volumes:
-      - frag_pgdata:/var/lib/postgresql/data
+      - frag_pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${FRAG_PG_USER:-frag} -d ${FRAG_PG_DB:-frag}"]
       interval: 5s

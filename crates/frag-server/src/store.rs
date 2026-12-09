@@ -3,9 +3,11 @@
 use crate::auth::constant_time_eq;
 use crate::embed::cosine_similarity;
 use crate::model::{
-    AdminUser, AuditEvent, LockGrant, NoteRecord, SearchHit, SessionTurn, SharedSessionRecord,
-    SharedSessionSummary, StoredNote, StoredSharedSession, SystemCounts, TokenRecord, TokenSummary,
-    TopicBrief, TopicSummary, WebSession, Workspace, WorkspaceSummary,
+    AdminUser, AuditEvent, LockGrant, NoteRecord, Role, SearchHit, SessionTurn,
+    SharedSessionRecord, SharedSessionSummary, StoredNote, StoredSharedSession, SystemCounts,
+    TokenRecord, TokenSummary, TopicBrief, TopicSummary, WebSession, Workspace,
+    WorkspaceAssetsBundle, WorkspaceInstructions, WorkspaceSkill, WorkspaceSummary,
+    compute_assets_etag, default_workspace_instructions,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -123,8 +125,9 @@ pub struct SearchQuery {
 
 #[derive(Clone, Debug)]
 pub struct SessionUpdateInput {
-    pub lock_token: String,
-    pub expected_version: i64,
+    pub lock_token: Option<String>,
+    pub expected_version: Option<i64>,
+    pub caller_role: Role,
     pub title: Option<String>,
     pub summary: Option<String>,
     pub topics: Option<Vec<String>>,
@@ -288,6 +291,23 @@ pub trait HubStore: Send + Sync {
         actor: &str,
         update: SessionUpdateInput,
     ) -> Result<SharedSessionRecord, StoreError>;
+
+    async fn get_workspace_assets(&self, ws_id: &str) -> Result<WorkspaceAssetsBundle, StoreError>;
+    async fn upsert_workspace_instructions(
+        &self,
+        ws_id: &str,
+        content: String,
+        actor: &str,
+    ) -> Result<WorkspaceInstructions, StoreError>;
+    async fn upsert_workspace_skill(
+        &self,
+        ws_id: &str,
+        name: String,
+        description: String,
+        files: BTreeMap<String, String>,
+        actor: &str,
+    ) -> Result<WorkspaceSkill, StoreError>;
+    async fn delete_workspace_skill(&self, ws_id: &str, name: &str) -> Result<bool, StoreError>;
 }
 
 /// Shared helper: builds a grouped `TopicBrief` from active notes for a topic slug.
@@ -489,6 +509,8 @@ struct MemoryState {
     admins: HashMap<String, AdminUser>,
     web_sessions: HashMap<String, WebSession>,
     workspaces: BTreeMap<String, Workspace>,
+    workspace_instructions: HashMap<String, WorkspaceInstructions>,
+    workspace_skills: HashMap<(String, String), WorkspaceSkill>,
     tokens: HashMap<String, TokenRecord>,
     notes: HashMap<String, StoredNote>,
     sessions: HashMap<String, StoredSharedSession>,
@@ -1468,38 +1490,67 @@ impl HubStore for InMemoryStore {
             .filter(|s| s.workspace_id == ws_id)
             .ok_or_else(|| StoreError::NotFound(format!("session '{session_id}' not found")))?;
 
-        if sess.access_mode != "rw" {
-            return Err(StoreError::Forbidden("session is read-only".into()));
-        }
-
         let now = update.now;
-        let active_holder = match (&sess.locked_by, sess.lock_expires_at) {
-            (Some(holder), Some(exp)) if exp > now => Some((holder.as_str(), exp)),
-            _ => None,
-        };
+        if sess.access_mode == "ro" {
+            let allowed = update.caller_role.is_admin()
+                || (update.caller_role == Role::Rw && sess.shared_by == actor);
+            if !allowed {
+                return Err(StoreError::Forbidden(
+                    "only the session owner or an admin can update a read-only session".into(),
+                ));
+            }
+            if let Some(expected) = update.expected_version
+                && sess.version != expected
+            {
+                return Err(StoreError::VersionConflict {
+                    current_version: sess.version,
+                });
+            }
+        } else if sess.access_mode == "rw" {
+            if !update.caller_role.can_write() {
+                return Err(StoreError::Forbidden(
+                    "write role (rw or admin) required".into(),
+                ));
+            }
+            let active_holder = match (&sess.locked_by, sess.lock_expires_at) {
+                (Some(holder), Some(exp)) if exp > now => Some((holder.as_str(), exp)),
+                _ => None,
+            };
 
-        let Some((holder, exp)) = active_holder else {
-            return Err(StoreError::Forbidden(
-                "active session lock required before editing".into(),
-            ));
-        };
+            let Some((holder, exp)) = active_holder else {
+                return Err(StoreError::Forbidden(
+                    "active session lock required before editing".into(),
+                ));
+            };
 
-        if holder != actor {
-            return Err(StoreError::SessionLocked {
-                locked_by: holder.to_string(),
-                lock_expires_at: exp,
-            });
-        }
+            if holder != actor {
+                return Err(StoreError::SessionLocked {
+                    locked_by: holder.to_string(),
+                    lock_expires_at: exp,
+                });
+            }
 
-        let current_token = sess.lock_token.as_deref().unwrap_or("");
-        if !constant_time_eq(&update.lock_token, current_token) {
-            return Err(StoreError::Forbidden("invalid lock_token".into()));
-        }
+            let token_matches = matches!(
+                (update.lock_token.as_deref(), sess.lock_token.as_deref()),
+                (Some(provided), Some(stored))
+                    if !stored.is_empty() && constant_time_eq(provided, stored)
+            );
+            if !token_matches {
+                return Err(StoreError::Forbidden("invalid lock_token".into()));
+            }
 
-        if sess.version != update.expected_version {
-            return Err(StoreError::VersionConflict {
-                current_version: sess.version,
-            });
+            let Some(expected) = update.expected_version else {
+                return Err(StoreError::VersionConflict {
+                    current_version: sess.version,
+                });
+            };
+            if sess.version != expected {
+                return Err(StoreError::VersionConflict {
+                    current_version: sess.version,
+                });
+            }
+        } else {
+            return Err(StoreError::Forbidden("session is read-only".into()));
         }
 
         if let Some(title) = update.title {
@@ -1521,5 +1572,105 @@ impl HubStore for InMemoryStore {
         sess.updated_at = now;
 
         Ok(sess.to_record(now))
+    }
+
+    async fn get_workspace_assets(&self, ws_id: &str) -> Result<WorkspaceAssetsBundle, StoreError> {
+        let state = self.inner.read().await;
+        if !state.workspaces.contains_key(ws_id) {
+            return Err(StoreError::NotFound(format!("workspace '{ws_id}' not found")));
+        }
+        let instructions = state
+            .workspace_instructions
+            .get(ws_id)
+            .cloned()
+            .unwrap_or_else(|| default_workspace_instructions(ws_id));
+        let mut skills: Vec<WorkspaceSkill> = state
+            .workspace_skills
+            .values()
+            .filter(|s| s.workspace_id == ws_id)
+            .cloned()
+            .collect();
+        skills.sort_by(|a, b| a.name.cmp(&b.name));
+        let etag = compute_assets_etag(&instructions, &skills);
+        Ok(WorkspaceAssetsBundle {
+            instructions,
+            skills,
+            etag,
+        })
+    }
+
+    async fn upsert_workspace_instructions(
+        &self,
+        ws_id: &str,
+        content: String,
+        actor: &str,
+    ) -> Result<WorkspaceInstructions, StoreError> {
+        let mut state = self.inner.write().await;
+        if !state.workspaces.contains_key(ws_id) {
+            return Err(StoreError::NotFound(format!("workspace '{ws_id}' not found")));
+        }
+        let now = Utc::now();
+        let entry = state
+            .workspace_instructions
+            .entry(ws_id.to_string())
+            .and_modify(|inst| {
+                inst.content = content.clone();
+                inst.version += 1;
+                inst.updated_by = actor.to_string();
+                inst.updated_at = now;
+            })
+            .or_insert_with(|| WorkspaceInstructions {
+                workspace_id: ws_id.to_string(),
+                content,
+                version: 1,
+                updated_by: actor.to_string(),
+                updated_at: now,
+            });
+        Ok(entry.clone())
+    }
+
+    async fn upsert_workspace_skill(
+        &self,
+        ws_id: &str,
+        name: String,
+        description: String,
+        files: BTreeMap<String, String>,
+        actor: &str,
+    ) -> Result<WorkspaceSkill, StoreError> {
+        let mut state = self.inner.write().await;
+        if !state.workspaces.contains_key(ws_id) {
+            return Err(StoreError::NotFound(format!("workspace '{ws_id}' not found")));
+        }
+        let now = Utc::now();
+        let key = (ws_id.to_string(), name.clone());
+        let entry = state
+            .workspace_skills
+            .entry(key)
+            .and_modify(|skill| {
+                skill.description = description.clone();
+                skill.files = files.clone();
+                skill.version += 1;
+                skill.updated_by = actor.to_string();
+                skill.updated_at = now;
+            })
+            .or_insert_with(|| WorkspaceSkill {
+                workspace_id: ws_id.to_string(),
+                name,
+                description,
+                files,
+                version: 1,
+                updated_by: actor.to_string(),
+                created_at: now,
+                updated_at: now,
+            });
+        Ok(entry.clone())
+    }
+
+    async fn delete_workspace_skill(&self, ws_id: &str, name: &str) -> Result<bool, StoreError> {
+        let mut state = self.inner.write().await;
+        Ok(state
+            .workspace_skills
+            .remove(&(ws_id.to_string(), name.to_string()))
+            .is_some())
     }
 }

@@ -9,10 +9,12 @@ use crate::auth::{
 };
 use crate::embed::Embedder;
 use crate::model::{
-    AdminUser, AuthContext, NoteRecord, Role, SessionTurn, StoredSharedSession, TokenRecord,
-    WebSession, Workspace, deserialize_extra_patterns, deserialize_opt_extra_patterns,
-    normalize_string_list, normalize_workspace_id, validate_auto_publish, validate_extra_patterns,
-    validate_secret_policy,
+    AdminUser, AuthContext, MAX_INSTRUCTIONS_BYTES, NoteRecord, Role, SessionTurn,
+    StoredSharedSession, TokenRecord, WebSession, Workspace, WorkspaceInstructions, WorkspaceSkill,
+    deserialize_extra_patterns, deserialize_opt_extra_patterns,
+    extract_skill_frontmatter_description, normalize_string_list, normalize_workspace_id,
+    validate_auto_publish, validate_extra_patterns, validate_secret_policy, validate_skill_files,
+    validate_skill_name,
 };
 use crate::store::{
     HubStore, NewNoteInput, NoteFilter, NoteUpdateInput, SearchQuery, SessionUpdateInput,
@@ -21,18 +23,19 @@ use crate::store::{
 use axum::extract::connect_info::MockConnectInfo;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::header::{
-    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, RETRY_AFTER, SET_COOKIE,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HOST, IF_NONE_MATCH, RETRY_AFTER, SET_COOKIE,
     X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use frag_privacy::{CustomRule, Finding, Firewall, ScanOptions, ScanPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -258,6 +261,19 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/workspaces/{ws}/sessions/{id}/unlock",
             post(unlock_session_handler),
+        )
+        // Workspace assets (instructions + skills)
+        .route(
+            "/v1/workspaces/{ws}/assets",
+            get(get_workspace_assets_handler),
+        )
+        .route(
+            "/v1/workspaces/{ws}/instructions",
+            put(put_workspace_instructions_handler),
+        )
+        .route(
+            "/v1/workspaces/{ws}/skills/{name}",
+            put(put_workspace_skill_handler).delete(delete_workspace_skill_handler),
         )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
@@ -2192,8 +2208,10 @@ async fn unlock_session_handler(
 
 #[derive(Deserialize)]
 struct UpdateSessionRequest {
-    lock_token: String,
-    expected_version: i64,
+    #[serde(default)]
+    lock_token: Option<String>,
+    #[serde(default)]
+    expected_version: Option<i64>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -2224,24 +2242,41 @@ async fn update_session_handler(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("session '{id}' not found")))?;
 
-    // Check access_mode and lock ownership before running firewall scans so unauthorized
-    // actors receive 403/423 cleanly without generating spurious firewall audit noise.
-    if existing.access_mode != "rw" {
-        return Err(ApiError::forbidden("session is read-only"));
-    }
-    match (&existing.locked_by, existing.lock_expires_at) {
-        (Some(holder), Some(exp)) if holder != &auth.actor => {
-            return Err(ApiError::from(StoreError::SessionLocked {
-                locked_by: holder.clone(),
-                lock_expires_at: exp,
-            }));
-        }
-        (None, _) => {
+    // Check access_mode and lock/owner authorization before running firewall scans so
+    // unauthorized actors receive 403/423 cleanly without generating spurious firewall audit noise.
+    if existing.access_mode == "ro" {
+        let allowed =
+            auth.role.is_admin() || (auth.role == Role::Rw && existing.shared_by == auth.actor);
+        if !allowed {
             return Err(ApiError::forbidden(
-                "active session lock required before editing",
+                "only the session owner or an admin can update a read-only session",
             ));
         }
-        _ => {}
+    } else if existing.access_mode == "rw" {
+        match (&existing.locked_by, existing.lock_expires_at) {
+            (Some(holder), Some(exp)) if holder != &auth.actor => {
+                return Err(ApiError::from(StoreError::SessionLocked {
+                    locked_by: holder.clone(),
+                    lock_expires_at: exp,
+                }));
+            }
+            (None, _) => {
+                return Err(ApiError::forbidden(
+                    "active session lock required before editing",
+                ));
+            }
+            _ => {}
+        }
+        if req.lock_token.as_deref().is_none_or(str::is_empty) {
+            return Err(ApiError::forbidden("invalid lock_token"));
+        }
+        if req.expected_version.is_none() {
+            return Err(ApiError::bad_request(
+                "expected_version is required for rw session updates",
+            ));
+        }
+    } else {
+        return Err(ApiError::forbidden("session is read-only"));
     }
 
     let policy = effective_scan_policy(&workspace, req.redact);
@@ -2269,6 +2304,7 @@ async fn update_session_handler(
             SessionUpdateInput {
                 lock_token: req.lock_token,
                 expected_version: req.expected_version,
+                caller_role: auth.role,
                 title: req.title.map(|_| scanned.title),
                 summary: req.summary.map(|_| scanned.summary),
                 topics: req.topics.map(|_| scanned.topics),
@@ -2294,6 +2330,267 @@ async fn update_session_handler(
         .await;
 
     Ok(Json(json!(updated)))
+}
+
+/* ==================== WORKSPACE ASSETS (INSTRUCTIONS + SKILLS) ==================== */
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let target = etag.strip_prefix("W/").unwrap_or(etag);
+    for val in headers.get_all(IF_NONE_MATCH) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for item in raw.split(',') {
+            let candidate = item.trim();
+            if candidate == "*" {
+                return true;
+            }
+            let normalized = candidate.strip_prefix("W/").unwrap_or(candidate);
+            if normalized == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn get_workspace_assets_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ws): Path<String>,
+) -> Result<Response, ApiError> {
+    let auth = require_auth(&state, &headers).await?;
+    require_ws_read(&auth, &ws)?;
+    let _ = load_workspace(&state, &ws).await?;
+
+    let bundle = state.store.get_workspace_assets(&ws).await?;
+    let etag = bundle.etag.clone();
+    if if_none_match_matches(&headers, &etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        if let Ok(hv) = HeaderValue::from_str(&etag) {
+            resp.headers_mut().insert(ETAG, hv);
+        }
+        return Ok(resp);
+    }
+
+    let mut resp = (StatusCode::OK, Json(bundle)).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(ETAG, hv);
+    }
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct PutInstructionsRequest {
+    content: String,
+}
+
+async fn put_workspace_instructions_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ws): Path<String>,
+    Json(req): Json<PutInstructionsRequest>,
+) -> Result<Json<WorkspaceInstructions>, ApiError> {
+    let auth = require_auth(&state, &headers).await?;
+    require_ws_admin(&auth, &ws)?;
+    let workspace = load_workspace(&state, &ws).await?;
+
+    if req.content.len() > MAX_INSTRUCTIONS_BYTES {
+        return Err(ApiError::bad_request(
+            "instructions content exceeds 256 KiB limit",
+        ));
+    }
+
+    let fw = workspace_firewall(&workspace);
+    let policy = effective_scan_policy(&workspace, false);
+    let rep = fw.scan(&req.content, policy);
+    if !rep.allowed {
+        let audit_refs: Vec<AuditFindingRef> = rep
+            .findings
+            .iter()
+            .map(|f| AuditFindingRef {
+                field: "content".to_string(),
+                turn: None,
+                rule: f.rule.clone(),
+                line: f.line,
+            })
+            .collect();
+        let _ = state
+            .store
+            .record_audit(
+                Some(&ws),
+                &auth.actor,
+                "secret_rejected",
+                Some(&ws),
+                json!({
+                    "target": "instructions",
+                    "findings": audit_refs
+                }),
+            )
+            .await;
+        return Err(ApiError::secret_detected(rep.findings));
+    }
+
+    let saved = state
+        .store
+        .upsert_workspace_instructions(&ws, rep.sanitized, &auth.actor)
+        .await?;
+
+    let _ = state
+        .store
+        .record_audit(
+            Some(&ws),
+            &auth.actor,
+            "instructions.update",
+            Some(&ws),
+            json!({
+                "version": saved.version,
+                "bytes": saved.content.len()
+            }),
+        )
+        .await;
+
+    Ok(Json(saved))
+}
+
+#[derive(Deserialize)]
+struct PutSkillRequest {
+    #[serde(default)]
+    description: Option<String>,
+    files: BTreeMap<String, String>,
+}
+
+async fn put_workspace_skill_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((ws, name)): Path<(String, String)>,
+    Json(req): Json<PutSkillRequest>,
+) -> Result<Json<WorkspaceSkill>, ApiError> {
+    let auth = require_auth(&state, &headers).await?;
+    require_ws_admin(&auth, &ws)?;
+    let workspace = load_workspace(&state, &ws).await?;
+
+    validate_skill_name(&name).map_err(ApiError::bad_request)?;
+    validate_skill_files(&req.files).map_err(ApiError::bad_request)?;
+
+    let raw_description = req
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            req.files
+                .get("SKILL.md")
+                .and_then(|md| extract_skill_frontmatter_description(md))
+        })
+        .unwrap_or_default();
+
+    let fw = workspace_firewall(&workspace);
+    let policy = effective_scan_policy(&workspace, false);
+    let mut all_findings: Vec<Finding> = Vec::new();
+    let mut audit_refs: Vec<AuditFindingRef> = Vec::new();
+    let mut blocked = false;
+
+    let mut scan_one = |field: &str, text: &str| -> String {
+        let rep = fw.scan(text, policy);
+        if !rep.allowed {
+            blocked = true;
+            for f in &rep.findings {
+                audit_refs.push(AuditFindingRef {
+                    field: field.to_string(),
+                    turn: None,
+                    rule: f.rule.clone(),
+                    line: f.line,
+                });
+            }
+            all_findings.extend(rep.findings);
+        }
+        rep.sanitized
+    };
+
+    let sanitized_description = scan_one("description", &raw_description);
+    let mut sanitized_files = BTreeMap::new();
+    for (path, content) in &req.files {
+        let field = format!("files.{path}");
+        let sanitized = scan_one(&field, content);
+        sanitized_files.insert(path.clone(), sanitized);
+    }
+
+    if blocked {
+        // Strictly log rule + line + field only — never secret text or masked fragments.
+        let _ = state
+            .store
+            .record_audit(
+                Some(&ws),
+                &auth.actor,
+                "secret_rejected",
+                Some(&name),
+                json!({
+                    "target": "skill",
+                    "findings": audit_refs
+                }),
+            )
+            .await;
+        return Err(ApiError::secret_detected(all_findings));
+    }
+
+    let saved = state
+        .store
+        .upsert_workspace_skill(
+            &ws,
+            name.clone(),
+            sanitized_description,
+            sanitized_files,
+            &auth.actor,
+        )
+        .await?;
+
+    let _ = state
+        .store
+        .record_audit(
+            Some(&ws),
+            &auth.actor,
+            "skill.upsert",
+            Some(&saved.name),
+            json!({
+                "version": saved.version,
+                "file_count": saved.files.len()
+            }),
+        )
+        .await;
+
+    Ok(Json(saved))
+}
+
+async fn delete_workspace_skill_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((ws, name)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let auth = require_auth(&state, &headers).await?;
+    require_ws_admin(&auth, &ws)?;
+    let _ = load_workspace(&state, &ws).await?;
+
+    validate_skill_name(&name).map_err(ApiError::bad_request)?;
+
+    let deleted = state.store.delete_workspace_skill(&ws, &name).await?;
+    if !deleted {
+        return Err(ApiError::not_found(format!("skill '{name}' not found")));
+    }
+
+    let _ = state
+        .store
+        .record_audit(
+            Some(&ws),
+            &auth.actor,
+            "skill.delete",
+            Some(&name),
+            json!({}),
+        )
+        .await;
+
+    Ok(Json(json!({ "ok": true, "deleted": name })))
 }
 
 /* ==================== HTTP INTEGRATION TESTS ==================== */
@@ -3946,5 +4243,819 @@ mod tests {
             .map(|n| n["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids2, vec!["n3"]);
+    }
+
+    #[tokio::test]
+    async fn assets_admin_crud_etag_and_rbac() {
+        let app = test_app(false);
+        let admin_cookie = setup_admin_and_ws(&app, "eng").await;
+
+        // Create second workspace to verify isolation as well
+        let (st, _, _) = send(
+            &app,
+            Method::POST,
+            "/admin/api/workspaces",
+            None,
+            Some(&admin_cookie),
+            Some(json!({ "id": "other", "name": "Other Team" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (ro_tok, _) = create_token(&app, &admin_cookie, "eng", "reader", "ro").await;
+        let (rw_tok, _) = create_token(&app, &admin_cookie, "eng", "writer", "rw").await;
+        let (ws_admin_tok, _) = create_token(&app, &admin_cookie, "eng", "lead", "admin").await;
+        let (other_admin_tok, _) =
+            create_token(&app, &admin_cookie, "other", "other-lead", "admin").await;
+        let ro_auth = format!("Bearer {ro_tok}");
+        let rw_auth = format!("Bearer {rw_tok}");
+        let ws_admin_auth = format!("Bearer {ws_admin_tok}");
+        let other_admin_auth = format!("Bearer {other_admin_tok}");
+
+        // Initial GET returns deterministic default empty instructions + ETag
+        let (st, hdrs, empty_bundle) = send(
+            &app,
+            Method::GET,
+            "/v1/workspaces/eng/assets",
+            Some(&ro_auth),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "empty bundle: {empty_bundle}");
+        let initial_etag = hdrs
+            .get("etag")
+            .expect("ETag header present")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(empty_bundle["etag"], initial_etag);
+        assert_eq!(empty_bundle["instructions"]["workspace_id"], "eng");
+        assert_eq!(empty_bundle["instructions"]["content"], "");
+        assert_eq!(empty_bundle["instructions"]["version"], 0);
+        assert_eq!(empty_bundle["instructions"]["updated_by"], "");
+        assert_eq!(empty_bundle["skills"].as_array().unwrap().len(), 0);
+
+        // Second GET with initial ETag returns 304 Not Modified
+        let (st, hdrs304, _) = send_custom(
+            &app,
+            Method::GET,
+            "/v1/workspaces/eng/assets",
+            &[("authorization", &ro_auth), ("if-none-match", &initial_etag)],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            hdrs304.get("etag").unwrap().to_str().unwrap(),
+            initial_etag
+        );
+
+        // Workspace admin puts instructions + skill (with YAML frontmatter description fallback)
+        let (st, _, inst) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/eng/instructions",
+            Some(&ws_admin_auth),
+            None,
+            Some(json!({ "content": "Always run offline tests before merging." })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "inst: {inst}");
+        assert_eq!(inst["workspace_id"], "eng");
+        assert_eq!(inst["content"], "Always run offline tests before merging.");
+        assert_eq!(inst["version"], 1);
+        assert_eq!(inst["updated_by"], "lead");
+
+        // Second instructions upsert increments version to 2
+        let (st, _, inst2) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/eng/instructions",
+            None,
+            Some(&admin_cookie),
+            Some(json!({ "content": "Always run offline tests before merging." })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(inst2["version"], 2);
+        assert_eq!(inst2["updated_by"], "root");
+
+        let skill_md = "---\nname: deploy-guide\ndescription: \"Safe production deployment checklist\"\n---\n# Deploy Guide\nRun staging first.\n";
+        let (st, _, skill) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/eng/skills/deploy-guide",
+            Some(&ws_admin_auth),
+            None,
+            Some(json!({
+                "files": {
+                    "SKILL.md": skill_md,
+                    "refs/checks.md": "- verify health\n",
+                    "a/b/c/d.md": "4 segments allowed"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "skill: {skill}");
+        assert_eq!(skill["workspace_id"], "eng");
+        assert_eq!(skill["name"], "deploy-guide");
+        assert_eq!(skill["description"], "Safe production deployment checklist");
+        assert_eq!(skill["version"], 1);
+        assert_eq!(skill["updated_by"], "lead");
+        assert_eq!(skill["files"]["refs/checks.md"], "- verify health\n");
+
+        // Updating existing skill increments version and preserves created_at
+        let (st, _, skill_v2) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/eng/skills/deploy-guide",
+            Some(&ws_admin_auth),
+            None,
+            Some(json!({
+                "description": "Updated deployment checklist",
+                "files": {
+                    "SKILL.md": skill_md,
+                    "refs/checks.md": "- verify health\n- verify metrics\n"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "skill_v2: {skill_v2}");
+        assert_eq!(skill_v2["version"], 2);
+        assert_eq!(skill_v2["description"], "Updated deployment checklist");
+        assert_eq!(skill_v2["created_at"], skill["created_at"]);
+
+        // Add a second skill sorting before deploy-guide to verify name ASC sorting
+        let (st, _, alpha_skill) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/eng/skills/alpha-ops",
+            None,
+            Some(&admin_cookie),
+            Some(json!({
+                "description": "Alpha operations runbook",
+                "files": { "SKILL.md": "# Alpha\nRun check." }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "alpha_skill: {alpha_skill}");
+        assert_eq!(alpha_skill["version"], 1);
+        assert_eq!(alpha_skill["updated_by"], "root");
+
+        // Both ro and rw GET /v1/workspaces/eng/assets return 200 + ETag + instructions + sorted skills
+        let mut latest_etag = String::new();
+        for auth in [&ro_auth, &rw_auth] {
+            let (st, hdrs, bundle) = send(
+                &app,
+                Method::GET,
+                "/v1/workspaces/eng/assets",
+                Some(auth),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let etag = hdrs
+                .get("etag")
+                .expect("ETag header")
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert!(etag.starts_with('"') && etag.ends_with('"'));
+            assert_eq!(bundle["etag"], etag);
+            assert_ne!(etag, initial_etag);
+            assert_eq!(
+                bundle["instructions"]["content"],
+                "Always run offline tests before merging."
+            );
+            assert_eq!(bundle["instructions"]["version"], 2);
+            let skills = bundle["skills"].as_array().unwrap();
+            assert_eq!(skills.len(), 2);
+            assert_eq!(skills[0]["name"], "alpha-ops");
+            assert_eq!(skills[1]["name"], "deploy-guide");
+            latest_etag = etag;
+        }
+
+        // Second GET with If-None-Match (exact and weak W/) returns 304 with ETag
+        let (st, hdrs, _) = send_custom(
+            &app,
+            Method::GET,
+            "/v1/workspaces/eng/assets",
+            &[("authorization", &rw_auth), ("if-none-match", &latest_etag)],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_MODIFIED);
+        assert_eq!(hdrs.get("etag").unwrap().to_str().unwrap(), latest_etag);
+
+        let weak_etag = format!("W/{latest_etag}");
+        let (st, hdrs, _) = send_custom(
+            &app,
+            Method::GET,
+            "/v1/workspaces/eng/assets",
+            &[("authorization", &ro_auth), ("if-none-match", &weak_etag)],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_MODIFIED);
+        assert_eq!(hdrs.get("etag").unwrap().to_str().unwrap(), latest_etag);
+
+        // ro, rw, and other-workspace admin receive 403 on write/delete endpoints
+        for auth in [&ro_auth, &rw_auth, &other_admin_auth] {
+            let (st, _, _) = send(
+                &app,
+                Method::PUT,
+                "/v1/workspaces/eng/instructions",
+                Some(auth),
+                None,
+                Some(json!({ "content": "unauthorized" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+
+            let (st, _, _) = send(
+                &app,
+                Method::PUT,
+                "/v1/workspaces/eng/skills/deploy-guide",
+                Some(auth),
+                None,
+                Some(json!({ "files": { "SKILL.md": "# hijacked" } })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+
+            let (st, _, _) = send(
+                &app,
+                Method::DELETE,
+                "/v1/workspaces/eng/skills/deploy-guide",
+                Some(auth),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+        }
+
+        // Cross-workspace admin also gets 403 on GET /assets
+        let (st, _, _) = send(
+            &app,
+            Method::GET,
+            "/v1/workspaces/eng/assets",
+            Some(&other_admin_auth),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Admin deletes skill -> 200, ETag changes, GET no longer lists skill
+        let (st, _, del) = send(
+            &app,
+            Method::DELETE,
+            "/v1/workspaces/eng/skills/deploy-guide",
+            Some(&ws_admin_auth),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "delete body: {del}");
+        assert_eq!(del["ok"], true);
+        assert_eq!(del["deleted"], "deploy-guide");
+
+        // Deleting missing skill -> 404
+        let (st, _, _) = send(
+            &app,
+            Method::DELETE,
+            "/v1/workspaces/eng/skills/deploy-guide",
+            Some(&ws_admin_auth),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Old ETag now misses (200), new ETag differs, deploy-guide is gone
+        let (st, hdrs, after_del) = send_custom(
+            &app,
+            Method::GET,
+            "/v1/workspaces/eng/assets",
+            &[("authorization", &ro_auth), ("if-none-match", &latest_etag)],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let new_etag = hdrs.get("etag").unwrap().to_str().unwrap();
+        assert_ne!(new_etag, latest_etag);
+        assert_eq!(after_del["etag"], new_etag);
+        let remaining = after_del["skills"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["name"], "alpha-ops");
+
+        // Audit trail records instructions.update, skill.upsert, skill.delete
+        let (st, _, audit) = send(
+            &app,
+            Method::GET,
+            "/admin/api/workspaces/eng/audit",
+            None,
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let actions: Vec<&str> = audit["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["action"].as_str().unwrap())
+            .collect();
+        assert!(actions.contains(&"instructions.update"));
+        assert!(actions.contains(&"skill.upsert"));
+        assert!(actions.contains(&"skill.delete"));
+    }
+
+    #[tokio::test]
+    async fn assets_gate2_firewall_and_path_validation() {
+        let app = test_app(false);
+        let admin_cookie = setup_admin_and_ws(&app, "strict-ws").await;
+
+        // Add custom firewall pattern on strict-ws
+        let (st, _, _) = send(
+            &app,
+            Method::PATCH,
+            "/admin/api/workspaces/strict-ws",
+            None,
+            Some(&admin_cookie),
+            Some(json!({
+                "extra_patterns": [{ "name": "corp_secret", "pattern": "CORPKEY-[0-9]{8}" }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Create redact-policy workspace
+        let (st, _, _) = send(
+            &app,
+            Method::POST,
+            "/admin/api/workspaces",
+            None,
+            Some(&admin_cookie),
+            Some(json!({
+                "id": "redact-ws",
+                "name": "Redact Workspace",
+                "secret_policy": "redact",
+                "extra_patterns": [{ "name": "corp_secret", "pattern": "CORPKEY-[0-9]{8}" }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let aws_key = "AKIAIOSFODNN7EXAMPLE";
+        let gh_pat = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+        let custom_tok = "CORPKEY-87654321";
+
+        // Secret in instructions -> 422 under strict, redacted under redact
+        let (st, _, resp) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/strict-ws/instructions",
+            None,
+            Some(&admin_cookie),
+            Some(json!({ "content": format!("Use AWS key {aws_key} and {custom_tok}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "resp: {resp}");
+        assert_eq!(resp["error"], "secret_detected");
+        assert!(!resp["findings"].as_array().unwrap().is_empty());
+        assert!(!resp.to_string().contains(aws_key));
+        assert!(!resp.to_string().contains(custom_tok));
+
+        let (st, _, inst_redacted) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/redact-ws/instructions",
+            None,
+            Some(&admin_cookie),
+            Some(json!({ "content": format!("Use AWS key {aws_key} and {custom_tok}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "inst_redacted: {inst_redacted}");
+        let saved_inst = inst_redacted["content"].as_str().unwrap();
+        assert!(!saved_inst.contains(aws_key));
+        assert!(!saved_inst.contains(custom_tok));
+        assert!(saved_inst.contains("[REDACTED:aws_access_key]"));
+        assert!(saved_inst.contains("[REDACTED:corp_secret]"));
+
+        // Secret in skill file or description -> 422 under strict, redacted under redact
+        let (st, _, resp) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/strict-ws/skills/ci-helper",
+            None,
+            Some(&admin_cookie),
+            Some(json!({
+                "description": "CI helper",
+                "files": {
+                    "SKILL.md": "# CI Helper\nRun workflow.",
+                    "refs/token.md": format!("export GH_TOKEN={gh_pat}\n")
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "resp: {resp}");
+        assert_eq!(resp["error"], "secret_detected");
+        assert!(!resp["findings"].as_array().unwrap().is_empty());
+        assert!(!resp.to_string().contains(gh_pat));
+
+        // Verify audit log never leaks any raw secret
+        let (st, _, audit) = send(
+            &app,
+            Method::GET,
+            "/admin/api/workspaces/strict-ws/audit?action=secret_rejected",
+            None,
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let audit_str = audit.to_string();
+        assert!(!audit_str.contains(aws_key));
+        assert!(!audit_str.contains(gh_pat));
+        assert!(!audit_str.contains(custom_tok));
+
+        let (st, _, skill_redacted) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/redact-ws/skills/ci-helper",
+            None,
+            Some(&admin_cookie),
+            Some(json!({
+                "description": format!("Uses {aws_key}"),
+                "files": {
+                    "SKILL.md": "# CI Helper\nRun workflow.",
+                    "refs/token.md": format!("export GH_TOKEN={gh_pat}\n")
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "skill_redacted: {skill_redacted}");
+        let desc = skill_redacted["description"].as_str().unwrap();
+        let file_txt = skill_redacted["files"]["refs/token.md"].as_str().unwrap();
+        assert!(!desc.contains(aws_key));
+        assert!(desc.contains("[REDACTED:aws_access_key]"));
+        assert!(!file_txt.contains(gh_pat));
+        assert!(file_txt.contains("[REDACTED:github_token]"));
+
+        // Bad skill names -> 400
+        for bad_name in ["Bad%20Name", "..%2Ffoo", "BadName", "-starts-dash"] {
+            let (st, _, _) = send(
+                &app,
+                Method::PUT,
+                &format!("/v1/workspaces/strict-ws/skills/{bad_name}"),
+                None,
+                Some(&admin_cookie),
+                Some(json!({ "files": { "SKILL.md": "# OK" } })),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "expected 400 for skill name {bad_name}"
+            );
+            let (st, _, _) = send(
+                &app,
+                Method::DELETE,
+                &format!("/v1/workspaces/strict-ws/skills/{bad_name}"),
+                None,
+                Some(&admin_cookie),
+                None,
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "expected 400 for DELETE skill name {bad_name}"
+            );
+        }
+
+        // Missing or empty SKILL.md -> 400
+        let (st, _, _) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/strict-ws/skills/no-main",
+            None,
+            Some(&admin_cookie),
+            Some(json!({ "files": { "README.md": "# wrong" } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, _) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/strict-ws/skills/empty-main",
+            None,
+            Some(&admin_cookie),
+            Some(json!({ "files": { "SKILL.md": "   \n" } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Path traversal, bad slashes, empty segments, null/control chars, depth > 4 -> 400
+        for bad_path in [
+            "../evil.md",
+            "/etc/passwd",
+            "a/../b.md",
+            "a\\b.md",
+            "a//b.md",
+            "a/./b.md",
+            "refs/",
+            "bad\0file.md",
+            "a/b/c/d/e.md",
+        ] {
+            let (st, _, _) = send(
+                &app,
+                Method::PUT,
+                "/v1/workspaces/strict-ws/skills/bad-paths",
+                None,
+                Some(&admin_cookie),
+                Some(json!({
+                    "files": {
+                        "SKILL.md": "# OK",
+                        bad_path: "nope"
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "expected 400 for bad path {bad_path:?}"
+            );
+        }
+
+        // Case-insensitive duplicate path -> 400
+        let (st, _, _) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/strict-ws/skills/dup-case",
+            None,
+            Some(&admin_cookie),
+            Some(json!({
+                "files": {
+                    "SKILL.md": "# OK",
+                    "skill.md": "# duplicate"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // File colliding with directory prefix -> 400
+        let (st, _, _) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/strict-ws/skills/dir-conflict",
+            None,
+            Some(&admin_cookie),
+            Some(json!({
+                "files": {
+                    "SKILL.md": "# OK",
+                    "refs": "file",
+                    "refs/a.md": "nested"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Exactly 32 files succeeds
+        let mut exactly_32 = serde_json::Map::new();
+        exactly_32.insert("SKILL.md".to_string(), json!("# Main"));
+        for i in 0..31 {
+            exactly_32.insert(format!("f{i}.md"), json!("ok"));
+        }
+        let (st, _, _) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/strict-ws/skills/max-files-ok",
+            None,
+            Some(&admin_cookie),
+            Some(json!({ "files": exactly_32 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // > 32 files -> 400
+        let mut too_many = serde_json::Map::new();
+        too_many.insert("SKILL.md".to_string(), json!("# Main"));
+        for i in 0..32 {
+            too_many.insert(format!("f{i}.md"), json!("ok"));
+        }
+        let (st, _, _) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/strict-ws/skills/too-many",
+            None,
+            Some(&admin_cookie),
+            Some(json!({ "files": too_many })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // > 512 KiB total skill files -> 400
+        let huge_skill = "a".repeat(512 * 1024 + 1);
+        let (st, _, _) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/strict-ws/skills/too-large",
+            None,
+            Some(&admin_cookie),
+            Some(json!({ "files": { "SKILL.md": huge_skill } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // > 256 KiB instructions -> 400
+        let huge_inst = "x".repeat(256 * 1024 + 1);
+        let (st, _, _) = send(
+            &app,
+            Method::PUT,
+            "/v1/workspaces/strict-ws/instructions",
+            None,
+            Some(&admin_cookie),
+            Some(json!({ "content": huge_inst })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn ro_session_owner_can_update_others_get_403() {
+        let app = test_app(false);
+        let admin_cookie = setup_admin_and_ws(&app, "collab").await;
+        let (alice_tok, _) = create_token(&app, &admin_cookie, "collab", "alice", "rw").await;
+        let (alice_ro_tok, _) = create_token(&app, &admin_cookie, "collab", "alice", "ro").await;
+        let (bob_tok, _) = create_token(&app, &admin_cookie, "collab", "bob", "rw").await;
+        let (reader_tok, _) = create_token(&app, &admin_cookie, "collab", "reader", "ro").await;
+        let (ws_admin_tok, _) = create_token(&app, &admin_cookie, "collab", "carol", "admin").await;
+
+        let alice_auth = format!("Bearer {alice_tok}");
+        let alice_ro_auth = format!("Bearer {alice_ro_tok}");
+        let bob_auth = format!("Bearer {bob_tok}");
+        let reader_auth = format!("Bearer {reader_tok}");
+        let ws_admin_auth = format!("Bearer {ws_admin_tok}");
+
+        // alice (rw) shares an ro session
+        let (st, _, sess) = send(
+            &app,
+            Method::POST,
+            "/v1/workspaces/collab/sessions",
+            Some(&alice_auth),
+            None,
+            Some(json!({
+                "title": "Design walkthrough",
+                "summary": "Initial notes",
+                "topics": ["arch"],
+                "access_mode": "ro",
+                "turns": [
+                    { "role": "user", "text": "Step 1", "ts": 100 }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create ro session: {sess}");
+        assert_eq!(sess["access_mode"], "ro");
+        assert_eq!(sess["shared_by"], "alice");
+        assert_eq!(sess["version"], 1);
+        let sess_id = sess["id"].as_str().unwrap();
+
+        // alice updates turns via PUT without lock_token -> 200, version increments to 2
+        let (st, _, updated) = send(
+            &app,
+            Method::PUT,
+            &format!("/v1/workspaces/collab/sessions/{sess_id}"),
+            Some(&alice_auth),
+            None,
+            Some(json!({
+                "title": "Design walkthrough (v2)",
+                "summary": "Added follow-up",
+                "topics": ["arch", "sync"],
+                "turns": [
+                    { "role": "user", "text": "Step 1", "ts": 100 },
+                    { "role": "assistant", "text": "Step 2", "ts": 200 }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "alice ro update: {updated}");
+        assert_eq!(updated["version"], 2);
+        assert_eq!(updated["title"], "Design walkthrough (v2)");
+        assert_eq!(updated["summary"], "Added follow-up");
+        assert_eq!(updated["turns"].as_array().unwrap().len(), 2);
+
+        // Gate 2 secret firewall still enforced on ro owner update
+        let (st, _, fw_resp) = send(
+            &app,
+            Method::PUT,
+            &format!("/v1/workspaces/collab/sessions/{sess_id}"),
+            Some(&alice_auth),
+            None,
+            Some(json!({
+                "turns": [
+                    { "role": "user", "text": "Leaked key AKIAIOSFODNN7EXAMPLE" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "fw_resp: {fw_resp}");
+        assert_eq!(fw_resp["error"], "secret_detected");
+
+        // bob (rw, not owner) gets 403
+        let (st, _, _) = send(
+            &app,
+            Method::PUT,
+            &format!("/v1/workspaces/collab/sessions/{sess_id}"),
+            Some(&bob_auth),
+            None,
+            Some(json!({
+                "turns": [{ "role": "user", "text": "Bob edit" }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // reader (ro) and even an ro token with matching actor name "alice" get 403
+        for ro_token_auth in [&reader_auth, &alice_ro_auth] {
+            let (st, _, _) = send(
+                &app,
+                Method::PUT,
+                &format!("/v1/workspaces/collab/sessions/{sess_id}"),
+                Some(ro_token_auth),
+                None,
+                Some(json!({
+                    "turns": [{ "role": "user", "text": "Reader edit" }]
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+        }
+
+        // workspace admin updates ro session without lock_token -> 200, version increments to 3
+        let (st, _, admin_updated) = send(
+            &app,
+            Method::PUT,
+            &format!("/v1/workspaces/collab/sessions/{sess_id}"),
+            Some(&ws_admin_auth),
+            None,
+            Some(json!({
+                "summary": "Curated by workspace admin",
+                "turns": [
+                    { "role": "user", "text": "Step 1", "ts": 100 },
+                    { "role": "assistant", "text": "Step 2", "ts": 200 },
+                    { "role": "user", "text": "Step 3", "ts": 300 }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "ws admin update: {admin_updated}");
+        assert_eq!(admin_updated["version"], 3);
+        assert_eq!(admin_updated["turns"].as_array().unwrap().len(), 3);
+
+        // global admin updates ro session without lock_token -> 200, version increments to 4
+        let (st, _, root_updated) = send(
+            &app,
+            Method::PUT,
+            &format!("/v1/workspaces/collab/sessions/{sess_id}"),
+            None,
+            Some(&admin_cookie),
+            Some(json!({
+                "expected_version": 3,
+                "summary": "Curated by global admin"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "global admin update: {root_updated}");
+        assert_eq!(root_updated["version"], 4);
+
+        // Stale expected_version on ro session returns 409 Conflict
+        let (st, _, conflict) = send(
+            &app,
+            Method::PUT,
+            &format!("/v1/workspaces/collab/sessions/{sess_id}"),
+            Some(&alice_auth),
+            None,
+            Some(json!({
+                "expected_version": 2,
+                "summary": "Stale"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "conflict: {conflict}");
+        assert_eq!(conflict["current_version"], 4);
     }
 }

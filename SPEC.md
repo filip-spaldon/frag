@@ -676,6 +676,12 @@ live Gate 1 pre-flight scanning. `/` search obeys Decision 1A workspace isolatio
 only `Personal`; `W` searches `W` local sessions plus unpulled `shared_sessions_cache` hits marked
 `[remote]`). `R` inside `W` re-indexes local transcripts and runs workspace sync (`syncing workspace…`).
 
+**Open sessions.** A logical session can run in one frag window per local profile, across
+Personal and team workspaces. The session list marks it `[open]`. Continue and Transfer
+refuse a second launch. A workspace snapshot also has a local reservation held from pull and
+server lease acquisition through agent exit or cancellation. Closing an idle frag window cannot
+release another window's lease. Read-only history and the native CLIs remain available.
+
 **Continue** (`enter`). A session with one segment resumes it. Otherwise frag looks at what
 each segment holds: its own items, plus what a transfer gave it (`segments.covers`); a segment
 its agent started holds only its own. A segment misses the prompts and replies of other segments

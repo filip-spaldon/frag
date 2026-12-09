@@ -420,7 +420,18 @@ pub fn load_lock_leases(paths: &Paths) -> Result<BTreeMap<String, SessionLockLea
     Ok(leases)
 }
 
+fn lock_lease_updates(paths: &Paths) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW)
+        .open(paths.data_dir.join("session-locks.guard"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 pub fn save_lock_lease(paths: &Paths, lease: SessionLockLease) -> Result<()> {
+    let _guard = lock_lease_updates(paths)?;
     let mut leases = load_lock_leases(paths)?;
     let key = lease_key(&lease.workspace, &lease.session_id);
     leases.insert(key, lease);
@@ -445,6 +456,7 @@ pub fn has_active_lock_lease(paths: &Paths, workspace: &str, session_id: &str) -
 }
 
 pub fn remove_lock_lease(paths: &Paths, workspace: &str, session_id: &str) -> Result<bool> {
+    let _guard = lock_lease_updates(paths)?;
     let file = lock_leases_file(paths);
     if !file.exists() {
         return Ok(false);
@@ -459,6 +471,7 @@ pub fn remove_lock_lease(paths: &Paths, workspace: &str, session_id: &str) -> Re
 }
 
 fn remove_workspace_leases(paths: &Paths, workspace: &str) -> Result<()> {
+    let _guard = lock_lease_updates(paths)?;
     let file = lock_leases_file(paths);
     if !file.exists() {
         return Ok(());
@@ -2505,7 +2518,7 @@ fn lock_session_raw(
     let grant: RemoteLockGrant =
         serde_json::from_str(&body).context("parsing lock grant response")?;
 
-    save_lock_lease(
+    if let Err(err) = save_lock_lease(
         paths,
         SessionLockLease {
             workspace: ws_id.clone(),
@@ -2515,9 +2528,22 @@ fn lock_session_raw(
             lock_expires_at: grant.lock_expires_at.clone(),
             version: grant.version,
         },
-    )?;
+    ) {
+        let path = format!(
+            "/v1/workspaces/{}/sessions/{}/unlock",
+            pct_encode(&ws_id),
+            pct_encode(&clean_id),
+        );
+        let _ = curl_request(
+            target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS),
+            "POST",
+            &path,
+            Some(&json!({"lock_token": grant.lock_token, "force": false})),
+        );
+        return Err(err);
+    }
 
-    if let Some(mut cached) = store.get_shared_session_cache(&clean_id)?
+    if let Ok(Some(mut cached)) = store.get_shared_session_cache(&clean_id)
         && cached.workspace == ws_id
     {
         cached.locked_by = Some(grant.locked_by.clone());
@@ -3655,6 +3681,7 @@ pub fn pull_or_fast_forward_session(
 ) -> Result<PullOrResumeOutcome> {
     let ws_id = validate_ws_name(ws_name)?;
     let clean_id = validate_path_segment("session id", snap_id)?;
+    crate::launch::check_workspace_links(store, paths, &ws_id, &clean_id, None)?;
     let remote = fetch_remote_session(store, paths, cfg, &ws_id, &clean_id)?;
     let local = store.session_by_remote_snap(&ws_id, &clean_id)?;
 
@@ -3694,37 +3721,43 @@ pub fn pull_or_fast_forward_session(
         });
     }
 
-    let pulled = pull_session_from_record(
-        store,
-        paths,
-        cfg,
-        &ws_id,
-        remote,
-        Some(agent),
-        Some(cwd),
-    )?;
-
-    let mut fast_forwarded = false;
-    if let Some(l) = local {
-        store.set_session_workspace_sync(
-            &l.id,
-            "private",
-            None,
-            l.remote_version,
-            l.last_synced_item_id,
+    let result = (|| {
+        let pulled = pull_session_from_record(
+            store,
+            paths,
+            cfg,
+            &ws_id,
+            remote,
+            Some(agent),
+            Some(cwd),
         )?;
-        store.set_session_sync_status(&l.id, "")?;
-        store.set_status(&l.id, "archived")?;
-        fast_forwarded = true;
-    }
 
-    Ok(PullOrResumeOutcome::Ready {
-        session_id: pulled.local_session_id,
-        remote_snap_id: pulled.record.id,
-        remote_version: pulled.record.version,
-        acquired_lock,
-        fast_forwarded,
-    })
+        let mut fast_forwarded = false;
+        if let Some(l) = local {
+            store.set_session_workspace_sync(
+                &l.id,
+                "private",
+                None,
+                l.remote_version,
+                l.last_synced_item_id,
+            )?;
+            store.set_session_sync_status(&l.id, "")?;
+            store.set_status(&l.id, "archived")?;
+            fast_forwarded = true;
+        }
+
+        Ok(PullOrResumeOutcome::Ready {
+            session_id: pulled.local_session_id,
+            remote_snap_id: pulled.record.id,
+            remote_version: pulled.record.version,
+            acquired_lock,
+            fast_forwarded,
+        })
+    })();
+    if result.is_err() && acquired_lock {
+        let _ = unlock_session(store, paths, cfg, &ws_id, &clean_id, false);
+    }
+    result
 }
 
 /* ==================== SERVER INIT (COMPOSE + .ENV) ==================== */

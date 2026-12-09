@@ -850,7 +850,7 @@ fn esc_wins_over_a_queued_ready_and_a_lost_job_fails() {
 #[test]
 fn an_empty_continue_picker_does_not_panic() {
     let mut f = fx();
-    f.app.dialog = Some(Dialog::Continue(ContinueForm { sid: f.mixed_sid.clone(), title: "gone".into(), opts: vec![], sel: 0, acquired_rw_lock: None }));
+    f.app.dialog = Some(Dialog::Continue(ContinueForm { sid: f.mixed_sid.clone(), title: "gone".into(), opts: vec![], sel: 0 }));
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none());
 }
@@ -2205,6 +2205,8 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
             }).to_string())
         } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions/snap-new-1/lock" {
             (200, json!({"lock_token":"lk2","locked_by":"alice","lock_expires_at":"2099-12-09T12:00:00Z","version":1}).to_string())
+        } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions/snap-div-1/unlock" {
+            (200, r#"{"ok":true}"#.into())
         } else {
             (404, "{}".into())
         }
@@ -2296,6 +2298,7 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
     let pulled_row = f2.app.ctx.store.session(&pulled_sid).unwrap();
     assert_eq!(pulled_row.remote_snap_id.as_deref(), Some("snap-div-1"));
     f2.app.pending = None;
+    f2.app.apply_launch_outcome(Ok(crate::launch::LaunchOutcome::default()));
 
     // 5. Divergence option 0 ("Pull latest remote & archive local") replaces local with fresh remote session.
     f2.app.ctx.store.insert_items(
@@ -2815,6 +2818,12 @@ fn cancel_continue_dialog_releases_acquired_rw_lock() {
     f.app.on_key(code(KeyCode::Enter));
     assert!(matches!(f.app.dialog, Some(Dialog::Continue(_))), "expected Dialog::Continue");
     assert_eq!(locks.load(Ordering::SeqCst), 1);
+    let ctx = &f.app.ctx;
+    let blocked = crate::launch::with_session_lock::<()>(ctx, &sid, None, || {
+        panic!("a second launcher must not pass the workspace reservation")
+    });
+    assert!(blocked.unwrap_err().to_string().contains("already open in another frag window"));
+    assert_eq!(unlocks.load(Ordering::SeqCst), 0);
     assert!(crate::workspace::has_active_lock_lease(&f.app.ctx.paths, "frag-team", "snap_multi"));
 
     // Press Esc -> cancels ContinueForm AND releases acquired rw lock!
@@ -2827,5 +2836,69 @@ fn cancel_continue_dialog_releases_acquired_rw_lock() {
     );
 
     server.join().unwrap();
+}
+
+#[test]
+fn active_session_blocks_reentry_in_both_personal_and_workspace() {
+    let mut f = fx();
+    // Configure an unreachable remote workspace so any accidental network call fails loudly.
+    f.app.ctx.cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+        name: "frag-team".into(),
+        url: "http://127.0.0.1:1".into(),
+        topics: vec![],
+        projects: vec![],
+        auto_sync_mins: 5,
+        role: "rw".into(),
+        auto_publish: crate::config::AutoPublishMode::Live,
+        ca_cert: None,
+        allow_insecure_http: true,
+    });
+
+    // 1. Personal session open in another window.
+    let p_sid = f.claude_sid.clone();
+    let _p_guard = crate::launch::ActiveSessionLock::try_acquire(&f.app.ctx.paths, &p_sid).unwrap();
+    f.app.reload();
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == p_sid).unwrap();
+
+    let personal_out = render(&mut f.app, 120, 20);
+    assert!(personal_out.contains("[open]"), "expected [open] badge in Personal list:\n{personal_out}");
+
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none(), "must not launch already-open Personal session");
+    assert!(
+        f.app.msg.as_ref().is_some_and(|m| m.text.contains("already open in another frag window")),
+        "{:?}",
+        f.app.msg.as_ref().map(|m| m.text.as_str())
+    );
+    f.app.on_key(ch('t'));
+    assert!(f.app.dialog.is_none(), "must not open Transfer on already-open Personal session");
+
+    // 2. Workspace rw session open in another window (must block BEFORE touching remote server!).
+    let w_sid = f.mixed_sid.clone();
+    f.app.ctx.store.set_session_workspace(&w_sid, "frag-team", "rw").unwrap();
+    let max_id = f.app.ctx.store.session_max_item_id(&w_sid).unwrap();
+    f.app.ctx.store.set_session_workspace_sync(&w_sid, "rw", Some("snap_active"), 1, max_id).unwrap();
+    let _w_guard = crate::launch::ActiveSessionLock::try_acquire(&f.app.ctx.paths, &w_sid).unwrap();
+
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "frag-team");
+    let ws_out = render(&mut f.app, 120, 20);
+    assert!(ws_out.contains("[open]"), "expected [open] badge in Workspace list:\n{ws_out}");
+
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none(), "must not launch already-open Workspace session");
+    assert!(
+        f.app.msg.as_ref().is_some_and(|m| m.text.contains("already open in another frag window")),
+        "{:?}",
+        f.app.msg.as_ref().map(|m| m.text.as_str())
+    );
+
+    // Dropping the lock allows normal entry again.
+    drop(_p_guard);
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "personal");
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == p_sid).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_some(), "re-entry must succeed once other window closes");
 }
 

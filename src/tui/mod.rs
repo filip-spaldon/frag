@@ -135,7 +135,7 @@ fn event_loop(
                         let _ = term.clear();
                         let _ = term.draw(|f| ui::draw_snapshot(f, app));
                     };
-                    App::run_pending_in_pty(&app.ctx, &p, saved_termios, &mut on_exit)
+                    app.run_pending_in_pty(&p, saved_termios, &mut on_exit)
                 };
                 if !child_exited {
                     let _ = enable_raw_mode();

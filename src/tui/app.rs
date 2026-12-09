@@ -842,8 +842,6 @@ pub struct ContinueForm {
     /// The agent the session went on in last first.
     pub opts: Vec<ContinueOpt>,
     pub sel: usize,
-    /// Remote rw lock `(workspace, snap_id)` acquired while opening this dialog; released on cancel.
-    pub acquired_rw_lock: Option<(String, String)>,
 }
 
 /// The session's segments after indexing their transcripts, so prompts and replies written
@@ -880,7 +878,7 @@ impl ContinueForm {
             });
             opts.push(ContinueOpt { agent, seg_id: s.id.clone(), model, effort: s.effort.clone(), prompts: st.prompts, replies: st.replies, plan });
         }
-        Ok(ContinueForm { sid: sid.to_string(), title: title.to_string(), opts, sel: 0, acquired_rw_lock: None })
+        Ok(ContinueForm { sid: sid.to_string(), title: title.to_string(), opts, sel: 0 })
     }
 }
 
@@ -1373,6 +1371,12 @@ pub enum Screen {
     Detail(Box<Detail>),
 }
 
+struct WorkspaceOpen {
+    workspace: String,
+    snap_id: String,
+    reservation: launch::ActiveSessionLock,
+}
+
 pub struct App {
     pub ctx: Ctx,
     /// Process-local active workspace (`"personal"` or a configured remote workspace name).
@@ -1399,6 +1403,10 @@ pub struct App {
     pub pending: Option<Pending>,
     pub want_refresh: bool,
     pub cwd: String,
+    /// Sessions currently open in any live frag window on this machine (OS `flock`).
+    pub active_sessions: std::collections::HashSet<String>,
+    active_sessions_checked: Instant,
+    workspace_open: Option<WorkspaceOpen>,
 }
 
 impl App {
@@ -1438,6 +1446,9 @@ impl App {
             pending: None,
             want_refresh: false,
             cwd,
+            active_sessions: std::collections::HashSet::new(),
+            active_sessions_checked: Instant::now(),
+            workspace_open: None,
         };
         a.reload();
         a
@@ -1528,6 +1539,7 @@ impl App {
             }
         };
 
+        self.refresh_active_sessions();
         let filter = |v: View| SessionFilter {
             agent: if let Filter::Agent(a) = self.filter { Some(a) } else { None },
             cwd_prefix: (self.filter == Filter::Cwd).then(|| self.cwd.clone()),
@@ -1694,7 +1706,7 @@ impl App {
         if let Pending::Edit { path, tab, sel, memory_filter } = p {
             return self.edit(&path, tab, sel, memory_filter);
         }
-        let res = Self::run_pending(&self.ctx, &p, None);
+        let res = Self::run_pending(&self.ctx, &p, None, self.workspace_reservation());
         self.apply_launch_outcome(res);
         self.refresh();
         self.reopen_detail_if_open();
@@ -1702,15 +1714,16 @@ impl App {
 
     /// Runs an agent launch inside a PTY while the TUI remains in the alternate screen.
     pub fn run_pending_in_pty(
-        ctx: &Ctx,
+        &self,
         p: &Pending,
         termios: Option<&crate::pty::SavedTermios>,
         on_child_exit: &mut dyn FnMut(),
     ) -> Result<launch::LaunchOutcome> {
-        Self::run_pending(ctx, p, Some(launch::PtyHooks { termios, on_child_exit }))
+        Self::run_pending(&self.ctx, p, Some(launch::PtyHooks { termios, on_child_exit }), self.workspace_reservation())
     }
 
     pub fn apply_launch_outcome(&mut self, res: Result<launch::LaunchOutcome>) {
+        self.release_workspace_open();
         match res {
             Ok(out) if out.discarded => self.info("nothing was said, so no session was kept"),
             Ok(out) if out.success => self.info("back from the agent"),
@@ -1730,16 +1743,24 @@ impl App {
         }
     }
 
-    fn run_pending(ctx: &Ctx, p: &Pending, pty: Option<launch::PtyHooks<'_>>) -> Result<launch::LaunchOutcome> {
+    fn run_pending(
+        ctx: &Ctx,
+        p: &Pending,
+        pty: Option<launch::PtyHooks<'_>>,
+        reservation: Option<&launch::ActiveSessionLock>,
+    ) -> Result<launch::LaunchOutcome> {
         match p {
-            Pending::Resume { sid } => {
+            Pending::Resume { sid } => launch::with_session_lock(ctx, sid, reservation, || {
                 let segs = ctx.store.session_segments(sid)?;
                 let seg = segs.last().context("session has no segments")?;
-                cli::finish_quiet(ctx, sid, launch::launch_with_pty(ctx, &cli::resume_spec(sid, seg, None, None, None), pty))
-            }
-            Pending::ResumeSegment { sid, seg_id } => {
-                cli::resume_segment_with_pty(ctx, sid, &current_segment(ctx, sid, seg_id)?, None, None, None, pty)
-            }
+                let spec = cli::resume_spec(sid, seg, None, None, None);
+                cli::finish_quiet(ctx, sid, launch::launch_locked(ctx, &spec, pty))
+            }),
+            Pending::ResumeSegment { sid, seg_id } => launch::with_session_lock(ctx, sid, reservation, || {
+                let seg = current_segment(ctx, sid, seg_id)?;
+                let spec = cli::resume_spec(sid, &seg, None, None, None);
+                cli::resume_segment_locked(ctx, sid, &seg, &spec, pty)
+            }),
             Pending::New { agent, cwd, title, workspace, share_mode } => {
                 let (sid, spec) = if workspace == "personal" && share_mode == "private" {
                     cli::new_spec(ctx, *agent, None, None, cwd.clone(), title.as_deref(), None)?
@@ -1756,10 +1777,10 @@ impl App {
                         Some(share_mode.as_str()),
                     )?
                 };
-                cli::finish_quiet(ctx, &sid, launch::launch_with_pty(ctx, &spec, pty))
+                cli::finish_quiet(ctx, &sid, launch::launch_with_pty(ctx, &spec, pty, reservation))
             }
             Pending::Launch(r) => {
-                cli::finish_quiet(ctx, &r.sid, transfer_run::launch_prepared_with_pty(ctx, r, None, pty))
+                cli::finish_quiet(ctx, &r.sid, transfer_run::launch_prepared_with_pty(ctx, r, None, pty, reservation))
             }
             Pending::Edit { .. } => unreachable!("handled by execute"),
         }
@@ -1784,6 +1805,9 @@ impl App {
             self.detail_key(k);
         } else {
             self.list_key(k);
+        }
+        if self.dialog.is_none() && self.pending.is_none() {
+            self.release_workspace_open();
         }
     }
 
@@ -2019,6 +2043,10 @@ impl App {
         if s.status == "trashed" {
             return self.error("session is in the trash; press r to restore it first");
         }
+        if launch::is_session_active(&self.ctx.paths, &s.id) {
+            self.active_sessions.insert(s.id.clone());
+            return self.error("session is already open in another frag window");
+        }
         if self.workspace != "personal"
             && s.share_mode == "rw"
             && let Some(snap_id) = s.remote_snap_id.as_deref()
@@ -2034,11 +2062,8 @@ impl App {
             } else {
                 PathBuf::from(&s.cwd)
             };
-            match workspace::pull_or_fast_forward_session(
-                &self.ctx.store,
-                &self.ctx.paths,
-                &self.ctx.cfg,
-                &self.workspace,
+            match self.pull_workspace_session(
+                &s.workspace,
                 snap_id,
                 agent,
                 &cwd,
@@ -2047,22 +2072,17 @@ impl App {
             ) {
                 Ok(PullOrResumeOutcome::Ready {
                     session_id,
-                    remote_snap_id,
                     fast_forwarded,
                     remote_version,
-                    acquired_lock,
+                    ..
                 }) => {
                     if fast_forwarded {
                         self.reload();
                         self.info(format!("fast-forwarded to v{remote_version}"));
                     }
-                    let lock = acquired_lock.then(|| (self.workspace.clone(), remote_snap_id));
                     match self.ctx.store.session(&session_id) {
-                        Ok(target) => self.resume_session_with_lock(&target, lock),
-                        Err(e) => {
-                            self.release_rw_lock(lock);
-                            self.error(format!("{e:#}"));
-                        }
+                        Ok(target) => self.resume_session(&target),
+                        Err(e) => self.error(format!("{e:#}")),
                     }
                 }
                 Ok(PullOrResumeOutcome::LockedByOther { locked_by, .. }) => {
@@ -2094,6 +2114,15 @@ impl App {
     }
 
     fn open_remote_row(&mut self, snap: &SharedSessionCacheRow) {
+        if launch::is_workspace_session_active(&self.ctx.paths, &self.workspace, &snap.id) {
+            return self.error("session is already open in another frag window");
+        }
+        if let Ok(Some(local)) = self.ctx.store.session_by_remote_snap(&self.workspace, &snap.id)
+            && launch::is_session_active(&self.ctx.paths, &local.id)
+        {
+            self.active_sessions.insert(local.id);
+            return self.error("session is already open in another frag window");
+        }
         let can_write = self
             .active_remote_workspace()
             .is_some_and(|w| matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin)));
@@ -2204,24 +2233,57 @@ impl App {
         self.resume_session(&s);
     }
 
-    fn release_rw_lock(&self, lock: Option<(String, String)>) {
-        if let Some((ws, snap_id)) = lock {
-            let _ = workspace::unlock_session(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &ws, &snap_id, false);
+    fn workspace_reservation(&self) -> Option<&launch::ActiveSessionLock> {
+        self.workspace_open.as_ref().map(|open| &open.reservation)
+    }
+
+    fn release_workspace_open(&mut self) {
+        if let Some(open) = self.workspace_open.take()
+            && workspace::get_lock_lease(&self.ctx.paths, &open.workspace, &open.snap_id)
+                .ok().flatten().is_some()
+        {
+            let _ = workspace::unlock_session(
+                &self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &open.workspace, &open.snap_id, false,
+            );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pull_workspace_session(
+        &mut self,
+        ws: &str,
+        snap_id: &str,
+        agent: AgentKind,
+        cwd: &Path,
+        acquire_rw_lock: bool,
+        force_replace_local: bool,
+    ) -> Result<PullOrResumeOutcome> {
+        // Reserve the snapshot before reading or requesting its cached remote lease.
+        let reservation = launch::ActiveSessionLock::try_acquire_workspace(&self.ctx.paths, ws, snap_id)?;
+        let outcome = workspace::pull_or_fast_forward_session(
+            &self.ctx.store, &self.ctx.paths, &self.ctx.cfg, ws, snap_id, agent, cwd,
+            acquire_rw_lock, force_replace_local,
+        )?;
+        if matches!(&outcome, PullOrResumeOutcome::Ready { acquired_lock: true, .. }) {
+            self.workspace_open = Some(WorkspaceOpen {
+                workspace: ws.to_string(),
+                snap_id: snap_id.to_string(),
+                reservation,
+            });
+        }
+        Ok(outcome)
     }
 
     /// `enter` on a session (the list, or a search match): resume it, or ask where to continue.
     fn resume_session(&mut self, s: &SessionRow) {
-        self.resume_session_with_lock(s, None);
-    }
-
-    fn resume_session_with_lock(&mut self, s: &SessionRow, acquired_rw_lock: Option<(String, String)>) {
         if s.status == "trashed" {
-            self.release_rw_lock(acquired_rw_lock);
             return self.error("session is in the trash; press r to restore it first");
         }
+        if launch::is_session_active(&self.ctx.paths, &s.id) {
+            self.active_sessions.insert(s.id.clone());
+            return self.error("session is already open in another frag window");
+        }
         if s.chain.is_empty() {
-            self.release_rw_lock(acquired_rw_lock);
             return self.error("session has no segments");
         }
         if s.chain.len() > 1 {
@@ -2229,18 +2291,9 @@ impl App {
             match ContinueForm::new(&self.ctx, &id, &title) {
                 // One agent with several segments: nothing to choose. Its segment that misses
                 // nothing resumes; otherwise it catches up.
-                Ok(mut f) if f.opts.len() == 1 => {
-                    f.acquired_rw_lock = acquired_rw_lock;
-                    self.confirm(Dialog::Continue(f));
-                }
-                Ok(mut f) => {
-                    f.acquired_rw_lock = acquired_rw_lock;
-                    self.dialog = Some(Dialog::Continue(f));
-                }
-                Err(e) => {
-                    self.release_rw_lock(acquired_rw_lock);
-                    self.error(format!("{e:#}"));
-                }
+                Ok(f) if f.opts.len() == 1 => self.confirm(Dialog::Continue(f)),
+                Ok(f) => self.dialog = Some(Dialog::Continue(f)),
+                Err(e) => self.error(format!("{e:#}")),
             }
             return;
         }
@@ -2251,6 +2304,10 @@ impl App {
         let Some(s) = self.selected() else { return };
         if s.status == "trashed" {
             return self.error("session is in the trash; press r to restore it first");
+        }
+        if launch::is_session_active(&self.ctx.paths, &s.id) {
+            self.active_sessions.insert(s.id.clone());
+            return self.error("session is already open in another frag window");
         }
         let Some(last) = s.chain.last().copied() else { return self.error("session has no segments") };
         let (id, title) = (s.id.clone(), s.title.clone());
@@ -2779,11 +2836,7 @@ impl App {
         };
         match out {
             Outcome::Keep => self.dialog = Some(d),
-            Outcome::Close => {
-                if let Dialog::Continue(f) = d {
-                    self.release_rw_lock(f.acquired_rw_lock);
-                }
-            }
+            Outcome::Close => {}
             Outcome::Done => self.confirm(d),
         }
     }
@@ -2792,7 +2845,6 @@ impl App {
         match d {
             Dialog::Continue(f) => {
                 let Some(o) = f.opts.get(f.sel).or(f.opts.last()) else {
-                    self.release_rw_lock(f.acquired_rw_lock);
                     return self.error("nothing to continue: the session has no segments");
                 };
                 let sid = f.sid.clone();
@@ -2862,10 +2914,7 @@ impl App {
                         return;
                     }
                 };
-                match workspace::pull_or_fast_forward_session(
-                    &self.ctx.store,
-                    &self.ctx.paths,
-                    &self.ctx.cfg,
+                match self.pull_workspace_session(
                     &f.ws_name,
                     &f.snap.id,
                     f.agent,
@@ -2910,10 +2959,7 @@ impl App {
             }
             Dialog::Divergence(mut f) => {
                 if f.sel == 0 {
-                    match workspace::pull_or_fast_forward_session(
-                        &self.ctx.store,
-                        &self.ctx.paths,
-                        &self.ctx.cfg,
+                    match self.pull_workspace_session(
                         &f.ws_name,
                         &f.snap_id,
                         f.agent,
@@ -2921,15 +2967,13 @@ impl App {
                         true,
                         true,
                     ) {
-                        Ok(PullOrResumeOutcome::Ready { session_id, remote_snap_id, acquired_lock, .. }) => {
+                        Ok(PullOrResumeOutcome::Ready { session_id, .. }) => {
                             self.reload();
                             self.select_session(&session_id);
                             self.info("pulled latest remote & archived local");
-                            let lock = acquired_lock.then(|| (f.ws_name.clone(), remote_snap_id));
-                            if let Ok(row) = self.ctx.store.session(&session_id) {
-                                self.resume_session_with_lock(&row, lock);
-                            } else {
-                                self.release_rw_lock(lock);
+                            match self.ctx.store.session(&session_id) {
+                                Ok(row) => self.resume_session(&row),
+                                Err(e) => self.error(format!("{e:#}")),
                             }
                         }
                         Ok(PullOrResumeOutcome::LockedByOther { locked_by, .. }) => {
@@ -2949,6 +2993,24 @@ impl App {
                         }
                     }
                 } else {
+                    let _snapshot = match launch::ActiveSessionLock::try_acquire_workspace(
+                        &self.ctx.paths, &f.ws_name, &f.snap_id,
+                    ) {
+                        Ok(guard) => guard,
+                        Err(e) => {
+                            f.error = Some(format!("{e:#}"));
+                            self.dialog = Some(Dialog::Divergence(f));
+                            return;
+                        }
+                    };
+                    let local = match launch::ActiveSessionLock::try_acquire(&self.ctx.paths, &f.local_session_id) {
+                        Ok(guard) => guard,
+                        Err(e) => {
+                            f.error = Some(format!("{e:#}"));
+                            self.dialog = Some(Dialog::Divergence(f));
+                            return;
+                        }
+                    };
                     if let Err(e) = self
                         .ctx
                         .store
@@ -2960,68 +3022,89 @@ impl App {
                         return;
                     }
                     self.reload();
+                    drop(local);
                     self.info("kept local as private fork");
                     if let Ok(row) = self.ctx.store.session(&f.local_session_id) {
                         self.resume_session(&row);
                     }
                 }
             }
-            Dialog::ShareSession(mut f) => match &f.kind {
-                ShareSessionMode::Recovery { sel, .. } => {
-                    if *sel == 0 {
-                        if let Err(e) = self
-                            .ctx
-                            .store
-                            .set_session_redact_on_push(&f.sid, true)
-                            .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
-                        {
-                            f.error = Some(format!("{e:#}"));
-                            self.dialog = Some(Dialog::ShareSession(f));
-                            return;
-                        }
-                        self.finish_share_sync(&f.sid, true);
-                    } else {
-                        if let Err(e) = self
-                            .ctx
-                            .store
-                            .set_session_workspace_sync(&f.sid, "private", None, 0, 0)
-                            .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
-                        {
-                            f.error = Some(format!("{e:#}"));
-                            self.dialog = Some(Dialog::ShareSession(f));
-                            return;
-                        }
-                        self.reload();
-                        self.info("session downgraded to private");
-                    }
-                }
-                ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, scan, .. } => {
-                    if !scan.clean && !*redact {
-                        f.error = Some("Gate 1 blocked upload: press x to enable Redact secrets".into());
-                        self.dialog = Some(Dialog::ShareSession(f));
-                        return;
-                    }
-                    let Some(ws_name) = workspaces.get(*ws_sel).cloned() else {
-                        f.error = Some("no writable workspace selected".into());
-                        self.dialog = Some(Dialog::ShareSession(f));
-                        return;
-                    };
-                    let mode = share_mode.clone();
-                    let redact = *redact;
-                    if let Err(e) = self
-                        .ctx
-                        .store
-                        .set_session_workspace(&f.sid, &ws_name, &mode)
-                        .and_then(|_| self.ctx.store.set_session_redact_on_push(&f.sid, redact))
-                        .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
-                    {
+            Dialog::ShareSession(mut f) => {
+                let locks = (|| {
+                    let local = launch::ActiveSessionLock::try_acquire(&self.ctx.paths, &f.sid)?;
+                    let row = self.ctx.store.session(&f.sid)?;
+                    let shared = row.remote_snap_id.as_deref().map(|snap| {
+                        let guard = launch::ActiveSessionLock::try_acquire_workspace(&self.ctx.paths, &row.workspace, snap)?;
+                        launch::check_workspace_links(&self.ctx.store, &self.ctx.paths, &row.workspace, snap, Some(&f.sid))?;
+                        Ok::<_, anyhow::Error>(guard)
+                    }).transpose()?;
+                    Ok::<_, anyhow::Error>((local, shared))
+                })();
+                let _locks = match locks {
+                    Ok(guards) => guards,
+                    Err(e) => {
                         f.error = Some(format!("{e:#}"));
                         self.dialog = Some(Dialog::ShareSession(f));
                         return;
                     }
-                    self.finish_share_sync(&f.sid, false);
+                };
+                match &f.kind {
+                    ShareSessionMode::Recovery { sel, .. } => {
+                        if *sel == 0 {
+                            if let Err(e) = self
+                                .ctx
+                                .store
+                                .set_session_redact_on_push(&f.sid, true)
+                                .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
+                            {
+                                f.error = Some(format!("{e:#}"));
+                                self.dialog = Some(Dialog::ShareSession(f));
+                                return;
+                            }
+                            self.finish_share_sync(&f.sid, true);
+                        } else {
+                            if let Err(e) = self
+                                .ctx
+                                .store
+                                .set_session_workspace_sync(&f.sid, "private", None, 0, 0)
+                                .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
+                            {
+                                f.error = Some(format!("{e:#}"));
+                                self.dialog = Some(Dialog::ShareSession(f));
+                                return;
+                            }
+                            self.reload();
+                            self.info("session downgraded to private");
+                        }
+                    }
+                    ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, scan, .. } => {
+                        if !scan.clean && !*redact {
+                            f.error = Some("Gate 1 blocked upload: press x to enable Redact secrets".into());
+                            self.dialog = Some(Dialog::ShareSession(f));
+                            return;
+                        }
+                        let Some(ws_name) = workspaces.get(*ws_sel).cloned() else {
+                            f.error = Some("no writable workspace selected".into());
+                            self.dialog = Some(Dialog::ShareSession(f));
+                            return;
+                        };
+                        let mode = share_mode.clone();
+                        let redact = *redact;
+                        if let Err(e) = self
+                            .ctx
+                            .store
+                            .set_session_workspace(&f.sid, &ws_name, &mode)
+                            .and_then(|_| self.ctx.store.set_session_redact_on_push(&f.sid, redact))
+                            .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
+                        {
+                            f.error = Some(format!("{e:#}"));
+                            self.dialog = Some(Dialog::ShareSession(f));
+                            return;
+                        }
+                        self.finish_share_sync(&f.sid, false);
+                    }
                 }
-            },
+            }
             Dialog::Rename(mut f) => match self.ctx.store.rename_session(&f.sid, &f.title) {
                 Ok(clean) => {
                     self.reload();
@@ -3587,8 +3670,16 @@ impl App {
         self.dialog = Some(Dialog::Progress(f));
     }
 
+    fn refresh_active_sessions(&mut self) {
+        self.active_sessions = launch::active_session_ids(&self.ctx.paths);
+        self.active_sessions_checked = Instant::now();
+    }
+
     /// Takes in the progress of a running transfer; true while it runs (the screen animates).
     pub fn tick(&mut self) -> bool {
+        if self.active_sessions_checked.elapsed() >= Duration::from_secs(2) {
+            self.refresh_active_sessions();
+        }
         match &mut self.dialog {
             Some(Dialog::Progress(f)) => {
                 f.poll();
@@ -3604,6 +3695,7 @@ impl App {
 
     /// On quit: stops a running transfer and waits a moment for its summary command to end.
     pub fn shutdown(&mut self) {
+        self.release_workspace_open();
         let Some(Dialog::Progress(f)) = &mut self.dialog else { return };
         if !f.running() {
             return;

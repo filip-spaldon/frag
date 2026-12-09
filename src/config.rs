@@ -115,6 +115,10 @@ impl Paths {
         self.data_dir.join("quarantine")
     }
 
+    pub fn active_sessions_dir(&self) -> PathBuf {
+        self.data_dir.join("session-active")
+    }
+
     /// frag's own Claude Code home (`CLAUDE_CONFIG_DIR` of launched agents): its settings,
     /// login and sessions. The user's own `~/.claude` is never used by frag-launched agents.
     pub fn claude_root(&self) -> PathBuf {

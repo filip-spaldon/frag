@@ -377,3 +377,8 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     backoff, and `ContinueForm` cancel lock release. 361 workspace tests (301 `frag`, 37
     `frag-privacy`, 23 `frag-server`), clippy 0. Open: Copilot CLI Phase 5, optional Ollama
     semantic embeddings enablement.
+- 2026-12-09 Single-window sessions. Personal and workspace sessions show `[open]` and
+  reject concurrent Continue and Transfer. The workspace snapshot reservation protects the
+  shared lease through pull, launch, sync, and cancellation. Lease cache edits serialize
+  across processes. Verified 364 workspace tests, strict clippy, and two tmux windows with
+  a mock agent at four terminal sizes.

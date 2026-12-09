@@ -519,19 +519,19 @@ pub fn resume_segment(
     effort: Option<String>,
     print: Option<String>,
 ) -> Result<launch::LaunchOutcome> {
-    resume_segment_with_pty(ctx, sid, seg, model, effort, print, None)
+    launch::with_session_lock(ctx, sid, None, || {
+        resume_segment_locked(ctx, sid, seg, &resume_spec(sid, seg, model, effort, print), None)
+    })
 }
 
-pub fn resume_segment_with_pty(
+pub(crate) fn resume_segment_locked(
     ctx: &Ctx,
     sid: &str,
     seg: &SegmentRow,
-    model: Option<String>,
-    effort: Option<String>,
-    print: Option<String>,
+    spec: &LaunchSpec,
     pty: Option<launch::PtyHooks<'_>>,
 ) -> Result<launch::LaunchOutcome> {
-    let out = finish_quiet(ctx, sid, launch::launch_with_pty(ctx, &resume_spec(sid, seg, model, effort, print), pty))?;
+    let out = finish_quiet(ctx, sid, launch::launch_locked(ctx, spec, pty))?;
     let now = ctx.store.segment(&seg.id)?;
     if now.is_some_and(|s| s.session_id.as_deref() == Some(sid) && (out.success || s.turns > seg.turns)) {
         ctx.store.attach_segment(&seg.id, sid)?;
@@ -1777,8 +1777,15 @@ pub fn session_ls(ws_name: String, topic: Option<String>) -> Result<()> {
     Ok(())
 }
 
+fn reserve_workspace_snapshot(ctx: &Ctx, ws: &str, snap_id: &str) -> Result<launch::ActiveSessionLock> {
+    let lock = launch::ActiveSessionLock::try_acquire_workspace(&ctx.paths, ws, snap_id)?;
+    launch::check_workspace_links(&ctx.store, &ctx.paths, ws, snap_id, None)?;
+    Ok(lock)
+}
+
 pub fn session_pull(snap_id: String, ws_name: String) -> Result<()> {
     let ctx = Ctx::open()?;
+    let _reservation = reserve_workspace_snapshot(&ctx, &ws_name, &snap_id)?;
     let res = workspace::pull_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id)?;
     println!(
         "pulled {} (v{}, mode={}) from workspace '{}' -> local session {} (use `frag resume {}`)",
@@ -1794,6 +1801,7 @@ pub fn session_pull(snap_id: String, ws_name: String) -> Result<()> {
 
 pub fn session_lock(snap_id: String, ws_name: String, ttl_secs: u64) -> Result<()> {
     let ctx = Ctx::open()?;
+    let _reservation = reserve_workspace_snapshot(&ctx, &ws_name, &snap_id)?;
     let grant = workspace::lock_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id, ttl_secs)?;
     println!(
         "locked {} in workspace '{}' by @{} (v{}, expires {})",
@@ -1808,6 +1816,7 @@ pub fn session_lock(snap_id: String, ws_name: String, ttl_secs: u64) -> Result<(
 
 pub fn session_unlock(snap_id: String, ws_name: String, force: bool) -> Result<()> {
     let ctx = Ctx::open()?;
+    let _reservation = if force { None } else { Some(reserve_workspace_snapshot(&ctx, &ws_name, &snap_id)?) };
     workspace::unlock_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id, force)?;
     println!("unlocked {} in workspace '{}'", plain(&snap_id), plain(&ws_name));
     Ok(())
@@ -1836,6 +1845,9 @@ pub fn session_push(snap_id: String, ws_name: String, session_id: Option<String>
             }
         }
     };
+    let _local = launch::ActiveSessionLock::try_acquire(&ctx.paths, &resolved)?;
+    let _snapshot = launch::ActiveSessionLock::try_acquire_workspace(&ctx.paths, &ws_name, &effective_snap)?;
+    launch::check_workspace_links(&ctx.store, &ctx.paths, &ws_name, &effective_snap, Some(&resolved))?;
     let updated = workspace::push_session(
         &ctx.store,
         &ctx.paths,

@@ -564,6 +564,9 @@ pub fn transfer_and_launch(
     print: Option<String>,
     cap: Option<u64>,
 ) -> Result<LaunchOutcome> {
+    if launch::is_session_active(&ctx.paths, sid) {
+        bail!("session is already open in another frag window");
+    }
     let spec = TransferSpec { sid: sid.to_string(), target, model, effort, mode, cap };
     let never = AtomicBool::new(false);
     let r = prepare_transfer(
@@ -608,10 +611,20 @@ impl Drop for RemoveSeed {
 /// Writes a prepared transfer (a new native session, or frag's pages for a seeded start) and
 /// launches the target agent.
 pub fn launch_prepared(ctx: &Ctx, r: &Ready, print: Option<String>) -> Result<LaunchOutcome> {
-    launch_prepared_with_pty(ctx, r, print, None)
+    launch_prepared_with_pty(ctx, r, print, None, None)
 }
 
 pub fn launch_prepared_with_pty(
+    ctx: &Ctx,
+    r: &Ready,
+    print: Option<String>,
+    pty: Option<launch::PtyHooks<'_>>,
+    workspace_reservation: Option<&launch::ActiveSessionLock>,
+) -> Result<LaunchOutcome> {
+    launch::with_session_lock(ctx, &r.sid, workspace_reservation, || launch_prepared_locked(ctx, r, print, pty))
+}
+
+fn launch_prepared_locked(
     ctx: &Ctx,
     r: &Ready,
     print: Option<String>,
@@ -654,7 +667,7 @@ pub fn launch_prepared_with_pty(
             covers: None,
             agy_seed: None,
         };
-        return launch::launch_with_pty(ctx, &spec, pty);
+        return launch::launch_locked(ctx, &spec, pty);
     }
     // Seeded: pages for `history_transfer`, then a fresh target session.
     let pages = paginate(&r.doc, p.cpt);
@@ -700,7 +713,7 @@ pub fn launch_prepared_with_pty(
         covers: Some(p.covers.clone()),
         agy_seed,
     };
-    launch::launch_with_pty(ctx, &spec, pty)
+    launch::launch_locked(ctx, &spec, pty)
 }
 
 /// A prepared transfer is written only while it is what the user saw: the session still

@@ -472,10 +472,16 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         .map(|(i, s)| {
             let on = i == app.sel;
             let placeholder = s.title == "untitled" || s.title == PLACEHOLDER_TITLE;
-            let mut cells = vec![Cell::from(Line::from(vec![
+            let is_open = app.active_sessions.contains(&s.id);
+            let open_w = if is_open { " [open]".chars().count() } else { 0 };
+            let mut title_spans = vec![
                 if on { Span::styled("▌ ", accent()) } else { Span::raw("  ") },
-                Span::styled(truncate(&s.title, session_w.saturating_sub(2)), if placeholder { theme::italic() } else { plain() }),
-            ]))];
+                Span::styled(truncate(&s.title, session_w.saturating_sub(2 + open_w)), if placeholder { theme::italic() } else { plain() }),
+            ];
+            if is_open {
+                title_spans.push(Span::styled(" [open]", accent()));
+            }
+            let mut cells = vec![Cell::from(Line::from(title_spans))];
             for c in &cols {
                 cells.push(match c {
                     SortCol::Hidden => {
@@ -611,9 +617,11 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
             let (title_cell, cells_tail) = match row {
                 ListRow::Local { session: s, locked_by, lock_expires_at } => {
                     let placeholder = s.title == "untitled" || s.title == PLACEHOLDER_TITLE;
+                    let is_open = app.active_sessions.contains(&s.id);
                     let badge = match s.sync_status.as_str() {
                         "secret_blocked" => Some((" [secret blocked]", theme::err())),
                         "conflict" => Some((" [conflict]", theme::warn())),
+                        _ if is_open => Some((" [open]", accent())),
                         _ => None,
                     };
                     let badge_w = badge.map_or(0, |(b, _)| b.chars().count());

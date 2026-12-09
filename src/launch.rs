@@ -2,6 +2,7 @@
 
 use crate::adapters::{self, Adapter, Injection, LaunchRequest};
 use crate::cli::Ctx;
+use crate::config::Paths;
 use crate::ingest;
 use crate::model::{AgentKind, now_ms};
 use crate::noise;
@@ -170,12 +171,186 @@ pub struct PtyHooks<'a> {
 }
 
 pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
-    launch_with_pty(ctx, spec, None)
+    launch_with_pty(ctx, spec, None, None)
 }
 
-pub fn launch_with_pty(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'_>>) -> Result<LaunchOutcome> {
+/// Exclusive OS-level advisory lock held while an interactive frag window has a session open.
+/// Prevents opening the same session (Personal or Workspace) in two frag windows concurrently,
+/// and prevents a second window from reusing or unlocking the first window's remote `rw` lease.
+/// The kernel releases the flock automatically if the owning process exits or crashes.
+#[derive(Debug)]
+pub struct ActiveSessionLock {
+    path: PathBuf,
+    _file: std::fs::File,
+}
+
+fn active_session_lock_path(paths: &Paths, sid: &str) -> Result<PathBuf> {
+    if !valid_lock_component(sid) {
+        bail!("invalid session id for active lock: {sid:?}");
+    }
+    Ok(paths.active_sessions_dir().join(format!("{sid}.lock")))
+}
+
+fn valid_lock_component(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn workspace_lock_path(paths: &Paths, workspace: &str, snap_id: &str) -> Result<PathBuf> {
+    if !valid_lock_component(workspace) || !valid_lock_component(snap_id) {
+        bail!("invalid workspace or shared session id for active lock");
+    }
+    Ok(paths.active_sessions_dir().join(format!("{workspace}.{snap_id}.lock")))
+}
+
+fn ensure_active_sessions_dir(paths: &Paths) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let dir = paths.active_sessions_dir();
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    if !std::fs::symlink_metadata(&dir)?.is_dir() {
+        bail!("refusing non-directory active sessions path {}", dir.display());
+    }
+    Ok(())
+}
+
+impl ActiveSessionLock {
+    /// Non-blocking exclusive lock for `sid`. Fails if another live frag process holds it.
+    pub fn try_acquire(paths: &Paths, sid: &str) -> Result<Self> {
+        let path = active_session_lock_path(paths, sid)?;
+        Self::acquire(paths, path)
+    }
+
+    pub fn try_acquire_workspace(paths: &Paths, workspace: &str, snap_id: &str) -> Result<Self> {
+        Self::acquire(paths, workspace_lock_path(paths, workspace, snap_id)?)
+    }
+
+    fn acquire(paths: &Paths, path: PathBuf) -> Result<Self> {
+        ensure_active_sessions_dir(paths)?;
+        let file = open_session_lock(&path, true)
+            .with_context(|| format!("opening active session lock {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => bail!("session is already open in another frag window"),
+            Err(std::fs::TryLockError::Error(err)) => return Err(err).with_context(|| format!("locking {}", path.display())),
+        }
+        Ok(Self { path, _file: file })
+    }
+}
+
+/// Returns `true` iff another live frag process currently holds the active lock for `sid`.
+pub fn is_session_active(paths: &Paths, sid: &str) -> bool {
+    active_session_lock_path(paths, sid).is_ok_and(|path| is_lock_held(&path))
+}
+
+pub fn is_workspace_session_active(paths: &Paths, workspace: &str, snap_id: &str) -> bool {
+    workspace_lock_path(paths, workspace, snap_id).is_ok_and(|path| is_lock_held(&path))
+}
+
+fn open_session_lock(path: &Path, create: bool) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true).write(true).create(create)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        bail!("refusing non-file active session lock path {}", path.display());
+    }
+    Ok(file)
+}
+
+fn is_lock_held(path: &Path) -> bool {
+    open_session_lock(path, false)
+        .is_ok_and(|file| matches!(file.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// Returns the set of session IDs currently open in any live frag window on this machine.
+pub fn active_session_ids(paths: &Paths) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let Ok(rd) = std::fs::read_dir(paths.active_sessions_dir()) else { return out };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(sid) = s.strip_suffix(".lock") else { continue };
+        if is_session_active(paths, sid) {
+            out.insert(sid.to_string());
+        }
+    }
+    out
+}
+
+/// A live launch can publish its snapshot after taking its local session lock.
+pub fn check_workspace_links(
+    store: &store::Store,
+    paths: &Paths,
+    workspace: &str,
+    snap_id: &str,
+    except: Option<&str>,
+) -> Result<()> {
+    let mut stmt = store.conn.prepare("SELECT id FROM sessions WHERE workspace=?1 AND remote_snap_id=?2")?;
+    for sid in stmt.query_map([workspace, snap_id], |row| row.get::<_, String>(0))? {
+        let sid = sid?;
+        if Some(sid.as_str()) != except && is_session_active(paths, &sid) {
+            bail!("session is already open in another frag window");
+        }
+    }
+    Ok(())
+}
+
+/// Keep the same reservation through transfer writes, agent execution and exit sync.
+pub fn with_session_lock<T>(
+    ctx: &Ctx,
+    sid: &str,
+    workspace_reservation: Option<&ActiveSessionLock>,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let _local = ActiveSessionLock::try_acquire(&ctx.paths, sid)?;
+    let session = ctx.store.session(sid)?;
+    let _workspace = if let Some(snap_id) = session.remote_snap_id.as_deref() {
+        let path = workspace_lock_path(&ctx.paths, &session.workspace, snap_id)?;
+        let acquired = if workspace_reservation.is_some_and(|lock| lock.path == path) {
+            None
+        } else {
+            Some(ActiveSessionLock::acquire(&ctx.paths, path)?)
+        };
+        check_workspace_links(&ctx.store, &ctx.paths, &session.workspace, snap_id, Some(sid))?;
+        acquired
+    } else {
+        None
+    };
+    run()
+}
+
+pub fn launch_with_pty(
+    ctx: &Ctx,
+    spec: &LaunchSpec,
+    pty: Option<PtyHooks<'_>>,
+    workspace_reservation: Option<&ActiveSessionLock>,
+) -> Result<LaunchOutcome> {
+    with_session_lock(ctx, &spec.session_id, workspace_reservation, || launch_locked(ctx, spec, pty))
+}
+
+pub(crate) fn launch_locked(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'_>>) -> Result<LaunchOutcome> {
     if let Some(id) = spec.resume_native.as_deref().filter(|id| !adapters::valid_native_id(id)) {
         bail!("not a session id: {id:?}");
+    }
+    if let Some(native) = &spec.resume_native {
+        let mut stmt = ctx.store.conn.prepare(
+            "SELECT DISTINCT l.session_id FROM launches l
+             WHERE l.agent=?1 AND l.session_id!=?3 AND (
+                l.native_id=?2 OR (l.native_id IS NULL AND EXISTS (
+                    SELECT 1 FROM segments g JOIN sessions s ON s.id=g.session_id
+                    WHERE g.agent=?1 AND g.native_id=?2 AND s.id=?3 AND s.origin='external'
+                        AND g.cwd=l.cwd AND COALESCE(g.started_at,g.last_activity_at)>=l.started_at
+                ))
+             )",
+        )?;
+        for owner in stmt.query_map(params![spec.agent.as_str(), native, spec.session_id], |row| row.get::<_, String>(0))? {
+            if is_session_active(&ctx.paths, &owner?) {
+                bail!("session is already open in another frag window");
+            }
+        }
     }
     let mut model = spec.model.clone();
     let mut effort = spec.effort.clone();
@@ -264,7 +439,10 @@ pub fn launch_with_pty(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'_>>) 
     let launch_row = ctx.store.conn.last_insert_rowid();
 
     let in_pty = pty.is_some();
-    let mut live_worker = if !spec.print && active_ws.is_some() {
+    let workspace_exit = (!spec.print && active_ws.is_some()).then(|| WorkspaceExit {
+        ctx, sid: &spec.session_id,
+    });
+    let mut live_worker = if workspace_exit.is_some() {
         ctx.store.path().and_then(|db_path| {
             let init_max = ctx.store.session_max_item_id(&spec.session_id).unwrap_or(0);
             let init_pushed = session_row.as_ref().map(|s| s.last_synced_item_id).unwrap_or(0);
@@ -367,9 +545,10 @@ pub fn launch_with_pty(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'_>>) 
     if let Some(mut worker) = live_worker.take() {
         worker.shutdown();
     }
-    if !spec.print && active_ws.is_some() {
+    if workspace_exit.is_some() {
         flush_workspace_session_on_exit(ctx, &spec.session_id);
     }
+    drop(workspace_exit);
     if !spec.print && ctx.cfg.memory.auto_capture && out.segment_id.is_some() {
         maybe_capture_after_launch(ctx, &spec.session_id, !in_pty);
     }
@@ -399,6 +578,20 @@ fn flush_workspace_session_on_exit(ctx: &Ctx, session_id: &str) {
     if sess.share_mode == "rw" || sess.share_mode == "ro" {
         let _ = crate::workspace::sync_local_shared_session(&ctx.store, &ctx.paths, &ctx.cfg, session_id);
     }
+}
+
+struct WorkspaceExit<'a> {
+    ctx: &'a Ctx,
+    sid: &'a str,
+}
+
+impl Drop for WorkspaceExit<'_> {
+    fn drop(&mut self) {
+        release_workspace_lease(self.ctx, self.sid);
+    }
+}
+
+fn release_workspace_lease(ctx: &Ctx, session_id: &str) {
     let Ok(updated) = ctx.store.session(session_id) else {
         return;
     };
@@ -1532,5 +1725,32 @@ mod tests {
         // Once conflict is resolved (sync_status cleared), push resumes.
         st.clear_conflict_pause();
         assert!(st.evaluate(t0 + Duration::from_secs(200), &rw_view).push_turns);
+    }
+
+    #[test]
+    fn active_session_lock_blocks_second_acquire_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        assert!(!is_session_active(&paths, "sess-abc"));
+        assert!(active_session_ids(&paths).is_empty());
+
+        let guard = ActiveSessionLock::try_acquire(&paths, "sess-abc").unwrap();
+        assert!(is_session_active(&paths, "sess-abc"));
+        assert!(active_session_ids(&paths).contains("sess-abc"));
+
+        let err = ActiveSessionLock::try_acquire(&paths, "sess-abc").expect_err("second acquire must fail");
+        assert!(err.to_string().contains("already open in another frag window"), "{err:#}");
+
+        // Rejects unsafe path traversal IDs.
+        assert!(ActiveSessionLock::try_acquire(&paths, "../evil").is_err());
+
+        drop(guard);
+        assert!(!is_session_active(&paths, "sess-abc"));
+        assert!(active_session_ids(&paths).is_empty());
+
+        // Re-acquiring succeeds immediately after drop.
+        let _guard2 = ActiveSessionLock::try_acquire(&paths, "sess-abc").unwrap();
+        assert!(is_session_active(&paths, "sess-abc"));
     }
 }

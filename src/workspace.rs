@@ -437,6 +437,13 @@ pub fn get_lock_lease(
     Ok(leases.get(&lease_key(workspace, session_id)).cloned())
 }
 
+pub fn has_active_lock_lease(paths: &Paths, workspace: &str, session_id: &str) -> bool {
+    let Ok(Some(lease)) = get_lock_lease(paths, workspace, session_id) else {
+        return false;
+    };
+    parse_rfc3339_ms(&lease.lock_expires_at) > Some(now_ms())
+}
+
 pub fn remove_lock_lease(paths: &Paths, workspace: &str, session_id: &str) -> Result<bool> {
     let file = lock_leases_file(paths);
     if !file.exists() {
@@ -1748,11 +1755,10 @@ pub fn try_auto_publish_note_detailed(
     let sanitized = match scan_note_gate1(&fw, &strict_input) {
         Ok((s, _, _)) => s,
         Err(err) => {
-            let findings = err
-                .downcast_ref::<SecretBlockedError>()
-                .map(|b| b.findings.clone())
-                .unwrap_or_else(|| vec!["secret_detected".to_string()]);
-            return AutoPublishDetail::QuarantinedSecrets(findings);
+            if let Some(blocked) = err.downcast_ref::<SecretBlockedError>() {
+                return AutoPublishDetail::QuarantinedSecrets(blocked.findings.clone());
+            }
+            return AutoPublishDetail::Skipped;
         }
     };
 
@@ -1776,7 +1782,14 @@ pub fn try_auto_publish_note_detailed(
         return AutoPublishDetail::Skipped;
     };
     if status == 422 {
-        return AutoPublishDetail::QuarantinedSecrets(extract_server_422_findings(&resp_body));
+        let is_secret = serde_json::from_str::<Value>(&resp_body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(|c| c == "secret_detected"))
+            .unwrap_or(false);
+        if is_secret {
+            return AutoPublishDetail::QuarantinedSecrets(extract_server_422_findings(&resp_body));
+        }
+        return AutoPublishDetail::Skipped;
     }
     if !(200..300).contains(&status) {
         return AutoPublishDetail::Skipped;
@@ -2465,6 +2478,7 @@ fn lock_session_raw(
     let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
     let (status, body) = curl_request(target, "POST", &path, Some(&req_body))?;
     if status == 423 {
+        let _ = remove_lock_lease(paths, &ws_id, &clean_id);
         let val = serde_json::from_str::<Value>(&body).ok();
         let locked_by = val
             .as_ref()
@@ -3217,8 +3231,7 @@ fn extract_server_422_findings(body: &str) -> Vec<String> {
 }
 
 fn is_lease_active(lease: &SessionLockLease) -> bool {
-    DateTime::parse_from_rfc3339(lease.lock_expires_at.trim())
-        .is_ok_and(|dt| dt.with_timezone(&Utc) > Utc::now())
+    parse_rfc3339_ms(&lease.lock_expires_at) > Some(now_ms())
 }
 
 fn remote_lock_is_active(rec: &RemoteSessionRecord) -> bool {
@@ -4197,6 +4210,130 @@ mod tests {
         let reqs = server.finish();
         assert_eq!(reqs, vec![("POST".into(), "/v1/workspaces/eng/notes".into())]);
         assert_eq!(outcome, AutoPublishOutcome::QuarantinedSecrets);
+    }
+
+    #[test]
+    fn try_auto_publish_note_detailed_skips_non_secret_errors_and_active_lease_checks_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let server = MockHttpServer::spawn(|method, path| {
+            if method == "POST" && path == "/v1/workspaces/eng/notes" {
+                (422, r#"{"error":"validation_error","message":"bad field"}"#.to_string())
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+        let ws = RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", server.addr),
+            role: "rw".into(),
+            auto_publish: AutoPublishMode::Live,
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        let cfg = Config::load(&paths).unwrap();
+
+        // Empty body is a validation error (not a secret) -> must return Skipped, not QuarantinedSecrets.
+        let empty_out = try_auto_publish_note_detailed(
+            &store,
+            &paths,
+            &cfg,
+            &ws,
+            PublishNoteInput {
+                title: "Empty".into(),
+                description: String::new(),
+                body: "   ".into(),
+                kind: "fact".into(),
+                topics: vec![],
+                tags: vec![],
+                projects: vec![],
+                supersedes: vec![],
+                redact: false,
+            },
+        );
+        assert_eq!(empty_out, AutoPublishDetail::Skipped);
+
+        // Non-secret HTTP 422 must return Skipped, not QuarantinedSecrets.
+        let non_secret_422 = try_auto_publish_note_detailed(
+            &store,
+            &paths,
+            &cfg,
+            &ws,
+            PublishNoteInput {
+                title: "Clean Note".into(),
+                description: String::new(),
+                body: "Normal engineering note.".into(),
+                kind: "fact".into(),
+                topics: vec![],
+                tags: vec![],
+                projects: vec![],
+                supersedes: vec![],
+                redact: false,
+            },
+        );
+        let _ = server.finish();
+        assert_eq!(non_secret_422, AutoPublishDetail::Skipped);
+
+        // has_active_lock_lease distinguishes expired vs active leases.
+        save_lock_lease(
+            &paths,
+            SessionLockLease {
+                workspace: "eng".into(),
+                session_id: "snap-exp".into(),
+                lock_token: "tok-exp".into(),
+                locked_by: "alice".into(),
+                lock_expires_at: "2020-01-01T00:00:00Z".into(),
+                version: 1,
+            },
+        )
+        .unwrap();
+        save_lock_lease(
+            &paths,
+            SessionLockLease {
+                workspace: "eng".into(),
+                session_id: "snap-act".into(),
+                lock_token: "tok-act".into(),
+                locked_by: "alice".into(),
+                lock_expires_at: "2099-01-01T00:00:00Z".into(),
+                version: 1,
+            },
+        )
+        .unwrap();
+        assert!(!has_active_lock_lease(&paths, "eng", "snap-exp"));
+        assert!(has_active_lock_lease(&paths, "eng", "snap-act"));
+        assert!(!has_active_lock_lease(&paths, "eng", "snap-missing"));
+
+        // lock_session on 423 Locked must evict any stale local lease.
+        let srv_423 = MockHttpServer::spawn(|method, path| {
+            if method == "POST" && path == "/v1/workspaces/eng/sessions/snap-act/lock" {
+                (
+                    423,
+                    r#"{"error":"session_locked","locked_by":"bob","lock_expires_at":"2099-01-01T00:00:00Z"}"#
+                        .to_string(),
+                )
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+        let ws_423 = RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", srv_423.addr),
+            role: "rw".into(),
+            allow_insecure_http: true,
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws_423).unwrap();
+        let cfg_423 = Config::load(&paths).unwrap();
+        assert!(lock_session(&store, &paths, &cfg_423, "eng", "snap-act", 900).is_err());
+        let _ = srv_423.finish();
+        assert!(
+            get_lock_lease(&paths, "eng", "snap-act").unwrap().is_none(),
+            "423 from lock_session must evict local lease"
+        );
     }
 
     #[test]

@@ -20,6 +20,13 @@ const DEFAULT_MAX_TOKENS: u64 = 4000;
 const MAX_TOKENS_CAP: u64 = 20000;
 const MAX_TURN_SPAN: i64 = 50;
 
+fn resolve_workspace_override(cli: Option<String>, env: Option<String>) -> Option<String> {
+    cli.into_iter()
+        .chain(env)
+        .map(|w| w.trim().to_string())
+        .find(|w| !w.is_empty())
+}
+
 pub fn serve(session: Option<String>, workspace: Option<String>) -> Result<()> {
     let session = if std::env::var_os("FRAG_AGY_MCP").is_some() && session.is_none() {
         // `frag agy <args>` runs Agy untracked: serve the history unscoped.
@@ -27,9 +34,7 @@ pub fn serve(session: Option<String>, workspace: Option<String>) -> Result<()> {
     } else {
         session
     };
-    let workspace = workspace
-        .map(|w| w.trim().to_string())
-        .filter(|w| !w.is_empty());
+    let workspace = resolve_workspace_override(workspace, std::env::var("FRAG_WORKSPACE").ok());
     let paths = Paths::from_env()?;
     paths.ensure()?;
     let cfg = Config::load(&paths)?;
@@ -274,12 +279,6 @@ impl Server {
     pub fn active_workspace(&self) -> String {
         if let Some(ws) = self.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return ws.to_string();
-        }
-        if let Ok(ws) = std::env::var("FRAG_WORKSPACE") {
-            let trimmed = ws.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
         }
         if let Some(sid) = self.session.as_deref()
             && let Ok(resolved) = self.store.resolve_session(sid)
@@ -1911,7 +1910,18 @@ mod tests {
             agy_seed: None,
             workspace: None,
         };
-        // Derives active workspace from session when self.workspace is None.
+        // CLI --workspace overrides FRAG_WORKSPACE env fallback; Server::active_workspace itself is env-independent.
+        assert_eq!(
+            resolve_workspace_override(Some("cli-ws".into()), Some("env-ws".into())).as_deref(),
+            Some("cli-ws")
+        );
+        assert_eq!(
+            resolve_workspace_override(None, Some(" env-ws ".into())).as_deref(),
+            Some("env-ws")
+        );
+        assert_eq!(resolve_workspace_override(Some(" ".into()), Some("".into())), None);
+
+        // Derives active workspace from session when self.workspace is None (ignoring ambient FRAG_WORKSPACE).
         assert_eq!(s.active_workspace(), "team-a");
         s.workspace = Some("team-a".into());
         assert_eq!(s.active_workspace(), "team-a");

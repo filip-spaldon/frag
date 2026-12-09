@@ -497,6 +497,10 @@ fn write_atomic(p: &Path, text: &str) -> Result<()> {
     res.with_context(|| format!("writing {}", p.display()))
 }
 
+fn is_temp_staging_name(name: &str) -> bool {
+    name.starts_with('.') && (name.contains(".lnk.") || name.contains(".tmp."))
+}
+
 fn sync_symlink(link: &Path, target: &Path) -> Result<()> {
     if let Ok(cur) = fs::read_link(link)
         && cur == target
@@ -510,6 +514,12 @@ fn sync_symlink(link: &Path, target: &Path) -> Result<()> {
     let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
     let tmp = link.with_file_name(format!(".{name}.lnk.{}.{nonce}", std::process::id()));
     symlink(target, &tmp).with_context(|| format!("creating temp symlink {}", tmp.display()))?;
+    if fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_dir())
+        && let Err(err) = fs::remove_dir_all(link)
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("removing shadowed directory {}", link.display()));
+    }
     if let Err(err) = fs::rename(&tmp, link) {
         let _ = fs::remove_file(&tmp);
         return Err(err).with_context(|| format!("replacing symlink {}", link.display()));
@@ -587,7 +597,7 @@ fn sync_overlay_entries(canonical: &Path, overlay: &Path, skip: &[&str]) -> Resu
     if let Ok(rd) = fs::read_dir(canonical) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if skip.contains(&name.as_str()) {
+            if skip.contains(&name.as_str()) || is_temp_staging_name(&name) {
                 continue;
             }
             canonical_names.insert(name.clone());
@@ -596,7 +606,7 @@ fn sync_overlay_entries(canonical: &Path, overlay: &Path, skip: &[&str]) -> Resu
     }
     for e in fs::read_dir(overlay)?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if skip.contains(&name.as_str()) || name.starts_with('.') {
+        if skip.contains(&name.as_str()) || is_temp_staging_name(&name) {
             continue;
         }
         let p = e.path();
@@ -1053,5 +1063,28 @@ mod tests {
         assert!(fs::symlink_metadata(cx_ov.join("stale.tmp")).is_err());
         assert!(fs::symlink_metadata(cx_ov.join("skills/team-only")).is_err());
         assert!(fs::symlink_metadata(agy_ov.join(".gemini/config/skills/team-only")).is_err());
+
+        // Real directory already created inside overlay must not fail with EISDIR when canonical gains same dir.
+        fs::create_dir_all(cx_ov.join("log")).unwrap();
+        fs::write(cx_ov.join("log/old.log"), "old").unwrap();
+        fs::create_dir_all(paths.codex_root().join("log")).unwrap();
+        fs::create_dir_all(agy_ov.join(".gemini/config/projects")).unwrap();
+        fs::write(agy_ov.join(".gemini/config/projects/old.json"), "{}").unwrap();
+        fs::create_dir_all(paths.agy_root().join("config/projects")).unwrap();
+        prepare_workspace_launch(&paths, &cfg, AgentKind::Codex, "team-a").unwrap();
+        prepare_workspace_launch(&paths, &cfg, AgentKind::Agy, "team-a").unwrap();
+        assert_eq!(fs::read_link(cx_ov.join("log")).unwrap(), paths.codex_root().join("log"));
+        assert_eq!(
+            fs::read_link(agy_ov.join(".gemini/config/projects")).unwrap(),
+            paths.agy_root().join("config/projects")
+        );
+
+        // Removed canonical dotfile must be pruned from overlay (not left dangling).
+        fs::write(paths.codex_root().join(".codex-dot"), "1").unwrap();
+        prepare_workspace_launch(&paths, &cfg, AgentKind::Codex, "team-a").unwrap();
+        assert_eq!(fs::read_link(cx_ov.join(".codex-dot")).unwrap(), paths.codex_root().join(".codex-dot"));
+        fs::remove_file(paths.codex_root().join(".codex-dot")).unwrap();
+        prepare_workspace_launch(&paths, &cfg, AgentKind::Codex, "team-a").unwrap();
+        assert!(fs::symlink_metadata(cx_ov.join(".codex-dot")).is_err());
     }
 }

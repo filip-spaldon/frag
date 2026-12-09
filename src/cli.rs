@@ -122,6 +122,25 @@ pub fn index(full: bool) -> Result<()> {
     Ok(())
 }
 
+fn normalize_ls_workspace(cfg: &Config, workspace: Option<&str>) -> Option<String> {
+    let clean = workspace.map(str::trim).filter(|w| !w.is_empty())?;
+    if clean.eq_ignore_ascii_case("all") {
+        return None;
+    }
+    if clean.eq_ignore_ascii_case("personal") {
+        return Some("personal".to_string());
+    }
+    if let Some(ws_cfg) = cfg
+        .workspaces
+        .remote
+        .iter()
+        .find(|w| w.name.eq_ignore_ascii_case(clean))
+    {
+        return Some(ws_cfg.name.clone());
+    }
+    Some(clean.to_string())
+}
+
 pub fn ls(agent: Option<String>, cwd: Option<String>, workspace: Option<String>, all: bool, json: bool) -> Result<()> {
     let mut ctx = Ctx::open()?;
     if let Err(e) = trash::purge_expired(&ctx.store, &ctx.paths, &ctx.cfg) {
@@ -136,9 +155,7 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, workspace: Option<String>,
         Some(rest) => format!("{}{}", ctx.paths.home.display(), rest),
         None => c,
     });
-    let workspace = workspace
-        .map(|w| w.trim().to_string())
-        .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("all"));
+    let workspace = normalize_ls_workspace(&ctx.cfg, workspace.as_deref());
     let (statuses, visibility) = if all {
         (vec!["active".to_string(), "archived".to_string()], Visibility::Any)
     } else {
@@ -1278,24 +1295,40 @@ pub fn workspace_rm(name: String) -> Result<()> {
     Ok(())
 }
 
-pub fn workspace_assets_sync(name: Option<String>) -> Result<()> {
-    let ctx = Ctx::open()?;
+fn sync_workspace_assets_batch(paths: &Paths, cfg: &Config, name: Option<&str>) -> Result<()> {
     if let Some(ws) = name {
-        let updated = workspace::sync_workspace_assets(&ctx.paths, &ctx.cfg, &ws, None)?;
+        let updated = workspace::sync_workspace_assets(paths, cfg, ws, None)?;
         let status = if updated { "updated" } else { "up to date" };
-        println!("{:<16} assets {status}", plain(&ws));
+        println!("{:<16} assets {status}", plain(ws));
         return Ok(());
     }
-    if ctx.cfg.workspaces.remote.is_empty() {
+    if cfg.workspaces.remote.is_empty() {
         println!("no remote workspaces configured");
         return Ok(());
     }
-    for ws in &ctx.cfg.workspaces.remote {
-        let updated = workspace::sync_workspace_assets(&ctx.paths, &ctx.cfg, &ws.name, None)?;
-        let status = if updated { "updated" } else { "up to date" };
-        println!("{:<16} assets {status}", plain(&ws.name));
+    let mut failures = Vec::new();
+    for ws in &cfg.workspaces.remote {
+        match workspace::sync_workspace_assets(paths, cfg, &ws.name, None) {
+            Ok(updated) => {
+                let status = if updated { "updated" } else { "up to date" };
+                println!("{:<16} assets {status}", plain(&ws.name));
+            }
+            Err(err) => {
+                let detail = format!("{err:#}");
+                eprintln!("{:<16} assets failed: {}", plain(&ws.name), plain(&detail));
+                failures.push(format!("{}: {}", plain(&ws.name), plain(&detail)));
+            }
+        }
+    }
+    if !failures.is_empty() {
+        bail!("workspace assets sync failed: {}", failures.join("; "));
     }
     Ok(())
+}
+
+pub fn workspace_assets_sync(name: Option<String>) -> Result<()> {
+    let ctx = Ctx::open()?;
+    sync_workspace_assets_batch(&ctx.paths, &ctx.cfg, name.as_deref())
 }
 
 fn resolve_configured_ws_name<'a>(ctx: &'a Ctx, ws: &str) -> Result<&'a str> {
@@ -1903,5 +1936,73 @@ mod tests {
         assert!(new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "team-ro", Some("rw")).is_err());
         assert!(new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "unknown-ws", None).is_err());
         assert!(new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "personal", Some("rw")).is_err());
+
+        // ls --workspace normalization handles case-insensitive personal, all, and configured canonical names.
+        assert_eq!(normalize_ls_workspace(&ctx.cfg, None), None);
+        assert_eq!(normalize_ls_workspace(&ctx.cfg, Some("ALL")), None);
+        assert_eq!(normalize_ls_workspace(&ctx.cfg, Some("Personal")).as_deref(), Some("personal"));
+        assert_eq!(normalize_ls_workspace(&ctx.cfg, Some("TEAM-RW")).as_deref(), Some("team-rw"));
+    }
+
+    #[test]
+    fn workspace_assets_sync_batch_continues_past_offline_workspace() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let online_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let online_port = online_listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = online_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = serde_json::json!({
+                    "instructions": {
+                        "workspace_id": "online-ws",
+                        "content": "Online synced rule.",
+                        "version": 1
+                    },
+                    "skills": [],
+                    "etag": "\"v1\""
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(config::RemoteWorkspaceCfg {
+            name: "offline-ws".into(),
+            url: format!("http://127.0.0.1:{dead_port}"),
+            role: "rw".into(),
+            allow_insecure_http: true,
+            ..Default::default()
+        });
+        cfg.workspaces.remote.push(config::RemoteWorkspaceCfg {
+            name: "online-ws".into(),
+            url: format!("http://127.0.0.1:{online_port}"),
+            role: "rw".into(),
+            allow_insecure_http: true,
+            ..Default::default()
+        });
+        config::save_workspace_token(&paths, "offline-ws", "frag_ws_off").unwrap();
+        config::save_workspace_token(&paths, "online-ws", "frag_ws_on").unwrap();
+
+        let err = sync_workspace_assets_batch(&paths, &cfg, None).unwrap_err();
+        srv.join().unwrap();
+        assert!(format!("{err:#}").contains("offline-ws"), "{err:#}");
+        let synced = std::fs::read_to_string(workspace::workspace_instructions_path(&paths, "online-ws")).unwrap();
+        assert!(synced.contains("Online synced rule."), "{synced}");
     }
 }

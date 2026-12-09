@@ -21,6 +21,7 @@ const TURN_PUSH_DEBOUNCE: Duration = Duration::from_secs(20);
 const TURN_PUSH_MAX_LAG: Duration = Duration::from_secs(60);
 const CAPTURE_DEBOUNCE: Duration = Duration::from_secs(30);
 const LOCK_RENEW_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const LOCK_RENEW_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const LOCK_IDLE_CUTOFF: Duration = Duration::from_secs(30 * 60);
 const LOCK_TTL_SECS: u64 = 900;
 const WORKER_TICK_INTERVAL: Duration = Duration::from_secs(2);
@@ -425,6 +426,7 @@ struct LiveSyncTimings {
     turn_push_max_lag: Duration,
     capture_debounce: Duration,
     lock_renew_interval: Duration,
+    lock_renew_retry_backoff: Duration,
     lock_idle_cutoff: Duration,
 }
 
@@ -435,6 +437,7 @@ impl Default for LiveSyncTimings {
             turn_push_max_lag: TURN_PUSH_MAX_LAG,
             capture_debounce: CAPTURE_DEBOUNCE,
             lock_renew_interval: LOCK_RENEW_INTERVAL,
+            lock_renew_retry_backoff: LOCK_RENEW_RETRY_BACKOFF,
             lock_idle_cutoff: LOCK_IDLE_CUTOFF,
         }
     }
@@ -463,9 +466,11 @@ struct LiveSyncState {
     last_pushed_item_id: i64,
     first_dirty_push_at: Option<Instant>,
     last_dirty_push_at: Option<Instant>,
+    secret_blocked_at: Option<(i64, bool)>,
     last_captured_item_id: i64,
     last_dirty_capture_at: Option<Instant>,
     last_lock_renew_at: Instant,
+    last_lock_renew_failed_at: Option<Instant>,
 }
 
 impl LiveSyncState {
@@ -478,9 +483,11 @@ impl LiveSyncState {
             last_pushed_item_id: init_last_pushed_item_id,
             first_dirty_push_at: dirty_push.then_some(now),
             last_dirty_push_at: dirty_push.then_some(now),
+            secret_blocked_at: None,
             last_captured_item_id: init_max_item_id,
             last_dirty_capture_at: None,
             last_lock_renew_at: now,
+            last_lock_renew_failed_at: None,
         }
     }
 
@@ -490,8 +497,13 @@ impl LiveSyncState {
         }
         self.latest_item_id = max_item_id;
         self.last_activity = now;
+        let cleared_secret_block = self.secret_blocked_at.take().is_some();
         if max_item_id > self.last_pushed_item_id {
-            self.first_dirty_push_at.get_or_insert(now);
+            if cleared_secret_block {
+                self.first_dirty_push_at = Some(now);
+            } else {
+                self.first_dirty_push_at.get_or_insert(now);
+            }
             self.last_dirty_push_at = Some(now);
         }
         if max_item_id > self.last_captured_item_id {
@@ -503,7 +515,9 @@ impl LiveSyncState {
         let mut actions = LiveSyncActions::default();
 
         let shared_mode = view.share_mode == "rw" || view.share_mode == "ro";
-        let secret_paused = view.sync_status == "secret_blocked" && !view.redact_on_push;
+        let secret_paused = view.sync_status == "secret_blocked"
+            && (!view.redact_on_push
+                || self.secret_blocked_at == Some((self.latest_item_id, view.redact_on_push)));
         if shared_mode && !secret_paused && self.latest_item_id > self.last_pushed_item_id {
             let debounce_ready = self
                 .last_dirty_push_at
@@ -528,7 +542,13 @@ impl LiveSyncState {
         if view.share_mode == "rw" && view.has_lock_lease {
             let idle = now.saturating_duration_since(self.last_activity);
             let since_renew = now.saturating_duration_since(self.last_lock_renew_at);
-            if idle <= self.timings.lock_idle_cutoff && since_renew >= self.timings.lock_renew_interval {
+            let backoff_ok = self.last_lock_renew_failed_at.is_none_or(|t| {
+                now.saturating_duration_since(t) >= self.timings.lock_renew_retry_backoff
+            });
+            if idle <= self.timings.lock_idle_cutoff
+                && since_renew >= self.timings.lock_renew_interval
+                && backoff_ok
+            {
                 actions.renew_lock = true;
             }
         }
@@ -538,6 +558,7 @@ impl LiveSyncState {
 
     fn record_push_succeeded(&mut self, pushed_item_id: i64, now: Instant) {
         self.last_pushed_item_id = self.last_pushed_item_id.max(pushed_item_id);
+        self.secret_blocked_at = None;
         if self.latest_item_id <= self.last_pushed_item_id {
             self.first_dirty_push_at = None;
             self.last_dirty_push_at = None;
@@ -545,6 +566,10 @@ impl LiveSyncState {
             self.first_dirty_push_at = Some(now);
             self.last_dirty_push_at = Some(now);
         }
+    }
+
+    fn record_push_secret_blocked(&mut self, item_id: i64, redact_on_push: bool) {
+        self.secret_blocked_at = Some((item_id, redact_on_push));
     }
 
     fn record_push_deferred(&mut self, now: Instant) {
@@ -563,6 +588,11 @@ impl LiveSyncState {
 
     fn record_lock_renewed(&mut self, now: Instant) {
         self.last_lock_renew_at = now;
+        self.last_lock_renew_failed_at = None;
+    }
+
+    fn record_lock_renew_failed(&mut self, now: Instant) {
+        self.last_lock_renew_failed_at = Some(now);
     }
 }
 
@@ -630,12 +660,20 @@ impl LiveSyncWorker {
                     if sess.workspace.eq_ignore_ascii_case("personal") {
                         continue;
                     }
+                    if sess.sync_status != "secret_blocked"
+                        || state
+                            .secret_blocked_at
+                            .is_some_and(|(_, was_redact)| !was_redact && sess.redact_on_push)
+                    {
+                        state.secret_blocked_at = None;
+                    }
                     let has_lock_lease = sess.share_mode == "rw"
                         && sess
                             .remote_snap_id
                             .as_deref()
-                            .and_then(|snap_id| crate::workspace::get_lock_lease(&paths, &sess.workspace, snap_id).ok().flatten())
-                            .is_some();
+                            .is_some_and(|snap_id| {
+                                crate::workspace::has_active_lock_lease(&paths, &sess.workspace, snap_id)
+                            });
                     let view = LiveSyncSessionView {
                         share_mode: &sess.share_mode,
                         sync_status: &sess.sync_status,
@@ -652,7 +690,9 @@ impl LiveSyncWorker {
                             | Ok(crate::workspace::LivePushOutcome::UpToDate) => {
                                 state.record_push_succeeded(target_item_id, Instant::now());
                             }
-                            Ok(crate::workspace::LivePushOutcome::SecretBlocked { .. }) => {}
+                            Ok(crate::workspace::LivePushOutcome::SecretBlocked { .. }) => {
+                                state.record_push_secret_blocked(target_item_id, view.redact_on_push);
+                            }
                             Ok(crate::workspace::LivePushOutcome::Conflict { .. })
                             | Ok(crate::workspace::LivePushOutcome::SkippedPrivate)
                             | Err(_) => {
@@ -672,16 +712,20 @@ impl LiveSyncWorker {
 
                     if actions.renew_lock && !stop.load(Ordering::Acquire) {
                         if let Some(snap_id) = sess.remote_snap_id.as_deref() {
-                            let _ = crate::workspace::lock_session(
+                            match crate::workspace::lock_session(
                                 &worker_store,
                                 &paths,
                                 &cfg,
                                 &sess.workspace,
                                 snap_id,
                                 LOCK_TTL_SECS,
-                            );
+                            ) {
+                                Ok(_) => state.record_lock_renewed(Instant::now()),
+                                Err(_) => state.record_lock_renew_failed(Instant::now()),
+                            }
+                        } else {
+                            state.record_lock_renew_failed(Instant::now());
                         }
-                        state.record_lock_renewed(Instant::now());
                     }
                 }
             })
@@ -1215,41 +1259,78 @@ mod tests {
             ..rw_view
         };
         assert!(st.evaluate(t0 + Duration::from_secs(121), &redact_view).push_turns);
-        st.record_push_succeeded(6, t0 + Duration::from_secs(121));
-        assert!(!st.evaluate(t0 + Duration::from_secs(150), &rw_view).push_turns);
+
+        // Gate 2 SecretBlocked even with redact_on_push == true must pause retries until latest_item_id advances.
+        st.record_push_secret_blocked(6, true);
+        assert!(
+            !st.evaluate(t0 + Duration::from_secs(123), &redact_view).push_turns,
+            "Gate 2 secret_blocked with redact_on_push=true must not retry every 2s"
+        );
+        assert!(
+            !st.evaluate(t0 + Duration::from_secs(185), &redact_view).push_turns,
+            "must remain paused while latest_item_id is unchanged"
+        );
+        // Advancing latest_item_id clears the Gate 2 pause and allows a retry after debounce.
+        st.on_transcript_updated(7, t0 + Duration::from_secs(186));
+        assert!(!st.evaluate(t0 + Duration::from_secs(205), &redact_view).push_turns);
+        assert!(st.evaluate(t0 + Duration::from_secs(206), &redact_view).push_turns);
+        st.record_push_succeeded(7, t0 + Duration::from_secs(206));
+        assert!(!st.evaluate(t0 + Duration::from_secs(230), &rw_view).push_turns);
 
         // 3. 60s max lag triggers turn push even under continuous updates every 10s.
-        let base = t0 + Duration::from_secs(200);
+        let base = t0 + Duration::from_secs(300);
         for step in 0..6 {
             let now = base + Duration::from_secs(step * 10);
-            st.on_transcript_updated(7 + step as i64, now);
+            st.on_transcript_updated(8 + step as i64, now);
             assert!(
                 !st.evaluate(now, &rw_view).push_turns,
                 "should not push before 60s max lag at step {step}"
             );
         }
         let at_60 = base + Duration::from_secs(60);
-        st.on_transcript_updated(13, at_60);
+        st.on_transcript_updated(14, at_60);
         assert!(st.evaluate(at_60, &rw_view).push_turns, "must push at 60s max lag");
-        st.record_push_succeeded(13, at_60);
+        st.record_push_succeeded(14, at_60);
 
         // 4. Activity-aware rw lock heartbeat: renews every 5m while idle <= 30m, stops after 30m idle.
         st.record_lock_renewed(at_60);
         assert!(!st.evaluate(at_60 + Duration::from_secs(299), &rw_view).renew_lock);
         assert!(st.evaluate(at_60 + Duration::from_secs(300), &rw_view).renew_lock);
-        st.record_lock_renewed(at_60 + Duration::from_secs(300));
+
+        // Transient renew failure retries after 30s backoff instead of suppressing for 5m.
+        st.record_lock_renew_failed(at_60 + Duration::from_secs(300));
+        assert!(!st.evaluate(at_60 + Duration::from_secs(329), &rw_view).renew_lock);
+        assert!(
+            st.evaluate(at_60 + Duration::from_secs(330), &rw_view).renew_lock,
+            "transient renew failure should retry after 30s backoff"
+        );
+        st.record_lock_renewed(at_60 + Duration::from_secs(330));
+        assert!(!st.evaluate(at_60 + Duration::from_secs(629), &rw_view).renew_lock);
+        assert!(st.evaluate(at_60 + Duration::from_secs(630), &rw_view).renew_lock);
+
         // Still within 30m idle cutoff at 30m exact.
         st.record_lock_renewed(at_60 + Duration::from_secs(1500));
         assert!(st.evaluate(at_60 + Duration::from_secs(1800), &rw_view).renew_lock);
         // Past 30m idle cutoff -> STOP renewing lock so teammates are not deadlocked!
         assert!(!st.evaluate(at_60 + Duration::from_secs(1801), &rw_view).renew_lock);
 
+        // Expired post-idle lease (has_lock_lease == false) must NOT trigger renew_lock even after new activity.
+        st.on_transcript_updated(15, at_60 + Duration::from_secs(1900));
+        let expired_lease_view = LiveSyncSessionView {
+            has_lock_lease: false,
+            ..rw_view
+        };
+        assert!(
+            !st.evaluate(at_60 + Duration::from_secs(2300), &expired_lease_view).renew_lock,
+            "expired post-idle lease must not blindly re-lock before conflict check"
+        );
+
         // ro share_mode never renews lock; private never pushes or renews.
         let ro_view = LiveSyncSessionView { share_mode: "ro", ..rw_view };
-        assert!(!st.evaluate(at_60 + Duration::from_secs(1800), &ro_view).renew_lock);
+        assert!(!st.evaluate(at_60 + Duration::from_secs(2300), &ro_view).renew_lock);
         let priv_view = LiveSyncSessionView { share_mode: "private", ..rw_view };
-        st.on_transcript_updated(14, at_60 + Duration::from_secs(1900));
-        let priv_act = st.evaluate(at_60 + Duration::from_secs(1960), &priv_view);
+        st.on_transcript_updated(16, at_60 + Duration::from_secs(2400));
+        let priv_act = st.evaluate(at_60 + Duration::from_secs(2460), &priv_view);
         assert!(!priv_act.push_turns && !priv_act.renew_lock);
 
         // 5. Offline pre-launch asset sync returns Err gracefully without breaking launch prep.

@@ -85,11 +85,11 @@
   .btn:hover:not(:disabled) { background: var(--surface-hover); }
   .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
-  .btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  .btn.primary:hover:not(:disabled) { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); filter: brightness(1.08); }
   .btn.danger { color: var(--err); border-color: var(--err-soft); background: var(--err-soft); }
-  .btn.danger:hover:not(:disabled) { border-color: var(--err); }
+  .btn.danger:hover:not(:disabled) { background: var(--err-soft); border-color: var(--err); color: var(--err); }
   .btn.ok { color: var(--ok); border-color: var(--ok-soft); background: var(--ok-soft); }
-  .btn.ok:hover:not(:disabled) { border-color: var(--ok); }
+  .btn.ok:hover:not(:disabled) { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
   .btn.sm { padding: 4px 9px; font-size: 12px; }
   .btn.ghost { border-color: transparent; background: transparent; color: var(--ink-2); }
   .btn.ghost:hover:not(:disabled) { background: var(--surface-hover); color: var(--ink); }

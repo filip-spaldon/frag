@@ -252,6 +252,66 @@ pub struct RemoteLockGrant {
     pub version: i64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)] // Task 4/5
+pub struct RemoteWorkspaceInstructions {
+    pub workspace_id: String,
+    pub content: String,
+    pub version: i64,
+    #[serde(default)]
+    pub updated_by: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)] // Task 4/5
+pub struct RemoteWorkspaceSkill {
+    pub workspace_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    pub version: i64,
+    #[serde(default)]
+    pub updated_by: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)] // Task 4/5
+pub struct RemoteWorkspaceAssets {
+    pub instructions: RemoteWorkspaceInstructions,
+    #[serde(default)]
+    pub skills: Vec<RemoteWorkspaceSkill>,
+    #[serde(default)]
+    pub etag: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)] // Task 4/5
+pub struct WorkspaceSkillMeta {
+    pub name: String,
+    pub description: String,
+    pub version: i64,
+    pub file_count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(dead_code)] // Task 4/5
+pub struct WorkspaceAssetsMeta {
+    pub instructions_version: i64,
+    pub has_instructions: bool,
+    pub etag: String,
+    pub synced_at: i64,
+    pub skills: Vec<WorkspaceSkillMeta>,
+}
+
 /* ==================== LOCAL STATE & LOCK LEASES (0600) ==================== */
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,7 +347,7 @@ fn lease_key(workspace: &str, session_id: &str) -> String {
     format!("{workspace}:{session_id}")
 }
 
-fn write_private_0600(path: &Path, content: &str) -> Result<()> {
+fn write_atomic_mode(path: &Path, content: &str, mode: u32) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
@@ -301,8 +361,20 @@ fn write_private_0600(path: &Path, content: &str) -> Result<()> {
         .unwrap_or_else(|| Path::new("."))
         .join(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
     let write_res = (|| -> Result<()> {
-        let mut f = adapters::create_private(&tmp)
-            .with_context(|| format!("creating private file {}", tmp.display()))?;
+        let mut f = if mode == 0o600 {
+            adapters::create_private(&tmp)
+                .with_context(|| format!("creating private file {}", tmp.display()))?
+        } else {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(mode);
+            }
+            opts.open(&tmp)
+                .with_context(|| format!("creating file {}", tmp.display()))?
+        };
         f.write_all(content.as_bytes())?;
         f.flush()?;
         Ok(())
@@ -318,10 +390,18 @@ fn write_private_0600(path: &Path, content: &str) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("setting 0600 on {}", path.display()))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .with_context(|| format!("setting {:o} on {}", mode, path.display()))?;
     }
     Ok(())
+}
+
+fn write_private_0600(path: &Path, content: &str) -> Result<()> {
+    write_atomic_mode(path, content, 0o600)
+}
+
+fn write_public_0644(path: &Path, content: &str) -> Result<()> {
+    write_atomic_mode(path, content, 0o644)
 }
 
 pub fn load_lock_leases(paths: &Paths) -> Result<BTreeMap<String, SessionLockLease>> {
@@ -576,6 +656,16 @@ fn curl_request(
     path_and_query: &str,
     body: Option<&Value>,
 ) -> Result<(u16, String)> {
+    curl_request_with_headers(target, method, path_and_query, body, &[])
+}
+
+fn curl_request_with_headers(
+    target: HttpTarget<'_>,
+    method: &str,
+    path_and_query: &str,
+    body: Option<&Value>,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, String)> {
     let base = validate_server_url(target.url, target.allow_insecure_http)?;
     let token = target.token.trim();
     if token.is_empty() {
@@ -607,6 +697,13 @@ fn curl_request(
         escape_curl_config_str(token)?
     ));
     cfg_lines.push("header = \"Accept: application/json\"".to_string());
+    for (k, v) in extra_headers {
+        cfg_lines.push(format!(
+            "header = \"{}: {}\"",
+            escape_curl_config_str(k)?,
+            escape_curl_config_str(v)?
+        ));
+    }
     if let Some(ca) = target.ca_cert.map(str::trim).filter(|s| !s.is_empty()) {
         let expanded = expand_tilde(ca);
         cfg_lines.push(format!("cacert = \"{}\"", escape_curl_config_str(&expanded)?));
@@ -698,14 +795,7 @@ fn parse_api_error(status: u16, body: &str) -> anyhow::Error {
                 return anyhow::anyhow!("conflict (409): {detail}");
             }
             422 if code == "secret_detected" => {
-                let mut refs = Vec::new();
-                if let Some(arr) = val.get("findings").and_then(Value::as_array) {
-                    for f in arr {
-                        let rule = f.get("rule").and_then(Value::as_str).unwrap_or("secret");
-                        let line = f.get("line").and_then(Value::as_u64).unwrap_or(1);
-                        refs.push(format!("{rule} (line {line})"));
-                    }
-                }
+                let refs = extract_server_422_findings_list(body);
                 let summary = if refs.is_empty() {
                     "secret detected".to_string()
                 } else {
@@ -919,14 +1009,15 @@ pub struct SanitizedSession {
 }
 
 /// Runs Gate 1 (`frag_privacy::Firewall`) on session fields and every turn BEFORE any HTTP call.
-pub fn scan_session_gate1(
+/// Returns `Ok(Ok(sanitized))` on clean, `Ok(Err(findings))` on strict secret hit, or `Err` on validation error.
+fn scan_session_gate1_detailed(
     fw: &Firewall,
     title: &str,
     summary: &str,
     topics: &[String],
     turns: &[RemoteSessionTurn],
     redact: bool,
-) -> Result<SanitizedSession> {
+) -> Result<std::result::Result<SanitizedSession, Vec<String>>> {
     let policy = if redact {
         ScanPolicy::Redact
     } else {
@@ -969,24 +1060,39 @@ pub fn scan_session_gate1(
     }
 
     if !blocked.is_empty() {
-        bail!(
-            "Gate 1 firewall blocked session upload (strict mode): {}; remove secrets or pass --redact",
-            blocked.join(", ")
-        );
+        return Ok(Err(blocked));
     }
 
     if s_title.trim().is_empty() {
         bail!("session title cannot be empty");
     }
 
-    Ok(SanitizedSession {
+    Ok(Ok(SanitizedSession {
         title: s_title,
         summary: s_summary,
         topics: s_topics,
         turns: s_turns,
         redacted_count,
         stripped_count,
-    })
+    }))
+}
+
+/// Runs Gate 1 (`frag_privacy::Firewall`) on session fields and every turn BEFORE any HTTP call.
+pub fn scan_session_gate1(
+    fw: &Firewall,
+    title: &str,
+    summary: &str,
+    topics: &[String],
+    turns: &[RemoteSessionTurn],
+    redact: bool,
+) -> Result<SanitizedSession> {
+    match scan_session_gate1_detailed(fw, title, summary, topics, turns, redact)? {
+        Ok(sanitized) => Ok(sanitized),
+        Err(blocked) => bail!(
+            "Gate 1 firewall blocked session upload (strict mode): {}; remove secrets or pass --redact",
+            blocked.join(", ")
+        ),
+    }
 }
 
 /* ==================== WORKSPACE JOIN / LS / SYNC / RM ==================== */
@@ -1018,6 +1124,8 @@ pub struct SyncWorkspaceReport {
     pub workspace: String,
     pub notes_synced: usize,
     pub sessions_synced: usize,
+    #[allow(dead_code)] // Task 5
+    pub assets_updated: bool,
 }
 
 pub fn join_workspace(
@@ -1309,6 +1417,8 @@ pub fn sync_workspace_with_token(
         sessions_synced += 1;
     }
 
+    let assets_updated = sync_workspace_assets_inner(paths, &ws_id, target, true)?;
+
     runtime.last_notes_cursor = max_cursor;
     runtime.last_synced_at = Some(now_ms());
     save_workspace_state(paths, &ws_id, runtime)?;
@@ -1317,6 +1427,7 @@ pub fn sync_workspace_with_token(
         workspace: ws_id,
         notes_synced,
         sessions_synced,
+        assets_updated,
     })
 }
 
@@ -2084,21 +2195,52 @@ pub fn pull_session(
     ws_name: &str,
     snap_id: &str,
 ) -> Result<PullSessionResult> {
+    pull_session_with(store, paths, cfg, ws_name, snap_id, None, None)
+}
+
+#[allow(dead_code)] // Task 5
+pub fn pull_session_with(
+    store: &Store,
+    paths: &Paths,
+    cfg: &Config,
+    ws_name: &str,
+    snap_id: &str,
+    agent: Option<AgentKind>,
+    cwd: Option<&Path>,
+) -> Result<PullSessionResult> {
     let rec = fetch_remote_session(store, paths, cfg, ws_name, snap_id)?;
-    let cwd = std::env::current_dir()
-        .unwrap_or_else(|_| paths.home.clone())
-        .to_string_lossy()
-        .into_owned();
-    let agent = cfg
-        .enabled_agents()
-        .into_iter()
-        .next()
-        .unwrap_or(AgentKind::Claude);
+    pull_session_from_record(store, paths, cfg, ws_name, rec, agent, cwd)
+}
+
+fn pull_session_from_record(
+    store: &Store,
+    paths: &Paths,
+    cfg: &Config,
+    ws_name: &str,
+    rec: RemoteSessionRecord,
+    agent: Option<AgentKind>,
+    cwd: Option<&Path>,
+) -> Result<PullSessionResult> {
+    let ws_id = validate_ws_name(ws_name)?;
+    let cwd = cwd
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_else(|_| paths.home.clone())
+                .to_string_lossy()
+                .into_owned()
+        });
+    let agent = agent.unwrap_or_else(|| {
+        cfg.enabled_agents()
+            .into_iter()
+            .next()
+            .unwrap_or(AgentKind::Claude)
+    });
 
     let mut messages: Vec<(Role, String)> = Vec::new();
     let intro = format!(
         "[Shared session {} from ws:{} by @{} (mode={}, v{})]\n{}",
-        rec.id, ws_name, rec.shared_by, rec.access_mode, rec.version, rec.summary
+        rec.id, ws_id, rec.shared_by, rec.access_mode, rec.version, rec.summary
     );
     messages.push((Role::User, intro.trim().to_string()));
     if rec
@@ -2134,7 +2276,12 @@ pub fn pull_session(
     let ad = adapters::adapter(agent, paths);
     let native_write = ad.write_native(&doc)?;
 
-    let sid = store.create_session(&rec.title, &cwd, "frag")?;
+    let share_mode = match rec.access_mode.as_str() {
+        "rw" => "rw",
+        "ro" => "ro",
+        _ => "private",
+    };
+    let sid = store.create_session_in(&rec.title, &cwd, "frag", &ws_id, share_mode)?;
     store.set_named(&sid)?;
 
     let now = now_ms();
@@ -2190,6 +2337,9 @@ pub fn pull_session(
     store.insert_items(&seg_id, &parsed_items)?;
     store.refresh_segment_stats(&seg_id)?;
 
+    let max_item_id = store.session_max_item_id(&sid)?;
+    store.set_session_workspace_sync(&sid, share_mode, Some(&rec.id), rec.version, max_item_id)?;
+
     native_write.publish()?;
     let md = fs::metadata(native_write.file()).with_context(|| format!("stat {path_s}"))?;
     #[cfg(unix)]
@@ -2217,14 +2367,19 @@ pub fn pull_session(
     })
 }
 
-pub fn lock_session(
+struct LockConflict {
+    locked_by: Option<String>,
+    lock_expires_at: Option<String>,
+}
+
+fn lock_session_raw(
     store: &Store,
     paths: &Paths,
     cfg: &Config,
     ws_name: &str,
     snap_id: &str,
     ttl_secs: u64,
-) -> Result<RemoteLockGrant> {
+) -> Result<std::result::Result<RemoteLockGrant, LockConflict>> {
     let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
     if AccessRole::parse(&ws.role) == Some(AccessRole::Ro) {
         bail!(
@@ -2247,6 +2402,21 @@ pub fn lock_session(
     );
     let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
     let (status, body) = curl_request(target, "POST", &path, Some(&req_body))?;
+    if status == 423 {
+        let val = serde_json::from_str::<Value>(&body).ok();
+        let locked_by = val
+            .as_ref()
+            .and_then(|v| v.get("locked_by").and_then(Value::as_str))
+            .map(str::to_string);
+        let lock_expires_at = val
+            .as_ref()
+            .and_then(|v| v.get("lock_expires_at").and_then(Value::as_str))
+            .map(str::to_string);
+        return Ok(Err(LockConflict {
+            locked_by,
+            lock_expires_at,
+        }));
+    }
     ensure_success(status, &body)?;
 
     let grant: RemoteLockGrant =
@@ -2273,7 +2443,25 @@ pub fn lock_session(
         let _ = store.upsert_shared_session_cache(&cached);
     }
 
-    Ok(grant)
+    Ok(Ok(grant))
+}
+
+pub fn lock_session(
+    store: &Store,
+    paths: &Paths,
+    cfg: &Config,
+    ws_name: &str,
+    snap_id: &str,
+    ttl_secs: u64,
+) -> Result<RemoteLockGrant> {
+    match lock_session_raw(store, paths, cfg, ws_name, snap_id, ttl_secs)? {
+        Ok(grant) => Ok(grant),
+        Err(c) => {
+            let holder = c.locked_by.as_deref().unwrap_or("another user");
+            let until = c.lock_expires_at.as_deref().unwrap_or("unknown");
+            bail!("session is locked (423) by @{holder} until {until}");
+        }
+    }
 }
 
 pub fn unlock_session(
@@ -2383,6 +2571,947 @@ pub fn push_session(
     cache_remote_session_record(store, &ws_id, &updated)?;
 
     Ok(updated)
+}
+
+/* ==================== WORKSPACE ASSETS, QUARANTINE & LIVE SYNC ==================== */
+
+const MAX_INSTRUCTIONS_BYTES: usize = 256 * 1024;
+const MAX_SKILL_FILES: usize = 32;
+const MAX_SKILL_TOTAL_BYTES: usize = 512 * 1024;
+const MAX_SKILL_PATH_SEGMENTS: usize = 4;
+
+#[allow(dead_code)] // Task 4/5
+pub fn workspace_instructions_path(paths: &Paths, ws: &str) -> PathBuf {
+    paths.workspace_dir(ws).join("instructions.md")
+}
+
+#[allow(dead_code)] // Task 4/5
+pub fn workspace_skills_dir(paths: &Paths, ws: &str) -> PathBuf {
+    paths.workspace_dir(ws).join("skills")
+}
+
+fn workspace_assets_meta_path(paths: &Paths, ws: &str) -> PathBuf {
+    paths.workspace_dir(ws).join("assets.json")
+}
+
+#[allow(dead_code)] // Task 4/5
+pub fn load_workspace_assets_meta(paths: &Paths, ws: &str) -> WorkspaceAssetsMeta {
+    let Ok(ws_id) = validate_ws_name(ws) else {
+        return WorkspaceAssetsMeta::default();
+    };
+    let file = workspace_assets_meta_path(paths, &ws_id);
+    let Ok(text) = fs::read_to_string(&file) else {
+        return WorkspaceAssetsMeta::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn validate_ws_name(raw: &str) -> Result<String> {
+    let clean = validate_path_segment("workspace", raw)?;
+    if clean.contains("..") {
+        bail!("invalid workspace: '{raw}'");
+    }
+    Ok(clean)
+}
+
+fn validate_skill_name(name: &str) -> Result<()> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        bail!("skill name must be 1..=64 characters");
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        bail!("skill name must start with a lowercase ASCII letter or digit");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        bail!("skill name may only contain lowercase ASCII letters, digits, '-' and '_'");
+    }
+    Ok(())
+}
+
+fn validate_skill_file_path(path: &str) -> Result<()> {
+    if path.is_empty() {
+        bail!("skill file path cannot be empty");
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        bail!("skill file path '{path}' must be relative");
+    }
+    if path.ends_with('/') {
+        bail!("skill file path '{path}' must not end with '/'");
+    }
+    if path.contains('\\') {
+        bail!("skill file path '{path}' must not contain backslashes");
+    }
+    if path.contains('\0') || path.chars().any(char::is_control) {
+        bail!("skill file path must not contain null or control characters");
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.len() > MAX_SKILL_PATH_SEGMENTS {
+        bail!("skill file path '{path}' exceeds maximum depth of {MAX_SKILL_PATH_SEGMENTS} segments");
+    }
+    for seg in segments {
+        if seg.is_empty() {
+            bail!("skill file path '{path}' contains an empty segment");
+        }
+        if seg == "." || seg == ".." {
+            bail!("skill file path '{path}' must not contain '.' or '..' components");
+        }
+    }
+    Ok(())
+}
+
+fn validate_skill_files(files: &BTreeMap<String, String>) -> Result<()> {
+    if files.len() > MAX_SKILL_FILES {
+        bail!("skill bundle exceeds maximum of {MAX_SKILL_FILES} files");
+    }
+    match files.get("SKILL.md") {
+        Some(content) if !content.trim().is_empty() => {}
+        _ => bail!("skill bundle must include a non-empty 'SKILL.md' file"),
+    }
+
+    let mut total_bytes = 0usize;
+    let mut seen_lower: HashSet<String> = HashSet::with_capacity(files.len());
+    let mut dir_prefixes_lower: HashSet<String> = HashSet::new();
+
+    for (path, content) in files {
+        validate_skill_file_path(path)?;
+        let lower = path.to_ascii_lowercase();
+        if !seen_lower.insert(lower.clone()) {
+            bail!("skill bundle contains duplicate paths differing only by case: '{path}'");
+        }
+        total_bytes = total_bytes
+            .checked_add(content.len())
+            .context("skill bundle size overflow")?;
+        if total_bytes > MAX_SKILL_TOTAL_BYTES {
+            bail!("skill bundle exceeds maximum total size of 512 KiB");
+        }
+        let mut prefix = String::new();
+        let parts: Vec<&str> = lower.split('/').collect();
+        for seg in &parts[..parts.len().saturating_sub(1)] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            dir_prefixes_lower.insert(prefix.clone());
+        }
+    }
+
+    for lower in &seen_lower {
+        if dir_prefixes_lower.contains(lower) {
+            bail!("skill bundle path '{lower}' conflicts with a directory prefix");
+        }
+    }
+
+    Ok(())
+}
+
+fn ensure_real_dir(dir: &Path) -> Result<()> {
+    if let Ok(md) = fs::symlink_metadata(dir)
+        && md.file_type().is_symlink()
+    {
+        fs::remove_file(dir).with_context(|| format!("removing symlink at {}", dir.display()))?;
+    }
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))
+}
+
+fn remove_path_if_exists(path: &Path) -> Result<()> {
+    let Ok(md) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if md.file_type().is_symlink() || !md.is_dir() {
+        fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
+    } else {
+        fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))
+    }
+}
+
+pub fn materialize_workspace_assets(
+    paths: &Paths,
+    ws: &str,
+    bundle: &RemoteWorkspaceAssets,
+) -> Result<WorkspaceAssetsMeta> {
+    let ws_id = validate_ws_name(ws)?;
+
+    // Validate the entire bundle BEFORE writing anything to disk.
+    let mut expected_skills: HashSet<String> = HashSet::with_capacity(bundle.skills.len());
+    for skill in &bundle.skills {
+        validate_skill_name(&skill.name)?;
+        if !expected_skills.insert(skill.name.clone()) {
+            bail!("duplicate skill name '{}' in workspace assets bundle", skill.name);
+        }
+        validate_skill_files(&skill.files)?;
+    }
+
+    let ws_dir = paths.workspace_dir(&ws_id);
+    ensure_real_dir(&ws_dir)?;
+
+    let inst_path = workspace_instructions_path(paths, &ws_id);
+    remove_path_if_exists(&inst_path)?;
+    write_public_0644(&inst_path, &bundle.instructions.content)?;
+
+    let skills_dir = workspace_skills_dir(paths, &ws_id);
+    ensure_real_dir(&skills_dir)?;
+
+    for entry in fs::read_dir(&skills_dir).with_context(|| format!("reading {}", skills_dir.display()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".tmp-") || !expected_skills.contains(name_str.as_ref()) {
+            remove_path_if_exists(&entry.path())?;
+        }
+    }
+
+    let mut skill_metas = Vec::with_capacity(bundle.skills.len());
+    for skill in &bundle.skills {
+        let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let stage_dir = skills_dir.join(format!(".tmp-{}-{}-{nonce}", skill.name, std::process::id()));
+        fs::create_dir_all(&stage_dir)
+            .with_context(|| format!("creating staging dir {}", stage_dir.display()))?;
+
+        let write_stage = (|| -> Result<()> {
+            for (rel_path, content) in &skill.files {
+                let dest = stage_dir.join(rel_path);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("creating {}", parent.display()))?;
+                }
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o644);
+                }
+                let mut f = opts
+                    .open(&dest)
+                    .with_context(|| format!("creating {}", dest.display()))?;
+                f.write_all(content.as_bytes())?;
+                f.flush()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_stage {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
+
+        let target_dir = skills_dir.join(&skill.name);
+        if let Err(err) = remove_path_if_exists(&target_dir) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&stage_dir, &target_dir) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err).with_context(|| {
+                format!("moving {} to {}", stage_dir.display(), target_dir.display())
+            });
+        }
+
+        skill_metas.push(WorkspaceSkillMeta {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            version: skill.version,
+            file_count: skill.files.len(),
+        });
+    }
+
+    let meta = WorkspaceAssetsMeta {
+        instructions_version: bundle.instructions.version,
+        has_instructions: !bundle.instructions.content.trim().is_empty(),
+        etag: bundle.etag.clone(),
+        synced_at: now_ms(),
+        skills: skill_metas,
+    };
+    write_public_0644(
+        &workspace_assets_meta_path(paths, &ws_id),
+        &serde_json::to_string_pretty(&meta)?,
+    )?;
+
+    Ok(meta)
+}
+
+fn sync_workspace_assets_inner(
+    paths: &Paths,
+    ws_id: &str,
+    target: HttpTarget<'_>,
+    allow_404: bool,
+) -> Result<bool> {
+    let mut meta = load_workspace_assets_meta(paths, ws_id);
+    let etag_hdr = meta.etag.trim().to_string();
+    let headers: Vec<(&str, &str)> = if etag_hdr.is_empty() {
+        Vec::new()
+    } else {
+        vec![("If-None-Match", etag_hdr.as_str())]
+    };
+
+    let path = format!("/v1/workspaces/{}/assets", pct_encode(ws_id));
+    let (status, body) = curl_request_with_headers(target, "GET", &path, None, &headers)?;
+    if allow_404 && status == 404 {
+        return Ok(false);
+    }
+    if status == 304 {
+        meta.synced_at = now_ms();
+        ensure_real_dir(&paths.workspace_dir(ws_id))?;
+        write_public_0644(
+            &workspace_assets_meta_path(paths, ws_id),
+            &serde_json::to_string_pretty(&meta)?,
+        )?;
+        return Ok(false);
+    }
+    ensure_success(status, &body)?;
+
+    let bundle: RemoteWorkspaceAssets =
+        serde_json::from_str(&body).context("parsing workspace assets response")?;
+    materialize_workspace_assets(paths, ws_id, &bundle)?;
+    Ok(true)
+}
+
+#[allow(dead_code)] // Task 4/5
+pub fn sync_workspace_assets(
+    paths: &Paths,
+    cfg: &Config,
+    ws_name: &str,
+    timeout_secs: Option<u64>,
+) -> Result<bool> {
+    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
+    let ws_id = validate_ws_name(&ws.name)?;
+    let target = target_for(ws, &token, timeout_secs.unwrap_or(DEFAULT_HTTP_TIMEOUT_SECS));
+    sync_workspace_assets_inner(paths, &ws_id, target, false)
+}
+
+#[allow(dead_code)] // Task 4
+pub fn set_workspace_instructions(
+    paths: &Paths,
+    cfg: &Config,
+    ws_name: &str,
+    content: &str,
+) -> Result<RemoteWorkspaceInstructions> {
+    if content.len() > MAX_INSTRUCTIONS_BYTES {
+        bail!("instructions content exceeds 256 KiB limit");
+    }
+    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
+    let ws_id = validate_ws_name(&ws.name)?;
+
+    let fw = firewall_for_workspace(paths, cfg, &ws_id);
+    let rep = fw.scan(content, ScanPolicy::Strict);
+    if !rep.allowed {
+        let refs: Vec<String> = rep
+            .findings
+            .iter()
+            .map(|f| format!("instructions: {} (line {})", f.rule, f.line))
+            .collect();
+        bail!(
+            "Gate 1 firewall blocked instructions upload (strict mode): {}",
+            refs.join(", ")
+        );
+    }
+
+    let req_body = json!({ "content": rep.sanitized });
+    let path = format!("/v1/workspaces/{}/instructions", pct_encode(&ws_id));
+    let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
+    let (status, resp_body) = curl_request(target, "PUT", &path, Some(&req_body))?;
+    ensure_success(status, &resp_body)?;
+
+    let saved: RemoteWorkspaceInstructions =
+        serde_json::from_str(&resp_body).context("parsing workspace instructions response")?;
+    sync_workspace_assets_inner(paths, &ws_id, target, false)?;
+    Ok(saved)
+}
+
+fn collect_skill_dir_files(
+    root: &Path,
+    cur: &Path,
+    depth: usize,
+    files: &mut BTreeMap<String, String>,
+    total_bytes: &mut usize,
+) -> Result<()> {
+    for entry in fs::read_dir(cur).with_context(|| format!("reading {}", cur.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        let md = fs::symlink_metadata(&path)
+            .with_context(|| format!("inspecting {}", path.display()))?;
+        if md.file_type().is_symlink() {
+            bail!("symlinks are not allowed in workspace skill directories: {}", path.display());
+        }
+        let rel = path
+            .strip_prefix(root)
+            .with_context(|| format!("computing relative path for {}", path.display()))?;
+        let rel_str = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if md.is_dir() {
+            if depth + 1 >= MAX_SKILL_PATH_SEGMENTS {
+                bail!("skill directory depth exceeds {MAX_SKILL_PATH_SEGMENTS} segments at '{rel_str}'");
+            }
+            collect_skill_dir_files(root, &path, depth + 1, files, total_bytes)?;
+            continue;
+        }
+        if !md.is_file() {
+            bail!("non-regular file is not allowed in skill bundle: '{rel_str}'");
+        }
+        if files.len() >= MAX_SKILL_FILES {
+            bail!("skill bundle exceeds maximum of {MAX_SKILL_FILES} files");
+        }
+        let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        *total_bytes = total_bytes
+            .checked_add(bytes.len())
+            .context("skill bundle size overflow")?;
+        if *total_bytes > MAX_SKILL_TOTAL_BYTES {
+            bail!("skill bundle exceeds maximum total size of 512 KiB");
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| anyhow::anyhow!("skill file '{rel_str}' must be valid UTF-8 text"))?;
+        if text.contains('\0') {
+            bail!("skill file '{rel_str}' contains binary NUL byte");
+        }
+        validate_skill_file_path(&rel_str)?;
+        files.insert(rel_str, text);
+    }
+    Ok(())
+}
+
+#[allow(dead_code)] // Task 4
+pub fn push_workspace_skill(
+    paths: &Paths,
+    cfg: &Config,
+    ws_name: &str,
+    dir: &Path,
+) -> Result<RemoteWorkspaceSkill> {
+    let md = fs::symlink_metadata(dir)
+        .with_context(|| format!("reading skill directory {}", dir.display()))?;
+    if md.file_type().is_symlink() {
+        bail!("skill directory must not be a symlink: {}", dir.display());
+    }
+    if !md.is_dir() {
+        bail!("skill path is not a directory: {}", dir.display());
+    }
+    let skill_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("invalid skill directory name")?;
+    validate_skill_name(skill_name)?;
+
+    let mut files = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    collect_skill_dir_files(dir, dir, 0, &mut files, &mut total_bytes)?;
+    validate_skill_files(&files)?;
+
+    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
+    let ws_id = validate_ws_name(&ws.name)?;
+
+    let fw = firewall_for_workspace(paths, cfg, &ws_id);
+    let mut blocked = Vec::new();
+    let mut sanitized_files = BTreeMap::new();
+    for (rel_path, content) in files {
+        let rep = fw.scan(&content, ScanPolicy::Strict);
+        if !rep.allowed {
+            for f in &rep.findings {
+                blocked.push(format!("{rel_path}: {} (line {})", f.rule, f.line));
+            }
+        }
+        sanitized_files.insert(rel_path, rep.sanitized);
+    }
+    if !blocked.is_empty() {
+        bail!(
+            "Gate 1 firewall blocked skill upload (strict mode): {}",
+            blocked.join(", ")
+        );
+    }
+
+    let req_body = json!({ "files": sanitized_files });
+    let path = format!(
+        "/v1/workspaces/{}/skills/{}",
+        pct_encode(&ws_id),
+        pct_encode(skill_name)
+    );
+    let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
+    let (status, resp_body) = curl_request(target, "PUT", &path, Some(&req_body))?;
+    ensure_success(status, &resp_body)?;
+
+    let saved: RemoteWorkspaceSkill =
+        serde_json::from_str(&resp_body).context("parsing workspace skill response")?;
+    sync_workspace_assets_inner(paths, &ws_id, target, false)?;
+    Ok(saved)
+}
+
+#[allow(dead_code)] // Task 4
+pub fn delete_workspace_skill(
+    paths: &Paths,
+    cfg: &Config,
+    ws_name: &str,
+    skill_name: &str,
+) -> Result<()> {
+    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
+    let ws_id = validate_ws_name(&ws.name)?;
+    validate_skill_name(skill_name)?;
+
+    let path = format!(
+        "/v1/workspaces/{}/skills/{}",
+        pct_encode(&ws_id),
+        pct_encode(skill_name)
+    );
+    let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
+    let (status, resp_body) = curl_request(target, "DELETE", &path, None)?;
+    ensure_success(status, &resp_body)?;
+    sync_workspace_assets_inner(paths, &ws_id, target, false)?;
+    Ok(())
+}
+
+#[allow(dead_code)] // Task 4
+pub fn write_quarantine_note(
+    paths: &Paths,
+    ws_name: &str,
+    title: &str,
+    body: &str,
+    findings: &[String],
+) -> Result<PathBuf> {
+    let qdir = paths.quarantine_dir();
+    fs::create_dir_all(&qdir).with_context(|| format!("creating {}", qdir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&qdir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting 0700 on {}", qdir.display()))?;
+    }
+
+    let ws_slug = slugify(ws_name);
+    let title_slug = slugify(title);
+    let ws_part = if ws_slug.is_empty() { "workspace" } else { ws_slug.as_str() };
+    let title_part = if title_slug.is_empty() { "note" } else { title_slug.as_str() };
+    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let dest = qdir.join(format!("{}-{ws_part}-{title_part}-{nonce}.md", now_ms()));
+
+    let clean_title = title.replace(['\r', '\n'], " ");
+    let clean_ws = ws_name.replace(['\r', '\n'], " ");
+    let ts = ms_to_rfc3339(now_ms());
+    let mut content = format!(
+        "# Quarantine: {clean_title}\n\n- Workspace: {clean_ws}\n- Quarantined at: {ts}\n"
+    );
+    if !findings.is_empty() {
+        content.push_str("- Findings:\n");
+        for f in findings {
+            content.push_str(&format!("  - {}\n", f.replace(['\r', '\n'], " ")));
+        }
+    }
+    content.push_str("\n---\n\n");
+    content.push_str(body);
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+
+    write_private_0600(&dest, &content)?;
+    Ok(dest)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Task 4/5
+pub enum LivePushOutcome {
+    UpToDate,
+    Pushed { snap_id: String, version: i64, created: bool },
+    SecretBlocked { findings: Vec<String> },
+    Conflict { remote_version: i64, locked_by: Option<String> },
+    SkippedPrivate,
+}
+
+fn extract_server_422_findings_list(body: &str) -> Vec<String> {
+    let mut findings = Vec::new();
+    if let Ok(val) = serde_json::from_str::<Value>(body)
+        && let Some(arr) = val.get("findings").and_then(Value::as_array)
+    {
+        for f in arr {
+            let rule = f.get("rule").and_then(Value::as_str).unwrap_or("secret");
+            let line = f.get("line").and_then(Value::as_u64).unwrap_or(1);
+            findings.push(format!("{rule} (line {line})"));
+        }
+    }
+    findings
+}
+
+#[allow(dead_code)] // Task 4
+fn extract_server_422_findings(body: &str) -> Vec<String> {
+    let mut findings = extract_server_422_findings_list(body);
+    if findings.is_empty() {
+        findings.push("secret_detected".to_string());
+    }
+    findings
+}
+
+#[allow(dead_code)] // Task 4
+fn is_lease_active(lease: &SessionLockLease) -> bool {
+    DateTime::parse_from_rfc3339(lease.lock_expires_at.trim())
+        .is_ok_and(|dt| dt.with_timezone(&Utc) > Utc::now())
+}
+
+#[allow(dead_code)] // Task 4
+fn remote_lock_is_active(rec: &RemoteSessionRecord) -> bool {
+    let Some(holder) = rec.locked_by.as_deref() else {
+        return false;
+    };
+    if holder.trim().is_empty() {
+        return false;
+    }
+    match rec.lock_expires_at.as_deref() {
+        Some(raw) => DateTime::parse_from_rfc3339(raw.trim())
+            .is_ok_and(|dt| dt.with_timezone(&Utc) > Utc::now()),
+        None => true,
+    }
+}
+
+#[allow(dead_code)] // Task 4
+pub fn sync_local_shared_session(
+    store: &Store,
+    paths: &Paths,
+    cfg: &Config,
+    sid: &str,
+) -> Result<LivePushOutcome> {
+    let session = store.session(sid)?;
+    if session.workspace == "personal"
+        || session.share_mode == "private"
+        || session.status == "trashed"
+    {
+        return Ok(LivePushOutcome::SkippedPrivate);
+    }
+    if session.share_mode != "rw" && session.share_mode != "ro" {
+        return Ok(LivePushOutcome::SkippedPrivate);
+    }
+
+    let max_item_id = store.session_max_item_id(sid)?;
+    if max_item_id == 0
+        || (session.remote_snap_id.is_some()
+            && max_item_id <= session.last_synced_item_id
+            && session.sync_status.is_empty())
+    {
+        return Ok(LivePushOutcome::UpToDate);
+    }
+
+    let (ws, token) = find_remote_and_token(paths, cfg, &session.workspace)?;
+    let ws_id = validate_ws_name(&ws.name)?;
+    if AccessRole::parse(&ws.role) == Some(AccessRole::Ro) {
+        bail!(
+            "workspace '{}' has read-only (ro) role; cannot push sessions",
+            ws.name
+        );
+    }
+    let meta = load_workspace_state(paths, &ws_id);
+    let redact = session.redact_on_push || meta.secret_policy.eq_ignore_ascii_case("redact");
+
+    let existing_cache = session
+        .remote_snap_id
+        .as_deref()
+        .and_then(|id| store.get_shared_session_cache(id).ok().flatten());
+    let include_tools = existing_cache.as_ref().is_some_and(|c| c.tools_included);
+    let topics: Vec<String> = existing_cache
+        .as_ref()
+        .and_then(|c| serde_json::from_str(&c.topics_json).ok())
+        .unwrap_or_default();
+
+    let (title, summary, turns) = build_session_turns_from_store(store, sid, include_tools)?;
+    let fw = build_firewall(&meta.extra_patterns, &cfg.memory.redact_patterns);
+    let sanitized = match scan_session_gate1_detailed(&fw, &title, &summary, &topics, &turns, redact)? {
+        Ok(s) => s,
+        Err(findings) => {
+            store.set_session_sync_status(sid, "secret_blocked")?;
+            return Ok(LivePushOutcome::SecretBlocked { findings });
+        }
+    };
+
+    let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
+    match session.remote_snap_id.as_deref() {
+        None => {
+            let req_body = json!({
+                "title": sanitized.title,
+                "summary": sanitized.summary,
+                "topics": sanitized.topics,
+                "access_mode": session.share_mode,
+                "turns": sanitized.turns,
+                "tools_included": include_tools,
+                "redact": redact,
+            });
+            let path = format!("/v1/workspaces/{}/sessions", pct_encode(&ws_id));
+            let (status, resp_body) = curl_request(target, "POST", &path, Some(&req_body))?;
+            if status == 422 {
+                let findings = extract_server_422_findings(&resp_body);
+                store.set_session_sync_status(sid, "secret_blocked")?;
+                return Ok(LivePushOutcome::SecretBlocked { findings });
+            }
+            ensure_success(status, &resp_body)?;
+
+            let mut rec: RemoteSessionRecord =
+                serde_json::from_str(&resp_body).context("parsing created shared session")?;
+            if session.share_mode == "rw" {
+                match lock_session_raw(store, paths, cfg, &ws_id, &rec.id, 900)? {
+                    Ok(grant) => {
+                        rec.locked_by = Some(grant.locked_by);
+                        rec.lock_expires_at = Some(grant.lock_expires_at);
+                    }
+                    Err(c) => {
+                        store.set_session_workspace_sync(
+                            sid,
+                            &session.share_mode,
+                            Some(&rec.id),
+                            rec.version,
+                            max_item_id,
+                        )?;
+                        store.set_session_sync_status(sid, "conflict")?;
+                        cache_remote_session_record(store, &ws_id, &rec)?;
+                        return Ok(LivePushOutcome::Conflict {
+                            remote_version: rec.version,
+                            locked_by: c.locked_by,
+                        });
+                    }
+                }
+            }
+            store.set_session_workspace_sync(
+                sid,
+                &session.share_mode,
+                Some(&rec.id),
+                rec.version,
+                max_item_id,
+            )?;
+            store.set_session_sync_status(sid, "")?;
+            cache_remote_session_record(store, &ws_id, &rec)?;
+            Ok(LivePushOutcome::Pushed {
+                snap_id: rec.id,
+                version: rec.version,
+                created: true,
+            })
+        }
+        Some(snap_id) => {
+            let clean_snap = validate_path_segment("session id", snap_id)?;
+            let mut active_lease = None;
+            if session.share_mode == "rw" {
+                let lease = get_lock_lease(paths, &ws_id, &clean_snap)?
+                    .filter(is_lease_active);
+                if let Some(l) = lease {
+                    active_lease = Some(l);
+                } else {
+                    let remote = fetch_remote_session(store, paths, cfg, &ws_id, &clean_snap)?;
+                    let other_locked = remote_lock_is_active(&remote)
+                        && meta
+                            .actor
+                            .as_deref()
+                            .is_some_and(|me| remote.locked_by.as_deref() != Some(me));
+                    if remote.version > session.remote_version || other_locked {
+                        store.set_session_sync_status(sid, "conflict")?;
+                        return Ok(LivePushOutcome::Conflict {
+                            remote_version: remote.version,
+                            locked_by: remote.locked_by,
+                        });
+                    }
+                    match lock_session_raw(store, paths, cfg, &ws_id, &clean_snap, 900)? {
+                        Ok(grant) => {
+                            active_lease = Some(SessionLockLease {
+                                workspace: ws_id.clone(),
+                                session_id: clean_snap.clone(),
+                                lock_token: grant.lock_token,
+                                locked_by: grant.locked_by,
+                                lock_expires_at: grant.lock_expires_at,
+                                version: grant.version,
+                            });
+                        }
+                        Err(c) => {
+                            store.set_session_sync_status(sid, "conflict")?;
+                            return Ok(LivePushOutcome::Conflict {
+                                remote_version: remote.version,
+                                locked_by: c.locked_by.or(remote.locked_by),
+                            });
+                        }
+                    }
+                }
+            }
+
+            let req_body = if let Some(ref lease) = active_lease {
+                json!({
+                    "lock_token": lease.lock_token,
+                    "expected_version": session.remote_version,
+                    "title": sanitized.title,
+                    "summary": sanitized.summary,
+                    "turns": sanitized.turns,
+                    "tools_included": include_tools,
+                    "redact": redact,
+                })
+            } else if session.remote_version > 0 {
+                json!({
+                    "expected_version": session.remote_version,
+                    "title": sanitized.title,
+                    "summary": sanitized.summary,
+                    "turns": sanitized.turns,
+                    "tools_included": include_tools,
+                    "redact": redact,
+                })
+            } else {
+                json!({
+                    "title": sanitized.title,
+                    "summary": sanitized.summary,
+                    "turns": sanitized.turns,
+                    "tools_included": include_tools,
+                    "redact": redact,
+                })
+            };
+
+            let path = format!(
+                "/v1/workspaces/{}/sessions/{}",
+                pct_encode(&ws_id),
+                pct_encode(&clean_snap)
+            );
+            let (status, resp_body) = curl_request(target, "PUT", &path, Some(&req_body))?;
+            if status == 422 {
+                let findings = extract_server_422_findings(&resp_body);
+                store.set_session_sync_status(sid, "secret_blocked")?;
+                return Ok(LivePushOutcome::SecretBlocked { findings });
+            }
+            if status == 409 || status == 423 {
+                let val = serde_json::from_str::<Value>(&resp_body).ok();
+                let remote_version = val
+                    .as_ref()
+                    .and_then(|v| v.get("current_version").and_then(Value::as_i64))
+                    .unwrap_or(session.remote_version);
+                let locked_by = val
+                    .as_ref()
+                    .and_then(|v| v.get("locked_by").and_then(Value::as_str))
+                    .map(str::to_string);
+                store.set_session_sync_status(sid, "conflict")?;
+                return Ok(LivePushOutcome::Conflict {
+                    remote_version,
+                    locked_by,
+                });
+            }
+            ensure_success(status, &resp_body)?;
+
+            let updated: RemoteSessionRecord =
+                serde_json::from_str(&resp_body).context("parsing pushed shared session")?;
+            if let Some(mut lease) = active_lease {
+                lease.version = updated.version;
+                save_lock_lease(paths, lease)?;
+            }
+            store.set_session_workspace_sync(
+                sid,
+                &session.share_mode,
+                Some(&updated.id),
+                updated.version,
+                max_item_id,
+            )?;
+            store.set_session_sync_status(sid, "")?;
+            cache_remote_session_record(store, &ws_id, &updated)?;
+            Ok(LivePushOutcome::Pushed {
+                snap_id: updated.id,
+                version: updated.version,
+                created: false,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Task 5
+pub enum PullOrResumeOutcome {
+    Ready {
+        session_id: String,
+        remote_snap_id: String,
+        remote_version: i64,
+        acquired_lock: bool,
+        fast_forwarded: bool,
+    },
+    LockedByOther {
+        locked_by: String,
+        lock_expires_at: Option<String>,
+    },
+    Diverged {
+        local_session_id: String,
+        local_version: i64,
+        remote_version: i64,
+    },
+}
+
+#[allow(dead_code, clippy::too_many_arguments)] // Task 5
+pub fn pull_or_fast_forward_session(
+    store: &Store,
+    paths: &Paths,
+    cfg: &Config,
+    ws_name: &str,
+    snap_id: &str,
+    agent: AgentKind,
+    cwd: &Path,
+    acquire_rw_lock: bool,
+    force_replace_local: bool,
+) -> Result<PullOrResumeOutcome> {
+    let ws_id = validate_ws_name(ws_name)?;
+    let clean_id = validate_path_segment("session id", snap_id)?;
+    let remote = fetch_remote_session(store, paths, cfg, &ws_id, &clean_id)?;
+    let local = store.session_by_remote_snap(&ws_id, &clean_id)?;
+
+    if let Some(ref l) = local {
+        let has_unsynced = store.session_max_item_id(&l.id)? > l.last_synced_item_id;
+        if remote.version > l.remote_version && has_unsynced && !force_replace_local {
+            return Ok(PullOrResumeOutcome::Diverged {
+                local_session_id: l.id.clone(),
+                local_version: l.remote_version,
+                remote_version: remote.version,
+            });
+        }
+    }
+
+    let mut acquired_lock = false;
+    if acquire_rw_lock {
+        match lock_session_raw(store, paths, cfg, &ws_id, &clean_id, 900)? {
+            Ok(_) => acquired_lock = true,
+            Err(c) => {
+                return Ok(PullOrResumeOutcome::LockedByOther {
+                    locked_by: c.locked_by.unwrap_or_else(|| "another user".into()),
+                    lock_expires_at: c.lock_expires_at,
+                });
+            }
+        }
+    }
+
+    let mut fast_forwarded = false;
+    if let Some(l) = local {
+        if remote.version <= l.remote_version {
+            return Ok(PullOrResumeOutcome::Ready {
+                session_id: l.id,
+                remote_snap_id: clean_id,
+                remote_version: remote.version,
+                acquired_lock,
+                fast_forwarded: false,
+            });
+        }
+        store.set_session_workspace_sync(
+            &l.id,
+            "private",
+            None,
+            l.remote_version,
+            l.last_synced_item_id,
+        )?;
+        store.set_status(&l.id, "archived")?;
+        fast_forwarded = true;
+    }
+
+    let pulled = pull_session_from_record(
+        store,
+        paths,
+        cfg,
+        &ws_id,
+        remote,
+        Some(agent),
+        Some(cwd),
+    )?;
+
+    Ok(PullOrResumeOutcome::Ready {
+        session_id: pulled.local_session_id,
+        remote_snap_id: pulled.record.id,
+        remote_version: pulled.record.version,
+        acquired_lock,
+        fast_forwarded,
+    })
 }
 
 /* ==================== SERVER INIT (COMPOSE + .ENV) ==================== */
@@ -2841,9 +3970,16 @@ mod tests {
     }
 
     impl MockHttpServer {
-        fn spawn<F>(handler: F) -> Self
+        fn spawn<F>(mut handler: F) -> Self
         where
             F: FnMut(&str, &str) -> (u16, String) + Send + 'static,
+        {
+            Self::spawn_full(move |method, path, _headers, _body| handler(method, path))
+        }
+
+        fn spawn_full<F>(handler: F) -> Self
+        where
+            F: FnMut(&str, &str, &BTreeMap<String, String>, &str) -> (u16, String) + Send + 'static,
         {
             use std::io::{BufRead, BufReader, Read, Write as _};
             use std::sync::atomic::{AtomicBool, Ordering};
@@ -2874,6 +4010,7 @@ mod tests {
                     let method = parts.next().unwrap_or("").to_string();
                     let path = parts.next().unwrap_or("").to_string();
                     let mut content_len = 0usize;
+                    let mut hdrs = BTreeMap::new();
                     loop {
                         let mut hdr = String::new();
                         if reader.read_line(&mut hdr).unwrap_or(0) == 0 {
@@ -2883,18 +4020,24 @@ mod tests {
                         if trimmed.is_empty() {
                             break;
                         }
-                        if let Some((k, v)) = trimmed.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("content-length")
-                        {
-                            content_len = v.trim().parse().unwrap_or(0);
+                        if let Some((k, v)) = trimmed.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            let vv = v.trim().to_string();
+                            if kl == "content-length" {
+                                content_len = vv.parse().unwrap_or(0);
+                            }
+                            hdrs.insert(kl, vv);
                         }
                     }
-                    if content_len > 0 {
-                        let mut sink = vec![0u8; content_len];
-                        let _ = reader.read_exact(&mut sink);
-                    }
+                    let req_body = if content_len > 0 {
+                        let mut buf = vec![0u8; content_len];
+                        let _ = reader.read_exact(&mut buf);
+                        String::from_utf8_lossy(&buf).into_owned()
+                    } else {
+                        String::new()
+                    };
                     reqs_bg.lock().unwrap().push((method.clone(), path.clone()));
-                    let (status, body) = handler(&method, &path);
+                    let (status, body) = handler(&method, &path, &hdrs, &req_body);
                     let resp = format!(
                         "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -3254,5 +4397,830 @@ mod tests {
             .filter(|(_, p)| p.starts_with("/v1/workspaces/eng2/notes"))
             .count();
         assert_eq!(stuck_note_reqs, 2);
+    }
+
+    #[test]
+    fn materialize_skills_rejects_traversal_and_prunes_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+
+        let make_skill = |name: &str, files: BTreeMap<String, String>| RemoteWorkspaceSkill {
+            workspace_id: "eng".into(),
+            name: name.into(),
+            description: "Skill desc".into(),
+            files,
+            version: 1,
+            updated_by: "admin".into(),
+            created_at: "2026-12-09T00:00:00Z".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+        };
+        let make_bundle = |inst: &str, skills: Vec<RemoteWorkspaceSkill>, etag: &str| RemoteWorkspaceAssets {
+            instructions: RemoteWorkspaceInstructions {
+                workspace_id: "eng".into(),
+                content: inst.into(),
+                version: 1,
+                updated_by: "admin".into(),
+                updated_at: "2026-12-09T00:00:00Z".into(),
+            },
+            skills,
+            etag: etag.into(),
+        };
+
+        // Invalid workspace name rejected before writing.
+        let valid_files = BTreeMap::from([("SKILL.md".into(), "# Alpha\nDo things.".into())]);
+        let ok_bundle = make_bundle("Team rules", vec![make_skill("alpha", valid_files.clone())], "\"e1\"");
+        assert!(materialize_workspace_assets(&paths, "../evil", &ok_bundle).is_err());
+        assert!(materialize_workspace_assets(&paths, "a/b", &ok_bundle).is_err());
+        assert!(!paths.data_dir.join("evil").exists());
+
+        // Invalid skill names & paths rejected BEFORE touching disk.
+        let bad_names = ["../escape", "BadName", "-lead", ""];
+        for bad in bad_names {
+            let b = make_bundle("x", vec![make_skill(bad, valid_files.clone())], "\"e\"");
+            assert!(materialize_workspace_assets(&paths, "eng", &b).is_err(), "bad skill name {bad}");
+        }
+        let bad_paths = [
+            "../outside.md",
+            "sub/../../outside.md",
+            "/etc/passwd",
+            "\\win\\path",
+            "a/b/c/d/too-deep.md",
+            "bad\0null.md",
+        ];
+        for bad_path in bad_paths {
+            let files = BTreeMap::from([
+                ("SKILL.md".into(), "# Skill\nValid".into()),
+                (bad_path.into(), "payload".into()),
+            ]);
+            let b = make_bundle("x", vec![make_skill("good-skill", files)], "\"e\"");
+            assert!(materialize_workspace_assets(&paths, "eng", &b).is_err(), "bad path {bad_path}");
+        }
+        // Missing SKILL.md rejected.
+        let missing_main = BTreeMap::from([("README.md".into(), "no main".into())]);
+        assert!(
+            materialize_workspace_assets(&paths, "eng", &make_bundle("x", vec![make_skill("no-main", missing_main)], "\"e\"")).is_err()
+        );
+        assert!(!workspace_instructions_path(&paths, "eng").exists(), "must not write before validation succeeds");
+
+        // Materialize valid bundle with 2 skills + nested file.
+        let alpha_files = BTreeMap::from([
+            ("SKILL.md".into(), "# Alpha\nRun deploy.".into()),
+            ("refs/guide.md".into(), "Guide text".into()),
+        ]);
+        let beta_files = BTreeMap::from([("SKILL.md".into(), "# Beta\nCheck logs.".into())]);
+        let meta1 = materialize_workspace_assets(
+            &paths,
+            "eng",
+            &make_bundle("Follow team rules.", vec![make_skill("alpha", alpha_files), make_skill("beta", beta_files)], "\"etag-1\""),
+        )
+        .unwrap();
+        assert_eq!(meta1.instructions_version, 1);
+        assert!(meta1.has_instructions);
+        assert_eq!(meta1.etag, "\"etag-1\"");
+        assert_eq!(meta1.skills.len(), 2);
+
+        let inst_path = workspace_instructions_path(&paths, "eng");
+        assert_eq!(fs::read_to_string(&inst_path).unwrap(), "Follow team rules.");
+        let alpha_md = workspace_skills_dir(&paths, "eng").join("alpha/SKILL.md");
+        let alpha_ref = workspace_skills_dir(&paths, "eng").join("alpha/refs/guide.md");
+        let beta_md = workspace_skills_dir(&paths, "eng").join("beta/SKILL.md");
+        assert_eq!(fs::read_to_string(&alpha_md).unwrap(), "# Alpha\nRun deploy.");
+        assert_eq!(fs::read_to_string(&alpha_ref).unwrap(), "Guide text");
+        assert!(beta_md.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&alpha_md).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+            let inst_mode = fs::metadata(&inst_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(inst_mode, 0o644);
+        }
+
+        // Next sync removes `beta` and `alpha/refs/guide.md` -> both pruned cleanly.
+        let alpha_v2 = BTreeMap::from([("SKILL.md".into(), "# Alpha v2\nUpdated.".into())]);
+        let meta2 = materialize_workspace_assets(
+            &paths,
+            "eng",
+            &make_bundle("", vec![make_skill("alpha", alpha_v2)], "\"etag-2\""),
+        )
+        .unwrap();
+        assert!(!meta2.has_instructions);
+        assert_eq!(meta2.skills.len(), 1);
+        assert!(!workspace_skills_dir(&paths, "eng").join("beta").exists(), "stale skill must be pruned");
+        assert!(!alpha_ref.exists(), "stale file inside updated skill must be pruned");
+        assert_eq!(load_workspace_assets_meta(&paths, "eng").etag, "\"etag-2\"");
+    }
+
+    #[test]
+    fn write_quarantine_note_uses_0600_outside_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+
+        let qpath = write_quarantine_note(
+            &paths,
+            "frag-team",
+            "Blocked API Secret",
+            "Do not use sk-ant-api03-SuperSecretKey9876543210 in prod.",
+            &["body: anthropic_key (line 1)".into()],
+        )
+        .unwrap();
+
+        assert!(qpath.starts_with(paths.quarantine_dir()), "path={}", qpath.display());
+        assert!(!qpath.starts_with(&paths.config_dir));
+        assert!(!qpath.starts_with(paths.memory_dir()));
+        assert!(!paths.memory_dir().exists(), "quarantine must never create memory_dir");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(paths.quarantine_dir()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            let file_mode = fs::metadata(&qpath).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let txt = fs::read_to_string(&qpath).unwrap();
+        assert!(txt.contains("frag-team"), "{txt}");
+        assert!(txt.contains("Blocked API Secret"), "{txt}");
+        assert!(txt.contains("anthropic_key (line 1)"), "{txt}");
+        assert!(txt.contains("Do not use sk-ant-api03-"), "{txt}");
+    }
+
+    #[test]
+    fn sync_local_shared_session_secret_blocked_and_redact_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let secret = "sk-ant-api03-SuperSecretKey9876543210";
+        let transcript_path = dir.path().join("native-session.jsonl");
+        let original_transcript = format!("{{\"role\":\"user\",\"text\":\"Use {secret} at /home/alice/repo\"}}\n");
+        fs::write(&transcript_path, &original_transcript).unwrap();
+
+        let server = MockHttpServer::spawn(|method, path| {
+            if method == "POST" && path == "/v1/workspaces/eng/sessions" {
+                (
+                    201,
+                    json!({
+                        "id": "snap_1",
+                        "workspace_id": "eng",
+                        "title": "Shared Debug",
+                        "summary": "Shared Debug (1 turns)",
+                        "topics": [],
+                        "shared_by": "alice",
+                        "access_mode": "rw",
+                        "locked_by": null,
+                        "lock_expires_at": null,
+                        "version": 1,
+                        "turns": [{"role": "user", "text": "Use [REDACTED:anthropic_key] at <home>/repo"}],
+                        "tools_included": false,
+                        "created_at": "2026-12-09T10:00:00Z",
+                        "updated_at": "2026-12-09T10:00:00Z"
+                    })
+                    .to_string(),
+                )
+            } else if method == "POST" && path == "/v1/workspaces/eng/sessions/snap_1/lock" {
+                (
+                    200,
+                    json!({
+                        "lock_token": "tok_lock_1",
+                        "locked_by": "alice",
+                        "lock_expires_at": "2099-12-09T10:15:00Z",
+                        "version": 1
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+
+        let ws = RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", server.addr),
+            role: "rw".into(),
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        save_workspace_state(
+            &paths,
+            "eng",
+            WorkspaceRuntimeMeta {
+                secret_policy: "strict".into(),
+                auto_publish: "live".into(),
+                actor: Some("alice".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cfg = Config::load(&paths).unwrap();
+
+        let sid = store.create_session_in("Shared Debug", "/w", "frag", "eng", "rw").unwrap();
+        let seg = store
+            .upsert_segment(&crate::store::SegmentUpsert {
+                agent: AgentKind::Claude,
+                native_id: "n1",
+                transcript_path: transcript_path.to_str().unwrap(),
+                cwd: "/w",
+                meta: &SegmentMeta::default(),
+            })
+            .unwrap();
+        store
+            .insert_items(
+                &seg,
+                &[ParsedItem {
+                    source_ref: "u1".into(),
+                    kind: ItemKind::User,
+                    text: Some(format!("Use {secret} at /home/alice/repo")),
+                    tool: None,
+                    ts: Some(1_700_000_000_000),
+                    starts_turn: true,
+                }],
+            )
+            .unwrap();
+        store.refresh_segment_stats(&seg).unwrap();
+        store.attach_segment(&seg, &sid).unwrap();
+
+        // Strict policy blocks before any HTTP request and never touches the native transcript.
+        let outcome = sync_local_shared_session(&store, &paths, &cfg, &sid).unwrap();
+        match outcome {
+            LivePushOutcome::SecretBlocked { ref findings } => {
+                assert!(!findings.is_empty());
+                assert!(findings.iter().any(|f| f.contains("anthropic_key")), "{findings:?}");
+                assert!(!findings.iter().any(|f| f.contains(secret)), "findings must not leak raw secret");
+            }
+            other => panic!("expected SecretBlocked, got {other:?}"),
+        }
+        assert_eq!(store.session(&sid).unwrap().sync_status, "secret_blocked");
+        assert_eq!(fs::read_to_string(&transcript_path).unwrap(), original_transcript);
+        assert!(server.requests.lock().unwrap().is_empty(), "Gate 1 must block before HTTP");
+
+        // User enables per-session redact_on_push -> upload succeeds, clears sync_status, acquires lock.
+        store.set_session_redact_on_push(&sid, true).unwrap();
+        let pushed = sync_local_shared_session(&store, &paths, &cfg, &sid).unwrap();
+        assert_eq!(
+            pushed,
+            LivePushOutcome::Pushed {
+                snap_id: "snap_1".into(),
+                version: 1,
+                created: true,
+            }
+        );
+        let sess = store.session(&sid).unwrap();
+        assert_eq!(sess.remote_snap_id.as_deref(), Some("snap_1"));
+        assert_eq!(sess.remote_version, 1);
+        assert_eq!(sess.last_synced_item_id, store.session_max_item_id(&sid).unwrap());
+        assert_eq!(sess.sync_status, "");
+        assert_eq!(fs::read_to_string(&transcript_path).unwrap(), original_transcript);
+
+        // Next sync with no new items returns UpToDate without network traffic.
+        let count_before = server.requests.lock().unwrap().len();
+        assert_eq!(
+            sync_local_shared_session(&store, &paths, &cfg, &sid).unwrap(),
+            LivePushOutcome::UpToDate
+        );
+        assert_eq!(server.requests.lock().unwrap().len(), count_before);
+
+        let reqs = server.finish();
+        assert_eq!(
+            reqs,
+            vec![
+                ("POST".into(), "/v1/workspaces/eng/sessions".into()),
+                ("POST".into(), "/v1/workspaces/eng/sessions/snap_1/lock".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn sync_workspace_assets_conditional_304_and_admin_crud() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let state = Arc::new(Mutex::new((
+            "Initial rules".to_string(),
+            1i64,
+            BTreeMap::from([(
+                "deploy".to_string(),
+                BTreeMap::from([("SKILL.md".to_string(), "# Deploy\nRun safely.".to_string())]),
+            )]),
+            1i64,
+            "\"etag-v1\"".to_string(),
+        )));
+        let seen_if_none_match = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let state_bg = Arc::clone(&state);
+        let inm_bg = Arc::clone(&seen_if_none_match);
+
+        let server = MockHttpServer::spawn_full(move |method, path, hdrs, body| {
+            let mut st = state_bg.lock().unwrap();
+            if path == "/admin/api/workspaces" {
+                (403, "{}".into())
+            } else if path.starts_with("/v1/workspaces/eng/notes") {
+                (200, r#"{"notes":[],"cursor":""}"#.into())
+            } else if path == "/v1/workspaces/eng/sessions" {
+                (200, r#"{"sessions":[]}"#.into())
+            } else if method == "GET" && path == "/v1/workspaces/eng/assets" {
+                let inm = hdrs.get("if-none-match").cloned();
+                inm_bg.lock().unwrap().push(inm.clone());
+                if inm.as_deref() == Some(st.4.as_str()) {
+                    return (304, String::new());
+                }
+                let skills: Vec<Value> = st
+                    .2
+                    .iter()
+                    .map(|(name, files)| {
+                        json!({
+                            "workspace_id": "eng",
+                            "name": name,
+                            "description": "Skill desc",
+                            "files": files,
+                            "version": st.3,
+                            "updated_by": "admin",
+                            "created_at": "2026-12-09T00:00:00Z",
+                            "updated_at": "2026-12-09T00:00:00Z"
+                        })
+                    })
+                    .collect();
+                (
+                    200,
+                    json!({
+                        "instructions": {
+                            "workspace_id": "eng",
+                            "content": st.0,
+                            "version": st.1,
+                            "updated_by": "admin",
+                            "updated_at": "2026-12-09T00:00:00Z"
+                        },
+                        "skills": skills,
+                        "etag": st.4
+                    })
+                    .to_string(),
+                )
+            } else if method == "PUT" && path == "/v1/workspaces/eng/instructions" {
+                let val: Value = serde_json::from_str(body).unwrap();
+                st.0 = val["content"].as_str().unwrap().to_string();
+                st.1 += 1;
+                st.4 = format!("\"etag-v{}\"", st.1 + st.3);
+                (
+                    200,
+                    json!({
+                        "workspace_id": "eng",
+                        "content": st.0,
+                        "version": st.1,
+                        "updated_by": "admin",
+                        "updated_at": "2026-12-09T00:01:00Z"
+                    })
+                    .to_string(),
+                )
+            } else if method == "PUT" && path == "/v1/workspaces/eng/skills/ops-check" {
+                let val: Value = serde_json::from_str(body).unwrap();
+                let files: BTreeMap<String, String> = serde_json::from_value(val["files"].clone()).unwrap();
+                st.2.insert("ops-check".into(), files);
+                st.3 += 1;
+                st.4 = format!("\"etag-v{}\"", st.1 + st.3);
+                (
+                    200,
+                    json!({
+                        "workspace_id": "eng",
+                        "name": "ops-check",
+                        "description": "Ops check",
+                        "files": st.2["ops-check"],
+                        "version": st.3,
+                        "updated_by": "admin",
+                        "created_at": "2026-12-09T00:02:00Z",
+                        "updated_at": "2026-12-09T00:02:00Z"
+                    })
+                    .to_string(),
+                )
+            } else if method == "DELETE" && path == "/v1/workspaces/eng/skills/deploy" {
+                st.2.remove("deploy");
+                st.3 += 1;
+                st.4 = format!("\"etag-v{}\"", st.1 + st.3);
+                (200, r#"{"ok":true,"deleted":"deploy"}"#.into())
+            } else {
+                (404, "{}".into())
+            }
+        });
+
+        let ws = RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", server.addr),
+            role: "admin".into(),
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        let cfg = Config::load(&paths).unwrap();
+
+        // First sync gets 200 and sets assets_updated = true.
+        let rep1 = sync_workspace_with_token(&store, &paths, &ws, "frag_ws_testtoken1234567890").unwrap();
+        assert!(rep1.assets_updated);
+        assert_eq!(fs::read_to_string(workspace_instructions_path(&paths, "eng")).unwrap(), "Initial rules");
+
+        // Second sync sends If-None-Match and gets 304 -> returns false.
+        assert!(!sync_workspace_assets(&paths, &cfg, "eng", Some(2)).unwrap());
+        let rep2 = sync_workspace_with_token(&store, &paths, &ws, "frag_ws_testtoken1234567890").unwrap();
+        assert!(!rep2.assets_updated);
+
+        // Admin set_workspace_instructions updates server & re-syncs cache.
+        let saved_inst = set_workspace_instructions(&paths, &cfg, "eng", "Updated team rules").unwrap();
+        assert_eq!(saved_inst.version, 2);
+        assert_eq!(fs::read_to_string(workspace_instructions_path(&paths, "eng")).unwrap(), "Updated team rules");
+
+        // Gate 1 blocks secret in instructions before HTTP.
+        let err = set_workspace_instructions(&paths, &cfg, "eng", "token sk-ant-api03-SuperSecretKey9876543210").unwrap_err();
+        assert!(err.to_string().contains("anthropic_key"), "{err:#}");
+
+        // Admin push_workspace_skill reads local skill dir, validates, pushes, re-syncs cache.
+        let skill_src = dir.path().join("ops-check");
+        fs::create_dir_all(skill_src.join("refs")).unwrap();
+        fs::write(skill_src.join("SKILL.md"), "---\ndescription: Ops check\n---\n# Ops\n").unwrap();
+        fs::write(skill_src.join("refs/checklist.md"), "1. Verify").unwrap();
+        let pushed_skill = push_workspace_skill(&paths, &cfg, "eng", &skill_src).unwrap();
+        assert_eq!(pushed_skill.name, "ops-check");
+        assert!(workspace_skills_dir(&paths, "eng").join("ops-check/refs/checklist.md").is_file());
+
+        // Rejects symlink or binary file inside skill dir before HTTP.
+        let bad_skill_dir = dir.path().join("bad-sym");
+        fs::create_dir_all(&bad_skill_dir).unwrap();
+        fs::write(bad_skill_dir.join("SKILL.md"), "# Bad\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path(), bad_skill_dir.join("leak")).unwrap();
+            assert!(push_workspace_skill(&paths, &cfg, "eng", &bad_skill_dir).is_err());
+            fs::remove_file(bad_skill_dir.join("leak")).unwrap();
+        }
+        fs::write(bad_skill_dir.join("bin.dat"), [0xffu8, 0x00, 0xfe]).unwrap();
+        assert!(push_workspace_skill(&paths, &cfg, "eng", &bad_skill_dir).is_err());
+
+        // Admin delete_workspace_skill deletes on server and prunes local cache.
+        delete_workspace_skill(&paths, &cfg, "eng", "deploy").unwrap();
+        assert!(!workspace_skills_dir(&paths, "eng").join("deploy").exists());
+
+        let inm_seen = seen_if_none_match.lock().unwrap().clone();
+        assert_eq!(inm_seen[0], None);
+        assert_eq!(inm_seen[1].as_deref(), Some("\"etag-v1\""));
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn sync_local_shared_session_incremental_rw_ro_and_idle_conflict() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let put_bodies = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let put_bg = Arc::clone(&put_bodies);
+        let remote_ver = Arc::new(Mutex::new(1i64));
+        let rv_bg = Arc::clone(&remote_ver);
+        let remote_locked_by = Arc::new(Mutex::new(Option::<String>::None));
+        let rl_bg = Arc::clone(&remote_locked_by);
+
+        let server = MockHttpServer::spawn_full(move |method, path, _hdrs, body| {
+            let mut ver = rv_bg.lock().unwrap();
+            let locked = rl_bg.lock().unwrap().clone();
+            if method == "PUT" && (path == "/v1/workspaces/eng/sessions/snap_rw" || path == "/v1/workspaces/eng/sessions/snap_ro") {
+                let val: Value = serde_json::from_str(body).unwrap();
+                put_bg.lock().unwrap().push((path.to_string(), val));
+                *ver += 1;
+                let mode = if path.ends_with("snap_rw") { "rw" } else { "ro" };
+                (
+                    200,
+                    json!({
+                        "id": if mode == "rw" { "snap_rw" } else { "snap_ro" },
+                        "workspace_id": "eng",
+                        "title": "Sess",
+                        "summary": "sum",
+                        "topics": [],
+                        "shared_by": "alice",
+                        "access_mode": mode,
+                        "locked_by": locked,
+                        "lock_expires_at": null,
+                        "version": *ver,
+                        "turns": [{"role": "user", "text": "hello"}],
+                        "tools_included": false,
+                        "created_at": "2026-12-09T10:00:00Z",
+                        "updated_at": "2026-12-09T10:05:00Z"
+                    })
+                    .to_string(),
+                )
+            } else if method == "GET" && path == "/v1/workspaces/eng/sessions/snap_rw" {
+                (
+                    200,
+                    json!({
+                        "id": "snap_rw",
+                        "workspace_id": "eng",
+                        "title": "Sess",
+                        "summary": "sum",
+                        "topics": [],
+                        "shared_by": "alice",
+                        "access_mode": "rw",
+                        "locked_by": locked,
+                        "lock_expires_at": locked.as_ref().map(|_| "2099-12-09T11:00:00Z"),
+                        "version": *ver,
+                        "turns": [{"role": "user", "text": "teammate edit"}],
+                        "tools_included": false,
+                        "created_at": "2026-12-09T10:00:00Z",
+                        "updated_at": "2026-12-09T10:05:00Z"
+                    })
+                    .to_string(),
+                )
+            } else if method == "POST" && path == "/v1/workspaces/eng/sessions/snap_rw/lock" {
+                (
+                    200,
+                    json!({
+                        "lock_token": "tok_renewed",
+                        "locked_by": "alice",
+                        "lock_expires_at": "2099-12-09T10:30:00Z",
+                        "version": *ver
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        });
+
+        let ws = RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", server.addr),
+            role: "rw".into(),
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        save_workspace_state(
+            &paths,
+            "eng",
+            WorkspaceRuntimeMeta {
+                secret_policy: "strict".into(),
+                actor: Some("alice".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cfg = Config::load(&paths).unwrap();
+
+        // Private session is skipped.
+        let priv_sid = store.create_session_in("Priv", "/w", "frag", "eng", "private").unwrap();
+        assert_eq!(sync_local_shared_session(&store, &paths, &cfg, &priv_sid).unwrap(), LivePushOutcome::SkippedPrivate);
+
+        // ro owner update omits lock_token.
+        let ro_sid = store.create_session_in("RO Sess", "/w", "frag", "eng", "ro").unwrap();
+        let ro_seg = store.upsert_segment(&crate::store::SegmentUpsert {
+            agent: AgentKind::Claude, native_id: "ro1", transcript_path: "/ro1", cwd: "/w", meta: &SegmentMeta::default(),
+        }).unwrap();
+        store.insert_items(&ro_seg, &[ParsedItem {
+            source_ref: "u1".into(), kind: ItemKind::User, text: Some("ro turn 1".into()), tool: None, ts: None, starts_turn: true,
+        }]).unwrap();
+        store.attach_segment(&ro_seg, &ro_sid).unwrap();
+        store.set_session_workspace_sync(&ro_sid, "ro", Some("snap_ro"), 1, 0).unwrap();
+        assert_eq!(
+            sync_local_shared_session(&store, &paths, &cfg, &ro_sid).unwrap(),
+            LivePushOutcome::Pushed { snap_id: "snap_ro".into(), version: 2, created: false }
+        );
+
+        // rw session with expired lease when remote version == local version re-acquires lock & pushes.
+        let rw_sid = store.create_session_in("RW Sess", "/w", "frag", "eng", "rw").unwrap();
+        let rw_seg = store.upsert_segment(&crate::store::SegmentUpsert {
+            agent: AgentKind::Claude, native_id: "rw1", transcript_path: "/rw1", cwd: "/w", meta: &SegmentMeta::default(),
+        }).unwrap();
+        store.insert_items(&rw_seg, &[ParsedItem {
+            source_ref: "u1".into(), kind: ItemKind::User, text: Some("rw turn 1".into()), tool: None, ts: None, starts_turn: true,
+        }]).unwrap();
+        store.attach_segment(&rw_seg, &rw_sid).unwrap();
+        store.set_session_workspace_sync(&rw_sid, "rw", Some("snap_rw"), 2, 0).unwrap();
+        save_lock_lease(&paths, SessionLockLease {
+            workspace: "eng".into(),
+            session_id: "snap_rw".into(),
+            lock_token: "expired_tok".into(),
+            locked_by: "alice".into(),
+            lock_expires_at: "2020-01-01T00:00:00Z".into(),
+            version: 2,
+        }).unwrap();
+        assert_eq!(
+            sync_local_shared_session(&store, &paths, &cfg, &rw_sid).unwrap(),
+            LivePushOutcome::Pushed { snap_id: "snap_rw".into(), version: 3, created: false }
+        );
+
+        // If lease expires and remote advanced (version 4 > local 3), conflict is detected without overwriting server.
+        save_lock_lease(&paths, SessionLockLease {
+            workspace: "eng".into(),
+            session_id: "snap_rw".into(),
+            lock_token: "expired_tok2".into(),
+            locked_by: "alice".into(),
+            lock_expires_at: "2020-01-01T00:00:00Z".into(),
+            version: 3,
+        }).unwrap();
+        *remote_ver.lock().unwrap() = 4;
+        *remote_locked_by.lock().unwrap() = Some("bob".into());
+        store.insert_items(&rw_seg, &[ParsedItem {
+            source_ref: "u2".into(), kind: ItemKind::User, text: Some("rw turn 2".into()), tool: None, ts: None, starts_turn: true,
+        }]).unwrap();
+        assert_eq!(
+            sync_local_shared_session(&store, &paths, &cfg, &rw_sid).unwrap(),
+            LivePushOutcome::Conflict { remote_version: 4, locked_by: Some("bob".into()) }
+        );
+        assert_eq!(store.session(&rw_sid).unwrap().sync_status, "conflict");
+
+        let puts = put_bodies.lock().unwrap().clone();
+        assert_eq!(puts.len(), 2);
+        assert!(puts[0].0.ends_with("snap_ro"));
+        assert!(puts[0].1.get("lock_token").is_none(), "ro owner update must omit lock_token");
+        assert!(puts[1].0.ends_with("snap_rw"));
+        assert_eq!(puts[1].1.get("lock_token").and_then(Value::as_str), Some("tok_renewed"));
+
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn pull_or_fast_forward_session_handles_clean_ff_divergence_and_locks() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let remote_ver = Arc::new(Mutex::new(1i64));
+        let lock_holder = Arc::new(Mutex::new(Option::<String>::None));
+        let rv_bg = Arc::clone(&remote_ver);
+        let lh_bg = Arc::clone(&lock_holder);
+
+        let server = MockHttpServer::spawn(move |method, path| {
+            let ver = *rv_bg.lock().unwrap();
+            let holder = lh_bg.lock().unwrap().clone();
+            if method == "GET" && path == "/v1/workspaces/eng/sessions/snap_1" {
+                (
+                    200,
+                    json!({
+                        "id": "snap_1",
+                        "workspace_id": "eng",
+                        "title": "Team Work",
+                        "summary": "Summary",
+                        "topics": ["rust"],
+                        "shared_by": "bob",
+                        "access_mode": "rw",
+                        "locked_by": holder,
+                        "lock_expires_at": holder.as_ref().map(|_| "2099-12-09T12:00:00Z"),
+                        "version": ver,
+                        "turns": [
+                            {"role": "user", "text": format!("turn at v{ver}")},
+                            {"role": "assistant", "text": "ack"}
+                        ],
+                        "tools_included": false,
+                        "created_at": "2026-12-09T10:00:00Z",
+                        "updated_at": "2026-12-09T10:00:00Z"
+                    })
+                    .to_string(),
+                )
+            } else if method == "POST" && path == "/v1/workspaces/eng/sessions/snap_1/lock" {
+                if let Some(h) = holder {
+                    (
+                        423,
+                        json!({
+                            "error": "session_locked",
+                            "locked_by": h,
+                            "lock_expires_at": "2099-12-09T12:00:00Z"
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "lock_token": "tok_ff",
+                            "locked_by": "alice",
+                            "lock_expires_at": "2099-12-09T12:00:00Z",
+                            "version": ver
+                        })
+                        .to_string(),
+                    )
+                }
+            } else {
+                (404, "{}".into())
+            }
+        });
+
+        let ws = RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", server.addr),
+            role: "rw".into(),
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        let cfg = Config::load(&paths).unwrap();
+        let cwd = dir.path().join("proj");
+        fs::create_dir_all(&cwd).unwrap();
+
+        // 1. Initial pull (unlinked) acquires lock & links session.
+        let r1 = pull_or_fast_forward_session(
+            &store, &paths, &cfg, "eng", "snap_1", AgentKind::Claude, &cwd, true, false,
+        )
+        .unwrap();
+        let sid1 = match r1 {
+            PullOrResumeOutcome::Ready { session_id, remote_version: 1, acquired_lock: true, fast_forwarded: false, .. } => session_id,
+            other => panic!("unexpected r1: {other:?}"),
+        };
+
+        // 2. Re-open at same version -> reuses sid1 without fast-forward.
+        let r2 = pull_or_fast_forward_session(
+            &store, &paths, &cfg, "eng", "snap_1", AgentKind::Claude, &cwd, true, false,
+        )
+        .unwrap();
+        assert_eq!(
+            r2,
+            PullOrResumeOutcome::Ready {
+                session_id: sid1.clone(),
+                remote_snap_id: "snap_1".into(),
+                remote_version: 1,
+                acquired_lock: true,
+                fast_forwarded: false,
+            }
+        );
+
+        // 3. Server advances to v2 while local has NO unsynced turns -> clean fast-forward archives sid1.
+        *remote_ver.lock().unwrap() = 2;
+        let r3 = pull_or_fast_forward_session(
+            &store, &paths, &cfg, "eng", "snap_1", AgentKind::Claude, &cwd, true, false,
+        )
+        .unwrap();
+        let sid2 = match r3 {
+            PullOrResumeOutcome::Ready { session_id, remote_version: 2, acquired_lock: true, fast_forwarded: true, .. } => session_id,
+            other => panic!("unexpected r3: {other:?}"),
+        };
+        assert_ne!(sid2, sid1);
+        let old = store.session(&sid1).unwrap();
+        assert_eq!(old.status, "archived");
+        assert_eq!(old.share_mode, "private");
+        assert_eq!(old.remote_snap_id, None);
+
+        // 4. Add unsynced local turn to sid2 while server advances to v3 -> Diverged!
+        let seg2 = store.session_segments(&sid2).unwrap().pop().unwrap();
+        store.insert_items(&seg2.id, &[ParsedItem {
+            source_ref: "local-unsynced".into(),
+            kind: ItemKind::User,
+            text: Some("offline edit".into()),
+            tool: None,
+            ts: None,
+            starts_turn: true,
+        }]).unwrap();
+        *remote_ver.lock().unwrap() = 3;
+        let r4 = pull_or_fast_forward_session(
+            &store, &paths, &cfg, "eng", "snap_1", AgentKind::Claude, &cwd, true, false,
+        )
+        .unwrap();
+        assert_eq!(
+            r4,
+            PullOrResumeOutcome::Diverged {
+                local_session_id: sid2.clone(),
+                local_version: 2,
+                remote_version: 3,
+            }
+        );
+
+        // 5. If locked by another actor -> LockedByOther (when force_replace_local = true bypasses divergence).
+        *lock_holder.lock().unwrap() = Some("bob".into());
+        let r5 = pull_or_fast_forward_session(
+            &store, &paths, &cfg, "eng", "snap_1", AgentKind::Claude, &cwd, true, true,
+        )
+        .unwrap();
+        assert_eq!(
+            r5,
+            PullOrResumeOutcome::LockedByOther {
+                locked_by: "bob".into(),
+                lock_expires_at: Some("2099-12-09T12:00:00Z".into()),
+            }
+        );
+        // Old session sid2 must NOT be archived if lock failed.
+        assert_eq!(store.session(&sid2).unwrap().status, "active");
+
+        // 6. Once unlocked, force_replace_local = true replaces & archives sid2.
+        *lock_holder.lock().unwrap() = None;
+        let r6 = pull_or_fast_forward_session(
+            &store, &paths, &cfg, "eng", "snap_1", AgentKind::Claude, &cwd, true, true,
+        )
+        .unwrap();
+        match r6 {
+            PullOrResumeOutcome::Ready { session_id, remote_version: 3, fast_forwarded: true, .. } => {
+                assert_ne!(session_id, sid2);
+                assert_eq!(store.session(&sid2).unwrap().status, "archived");
+            }
+            other => panic!("unexpected r6: {other:?}"),
+        }
+
+        let _ = server.finish();
     }
 }

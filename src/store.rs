@@ -41,9 +41,16 @@ CREATE TABLE IF NOT EXISTS sessions (
   created_at  INTEGER NOT NULL,
   updated_at  INTEGER NOT NULL,
   trashed_at  INTEGER,
-  hidden      TEXT,
-  keep        INTEGER NOT NULL DEFAULT 0,
-  named       INTEGER NOT NULL DEFAULT 0
+  hidden              TEXT,
+  keep                INTEGER NOT NULL DEFAULT 0,
+  named               INTEGER NOT NULL DEFAULT 0,
+  workspace           TEXT NOT NULL DEFAULT 'personal',
+  share_mode          TEXT NOT NULL DEFAULT 'private',
+  remote_snap_id      TEXT,
+  remote_version      INTEGER NOT NULL DEFAULT 0,
+  last_synced_item_id INTEGER NOT NULL DEFAULT 0,
+  sync_status         TEXT NOT NULL DEFAULT '',
+  redact_on_push      INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS segments (
   id               TEXT PRIMARY KEY,
@@ -231,6 +238,7 @@ END;
 "#;
 
 const WORKSPACE_SCHEMA: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_memory_pages_workspace ON memory_pages(workspace, status);
 CREATE TABLE IF NOT EXISTS memory_topics (
   page_path TEXT NOT NULL REFERENCES memory_pages(path) ON DELETE CASCADE,
@@ -360,9 +368,16 @@ fn upgrade(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
     Ok(())
 }
 
-/// v6 -> v7: workspace attribution columns on `memory_pages`, `memory_topics`, and local
-/// `shared_sessions_cache`.
+/// v6 -> v7: workspace attribution columns on `sessions` and `memory_pages`, `memory_topics`,
+/// and local `shared_sessions_cache`.
 fn migrate_v7(conn: &Connection) -> Result<()> {
+    add_column(conn, "sessions", "workspace", "TEXT NOT NULL DEFAULT 'personal'")?;
+    add_column(conn, "sessions", "share_mode", "TEXT NOT NULL DEFAULT 'private'")?;
+    add_column(conn, "sessions", "remote_snap_id", "TEXT")?;
+    add_column(conn, "sessions", "remote_version", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "sessions", "last_synced_item_id", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "sessions", "sync_status", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "sessions", "redact_on_push", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(conn, "memory_pages", "workspace", "TEXT NOT NULL DEFAULT 'personal'")?;
     add_column(conn, "memory_pages", "author", "TEXT NOT NULL DEFAULT ''")?;
     add_column(conn, "memory_pages", "confirmations", "INTEGER NOT NULL DEFAULT 1")?;
@@ -477,6 +492,13 @@ pub struct SessionRow {
     pub turns: i64,
     /// Why the default views hide the session (`curation::reason`), `None` when shown.
     pub hidden: Option<String>,
+    pub workspace: String,
+    pub share_mode: String,
+    pub remote_snap_id: Option<String>,
+    pub remote_version: i64,
+    pub last_synced_item_id: i64,
+    pub sync_status: String,
+    pub redact_on_push: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -542,6 +564,7 @@ pub struct SessionFilter {
     /// Statuses to include; empty = active only.
     pub statuses: Vec<String>,
     pub visibility: Visibility,
+    pub workspace: Option<String>,
     pub limit: Option<usize>,
 }
 
@@ -1091,13 +1114,115 @@ impl Store {
     // ---------- sessions ----------
 
     pub fn create_session(&self, title: &str, cwd: &str, origin: &str) -> Result<String> {
+        self.create_session_in(title, cwd, origin, "personal", "private")
+    }
+
+    #[allow(dead_code)] // Task 4/5
+    pub fn create_session_in(&self, title: &str, cwd: &str, origin: &str, workspace: &str, share_mode: &str) -> Result<String> {
         let id = new_session_id();
         let now = now_ms();
+        let ws = normalize_workspace_col(workspace);
+        let sm = normalize_share_mode(share_mode)?;
         self.conn.execute(
-            "INSERT INTO sessions (id, title, cwd, origin, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?5)",
-            params![id, title, cwd, origin, now],
+            "INSERT INTO sessions (id, title, cwd, origin, created_at, updated_at, workspace, share_mode)
+             VALUES (?1,?2,?3,?4,?5,?5,?6,?7)",
+            params![id, title, cwd, origin, now, ws, sm],
         )?;
         Ok(id)
+    }
+
+    #[allow(dead_code)] // Task 4/5
+    pub fn set_session_workspace(&self, sid: &str, workspace: &str, share_mode: &str) -> Result<()> {
+        let ws = normalize_workspace_col(workspace);
+        let sm = normalize_share_mode(share_mode)?;
+        let n = self.conn.execute(
+            "UPDATE sessions SET workspace=?2, share_mode=?3, updated_at=?4 WHERE id=?1",
+            params![sid, ws, sm, now_ms()],
+        )?;
+        if n == 0 {
+            bail!("session not found: {sid}");
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Task 4/5
+    pub fn set_session_workspace_sync(&self, sid: &str, share_mode: &str, remote_snap_id: Option<&str>, remote_version: i64, last_synced_item_id: i64) -> Result<()> {
+        let sm = normalize_share_mode(share_mode)?;
+        let n = self.conn.execute(
+            "UPDATE sessions SET share_mode=?2, remote_snap_id=?3, remote_version=?4, last_synced_item_id=?5, updated_at=?6 WHERE id=?1",
+            params![sid, sm, remote_snap_id, remote_version, last_synced_item_id, now_ms()],
+        )?;
+        if n == 0 {
+            bail!("session not found: {sid}");
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Task 4/5
+    pub fn set_session_sync_status(&self, sid: &str, status: &str) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE sessions SET sync_status=?2 WHERE id=?1",
+            params![sid, status],
+        )?;
+        if n == 0 {
+            bail!("session not found: {sid}");
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Task 4/5
+    pub fn set_session_redact_on_push(&self, sid: &str, redact: bool) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE sessions SET redact_on_push=?2 WHERE id=?1",
+            params![sid, i64::from(redact)],
+        )?;
+        if n == 0 {
+            bail!("session not found: {sid}");
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Task 4/5
+    pub fn session_by_remote_snap(&self, workspace: &str, snap_id: &str) -> Result<Option<SessionRow>> {
+        let mut rows = self.query_sessions(
+            "WHERE s.workspace = ?1 AND s.remote_snap_id = ?2 AND s.status != 'trashed'",
+            &[&workspace, &snap_id],
+            Some(1),
+        )?;
+        Ok(rows.pop())
+    }
+
+    #[allow(dead_code)] // Task 4/5
+    pub fn session_max_item_id(&self, sid: &str) -> Result<i64> {
+        let max_id: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(i.id), 0) FROM items i JOIN segments g ON g.id = i.segment_id WHERE g.session_id = ?1",
+            [sid],
+            |r| r.get(0),
+        )?;
+        Ok(max_id)
+    }
+
+    #[allow(dead_code)] // Task 5
+    pub fn view_counts_for_workspace(&self, workspace: Option<&str>) -> Result<[usize; 4]> {
+        let mut counts = [0usize; 4];
+        let mut st = self.conn.prepare(
+            "SELECT status, hidden IS NOT NULL, COUNT(*) FROM sessions
+             WHERE (?1 IS NULL OR workspace = ?1)
+             GROUP BY status, hidden IS NOT NULL",
+        )?;
+        let rows = st.query_map([workspace], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, i64>(2)?)))?;
+        for row in rows {
+            let (status, is_hidden, count) = row?;
+            let n = count.max(0) as usize;
+            match status.as_str() {
+                "active" if !is_hidden => counts[0] += n,
+                "archived" => counts[1] += n,
+                "active" if is_hidden => counts[2] += n,
+                "trashed" => counts[3] += n,
+                _ => {}
+            }
+        }
+        Ok(counts)
     }
 
     /// Moves a segment to the end of a session. An external session left empty is deleted.
@@ -1425,7 +1550,14 @@ impl Store {
                     (SELECT COALESCE(SUM(marker_chars),0) FROM segments WHERE session_id=s.id),
                     (SELECT COALESCE(SUM(io_chars),0) FROM segments WHERE session_id=s.id),
                     (SELECT COALESCE(SUM(turns),0) FROM segments WHERE session_id=s.id),
-                    s.hidden
+                    s.hidden,
+                    s.workspace,
+                    s.share_mode,
+                    s.remote_snap_id,
+                    s.remote_version,
+                    s.last_synced_item_id,
+                    s.sync_status,
+                    s.redact_on_push
              FROM sessions s {where_}
              ORDER BY COALESCE((SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id), s.updated_at) DESC{limit}"
         );
@@ -1451,6 +1583,13 @@ impl Store {
                 io_chars: r.get(11)?,
                 turns: r.get(12)?,
                 hidden: r.get(13)?,
+                workspace: r.get(14)?,
+                share_mode: r.get(15)?,
+                remote_snap_id: r.get(16)?,
+                remote_version: r.get(17)?,
+                last_synced_item_id: r.get(18)?,
+                sync_status: r.get(19)?,
+                redact_on_push: r.get::<_, i64>(20)? != 0,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1460,24 +1599,41 @@ impl Store {
     /// `include_hidden`: also search sessions hidden by the curation rules.
     /// The best `limit` matches by relevance.
     pub fn search(&self, query: &str, session: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
-        self.search_by(query, session, limit, include_hidden, "rank", Within::Dialog)
+        self.search_in_workspace(query, session, None, limit, include_hidden)
+    }
+
+    #[allow(dead_code)] // Task 5
+    pub fn search_in_workspace(&self, query: &str, session: Option<&str>, workspace: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
+        self.search_by(query, session, workspace, limit, include_hidden, "rank", Within::Dialog)
     }
 
     /// `search` for a launched agent (MCP): tool calls and outputs too, but stored reasoning is
     /// never handed out.
     pub fn search_for_agent(&self, query: &str, session: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
-        self.search_by(query, session, limit, include_hidden, "rank", Within::ForAgent)
+        self.search_for_agent_in_workspace(query, session, None, limit, include_hidden)
+    }
+
+    #[allow(dead_code)] // Task 4
+    pub fn search_for_agent_in_workspace(&self, query: &str, session: Option<&str>, workspace: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
+        self.search_by(query, session, workspace, limit, include_hidden, "rank", Within::ForAgent)
     }
 
     /// The newest `limit` matches.
     pub fn search_newest(&self, query: &str, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
-        self.search_by(query, None, limit, include_hidden, "i.ts DESC, i.id DESC", Within::Dialog)
+        self.search_newest_in_workspace(query, None, limit, include_hidden)
     }
 
+    #[allow(dead_code)] // Task 5
+    pub fn search_newest_in_workspace(&self, query: &str, workspace: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
+        self.search_by(query, None, workspace, limit, include_hidden, "i.ts DESC, i.id DESC", Within::Dialog)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn search_by(
         &self,
         query: &str,
         session: Option<&str>,
+        workspace: Option<&str>,
         limit: usize,
         include_hidden: bool,
         order: &str,
@@ -1487,6 +1643,16 @@ impl Store {
         if q.is_empty() {
             return Ok(Vec::new());
         }
+        let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&q];
+        let mut extra_where = String::new();
+        if let Some(ref s) = session {
+            params_vec.push(s);
+            extra_where.push_str(&format!(" AND g.session_id = ?{}", params_vec.len()));
+        }
+        if let Some(ref ws) = workspace {
+            params_vec.push(ws);
+            extra_where.push_str(&format!(" AND s.workspace = ?{}", params_vec.len()));
+        }
         let sql = format!(
             "SELECT i.id, g.session_id, s.title, i.segment_id, i.turn, i.kind,
                     snippet(items_fts, -1, '«', '»', '…', 16), g.agent, i.tool_name, i.ts
@@ -1494,9 +1660,8 @@ impl Store {
              JOIN items i ON i.id = items_fts.rowid
              JOIN segments g ON g.id = i.segment_id
              JOIN sessions s ON s.id = g.session_id
-             WHERE items_fts MATCH ?1 AND s.status != 'trashed' AND i.kind != 'injected' {} {} {}
+             WHERE items_fts MATCH ?1 AND s.status != 'trashed' AND i.kind != 'injected'{extra_where} {} {}
              ORDER BY {order} LIMIT {limit}",
-            if session.is_some() { "AND g.session_id = ?2" } else { "" },
             if include_hidden { "" } else { "AND s.hidden IS NULL" },
             match within {
                 Within::Dialog => "AND i.kind IN ('user', 'assistant')",
@@ -1518,10 +1683,9 @@ impl Store {
                 ts: r.get(9)?,
             })
         };
-        let mut hits: Vec<SearchHit> = match session {
-            Some(s) => st.query_map(params![q, s], map)?.collect::<rusqlite::Result<_>>()?,
-            None => st.query_map(params![q], map)?.collect::<rusqlite::Result<_>>()?,
-        };
+        let mut hits: Vec<SearchHit> = st
+            .query_map(rusqlite::params_from_iter(params_vec), map)?
+            .collect::<rusqlite::Result<_>>()?;
         // Convert segment-local turns to session-global turns.
         let mut numbers: HashMap<String, TurnNumbers> = HashMap::new();
         for h in &mut hits {
@@ -1603,7 +1767,25 @@ fn filter_sql(f: &SessionFilter) -> (String, Vec<String>) {
         params.push(c.clone());
         where_.push_str(&format!(" AND {SESSION_CWD} LIKE ?{} || '%'", params.len()));
     }
+    if let Some(ws) = &f.workspace {
+        params.push(ws.clone());
+        where_.push_str(&format!(" AND s.workspace = ?{}", params.len()));
+    }
     (where_, params)
+}
+
+fn normalize_workspace_col(ws: &str) -> &str {
+    let trimmed = ws.trim();
+    if trimmed.is_empty() { "personal" } else { trimmed }
+}
+
+fn normalize_share_mode(mode: &str) -> Result<&'static str> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "private" => Ok("private"),
+        "ro" => Ok("ro"),
+        "rw" => Ok("rw"),
+        other => bail!("invalid share_mode '{other}' (expected 'private', 'ro', or 'rw')"),
+    }
 }
 
 const SEGMENT_SELECT: &str = "SELECT id, session_id, position, agent, native_id, transcript_path, cwd, origin,
@@ -2317,5 +2499,143 @@ mod tests {
             n.starts_with("frag.db.v6-") && n.ends_with(".bak")
         });
         assert!(bak_exists, "expected v6 backup before migration");
+    }
+
+    #[test]
+    fn v6_to_v7_migration_adds_session_workspace_columns() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("frag.db");
+        let (sid, seg);
+        {
+            let st = Store::open(&db).unwrap();
+            let meta = SegmentMeta { title: Some("v6 ws session".into()), ..Default::default() };
+            seg = st
+                .upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "s6w", transcript_path: "/s6w", cwd: "/w", meta: &meta })
+                .unwrap();
+            st.insert_items(&seg, &[at("1", ItemKind::User, "hello v6", true, 1000)]).unwrap();
+            st.refresh_segment_stats(&seg).unwrap();
+            sid = st.ensure_session_for_segment(&seg).unwrap();
+
+            // Simulate a true v6 database without the v7 session columns or workspace tables/indexes.
+            st.conn
+                .execute_batch(
+                    "DROP INDEX IF EXISTS idx_sessions_workspace;
+                     DROP INDEX IF EXISTS idx_shared_sessions_cache_ws;
+                     DROP TABLE IF EXISTS shared_sessions_cache;
+                     DROP INDEX IF EXISTS idx_memory_topics_topic;
+                     DROP TABLE IF EXISTS memory_topics;
+                     DROP INDEX IF EXISTS idx_memory_pages_workspace;
+                     ALTER TABLE sessions DROP COLUMN redact_on_push;
+                     ALTER TABLE sessions DROP COLUMN sync_status;
+                     ALTER TABLE sessions DROP COLUMN last_synced_item_id;
+                     ALTER TABLE sessions DROP COLUMN remote_version;
+                     ALTER TABLE sessions DROP COLUMN remote_snap_id;
+                     ALTER TABLE sessions DROP COLUMN share_mode;
+                     ALTER TABLE sessions DROP COLUMN workspace;
+                     ALTER TABLE memory_pages DROP COLUMN verified_at;
+                     ALTER TABLE memory_pages DROP COLUMN remote_version;
+                     ALTER TABLE memory_pages DROP COLUMN confirmations;
+                     ALTER TABLE memory_pages DROP COLUMN author;
+                     ALTER TABLE memory_pages DROP COLUMN workspace;
+                     PRAGMA user_version = 6;",
+                )
+                .unwrap();
+        }
+
+        let st = Store::open(&db).unwrap();
+        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 7);
+
+        let row = st.session(&sid).unwrap();
+        assert_eq!(row.workspace, "personal");
+        assert_eq!(row.share_mode, "private");
+        assert_eq!(row.remote_snap_id, None);
+        assert_eq!(row.remote_version, 0);
+        assert_eq!(row.last_synced_item_id, 0);
+        assert_eq!(row.sync_status, "");
+        assert!(!row.redact_on_push);
+
+        let idx_exists: bool = st
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_sessions_workspace')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(idx_exists, "missing idx_sessions_workspace");
+
+        // Verify workspace session lifecycle methods on the migrated store.
+        let ws_sid = st.create_session_in("Team sess", "/w", "frag", "frag-team", "rw").unwrap();
+        let ws_row = st.session(&ws_sid).unwrap();
+        assert_eq!(ws_row.workspace, "frag-team");
+        assert_eq!(ws_row.share_mode, "rw");
+
+        st.set_session_workspace_sync(&ws_sid, "rw", Some("snap-42"), 3, 99).unwrap();
+        st.set_session_sync_status(&ws_sid, "secret_blocked").unwrap();
+        st.set_session_redact_on_push(&ws_sid, true).unwrap();
+
+        let by_snap = st.session_by_remote_snap("frag-team", "snap-42").unwrap().unwrap();
+        assert_eq!(by_snap.id, ws_sid);
+        assert_eq!(by_snap.remote_version, 3);
+        assert_eq!(by_snap.last_synced_item_id, 99);
+        assert_eq!(by_snap.sync_status, "secret_blocked");
+        assert!(by_snap.redact_on_push);
+        assert!(st.session_by_remote_snap("other-ws", "snap-42").unwrap().is_none());
+
+        assert_eq!(st.session_max_item_id(&sid).unwrap(), 1);
+        assert_eq!(st.session_max_item_id(&ws_sid).unwrap(), 0);
+        assert_eq!(st.view_counts_for_workspace(Some("personal")).unwrap(), [1, 0, 0, 0]);
+        assert_eq!(st.view_counts_for_workspace(Some("frag-team")).unwrap(), [1, 0, 0, 0]);
+        assert_eq!(st.view_counts_for_workspace(None).unwrap(), [2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn search_in_workspace_isolates_results() {
+        let st = Store::open_in_memory().unwrap();
+        let meta = SegmentMeta::default();
+
+        let s_pers = st.create_session_in("Personal work", "/w", "frag", "personal", "private").unwrap();
+        let g_pers = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "p1", transcript_path: "/p1", cwd: "/w", meta: &meta }).unwrap();
+        st.insert_items(&g_pers, &[item("u1", ItemKind::User, "albatross personal prompt", true)]).unwrap();
+        st.attach_segment(&g_pers, &s_pers).unwrap();
+
+        let s_a = st.create_session_in("Team A work", "/w", "frag", "team-a", "rw").unwrap();
+        let g_a = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a1", transcript_path: "/a1", cwd: "/w", meta: &meta }).unwrap();
+        let call = ToolCall { call_id: "c1".into(), name: "Bash".into(), input: "{}".into(), marker: "Bash pelican-tool".into(), ..Default::default() };
+        st.insert_items(&g_a, &[
+            item("u2", ItemKind::User, "albatross team-a prompt", true),
+            ParsedItem { source_ref: "t2".into(), kind: ItemKind::Tool, text: None, tool: Some(call), ts: None, starts_turn: false },
+        ]).unwrap();
+        st.attach_segment(&g_a, &s_a).unwrap();
+
+        let s_b = st.create_session_in("Team B work", "/w", "frag", "team-b", "ro").unwrap();
+        let g_b = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Codex, native_id: "b1", transcript_path: "/b1", cwd: "/w", meta: &meta }).unwrap();
+        st.insert_items(&g_b, &[item("u3", ItemKind::User, "albatross team-b prompt", true)]).unwrap();
+        st.attach_segment(&g_b, &s_b).unwrap();
+
+        let hit_a = st.search_in_workspace("albatross", None, Some("team-a"), 10, false).unwrap();
+        assert_eq!(hit_a.len(), 1);
+        assert_eq!(hit_a[0].session_id, s_a);
+
+        let hit_p = st.search_in_workspace("albatross", None, Some("personal"), 10, false).unwrap();
+        assert_eq!(hit_p.len(), 1);
+        assert_eq!(hit_p[0].session_id, s_pers);
+
+        let hit_all = st.search("albatross", None, 10, false).unwrap();
+        assert_eq!(hit_all.len(), 3);
+
+        let agent_a = st.search_for_agent_in_workspace("pelican-tool", None, Some("team-a"), 10, false).unwrap();
+        assert_eq!(agent_a.len(), 1);
+        assert_eq!(agent_a[0].session_id, s_a);
+        assert!(st.search_for_agent_in_workspace("pelican-tool", None, Some("team-b"), 10, false).unwrap().is_empty());
+
+        let newest_b = st.search_newest_in_workspace("albatross", Some("team-b"), 10, false).unwrap();
+        assert_eq!(newest_b.len(), 1);
+        assert_eq!(newest_b[0].session_id, s_b);
+
+        let filtered = st.list_sessions(&SessionFilter { workspace: Some("team-a".into()), ..Default::default() }).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, s_a);
     }
 }

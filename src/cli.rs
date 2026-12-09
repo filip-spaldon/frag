@@ -141,7 +141,7 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, all: bool, json: bool) -> 
     } else {
         (vec![], Visibility::Shown)
     };
-    let rows = ctx.store.list_sessions(&SessionFilter { agent, cwd_prefix, statuses, visibility, limit: None })?;
+    let rows = ctx.store.list_sessions(&SessionFilter { agent, cwd_prefix, statuses, visibility, ..Default::default() })?;
     let now = now_ms();
     if json {
         let v: Vec<_> = rows

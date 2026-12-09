@@ -1274,17 +1274,47 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
     Ok(hits)
 }
 
+fn env_active_workspace() -> Option<String> {
+    std::env::var("FRAG_WORKSPACE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("personal"))
+}
+
 fn resolve_auto_remote_names(cfg: &Config, proj_scope: Option<&ProjectScope>) -> HashSet<String> {
+    resolve_auto_remote_names_with(cfg, proj_scope, env_active_workspace().as_deref())
+}
+
+fn resolve_auto_remote_names_with(
+    cfg: &Config,
+    proj_scope: Option<&ProjectScope>,
+    env_ws: Option<&str>,
+) -> HashSet<String> {
     let mut names = HashSet::new();
     let keys: Vec<String> = proj_scope.map(|p| p.keys.clone()).unwrap_or_default();
     for ws in cfg.workspaces_for_project(&keys) {
         names.insert(ws.name.to_ascii_lowercase());
     }
-    let active = cfg.workspaces.active.trim();
-    if !active.is_empty() && !active.eq_ignore_ascii_case("personal") {
+    if let Some(active) = env_ws.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("personal")) {
         names.insert(active.to_ascii_lowercase());
     }
     names
+}
+
+fn select_auto_remote_targets<'a>(
+    cfg: &'a Config,
+    proj_scope: Option<&ProjectScope>,
+    env_ws: Option<&str>,
+) -> Vec<&'a crate::config::RemoteWorkspaceCfg> {
+    let keys = proj_scope.map(|p| p.keys.as_slice()).unwrap_or(&[]);
+    let mut matched = cfg.workspaces_for_project(keys);
+    if let Some(active) = env_ws.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("personal"))
+        && let Some(active_ws) = cfg.workspaces.remote.iter().find(|w| w.name.eq_ignore_ascii_case(active))
+        && !matched.iter().any(|m| m.name == active_ws.name)
+    {
+        matched.push(active_ws);
+    }
+    matched
 }
 
 fn fetch_remote_query_lists(
@@ -1301,19 +1331,7 @@ fn fetch_remote_query_lists(
 
     let targets: Vec<&crate::config::RemoteWorkspaceCfg> = match ws_req.to_ascii_lowercase().as_str() {
         "all" => cfg.workspaces.remote.iter().collect(),
-        "auto" | "" => {
-            let keys = proj_scope.map(|p| p.keys.as_slice()).unwrap_or(&[]);
-            let mut matched = cfg.workspaces_for_project(keys);
-            let active = cfg.workspaces.active.trim();
-            if !active.is_empty()
-                && !active.eq_ignore_ascii_case("personal")
-                && let Some(active_ws) = cfg.workspaces.remote.iter().find(|w| w.name.eq_ignore_ascii_case(active))
-                && !matched.iter().any(|m| m.name == active_ws.name)
-            {
-                matched.push(active_ws);
-            }
-            matched
-        }
+        "auto" | "" => select_auto_remote_targets(cfg, proj_scope, env_active_workspace().as_deref()),
         specific => cfg
             .workspaces
             .remote
@@ -3516,5 +3534,45 @@ mod tests {
         assert_eq!(merged[0].links, vec!["notes/a.md"]);
         assert_eq!(merged[0].linked_from.as_deref(), Some("hub"));
         assert!(merged[0].score > merged[1].score);
+    }
+
+    #[test]
+    fn auto_workspace_uses_frag_workspace_env_not_config_active() {
+        let mut cfg = Config::default();
+        cfg.workspaces.active = "config-active-ws".into();
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "config-active-ws".into(),
+            url: "https://a.example.test".into(),
+            projects: vec!["other-repo".into()],
+            ..Default::default()
+        });
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "env-ws".into(),
+            url: "https://b.example.test".into(),
+            projects: vec!["another-repo".into()],
+            ..Default::default()
+        });
+
+        let proj = ProjectScope {
+            slug: "this-repo".into(),
+            keys: vec!["this-repo".into()],
+        };
+
+        // Mutable cfg.workspaces.active must NOT bleed into auto resolution.
+        assert!(resolve_auto_remote_names_with(&cfg, Some(&proj), None).is_empty());
+        assert!(select_auto_remote_targets(&cfg, Some(&proj), None).is_empty());
+
+        // "personal" / "" env overrides do not add a remote workspace.
+        assert!(resolve_auto_remote_names_with(&cfg, Some(&proj), Some("personal")).is_empty());
+        assert!(resolve_auto_remote_names_with(&cfg, Some(&proj), Some("  ")).is_empty());
+
+        // Process-local FRAG_WORKSPACE selects env-ws cleanly.
+        let names = resolve_auto_remote_names_with(&cfg, Some(&proj), Some("env-ws"));
+        assert_eq!(names, HashSet::from(["env-ws".to_string()]));
+        let targets: Vec<&str> = select_auto_remote_targets(&cfg, Some(&proj), Some("env-ws"))
+            .into_iter()
+            .map(|w| w.name.as_str())
+            .collect();
+        assert_eq!(targets, vec!["env-ws"]);
     }
 }

@@ -1214,7 +1214,7 @@ impl App {
             cwd_prefix: (self.filter == Filter::Cwd).then(|| self.cwd.clone()),
             statuses: vec![v.status().to_string()],
             visibility: v.visibility(),
-            limit: None,
+            ..Default::default()
         };
         let counts = View::ALL.map(|v| self.ctx.store.count_sessions(&filter(v)).unwrap_or(0));
         match self.ctx.store.list_sessions(&filter(self.view)) {

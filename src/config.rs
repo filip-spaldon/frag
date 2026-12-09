@@ -103,6 +103,21 @@ impl Paths {
         self.config_dir.join("workspaces.local.toml")
     }
 
+    #[allow(dead_code)] // Task 4/5
+    pub fn workspace_dir(&self, ws: &str) -> PathBuf {
+        self.data_dir.join("workspaces").join(ws)
+    }
+
+    #[allow(dead_code)] // Task 4
+    pub fn workspace_env_root(&self, ws: &str) -> PathBuf {
+        self.data_dir.join("env-ws").join(ws)
+    }
+
+    #[allow(dead_code)] // Task 4
+    pub fn quarantine_dir(&self) -> PathBuf {
+        self.data_dir.join("quarantine")
+    }
+
     /// frag's own Claude Code home (`CLAUDE_CONFIG_DIR` of launched agents): its settings,
     /// login and sessions. The user's own `~/.claude` is never used by frag-launched agents.
     pub fn claude_root(&self) -> PathBuf {
@@ -426,10 +441,12 @@ pub enum KeyAction {
     Settings,
     Help,
     Quit,
+    Workspace,
+    Share,
 }
 
 impl KeyAction {
-    pub const ALL: [KeyAction; 18] = [
+    pub const ALL: [KeyAction; 20] = [
         KeyAction::New,
         KeyAction::Transfer,
         KeyAction::Rename,
@@ -448,6 +465,8 @@ impl KeyAction {
         KeyAction::Settings,
         KeyAction::Help,
         KeyAction::Quit,
+        KeyAction::Workspace,
+        KeyAction::Share,
     ];
 
     pub fn toml_key(self) -> &'static str {
@@ -470,6 +489,8 @@ impl KeyAction {
             KeyAction::Settings => "settings",
             KeyAction::Help => "help",
             KeyAction::Quit => "quit",
+            KeyAction::Workspace => "workspace",
+            KeyAction::Share => "share",
         }
     }
 
@@ -493,6 +514,8 @@ impl KeyAction {
             KeyAction::Settings => "Settings",
             KeyAction::Help => "Help",
             KeyAction::Quit => "Quit",
+            KeyAction::Workspace => "Switch workspace",
+            KeyAction::Share => "Share / recovery",
         }
     }
 
@@ -516,6 +539,8 @@ impl KeyAction {
             KeyAction::Settings => ",",
             KeyAction::Help => "?",
             KeyAction::Quit => "q",
+            KeyAction::Workspace => "w",
+            KeyAction::Share => "p",
         }
     }
 }
@@ -541,6 +566,8 @@ pub struct KeysCfg {
     pub settings: String,
     pub help: String,
     pub quit: String,
+    pub workspace: String,
+    pub share: String,
 }
 
 impl Default for KeysCfg {
@@ -564,6 +591,8 @@ impl Default for KeysCfg {
             settings: KeyAction::Settings.default_key().into(),
             help: KeyAction::Help.default_key().into(),
             quit: KeyAction::Quit.default_key().into(),
+            workspace: KeyAction::Workspace.default_key().into(),
+            share: KeyAction::Share.default_key().into(),
         }
     }
 }
@@ -589,6 +618,8 @@ impl KeysCfg {
             KeyAction::Settings => &self.settings,
             KeyAction::Help => &self.help,
             KeyAction::Quit => &self.quit,
+            KeyAction::Workspace => &self.workspace,
+            KeyAction::Share => &self.share,
         }
     }
 
@@ -612,6 +643,8 @@ impl KeysCfg {
             KeyAction::Settings => &mut self.settings,
             KeyAction::Help => &mut self.help,
             KeyAction::Quit => &mut self.quit,
+            KeyAction::Workspace => &mut self.workspace,
+            KeyAction::Share => &mut self.share,
         };
         *slot = spec;
     }
@@ -1380,6 +1413,45 @@ mod tests {
         let cfg_after = Config::load(&paths).unwrap();
         assert_eq!(cfg_after.workspaces.remote.len(), 1);
         assert_eq!(cfg_after.workspaces.remote[0].name, "frag-team");
+    }
+
+    #[test]
+    fn keys_default_workspace_and_share_no_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        assert_eq!(paths.workspace_dir("eng"), paths.data_dir.join("workspaces/eng"));
+        assert_eq!(paths.workspace_env_root("eng"), paths.data_dir.join("env-ws/eng"));
+        assert_eq!(paths.quarantine_dir(), paths.data_dir.join("quarantine"));
+
+        let keys = KeysCfg::default();
+        assert_eq!(KeyAction::Workspace.toml_key(), "workspace");
+        assert_eq!(KeyAction::Workspace.title(), "Switch workspace");
+        assert_eq!(KeyAction::Workspace.default_key(), "w");
+        assert_eq!(keys.get(KeyAction::Workspace), "w");
+
+        assert_eq!(KeyAction::Share.toml_key(), "share");
+        assert_eq!(KeyAction::Share.title(), "Share / recovery");
+        assert_eq!(KeyAction::Share.default_key(), "p");
+        assert_eq!(keys.get(KeyAction::Share), "p");
+
+        for action in KeyAction::ALL {
+            assert_eq!(
+                keys.conflict(action, keys.get(action)),
+                None,
+                "default key conflict on {:?}",
+                action
+            );
+        }
+
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.config_dir.join("config.toml"),
+            "[keys]\nworkspace = \"W\"\nshare = \"P\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load(&paths).unwrap();
+        assert_eq!(loaded.keys.get(KeyAction::Workspace), "W");
+        assert_eq!(loaded.keys.get(KeyAction::Share), "P");
     }
 
 }

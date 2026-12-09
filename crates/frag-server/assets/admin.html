@@ -2632,8 +2632,7 @@
     btn.disabled = true;
     try {
       const body = {
-        label,
-        username: label,
+        actor: label,
         role,
         expires_days: expVal === 'never' ? null : Number(expVal)
       };

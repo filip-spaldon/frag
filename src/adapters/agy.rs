@@ -302,14 +302,20 @@ impl Adapter for AgyAdapter {
     }
 
     fn launch_command(&self, req: &LaunchRequest, cfg: &AgentCfg) -> Result<Command> {
-        let home = self
+        let default_home = self
             .root
             .parent()
             .context("missing Antigravity profile home")?;
+        let home = req.home_override.as_deref().unwrap_or(default_home);
         let mut cmd = command(&cfg.binary, home);
         cmd.env("FRAG_SESSION_ID", &req.frag_session);
         cmd.env("FRAG_AGENT", "agy");
         cmd.env("FRAG_CWD", &req.cwd);
+        if let Some(ws) = super::active_workspace(req.workspace.as_deref()) {
+            cmd.env("FRAG_WORKSPACE", ws);
+        } else {
+            cmd.env_remove("FRAG_WORKSPACE");
+        }
         if !req.cwd.as_os_str().is_empty() {
             cmd.current_dir(&req.cwd);
         }
@@ -558,6 +564,8 @@ mod tests {
             injection: Injection::default(),
             initial_prompt: Some("Continue".into()),
             print: false,
+            workspace: None,
+            home_override: None,
         };
         let cmd = adapter
             .launch_command(&req, &crate::config::AgentsCfg::default().agy)

@@ -208,7 +208,7 @@ pub fn login_menu() -> Result<()> {
 /// status`), its exit code passed on.
 pub fn run_agent(agent: AgentKind, args: Vec<String>) -> Result<()> {
     if args.is_empty() {
-        return crate::cli::new(Some(agent.as_str().into()), None, None, None, None, None);
+        return crate::cli::new(Some(agent.as_str().into()), None, None, None, None, None, "personal".into(), None);
     }
     let ctx = Ctx::open()?;
     if !ctx.cfg.agent_enabled(agent) {

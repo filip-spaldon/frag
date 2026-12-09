@@ -81,7 +81,7 @@ fn claude_model(id: &str, about: Option<String>, window: u64) -> ModelInfo {
     }
 }
 
-pub fn mcp_config_json(inj: &super::Injection, frag_session: &str) -> Option<String> {
+pub fn mcp_config_json(inj: &super::Injection, frag_session: &str, workspace: Option<&str>) -> Option<String> {
     let mut servers = serde_json::Map::new();
     for (name, m) in &inj.mcp {
         let v = if let Some(url) = &m.url {
@@ -96,7 +96,12 @@ pub fn mcp_config_json(inj: &super::Injection, frag_session: &str) -> Option<Str
         servers.insert(name.clone(), v);
     }
     if let Some(bin) = &inj.frag_bin {
-        servers.insert("frag".into(), serde_json::json!({"command": bin.to_string_lossy(), "args": ["mcp", "--session", frag_session]}));
+        let mut args = vec!["mcp".to_string(), "--session".to_string(), frag_session.to_string()];
+        if let Some(ws) = super::active_workspace(workspace) {
+            args.push("--workspace".to_string());
+            args.push(ws.to_string());
+        }
+        servers.insert("frag".into(), serde_json::json!({"command": bin.to_string_lossy(), "args": args}));
     }
     (!servers.is_empty()).then(|| serde_json::json!({ "mcpServers": servers }).to_string())
 }
@@ -510,7 +515,7 @@ impl Adapter for ClaudeAdapter {
         }
         if let Some(mcp_file) = &inj.mcp_config_file {
             c.arg("--mcp-config").arg(mcp_file);
-        } else if let Some(json) = mcp_config_json(inj, &req.frag_session) {
+        } else if let Some(json) = mcp_config_json(inj, &req.frag_session, req.workspace.as_deref()) {
             c.arg("--mcp-config").arg(json);
         }
         if let Some(m) = &inj.memory_dir {
@@ -528,6 +533,9 @@ impl Adapter for ClaudeAdapter {
                 "memory_read",
                 "memory_write",
                 "memory_feedback",
+                "memory_topic",
+                "workspace_sessions",
+                "workspace_session_read",
             ]
             .map(|t| format!("mcp__frag__{t}"))
             .join(",");
@@ -536,6 +544,11 @@ impl Adapter for ClaudeAdapter {
         c.env("FRAG_SESSION_ID", &req.frag_session);
         c.env("FRAG_AGENT", "claude");
         c.env("FRAG_CWD", &req.cwd);
+        if let Some(ws) = super::active_workspace(req.workspace.as_deref()) {
+            c.env("FRAG_WORKSPACE", ws);
+        } else {
+            c.env_remove("FRAG_WORKSPACE");
+        }
         // frag's own Claude home: the user's ~/.claude stays out of it.
         c.env("CLAUDE_CONFIG_DIR", &self.root);
         Ok(c)
@@ -745,6 +758,8 @@ mod tests {
             },
             initial_prompt: prompt.map(String::from),
             print,
+            workspace: None,
+            home_override: None,
         }
     }
 

@@ -11,7 +11,19 @@ use anyhow::{Context, Result, bail};
 use rusqlite::params;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+const TURN_PUSH_DEBOUNCE: Duration = Duration::from_secs(20);
+const TURN_PUSH_MAX_LAG: Duration = Duration::from_secs(60);
+const CAPTURE_DEBOUNCE: Duration = Duration::from_secs(30);
+const LOCK_RENEW_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const LOCK_IDLE_CUTOFF: Duration = Duration::from_secs(30 * 60);
+const LOCK_TTL_SECS: u64 = 900;
+const WORKER_TICK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Title of a frag-origin session until its first segment provides one.
 pub const PLACEHOLDER_TITLE: &str = "new session";
@@ -180,10 +192,25 @@ pub fn launch_with_pty(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'_>>) 
     adapters::validate_model_effort(model.as_deref(), effort.as_deref())?;
     let ad = adapters::adapter(spec.agent, &ctx.paths);
     let mut injection = build_injection(ctx, spec.agent, &spec.cwd)?;
+    let session_row = ctx.store.session(&spec.session_id).ok();
+    let active_ws = session_row
+        .as_ref()
+        .map(|s| s.workspace.trim().to_string())
+        .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("personal"));
+    let mut home_override = None;
+    if let Some(ws_env) = prepare_workspace_env(ctx, spec.agent, active_ws.as_deref())? {
+        if let Some(f) = ws_env.instructions_file {
+            injection.instructions_file = Some(f);
+        }
+        if let Some(d) = ws_env.plugin_dir {
+            injection.plugin_dir = Some(d);
+        }
+        home_override = ws_env.home_override;
+    }
     let _mcp_guard = if spec.agent == AgentKind::Claude {
         let dir = ctx.paths.generated.join("claude");
         sweep_stale_mcp_configs(&dir);
-        if let Some(json) = adapters::claude::mcp_config_json(&injection, &spec.session_id) {
+        if let Some(json) = adapters::claude::mcp_config_json(&injection, &spec.session_id, active_ws.as_deref()) {
             std::fs::create_dir_all(&dir)?;
             let path = dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4()));
             let mut f = adapters::create_private(&path)?;
@@ -211,6 +238,8 @@ pub fn launch_with_pty(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'_>>) 
         injection,
         initial_prompt: spec.prompt.clone(),
         print: spec.print,
+        workspace: active_ws.clone(),
+        home_override,
     };
     let mut cmd = ad.launch_command(&req, ctx.cfg.agent(spec.agent))?;
     let agy_log = if spec.agent == AgentKind::Agy {
@@ -234,6 +263,23 @@ pub fn launch_with_pty(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'_>>) 
     let launch_row = ctx.store.conn.last_insert_rowid();
 
     let in_pty = pty.is_some();
+    let mut live_worker = if !spec.print && active_ws.is_some() {
+        ctx.store.path().and_then(|db_path| {
+            let init_max = ctx.store.session_max_item_id(&spec.session_id).unwrap_or(0);
+            let init_pushed = session_row.as_ref().map(|s| s.last_synced_item_id).unwrap_or(0);
+            LiveSyncWorker::spawn(
+                db_path.to_path_buf(),
+                ctx.paths.clone(),
+                ctx.cfg.clone(),
+                spec.session_id.clone(),
+                init_max,
+                init_pushed,
+            )
+            .ok()
+        })
+    } else {
+        None
+    };
     let mut out = LaunchOutcome::default();
     if spec.print {
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit());
@@ -244,10 +290,16 @@ pub fn launch_with_pty(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'_>>) 
         let mut tmux = TmuxWindow::enter(
             ctx.store.session(&spec.session_id).ok().map(|s| s.title).as_deref().unwrap_or(""),
         );
+        let worker_ref = live_worker.as_ref();
         let mut poll_cb = || {
             // Keep the index live; errors here are not fatal.
             if let Ok(Some(n)) = find_native(ctx, ad.as_ref(), spec, &new_id, started, log_path) {
                 let _ = ingest_and_attach(ctx, ad.as_ref(), spec, &n, log_path, model.as_deref(), effort.as_deref());
+                if let Some(worker) = worker_ref
+                    && let Ok(max_id) = ctx.store.session_max_item_id(&spec.session_id)
+                {
+                    worker.notify_transcript_updated(max_id);
+                }
                 if let Some(tw) = tmux.as_mut()
                     && let Ok(s) = ctx.store.session(&spec.session_id)
                 {
@@ -276,6 +328,11 @@ pub fn launch_with_pty(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'_>>) 
                 // Keep the index live; errors here are not fatal.
                 if let Ok(Some(n)) = find_native(ctx, ad.as_ref(), spec, &new_id, started, log_path) {
                     let _ = ingest_and_attach(ctx, ad.as_ref(), spec, &n, log_path, model.as_deref(), effort.as_deref());
+                    if let Some(worker) = live_worker.as_ref()
+                        && let Ok(max_id) = ctx.store.session_max_item_id(&spec.session_id)
+                    {
+                        worker.notify_transcript_updated(max_id);
+                    }
                     if let Some(tw) = tmux.as_mut()
                         && let Ok(s) = ctx.store.session(&spec.session_id)
                     {
@@ -306,10 +363,382 @@ pub fn launch_with_pty(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'_>>) 
             .execute("UPDATE launches SET native_id=?2 WHERE id=?1", params![launch_row, n.0])?;
         out.native_id = Some(n.0);
     }
+    if let Some(mut worker) = live_worker.take() {
+        worker.shutdown();
+    }
+    if !spec.print && active_ws.is_some() {
+        flush_workspace_session_on_exit(ctx, &spec.session_id);
+    }
     if !spec.print && ctx.cfg.memory.auto_capture && out.segment_id.is_some() {
         maybe_capture_after_launch(ctx, &spec.session_id, !in_pty);
     }
     Ok(out)
+}
+
+fn prepare_workspace_env(
+    ctx: &Ctx,
+    agent: AgentKind,
+    active_ws: Option<&str>,
+) -> Result<Option<crate::env::WorkspaceLaunchEnv>> {
+    let Some(ws) = active_ws else {
+        return Ok(None);
+    };
+    // Best-effort pre-launch conditional asset sync (2s timeout; offline falls back silently to local cache).
+    let _ = crate::workspace::sync_workspace_assets(&ctx.paths, &ctx.cfg, ws, Some(2));
+    Ok(Some(crate::env::prepare_workspace_launch(&ctx.paths, &ctx.cfg, agent, ws)?))
+}
+
+fn flush_workspace_session_on_exit(ctx: &Ctx, session_id: &str) {
+    let Ok(sess) = ctx.store.session(session_id) else {
+        return;
+    };
+    if sess.workspace.eq_ignore_ascii_case("personal") {
+        return;
+    }
+    if sess.share_mode == "rw" || sess.share_mode == "ro" {
+        let _ = crate::workspace::sync_local_shared_session(&ctx.store, &ctx.paths, &ctx.cfg, session_id);
+    }
+    let Ok(updated) = ctx.store.session(session_id) else {
+        return;
+    };
+    if updated.share_mode == "rw"
+        && let Some(snap_id) = updated.remote_snap_id.as_deref()
+        && crate::workspace::get_lock_lease(&ctx.paths, &updated.workspace, snap_id)
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        let _ = crate::workspace::unlock_session(
+            &ctx.store,
+            &ctx.paths,
+            &ctx.cfg,
+            &updated.workspace,
+            snap_id,
+            false,
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiveSyncTimings {
+    turn_push_debounce: Duration,
+    turn_push_max_lag: Duration,
+    capture_debounce: Duration,
+    lock_renew_interval: Duration,
+    lock_idle_cutoff: Duration,
+}
+
+impl Default for LiveSyncTimings {
+    fn default() -> Self {
+        Self {
+            turn_push_debounce: TURN_PUSH_DEBOUNCE,
+            turn_push_max_lag: TURN_PUSH_MAX_LAG,
+            capture_debounce: CAPTURE_DEBOUNCE,
+            lock_renew_interval: LOCK_RENEW_INTERVAL,
+            lock_idle_cutoff: LOCK_IDLE_CUTOFF,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiveSyncSessionView<'a> {
+    share_mode: &'a str,
+    sync_status: &'a str,
+    redact_on_push: bool,
+    has_lock_lease: bool,
+    auto_capture: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LiveSyncActions {
+    push_turns: bool,
+    run_capture: bool,
+    renew_lock: bool,
+}
+
+struct LiveSyncState {
+    timings: LiveSyncTimings,
+    last_activity: Instant,
+    latest_item_id: i64,
+    last_pushed_item_id: i64,
+    first_dirty_push_at: Option<Instant>,
+    last_dirty_push_at: Option<Instant>,
+    last_captured_item_id: i64,
+    last_dirty_capture_at: Option<Instant>,
+    last_lock_renew_at: Instant,
+}
+
+impl LiveSyncState {
+    fn new(now: Instant, init_max_item_id: i64, init_last_pushed_item_id: i64, timings: LiveSyncTimings) -> Self {
+        let dirty_push = init_max_item_id > init_last_pushed_item_id;
+        Self {
+            timings,
+            last_activity: now,
+            latest_item_id: init_max_item_id,
+            last_pushed_item_id: init_last_pushed_item_id,
+            first_dirty_push_at: dirty_push.then_some(now),
+            last_dirty_push_at: dirty_push.then_some(now),
+            last_captured_item_id: init_max_item_id,
+            last_dirty_capture_at: None,
+            last_lock_renew_at: now,
+        }
+    }
+
+    fn on_transcript_updated(&mut self, max_item_id: i64, now: Instant) {
+        if max_item_id <= self.latest_item_id {
+            return;
+        }
+        self.latest_item_id = max_item_id;
+        self.last_activity = now;
+        if max_item_id > self.last_pushed_item_id {
+            self.first_dirty_push_at.get_or_insert(now);
+            self.last_dirty_push_at = Some(now);
+        }
+        if max_item_id > self.last_captured_item_id {
+            self.last_dirty_capture_at = Some(now);
+        }
+    }
+
+    fn evaluate(&self, now: Instant, view: &LiveSyncSessionView<'_>) -> LiveSyncActions {
+        let mut actions = LiveSyncActions::default();
+
+        let shared_mode = view.share_mode == "rw" || view.share_mode == "ro";
+        let secret_paused = view.sync_status == "secret_blocked" && !view.redact_on_push;
+        if shared_mode && !secret_paused && self.latest_item_id > self.last_pushed_item_id {
+            let debounce_ready = self
+                .last_dirty_push_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.timings.turn_push_debounce);
+            let max_lag_ready = self
+                .first_dirty_push_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.timings.turn_push_max_lag);
+            if debounce_ready || max_lag_ready {
+                actions.push_turns = true;
+            }
+        }
+
+        if view.auto_capture
+            && self.latest_item_id > self.last_captured_item_id
+            && self
+                .last_dirty_capture_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.timings.capture_debounce)
+        {
+            actions.run_capture = true;
+        }
+
+        if view.share_mode == "rw" && view.has_lock_lease {
+            let idle = now.saturating_duration_since(self.last_activity);
+            let since_renew = now.saturating_duration_since(self.last_lock_renew_at);
+            if idle <= self.timings.lock_idle_cutoff && since_renew >= self.timings.lock_renew_interval {
+                actions.renew_lock = true;
+            }
+        }
+
+        actions
+    }
+
+    fn record_push_succeeded(&mut self, pushed_item_id: i64, now: Instant) {
+        self.last_pushed_item_id = self.last_pushed_item_id.max(pushed_item_id);
+        if self.latest_item_id <= self.last_pushed_item_id {
+            self.first_dirty_push_at = None;
+            self.last_dirty_push_at = None;
+        } else {
+            self.first_dirty_push_at = Some(now);
+            self.last_dirty_push_at = Some(now);
+        }
+    }
+
+    fn record_push_deferred(&mut self, now: Instant) {
+        if self.latest_item_id > self.last_pushed_item_id {
+            self.first_dirty_push_at = Some(now);
+            self.last_dirty_push_at = Some(now);
+        }
+    }
+
+    fn record_capture_done(&mut self, captured_item_id: i64) {
+        self.last_captured_item_id = self.last_captured_item_id.max(captured_item_id);
+        if self.latest_item_id <= self.last_captured_item_id {
+            self.last_dirty_capture_at = None;
+        }
+    }
+
+    fn record_lock_renewed(&mut self, now: Instant) {
+        self.last_lock_renew_at = now;
+    }
+}
+
+enum LiveSyncSignal {
+    TranscriptUpdated { max_item_id: i64 },
+}
+
+struct LiveSyncWorker {
+    tx: Option<SyncSender<LiveSyncSignal>>,
+    latest_hint: Arc<AtomicI64>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl LiveSyncWorker {
+    fn spawn(
+        db_path: PathBuf,
+        paths: crate::config::Paths,
+        cfg: crate::config::Config,
+        session_id: String,
+        init_max_item_id: i64,
+        init_last_pushed_item_id: i64,
+    ) -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<LiveSyncSignal>(1);
+        let latest_hint = Arc::new(AtomicI64::new(init_max_item_id));
+        let hint = Arc::clone(&latest_hint);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = std::thread::Builder::new()
+            .name("frag-live-sync".into())
+            .spawn(move || {
+                let Ok(worker_store) = store::Store::open(&db_path) else {
+                    return;
+                };
+                let mut state = LiveSyncState::new(
+                    Instant::now(),
+                    init_max_item_id,
+                    init_last_pushed_item_id,
+                    LiveSyncTimings::default(),
+                );
+                let llm_in_flight = Arc::new(AtomicBool::new(false));
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match rx.recv_timeout(WORKER_TICK_INTERVAL) {
+                        Ok(LiveSyncSignal::TranscriptUpdated { max_item_id }) => {
+                            let effective = max_item_id.max(hint.load(Ordering::Acquire));
+                            state.on_transcript_updated(effective, Instant::now());
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            let hinted = hint.load(Ordering::Acquire);
+                            if hinted > state.latest_item_id {
+                                state.on_transcript_updated(hinted, Instant::now());
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(sess) = worker_store.session(&session_id) else {
+                        continue;
+                    };
+                    if sess.workspace.eq_ignore_ascii_case("personal") {
+                        continue;
+                    }
+                    let has_lock_lease = sess.share_mode == "rw"
+                        && sess
+                            .remote_snap_id
+                            .as_deref()
+                            .and_then(|snap_id| crate::workspace::get_lock_lease(&paths, &sess.workspace, snap_id).ok().flatten())
+                            .is_some();
+                    let view = LiveSyncSessionView {
+                        share_mode: &sess.share_mode,
+                        sync_status: &sess.sync_status,
+                        redact_on_push: sess.redact_on_push,
+                        has_lock_lease,
+                        auto_capture: cfg.memory.auto_capture,
+                    };
+                    let actions = state.evaluate(Instant::now(), &view);
+
+                    if actions.push_turns && !stop.load(Ordering::Acquire) {
+                        let target_item_id = state.latest_item_id;
+                        match crate::workspace::sync_local_shared_session(&worker_store, &paths, &cfg, &session_id) {
+                            Ok(crate::workspace::LivePushOutcome::Pushed { .. })
+                            | Ok(crate::workspace::LivePushOutcome::UpToDate) => {
+                                state.record_push_succeeded(target_item_id, Instant::now());
+                            }
+                            Ok(crate::workspace::LivePushOutcome::SecretBlocked { .. }) => {}
+                            Ok(crate::workspace::LivePushOutcome::Conflict { .. })
+                            | Ok(crate::workspace::LivePushOutcome::SkippedPrivate)
+                            | Err(_) => {
+                                state.record_push_deferred(Instant::now());
+                            }
+                        }
+                    }
+
+                    if actions.run_capture && !stop.load(Ordering::Acquire) {
+                        let target_item_id = state.latest_item_id;
+                        let _ = crate::memory::capture::capture_session_zero_llm(&worker_store, &paths, &cfg, &session_id);
+                        state.record_capture_done(target_item_id);
+                        if should_spawn_llm_capture_for(&worker_store, &cfg, &session_id).unwrap_or(false) {
+                            spawn_live_llm_capture_if_idle(&session_id, &llm_in_flight);
+                        }
+                    }
+
+                    if actions.renew_lock && !stop.load(Ordering::Acquire) {
+                        if let Some(snap_id) = sess.remote_snap_id.as_deref() {
+                            let _ = crate::workspace::lock_session(
+                                &worker_store,
+                                &paths,
+                                &cfg,
+                                &sess.workspace,
+                                snap_id,
+                                LOCK_TTL_SECS,
+                            );
+                        }
+                        state.record_lock_renewed(Instant::now());
+                    }
+                }
+            })
+            .context("spawning live workspace sync worker")?;
+        Ok(Self {
+            tx: Some(tx),
+            latest_hint,
+            shutdown,
+            handle: Some(handle),
+        })
+    }
+
+    fn notify_transcript_updated(&self, max_item_id: i64) {
+        self.latest_hint.fetch_max(max_item_id, Ordering::Release);
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(LiveSyncSignal::TranscriptUpdated { max_item_id });
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for LiveSyncWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn spawn_live_llm_capture_if_idle(session_id: &str, in_flight: &Arc<AtomicBool>) {
+    #[cfg(not(test))]
+    {
+        if in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        match frag_exe().and_then(|exe| build_llm_capture_command(&exe, session_id).spawn().context("spawning live memory capture")) {
+            Ok(mut child) => {
+                let flag = Arc::clone(in_flight);
+                let _ = std::thread::Builder::new().name("frag-live-llm-reap".into()).spawn(move || {
+                    let _ = child.wait();
+                    flag.store(false, Ordering::Release);
+                });
+            }
+            Err(_) => {
+                in_flight.store(false, Ordering::Release);
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = (session_id, in_flight);
+    }
 }
 
 fn maybe_capture_after_launch(ctx: &Ctx, session_id: &str, log_stderr: bool) {
@@ -327,30 +756,26 @@ fn maybe_capture_after_launch(ctx: &Ctx, session_id: &str, log_stderr: bool) {
 }
 
 fn should_spawn_llm_capture(ctx: &Ctx, session_id: &str) -> Result<bool> {
+    should_spawn_llm_capture_for(&ctx.store, &ctx.cfg, session_id)
+}
+
+fn should_spawn_llm_capture_for(store: &store::Store, cfg: &crate::config::Config, session_id: &str) -> Result<bool> {
     use rusqlite::OptionalExtension;
-    if !ctx.cfg.memory.llm_extract.eq_ignore_ascii_case("auto") {
+    if !cfg.memory.llm_extract.eq_ignore_ascii_case("auto") {
         return Ok(false);
     }
-    let session = ctx.store.session(session_id)?;
+    let session = store.session(session_id)?;
     if session.status == "trashed" || session.hidden.is_some() {
         return Ok(false);
     }
-    if session.turns < ctx.cfg.memory.min_llm_turns as i64 {
+    if session.turns < cfg.memory.min_llm_turns as i64 {
         return Ok(false);
     }
-    let max_item_id: i64 = ctx.store.conn.query_row(
-        "SELECT COALESCE(MAX(i.id), 0)
-         FROM items i
-         JOIN segments g ON g.id = i.segment_id
-         WHERE g.session_id = ?1",
-        [session_id],
-        |r| r.get(0),
-    )?;
+    let max_item_id = store.session_max_item_id(session_id)?;
     if max_item_id <= 0 {
         return Ok(false);
     }
-    let prev: Option<(String, i64)> = ctx
-        .store
+    let prev: Option<(String, i64)> = store
         .conn
         .query_row(
             "SELECT method, last_item_id FROM memory_capture WHERE session_id = ?1",
@@ -746,5 +1171,131 @@ mod tests {
 
         // Spawning and reaping a short-lived child succeeds without blocking or error.
         spawn_and_reap(std::process::Command::new("true")).unwrap();
+    }
+
+    #[test]
+    fn live_sync_state_machine_debounce_secret_pause_and_idle_heartbeat() {
+        let t0 = Instant::now();
+        let mut st = LiveSyncState::new(t0, 0, 0, LiveSyncTimings::default());
+        let rw_view = LiveSyncSessionView {
+            share_mode: "rw",
+            sync_status: "",
+            redact_on_push: false,
+            has_lock_lease: true,
+            auto_capture: true,
+        };
+
+        // 1. 20s turn push debounce and 30s capture debounce.
+        st.on_transcript_updated(5, t0 + Duration::from_secs(10));
+        assert_eq!(st.evaluate(t0 + Duration::from_secs(29), &rw_view), LiveSyncActions::default());
+        let a30 = st.evaluate(t0 + Duration::from_secs(30), &rw_view);
+        assert!(a30.push_turns, "expected turn push at 20s debounce");
+        assert!(!a30.run_capture, "capture debounce is 30s, not 20s");
+
+        // 2. secret_blocked pauses push retries until redact_on_push is flipped.
+        let blocked_view = LiveSyncSessionView {
+            sync_status: "secret_blocked",
+            redact_on_push: false,
+            ..rw_view
+        };
+        assert!(!st.evaluate(t0 + Duration::from_secs(35), &blocked_view).push_turns);
+        st.on_transcript_updated(6, t0 + Duration::from_secs(36));
+        assert!(!st.evaluate(t0 + Duration::from_secs(120), &blocked_view).push_turns);
+
+        // Live capture still fires after 30s debounce (36 + 30 = 66).
+        assert!(!st.evaluate(t0 + Duration::from_secs(65), &blocked_view).run_capture);
+        assert!(st.evaluate(t0 + Duration::from_secs(66), &blocked_view).run_capture);
+        st.record_capture_done(6);
+        assert!(!st.evaluate(t0 + Duration::from_secs(70), &blocked_view).run_capture);
+
+        // Flipping redact_on_push resumes turn push immediately.
+        let redact_view = LiveSyncSessionView {
+            sync_status: "secret_blocked",
+            redact_on_push: true,
+            ..rw_view
+        };
+        assert!(st.evaluate(t0 + Duration::from_secs(121), &redact_view).push_turns);
+        st.record_push_succeeded(6, t0 + Duration::from_secs(121));
+        assert!(!st.evaluate(t0 + Duration::from_secs(150), &rw_view).push_turns);
+
+        // 3. 60s max lag triggers turn push even under continuous updates every 10s.
+        let base = t0 + Duration::from_secs(200);
+        for step in 0..6 {
+            let now = base + Duration::from_secs(step * 10);
+            st.on_transcript_updated(7 + step as i64, now);
+            assert!(
+                !st.evaluate(now, &rw_view).push_turns,
+                "should not push before 60s max lag at step {step}"
+            );
+        }
+        let at_60 = base + Duration::from_secs(60);
+        st.on_transcript_updated(13, at_60);
+        assert!(st.evaluate(at_60, &rw_view).push_turns, "must push at 60s max lag");
+        st.record_push_succeeded(13, at_60);
+
+        // 4. Activity-aware rw lock heartbeat: renews every 5m while idle <= 30m, stops after 30m idle.
+        st.record_lock_renewed(at_60);
+        assert!(!st.evaluate(at_60 + Duration::from_secs(299), &rw_view).renew_lock);
+        assert!(st.evaluate(at_60 + Duration::from_secs(300), &rw_view).renew_lock);
+        st.record_lock_renewed(at_60 + Duration::from_secs(300));
+        // Still within 30m idle cutoff at 30m exact.
+        st.record_lock_renewed(at_60 + Duration::from_secs(1500));
+        assert!(st.evaluate(at_60 + Duration::from_secs(1800), &rw_view).renew_lock);
+        // Past 30m idle cutoff -> STOP renewing lock so teammates are not deadlocked!
+        assert!(!st.evaluate(at_60 + Duration::from_secs(1801), &rw_view).renew_lock);
+
+        // ro share_mode never renews lock; private never pushes or renews.
+        let ro_view = LiveSyncSessionView { share_mode: "ro", ..rw_view };
+        assert!(!st.evaluate(at_60 + Duration::from_secs(1800), &ro_view).renew_lock);
+        let priv_view = LiveSyncSessionView { share_mode: "private", ..rw_view };
+        st.on_transcript_updated(14, at_60 + Duration::from_secs(1900));
+        let priv_act = st.evaluate(at_60 + Duration::from_secs(1960), &priv_view);
+        assert!(!priv_act.push_turns && !priv_act.renew_lock);
+
+        // 5. Offline pre-launch asset sync returns Err gracefully without breaking launch prep.
+        let d = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let mut cfg = crate::config::Config::default();
+        // Bind and drop a listener to get a guaranteed-closed local port.
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "offline-team".into(),
+            url: format!("http://127.0.0.1:{dead_port}"),
+            topics: vec![],
+            projects: vec![],
+            auto_sync_mins: 5,
+            role: "rw".into(),
+            auto_publish: crate::config::AutoPublishMode::Live,
+            ca_cert: None,
+            allow_insecure_http: true,
+        });
+        crate::config::save_workspace_token(&paths, "offline-team", "frag_ws_offline").unwrap();
+        crate::workspace::materialize_workspace_assets(
+            &paths,
+            "offline-team",
+            &crate::workspace::RemoteWorkspaceAssets {
+                instructions: crate::workspace::RemoteWorkspaceInstructions {
+                    workspace_id: "offline-team".into(),
+                    content: "Cached offline rule.".into(),
+                    version: 1,
+                    ..Default::default()
+                },
+                skills: Vec::new(),
+                etag: "\"v1\"".into(),
+            },
+        )
+        .unwrap();
+        assert!(crate::workspace::sync_workspace_assets(&paths, &cfg, "offline-team", Some(2)).is_err());
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let ctx = Ctx { paths, cfg, store };
+        let ws_env = prepare_workspace_env(&ctx, AgentKind::Claude, Some("offline-team"))
+            .unwrap()
+            .expect("workspace launch env prepared from local cache");
+        let text = std::fs::read_to_string(ws_env.instructions_file.unwrap()).unwrap();
+        assert!(text.contains("Cached offline rule."), "{text}");
     }
 }

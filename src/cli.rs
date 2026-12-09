@@ -122,7 +122,7 @@ pub fn index(full: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn ls(agent: Option<String>, cwd: Option<String>, all: bool, json: bool) -> Result<()> {
+pub fn ls(agent: Option<String>, cwd: Option<String>, workspace: Option<String>, all: bool, json: bool) -> Result<()> {
     let mut ctx = Ctx::open()?;
     if let Err(e) = trash::purge_expired(&ctx.store, &ctx.paths, &ctx.cfg) {
         eprintln!("frag: trash purge failed: {e:#}");
@@ -136,12 +136,15 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, all: bool, json: bool) -> 
         Some(rest) => format!("{}{}", ctx.paths.home.display(), rest),
         None => c,
     });
+    let workspace = workspace
+        .map(|w| w.trim().to_string())
+        .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("all"));
     let (statuses, visibility) = if all {
         (vec!["active".to_string(), "archived".to_string()], Visibility::Any)
     } else {
         (vec![], Visibility::Shown)
     };
-    let rows = ctx.store.list_sessions(&SessionFilter { agent, cwd_prefix, statuses, visibility, ..Default::default() })?;
+    let rows = ctx.store.list_sessions(&SessionFilter { agent, cwd_prefix, statuses, visibility, workspace, ..Default::default() })?;
     let now = now_ms();
     if json {
         let v: Vec<_> = rows
@@ -149,6 +152,7 @@ pub fn ls(agent: Option<String>, cwd: Option<String>, all: bool, json: bool) -> 
             .map(|s| {
                 json!({
                     "id": s.id, "title": s.title, "cwd": s.cwd, "status": s.status, "origin": s.origin,
+                    "workspace": s.workspace, "share_mode": s.share_mode,
                     "chain": s.chain.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
                     "turns": s.turns, "approx_tokens": size_tokens(&ctx.cfg, s),
                     "last_activity_at": s.last_activity_at, "hidden": s.hidden,
@@ -303,7 +307,7 @@ fn print_outcome(sid: &str, out: &launch::LaunchOutcome) {
     }
 }
 
-/// Creates the frag session and the launch spec of a brand-new native session.
+/// Creates the frag session and the launch spec of a brand-new native session (personal workspace).
 pub fn new_spec(
     ctx: &Ctx,
     kind: AgentKind,
@@ -313,11 +317,80 @@ pub fn new_spec(
     title: Option<&str>,
     print: Option<String>,
 ) -> Result<(String, LaunchSpec)> {
+    new_spec_in(ctx, kind, model, effort, cwd, title, print, "personal", None)
+}
+
+/// Creates the frag session and the launch spec of a brand-new native session in a workspace.
+#[allow(clippy::too_many_arguments)]
+pub fn new_spec_in(
+    ctx: &Ctx,
+    kind: AgentKind,
+    model: Option<String>,
+    effort: Option<String>,
+    cwd: PathBuf,
+    title: Option<&str>,
+    print: Option<String>,
+    workspace: &str,
+    share: Option<&str>,
+) -> Result<(String, LaunchSpec)> {
     let acfg = ctx.cfg.agent(kind);
     let model = model.unwrap_or_else(|| acfg.default_model.clone());
     let effort = effort.unwrap_or_else(|| acfg.default_effort.clone());
     adapters::validate_model_effort(Some(&model), Some(&effort))?;
-    let sid = ctx.store.create_session(title.unwrap_or(PLACEHOLDER_TITLE), &cwd.to_string_lossy(), "frag")?;
+
+    let ws_trimmed = workspace.trim();
+    let (ws_name, share_mode) = if ws_trimmed.is_empty() || ws_trimmed.eq_ignore_ascii_case("personal") {
+        let sm = share.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("private");
+        if !sm.eq_ignore_ascii_case("private") {
+            bail!("--share {sm} requires a remote --workspace");
+        }
+        ("personal".to_string(), "private".to_string())
+    } else {
+        let ws_cfg = ctx
+            .cfg
+            .workspaces
+            .remote
+            .iter()
+            .find(|w| w.name.eq_ignore_ascii_case(ws_trimmed))
+            .with_context(|| {
+                format!("remote workspace '{ws_trimmed}' is not configured (run `frag workspace join` first)")
+            })?;
+        let is_writable = matches!(
+            config::AccessRole::parse(&ws_cfg.role),
+            Some(config::AccessRole::Rw | config::AccessRole::Admin)
+        );
+        let sm = match share.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let lower = raw.to_ascii_lowercase();
+                if !matches!(lower.as_str(), "rw" | "ro" | "private") {
+                    bail!("invalid --share mode '{raw}' (expected rw, ro, or private)");
+                }
+                if lower != "private" && !is_writable {
+                    bail!(
+                        "workspace '{}' has read-only (ro) role; use --share private",
+                        ws_cfg.name
+                    );
+                }
+                lower
+            }
+            None => {
+                if is_writable {
+                    "rw".to_string()
+                } else {
+                    "private".to_string()
+                }
+            }
+        };
+        (ws_cfg.name.clone(), sm)
+    };
+
+    let sid = ctx.store.create_session_in(
+        title.unwrap_or(PLACEHOLDER_TITLE),
+        &cwd.to_string_lossy(),
+        "frag",
+        &ws_name,
+        &share_mode,
+    )?;
     if title.is_some_and(|t| !t.trim().is_empty()) {
         ctx.store.set_named(&sid)?;
     }
@@ -336,6 +409,7 @@ pub fn new_spec(
     Ok((sid, spec))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn new(
     agent: Option<String>,
     model: Option<String>,
@@ -343,6 +417,8 @@ pub fn new(
     cwd: Option<PathBuf>,
     title: Option<String>,
     print: Option<String>,
+    workspace: String,
+    share: Option<String>,
 ) -> Result<()> {
     let ctx = Ctx::open()?;
     let kind = match agent {
@@ -353,7 +429,7 @@ pub fn new(
         Some(c) => c.canonicalize().with_context(|| format!("cwd {}", c.display()))?,
         None => std::env::current_dir()?,
     };
-    let (sid, spec) = new_spec(&ctx, kind, model, effort, cwd, title.as_deref(), print)?;
+    let (sid, spec) = new_spec_in(&ctx, kind, model, effort, cwd, title.as_deref(), print, &workspace, share.as_deref())?;
     let res = launch::launch(&ctx, &spec);
     finish(&ctx, &sid, res)
 }
@@ -1202,6 +1278,141 @@ pub fn workspace_rm(name: String) -> Result<()> {
     Ok(())
 }
 
+pub fn workspace_assets_sync(name: Option<String>) -> Result<()> {
+    let ctx = Ctx::open()?;
+    if let Some(ws) = name {
+        let updated = workspace::sync_workspace_assets(&ctx.paths, &ctx.cfg, &ws, None)?;
+        let status = if updated { "updated" } else { "up to date" };
+        println!("{:<16} assets {status}", plain(&ws));
+        return Ok(());
+    }
+    if ctx.cfg.workspaces.remote.is_empty() {
+        println!("no remote workspaces configured");
+        return Ok(());
+    }
+    for ws in &ctx.cfg.workspaces.remote {
+        let updated = workspace::sync_workspace_assets(&ctx.paths, &ctx.cfg, &ws.name, None)?;
+        let status = if updated { "updated" } else { "up to date" };
+        println!("{:<16} assets {status}", plain(&ws.name));
+    }
+    Ok(())
+}
+
+fn resolve_configured_ws_name<'a>(ctx: &'a Ctx, ws: &str) -> Result<&'a str> {
+    ctx.cfg
+        .workspaces
+        .remote
+        .iter()
+        .find(|w| w.name.eq_ignore_ascii_case(ws.trim()))
+        .map(|w| w.name.as_str())
+        .with_context(|| {
+            format!("remote workspace '{ws}' is not configured (run `frag workspace join` first)")
+        })
+}
+
+pub fn workspace_instructions_get(ws: String) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let ws_name = resolve_configured_ws_name(&ctx, &ws)?;
+    let _ = workspace::sync_workspace_assets(&ctx.paths, &ctx.cfg, ws_name, Some(5));
+    let path = workspace::workspace_instructions_path(&ctx.paths, ws_name);
+    let content = std::fs::read_to_string(&path).unwrap_or_default();
+    if content.trim().is_empty() {
+        println!("no instructions configured for workspace '{}'", plain(ws_name));
+    } else {
+        print!("{}", plain(&content));
+        if !content.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+pub fn workspace_instructions_set(ws: String, file: PathBuf) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let ws_name = resolve_configured_ws_name(&ctx, &ws)?.to_string();
+    let content = std::fs::read_to_string(&file)
+        .with_context(|| format!("reading instructions file {}", file.display()))?;
+    let saved = workspace::set_workspace_instructions(&ctx.paths, &ctx.cfg, &ws_name, &content)?;
+    println!(
+        "updated instructions for workspace '{}' (v{}, {} bytes)",
+        plain(&ws_name),
+        saved.version,
+        saved.content.len()
+    );
+    Ok(())
+}
+
+pub fn workspace_skill_ls(ws: String) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let ws_name = resolve_configured_ws_name(&ctx, &ws)?;
+    let _ = workspace::sync_workspace_assets(&ctx.paths, &ctx.cfg, ws_name, Some(5));
+    let meta = workspace::load_workspace_assets_meta(&ctx.paths, ws_name);
+    if !meta.skills.is_empty() {
+        for sk in &meta.skills {
+            if sk.description.trim().is_empty() {
+                println!(
+                    "{:<24} v{:<3} {:>2} file(s)",
+                    plain(&sk.name),
+                    sk.version,
+                    sk.file_count
+                );
+            } else {
+                println!(
+                    "{:<24} v{:<3} {:>2} file(s)  {}",
+                    plain(&sk.name),
+                    sk.version,
+                    sk.file_count,
+                    plain(&truncate(&sk.description, 60))
+                );
+            }
+        }
+        return Ok(());
+    }
+    let dir = workspace::workspace_skills_dir(&ctx.paths, ws_name);
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("SKILL.md").is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        println!("no skills in workspace '{}'", plain(ws_name));
+    } else {
+        for n in names {
+            println!("{}", plain(&n));
+        }
+    }
+    Ok(())
+}
+
+pub fn workspace_skill_push(ws: String, dir: PathBuf) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let ws_name = resolve_configured_ws_name(&ctx, &ws)?.to_string();
+    let saved = workspace::push_workspace_skill(&ctx.paths, &ctx.cfg, &ws_name, &dir)?;
+    println!(
+        "pushed skill '{}' to workspace '{}' (v{}, {} file(s))",
+        plain(&saved.name),
+        plain(&ws_name),
+        saved.version,
+        saved.files.len()
+    );
+    Ok(())
+}
+
+pub fn workspace_skill_rm(ws: String, name: String) -> Result<()> {
+    let ctx = Ctx::open()?;
+    let ws_name = resolve_configured_ws_name(&ctx, &ws)?.to_string();
+    workspace::delete_workspace_skill(&ctx.paths, &ctx.cfg, &ws_name, &name)?;
+    println!(
+        "removed skill '{}' from workspace '{}'",
+        plain(&name),
+        plain(&ws_name)
+    );
+    Ok(())
+}
+
 pub fn memory_publish(
     note: String,
     ws_name: String,
@@ -1643,5 +1854,54 @@ mod tests {
         assert!(new_spec(&ctx, AgentKind::Claude, None, Some("bad;effort".into()), d.path().into(), None, None).is_err());
         let n: i64 = ctx.store.conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0, "no placeholder session should be created on invalid model/effort");
+    }
+
+    #[test]
+    fn new_spec_in_resolves_workspace_and_default_share_mode() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        for (name, role) in [("team-rw", "rw"), ("team-admin", "admin"), ("team-ro", "ro")] {
+            cfg.workspaces.remote.push(config::RemoteWorkspaceCfg {
+                name: name.into(),
+                url: "https://team.example.com".into(),
+                topics: vec![],
+                projects: vec![],
+                auto_sync_mins: 5,
+                role: role.into(),
+                auto_publish: config::AutoPublishMode::Live,
+                ca_cert: None,
+                allow_insecure_http: false,
+            });
+        }
+        let ctx = Ctx {
+            paths: Paths::with_home(d.path()),
+            cfg,
+            store: Store::open_in_memory().unwrap(),
+        };
+
+        let (s_pers, _) = new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "personal", None).unwrap();
+        let row = ctx.store.session(&s_pers).unwrap();
+        assert_eq!((row.workspace.as_str(), row.share_mode.as_str()), ("personal", "private"));
+
+        let (s_rw, _) = new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "team-rw", None).unwrap();
+        let row = ctx.store.session(&s_rw).unwrap();
+        assert_eq!((row.workspace.as_str(), row.share_mode.as_str()), ("team-rw", "rw"));
+
+        let (s_adm, _) = new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "team-admin", None).unwrap();
+        let row = ctx.store.session(&s_adm).unwrap();
+        assert_eq!((row.workspace.as_str(), row.share_mode.as_str()), ("team-admin", "rw"));
+
+        let (s_ro, _) = new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "team-ro", None).unwrap();
+        let row = ctx.store.session(&s_ro).unwrap();
+        assert_eq!((row.workspace.as_str(), row.share_mode.as_str()), ("team-ro", "private"));
+
+        let (s_explicit_ro, _) = new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "team-rw", Some("ro")).unwrap();
+        let row = ctx.store.session(&s_explicit_ro).unwrap();
+        assert_eq!((row.workspace.as_str(), row.share_mode.as_str()), ("team-rw", "ro"));
+
+        // Invalid combinations must fail cleanly without creating a session.
+        assert!(new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "team-ro", Some("rw")).is_err());
+        assert!(new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "unknown-ws", None).is_err());
+        assert!(new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "personal", Some("rw")).is_err());
     }
 }

@@ -112,7 +112,19 @@ pub fn capture_session_zero_llm(
     }
     let max_item_id = items.iter().map(|it| it.id).max().unwrap_or(0);
 
-    let episodes_dir = index::ensure_episodes_dir(paths, cfg)?;
+    let is_team_ws = !session.workspace.eq_ignore_ascii_case("personal");
+    let episodes_dir = if is_team_ws {
+        let dir = paths.workspace_dir(&session.workspace).join("episodes");
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        dir
+    } else {
+        index::ensure_episodes_dir(paths, cfg)?
+    };
     let existing_ep = prev
         .as_ref()
         .and_then(|p| p.episode_path.as_deref())
@@ -244,7 +256,7 @@ pub fn capture_session_zero_llm(
     });
     let rendered = frontmatter::render(&meta, &body);
 
-    atomic_write_private(&episode_path, &rendered, !cfg.memory.episodes_in_config)?;
+    atomic_write_private(&episode_path, &rendered, is_team_ws || !cfg.memory.episodes_in_config)?;
 
     let ep_path_str = episode_path.to_string_lossy().into_owned();
     let now = now_ms();
@@ -264,7 +276,9 @@ pub fn capture_session_zero_llm(
         tx.commit()?;
     }
 
-    index::sync_local(store, paths, cfg)?;
+    if !is_team_ws {
+        index::sync_local(store, paths, cfg)?;
+    }
     Ok(Some(episode_path))
 }
 
@@ -493,7 +507,7 @@ pub fn extract_session_llm(
         return Ok(report);
     }
 
-    let existing = load_existing_memory_catalog(store, &project, EXISTING_CATALOG_LIMIT)?;
+    let existing = load_existing_memory_catalog(store, &project, &session.workspace, EXISTING_CATALOG_LIMIT)?;
     let prompt = build_session_extract_prompt(&default_scope, &existing, &excerpt, &scrubber);
 
     let llm_out = summary::run_prompt(paths, cfg, &prompt, cancel, &mut |_| {})?;
@@ -616,7 +630,7 @@ pub fn consolidate_project(
             keys: if proj_slug == "global" { Vec::new() } else { vec![proj_slug.clone()] },
             slug: proj_slug.clone(),
         };
-        let existing = load_existing_memory_catalog(store, &proj_scope, EXISTING_CATALOG_LIMIT)?;
+        let existing = load_existing_memory_catalog(store, &proj_scope, "personal", EXISTING_CATALOG_LIMIT)?;
 
         let mut combined = String::new();
         for ep in &eps {
@@ -838,6 +852,7 @@ fn load_recent_access_ts(store: &Store, path: &str) -> Result<Vec<i64>> {
 fn load_existing_memory_catalog(
     store: &Store,
     project: &ProjectScope,
+    workspace: &str,
     limit: usize,
 ) -> Result<Vec<(String, String, String)>> {
     let mut match_keys: Vec<String> = Vec::new();
@@ -851,11 +866,11 @@ fn load_existing_memory_catalog(
     let mut st = store.conn.prepare(
         "SELECT path, id, title, description, scope
          FROM memory_pages
-         WHERE status = 'active' AND workspace = 'personal' AND is_index = 0 AND lower(kind) != 'episode'
+         WHERE status = 'active' AND lower(workspace) = lower(?1) AND is_index = 0 AND lower(kind) != 'episode'
          ORDER BY pinned DESC, modified_at DESC, path ASC",
     )?;
     let rows: Vec<(String, String, String, String, String)> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .query_map([workspace], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut out = Vec::new();
@@ -1616,15 +1631,28 @@ Each element must have:
     )
 }
 
+fn lookup_session_workspace(store: &Store, origin_session: Option<&str>) -> String {
+    origin_session
+        .and_then(|sid| {
+            store
+                .session(sid)
+                .ok()
+                .or_else(|| store.resolve_session(sid).ok().and_then(|r| store.session(&r).ok()))
+        })
+        .map(|s| s.workspace)
+        .filter(|w| !w.trim().is_empty())
+        .unwrap_or_else(|| "personal".to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
-fn auto_publish_candidate(
+fn auto_publish_candidate_personal(
     store: &Store,
     paths: &Paths,
     cfg: &Config,
     cand: &ExtractCandidate,
     scope: &str,
     cwd: Option<&Path>,
-) -> bool {
+) -> Option<(String, Vec<String>)> {
     let mut project_keys = cwd
         .map(|d| resolve_project(d, &paths.home).keys)
         .unwrap_or_default();
@@ -1654,14 +1682,13 @@ fn auto_publish_candidate(
             supersedes: Vec::new(),
             redact: false,
         };
-        if matches!(
-            crate::workspace::try_auto_publish_note(store, paths, cfg, ws, input),
-            crate::workspace::AutoPublishOutcome::QuarantinedSecrets
-        ) {
-            return true;
+        if let crate::workspace::AutoPublishDetail::QuarantinedSecrets(findings) =
+            crate::workspace::try_auto_publish_note_detailed(store, paths, cfg, ws, input)
+        {
+            return Some((ws.name.clone(), findings));
         }
     }
-    false
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1676,18 +1703,92 @@ fn apply_candidates(
     dry_run: bool,
     report: &mut CaptureReport,
 ) {
+    let session_workspace = lookup_session_workspace(store, origin_session);
+    let is_team_ws = !session_workspace.eq_ignore_ascii_case("personal");
+
     for cand in candidates {
         let scope = resolve_candidate_scope(&cand.scope, default_scope);
+        if is_team_ws {
+            if !matches!(cand.action.as_str(), "create" | "supersede") {
+                continue;
+            }
+            if cand.action == "supersede" && cand.target_id.is_none() {
+                continue;
+            }
+            if dry_run {
+                report.notes_created += 1;
+                continue;
+            }
+            let Some(ws) = cfg
+                .workspaces
+                .remote
+                .iter()
+                .find(|w| w.name.eq_ignore_ascii_case(&session_workspace))
+            else {
+                report.skipped += 1;
+                continue;
+            };
+            let projects = scope
+                .strip_prefix("project:")
+                .map(|p| vec![p.to_string()])
+                .unwrap_or_default();
+            let supersedes = if cand.action == "supersede" {
+                cand.target_id.clone().into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            let input = crate::workspace::PublishNoteInput {
+                title: cand.title.clone(),
+                description: cand.description.clone(),
+                body: cand.body.clone(),
+                kind: cand.kind.clone(),
+                topics: ws.topics.clone(),
+                tags: cand.tags.clone(),
+                projects,
+                supersedes,
+                redact: false,
+            };
+            match crate::workspace::try_auto_publish_note_detailed(store, paths, cfg, ws, input) {
+                crate::workspace::AutoPublishDetail::Published(_) => {
+                    report.notes_created += 1;
+                }
+                crate::workspace::AutoPublishDetail::QuarantinedSecrets(findings) => {
+                    if let Err(err) = crate::workspace::write_quarantine_note(
+                        paths,
+                        &ws.name,
+                        &cand.title,
+                        &cand.body,
+                        &findings,
+                    ) {
+                        report.errors.push(format!("quarantine '{}': {err:#}", cand.title));
+                    }
+                }
+                crate::workspace::AutoPublishDetail::Skipped => {
+                    report.skipped += 1;
+                }
+            }
+            continue;
+        }
+
         match cand.action.as_str() {
             "create" => {
                 if dry_run {
                     report.notes_created += 1;
                     continue;
                 }
-                let quarantined = auto_publish_candidate(store, paths, cfg, cand, &scope, cwd);
-                let mut tags = cand.tags.clone();
-                if quarantined && !tags.iter().any(|t| t.eq_ignore_ascii_case("quarantined")) {
-                    tags.push("quarantined".to_string());
+                if let Some((ws_name, findings)) =
+                    auto_publish_candidate_personal(store, paths, cfg, cand, &scope, cwd)
+                {
+                    if let Err(err) = crate::workspace::write_quarantine_note(
+                        paths,
+                        &ws_name,
+                        &cand.title,
+                        &cand.body,
+                        &findings,
+                    ) {
+                        report.errors.push(format!("quarantine '{}': {err:#}", cand.title));
+                    }
+                    continue;
                 }
                 let req = index::WriteNoteReq {
                     title: cand.title.clone(),
@@ -1697,7 +1798,7 @@ fn apply_candidates(
                     cwd: cwd.map(Path::to_path_buf),
                     description: (!cand.description.is_empty()).then_some(cand.description.clone()),
                     topics: Vec::new(),
-                    tags,
+                    tags: cand.tags.clone(),
                     agent: None,
                     pinned: false,
                     supersedes: Vec::new(),
@@ -1721,10 +1822,19 @@ fn apply_candidates(
                     }
                     continue;
                 }
-                let quarantined = auto_publish_candidate(store, paths, cfg, cand, &scope, cwd);
-                let mut tags = cand.tags.clone();
-                if quarantined && !tags.iter().any(|t| t.eq_ignore_ascii_case("quarantined")) {
-                    tags.push("quarantined".to_string());
+                if let Some((ws_name, findings)) =
+                    auto_publish_candidate_personal(store, paths, cfg, cand, &scope, cwd)
+                {
+                    if let Err(err) = crate::workspace::write_quarantine_note(
+                        paths,
+                        &ws_name,
+                        &cand.title,
+                        &cand.body,
+                        &findings,
+                    ) {
+                        report.errors.push(format!("quarantine '{}': {err:#}", cand.title));
+                    }
+                    continue;
                 }
                 let req = index::WriteNoteReq {
                     title: cand.title.clone(),
@@ -1734,7 +1844,7 @@ fn apply_candidates(
                     cwd: cwd.map(Path::to_path_buf),
                     description: (!cand.description.is_empty()).then_some(cand.description.clone()),
                     topics: Vec::new(),
-                    tags,
+                    tags: cand.tags.clone(),
                     agent: None,
                     pinned: false,
                     supersedes: vec![target_id.clone()],
@@ -2759,7 +2869,7 @@ mod tests {
             &mut report,
         );
 
-        assert_eq!(report.notes_created, 1);
+        assert_eq!(report.notes_created, 0);
         assert!(report.errors.is_empty());
 
         // Gate 1 Strict MUST have aborted before any curl connection.
@@ -2768,11 +2878,208 @@ mod tests {
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
         ));
 
-        // Note must remain local only with `quarantined` tag.
+        // Quarantined note must NOT be written into git-tracked ~/.config/frag/memory/,
+        // and MUST be quarantined at 0600 inside paths.quarantine_dir().
         let pages = index::list_pages(&store, &cfg, None, None, false).unwrap();
-        assert_eq!(pages.len(), 1);
-        assert_eq!(pages[0].workspace, "personal");
-        let detail = index::read_note(&store, &paths, &cfg, &pages[0].path, false).unwrap();
-        assert!(detail.tags.iter().any(|t| t == "quarantined"));
+        assert!(pages.is_empty(), "quarantined secret must not land in memory/: {pages:?}");
+        let q_files: Vec<PathBuf> = fs::read_dir(paths.quarantine_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(q_files.len(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&q_files[0]).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn workspace_session_auto_publishes_without_duplicating_personal() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let (_dir, paths, mut cfg, store) = test_env();
+        cfg.memory.episodes_in_config = true;
+        let unrelated_repo = _dir.path().join("unrelated-project");
+        fs::create_dir_all(&unrelated_repo).unwrap();
+        let cwd = unrelated_repo.to_string_lossy().into_owned();
+
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = Arc::clone(&received);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(false).unwrap();
+        let server = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = vec![0u8; 16384];
+                let mut total = 0usize;
+                loop {
+                    match stream.read(&mut buf[total..]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total += n;
+                            let s = String::from_utf8_lossy(&buf[..total]);
+                            if let Some((hdr, body)) = s.split_once("\r\n\r\n") {
+                                let cl: usize = hdr
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if body.len() >= cl {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf[..total]).into_owned();
+                rec_clone.lock().unwrap().push(raw);
+                let resp = serde_json::json!({
+                    "id": "team-note-1",
+                    "workspace_id": "team-a",
+                    "title": "Use WAL mode",
+                    "description": "SQLite WAL invariant",
+                    "body": "Always enable WAL mode for concurrent access.",
+                    "kind": "decision",
+                    "topics": ["db"],
+                    "tags": ["sqlite"],
+                    "projects": ["unrelated-project"],
+                    "status": "active",
+                    "author": "alice",
+                    "confirmations": 1,
+                    "version": 1,
+                    "supersedes": [],
+                    "created_at": "2026-02-01T00:00:00Z",
+                    "updated_at": "2026-02-01T00:00:00Z"
+                })
+                .to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = stream.write_all(http.as_bytes());
+            }
+        });
+
+        // Notice projects is EMPTY (does not match cwd) — session's workspace="team-a" must route directly!
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "team-a".into(),
+            url: format!("http://127.0.0.1:{port}"),
+            topics: vec!["db".into()],
+            projects: vec![],
+            auto_sync_mins: 5,
+            role: "rw".into(),
+            auto_publish: crate::config::AutoPublishMode::Live,
+            ca_cert: None,
+            allow_insecure_http: true,
+        });
+        crate::config::save_workspace_token(&paths, "team-a", "frag_ws_team_a").unwrap();
+
+        let sid = store
+            .create_session_in("Team WAL discussion", &cwd, "frag", "team-a", "rw")
+            .unwrap();
+        let meta = SegmentMeta { title: Some("Team WAL discussion".into()), ..Default::default() };
+        let seg = store
+            .upsert_segment(&SegmentUpsert {
+                agent: AgentKind::Claude,
+                native_id: "ws-cap-1",
+                transcript_path: "/tmp/ws-cap-1.jsonl",
+                cwd: &cwd,
+                meta: &meta,
+            })
+            .unwrap();
+        store.attach_segment(&seg, &sid).unwrap();
+        store
+            .insert_items(
+                &seg,
+                &[
+                    text_item("u1", ItemKind::User, "Should we use WAL mode?", true),
+                    text_item("a1", ItemKind::Assistant, "Yes, always enable WAL.", false),
+                    text_item("u2", ItemKind::User, "Confirming rule.", true),
+                    text_item("a2", ItemKind::Assistant, "Confirmed.", false),
+                ],
+            )
+            .unwrap();
+        store.refresh_segment_stats(&seg).unwrap();
+
+        // Zero-LLM episode capture must NOT write into git-tracked ~/.config/frag/memory/ even when episodes_in_config=true.
+        let ep = capture_session_zero_llm(&store, &paths, &cfg, &sid).unwrap();
+        if let Some(ep_path) = ep {
+            assert!(!ep_path.starts_with(paths.memory_dir()), "workspace episode leaked into git-tracked memory/: {}", ep_path.display());
+        }
+
+        let clean_cand = ExtractCandidate {
+            action: "create".into(),
+            target_id: None,
+            kind: "decision".into(),
+            scope: "project:unrelated-project".into(),
+            title: "Use WAL mode".into(),
+            description: "SQLite WAL invariant".into(),
+            tags: vec!["sqlite".into()],
+            body: "Always enable WAL mode for concurrent access.".into(),
+        };
+        let secret_cand = ExtractCandidate {
+            action: "create".into(),
+            target_id: None,
+            kind: "fact".into(),
+            scope: "project:unrelated-project".into(),
+            title: "Leaked CI Secret".into(),
+            description: "Bad secret".into(),
+            tags: vec!["ci".into()],
+            body: "Token ghp_1234567890abcdefghijklmnopqrstuvwxyz must not upload.".into(),
+        };
+
+        let short_id = short_session_id(&sid);
+        let mut report = CaptureReport::default();
+        apply_candidates(
+            &store,
+            &paths,
+            &cfg,
+            &[clean_cand, secret_cand],
+            "project:unrelated-project",
+            Some(&unrelated_repo),
+            Some(&short_id),
+            false,
+            &mut report,
+        );
+        server.join().unwrap();
+
+        assert_eq!(report.notes_created, 1);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(received.lock().unwrap().len(), 1, "only clean candidate must hit server");
+
+        // Clean note is cached in SQLite under workspace="team-a" and NOT duplicated into personal memory/.
+        let personal_pages = index::list_pages(&store, &cfg, None, None, false).unwrap();
+        assert!(personal_pages.is_empty(), "team note duplicated to personal: {personal_pages:?}");
+        let cached_ws: String = store
+            .conn
+            .query_row("SELECT workspace FROM memory_pages WHERE id = 'team-note-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cached_ws, "team-a");
+        let mem_entries: Vec<PathBuf> = fs::read_dir(paths.memory_dir())
+            .map(|rd| rd.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        assert!(mem_entries.is_empty(), "personal memory_dir must remain untouched: {mem_entries:?}");
+
+        // Secret candidate was quarantined in paths.quarantine_dir() with mode 0600.
+        let q_files: Vec<PathBuf> = fs::read_dir(paths.quarantine_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(q_files.len(), 1, "expected 1 quarantine file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&q_files[0]).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 }

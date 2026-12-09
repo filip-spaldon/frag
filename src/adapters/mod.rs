@@ -48,6 +48,15 @@ pub struct LaunchRequest {
     pub initial_prompt: Option<String>,
     /// Non-interactive mode (`claude -p`, `codex exec`): stdout is captured by the caller.
     pub print: bool,
+    /// Active team workspace name (`None` or `Some("personal")` for personal).
+    pub workspace: Option<String>,
+    /// Per-launch isolated agent home override (Codex: `CODEX_HOME`, Agy: `HOME`).
+    pub home_override: Option<PathBuf>,
+}
+
+pub(crate) fn active_workspace(ws: Option<&str>) -> Option<&str> {
+    ws.map(str::trim)
+        .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("personal"))
 }
 
 /// A model offered in the TUI, with what the picker shows about it.
@@ -351,5 +360,88 @@ mod tests {
         let (rest, off2) = read_lines_from(&p, off).unwrap();
         assert!(rest.is_empty());
         assert_eq!(off2, 17);
+    }
+
+    #[test]
+    fn launch_commands_propagate_frag_workspace_and_claude_allowed_tools() {
+        let cfg = crate::config::Config::default();
+        let req = LaunchRequest {
+            cwd: "/w".into(),
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            resume: None,
+            new_native_id: Some("11111111-1111-1111-1111-111111111111".into()),
+            frag_session: "FS-WS".into(),
+            injection: Injection {
+                instructions_file: Some("/g/ws/frag-team/claude/instructions.md".into()),
+                plugin_dir: Some("/g/ws/frag-team/claude-plugin".into()),
+                frag_bin: Some("/bin/frag".into()),
+                ..Default::default()
+            },
+            initial_prompt: None,
+            print: false,
+            workspace: Some("frag-team".into()),
+            home_override: Some("/tmp/ws-override".into()),
+        };
+
+        // Claude: canonical CLAUDE_CONFIG_DIR preserved, FRAG_WORKSPACE set, --workspace in MCP args, all 12 tools allowed.
+        let cl = claude::ClaudeAdapter::new("/canonical/claude".into());
+        let cl_cmd = cl.launch_command(&req, &cfg.agents.claude).unwrap();
+        assert!(cl_cmd.get_envs().any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v == Some(std::ffi::OsStr::new("/canonical/claude"))));
+        assert!(cl_cmd.get_envs().any(|(k, v)| k == "FRAG_WORKSPACE" && v == Some(std::ffi::OsStr::new("frag-team"))));
+        let cl_args: Vec<String> = cl_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let mcp_json = &cl_args[cl_args.iter().position(|x| x == "--mcp-config").unwrap() + 1];
+        let parsed: serde_json::Value = serde_json::from_str(mcp_json).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["frag"]["args"],
+            serde_json::json!(["mcp", "--session", "FS-WS", "--workspace", "frag-team"])
+        );
+        let allowed = &cl_args[cl_args.iter().position(|x| x == "--allowedTools").unwrap() + 1];
+        let all_12 = [
+            "history_sessions",
+            "history_search",
+            "history_show",
+            "history_tool_output",
+            "history_transfer",
+            "memory_query",
+            "memory_read",
+            "memory_write",
+            "memory_feedback",
+            "memory_topic",
+            "workspace_sessions",
+            "workspace_session_read",
+        ];
+        for tool in all_12 {
+            assert!(allowed.contains(&format!("mcp__frag__{tool}")), "missing {tool} in {allowed}");
+        }
+
+        // Codex: CODEX_HOME uses home_override, FRAG_WORKSPACE set, --workspace in MCP args.
+        let cx = codex::CodexAdapter::new("/canonical/codex".into());
+        let cx_cmd = cx.launch_command(&req, &cfg.agents.codex).unwrap();
+        assert!(cx_cmd.get_envs().any(|(k, v)| k == "CODEX_HOME" && v == Some(std::ffi::OsStr::new("/tmp/ws-override"))));
+        assert!(cx_cmd.get_envs().any(|(k, v)| k == "FRAG_WORKSPACE" && v == Some(std::ffi::OsStr::new("frag-team"))));
+        let cx_args: Vec<String> = cx_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(cx_args.windows(2).any(|w| w == ["-c", r#"mcp_servers.frag.args=["mcp", "--session", "FS-WS", "--workspace", "frag-team"]"#]));
+
+        // Agy: HOME uses home_override, FRAG_WORKSPACE set.
+        let agy = agy::AgyAdapter::new("/canonical/agy/.gemini".into());
+        let agy_cmd = agy.launch_command(&req, &cfg.agents.agy).unwrap();
+        assert!(agy_cmd.get_envs().any(|(k, v)| k == "HOME" && v == Some(std::ffi::OsStr::new("/tmp/ws-override"))));
+        assert!(agy_cmd.get_envs().any(|(k, v)| k == "FRAG_WORKSPACE" && v == Some(std::ffi::OsStr::new("frag-team"))));
+
+        // Personal workspace omits --workspace and does not set FRAG_WORKSPACE.
+        let mut personal_req = req;
+        personal_req.workspace = Some("personal".into());
+        personal_req.home_override = None;
+        let cl_p = cl.launch_command(&personal_req, &cfg.agents.claude).unwrap();
+        assert!(!cl_p.get_envs().any(|(k, v)| k == "FRAG_WORKSPACE" && v.is_some()));
+        let cl_p_args: Vec<String> = cl_p.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let mcp_p = &cl_p_args[cl_p_args.iter().position(|x| x == "--mcp-config").unwrap() + 1];
+        let parsed_p: serde_json::Value = serde_json::from_str(mcp_p).unwrap();
+        assert_eq!(parsed_p["mcpServers"]["frag"]["args"], serde_json::json!(["mcp", "--session", "FS-WS"]));
+        let cx_p = cx.launch_command(&personal_req, &cfg.agents.codex).unwrap();
+        assert!(cx_p.get_envs().any(|(k, v)| k == "CODEX_HOME" && v == Some(std::ffi::OsStr::new("/canonical/codex"))));
+        let agy_p = agy.launch_command(&personal_req, &cfg.agents.agy).unwrap();
+        assert!(agy_p.get_envs().any(|(k, v)| k == "HOME" && v == Some(std::ffi::OsStr::new("/canonical/agy"))));
     }
 }

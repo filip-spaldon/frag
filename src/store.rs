@@ -1151,7 +1151,6 @@ impl Store {
         self.create_session_in(title, cwd, origin, "personal", "private")
     }
 
-    #[allow(dead_code)] // Task 4/5
     pub fn create_session_in(&self, title: &str, cwd: &str, origin: &str, workspace: &str, share_mode: &str) -> Result<String> {
         let id = new_session_id();
         let now = now_ms();
@@ -1179,7 +1178,6 @@ impl Store {
         Ok(())
     }
 
-    #[allow(dead_code)] // Task 4/5
     pub fn set_session_workspace_sync(&self, sid: &str, share_mode: &str, remote_snap_id: Option<&str>, remote_version: i64, last_synced_item_id: i64) -> Result<()> {
         let sm = normalize_share_mode(share_mode)?;
         let n = self.conn.execute(
@@ -1192,7 +1190,6 @@ impl Store {
         Ok(())
     }
 
-    #[allow(dead_code)] // Task 4/5
     pub fn set_session_sync_status(&self, sid: &str, status: &str) -> Result<()> {
         let n = self.conn.execute(
             "UPDATE sessions SET sync_status=?2 WHERE id=?1",
@@ -1226,7 +1223,6 @@ impl Store {
         Ok(rows.pop())
     }
 
-    #[allow(dead_code)] // Task 4/5
     pub fn session_max_item_id(&self, sid: &str) -> Result<i64> {
         let max_id: i64 = self.conn.query_row(
             "SELECT COALESCE(MAX(i.id), 0) FROM items i JOIN segments g ON g.id = i.segment_id WHERE g.session_id = ?1",
@@ -1643,11 +1639,11 @@ impl Store {
 
     /// `search` for a launched agent (MCP): tool calls and outputs too, but stored reasoning is
     /// never handed out.
+    #[allow(dead_code)] // used by tests
     pub fn search_for_agent(&self, query: &str, session: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
         self.search_for_agent_in_workspace(query, session, None, limit, include_hidden)
     }
 
-    #[allow(dead_code)] // Task 4
     pub fn search_for_agent_in_workspace(&self, query: &str, session: Option<&str>, workspace: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
         self.search_by(query, session, workspace, limit, include_hidden, "rank", Within::ForAgent)
     }

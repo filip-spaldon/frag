@@ -103,17 +103,14 @@ impl Paths {
         self.config_dir.join("workspaces.local.toml")
     }
 
-    #[allow(dead_code)] // Task 4/5
     pub fn workspace_dir(&self, ws: &str) -> PathBuf {
         self.data_dir.join("workspaces").join(ws)
     }
 
-    #[allow(dead_code)] // Task 4
     pub fn workspace_env_root(&self, ws: &str) -> PathBuf {
         self.data_dir.join("env-ws").join(ws)
     }
 
-    #[allow(dead_code)] // Task 4
     pub fn quarantine_dir(&self) -> PathBuf {
         self.data_dir.join("quarantine")
     }

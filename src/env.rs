@@ -267,12 +267,7 @@ fn sync_agy(paths: &Paths, cfg: &Config) -> Result<()> {
         let last_text = serde_json::to_string_pretty(&Value::Object(portable))? + "\n";
         write(&last_p, &last_text)?;
     }
-    let mut rules = format!("{}\n\n{}", fs::read_to_string(paths.config_dir.join("AGENTS.md")).unwrap_or_default(),
-        fs::read_to_string(paths.config_dir.join("overlays/agy.md")).unwrap_or_default());
-    let memory = paths.memory_dir().join("MEMORY.md");
-    if memory.is_file() {
-        rules.push_str(&format!("\n\nRead the shared memory index at {} when starting a task.\n", memory.display()));
-    }
+    let rules = render::agy_instructions(paths);
     write(&root.join("AGENTS.md"), &rules)?;
     sync_agy_mcp(paths, &config.join("mcp_config.json"))?;
     copy_subagents(paths, cfg, AgentKind::Agy, &config.join("agents"))
@@ -463,6 +458,246 @@ fn copy_subagents(paths: &Paths, cfg: &Config, kind: AgentKind, dir: &Path) -> R
     write(&manifest, &(written.join("\n") + "\n"))
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceLaunchEnv {
+    pub instructions_file: Option<PathBuf>,
+    pub plugin_dir: Option<PathBuf>,
+    pub home_override: Option<PathBuf>,
+}
+
+fn validate_workspace_segment(ws: &str) -> Result<&str> {
+    let clean = ws.trim();
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.contains("..")
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.chars().any(char::is_control)
+    {
+        bail!("invalid workspace name: {ws:?}");
+    }
+    Ok(clean)
+}
+
+fn write_atomic(p: &Path, text: &str) -> Result<()> {
+    if let Some(d) = p.parent() {
+        fs::create_dir_all(d)?;
+    }
+    if fs::read_to_string(p).is_ok_and(|cur| cur == text) {
+        return Ok(());
+    }
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let tmp = p.with_file_name(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
+    let res = fs::write(&tmp, text).and_then(|_| fs::rename(&tmp, p));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res.with_context(|| format!("writing {}", p.display()))
+}
+
+fn sync_symlink(link: &Path, target: &Path) -> Result<()> {
+    if let Ok(cur) = fs::read_link(link)
+        && cur == target
+    {
+        return Ok(());
+    }
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = link.file_name().and_then(|n| n.to_str()).unwrap_or("link");
+    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let tmp = link.with_file_name(format!(".{name}.lnk.{}.{nonce}", std::process::id()));
+    symlink(target, &tmp).with_context(|| format!("creating temp symlink {}", tmp.display()))?;
+    if let Err(err) = fs::rename(&tmp, link) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("replacing symlink {}", link.display()));
+    }
+    Ok(())
+}
+
+fn collect_workspace_skills(paths: &Paths, ws: &str) -> BTreeMap<String, PathBuf> {
+    let mut out = BTreeMap::new();
+    let dir = crate::workspace::workspace_skills_dir(paths, ws);
+    let Ok(rd) = fs::read_dir(&dir) else { return out };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let p = e.path();
+        if p.is_dir() && p.join("SKILL.md").is_file() {
+            out.insert(name_str.to_string(), p);
+        }
+    }
+    out
+}
+
+fn merged_overlay_skills(
+    paths: &Paths,
+    cfg: &Config,
+    kind: AgentKind,
+    ws_skills: &BTreeMap<String, PathBuf>,
+) -> BTreeMap<String, PathBuf> {
+    let mut want: BTreeMap<String, PathBuf> = render::skills_for(paths, cfg, kind)
+        .into_iter()
+        .filter_map(|s| Some((s.dir.file_name()?.to_string_lossy().into_owned(), s.dir)))
+        .collect();
+    if cfg.agent_enabled(AgentKind::Claude) {
+        for s in claude_plugins(paths).into_iter().flat_map(|p| p.skills) {
+            if let Some(name) = s.file_name().map(|n| n.to_string_lossy().into_owned())
+                && cfg.skill_enabled(&name, kind)
+            {
+                want.insert(name, s);
+            }
+        }
+    }
+    // Workspace skills always override same-name personal/plugin skills.
+    for (name, dir) in ws_skills {
+        want.insert(name.clone(), dir.clone());
+    }
+    want
+}
+
+fn materialize_skill_links(dir: &Path, want: &BTreeMap<String, PathBuf>) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    for e in fs::read_dir(dir)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let p = e.path();
+        if !want.contains_key(&name)
+            && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            fs::remove_file(&p)?;
+        }
+    }
+    for (name, target) in want {
+        sync_symlink(&dir.join(name), target)?;
+    }
+    Ok(())
+}
+
+fn sync_overlay_entries(canonical: &Path, overlay: &Path, skip: &[&str]) -> Result<()> {
+    fs::create_dir_all(overlay)?;
+    let mut canonical_names: BTreeSet<String> = BTreeSet::new();
+    if let Ok(rd) = fs::read_dir(canonical) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if skip.contains(&name.as_str()) {
+                continue;
+            }
+            canonical_names.insert(name.clone());
+            sync_symlink(&overlay.join(&name), &e.path())?;
+        }
+    }
+    for e in fs::read_dir(overlay)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if skip.contains(&name.as_str()) || name.starts_with('.') {
+            continue;
+        }
+        let p = e.path();
+        if !canonical_names.contains(&name)
+            && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            fs::remove_file(&p)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn prepare_workspace_launch(
+    paths: &Paths,
+    cfg: &Config,
+    agent: AgentKind,
+    ws: &str,
+) -> Result<WorkspaceLaunchEnv> {
+    let ws = validate_workspace_segment(ws)?;
+    let ws_skills = collect_workspace_skills(paths, ws);
+
+    match agent {
+        AgentKind::Claude => {
+            // Canonical CLAUDE_CONFIG_DIR stays intact for macOS Keychain compatibility.
+            let inst_path = paths.generated.join("ws").join(ws).join("claude/instructions.md");
+            let text = render::workspace_instructions(paths, cfg, AgentKind::Claude, ws);
+            write_atomic(&inst_path, &text)?;
+
+            let plugin_root = paths.generated.join("ws").join(ws).join("claude-plugin");
+            let plugin_dir = if !ws_skills.is_empty() {
+                let manifest = serde_json::json!({
+                    "name": format!("frag-ws-{ws}"),
+                    "version": "1.0.0",
+                    "description": format!("Workspace skills for {ws}"),
+                });
+                write_atomic(
+                    &plugin_root.join(".claude-plugin/plugin.json"),
+                    &(serde_json::to_string_pretty(&manifest)? + "\n"),
+                )?;
+                materialize_skill_links(&plugin_root.join("skills"), &ws_skills)?;
+                Some(plugin_root)
+            } else {
+                if plugin_root.join("skills").is_dir() {
+                    let _ = materialize_skill_links(&plugin_root.join("skills"), &ws_skills);
+                }
+                None
+            };
+
+            Ok(WorkspaceLaunchEnv {
+                instructions_file: Some(inst_path),
+                plugin_dir,
+                home_override: None,
+            })
+        }
+        AgentKind::Codex => {
+            let canonical = paths.codex_root();
+            fs::create_dir_all(canonical.join("sessions"))?;
+            let overlay = paths.workspace_env_root(ws).join("codex");
+            sync_overlay_entries(&canonical, &overlay, &["skills", "AGENTS.md"])?;
+
+            let text = render::workspace_instructions(paths, cfg, AgentKind::Codex, ws);
+            write_atomic(&overlay.join("AGENTS.md"), &text)?;
+
+            let want = merged_overlay_skills(paths, cfg, AgentKind::Codex, &ws_skills);
+            materialize_skill_links(&overlay.join("skills"), &want)?;
+
+            Ok(WorkspaceLaunchEnv {
+                instructions_file: None,
+                plugin_dir: None,
+                home_override: Some(overlay),
+            })
+        }
+        AgentKind::Agy => {
+            let canonical = paths.agy_root();
+            fs::create_dir_all(canonical.join("antigravity-cli"))?;
+            let canonical_cfg = canonical.join("config");
+            fs::create_dir_all(&canonical_cfg)?;
+
+            let overlay = paths.workspace_env_root(ws).join("agy");
+            let gemini = overlay.join(".gemini");
+            let cfg_dir = gemini.join("config");
+            fs::create_dir_all(&cfg_dir)?;
+
+            sync_symlink(&gemini.join("antigravity-cli"), &canonical.join("antigravity-cli"))?;
+            sync_overlay_entries(&canonical_cfg, &cfg_dir, &["skills"])?;
+
+            let want = merged_overlay_skills(paths, cfg, AgentKind::Agy, &ws_skills);
+            materialize_skill_links(&cfg_dir.join("skills"), &want)?;
+
+            let text = render::workspace_instructions(paths, cfg, AgentKind::Agy, ws);
+            write_atomic(&gemini.join("AGENTS.md"), &text)?;
+
+            Ok(WorkspaceLaunchEnv {
+                instructions_file: None,
+                plugin_dir: None,
+                home_override: Some(overlay),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,5 +841,217 @@ mod tests {
         assert_eq!(shared_doc["model"], "Gemini 4 Neon (Medium)");
         assert!(!shared_doc.contains_key("trustedWorkspaces"));
         assert!(!shared_doc.contains_key("localOnly"));
+    }
+
+    #[test]
+    fn prepare_workspace_launch_isolates_concurrent_workspaces() {
+        let (_d, paths) = fx();
+        let c = &paths.config_dir;
+        fs::create_dir_all(c.join("overlays")).unwrap();
+        fs::write(c.join("overlays/claude.md"), "CL_OV").unwrap();
+        fs::write(c.join("overlays/codex.md"), "CX_OV").unwrap();
+        fs::write(c.join("overlays/agy.md"), "AGY_OV").unwrap();
+        fs::create_dir_all(paths.memory_dir()).unwrap();
+        fs::write(paths.memory_dir().join("MEMORY.md"), "# Index\n").unwrap();
+        fs::create_dir_all(c.join("skills/shared-skill")).unwrap();
+        fs::write(
+            c.join("skills/shared-skill/SKILL.md"),
+            "---\nname: shared-skill\ndescription: personal\n---\npersonal body\n",
+        )
+        .unwrap();
+        fs::write(c.join("config.toml"), "[frag]\nagents = [\"claude\", \"codex\", \"agy\"]\n").unwrap();
+
+        // Add an enabled Claude plugin skill to verify Codex/Agy overlays include plugin skills too.
+        let plug = paths.claude_root().join("plugins/cache/m/p/1.0");
+        fs::create_dir_all(plug.join("skills/plug-skill")).unwrap();
+        fs::write(
+            plug.join("skills/plug-skill/SKILL.md"),
+            "---\nname: plug-skill\ndescription: plugin\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            paths.claude_root().join("plugins/installed_plugins.json"),
+            format!(
+                r#"{{"version":2,"plugins":{{"p@m":[{{"installPath":"{}"}}]}}}}"#,
+                plug.display()
+            ),
+        )
+        .unwrap();
+        write(&claude_settings(&paths), r#"{"enabledPlugins":{"p@m":true}}"#).unwrap();
+
+        let cfg = Config::load(&paths).unwrap();
+        sync(&paths, &cfg).unwrap();
+
+        // Populate canonical auth/session entries that overlays must symlink.
+        fs::write(paths.codex_root().join("auth.json"), "{\"tok\":\"ok\"}").unwrap();
+        fs::write(paths.codex_root().join("stale.tmp"), "temp").unwrap();
+        fs::create_dir_all(paths.codex_root().join("sessions")).unwrap();
+        fs::write(paths.agy_root().join("antigravity-cli/auth.json"), "{\"agy\":true}").unwrap();
+
+        let orig_codex_agents = fs::read_to_string(paths.codex_root().join("AGENTS.md")).unwrap();
+        let orig_agy_agents = fs::read_to_string(paths.agy_root().join("AGENTS.md")).unwrap();
+
+        // Populate team-a (instructions + 2 skills, one colliding with personal `shared-skill`).
+        let mut ws_a_skills = Vec::new();
+        for (name, body) in [
+            ("shared-skill", "workspace override body"),
+            ("team-only", "team only body"),
+        ] {
+            let mut files = BTreeMap::new();
+            files.insert(
+                "SKILL.md".into(),
+                format!("---\nname: {name}\ndescription: ws\n---\n{body}\n"),
+            );
+            ws_a_skills.push(crate::workspace::RemoteWorkspaceSkill {
+                workspace_id: "team-a".into(),
+                name: name.into(),
+                description: "ws".into(),
+                files,
+                version: 1,
+                ..Default::default()
+            });
+        }
+        crate::workspace::materialize_workspace_assets(
+            &paths,
+            "team-a",
+            &crate::workspace::RemoteWorkspaceAssets {
+                instructions: crate::workspace::RemoteWorkspaceInstructions {
+                    workspace_id: "team-a".into(),
+                    content: "Always use UTC timestamps.".into(),
+                    version: 1,
+                    ..Default::default()
+                },
+                skills: ws_a_skills,
+                etag: "\"v1\"".into(),
+            },
+        )
+        .unwrap();
+
+        // Populate team-b (instructions, 0 skills).
+        crate::workspace::materialize_workspace_assets(
+            &paths,
+            "team-b",
+            &crate::workspace::RemoteWorkspaceAssets {
+                instructions: crate::workspace::RemoteWorkspaceInstructions {
+                    workspace_id: "team-b".into(),
+                    content: "Use RFC 3339.".into(),
+                    version: 1,
+                    ..Default::default()
+                },
+                skills: Vec::new(),
+                etag: "\"v1b\"".into(),
+            },
+        )
+        .unwrap();
+
+        // Claude team-a: canonical CLAUDE_CONFIG_DIR preserved (home_override == None), plugin_dir + layered instructions.
+        let cl_a = prepare_workspace_launch(&paths, &cfg, AgentKind::Claude, "team-a").unwrap();
+        assert!(cl_a.home_override.is_none());
+        let cl_a_inst = cl_a.instructions_file.as_ref().unwrap();
+        assert_eq!(cl_a_inst, &paths.generated.join("ws/team-a/claude/instructions.md"));
+        let cl_a_text = fs::read_to_string(cl_a_inst).unwrap();
+        assert!(cl_a_text.contains("SHARED") && cl_a_text.contains("CL_OV"));
+        assert!(cl_a_text.contains("# Workspace: team-a"));
+        assert!(cl_a_text.contains("memory_query") && cl_a_text.contains("memory_write"));
+        assert!(cl_a_text.contains("Always use UTC timestamps."));
+        let cl_a_plug = cl_a.plugin_dir.as_ref().unwrap();
+        assert_eq!(cl_a_plug, &paths.generated.join("ws/team-a/claude-plugin"));
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(cl_a_plug.join(".claude-plugin/plugin.json")).unwrap()).unwrap();
+        assert_eq!(manifest["name"], "frag-ws-team-a");
+        assert_eq!(manifest["version"], "1.0.0");
+        assert_eq!(
+            fs::read_link(cl_a_plug.join("skills/shared-skill")).unwrap(),
+            crate::workspace::workspace_skills_dir(&paths, "team-a").join("shared-skill")
+        );
+        assert_eq!(
+            fs::read_link(cl_a_plug.join("skills/team-only")).unwrap(),
+            crate::workspace::workspace_skills_dir(&paths, "team-a").join("team-only")
+        );
+
+        // Claude team-b (0 skills): plugin_dir == None, team-a artifacts unaffected.
+        let cl_b = prepare_workspace_launch(&paths, &cfg, AgentKind::Claude, "team-b").unwrap();
+        assert!(cl_b.home_override.is_none());
+        assert!(cl_b.plugin_dir.is_none());
+        assert!(fs::read_to_string(cl_b.instructions_file.as_ref().unwrap()).unwrap().contains("Use RFC 3339."));
+        assert!(fs::read_to_string(cl_a_inst).unwrap().contains("Always use UTC timestamps."));
+
+        // Codex team-a: symlinked overlay, workspace skill overrides personal, canonical untouched.
+        let cx_a = prepare_workspace_launch(&paths, &cfg, AgentKind::Codex, "team-a").unwrap();
+        let cx_ov = cx_a.home_override.as_ref().unwrap();
+        assert_eq!(cx_ov, &paths.workspace_env_root("team-a").join("codex"));
+        assert_eq!(fs::read_link(cx_ov.join("auth.json")).unwrap(), paths.codex_root().join("auth.json"));
+        assert_eq!(fs::read_link(cx_ov.join("sessions")).unwrap(), paths.codex_root().join("sessions"));
+        assert!(!fs::symlink_metadata(cx_ov.join("AGENTS.md")).unwrap().file_type().is_symlink());
+        let cx_agents = fs::read_to_string(cx_ov.join("AGENTS.md")).unwrap();
+        assert!(cx_agents.contains("SHARED") && cx_agents.contains("CX_OV"));
+        assert!(cx_agents.contains("# Workspace: team-a") && cx_agents.contains("Always use UTC timestamps."));
+        assert_eq!(fs::read_link(cx_ov.join("skills/alpha")).unwrap(), paths.config_dir.join("skills/alpha"));
+        assert_eq!(fs::read_link(cx_ov.join("skills/plug-skill")).unwrap(), plug.join("skills/plug-skill"));
+        assert_eq!(
+            fs::read_link(cx_ov.join("skills/shared-skill")).unwrap(),
+            crate::workspace::workspace_skills_dir(&paths, "team-a").join("shared-skill"),
+            "workspace skill must override personal skill"
+        );
+        assert_eq!(
+            fs::read_link(cx_ov.join("skills/team-only")).unwrap(),
+            crate::workspace::workspace_skills_dir(&paths, "team-a").join("team-only")
+        );
+
+        // Agy team-a: symlinked overlay, workspace skill overrides personal, canonical untouched.
+        let agy_a = prepare_workspace_launch(&paths, &cfg, AgentKind::Agy, "team-a").unwrap();
+        let agy_ov = agy_a.home_override.as_ref().unwrap();
+        assert_eq!(agy_ov, &paths.workspace_env_root("team-a").join("agy"));
+        assert_eq!(
+            fs::read_link(agy_ov.join(".gemini/antigravity-cli")).unwrap(),
+            paths.agy_root().join("antigravity-cli")
+        );
+        assert_eq!(
+            fs::read_link(agy_ov.join(".gemini/config/mcp_config.json")).unwrap(),
+            paths.agy_root().join("config/mcp_config.json")
+        );
+        let agy_agents = fs::read_to_string(agy_ov.join(".gemini/AGENTS.md")).unwrap();
+        assert!(agy_agents.contains("SHARED") && agy_agents.contains("AGY_OV"));
+        assert!(agy_agents.contains("MEMORY.md") && agy_agents.contains("# Workspace: team-a"));
+        assert!(agy_agents.contains("Always use UTC timestamps."));
+        assert_eq!(
+            fs::read_link(agy_ov.join(".gemini/config/skills/shared-skill")).unwrap(),
+            crate::workspace::workspace_skills_dir(&paths, "team-a").join("shared-skill"),
+            "workspace skill must override personal skill in Agy"
+        );
+        assert_eq!(
+            fs::read_link(agy_ov.join(".gemini/config/skills/plug-skill")).unwrap(),
+            plug.join("skills/plug-skill")
+        );
+        assert_eq!(
+            fs::read_link(agy_ov.join(".gemini/config/skills/team-only")).unwrap(),
+            crate::workspace::workspace_skills_dir(&paths, "team-a").join("team-only")
+        );
+
+        // Canonical homes MUST remain completely untouched.
+        assert_eq!(fs::read_to_string(paths.codex_root().join("AGENTS.md")).unwrap(), orig_codex_agents);
+        assert_eq!(fs::read_to_string(paths.agy_root().join("AGENTS.md")).unwrap(), orig_agy_agents);
+        assert_eq!(
+            fs::read_link(paths.codex_root().join("skills/shared-skill")).unwrap(),
+            paths.config_dir.join("skills/shared-skill")
+        );
+        assert!(!paths.codex_root().join("skills/team-only").exists());
+        assert!(!paths.claude_root().join("skills/team-only").exists());
+        assert_eq!(
+            fs::read_link(paths.agy_root().join("config/skills/shared-skill")).unwrap(),
+            paths.config_dir.join("skills/shared-skill")
+        );
+        assert!(!paths.agy_root().join("config/skills/team-only").exists());
+
+        // Stale symlinks pruned when canonical entry or workspace skill disappears.
+        fs::remove_file(paths.codex_root().join("stale.tmp")).unwrap();
+        fs::remove_dir_all(crate::workspace::workspace_skills_dir(&paths, "team-a").join("team-only")).unwrap();
+        prepare_workspace_launch(&paths, &cfg, AgentKind::Claude, "team-a").unwrap();
+        prepare_workspace_launch(&paths, &cfg, AgentKind::Codex, "team-a").unwrap();
+        prepare_workspace_launch(&paths, &cfg, AgentKind::Agy, "team-a").unwrap();
+        assert!(fs::symlink_metadata(cl_a_plug.join("skills/team-only")).is_err());
+        assert!(fs::symlink_metadata(cx_ov.join("stale.tmp")).is_err());
+        assert!(fs::symlink_metadata(cx_ov.join("skills/team-only")).is_err());
+        assert!(fs::symlink_metadata(agy_ov.join(".gemini/config/skills/team-only")).is_err());
     }
 }

@@ -55,6 +55,12 @@ enum Cmd {
         /// Non-interactive: send this prompt, print the reply, exit
         #[arg(long)]
         print: Option<String>,
+        /// Target workspace (personal or configured remote workspace name)
+        #[arg(long, default_value = "personal")]
+        workspace: String,
+        /// Live sharing mode for remote workspaces (rw | ro | private)
+        #[arg(long)]
+        share: Option<String>,
     },
     /// Continue a session, optionally in another agent
     Resume {
@@ -84,6 +90,9 @@ enum Cmd {
         agent: Option<String>,
         #[arg(long)]
         cwd: Option<String>,
+        /// Filter sessions by workspace (personal, remote workspace name, or all)
+        #[arg(long)]
+        workspace: Option<String>,
         /// Include archived sessions and sessions hidden as noise (subagents, one-shot runs, ...)
         #[arg(long)]
         all: bool,
@@ -136,6 +145,8 @@ enum Cmd {
     Mcp {
         #[arg(long)]
         session: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
     },
     /// Show live subscription quotas and local usage stats for each agent
     Usage {
@@ -322,6 +333,63 @@ enum WorkspaceCmd {
     Sync { name: Option<String> },
     /// Remove a remote workspace configuration and local cached data
     Rm { name: String },
+    /// Sync shared workspace instructions and skills
+    Assets {
+        #[command(subcommand)]
+        cmd: WorkspaceAssetsCmd,
+    },
+    /// View or update shared workspace instructions
+    Instructions {
+        #[command(subcommand)]
+        cmd: WorkspaceInstructionsCmd,
+    },
+    /// List, upload, or delete shared workspace skills
+    Skill {
+        #[command(subcommand)]
+        cmd: WorkspaceSkillCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkspaceAssetsCmd {
+    /// Sync workspace instructions and skills (conditional ETag)
+    Sync { name: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum WorkspaceInstructionsCmd {
+    /// Print synced workspace instructions
+    Get {
+        #[arg(long)]
+        workspace: String,
+    },
+    /// Upload workspace instructions from a Markdown file
+    Set {
+        #[arg(long)]
+        workspace: String,
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkspaceSkillCmd {
+    /// List synced workspace skills
+    Ls {
+        #[arg(long)]
+        workspace: String,
+    },
+    /// Upload a local skill directory to a workspace
+    Push {
+        #[arg(long)]
+        workspace: String,
+        dir: PathBuf,
+    },
+    /// Remove a skill from a workspace
+    Rm {
+        #[arg(long)]
+        workspace: String,
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -406,13 +474,15 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Some(Cmd::Index { full }) => cli::index(full),
-        Some(Cmd::Ls { agent, cwd, all, json }) => cli::ls(agent, cwd, all, json),
+        Some(Cmd::Ls { agent, cwd, workspace, all, json }) => cli::ls(agent, cwd, workspace, all, json),
         Some(Cmd::Search { query, session, all, json }) => cli::search(query, session, all, json),
         Some(Cmd::Show { session, turns, tools }) => cli::show(session, turns, tools),
         Some(Cmd::Archive { session }) => cli::set_status(session, "archived"),
         Some(Cmd::Reopen { session }) => cli::reopen(session),
         Some(Cmd::Rename { session, title }) => cli::rename(session, title.join(" ")),
-        Some(Cmd::New { agent, model, effort, cwd, title, print }) => cli::new(agent, model, effort, cwd, title, print),
+        Some(Cmd::New { agent, model, effort, cwd, title, print, workspace, share }) => {
+            cli::new(agent, model, effort, cwd, title, print, workspace, share)
+        }
         Some(Cmd::Resume { session, agent, model, effort, mode, print, dry_run, budget }) => {
             cli::resume(session, agent, model, effort, mode, print, dry_run, budget)
         }
@@ -449,6 +519,18 @@ fn main() -> Result<()> {
             } => cli::workspace_join(url, workspace, token, topics, projects, ca_cert, allow_insecure_http),
             WorkspaceCmd::Sync { name } => cli::workspace_sync(name),
             WorkspaceCmd::Rm { name } => cli::workspace_rm(name),
+            WorkspaceCmd::Assets { cmd } => match cmd {
+                WorkspaceAssetsCmd::Sync { name } => cli::workspace_assets_sync(name),
+            },
+            WorkspaceCmd::Instructions { cmd } => match cmd {
+                WorkspaceInstructionsCmd::Get { workspace } => cli::workspace_instructions_get(workspace),
+                WorkspaceInstructionsCmd::Set { workspace, file } => cli::workspace_instructions_set(workspace, file),
+            },
+            WorkspaceCmd::Skill { cmd } => match cmd {
+                WorkspaceSkillCmd::Ls { workspace } => cli::workspace_skill_ls(workspace),
+                WorkspaceSkillCmd::Push { workspace, dir } => cli::workspace_skill_push(workspace, dir),
+                WorkspaceSkillCmd::Rm { workspace, name } => cli::workspace_skill_rm(workspace, name),
+            },
         },
         Some(Cmd::Session { cmd }) => match cmd {
             SessionCmd::Share { sid, workspace, mode, topic, include_tools, redact, dry_run } => {
@@ -478,7 +560,7 @@ fn main() -> Result<()> {
         Some(Cmd::Codex { args }) => setup::run_agent(model::AgentKind::Codex, args),
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
         None => tui::run(),
-        Some(Cmd::Mcp { session }) => mcp::serve(session),
+        Some(Cmd::Mcp { session, workspace }) => mcp::serve(session, workspace),
     }
 }
 
@@ -683,6 +765,102 @@ mod tests {
                 assert!(external_pg);
             }
             _ => panic!("expected Server Init"),
+        }
+    }
+
+    #[test]
+    fn parses_task4_workspace_new_ls_mcp_and_asset_commands() {
+        let cli = Cli::try_parse_from(["frag", "new", "--workspace", "team-a", "--share", "rw"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::New { workspace, share, .. }) => {
+                assert_eq!(workspace, "team-a");
+                assert_eq!(share.as_deref(), Some("rw"));
+            }
+            _ => panic!("expected New"),
+        }
+
+        let cli = Cli::try_parse_from(["frag", "new"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::New { workspace, share, .. }) => {
+                assert_eq!(workspace, "personal");
+                assert!(share.is_none());
+            }
+            _ => panic!("expected New default"),
+        }
+
+        let cli = Cli::try_parse_from(["frag", "ls", "--workspace", "team-a"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Ls { workspace, .. }) => assert_eq!(workspace.as_deref(), Some("team-a")),
+            _ => panic!("expected Ls"),
+        }
+
+        let cli = Cli::try_parse_from(["frag", "mcp", "--session", "s1", "--workspace", "team-a"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Mcp { session, workspace }) => {
+                assert_eq!(session.as_deref(), Some("s1"));
+                assert_eq!(workspace.as_deref(), Some("team-a"));
+            }
+            _ => panic!("expected Mcp"),
+        }
+
+        let cli = Cli::try_parse_from(["frag", "workspace", "assets", "sync", "team-a"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Workspace { cmd: WorkspaceCmd::Assets { cmd: WorkspaceAssetsCmd::Sync { name } } }) => {
+                assert_eq!(name.as_deref(), Some("team-a"));
+            }
+            _ => panic!("expected Workspace Assets Sync"),
+        }
+
+        let cli = Cli::try_parse_from(["frag", "workspace", "instructions", "get", "--workspace", "team-a"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Workspace { cmd: WorkspaceCmd::Instructions { cmd: WorkspaceInstructionsCmd::Get { workspace } } }) => {
+                assert_eq!(workspace, "team-a");
+            }
+            _ => panic!("expected Workspace Instructions Get"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "frag",
+            "workspace",
+            "instructions",
+            "set",
+            "--workspace",
+            "team-a",
+            "/tmp/team.md",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Some(Cmd::Workspace { cmd: WorkspaceCmd::Instructions { cmd: WorkspaceInstructionsCmd::Set { workspace, file } } }) => {
+                assert_eq!(workspace, "team-a");
+                assert_eq!(file, PathBuf::from("/tmp/team.md"));
+            }
+            _ => panic!("expected Workspace Instructions Set"),
+        }
+
+        let cli = Cli::try_parse_from(["frag", "workspace", "skill", "ls", "--workspace", "team-a"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Workspace { cmd: WorkspaceCmd::Skill { cmd: WorkspaceSkillCmd::Ls { workspace } } }) => {
+                assert_eq!(workspace, "team-a");
+            }
+            _ => panic!("expected Workspace Skill Ls"),
+        }
+
+        let cli = Cli::try_parse_from(["frag", "workspace", "skill", "push", "--workspace", "team-a", "/tmp/my-skill"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Workspace { cmd: WorkspaceCmd::Skill { cmd: WorkspaceSkillCmd::Push { workspace, dir } } }) => {
+                assert_eq!(workspace, "team-a");
+                assert_eq!(dir, PathBuf::from("/tmp/my-skill"));
+            }
+            _ => panic!("expected Workspace Skill Push"),
+        }
+
+        let cli = Cli::try_parse_from(["frag", "workspace", "skill", "rm", "--workspace", "team-a", "my-skill"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Workspace { cmd: WorkspaceCmd::Skill { cmd: WorkspaceSkillCmd::Rm { workspace, name } } }) => {
+                assert_eq!(workspace, "team-a");
+                assert_eq!(name, "my-skill");
+            }
+            _ => panic!("expected Workspace Skill Rm"),
         }
     }
 }

@@ -443,12 +443,16 @@ impl Adapter for CodexAdapter {
             opts.push("-c".into());
             opts.push(format!("mcp_servers.frag.command={}", toml_string(&bin.to_string_lossy())));
             opts.push("-c".into());
-            opts.push(format!(
-                "mcp_servers.frag.args=[{}, {}, {}]",
+            let mut frag_args = vec![
                 toml_string("mcp"),
                 toml_string("--session"),
-                toml_string(&req.frag_session)
-            ));
+                toml_string(&req.frag_session),
+            ];
+            if let Some(ws) = super::active_workspace(req.workspace.as_deref()) {
+                frag_args.push(toml_string("--workspace"));
+                frag_args.push(toml_string(ws));
+            }
+            opts.push(format!("mcp_servers.frag.args=[{}]", frag_args.join(", ")));
         }
         let cwd = req.cwd.to_string_lossy().into_owned();
         if req.print {
@@ -469,8 +473,13 @@ impl Adapter for CodexAdapter {
         c.env("FRAG_SESSION_ID", &req.frag_session);
         c.env("FRAG_AGENT", "codex");
         c.env("FRAG_CWD", &req.cwd);
-        // frag's own Codex home: the user's ~/.codex stays out of it.
-        c.env("CODEX_HOME", &self.root);
+        if let Some(ws) = super::active_workspace(req.workspace.as_deref()) {
+            c.env("FRAG_WORKSPACE", ws);
+        } else {
+            c.env_remove("FRAG_WORKSPACE");
+        }
+        // frag's own Codex home (or per-workspace overlay): the user's ~/.codex stays out of it.
+        c.env("CODEX_HOME", req.home_override.as_deref().unwrap_or(&self.root));
         Ok(c)
     }
     fn identify_new(&self, cwd: &Path, since_ms: i64, claimed: &[String]) -> Result<Option<(String, PathBuf)>> {
@@ -801,6 +810,8 @@ mod tests {
             },
             initial_prompt: prompt.map(String::from),
             print,
+            workspace: None,
+            home_override: None,
         }
     }
 

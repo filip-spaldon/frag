@@ -253,20 +253,22 @@ pub struct RemoteLockGrant {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(dead_code)] // Task 4/5
 pub struct RemoteWorkspaceInstructions {
+    #[allow(dead_code)] // Task 5
     pub workspace_id: String,
     pub content: String,
     pub version: i64,
     #[serde(default)]
+    #[allow(dead_code)] // Task 5
     pub updated_by: String,
     #[serde(default)]
+    #[allow(dead_code)] // Task 5
     pub updated_at: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(dead_code)] // Task 4/5
 pub struct RemoteWorkspaceSkill {
+    #[allow(dead_code)] // Task 5
     pub workspace_id: String,
     pub name: String,
     #[serde(default)]
@@ -275,15 +277,17 @@ pub struct RemoteWorkspaceSkill {
     pub files: BTreeMap<String, String>,
     pub version: i64,
     #[serde(default)]
+    #[allow(dead_code)] // Task 5
     pub updated_by: String,
     #[serde(default)]
+    #[allow(dead_code)] // Task 5
     pub created_at: String,
     #[serde(default)]
+    #[allow(dead_code)] // Task 5
     pub updated_at: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(dead_code)] // Task 4/5
 pub struct RemoteWorkspaceAssets {
     pub instructions: RemoteWorkspaceInstructions,
     #[serde(default)]
@@ -293,7 +297,6 @@ pub struct RemoteWorkspaceAssets {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(dead_code)] // Task 4/5
 pub struct WorkspaceSkillMeta {
     pub name: String,
     pub description: String,
@@ -303,7 +306,6 @@ pub struct WorkspaceSkillMeta {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[allow(dead_code)] // Task 4/5
 pub struct WorkspaceAssetsMeta {
     pub instructions_version: i64,
     pub has_instructions: bool,
@@ -771,6 +773,21 @@ fn expand_tilde(path: &str) -> String {
     path.to_string()
 }
 
+#[derive(Debug)]
+pub struct SecretBlockedError {
+    pub gate: &'static str,
+    pub findings: Vec<String>,
+    pub message: String,
+}
+
+impl std::fmt::Display for SecretBlockedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SecretBlockedError {}
+
 fn parse_api_error(status: u16, body: &str) -> anyhow::Error {
     if let Ok(val) = serde_json::from_str::<Value>(body) {
         let code = val.get("error").and_then(Value::as_str).unwrap_or("");
@@ -801,9 +818,17 @@ fn parse_api_error(status: u16, body: &str) -> anyhow::Error {
                 } else {
                     refs.join(", ")
                 };
-                return anyhow::anyhow!(
-                    "rejected by server Gate 2 firewall (422 secret_detected): {summary}"
-                );
+                let findings = if refs.is_empty() {
+                    vec!["secret_detected".to_string()]
+                } else {
+                    refs
+                };
+                return SecretBlockedError {
+                    gate: "Gate 2",
+                    findings,
+                    message: format!("rejected by server Gate 2 firewall (422 secret_detected): {summary}"),
+                }
+                .into();
             }
             423 => {
                 let holder = val.get("locked_by").and_then(Value::as_str).unwrap_or("another user");
@@ -971,10 +996,16 @@ pub fn scan_note_gate1(
         .collect();
 
     if !blocked.is_empty() {
-        bail!(
+        let message = format!(
             "Gate 1 firewall blocked upload (strict mode): {}; remove secrets or pass --redact",
             blocked.join(", ")
         );
+        return Err(SecretBlockedError {
+            gate: "Gate 1",
+            findings: blocked,
+            message,
+        }
+        .into());
     }
 
     if title.trim().is_empty() || body.trim().is_empty() {
@@ -1670,6 +1701,13 @@ pub fn publish_note(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoPublishDetail {
+    Published(String),
+    QuarantinedSecrets(Vec<String>),
+    Skipped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AutoPublishOutcome {
     Published(String),
     QuarantinedSecrets,
@@ -1678,28 +1716,28 @@ pub enum AutoPublishOutcome {
 
 /// Runs Gate 1 `ScanPolicy::Strict` and auto-publishes to `frag-server` when eligible.
 /// NEVER makes a network call if any secret is detected.
-pub fn try_auto_publish_note(
+pub fn try_auto_publish_note_detailed(
     store: &Store,
     paths: &Paths,
     cfg: &Config,
     ws: &RemoteWorkspaceCfg,
     input: PublishNoteInput,
-) -> AutoPublishOutcome {
+) -> AutoPublishDetail {
     if ws.auto_publish == AutoPublishMode::Manual {
-        return AutoPublishOutcome::Skipped;
+        return AutoPublishDetail::Skipped;
     }
     let Some(role) = AccessRole::parse(&ws.role) else {
-        return AutoPublishOutcome::Skipped;
+        return AutoPublishDetail::Skipped;
     };
     if !matches!(role, AccessRole::Rw | AccessRole::Admin) {
-        return AutoPublishOutcome::Skipped;
+        return AutoPublishDetail::Skipped;
     }
     let tokens = config::load_workspace_tokens(paths);
     let Some(token) = tokens.get(&ws.name).filter(|t| !t.trim().is_empty()) else {
-        return AutoPublishOutcome::Skipped;
+        return AutoPublishDetail::Skipped;
     };
     if validate_server_url(&ws.url, ws.allow_insecure_http).is_err() {
-        return AutoPublishOutcome::Skipped;
+        return AutoPublishDetail::Skipped;
     }
 
     let strict_input = PublishNoteInput {
@@ -1707,12 +1745,19 @@ pub fn try_auto_publish_note(
         ..input
     };
     let fw = firewall_for_workspace(paths, cfg, &ws.name);
-    let Ok((sanitized, _, _)) = scan_note_gate1(&fw, &strict_input) else {
-        return AutoPublishOutcome::QuarantinedSecrets;
+    let sanitized = match scan_note_gate1(&fw, &strict_input) {
+        Ok((s, _, _)) => s,
+        Err(err) => {
+            let findings = err
+                .downcast_ref::<SecretBlockedError>()
+                .map(|b| b.findings.clone())
+                .unwrap_or_else(|| vec!["secret_detected".to_string()]);
+            return AutoPublishDetail::QuarantinedSecrets(findings);
+        }
     };
 
     let Ok(ws_id) = validate_path_segment("workspace", &ws.name) else {
-        return AutoPublishOutcome::Skipped;
+        return AutoPublishDetail::Skipped;
     };
     let req_body = json!({
         "title": sanitized.title,
@@ -1728,19 +1773,36 @@ pub fn try_auto_publish_note(
     let path = format!("/v1/workspaces/{}/notes", pct_encode(&ws_id));
     let target = target_for(ws, token, DEFAULT_HTTP_TIMEOUT_SECS);
     let Ok((status, resp_body)) = curl_request(target, "POST", &path, Some(&req_body)) else {
-        return AutoPublishOutcome::Skipped;
+        return AutoPublishDetail::Skipped;
     };
     if status == 422 {
-        return AutoPublishOutcome::QuarantinedSecrets;
+        return AutoPublishDetail::QuarantinedSecrets(extract_server_422_findings(&resp_body));
     }
     if !(200..300).contains(&status) {
-        return AutoPublishOutcome::Skipped;
+        return AutoPublishDetail::Skipped;
     }
     let Ok(note) = serde_json::from_str::<RemoteNoteRecord>(&resp_body) else {
-        return AutoPublishOutcome::Skipped;
+        return AutoPublishDetail::Skipped;
     };
     let _ = cache_remote_note(store, &ws_id, &note);
-    AutoPublishOutcome::Published(note.id)
+    AutoPublishDetail::Published(note.id)
+}
+
+/// Runs Gate 1 `ScanPolicy::Strict` and auto-publishes to `frag-server` when eligible.
+/// NEVER makes a network call if any secret is detected.
+#[allow(dead_code)] // kept for existing callers and tests
+pub fn try_auto_publish_note(
+    store: &Store,
+    paths: &Paths,
+    cfg: &Config,
+    ws: &RemoteWorkspaceCfg,
+    input: PublishNoteInput,
+) -> AutoPublishOutcome {
+    match try_auto_publish_note_detailed(store, paths, cfg, ws, input) {
+        AutoPublishDetail::Published(id) => AutoPublishOutcome::Published(id),
+        AutoPublishDetail::QuarantinedSecrets(_) => AutoPublishOutcome::QuarantinedSecrets,
+        AutoPublishDetail::Skipped => AutoPublishOutcome::Skipped,
+    }
 }
 
 pub fn search_workspace(
@@ -2580,12 +2642,10 @@ const MAX_SKILL_FILES: usize = 32;
 const MAX_SKILL_TOTAL_BYTES: usize = 512 * 1024;
 const MAX_SKILL_PATH_SEGMENTS: usize = 4;
 
-#[allow(dead_code)] // Task 4/5
 pub fn workspace_instructions_path(paths: &Paths, ws: &str) -> PathBuf {
     paths.workspace_dir(ws).join("instructions.md")
 }
 
-#[allow(dead_code)] // Task 4/5
 pub fn workspace_skills_dir(paths: &Paths, ws: &str) -> PathBuf {
     paths.workspace_dir(ws).join("skills")
 }
@@ -2594,7 +2654,6 @@ fn workspace_assets_meta_path(paths: &Paths, ws: &str) -> PathBuf {
     paths.workspace_dir(ws).join("assets.json")
 }
 
-#[allow(dead_code)] // Task 4/5
 pub fn load_workspace_assets_meta(paths: &Paths, ws: &str) -> WorkspaceAssetsMeta {
     let Ok(ws_id) = validate_ws_name(ws) else {
         return WorkspaceAssetsMeta::default();
@@ -2877,7 +2936,6 @@ fn sync_workspace_assets_inner(
     Ok(true)
 }
 
-#[allow(dead_code)] // Task 4/5
 pub fn sync_workspace_assets(
     paths: &Paths,
     cfg: &Config,
@@ -2890,7 +2948,6 @@ pub fn sync_workspace_assets(
     sync_workspace_assets_inner(paths, &ws_id, target, false)
 }
 
-#[allow(dead_code)] // Task 4
 pub fn set_workspace_instructions(
     paths: &Paths,
     cfg: &Config,
@@ -2983,7 +3040,6 @@ fn collect_skill_dir_files(
     Ok(())
 }
 
-#[allow(dead_code)] // Task 4
 pub fn push_workspace_skill(
     paths: &Paths,
     cfg: &Config,
@@ -3047,7 +3103,6 @@ pub fn push_workspace_skill(
     Ok(saved)
 }
 
-#[allow(dead_code)] // Task 4
 pub fn delete_workspace_skill(
     paths: &Paths,
     cfg: &Config,
@@ -3070,7 +3125,6 @@ pub fn delete_workspace_skill(
     Ok(())
 }
 
-#[allow(dead_code)] // Task 4
 pub fn write_quarantine_note(
     paths: &Paths,
     ws_name: &str,
@@ -3117,12 +3171,26 @@ pub fn write_quarantine_note(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Task 4/5
 pub enum LivePushOutcome {
     UpToDate,
-    Pushed { snap_id: String, version: i64, created: bool },
-    SecretBlocked { findings: Vec<String> },
-    Conflict { remote_version: i64, locked_by: Option<String> },
+    Pushed {
+        #[allow(dead_code)] // Task 5
+        snap_id: String,
+        #[allow(dead_code)] // Task 5
+        version: i64,
+        #[allow(dead_code)] // Task 5
+        created: bool,
+    },
+    SecretBlocked {
+        #[allow(dead_code)] // Task 5
+        findings: Vec<String>,
+    },
+    Conflict {
+        #[allow(dead_code)] // Task 5
+        remote_version: i64,
+        #[allow(dead_code)] // Task 5
+        locked_by: Option<String>,
+    },
     SkippedPrivate,
 }
 
@@ -3140,7 +3208,6 @@ fn extract_server_422_findings_list(body: &str) -> Vec<String> {
     findings
 }
 
-#[allow(dead_code)] // Task 4
 fn extract_server_422_findings(body: &str) -> Vec<String> {
     let mut findings = extract_server_422_findings_list(body);
     if findings.is_empty() {
@@ -3149,13 +3216,11 @@ fn extract_server_422_findings(body: &str) -> Vec<String> {
     findings
 }
 
-#[allow(dead_code)] // Task 4
 fn is_lease_active(lease: &SessionLockLease) -> bool {
     DateTime::parse_from_rfc3339(lease.lock_expires_at.trim())
         .is_ok_and(|dt| dt.with_timezone(&Utc) > Utc::now())
 }
 
-#[allow(dead_code)] // Task 4
 fn remote_lock_is_active(rec: &RemoteSessionRecord) -> bool {
     let Some(holder) = rec.locked_by.as_deref() else {
         return false;
@@ -3170,7 +3235,6 @@ fn remote_lock_is_active(rec: &RemoteSessionRecord) -> bool {
     }
 }
 
-#[allow(dead_code)] // Task 4
 pub fn sync_local_shared_session(
     store: &Store,
     paths: &Paths,

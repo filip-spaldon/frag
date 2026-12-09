@@ -5058,4 +5058,34 @@ mod tests {
         assert_eq!(st, StatusCode::CONFLICT, "conflict: {conflict}");
         assert_eq!(conflict["current_version"], 4);
     }
+
+    #[tokio::test]
+    async fn admin_ui_serves_assets_view_hooks() {
+        let app = test_app(false);
+        let (st, hdrs, body) = send(&app, Method::GET, "/admin", None, None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            hdrs.get(CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("text/html")
+        );
+        let html = body["_raw"].as_str().expect("admin HTML body");
+        assert!(
+            html.contains(r#"data-view="assets""#),
+            "missing Assets nav item"
+        );
+        assert!(html.contains("view-assets"), "missing Assets view section");
+        assert!(
+            html.contains("/instructions"),
+            "missing instructions endpoint hook"
+        );
+        assert!(html.contains("/skills/"), "missing skills endpoint hook");
+        assert!(html.contains("/assets"), "missing assets endpoint hook");
+        assert!(
+            !html.contains("onclick="),
+            "admin UI must not use inline onclick handlers under strict CSP"
+        );
+    }
 }

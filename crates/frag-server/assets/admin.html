@@ -598,6 +598,48 @@
   }
   .kv-row:last-child { border-bottom: none; }
 
+  .modal.modal-wide { max-width: 760px; }
+  .assets-textarea {
+    width: 100%;
+    min-height: 240px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.55;
+    resize: vertical;
+  }
+  .assets-textarea-sm {
+    width: 100%;
+    min-height: 120px;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 1.5;
+    resize: vertical;
+  }
+  .assets-meta {
+    font-size: 12.5px;
+    color: var(--ink-3);
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-top: 3px;
+  }
+  .extra-file-row {
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .extra-file-head { display: flex; gap: 8px; align-items: center; }
+  input:disabled, textarea:disabled, input[readonly], textarea[readonly] {
+    background: var(--surface-2);
+    color: var(--ink-2);
+  }
+  input:disabled, textarea:disabled { opacity: 0.78; cursor: not-allowed; }
+
   @media (max-width: 980px) {
     .shell { grid-template-columns: 1fr; }
     aside.sidebar { position: static; height: auto; }
@@ -787,6 +829,10 @@
         <div class="nav-row"><span>Shared Sessions</span><span id="nav-sess-count" class="nav-count">0</span></div>
         <div class="nav-desc">Opt-in RO/RW snapshots &amp; locks</div>
       </button>
+      <button type="button" class="nav-item" data-view="assets">
+        <div class="nav-row"><span>Assets</span><span id="nav-skill-count" class="nav-count">0</span></div>
+        <div class="nav-desc">Workspace instructions &amp; skills</div>
+      </button>
       <button type="button" class="nav-item" data-view="firewall">
         <div class="nav-row"><span>Secret Filter</span><span id="nav-policy-badge" class="nav-badge-err">Strict</span></div>
         <div class="nav-desc">Blocks tokens, passwords &amp; paths</div>
@@ -921,6 +967,54 @@
             <div id="sess-rows" style="overflow-y:auto; flex:1"></div>
           </div>
           <div class="kb-detail" id="sess-detail"></div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW: ASSETS ==================== -->
+      <section id="view-assets" class="view hidden">
+        <div class="explain-bar">
+          <strong>What this screen is for:</strong> Workspace instructions (<span class="mono">AGENTS.md</span> / <span class="mono">CLAUDE.md</span>) and skills layered over teammates' personal config when synced via <span class="mono">frag</span>. Only workspace admins can edit; all writes pass Gate 2 Secret Filter.
+        </div>
+
+        <div class="panel" style="margin-bottom:18px">
+          <div class="panel-head">
+            <div>
+              <h2>Workspace Instructions</h2>
+              <div class="assets-meta" id="assets-inst-meta">Loading...</div>
+            </div>
+            <button type="button" class="btn primary sm admin-only" id="assets-save-inst-btn">Save Instructions</button>
+          </div>
+          <div class="panel-body">
+            <div id="assets-inst-banner" class="hidden" style="margin-bottom:12px"></div>
+            <div class="field" style="margin-bottom:0">
+              <label for="assets-inst-content">Shared workspace instructions (Markdown)</label>
+              <textarea id="assets-inst-content" class="assets-textarea" placeholder="Add shared workspace instructions (layered over personal instructions)..."></textarea>
+              <span class="hint" id="assets-inst-hint">Max 256 KiB. Scanned by Gate 2 Secret Filter on save.</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Workspace Skills</h2>
+              <div class="assets-meta" id="assets-skills-meta">Skills in <span class="mono" id="assets-ws-label">—</span></div>
+            </div>
+            <button type="button" class="btn primary sm admin-only" id="assets-new-skill-btn">+ New Skill</button>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Description</th>
+                <th>Files</th>
+                <th>Version</th>
+                <th>Updated by</th>
+                <th style="text-align:right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="assets-skills-body"></tbody>
+          </table>
         </div>
       </section>
 
@@ -1157,6 +1251,52 @@
   </div>
 </div>
 
+<!-- ==================== SKILL EDITOR MODAL ==================== -->
+<div id="modal-skill" class="modal-backdrop hidden">
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="modal-skill-title">
+    <div class="modal-head">
+      <h3 id="modal-skill-title">New Skill</h3>
+      <button type="button" class="btn ghost sm" id="modal-skill-close">Close</button>
+    </div>
+    <form id="form-skill-editor">
+      <div class="modal-body">
+        <div id="skill-modal-err" class="hidden" style="margin-bottom:14px"></div>
+        <div class="field">
+          <label for="skill-ed-name">Skill name</label>
+          <input type="text" id="skill-ed-name" class="mono" placeholder="e.g. deploy-guide">
+          <span class="hint">lowercase a-z, 0-9, -, _</span>
+        </div>
+        <div class="field">
+          <label for="skill-ed-desc">Description (optional)</label>
+          <input type="text" id="skill-ed-desc" placeholder="Short summary of when agents should use this skill">
+          <span class="hint">auto-extracted from SKILL.md frontmatter if blank</span>
+        </div>
+        <div class="field">
+          <label for="skill-ed-main">SKILL.md (required)</label>
+          <textarea id="skill-ed-main" class="assets-textarea" placeholder="---&#10;name: deploy-guide&#10;description: Safe deployment checklist&#10;---&#10;&#10;# Deployment Guide"></textarea>
+        </div>
+        <div class="field" style="margin-bottom:0">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px">
+            <label style="margin:0">Extra files</label>
+            <button type="button" class="btn sm" id="skill-add-file-btn">+ Add file</button>
+          </div>
+          <div id="skill-extra-files" style="display:flex; flex-direction:column; gap:10px"></div>
+          <span class="hint" id="skill-extra-hint">Relative POSIX paths (e.g. <span class="mono">references/guide.md</span>), max 32 files and 512 KiB total.</span>
+        </div>
+      </div>
+      <div class="modal-foot" style="justify-content:space-between">
+        <div>
+          <button type="button" class="btn danger hidden" id="modal-skill-delete">Delete</button>
+        </div>
+        <div style="display:flex; gap:8px">
+          <button type="button" class="btn" id="modal-skill-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="modal-skill-save">Save Skill</button>
+        </div>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div id="toast" class="toast"></div>
 
 <script>
@@ -1293,6 +1433,7 @@
     overview:  ['Overview', 'Workspace health, shared topics, and privacy boundary'],
     knowledge: ['Knowledge & Topics', 'Distilled team notes served to agents via MCP'],
     sessions:  ['Shared Sessions', 'Opt-in RO/RW snapshots with timed editing locks'],
+    assets:    ['Assets', 'Workspace instructions & skills layered over personal config'],
     firewall:  ['Secret Filter', 'Gate 2 server scanner blocking secrets and stripping local paths'],
     tokens:    ['Access & Tokens', 'Scoped ro / rw / admin tokens for teammates'],
     audit:     ['Audit Log', 'Metadata-only trail of writes, tokens, and blocked secrets'],
@@ -1317,6 +1458,8 @@
     activeSessionDetail: null,
     sessionEditing: false,
     sessionLocks: {},
+    assets: null,
+    skillModal: { open: false, mode: 'create', skillName: '', extraFiles: [] },
     tokens: [],
     audit: [],
     auditFilter: '',
@@ -1536,6 +1679,8 @@
     state.workspaces = [];
     state.activeSessionDetail = null;
     state.activeSessId = null;
+    state.assets = null;
+    closeSkillModal();
     state.tokens = [];
     state.audit = [];
     state.system = null;
@@ -1572,7 +1717,7 @@
   }
 
   function getAllowedViews() {
-    const views = ['overview', 'knowledge', 'sessions', 'firewall'];
+    const views = ['overview', 'knowledge', 'sessions', 'assets', 'firewall'];
     if (isWorkspaceAdmin()) views.push('tokens', 'audit');
     if (isGlobalAdmin()) views.push('system');
     return views;
@@ -1674,6 +1819,7 @@
     const wsObj = activeWorkspaceObj();
     if ($('ov-ws-name')) $('ov-ws-name').textContent = ws;
     if ($('sess-ws-label')) $('sess-ws-label').textContent = ws;
+    if ($('assets-ws-label')) $('assets-ws-label').textContent = ws;
     if ($('tok-ws-label')) $('tok-ws-label').textContent = ws;
     const pol = (wsObj && wsObj.secret_policy) || 'strict';
     const badge = $('nav-policy-badge');
@@ -1694,6 +1840,8 @@
     state.activeSessId = null;
     state.activeSessionDetail = null;
     state.sessionEditing = false;
+    state.assets = null;
+    closeSkillModal();
     updateWorkspaceLabels();
     await loadCurrentView();
     toast('Switched workspace to ' + wsId);
@@ -1720,6 +1868,7 @@
     if (v === 'overview') await loadOverview();
     else if (v === 'knowledge') await loadKnowledge();
     else if (v === 'sessions') await loadSessions();
+    else if (v === 'assets') await loadAssets();
     else if (v === 'firewall') await loadFirewallView();
     else if (v === 'tokens' && isWorkspaceAdmin()) await loadTokens();
     else if (v === 'audit' && isWorkspaceAdmin()) await loadAudit();
@@ -1916,13 +2065,21 @@
     renderNoteDetail(filtered);
   }
 
-  function renderFindingsBannerHtml(findings) {
+  function extract422Findings(err) {
+    const d = (err && err.data) || {};
+    const findings = d.findings || (d.scan_report && d.scan_report.findings) || (d.report && d.report.findings) || [];
+    return findings.length
+      ? findings
+      : [{ rule: d.error || 'secret_detected', line: 0, masked: d.message || 'Secret detected', category: 'secret' }];
+  }
+
+  function renderFindingsBannerHtml(findings, allowRedact = true) {
     if (!findings || !findings.length) return '';
     return `
-      <div class="secret-banner" id="note-secret-banner">
+      <div class="secret-banner"${allowRedact ? ' id="note-secret-banner"' : ''}>
         <div class="secret-banner-head">
           <span>Blocked (HTTP 422 secret_detected) — ${findings.length} finding(s) detected by Gate 2 Secret Filter</span>
-          <button type="button" class="btn danger sm" id="btn-retry-redact">Retry with --redact</button>
+          ${allowRedact ? '<button type="button" class="btn danger sm" id="btn-retry-redact">Retry with --redact</button>' : ''}
         </div>
         <div>
           ${findings.map((f) => `
@@ -2114,9 +2271,7 @@
       await loadKnowledge();
     } catch (err) {
       if (err.status === 422) {
-        const d = err.data || {};
-        const findings = d.findings || (d.scan_report && d.scan_report.findings) || (d.report && d.report.findings) || [];
-        state.noteFindings = findings.length ? findings : [{ rule: d.error || 'secret_detected', line: 0, masked: d.message || 'Secret detected', category: 'secret' }];
+        state.noteFindings = extract422Findings(err);
         renderNoteDetail(state.notes);
         toast('Blocked (HTTP 422 secret_detected)');
       } else {
@@ -2411,6 +2566,326 @@
         errEl.classList.remove('hidden');
       }
       toast('Update failed: ' + err.message);
+    }
+  }
+
+  /* ==================== ASSETS (INSTRUCTIONS & SKILLS) ==================== */
+  async function loadAssets() {
+    if (!state.activeWs) {
+      state.assets = null;
+      renderAssets();
+      return;
+    }
+    updateWorkspaceLabels();
+    const banner = $('assets-inst-banner');
+    if (banner) {
+      banner.innerHTML = '';
+      banner.classList.add('hidden');
+    }
+    try {
+      const bundle = await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/assets`);
+      state.assets = bundle || { instructions: {}, skills: [] };
+    } catch (err) {
+      state.assets = { instructions: {}, skills: [] };
+      toast('Failed to load workspace assets: ' + err.message);
+    }
+    const skills = Array.isArray(state.assets.skills) ? state.assets.skills : [];
+    if ($('nav-skill-count')) $('nav-skill-count').textContent = String(skills.length);
+    renderAssets();
+  }
+
+  function renderAssetsInstructions() {
+    const inst = (state.assets && state.assets.instructions) || {};
+    const admin = isWorkspaceAdmin();
+    const ver = inst.version ?? 0;
+    const metaEl = $('assets-inst-meta');
+    if (metaEl) {
+      if (!state.activeWs) {
+        metaEl.textContent = 'No workspace selected.';
+      } else if (ver > 0) {
+        metaEl.innerHTML = `
+          <span class="tag accent">v${esc(ver)}</span>
+          <span>Updated by <strong>@${esc(inst.updated_by || 'unknown')}</strong></span>
+          <span>${esc(fmtTime(inst.updated_at))}</span>
+        `;
+      } else {
+        metaEl.innerHTML = `<span class="tag">v0</span><span>Not saved yet</span>`;
+      }
+    }
+    const ta = $('assets-inst-content');
+    if (ta) {
+      ta.value = inst.content || '';
+      ta.readOnly = !admin;
+      ta.disabled = !admin;
+    }
+    const hint = $('assets-inst-hint');
+    if (hint) {
+      hint.textContent = admin
+        ? 'Max 256 KiB. Scanned by Gate 2 Secret Filter on save.'
+        : 'Read-only — workspace admin role required to edit instructions.';
+    }
+  }
+
+  function renderAssets() {
+    renderAssetsInstructions();
+    const skills = (state.assets && Array.isArray(state.assets.skills)) ? state.assets.skills : [];
+    const admin = isWorkspaceAdmin();
+    const tbody = $('assets-skills-body');
+    if (!tbody) return;
+
+    if (!state.activeWs) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty-state">No workspace selected.</td></tr>';
+      return;
+    }
+    if (!skills.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-state">${admin ? 'No skills in this workspace yet. Click <strong>+ New Skill</strong> to add one.' : 'No skills in this workspace yet.'}</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = skills.map((s) => {
+      const fileCount = s.files && typeof s.files === 'object' ? Object.keys(s.files).length : 0;
+      const desc = s.description || '';
+      const ver = s.version ?? 1;
+      const by = s.updated_by || 'unknown';
+      const actionsHtml = admin
+        ? `<button type="button" class="btn sm" data-skill-edit="${esc(s.name)}">Edit</button>
+           <button type="button" class="btn danger sm" data-skill-delete="${esc(s.name)}">Delete</button>`
+        : `<button type="button" class="btn sm" data-skill-view="${esc(s.name)}">View</button>`;
+      return `
+        <tr>
+          <td class="mono" style="font-size:13px; font-weight:600">${esc(s.name)}</td>
+          <td style="color:var(--ink-2)">${desc ? esc(desc) : '<span style="color:var(--ink-3)">—</span>'}</td>
+          <td class="mono" style="font-size:12.5px">${esc(fileCount)}</td>
+          <td><span class="tag accent">v${esc(ver)}</span></td>
+          <td style="color:var(--ink-2)">@${esc(by)}</td>
+          <td style="text-align:right">
+            <div style="display:flex; gap:6px; justify-content:flex-end">${actionsHtml}</div>
+          </td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  async function saveWorkspaceInstructions() {
+    if (!isWorkspaceAdmin() || !state.activeWs) return;
+    const banner = $('assets-inst-banner');
+    banner.innerHTML = '';
+    banner.classList.add('hidden');
+
+    const content = $('assets-inst-content').value;
+    if (new TextEncoder().encode(content).length > 256 * 1024) {
+      banner.innerHTML = '<div class="alert err" style="margin-bottom:0">Instructions content exceeds 256 KiB limit.</div>';
+      banner.classList.remove('hidden');
+      return;
+    }
+
+    const btn = $('assets-save-inst-btn');
+    btn.disabled = true;
+    try {
+      const saved = await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/instructions`, {
+        method: 'PUT',
+        body: { content }
+      });
+      if (!state.assets) state.assets = { instructions: saved, skills: [] };
+      else state.assets.instructions = saved;
+      renderAssetsInstructions();
+      banner.innerHTML = `<div class="alert ok" style="margin-bottom:0">Saved instructions v${esc(saved.version)} (@${esc(saved.updated_by || currentUser())}).</div>`;
+      banner.classList.remove('hidden');
+      toast('Workspace instructions saved');
+    } catch (err) {
+      if (err.status === 422) {
+        banner.innerHTML = renderFindingsBannerHtml(extract422Findings(err), false);
+        banner.classList.remove('hidden');
+        toast('Blocked (HTTP 422 secret_detected)');
+      } else {
+        banner.innerHTML = `<div class="alert err" style="margin-bottom:0">${esc(err.message || 'Failed to save instructions')}</div>`;
+        banner.classList.remove('hidden');
+        toast('Failed to save instructions: ' + err.message);
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function syncExtraFilesFromDom() {
+    const rows = document.querySelectorAll('#skill-extra-files .extra-file-row');
+    state.skillModal.extraFiles = Array.from(rows).map((row) => ({
+      path: (row.querySelector('.skill-extra-path') || {}).value || '',
+      content: (row.querySelector('.skill-extra-content') || {}).value || ''
+    }));
+  }
+
+  function renderSkillExtraFiles() {
+    const container = $('skill-extra-files');
+    if (!container) return;
+    const editable = state.skillModal.mode !== 'view' && isWorkspaceAdmin();
+    const list = state.skillModal.extraFiles || [];
+    if (!list.length) {
+      container.innerHTML = '<div style="font-size:12.5px; color:var(--ink-3)">No extra files.</div>';
+      return;
+    }
+    container.innerHTML = list.map((f, idx) => `
+      <div class="extra-file-row">
+        <div class="extra-file-head">
+          <input type="text" class="mono skill-extra-path" value="${esc(f.path)}" placeholder="e.g. references/guide.md" ${editable ? '' : 'readonly disabled'}>
+          ${editable ? `<button type="button" class="btn danger sm" data-extra-remove="${idx}">Remove</button>` : ''}
+        </div>
+        <textarea class="assets-textarea-sm skill-extra-content" placeholder="File contents..." ${editable ? '' : 'readonly disabled'}>${esc(f.content)}</textarea>
+      </div>
+    `).join('');
+  }
+
+  function openSkillModal(mode, skillName) {
+    const admin = isWorkspaceAdmin();
+    const resolvedMode = !admin ? 'view' : mode;
+    const skills = (state.assets && Array.isArray(state.assets.skills)) ? state.assets.skills : [];
+    const existing = skillName ? skills.find((s) => s.name === skillName) : null;
+    if (resolvedMode !== 'create' && !existing) {
+      toast('Skill not found');
+      return;
+    }
+
+    const filesMap = (existing && existing.files && typeof existing.files === 'object') ? existing.files : {};
+    const extraFiles = Object.entries(filesMap)
+      .filter(([p]) => p !== 'SKILL.md')
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([path, content]) => ({ path, content: content || '' }));
+
+    state.skillModal = {
+      open: true,
+      mode: resolvedMode,
+      skillName: existing ? existing.name : '',
+      extraFiles
+    };
+
+    const errEl = $('skill-modal-err');
+    errEl.innerHTML = '';
+    errEl.classList.add('hidden');
+
+    const titleEl = $('modal-skill-title');
+    if (resolvedMode === 'create') titleEl.textContent = 'New Skill';
+    else if (resolvedMode === 'edit') titleEl.textContent = `Edit Skill: ${existing.name}`;
+    else titleEl.textContent = `Skill: ${existing.name}`;
+
+    const nameEl = $('skill-ed-name');
+    const descEl = $('skill-ed-desc');
+    const mainEl = $('skill-ed-main');
+
+    nameEl.value = existing ? existing.name : '';
+    descEl.value = existing ? (existing.description || '') : '';
+    mainEl.value = filesMap['SKILL.md'] || '';
+
+    const editable = resolvedMode !== 'view' && admin;
+    nameEl.readOnly = resolvedMode !== 'create';
+    nameEl.disabled = !editable;
+    descEl.readOnly = !editable;
+    descEl.disabled = !editable;
+    mainEl.readOnly = !editable;
+    mainEl.disabled = !editable;
+
+    $('skill-add-file-btn').classList.toggle('hidden', !editable);
+    $('modal-skill-save').classList.toggle('hidden', !editable);
+    $('modal-skill-delete').classList.toggle('hidden', !(admin && resolvedMode === 'edit'));
+    $('modal-skill-cancel').textContent = editable ? 'Cancel' : 'Close';
+
+    renderSkillExtraFiles();
+    $('modal-skill').classList.remove('hidden');
+  }
+
+  function closeSkillModal() {
+    state.skillModal = { open: false, mode: 'create', skillName: '', extraFiles: [] };
+    if ($('modal-skill')) $('modal-skill').classList.add('hidden');
+  }
+
+  function showSkillModalError(html) {
+    const errEl = $('skill-modal-err');
+    errEl.innerHTML = html;
+    errEl.classList.remove('hidden');
+  }
+
+  async function submitSkillForm(e) {
+    e.preventDefault();
+    if (!isWorkspaceAdmin() || !state.activeWs || state.skillModal.mode === 'view') return;
+    const errEl = $('skill-modal-err');
+    errEl.innerHTML = '';
+    errEl.classList.add('hidden');
+
+    syncExtraFilesFromDom();
+    const name = state.skillModal.mode === 'edit'
+      ? state.skillModal.skillName
+      : $('skill-ed-name').value.trim();
+    const descRaw = $('skill-ed-desc').value.trim();
+    const mainMd = $('skill-ed-main').value;
+
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name)) {
+      showSkillModalError('<div class="alert err" style="margin-bottom:0">Skill name must start with a-z or 0-9 and contain only lowercase a-z, 0-9, -, _ (max 64 chars).</div>');
+      return;
+    }
+    if (!mainMd.trim()) {
+      showSkillModalError('<div class="alert err" style="margin-bottom:0">SKILL.md content is required.</div>');
+      return;
+    }
+
+    const files = { 'SKILL.md': mainMd };
+    const seenLower = new Set(['skill.md']);
+    for (const item of state.skillModal.extraFiles) {
+      const p = (item.path || '').trim();
+      if (!p) {
+        showSkillModalError('<div class="alert err" style="margin-bottom:0">Each extra file must have a relative path (or remove unused rows).</div>');
+        return;
+      }
+      const lower = p.toLowerCase();
+      if (seenLower.has(lower)) {
+        showSkillModalError(`<div class="alert err" style="margin-bottom:0">Duplicate file path: <span class="mono">${esc(p)}</span></div>`);
+        return;
+      }
+      seenLower.add(lower);
+      files[p] = item.content || '';
+    }
+
+    const saveBtn = $('modal-skill-save');
+    const delBtn = $('modal-skill-delete');
+    saveBtn.disabled = true;
+    delBtn.disabled = true;
+    try {
+      await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/skills/${encodeURIComponent(name)}`, {
+        method: 'PUT',
+        body: {
+          description: descRaw || null,
+          files
+        }
+      });
+      closeSkillModal();
+      await loadAssets();
+      toast(`Skill "${name}" saved`);
+    } catch (err) {
+      if (err.status === 422) {
+        showSkillModalError(renderFindingsBannerHtml(extract422Findings(err), false));
+        toast('Blocked (HTTP 422 secret_detected)');
+      } else {
+        showSkillModalError(`<div class="alert err" style="margin-bottom:0">${esc(err.message || 'Failed to save skill')}</div>`);
+        toast('Failed to save skill: ' + err.message);
+      }
+    } finally {
+      saveBtn.disabled = false;
+      delBtn.disabled = false;
+    }
+  }
+
+  async function deleteWorkspaceSkill(name) {
+    if (!isWorkspaceAdmin() || !state.activeWs || !name) return;
+    if (!confirm(`Delete skill "${name}" from workspace "${state.activeWs}"?`)) return;
+    try {
+      await apiFetch(`/v1/workspaces/${encodeURIComponent(state.activeWs)}/skills/${encodeURIComponent(name)}`, {
+        method: 'DELETE'
+      });
+      if (state.skillModal.open && state.skillModal.skillName === name) {
+        closeSkillModal();
+      }
+      toast(`Skill "${name}" deleted`);
+      await loadAssets();
+    } catch (err) {
+      toast('Delete failed: ' + err.message);
     }
   }
 
@@ -2940,6 +3415,43 @@
       const row = e.target.closest('[data-sess-id]');
       if (!row) return;
       loadSessionDetail(row.dataset.sessId);
+    });
+
+    // Assets (instructions & skills)
+    $('assets-save-inst-btn').addEventListener('click', saveWorkspaceInstructions);
+    $('assets-new-skill-btn').addEventListener('click', () => openSkillModal('create', null));
+    $('assets-skills-body').addEventListener('click', (e) => {
+      const editBtn = e.target.closest('[data-skill-edit]');
+      if (editBtn) { openSkillModal('edit', editBtn.dataset.skillEdit); return; }
+      const viewBtn = e.target.closest('[data-skill-view]');
+      if (viewBtn) { openSkillModal('view', viewBtn.dataset.skillView); return; }
+      const delBtn = e.target.closest('[data-skill-delete]');
+      if (delBtn) deleteWorkspaceSkill(delBtn.dataset.skillDelete);
+    });
+    $('skill-add-file-btn').addEventListener('click', () => {
+      if (!isWorkspaceAdmin() || state.skillModal.mode === 'view') return;
+      syncExtraFilesFromDom();
+      state.skillModal.extraFiles.push({ path: '', content: '' });
+      renderSkillExtraFiles();
+    });
+    $('skill-extra-files').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-extra-remove]');
+      if (!btn || !isWorkspaceAdmin() || state.skillModal.mode === 'view') return;
+      syncExtraFilesFromDom();
+      const idx = Number(btn.dataset.extraRemove);
+      state.skillModal.extraFiles.splice(idx, 1);
+      renderSkillExtraFiles();
+    });
+    $('modal-skill-close').addEventListener('click', closeSkillModal);
+    $('modal-skill-cancel').addEventListener('click', closeSkillModal);
+    $('modal-skill').addEventListener('click', (e) => {
+      if (e.target === $('modal-skill')) closeSkillModal();
+    });
+    $('form-skill-editor').addEventListener('submit', submitSkillForm);
+    $('modal-skill-delete').addEventListener('click', () => {
+      if (state.skillModal.mode === 'edit' && state.skillModal.skillName) {
+        deleteWorkspaceSkill(state.skillModal.skillName);
+      }
     });
 
     // Secret Filter

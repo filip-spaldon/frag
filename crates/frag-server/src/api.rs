@@ -5131,5 +5131,13 @@ mod tests {
             !html.contains("onclick="),
             "admin UI must not use inline onclick handlers under strict CSP"
         );
+        assert!(
+            !html.contains("What this screen is for:"),
+            "admin UI tabs must not include verbose explainer banners"
+        );
+        assert!(
+            !html.contains("top-test-fw-btn") && !html.contains("Live secret filter tester"),
+            "admin UI must not include the live secret filter tester"
+        );
     }
 }

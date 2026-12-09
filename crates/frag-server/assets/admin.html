@@ -833,7 +833,7 @@
         <div class="nav-row"><span>Assets</span><span id="nav-skill-count" class="nav-count">0</span></div>
         <div class="nav-desc">Workspace instructions &amp; skills</div>
       </button>
-      <button type="button" class="nav-item" data-view="firewall">
+      <button type="button" class="nav-item admin-only" data-view="firewall">
         <div class="nav-row"><span>Secret Filter</span><span id="nav-policy-badge" class="nav-badge-err">Strict</span></div>
         <div class="nav-desc">Blocks tokens, passwords &amp; paths</div>
       </button>
@@ -875,7 +875,6 @@
       </div>
       <div class="topbar-actions">
         <button type="button" class="btn sm" id="top-refresh-btn">Refresh</button>
-        <button type="button" class="btn sm" id="top-test-fw-btn">Test secret filter</button>
         <button type="button" class="btn primary sm admin-only" id="top-invite-btn">Invite teammate</button>
       </div>
     </header>
@@ -883,9 +882,6 @@
     <div class="content">
       <!-- ==================== VIEW: OVERVIEW ==================== -->
       <section id="view-overview">
-        <div class="explain-bar">
-          <strong>What this screen is for:</strong> Private sessions always stay on each teammate's laptop in local SQLite. Only distilled topic notes and explicitly shared session snapshots live in this workspace.
-        </div>
 
         <div class="metrics-strip">
           <div class="metric">
@@ -936,9 +932,6 @@
 
       <!-- ==================== VIEW: KNOWLEDGE ==================== -->
       <section id="view-knowledge" class="hidden">
-        <div class="explain-bar">
-          <strong>What this screen is for:</strong> Every note here is distilled team knowledge (never raw private chat). When teammates query <code>frag mcp</code>, relevant notes are retrieved from here; pending notes can be reviewed and verified.
-        </div>
         <div class="kb-split">
           <div class="kb-list">
             <div class="kb-search">
@@ -956,9 +949,6 @@
 
       <!-- ==================== VIEW: SHARED SESSIONS ==================== -->
       <section id="view-sessions" class="hidden">
-        <div class="explain-bar">
-          <strong>What this screen is for:</strong> Opt-in, secret-scrubbed session snapshots shared with the workspace. <code>RO</code> snapshots are immutable; <code>RW</code> sessions support timed editing locks and admin force-unlock.
-        </div>
         <div class="kb-split">
           <div class="kb-list">
             <div class="kb-search">
@@ -972,10 +962,6 @@
 
       <!-- ==================== VIEW: ASSETS ==================== -->
       <section id="view-assets" class="view hidden">
-        <div class="explain-bar">
-          <strong>What this screen is for:</strong> Workspace instructions (<span class="mono">AGENTS.md</span> / <span class="mono">CLAUDE.md</span>) and skills layered over teammates' personal config when synced via <span class="mono">frag</span>. Only workspace admins can edit; all writes pass Gate 2 Secret Filter.
-        </div>
-
         <div class="panel" style="margin-bottom:18px">
           <div class="panel-head">
             <div>
@@ -1020,41 +1006,6 @@
 
       <!-- ==================== VIEW: SECRET FILTER ==================== -->
       <section id="view-firewall" class="hidden">
-        <div class="explain-bar">
-          <strong>What this screen is for:</strong> Gate 2 server Secret Filter using <code>frag-privacy</code>. Test any snippet live against this workspace's rules before publishing, or configure workspace policy and custom regexes (admin only).
-        </div>
-
-        <div class="firewall-box">
-          <div class="firewall-head">
-            <div>
-              <strong style="font-size:14.5px">Live secret filter tester</strong>
-              <span style="color:var(--ink-3); font-size:12.5px; margin-left:8px">Calls server <span class="mono">firewall/test</span> with workspace rules</span>
-            </div>
-            <div style="display:flex; gap:6px; flex-wrap:wrap" id="fw-sample-btns">
-              <button type="button" class="btn sm" data-sample="secret">Sample: Token + key</button>
-              <button type="button" class="btn sm" data-sample="path">Sample: Local path</button>
-              <button type="button" class="btn sm" data-sample="pg">Sample: Postgres DSN</button>
-              <button type="button" class="btn sm" data-sample="clean">Sample: Clean note</button>
-            </div>
-          </div>
-          <div class="firewall-grid">
-            <div class="fw-col">
-              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; gap:8px">
-                <span style="font-size:12.5px; color:var(--ink-2); font-weight:500">Input payload</span>
-                <label style="font-size:12px; color:var(--ink-2); display:flex; align-items:center; gap:5px; cursor:pointer">
-                  <input type="checkbox" id="fw-redact-flag"> Simulate <span class="mono">--redact</span>
-                </label>
-              </div>
-              <textarea id="fw-input" class="fw-textarea" placeholder="Paste text to test against the server Secret Filter..."></textarea>
-            </div>
-            <div class="fw-col">
-              <div id="fw-verdict"></div>
-              <div id="fw-findings"></div>
-              <div id="fw-sanitized-wrap"></div>
-            </div>
-          </div>
-        </div>
-
         <div class="grid-2-eq admin-only" id="fw-admin-settings">
           <div class="panel">
             <div class="panel-head">
@@ -1076,7 +1027,7 @@
                   <option value="strict">Strict reject — block write (HTTP 422)</option>
                   <option value="redact">Auto-redact — replace matched spans with [REDACTED]</option>
                 </select>
-                <span class="hint">Changes apply immediately to Gate 2 server enforcement and the live tester above.</span>
+                <span class="hint">Changes apply immediately to Gate 2 server enforcement.</span>
               </div>
             </div>
           </div>
@@ -1097,9 +1048,6 @@
 
       <!-- ==================== VIEW: ACCESS & TOKENS ==================== -->
       <section id="view-tokens" class="hidden">
-        <div class="explain-bar">
-          <strong>What this screen is for:</strong> Issue scoped workspace tokens (<span class="mono">ro</span>, <span class="mono">rw</span>, <span class="mono">admin</span>) for teammates and CI agents without sharing database credentials.
-        </div>
         <div class="panel" style="margin-bottom:18px">
           <div class="panel-head"><h2>Create invite token for <span class="mono" id="tok-ws-label">—</span></h2></div>
           <div class="panel-body">
@@ -1151,9 +1099,6 @@
 
       <!-- ==================== VIEW: AUDIT LOG ==================== -->
       <section id="view-audit" class="hidden">
-        <div class="explain-bar">
-          <strong>What this screen is for:</strong> Metadata-only security trail of note writes, session actions, token management, and blocked secret attempts (raw secrets are never logged).
-        </div>
         <div class="panel">
           <div class="panel-head">
             <h2>Audit log</h2>
@@ -1175,9 +1120,6 @@
 
       <!-- ==================== VIEW: DATABASE & EMBEDDER ==================== -->
       <section id="view-system" class="hidden">
-        <div class="explain-bar">
-          <strong>What this screen is for:</strong> Inspect database connectivity, vector index coverage, and central embedder status, or trigger a full vector reindex.
-        </div>
         <div class="grid-2-eq">
           <div class="panel">
             <div class="panel-head">
@@ -1466,7 +1408,6 @@
     auditFilter: '',
     system: null,
     setupStep: 1,
-    fwTimer: null,
     kbSearchTimer: null
   };
 
@@ -1718,8 +1659,8 @@
   }
 
   function getAllowedViews() {
-    const views = ['overview', 'knowledge', 'sessions', 'assets', 'firewall'];
-    if (isWorkspaceAdmin()) views.push('tokens', 'audit');
+    const views = ['overview', 'knowledge', 'sessions', 'assets'];
+    if (isWorkspaceAdmin()) views.push('firewall', 'tokens', 'audit');
     if (isGlobalAdmin()) views.push('system');
     return views;
   }
@@ -1872,7 +1813,7 @@
     else if (v === 'knowledge') await loadKnowledge();
     else if (v === 'sessions') await loadSessions();
     else if (v === 'assets') await loadAssets();
-    else if (v === 'firewall') await loadFirewallView();
+    else if (v === 'firewall' && isWorkspaceAdmin()) await loadFirewallView();
     else if (v === 'tokens' && isWorkspaceAdmin()) await loadTokens();
     else if (v === 'audit' && isWorkspaceAdmin()) await loadAudit();
     else if (v === 'system' && isGlobalAdmin()) await loadSystem();
@@ -2937,90 +2878,12 @@
   }
 
   /* ==================== SECRET FILTER ==================== */
-  const FW_SAMPLES = {
-    secret: 'topic: deploy\nAPI_KEY=ghp_ExampleSecretToken9xK2mP7qR4vW8zL\nFallback: sk-ant-api03-examplekey1234567890abcd',
-    path: 'origin_session: 55911d822ad0\ntopic: macos-ci\nVerified offline build at /home/alice/Projects/frag:\ncp -ac falls back to cp -a across volumes.',
-    pg: 'topic: database\nPrimary DSN:\npostgres://frag_admin:ExamplePass99@pg.internal:5432/frag?sslmode=require',
-    clean: 'topic: memory-engine\nKeep EMBED_BATCH_SIZE=4 and EMBED_MAX_CHARS=4000 for bge-m3 on CPU so requests stay under 2s.'
-  };
-
   async function loadFirewallView() {
-    if (!state.activeWs) return;
+    if (!state.activeWs || !isAdmin()) return;
     const wsObj = activeWorkspaceObj() || {};
-    if (isAdmin()) {
-      $('fw-policy-sel').value = wsObj.secret_policy || 'strict';
-      $('fw-autopub-sel').value = wsObj.auto_publish || 'live';
-      renderCustomRules();
-    }
-    if (!$('fw-input').value.trim()) {
-      $('fw-input').value = FW_SAMPLES.clean;
-    }
-    await runFirewallTest();
-  }
-
-  function scheduleFirewallTest() {
-    clearTimeout(state.fwTimer);
-    state.fwTimer = setTimeout(runFirewallTest, 250);
-  }
-
-  async function runFirewallTest() {
-    if (!state.activeWs) return;
-    const text = $('fw-input').value;
-    const redact = $('fw-redact-flag').checked;
-    const vEl = $('fw-verdict');
-    const fEl = $('fw-findings');
-    const sEl = $('fw-sanitized-wrap');
-
-    try {
-      const report = await apiFetch(`/admin/api/workspaces/${encodeURIComponent(state.activeWs)}/firewall/test`, {
-        method: 'POST',
-        body: { text, redact, policy: redact ? 'redact' : 'strict' }
-      });
-      const allowed = Boolean(report.allowed);
-      const findings = Array.isArray(report.findings) ? report.findings : [];
-      const stripped = Array.isArray(report.stripped) ? report.stripped : [];
-      const sanitized = report.sanitized !== undefined ? report.sanitized : '';
-
-      if (!allowed) {
-        vEl.innerHTML = `<div class="verdict-banner reject"><span>Rejected — HTTP 422 secret_detected</span><span>${findings.length} finding(s)</span></div>`;
-      } else if (findings.length > 0) {
-        vEl.innerHTML = `<div class="verdict-banner pass"><span>Allowed (redacted) — HTTP 200 OK</span><span>${findings.length} redacted · ${stripped.length} stripped</span></div>`;
-      } else {
-        vEl.innerHTML = `<div class="verdict-banner pass"><span>Allowed — Clean for storage</span><span>${stripped.length} auto-stripped</span></div>`;
-      }
-
-      const items = [
-        ...findings.map((f) => `
-          <div class="finding-item">
-            <div class="finding-top">
-              <span class="tag err mono">${esc(f.rule)}</span>
-              <span class="mono" style="color:var(--ink-3)">${esc(f.category || 'secret')} · line ${esc(f.line)}</span>
-            </div>
-            <div class="mono" style="color:var(--ink-2)">masked: ${esc(f.masked)}</div>
-          </div>
-        `),
-        ...stripped.map((s) => `
-          <div class="finding-item">
-            <div class="finding-top">
-              <span class="tag accent mono">${esc(s.rule)}</span>
-              <span class="mono" style="color:var(--ink-3)">${esc(s.category || 'local_leak')} · line ${esc(s.line)}</span>
-            </div>
-            <div style="color:var(--ink-2)">Auto-stripped: <span class="mono">${esc(s.masked || '')}</span></div>
-          </div>
-        `)
-      ];
-      fEl.innerHTML = items.length ? items.join('') : '<div style="font-size:13px; color:var(--ink-3); margin-bottom:10px">No secrets or local leak patterns detected.</div>';
-
-      if (allowed) {
-        sEl.innerHTML = `<div style="font-size:12px; color:var(--ink-3); margin-top:8px">Sanitized output:</div><pre class="sanitized-pre">${esc(sanitized)}</pre>`;
-      } else {
-        sEl.innerHTML = `<div style="font-size:12px; color:var(--err); margin-top:8px">Write blocked (allowed = false). Remove secrets or tick Simulate --redact to preview redacted output.</div>`;
-      }
-    } catch (err) {
-      vEl.innerHTML = `<div class="verdict-banner reject"><span>Tester error</span><span>${esc(err.message)}</span></div>`;
-      fEl.innerHTML = '';
-      sEl.innerHTML = '';
-    }
+    $('fw-policy-sel').value = wsObj.secret_policy || 'strict';
+    $('fw-autopub-sel').value = wsObj.auto_publish || 'live';
+    renderCustomRules();
   }
 
   function renderCustomRules() {
@@ -3069,7 +2932,6 @@
       }
       updateWorkspaceLabels();
       renderCustomRules();
-      await runFirewallTest();
       toast('Workspace policy saved');
     } catch (err) {
       toast('Failed to save policy: ' + err.message);
@@ -3415,7 +3277,6 @@
       await loadCurrentView();
       toast('Refreshed');
     });
-    $('top-test-fw-btn').addEventListener('click', () => showView('firewall'));
     $('top-invite-btn').addEventListener('click', () => showView('tokens'));
     $('ov-open-kb-btn').addEventListener('click', () => showView('knowledge'));
 
@@ -3505,14 +3366,6 @@
     });
 
     // Secret Filter
-    $('fw-input').addEventListener('input', scheduleFirewallTest);
-    $('fw-redact-flag').addEventListener('change', runFirewallTest);
-    $('fw-sample-btns').addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-sample]');
-      if (!btn) return;
-      $('fw-input').value = FW_SAMPLES[btn.dataset.sample] || '';
-      runFirewallTest();
-    });
     $('fw-save-policy-btn').addEventListener('click', () => saveWorkspacePolicy());
     $('custom-rx-add-btn').addEventListener('click', addCustomRule);
     $('custom-rules-list').addEventListener('click', (e) => {

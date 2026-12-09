@@ -56,34 +56,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-/// Draws the current TUI state without mutating scroll caches (used during PTY handoff).
-pub fn draw_snapshot(f: &mut Frame, app: &App) {
-    let gap_h = u16::from(!compact(f.area()) || app.view == View::Hidden);
-    let [top, gap, body, foot] =
-        Layout::vertical([Constraint::Length(1), Constraint::Length(gap_h), Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
-    if matches!(app.screen, Screen::Detail(_)) {
-        draw_detail_snapshot(f, top, body, app);
-    } else {
-        draw_tabs(f, top, app);
-        if let Some(s) = &app.search {
-            let mut scroll = s.scroll;
-            draw_search(f, body, app, &mut scroll);
-        } else {
-            if app.view == View::Hidden {
-                draw_hidden_note(f, gap);
-            }
-            let mut table = app.table;
-            draw_list(f, body, app, &mut table);
-        }
-    }
-    draw_footer(f, foot, app);
-    if let Some(d) = &app.dialog {
-        let all = f.area();
-        f.buffer_mut().set_style(all, Style::new().add_modifier(Modifier::DIM));
-        draw_dialog(f, d, app);
-    }
-}
-
 // ---------- building blocks ----------
 
 /// A rounded pane with its title on the top border.
@@ -248,8 +220,13 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
         other => other.label(),
     };
     // `? Keys` stays on every width: the key line at the bottom does not repeat it.
+    let running = app.bg.len();
     let right = |label: bool, filter: Option<&str>, gap: usize| {
         let mut v = Vec::new();
+        if running > 0 && filter.is_some() {
+            v.push(Span::styled(format!("{running} in background"), accent()));
+            v.push(Span::raw(" ".repeat(gap.max(2))));
+        }
         if let Some(x) = filter {
             if label {
                 v.push(Span::raw("Filter: "));
@@ -384,12 +361,29 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             (k.get(KeyAction::Settings), "Settings", 4),
             (k.get(KeyAction::Quit), "Quit", 0),
         ]);
+        let detach = k.detach_key().label();
+        if !app.bg.is_empty() {
+            items.insert(1, (detach.as_str(), "Detach (in an agent)", 3));
+        } else {
+            items.push((detach.as_str(), "Detach (in an agent)", 6));
+        }
         Line::from(fit_hints(&items, w))
     };
     f.render_widget(Paragraph::new(l), area);
 }
 
 // ---------- session list ----------
+
+/// `[bg]` for a session whose agent runs in this window (`[bg !]` after it rang the bell while
+/// detached), `[open]` for one open in another frag window.
+fn session_badge(app: &App, sid: &str) -> Option<(&'static str, Style)> {
+    match app.bg_badge(sid) {
+        Some(true) => Some((" [bg !]", theme::warn())),
+        Some(false) => Some((" [bg]", accent())),
+        None if app.active_sessions.contains(sid) => Some((" [open]", accent())),
+        None => None,
+    }
+}
 
 fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::widgets::TableState) {
     if app.workspace != "personal" {
@@ -472,14 +466,14 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         .map(|(i, s)| {
             let on = i == app.sel;
             let placeholder = s.title == "untitled" || s.title == PLACEHOLDER_TITLE;
-            let is_open = app.active_sessions.contains(&s.id);
-            let open_w = if is_open { " [open]".chars().count() } else { 0 };
+            let badge = session_badge(app, &s.id);
+            let badge_w = badge.map_or(0, |(b, _)| b.chars().count());
             let mut title_spans = vec![
                 if on { Span::styled("▌ ", accent()) } else { Span::raw("  ") },
-                Span::styled(truncate(&s.title, session_w.saturating_sub(2 + open_w)), if placeholder { theme::italic() } else { plain() }),
+                Span::styled(truncate(&s.title, session_w.saturating_sub(2 + badge_w)), if placeholder { theme::italic() } else { plain() }),
             ];
-            if is_open {
-                title_spans.push(Span::styled(" [open]", accent()));
+            if let Some((b, st)) = badge {
+                title_spans.push(Span::styled(b, st));
             }
             let mut cells = vec![Cell::from(Line::from(title_spans))];
             for c in &cols {
@@ -617,12 +611,10 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
             let (title_cell, cells_tail) = match row {
                 ListRow::Local { session: s, locked_by, lock_expires_at } => {
                     let placeholder = s.title == "untitled" || s.title == PLACEHOLDER_TITLE;
-                    let is_open = app.active_sessions.contains(&s.id);
                     let badge = match s.sync_status.as_str() {
                         "secret_blocked" => Some((" [secret blocked]", theme::err())),
                         "conflict" => Some((" [conflict]", theme::warn())),
-                        _ if is_open => Some((" [open]", accent())),
-                        _ => None,
+                        _ => session_badge(app, &s.id),
                     };
                     let badge_w = badge.map_or(0, |(b, _)| b.chars().count());
                     let title_room = session_w.saturating_sub(2 + badge_w);
@@ -893,14 +885,6 @@ fn draw_detail(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
     d.ensure_lines(inner.width as usize);
     d.scroll = d.scroll.min(d.lines.len().saturating_sub(d.view_h));
     draw_detail_conv(f, conv, block, tight, &d.lines, d.scroll, d.view_h);
-}
-
-fn draw_detail_snapshot(f: &mut Frame, top: Rect, body: Rect, app: &App) {
-    let Screen::Detail(d) = &app.screen else { return };
-    let (conv, block, tight) = draw_detail_chrome(f, top, body, app, d);
-    let view_h = block.inner(conv).height as usize;
-    let scroll = d.scroll.min(d.lines.len().saturating_sub(view_h));
-    draw_detail_conv(f, conv, block, tight, &d.lines, scroll, view_h);
 }
 
 fn draw_detail_chrome(f: &mut Frame, top: Rect, body: Rect, app: &App, d: &Detail) -> (Rect, Block<'static>, bool) {
@@ -1208,6 +1192,8 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("↑↓  j k".into(), "Move"),
                 ("g  G".into(), "Top / bottom"),
                 ("enter".into(), "Continue (asks which agent when it is in both)"),
+                (k.detach_key().label(), "In an agent: send it to the background ([bg]; enter returns)"),
+                (String::new(), "inside tmux with prefix C-b pick another key (Settings → Keys)"),
                 (k.get(KeyAction::Transfer).into(), "Continue in another agent"),
                 (k.get(KeyAction::New).into(), "New session"),
                 (k.get(KeyAction::Rename).into(), "Rename session"),
@@ -1458,6 +1444,22 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             v.push(hint_line(&[("↑↓", "Choose"), ("enter", "Continue"), ("esc", "Cancel")]));
             let h = v.len() as u16 + 3;
             ("Continue in", false, v, 92, h)
+        }
+        Dialog::QuitRunning => {
+            let n = app.bg.len();
+            let mut v = vec![Line::styled(format!("{} still running in this window:", plural(n, "agent is", "agents are")), bold())];
+            for a in app.bg.iter().take(8) {
+                v.push(Line::raw(format!("  • {}", truncate(&a.label(), 60))));
+            }
+            if n > 8 {
+                v.push(Line::raw(format!("  … and {} more", n - 8)));
+            }
+            v.push(Line::raw(""));
+            v.push(Line::raw("Stopping ends each agent (SIGTERM, then SIGKILL after 3 s) and syncs its session."));
+            v.push(Line::raw(""));
+            v.push(hint_line(&[("k", "Stop all and quit"), ("esc n", "Cancel")]));
+            let h = v.len() as u16 + 3;
+            ("Quit", true, v, 90, h)
         }
         Dialog::Delete(x) => {
             let mut v = vec![Line::styled(format!("Move session “{}” to the trash?", truncate(&x.title, 50)), bold())];

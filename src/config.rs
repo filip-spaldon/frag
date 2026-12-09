@@ -444,10 +444,12 @@ pub enum KeyAction {
     Quit,
     Workspace,
     Share,
+    /// Raw-byte detach key inside a running agent; never matched by TUI dispatch.
+    Detach,
 }
 
 impl KeyAction {
-    pub const ALL: [KeyAction; 20] = [
+    pub const ALL: [KeyAction; 21] = [
         KeyAction::New,
         KeyAction::Transfer,
         KeyAction::Rename,
@@ -468,6 +470,7 @@ impl KeyAction {
         KeyAction::Quit,
         KeyAction::Workspace,
         KeyAction::Share,
+        KeyAction::Detach,
     ];
 
     pub fn toml_key(self) -> &'static str {
@@ -492,6 +495,7 @@ impl KeyAction {
             KeyAction::Quit => "quit",
             KeyAction::Workspace => "workspace",
             KeyAction::Share => "share",
+            KeyAction::Detach => "detach",
         }
     }
 
@@ -517,6 +521,7 @@ impl KeyAction {
             KeyAction::Quit => "Quit",
             KeyAction::Workspace => "Switch workspace",
             KeyAction::Share => "Share / recovery",
+            KeyAction::Detach => "Detach agent (background)",
         }
     }
 
@@ -542,6 +547,7 @@ impl KeyAction {
             KeyAction::Quit => "q",
             KeyAction::Workspace => "w",
             KeyAction::Share => "p",
+            KeyAction::Detach => "ctrl+b",
         }
     }
 }
@@ -569,6 +575,7 @@ pub struct KeysCfg {
     pub quit: String,
     pub workspace: String,
     pub share: String,
+    pub detach: String,
 }
 
 impl Default for KeysCfg {
@@ -594,6 +601,7 @@ impl Default for KeysCfg {
             quit: KeyAction::Quit.default_key().into(),
             workspace: KeyAction::Workspace.default_key().into(),
             share: KeyAction::Share.default_key().into(),
+            detach: KeyAction::Detach.default_key().into(),
         }
     }
 }
@@ -621,6 +629,7 @@ impl KeysCfg {
             KeyAction::Quit => &self.quit,
             KeyAction::Workspace => &self.workspace,
             KeyAction::Share => &self.share,
+            KeyAction::Detach => &self.detach,
         }
     }
 
@@ -646,6 +655,7 @@ impl KeysCfg {
             KeyAction::Quit => &mut self.quit,
             KeyAction::Workspace => &mut self.workspace,
             KeyAction::Share => &mut self.share,
+            KeyAction::Detach => &mut self.detach,
         };
         *slot = spec;
     }
@@ -653,18 +663,30 @@ impl KeysCfg {
     /// Returns whether `k` triggers `action`. Falls back to the default key if a user-edited
     /// spec in `config.toml` cannot be parsed.
     pub fn matches(&self, action: KeyAction, k: crossterm::event::KeyEvent) -> bool {
+        if action == KeyAction::Detach {
+            return false;
+        }
         let spec = self.get(action);
         let parsed = parse_key_spec(spec).or_else(|| parse_key_spec(action.default_key()));
         let Some((code, mods)) = parsed else { return false };
         key_matches(code, mods, k)
     }
 
-    /// Returns another action already bound to the same key spec, if any.
+    /// The raw-byte detach key; falls back to the default if the configured spec is invalid.
+    pub fn detach_key(&self) -> crate::detach::DetachKey {
+        crate::detach::DetachKey::parse(&self.detach).unwrap_or_default()
+    }
+
+    /// Returns another action already bound to the same key spec, if any. Detach lives in a
+    /// different context (raw bytes inside an agent), so it never conflicts.
     pub fn conflict(&self, action: KeyAction, spec: &str) -> Option<KeyAction> {
+        if action == KeyAction::Detach {
+            return None;
+        }
         let target = parse_key_spec(spec)?;
         KeyAction::ALL
             .into_iter()
-            .filter(|&other| other != action)
+            .filter(|&other| other != action && other != KeyAction::Detach)
             .find(|&other| parse_key_spec(self.get(other)) == Some(target))
     }
 }

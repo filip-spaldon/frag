@@ -529,7 +529,7 @@ pub(crate) fn resume_segment_locked(
     sid: &str,
     seg: &SegmentRow,
     spec: &LaunchSpec,
-    pty: Option<launch::PtyHooks<'_>>,
+    pty: Option<launch::PtyHooks>,
 ) -> Result<launch::LaunchOutcome> {
     let out = finish_quiet(ctx, sid, launch::launch_locked(ctx, spec, pty))?;
     let now = ctx.store.segment(&seg.id)?;

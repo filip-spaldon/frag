@@ -2902,3 +2902,166 @@ fn active_session_blocks_reentry_in_both_personal_and_workspace() {
     assert!(f.app.pending.is_some(), "re-entry must succeed once other window closes");
 }
 
+
+/// A session of this window whose agent runs in the background (no real agent, no thread).
+fn fake_bg(f: &mut Fx, sid: &str, title: &str) -> (std::sync::Arc<crate::bg::Link>, std::sync::mpsc::Sender<anyhow::Result<crate::launch::LaunchOutcome>>) {
+    let link = std::sync::Arc::new(crate::bg::Link::new());
+    link.set_session(sid, AgentKind::Claude, title);
+    link.set_state_for_test(crate::bg::State::Running);
+    let tx = f.app.add_bg_for_test(link.clone());
+    (link, tx)
+}
+
+#[test]
+fn background_session_shows_bg_badge_and_count() {
+    let mut f = fx();
+    let sid = f.claude_sid.clone();
+    let (link, _tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    let out = render(&mut f.app, 140, 20);
+    assert!(out.contains("Fix the pelican bug [bg]"), "{out}");
+    assert!(out.contains("1 in background"), "{out}");
+    assert!(!out.contains("[open]"), "the registry wins over the flock scan: {out}");
+    link.set_attention_for_test(true);
+    let out = render(&mut f.app, 140, 20);
+    assert!(out.contains("[bg !]"), "{out}");
+    // Help names the detach key.
+    f.app.on_key(ch('?'));
+    let out = render(&mut f.app, 140, 40);
+    assert!(out.contains("ctrl+b") && out.contains("background") && out.contains("prefix C-b"), "{out}");
+}
+
+#[test]
+fn enter_on_background_session_attaches_and_other_actions_are_blocked() {
+    let mut f = fx();
+    let sid = f.claude_sid.clone();
+    let _bg = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == sid).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(&f.app.pending, Some(Pending::Attach { sid: s }) if *s == sid), "{:?}", f.app.pending);
+    f.app.pending = None;
+    // From the detail screen too.
+    f.app.on_key(ch('i'));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(&f.app.pending, Some(Pending::Attach { sid: s }) if *s == sid), "{:?}", f.app.pending);
+    f.app.pending = None;
+    f.app.on_key(code(KeyCode::Esc));
+    for key in ['t', 'd', 'a'] {
+        f.app.on_key(ch(key));
+        assert!(f.app.dialog.is_none(), "{key} must not open a dialog on a [bg] session");
+        assert!(f.app.msg.as_ref().is_some_and(|m| m.err && m.text.contains("running in the background")), "{key}: {:?}", f.app.msg.as_ref().map(|m| &m.text));
+    }
+    assert_eq!(f.app.ctx.store.session(&sid).unwrap().status, "active");
+}
+
+#[test]
+fn quit_with_background_agents_asks_then_stops_and_waits() {
+    let mut f = fx();
+    let sid = f.claude_sid.clone();
+    let (link, tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    f.app.on_key(ch('q'));
+    assert!(!f.app.quit);
+    assert!(matches!(f.app.dialog, Some(Dialog::QuitRunning)));
+    let out = render(&mut f.app, 120, 20);
+    assert!(out.contains("Fix the pelican bug (Claude)") && out.contains("Stop all and quit"), "{out}");
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.dialog.is_none() && !f.app.quit);
+    // ctrl+c asks too.
+    f.app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(matches!(f.app.dialog, Some(Dialog::QuitRunning)) && !f.app.quit);
+    f.app.on_key(ch('k'));
+    assert!(f.app.dialog.is_none() && !f.app.quit, "quits only once the agents are done");
+    assert!(f.app.tick(), "stopping animates");
+    assert!(!f.app.quit && f.app.busy.as_deref().is_some_and(|b| b.starts_with("stopping 1 agent,")), "{:?}", f.app.busy);
+    // Other keys wait.
+    f.app.on_key(ch('n'));
+    assert!(f.app.dialog.is_none());
+    // The launch thread finishes its exit sync.
+    link.finish();
+    tx.send(Ok(crate::launch::LaunchOutcome { success: true, ..Default::default() })).unwrap();
+    f.app.tick();
+    assert!(f.app.quit && f.app.bg.is_empty());
+}
+
+#[test]
+fn agent_ending_in_background_is_collected_with_its_name() {
+    let mut f = fx();
+    let sid = f.claude_sid.clone();
+    let (link, tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    f.app.tick();
+    assert_eq!(f.app.bg.len(), 1);
+    link.finish();
+    tx.send(Ok(crate::launch::LaunchOutcome { success: true, ..Default::default() })).unwrap();
+    f.app.tick();
+    assert!(f.app.bg.is_empty());
+    assert!(f.app.msg.as_ref().is_some_and(|m| !m.err && m.text == "Fix the pelican bug (Claude) ended"), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+    assert!(f.app.want_refresh);
+    // No agents left: q quits at once.
+    f.app.on_key(ch('q'));
+    assert!(f.app.quit);
+}
+
+#[test]
+fn starting_agent_keeps_the_tui_drawing_and_esc_leaves_it_in_background() {
+    let mut f = fx();
+    let sid = f.claude_sid.clone();
+    let (link, _tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    link.set_state_for_test(crate::bg::State::Starting);
+    f.app.begin_attach(link.clone());
+    assert!(f.app.tick(), "waiting animates");
+    assert!(f.app.busy.as_deref().is_some_and(|b| b.starts_with("starting Claude…")), "{:?}", f.app.busy);
+    assert!(render(&mut f.app, 120, 20).contains("starting Claude…"));
+    assert!(f.app.take_attach().is_none());
+    // Keys typed meanwhile go nowhere.
+    for key in ['d', 'n', 'q', 't'] {
+        f.app.on_key(ch(key));
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.dialog.is_none() && f.app.pending.is_none() && !f.app.quit);
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.busy.is_none() && f.app.take_attach().is_none());
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("starting in the background")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+    assert!(render(&mut f.app, 140, 20).contains("[bg]"));
+    // Enter on it waits again; once it runs the event loop attaches.
+    f.app.on_key(code(KeyCode::Enter));
+    let Some(Pending::Attach { sid: s }) = f.app.pending.take() else { panic!("{:?}", f.app.pending) };
+    f.app.begin_attach(f.app.bg_link(&s).unwrap());
+    link.set_state_for_test(crate::bg::State::Running);
+    assert!(f.app.take_attach().is_some_and(|l| std::sync::Arc::ptr_eq(&l, &link)));
+    assert!(f.app.busy.is_none());
+}
+
+#[test]
+fn exited_agent_syncs_without_blocking_then_reports() {
+    let mut f = fx();
+    let sid = f.claude_sid.clone();
+    let (link, tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    link.finish();
+    f.app.attach_exited(link);
+    assert!(f.app.tick());
+    assert_eq!(f.app.busy.as_deref(), Some("syncing session…"));
+    assert_eq!(f.app.bg.len(), 1);
+    tx.send(Ok(crate::launch::LaunchOutcome { success: true, ..Default::default() })).unwrap();
+    f.app.tick();
+    assert!(f.app.bg.is_empty() && f.app.busy.is_none());
+    assert_eq!(f.app.msg.as_ref().map(|m| m.text.as_str()), Some("back from the agent"));
+}
+
+#[test]
+fn quit_waits_for_a_starting_agent_and_second_ctrl_c_is_bounded() {
+    let mut f = fx();
+    let sid = f.claude_sid.clone();
+    let (link, _tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    link.set_state_for_test(crate::bg::State::Starting);
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    f.app.on_key(ctrl_c);
+    f.app.on_key(ch('k'));
+    f.app.tick();
+    assert!(f.app.busy.as_deref().is_some_and(|b| b.starts_with("waiting for Fix the pelican bug (Claude) to start…")), "{:?}", f.app.busy);
+    f.app.on_key(ctrl_c);
+    f.app.tick();
+    assert!(!f.app.quit, "a forced quit still gives the threads a moment");
+    assert!(f.app.busy.as_deref().is_some_and(|b| b.contains("ctrl+c quits now")), "{:?}", f.app.busy);
+    f.app.on_key(ctrl_c);
+    assert!(f.app.quit);
+}
+

@@ -382,3 +382,31 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   shared lease through pull, launch, sync, and cancellation. Lease cache edits serialize
   across processes. Verified 364 workspace tests, strict clippy, and two tmux windows with
   a mock agent at four terminal sizes.
+- 2026-12-09 Background agents in the TUI (`src/bg.rs`, `src/detach.rs`, `src/tui/`):
+  - Every TUI launch runs on its own thread in a host with its own PTY, `vt100` 0.18.1 virtual
+    screen and reader. The detach key (`[keys] detach`, default `ctrl+b`; reserved `c h i j m`)
+    keeps the agent running; several agents can run at once. Detach is recognized as the legacy
+    byte, kitty `CSI cp;mods u` and xterm modifyOtherKeys `CSI 27;mods;cp ~`, and release events
+    are swallowed. CLI launches are unchanged.
+  - `enter` on a `[bg]` session reattaches: the saved virtual screen is painted at once, the
+    agent's terminal modes are restored (mouse, bracketed paste, focus reporting, kitty keyboard
+    flags) and `SIGWINCH` goes to the agent's process group. `[bg !]` marks a bell rung while
+    detached. Transfer, delete, archive and pick are blocked on `[bg]` sessions.
+  - Resize updates every running agent's PTY and virtual screen; the tmux title follows the
+    attached agent. An agent that ends in the background is collected on the next tick and its
+    exit sync runs on its own thread.
+  - `q` / `ctrl+c` with background agents opens a stop dialog: `k` sends SIGTERM to each process
+    group, SIGKILL after 3 s, waits for the exit sync, then quits; `n` / `esc` cancels; a second
+    `ctrl+c` while stopping quits at once.
+  - `src/pty.rs` no longer has `pty::run`; it keeps `AltScreenFilter` and helpers. SPEC §14 and
+    §16 (PTY relay) updated.
+  - Review fixes: the TUI keeps drawing while an agent starts ("starting <agent>…", `esc` leaves
+    it in the background) and while its exit sync runs; quit with a starting agent is bounded;
+    a process-wide spawn lock keeps PTY fds out of concurrent children; detached agents get
+    answers to DA1, DSR, CPR and the kitty `CSI ? u` query; the detach key is ignored inside a
+    bracketed paste.
+  - 336 tests, clippy 0. Open: tmux `prefix2 C-b` swallows `ctrl+b` (pick another detach key in
+    tmux; Help says so); Claude Code's own `ctrl+b` (run command in background) is shadowed in
+    frag sessions; `workspace_sync_and_divergence_and_share_submit_round_trip` and
+    `extract_session_llm_skips_when_session_lock_held` are flaky under parallel load (also on
+    the previous commit).

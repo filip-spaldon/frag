@@ -618,7 +618,7 @@ pub fn launch_prepared_with_pty(
     ctx: &Ctx,
     r: &Ready,
     print: Option<String>,
-    pty: Option<launch::PtyHooks<'_>>,
+    pty: Option<launch::PtyHooks>,
     workspace_reservation: Option<&launch::ActiveSessionLock>,
 ) -> Result<LaunchOutcome> {
     launch::with_session_lock(ctx, &r.sid, workspace_reservation, || launch_prepared_locked(ctx, r, print, pty))
@@ -628,7 +628,7 @@ fn launch_prepared_locked(
     ctx: &Ctx,
     r: &Ready,
     print: Option<String>,
-    pty: Option<launch::PtyHooks<'_>>,
+    pty: Option<launch::PtyHooks>,
 ) -> Result<LaunchOutcome> {
     adapters::validate_model_effort(Some(&r.model), Some(&r.effort))?;
     let (sid, target, p) = (r.sid.as_str(), r.target, &r.p);

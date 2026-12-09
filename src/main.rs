@@ -1,9 +1,11 @@
 //! frag: session hub for AI coding agents (Claude Code, Codex, Antigravity). See SPEC.md.
 
 mod adapters;
+mod bg;
 mod cli;
 mod config;
 mod curation;
+mod detach;
 mod doctor;
 mod env;
 mod ingest;

@@ -165,9 +165,10 @@ fn live_exe(exe: PathBuf) -> PathBuf {
     exe
 }
 
-pub struct PtyHooks<'a> {
-    pub termios: Option<&'a crate::pty::SavedTermios>,
-    pub on_child_exit: &'a mut dyn FnMut(),
+/// A TUI launch: the agent runs hosted in a PTY (`bg`), so the TUI can detach from it.
+pub struct PtyHooks {
+    pub termios: Option<crate::pty::SavedTermios>,
+    pub link: Arc<crate::bg::Link>,
 }
 
 pub fn launch(ctx: &Ctx, spec: &LaunchSpec) -> Result<LaunchOutcome> {
@@ -325,13 +326,13 @@ pub fn with_session_lock<T>(
 pub fn launch_with_pty(
     ctx: &Ctx,
     spec: &LaunchSpec,
-    pty: Option<PtyHooks<'_>>,
+    pty: Option<PtyHooks>,
     workspace_reservation: Option<&ActiveSessionLock>,
 ) -> Result<LaunchOutcome> {
     with_session_lock(ctx, &spec.session_id, workspace_reservation, || launch_locked(ctx, spec, pty))
 }
 
-pub(crate) fn launch_locked(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'_>>) -> Result<LaunchOutcome> {
+pub(crate) fn launch_locked(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks>) -> Result<LaunchOutcome> {
     if let Some(id) = spec.resume_native.as_deref().filter(|id| !adapters::valid_native_id(id)) {
         bail!("not a session id: {id:?}");
     }
@@ -466,10 +467,11 @@ pub(crate) fn launch_locked(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'
         out.success = o.status.success();
         out.stdout = Some(String::from_utf8_lossy(&o.stdout).into_owned());
     } else if let Some(hooks) = pty {
-        let mut tmux = TmuxWindow::enter(
-            ctx.store.session(&spec.session_id).ok().map(|s| s.title).as_deref().unwrap_or(""),
-        );
+        // Hosted: the TUI thread owns the terminal (and the tmux title while attached).
+        let title = ctx.store.session(&spec.session_id).ok().map(|s| s.title).unwrap_or_default();
+        hooks.link.set_session(&spec.session_id, spec.agent, &title);
         let worker_ref = live_worker.as_ref();
+        let link = &hooks.link;
         let mut poll_cb = || {
             // Keep the index live; errors here are not fatal.
             if let Ok(Some(n)) = find_native(ctx, ad.as_ref(), spec, &new_id, started, log_path) {
@@ -479,17 +481,13 @@ pub(crate) fn launch_locked(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks<'
                 {
                     worker.notify_transcript_updated(max_id);
                 }
-                if let Some(tw) = tmux.as_mut()
-                    && let Ok(s) = ctx.store.session(&spec.session_id)
-                {
-                    tw.set_title(&s.title);
+                if let Ok(s) = ctx.store.session(&spec.session_id) {
+                    link.set_title(&s.title);
                 }
             }
         };
-        let status = crate::pty::run(&mut cmd, hooks.termios, &mut poll_cb)
+        let status = crate::bg::run_hosted(&mut cmd, link, hooks.termios, &mut poll_cb)
             .with_context(|| format!("running {}", ctx.cfg.agent(spec.agent).binary))?;
-        (hooks.on_child_exit)();
-        drop(tmux);
         out.success = status.success();
     } else {
         let mut child = cmd.spawn().with_context(|| format!("running {}", ctx.cfg.agent(spec.agent).binary))?;
@@ -1067,7 +1065,7 @@ fn build_llm_capture_command(exe: &Path, session_id: &str) -> std::process::Comm
 }
 
 fn spawn_and_reap(mut cmd: std::process::Command) -> Result<()> {
-    let mut child = cmd.spawn().context("spawning background memory capture")?;
+    let mut child = crate::pty::spawn(&mut cmd).context("spawning background memory capture")?;
     // Reap in a detached thread so long-running TUI never leaks zombie children.
     let _ = std::thread::Builder::new().name("frag-llm-reap".into()).spawn(move || {
         let _ = child.wait();
@@ -1125,16 +1123,17 @@ enum TmuxRestore {
     Manual(String),
 }
 
-/// Renames the current tmux window to `frag: <session title>` while an interactive agent runs,
-/// and restores automatic-rename (or the user's previous manual title) when the agent exits.
-struct TmuxWindow {
+/// Renames the current tmux window to `frag: <session title>` while an interactive agent runs
+/// (or a hosted one is attached), and restores automatic-rename (or the user's previous manual
+/// title) when the agent exits (or is detached).
+pub(crate) struct TmuxWindow {
     pane: String,
     restore: TmuxRestore,
     current: String,
 }
 
 impl TmuxWindow {
-    fn enter(title: &str) -> Option<Self> {
+    pub(crate) fn enter(title: &str) -> Option<Self> {
         std::env::var_os("TMUX").filter(|v| !v.is_empty())?;
         let pane = std::env::var("TMUX_PANE").ok().filter(|v| !v.is_empty())?;
         let out = std::process::Command::new("tmux")
@@ -1158,7 +1157,7 @@ impl TmuxWindow {
         Some(tw)
     }
 
-    fn set_title(&mut self, title: &str) {
+    pub(crate) fn set_title(&mut self, title: &str) {
         let formatted = format_tmux_title(title);
         if formatted == self.current {
             return;

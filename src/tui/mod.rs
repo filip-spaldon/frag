@@ -7,6 +7,7 @@ pub mod ui;
 #[cfg(test)]
 mod tests;
 
+use crate::bg;
 use crate::cli::Ctx;
 use anyhow::Result;
 use app::App;
@@ -17,6 +18,7 @@ use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_ra
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{IsTerminal, Stdout, stdout};
+use std::sync::Arc;
 use std::time::Duration;
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
@@ -74,7 +76,7 @@ pub fn run() -> Result<()> {
         let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
         let mut app = App::new(ctx);
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
-        let res = event_loop(&mut term, &mut app, &mut model_refresh, saved_termios.as_ref());
+        let res = event_loop(&mut term, &mut app, &mut model_refresh, saved_termios);
         app.shutdown();
         res
     })();
@@ -94,7 +96,7 @@ fn event_loop(
     term: &mut Term,
     app: &mut App,
     model_refresh: &mut Option<std::thread::JoinHandle<bool>>,
-    saved_termios: Option<&crate::pty::SavedTermios>,
+    saved_termios: Option<crate::pty::SavedTermios>,
 ) -> Result<()> {
     while !app.quit {
         if model_refresh.as_ref().is_some_and(|job| job.is_finished())
@@ -117,40 +119,58 @@ fn event_loop(
             }
             continue;
         }
+        if let Some(link) = app.take_attach() {
+            attach(term, app, link)?;
+            continue;
+        }
         if let Some(p) = app.pending.take() {
-            if matches!(p, app::Pending::Edit { .. }) {
-                // Suspend: normal screen, cooked mode, visible cursor.
-                leave();
-                app.execute(p);
-                enter(Some(term))?;
-            } else {
-                // Stay inside Alternate Screen and proxy the agent through a PTY so the
-                // underlying main shell screen is never flashed or polluted.
-                app.busy = Some("syncing session…".into());
-                let mut child_exited = false;
-                let res = {
-                    let mut on_exit = || {
-                        child_exited = true;
-                        let _ = enable_raw_mode();
-                        let _ = term.clear();
-                        let _ = term.draw(|f| ui::draw_snapshot(f, app));
-                    };
-                    app.run_pending_in_pty(&p, saved_termios, &mut on_exit)
-                };
-                if !child_exited {
-                    let _ = enable_raw_mode();
-                    let _ = term.clear();
+            match p {
+                app::Pending::Edit { .. } => {
+                    // Suspend: normal screen, cooked mode, visible cursor.
+                    leave();
+                    app.execute(p);
+                    enter(Some(term))?;
                 }
-                app.apply_launch_outcome(res);
-                refresh_with_status(term, app, "syncing session…")?;
-                app.reopen_detail_if_open();
+                app::Pending::Attach { sid } => match app.bg_link(&sid) {
+                    Some(link) => app.begin_attach(link),
+                    None => app.reload(),
+                },
+                // Stay inside the alternate screen: the agent runs in a PTY on its own thread,
+                // so the main shell screen is never flashed or polluted. The TUI keeps drawing
+                // ("starting …") until it runs.
+                p => match app.start_hosted(p, saved_termios) {
+                    Ok(link) => app.begin_attach(link),
+                    Err(e) => app.apply_launch_outcome(Err(e)),
+                },
             }
             continue;
         }
-        if event::poll(Duration::from_millis(if animating { 33 } else { 500 }))?
-            && let Event::Key(k) = event::read()?
-        {
-            app.on_key(k);
+        if event::poll(Duration::from_millis(if animating { 33 } else { 500 }))? {
+            match event::read()? {
+                Event::Key(k) => app.on_key(k),
+                Event::Resize(cols, rows) => bg::resize_all(&app.bg_links(), rows, cols),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Puts a hosted agent on the terminal until it is detached or exits, then gives the terminal
+/// back to the TUI.
+fn attach(term: &mut Term, app: &mut App, link: Arc<bg::Link>) -> Result<()> {
+    let key = app.ctx.cfg.keys.detach_key();
+    let end = bg::attach(&link, key, &app.bg_links());
+    let _ = enable_raw_mode();
+    term.clear()?;
+    match end {
+        Ok(bg::AttachEnd::Detached) => app.detached(&link),
+        // The launch thread syncs the session; `tick` takes its outcome in.
+        Ok(bg::AttachEnd::Exited) => app.attach_exited(link),
+        // The agent keeps running; the TUI is back.
+        Err(e) => {
+            app.detached(&link);
+            app.apply_launch_outcome(Err(e.context("agent terminal")));
         }
     }
     Ok(())

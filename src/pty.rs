@@ -1,6 +1,6 @@
-//! Alternate-screen PTY proxy for TUI-launched agents.
+//! PTY helpers for TUI-launched agents (`bg` hosts them).
 //!
-//! Runs a child agent inside its own pseudo-terminal while `frag` stays in the outer terminal's
+//! An agent runs inside its own pseudo-terminal while `frag` stays in the outer terminal's
 //! alternate screen. Alternate-screen toggles (`1049`, `1047`, `47`) emitted by the child are
 //! intercepted so the outer terminal never drops back to the user's main shell screen or leaks
 //! agent exit banners into it.
@@ -9,15 +9,15 @@ use anyhow::{Context, Result};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, ExitStatus};
+use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 const MAX_SEQ_BUF: usize = 64;
-const MAX_PENDING_INPUT: usize = 64 * 1024;
+pub(crate) const MAX_PENDING_INPUT: usize = 64 * 1024;
 const CLEAR_ALT_HOME: &[u8] = b"\x1b[2J\x1b[H";
-const ENTER_AGENT_SCREEN: &[u8] = b"\x1b[2J\x1b[H\x1b[?25h";
 const RESET_ALT_SCREEN: &[u8] = concat!(
     "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l",
     "\x1b[?1004l",
@@ -29,7 +29,23 @@ const RESET_ALT_SCREEN: &[u8] = concat!(
 )
 .as_bytes();
 
+/// Serializes `fork`s against `open_pty`: `openpty` returns descriptors without `FD_CLOEXEC`,
+/// and a child forked by another thread before `set_cloexec` would keep the PTY open.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+/// Held around a `Command::spawn` that may run while agents are hosted.
+pub(crate) fn spawn_lock() -> MutexGuard<'static, ()> {
+    SPAWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `cmd.spawn()` under the spawn lock.
+pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let _g = spawn_lock();
+    cmd.spawn()
+}
+
 /// Saved cooked `termios` captured before the TUI enables raw mode.
+#[derive(Clone, Copy)]
 pub struct SavedTermios(libc::termios);
 
 /// Captures the current `termios` of stdin, if it is a terminal.
@@ -200,29 +216,9 @@ fn is_alt_screen_param(param: &[u8]) -> bool {
     matches!(trimmed, b"1049" | b"1047" | b"47")
 }
 
-/// Runs `cmd` attached to a fresh PTY, proxying stdin/stdout while keeping the outer terminal
-/// inside `frag`'s alternate screen. Calls `on_poll` roughly every 5 seconds while running.
-pub fn run(
-    cmd: &mut Command,
-    orig: Option<&SavedTermios>,
-    on_poll: &mut dyn FnMut(),
-) -> Result<ExitStatus> {
-    let mut out = StdoutFd;
-    run_with_io(cmd, orig, Some(libc::STDIN_FILENO), &mut out, true, false, on_poll)
-}
-
-fn run_with_io(
-    cmd: &mut Command,
-    orig: Option<&SavedTermios>,
-    stdin_fd: Option<RawFd>,
-    out: &mut dyn Write,
-    is_tty_out: bool,
-    drain_on_exit: bool,
-    on_poll: &mut dyn FnMut(),
-) -> Result<ExitStatus> {
-    let (master, slave) = open_pty(orig)?;
-    let slave_fd = slave.as_raw_fd();
-
+/// Makes the PTY slave the controlling terminal and stdio of the child `cmd` spawns: a new
+/// session (so the child leads its own process group), `TIOCSCTTY`, then `dup2` onto 0, 1, 2.
+pub(crate) fn attach_slave(cmd: &mut Command, slave_fd: RawFd) {
     // SAFETY: only async-signal-safe syscalls are called inside `pre_exec`.
     unsafe {
         cmd.pre_exec(move || {
@@ -248,206 +244,16 @@ fn run_with_io(
             Ok(())
         });
     }
-
-    let mut child = cmd.spawn().context("spawning command in PTY")?;
-    // Close the slave side in the parent immediately so master sees EOF/EIO when the child exits.
-    drop(slave);
-
-    let winch = if is_tty_out {
-        match SigwinchGuard::install() {
-            Ok(g) => Some(g),
-            Err(e) => {
-                drop(master);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        }
-    } else {
-        None
-    };
-    if is_tty_out {
-        sync_winsize(master.as_raw_fd());
-        let _ = crossterm::terminal::enable_raw_mode();
-        let _ = write_all_retry(out, ENTER_AGENT_SCREEN);
-    }
-
-    let master_fd = master.as_raw_fd();
-    let winch_fd = winch.as_ref().map_or(-1, SigwinchGuard::read_fd);
-
-    let loop_res = proxy_loop(
-        &mut child,
-        master_fd,
-        stdin_fd,
-        winch_fd,
-        out,
-        drain_on_exit,
-        on_poll,
-    );
-
-    // Close master before any fallback wait so a broken-pipe error sends SIGHUP to the child.
-    drop(master);
-    drop(winch);
-
-    match loop_res {
-        Ok(status) => {
-            if is_tty_out {
-                reset_alt_screen();
-            }
-            Ok(status)
-        }
-        Err(err) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            if is_tty_out {
-                reset_alt_screen();
-            }
-            Err(err)
-        }
-    }
 }
 
-fn proxy_loop(
-    child: &mut std::process::Child,
-    master_fd: RawFd,
-    stdin_fd: Option<RawFd>,
-    winch_fd: RawFd,
-    out: &mut dyn Write,
-    drain_on_exit: bool,
-    on_poll: &mut dyn FnMut(),
-) -> Result<ExitStatus> {
-    let mut filter = AltScreenFilter::new();
-    let mut filtered = Vec::with_capacity(8192);
-    let mut master_buf = [0u8; 8192];
-    let mut stdin_buf = [0u8; 4096];
-    let mut to_master = WriteQueue::new();
-    let mut stdin_eof = stdin_fd.is_none();
-    let mut master_closed = false;
-    let mut last_poll = Instant::now();
-
-    let status = loop {
-        if !drain_on_exit && let Some(st) = child.try_wait()? {
-            break st;
-        }
-
-        let poll_stdin = match stdin_fd {
-            Some(fd) if !stdin_eof && !master_closed && to_master.remaining() < MAX_PENDING_INPUT => fd,
-            _ => -1,
-        };
-        let master_events = libc::POLLIN | if !to_master.is_empty() { libc::POLLOUT } else { 0 };
-        let mut fds = [
-            libc::pollfd { fd: poll_stdin, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: master_fd, events: master_events, revents: 0 },
-            libc::pollfd { fd: winch_fd, events: libc::POLLIN, revents: 0 },
-        ];
-
-        // SAFETY: `fds` is valid for 3 entries.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 250) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EINTR) {
-                return Err(err).context("poll failed in PTY proxy");
-            }
-        } else if rc > 0 {
-            if fds[2].revents & libc::POLLIN != 0 {
-                drain_fd(winch_fd);
-                sync_winsize(master_fd);
-            }
-
-            if !drain_on_exit && let Some(st) = child.try_wait()? {
-                break st;
-            }
-
-            if fds[1].revents & libc::POLLIN != 0 {
-                match read_master_once(master_fd, &mut master_buf) {
-                    MasterRead::Data(n) => {
-                        filtered.clear();
-                        filter.feed(&master_buf[..n], &mut filtered);
-                        if !filtered.is_empty() {
-                            write_all_retry(out, &filtered)?;
-                            out.flush()?;
-                        }
-                    }
-                    MasterRead::Closed => master_closed = true,
-                    MasterRead::Again => {}
-                    MasterRead::Err(e) => return Err(e).context("reading PTY master"),
-                }
-            }
-
-            if fds[1].revents & libc::POLLOUT != 0 && !to_master.is_empty() {
-                to_master.flush_to(master_fd).context("writing PTY master")?;
-            }
-
-            if fds[0].revents & libc::POLLIN != 0
-                && let Some(sfd) = stdin_fd
-            {
-                // SAFETY: `stdin_buf` is valid for `stdin_buf.len()` bytes.
-                let n = unsafe {
-                    libc::read(sfd, stdin_buf.as_mut_ptr() as *mut libc::c_void, stdin_buf.len())
-                };
-                if n > 0 {
-                    to_master.push(&stdin_buf[..n as usize]);
-                    to_master.flush_to(master_fd).context("writing PTY master")?;
-                } else if n == 0 {
-                    stdin_eof = true;
-                } else {
-                    let err = std::io::Error::last_os_error();
-                    if !matches!(err.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) {
-                        stdin_eof = true;
-                    }
-                }
-            } else if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-                stdin_eof = true;
-            }
-
-            if fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
-                && fds[1].revents & libc::POLLIN == 0
-            {
-                master_closed = true;
-            }
-        }
-
-        if let Some(st) = child.try_wait()? {
-            if drain_on_exit {
-                drain_master(master_fd, &mut master_buf, &mut filter, &mut filtered, out)?;
-            }
-            break st;
-        }
-
-        if master_closed {
-            if drain_on_exit {
-                drain_master(master_fd, &mut master_buf, &mut filter, &mut filtered, out)?;
-            }
-            // Wait for the child so no zombie is left when the slave closes just before exit.
-            break child.wait().context("waiting for PTY child")?;
-        }
-
-        if last_poll.elapsed() >= Duration::from_secs(5) {
-            last_poll = Instant::now();
-            on_poll();
-        }
-    };
-
-    if drain_on_exit {
-        filtered.clear();
-        filter.flush(&mut filtered);
-        if !filtered.is_empty() {
-            write_all_retry(out, &filtered)?;
-            out.flush()?;
-        }
-    }
-
-    Ok(status)
-}
-
-enum MasterRead {
+pub(crate) enum MasterRead {
     Data(usize),
     Closed,
     Again,
     Err(std::io::Error),
 }
 
-fn read_master_once(master_fd: RawFd, buf: &mut [u8]) -> MasterRead {
+pub(crate) fn read_master_once(master_fd: RawFd, buf: &mut [u8]) -> MasterRead {
     // SAFETY: `buf` is valid for `buf.len()` bytes.
     let n = unsafe { libc::read(master_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
     if n > 0 {
@@ -465,31 +271,8 @@ fn read_master_once(master_fd: RawFd, buf: &mut [u8]) -> MasterRead {
     }
 }
 
-fn drain_master(
-    master_fd: RawFd,
-    buf: &mut [u8],
-    filter: &mut AltScreenFilter,
-    filtered: &mut Vec<u8>,
-    out: &mut dyn Write,
-) -> Result<()> {
-    loop {
-        match read_master_once(master_fd, buf) {
-            MasterRead::Data(n) => {
-                filtered.clear();
-                filter.feed(&buf[..n], filtered);
-                if !filtered.is_empty() {
-                    write_all_retry(out, filtered)?;
-                }
-            }
-            MasterRead::Closed | MasterRead::Again => break,
-            MasterRead::Err(e) => return Err(e).context("draining PTY master"),
-        }
-    }
-    out.flush()?;
-    Ok(())
-}
-
-fn open_pty(orig: Option<&SavedTermios>) -> Result<(OwnedFd, OwnedFd)> {
+pub(crate) fn open_pty(orig: Option<&SavedTermios>) -> Result<(OwnedFd, OwnedFd)> {
+    let _spawning = spawn_lock();
     let mut master_raw: libc::c_int = -1;
     let mut slave_raw: libc::c_int = -1;
     #[allow(unused_mut)] // `openpty` takes `*mut` on macOS/BSD and `*const` on Linux.
@@ -532,7 +315,7 @@ fn open_pty(orig: Option<&SavedTermios>) -> Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
-fn query_winsize() -> libc::winsize {
+pub(crate) fn query_winsize() -> libc::winsize {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: `TIOCGWINSZ` writes a `libc::winsize`.
     let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ as _, &mut ws) } == 0
@@ -546,11 +329,11 @@ fn query_winsize() -> libc::winsize {
     ws
 }
 
-fn sync_winsize(master_fd: RawFd) {
-    let ws = query_winsize();
+/// Sets the PTY size; the kernel sends `SIGWINCH` to the agent when it changed.
+pub(crate) fn set_winsize(master_fd: RawFd, ws: &libc::winsize) {
     // SAFETY: `TIOCSWINSZ` reads `ws`.
     unsafe {
-        let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ as _, &ws);
+        let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ as _, ws);
     }
 }
 
@@ -578,7 +361,7 @@ fn set_nonblock(fd: RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
-fn drain_fd(fd: RawFd) {
+pub(crate) fn drain_fd(fd: RawFd) {
     let mut buf = [0u8; 64];
     loop {
         // SAFETY: `fd` is O_NONBLOCK and `buf` is valid for 64 bytes.
@@ -602,7 +385,7 @@ extern "C" fn handle_sigwinch(_sig: libc::c_int) {
     }
 }
 
-struct SigwinchGuard {
+pub(crate) struct SigwinchGuard {
     read_fd: OwnedFd,
     _write_fd: OwnedFd,
     prev_fd: i32,
@@ -610,7 +393,7 @@ struct SigwinchGuard {
 }
 
 impl SigwinchGuard {
-    fn install() -> Result<Self> {
+    pub(crate) fn install() -> Result<Self> {
         let mut fds = [-1 as libc::c_int; 2];
         // SAFETY: `pipe` writes two descriptors into `fds`.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -640,7 +423,7 @@ impl SigwinchGuard {
         Ok(Self { read_fd, _write_fd: write_fd, prev_fd, prev_action })
     }
 
-    fn read_fd(&self) -> RawFd {
+    pub(crate) fn read_fd(&self) -> RawFd {
         self.read_fd.as_raw_fd()
     }
 }
@@ -656,25 +439,25 @@ impl Drop for SigwinchGuard {
     }
 }
 
-struct WriteQueue {
+pub(crate) struct WriteQueue {
     buf: Vec<u8>,
     off: usize,
 }
 
 impl WriteQueue {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { buf: Vec::new(), off: 0 }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.off >= self.buf.len()
     }
 
-    fn remaining(&self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.off)
     }
 
-    fn push(&mut self, data: &[u8]) {
+    pub(crate) fn push(&mut self, data: &[u8]) {
         if self.is_empty() {
             self.buf.clear();
             self.off = 0;
@@ -682,7 +465,7 @@ impl WriteQueue {
         self.buf.extend_from_slice(data);
     }
 
-    fn flush_to(&mut self, fd: RawFd) -> std::io::Result<()> {
+    pub(crate) fn flush_to(&mut self, fd: RawFd) -> std::io::Result<()> {
         while !self.is_empty() {
             let slice = &self.buf[self.off..];
             // SAFETY: `slice` is valid for `slice.len()` bytes.
@@ -716,7 +499,7 @@ impl WriteQueue {
     }
 }
 
-struct StdoutFd;
+pub(crate) struct StdoutFd;
 
 impl Write for StdoutFd {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -736,7 +519,7 @@ impl Write for StdoutFd {
     }
 }
 
-fn write_all_retry(out: &mut dyn Write, mut buf: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_all_retry(out: &mut dyn Write, mut buf: &[u8]) -> std::io::Result<()> {
     while !buf.is_empty() {
         match out.write(buf) {
             Ok(0) => {
@@ -833,61 +616,5 @@ mod tests {
         assert_eq!(out, b"abc");
         f.flush(&mut out);
         assert_eq!(out, truncated);
-    }
-
-    #[test]
-    fn pty_subprocess_filters_alt_screen_and_returns_exit_status() {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", r#"printf '\033[?1049hhi\033[?1049lbye\n'"#]);
-        let mut out = Vec::new();
-        let status = run_with_io(&mut cmd, None, None, &mut out, false, true, &mut || {})
-            .expect("PTY subprocess run");
-        assert!(status.success(), "expected exit 0, got {status:?}");
-        let s = String::from_utf8_lossy(&out);
-        assert!(
-            !s.contains("\x1b[?1049l") && !s.contains("\x1b[?1049h"),
-            "alt-screen toggles leaked into output: {s:?}"
-        );
-        assert!(s.contains("\x1b[2J\x1b[H"), "expected alt clear sequence: {s:?}");
-        assert!(s.contains("hi") && s.contains("bye"), "expected payload text: {s:?}");
-
-        let mut fail = Command::new("/bin/sh");
-        fail.args(["-c", "exit 7"]);
-        let mut out2 = Vec::new();
-        let status2 = run_with_io(&mut fail, None, None, &mut out2, false, true, &mut || {})
-            .expect("PTY failing subprocess");
-        assert_eq!(status2.code(), Some(7));
-    }
-
-    #[test]
-    fn pty_subprocess_forwards_stdin_and_filters_output() {
-        let mut fds = [-1 as libc::c_int; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        let input = b"ping-pty\n";
-        let written = unsafe {
-            libc::write(write_fd.as_raw_fd(), input.as_ptr() as *const libc::c_void, input.len())
-        };
-        assert_eq!(written as usize, input.len());
-        drop(write_fd);
-
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", r#"IFS= read -r line; printf '\033[?1049lECHO:%s\n' "$line""#]);
-        let mut out = Vec::new();
-        let status = run_with_io(
-            &mut cmd,
-            None,
-            Some(read_fd.as_raw_fd()),
-            &mut out,
-            false,
-            true,
-            &mut || {},
-        )
-        .expect("PTY stdin forward run");
-        assert!(status.success(), "expected exit 0, got {status:?}");
-        let s = String::from_utf8_lossy(&out);
-        assert!(s.contains("ECHO:ping-pty"), "expected forwarded stdin output: {s:?}");
-        assert!(!s.contains("\x1b[?1049l"), "alt-screen leave leaked: {s:?}");
     }
 }

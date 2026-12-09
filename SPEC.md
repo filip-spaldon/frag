@@ -443,18 +443,21 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
   capture (local FTS5 sync only so exit never blocks on HTTP embeddings, plus detached background
   LLM extraction when `memory.llm_extract = "auto"` and `turns >= min_llm_turns`; §16.3), then a
   UI refresh.
-- **TUI alternate-screen PTY relay (`src/pty.rs`)**: when an interactive agent is launched from
-  the TUI, frag keeps the outer terminal in alternate screen and runs the child inside a PTY
-  proxy (`openpty`, `SIGWINCH` forwarding, and an alternate-screen sequence filter that neutralizes
-  `1049`/`1047`/`47` toggles). Exiting an agent immediately resets terminal modes and draws the
-  frag TUI (`syncing session…`) before post-exit ingest/refresh, so the underlying shell screen
-  never flashes and no agent exit/resume banners leak into the main terminal when quitting frag.
-  Direct CLI launches (`frag new`, `frag resume`, `frag claude|codex|agy`) still inherit the
-  terminal directly.
+- **TUI alternate-screen PTY relay (`src/bg.rs`, `src/pty.rs`)**: when an interactive agent is
+  launched from the TUI, it runs on its own thread inside a background host (`src/bg.rs`): a PTY
+  (`openpty`), a `vt100` virtual screen that a reader thread keeps up to date, and `SIGWINCH`
+  forwarding on resize. Reattaching paints the saved virtual screen and restores the agent's
+  terminal modes. `src/pty.rs` keeps the alternate-screen sequence filter (`AltScreenFilter`, which
+  neutralizes `1049`/`1047`/`47` toggles) and its helpers; `pty::run` is gone.
+  Exiting an agent resets terminal modes and draws the frag TUI (`syncing session…`) before
+  post-exit ingest/refresh, so the underlying shell screen never flashes and no agent exit/resume
+  banners leak into the main terminal when quitting frag. Direct CLI launches (`frag new`,
+  `frag resume`, `frag claude|codex|agy`) still inherit the terminal directly.
 - **tmux window title**: during an interactive launch inside tmux (`$TMUX` + `$TMUX_PANE`), frag
   renames that pane's window to `frag: <title>` (sanitized, truncated to 24 chars of title, or
   `frag` while untitled), updates it on the 5 s poll if the title changes, and restores
-  `automatic-rename on` (or the previous manual name) when the agent exits.
+  `automatic-rename on` (or the previous manual name) when the agent exits. With background
+  agents the title follows the attached agent.
 - **Optional `frag watch`**: a long-running watcher (e.g. a user systemd unit) that also indexes
   sessions started directly, syncs the memory index on changes, and runs zero-LLM episode
   capture (plus background LLM extraction if configured) after 5 minutes of session idle. Not
@@ -640,7 +643,7 @@ shows a hidden session for good.
 | Key | Action |
 |---|---|
 | `↑↓` / `jk` | move |
-| `enter` | continue; asks which agent when the session lives in both |
+| `enter` | continue; reattaches a `[bg]` session (background agents); asks which agent when the session lives in both |
 | `t` | continue in another agent (transfer preview) |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
 | `p` | share private session / recover secret-blocked session sync |
@@ -681,6 +684,26 @@ Personal and team workspaces. The session list marks it `[open]`. Continue and T
 refuse a second launch. A workspace snapshot also has a local reservation held from pull and
 server lease acquisition through agent exit or cancellation. Closing an idle frag window cannot
 release another window's lease. Read-only history and the native CLIs remain available.
+
+**Background agents.** A TUI launch runs the agent on its own thread, in a host with its own PTY,
+a `vt100` virtual screen and a reader (`src/bg.rs`). The detach key (`ctrl+b` by default, see
+Custom keybindings) puts the agent in the background: it keeps running and frag returns to the
+list, where the session shows `[bg]`. Several agents can run at once. `[bg !]` means the agent
+rang the bell while detached. `enter` on a `[bg]` session reattaches: frag paints the saved
+virtual screen at once, restores the agent's terminal modes (mouse, bracketed paste, focus
+reporting, kitty keyboard flags) and sends `SIGWINCH` to the agent's process group. Resizing the
+terminal resizes every running agent's PTY and virtual screen. The tmux window title follows the
+attached agent. Transfer, delete, archive and pick are blocked on a `[bg]` session. An agent that
+ends in the background is collected on the next tick (`<title> (Claude) ended`); its exit sync
+(ingest, workspace flush, lease release, auto-capture) runs on its own thread. `q` or `ctrl+c`
+with background agents opens a dialog: `k` stops them all (`SIGTERM` to each process group,
+`SIGKILL` after 3 s), waits for their exit sync and then quits; `n` or `esc` cancels; a second
+`ctrl+c` while stopping quits at once. CLI launches (`frag claude|codex|agy`, `frag resume`) are
+unchanged and never detach.
+
+**Known conflicts.** tmux's `prefix2 C-b` swallows `ctrl+b`: pick another detach key in tmux.
+Claude Code's own `ctrl+b` (run command in background) is shadowed inside frag sessions. Node
+agents do not repaint on `SIGWINCH` without a size change; the restored virtual screen covers that.
 
 **Continue** (`enter`). A session with one segment resumes it. Otherwise frag looks at what
 each segment holds: its own items, plus what a transfer gave it (`segments.covers`); a segment
@@ -777,8 +800,14 @@ all-time tokens, sessions, prompts, 7-day sparkline/bars, top models).
 list action can be rebound interactively (`enter` captures the next key, rejects duplicates, `x`
 resets to default) and takes effect immediately across dispatch, footer hints, and the Help modal.
 
-**Launch**: frag leaves the alternate screen, runs the agent with inherited stdio, ingests while
-it runs, and returns to the TUI when the agent exits.
+The detach key is `[keys] detach` (default `ctrl+b`, Settings -> `Keys`). Only `ctrl+<letter>`
+keys are accepted, and `c`, `h`, `i`, `j`, `m` are reserved. frag recognizes it as the legacy
+control byte, as a kitty keyboard sequence (`CSI cp;mods u`) and as an xterm modifyOtherKeys
+sequence (`CSI 27;mods;cp ~`); release events are swallowed.
+
+**Launch**: a launch from the TUI runs the agent in a background host (see Open sessions, Background
+agents): frag keeps its alternate screen, shows the agent full screen, ingests while it runs, and
+returns to the list when the agent exits or is detached. Direct CLI launches inherit the terminal.
 
 ## 15. CLI
 

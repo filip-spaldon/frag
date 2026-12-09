@@ -741,6 +741,7 @@ fn curl_request_with_headers(
     let mut cfg_stdin = cfg_lines.join("\n");
     cfg_stdin.push('\n');
 
+    let spawn_guard = crate::pty::spawn_lock();
     let mut child = Command::new("curl")
         .args([
             "-sS",
@@ -762,6 +763,7 @@ fn curl_request_with_headers(
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to run curl")?;
+    drop(spawn_guard);
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(cfg_stdin.as_bytes())?;

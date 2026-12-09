@@ -2927,7 +2927,7 @@ fn background_session_shows_bg_badge_and_count() {
     // Help names the detach key.
     f.app.on_key(ch('?'));
     let out = render(&mut f.app, 140, 40);
-    assert!(out.contains("ctrl+b") && out.contains("background") && out.contains("prefix C-b"), "{out}");
+    assert!(out.contains("ctrl+]") && out.contains("background") && out.contains("change it in Settings"), "{out}");
 }
 
 #[test]

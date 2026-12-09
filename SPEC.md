@@ -686,7 +686,7 @@ server lease acquisition through agent exit or cancellation. Closing an idle fra
 release another window's lease. Read-only history and the native CLIs remain available.
 
 **Background agents.** A TUI launch runs the agent on its own thread, in a host with its own PTY,
-a `vt100` virtual screen and a reader (`src/bg.rs`). The detach key (`ctrl+b` by default, see
+a `vt100` virtual screen and a reader (`src/bg.rs`). The detach key (`ctrl+]` by default, see
 Custom keybindings) puts the agent in the background: it keeps running and frag returns to the
 list, where the session shows `[bg]`. Several agents can run at once. `[bg !]` means the agent
 rang the bell while detached. `enter` on a `[bg]` session reattaches: frag paints the saved
@@ -701,9 +701,8 @@ with background agents opens a dialog: `k` stops them all (`SIGTERM` to each pro
 `ctrl+c` while stopping quits at once. CLI launches (`frag claude|codex|agy`, `frag resume`) are
 unchanged and never detach.
 
-**Known conflicts.** tmux's `prefix2 C-b` swallows `ctrl+b`: pick another detach key in tmux.
-Claude Code's own `ctrl+b` (run command in background) is shadowed inside frag sessions. Node
-agents do not repaint on `SIGWINCH` without a size change; the restored virtual screen covers that.
+**Known conflicts.** `ctrl+b` was the first default; it collides with tmux prefix `C-b` and
+Claude Code's own `ctrl+b`, so the default is `ctrl+]`. Node agents do not repaint on `SIGWINCH` without a size change; the restored virtual screen covers that.
 
 **Continue** (`enter`). A session with one segment resumes it. Otherwise frag looks at what
 each segment holds: its own items, plus what a transfer gave it (`segments.covers`); a segment
@@ -800,8 +799,8 @@ all-time tokens, sessions, prompts, 7-day sparkline/bars, top models).
 list action can be rebound interactively (`enter` captures the next key, rejects duplicates, `x`
 resets to default) and takes effect immediately across dispatch, footer hints, and the Help modal.
 
-The detach key is `[keys] detach` (default `ctrl+b`, Settings -> `Keys`). Only `ctrl+<letter>`
-keys are accepted, and `c`, `h`, `i`, `j`, `m` are reserved. frag recognizes it as the legacy
+The detach key is `[keys] detach` (default `ctrl+]`, Settings -> `Keys`). Only `ctrl+<letter>`,
+`ctrl+]` and `ctrl+\` are accepted, and `c`, `h`, `i`, `j`, `m` are reserved. frag recognizes it as the legacy
 control byte, as a kitty keyboard sequence (`CSI cp;mods u`) and as an xterm modifyOtherKeys
 sequence (`CSI 27;mods;cp ~`); release events are swallowed.
 

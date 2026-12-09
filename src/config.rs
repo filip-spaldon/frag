@@ -547,7 +547,7 @@ impl KeyAction {
             KeyAction::Quit => "q",
             KeyAction::Workspace => "w",
             KeyAction::Share => "p",
-            KeyAction::Detach => "ctrl+b",
+            KeyAction::Detach => "ctrl+]",
         }
     }
 }

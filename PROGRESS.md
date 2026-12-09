@@ -384,7 +384,7 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   a mock agent at four terminal sizes.
 - 2026-12-09 Background agents in the TUI (`src/bg.rs`, `src/detach.rs`, `src/tui/`):
   - Every TUI launch runs on its own thread in a host with its own PTY, `vt100` 0.18.1 virtual
-    screen and reader. The detach key (`[keys] detach`, default `ctrl+b`; reserved `c h i j m`)
+    screen and reader. The detach key (`[keys] detach`, default `ctrl+]`, also `ctrl+\` or `ctrl+<letter>`; reserved `c h i j m`)
     keeps the agent running; several agents can run at once. Detach is recognized as the legacy
     byte, kitty `CSI cp;mods u` and xterm modifyOtherKeys `CSI 27;mods;cp ~`, and release events
     are swallowed. CLI launches are unchanged.
@@ -405,8 +405,7 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     a process-wide spawn lock keeps PTY fds out of concurrent children; detached agents get
     answers to DA1, DSR, CPR and the kitty `CSI ? u` query; the detach key is ignored inside a
     bracketed paste.
-  - 336 tests, clippy 0. Open: tmux `prefix2 C-b` swallows `ctrl+b` (pick another detach key in
-    tmux; Help says so); Claude Code's own `ctrl+b` (run command in background) is shadowed in
-    frag sessions; `workspace_sync_and_divergence_and_share_submit_round_trip` and
+  - Default detach key is now `ctrl+]` (`ctrl+\` and `ctrl+<letter>` selectable; Settings capture maps legacy ctrl+5/ctrl+4). 337 tests, clippy 0. `ctrl+b` was the first default; it collides with tmux prefix
+    C-b and Claude Code's own `ctrl+b`, so the default is `ctrl+]`. Open: `workspace_sync_and_divergence_and_share_submit_round_trip` and
     `extract_session_llm_skips_when_session_lock_held` are flaky under parallel load (also on
     the previous commit).

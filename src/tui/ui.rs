@@ -1193,7 +1193,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("g  G".into(), "Top / bottom"),
                 ("enter".into(), "Continue (asks which agent when it is in both)"),
                 (k.detach_key().label(), "In an agent: send it to the background ([bg]; enter returns)"),
-                (String::new(), "inside tmux with prefix C-b pick another key (Settings → Keys)"),
+                (String::new(), "change it in Settings → Keys"),
                 (k.get(KeyAction::Transfer).into(), "Continue in another agent"),
                 (k.get(KeyAction::New).into(), "New session"),
                 (k.get(KeyAction::Rename).into(), "Rename session"),

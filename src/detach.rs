@@ -1,4 +1,4 @@
-//! Detach key: a ctrl+<letter> chord watched in the raw stdin bytes that go to an agent.
+//! Detach key: a ctrl+<letter>, ctrl+] or ctrl+\ chord watched in the raw stdin bytes that go to an agent.
 //! Recognizes the legacy control byte, kitty keyboard protocol and xterm modifyOtherKeys.
 
 use anyhow::{Result, bail};
@@ -13,6 +13,7 @@ const RESERVED: [char; 5] = ['c', 'h', 'i', 'j', 'm'];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DetachKey {
+    /// ASCII code point of the key: a lowercase letter, `]` (93) or `\\` (92).
     letter: u8,
 }
 
@@ -22,13 +23,13 @@ impl DetachKey {
         let s = spec.trim();
         let lower = s.to_ascii_lowercase();
         let rest = lower.strip_prefix("ctrl+").or_else(|| lower.strip_prefix("c-"));
-        let Some(rest) = rest else { bail!("detach key must look like ctrl+<letter>, got '{s}'") };
+        let Some(rest) = rest else { bail!("detach key must look like ctrl+<letter>, ctrl+] or ctrl+\\, got '{s}'") };
         let mut chars = rest.chars();
         let (Some(c), None) = (chars.next(), chars.next()) else {
-            bail!("detach key must look like ctrl+<letter>, got '{s}'");
+            bail!("detach key must look like ctrl+<letter>, ctrl+] or ctrl+\\, got '{s}'");
         };
-        if !c.is_ascii_lowercase() {
-            bail!("detach key must look like ctrl+<letter>, got '{s}'");
+        if !(c.is_ascii_lowercase() || c == ']' || c == '\\') {
+            bail!("detach key must look like ctrl+<letter>, ctrl+] or ctrl+\\, got '{s}'");
         }
         if RESERVED.contains(&c) {
             bail!("ctrl+{c} is reserved (it is also Ctrl+C, Backspace, Tab, Enter or a newline)");
@@ -47,7 +48,7 @@ impl DetachKey {
 
 impl Default for DetachKey {
     fn default() -> Self {
-        DetachKey { letter: b'b' }
+        DetachKey { letter: b']' }
     }
 }
 
@@ -235,7 +236,7 @@ mod tests {
     use super::*;
 
     fn scanner() -> DetachScanner {
-        DetachScanner::new(DetachKey::default())
+        DetachScanner::new(DetachKey::parse("ctrl+b").unwrap())
     }
 
     /// Feeds `input` whole; returns (detached, forwarded bytes).
@@ -266,13 +267,16 @@ mod tests {
 
     #[test]
     fn parse_accepts_and_rejects() {
-        assert_eq!(DetachKey::parse("ctrl+b").unwrap(), DetachKey::default());
+        assert_eq!(DetachKey::parse("ctrl+]").unwrap(), DetachKey::default());
+        assert_eq!(DetachKey::parse("Ctrl+]").unwrap().label(), "ctrl+]");
+        assert_eq!(DetachKey::parse("C-\\").unwrap().label(), "ctrl+\\");
+        assert_eq!(DetachKey::parse("ctrl+\\").unwrap().label(), "ctrl+\\");
         assert_eq!(DetachKey::parse("Ctrl+B").unwrap().label(), "ctrl+b");
         assert_eq!(DetachKey::parse(" C-x ").unwrap().label(), "ctrl+x");
-        for bad in ["", "b", "ctrl+", "ctrl+bb", "alt+b", "ctrl+1", "ctrl+c", "ctrl+h", "ctrl+i", "ctrl+j", "ctrl+m", "ctrl+ctrl+b", "ctrl+é"] {
+        for bad in ["", "b", "ctrl+", "ctrl+bb", "alt+b", "ctrl+1", "ctrl+c", "ctrl+h", "ctrl+i", "ctrl+j", "ctrl+m", "ctrl+ctrl+b", "ctrl+é", "ctrl+[", "ctrl+^", "ctrl+]]", "ctrl+/"] {
             assert!(DetachKey::parse(bad).is_err(), "{bad}");
         }
-        assert_eq!(DetachKey::default().label(), "ctrl+b");
+        assert_eq!(DetachKey::default().label(), "ctrl+]");
     }
 
     #[test]
@@ -454,5 +458,87 @@ mod tests {
         let (d, out) = run(&[0x01, 0x03, 0x04, 0x0d]);
         assert!(!d);
         assert_eq!(out, vec![0x01, 0x03, 0x04, 0x0d]);
+    }
+
+    /// Runs `input` through a scanner for `spec`, whole and byte by byte.
+    fn run_key(spec: &str, input: &[u8]) -> [(bool, Vec<u8>); 2] {
+        let key = DetachKey::parse(spec).unwrap();
+        let mut res = Vec::new();
+        for split in [false, true] {
+            let mut s = DetachScanner::new(key);
+            let mut out = Vec::new();
+            let mut det = false;
+            let chunks: Vec<&[u8]> = if split { input.chunks(1).collect() } else { vec![input] };
+            for c in chunks {
+                if s.feed(c, &mut out) {
+                    det = true;
+                    break;
+                }
+            }
+            if !det {
+                s.flush(&mut out);
+            }
+            res.push((det, out));
+        }
+        [res.remove(0), res.remove(0)]
+    }
+
+    #[test]
+    fn symbol_keys_all_encodings() {
+        for (spec, byte, cp) in [("ctrl+]", 0x1du8, 93u32), ("ctrl+\\", 0x1c, 92)] {
+            let detach: Vec<Vec<u8>> = vec![
+                vec![byte],
+                format!("\x1b[{cp};5u").into_bytes(),
+                format!("\x1b[{cp};5:1u").into_bytes(),
+                format!("\x1b[{cp};5:2u").into_bytes(),
+                format!("\x1b[{cp};69u").into_bytes(),
+                format!("\x1b[{cp};133u").into_bytes(),
+                format!("\x1b[27;5;{cp}~").into_bytes(),
+            ];
+            for seq in detach {
+                let mut input = b"x".to_vec();
+                input.extend_from_slice(&seq);
+                input.extend_from_slice(b"tail");
+                for r in run_key(spec, &input) {
+                    assert_eq!(r, (true, b"x".to_vec()), "{spec} {:?}", String::from_utf8_lossy(&seq));
+                }
+            }
+            // Release is swallowed.
+            let rel = format!("a\x1b[{cp};5:3ub");
+            for r in run_key(spec, rel.as_bytes()) {
+                assert_eq!(r, (false, b"ab".to_vec()), "{spec}");
+            }
+            // Extra modifiers, plain key and the other symbol pass through.
+            let other = if cp == 93 { 92 } else { 93 };
+            for seq in [
+                format!("\x1b[{cp};6u"),
+                format!("\x1b[{cp};7u"),
+                format!("\x1b[{cp};1u"),
+                format!("\x1b[{cp}u"),
+                format!("\x1b[27;3;{cp}~"),
+                format!("\x1b[{other};5u"),
+                format!("\x1b[27;5;{other}~"),
+            ] {
+                for r in run_key(spec, seq.as_bytes()) {
+                    assert_eq!(r, (false, seq.clone().into_bytes()), "{spec} {seq:?}");
+                }
+            }
+            for r in run_key(spec, &[if byte == 0x1d { 0x1c } else { 0x1d }]) {
+                assert!(!r.0, "{spec}");
+            }
+            // Pasted text is not the key.
+            let paste = format!("\x1b[200~a{}b\x1b[{cp};5u\x1b[201~", byte as char);
+            for r in run_key(spec, paste.as_bytes()) {
+                assert_eq!(r, (false, paste.clone().into_bytes()), "{spec}");
+            }
+            // Split chunks.
+            let mut s = DetachScanner::new(DetachKey::parse(spec).unwrap());
+            let mut out = Vec::new();
+            let head = format!("\x1b[{cp};");
+            assert!(!s.feed(head.as_bytes(), &mut out));
+            assert!(s.has_pending());
+            assert!(s.feed(b"5u", &mut out));
+            assert!(out.is_empty());
+        }
     }
 }

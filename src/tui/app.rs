@@ -3596,11 +3596,9 @@ impl App {
             if k.code == KeyCode::Esc {
                 f.capturing_key = None;
                 self.info("cancelled");
-            } else if action == KeyAction::Detach
-                && !(k.modifiers == KeyModifiers::CONTROL && matches!(k.code, KeyCode::Char(c) if c.is_ascii_alphabetic()))
-            {
-                self.error("detach key must be ctrl+<letter> (not c, h, i, j, m)");
-            } else if let Some(spec) = format_key_event(k) {
+            } else if action == KeyAction::Detach && detach_spec_from_event(k).is_none() {
+                self.error("detach key must be ctrl+<letter> (not c, h, i, j, m), ctrl+] or ctrl+\\");
+            } else if let Some(spec) = if action == KeyAction::Detach { detach_spec_from_event(k) } else { format_key_event(k) } {
                 match settings::set_keybind(&self.ctx.paths, &mut self.ctx.cfg, action, Some(&spec)) {
                     Ok(()) => {
                         f.capturing_key = None;
@@ -4554,5 +4552,19 @@ fn pick_key(f: &mut PickForm, k: KeyEvent) -> Outcome {
             PickStage::Target => Outcome::Done,
         },
         _ => Outcome::Keep,
+    }
+}
+
+/// Detach key spec for a captured key event. Legacy ctrl+] / ctrl+\ arrive from crossterm as
+/// ctrl+5 / ctrl+4 (bytes 0x1d / 0x1c); the kitty protocol reports the symbols themselves.
+fn detach_spec_from_event(k: KeyEvent) -> Option<String> {
+    if k.modifiers != KeyModifiers::CONTROL {
+        return None;
+    }
+    match k.code {
+        KeyCode::Char('5' | ']') => Some("ctrl+]".into()),
+        KeyCode::Char('4' | '\\') => Some("ctrl+\\".into()),
+        KeyCode::Char(c) if c.is_ascii_alphabetic() => Some(format!("ctrl+{}", c.to_ascii_lowercase())),
+        _ => None,
     }
 }

@@ -387,6 +387,39 @@ fn migrate_v7(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Consolidates pre-consolidation `v7` stores that already bumped `user_version = 7` before the
+/// 7 workspace/sync columns were added to `sessions`.
+fn consolidate_v7(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
+    let has_workspace: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='workspace')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_workspace {
+        return Ok(());
+    }
+    let bak = match path {
+        Some(p) => Some(backup(conn, p, version)?),
+        None => None,
+    };
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let still_missing: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='workspace')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !still_missing {
+        drop(tx);
+        if let Some(b) = bak {
+            let _ = std::fs::remove_file(b);
+        }
+        return Ok(());
+    }
+    migrate_v7(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Copies the store to `<db>.v<version>-<epoch>-<pid>[-n].bak`, readable by the owner only (it
 /// holds full transcripts, like the store).
 fn backup(conn: &Connection, db: &Path, version: i64) -> Result<String> {
@@ -662,6 +695,7 @@ impl Store {
             if version < SCHEMA_VERSION {
                 upgrade(&conn, path, version)?;
             } else {
+                consolidate_v7(&conn, path, version)?;
                 conn.execute_batch(MEMORY_SCHEMA)?;
                 conn.execute_batch(WORKSPACE_SCHEMA)?;
             }
@@ -2637,5 +2671,78 @@ mod tests {
         let filtered = st.list_sessions(&SessionFilter { workspace: Some("team-a".into()), ..Default::default() }).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, s_a);
+    }
+
+    #[test]
+    fn pre_consolidation_v7_db_upgrades_idempotently_on_open() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("frag.db");
+        let sid;
+        {
+            let st = Store::open(&db).unwrap();
+            let meta = SegmentMeta { title: Some("pre-consolidation v7".into()), ..Default::default() };
+            let seg = st
+                .upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "pc7", transcript_path: "/pc7", cwd: "/w", meta: &meta })
+                .unwrap();
+            st.insert_items(&seg, &[at("1", ItemKind::User, "hello pre-v7", true, 1000)]).unwrap();
+            st.refresh_segment_stats(&seg).unwrap();
+            sid = st.ensure_session_for_segment(&seg).unwrap();
+
+            // Simulate an earlier v7 DB on feat/team-workspaces that already has user_version = 7
+            // and memory/workspace tables, but lacks the 7 consolidated session columns and index.
+            st.conn
+                .execute_batch(
+                    "DROP INDEX IF EXISTS idx_sessions_workspace;
+                     ALTER TABLE sessions DROP COLUMN redact_on_push;
+                     ALTER TABLE sessions DROP COLUMN sync_status;
+                     ALTER TABLE sessions DROP COLUMN last_synced_item_id;
+                     ALTER TABLE sessions DROP COLUMN remote_version;
+                     ALTER TABLE sessions DROP COLUMN remote_snap_id;
+                     ALTER TABLE sessions DROP COLUMN share_mode;
+                     ALTER TABLE sessions DROP COLUMN workspace;
+                     PRAGMA user_version = 7;",
+                )
+                .unwrap();
+        }
+
+        let st = Store::open(&db).unwrap();
+        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+
+        let row = st.session(&sid).unwrap();
+        assert_eq!(row.title, "pre-consolidation v7");
+        assert_eq!(row.workspace, "personal");
+        assert_eq!(row.share_mode, "private");
+        assert_eq!(row.remote_snap_id, None);
+        assert_eq!(row.remote_version, 0);
+        assert_eq!(row.last_synced_item_id, 0);
+        assert_eq!(row.sync_status, "");
+        assert!(!row.redact_on_push);
+
+        let idx_exists: bool = st
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_sessions_workspace')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(idx_exists, "missing idx_sessions_workspace");
+
+        let bak_exists = std::fs::read_dir(d.path()).unwrap().any(|e| {
+            let n = e.unwrap().file_name().to_string_lossy().into_owned();
+            n.starts_with("frag.db.v7-") && n.ends_with(".bak")
+        });
+        assert!(bak_exists, "expected v7 backup before consolidating sessions columns");
+
+        // Re-opening again is a cheap no-op and creates no duplicate backups.
+        drop(st);
+        let st2 = Store::open(&db).unwrap();
+        assert_eq!(st2.session(&sid).unwrap().workspace, "personal");
+        let bak_count = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak"))
+            .count();
+        assert_eq!(bak_count, 1);
     }
 }

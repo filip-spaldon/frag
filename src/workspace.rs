@@ -2748,7 +2748,11 @@ pub fn materialize_workspace_assets(
     ensure_real_dir(&ws_dir)?;
 
     let inst_path = workspace_instructions_path(paths, &ws_id);
-    remove_path_if_exists(&inst_path)?;
+    if let Ok(md) = fs::symlink_metadata(&inst_path)
+        && (md.file_type().is_symlink() || md.is_dir())
+    {
+        remove_path_if_exists(&inst_path)?;
+    }
     write_public_0644(&inst_path, &bundle.instructions.content)?;
 
     let skills_dir = workspace_skills_dir(paths, &ws_id);
@@ -3075,7 +3079,7 @@ pub fn write_quarantine_note(
     findings: &[String],
 ) -> Result<PathBuf> {
     let qdir = paths.quarantine_dir();
-    fs::create_dir_all(&qdir).with_context(|| format!("creating {}", qdir.display()))?;
+    ensure_real_dir(&qdir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -3247,29 +3251,6 @@ pub fn sync_local_shared_session(
 
             let mut rec: RemoteSessionRecord =
                 serde_json::from_str(&resp_body).context("parsing created shared session")?;
-            if session.share_mode == "rw" {
-                match lock_session_raw(store, paths, cfg, &ws_id, &rec.id, 900)? {
-                    Ok(grant) => {
-                        rec.locked_by = Some(grant.locked_by);
-                        rec.lock_expires_at = Some(grant.lock_expires_at);
-                    }
-                    Err(c) => {
-                        store.set_session_workspace_sync(
-                            sid,
-                            &session.share_mode,
-                            Some(&rec.id),
-                            rec.version,
-                            max_item_id,
-                        )?;
-                        store.set_session_sync_status(sid, "conflict")?;
-                        cache_remote_session_record(store, &ws_id, &rec)?;
-                        return Ok(LivePushOutcome::Conflict {
-                            remote_version: rec.version,
-                            locked_by: c.locked_by,
-                        });
-                    }
-                }
-            }
             store.set_session_workspace_sync(
                 sid,
                 &session.share_mode,
@@ -3277,8 +3258,24 @@ pub fn sync_local_shared_session(
                 rec.version,
                 max_item_id,
             )?;
-            store.set_session_sync_status(sid, "")?;
             cache_remote_session_record(store, &ws_id, &rec)?;
+            if session.share_mode == "rw" {
+                match lock_session_raw(store, paths, cfg, &ws_id, &rec.id, 900)? {
+                    Ok(grant) => {
+                        rec.locked_by = Some(grant.locked_by);
+                        rec.lock_expires_at = Some(grant.lock_expires_at);
+                        cache_remote_session_record(store, &ws_id, &rec)?;
+                    }
+                    Err(c) => {
+                        store.set_session_sync_status(sid, "conflict")?;
+                        return Ok(LivePushOutcome::Conflict {
+                            remote_version: rec.version,
+                            locked_by: c.locked_by,
+                        });
+                    }
+                }
+            }
+            store.set_session_sync_status(sid, "")?;
             Ok(LivePushOutcome::Pushed {
                 snap_id: rec.id,
                 version: rec.version,
@@ -3299,7 +3296,7 @@ pub fn sync_local_shared_session(
                         && meta
                             .actor
                             .as_deref()
-                            .is_some_and(|me| remote.locked_by.as_deref() != Some(me));
+                            .is_none_or(|me| remote.locked_by.as_deref() != Some(me));
                     if remote.version > session.remote_version || other_locked {
                         store.set_session_sync_status(sid, "conflict")?;
                         return Ok(LivePushOutcome::Conflict {
@@ -3370,6 +3367,9 @@ pub fn sync_local_shared_session(
                 return Ok(LivePushOutcome::SecretBlocked { findings });
             }
             if status == 409 || status == 423 {
+                if status == 423 {
+                    let _ = remove_lock_lease(paths, &ws_id, &clean_snap);
+                }
                 let val = serde_json::from_str::<Value>(&resp_body).ok();
                 let remote_version = val
                     .as_ref()
@@ -3473,26 +3473,16 @@ pub fn pull_or_fast_forward_session(
         }
     }
 
-    let mut fast_forwarded = false;
-    if let Some(l) = local {
-        if remote.version <= l.remote_version {
-            return Ok(PullOrResumeOutcome::Ready {
-                session_id: l.id,
-                remote_snap_id: clean_id,
-                remote_version: remote.version,
-                acquired_lock,
-                fast_forwarded: false,
-            });
-        }
-        store.set_session_workspace_sync(
-            &l.id,
-            "private",
-            None,
-            l.remote_version,
-            l.last_synced_item_id,
-        )?;
-        store.set_status(&l.id, "archived")?;
-        fast_forwarded = true;
+    if let Some(ref l) = local
+        && remote.version <= l.remote_version
+    {
+        return Ok(PullOrResumeOutcome::Ready {
+            session_id: l.id.clone(),
+            remote_snap_id: clean_id,
+            remote_version: remote.version,
+            acquired_lock,
+            fast_forwarded: false,
+        });
     }
 
     let pulled = pull_session_from_record(
@@ -3504,6 +3494,20 @@ pub fn pull_or_fast_forward_session(
         Some(agent),
         Some(cwd),
     )?;
+
+    let mut fast_forwarded = false;
+    if let Some(l) = local {
+        store.set_session_workspace_sync(
+            &l.id,
+            "private",
+            None,
+            l.remote_version,
+            l.last_synced_item_id,
+        )?;
+        store.set_session_sync_status(&l.id, "")?;
+        store.set_status(&l.id, "archived")?;
+        fast_forwarded = true;
+    }
 
     Ok(PullOrResumeOutcome::Ready {
         session_id: pulled.local_session_id,
@@ -5207,7 +5211,8 @@ mod tests {
         // Old session sid2 must NOT be archived if lock failed.
         assert_eq!(store.session(&sid2).unwrap().status, "active");
 
-        // 6. Once unlocked, force_replace_local = true replaces & archives sid2.
+        // 6. Once unlocked, force_replace_local = true replaces & archives sid2 and clears sync_status.
+        store.set_session_sync_status(&sid2, "conflict").unwrap();
         *lock_holder.lock().unwrap() = None;
         let r6 = pull_or_fast_forward_session(
             &store, &paths, &cfg, "eng", "snap_1", AgentKind::Claude, &cwd, true, true,
@@ -5216,10 +5221,203 @@ mod tests {
         match r6 {
             PullOrResumeOutcome::Ready { session_id, remote_version: 3, fast_forwarded: true, .. } => {
                 assert_ne!(session_id, sid2);
-                assert_eq!(store.session(&sid2).unwrap().status, "archived");
+                let archived = store.session(&sid2).unwrap();
+                assert_eq!(archived.status, "archived");
+                assert_eq!(archived.sync_status, "");
             }
             other => panic!("unexpected r6: {other:?}"),
         }
+
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn sync_local_shared_session_persists_snap_on_post_lock_err_and_evicts_423_lease() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let post_count = Arc::new(Mutex::new(0usize));
+        let pc_bg = Arc::clone(&post_count);
+        let lock_status = Arc::new(Mutex::new(500u16));
+        let ls_bg = Arc::clone(&lock_status);
+        let put_status = Arc::new(Mutex::new(423u16));
+        let ps_bg = Arc::clone(&put_status);
+
+        let server = MockHttpServer::spawn(move |method, path| {
+            if method == "POST" && path == "/v1/workspaces/eng/sessions" {
+                *pc_bg.lock().unwrap() += 1;
+                (
+                    201,
+                    json!({
+                        "id": "snap_retry",
+                        "workspace_id": "eng",
+                        "title": "Retry",
+                        "summary": "Retry (1 turns)",
+                        "topics": [],
+                        "shared_by": "alice",
+                        "access_mode": "rw",
+                        "locked_by": null,
+                        "lock_expires_at": null,
+                        "version": 1,
+                        "turns": [{"role": "user", "text": "hello"}],
+                        "tools_included": false,
+                        "created_at": "2026-12-09T10:00:00Z",
+                        "updated_at": "2026-12-09T10:00:00Z"
+                    })
+                    .to_string(),
+                )
+            } else if method == "POST" && path == "/v1/workspaces/eng/sessions/snap_retry/lock" {
+                let st = *ls_bg.lock().unwrap();
+                if st == 200 {
+                    (
+                        200,
+                        json!({
+                            "lock_token": "tok_ok",
+                            "locked_by": "alice",
+                            "lock_expires_at": "2099-12-09T10:30:00Z",
+                            "version": 1
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (st, r#"{"error":"temporary_error"}"#.to_string())
+                }
+            } else if method == "GET" && path == "/v1/workspaces/eng/sessions/snap_retry" {
+                (
+                    200,
+                    json!({
+                        "id": "snap_retry",
+                        "workspace_id": "eng",
+                        "title": "Retry",
+                        "summary": "Retry (1 turns)",
+                        "topics": [],
+                        "shared_by": "alice",
+                        "access_mode": "rw",
+                        "locked_by": null,
+                        "lock_expires_at": null,
+                        "version": 1,
+                        "turns": [{"role": "user", "text": "hello"}],
+                        "tools_included": false,
+                        "created_at": "2026-12-09T10:00:00Z",
+                        "updated_at": "2026-12-09T10:00:00Z"
+                    })
+                    .to_string(),
+                )
+            } else if method == "PUT" && path == "/v1/workspaces/eng/sessions/snap_retry" {
+                let st = *ps_bg.lock().unwrap();
+                if st == 423 {
+                    (
+                        423,
+                        r#"{"error":"session_locked","locked_by":"bob"}"#.to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "id": "snap_retry",
+                            "workspace_id": "eng",
+                            "title": "Retry",
+                            "summary": "Retry (1 turns)",
+                            "topics": [],
+                            "shared_by": "alice",
+                            "access_mode": "rw",
+                            "locked_by": "alice",
+                            "lock_expires_at": "2099-12-09T10:30:00Z",
+                            "version": 2,
+                            "turns": [{"role": "user", "text": "hello"}],
+                            "tools_included": false,
+                            "created_at": "2026-12-09T10:00:00Z",
+                            "updated_at": "2026-12-09T10:00:00Z"
+                        })
+                        .to_string(),
+                    )
+                }
+            } else {
+                (404, "{}".into())
+            }
+        });
+
+        let ws = RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", server.addr),
+            role: "rw".into(),
+            ..Default::default()
+        };
+        config::save_remote_workspace(&paths, &ws).unwrap();
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        // Deliberately leave actor: None to verify is_none_or handling on active remote lock checks too.
+        save_workspace_state(&paths, "eng", WorkspaceRuntimeMeta::default()).unwrap();
+        let cfg = Config::load(&paths).unwrap();
+
+        let sid = store.create_session_in("Retry", "/w", "frag", "eng", "rw").unwrap();
+        let seg = store
+            .upsert_segment(&crate::store::SegmentUpsert {
+                agent: AgentKind::Claude,
+                native_id: "rt1",
+                transcript_path: "/rt1",
+                cwd: "/w",
+                meta: &SegmentMeta::default(),
+            })
+            .unwrap();
+        store
+            .insert_items(
+                &seg,
+                &[ParsedItem {
+                    source_ref: "u1".into(),
+                    kind: ItemKind::User,
+                    text: Some("hello".into()),
+                    tool: None,
+                    ts: None,
+                    starts_turn: true,
+                }],
+            )
+            .unwrap();
+        store.attach_segment(&seg, &sid).unwrap();
+
+        // 1. POST succeeds, /lock fails transiently with 500 -> remote_snap_id MUST already be persisted.
+        assert!(sync_local_shared_session(&store, &paths, &cfg, &sid).is_err());
+        assert_eq!(store.session(&sid).unwrap().remote_snap_id.as_deref(), Some("snap_retry"));
+        assert_eq!(*post_count.lock().unwrap(), 1);
+
+        // 2. Next turn triggers PUT (not duplicate POST); when PUT returns 423, local lease is evicted.
+        *lock_status.lock().unwrap() = 200;
+        store
+            .insert_items(
+                &seg,
+                &[ParsedItem {
+                    source_ref: "u2".into(),
+                    kind: ItemKind::User,
+                    text: Some("turn 2".into()),
+                    tool: None,
+                    ts: None,
+                    starts_turn: true,
+                }],
+            )
+            .unwrap();
+        let conflict = sync_local_shared_session(&store, &paths, &cfg, &sid).unwrap();
+        assert_eq!(
+            conflict,
+            LivePushOutcome::Conflict {
+                remote_version: 1,
+                locked_by: Some("bob".into()),
+            }
+        );
+        assert_eq!(*post_count.lock().unwrap(), 1, "must never duplicate POST after snap_id saved");
+        assert!(get_lock_lease(&paths, "eng", "snap_retry").unwrap().is_none(), "423 must evict local lease");
+
+        // 3. Also test symlinked quarantine_dir is safely replaced by write_quarantine_note.
+        let decoy = dir.path().join("decoy-q");
+        fs::create_dir_all(&decoy).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&decoy, paths.quarantine_dir()).unwrap();
+        let q = write_quarantine_note(&paths, "eng", "t", "body", &[]).unwrap();
+        assert!(!fs::symlink_metadata(paths.quarantine_dir()).unwrap().file_type().is_symlink());
+        assert!(q.is_file());
+        assert!(fs::read_dir(&decoy).unwrap().next().is_none());
 
         let _ = server.finish();
     }

@@ -1675,7 +1675,9 @@ fn auto_publish_candidate_personal(
 
     let matched = cfg.workspaces_for_project(&project_keys);
     for ws in matched {
-        if scope == "global" && !ws.projects.is_empty() {
+        // Personal sessions only auto-publish when a workspace explicitly binds this project;
+        // workspaces with `projects = []` receive auto-publish strictly from workspace sessions.
+        if ws.projects.is_empty() || scope == "global" {
             continue;
         }
         let projects = scope
@@ -3092,5 +3094,68 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&q_files[0]).unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn personal_session_never_auto_publishes_to_wildcard_workspace() {
+        let (_dir, paths, mut cfg, store) = test_env();
+        let repo = _dir.path().join("personal-repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "frag-team".into(),
+            url: format!("http://127.0.0.1:{port}"),
+            topics: vec![],
+            projects: vec![], // default from `frag workspace join`
+            auto_sync_mins: 5,
+            role: "rw".into(),
+            auto_publish: crate::config::AutoPublishMode::Live,
+            ca_cert: None,
+            allow_insecure_http: true,
+        });
+        crate::config::save_workspace_token(&paths, "frag-team", "frag_ws_testtoken").unwrap();
+
+        let sid = store
+            .create_session_in("Personal note", &repo.to_string_lossy(), "frag", "personal", "private")
+            .unwrap();
+
+        let cand = ExtractCandidate {
+            action: "create".into(),
+            target_id: None,
+            kind: "fact".into(),
+            scope: "project:personal-repo".into(),
+            title: "Personal launcher setup".into(),
+            description: "Local desktop preference".into(),
+            tags: vec!["desktop".into()],
+            body: "Migrated personal games from Heroic launcher.".into(),
+        };
+
+        let mut report = CaptureReport::default();
+        apply_candidates(
+            &store,
+            &paths,
+            &cfg,
+            &[cand],
+            "project:personal-repo",
+            Some(&repo),
+            Some(&sid),
+            false,
+            &mut report,
+        );
+
+        assert_eq!(report.notes_created, 1);
+        assert!(report.errors.is_empty());
+        // Must NEVER connect to the remote workspace server from a Personal session when projects=[].
+        assert!(matches!(
+            listener.accept(),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        let pages = index::list_pages(&store, &cfg, None, None, false).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].workspace, "personal");
     }
 }

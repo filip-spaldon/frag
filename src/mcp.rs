@@ -710,7 +710,8 @@ impl Server {
                             .workspaces_for_project(&proj.keys)
                             .into_iter()
                             .find(|w| {
-                                w.auto_publish != AutoPublishMode::Manual
+                                !w.projects.is_empty()
+                                    && w.auto_publish != AutoPublishMode::Manual
                                     && matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin))
                             })
                             .map(|w| w.name.clone())

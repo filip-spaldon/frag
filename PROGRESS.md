@@ -424,3 +424,8 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     with those unset. Also flaky under parallel load, unrelated to this change:
     `active_session_lock_blocks_second_acquire_and_releases_on_drop` (a concurrently forked test
     child may briefly share the lock's open file description).
+  - UI text says `bg` everywhere instead of "in (the) background": header `2 bg (Personal)`,
+    `3 bg (1 here, 2 Personal)`, messages such as `<title> is running in bg — enter on [bg] to
+    return`, `esc leaves it in bg`, Help `send it to bg`. 344 tests, clippy 0. Seen once: the
+    memory/MCP tests that resolve a project under a temp home failed (`"tmp"` instead of
+    `"work"`) while `/tmp/.git` existed; they passed on the next runs.

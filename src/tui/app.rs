@@ -263,7 +263,7 @@ pub struct Msg {
 }
 
 /// Transfer, delete, archive and attach refuse a session whose agent runs in this window.
-const BG_BLOCKED: &str = "session is running in the background — enter on it to return to its agent";
+const BG_BLOCKED: &str = "session is running in bg — enter on it to return to its agent";
 
 /// Something that needs the real terminal; the main loop suspends the TUI to run it.
 #[derive(Clone, Debug)]
@@ -1876,7 +1876,7 @@ impl App {
         Some(match self.fg.as_ref()? {
             Fg::Starting(l) => {
                 let who = l.agent().map_or("the agent", |a| a.name());
-                format!("starting {who}…   esc leaves it in the background")
+                format!("starting {who}…   esc leaves it in bg")
             }
             Fg::Syncing(_) => "syncing session…".to_string(),
         })
@@ -1894,8 +1894,8 @@ impl App {
         self.reload();
         self.select_bg_row(fg.link());
         match fg {
-            Fg::Starting(_) => self.info(format!("{label} is starting in the background — enter on [bg] to return")),
-            Fg::Syncing(_) => self.info(format!("{label} ended; its session syncs in the background")),
+            Fg::Starting(_) => self.info(format!("{label} is starting in bg — enter on [bg] to return")),
+            Fg::Syncing(_) => self.info(format!("{label} ended; its session syncs in bg")),
         }
     }
 
@@ -1997,7 +1997,7 @@ impl App {
         let label = self.bg.iter().find(|a| std::ptr::eq(&*a.link, link)).map(BgAgent::label).unwrap_or_default();
         self.reload();
         self.select_bg_row(link);
-        self.info(format!("{label} is running in the background — enter on [bg] to return"));
+        self.info(format!("{label} is running in bg — enter on [bg] to return"));
     }
 
     /// Puts the selection on the row of a background agent's session.

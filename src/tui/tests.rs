@@ -2926,12 +2926,12 @@ fn header_names_the_workspace_of_background_agents_and_footer_has_no_detach_hint
     f.app.tick();
     let out = render(&mut f.app, 180, 16);
     let top = out.lines().next().unwrap_or_default().to_string();
-    assert!(top.contains("1 in background") && !top.contains("(Personal)"), "{top}");
+    assert!(top.contains("1 bg") && !top.contains("(Personal)"), "{top}");
     assert!(!out.contains("Detach"), "detach hint lives in Help only: {out}");
     f.app.workspace = "frag-team".into();
     let out = render(&mut f.app, 180, 16);
     let top = out.lines().next().unwrap_or_default().to_string();
-    assert!(top.contains("1 in background (Personal)"), "{top}");
+    assert!(top.contains("1 bg (Personal)"), "{top}");
     assert_eq!(f.app.bg_by_workspace(), (0, vec![("Personal".to_string(), 1)]));
 }
 
@@ -2946,17 +2946,21 @@ fn narrow_header_keeps_workspaces_and_shortens_background_count() {
     });
     let sid = f.claude_sid.clone();
     let (_link, _tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
+    f.app.tick();
     for w in [60u16, 70, 80] {
         let out = render(&mut f.app, w, 16);
         let top = out.lines().next().unwrap_or_default();
         assert!(top.contains("[Personal]") && top.contains("[frag-team]"), "{w}: {top}");
-        assert!(top.contains("1 bg") || top.contains("1 in background"), "{w}: {top}");
+        assert!(top.contains("1 bg"), "{w}: {top}");
     }
+    // In another workspace the long form names where the agent runs; a narrow header drops that.
+    f.app.workspace = "frag-team".into();
     let out = render(&mut f.app, 60, 16);
     let top = out.lines().next().unwrap_or_default();
-    assert!(top.contains("1 bg") && !top.contains("in background"), "{top}");
+    assert!(top.contains("[Personal]") && top.contains("[frag-team]"), "{top}");
+    assert!(top.contains("1 bg") && !top.contains("(Personal)"), "{top}");
     let out = render(&mut f.app, 160, 16);
-    assert!(out.lines().next().unwrap_or_default().contains("1 in background"), "{out}");
+    assert!(out.lines().next().unwrap_or_default().contains("1 bg (Personal)"), "{out}");
 }
 
 #[test]
@@ -2966,7 +2970,7 @@ fn background_session_shows_bg_badge_and_count() {
     let (link, _tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
     let out = render(&mut f.app, 140, 20);
     assert!(out.contains("Fix the pelican bug [bg]"), "{out}");
-    assert!(out.contains("1 in background"), "{out}");
+    assert!(out.contains("1 bg"), "{out}");
     assert!(!out.contains("[open]"), "the registry wins over the flock scan: {out}");
     link.set_attention_for_test(true);
     let out = render(&mut f.app, 140, 20);
@@ -2974,7 +2978,7 @@ fn background_session_shows_bg_badge_and_count() {
     // Help names the detach key.
     f.app.on_key(ch('?'));
     let out = render(&mut f.app, 140, 40);
-    assert!(out.contains("ctrl+]") && out.contains("background") && out.contains("change it in Settings"), "{out}");
+    assert!(out.contains("ctrl+]") && out.contains("send it to bg") && out.contains("change it in Settings"), "{out}");
 }
 
 #[test]
@@ -2995,7 +2999,7 @@ fn enter_on_background_session_attaches_and_other_actions_are_blocked() {
     for key in ['t', 'd', 'a'] {
         f.app.on_key(ch(key));
         assert!(f.app.dialog.is_none(), "{key} must not open a dialog on a [bg] session");
-        assert!(f.app.msg.as_ref().is_some_and(|m| m.err && m.text.contains("running in the background")), "{key}: {:?}", f.app.msg.as_ref().map(|m| &m.text));
+        assert!(f.app.msg.as_ref().is_some_and(|m| m.err && m.text.contains("running in bg")), "{key}: {:?}", f.app.msg.as_ref().map(|m| &m.text));
     }
     assert_eq!(f.app.ctx.store.session(&sid).unwrap().status, "active");
 }
@@ -3142,7 +3146,7 @@ fn starting_agent_keeps_the_tui_drawing_and_esc_leaves_it_in_background() {
     assert!(f.app.dialog.is_none() && f.app.pending.is_none() && !f.app.quit);
     f.app.on_key(code(KeyCode::Esc));
     assert!(f.app.busy.is_none() && f.app.take_attach().is_none());
-    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("starting in the background")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("starting in bg")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
     assert!(render(&mut f.app, 140, 20).contains("[bg]"));
     // Enter on it waits again; once it runs the event loop attaches.
     f.app.on_key(code(KeyCode::Enter));

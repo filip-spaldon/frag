@@ -221,21 +221,21 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
     };
     // `? Keys` stays on every width: the key line at the bottom does not repeat it.
     let running = app.bg.len();
-    // Where they run: "3 in background (1 here, 2 Personal)"; the short form is "3 bg".
+    // Where they run: "3 bg (1 here, 2 Personal)"; the short form drops the part in parentheses.
     let (here, others) = app.bg_by_workspace();
     let long_count = if others.is_empty() {
-        format!("{running} in background")
+        format!("{running} bg")
     } else if here == 0 && others.len() == 1 {
-        format!("{running} in background ({})", others[0].0)
+        format!("{running} bg ({})", others[0].0)
     } else {
         let mut parts = Vec::new();
         if here > 0 {
             parts.push(format!("{here} here"));
         }
         parts.extend(others.iter().map(|(n, c)| format!("{c} {n}")));
-        format!("{running} in background ({})", parts.join(", "))
+        format!("{running} bg ({})", parts.join(", "))
     };
-    // The background count shortens (`2 bg`) before workspace pills or view tabs are dropped.
+    // The bg count drops its workspace names (`2 bg`) before workspace pills or view tabs are dropped.
     let right = |label: bool, filter: Option<&str>, gap: usize, long_bg: bool| {
         let mut v = Vec::new();
         if running > 0 {
@@ -1211,7 +1211,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("↑↓  j k".into(), "Move"),
                 ("g  G".into(), "Top / bottom"),
                 ("enter".into(), "Continue (asks which agent when it is in both)"),
-                (k.detach_key().label(), "In an agent: send it to the background ([bg]; enter returns)"),
+                (k.detach_key().label(), "In an agent: send it to bg ([bg]; enter returns)"),
                 (String::new(), "change it in Settings → Keys"),
                 (k.get(KeyAction::Stop).into(), "On a [bg] session: stop its agent"),
                 (k.get(KeyAction::Transfer).into(), "Continue in another agent"),

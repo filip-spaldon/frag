@@ -367,6 +367,6 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     `Sharing` field, `Enter` fast-forward/lock/`Dialog::Divergence`/`Dialog::PullRemote`/read-only
     remote preview (`f` private fork), `p` Share & Decision 2A `secret_blocked` recovery modal,
     Decision 1A workspace-isolated `/` search (with `[remote]` unpulled hits), `R` workspace sync,
-    and Settings `Workspaces` tab. 346 workspace tests (287 `frag`, 37 `frag-privacy`, 22
+    and Settings `Workspaces` tab. 348 workspace tests (289 `frag`, 37 `frag-privacy`, 22
     `frag-server`), clippy 0. Open: Copilot CLI Phase 5, optional Ollama semantic embeddings
     enablement, live Docker PostgreSQL 19/`pgvector` smoke run against `frag-server`.

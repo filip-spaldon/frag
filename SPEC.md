@@ -94,7 +94,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | Path | Content | Git |
 |---|---|---|
 | `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md`, `overlays/{claude,codex,agy}.md`, `skills/<name>/SKILL.md`, `agents/claude/*.md`, `memory/` | yes, private remote |
-| `~/.local/share/frag/` | `frag.db`, `generated/`, `transfers/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `env/ws/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
+| `~/.local/share/frag/` | `frag.db`, `generated/`, `transfers/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `env-ws/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
 | `~/.local/state/frag/` | `frag.log` | never |
 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600.
@@ -948,7 +948,7 @@ the non-invasive model:
   MCP server command while isolating assets per launch without leaking across concurrent terminals:
   Claude keeps canonical `CLAUDE_CONFIG_DIR` (for macOS Keychain compatibility) and loads workspace
   instructions + `--plugin-dir generated/ws/<ws>/claude-plugin`; Codex and Agy use per-workspace
-  `CODEX_HOME` / `HOME` overlays under `env/ws/<ws>/{codex,agy}/` with merged `AGENTS.md` and
+  `CODEX_HOME` / `HOME` overlays under `env-ws/<ws>/{codex,agy}/` with merged `AGENTS.md` and
   `skills/`.
 - **Dual-gate privacy firewall & `0600` quarantine (`crates/frag-privacy`)**:
   - *Gate 1 (client pre-flight)*: `scan_note_gate1` / `scan_session_gate1` runs before any HTTP
@@ -962,7 +962,7 @@ the non-invasive model:
     `~/.config/frag/memory/`; they are written symlink-safely to `~/.local/share/frag/quarantine/`
     (`0700` dir, `0600` files).
 - **Decision 1A history isolation & Decision 2A recovery**: History searches (`/` in TUI,
-  `frag ls --workspace`, MCP `history_search` / `history_find`) are strictly isolated to the active
+  `frag ls --workspace`, MCP `history_sessions` / `history_search`) are strictly isolated to the active
   workspace. When live in-flight session sync hits a Gate 1/Gate 2 secret under `strict` policy,
   the session records `sync_status = "secret_blocked"` (pausing automatic retries until resolved)
   and the user recovers via TUI `p` (`Enable redact-on-push & retry sync` or `Downgrade session to

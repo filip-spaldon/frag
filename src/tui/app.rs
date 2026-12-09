@@ -1448,6 +1448,10 @@ impl App {
         out
     }
 
+    pub fn is_remote_workspace(&self) -> bool {
+        self.workspace != "personal"
+    }
+
     pub fn active_remote_workspace(&self) -> Option<&RemoteWorkspaceCfg> {
         if self.workspace == "personal" {
             return None;
@@ -1840,7 +1844,14 @@ impl App {
             return;
         }
         if keys.matches(KeyAction::Sort, k) {
-            let cols: Vec<SortCol> = SortCol::ALL.into_iter().filter(|c| *c != SortCol::Hidden || self.view == View::Hidden).collect();
+            let remote = self.is_remote_workspace();
+            let cols: Vec<SortCol> = SortCol::ALL
+                .into_iter()
+                .filter(|c| {
+                    (*c != SortCol::Hidden || self.view == View::Hidden)
+                        && (!remote || !matches!(c, SortCol::Folder | SortCol::Prompts | SortCol::Size))
+                })
+                .collect();
             let i = cols.iter().position(|c| *c == self.sort.col).map_or(0, |i| (i + 1) % cols.len());
             self.sort = Sort { col: cols[i], desc: cols[i].desc_first() };
             self.resort();
@@ -1898,6 +1909,9 @@ impl App {
         let names = self.workspace_names();
         let idx = names.iter().position(|w| w == &self.workspace).unwrap_or(0);
         self.workspace = names[(idx + 1) % names.len()].clone();
+        if self.is_remote_workspace() && matches!(self.sort.col, SortCol::Folder | SortCol::Prompts | SortCol::Size) {
+            self.sort = Sort::default();
+        }
         self.sel = 0;
         self.table = TableState::default();
         self.search = None;
@@ -1977,12 +1991,22 @@ impl App {
     }
 
     fn remote_preview_banner(&self, snap: &SharedSessionCacheRow) -> String {
-        let my_actor = workspace::load_workspace_state(&self.ctx.paths, &self.workspace).actor;
+        let my_actor = workspace::load_workspace_state(&self.ctx.paths, &snap.workspace).actor;
         let locker = active_lock_actor(snap.locked_by.as_deref(), snap.lock_expires_at, now_ms());
+        let can_write = self
+            .ctx
+            .cfg
+            .workspaces
+            .remote
+            .iter()
+            .find(|w| w.name == snap.workspace)
+            .is_some_and(|w| matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin)));
         if let Some(holder) = locker.filter(|h| my_actor.as_deref().is_none_or(|me| me != *h)) {
             format!("locked by @{holder} — read-only (press f to fork private)")
         } else if snap.access_mode == "ro" {
             "read-only (ro) — press f to fork a private local copy".to_string()
+        } else if can_write {
+            "remote rw preview — press Enter on list to lock & edit, or f to fork privately".to_string()
         } else {
             "read-only workspace role — press f to fork a private local copy".to_string()
         }
@@ -2292,6 +2316,9 @@ impl App {
                         d.items = items;
                     }
                 }
+                if self.search.is_some() {
+                    self.search_back = self.search.take();
+                }
                 self.screen = Screen::Detail(Box::new(d));
             }
             Err(e) => self.error(format!("{e:#}")),
@@ -2323,12 +2350,12 @@ impl App {
                 agent: AgentKind::Claude,
                 turn: cur_turn,
                 kind,
-                text: Some(t.text.clone()),
+                text: (kind != ItemKind::Tool).then(|| t.text.clone()),
                 tool_name: (kind == ItemKind::Tool).then(|| "tool".to_string()),
                 tool_call_id: None,
                 marker: (kind == ItemKind::Tool).then(|| "tool".to_string()),
                 tool_input: None,
-                tool_output: None,
+                tool_output: (kind == ItemKind::Tool).then(|| t.text.clone()),
                 tool_error: None,
                 chars,
                 io_chars: 0,
@@ -2358,6 +2385,9 @@ impl App {
             sync_status: String::new(),
             redact_on_push: false,
         };
+        if self.search.is_some() {
+            self.search_back = self.search.take();
+        }
         self.screen = Screen::Detail(Box::new(Detail {
             session,
             segs: Vec::new(),

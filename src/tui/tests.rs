@@ -2320,3 +2320,145 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
     f.app.refresh_with_workspace_sync();
     assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("synced frag-team:")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
 }
+
+#[test]
+fn search_enter_remote_ro_transitions_to_detail_stashes_search_and_esc_returns() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "http://127.0.0.1:9", "rw");
+    let long_reply = (1..=25).map(|i| format!("line {i} from remote reply")).collect::<Vec<_>>().join("\n");
+    seed_remote_session_cache(
+        &f.app.ctx.store,
+        "frag-team",
+        "snap-ro-detail",
+        "Remote RO detail test",
+        "ro",
+        "alice",
+        None,
+        None,
+        vec![
+            crate::workspace::RemoteSessionTurn {
+                role: "user".into(),
+                text: "check remote logs".into(),
+                ts: None,
+            },
+            crate::workspace::RemoteSessionTurn {
+                role: "tool".into(),
+                text: "ran rg error_token_xyz".into(),
+                ts: None,
+            },
+            crate::workspace::RemoteSessionTurn {
+                role: "assistant".into(),
+                text: long_reply,
+                ts: None,
+            },
+        ],
+    );
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "frag-team");
+
+    // Open search, query "remote", press Enter on the ro remote hit.
+    f.app.on_key(ch('/'));
+    for c in "remote".chars() {
+        f.app.on_key(ch(c));
+    }
+    assert!(f.app.search.as_ref().is_some_and(|s| !s.hits.is_empty()));
+    f.app.on_key(code(KeyCode::Enter));
+
+    // Must transition into Screen::Detail cleanly with search stashed in search_back.
+    assert!(matches!(f.app.screen, Screen::Detail(_)), "expected Screen::Detail");
+    assert!(f.app.search.is_none(), "search must be stashed when opening Detail");
+    assert!(f.app.search_back.is_some(), "search_back must keep stashed Search");
+
+    // Tool output hidden by default, visibly revealed on `o`, hidden again on `o`.
+    let before_tools = render(&mut f.app, 100, 14);
+    assert!(!before_tools.contains("error_token_xyz"), "{before_tools}");
+    f.app.on_key(ch('o'));
+    let with_tools = render(&mut f.app, 100, 14);
+    assert!(with_tools.contains("error_token_xyz"), "{with_tools}");
+    f.app.on_key(ch('o'));
+    let after_hide = render(&mut f.app, 100, 14);
+    assert!(!after_hide.contains("error_token_xyz"), "{after_hide}");
+
+    // `j`/`k` scroll Detail rather than typing into Search.
+    f.app.on_key(ch('j'));
+    let scrolled = match &f.app.screen {
+        Screen::Detail(d) => d.scroll,
+        _ => panic!("expected Detail"),
+    };
+    assert!(scrolled > 0, "expected j to scroll Detail");
+    f.app.on_key(ch('k'));
+    let back_top = match &f.app.screen {
+        Screen::Detail(d) => d.scroll,
+        _ => panic!("expected Detail"),
+    };
+    assert_eq!(back_top, 0);
+
+    // `f` opens private fork PullRemote dialog from Detail; `Esc` closes dialog back to Detail.
+    f.app.on_key(ch('f'));
+    assert!(matches!(
+        &f.app.dialog,
+        Some(Dialog::PullRemote(p)) if p.share_as_private && !p.acquire_rw_lock
+    ));
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(f.app.dialog.is_none());
+    assert!(matches!(f.app.screen, Screen::Detail(_)));
+
+    // `Esc` from Detail returns cleanly to Search with query preserved.
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(matches!(f.app.screen, Screen::List));
+    assert!(f.app.search.as_ref().is_some_and(|s| s.query == "remote"));
+    assert!(f.app.search_back.is_none());
+}
+
+#[test]
+fn remote_workspace_sort_skips_hidden_columns_and_rw_preview_banner_accurate() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "http://127.0.0.1:9", "rw");
+    seed_remote_session_cache(
+        &f.app.ctx.store,
+        "frag-team",
+        "snap-rw-unlocked",
+        "Open rw thread",
+        "rw",
+        "alice",
+        None,
+        None,
+        vec![crate::workspace::RemoteSessionTurn {
+            role: "user".into(),
+            text: "hello rw".into(),
+            ts: None,
+        }],
+    );
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "frag-team");
+    assert_eq!(f.app.sort.col, SortCol::LastActive);
+
+    // In remote Active view, only visible columns (Session, Agent, LastActive) cycle on `s`.
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        f.app.on_key(ch('s'));
+        seen.push(f.app.sort.col);
+    }
+    assert_eq!(
+        seen,
+        vec![SortCol::Session, SortCol::Agent, SortCol::LastActive, SortCol::Session]
+    );
+
+    // `v` on unlocked rw remote row shows writable preview hint instead of ro-role error.
+    f.app.sel = f
+        .app
+        .list_rows
+        .iter()
+        .position(|r| matches!(r, ListRow::Remote(s) if s.id == "snap-rw-unlocked"))
+        .unwrap();
+    f.app.on_key(ch('v'));
+    let banner = match &f.app.screen {
+        Screen::Detail(d) => d.read_only_banner.clone().unwrap_or_default(),
+        _ => panic!("expected Screen::Detail"),
+    };
+    assert_eq!(
+        banner,
+        "remote rw preview — press Enter on list to lock & edit, or f to fork privately"
+    );
+}
+

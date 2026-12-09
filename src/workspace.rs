@@ -254,21 +254,21 @@ pub struct RemoteLockGrant {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteWorkspaceInstructions {
-    #[allow(dead_code)] // Task 5
+    #[allow(dead_code)]
     pub workspace_id: String,
     pub content: String,
     pub version: i64,
     #[serde(default)]
-    #[allow(dead_code)] // Task 5
+    #[allow(dead_code)]
     pub updated_by: String,
     #[serde(default)]
-    #[allow(dead_code)] // Task 5
+    #[allow(dead_code)]
     pub updated_at: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteWorkspaceSkill {
-    #[allow(dead_code)] // Task 5
+    #[allow(dead_code)]
     pub workspace_id: String,
     pub name: String,
     #[serde(default)]
@@ -277,13 +277,13 @@ pub struct RemoteWorkspaceSkill {
     pub files: BTreeMap<String, String>,
     pub version: i64,
     #[serde(default)]
-    #[allow(dead_code)] // Task 5
+    #[allow(dead_code)]
     pub updated_by: String,
     #[serde(default)]
-    #[allow(dead_code)] // Task 5
+    #[allow(dead_code)]
     pub created_at: String,
     #[serde(default)]
-    #[allow(dead_code)] // Task 5
+    #[allow(dead_code)]
     pub updated_at: String,
 }
 
@@ -1162,7 +1162,6 @@ pub struct SyncWorkspaceReport {
     pub workspace: String,
     pub notes_synced: usize,
     pub sessions_synced: usize,
-    #[allow(dead_code)] // Task 5
     pub assets_updated: bool,
 }
 
@@ -2038,7 +2037,7 @@ pub struct PullSessionResult {
     pub record: RemoteSessionRecord,
 }
 
-fn build_session_turns_from_store(
+pub(crate) fn build_session_turns_from_store(
     store: &Store,
     sid: &str,
     include_tools: bool,
@@ -2273,7 +2272,6 @@ pub fn pull_session(
     pull_session_with(store, paths, cfg, ws_name, snap_id, None, None)
 }
 
-#[allow(dead_code)] // Task 5
 pub fn pull_session_with(
     store: &Store,
     paths: &Paths,
@@ -3188,21 +3186,15 @@ pub fn write_quarantine_note(
 pub enum LivePushOutcome {
     UpToDate,
     Pushed {
-        #[allow(dead_code)] // Task 5
         snap_id: String,
-        #[allow(dead_code)] // Task 5
         version: i64,
-        #[allow(dead_code)] // Task 5
         created: bool,
     },
     SecretBlocked {
-        #[allow(dead_code)] // Task 5
         findings: Vec<String>,
     },
     Conflict {
-        #[allow(dead_code)] // Task 5
         remote_version: i64,
-        #[allow(dead_code)] // Task 5
         locked_by: Option<String>,
     },
     SkippedPrivate,
@@ -3489,7 +3481,6 @@ pub fn sync_local_shared_session(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Task 5
 pub enum PullOrResumeOutcome {
     Ready {
         session_id: String,
@@ -3509,7 +3500,7 @@ pub enum PullOrResumeOutcome {
     },
 }
 
-#[allow(dead_code, clippy::too_many_arguments)] // Task 5
+#[allow(clippy::too_many_arguments)]
 pub fn pull_or_fast_forward_session(
     store: &Store,
     paths: &Paths,

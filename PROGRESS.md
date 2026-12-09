@@ -346,3 +346,27 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     `--workspace` tests and clippy. 298 workspace tests (253 `frag`, 36 `frag-privacy`, 9
     `frag-server`), clippy 0. Open: end-to-end Docker PostgreSQL/`pgvector` test against live
     `frag-server`.
+- 2026-12-09 First-Class Team Workspaces & live collaboration (`feat/team-workspaces`):
+  - Server & assets (`crates/frag-server`): upgraded stack to PostgreSQL 19 (`pgvector:pg19`),
+    added `/v1/workspaces/{ws}/assets`, `/instructions`, and `/skills/{name}` endpoints, `ro`
+    session owner update support, and the `Assets` tab (instructions & skills editor) in `/admin`.
+  - Consolidated Store v7 (`sessions` workspace/sync columns `workspace`, `share_mode`,
+    `remote_snap_id`, `remote_version`, `last_synced_item_id`, `sync_status`, `redact_on_push`
+    with idempotent `consolidate_v7`), `KeyAction::{Workspace, Share}`, symlink-safe `0600`
+    `quarantine/` directory, and workspace asset sync/CLI (`frag workspace {assets|instructions|
+    skill}`, `frag new --workspace --share`, `frag ls --workspace`).
+  - Hybrid per-launch isolation & live sync (`src/env.rs`, `src/launch.rs`, `src/mcp.rs`,
+    `src/memory/{index,capture}.rs`): Claude keeps canonical `CLAUDE_CONFIG_DIR` + `--plugin-dir`
+    for macOS Keychain compatibility while Codex/Agy get per-workspace `CODEX_HOME`/`HOME` overlays;
+    `LiveSyncWorker` debounces turn pushes (20s/60s), auto-capture (30s), and activity-aware `rw`
+    lock heartbeats (5m, idle cutoff 30m) with exit flush & unlock; MCP/capture route by active
+    workspace.
+  - First-Class Workspaces TUI (`src/tui/{app,ui,mod,tests}.rs`, `src/settings.rs`): process-local
+    `w` workspace switcher & responsive `[Personal]` `[<ws>]` pills (never mutating `config.toml`),
+    unified local + unpulled remote list (`SESSION`/`MODE`/`LOCK`/`AGENT`/`LAST ACTIVE`), `NewForm`
+    `Sharing` field, `Enter` fast-forward/lock/`Dialog::Divergence`/`Dialog::PullRemote`/read-only
+    remote preview (`f` private fork), `p` Share & Decision 2A `secret_blocked` recovery modal,
+    Decision 1A workspace-isolated `/` search (with `[remote]` unpulled hits), `R` workspace sync,
+    and Settings `Workspaces` tab. 346 workspace tests (287 `frag`, 37 `frag-privacy`, 22
+    `frag-server`), clippy 0. Open: Copilot CLI Phase 5, optional Ollama semantic embeddings
+    enablement, live Docker PostgreSQL 19/`pgvector` smoke run against `frag-server`.

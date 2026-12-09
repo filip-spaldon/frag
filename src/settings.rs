@@ -23,18 +23,20 @@ pub enum Tab {
     Subagents,
     Plugins,
     Memory,
+    Workspaces,
     Mcp,
     Keys,
     Config,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] = [
+    pub const ALL: [Tab; 9] = [
         Tab::Instructions,
         Tab::Skills,
         Tab::Subagents,
         Tab::Plugins,
         Tab::Memory,
+        Tab::Workspaces,
         Tab::Mcp,
         Tab::Keys,
         Tab::Config,
@@ -47,6 +49,7 @@ impl Tab {
             Tab::Subagents => "Subagents",
             Tab::Plugins => "Plugins",
             Tab::Memory => "Memory",
+            Tab::Workspaces => "Workspaces",
             Tab::Mcp => "MCP",
             Tab::Keys => "Keys",
             Tab::Config => "Config",
@@ -108,6 +111,18 @@ pub enum Kind {
         action: KeyAction,
         current: String,
         default: String,
+    },
+    /// A configured remote team workspace (`[[workspaces.remote]]`) and its local cache summary.
+    Workspace {
+        name: String,
+        url: String,
+        role: String,
+        auto_publish: String,
+        notes_count: usize,
+        sessions_count: usize,
+        skills_count: usize,
+        has_instructions: bool,
+        last_synced_at: Option<i64>,
     },
 }
 
@@ -415,6 +430,51 @@ pub fn memory_preview(store: &Store, paths: &Paths, cfg: &Config, rel_path: &str
     Some(out.join("\n"))
 }
 
+/// Lists configured remote workspaces with cached counts and synced asset metadata.
+pub fn workspace_entries(store: &Store, paths: &Paths, cfg: &Config) -> Vec<Entry> {
+    cfg.workspaces
+        .remote
+        .iter()
+        .map(|ws| {
+            let notes_count = store
+                .conn
+                .query_row("SELECT COUNT(*) FROM memory_pages WHERE workspace = ?1", [&ws.name], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+                .max(0) as usize;
+            let sessions_count = store.list_shared_sessions_cache(Some(&ws.name)).map(|v| v.len()).unwrap_or(0);
+            let assets = crate::workspace::load_workspace_assets_meta(paths, &ws.name);
+            let runtime = crate::workspace::load_workspace_state(paths, &ws.name);
+            let has_instructions =
+                assets.has_instructions || crate::workspace::workspace_instructions_path(paths, &ws.name).is_file();
+            let last_synced_at = runtime.last_synced_at.or_else(|| (assets.synced_at > 0).then_some(assets.synced_at));
+            let skills_count = assets.skills.len();
+            let auto_publish = ws.auto_publish.as_str().to_string();
+            let detail = format!(
+                "[{}] {} · {} · {}n · {}s · {}sk",
+                ws.role, auto_publish, ws.url, notes_count, sessions_count, skills_count
+            );
+            Entry {
+                name: ws.name.clone(),
+                detail,
+                path: None,
+                scope: None,
+                kind: Kind::Workspace {
+                    name: ws.name.clone(),
+                    url: ws.url.clone(),
+                    role: ws.role.clone(),
+                    auto_publish,
+                    notes_count,
+                    sessions_count,
+                    skills_count,
+                    has_instructions,
+                    last_synced_at,
+                },
+                note: None,
+            }
+        })
+        .collect()
+}
+
 /// The rows of a tab. `cwd` picks the project-scoped MCP servers of Claude.
 pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> {
     let c = &paths.config_dir;
@@ -494,6 +554,7 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
             out
         }
         Tab::Memory => raw_memory_entries(paths),
+        Tab::Workspaces => Vec::new(),
         Tab::Mcp => {
             let mut out = Vec::new();
             let natives: Vec<(AgentKind, BTreeMap<String, McpServer>)> = AGENTS.iter().map(|&a| (a, native_mcp(paths, a, cwd))).collect();

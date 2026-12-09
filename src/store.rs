@@ -573,7 +573,6 @@ pub struct SearchHit {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Phase 1; wired in Phase 2
 pub struct SharedSessionCacheRow {
     pub id: String,
     pub workspace: String,
@@ -1164,7 +1163,6 @@ impl Store {
         Ok(id)
     }
 
-    #[allow(dead_code)] // Task 4/5
     pub fn set_session_workspace(&self, sid: &str, workspace: &str, share_mode: &str) -> Result<()> {
         let ws = normalize_workspace_col(workspace);
         let sm = normalize_share_mode(share_mode)?;
@@ -1201,7 +1199,6 @@ impl Store {
         Ok(())
     }
 
-    #[allow(dead_code)] // Task 4/5
     pub fn set_session_redact_on_push(&self, sid: &str, redact: bool) -> Result<()> {
         let n = self.conn.execute(
             "UPDATE sessions SET redact_on_push=?2 WHERE id=?1",
@@ -1213,7 +1210,6 @@ impl Store {
         Ok(())
     }
 
-    #[allow(dead_code)] // Task 4/5
     pub fn session_by_remote_snap(&self, workspace: &str, snap_id: &str) -> Result<Option<SessionRow>> {
         let mut rows = self.query_sessions(
             "WHERE s.workspace = ?1 AND s.remote_snap_id = ?2 AND s.status != 'trashed'",
@@ -1232,7 +1228,6 @@ impl Store {
         Ok(max_id)
     }
 
-    #[allow(dead_code)] // Task 5
     pub fn view_counts_for_workspace(&self, workspace: Option<&str>) -> Result<[usize; 4]> {
         let mut counts = [0usize; 4];
         let mut st = self.conn.prepare(
@@ -1632,7 +1627,6 @@ impl Store {
         self.search_in_workspace(query, session, None, limit, include_hidden)
     }
 
-    #[allow(dead_code)] // Task 5
     pub fn search_in_workspace(&self, query: &str, session: Option<&str>, workspace: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
         self.search_by(query, session, workspace, limit, include_hidden, "rank", Within::Dialog)
     }
@@ -1649,11 +1643,11 @@ impl Store {
     }
 
     /// The newest `limit` matches.
+    #[allow(dead_code)] // used by tests
     pub fn search_newest(&self, query: &str, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
         self.search_newest_in_workspace(query, None, limit, include_hidden)
     }
 
-    #[allow(dead_code)] // Task 5
     pub fn search_newest_in_workspace(&self, query: &str, workspace: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
         self.search_by(query, None, workspace, limit, include_hidden, "i.ts DESC, i.id DESC", Within::Dialog)
     }
@@ -1982,7 +1976,6 @@ impl Store {
         Ok(())
     }
 
-    #[allow(dead_code)] // Phase 1; wired in Phase 2
     pub fn list_shared_sessions_cache(&self, workspace: Option<&str>) -> Result<Vec<SharedSessionCacheRow>> {
         if let Some(ws) = workspace {
             let mut st = self.conn.prepare(&format!(
@@ -1999,7 +1992,6 @@ impl Store {
         }
     }
 
-    #[allow(dead_code)] // Phase 1; wired in Phase 2
     pub fn get_shared_session_cache(&self, id: &str) -> Result<Option<SharedSessionCacheRow>> {
         Ok(self
             .conn

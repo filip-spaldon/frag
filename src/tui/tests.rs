@@ -394,7 +394,7 @@ fn new_dialog_renders_and_starts() {
     type_str(&mut f.app, "My title");
     f.app.on_key(code(KeyCode::Enter));
     match &f.app.pending {
-        Some(Pending::New { agent, cwd, title }) => {
+        Some(Pending::New { agent, cwd, title, .. }) => {
             assert_eq!(*agent, AgentKind::Codex);
             assert_eq!(cwd, &f.dir.path().canonicalize().unwrap());
             assert_eq!(title.as_deref(), Some("My title"));
@@ -901,7 +901,7 @@ fn settings_show_the_shared_layer_and_every_agents_mcp() {
     f.app.on_key(ch('2'));
     assert!(!f.app.ctx.cfg.skill_enabled("tidy", AgentKind::Codex) && f.app.ctx.cfg.skill_enabled("tidy", AgentKind::Claude));
     // MCP: Claude's own server, copied for every agent after a second y.
-    for _ in 0..4 {
+    for _ in 0..5 {
         f.app.on_key(code(KeyCode::Right));
     }
     let out = render(&mut f.app, 120, 30);
@@ -1441,4 +1441,882 @@ fn memory_tab_publish_dialog_gate1_secret_warning_and_responsive_render() {
     f.app.on_key(code(KeyCode::Esc));
     let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!("expected Settings dialog") };
     assert_eq!(st.tab, crate::settings::Tab::Memory);
+}
+
+fn add_remote_ws(app: &mut App, name: &str, url: &str, role: &str) {
+    app.ctx.cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+        name: name.into(),
+        url: url.into(),
+        role: role.into(),
+        auto_publish: crate::config::AutoPublishMode::Live,
+        allow_insecure_http: url.starts_with("http://"),
+        ..Default::default()
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_remote_session_cache(
+    store: &Store,
+    ws: &str,
+    id: &str,
+    title: &str,
+    access_mode: &str,
+    shared_by: &str,
+    locked_by: Option<&str>,
+    lock_expires_at: Option<i64>,
+    turns: Vec<crate::workspace::RemoteSessionTurn>,
+) {
+    let row = crate::store::SharedSessionCacheRow {
+        id: id.into(),
+        workspace: ws.into(),
+        title: title.into(),
+        summary: format!("Summary of {title}"),
+        topics_json: "[\"rust\"]".into(),
+        shared_by: shared_by.into(),
+        access_mode: access_mode.into(),
+        locked_by: locked_by.map(str::to_string),
+        lock_expires_at,
+        version: 1,
+        turns_json: serde_json::to_string(&turns).unwrap(),
+        tools_included: false,
+        updated_at: crate::model::now_ms(),
+    };
+    store.upsert_shared_session_cache(&row).unwrap();
+}
+
+#[test]
+fn workspace_switcher_cycles_and_filters_sessions_without_mutating_config() {
+    let mut f = fx();
+    let cfg_path = f.app.ctx.paths.config_dir.join("config.toml");
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    let original_cfg = "# keep intact\n[workspaces]\nactive = \"personal\"\n";
+    std::fs::write(&cfg_path, original_cfg).unwrap();
+
+    // Without remote workspaces, 'w' flashes a helpful toast.
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "personal");
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("no remote workspaces")));
+
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+    let ws_local_seg = seg(
+        &f.app.ctx.store,
+        AgentKind::Claude,
+        "ws-local-1",
+        "/nonexistent/ws-local-1.jsonl",
+        "/work/team",
+        "Team local task",
+        vec![item("1", ItemKind::User, "build team api", true), item("2", ItemKind::Assistant, "working on it", false)],
+    );
+    let ws_sid = f.app.ctx.store.create_session_in("Team local task", "/work/team", "frag", "frag-team", "rw").unwrap();
+    f.app.ctx.store.attach_segment(&ws_local_seg, &ws_sid).unwrap();
+    seed_remote_session_cache(
+        &f.app.ctx.store,
+        "frag-team",
+        "snap-remote-1",
+        "Teammate shared session",
+        "rw",
+        "alice",
+        Some("alice"),
+        Some(crate::model::now_ms() + 600_000),
+        vec![crate::workspace::RemoteSessionTurn {
+            role: "user".into(),
+            text: "check postgres migration".into(),
+            ts: None,
+        }],
+    );
+    f.app.reload();
+
+    // Personal view shows only the 2 personal sessions and renders workspace pills.
+    assert_eq!(f.app.workspace, "personal");
+    assert_eq!(f.app.workspace_names(), vec!["personal", "frag-team"]);
+    assert!(f.app.active_remote_workspace().is_none());
+    assert_eq!(f.app.sessions.len(), 2);
+    assert_eq!(f.app.counts[0], 2);
+    let personal_out = render(&mut f.app, 120, 24);
+    assert!(personal_out.contains("[Personal]") && personal_out.contains("[frag-team]"), "{personal_out}");
+    assert!(!personal_out.contains("Team local task") && !personal_out.contains("Teammate shared session"), "{personal_out}");
+
+    // 'w' cycles to frag-team: local + unpulled remote merged; Active badge counts both (2).
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "frag-team");
+    assert!(f.app.active_remote_workspace().is_some());
+    assert_eq!(f.app.list_rows.len(), 2);
+    assert_eq!(f.app.counts[0], 2);
+    let team_out = render(&mut f.app, 120, 24);
+    assert!(team_out.contains("Team local task") && team_out.contains("Teammate shared session"), "{team_out}");
+    assert!(team_out.contains("@alice") && team_out.contains("MODE") && team_out.contains("LOCK"), "{team_out}");
+    assert!(!team_out.contains("Fix the pelican bug"), "{team_out}");
+
+    // 'w' cycles back to personal; config.toml on disk was never mutated.
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "personal");
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), original_cfg);
+}
+
+#[test]
+fn new_form_in_workspace_defaults_to_shared_rw_and_ro_locks_private() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+    add_remote_ws(&mut f.app, "readonly-ws", "https://hub.example.com", "ro");
+    f.app.reload();
+
+    // 1. Personal workspace: 3 fields only, no Sharing field.
+    f.app.on_key(ch('n'));
+    let personal_dialog = render(&mut f.app, 100, 24);
+    assert!(!personal_dialog.contains("Sharing"), "{personal_dialog}");
+    f.app.on_key(code(KeyCode::Esc));
+
+    // 2. RW workspace: defaults to Shared (rw), cycles rw -> ro -> private -> rw.
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "frag-team");
+    f.app.on_key(ch('n'));
+    {
+        let Some(Dialog::New(n)) = &f.app.dialog else { panic!("expected New dialog") };
+        assert_eq!(n.workspace, "frag-team");
+        assert!(n.can_share);
+        assert_eq!(n.share_mode, "rw");
+    }
+    let rw_out = render(&mut f.app, 100, 24);
+    assert!(rw_out.contains("Sharing") && rw_out.contains("Shared (rw)"), "{rw_out}");
+
+    // Tab 3 times to Sharing field (0->1->2->3) and cycle options.
+    for _ in 0..3 {
+        f.app.on_key(code(KeyCode::Tab));
+    }
+    f.app.on_key(code(KeyCode::Right));
+    assert_eq!(match &f.app.dialog { Some(Dialog::New(n)) => n.share_mode.as_str(), _ => "" }, "ro");
+    f.app.on_key(code(KeyCode::Right));
+    assert_eq!(match &f.app.dialog { Some(Dialog::New(n)) => n.share_mode.as_str(), _ => "" }, "private");
+    f.app.on_key(code(KeyCode::Right));
+    assert_eq!(match &f.app.dialog { Some(Dialog::New(n)) => n.share_mode.as_str(), _ => "" }, "rw");
+
+    // Set existing dir and submit.
+    f.app.on_key(code(KeyCode::Tab)); // wraps to Agent (0)
+    f.app.on_key(code(KeyCode::Tab)); // Folder (1)
+    for _ in 0..30 {
+        f.app.on_key(code(KeyCode::Backspace));
+    }
+    let d = f.dir.path().to_string_lossy().into_owned();
+    type_str(&mut f.app, &d);
+    f.app.on_key(code(KeyCode::Enter));
+    match &f.app.pending {
+        Some(Pending::New { workspace, share_mode, .. }) => {
+            assert_eq!(workspace, "frag-team");
+            assert_eq!(share_mode, "rw");
+        }
+        other => panic!("expected Pending::New, got {other:?}"),
+    }
+    f.app.pending = None;
+
+    // 3. RO workspace: locked on Private with hint `ro token: private only`.
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "readonly-ws");
+    f.app.on_key(ch('n'));
+    {
+        let Some(Dialog::New(n)) = &f.app.dialog else { panic!("expected New dialog") };
+        assert!(!n.can_share);
+        assert_eq!(n.share_mode, "private");
+    }
+    for _ in 0..3 {
+        f.app.on_key(code(KeyCode::Tab));
+    }
+    f.app.on_key(code(KeyCode::Right));
+    assert_eq!(match &f.app.dialog { Some(Dialog::New(n)) => n.share_mode.as_str(), _ => "" }, "private");
+    let ro_out = render(&mut f.app, 100, 24);
+    assert!(ro_out.contains("Private") && ro_out.contains("ro token: private only"), "{ro_out}");
+}
+
+#[test]
+fn workspace_search_isolates_to_active_workspace() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+
+    // Add obsidian match in personal and in frag-team (local + unpulled remote).
+    let p_seg = seg(
+        &f.app.ctx.store,
+        AgentKind::Claude,
+        "p-obs",
+        "/nonexistent/p-obs.jsonl",
+        "/work/alpha",
+        "Personal obsidian",
+        vec![item("1", ItemKind::User, "obsidian-personal note", true), item("2", ItemKind::Assistant, "ok", false)],
+    );
+    f.app.ctx.store.ensure_session_for_segment(&p_seg).unwrap();
+
+    let w_seg = seg(
+        &f.app.ctx.store,
+        AgentKind::Claude,
+        "w-obs",
+        "/nonexistent/w-obs.jsonl",
+        "/work/team",
+        "Team obsidian local",
+        vec![item("1", ItemKind::User, "obsidian-team-local guide", true), item("2", ItemKind::Assistant, "done", false)],
+    );
+    let w_sid = f.app.ctx.store.create_session_in("Team obsidian local", "/work/team", "frag", "frag-team", "rw").unwrap();
+    f.app.ctx.store.attach_segment(&w_seg, &w_sid).unwrap();
+
+    seed_remote_session_cache(
+        &f.app.ctx.store,
+        "frag-team",
+        "snap-obs-remote",
+        "Remote obsidian thread",
+        "ro",
+        "bob",
+        None,
+        None,
+        vec![
+            crate::workspace::RemoteSessionTurn { role: "user".into(), text: "check obsidian-remote-turn".into(), ts: None },
+            crate::workspace::RemoteSessionTurn { role: "assistant".into(), text: "verified".into(), ts: None },
+        ],
+    );
+    f.app.reload();
+
+    // Search in Personal: sees ONLY personal match.
+    f.app.on_key(ch('/'));
+    type_str(&mut f.app, "obsidian");
+    let personal_search = render(&mut f.app, 120, 24);
+    assert!(personal_search.contains("Personal obsidian"), "{personal_search}");
+    assert!(!personal_search.contains("Team obsidian local") && !personal_search.contains("Remote obsidian thread"), "{personal_search}");
+    f.app.on_key(code(KeyCode::Esc));
+
+    // Switch to frag-team and search: excludes personal, includes both local team + [remote] unpulled hit.
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "frag-team");
+    f.app.on_key(ch('/'));
+    type_str(&mut f.app, "obsidian");
+    let team_search = render(&mut f.app, 120, 24);
+    assert!(team_search.contains("Team obsidian local"), "{team_search}");
+    assert!(team_search.contains("Remote obsidian thread") && team_search.contains("[remote]"), "{team_search}");
+    assert!(!team_search.contains("Personal obsidian"), "{team_search}");
+
+    // Tab on the remote hit opens read-only remote Detail preview.
+    let remote_idx = f.app.search.as_ref().unwrap().hits.iter().position(|h| h.session_id.starts_with("remote:")).unwrap();
+    f.app.search.as_mut().unwrap().sel = remote_idx;
+    f.app.on_key(code(KeyCode::Tab));
+    let Screen::Detail(d) = &f.app.screen else { panic!("expected remote detail") };
+    assert!(d.remote_snap.is_some());
+    let detail_out = render(&mut f.app, 120, 24);
+    assert!(detail_out.contains("obsidian-remote-turn"), "{detail_out}");
+}
+
+#[test]
+fn share_key_opens_secret_blocked_recovery_and_enables_redact() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+
+    // 1. Secret-blocked session in frag-team -> p opens Recovery mode -> redact-on-push.
+    let s1_seg = seg(
+        &f.app.ctx.store,
+        AgentKind::Claude,
+        "sb-1",
+        "/nonexistent/sb-1.jsonl",
+        "/work/team",
+        "Blocked team session",
+        vec![item("1", ItemKind::User, "hello", true), item("2", ItemKind::Assistant, "ok", false)],
+    );
+    let s1 = f.app.ctx.store.create_session_in("Blocked team session", "/work/team", "frag", "frag-team", "rw").unwrap();
+    f.app.ctx.store.attach_segment(&s1_seg, &s1).unwrap();
+    f.app.ctx.store.set_session_sync_status(&s1, "secret_blocked").unwrap();
+
+    // 2. Second secret-blocked session -> p opens Recovery mode -> downgrade to private.
+    let s2_seg = seg(
+        &f.app.ctx.store,
+        AgentKind::Claude,
+        "sb-2",
+        "/nonexistent/sb-2.jsonl",
+        "/work/team",
+        "Downgrade team session",
+        vec![item("1", ItemKind::User, "hi", true), item("2", ItemKind::Assistant, "ok", false)],
+    );
+    let s2 = f.app.ctx.store.create_session_in("Downgrade team session", "/work/team", "frag", "frag-team", "rw").unwrap();
+    f.app.ctx.store.attach_segment(&s2_seg, &s2).unwrap();
+    f.app.ctx.store.set_session_sync_status(&s2, "secret_blocked").unwrap();
+
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "frag-team");
+    let pos1 = f.app.list_rows.iter().position(|r| matches!(r, ListRow::Local { session, .. } if session.id == s1)).unwrap();
+    f.app.sel = pos1;
+
+    let list_out = render(&mut f.app, 120, 24);
+    assert!(list_out.contains("[secret blocked]") && list_out.contains("p Recover"), "{list_out}");
+
+    f.app.on_key(ch('p'));
+    assert!(matches!(
+        &f.app.dialog,
+        Some(Dialog::ShareSession(ShareSessionForm { kind: ShareSessionMode::Recovery { .. }, .. }))
+    ));
+    let rec_out = render(&mut f.app, 100, 24);
+    assert!(rec_out.contains("Enable redact-on-push") && rec_out.contains("Downgrade session to private"), "{rec_out}");
+
+    // Option 0: Enable redact-on-push & retry sync.
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.dialog.is_none());
+    let row1 = f.app.ctx.store.session(&s1).unwrap();
+    assert!(row1.redact_on_push);
+    assert_eq!(row1.sync_status, "");
+
+    // Option 1 on s2: Downgrade to private.
+    let pos2 = f.app.list_rows.iter().position(|r| matches!(r, ListRow::Local { session, .. } if session.id == s2)).unwrap();
+    f.app.sel = pos2;
+    f.app.on_key(ch('p'));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.dialog.is_none());
+    let row2 = f.app.ctx.store.session(&s2).unwrap();
+    assert_eq!(row2.share_mode, "private");
+    assert_eq!(row2.remote_snap_id, None);
+    assert_eq!(row2.sync_status, "");
+    assert_eq!(f.app.msg.as_ref().map(|m| m.text.as_str()), Some("session downgraded to private"));
+
+    // 3. Share mode on a private session with a secret: Gate 1 blocks until 'x' enables redact.
+    f.app.on_key(ch('w')); // back to personal
+    let priv_seg = seg(
+        &f.app.ctx.store,
+        AgentKind::Claude,
+        "priv-sec",
+        "/nonexistent/priv-sec.jsonl",
+        "/work/alpha",
+        "Private secret session",
+        vec![
+            item("1", ItemKind::User, "use sk-ant-api03-testsecretkeyvalue1234567890abcdef", true),
+            item("2", ItemKind::Assistant, "ok", false),
+        ],
+    );
+    let priv_sid = f.app.ctx.store.ensure_session_for_segment(&priv_seg).unwrap();
+    f.app.reload();
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == priv_sid).unwrap();
+    f.app.on_key(ch('p'));
+    let share_out = render(&mut f.app, 100, 24);
+    assert!(share_out.contains("Gate 1 BLOCKED") && share_out.contains("Workspace") && share_out.contains("Mode"), "{share_out}");
+    assert!(!share_out.contains("sk-ant-api03"), "{share_out}");
+    f.app.on_key(ch('x'));
+    let redacted_out = render(&mut f.app, 100, 24);
+    assert!(redacted_out.contains("REDACTED"), "{redacted_out}");
+}
+
+#[test]
+fn enter_on_unpulled_rw_remote_session_opens_pull_picker() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+    seed_remote_session_cache(
+        &f.app.ctx.store,
+        "frag-team",
+        "snap-rw-open",
+        "Shared RW feature",
+        "rw",
+        "alice",
+        None,
+        None,
+        vec![crate::workspace::RemoteSessionTurn { role: "user".into(), text: "implement cache".into(), ts: None }],
+    );
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.list_rows.len(), 1);
+    f.app.on_key(code(KeyCode::Enter));
+    let Some(Dialog::PullRemote(p)) = &f.app.dialog else { panic!("expected PullRemote dialog") };
+    assert_eq!(p.snap.id, "snap-rw-open");
+    assert!(p.acquire_rw_lock);
+    assert!(!p.share_as_private);
+    assert_eq!(p.cwd, "/work/alpha");
+    let out = render(&mut f.app, 100, 24);
+    assert!(out.contains("Pull shared session") && out.contains("Agent") && out.contains("Folder"), "{out}");
+}
+
+#[test]
+fn enter_on_ro_remote_session_opens_readonly_preview() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+    seed_remote_session_cache(
+        &f.app.ctx.store,
+        "frag-team",
+        "snap-ro-open",
+        "Shared RO runbook",
+        "ro",
+        "alice",
+        None,
+        None,
+        vec![
+            crate::workspace::RemoteSessionTurn { role: "user".into(), text: "how to deploy".into(), ts: None },
+            crate::workspace::RemoteSessionTurn { role: "assistant".into(), text: "run systemctl restart".into(), ts: None },
+        ],
+    );
+    seed_remote_session_cache(
+        &f.app.ctx.store,
+        "frag-team",
+        "snap-rw-locked",
+        "Locked RW session",
+        "rw",
+        "bob",
+        Some("bob"),
+        Some(crate::model::now_ms() + 600_000),
+        vec![crate::workspace::RemoteSessionTurn { role: "user".into(), text: "locked turn".into(), ts: None }],
+    );
+    f.app.on_key(ch('w'));
+
+    // 1. RO remote session -> opens read-only Detail preview with cached turns and 'f' fork.
+    let ro_idx = f.app.list_rows.iter().position(|r| matches!(r, ListRow::Remote(s) if s.id == "snap-ro-open")).unwrap();
+    f.app.sel = ro_idx;
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(f.app.screen, Screen::Detail(_)));
+    let ro_detail = render(&mut f.app, 120, 24);
+    assert!(ro_detail.contains("how to deploy") && ro_detail.contains("run systemctl restart"), "{ro_detail}");
+    assert!(ro_detail.contains("read-only") && ro_detail.contains("Fork"), "{ro_detail}");
+
+    // 'f' opens PullRemote configured for a private local fork.
+    f.app.on_key(ch('f'));
+    let Some(Dialog::PullRemote(fork)) = &f.app.dialog else { panic!("expected PullRemote fork dialog") };
+    assert!(!fork.acquire_rw_lock);
+    assert!(fork.share_as_private);
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.on_key(code(KeyCode::Esc));
+
+    // 2. RW remote session locked by another actor -> opens read-only Detail preview with lock banner.
+    let lk_idx = f.app.list_rows.iter().position(|r| matches!(r, ListRow::Remote(s) if s.id == "snap-rw-locked")).unwrap();
+    f.app.sel = lk_idx;
+    f.app.on_key(code(KeyCode::Enter));
+    let lk_detail = render(&mut f.app, 120, 24);
+    assert!(lk_detail.contains("locked by @bob") && lk_detail.contains("read-only"), "{lk_detail}");
+}
+
+#[test]
+fn settings_workspaces_tab_displays_joined_workspace_and_assets() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+
+    // Seed remote note, cached session, workspace runtime state, instructions, and skill metadata.
+    crate::workspace::cache_remote_note(
+        &f.app.ctx.store,
+        "frag-team",
+        &crate::workspace::RemoteNoteRecord {
+            id: "ws-note-1".into(),
+            workspace_id: "frag-team".into(),
+            title: "Team invariant".into(),
+            description: "Rule description".into(),
+            body: "Always verify backups.".into(),
+            kind: "rule".into(),
+            topics: vec!["ops".into()],
+            tags: vec![],
+            projects: vec![],
+            status: "active".into(),
+            author: "alice".into(),
+            confirmations: 1,
+            version: 1,
+            supersedes: Vec::new(),
+            verified_at: None,
+            created_at: "2026-12-08T10:00:00Z".into(),
+            updated_at: "2026-12-08T10:00:00Z".into(),
+        },
+    )
+    .unwrap();
+    seed_remote_session_cache(&f.app.ctx.store, "frag-team", "snap-ws-1", "Team sprint", "rw", "alice", None, None, vec![]);
+
+    let ws_dir = f.app.ctx.paths.workspace_dir("frag-team");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(
+        crate::workspace::workspace_instructions_path(&f.app.ctx.paths, "frag-team"),
+        "Follow team Rust guidelines.\nNever bypass Gate 1.\n",
+    )
+    .unwrap();
+    let meta = crate::workspace::WorkspaceAssetsMeta {
+        instructions_version: 2,
+        has_instructions: true,
+        etag: "etag-1".into(),
+        synced_at: crate::model::now_ms(),
+        skills: vec![crate::workspace::WorkspaceSkillMeta {
+            name: "deploy-check".into(),
+            description: "Checks deployment".into(),
+            version: 1,
+            file_count: 1,
+        }],
+    };
+    std::fs::write(ws_dir.join("assets.json"), serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+
+    // Open Settings and switch to Workspaces tab.
+    f.app.on_key(ch(','));
+    loop {
+        if matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Workspaces) {
+            break;
+        }
+        f.app.on_key(code(KeyCode::Right));
+    }
+    let Some(Dialog::Settings(st)) = &f.app.dialog else { panic!("expected Settings") };
+    assert_eq!(st.entries.len(), 1);
+    assert!(matches!(
+        &st.entries[0].kind,
+        crate::settings::Kind::Workspace {
+            name,
+            notes_count: 1,
+            sessions_count: 1,
+            skills_count: 1,
+            has_instructions: true,
+            ..
+        } if name == "frag-team"
+    ));
+
+    let out = render(&mut f.app, 120, 30);
+    for want in [
+        "Workspaces",
+        "frag-team",
+        "https://hub.example.com",
+        "rw",
+        "live",
+        "deploy-check",
+        "Follow team Rust guidelines.",
+        "R Sync",
+    ] {
+        assert!(out.contains(want), "missing '{want}' in:\n{out}");
+    }
+}
+
+#[test]
+fn workspace_tui_renders_cleanly_at_all_sizes() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+    add_remote_ws(&mut f.app, "ops-team", "https://hub.example.com", "ro");
+
+    let s1_seg = seg(
+        &f.app.ctx.store,
+        AgentKind::Claude,
+        "sz-1",
+        "/nonexistent/sz-1.jsonl",
+        "/work/team",
+        "Secret blocked local",
+        vec![item("1", ItemKind::User, "hello", true), item("2", ItemKind::Assistant, "ok", false)],
+    );
+    let s1 = f.app.ctx.store.create_session_in("Secret blocked local", "/work/team", "frag", "frag-team", "rw").unwrap();
+    f.app.ctx.store.attach_segment(&s1_seg, &s1).unwrap();
+    f.app.ctx.store.set_session_sync_status(&s1, "secret_blocked").unwrap();
+    seed_remote_session_cache(
+        &f.app.ctx.store,
+        "frag-team",
+        "snap-sz-1",
+        "Remote locked thread",
+        "rw",
+        "alice",
+        Some("alice"),
+        Some(crate::model::now_ms() + 600_000),
+        vec![],
+    );
+
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "frag-team");
+    for (w, h) in [(160u16, 8u16), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("frag-team"), "{w}x{h} must keep active workspace pill:\n{out}");
+        assert!(out.contains("enter") && out.contains("Quit"), "{w}x{h}:\n{out}");
+        assert!(!out.contains('\x1b'), "{w}x{h}:\n{out}");
+    }
+    // New dialog, ShareSession dialog, PullRemote dialog, Divergence dialog also render cleanly at all 4 sizes.
+    f.app.on_key(ch('n'));
+    for (w, h) in [(160u16, 8u16), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("New session"), "{w}x{h}:\n{out}");
+    }
+    f.app.on_key(code(KeyCode::Esc));
+
+    f.app.sel = f.app.list_rows.iter().position(|r| matches!(r, ListRow::Local { .. })).unwrap();
+    f.app.on_key(ch('p'));
+    for (w, h) in [(160u16, 8u16), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("Secret detected"), "{w}x{h}:\n{out}");
+    }
+    f.app.on_key(code(KeyCode::Esc));
+
+    f.app.sel = f.app.list_rows.iter().position(|r| matches!(r, ListRow::Remote(_))).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    for (w, h) in [(160u16, 8u16), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("Pull shared session") || out.contains("Remote locked thread"), "{w}x{h}:\n{out}");
+    }
+}
+
+struct TestMockServer {
+    addr: std::net::SocketAddr,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TestMockServer {
+    fn spawn<F>(mut handler: F) -> Self
+    where
+        F: FnMut(&str, &str, &str) -> (u16, String) + Send + 'static,
+    {
+        use std::io::{BufRead, BufReader, Read, Write as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            for stream_res in listener.incoming() {
+                if done_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream_res else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let mut content_len = 0usize;
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = hdr.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let req_body = if content_len > 0 {
+                    let mut buf = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut buf);
+                    String::from_utf8_lossy(&buf).into_owned()
+                } else {
+                    String::new()
+                };
+                let (status, body) = handler(&method, &path, &req_body);
+                let resp = format!(
+                    "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Self { addr, done, handle: Some(handle) }
+    }
+}
+
+impl Drop for TestMockServer {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = std::net::TcpStream::connect(self.addr);
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn workspace_sync_and_divergence_and_share_submit_round_trip() {
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    let mut f = fx();
+    let remote_ver = Arc::new(Mutex::new(2i64));
+    let rv = Arc::clone(&remote_ver);
+
+    let srv = TestMockServer::spawn(move |method, path, _body| {
+        let ver = *rv.lock().unwrap();
+        if method == "GET" && path == "/admin/api/workspaces" {
+            (200, json!({"workspaces":[{"id":"frag-team","secret_policy":"strict","auto_publish":"live","extra_patterns":[]}]}).to_string())
+        } else if method == "GET" && path.starts_with("/v1/workspaces/frag-team/notes") {
+            (200, json!({
+                "notes": [{
+                    "id": "note-sync-1",
+                    "workspace_id": "frag-team",
+                    "title": "Synced note",
+                    "description": "From mock hub",
+                    "body": "Body text",
+                    "kind": "fact",
+                    "topics": ["ops"],
+                    "tags": [],
+                    "projects": [],
+                    "status": "active",
+                    "author": "alice",
+                    "confirmations": 1,
+                    "version": 1,
+                    "supersedes": [],
+                    "verified_at": null,
+                    "created_at": "2026-12-09T10:00:00Z",
+                    "updated_at": "2026-12-09T10:00:00Z"
+                }],
+                "cursor": "2026-12-09T10:00:00Z"
+            }).to_string())
+        } else if method == "GET" && path == "/v1/workspaces/frag-team/sessions" {
+            (200, json!({"sessions": [{
+                "id": "snap-div-1",
+                "workspace_id": "frag-team",
+                "title": "Diverged thread",
+                "summary": "Summary",
+                "topics": [],
+                "shared_by": "bob",
+                "access_mode": "rw",
+                "locked_by": null,
+                "lock_expires_at": null,
+                "version": ver,
+                "turn_count": 1,
+                "tools_included": false,
+                "created_at": "2026-12-09T10:00:00Z",
+                "updated_at": "2026-12-09T10:00:00Z"
+            }]}).to_string())
+        } else if method == "GET" && path == "/v1/workspaces/frag-team/sessions/snap-div-1" {
+            (200, json!({
+                "id": "snap-div-1",
+                "workspace_id": "frag-team",
+                "title": "Diverged thread",
+                "summary": "Summary",
+                "topics": [],
+                "shared_by": "bob",
+                "access_mode": "rw",
+                "locked_by": null,
+                "lock_expires_at": null,
+                "version": ver,
+                "turns": [{"role":"user","text":"remote turn"}],
+                "tools_included": false,
+                "created_at": "2026-12-09T10:00:00Z",
+                "updated_at": "2026-12-09T10:00:00Z"
+            }).to_string())
+        } else if method == "GET" && path == "/v1/workspaces/frag-team/assets" {
+            (200, json!({
+                "instructions": {"workspace_id":"frag-team","content":"Team synced rules","version":1,"updated_by":"admin","updated_at":"2026-12-09T10:00:00Z"},
+                "skills": [],
+                "etag": "\"etag-1\""
+            }).to_string())
+        } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions/snap-div-1/lock" {
+            (200, json!({"lock_token":"lk1","locked_by":"alice","lock_expires_at":"2099-12-09T12:00:00Z","version":ver}).to_string())
+        } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions" {
+            (200, json!({
+                "id": "snap-new-1",
+                "workspace_id": "frag-team",
+                "title": "Fix the pelican bug",
+                "summary": "Fix the pelican bug (2 turns)",
+                "topics": [],
+                "shared_by": "alice",
+                "access_mode": "rw",
+                "locked_by": "alice",
+                "lock_expires_at": "2099-12-09T12:00:00Z",
+                "version": 1,
+                "turns": [{"role":"user","text":"find the pelican bug"}],
+                "tools_included": false,
+                "created_at": "2026-12-09T10:00:00Z",
+                "updated_at": "2026-12-09T10:00:00Z"
+            }).to_string())
+        } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions/snap-new-1/lock" {
+            (200, json!({"lock_token":"lk2","locked_by":"alice","lock_expires_at":"2099-12-09T12:00:00Z","version":1}).to_string())
+        } else {
+            (404, "{}".into())
+        }
+    });
+
+    let ws_url = format!("http://{}", srv.addr);
+    add_remote_ws(&mut f.app, "frag-team", &ws_url, "rw");
+    crate::config::save_workspace_token(&f.app.ctx.paths, "frag-team", "frag_ws_testtoken1234567890").unwrap();
+
+    // 1. Settings -> Workspaces tab -> 'R' syncs workspace and updates counts + toast.
+    f.app.on_key(ch(','));
+    loop {
+        if matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Workspaces) {
+            break;
+        }
+        f.app.on_key(code(KeyCode::Right));
+    }
+    f.app.on_key(ch('R'));
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("synced frag-team: 1 note(s), 1 session(s)")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+    f.app.on_key(code(KeyCode::Esc));
+
+    // 2. Share a personal session via 'p' -> Share mode -> Enter moves it to frag-team and pushes snapshot.
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
+    f.app.on_key(ch('p'));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.dialog.is_none());
+    let shared_row = f.app.ctx.store.session(&f.claude_sid).unwrap();
+    assert_eq!(shared_row.workspace, "frag-team");
+    assert_eq!(shared_row.share_mode, "rw");
+    assert_eq!(shared_row.remote_snap_id.as_deref(), Some("snap-new-1"));
+
+    // 3. Switch to frag-team, create a local diverged rw session linked to snap-div-1 (remote v2 > local v1, unsynced local item).
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "frag-team");
+    let div_seg = seg(
+        &f.app.ctx.store,
+        AgentKind::Claude,
+        "div-seg-1",
+        "/nonexistent/div-seg-1.jsonl",
+        &f.dir.path().to_string_lossy(),
+        "Diverged thread",
+        vec![item("1", ItemKind::User, "local change", true), item("2", ItemKind::Assistant, "ok", false)],
+    );
+    let div_sid = f.app.ctx.store.create_session_in("Diverged thread", &f.dir.path().to_string_lossy(), "frag", "frag-team", "rw").unwrap();
+    f.app.ctx.store.attach_segment(&div_seg, &div_sid).unwrap();
+    f.app.ctx.store.set_session_workspace_sync(&div_sid, "rw", Some("snap-div-1"), 1, 0).unwrap();
+    f.app.reload();
+
+    f.app.sel = f.app.list_rows.iter().position(|r| matches!(r, ListRow::Local { session, .. } if session.id == div_sid)).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(&f.app.dialog, Some(Dialog::Divergence(_))));
+    let div_out = render(&mut f.app, 100, 24);
+    assert!(div_out.contains("Session diverged") && div_out.contains("Pull latest remote") && div_out.contains("Keep local as private fork"), "{div_out}");
+
+    // Choose option 1 ("Keep local as private fork") -> downgrades to private, clears snap_id, resumes locally.
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Enter));
+    let forked = f.app.ctx.store.session(&div_sid).unwrap();
+    assert_eq!(forked.share_mode, "private");
+    assert_eq!(forked.remote_snap_id, None);
+    assert!(matches!(&f.app.pending, Some(Pending::Resume { sid }) if *sid == div_sid));
+    f.app.pending = None;
+
+    // 4. PullRemote confirm on unpulled rw session -> pulls into local store and queues Pending::Resume.
+    let mut f2 = fx();
+    let ws_url2 = format!("http://{}", srv.addr);
+    add_remote_ws(&mut f2.app, "frag-team", &ws_url2, "rw");
+    crate::config::save_workspace_token(&f2.app.ctx.paths, "frag-team", "frag_ws_testtoken1234567890").unwrap();
+    f2.app.cwd = f2.dir.path().to_string_lossy().into_owned();
+    seed_remote_session_cache(
+        &f2.app.ctx.store,
+        "frag-team",
+        "snap-div-1",
+        "Diverged thread",
+        "rw",
+        "bob",
+        None,
+        None,
+        vec![crate::workspace::RemoteSessionTurn { role: "user".into(), text: "remote turn".into(), ts: None }],
+    );
+    f2.app.on_key(ch('w'));
+    f2.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(&f2.app.dialog, Some(Dialog::PullRemote(_))));
+    f2.app.on_key(code(KeyCode::Enter));
+    let pulled_sid = match &f2.app.pending {
+        Some(Pending::Resume { sid }) => sid.clone(),
+        other => panic!("expected Pending::Resume after pull, got {other:?}"),
+    };
+    let pulled_row = f2.app.ctx.store.session(&pulled_sid).unwrap();
+    assert_eq!(pulled_row.remote_snap_id.as_deref(), Some("snap-div-1"));
+    f2.app.pending = None;
+
+    // 5. Divergence option 0 ("Pull latest remote & archive local") replaces local with fresh remote session.
+    f2.app.ctx.store.insert_items(
+        &f2.app.ctx.store.session_segments(&pulled_sid).unwrap()[0].id,
+        &[item("local-extra", ItemKind::User, "unsynced local prompt", true)],
+    ).unwrap();
+    *remote_ver.lock().unwrap() = 3;
+    f2.app.reload();
+    f2.app.sel = f2.app.list_rows.iter().position(|r| matches!(r, ListRow::Local { session, .. } if session.id == pulled_sid)).unwrap();
+    f2.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(&f2.app.dialog, Some(Dialog::Divergence(_))));
+    f2.app.on_key(code(KeyCode::Enter)); // option 0
+    let replaced_sid = match &f2.app.pending {
+        Some(Pending::Resume { sid }) => sid.clone(),
+        other => panic!("expected Pending::Resume after pull latest, got {other:?}"),
+    };
+    assert_ne!(replaced_sid, pulled_sid);
+    assert_eq!(f2.app.ctx.store.session(&pulled_sid).unwrap().status, "archived");
+    assert_eq!(f2.app.ctx.store.session(&replaced_sid).unwrap().remote_version, 3);
+
+    // 6. Main list workspace sync via refresh_with_workspace_sync flashes summary.
+    f.app.refresh_with_workspace_sync();
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("synced frag-team:")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
 }

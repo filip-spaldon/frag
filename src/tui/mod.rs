@@ -107,7 +107,14 @@ fn event_loop(
         draw(term, app)?;
         if app.want_refresh {
             app.want_refresh = false;
-            refresh_with_status(term, app, "re-indexing…")?;
+            if app.workspace == "personal" {
+                refresh_with_status(term, app, "re-indexing…")?;
+            } else {
+                app.busy = Some("syncing workspace…".to_string());
+                draw(term, app)?;
+                app.refresh_with_workspace_sync();
+                app.busy = None;
+            }
             continue;
         }
         if let Some(p) = app.pending.take() {

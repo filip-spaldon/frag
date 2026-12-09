@@ -93,8 +93,8 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 
 | Path | Content | Git |
 |---|---|---|
-| `~/.config/frag/` | `config.toml`, `AGENTS.md`, `overlays/{claude,codex}.md`, `skills/<name>/SKILL.md`, `agents/claude/*.md`, `memory/` | yes, private remote |
-| `~/.local/share/frag/` | `frag.db`, `generated/`, `transfers/`, `trash/`, `memory/episodes/` | never |
+| `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md`, `overlays/{claude,codex,agy}.md`, `skills/<name>/SKILL.md`, `agents/claude/*.md`, `memory/` | yes, private remote |
+| `~/.local/share/frag/` | `frag.db`, `generated/`, `transfers/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `env/ws/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
 | `~/.local/state/frag/` | `frag.log` | never |
 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600.
@@ -487,8 +487,10 @@ Store upgrade v6 adds the derived memory index tables (`memory_pages`, `memory_t
 `memory_projects`, `memory_links`, `memory_access_log`, `memory_capture`, and `memory_fts` with
 `porter unicode61` tokenization and diacritic folding; §16.3). All `memory_*` tables are additive
 and rebuildable from the Markdown memory files via `frag memory reindex`.
-Store upgrade v7 adds workspace provenance columns (`workspace`, `author`, `confirmations`,
-`remote_version`, `verified_at`) to `memory_pages`, `memory_topics`, and `shared_sessions_cache`
+Store upgrade v7 adds the 7 consolidated workspace/sync columns on `sessions` (`workspace`,
+`share_mode`, `remote_snap_id`, `remote_version`, `last_synced_item_id`, `sync_status`,
+`redact_on_push`), workspace provenance columns (`workspace`, `author`, `confirmations`,
+`remote_version`, `verified_at`) on `memory_pages`, `memory_topics`, and `shared_sessions_cache`
 for local caching of remote team workspaces (§16.4).
 `summaries.upto_item` holds a fingerprint (FNV-1a) of the summarized dialog,
 so turns that later fall into that part never reuse a summary; `segments.covers` (JSON
@@ -640,16 +642,39 @@ shows a hidden session for good.
 | `↑↓` / `jk` | move |
 | `enter` | continue; asks which agent when the session lives in both |
 | `t` | continue in another agent (transfer preview) |
+| `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
+| `p` | share private session / recover secret-blocked session sync |
 | `n` | new session |
 | `e` | rename session |
-| `/` | live full-text search |
+| `/` | live full-text search (isolated to active workspace; includes unpulled `[remote]` hits) |
 | `f` | filter: all / Claude / Codex / this folder |
 | `s` / `S` | sort by the next column / reverse |
-| `v` | detail |
+| `v` | detail (or read-only remote preview with `f` fork) |
 | `a` / `r` | archive / reopen |
 | `d` | delete (confirmation) |
 | `m` | move a segment into another session |
+| `R` | re-index native transcripts (and sync active remote workspace) |
 | `?` / `q` | help / quit |
+
+**Workspaces (`w`, `p`, `R`).** Workspace selection (`App::workspace`) is strictly process-local
+and never written to `config.toml`, so concurrent terminals stay isolated. When remote workspaces
+are configured, the top bar shows `[Personal]` `[<ws>]` pills after `◆ frag` (narrow terminals
+collapse unselected workspace pills first, keeping the active pill visible). Switching to a remote
+workspace `W` merges local sessions where `sessions.workspace = W` (with live lock state) and
+unpulled `shared_sessions_cache` snapshots under `SESSION` (with `[secret blocked]` / `[conflict]`
+badges), `MODE` (`rw` / `ro` / `priv` / `rw·srv` / `ro·srv`), `LOCK` (`@actor` / `—`), `AGENT`, and
+`LAST ACTIVE`. `NewForm` (`n`) inside `W` defaults to `Shared (rw)` on `rw`/`admin` workspaces
+(cycling `Shared (rw)` -> `Shared (ro)` -> `Private`) and locks on `Private` (`ro token: private
+only`) on `ro` workspaces. Pressing `Enter` on a linked `rw` session runs
+`pull_or_fast_forward_session` (fast-forward if clean, read-only detail with `locked by @<actor>
+— read-only` if contended, or `Dialog::Divergence` offering `Pull latest remote & archive local` vs
+`Keep local as private fork`); `Enter` on an unpulled `rw` remote session opens `Dialog::PullRemote`
+(or a read-only preview with `f` private fork when `ro`, locked, or on an `ro` token). Pressing `p`
+on a `secret_blocked` session opens Decision 2A recovery (`Enable redact-on-push & retry sync` or
+`Downgrade session to private`), and `p` on a `private` session opens `Dialog::ShareSession` with
+live Gate 1 pre-flight scanning. `/` search obeys Decision 1A workspace isolation (`Personal` sees
+only `Personal`; `W` searches `W` local sessions plus unpulled `shared_sessions_cache` hits marked
+`[remote]`). `R` inside `W` re-indexes local transcripts and runs workspace sync (`syncing workspace…`).
 
 **Continue** (`enter`). A session with one segment resumes it. Otherwise frag looks at what
 each segment holds: its own items, plus what a transfer gave it (`segments.covers`); a segment
@@ -753,11 +778,13 @@ it runs, and returns to the TUI when the agent exits.
 
 ```
 frag                                   # TUI
-frag new [--agent claude|codex] [--model M] [--effort E] [--cwd DIR] [--title T] [--print P]
+frag new [--agent claude|codex|agy] [--model M] [--effort E] [--cwd DIR] [--title T]
+         [--workspace WS] [--share rw|ro|private] [--print P]
 frag resume <session> [--agent A] [--model M] [--effort E] [--mode native|seeded]
             [--budget TOKENS] [--dry-run] [--print P]
                                        # --print: non-interactive run (claude -p / codex exec)
-frag ls [--agent A] [--cwd DIR] [--all] [--json]   # --all: also archived and hidden sessions
+frag ls [--agent A] [--cwd DIR] [--workspace WS|all] [--all] [--json]
+                                       # --all: also archived and hidden sessions
 frag search <query> [--session S] [--all] [--json] # dialog only; --all: also hidden sessions
 frag show <session> [--turns 1-20] [--tools]
 frag archive <session> | frag reopen <session>
@@ -768,7 +795,8 @@ frag index [--full]                    # rescan native transcripts
 frag usage [agent] [--cached] [--json] # live subscription quotas + local frag.db stats
 frag memory {search|ls|show|publish|topics|topic|capture|consolidate|sweep|reindex|stats}
                                        # shared memory search, team publish, capture, decay & index
-frag workspace {ls|join|sync|rm}       # manage remote team workspaces
+frag workspace {ls|join|sync|rm|assets|instructions|skill}
+                                       # manage remote team workspaces, instructions & skills
 frag session {share|ls|pull|lock|unlock|push}
                                        # share & collaborate on sessions across a team workspace
 frag server init [--dir D] [--external-pg]
@@ -795,12 +823,14 @@ frag doctor [--protected]              # versions, unknown records, arg sizes, p
 
 ### 16.1 Settings (`,` in the TUI)
 
-Tabs: Instructions (`AGENTS.md`, `overlays/claude.md`, `overlays/codex.md`), Skills, Subagents,
-Plugins (what each plugin brings; parts the other agent cannot use are marked unsupported),
-Memory (indexed curated notes and episodes, `MEMORY.md` first), MCP and Config (`config.toml`,
+Tabs: Instructions (`AGENTS.md`, `overlays/claude.md`, `overlays/codex.md`, `overlays/agy.md`),
+Skills, Subagents, Plugins (what each plugin brings; parts the other agent cannot use are marked
+unsupported), Memory (indexed curated notes and episodes, `MEMORY.md` first), Workspaces (configured
+remote team workspaces with URL, role, `auto_publish`, sync timestamp, cached note/session/skill
+counts, synced skill names, instructions preview, and `R` sync), MCP and Config (`config.toml`,
 `mcp.toml`). `enter` opens the file in `$VISUAL` / `$EDITOR` (default `vi`); afterwards frag
-reloads the config and renders again. `1` / `2` give or take a skill, subagent or shared MCP
-server from Claude / Codex (`[skills.<n>]`, `[subagents.<n>]` in `config.toml`, `[servers.<n>]`
+reloads the config and renders again. `1` / `2` / `3` give or take a skill, subagent or shared MCP
+server from Claude / Codex / Agy (`[skills.<n>]`, `[subagents.<n>]` in `config.toml`, `[servers.<n>]`
 in `mcp.toml`; `agents` missing = every agent, an empty list = none). Scope edits keep the
 files' comments.
 
@@ -907,11 +937,20 @@ the non-invasive model:
 
 - **Workspace model & RBAC**: `personal` remains the local Markdown + SQLite layer. Remote team
   workspaces (`[[workspaces.remote]]` in `config.toml`) connect to a self-hosted `frag-server`
-  (`crates/frag-server`, Axum + PostgreSQL with `pgvector` HNSW + `tsvector` FTS hybrid search)
-  under `ro`, `rw`, or `admin` bearer-token roles. Bearer tokens live in `workspaces.local.toml`
-  (mode `0600`), sync cursors and workspace regexes in `workspaces-state.json` (`0600`), and
-  shared session leases in `session-locks.json` (`0600`).
-- **Dual-gate privacy firewall (`crates/frag-privacy`)**:
+  (`crates/frag-server`, Axum + PostgreSQL 19 (`pgvector/pgvector:pg19`) with `pgvector` HNSW +
+  `tsvector` FTS hybrid search) under `ro`, `rw`, or `admin` bearer-token roles. Bearer tokens live
+  in `workspaces.local.toml` (mode `0600`), sync cursors and workspace regexes in
+  `workspaces-state.json` (`0600`), and shared session leases in `session-locks.json` (`0600`).
+- **Hybrid per-launch isolation & workspace assets**: Workspace instructions and skills live in
+  `workspaces/<ws>/{instructions.md,skills/,assets.json}` (synced via `/v1/workspaces/{ws}/assets`,
+  `/instructions`, `/skills/{name}` and editable from the `Assets` tab in the Admin Web UI). At
+  launch inside a remote workspace `W`, frag passes `FRAG_WORKSPACE=W` and `--workspace W` on the
+  MCP server command while isolating assets per launch without leaking across concurrent terminals:
+  Claude keeps canonical `CLAUDE_CONFIG_DIR` (for macOS Keychain compatibility) and loads workspace
+  instructions + `--plugin-dir generated/ws/<ws>/claude-plugin`; Codex and Agy use per-workspace
+  `CODEX_HOME` / `HOME` overlays under `env/ws/<ws>/{codex,agy}/` with merged `AGENTS.md` and
+  `skills/`.
+- **Dual-gate privacy firewall & `0600` quarantine (`crates/frag-privacy`)**:
   - *Gate 1 (client pre-flight)*: `scan_note_gate1` / `scan_session_gate1` runs before any HTTP
     request. In `Strict` mode (default), any detected provider key, credentialed URL, PEM block,
     high-entropy token, or custom workspace pattern aborts locally with rule + line only (never
@@ -919,21 +958,36 @@ the non-invasive model:
     and `origin_session`.
   - *Gate 2 (server)*: `frag-server` independently re-scans every write and rejects unredacted
     secrets with `422 secret_detected` plus an audit/quarantine log entry.
+  - *Quarantine (`0600`)*: blocked auto-captured notes or MCP `memory_write` payloads never touch
+    `~/.config/frag/memory/`; they are written symlink-safely to `~/.local/share/frag/quarantine/`
+    (`0700` dir, `0600` files).
+- **Decision 1A history isolation & Decision 2A recovery**: History searches (`/` in TUI,
+  `frag ls --workspace`, MCP `history_search` / `history_find`) are strictly isolated to the active
+  workspace. When live in-flight session sync hits a Gate 1/Gate 2 secret under `strict` policy,
+  the session records `sync_status = "secret_blocked"` (pausing automatic retries until resolved)
+  and the user recovers via TUI `p` (`Enable redact-on-push & retry sync` or `Downgrade session to
+  private`).
 - **Auto-capture & sync**: `frag workspace join <url> --workspace <id> --token <tok>` verifies the
   token, stores policy metadata, and runs initial sync (`frag workspace sync` refreshes
-  incremental notes into `memory_pages` and session headers into `shared_sessions_cache`). When
-  `auto_publish` is `live` or `review` on a writable project-matched workspace, background
-  extraction runs Gate 1 `Strict` before publishing, silently quarantining notes with secrets.
-- **RO/RW shared sessions**: `frag session share <sid> --workspace <ws> [--mode ro|rw]` uploads
-  a sanitized transcript snapshot (`ro` read-only reference or `rw` collaborative handoff).
-  `frag session pull` imports a snapshot into a local resumable frag session (`origin =
-  external`). Collaborative `rw` sessions enforce exclusive server-side TTL lock leases
-  (`frag session lock|unlock|push`; `423 Locked` on contention, `409 Conflict` on stale version).
+  incremental notes into `memory_pages`, session headers into `shared_sessions_cache`, and
+  workspace assets). When `auto_publish` is `live` or `review` on a writable project-matched
+  workspace, background extraction runs Gate 1 `Strict` before publishing, silently quarantining
+  notes with secrets.
+- **RO/RW shared sessions & live in-flight sync**: `frag session share <sid> --workspace <ws>
+  [--mode ro|rw]` (or `frag new --workspace <ws> [--share rw|ro|private]`, defaulting to `rw` on
+  `rw`/`admin` workspaces) uploads a sanitized transcript snapshot (`ro` read-only reference or `rw`
+  collaborative handoff). `frag session pull` imports a snapshot into a local resumable frag session.
+  During interactive runs in a remote workspace, `LiveSyncWorker` debounces incremental turn pushes
+  (20 s debounce / 60 s max lag), debounces auto-capture (30 s), and renews `rw` lock leases every
+  5 min while active (stopping heartbeats after 30 min of idle), flushing and unlocking on exit.
+  Collaborative `rw` sessions enforce exclusive server-side TTL lock leases (`frag session
+  lock|unlock|push`; `423 Locked` on contention, `409 Conflict` on stale version).
 - **Embedded Admin Web UI & deployment**: `frag-server` serves an embedded zero-CDN HTML/CSS/JS
   Admin Web UI at `/admin` (accessible dark/light theme) for first-run bootstrap, member & token
-  management, workspace `secret_policy` / `auto_publish` / `extra_patterns` configuration, note
-  verification/quarantine review, and audit logs. `frag server init` generates a ready-to-run
-  `docker-compose.yml` (with `pgvector/pgvector:pg17` or `--external-pg`) and `0600` `.env`.
+  management, workspace `secret_policy` / `auto_publish` / `extra_patterns` configuration,
+  workspace `Assets` (instructions & skills), note verification/quarantine review, and audit logs.
+  `crates/frag-server/docker-compose.yml` targets `pgvector/pgvector:pg19` and `frag server init`
+  generates deployment `docker-compose.yml` + `0600` `.env`.
 
 ## 17. Initial content (seed)
 

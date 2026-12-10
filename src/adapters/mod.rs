@@ -241,7 +241,8 @@ pub fn toml_string(s: &str) -> String {
 pub fn adapter(kind: AgentKind, paths: &Paths) -> Box<dyn Adapter> {
     match kind {
         AgentKind::Claude => Box::new(claude::ClaudeAdapter::new(paths.claude_root())),
-        AgentKind::Codex => Box::new(codex::CodexAdapter::new(paths.codex_root())),
+        AgentKind::Codex => Box::new(codex::CodexAdapter::new(paths.codex_root())
+            .with_workspace_envs(paths.data_dir.join("env-ws"))),
         AgentKind::Agy => Box::new(agy::AgyAdapter::new(paths.agy_root())),
     }
 }

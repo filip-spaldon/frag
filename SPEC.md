@@ -131,6 +131,14 @@ trait Agent {
 Parsers must ignore unknown record types and count them (`frag doctor` reports them), and must
 tolerate a partial last line (an agent may be writing it).
 
+**Side questions** (Claude `/btw`, Codex `/side`, Agy `/btw`) belong to the frag session of the
+conversation they were asked in. They never become a session of their own and never enter the
+transferred dialog (every agent keeps them out of the main conversation's context too). A parser
+that reads a side thread sets `SegmentMeta.side_of` (the parent's native id) and fills
+`ParseOutput.side` (question, answer, time); ingest stores them in `side_questions` (§13) under
+the parent segment and creates no segment. Rows stay when the native file is gone; reading the
+thread again updates the answer.
+
 ### 8.1 Claude Code
 
 - **Transcripts**: `~/.claude/projects/<slug>/<uuid>.jsonl`. The slug is the cwd with every
@@ -146,6 +154,12 @@ tolerate a partial last line (an agent may be writing it).
   `session-owner`, `cost-state`, `last-prompt`, `mode`, `queue-operation`, `attachment`,
   `derived-from`, `tools-used`, ...).
 - **Sidechains** (`isSidechain: true`, subagents) are stored as tool detail, not dialog.
+- **`/btw`** (2.1.340): the answer is never written to disk (an in-memory panel) and the session
+  JSONL has no record of it. Only the question is kept, in the home's prompt history
+  `history.jsonl` (`{"display":"/btw <question>","timestamp":<ms>,"sessionId":<native id>}`).
+  Ingest reads frag's Claude home `history.jsonl` incrementally (its `ingest_state` offset, also
+  after each Claude launch poll) and stores each `/btw` question with answer NULL, id
+  `claude:<session id>@<ms>`; frag shows "answer not saved by Claude Code".
 - **Thinking blocks** are signed and cannot be replayed to another agent. Store plain thinking
   text when present; never transfer it.
 - **Launch**: `claude --session-id <uuid> --model <m> --effort <e>` plus the injection flags (§9).
@@ -207,6 +221,18 @@ tolerate a partial last line (an agent may be writing it).
   resumed transfer shows an empty screen). `codex resume <uuid>` finds
   the file by its id without any `state_5.sqlite` row and registers the thread itself, so frag
   still never writes Codex databases. Resuming appends to the same file.
+- **`/side`** (0.175.0): a separate rollout, created when the side pane opens. Its
+  `session_meta` has `thread_source: "tui_side_chat"`, `forked_from_id: <parent id>` and
+  `forked_from_ordinal_exclusive`; no parent history is copied. Content: developer
+  `<side_conversation>` (and `<turn_aborted>` when the parent turn was running), a user message
+  starting `Side conversation boundary.`, then ordinary user/assistant messages (several
+  questions possible). Each user message after the boundary is a question (id
+  `codex:<side id>#<n>`), the agent replies after it its answer. Closing the pane moves the file
+  to `archived_sessions/`. Discovery checks that folder in the canonical and workspace homes,
+  caches the header classification and returns only side chats. A rollout without the boundary
+  contributes no side turns. The parent rollout gets no record.
+  `identify_new` never picks a side chat. A side chat without `forked_from_id` is skipped like a
+  subagent.
 - **Missing rollout (S8, verified)**: resuming a thread whose rollout file is gone fails cleanly
   with "no rollout found for thread id ..."; the index row stays in `state_5.sqlite`.
 
@@ -253,6 +279,18 @@ tolerate a partial last line (an agent may be writing it).
   answers from them.
 - **Seeded**: pages live in a per-launch directory (`FRAG_AGY_SEED`); `covers` is recorded only
   once every page was served.
+- **`/btw`** (1.5.27): a separate conversation database `<side id>.db` with the same schema.
+  `trajectory_meta.trajectory_type` is 22 (normal: 4); `parent_references` holds one protobuf row
+  whose field 6 is the parent conversation id (field 2 the last copied parent step). The steps
+  start with a byte copy of the parent's steps, then a boundary step (`step_type` 101 with
+  `"side_question_boundary"` in field 114.3), then the question (14) and answer (15); follow-ups
+  are further pairs. Only the steps after the boundary are read (id `agy:<side id>#<n>`).
+  Agy deletes the database as soon as the overlay is dismissed or the agent exits, so while an
+  Agy launch runs (TUI-hosted and CLI), a watcher thread with its own store connection polls the
+  conversations folder every 2 s for databases changed since the launch, reads the side ones
+  read-only and stores their questions; it makes one last pass when the agent exits, before the
+  exit ingest. Outside a frag launch, a side question is caught only by an index run while its
+  overlay is open. A side database without a parent reference is skipped.
 - **Login**: `frag login` → Agy runs `agy` in frag's home; Agy has no login-status command, so
   the state shows as unknown.
 
@@ -338,7 +376,8 @@ TUI `t` on a session, or `frag resume <session> --agent <other>`.
 1. Build the dialog of the whole frag session (all segments in order, skipping transferred
    prefixes) and apply the noise filter (§10.5). The transferred history is the dialog only:
    user messages and agent replies. Tool calls stay out (they are counted for the digest, and
-   the target agent reads them through `history_show`).
+   the target agent reads them through `history_show`). Side questions (`side_questions`, §8)
+   are not part of it.
 2. Always include the header (§10.4), **all user messages**, and the last `recent_turns`
    (default 10) turns in full: user text and agent text.
 3. Fill backwards: add the agent text of older turns, newest first, while the total stays
@@ -417,7 +456,13 @@ delivery mode.
 All outputs are hard-capped (`max_tokens` default 4000, maximum 20000) and carry
 `truncated: true` plus a hint for a narrower request when cut; the cap covers the whole reply,
 notices included. The transfer pages are exempt: they are cut to their size when written.
-`session` defaults to `FRAG_SESSION_ID`. `history_transfer` takes no `session`: it serves only
+`session` defaults to `FRAG_SESSION_ID`. Side questions (§8) sit after the last turn that began
+at or before they were asked (turn 0 before the first turn; the last turn when the time is
+unknown): `history_show` prints them as `tN btw user: …` / `tN btw agent: …` (Claude:
+`[answer not saved by Claude Code]`) inside the same cap, and `history_search` also matches
+their question and answer (`<session> tN btw: <snippet>`, same session, workspace and hidden
+scoping; when both kinds fill `limit`, side questions take at most half of it).
+`history_transfer` takes no `session`: it serves only
 the pages of the session the server was launched for. Search snippets are at most 200 chars and
 never come from stored reasoning; unlike local search, they include tool calls and outputs. Turn ranges, turns and offsets
 are checked before any arithmetic, so extreme values are errors. `history_sessions` and `history_search` skip hidden sessions (§13, Hidden
@@ -429,8 +474,8 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
 | Tool | Arguments | Returns |
 |---|---|---|
 | `history_sessions` | `cwd?`, `query?`, `limit=10` | id, title, agent chain, updated, size |
-| `history_search` | `query`, `session?`, `limit=10` | session, turn, kind, snippet ≤ 200 chars |
-| `history_show` | `turns` (`"58"` or `"120-140"`), `session?`, `include_tools=true`, `max_tokens` | turn items, tool outputs truncated to fit |
+| `history_search` | `query`, `session?`, `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw` |
+| `history_show` | `turns` (`"58"` or `"120-140"`), `session?`, `include_tools=true`, `max_tokens` | turn items, side questions, tool outputs truncated to fit |
 | `history_tool_output` | `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
 | `history_transfer` | `page=0` | seeded-mode transfer pages, `done` flag |
 | `memory_query` | `query`, `scope="auto"`, `workspace="auto"`, `topic?`, `kind?`, `limit=8`, `include_stale=false`, `include_archive=false`, `max_tokens` | compact ranked hits (`id`, `path`, `workspace`, `kind`, `scope`, `score`, `snippet`) |
@@ -469,6 +514,9 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
   sessions started directly, syncs the memory index on changes, and runs zero-LLM episode
   capture (plus background LLM extraction if configured) after 5 minutes of session idle. Not
   required.
+- **Side questions**: a side thread (§8) is read whole each time it changes (its `ingest_state`
+  offset stays 0) and only upserts `side_questions`; Claude's `history.jsonl` is read from its
+  offset on every index run.
 - **Idempotent**: `UNIQUE(segment_id, source_ref)`, where `source_ref` is the Claude `uuid`, or
   the Codex line number plus payload id.
 - No hooks (N1).
@@ -502,6 +550,9 @@ Store upgrade v7 adds the 7 consolidated workspace/sync columns on `sessions` (`
 `redact_on_push`), workspace provenance columns (`workspace`, `author`, `confirmations`,
 `remote_version`, `verified_at`) on `memory_pages`, `memory_topics`, and `shared_sessions_cache`
 for local caching of remote team workspaces (§16.4).
+Store upgrade v8 adds `side_questions` (side questions asked with `/btw` or `/side`, §8), its
+index and the `side_fts` full-text table; purely additive. Purging a session deletes its side
+questions.
 `summaries.upto_item` holds a fingerprint (FNV-1a) of the summarized dialog,
 so turns that later fall into that part never reuse a summary; `segments.covers` (JSON
 `{segment id: last ord}`) is what a frag transfer gave the segment.
@@ -588,6 +639,20 @@ CREATE TABLE ingest_state (
 
 CREATE VIRTUAL TABLE items_fts USING fts5(
   text, marker, tool_output, content='items', content_rowid='id'
+);
+
+CREATE TABLE side_questions (                          -- v8
+  id          TEXT PRIMARY KEY,   -- '<agent>:<side id>#<n>'; Claude 'claude:<session id>@<ms>'
+  segment_id  TEXT NOT NULL,      -- parent segment; no FK (a side can be read before its parent)
+  agent       TEXT NOT NULL,
+  asked_at    INTEGER,            -- ms
+  question    TEXT NOT NULL,
+  answer      TEXT,               -- NULL: unanswered, or the agent keeps none (Claude)
+  source      TEXT NOT NULL       -- the native file it was read from
+);
+CREATE INDEX side_questions_segment ON side_questions(segment_id, asked_at);
+CREATE VIRTUAL TABLE side_fts USING fts5(
+  question, answer, content='side_questions', content_rowid='rowid'
 );
 ```
 
@@ -761,8 +826,11 @@ Codex, `▸ tool`) and the snippet with the match highlighted. `enter` continues
 **Detail**: Overview (agents, folder, status, last active, prompts, start, dialog size, tool I/O),
 Segments (agent, model, effort, prompts, started as a native session or a transfer from another
 segment) and the Conversation: a head per speaker with the prompt number and the time, tool calls
-as `▸ Name args`, and a rule where the session continues in another segment. `o` toggles tool
-outputs, `e` renames the session. On short terminals the conversation keeps the space.
+as `▸ Name args`, and a rule where the session continues in another segment. Side questions
+(`/btw`, `/side`, §8) sit after the turn they were asked in: a head with a `btw` label (accent,
+bold italic), the agent and the time, the question in bold, then the answer, or "answer not saved
+by Claude Code" / "no answer recorded" in the rule color. `o` toggles tool outputs, `e` renames
+the session. On short terminals the conversation keeps the space.
 
 **Small screens.** The key line drops the least important keys first (`enter` and `q` always
 stay); `? Keys` sits at the top right on every width, so the key line does not repeat it. The top

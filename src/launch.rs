@@ -112,6 +112,10 @@ fn ingest_and_attach(
 ) -> Result<String> {
     let noise_res = noise::compile(&ctx.cfg.noise.extra_patterns);
     let ingested = ingest::ingest_file_with(&ctx.store, ad, &native.1, &noise_res)?;
+    if spec.agent == AgentKind::Claude {
+        // `/btw` questions are only in Claude Code's prompt history; not fatal.
+        let _ = ingest::sync_claude_btw(&ctx.store, &ctx.paths.claude_root());
+    }
     let seg_id = store::segment_id(spec.agent, &native.0);
     let seg = ctx.store.segment(&seg_id)?.context("segment missing after ingest")?;
     if spec.agent == AgentKind::Agy && seg.cwd.is_empty() && !spec.cwd.as_os_str().is_empty() {
@@ -438,6 +442,10 @@ pub(crate) fn launch_locked(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks>)
         params![spec.session_id, spec.agent.as_str(), spec.cwd.to_string_lossy(), started, spec.resume_native.clone().or(new_id.clone())],
     )?;
     let launch_row = ctx.store.conn.last_insert_rowid();
+    // Agy deletes a `/btw` side question as soon as its overlay closes: read them while it runs.
+    let mut agy_sides = (spec.agent == AgentKind::Agy && !spec.print)
+        .then(|| ctx.store.path().and_then(|db| AgySideWatcher::spawn(db.to_path_buf(), ctx.paths.clone(), started - 1000)))
+        .flatten();
 
     let in_pty = pty.is_some();
     let workspace_exit = (!spec.print && active_ws.is_some()).then(|| WorkspaceExit {
@@ -520,6 +528,9 @@ pub(crate) fn launch_locked(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks>)
         };
         drop(tmux);
         out.success = status.success();
+    }
+    if let Some(w) = agy_sides.as_mut() {
+        w.finish();
     }
 
     // The agent may flush its transcript just after exit.
@@ -797,6 +808,58 @@ impl LiveSyncState {
 
     fn record_lock_renew_failed(&mut self, now: Instant) {
         self.last_lock_renew_failed_at = Some(now);
+    }
+}
+
+/// How often the Agy `/btw` watcher looks for side questions.
+const AGY_SIDE_POLL: Duration = Duration::from_secs(2);
+
+/// Reads the `/btw` side questions of a running Agy launch (`ingest::capture_agy_sides`) on its
+/// own thread and store connection, every `AGY_SIDE_POLL`, and once more when the agent exits.
+struct AgySideWatcher {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AgySideWatcher {
+    fn spawn(db_path: PathBuf, paths: Paths, since_ms: i64) -> Option<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("frag-agy-btw".into())
+            .spawn(move || {
+                let Ok(store) = store::Store::open(&db_path) else { return };
+                let ad = adapters::adapter(AgentKind::Agy, &paths);
+                let mut plain = std::collections::HashSet::new();
+                loop {
+                    // Read after the flag: the pass after the exit is the last one.
+                    let last = done.load(Ordering::Acquire);
+                    ingest::capture_agy_sides(&store, ad.as_ref(), since_ms, &mut plain);
+                    if last {
+                        break;
+                    }
+                    let t = Instant::now();
+                    while t.elapsed() < AGY_SIDE_POLL && !done.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { stop, handle: Some(handle) })
+    }
+
+    /// The agent exited: the last pass, then the thread ends.
+    fn finish(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for AgySideWatcher {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 

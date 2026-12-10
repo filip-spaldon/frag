@@ -164,12 +164,58 @@ pub struct SegmentMeta {
     pub source: Option<String>,
     /// Subagent / sidechain transcript: not a top-level session, skipped by ingest.
     pub is_subagent: bool,
+    /// A side question thread (Codex `/side`, Agy `/btw`): the native id of the conversation it
+    /// was asked in. Ingest stores its `ParseOutput::side` under that parent and creates no
+    /// session for it.
+    pub side_of: Option<String>,
+}
+
+/// A side question asked inside a session (`/btw`, `/side`), outside its main dialog. The agent
+/// keeps it out of the conversation's context, so frag never transfers it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SideQa {
+    /// Stable within the agent: `<side native id>#<n>` (Claude: `<session id>@<asked at>`).
+    pub key: String,
+    /// Unix time in milliseconds.
+    pub asked_at: Option<i64>,
+    pub question: String,
+    /// `None` while unanswered, or when the agent keeps no answer (Claude `/btw`).
+    pub answer: Option<String>,
+}
+
+/// Question/answer pairs of a side thread: each real user message opens one, and the agent
+/// replies that follow it (until the next question) are its answer. `side_id` keys them.
+pub fn side_pairs(side_id: &str, items: &[ParsedItem]) -> Vec<SideQa> {
+    let mut out: Vec<SideQa> = Vec::new();
+    for it in items {
+        let text = it.text.as_deref().unwrap_or("").trim();
+        match it.kind {
+            ItemKind::User if !text.is_empty() => out.push(SideQa {
+                key: format!("{side_id}#{}", out.len() + 1),
+                asked_at: it.ts,
+                question: text.to_string(),
+                answer: None,
+            }),
+            ItemKind::Assistant if !text.is_empty() => {
+                if let Some(qa) = out.last_mut() {
+                    qa.answer = Some(match qa.answer.take() {
+                        Some(a) => format!("{a}\n\n{text}"),
+                        None => text.to_string(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Result of parsing a transcript from a byte offset.
 #[derive(Clone, Debug, Default)]
 pub struct ParseOutput {
     pub meta: SegmentMeta,
+    /// The native store is still writing metadata needed to classify this snapshot.
+    pub retry: bool,
     pub items: Vec<ParsedItem>,
     pub outputs: Vec<ToolOutput>,
     /// Byte offset just after the last complete line that was consumed.
@@ -178,6 +224,8 @@ pub struct ParseOutput {
     pub lost_imported_history: bool,
     /// Number of ignored records with an unknown type (reported by `frag doctor`).
     pub unknown_records: u64,
+    /// Side questions of a side thread (`meta.side_of`), in the order they were asked.
+    pub side: Vec<SideQa>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

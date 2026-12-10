@@ -4,7 +4,7 @@ use super::{Adapter, LaunchRequest, ModelInfo, NativeWrite, read_lines_from};
 use crate::config::AgentCfg;
 use crate::curation;
 use crate::markers;
-use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, Role, ToolCall, ToolOutput, TransferDoc, parse_ts};
+use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, Role, SideQa, ToolCall, ToolOutput, TransferDoc, parse_ts};
 use crate::noise::{self, Class};
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -14,6 +14,31 @@ use std::process::Command;
 /// Claude's project directory name: every character outside `[A-Za-z0-9]` becomes `-`.
 pub fn slug(cwd: &Path) -> String {
     cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+/// `/btw` side questions from Claude Code's prompt history (`history.jsonl` in its home), read
+/// from byte offset `from`: (native session id, question) and the offset after the last complete
+/// line. Claude Code never writes the answer to disk.
+pub fn btw_questions(history: &Path, from: u64) -> Result<(Vec<(String, SideQa)>, u64)> {
+    let (lines, new_offset) = read_lines_from(history, from)?;
+    let mut out = Vec::new();
+    for (off, line) in &lines {
+        if !line.contains("/btw") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Some(rest) = v.get("display").and_then(Value::as_str).and_then(|d| d.trim_start().strip_prefix("/btw")) else { continue };
+        // The question follows a space; `/btwx` would be another command.
+        let question = rest.trim();
+        if !rest.starts_with(char::is_whitespace) || question.is_empty() {
+            continue;
+        }
+        let Some(sid) = v.get("sessionId").and_then(Value::as_str).filter(|s| super::valid_native_id(s)) else { continue };
+        let ts = v.get("timestamp").and_then(Value::as_i64);
+        let at = ts.map_or_else(|| format!("b{off}"), |t| t.to_string());
+        out.push((sid.to_string(), SideQa { key: format!("{sid}@{at}"), asked_at: ts, question: question.to_string(), answer: None }));
+    }
+    Ok((out, new_offset))
 }
 
 fn ms_of(t: std::time::SystemTime) -> i64 {
@@ -625,6 +650,36 @@ mod tests {
     const A1: &str = r#"{"parentUuid":"u1","isSidechain":false,"type":"assistant","message":{"model":"claude-x","id":"m1","role":"assistant","content":[{"type":"thinking","thinking":"","signature":"abc"}],"usage":{"input_tokens":3,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":5}},"effort":"high","uuid":"a1","timestamp":"2026-10-02T14:57:33.000Z"}"#;
     const A2: &str = r#"{"parentUuid":"a1","isSidechain":false,"type":"assistant","message":{"model":"claude-x","id":"m1","role":"assistant","content":[{"type":"text","text":"I will run it"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls -la"}}],"usage":{"input_tokens":4,"cache_creation_input_tokens":10,"cache_read_input_tokens":200,"output_tokens":5}},"effort":"high","uuid":"a2","timestamp":"2026-10-02T14:57:34.000Z"}"#;
     const R1: &str = r#"{"parentUuid":"a2","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"file1"},{"type":"image","source":{}}],"is_error":false}]},"uuid":"u2","timestamp":"2026-10-02T14:57:35.000Z"}"#;
+
+    #[test]
+    fn btw_questions_come_from_the_prompt_history() {
+        let d = tempfile::tempdir().unwrap();
+        let sid = "61887c70-0000-4000-8000-000000000001";
+        let line = |display: &str, ts: i64, session: &str| {
+            format!(r#"{{"display":"{display}","pastedContents":{{}},"timestamp":{ts},"project":"/w","sessionId":"{session}"}}"#)
+        };
+        let lines = [
+            line("Reply with the single word PELICAN.", 1000, sid),
+            line("/btw what is 2+2? answer FOUR-SIDE", 2000, sid),
+            line("/btwx not a side question", 3000, sid),
+            line("/btw   ", 4000, sid),
+            line("/btw bad session id", 5000, "--resume"),
+            line("/btw what color is the sky? answer BLUE-SIDE", 6000, sid),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let p = write(d.path(), "history.jsonl", &refs);
+        let (found, offset) = btw_questions(&p, 0).unwrap();
+        let got: Vec<(&str, &str, Option<i64>)> = found.iter().map(|(s, q)| (s.as_str(), q.question.as_str(), q.asked_at)).collect();
+        assert_eq!(got, [(sid, "what is 2+2? answer FOUR-SIDE", Some(2000)), (sid, "what color is the sky? answer BLUE-SIDE", Some(6000))]);
+        assert_eq!(found[0].1.key, format!("{sid}@2000"));
+        assert!(found.iter().all(|(_, q)| q.answer.is_none()));
+        assert_eq!(offset, std::fs::metadata(&p).unwrap().len());
+        // A partial last line waits for its end.
+        let mut fh = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        std::io::Write::write_all(&mut fh, br#"{"display":"/btw half"#).unwrap();
+        let (found, next) = btw_questions(&p, offset).unwrap();
+        assert!(found.is_empty() && next == offset);
+    }
 
     #[test]
     fn model_and_effort_commands_apply_before_any_prompt() {

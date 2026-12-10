@@ -53,9 +53,11 @@ pub fn created_conversation(log: &Path, root: &Path) -> Result<Option<(String, P
         };
         let path = conversations(root).join(format!("{id}.db"));
         if path.is_file()
-            && adapter
-                .parse(&path, 0)
-                .is_ok_and(|parsed| !parsed.items.is_empty() && !parsed.meta.is_subagent)
+            && adapter.parse(&path, 0).is_ok_and(|parsed| {
+                !parsed.items.is_empty()
+                    && !parsed.meta.is_subagent
+                    && parsed.meta.side_of.is_none()
+            })
         {
             return Ok(Some((id.to_string(), path)));
         }
@@ -82,6 +84,79 @@ pub fn selected_model(log: &Path, root: &Path) -> Option<(String, Option<String>
         }
     }
     catalog::id_for_label(root, &last_label?)
+}
+
+/// `trajectory_meta.trajectory_type` of a `/btw` side question (a normal conversation has 4).
+const SIDE_TRAJECTORY: i64 = 22;
+
+/// A `/btw` side question: its own conversation database that starts with a copy of the parent
+/// conversation's steps, then a boundary step, then the side question and its answer.
+struct SideConversation {
+    /// The conversation it was asked in (`parent_references` field 6).
+    parent: Option<String>,
+    /// The last step that is not the side thread's own: the boundary step (type 101 with
+    /// `side_question_boundary` in field 114.3), else the last copied parent step
+    /// (`parent_references` field 2).
+    boundary: Option<i64>,
+}
+
+fn trajectory_type(db: &Connection, id: &str) -> Option<i64> {
+    db.query_row(
+        "SELECT trajectory_type FROM trajectory_meta WHERE cascade_id = ?1",
+        [id],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+fn side_conversation(db: &Connection, id: &str) -> Option<SideConversation> {
+    let kind = trajectory_type(db, id);
+    let mut boundary = None;
+    if let Ok(mut query) =
+        db.prepare("SELECT idx, step_payload FROM steps WHERE step_type = 101 ORDER BY idx")
+        && let Ok(mut rows) = query.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            let payload = row
+                .get_ref(1)
+                .ok()
+                .and_then(|v| v.as_blob_or_null().ok().flatten())
+                .unwrap_or_default();
+            let mark = field(payload, 114).and_then(|b| field(b, 3));
+            if mark == Some(b"side_question_boundary".as_slice()) {
+                boundary = row.get::<_, i64>(0).ok();
+                break;
+            }
+        }
+    }
+    if kind != Some(SIDE_TRAJECTORY) && boundary.is_none() {
+        return None;
+    }
+    let reference: Option<Vec<u8>> = db
+        .query_row("SELECT data FROM parent_references ORDER BY idx LIMIT 1", [], |r| r.get(0))
+        .ok();
+    let parent = reference
+        .as_deref()
+        .and_then(|d| field(d, 6))
+        .and_then(|p| std::str::from_utf8(p).ok())
+        .filter(|p| valid_native_id(p) && *p != id)
+        .map(str::to_string);
+    let copied = reference
+        .as_deref()
+        .and_then(|d| number(d, 2))
+        .and_then(|n| i64::try_from(n).ok());
+    Some(SideConversation { parent, boundary: boundary.or(copied) })
+}
+
+/// Whether a conversation database is a `/btw` side question; `None` while Agy has not written
+/// its trajectory yet (or the file cannot be read).
+pub fn is_side_question(path: &Path) -> Option<bool> {
+    let id = path.file_stem()?.to_str()?;
+    let db = readonly(path).ok()?;
+    if side_conversation(&db, id).is_some() {
+        return Some(true);
+    }
+    trajectory_type(&db, id).map(|_| false)
 }
 
 fn readonly(path: &Path) -> Result<Connection> {
@@ -205,6 +280,8 @@ impl Adapter for AgyAdapter {
 
     fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput> {
         let db = readonly(path)?;
+        // Classify and read steps in the same SQLite snapshot.
+        let db = db.unchecked_transaction()?;
         let mut out = ParseOutput::default();
         let id = self
             .native_id_from_path(path)
@@ -228,6 +305,17 @@ impl Adapter for AgyAdapter {
         )?;
         if unsupported {
             bail!("unsupported Antigravity chat format in {}", path.display());
+        }
+        let side = side_conversation(&db, &id);
+        if side.is_none()
+            && trajectory_type(&db, &id).is_none()
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trajectory_meta' AND type='table')",
+                [], |r| r.get::<_, bool>(0),
+            )?
+        {
+            // Agy can copy the parent steps before the new trajectory is classified.
+            return Ok(ParseOutput { retry: true, ..Default::default() });
         }
         let mut query = db.prepare(
             "SELECT idx, step_type, metadata, step_payload FROM steps
@@ -285,6 +373,28 @@ impl Adapter for AgyAdapter {
             });
         }
         out.lost_imported_history = imported_count < from;
+        if let Some(side) = side {
+            // Its questions belong to the parent conversation; the copied parent steps do not.
+            let items = std::mem::take(&mut out.items);
+            out.meta.title = None;
+            match side.parent {
+                Some(parent) => {
+                    let own: Vec<ParsedItem> = items
+                        .into_iter()
+                        .filter(|i| {
+                            let idx = i.source_ref.parse::<i64>().unwrap_or(i64::MIN);
+                            side.boundary.is_some_and(|b| idx > b)
+                        })
+                        .collect();
+                    out.side = crate::model::side_pairs(&id, &own);
+                    out.meta.side_of = Some(parent);
+                    out.meta.is_subagent = false;
+                }
+                // Without its parent it belongs nowhere; never a session of its own.
+                None => out.meta.is_subagent = true,
+            }
+            return Ok(out);
+        }
         if out.meta.title.is_none() {
             out.meta.title = crate::curation::title_source(&out.items)
                 .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
@@ -427,6 +537,18 @@ fn field(bytes: &[u8], key: u64) -> Option<&[u8]> {
     found
 }
 
+/// The first varint field `key`.
+fn number(bytes: &[u8], key: u64) -> Option<u64> {
+    let mut found = None;
+    fields(bytes, |tag, data, value| {
+        if tag == key && data.is_none() {
+            found = Some(value);
+        }
+        found.is_some()
+    });
+    found
+}
+
 fn user_text(step: &[u8]) -> Option<String> {
     let mut parts = Vec::new();
     fields(step, |tag, data, _| {
@@ -549,6 +671,134 @@ mod tests {
                 (ItemKind::Assistant, "Fixed the test")
             ]
         );
+    }
+
+    const PARENT: &str = "91413f9b-0000-4000-8000-000000000001";
+    const SIDE: &str = "a0b47fcf-0000-4000-8000-000000000002";
+
+    /// A `/btw` side question database as Agy 1.5.27 writes it (test strings only): a copy of the
+    /// parent's steps, the boundary step, then the side question and its answer.
+    fn side_db(dir: &Path, boundary: bool, answered: bool) -> PathBuf {
+        let path = dir.join(format!("{SIDE}.db"));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE trajectory_meta(trajectory_id TEXT, cascade_id TEXT, trajectory_type INT, source INT);
+             CREATE TABLE steps(idx INT, step_type INT, status INT, step_format INT, metadata BLOB, step_payload BLOB);
+             CREATE TABLE parent_references(idx INT, data BLOB);",
+        )
+        .unwrap();
+        db.execute("INSERT INTO trajectory_meta VALUES ('t', ?1, 22, 17)", [SIDE]).unwrap();
+        let mut reference = message(1, b"parent-trajectory");
+        reference.extend([0x10, 1]);
+        reference.extend(message(6, PARENT.as_bytes()));
+        db.execute("INSERT INTO parent_references VALUES (0, ?1)", [reference]).unwrap();
+        let query = "INSERT INTO steps VALUES (?1, ?2, 3, 0, ?3, ?4)";
+        let at = |secs: u8| message(1, &[8, secs, 16, 0]);
+        let user = |text: &[u8]| message(19, &message(3, &message(1, text)));
+        let reply = |text: &[u8]| message(20, &message(1, text));
+        db.execute(query, (0, 14, at(10), user(b"parent question"))).unwrap();
+        db.execute(query, (1, 15, at(11), reply(b"parent answer"))).unwrap();
+        if boundary {
+            let mut mark = message(1, b"Above is the conversation history from the parent conversation");
+            mark.extend(message(3, b"side_question_boundary"));
+            db.execute(query, (2, 101, at(20), message(114, &mark))).unwrap();
+        }
+        db.execute(query, (3, 14, at(21), user(b"what color is the sky? answer BLUE-SIDE"))).unwrap();
+        if answered {
+            db.execute(query, (4, 15, at(22), reply(b"BLUE-SIDE"))).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn a_btw_side_question_belongs_to_its_parent() {
+        for boundary in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = side_db(dir.path(), boundary, true);
+            let adapter = AgyAdapter::new(dir.path().into());
+            let output = adapter.parse(&path, 0).unwrap();
+            assert_eq!(output.meta.side_of.as_deref(), Some(PARENT));
+            assert!(output.items.is_empty() && output.meta.title.is_none() && !output.meta.is_subagent);
+            assert_eq!(
+                output.side,
+                [crate::model::SideQa {
+                    key: format!("{SIDE}#1"),
+                    asked_at: Some(21_000),
+                    question: "what color is the sky? answer BLUE-SIDE".into(),
+                    answer: Some("BLUE-SIDE".into()),
+                }],
+                "boundary step: {boundary}"
+            );
+            assert_eq!(is_side_question(&path), Some(true));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = side_db(dir.path(), true, false);
+        let output = AgyAdapter::new(dir.path().into()).parse(&path, 0).unwrap();
+        assert_eq!(output.side.len(), 1);
+        assert_eq!(output.side[0].answer, None);
+        // Without a parent reference it belongs nowhere and is no session either.
+        Connection::open(&path).unwrap().execute("DELETE FROM parent_references", []).unwrap();
+        let output = AgyAdapter::new(dir.path().into()).parse(&path, 0).unwrap();
+        assert!(output.meta.is_subagent && output.meta.side_of.is_none() && output.items.is_empty());
+        // An ordinary conversation, and one Agy has not described yet.
+        let db = Connection::open(&path).unwrap();
+        db.execute("UPDATE trajectory_meta SET trajectory_type = 4", []).unwrap();
+        assert_eq!(is_side_question(&path), Some(true), "the boundary identifies the copy");
+        db.execute("DELETE FROM steps WHERE step_type=101", []).unwrap();
+        assert_eq!(is_side_question(&path), Some(false));
+        db.execute("DELETE FROM trajectory_meta", []).unwrap();
+        assert_eq!(is_side_question(&path), None);
+        assert!(AgyAdapter::new(dir.path().into()).parse(&path, 0).unwrap().retry);
+    }
+
+    #[test]
+    fn btw_watcher_stores_side_questions_under_the_parent_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv = conversations(dir.path());
+        fs::create_dir_all(&conv).unwrap();
+        let path = side_db(&conv, true, false);
+        // The parent, an ordinary conversation.
+        let parent = conv.join(format!("{PARENT}.db"));
+        let db = Connection::open(&parent).unwrap();
+        db.execute_batch(
+            "CREATE TABLE trajectory_meta(trajectory_id TEXT, cascade_id TEXT, trajectory_type INT, source INT);
+             CREATE TABLE steps(idx INT, step_type INT, status INT, step_format INT, metadata BLOB, step_payload BLOB);",
+        )
+        .unwrap();
+        db.execute("INSERT INTO trajectory_meta VALUES ('p', ?1, 4, 17)", [PARENT]).unwrap();
+        db.execute(
+            "INSERT INTO steps VALUES (0, 14, 3, 0, ?1, ?2)",
+            (message(1, &[8, 10, 16, 0]), message(19, &message(3, &message(1, b"parent question")))),
+        )
+        .unwrap();
+        drop(db);
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let adapter = AgyAdapter::new(dir.path().into());
+        let mut plain = std::collections::HashSet::new();
+        assert_eq!(crate::ingest::capture_agy_sides(&store, &adapter, 0, &mut plain), 1);
+        assert!(plain.contains(&parent), "the parent is no side question");
+        assert!(store.segment(&format!("agy:{SIDE}")).unwrap().is_none(), "a side question is never a segment");
+        let n: i64 = store.conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        // The answer arrives; the row is updated. Then Agy deletes the database.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO steps VALUES (4, 15, 3, 0, ?1, ?2)",
+                (message(1, &[8, 22, 16, 0]), message(20, &message(1, b"BLUE-SIDE"))),
+            )
+            .unwrap();
+        assert_eq!(crate::ingest::capture_agy_sides(&store, &adapter, 0, &mut plain), 1);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(crate::ingest::capture_agy_sides(&store, &adapter, 0, &mut plain), 0);
+        // Once the parent is indexed, the question shows in its session after the turn it followed.
+        crate::ingest::ingest_file(&store, &adapter, &parent).unwrap();
+        let sid = store.segment(&format!("agy:{PARENT}")).unwrap().unwrap().session_id.unwrap();
+        let rows = store.side_questions(&sid).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].id.as_str(), rows[0].answer.as_deref(), rows[0].turn), (format!("agy:{SIDE}#1").as_str(), Some("BLUE-SIDE"), 1));
+        // Nothing changed since: the watcher reads nothing.
+        assert_eq!(crate::ingest::capture_agy_sides(&store, &adapter, crate::model::now_ms() + 60_000, &mut plain), 0);
     }
 
     #[test]

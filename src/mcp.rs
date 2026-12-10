@@ -4,7 +4,7 @@
 use crate::config::{self, AccessRole, AutoPublishMode, Config, Paths};
 use crate::memory::{QueryOpts, WriteNoteReq, index as memory_index, resolve_project};
 use crate::model::AgentKind;
-use crate::store::{SessionFilter, SharedSessionCacheRow, Store};
+use crate::store::{SessionFilter, SharedSessionCacheRow, SideRow, Store};
 use crate::workspace::{
     self, PublishNoteInput, RemoteNoteRecord, RemoteSessionRecord, RemoteSessionSummary,
     RemoteSessionTurn, RemoteTopicBrief,
@@ -95,7 +95,7 @@ fn tools() -> Value {
         },
         {
             "name": "history_search",
-            "description": "Full-text search in session history (dialog, tool markers, start of tool outputs). Defaults to the current session; set all_sessions=true to search within the active workspace (or workspace=\"all\" for everything).",
+            "description": "Full-text search in session history (dialog, tool markers, start of tool outputs, side questions asked with /btw or /side). Defaults to the current session; set all_sessions=true to search within the active workspace (or workspace=\"all\" for everything).",
             "inputSchema": {"type": "object", "required": ["query"], "properties": {
                 "query": {"type": "string"},
                 "session": {"type": "string", "description": "Session id or unique prefix"},
@@ -106,7 +106,7 @@ fn tools() -> Value {
         },
         {
             "name": "history_show",
-            "description": "Show turns of a session with tool calls and (truncated) outputs. Turn numbers count the session's prompts (tN is the N-th user message); tool calls show as [t58#1 Bash] refs for history_tool_output. At most 50 turns per call.",
+            "description": "Show turns of a session with tool calls and (truncated) outputs. Turn numbers count the session's prompts (tN is the N-th user message); tool calls show as [t58#1 Bash] refs for history_tool_output; side questions (/btw, /side) show as tN btw lines after the turn they were asked in. At most 50 turns per call.",
             "inputSchema": {"type": "object", "required": ["turns"], "properties": {
                 "turns": {"type": "string", "description": "A turn (\"58\") or a range (\"120-140\")"},
                 "session": {"type": "string"},
@@ -354,13 +354,21 @@ impl Server {
             None
         };
         // Sessions hidden as noise are searched only when named.
-        let hits = self.store.search_for_agent_in_workspace(q, scope.as_deref(), ws_filter.as_deref(), limit, scope.is_some())?;
-        if hits.is_empty() {
+        let mut hits = self.store.search_for_agent_in_workspace(q, scope.as_deref(), ws_filter.as_deref(), limit, scope.is_some())?;
+        let mut side = self.store.search_side(q, scope.as_deref(), ws_filter.as_deref(), limit, scope.is_some())?;
+        if hits.is_empty() && side.is_empty() {
             return Ok("no matches".into());
         }
+        // Side questions are few: when both fill the limit, they get up to half of it.
+        if hits.len() + side.len() > limit {
+            side.truncate(side.len().min(limit.div_ceil(2)).max(limit.saturating_sub(hits.len())));
+            hits.truncate(limit - side.len());
+        }
+        let short = |id: &str| id[..8.min(id.len())].to_string();
         Ok(hits
             .iter()
-            .map(|h| format!("{} t{} {}: {}", &h.session_id[..8.min(h.session_id.len())], h.turn, h.kind.as_str(), snippet(&h.snippet)))
+            .map(|h| format!("{} t{} {}: {}", short(&h.session_id), h.turn, h.kind.as_str(), snippet(&h.snippet)))
+            .chain(side.iter().map(|h| format!("{} t{} btw: {}", short(&h.session_id), h.turn, snippet(&h.snippet))))
             .collect::<Vec<_>>()
             .join("\n"))
     }
@@ -414,7 +422,13 @@ impl Server {
         let with_tools = args["include_tools"].as_bool().unwrap_or(true);
         let budget = Self::max_chars(args);
         let items = self.turn_items(&sid, a, b)?;
-        if items.is_empty() {
+        // Side questions sit after the turn they were asked in.
+        let sides: Vec<SideRow> = if self.store.session(&sid)?.workspace == self.active_workspace() {
+            self.store.side_questions(&sid)?.into_iter().filter(|s| (a..=b).contains(&s.turn)).collect()
+        } else {
+            Vec::new()
+        };
+        if items.is_empty() && sides.is_empty() {
             return Ok(format!("no items in t{a}-t{b}"));
         }
         // First pass: dialog and markers; second: share the rest among tool outputs.
@@ -423,7 +437,22 @@ impl Server {
         let mut tool_n = 0usize;
         let mut last_turn = -1;
         let mut k = 0;
+        let mut pending = sides.iter().peekable();
+        let mut side_lines = |upto: i64, lines: &mut Vec<(String, Option<String>)>, used: &mut usize| {
+            while let Some(s) = pending.next_if(|s| s.turn < upto) {
+                let answer = match (&s.answer, s.agent) {
+                    (Some(a), _) => clip(a, 6000),
+                    (None, AgentKind::Claude) => "[answer not saved by Claude Code]".into(),
+                    (None, _) => "[no answer recorded]".into(),
+                };
+                for line in [format!("t{} btw user: {}", s.turn, clip(&s.question, 6000)), format!("t{} btw agent: {answer}", s.turn)] {
+                    *used += line.len() + 1;
+                    lines.push((line, None));
+                }
+            }
+        };
         for it in &items {
+            side_lines(it.turn, &mut lines, &mut used);
             if it.turn != last_turn {
                 last_turn = it.turn;
                 k = 0;
@@ -448,6 +477,7 @@ impl Server {
                 _ => {}
             }
         }
+        side_lines(i64::MAX, &mut lines, &mut used);
         let per_tool = budget.saturating_sub(used).checked_div(tool_n).unwrap_or(0);
         let notice = format!("\n[truncated: true; cut at the {budget}-char cap; request a narrower range]");
         let room = budget.saturating_sub(notice.len());
@@ -1300,6 +1330,56 @@ mod tests {
         assert!(at("t1 user: first") < at("t2 user: second") && at("t2 user: second") < at("t3 user: third"), "{out}");
         let one = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"2"}})));
         assert!(one.contains("t2 user: second") && !one.contains("first") && !one.contains("third"), "{one}");
+    }
+
+    #[test]
+    fn show_and_search_place_side_questions_after_their_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let meta = SegmentMeta::default();
+        let a = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &meta }).unwrap();
+        let b = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Codex, native_id: "b", transcript_path: "/b", cwd: "/w", meta: &meta }).unwrap();
+        store.insert_items(&a, &[said("1", "first", 100), said("2", "third", 300)]).unwrap();
+        store.insert_items(&b, &[said("1", "second", 200)]).unwrap();
+        store.refresh_segment_stats(&a).unwrap();
+        store.refresh_segment_stats(&b).unwrap();
+        let sid = store.ensure_session_for_segment(&a).unwrap();
+        store.attach_segment(&b, &sid).unwrap();
+        let qa = |key: &str, at: i64, q: &str, ans: Option<&str>| crate::model::SideQa { key: key.into(), asked_at: Some(at), question: q.into(), answer: ans.map(str::to_string) };
+        store.upsert_side_questions(AgentKind::Claude, "a", "/history", None, &[qa("a@150", 150, "claude side question", None)]).unwrap();
+        store.upsert_side_questions(AgentKind::Codex, "b", "/side", None, &[qa("s#1", 250, "what is 2+2?", Some("FOUR-SIDE"))]).unwrap();
+        let mut s = Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, agy_seed: None, workspace: None };
+        let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3"}})));
+        let at = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));
+        let order = [
+            "t1 user: first",
+            "t1 btw user: claude side question",
+            "t1 btw agent: [answer not saved by Claude Code]",
+            "t2 user: second",
+            "t2 btw user: what is 2+2?",
+            "t2 btw agent: FOUR-SIDE",
+            "t3 user: third",
+        ];
+        assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{out}");
+        let one = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"2","include_tools":false}})));
+        assert!(one.contains("t2 btw agent: FOUR-SIDE") && !one.contains("claude side"), "{one}");
+        // The cap covers side questions too.
+        let long = "x".repeat(5000);
+        s.store.upsert_side_questions(AgentKind::Codex, "b", "/side", None, &[qa("s#2", 260, "a long one", Some(&long))]).unwrap();
+        let capped = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3","max_tokens":500}})));
+        assert!(capped.contains("t2 btw user: a long one") && capped.contains("truncated: true"), "{capped}");
+        assert!(capped.len() <= 500 * CHARS_PER_TOKEN, "{}", capped.len());
+        let hits = text(&s.call(&json!({"name":"history_search","arguments":{"query":"FOUR-SIDE"}})));
+        assert_eq!(hits, format!("{} t2 btw: «FOUR-SIDE»", &sid[..8]));
+        let both = text(&s.call(&json!({"name":"history_search","arguments":{"query":"second", "all_sessions":true}})));
+        assert!(both.contains(" t2 user: «second»") && !both.contains("btw"), "{both}");
+        let side = text(&s.call(&json!({"name":"history_search","arguments":{"query":"claude side", "limit":1}})));
+        assert_eq!(side, format!("{} t1 btw: «claude» «side» question", &sid[..8]));
+        s.workspace = Some("team".into());
+        let other = text(&s.call(&json!({"name":"history_show","arguments":{"session":sid,"turns":"2"}})));
+        assert!(!other.contains("FOUR-SIDE"), "{other}");
     }
 
     #[test]

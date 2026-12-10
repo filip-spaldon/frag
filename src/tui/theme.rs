@@ -70,6 +70,10 @@ pub fn agent(a: AgentKind) -> Style {
         AgentKind::Agy => Color::LightMagenta,
     })
 }
+/// The `btw` label of a side question: like a marker, but italic so it stands out without color.
+pub fn side() -> Style {
+    accent().add_modifier(Modifier::BOLD | Modifier::ITALIC)
+}
 /// The active tab: accent background, text in the terminal's background color.
 pub fn pill() -> Style {
     let s = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);

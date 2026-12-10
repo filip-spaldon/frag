@@ -436,3 +436,41 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   grepping files; facts -> `memory_query` first; `origin_session` -> `history_show`. The MCP
   `initialize` instructions say when to use the tools instead of only listing them. The user's
   `AGENTS.md` lost its now duplicate rule 8 and rule 7 starts with `memory_query`. 344 tests.
+- 2026-12-10 Side questions (`/btw`, `/side`) belong to their session (plan
+  `docs/superpowers/plans/2026-12-10-side-questions.md`; native samples in
+  `~/Work/side-questions/`):
+  - Store v8 (`side_questions` + index + `side_fts`, purely additive; purge deletes a session's
+    side questions). A pre-consolidation v7 store still gets its v7 columns on the way to v8.
+  - Parse: `SegmentMeta.side_of` (parent native id) and `ParseOutput.side` (`SideQa`). Ingest
+    upserts the rows under the parent segment, keeps offset 0 for the side file and creates no
+    segment or session. Rows stay when the native file is gone; re-reading fills the answer.
+  - Codex `/side`: `thread_source: "tui_side_chat"` + `forked_from_id`; Q/A after the
+    `Side conversation boundary.` message; discover also walks `archived_sessions/` (side chats
+    only, read from the first line); `identify_new` skips side chats.
+  - Agy `/btw`: `trajectory_type` 22 or the `side_question_boundary` step; parent from
+    `parent_references` field 6; only steps after the boundary. While an Agy launch runs (TUI and
+    CLI) an `AgySideWatcher` thread with its own store connection reads changed side databases
+    every 2 s (read-only) and once more at exit, before the exit ingest.
+  - Claude `/btw`: questions from frag's Claude home `history.jsonl` (incremental offset, on every
+    index run and Claude launch poll), answer NULL.
+  - MCP: `history_show` prints `tN btw user:` / `tN btw agent:` after the turn they were asked
+    in (inside the cap); `history_search` also matches side questions (`tN btw:`, same scoping,
+    at most half the limit when both kinds fill it). TUI detail shows them in place with a `btw`
+    label (`theme::side`). Transfers and workspace pushes leave them out (`session_items`
+    unchanged).
+  - Migration checked on a copy of the live store (temporary `XDG_DATA_HOME`): v7 to v8, backup
+    written, sessions 331, segments 371, items 27452, summaries 2, launches 230, ingest_state 444,
+    memory_pages 265 unchanged, integrity ok. Indexing the native samples there gave 5 side rows
+    (2 Claude, 2 Codex, 1 Agy) and 3 sessions, none for a side thread. TUI detail checked in tmux
+    at 160x8, 120x30, 60x16, 50x30.
+  - Review fixes: defer indexing Agy conversations with incomplete trajectory metadata, hide
+    previously indexed side copies, require the Codex boundary, cache archive header checks,
+    read Codex workspace archives, and clean up side rows on segment deletion. MCP detail
+    shows side questions from the active workspace. Agy classification and chat reads share one
+    SQLite snapshot, incomplete reads leave the index untouched, and v7 Codex cursors are reset
+    to classify legacy side rollouts. Stale reads cannot replace newer answers and a purge
+    prevents reimport from the native archive.
+  - 417 workspace tests, strict Clippy clean. The v7 to v8 migration and legacy Agy repair
+    preserved session, segment, item and memory counts on a fresh copy.
+  - Open: Claude does not persist side answers. Agy capture needs the watcher or an index run
+    before the overlay closes. TUI search (`/`) does not search side questions yet.

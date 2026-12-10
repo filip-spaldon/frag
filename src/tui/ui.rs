@@ -1114,6 +1114,7 @@ fn tone(t: Tone) -> Style {
         Tone::Err => theme::err(),
         Tone::You => theme::you(),
         Tone::Agent(a) => theme::agent(a).add_modifier(Modifier::BOLD),
+        Tone::Side => theme::side(),
     }
 }
 

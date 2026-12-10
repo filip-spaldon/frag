@@ -1,7 +1,7 @@
 //! SQLite store: the source of truth for frag sessions, segments and transcript items.
 
 use crate::curation;
-use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, ToolOutput, now_ms};
+use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, SideQa, ToolOutput, now_ms};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::HashMap;
@@ -266,8 +266,43 @@ CREATE TABLE IF NOT EXISTS shared_sessions_cache (
 CREATE INDEX IF NOT EXISTS idx_shared_sessions_cache_ws ON shared_sessions_cache(workspace, updated_at DESC);
 "#;
 
+/// Side questions (`/btw`, `/side`) asked inside a session, outside its main dialog. `segment_id`
+/// is the parent segment, without a foreign key: a side thread can be read before its parent.
+/// Rows stay when the native file is gone (Agy deletes its side databases).
+const SIDE_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS side_questions (
+  id         TEXT PRIMARY KEY,
+  segment_id TEXT NOT NULL,
+  agent      TEXT NOT NULL,
+  asked_at   INTEGER,
+  question   TEXT NOT NULL,
+  answer     TEXT,
+  source     TEXT NOT NULL,
+  source_mtime INTEGER
+);
+CREATE TABLE IF NOT EXISTS purged_side_parents (segment_id TEXT PRIMARY KEY);
+CREATE INDEX IF NOT EXISTS side_questions_segment ON side_questions(segment_id, asked_at);
+CREATE VIRTUAL TABLE IF NOT EXISTS side_fts USING fts5(
+  question, answer, content='side_questions', content_rowid='rowid'
+);
+CREATE TRIGGER IF NOT EXISTS side_ai AFTER INSERT ON side_questions BEGIN
+  INSERT INTO side_fts(rowid, question, answer) VALUES (new.rowid, new.question, new.answer);
+END;
+CREATE TRIGGER IF NOT EXISTS side_ad AFTER DELETE ON side_questions BEGIN
+  INSERT INTO side_fts(side_fts, rowid, question, answer) VALUES ('delete', old.rowid, old.question, old.answer);
+END;
+CREATE TRIGGER IF NOT EXISTS side_au AFTER UPDATE OF question, answer ON side_questions BEGIN
+  INSERT INTO side_fts(side_fts, rowid, question, answer) VALUES ('delete', old.rowid, old.question, old.answer);
+  INSERT INTO side_fts(rowid, question, answer) VALUES (new.rowid, new.question, new.answer);
+END;
+CREATE TRIGGER IF NOT EXISTS segment_side_ad AFTER DELETE ON segments BEGIN
+  INSERT OR IGNORE INTO purged_side_parents(segment_id) VALUES (old.id);
+  DELETE FROM side_questions WHERE segment_id=old.id;
+END;
+"#;
+
 /// `PRAGMA user_version` of the current schema. 0 = a store created before versioning (v1).
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// v1 -> v2: session visibility (`hidden`, `keep`), segment `source`, and the fixed user/injected
 /// classification. Items of segments whose transcript still exists are dropped, so the next
@@ -362,8 +397,14 @@ fn upgrade(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
         // v6: purely additive memory index, links, access log, capture state, and FTS5.
         tx.execute_batch(MEMORY_SCHEMA)?;
     }
-    if now < 7 {
+    // A pre-consolidation v7 store (`consolidate_v7`) gets the missing v7 columns too.
+    if now < 7 || !v7_complete(&tx)? {
         migrate_v7(&tx)?;
+    }
+    if now < 8 {
+        // Re-read Codex headers so a side rollout indexed by v7 can be reclassified.
+        tx.execute_batch(SIDE_SCHEMA)?;
+        tx.execute("UPDATE ingest_state SET offset=0, mtime=-1 WHERE agent='codex'", [])?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -400,17 +441,7 @@ fn migrate_v7(conn: &Connection) -> Result<()> {
 /// Consolidates pre-consolidation `v7` stores that already bumped `user_version = 7` before the
 /// 7 workspace/sync columns on `sessions` or `memory_capture.llm_last_*` watermarks were added.
 fn consolidate_v7(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
-    let has_workspace: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='workspace')",
-        [],
-        |r| r.get(0),
-    )?;
-    let has_llm_watermark: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memory_capture') WHERE name='llm_last_turns')",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_workspace && has_llm_watermark {
+    if v7_complete(conn)? {
         return Ok(());
     }
     let bak = match path {
@@ -434,6 +465,17 @@ fn consolidate_v7(conn: &Connection, path: Option<&Path>, version: i64) -> Resul
     migrate_v7(&tx)?;
     tx.commit()?;
     Ok(())
+}
+
+/// Whether the store has the consolidated v7 columns (`sessions.workspace`,
+/// `memory_capture.llm_last_turns`).
+fn v7_complete(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='workspace')
+            AND EXISTS(SELECT 1 FROM pragma_table_info('memory_capture') WHERE name='llm_last_turns')",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 /// Copies the store to `<db>.v<version>-<epoch>-<pid>[-n].bak`, readable by the owner only (it
@@ -588,6 +630,36 @@ pub struct SearchHit {
     pub ts: Option<i64>,
 }
 
+/// A side question (`side_questions`) placed in its session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SideRow {
+    pub id: String,
+    /// The parent segment it was asked in.
+    pub segment_id: String,
+    pub agent: AgentKind,
+    pub asked_at: Option<i64>,
+    pub question: String,
+    /// `None` while unanswered, or when the agent keeps no answer (Claude `/btw`).
+    pub answer: Option<String>,
+    /// Session-global turn it follows: the last turn that began at or before `asked_at`
+    /// (0 before the first turn; the last turn when the time is unknown).
+    pub turn: i64,
+}
+
+/// A side question matching a search.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // row mirror; not every field is read yet
+pub struct SideHit {
+    pub id: String,
+    pub session_id: String,
+    pub segment_id: String,
+    /// Session-global turn it follows (`SideRow::turn`).
+    pub turn: i64,
+    pub snippet: String,
+    pub agent: AgentKind,
+    pub asked_at: Option<i64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SharedSessionCacheRow {
     pub id: String,
@@ -704,6 +776,7 @@ impl Store {
             conn.execute_batch(SCHEMA)?;
             conn.execute_batch(MEMORY_SCHEMA)?;
             conn.execute_batch(WORKSPACE_SCHEMA)?;
+            conn.execute_batch(SIDE_SCHEMA)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else {
             conn.execute_batch(SCHEMA)?;
@@ -713,6 +786,7 @@ impl Store {
                 consolidate_v7(&conn, path, version)?;
                 conn.execute_batch(MEMORY_SCHEMA)?;
                 conn.execute_batch(WORKSPACE_SCHEMA)?;
+                conn.execute_batch(SIDE_SCHEMA)?;
             }
         }
         Ok(Store { conn, path: path.map(Path::to_path_buf) })
@@ -1111,6 +1185,159 @@ impl Store {
             marks.push(rows.collect::<rusqlite::Result<Vec<(i64, Option<i64>)>>>()?);
         }
         Ok(layout(segments, &marks).into_iter().map(|((si, t), v)| ((segments[si].id.clone(), t), v)).collect())
+    }
+
+    // ---------- side questions ----------
+
+    /// Hide a side copy indexed by an older reader, preserving its original data.
+    pub fn hide_side_copy(&self, segment: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET hidden='side-question'
+             WHERE origin='external' AND named=0 AND keep=0 AND status='active'
+               AND id=(SELECT session_id FROM segments WHERE id=?1)
+               AND (SELECT COUNT(*) FROM segments WHERE session_id=sessions.id)=1",
+            [segment],
+        )?;
+        Ok(())
+    }
+
+    /// Stores the side questions asked in the conversation `parent_native_id` of `agent`, read
+    /// from `source`. Re-reading a question updates it; a known answer is never cleared.
+    pub fn upsert_side_questions(&self, agent: AgentKind, parent_native_id: &str, source: &str, source_mtime: Option<i64>, qas: &[SideQa]) -> Result<usize> {
+        if qas.is_empty() {
+            return Ok(0);
+        }
+        let seg = segment_id(agent, parent_native_id);
+        let tx = self.immediate_tx()?;
+        let mut written = 0;
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT INTO side_questions (id, segment_id, agent, asked_at, question, answer, source, source_mtime)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8
+                 WHERE NOT EXISTS (SELECT 1 FROM purged_side_parents WHERE segment_id=?2)
+                 ON CONFLICT(id) DO UPDATE SET segment_id=excluded.segment_id,
+                   asked_at=COALESCE(excluded.asked_at, asked_at), question=excluded.question,
+                   answer=COALESCE(excluded.answer, answer), source=excluded.source,
+                   source_mtime=COALESCE(excluded.source_mtime, source_mtime)
+                 WHERE source_mtime IS NULL OR excluded.source_mtime >= source_mtime",
+            )?;
+            for qa in qas {
+                let id = format!("{}:{}", agent.as_str(), qa.key);
+                written += st.execute(params![id, seg, agent.as_str(), qa.asked_at, qa.question, qa.answer, source, source_mtime])?;
+            }
+        }
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// Start time of each session-global turn that has one: (turn, ms).
+    fn turn_starts(&self, segments: &[SegmentRow]) -> Result<Vec<(i64, i64)>> {
+        let numbers = self.turn_numbers(segments)?;
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT turn, MIN(ts) FROM items WHERE segment_id=?1 AND turn > 0 AND ts IS NOT NULL GROUP BY turn")?;
+        let mut out = Vec::new();
+        for seg in segments {
+            let rows = st.query_map([&seg.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+            for r in rows {
+                let (local, ts) = r?;
+                if let Some(&(global, _)) = numbers.get(&(seg.id.clone(), local)) {
+                    out.push((global, ts));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Side questions asked in the session, each after the turn it was asked in (`SideRow::turn`),
+    /// in order. They are not part of `session_items` (the dialog a transfer carries).
+    pub fn side_questions(&self, session_id: &str) -> Result<Vec<SideRow>> {
+        let segments = self.session_segments(session_id)?;
+        let mut st = self.conn.prepare_cached(
+            "SELECT id, segment_id, agent, asked_at, question, answer FROM side_questions
+             WHERE segment_id=?1 ORDER BY asked_at, id",
+        )?;
+        let mut rows: Vec<SideRow> = Vec::new();
+        for seg in &segments {
+            let found = st.query_map([&seg.id], |r| {
+                Ok(SideRow {
+                    id: r.get(0)?,
+                    segment_id: r.get(1)?,
+                    agent: AgentKind::parse(&r.get::<_, String>(2)?).unwrap_or(seg.agent),
+                    asked_at: r.get(3)?,
+                    question: r.get(4)?,
+                    answer: r.get(5)?,
+                    turn: 0,
+                })
+            })?;
+            rows.extend(found.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        if rows.is_empty() {
+            return Ok(rows);
+        }
+        let starts = self.turn_starts(&segments)?;
+        let last = segments.iter().map(|g| g.turns).sum::<i64>();
+        for r in &mut rows {
+            r.turn = side_turn(&starts, r.asked_at, last);
+        }
+        rows.sort_by_key(|r| (r.turn, r.asked_at, r.id.clone()));
+        Ok(rows)
+    }
+
+    /// Full-text search over side questions and their answers, best matches first. Scoped like
+    /// `search_for_agent_in_workspace`: trashed sessions never, hidden ones only when asked.
+    pub fn search_side(&self, query: &str, session: Option<&str>, workspace: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SideHit>> {
+        let q = fts_query(query);
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&q];
+        let mut extra_where = String::new();
+        if let Some(ref s) = session {
+            params_vec.push(s);
+            extra_where.push_str(&format!(" AND g.session_id = ?{}", params_vec.len()));
+        }
+        if let Some(ref ws) = workspace {
+            params_vec.push(ws);
+            extra_where.push_str(&format!(" AND s.workspace = ?{}", params_vec.len()));
+        }
+        let sql = format!(
+            "SELECT q.id, g.session_id, q.segment_id, snippet(side_fts, -1, '«', '»', '…', 16), q.agent, q.asked_at
+             FROM side_fts
+             JOIN side_questions q ON q.rowid = side_fts.rowid
+             JOIN segments g ON g.id = q.segment_id
+             JOIN sessions s ON s.id = g.session_id
+             WHERE side_fts MATCH ?1 AND s.status != 'trashed'{extra_where} {}
+             ORDER BY rank LIMIT {limit}",
+            if include_hidden { "" } else { "AND s.hidden IS NULL" },
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let mut hits: Vec<SideHit> = st
+            .query_map(rusqlite::params_from_iter(params_vec), |r| {
+                Ok(SideHit {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    segment_id: r.get(2)?,
+                    turn: 0,
+                    snippet: r.get(3)?,
+                    agent: AgentKind::parse(&r.get::<_, String>(4)?).unwrap_or(AgentKind::Claude),
+                    asked_at: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut starts: HashMap<String, (Vec<(i64, i64)>, i64)> = HashMap::new();
+        for h in &mut hits {
+            let (s, last) = match starts.entry(h.session_id.clone()) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    let segs = self.session_segments(&h.session_id)?;
+                    let last = segs.iter().map(|g| g.turns).sum::<i64>();
+                    e.insert((self.turn_starts(&segs)?, last))
+                }
+            };
+            h.turn = side_turn(s, h.asked_at, *last);
+        }
+        Ok(hits)
     }
 
     /// Model ids the segments of an agent recorded.
@@ -1741,6 +1968,15 @@ impl Store {
             }
         }
         Ok(hits)
+    }
+}
+
+/// The turn a side question asked at `at` follows: the last turn that began at or before it, 0
+/// before the first turn, `last` when the time is unknown. `starts`: (turn, start ms).
+fn side_turn(starts: &[(i64, i64)], at: Option<i64>, last: i64) -> i64 {
+    match at {
+        Some(at) => starts.iter().filter(|(_, ts)| *ts <= at).map(|(t, _)| *t).max().unwrap_or(0),
+        None => last,
     }
 }
 
@@ -2484,7 +2720,7 @@ mod tests {
 
         let st = Store::open(&db).unwrap();
         let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 7);
+        assert_eq!(v, SCHEMA_VERSION);
         assert_eq!(st.session(&sid).unwrap().title, "v6 session");
         assert_eq!(st.segment(&seg).unwrap().unwrap().turns, 1);
 
@@ -2582,7 +2818,7 @@ mod tests {
 
         let st = Store::open(&db).unwrap();
         let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 7);
+        assert_eq!(v, SCHEMA_VERSION);
 
         let row = st.session(&sid).unwrap();
         assert_eq!(row.workspace, "personal");
@@ -2675,6 +2911,112 @@ mod tests {
         let filtered = st.list_sessions(&SessionFilter { workspace: Some("team-a".into()), ..Default::default() }).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, s_a);
+    }
+
+    fn side(key: &str, at: Option<i64>, q: &str, a: Option<&str>) -> SideQa {
+        SideQa { key: key.into(), asked_at: at, question: q.into(), answer: a.map(str::to_string) }
+    }
+
+    #[test]
+    fn migrates_a_v7_store_to_v8_with_side_questions() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("frag.db");
+        let sid;
+        {
+            let st = Store::open(&db).unwrap();
+            let meta = SegmentMeta { title: Some("v7 session".into()), ..Default::default() };
+            let seg = st
+                .upsert_segment(&SegmentUpsert { agent: AgentKind::Codex, native_id: "s7", transcript_path: "/s7", cwd: "/w", meta: &meta })
+                .unwrap();
+            st.insert_items(&seg, &[at("1", ItemKind::User, "hello v7", true, 1000)]).unwrap();
+            st.refresh_segment_stats(&seg).unwrap();
+            sid = st.ensure_session_for_segment(&seg).unwrap();
+            st.conn
+                .execute_batch(
+                    "DROP TRIGGER side_ai; DROP TRIGGER side_ad; DROP TRIGGER side_au; DROP TRIGGER segment_side_ad;
+                     DROP TABLE side_fts; DROP INDEX side_questions_segment; DROP TABLE side_questions;
+                     PRAGMA user_version = 7;",
+                )
+                .unwrap();
+        }
+        let st = Store::open(&db).unwrap();
+        let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        assert_eq!(st.session(&sid).unwrap().title, "v7 session");
+        assert_eq!(st.session_items(&sid, false).unwrap().len(), 1);
+        let bak = std::fs::read_dir(d.path()).unwrap().any(|e| {
+            let n = e.unwrap().file_name().to_string_lossy().into_owned();
+            n.starts_with("frag.db.v7-") && n.ends_with(".bak")
+        });
+        assert!(bak, "a backup before the migration");
+        st.upsert_side_questions(AgentKind::Codex, "s7", "/side", None, &[side("x#1", Some(2000), "what is 2+2?", Some("4"))]).unwrap();
+        assert_eq!(st.side_questions(&sid).unwrap().len(), 1);
+        assert_eq!(st.search_side("2+2", None, None, 5, false).unwrap().len(), 1);
+        drop(st);
+        // Opening again changes nothing.
+        let st = Store::open(&db).unwrap();
+        assert_eq!(st.side_questions(&sid).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn side_questions_follow_their_turn_update_and_go_with_the_session() {
+        let st = Store::open_in_memory().unwrap();
+        let meta = SegmentMeta::default();
+        let a = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &meta }).unwrap();
+        let b = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Codex, native_id: "b", transcript_path: "/b", cwd: "/w", meta: &meta }).unwrap();
+        st.insert_items(&a, &[at("1", ItemKind::User, "first", true, 100), at("2", ItemKind::User, "third", true, 300)]).unwrap();
+        st.insert_items(&b, &[at("1", ItemKind::User, "second", true, 200)]).unwrap();
+        st.refresh_segment_stats(&a).unwrap();
+        st.refresh_segment_stats(&b).unwrap();
+        let sid = st.ensure_session_for_segment(&a).unwrap();
+        st.attach_segment(&b, &sid).unwrap();
+        // Asked in Codex while turn 2 ran, in Claude after turn 3, before anything, and unknown.
+        st.upsert_side_questions(AgentKind::Codex, "b", "/side", None, &[side("s#1", Some(250), "codex side", None)]).unwrap();
+        st.upsert_side_questions(AgentKind::Claude, "a", "/history", None, &[side("a@350", Some(350), "claude side", None)]).unwrap();
+        st.upsert_side_questions(AgentKind::Claude, "a", "/history", None, &[side("a@50", Some(50), "early side", None)]).unwrap();
+        st.upsert_side_questions(AgentKind::Claude, "a", "/history", None, &[side("a@x", None, "untimed side", None)]).unwrap();
+        let rows = st.side_questions(&sid).unwrap();
+        let got: Vec<(i64, &str)> = rows.iter().map(|r| (r.turn, r.question.as_str())).collect();
+        assert_eq!(got, [(0, "early side"), (2, "codex side"), (3, "untimed side"), (3, "claude side")]);
+        // Re-reading fills the answer; a later read without one keeps it.
+        st.upsert_side_questions(AgentKind::Codex, "b", "/archived", Some(2), &[side("s#1", Some(250), "codex side", Some("pelican answer"))]).unwrap();
+        st.upsert_side_questions(AgentKind::Codex, "b", "/archived", Some(2), &[side("s#1", Some(250), "codex side", None)]).unwrap();
+        assert_eq!(st.upsert_side_questions(AgentKind::Codex, "b", "/side", Some(1), &[side("s#1", Some(250), "codex side", Some("old answer"))]).unwrap(), 0);
+        let row = st.side_questions(&sid).unwrap().into_iter().find(|r| r.id == "codex:s#1").unwrap();
+        assert_eq!(row.answer.as_deref(), Some("pelican answer"));
+        let hits = st.search_side("pelican", None, None, 5, false).unwrap();
+        assert_eq!((hits.len(), hits[0].turn, hits[0].session_id.as_str()), (1, 2, sid.as_str()));
+        // A trashed session is never searched; purging it removes its side questions.
+        st.set_status(&sid, "trashed").unwrap();
+        assert!(st.search_side("pelican", None, None, 5, true).unwrap().is_empty());
+        st.purge_session(&sid).unwrap();
+        assert_eq!(st.upsert_side_questions(AgentKind::Codex, "b", "/archived", Some(3), &[side("s#1", Some(250), "codex side", Some("pelican answer"))]).unwrap(), 0);
+        let n: i64 = st.conn.query_row("SELECT COUNT(*) FROM side_questions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn side_search_is_scoped_like_history_search() {
+        let st = Store::open_in_memory().unwrap();
+        let meta = SegmentMeta::default();
+        let mut sessions = Vec::new();
+        for (n, ws) in [("p1", "personal"), ("t1", "team-a")] {
+            let sid = st.create_session_in(n, "/w", "frag", ws, "private").unwrap();
+            let g = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Agy, native_id: n, transcript_path: n, cwd: "/w", meta: &meta }).unwrap();
+            st.insert_items(&g, &[at("1", ItemKind::User, "prompt", true, 10)]).unwrap();
+            st.attach_segment(&g, &sid).unwrap();
+            st.upsert_side_questions(AgentKind::Agy, n, "/db", None, &[side(&format!("{n}#1"), Some(20), "albatross side", Some("ok"))]).unwrap();
+            sessions.push(sid);
+        }
+        assert_eq!(st.search_side("albatross", None, None, 10, false).unwrap().len(), 2);
+        let team = st.search_side("albatross", None, Some("team-a"), 10, false).unwrap();
+        assert_eq!((team.len(), team[0].session_id.as_str()), (1, sessions[1].as_str()));
+        let one = st.search_side("albatross", Some(&sessions[0]), None, 10, false).unwrap();
+        assert_eq!((one.len(), one[0].turn), (1, 1));
+        st.conn.execute("UPDATE sessions SET hidden='copy' WHERE id=?1", [&sessions[0]]).unwrap();
+        assert_eq!(st.search_side("albatross", None, None, 10, false).unwrap().len(), 1);
+        assert_eq!(st.search_side("albatross", None, None, 10, true).unwrap().len(), 2);
+        assert!(st.search_side("  ", None, None, 10, true).unwrap().is_empty());
     }
 
     #[test]

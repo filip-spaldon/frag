@@ -7,9 +7,9 @@ use crate::{curation, noise};
 use crate::store::{IngestState, SegmentUpsert, Store, segment_id};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
@@ -31,7 +31,6 @@ pub struct IngestReport {
     pub elapsed: Duration,
 }
 
-#[allow(dead_code)] // kept for callers without frag paths; used by tests
 pub fn ingest_file(store: &Store, adapter: &dyn Adapter, path: &Path) -> Result<FileReport> {
     ingest_file_with(store, adapter, path, &[])
 }
@@ -45,11 +44,14 @@ pub fn ingest_file_with(store: &Store, adapter: &dyn Adapter, path: &Path, extra
 /// (frag's own summary runs).
 pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noise: &[Regex], skip_under: Option<&Path>) -> Result<FileReport> {
     let md = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let mtime_ns = |m: &std::fs::Metadata| m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec());
+    let mut revision = mtime_ns(&md);
     let (inode, mut size, mut mtime) = (md.ino() as i64, md.len() as i64, md.mtime() * 1000 + md.mtime_nsec() / 1_000_000);
     let agent = adapter.kind();
     if agent == AgentKind::Agy {
         // SQLite commits can update the WAL without changing the main database.
         if let Ok(wal) = std::fs::metadata(path.with_extension("db-wal")) {
+            revision = revision.max(mtime_ns(&wal));
             size = size.saturating_add(wal.len() as i64);
             mtime = mtime.max(wal.mtime() * 1000 + wal.mtime_nsec() / 1_000_000);
         }
@@ -75,7 +77,23 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
         start = start.max(seg.import_bytes);
     }
     let mut parsed = adapter.parse(path, start as u64)?;
+    if parsed.retry {
+        return Ok(FileReport::default());
+    }
     let state_for = |offset: i64| IngestState { path: path_s.clone(), agent, inode, size, offset, mtime };
+
+    if let Some(parent) = parsed.meta.side_of.as_deref() {
+        // A side question thread belongs to the session it was asked in: its questions are stored
+        // under that parent, and it never becomes a session. Offset 0: it is read whole again
+        // when it changes (it is short, and its header says what it is).
+        store.upsert_side_questions(agent, parent, &path_s, Some(revision), &parsed.side)?;
+        if let Some(id) = path_id.as_deref().or(parsed.meta.native_id.as_deref()) {
+            // Codex can move the rollout to archived_sessions before this scan.
+            store.hide_side_copy(&segment_id(agent, id))?;
+        }
+        store.put_ingest_state(&state_for(0))?;
+        return Ok(FileReport { changed: true, unknown_records: parsed.unknown_records, ..Default::default() });
+    }
 
     if parsed.meta.is_subagent {
         // Offset 0 so a later change re-detects the subagent from the session header.
@@ -200,11 +218,73 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     if let Err(e) = sync_codex_names(store, &paths.codex_root()) {
         rep.errors.push(format!("codex names: {e:#}"));
     }
+    if let Err(e) = sync_claude_btw(store, &paths.claude_root()) {
+        rep.errors.push(format!("claude /btw: {e:#}"));
+    }
     if rep.files_changed > 0 {
         store.refresh_copies()?;
     }
     rep.elapsed = t0.elapsed();
     Ok(rep)
+}
+
+/// One pass of the Agy `/btw` watcher (SPEC §8.3). Agy deletes a side question's database as
+/// soon as its overlay closes, so while an Agy launch runs, frag reads each side database changed
+/// since `since_ms`. `plain` remembers conversations known not to be side questions. Returns how
+/// many side databases it read.
+pub fn capture_agy_sides(store: &Store, adapter: &dyn Adapter, since_ms: i64, plain: &mut HashSet<PathBuf>) -> usize {
+    let Ok(files) = adapter.discover() else { return 0 };
+    let changed = |p: &Path| {
+        let ms = |m: std::fs::Metadata| m.mtime() * 1000 + m.mtime_nsec() / 1_000_000;
+        let db = std::fs::metadata(p).map(ms).unwrap_or(0);
+        db.max(std::fs::metadata(p.with_extension("db-wal")).map(ms).unwrap_or(0))
+    };
+    let mut read = 0;
+    for f in files {
+        if plain.contains(&f) || changed(&f) < since_ms {
+            continue;
+        }
+        match adapters::agy::is_side_question(&f) {
+            Some(true) => {
+                if ingest_file(store, adapter, &f).is_ok() {
+                    read += 1;
+                }
+            }
+            Some(false) => {
+                plain.insert(f);
+            }
+            None => {}
+        }
+    }
+    read
+}
+
+/// Claude Code keeps a `/btw` side question only in its prompt history (`history.jsonl` in frag's
+/// Claude home), never its answer. Reads the lines added since the last run; returns how many
+/// questions it stored.
+pub fn sync_claude_btw(store: &Store, claude_root: &Path) -> Result<usize> {
+    let path = claude_root.join("history.jsonl");
+    let Ok(md) = std::fs::metadata(&path) else { return Ok(0) };
+    let (inode, size, mtime) = (md.ino() as i64, md.len() as i64, md.mtime() * 1000 + md.mtime_nsec() / 1_000_000);
+    let path_s = path.to_string_lossy().into_owned();
+    let state = store.ingest_state(&path_s)?;
+    if let Some(s) = &state
+        && s.inode == inode && s.size == size && s.mtime == mtime
+    {
+        return Ok(0);
+    }
+    // A new or shortened file is read from the start; the rows are keyed, so nothing doubles.
+    let from = match &state {
+        Some(s) if s.inode == inode && size >= s.offset => s.offset,
+        _ => 0,
+    };
+    let (questions, offset) = adapters::claude::btw_questions(&path, from as u64)?;
+    let mut stored = 0;
+    for (sid, qa) in &questions {
+        stored += store.upsert_side_questions(AgentKind::Claude, sid, &path_s, None, std::slice::from_ref(qa))?;
+    }
+    store.put_ingest_state(&IngestState { path: path_s, agent: AgentKind::Claude, inode, size, offset: offset as i64, mtime })?;
+    Ok(stored)
 }
 
 /// Native segments read before their first prompt never got a title; give them one.
@@ -359,6 +439,104 @@ mod tests {
         drop(fh);
         run(&store, &paths, &cfg, false).unwrap();
         assert_eq!(store.session(&sid).unwrap().title, "omarchy4.6.rc2");
+    }
+
+    #[test]
+    fn codex_side_chat_lands_under_its_parent_session() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        let day = paths.codex_root().join("sessions/2026/12/10");
+        let archive = paths.codex_root().join("archived_sessions");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        let parent = "01a26074-0000-7000-8000-000000000001";
+        let side = "01a26075-0000-7000-8000-000000000002";
+        let rec = |sec: u32, ty: &str, payload: String| {
+            format!(r#"{{"timestamp":"2026-12-10T14:00:{sec:02}.000Z","ordinal":{sec},"type":"{ty}","payload":{payload}}}"#)
+        };
+        let msg = |sec: u32, role: &str, text: &str| {
+            let kind = if role == "assistant" { "output_text" } else { "input_text" };
+            rec(sec, "response_item", format!(r#"{{"type":"message","role":"{role}","content":[{{"type":"{kind}","text":"{text}"}}]}}"#))
+        };
+        let lines = [
+            rec(0, "session_meta", format!(r#"{{"id":"{parent}","cwd":"/w","source":"cli","thread_source":"user"}}"#)),
+            msg(1, "user", "first prompt about pelicans"),
+            msg(2, "assistant", "first reply"),
+            msg(40, "user", "second prompt"),
+            msg(41, "assistant", "second reply"),
+        ];
+        std::fs::write(day.join(format!("rollout-2026-12-10T14-00-00-{parent}.jsonl")), lines.join("\n") + "\n").unwrap();
+        let mut side_lines = vec![
+            rec(30, "session_meta", format!(r#"{{"id":"{side}","forked_from_id":"{parent}","cwd":"/w","source":"vscode","thread_source":"tui_side_chat"}}"#)),
+            msg(30, "user", "Side conversation boundary.\\n\\nEverything before this boundary is inherited history."),
+            msg(31, "user", "what is 2+2? answer FOUR-SIDE"),
+        ];
+        let open = day.join(format!("rollout-2026-12-10T14-00-30-{side}.jsonl"));
+        std::fs::write(&open, side_lines.join("\n") + "\n").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let cfg = Config::default();
+        let all = SessionFilter { visibility: Visibility::Any, ..Default::default() };
+        run(&store, &paths, &cfg, false).unwrap();
+        assert_eq!(store.list_sessions(&all).unwrap().len(), 1, "a side chat is never a session");
+        assert!(store.segment(&segment_id(AgentKind::Codex, side)).unwrap().is_none());
+        let sid = store.segment(&segment_id(AgentKind::Codex, parent)).unwrap().unwrap().session_id.unwrap();
+        let rows = store.side_questions(&sid).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].question.as_str(), rows[0].answer.as_deref(), rows[0].turn), ("what is 2+2? answer FOUR-SIDE", None, 1));
+
+        // Answered, then closed: Codex moves the rollout to the archive. The answer is filled in.
+        side_lines.push(msg(32, "assistant", "FOUR-SIDE"));
+        side_lines.push(msg(45, "user", "and the sky?"));
+        std::fs::remove_file(&open).unwrap();
+        let closed = archive.join(open.file_name().unwrap());
+        std::fs::write(&closed, side_lines.join("\n") + "\n").unwrap();
+        run(&store, &paths, &cfg, false).unwrap();
+        assert_eq!(store.list_sessions(&all).unwrap().len(), 1);
+        let rows = store.side_questions(&sid).unwrap();
+        let got: Vec<(i64, &str, Option<&str>)> = rows.iter().map(|r| (r.turn, r.question.as_str(), r.answer.as_deref())).collect();
+        assert_eq!(got, [(1, "what is 2+2? answer FOUR-SIDE", Some("FOUR-SIDE")), (2, "and the sky?", None)]);
+        assert!(rows.iter().all(|r| r.agent == AgentKind::Codex && r.segment_id == segment_id(AgentKind::Codex, parent)));
+        // Side questions are not part of the dialog a transfer carries.
+        assert!(store.session_items(&sid, false).unwrap().iter().all(|i| !i.text.as_deref().unwrap_or("").contains("SIDE")));
+
+        // The rows outlive the file.
+        std::fs::remove_file(&closed).unwrap();
+        run(&store, &paths, &cfg, true).unwrap();
+        assert_eq!(store.side_questions(&sid).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn claude_btw_questions_come_from_its_prompt_history() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        let proj = paths.claude_root().join("projects/-w");
+        std::fs::create_dir_all(&proj).unwrap();
+        let sid1 = nid("btw1");
+        std::fs::write(proj.join(format!("{sid1}.jsonl")), format!("{U1}\n{A1}\n")).unwrap();
+        // U1 was said at 1790953051694 ms (2026-10-02T14:57:31.694Z).
+        let line = |text: &str, ts: i64, sid: &str| format!(r#"{{"display":"{text}","pastedContents":{{}},"timestamp":{ts},"project":"/w","sessionId":"{sid}"}}"#);
+        let history = paths.claude_root().join("history.jsonl");
+        let first = [line("hello pelican", 1_790_953_051_000, &sid1), line("/btw what is 2+2? answer FOUR-SIDE", 1_790_953_060_000, &sid1)];
+        std::fs::write(&history, first.join("\n") + "\n").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let cfg = Config::default();
+        run(&store, &paths, &cfg, false).unwrap();
+        let sid = store.segment(&format!("claude:{sid1}")).unwrap().unwrap().session_id.unwrap();
+        let rows = store.side_questions(&sid).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].question.as_str(), rows[0].answer.as_deref(), rows[0].turn), ("what is 2+2? answer FOUR-SIDE", None, 1));
+        assert_eq!(rows[0].id, format!("claude:{sid1}@1790953060000"));
+        assert_eq!(sync_claude_btw(&store, &paths.claude_root()).unwrap(), 0, "nothing new");
+        // Only the new lines are read; a question of a session frag does not know yet waits.
+        let mut fh = std::fs::OpenOptions::new().append(true).open(&history).unwrap();
+        writeln!(fh, "{}", line("/btw before the first prompt", 1_790_953_000_000, &sid1)).unwrap();
+        writeln!(fh, "{}", line("/btw elsewhere", 1_790_953_070_000, &nid("btw2"))).unwrap();
+        drop(fh);
+        assert_eq!(sync_claude_btw(&store, &paths.claude_root()).unwrap(), 2);
+        let turns: Vec<i64> = store.side_questions(&sid).unwrap().iter().map(|r| r.turn).collect();
+        assert_eq!(turns, [0, 1]);
+        let n: i64 = store.conn.query_row("SELECT COUNT(*) FROM side_questions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
     }
 
     #[test]

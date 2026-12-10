@@ -8,16 +8,25 @@ use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, Role, ToolCall,
 use crate::noise::{self, Class};
 use anyhow::{Result, bail};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 pub struct CodexAdapter {
     root: PathBuf,
+    workspace_envs: Option<PathBuf>,
 }
 
 impl CodexAdapter {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self { root, workspace_envs: None }
+    }
+
+    pub fn with_workspace_envs(mut self, root: PathBuf) -> Self {
+        self.workspace_envs = Some(root);
+        self
     }
 
     fn models_cache(&self) -> Option<Value> {
@@ -176,7 +185,13 @@ impl CodexAdapter {
     }
 }
 
-/// `(session_meta.payload.cwd, timestamp ms)` from a rollout's first line.
+/// `session_meta.thread_source` of a side conversation opened with `/side`.
+const SIDE_CHAT: &str = "tui_side_chat";
+/// First user message of a side rollout: what comes before it is inherited context.
+const SIDE_BOUNDARY: &str = "Side conversation boundary.";
+
+/// `(session_meta.payload.cwd, timestamp ms)` from a rollout's first line. `None` for a side
+/// conversation (`/side`), which is never the session a launch created.
 fn first_line_meta(path: &Path) -> Option<(String, i64)> {
     use std::io::BufRead;
     let f = std::fs::File::open(path).ok()?;
@@ -187,9 +202,49 @@ fn first_line_meta(path: &Path) -> Option<(String, i64)> {
         return None;
     }
     let p = v.get("payload")?;
+    if p.get("thread_source").and_then(Value::as_str) == Some(SIDE_CHAT) {
+        return None;
+    }
     let cwd = p.get("cwd")?.as_str()?.to_string();
     let ts = v.get("timestamp").or_else(|| p.get("timestamp")).and_then(Value::as_str).and_then(parse_ts)?;
     Some((cwd, ts))
+}
+
+/// Whether a rollout is a side conversation: its `session_meta` (the first line) says
+/// `"thread_source":"tui_side_chat"`. Only the start of the line is read; the field comes before
+/// the long `base_instructions`.
+fn is_side_chat(path: &Path) -> bool {
+    use std::io::{BufRead, Read};
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    let mut head = Vec::new();
+    if std::io::BufReader::new(f.take(64 * 1024)).read_until(b'\n', &mut head).is_err() {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&head);
+    let Some((_, rest)) = head.split_once("\"thread_source\"") else { return false };
+    let rest = rest.trim_start().strip_prefix(':').map(str::trim_start).unwrap_or("");
+    rest.strip_prefix('"').and_then(|r| r.strip_prefix(SIDE_CHAT)).is_some_and(|r| r.starts_with('"'))
+}
+
+fn archived_side_chats(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    type Stamp = (u64, u64, i64, i64);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Stamp, bool)>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() > 8192 {
+        cache.clear();
+    }
+    paths.into_iter().filter(|path| {
+        let Ok(meta) = std::fs::metadata(path) else { return false };
+        let stamp = (meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
+        if let Some((previous, side)) = cache.get(path)
+            && *previous == stamp
+        {
+            return *side;
+        }
+        let side = is_side_chat(path);
+        cache.insert(path.clone(), (stamp, side));
+        side
+    }).collect()
 }
 
 /// Trailing UUID of `rollout-<ts>-<uuid>.jsonl`.
@@ -221,6 +276,21 @@ impl Adapter for CodexAdapter {
     fn discover(&self) -> Result<Vec<PathBuf>> {
         let mut out = Vec::new();
         walk(&self.root.join("sessions"), &mut out);
+        // Closing a `/side` pane moves its rollout here. Other archived threads stay out.
+        let mut archived = Vec::new();
+        walk(&self.root.join("archived_sessions"), &mut archived);
+        if let Some(root) = &self.workspace_envs
+            && let Ok(workspaces) = std::fs::read_dir(root)
+        {
+            for entry in workspaces.flatten() {
+                let archive = entry.path().join("codex/archived_sessions");
+                // A symlink already points to the canonical archive.
+                if std::fs::symlink_metadata(&archive).is_ok_and(|meta| meta.is_dir()) {
+                    walk(&archive, &mut archived);
+                }
+            }
+        }
+        out.extend(archived_side_chats(archived));
         out.sort();
         Ok(out)
     }
@@ -255,6 +325,16 @@ impl Adapter for CodexAdapter {
                         out.meta.cwd = Some(c.to_string());
                     }
                     out.meta.source = p.get("source").and_then(Value::as_str).map(str::to_string);
+                    if p.get("thread_source").and_then(Value::as_str) == Some(SIDE_CHAT) {
+                        // A `/side` conversation: its questions belong to the thread it forked from.
+                        match p.get("forked_from_id").and_then(Value::as_str).filter(|id| super::valid_native_id(id)) {
+                            Some(parent) => out.meta.side_of = Some(parent.to_string()),
+                            None => {
+                                out.meta.is_subagent = true;
+                                break;
+                            }
+                        }
+                    }
                     let src_obj = p.get("source").is_some_and(Value::is_object);
                     let guardian = p.get("thread_source").and_then(Value::as_str) == Some("guardian_review");
                     if src_obj || guardian {
@@ -337,6 +417,20 @@ impl Adapter for CodexAdapter {
                 t if IGNORED_TYPES.contains(&t) => {}
                 _ => out.unknown_records += 1,
             }
+        }
+        if out.meta.side_of.is_some() {
+            // Only what was asked after the boundary is the side conversation's own.
+            let items = std::mem::take(&mut out.items);
+            let Some(boundary) = items
+                .iter()
+                .position(|i| i.kind == ItemKind::User
+                    && i.text.as_deref().is_some_and(|t| t.trim_start().starts_with(SIDE_BOUNDARY)))
+            else {
+                return Ok(out);
+            };
+            let id = uuid_from_name(path).or_else(|| out.meta.native_id.clone()).unwrap_or_default();
+            out.side = crate::model::side_pairs(&id, &items[boundary + 1..]);
+            return Ok(out);
         }
         if !out.meta.is_subagent && from == 0 {
             out.meta.title = curation::title_source(&out.items)
@@ -882,5 +976,103 @@ mod tests {
         assert_eq!(id, b);
         assert!(ad.identify_new(Path::new("/w"), since - 1000, &[b.to_string()]).unwrap().is_none());
         assert!(ad.identify_new(Path::new("/w"), since + 600_000, &[]).unwrap().is_none());
+        // A `/side` chat opened in the same folder is never the launch's own session.
+        let side = format!(
+            r#"{{"timestamp":"{ts}","type":"session_meta","payload":{{"id":"x","cwd":"/w","thread_source":"tui_side_chat","forked_from_id":"{b}"}}}}"#
+        );
+        std::fs::write(day.join(format!("rollout-2026-11-27T10-00-00-{SIDE}.jsonl")), side + "\n").unwrap();
+        assert!(ad.identify_new(Path::new("/w"), since - 1000, &[b.to_string()]).unwrap().is_none());
+    }
+
+    const PARENT: &str = "01a26074-0000-7000-8000-000000000001";
+    const SIDE: &str = "01a26075-0000-7000-8000-000000000002";
+
+    fn msg(ord: u64, role: &str, kind: &str, text: &str) -> String {
+        rec(ord, "response_item", &format!(r#"{{"type":"message","role":"{role}","content":[{{"type":"{kind}","text":"{text}"}}]}}"#))
+    }
+
+    /// A `/side` rollout as Codex 0.175 writes it (test strings only).
+    fn side_rollout(answered: bool) -> Vec<String> {
+        let meta = format!(
+            r#"{{"id":"{SIDE}","forked_from_id":"{PARENT}","forked_from_ordinal_exclusive":27,"cwd":"/w","source":"vscode","thread_source":"tui_side_chat"}}"#
+        );
+        let mut lines = vec![
+            rec(27, "session_meta", &meta),
+            msg(28, "developer", "input_text", "<turn_aborted>\\nThe previous turn was interrupted.\\n</turn_aborted>"),
+            msg(29, "developer", "input_text", "<side_conversation>You are in a side conversation.</side_conversation>"),
+            msg(30, "user", "input_text", "Side conversation boundary.\\n\\nEverything before this boundary is inherited history."),
+            msg(31, "user", "input_text", "what is 2+2? answer FOUR-SIDE"),
+        ];
+        if answered {
+            lines.push(msg(32, "assistant", "output_text", "FOUR-SIDE"));
+            lines.push(msg(33, "user", "input_text", "and the sky? answer BLUE-SIDE"));
+            lines.push(msg(34, "assistant", "output_text", "BLUE-SIDE"));
+        }
+        lines
+    }
+
+    #[test]
+    fn side_rollout_without_boundary_does_not_import_parent_chat() {
+        let d = tempfile::tempdir().unwrap();
+        let mut lines = side_rollout(true);
+        lines.retain(|line| !line.contains(SIDE_BOUNDARY));
+        let path = write(d.path(), &format!("rollout-2026-12-10T15-57-36-{SIDE}.jsonl"), &lines);
+        let parsed = CodexAdapter::new(d.path().into()).parse(&path, 0).unwrap();
+        assert_eq!(parsed.meta.side_of.as_deref(), Some(PARENT));
+        assert!(parsed.items.is_empty() && parsed.side.is_empty());
+    }
+
+    #[test]
+    fn side_chat_is_a_side_thread_of_its_parent() {
+        let d = tempfile::tempdir().unwrap();
+        let a = CodexAdapter::new(d.path().into());
+        let p = write(d.path(), &format!("rollout-2026-12-10T15-57-36-{SIDE}.jsonl"), &side_rollout(true));
+        let o = a.parse(&p, 0).unwrap();
+        assert_eq!(o.meta.side_of.as_deref(), Some(PARENT));
+        assert!(!o.meta.is_subagent && o.items.is_empty() && o.meta.title.is_none());
+        let qa: Vec<(&str, &str, Option<&str>)> = o.side.iter().map(|q| (q.key.as_str(), q.question.as_str(), q.answer.as_deref())).collect();
+        let (k1, k2) = (format!("{SIDE}#1"), format!("{SIDE}#2"));
+        assert_eq!(qa, [(k1.as_str(), "what is 2+2? answer FOUR-SIDE", Some("FOUR-SIDE")), (k2.as_str(), "and the sky? answer BLUE-SIDE", Some("BLUE-SIDE"))]);
+        assert_eq!(o.side[0].asked_at, crate::model::parse_ts("2026-11-27T10:00:31.000Z"));
+        // Not answered yet: the question alone.
+        let q = write(d.path(), &format!("rollout-2026-12-10T15-57-37-{SIDE}.jsonl"), &side_rollout(false));
+        let o = a.parse(&q, 0).unwrap();
+        assert_eq!(o.side.len(), 1);
+        assert_eq!(o.side[0].answer, None);
+        // Without the thread it forked from, it is no session either.
+        let r = write(d.path(), "rollout-c-01a1f4d8-109c-7973-9e6f-a2409f8b6984.jsonl", &[
+            rec(0, "session_meta", r#"{"id":"x","cwd":"/w","source":"vscode","thread_source":"tui_side_chat"}"#),
+        ]);
+        let o = a.parse(&r, 0).unwrap();
+        assert!(o.meta.is_subagent && o.meta.side_of.is_none());
+    }
+
+    #[test]
+    fn discover_takes_only_side_chats_from_the_archive() {
+        let d = tempfile::tempdir().unwrap();
+        let day = d.path().join("sessions/2026/12/10");
+        let archive = d.path().join("archived_sessions");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        write(&day, &format!("rollout-2026-12-10T15-56-43-{PARENT}.jsonl"), &[
+            rec(0, "session_meta", &format!(r#"{{"id":"{PARENT}","cwd":"/w","source":"cli","thread_source":"user"}}"#)),
+        ]);
+        let side = write(&archive, &format!("rollout-2026-12-10T15-57-36-{SIDE}.jsonl"), &side_rollout(true));
+        // An archived ordinary thread stays out of frag's index.
+        write(&archive, "rollout-2026-12-10T15-50-00-01a1f4d8-109c-7973-9e6f-a2409f8b6982.jsonl", &[
+            rec(0, "session_meta", r#"{"id":"01a1f4d8-109c-7973-9e6f-a2409f8b6982","cwd":"/w","source":"cli","thread_source":"user"}"#),
+        ]);
+        let overlay = d.path().join("env-ws/team/codex/archived_sessions");
+        std::fs::create_dir_all(&overlay).unwrap();
+        let workspace_side = write(&overlay, &format!("rollout-2026-12-10T15-57-37-{SIDE}.jsonl"), &side_rollout(true));
+        let found = CodexAdapter::new(d.path().into())
+            .with_workspace_envs(d.path().join("env-ws"))
+            .discover().unwrap();
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found.contains(&side));
+        assert!(found.contains(&workspace_side));
+        assert!(is_side_chat(&side));
+        assert!(!is_side_chat(&day.join(format!("rollout-2026-12-10T15-56-43-{PARENT}.jsonl"))));
+        assert!(!is_side_chat(&archive.join("missing.jsonl")));
     }
 }

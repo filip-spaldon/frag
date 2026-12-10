@@ -4,7 +4,7 @@ use super::app::*;
 use super::ui;
 use crate::cli::Ctx;
 use crate::config::{Config, Paths};
-use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, ToolCall, ToolOutput};
+use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, SideQa, ToolCall, ToolOutput};
 use crate::store::{SearchHit, SegmentUpsert, Store};
 use crate::transfer_run::{self, Event as JobEvent, Step, TransferSpec};
 use std::collections::HashMap;
@@ -266,6 +266,54 @@ fn detail_renders_dialog_and_tool_outputs() {
     assert!(out.contains("│ Cargo.toml"), "outputs shown after o: {out}");
     f.app.on_key(code(KeyCode::Esc));
     assert!(matches!(f.app.screen, Screen::List));
+}
+
+#[test]
+fn detail_shows_side_questions_where_they_were_asked() {
+    let mut f = fx();
+    let at = |r: &str, kind: ItemKind, text: &str, starts: bool, ts: i64| ParsedItem { ts: Some(ts), ..item(r, kind, text, starts) };
+    let st = &f.app.ctx.store;
+    let g = seg(
+        st,
+        AgentKind::Codex,
+        "x1",
+        "/nonexistent/x1.jsonl",
+        "/work/alpha",
+        "Side questions",
+        vec![
+            at("1", ItemKind::User, "find the albatross", true, 1_000),
+            at("2", ItemKind::Assistant, "found it", false, 2_000),
+            at("3", ItemKind::User, "now fix it", true, 5_000),
+            at("4", ItemKind::Assistant, "fixed", false, 6_000),
+        ],
+    );
+    let sid = st.ensure_session_for_segment(&g).unwrap();
+    let qa = |key: &str, at: i64, q: &str, a: Option<&str>| SideQa { key: key.into(), asked_at: Some(at), question: q.into(), answer: a.map(str::to_string) };
+    st.upsert_side_questions(AgentKind::Codex, "x1", "/side", None, &[qa("s#1", 3_000, "what is 2+2? answer FOUR-SIDE", Some("FOUR-SIDE"))]).unwrap();
+    st.upsert_side_questions(AgentKind::Codex, "x1", "/side", None, &[qa("s#2", 7_000, "still there?", None)]).unwrap();
+    // Claude keeps no answer; without a time the question follows the last turn.
+    let none = SideQa { key: "a1@0".into(), asked_at: None, question: "claude side question".into(), answer: None };
+    st.upsert_side_questions(AgentKind::Claude, "a1", "/history", None, &[none]).unwrap();
+    f.app.open_detail(&sid, None);
+    let out = render(&mut f.app, 100, 40);
+    let pos = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));
+    let order = ["found it", "btw  Codex", "what is 2+2? answer FOUR-SIDE", "  FOUR-SIDE", "now fix it", "fixed", "still there?", "no answer recorded"];
+    assert!(order.windows(2).all(|w| pos(w[0]) < pos(w[1])), "{out}");
+    // The transfer dialog stays without them.
+    assert!(st_items_without_side(&f.app, &sid));
+    let claude = f.claude_sid.clone();
+    f.app.open_detail(&claude, None);
+    let out = render(&mut f.app, 100, 40);
+    assert!(out.find("done").unwrap() < out.find("btw  Claude").unwrap(), "{out}");
+    assert!(out.contains("claude side question") && out.contains("answer not saved by Claude Code"), "{out}");
+    for (w, h) in [(160, 8), (60, 16), (50, 30)] {
+        let out = render(&mut f.app, w, h);
+        assert!(!out.is_empty());
+    }
+}
+
+fn st_items_without_side(app: &App, sid: &str) -> bool {
+    app.ctx.store.session_items(sid, true).unwrap().iter().all(|i| !i.text.as_deref().unwrap_or("").contains("FOUR-SIDE"))
 }
 
 #[test]

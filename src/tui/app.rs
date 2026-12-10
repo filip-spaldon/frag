@@ -7,7 +7,7 @@ use crate::ingest;
 use crate::launch;
 use super::theme;
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
-use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, Visibility};
+use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
 use crate::summary::Cancelled;
 use crate::transfer_run::{self, Event as JobEvent, Preview, Ready, Step, TransferSpec};
 use crate::standing;
@@ -1188,6 +1188,8 @@ pub enum Tone {
     Err,
     You,
     Agent(AgentKind),
+    /// The `btw` label of a side question.
+    Side,
 }
 
 #[derive(Clone, Debug)]
@@ -1214,6 +1216,8 @@ pub struct Detail {
     pub session: SessionRow,
     pub segs: Vec<SegmentRow>,
     pub items: Vec<ItemRow>,
+    /// Side questions (`/btw`, `/side`), shown after the turn they were asked in.
+    pub sides: Vec<SideRow>,
     pub remote_snap: Option<SharedSessionCacheRow>,
     pub read_only_banner: Option<String>,
     pub show_tools: bool,
@@ -1275,6 +1279,41 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// Dialog lines of the side questions asked before turn `upto`: a `btw` head with the agent and
+/// the time, the question, then the answer (or why there is none).
+fn side_lines(
+    lines: &mut Vec<DLine>,
+    sides: &mut std::iter::Peekable<std::slice::Iter<'_, SideRow>>,
+    upto: i64,
+    w: usize,
+    day: &mut Option<chrono::NaiveDate>,
+    now: i64,
+) {
+    while let Some(s) = sides.next_if(|s| s.turn < upto) {
+        if !lines.is_empty() {
+            lines.push(DLine::new(LineKind::Blank, s.turn, Vec::new()));
+        }
+        let parts = vec![("btw".into(), Tone::Side), ("  ".into(), Tone::Plain), (s.agent.name().into(), Tone::Agent(s.agent))];
+        let mut head = DLine::new(LineKind::Head, s.turn, parts);
+        head.right = s.asked_at.map(|t| theme::head_time(t, day, now));
+        lines.push(head);
+        for l in wrap_text(&s.question, w - 2) {
+            lines.push(DLine::new(LineKind::Text, s.turn, vec![(format!("  {l}"), Tone::Bold)]));
+        }
+        match &s.answer {
+            Some(a) => {
+                for l in wrap_text(a, w - 2) {
+                    lines.push(DLine::new(LineKind::Text, s.turn, vec![(format!("  {l}"), Tone::Plain)]));
+                }
+            }
+            None => {
+                let why = if s.agent == AgentKind::Claude { "answer not saved by Claude Code" } else { "no answer recorded" };
+                lines.push(DLine::new(LineKind::Text, s.turn, vec![(format!("  {why}"), Tone::Line)]));
+            }
+        }
+    }
+}
+
 impl Detail {
     /// Builds the dialog lines for `width`; cheap when the width did not change.
     pub fn ensure_lines(&mut self, width: usize) {
@@ -1289,7 +1328,12 @@ impl Detail {
         let mut speaker: Option<Option<AgentKind>> = None;
         let mut day = None;
         let mut seg: Option<&str> = None;
+        let mut sides = self.sides.iter().peekable();
         for it in &self.items {
+            if sides.peek().is_some_and(|s| s.turn < it.turn) {
+                side_lines(&mut lines, &mut sides, it.turn, w, &mut day, now);
+                speaker = None;
+            }
             if seg.is_some_and(|s| s != it.segment_id)
                 && let Some(rule) = self.continued(&it.segment_id, it.turn)
             {
@@ -1359,6 +1403,7 @@ impl Detail {
                 _ => {}
             }
         }
+        side_lines(&mut lines, &mut sides, i64::MAX, w, &mut day, now);
         self.lines = lines;
         if let Some(t) = self.jump.take() {
             let head = self.lines.iter().position(|l| l.turn >= t && l.kind == LineKind::Head);
@@ -2823,10 +2868,12 @@ impl App {
             let session = self.ctx.store.session(sid)?;
             let segs = self.ctx.store.session_segments(sid)?;
             let items = self.ctx.store.session_items(sid, false)?;
+            let sides = self.ctx.store.side_questions(sid)?;
             Ok(Detail {
                 session,
                 segs,
                 items,
+                sides,
                 remote_snap: None,
                 read_only_banner,
                 show_tools: false,
@@ -2929,6 +2976,7 @@ impl App {
             session,
             segs: Vec::new(),
             items,
+            sides: Vec::new(),
             remote_snap: Some(snap.clone()),
             read_only_banner: Some(banner),
             show_tools: false,

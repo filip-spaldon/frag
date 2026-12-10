@@ -218,7 +218,7 @@ impl Server {
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "frag", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Session history (history_*), shared/team memory (memory_query, memory_read, memory_write, memory_feedback, memory_topic), and read-only team shared sessions (workspace_sessions, workspace_session_read) across frag agents. Turn numbers count a session's prompts (tN is the N-th user message); the transferred dialog leaves tool calls out, history_show lists them."
+                "instructions": "History of all frag sessions and agents: when the user refers to earlier work, history_search (all_sessions=true) then history_show, before searching files. Shared/team memory: memory_query first, memory_write for verified lessons. Team shared sessions: workspace_sessions, workspace_session_read. Turn numbers count a session's prompts (tN is the N-th user message); history_show lists tool calls, history_tool_output their full output."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools() })),

@@ -77,16 +77,32 @@ fn read_opt(p: &Path) -> String {
     fs::read_to_string(p).unwrap_or_default()
 }
 
+/// When to reach for frag's own MCP tools. Every agent gets it after the shared rules and its
+/// overlay; kept short because it rides along in every session's context.
+pub const FRAG_TOOLS: &str = "## frag tools (MCP server `frag`)\n\
+- The user mentions earlier work (\"we changed\", \"last time\", \"before\", another session): call \
+`history_search` with `all_sessions=true` first, then `history_show` on the hits. Do this before grepping files or backups.\n\
+- Known facts, gotchas, decisions: `memory_query` first. A note's `origin_session` opens with `history_show`. \
+Save a verified reusable lesson with `memory_write`.\n\
+- Full tool output: `history_tool_output`. Team sessions: `workspace_sessions`, `workspace_session_read`.\n";
+
+/// The shared rules, the agent's overlay and the frag tools block.
+fn base_instructions(paths: &Paths, overlay: &str) -> String {
+    let mut s = format!("{}\n\n{}", read_opt(&paths.config_dir.join("AGENTS.md")), read_opt(&paths.config_dir.join(overlay)));
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s.push('\n');
+    s.push_str(FRAG_TOOLS);
+    s
+}
+
 pub fn claude_instructions(paths: &Paths) -> String {
-    format!("{}\n\n{}", read_opt(&paths.config_dir.join("AGENTS.md")), read_opt(&paths.config_dir.join("overlays/claude.md")))
+    base_instructions(paths, "overlays/claude.md")
 }
 
 pub fn codex_instructions(paths: &Paths, cfg: &Config) -> String {
-    let mut s = format!(
-        "{}\n\n{}",
-        read_opt(&paths.config_dir.join("AGENTS.md")),
-        read_opt(&paths.config_dir.join("overlays/codex.md"))
-    );
+    let mut s = base_instructions(paths, "overlays/codex.md");
     let mut agents = crate::settings::subagents_for(paths, cfg, AgentKind::Codex);
     for p in crate::env::claude_plugins(paths) {
         for a in p.agents {
@@ -107,14 +123,10 @@ pub fn codex_instructions(paths: &Paths, cfg: &Config) -> String {
 }
 
 pub fn agy_instructions(paths: &Paths) -> String {
-    let mut rules = format!(
-        "{}\n\n{}",
-        read_opt(&paths.config_dir.join("AGENTS.md")),
-        read_opt(&paths.config_dir.join("overlays/agy.md"))
-    );
+    let mut rules = base_instructions(paths, "overlays/agy.md");
     let memory = paths.memory_dir().join("MEMORY.md");
     if memory.is_file() {
-        rules.push_str(&format!("\n\nRead the shared memory index at {} when starting a task.\n", memory.display()));
+        rules.push_str(&format!("\nShared memory index for browsing: {} (`memory_query` first).\n", memory.display()));
     }
     rules
 }
@@ -250,7 +262,11 @@ mod tests {
         let r = render(&paths, &cfg).unwrap();
         assert!(r.codex_bytes > 0);
         let g = &paths.generated;
-        assert_eq!(fs::read_to_string(g.join("claude/instructions.md")).unwrap(), "SHARED\n\nCL");
+        assert_eq!(fs::read_to_string(g.join("claude/instructions.md")).unwrap(), format!("SHARED\n\nCL\n\n{FRAG_TOOLS}"));
+        // Every agent learns when to use frag's MCP tools.
+        for text in [claude_instructions(&paths), codex_instructions(&paths, &cfg), agy_instructions(&paths)] {
+            assert_eq!(text.matches(FRAG_TOOLS).count(), 1, "{text}");
+        }
         // Skills and subagents land in frag's agent homes (no plugin, no catalog).
         let link = paths.claude_root().join("skills/alpha");
         assert_eq!(fs::read_link(&link).unwrap(), paths.config_dir.join("skills/alpha"));

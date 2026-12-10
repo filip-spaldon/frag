@@ -429,3 +429,10 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     return`, `esc leaves it in bg`, Help `send it to bg`. 344 tests, clippy 0. Seen once: the
     memory/MCP tests that resolve a project under a temp home failed (`"tmp"` instead of
     `"work"`) while `/tmp/.git` existed; they passed on the next runs.
+- 2026-12-10 frag tools block. In session 3356f6db Codex answered "what did we change" by
+  grepping configs, backups and memory files, and used `history_search` only when told to.
+  Every agent's rendered instructions now end with a built-in block (`render::FRAG_TOOLS`,
+  ~90 tokens): earlier work -> `history_search` (`all_sessions=true`) + `history_show` before
+  grepping files; facts -> `memory_query` first; `origin_session` -> `history_show`. The MCP
+  `initialize` instructions say when to use the tools instead of only listing them. The user's
+  `AGENTS.md` lost its now duplicate rule 8 and rule 7 starts with `memory_query`. 344 tests.

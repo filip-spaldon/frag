@@ -101,10 +101,17 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 
 `generated/` holds per-launch artifacts, regenerated when sources change (mtime check at each launch):
 
-- `claude/instructions.md`: `AGENTS.md` + `overlays/claude.md`
+- `claude/instructions.md`: `AGENTS.md` + `overlays/claude.md` + the frag tools block
 - `claude/plugin/`: `.claude-plugin/plugin.json`, `skills/` (symlinks to config skills scoped to Claude), `agents/`
 - `claude/mcp.json`: the frag MCP server definition
-- `codex/developer_instructions.md`: `AGENTS.md` + `overlays/codex.md` + skills catalog (§16)
+- `codex/developer_instructions.md`: `AGENTS.md` + `overlays/codex.md` + the frag tools block +
+  skills catalog (§16)
+
+The frag tools block (`render::FRAG_TOOLS`, ~90 tokens) is built in and goes to every agent: when
+the user refers to earlier work, `history_search` with `all_sessions=true` and `history_show`
+come before grepping files or backups; facts start with `memory_query`; a note's
+`origin_session` opens with `history_show`; `memory_write` saves verified lessons. The MCP
+server's `initialize` instructions say the same in one paragraph.
 
 ## 8. Agent adapters
 
@@ -226,8 +233,8 @@ tolerate a partial last line (an agent may be writing it).
   `Propagating selected model override to backend: label="..."` line from that launch's log and
   records the session's own model and effort on its segment (other agents also record their launch
   model when a new segment has none yet).
-- **Injection** (`frag render`, §9): rules = `AGENTS.md` + `overlays/agy.md` + a pointer to the
-  shared `memory/MEMORY.md`, written to `.gemini/AGENTS.md`; skills linked into
+- **Injection** (`frag render`, §9): rules = `AGENTS.md` + `overlays/agy.md` + the frag tools block +
+  a pointer to the shared `memory/MEMORY.md` (for browsing; `memory_query` first), written to `.gemini/AGENTS.md`; skills linked into
   `.gemini/config/skills` (skills Agy installs itself become shared); subagents copied into
   `.gemini/config/agents`; shared MCP servers (no SSE) plus `frag` merged into
   `.gemini/config/mcp_config.json` under a lock, with an ownership record so servers frag

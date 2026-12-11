@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "frag"
-version = "0.7.0-beta.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",

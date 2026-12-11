@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "frag"
-version = "0.7.0-beta.1"
+version = "0.8.0"
 edition = "2024"
 description = "Session hub for AI coding agents: shared history, skills and memory across Claude Code, Codex and Antigravity"
 license = "MIT"

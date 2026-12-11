@@ -474,3 +474,4 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
     preserved session, segment, item and memory counts on a fresh copy.
   - Open: Claude does not persist side answers. Agy capture needs the watcher or an index run
     before the overlay closes. TUI search (`/`) does not search side questions yet.
+- 2026-12-11 Release v0.8.0 (team workspaces with frag-server, background agents, agent side questions; Linux x86_64 + macOS arm64/x86_64 binaries).

@@ -377,18 +377,10 @@ pub(crate) fn launch_locked(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks>)
     }
     let _mcp_guard = if spec.agent == AgentKind::Claude {
         let dir = ctx.paths.generated.join("claude");
-        sweep_stale_mcp_configs(&dir);
         if let Some(json) = adapters::claude::mcp_config_json(&injection, &spec.session_id, active_ws.as_deref()) {
-            std::fs::create_dir_all(&dir)?;
-            let path = dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4()));
-            let mut f = adapters::create_private(&path)?;
-            {
-                use std::os::fd::AsRawFd;
-                let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            }
-            std::io::Write::write_all(&mut f, json.as_bytes())?;
-            injection.mcp_config_file = Some(path.clone());
-            Some(PrivateMcp { path, _lock: f })
+            let guard = write_private_mcp(&dir, &json)?;
+            injection.mcp_config_file = Some(guard.path.clone());
+            Some(guard)
         } else {
             None
         }
@@ -1237,9 +1229,24 @@ impl Drop for TmuxWindow {
     }
 }
 
-struct PrivateMcp {
-    path: PathBuf,
+/// A `0600` `mcp-<uuid>.json` in `dir`, flock-ed while this guard lives and removed on drop.
+pub(crate) struct PrivateMcp {
+    pub(crate) path: PathBuf,
     _lock: std::fs::File,
+}
+
+/// Writes the Claude MCP config of one launch (crew roles too); `dir` is `generated/claude`.
+pub(crate) fn write_private_mcp(dir: &Path, json: &str) -> Result<PrivateMcp> {
+    sweep_stale_mcp_configs(dir);
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4()));
+    let mut f = adapters::create_private(&path)?;
+    {
+        use std::os::fd::AsRawFd;
+        let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    }
+    std::io::Write::write_all(&mut f, json.as_bytes())?;
+    Ok(PrivateMcp { path, _lock: f })
 }
 
 impl Drop for PrivateMcp {

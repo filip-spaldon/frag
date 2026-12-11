@@ -1,0 +1,232 @@
+use super::agy::AgyAdapter;
+use super::claude::ClaudeAdapter;
+use super::codex::CodexAdapter;
+use super::{Grant, HeadlessRequest, Injection};
+use crate::config::AgentCfg;
+use crate::crew::model::{Approvals, Role};
+use crate::settings::McpServer;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn req(role: Role, approvals: Approvals) -> HeadlessRequest {
+    let dir = std::env::temp_dir().join(format!("frag-headless-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let instructions = dir.join("instructions.md");
+    std::fs::write(&instructions, "SHARED").unwrap();
+    let shared = McpServer { command: Some("shared-mcp".into()), args: vec!["serve".into()], ..Default::default() };
+    HeadlessRequest {
+        cwd: "/work/proj".into(), model: "m1".into(), effort: "low".into(), crew: "crew1".into(), role,
+        frag_session: "role-sid".into(), role_prompt: "ROLE".into(), access: role.access(), approvals,
+        injection: Injection {
+            instructions_file: Some(instructions), instructions_text: Some("SHARED".into()),
+            plugin_dir: Some("/plug".into()), frag_bin: Some("/bin/frag".into()),
+            mcp: vec![("shared".into(), shared)], ..Default::default()
+        },
+    }
+}
+
+fn args(c: &Command) -> Vec<String> {
+    c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+}
+
+fn env(c: &Command, key: &str) -> Option<String> {
+    c.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+}
+
+fn value<'a>(args: &'a [String], flag: &str) -> &'a str {
+    let at = args.iter().position(|a| a == flag).unwrap_or_else(|| panic!("missing {flag}"));
+    &args[at + 1]
+}
+
+fn crew_env_ok(c: &Command, agent: &str) {
+    assert_eq!(env(c, "FRAG_CREW").as_deref(), Some("crew1"));
+    assert!(env(c, "FRAG_ROLE").is_some());
+    assert_eq!(env(c, "FRAG_SESSION_ID").as_deref(), Some("role-sid"));
+    assert_eq!(env(c, "FRAG_CWD").as_deref(), Some("/work/proj"));
+    assert_eq!(env(c, "FRAG_AGENT").as_deref(), Some(agent));
+    assert!(c.get_envs().any(|(k, v)| k == "FRAG_WORKSPACE" && v.is_none()));
+    assert_eq!(c.get_current_dir().unwrap(), std::path::Path::new("/work/proj"));
+}
+
+fn no_resume(args: &[String]) {
+    for a in args {
+        for bad in ["resume", "--session-id", "--conversation", "--continue", "--fork"] {
+            assert!(!a.contains(bad), "unexpected {bad} in {a}");
+        }
+    }
+}
+
+#[test]
+fn grants_follow_access_and_approvals() {
+    for approvals in [Approvals::Auto, Approvals::Ask, Approvals::Bypass] {
+        for role in [Role::Coordinator, Role::Planner, Role::Reviewer] {
+            assert_eq!(req(role, approvals).grant(), Grant::ReadOnly);
+        }
+    }
+    assert_eq!(req(Role::Executor, Approvals::Auto).grant(), Grant::Write { ask: false });
+    assert_eq!(req(Role::Tester, Approvals::Ask).grant(), Grant::Write { ask: true });
+    assert_eq!(req(Role::Executor, Approvals::Bypass).grant(), Grant::Bypass);
+}
+
+#[test]
+fn claude_headless_arguments_and_env() {
+    let adapter = ClaudeAdapter::new(PathBuf::from("/home/claude"));
+    let cfg = AgentCfg::default();
+    let r = req(Role::Executor, Approvals::Auto);
+    let c = adapter.headless_command(&r, &cfg).unwrap();
+    let a = args(&c);
+    assert_eq!(&a[..6], ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
+    assert_eq!(value(&a, "--model"), "m1");
+    assert_eq!(value(&a, "--effort"), "low");
+    assert!(a.contains(&"--strict-mcp-config".to_string()));
+    assert_eq!(value(&a, "--append-system-prompt"), "SHARED\n\nROLE");
+    assert_eq!(value(&a, "--plugin-dir"), "/plug");
+    assert_eq!(value(&a, "--permission-mode"), "auto");
+    assert!(a.contains(&"--allow-dangerously-skip-permissions".to_string()));
+    assert!(!a.contains(&"--permission-prompt-tool".to_string()));
+    assert!(!a.contains(&"--tools".to_string()));
+    no_resume(&a);
+    assert!(!a.iter().any(|x| x == "--append-system-prompt-file"));
+    let mcp: serde_json::Value = serde_json::from_str(value(&a, "--mcp-config")).unwrap();
+    assert_eq!(mcp["mcpServers"]["shared"]["command"], "shared-mcp");
+    assert_eq!(mcp["mcpServers"]["frag"]["command"], "/bin/frag");
+    assert_eq!(mcp["mcpServers"]["frag"]["args"], serde_json::json!(["mcp", "--session", "role-sid"]));
+    let e = &mcp["mcpServers"]["frag"]["env"];
+    assert_eq!(e["FRAG_CREW"], "crew1");
+    assert_eq!(e["FRAG_ROLE"], "executor");
+    assert_eq!(e["FRAG_SESSION_ID"], "role-sid");
+    assert_eq!(e["FRAG_CWD"], "/work/proj");
+    assert_eq!(e["FRAG_AGENT"], "claude");
+    assert_eq!(env(&c, "CLAUDE_CONFIG_DIR").as_deref(), Some("/home/claude"));
+    assert_eq!(env(&c, "FRAG_ROLE").as_deref(), Some("executor"));
+    crew_env_ok(&c, "claude");
+}
+
+#[test]
+fn claude_mcp_config_file_replaces_inline_json() {
+    let adapter = ClaudeAdapter::new(PathBuf::from("/home/claude"));
+    let mut r = req(Role::Executor, Approvals::Auto);
+    r.injection.mcp_config_file = Some("/gen/claude/mcp-1.json".into());
+    let a = args(&adapter.headless_command(&r, &AgentCfg::default()).unwrap());
+    assert_eq!(value(&a, "--mcp-config"), "/gen/claude/mcp-1.json");
+}
+
+#[test]
+fn claude_permission_modes() {
+    let adapter = ClaudeAdapter::new(PathBuf::from("/home/claude"));
+    let cfg = AgentCfg::default();
+    let a = |role, approvals| args(&adapter.headless_command(&req(role, approvals), &cfg).unwrap());
+    let ask = a(Role::Executor, Approvals::Ask);
+    assert_eq!(value(&ask, "--permission-mode"), "manual");
+    assert_eq!(value(&ask, "--permission-prompt-tool"), "stdio");
+    assert_eq!(value(&ask, "--permission-prompts"), "host");
+    let tester = a(Role::Tester, Approvals::Bypass);
+    assert_eq!(value(&tester, "--permission-mode"), "bypassPermissions");
+    for approvals in [Approvals::Auto, Approvals::Ask, Approvals::Bypass] {
+        for role in [Role::Planner, Role::Reviewer, Role::Coordinator] {
+            let ro = a(role, approvals);
+            assert_eq!(value(&ro, "--permission-mode"), "plan");
+            assert!(!ro.contains(&"--allow-dangerously-skip-permissions".to_string()));
+            assert!(!ro.iter().any(|x| x.contains("bypass")));
+        }
+    }
+    let coordinator = a(Role::Coordinator, Approvals::Auto);
+    assert_eq!(value(&coordinator, "--tools"), "");
+    assert!(!a(Role::Planner, Approvals::Auto).contains(&"--tools".to_string()));
+}
+
+#[test]
+fn claude_rejects_bad_model_and_missing_frag() {
+    let adapter = ClaudeAdapter::new(PathBuf::from("/home/claude"));
+    let mut r = req(Role::Executor, Approvals::Auto);
+    r.model = "--evil".into();
+    assert!(adapter.headless_command(&r, &AgentCfg::default()).is_err());
+    let mut r = req(Role::Executor, Approvals::Auto);
+    r.injection.frag_bin = None;
+    assert!(adapter.headless_command(&r, &AgentCfg::default()).is_err());
+}
+
+#[test]
+fn codex_headless_command_and_thread_start() {
+    let adapter = CodexAdapter::new(PathBuf::from("/home/codex"));
+    let cfg = AgentCfg::default();
+    let (c, start) = adapter.headless_command(&req(Role::Executor, Approvals::Auto), &cfg).unwrap();
+    assert_eq!(args(&c), ["app-server"]);
+    assert_eq!(env(&c, "CODEX_HOME").as_deref(), Some("/home/codex"));
+    assert_eq!(env(&c, "FRAG_ROLE").as_deref(), Some("executor"));
+    crew_env_ok(&c, "codex");
+    assert_eq!((start.sandbox, start.approval_policy), ("workspace-write", "never"));
+    assert_eq!(start.developer_instructions, "SHARED\n\nROLE");
+    let params = start.thread_start_params();
+    assert_eq!(params["model"], "m1");
+    assert_eq!(params["cwd"], "/work/proj");
+    assert_eq!(params["config"]["model_reasoning_effort"], "low");
+    let frag = &params["config"]["mcp_servers"]["frag"];
+    assert_eq!(frag["command"], "/bin/frag");
+    assert_eq!(frag["args"], serde_json::json!(["mcp", "--session", "role-sid"]));
+    assert_eq!(frag["env"]["FRAG_CREW"], "crew1");
+    assert_eq!(frag["env"]["FRAG_AGENT"], "codex");
+    assert_eq!(params["config"]["mcp_servers"]["shared"]["command"], "shared-mcp");
+    assert!(params.get("threadId").is_none());
+    no_resume(&args(&c));
+}
+
+#[test]
+fn codex_sandbox_and_approval_by_role_and_mode() {
+    let adapter = CodexAdapter::new(PathBuf::from("/home/codex"));
+    let cfg = AgentCfg::default();
+    let s = |role, approvals| adapter.headless_command(&req(role, approvals), &cfg).unwrap().1;
+    for approvals in [Approvals::Auto, Approvals::Ask, Approvals::Bypass] {
+        for role in [Role::Planner, Role::Reviewer, Role::Coordinator] {
+            let start = s(role, approvals);
+            assert_eq!((start.sandbox, start.approval_policy), ("read-only", "never"));
+        }
+    }
+    let ask = s(Role::Executor, Approvals::Ask);
+    assert_eq!((ask.sandbox, ask.approval_policy), ("workspace-write", "on-request"));
+    let bypass = s(Role::Tester, Approvals::Bypass);
+    assert_eq!((bypass.sandbox, bypass.approval_policy), ("danger-full-access", "never"));
+}
+
+#[test]
+fn agy_headless_command_and_acp_setup() {
+    let root = PathBuf::from("/home/agy/.gemini");
+    let adapter = AgyAdapter::new(root);
+    let cfg = AgentCfg::default();
+    let (c, setup) = adapter.headless_command(&req(Role::Reviewer, Approvals::Bypass), &cfg).unwrap();
+    assert_eq!(args(&c), ["acp", "--disable-telemetry"]);
+    assert_eq!(env(&c, "HOME").as_deref(), Some("/home/agy"));
+    assert_eq!(env(&c, "FRAG_ROLE").as_deref(), Some("reviewer"));
+    crew_env_ok(&c, "agy");
+    assert_eq!(setup.preamble, "SHARED\n\nROLE");
+    assert_eq!(setup.options.last().unwrap(), &("mode", "plan".to_string()));
+    assert_eq!(setup.options[0], ("model", "m1".to_string()));
+    assert!(setup.options.contains(&("thought_level", "low".to_string())));
+    let servers = setup.mcp_servers.as_array().unwrap();
+    assert_eq!(servers[0]["name"], "shared");
+    let frag = servers.last().unwrap();
+    assert_eq!(frag["name"], "frag");
+    assert!(frag["env"].as_array().unwrap().iter().any(|e| e["name"] == "FRAG_CREW" && e["value"] == "crew1"));
+}
+
+#[test]
+fn agy_modes_and_bypass_flag() {
+    let adapter = AgyAdapter::new(PathBuf::from("/home/agy/.gemini"));
+    let cfg = AgentCfg::default();
+    let go = |role, approvals| adapter.headless_command(&req(role, approvals), &cfg).unwrap();
+    let mode = |setup: &super::agy::AcpSetup| setup.options.iter().find(|(k, _)| *k == "mode").unwrap().1.clone();
+    let (c, setup) = go(Role::Executor, Approvals::Bypass);
+    assert!(args(&c).contains(&"--dangerously-skip-permissions".to_string()));
+    assert_eq!(mode(&setup), "auto");
+    let (c, setup) = go(Role::Executor, Approvals::Auto);
+    assert!(!args(&c).contains(&"--dangerously-skip-permissions".to_string()));
+    assert_eq!(mode(&setup), "auto");
+    assert_eq!(mode(&go(Role::Tester, Approvals::Ask).1), "default");
+    for approvals in [Approvals::Auto, Approvals::Ask, Approvals::Bypass] {
+        for role in [Role::Planner, Role::Reviewer, Role::Coordinator] {
+            let (c, setup) = go(role, approvals);
+            assert!(!args(&c).iter().any(|a| a.contains("dangerously")));
+            assert_eq!(mode(&setup), "plan");
+        }
+    }
+}

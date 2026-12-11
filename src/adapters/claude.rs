@@ -6,7 +6,8 @@ use crate::curation;
 use crate::markers;
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, Role, SideQa, ToolCall, ToolOutput, NativeDoc, parse_ts};
 use crate::noise::{self, Class};
-use anyhow::{Result, bail};
+use crate::crew::model::Access;
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -53,6 +54,75 @@ impl ClaudeAdapter {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
     }
+}
+
+impl ClaudeAdapter {
+#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
+    /// `claude -p` over stream-json for one crew role: frag's home, a fresh native session and no
+    /// resume arguments. The read-only roles run in plan mode and never see a write grant.
+    pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<Command> {
+        req.validate()?;
+        let inj = &req.injection;
+        let mut c = Command::new(&cfg.binary);
+        c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
+        c.args(["--model", &req.model, "--effort", &req.effort, "--strict-mcp-config"]);
+        if let Some(file) = &inj.mcp_config_file {
+            c.arg("--mcp-config").arg(file);
+        } else {
+            c.arg("--mcp-config").arg(headless_mcp_json(req)?);
+        }
+        // One flag: --append-system-prompt-file would be a second source for the same text.
+        let mut text = match &inj.instructions_file {
+            Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
+            None => String::new(),
+        };
+        if !text.is_empty() && !req.role_prompt.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&req.role_prompt);
+        if !text.is_empty() {
+            c.arg("--append-system-prompt").arg(text);
+        }
+        if let Some(d) = &inj.plugin_dir {
+            c.arg("--plugin-dir").arg(d);
+        }
+        let grant = req.grant();
+        c.arg("--permission-mode").arg(match grant {
+            super::Grant::ReadOnly => "plan",
+            super::Grant::Write { ask: true } => "manual",
+            super::Grant::Write { ask: false } => "auto",
+            super::Grant::Bypass => "bypassPermissions",
+        });
+        c.args(["--permission-prompts", "host"]);
+        if grant == (super::Grant::Write { ask: true }) {
+            c.args(["--permission-prompt-tool", "stdio"]);
+        }
+        if !matches!(grant, super::Grant::ReadOnly) {
+            // Lets `set_permission_mode` move a running write role to bypass.
+            c.arg("--allow-dangerously-skip-permissions");
+        }
+        if req.access == Access::ToolsOnly {
+            c.args(["--tools", ""]);
+        }
+        c.args(["--allowedTools", "mcp__frag"]);
+        req.apply_env(&mut c, AgentKind::Claude);
+        c.env("CLAUDE_CONFIG_DIR", &self.root);
+        Ok(c)
+    }
+}
+
+/// The `--mcp-config` JSON of a crew role: shared servers plus `frag mcp` with the crew
+/// environment. A caller that writes it to a private file passes the path in
+/// `Injection::mcp_config_file` (secrets stay out of argv).
+#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
+pub fn headless_mcp_json(req: &super::HeadlessRequest) -> Result<String> {
+    req.frag_mcp()?;
+    let json = mcp_config_json(&req.injection, &req.frag_session, None).context("no MCP servers")?;
+    let mut v: serde_json::Value = serde_json::from_str(&json)?;
+    let env: serde_json::Map<String, serde_json::Value> =
+        req.crew_env(AgentKind::Claude).into_iter().map(|(k, val)| (k.to_string(), val.into())).collect();
+    v["mcpServers"]["frag"]["env"] = env.into();
+    Ok(v.to_string())
 }
 
 pub fn mcp_config_json(inj: &super::Injection, frag_session: &str, workspace: Option<&str>) -> Option<String> {

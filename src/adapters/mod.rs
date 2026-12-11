@@ -3,8 +3,11 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+#[cfg(test)]
+mod headless_tests;
 
 use crate::config::{AgentCfg, Paths};
+use crate::crew::model::{Access, Approvals, Role};
 use crate::model::{AgentKind, ParseOutput, NativeDoc};
 use anyhow::{Context, Result, bail};
 use std::fs::File;
@@ -52,6 +55,81 @@ pub struct LaunchRequest {
     pub workspace: Option<String>,
     /// Per-launch isolated agent home override (Codex: `CODEX_HOME`, Agy: `HOME`).
     pub home_override: Option<PathBuf>,
+}
+
+/// One headless crew process: a fresh native session, no resume of any kind (frag owns the
+/// session, spec Review 4). Built from the same injection as an interactive launch.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
+pub struct HeadlessRequest {
+    pub cwd: PathBuf,
+    pub model: String,
+    pub effort: String,
+    /// Crew session id (`FRAG_CREW`).
+    pub crew: String,
+    pub role: Role,
+    /// frag session id of the role (`FRAG_SESSION_ID`, MCP `--session`).
+    pub frag_session: String,
+    /// Role prompt appended to the shared instructions.
+    pub role_prompt: String,
+    pub access: Access,
+    pub approvals: Approvals,
+    pub injection: Injection,
+}
+
+/// What a role may do, from its access and the crew's approvals mode. Read-only roles never
+/// get write permissions or bypass, whatever the approvals are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
+pub enum Grant {
+    ReadOnly,
+    /// Writes inside the workspace; `ask` makes the agent request each approval from frag.
+    Write { ask: bool },
+    Bypass,
+}
+
+#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
+impl HeadlessRequest {
+    pub fn grant(&self) -> Grant {
+        match (self.access, self.approvals) {
+            (Access::ToolsOnly | Access::ReadOnly, _) => Grant::ReadOnly,
+            (_, Approvals::Bypass) => Grant::Bypass,
+            (_, Approvals::Ask) => Grant::Write { ask: true },
+            (_, Approvals::Auto) => Grant::Write { ask: false },
+        }
+    }
+
+    /// Environment of the agent process and of its `frag mcp` child.
+    pub fn crew_env(&self, agent: AgentKind) -> Vec<(&'static str, String)> {
+        vec![
+            ("FRAG_CREW", self.crew.clone()),
+            ("FRAG_ROLE", self.role.to_string()),
+            ("FRAG_SESSION_ID", self.frag_session.clone()),
+            ("FRAG_CWD", self.cwd.to_string_lossy().into_owned()),
+            ("FRAG_AGENT", agent.as_str().to_string()),
+        ]
+    }
+
+    /// `frag mcp` command and arguments; crew tools need frag's own binary.
+    pub fn frag_mcp(&self) -> Result<(String, Vec<String>)> {
+        let bin = self.injection.frag_bin.as_ref().context("crew needs the frag executable for its MCP server")?;
+        Ok((bin.to_string_lossy().into_owned(),
+            vec!["mcp".into(), "--session".into(), self.frag_session.clone()]))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_model_effort(Some(&self.model), Some(&self.effort))
+    }
+
+    fn apply_env(&self, cmd: &mut Command, agent: AgentKind) {
+        for (k, v) in self.crew_env(agent) {
+            cmd.env(k, v);
+        }
+        cmd.env_remove("FRAG_WORKSPACE");
+        if !self.cwd.as_os_str().is_empty() {
+            cmd.current_dir(&self.cwd);
+        }
+    }
 }
 
 pub(crate) fn active_workspace(ws: Option<&str>) -> Option<&str> {

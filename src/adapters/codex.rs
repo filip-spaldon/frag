@@ -14,12 +14,89 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
+/// What the driver sends in `thread/start` for a crew role; none of it goes into argv.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
+pub struct CodexStart {
+    pub cwd: PathBuf,
+    pub model: String,
+    pub effort: String,
+    /// Shared developer instructions plus the role prompt.
+    pub developer_instructions: String,
+    /// `config` of the thread: `mcp_servers` (shared servers and `frag mcp` with the crew
+    /// environment) and `model_reasoning_effort`.
+    pub config: Value,
+    /// `read-only`, `workspace-write` or `danger-full-access`.
+    pub sandbox: &'static str,
+    /// `never` or `on-request`.
+    pub approval_policy: &'static str,
+}
+
+#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
+impl CodexStart {
+    pub fn thread_start_params(&self) -> Value {
+        serde_json::json!({
+            "cwd": self.cwd, "model": self.model, "developerInstructions": self.developer_instructions,
+            "sandbox": self.sandbox, "approvalPolicy": self.approval_policy, "config": self.config,
+        })
+    }
+}
+
 pub struct CodexAdapter {
     root: PathBuf,
     workspace_envs: Option<PathBuf>,
 }
 
 impl CodexAdapter {
+#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
+    /// `codex app-server` in frag's Codex home, plus the `thread/start` settings of one crew
+    /// role. Always a new thread: the driver never sends `thread/resume`.
+    pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<(Command, CodexStart)> {
+        req.validate()?;
+        let inj = &req.injection;
+        let mut servers = serde_json::Map::new();
+        for (name, m) in &inj.mcp {
+            if !crate::settings::valid_name(name) {
+                continue;
+            }
+            let v = if let Some(url) = &m.url {
+                serde_json::json!({"url": url, "http_headers": m.headers, "env_http_headers": m.env_headers})
+            } else if let Some(command) = &m.command {
+                serde_json::json!({"command": command, "args": m.args, "env": m.env})
+            } else {
+                continue;
+            };
+            servers.insert(name.clone(), v);
+        }
+        let (command, args) = req.frag_mcp()?;
+        let env: serde_json::Map<String, Value> =
+            req.crew_env(AgentKind::Codex).into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
+        servers.insert("frag".into(), serde_json::json!({"command": command, "args": args, "env": env}));
+        let mut text = inj.instructions_text.clone().unwrap_or_default();
+        if !text.is_empty() && !req.role_prompt.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&req.role_prompt);
+        let (sandbox, approval_policy) = match req.grant() {
+            super::Grant::ReadOnly => ("read-only", "never"),
+            super::Grant::Write { ask: true } => ("workspace-write", "on-request"),
+            super::Grant::Write { ask: false } => ("workspace-write", "never"),
+            super::Grant::Bypass => ("danger-full-access", "never"),
+        };
+        let start = CodexStart {
+            cwd: req.cwd.clone(), model: req.model.clone(), effort: req.effort.clone(),
+            developer_instructions: text,
+            config: serde_json::json!({"mcp_servers": servers, "model_reasoning_effort": req.effort}),
+            sandbox, approval_policy,
+        };
+        let mut c = Command::new(&cfg.binary);
+        c.arg("app-server");
+        req.apply_env(&mut c, AgentKind::Codex);
+        // frag's own Codex home: the user's ~/.codex stays out of it.
+        c.env("CODEX_HOME", &self.root);
+        Ok((c, start))
+    }
+
     pub fn new(root: PathBuf) -> Self {
         Self { root, workspace_envs: None }
     }

@@ -14,6 +14,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// What the driver sends to `agy acp` for a crew role.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
+pub struct AcpSetup {
+    pub cwd: PathBuf,
+    /// `mcpServers` of `session/new`.
+    pub mcp_servers: Value,
+    /// `session/set_config_option` pairs (config id, value): `model`, `thought_level`, `mode`.
+    pub options: Vec<(&'static str, String)>,
+    /// ACP has no instruction channel: the driver puts this before the first prompt.
+    pub preamble: String,
+}
+
 pub struct AgyAdapter {
     root: PathBuf,
 }
@@ -212,6 +225,56 @@ fn imported_metadata(root: &Path, native_id: &str) -> PathBuf {
 }
 
 impl AgyAdapter {
+#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
+    /// `agy acp` with frag's Agy home as `HOME`, plus the `session/new` and
+    /// `session/set_config_option` content of one crew role. Always a new session.
+    pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<(Command, AcpSetup)> {
+        req.validate()?;
+        let home = self.root.parent().context("missing Antigravity profile home")?;
+        let inj = &req.injection;
+        let pairs = |m: &std::collections::BTreeMap<String, String>| -> Vec<Value> {
+            m.iter().map(|(k, v)| serde_json::json!({"name": k, "value": v})).collect()
+        };
+        let mut servers = Vec::new();
+        for (name, m) in &inj.mcp {
+            if !crate::settings::valid_name(name) || m.is_sse() {
+                continue;
+            }
+            if let Some(url) = &m.url {
+                servers.push(serde_json::json!({"type": "http", "name": name, "url": url, "headers": pairs(&m.headers)}));
+            } else if let Some(command) = &m.command {
+                servers.push(serde_json::json!({"name": name, "command": command, "args": m.args, "env": pairs(&m.env)}));
+            }
+        }
+        let (bin, args) = req.frag_mcp()?;
+        let env: std::collections::BTreeMap<String, String> =
+            req.crew_env(AgentKind::Agy).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        servers.push(serde_json::json!({"name": "frag", "command": bin, "args": args, "env": pairs(&env)}));
+        let (model, uses_variant) = catalog::selection(&self.root, &req.model, &req.effort);
+        let mut options = vec![("model", model)];
+        if !uses_variant {
+            options.push(("thought_level", req.effort.clone()));
+        }
+        let grant = req.grant();
+        options.push(("mode", match grant {
+            super::Grant::ReadOnly => "plan",
+            super::Grant::Write { ask: true } => "default",
+            super::Grant::Write { ask: false } | super::Grant::Bypass => "auto",
+        }.into()));
+        let mut c = command(&cfg.binary, home);
+        c.args(["acp", "--disable-telemetry"]);
+        if grant == super::Grant::Bypass {
+            c.arg("--dangerously-skip-permissions");
+        }
+        req.apply_env(&mut c, AgentKind::Agy);
+        let mut preamble = req.injection.instructions_text.clone().unwrap_or_default();
+        if !preamble.is_empty() && !req.role_prompt.is_empty() {
+            preamble.push_str("\n\n");
+        }
+        preamble.push_str(&req.role_prompt);
+        Ok((c, AcpSetup { cwd: req.cwd.clone(), mcp_servers: servers.into(), options, preamble }))
+    }
+
     pub fn new(root: PathBuf) -> Self {
         Self { root }
     }

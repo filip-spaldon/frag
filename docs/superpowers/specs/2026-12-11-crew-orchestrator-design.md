@@ -645,3 +645,18 @@ Review 3 (2026-12-11):
 - The Tester is on in the `default` preset (one more agent run per task).
 
 Open: none.
+
+Review 4 (2026-12-11, during Phase 2b):
+- frag is the only way to use the agents. Agents only execute. Sessions, history, memory,
+  skills, MCP tools, instructions and settings live in frag and are passed per launch. The
+  user's own agent homes are never read for a crew run.
+- frag's DB is the source of truth: the engine records every driver event as the session
+  transcript. No ingest of native role transcripts.
+- No native resume. A role keeps one live agent process while the crew runs. A new process
+  (after a frag restart, an agent change, an idle stop, or a crash) starts a fresh native session
+  seeded with a compact render of frag's transcript (task card, decisions, a summary and the
+  last turns); details stay reachable through `history_*`. Native session files the agents write
+  in frag's agent homes are their own business; frag ignores them.
+- Opening a shared workspace session no longer writes a native session file: it starts a crew
+  seeded from that history (drops N4 exception 1).
+- Old sessions stay in frag's DB; continuing one starts a crew seeded from its history.

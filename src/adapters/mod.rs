@@ -33,6 +33,9 @@ pub struct Injection {
     pub mcp: Vec<(String, crate::settings::McpServer)>,
     /// Optional `0600` file holding the rendered Claude `--mcp-config` JSON (keeps secrets out of argv).
     pub mcp_config_file: Option<PathBuf>,
+    /// Optional `0600` file holding a crew role's full system prompt (Claude headless:
+    /// `--append-system-prompt-file`, keeps the text out of argv).
+    pub system_prompt_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]

@@ -80,6 +80,11 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// At most `MESSAGE_CAP` bytes, cut at a character boundary.
+fn capped(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MESSAGE_CAP)]
+}
+
 fn set_text(db: &Connection, item: i64, text: &str, source_ref: &str) -> Result<()> {
     db.execute("UPDATE items SET text=?2, chars=?3, source_ref=?4 WHERE id=?1", params![item, text, text.chars().count() as i64, source_ref])?;
     Ok(())
@@ -90,6 +95,42 @@ pub fn user(db: &Connection, sid: &str, role: Role, key: &str, text: &str) -> Re
     let Some(seg) = segment(db, sid, role)? else { return Ok(()) };
     push(db, &seg, key, Row { kind: "user", text: Some(text), tool: None, marker: None, output: None, suffix: "" })?;
     Store::refresh_segment_stats_on(db, &seg)
+}
+
+/// Text deltas of one turn, held in memory until something else is recorded.
+#[derive(Default)]
+pub struct Deltas {
+    role: Option<Role>,
+    key: String,
+    text: String,
+}
+
+/// Like `record`, but a text delta only grows the buffer; any other event (and a delta of another
+/// turn) writes the buffered text first, so a stream costs one write per run of deltas.
+pub fn buffered(db: &Connection, sid: &str, role: Role, key: &str, event: &DriverEvent, buffer: &mut Deltas) -> Result<()> {
+    if let DriverEvent::TextDelta(text) = event {
+        if buffer.role != Some(role) || buffer.key != key {
+            flush(db, sid, buffer)?;
+            (buffer.role, buffer.key) = (Some(role), key.to_owned());
+        }
+        if buffer.text.len() < MESSAGE_CAP {
+            buffer.text.push_str(text);
+            let end = buffer.text.floor_char_boundary(MESSAGE_CAP);
+            buffer.text.truncate(end);
+        }
+        return Ok(());
+    }
+    flush(db, sid, buffer)?;
+    record(db, sid, role, key, event)
+}
+
+/// Writes the buffered deltas to the transcript.
+pub fn flush(db: &Connection, sid: &str, buffer: &mut Deltas) -> Result<()> {
+    let text = std::mem::take(&mut buffer.text);
+    if let Some(role) = buffer.role.take() && !text.is_empty() {
+        record(db, sid, role, &buffer.key, &DriverEvent::TextDelta(text))?;
+    }
+    Ok(())
 }
 
 /// Records one driver event of the role's turn `key`.
@@ -103,10 +144,10 @@ pub fn record(db: &Connection, sid: &str, role: Role, key: &str, event: &DriverE
             // A run of deltas stays one message until something else is recorded.
             Some(l) if open(&l) && l.source_ref.ends_with(":d") => {
                 if l.text.len() < MESSAGE_CAP {
-                    set_text(db, l.id, &format!("{}{text}", l.text), &l.source_ref)?;
+                    set_text(db, l.id, capped(&format!("{}{text}", l.text)), &l.source_ref)?;
                 }
             }
-            _ => push(db, &seg, key, Row { kind: "assistant", text: Some(text), tool: None, marker: None, output: None, suffix: ":d" })?,
+            _ => push(db, &seg, key, Row { kind: "assistant", text: Some(capped(text)), tool: None, marker: None, output: None, suffix: ":d" })?,
         },
         DriverEvent::Message(text) | DriverEvent::TurnDone { text, .. } => {
             let done = matches!(event, DriverEvent::TurnDone { .. });
@@ -216,55 +257,109 @@ fn task_label(task: Option<i64>) -> String {
     task.map(|t| format!(" (task {t})")).unwrap_or_default()
 }
 
+const CARD_CAP: usize = 4_000;
+const DECISIONS_CAP: usize = 3_000;
+const PARTIAL_CAP: usize = 5_000;
+const NOTE_ROOM: usize = 400;
+
+/// What the current turn already recorded (everything after its prompt), newest lines kept.
+fn partial(db: &Connection, seg: &str, current: &str, cap: usize) -> Result<Vec<String>> {
+    let mut statement = db.prepare("SELECT kind,text,marker,tool_output FROM items WHERE segment_id=?1 AND kind!='user'
+        AND substr(source_ref,1,?2)=?3 ORDER BY ord")?;
+    let mine = format!("{current}:");
+    let mut rows = statement.query(params![seg, mine.len() as i64, mine])?;
+    let mut lines = Vec::new();
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        let (text, marker, output): (Option<String>, Option<String>, Option<String>) = (row.get(1)?, row.get(2)?, row.get(3)?);
+        lines.push(short(&if kind == "assistant" {
+            format!("Assistant: {}", text.unwrap_or_default())
+        } else {
+            let mut line = format!("Tool: {}", marker.unwrap_or_default());
+            if let Some(output) = output.filter(|o| !o.is_empty()) {
+                line.push_str(&format!(" -> {}", short(&one_line(&output), 300)));
+            }
+            line
+        }, 1_000));
+    }
+    let mut size = 0;
+    let keep = lines.iter().rev().take_while(|l| { size += l.len() + 1; size <= cap }).count();
+    Ok(lines.split_off(lines.len() - keep))
+}
+
 /// The first message of a new agent process of `role`: the card, decisions, one line per earlier
-/// turn and the newest turns verbatim within `budget` (oldest dropped first). `None` when the
-/// role has no earlier turn. No LLM call: the text is a deterministic render of frag's transcript.
+/// turn, the newest earlier turns verbatim and what the current turn already did, all within
+/// `budget` (card and decisions are capped, the oldest lines and turns are dropped first).
+/// `None` when the role has nothing earlier. No LLM call: a deterministic render of frag's transcript.
 pub fn seed(db: &Connection, sid: &str, role: Role, current: &str, card: &str, decisions: &[String], budget: usize) -> Result<Option<String>> {
     let Some(seg) = segment(db, sid, role)? else { return Ok(None) };
     let earlier = turns(db, sid, role, &seg, current)?;
-    if earlier.is_empty() {
+    let done = partial(db, &seg, current, PARTIAL_CAP.min(budget / 5))?;
+    if earlier.is_empty() && done.is_empty() {
         return Ok(None);
     }
     let session: String = db.query_row("SELECT session_id FROM segments WHERE id=?1", [&seg], |r| r.get(0)).context("role session")?;
-    let mut head = format!("Context from your earlier work in this crew. frag keeps your transcript; your previous agent session is gone.\n\n{card}\n");
+    let mut head = format!("Context from your earlier work in this crew. frag keeps your transcript; your previous agent session is gone.\n\n{}\n",
+        short(card, CARD_CAP.min(budget / 6)));
     if !decisions.is_empty() {
-        head.push_str("\nDecisions so far:");
-        for decision in decisions.iter().rev().take(20).rev() {
-            head.push_str(&format!("\n- {}", short(decision, 300)));
+        let mut list = String::new();
+        for decision in decisions.iter().rev().take(20) {
+            let line = format!("\n- {}", short(decision, 300));
+            if list.len() + line.len() > DECISIONS_CAP.min(budget / 8) {
+                break;
+            }
+            list.insert_str(0, &line);
         }
-        head.push('\n');
+        head.push_str(&format!("\nDecisions so far:{list}\n"));
     }
-    head.push_str("\nEarlier turns (one line each):");
-    let skipped = earlier.len().saturating_sub(SUMMARY_LINES);
-    if skipped > 0 {
-        head.push_str(&format!("\n... {skipped} older turns not listed"));
+    if !earlier.is_empty() {
+        head.push_str("\nEarlier turns (one line each):");
+        // The summary lines take what is left of the head's half of the budget, newest first.
+        let mut left = (budget / 2).saturating_sub(head.len() + 80);
+        let mut lines = Vec::new();
+        for turn in earlier.iter().rev().take(SUMMARY_LINES) {
+            let outcome = if turn.reply.is_empty() { "no reply".to_string() } else { short(&one_line(&turn.reply), 160) };
+            let line = format!("\nt{}{}: {} -> {outcome}", turn.n, task_label(turn.task), short(&one_line(&turn.prompt), 100));
+            if line.len() > left {
+                break;
+            }
+            left -= line.len();
+            lines.push(line);
+        }
+        let skipped = earlier.len() - lines.len();
+        if skipped > 0 {
+            head.push_str(&format!("\n... {skipped} older turns not listed"));
+        }
+        lines.iter().rev().for_each(|line| head.push_str(line));
     }
-    for turn in earlier.iter().skip(skipped) {
-        let outcome = if turn.reply.is_empty() { "no reply".to_string() } else { short(&one_line(&turn.reply), 160) };
-        head.push_str(&format!("\nt{}{}: {} -> {outcome}", turn.n, task_label(turn.task), short(&one_line(&turn.prompt), 100)));
+    let mut now = String::new();
+    if !done.is_empty() {
+        now = format!("\n\nCurrent turn so far. Resumed after an interruption; check the current diff before redoing work:\n{}", done.join("\n"));
     }
-    let note_room = 400;
-    let mut room = budget.saturating_sub(head.len() + note_room);
+    // Whole turns only, newest first, as many as fit; none when the head alone fills the budget.
+    let mut room = budget.saturating_sub(head.len() + now.len() + NOTE_ROOM);
     let mut kept = 0;
     for turn in earlier.iter().rev() {
-        let need = turn.verbatim.len() + 1;
-        // The newest turn is always kept (it is already capped to a turn's share).
-        if need > room && kept > 0 {
+        let need = turn.verbatim.len() + 2;
+        if need > room {
             break;
         }
-        room = room.saturating_sub(need);
+        room -= need;
         kept += 1;
     }
     let omitted = earlier.len() - kept;
     let mut text = head;
-    text.push_str("\n\nLast turns, verbatim:");
-    if omitted > 0 {
-        let first = earlier[omitted - 1].n;
-        text.push_str(&format!("\n({omitted} older turns omitted here, up to turn {first}. Use history_show with session {session} to read them.)"));
+    if !earlier.is_empty() {
+        text.push_str("\n\nLast turns, verbatim:");
+        if omitted > 0 {
+            let first = earlier[omitted - 1].n;
+            text.push_str(&format!("\n({omitted} older turns omitted here, up to turn {first}. Use history_show with session {session} to read them.)"));
+        }
+        for turn in &earlier[omitted..] {
+            text.push_str("\n\n");
+            text.push_str(&turn.verbatim);
+        }
     }
-    for turn in &earlier[omitted..] {
-        text.push_str("\n\n");
-        text.push_str(&turn.verbatim);
-    }
+    text.push_str(&now);
     Ok(Some(format!("{text}\n\n=== Current assignment ===\n")))
 }

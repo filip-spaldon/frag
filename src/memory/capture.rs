@@ -2831,8 +2831,16 @@ mod tests {
         assert!(rep.errors.is_empty());
 
         drop(held_lock);
-        // Once released, lock can be acquired again.
-        assert!(try_acquire_session_lock(&paths, &short_id).unwrap().is_some());
+        // Once released, lock can be acquired again. A parallel test that forks keeps the flock
+        // description until its child execs, so retry briefly.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if try_acquire_session_lock(&paths, &short_id).unwrap().is_some() {
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "lock not released within 2 s");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[test]

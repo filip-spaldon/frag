@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::Path;
 
 pub struct CrewRow {
@@ -134,6 +134,32 @@ pub fn user_commands(db: &Connection, sid: &str) -> Result<Vec<InboxItem>> {
 pub fn inbox_result(db: &Connection, sid: &str, id: i64) -> Result<(String, Option<String>)> {
     Ok(db.query_row("SELECT status,answer_json FROM crew_inbox WHERE session_id=?1 AND id=?2",
         params![sid, id], |r| Ok((r.get(0)?, r.get(1)?)))?)
+}
+
+/// Claims a user command before it is applied, so a crash between apply and resolve cannot
+/// apply it twice. False when somebody cancelled it first.
+pub fn take_user(db: &Connection, sid: &str, id: i64) -> Result<bool> {
+    Ok(db.execute("UPDATE crew_inbox SET status='taken' WHERE session_id=?1 AND id=?2 AND status='pending'", params![sid, id])? == 1)
+}
+
+/// Records the outcome of a command taken with `take_user`.
+pub fn finish_user(db: &Connection, sid: &str, id: i64, status: &str, answer: &Value) -> Result<()> {
+    db.execute("UPDATE crew_inbox SET status=?3, answer_json=?4, answered_by='user', answered_at=?5
+        WHERE session_id=?1 AND id=?2 AND status='taken'", params![sid, id, status, answer.to_string(), now_ms()])?;
+    Ok(())
+}
+
+/// Cancels a user command nobody took; false when the engine already took or finished it.
+pub fn cancel_pending_user(db: &Connection, sid: &str, id: i64, reason: &str) -> Result<bool> {
+    Ok(db.execute("UPDATE crew_inbox SET status='cancelled', answer_json=?3, answered_by='user', answered_at=?4
+        WHERE session_id=?1 AND id=?2 AND status='pending'", params![sid, id, json!(reason).to_string(), now_ms()])? == 1)
+}
+
+/// Cancels every user command still pending (or taken by an engine that died) for a crew.
+pub fn cancel_stale_user(db: &Connection, sid: &str, reason: &str) -> Result<usize> {
+    Ok(db.execute("UPDATE crew_inbox SET status='cancelled', answer_json=?2, answered_by='engine', answered_at=?3
+        WHERE session_id=?1 AND turn_id='user' AND kind='user_cmd' AND status IN ('pending','taken')",
+        params![sid, json!(reason).to_string(), now_ms()])?)
 }
 
 pub fn enqueue(db: &Connection, sid: &str, role: Role, turn: &str, kind: &str, args: &Value) -> Result<i64> {

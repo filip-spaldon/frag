@@ -671,6 +671,7 @@ struct Stats {
     builds: Vec<(Role, crate::model::AgentKind)>,
     sends: Vec<TurnInput>,
     shutdowns: usize,
+    approvals: Vec<Approvals>,
 }
 
 type Shared = Arc<Mutex<Stats>>;
@@ -701,8 +702,9 @@ impl Driver for Counting {
 }
 
 impl DriverFactory for CountingFactory {
-    fn build(&self, role: Role, spec: &RoleConfig, _: Approvals) -> Result<Box<dyn Driver>> {
+    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals) -> Result<Box<dyn Driver>> {
         let mut stats = self.stats.lock().unwrap();
+        stats.approvals.push(approvals);
         // A new process continues the script where the earlier ones stopped.
         let cursor = stats.sends.iter().filter(|t| t.role == role).count();
         stats.builds.push((role, spec.agent));
@@ -908,15 +910,16 @@ fn crew_run_reports_the_stub_error_of_a_real_crew() -> Result<()> {
 #[test]
 fn inbox_commands_reach_a_running_engine() -> Result<()> {
     let fixture = Fixture::new(Script::default())?;
-    let engine = fixture.create(off())?;
+    let mut engine = fixture.create(off())?;
     let id = engine.id().to_owned();
     let bad = queue_user(&fixture, &id, Command::Approvals(Approvals::Bypass, None))?;
     let approvals = queue_user(&fixture, &id, Command::Approvals(Approvals::Ask, None))?;
     let message = queue_user(&fixture, &id, Command::Message("@planner look at the tests".into()))?;
     let pause = queue_user(&fixture, &id, Command::Pause)?;
-    assert_eq!(super::engine::foreground(engine, Command::Run)?, "paused");
+    engine.drain_user()?;
     let store = fixture.store()?;
     assert_eq!(db::crew(&store.conn, &id)?.approvals, "ask");
+    assert_eq!(db::crew(&store.conn, &id)?.status, "paused");
     let events = db::events(&store.conn, &id)?;
     assert!(events.iter().any(|e| e.kind == "user" && e.text == "@planner look at the tests"));
     assert!(events.iter().any(|e| e.kind == "paused" && e.text == "Paused by user"));
@@ -926,15 +929,65 @@ fn inbox_commands_reach_a_running_engine() -> Result<()> {
     for item in [approvals, message, pause] {
         assert_eq!(inbox_status(&fixture, &id, item)?.0, "applied");
     }
+    drop(engine);
     // The engine is gone: resume applies straight to the saved crew.
     let engine = fixture.restore(&id)?;
     assert_eq!(super::engine::apply_direct(engine, Command::Resume, None)?, "running");
-    // A second engine takes a stop from the inbox and cancels what is left.
-    let engine = fixture.restore(&id)?;
+    Ok(())
+}
+
+#[test]
+fn stale_user_commands_are_cancelled_not_applied_by_the_next_engine() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let engine = fixture.create(off())?;
+    let id = engine.id().to_owned();
+    drop(engine);
+    // Left by an engine that ended before it read them: a stop, and one a crash left half done.
     let stop = queue_user(&fixture, &id, Command::Stop)?;
-    assert_eq!(super::engine::foreground(engine, Command::Run)?, "stopped");
-    assert!(matches!(inbox_status(&fixture, &id, stop)?.0.as_str(), "applied" | "cancelled"));
-    assert_eq!(db::crew(&fixture.store()?.conn, &id)?.status, "stopped");
+    let half = queue_user(&fixture, &id, Command::Finish(super::changes::EndAction::Discard, Some("discard".into())))?;
+    assert!(db::take_user(&fixture.store()?.conn, &id, half)?);
+    let engine = fixture.restore(&id)?;
+    let status = super::engine::foreground(engine, Command::Run)?;
+    assert_ne!(status, "stopped");
+    for item in [stop, half] {
+        assert_eq!(inbox_status(&fixture, &id, item)?.0, "cancelled");
+    }
+    assert!(!db::events(&fixture.store()?.conn, &id)?.iter().any(|e| e.kind == "stopped" || e.kind == "branch_finished"));
+    Ok(())
+}
+
+#[test]
+fn a_taken_user_command_is_not_applied_twice() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let mut engine = fixture.create(off())?;
+    let id = engine.id().to_owned();
+    let item = queue_user(&fixture, &id, Command::Message("only once".into()))?;
+    // An engine that took it and crashed before it resolved it.
+    assert!(db::take_user(&fixture.store()?.conn, &id, item)?);
+    engine.drain_user()?;
+    assert!(!db::events(&fixture.store()?.conn, &id)?.iter().any(|e| e.text == "only once"));
+    assert_eq!(inbox_status(&fixture, &id, item)?.0, "taken");
+    Ok(())
+}
+
+#[test]
+fn cli_cancels_a_command_the_engine_never_picked_up() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let engine = fixture.create(off())?;
+    let id = engine.id().to_owned();
+    let item = queue_user(&fixture, &id, Command::Stop)?;
+    let store = fixture.store()?;
+    let waited = super::cli::await_item(&store, &id, item, 2, std::time::Duration::from_millis(1))?;
+    assert_eq!(waited, None);
+    assert_eq!(inbox_status(&fixture, &id, item)?.0, "cancelled");
+    // The command can no longer apply: a later drain finds nothing.
+    let mut engine = engine;
+    engine.drain_user()?;
+    assert_eq!(db::crew(&store.conn, &id)?.status, "running");
+    // An item the engine resolved is reported as it is.
+    let item = queue_user(&fixture, &id, Command::Pause)?;
+    engine.drain_user()?;
+    assert_eq!(super::cli::await_item(&store, &id, item, 2, std::time::Duration::from_millis(1))?.as_deref(), Some("applied"));
     Ok(())
 }
 
@@ -999,7 +1052,193 @@ fn waiting_crew_keeps_its_drivers_and_takes_the_answer_from_the_inbox() -> Resul
         WHERE g.session_id=?1 ORDER BY i.ord")?
         .query_map([&session], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     let trailing = rows.iter().find(|r| r.0 == "trailing words").unwrap_or_else(|| panic!("drained message missing: {rows:?}"));
+    // ...and it sits before the next turn's prompt, under the turn that produced it.
+    let order: Vec<(String, i64)> = store.conn.prepare("SELECT i.kind||':'||COALESCE(i.text,''),i.turn FROM items i JOIN segments g ON g.id=i.segment_id
+        WHERE g.session_id=?1 AND i.kind IN ('user','assistant') ORDER BY i.ord")?
+        .query_map([&session], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let at = order.iter().position(|r| r.0 == "assistant:trailing words").unwrap();
+    assert_eq!(order[at].1, 1, "{order:?}");
+    assert!(order[..at].iter().filter(|r| r.0.starts_with("user:")).count() == 1, "{order:?}");
     let later: Vec<_> = rows.iter().filter(|r| r.1.split(':').next() != trailing.1.split(':').next()).collect();
     assert!(later.iter().all(|r| r.0 != "trailing words"), "{rows:?}");
+    Ok(())
+}
+
+#[test]
+fn lowering_approvals_respawns_a_live_write_role_with_a_seed() -> Result<()> {
+    let script = loop_script(vec![vec![assign(Role::Planner)], vec![assign(Role::Executor)], vec![assign(Role::Executor)], vec![message("Accepted.")]]);
+    let fixture = Fixture::new(script.clone())?;
+    let stats = Shared::default();
+    let source = DriverSource::Real(Box::new(CountingFactory { script: script.clone(), stats: stats.clone() }));
+    let cfg = CrewConfig { approvals: Approvals::Bypass, ..CrewConfig::default() };
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(), cfg, source, NewCrew {
+        title: "Live", goal: "Update the sample", folder: &fixture.folder, preset: "default", extra: &[], bypass_confirmation: Some("bypass"),
+    })?;
+    for _ in 0..200 {
+        engine.step()?;
+        if count(&stats, Role::Tester) == 1 {
+            break;
+        }
+    }
+    assert_eq!(count(&stats, Role::Executor), 1);
+    engine.command(Command::Approvals(Approvals::Auto, None))?;
+    drive(&mut engine)?;
+    assert_eq!(count(&stats, Role::Executor), 2, "the bypass process kept running");
+    let stats = stats.lock().unwrap();
+    let executor: Vec<_> = stats.builds.iter().zip(&stats.approvals).filter(|(b, _)| b.0 == Role::Executor).map(|(_, a)| *a).collect();
+    assert_eq!(executor, [Approvals::Bypass, Approvals::Auto]);
+    let sends: Vec<_> = stats.sends.iter().filter(|t| t.role == Role::Executor).collect();
+    assert!(!seeded(sends[0]) && seeded(sends[1]), "{sends:?}");
+    Ok(())
+}
+
+struct Idle {
+    events: std::collections::VecDeque<DriverEvent>,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Driver for Idle {
+    fn send(&mut self, _: TurnInput) -> Result<()> { Ok(()) }
+    fn steer(&mut self, _: &str) -> Result<bool> { Ok(false) }
+    fn interrupt(&mut self) -> Result<()> {
+        self.log.lock().unwrap().push("interrupt".into());
+        self.events.push_back(DriverEvent::TurnDone { text: String::new(), structured: None });
+        Ok(())
+    }
+    fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()> {
+        self.log.lock().unwrap().push(format!("answer {id} {answer:?}"));
+        Ok(())
+    }
+    fn set_model(&mut self, _: &str, _: Option<&str>) -> Result<Applied> { Ok(Applied::NextTurn) }
+    fn native_id(&self) -> Option<&str> { None }
+    fn poll(&mut self) -> Result<Option<DriverEvent>> { Ok(self.events.pop_front()) }
+    fn shutdown(self: Box<Self>) -> Result<()> { Ok(()) }
+}
+
+#[test]
+fn drain_denies_permissions_interrupts_questions_and_honors_ctrl_c() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let engine = fixture.create(off())?;
+    let store = fixture.store()?;
+    let sid = engine.id().to_owned();
+    transcript::user(&store.conn, &sid, Role::Executor, "k1", "Work")?;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut driver = Idle { log: log.clone(), events: [
+        DriverEvent::Permission { id: "p1".into(), description: "write x".into(), path: Some("x".into()) },
+        DriverEvent::Question { id: "q1".into(), text: "which?".into(), options: vec![] },
+    ].into() };
+    let clean = super::engine::drain_driver(&store.conn, &sid, Role::Executor, &mut driver, "k1", &|| false)?;
+    assert!(clean);
+    assert_eq!(*log.lock().unwrap(), ["answer p1 Permission(false)", "interrupt"]);
+    // Ctrl-C ends the drain at once and the driver does not count as finished.
+    let mut driver = Idle { log: log.clone(), events: [delta("never read")].into() };
+    assert!(!super::engine::drain_driver(&store.conn, &sid, Role::Executor, &mut driver, "k1", &|| true)?);
+    assert_eq!(driver.events.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn deltas_are_buffered_until_something_else_is_recorded_and_the_cap_is_exact() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let engine = fixture.create(off())?;
+    let store = fixture.store()?;
+    let sid = engine.id().to_owned();
+    transcript::user(&store.conn, &sid, Role::Executor, "k1", "Work")?;
+    let seg = role_session(&store, &sid, Role::Executor)?;
+    let items = |kind: &str| -> Result<Vec<String>> {
+        Ok(store.conn.prepare("SELECT COALESCE(i.text,'') FROM items i JOIN segments g ON g.id=i.segment_id WHERE g.session_id=?1 AND i.kind=?2 ORDER BY i.ord")?
+            .query_map([&seg, kind], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    };
+    let mut buffer = transcript::Deltas::default();
+    for part in ["one ", "two ", "three"] {
+        transcript::buffered(&store.conn, &sid, Role::Executor, "k1", &delta(part), &mut buffer)?;
+    }
+    assert!(items("assistant")?.is_empty(), "deltas were written one by one");
+    let tool = DriverEvent::ToolStart { id: "t".into(), parent: None, name: "Bash".into(), summary: "ls".into() };
+    transcript::buffered(&store.conn, &sid, Role::Executor, "k1", &tool, &mut buffer)?;
+    assert_eq!(items("assistant")?, ["one two three"]);
+    // A huge stream stops at the cap exactly, also with multi-byte text.
+    transcript::buffered(&store.conn, &sid, Role::Executor, "k1", &delta(&"é".repeat(70_000)), &mut buffer)?;
+    transcript::buffered(&store.conn, &sid, Role::Executor, "k1", &delta(&"é".repeat(70_000)), &mut buffer)?;
+    transcript::flush(&store.conn, &sid, &mut buffer)?;
+    let texts = items("assistant")?;
+    assert_eq!(texts.len(), 2);
+    assert_eq!(texts[1].len(), 100_000);
+    // Flushing again, or another delta run merging into the open item, never passes the cap.
+    transcript::buffered(&store.conn, &sid, Role::Executor, "k1", &delta("more"), &mut buffer)?;
+    transcript::flush(&store.conn, &sid, &mut buffer)?;
+    assert_eq!(items("assistant")?[1].len(), 100_000);
+    Ok(())
+}
+
+#[test]
+fn seed_includes_what_the_current_turn_already_did() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let engine = fixture.create(off())?;
+    let store = fixture.store()?;
+    let sid = engine.id().to_owned();
+    transcript::user(&store.conn, &sid, Role::Executor, "k1", "Work")?;
+    assert!(transcript::seed(&store.conn, &sid, Role::Executor, "k1", "Card", &[], transcript::SEED_BUDGET)?.is_none());
+    transcript::record(&store.conn, &sid, Role::Executor, "k1", &DriverEvent::ToolStart { id: "t".into(), parent: None, name: "Edit".into(), summary: "src/a.rs".into() })?;
+    transcript::record(&store.conn, &sid, Role::Executor, "k1", &DriverEvent::Message("Edited a.rs".into()))?;
+    let seed = transcript::seed(&store.conn, &sid, Role::Executor, "k1", "Card", &[], transcript::SEED_BUDGET)?.unwrap();
+    assert!(seed.contains("Resumed after an interruption; check the current diff before redoing work"), "{seed}");
+    assert!(seed.contains("Edit src/a.rs") && seed.contains("Assistant: Edited a.rs"), "{seed}");
+    assert!(seed.ends_with("=== Current assignment ===\n"));
+    Ok(())
+}
+
+#[test]
+fn seed_stays_under_its_budget_with_a_huge_card_and_decisions() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let engine = fixture.create(off())?;
+    let store = fixture.store()?;
+    let sid = engine.id().to_owned();
+    for n in 0..80 {
+        let key = format!("k{n}");
+        transcript::user(&store.conn, &sid, Role::Executor, &key, &format!("Step {n}"))?;
+        transcript::record(&store.conn, &sid, Role::Executor, &key, &DriverEvent::Message(format!("Outcome {n} {}", "w".repeat(2_000))))?;
+    }
+    transcript::user(&store.conn, &sid, Role::Executor, "now", "Current")?;
+    transcript::record(&store.conn, &sid, Role::Executor, "now", &DriverEvent::Message("did x ".repeat(2_000)))?;
+    let card = "C".repeat(200_000);
+    let decisions: Vec<String> = (0..30).map(|n| format!("decision {n} {}", "d".repeat(500))).collect();
+    for budget in [transcript::SEED_BUDGET, 6_000] {
+        let seed = transcript::seed(&store.conn, &sid, Role::Executor, "now", &card, &decisions, budget)?.unwrap();
+        assert!(seed.len() <= budget, "{} > {budget}", seed.len());
+        assert!(seed.contains("=== Current assignment ===") && seed.contains("history_show"));
+    }
+    Ok(())
+}
+
+#[test]
+fn run_on_a_waiting_crew_takes_the_answer_after_a_restart() -> Result<()> {
+    let script = Script([
+        (Role::Coordinator, vec![vec![call("crew_ask_user", json!({"question":"Which way?"}))], vec![message("Accepted.")]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (source, _) = spy(&script, BTreeMap::new());
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(), off(), source, NewCrew {
+        title: "Wait", goal: "Update the sample", folder: &fixture.folder, preset: "default", extra: &[], bypass_confirmation: None,
+    })?;
+    let id = engine.id().to_owned();
+    for _ in 0..50 {
+        if !engine.step()? {
+            break;
+        }
+    }
+    assert_eq!(db::crew(&fixture.store()?.conn, &id)?.status, "waiting");
+    // Ctrl-C on a waiting crew shut the drivers down; `crew run` starts a new engine on it.
+    drop(engine);
+    let (source, _) = spy(&script, BTreeMap::from([(Role::Coordinator, 1)]));
+    let engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &id, source)?;
+    let runner = std::thread::spawn(move || super::engine::foreground(engine, Command::Run));
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    assert!(!runner.is_finished(), "the engine left a waiting crew");
+    let request: i64 = fixture.store()?.conn.query_row("SELECT id FROM crew_inbox WHERE session_id=?1 AND status='waiting'", [&id], |r| r.get(0))?;
+    let answer = db::enqueue(&fixture.store()?.conn, &id, Role::Coordinator, super::engine::USER_TURN, super::engine::USER_KIND,
+        &Command::Answer("Left".into()).to_wire(Some(request)))?;
+    assert_eq!(runner.join().unwrap()?, "done");
+    assert_eq!(inbox_status(&fixture, &id, answer)?.0, "applied");
     Ok(())
 }

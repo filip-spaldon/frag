@@ -1237,15 +1237,25 @@ pub(crate) struct PrivateMcp {
 
 /// Writes the Claude MCP config of one launch (crew roles too); `dir` is `generated/claude`.
 pub(crate) fn write_private_mcp(dir: &Path, json: &str) -> Result<PrivateMcp> {
+    write_private_file(dir, &format!("mcp-{}.json", uuid::Uuid::new_v4()), json)
+}
+
+/// Writes a crew role's system prompt (`prompt-<uuid>.md`, `0600`, same lifetime and sweeper as the MCP file).
+#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
+pub(crate) fn write_private_prompt(dir: &Path, text: &str) -> Result<PrivateMcp> {
+    write_private_file(dir, &format!("prompt-{}.md", uuid::Uuid::new_v4()), text)
+}
+
+fn write_private_file(dir: &Path, name: &str, content: &str) -> Result<PrivateMcp> {
     sweep_stale_mcp_configs(dir);
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4()));
+    let path = dir.join(name);
     let mut f = adapters::create_private(&path)?;
     {
         use std::os::fd::AsRawFd;
         let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     }
-    std::io::Write::write_all(&mut f, json.as_bytes())?;
+    std::io::Write::write_all(&mut f, content.as_bytes())?;
     Ok(PrivateMcp { path, _lock: f })
 }
 
@@ -1269,7 +1279,8 @@ fn sweep_stale_mcp_configs_older_than(dir: &Path, max_age: Duration) {
     for entry in rd.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !name.starts_with("mcp-") || !name.ends_with(".json") {
+        let ours = (name.starts_with("mcp-") && name.ends_with(".json")) || (name.starts_with("prompt-") && name.ends_with(".md"));
+        if !ours {
             continue;
         }
         let path = entry.path();

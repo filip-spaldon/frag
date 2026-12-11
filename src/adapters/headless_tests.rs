@@ -8,12 +8,14 @@ use crate::settings::McpServer;
 use std::path::PathBuf;
 use std::process::Command;
 
+const TOKEN: &str = "tok-secret-123";
+
 fn req(role: Role, approvals: Approvals) -> HeadlessRequest {
     let dir = std::env::temp_dir().join(format!("frag-headless-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let instructions = dir.join("instructions.md");
     std::fs::write(&instructions, "SHARED").unwrap();
-    let shared = McpServer { command: Some("shared-mcp".into()), args: vec!["serve".into()], ..Default::default() };
+    let shared = McpServer { command: Some("shared-mcp".into()), args: vec!["serve".into()], env: [("API_TOKEN".to_string(), TOKEN.to_string())].into(), ..Default::default() };
     HeadlessRequest {
         cwd: "/work/proj".into(), model: "m1".into(), effort: "low".into(), crew: "crew1".into(), role,
         frag_session: "role-sid".into(), role_prompt: "ROLE".into(), access: role.access(), approvals,
@@ -22,6 +24,23 @@ fn req(role: Role, approvals: Approvals) -> HeadlessRequest {
             plugin_dir: Some("/plug".into()), frag_bin: Some("/bin/frag".into()),
             mcp: vec![("shared".into(), shared)], ..Default::default()
         },
+    }
+}
+
+/// A Claude request with the private files a caller must supply.
+fn claude_req(role: Role, approvals: Approvals) -> HeadlessRequest {
+    let mut r = req(role, approvals);
+    r.injection.mcp_config_file = Some("/gen/claude/mcp-1.json".into());
+    r.injection.system_prompt_file = Some("/gen/claude/prompt-1.md".into());
+    r
+}
+
+/// No secret and no instruction text in argv.
+fn argv_clean(args: &[String]) {
+    for a in args {
+        for bad in [TOKEN, "SHARED", "ROLE", "FRAG_CREW"] {
+            assert!(!a.contains(bad), "{bad} in argv: {a}");
+        }
     }
 }
 
@@ -72,22 +91,26 @@ fn grants_follow_access_and_approvals() {
 fn claude_headless_arguments_and_env() {
     let adapter = ClaudeAdapter::new(PathBuf::from("/home/claude"));
     let cfg = AgentCfg::default();
-    let r = req(Role::Executor, Approvals::Auto);
+    let r = claude_req(Role::Executor, Approvals::Auto);
     let c = adapter.headless_command(&r, &cfg).unwrap();
     let a = args(&c);
+    argv_clean(&a);
     assert_eq!(&a[..6], ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
     assert_eq!(value(&a, "--model"), "m1");
     assert_eq!(value(&a, "--effort"), "low");
     assert!(a.contains(&"--strict-mcp-config".to_string()));
-    assert_eq!(value(&a, "--append-system-prompt"), "SHARED\n\nROLE");
+    assert_eq!(value(&a, "--append-system-prompt-file"), "/gen/claude/prompt-1.md");
+    assert!(!a.iter().any(|x| x == "--append-system-prompt"));
+    assert_eq!(super::claude::headless_system_prompt(&r).unwrap(), "SHARED\n\nROLE");
     assert_eq!(value(&a, "--plugin-dir"), "/plug");
     assert_eq!(value(&a, "--permission-mode"), "auto");
     assert!(a.contains(&"--allow-dangerously-skip-permissions".to_string()));
     assert!(!a.contains(&"--permission-prompt-tool".to_string()));
     assert!(!a.contains(&"--tools".to_string()));
     no_resume(&a);
-    assert!(!a.iter().any(|x| x == "--append-system-prompt-file"));
-    let mcp: serde_json::Value = serde_json::from_str(value(&a, "--mcp-config")).unwrap();
+    assert_eq!(value(&a, "--mcp-config"), "/gen/claude/mcp-1.json");
+    let mcp: serde_json::Value = serde_json::from_str(&super::claude::headless_mcp_json(&r).unwrap()).unwrap();
+    assert_eq!(mcp["mcpServers"]["shared"]["env"]["API_TOKEN"], TOKEN);
     assert_eq!(mcp["mcpServers"]["shared"]["command"], "shared-mcp");
     assert_eq!(mcp["mcpServers"]["frag"]["command"], "/bin/frag");
     assert_eq!(mcp["mcpServers"]["frag"]["args"], serde_json::json!(["mcp", "--session", "role-sid"]));
@@ -103,19 +126,21 @@ fn claude_headless_arguments_and_env() {
 }
 
 #[test]
-fn claude_mcp_config_file_replaces_inline_json() {
+fn claude_needs_private_mcp_and_prompt_files() {
     let adapter = ClaudeAdapter::new(PathBuf::from("/home/claude"));
-    let mut r = req(Role::Executor, Approvals::Auto);
-    r.injection.mcp_config_file = Some("/gen/claude/mcp-1.json".into());
-    let a = args(&adapter.headless_command(&r, &AgentCfg::default()).unwrap());
-    assert_eq!(value(&a, "--mcp-config"), "/gen/claude/mcp-1.json");
+    let mut r = claude_req(Role::Executor, Approvals::Auto);
+    r.injection.mcp_config_file = None;
+    assert!(adapter.headless_command(&r, &AgentCfg::default()).is_err());
+    let mut r = claude_req(Role::Executor, Approvals::Auto);
+    r.injection.system_prompt_file = None;
+    assert!(adapter.headless_command(&r, &AgentCfg::default()).is_err());
 }
 
 #[test]
 fn claude_permission_modes() {
     let adapter = ClaudeAdapter::new(PathBuf::from("/home/claude"));
     let cfg = AgentCfg::default();
-    let a = |role, approvals| args(&adapter.headless_command(&req(role, approvals), &cfg).unwrap());
+    let a = |role, approvals| args(&adapter.headless_command(&claude_req(role, approvals), &cfg).unwrap());
     let ask = a(Role::Executor, Approvals::Ask);
     assert_eq!(value(&ask, "--permission-mode"), "manual");
     assert_eq!(value(&ask, "--permission-prompt-tool"), "stdio");
@@ -138,10 +163,10 @@ fn claude_permission_modes() {
 #[test]
 fn claude_rejects_bad_model_and_missing_frag() {
     let adapter = ClaudeAdapter::new(PathBuf::from("/home/claude"));
-    let mut r = req(Role::Executor, Approvals::Auto);
+    let mut r = claude_req(Role::Executor, Approvals::Auto);
     r.model = "--evil".into();
     assert!(adapter.headless_command(&r, &AgentCfg::default()).is_err());
-    let mut r = req(Role::Executor, Approvals::Auto);
+    let mut r = claude_req(Role::Executor, Approvals::Auto);
     r.injection.frag_bin = None;
     assert!(adapter.headless_command(&r, &AgentCfg::default()).is_err());
 }
@@ -152,6 +177,7 @@ fn codex_headless_command_and_thread_start() {
     let cfg = AgentCfg::default();
     let (c, start) = adapter.headless_command(&req(Role::Executor, Approvals::Auto), &cfg).unwrap();
     assert_eq!(args(&c), ["app-server"]);
+    argv_clean(&args(&c));
     assert_eq!(env(&c, "CODEX_HOME").as_deref(), Some("/home/codex"));
     assert_eq!(env(&c, "FRAG_ROLE").as_deref(), Some("executor"));
     crew_env_ok(&c, "codex");
@@ -195,6 +221,7 @@ fn agy_headless_command_and_acp_setup() {
     let cfg = AgentCfg::default();
     let (c, setup) = adapter.headless_command(&req(Role::Reviewer, Approvals::Bypass), &cfg).unwrap();
     assert_eq!(args(&c), ["acp", "--disable-telemetry"]);
+    argv_clean(&args(&c));
     assert_eq!(env(&c, "HOME").as_deref(), Some("/home/agy"));
     assert_eq!(env(&c, "FRAG_ROLE").as_deref(), Some("reviewer"));
     crew_env_ok(&c, "agy");

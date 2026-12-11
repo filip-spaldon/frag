@@ -145,19 +145,40 @@ fn act(id: &str, command: Command, request: Option<i64>) -> Result<()> {
     }
     let item = db::enqueue(&store.conn, &id, Role::Coordinator, engine::USER_TURN, engine::USER_KIND, &command.to_wire(request))?;
     // The engine reads its inbox between steps; give it a moment to answer.
-    for _ in 0..80 {
-        let (status, answer) = db::inbox_result(&store.conn, &id, item)?;
+    match await_item(&store, &id, item, 80, std::time::Duration::from_millis(250))? {
+        Some(status) => println!("{id}\t{} by the running crew", status),
+        None => bail!("the engine did not pick up the command in 20 s: cancelled (nothing was applied)"),
+    }
+    Ok(())
+}
+
+/// Waits for the engine to resolve a user command. `Some(status)` when it did (rejected is an
+/// error); `None` after `polls` polls, when the command was cancelled so it cannot apply later.
+pub(super) fn await_item(store: &Store, id: &str, item: i64, polls: u32, pause: std::time::Duration) -> Result<Option<String>> {
+    let (mut left, mut grace) = (polls, 40);
+    loop {
+        let (status, answer) = db::inbox_result(&store.conn, id, item)?;
         match status.as_str() {
-            "pending" => std::thread::sleep(std::time::Duration::from_millis(250)),
-            "rejected" => bail!("{}", answer.and_then(|a| serde_json::from_str::<String>(&a).ok()).unwrap_or_else(|| "rejected".into())),
-            _ => {
-                println!("{id}\t{} by the running crew", if status == "applied" { "applied" } else { &status });
-                return Ok(());
+            "pending" if left == 0 => {
+                if db::cancel_pending_user(&store.conn, id, item, "not picked up by the engine")? {
+                    return Ok(None);
+                }
+                // Lost the race: the engine took it just now; the next read shows its outcome.
             }
+            "pending" => {
+                left -= 1;
+                std::thread::sleep(pause);
+            }
+            // The engine is applying it, so it can no longer be cancelled; wait a bounded time.
+            "taken" => {
+                grace -= 1;
+                ensure!(grace > 0, "the engine took the command but never finished it");
+                std::thread::sleep(pause);
+            }
+            "rejected" => bail!("{}", answer.and_then(|a| serde_json::from_str::<String>(&a).ok()).unwrap_or_else(|| "rejected".into())),
+            other => return Ok(Some(other.to_owned())),
         }
     }
-    println!("{id}\tqueued as inbox {item}; the engine has not picked it up yet");
-    Ok(())
 }
 
 pub fn run(command: CrewCmd) -> Result<()> {
@@ -204,7 +225,8 @@ pub fn run(command: CrewCmd) -> Result<()> {
             let command = match status.as_str() {
                 "paused" => Command::Resume,
                 "stopped" => Command::Restart,
-                "waiting" => bail!("crew is waiting for you: `frag crew answer {id} <request> <text>` (see `frag crew log {id}`)"),
+                // A waiting crew stays waiting; its engine takes the answer from the inbox. The role
+                // process is gone, so the turn behind a pending permission is sent again after it.
                 _ => Command::Run,
             };
             let engine = real_engine(store, paths, &id)?;

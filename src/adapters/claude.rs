@@ -62,26 +62,17 @@ impl ClaudeAdapter {
     /// resume arguments. The read-only roles run in plan mode and never see a write grant.
     pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<Command> {
         req.validate()?;
+        req.frag_mcp()?;
         let inj = &req.injection;
         let mut c = Command::new(&cfg.binary);
         c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
         c.args(["--model", &req.model, "--effort", &req.effort, "--strict-mcp-config"]);
-        if let Some(file) = &inj.mcp_config_file {
-            c.arg("--mcp-config").arg(file);
-        } else {
-            c.arg("--mcp-config").arg(headless_mcp_json(req)?);
-        }
-        // One flag: --append-system-prompt-file would be a second source for the same text.
-        let mut text = match &inj.instructions_file {
-            Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
-            None => String::new(),
-        };
-        if !text.is_empty() && !req.role_prompt.is_empty() {
-            text.push_str("\n\n");
-        }
-        text.push_str(&req.role_prompt);
-        if !text.is_empty() {
-            c.arg("--append-system-prompt").arg(text);
+        // Secrets (server headers, env tokens) and instructions never go through argv.
+        let mcp_file = inj.mcp_config_file.as_ref().context("headless Claude needs a private MCP config file")?;
+        c.arg("--mcp-config").arg(mcp_file);
+        if !headless_system_prompt(req)?.is_empty() {
+            let file = inj.system_prompt_file.as_ref().context("headless Claude needs a private system prompt file")?;
+            c.arg("--append-system-prompt-file").arg(file);
         }
         if let Some(d) = &inj.plugin_dir {
             c.arg("--plugin-dir").arg(d);
@@ -111,9 +102,24 @@ impl ClaudeAdapter {
     }
 }
 
+/// The system prompt of a crew role: shared instructions, then the role prompt. The caller
+/// writes it to a private file and passes the path in `Injection::system_prompt_file`.
+#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
+pub fn headless_system_prompt(req: &super::HeadlessRequest) -> Result<String> {
+    let mut text = match &req.injection.instructions_file {
+        Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
+        None => String::new(),
+    };
+    if !text.is_empty() && !req.role_prompt.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str(&req.role_prompt);
+    Ok(text)
+}
+
 /// The `--mcp-config` JSON of a crew role: shared servers plus `frag mcp` with the crew
-/// environment. A caller that writes it to a private file passes the path in
-/// `Injection::mcp_config_file` (secrets stay out of argv).
+/// environment. The caller writes it to a private file (`launch::write_private_mcp`) and passes
+/// the path in `Injection::mcp_config_file` (secrets stay out of argv).
 #[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
 pub fn headless_mcp_json(req: &super::HeadlessRequest) -> Result<String> {
     req.frag_mcp()?;
@@ -786,6 +792,7 @@ mod tests {
                     crate::settings::McpServer { url: Some("http://x/mcp".into()), env_headers: [("A".into(), "TOK".into())].into(), ..Default::default() },
                 )],
                 mcp_config_file: None,
+                system_prompt_file: None,
             },
             initial_prompt: prompt.map(String::from),
             print,

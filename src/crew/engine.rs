@@ -103,6 +103,8 @@ pub struct Engine {
     drivers: BTreeMap<Role, Live>,
     // Key of the turn already sent to its role's driver; a new key means send (and maybe spawn).
     sent: Option<String>,
+    // Text deltas of the open turn, written to its transcript in one piece.
+    deltas: transcript::Deltas,
 }
 
 /// A role's live agent process and the spec it was built from.
@@ -111,6 +113,9 @@ struct Live {
     agent: AgentKind,
     model: String,
     effort: String,
+    // What the process was started with: a lower approvals mode needs a new process.
+    approvals: Approvals,
+    access: Access,
     // Key of a turn closed before the driver's TurnDone: its trailing events are still coming.
     draining: Option<String>,
 }
@@ -204,7 +209,7 @@ impl Engine {
             cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
             decisions: Vec::new(), tokens: 0, started_at: now_ms(), fixture: source.fixture_id()?, pending_write: None,
         };
-        let engine = Self { store, paths, sid, tracker, runtime, roles, source, drivers: BTreeMap::new(), sent: None };
+        let engine = Self { store, paths, sid, tracker, runtime, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default() };
         let tx = engine.store.immediate_tx()?;
         let cwd = engine.tracker.cwd.to_str().context("non-UTF-8 crew folder")?;
         tx.execute("INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind,named)
@@ -229,7 +234,7 @@ impl Engine {
         ensure!(runtime.fixture == source.fixture_id()?, "driver source does not match the saved crew");
         let engine = Self {
             store, paths, sid: sid.into(), roles: row.roles, runtime, source,
-            tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), sent: None,
+            tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), sent: None, deltas: Default::default(),
         };
         Ok(engine)
     }
@@ -322,6 +327,7 @@ impl Engine {
             }
             Command::Stop => {
                 shutdown_drivers(&mut self.drivers);
+                transcript::flush(&tx, &self.sid, &mut self.deltas)?;
                 self.runtime.queue.clear();
                 self.runtime.active = None;
                 self.runtime.question = None;
@@ -462,8 +468,15 @@ impl Engine {
     }
 
     fn start_turn(&mut self) -> Result<()> {
+        // The role's previous turn still has trailing events: they belong before the new prompt.
+        let role = self.runtime.queue.front().context("no turn queued")?.role;
+        if let Some(old) = self.drivers.remove(&role) {
+            let old = if old.draining.is_some() { Self::drain(&self.store.conn, &self.sid, role, old, &|| INTERRUPT.load(Ordering::Relaxed))? } else { Some(old) };
+            if let Some(old) = old {
+                self.drivers.insert(role, old);
+            }
+        }
         let assignment = self.runtime.queue.pop_front().context("no turn queued")?;
-        let role = assignment.role;
         let tx = self.store.immediate_tx()?;
         let approvals = matches!(role.access(), Access::Tests | Access::Write).then_some(self.runtime.approvals);
         let event_id = db::event(&tx, &self.sid, EventInput {
@@ -491,10 +504,13 @@ impl Engine {
         let mock = matches!(self.source, DriverSource::Mock(_));
         // A live driver is reused while its agent matches; a model change goes through set_model.
         let mut live = self.drivers.remove(&role);
-        if let Some(old) = live.take_if(|l| l.draining.is_some()) {
-            live = Self::drain(&self.store.conn, &self.sid, role, old)?;
-        }
         if let Some(old) = live.take_if(|l| l.agent != spec.agent) {
+            let _ = old.driver.shutdown();
+        }
+        // Approvals and access are fixed when the process starts: a different mode needs a new one.
+        let writes = matches!(role.access(), Access::Tests | Access::Write);
+        if let Some(mut old) = live.take_if(|l| l.access != role.access() || writes && l.approvals != self.runtime.approvals) {
+            let _ = old.driver.interrupt();
             let _ = old.driver.shutdown();
         }
         if let Some(old) = live.as_mut() && (old.model != spec.model || old.effort != spec.effort) {
@@ -512,7 +528,8 @@ impl Engine {
                     DriverSource::Mock(script) => Box::new(MockDriver::from_script(script, role, cursor)),
                     DriverSource::Real(factory) => factory.build(role, &spec, self.runtime.approvals)?,
                 },
-                agent: spec.agent, model: spec.model.clone(), effort: spec.effort.clone(), draining: None,
+                agent: spec.agent, model: spec.model.clone(), effort: spec.effort.clone(),
+                approvals: self.runtime.approvals, access: role.access(), draining: None,
             },
         };
         let native_id = self.store.conn.query_row("SELECT native_id FROM crew_roles WHERE session_id=?1 AND role=?2",
@@ -543,21 +560,12 @@ impl Engine {
     }
 
     /// Reads a driver to the end of a turn the engine closed early, recording what it still says in
-    /// that turn's transcript. A driver that does not finish in time or exits is shut down.
-    fn drain(db: &Connection, sid: &str, role: Role, mut old: Live) -> Result<Option<Live>> {
+    /// that turn's transcript. A driver that does not finish in time, exits or is interrupted is
+    /// shut down.
+    fn drain(db: &Connection, sid: &str, role: Role, mut old: Live, interrupted: &dyn Fn() -> bool) -> Result<Option<Live>> {
         let key = old.draining.take().unwrap_or_default();
-        let deadline = std::time::Instant::now() + DRAIN_LIMIT;
-        for _ in 0..DRAIN_EVENTS {
-            match old.driver.poll() {
-                Ok(Some(DriverEvent::TurnDone { .. })) => {
-                    transcript::record(db, sid, role, &key, &DriverEvent::TurnDone { text: String::new(), structured: None })?;
-                    return Ok(Some(old));
-                }
-                Ok(Some(DriverEvent::Exited { .. })) | Err(_) => break,
-                Ok(Some(event)) => transcript::record(db, sid, role, &key, &event)?,
-                Ok(None) if std::time::Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-                Ok(None) => break,
-            }
+        if drain_driver(db, sid, role, old.driver.as_mut(), &key, interrupted)? {
+            return Ok(Some(old));
         }
         let _ = old.driver.interrupt();
         let _ = old.driver.shutdown();
@@ -576,6 +584,7 @@ impl Engine {
     fn pause(&mut self, reason: &str, payload: Value) -> Result<()> {
         let tx = self.store.immediate_tx()?;
         self.runtime.status = Status::Paused;
+        transcript::flush(&tx, &self.sid, &mut self.deltas)?;
         self.log(&tx, "paused", self.runtime.active.as_ref(), reason, payload)?;
         self.checkpoint(&tx)?;
         tx.commit()?;
@@ -593,7 +602,7 @@ impl Engine {
         let key = turn.key.clone();
         let mut terminal = false;
         let exited = matches!(event, DriverEvent::Exited { .. });
-        transcript::record(&tx, &self.sid, role, &turn.key, &event)?;
+        transcript::buffered(&tx, &self.sid, role, &turn.key, &event, &mut self.deltas)?;
         match &event {
             DriverEvent::Ready { native_id, .. } => {
                 tx.execute("UPDATE crew_roles SET native_id=?3 WHERE session_id=?1 AND role=?2",
@@ -692,6 +701,9 @@ impl Engine {
         } else {
             self.runtime.active = Some(turn);
         }
+        if self.runtime.active.is_none() {
+            transcript::flush(&tx, &self.sid, &mut self.deltas)?;
+        }
         self.checkpoint(&tx)?;
         tx.commit()?;
         // A turn closed before the driver said TurnDone leaves that driver draining.
@@ -719,12 +731,47 @@ impl Engine {
         self.runtime.pending_write = None;
         let tx = self.store.immediate_tx()?;
         self.log(&tx, "file_change", Some(&turn), &path.display().to_string(), Value::Null)?;
-        transcript::record(&tx, &self.sid, turn.assignment.role, &turn.key, &DriverEvent::MockWrite { path: path.display().to_string(), text: String::new() })?;
+        transcript::buffered(&tx, &self.sid, turn.assignment.role, &turn.key, &DriverEvent::MockWrite { path: path.display().to_string(), text: String::new() }, &mut self.deltas)?;
         self.runtime.active = Some(turn);
         self.checkpoint(&tx)?;
         tx.commit()?;
         Ok(())
     }
+}
+
+/// Polls `driver` to the TurnDone of the closed turn `key` (at most `DRAIN_LIMIT`), recording its
+/// events. Nobody can answer now: a permission request is denied and a question interrupts the
+/// driver. True when the turn ended cleanly; false on exit, error, timeout or interrupt.
+pub(super) fn drain_driver(db: &Connection, sid: &str, role: Role, driver: &mut dyn Driver, key: &str,
+                           interrupted: &dyn Fn() -> bool) -> Result<bool> {
+    let deadline = std::time::Instant::now() + DRAIN_LIMIT;
+    let mut buffer = transcript::Deltas::default();
+    let mut clean = false;
+    for _ in 0..DRAIN_EVENTS {
+        if interrupted() {
+            break;
+        }
+        match driver.poll() {
+            Ok(Some(DriverEvent::TurnDone { .. })) => {
+                transcript::buffered(db, sid, role, key, &DriverEvent::TurnDone { text: String::new(), structured: None }, &mut buffer)?;
+                clean = true;
+                break;
+            }
+            Ok(Some(DriverEvent::Exited { .. })) | Err(_) => break,
+            Ok(Some(event)) => {
+                transcript::buffered(db, sid, role, key, &event, &mut buffer)?;
+                match &event {
+                    DriverEvent::Permission { id, .. } if driver.answer(id.clone(), Answer::Permission(false)).is_err() => break,
+                    DriverEvent::Question { .. } if driver.interrupt().is_err() => break,
+                    _ => {}
+                }
+            }
+            Ok(None) if std::time::Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => break,
+        }
+    }
+    transcript::flush(db, sid, &mut buffer)?;
+    Ok(clean)
 }
 
 fn write_path(tracker: &Tracker, paths: &Paths, turn: &Turn, path: &str) -> Result<PathBuf> {
@@ -1104,6 +1151,7 @@ pub fn foreground(engine: Engine, command: Command) -> Result<String> {
     // SAFETY: the handler only stores to an atomic flag.
     let previous = unsafe { (libc::signal(libc::SIGINT, handler), libc::signal(libc::SIGTERM, handler)) };
     let result = drive(engine, command, true);
+    INTERRUPT.store(false, Ordering::Relaxed);
     // SAFETY: restores the handlers saved above.
     unsafe {
         libc::signal(libc::SIGINT, previous.0);
@@ -1138,15 +1186,18 @@ impl Engine {
     }
 
     /// Applies the commands other terminals queued; a failing one is rejected with its error.
-    fn drain_user(&mut self) -> Result<()> {
+    pub(super) fn drain_user(&mut self) -> Result<()> {
         for item in db::user_commands(&self.store.conn, &self.sid)? {
+            // Claim it first: a crash after apply must not make the next engine apply it again.
+            if !db::take_user(&self.store.conn, &self.sid, item.id)? {
+                continue;
+            }
             let result = Command::from_wire(&item.payload).and_then(|(command, request)| self.apply(command, request));
             let (status, answer) = match result {
                 Ok(()) => ("applied", Value::Null),
                 Err(error) => ("rejected", json!(format!("{error:#}"))),
             };
-            // Stop cancels every pending item, its own included.
-            let _ = db::resolve(&self.store.conn, &self.sid, item.id, status, &answer, "user");
+            db::finish_user(&self.store.conn, &self.sid, item.id, status, &answer)?;
         }
         Ok(())
     }
@@ -1167,6 +1218,8 @@ fn drive(mut engine: Engine, command: Command, live: bool) -> Result<String> {
     thread::Builder::new().name("frag-crew".into()).spawn(move || {
         let _lock = crate::launch::ActiveSessionLock::try_acquire(&engine.paths, &engine.sid)?;
         engine.reload()?;
+        // Commands left from an earlier engine would apply silently now (a stale stop, a discard).
+        db::cancel_stale_user(&engine.store.conn, &engine.sid, "engine restarted before it was applied")?;
         let mut last = if live { db::events(&engine.store.conn, &engine.sid)?.last().map_or(0, |e| e.id) } else { 0 };
         engine.command(command)?;
         let mut announced = None;
@@ -1208,6 +1261,8 @@ fn drive(mut engine: Engine, command: Command, live: bool) -> Result<String> {
                 }
             }
         }
+        // A command that arrived as the engine ended will never be read.
+        let _ = db::cancel_stale_user(&engine.store.conn, &engine.sid, "engine ended before it was applied");
         if live {
             engine.print_new(&mut last)?;
         }

@@ -19,6 +19,8 @@ pub const MAX_LINE: usize = 4 << 20;
 const MAX_STDERR: usize = 64 << 10;
 /// Parsed lines queued between the reader and the driver.
 const QUEUE: usize = 1024;
+/// How long a child that closed stdout may keep running before its group is killed.
+const FINISH_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 pub enum Item {
@@ -138,8 +140,20 @@ impl JsonChild {
         String::from_utf8_lossy(&bytes).trim().to_owned()
     }
 
+    /// Reaps the child and reports its exit. A child that closed stdout but runs on gets a short
+    /// grace, then its group is killed.
     fn finish(&mut self) -> Item {
-        let status = self.child.wait().ok();
+        let end = Instant::now() + FINISH_GRACE;
+        let status = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(10)),
+                Ok(None) | Err(_) => {
+                    kill_group(self.group);
+                    break self.child.wait().ok();
+                }
+            }
+        };
         self.reaped = true;
         // Whatever the child started must not outlive it.
         kill_group(self.group);
@@ -163,11 +177,27 @@ impl JsonChild {
         }
     }
 
+    /// No item is ready: if the child exited while a grandchild keeps stdout open, kill the
+    /// group so the reader sees EOF, then report the exit (once).
+    fn check_exited(&mut self) -> Option<Item> {
+        if self.reaped || !matches!(self.child.try_wait(), Ok(Some(_))) {
+            return None;
+        }
+        kill_group(self.group);
+        // The reader drains what is left and ends; never join it here, it may block on a full queue.
+        let item = match self.rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(item) => Ok(item),
+            Err(RecvTimeoutError::Timeout) => return None,
+            Err(RecvTimeoutError::Disconnected) => Err(()),
+        };
+        self.done(item)
+    }
+
     /// Next item if one is ready. `None` once the exit has been reported.
     pub fn try_poll(&mut self) -> Option<Item> {
         let item = match self.rx.try_recv() {
             Ok(item) => Ok(item),
-            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Empty) => return self.check_exited(),
             Err(TryRecvError::Disconnected) => Err(()),
         };
         self.done(item)
@@ -175,12 +205,25 @@ impl JsonChild {
 
     /// Like `try_poll`, waiting up to `timeout` for an item.
     pub fn poll_timeout(&mut self, timeout: Duration) -> Option<Item> {
-        let item = match self.rx.recv_timeout(timeout) {
-            Ok(item) => Ok(item),
-            Err(RecvTimeoutError::Timeout) => return None,
-            Err(RecvTimeoutError::Disconnected) => Err(()),
-        };
-        self.done(item)
+        let end = Instant::now() + timeout;
+        loop {
+            // Short slices: a child that exited behind a held-open stdout is noticed between them.
+            let slice = end.saturating_duration_since(Instant::now()).min(Duration::from_millis(50));
+            let item = match self.rx.recv_timeout(slice) {
+                Ok(item) => Ok(item),
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(item) = self.check_exited() {
+                        return Some(item);
+                    }
+                    if Instant::now() >= end {
+                        return None;
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => Err(()),
+            };
+            return self.done(item);
+        }
     }
 
     /// Closes stdin, gives the child `grace` to exit, then kills its whole group.
@@ -315,5 +358,23 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(!alive(&grandchild));
+    }
+
+    #[test]
+    fn child_closing_stdout_but_running_is_killed_and_reported() {
+        let mut child = sh("exec >&-; sleep 30");
+        let started = Instant::now();
+        assert!(matches!(next(&mut child), Item::Exited { signal: Some(_), .. }));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(child.try_poll().is_none());
+    }
+
+    #[test]
+    fn grandchild_holding_stdout_does_not_hide_the_exit() {
+        let mut child = sh("sleep 30 & exit 0");
+        let started = Instant::now();
+        assert!(matches!(next(&mut child), Item::Exited { code: Some(0), .. }));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(child.try_poll().is_none());
     }
 }

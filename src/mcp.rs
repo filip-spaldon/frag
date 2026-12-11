@@ -1,6 +1,7 @@
 //! MCP server over stdio (SPEC §11): session history and shared memory tools for agents launched
 //! by frag. Newline-delimited JSON-RPC 2.0. Every output is hard-capped.
 
+use crate::crew::tools as crew_tools;
 use crate::config::{self, AccessRole, AutoPublishMode, Config, Paths};
 use crate::memory::{QueryOpts, WriteNoteReq, index as memory_index, resolve_project};
 use crate::model::AgentKind;
@@ -46,7 +47,10 @@ pub fn serve(session: Option<String>, workspace: Option<String>) -> Result<()> {
     let cwd = std::env::var_os("FRAG_CWD")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let server = Server { store, paths, cfg, session, agent, cwd, workspace };
+    let crew = bind_crew(&store.conn, std::env::var_os("FRAG_CREW"), std::env::var_os("FRAG_ROLE"), session.as_deref())?;
+    let workspace = if crew.is_some() { Some("personal".into()) } else { workspace };
+    let session = crew.as_ref().map(|scope| scope.role_session.clone()).or(session);
+    let server = Server { store, paths, cfg, session, agent, cwd, workspace, crew };
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -73,6 +77,26 @@ pub struct Server {
     pub cwd: Option<PathBuf>,
     /// Active workspace override (from `frag mcp --workspace <ws>`).
     pub workspace: Option<String>,
+    pub crew: Option<crew_tools::Scope>,
+}
+
+/// Crew tools exist only when both FRAG_CREW and FRAG_ROLE name a running crew and its role.
+pub(crate) fn bind_crew(conn: &rusqlite::Connection, crew: Option<std::ffi::OsString>,
+                        role: Option<std::ffi::OsString>, session: Option<&str>) -> Result<Option<crew_tools::Scope>> {
+    match (crew, role) {
+        (None, None) => Ok(None),
+        (Some(id), Some(role)) => Ok(Some(crew_tools::Scope::bind(conn,
+            id.to_str().context("invalid FRAG_CREW")?,
+            role.to_str().context("invalid FRAG_ROLE")?.parse()?, session)?)),
+        _ => bail!("FRAG_CREW and FRAG_ROLE must be supplied together"),
+    }
+}
+
+fn ensure_local_crew_args(args: &Value) -> Result<()> {
+    if !matches!(args.get("workspace").and_then(Value::as_str), None | Some("personal")) {
+        bail!("crew history and memory are local");
+    }
+    Ok(())
 }
 
 fn tools() -> Value {
@@ -208,7 +232,7 @@ impl Server {
                 "instructions": "History of all frag sessions and agents: when the user refers to earlier work, history_search (all_sessions=true) then history_show, before searching files. Shared/team memory: memory_query first, memory_write for verified lessons. Team shared sessions: workspace_sessions, workspace_session_read. Turn numbers count a session's prompts (tN is the N-th user message); history_show lists tool calls, history_tool_output their full output."
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/list" => Ok(json!({ "tools": self.tool_list() })),
             "tools/call" => Ok(self.call(&msg["params"])),
             _ => Err((-32601, format!("method not found: {method}"))),
         };
@@ -218,10 +242,44 @@ impl Server {
         })
     }
 
+    fn crew_allows(&self, name: &str) -> bool {
+        let Some(scope) = &self.crew else { return !name.starts_with("crew_") };
+        // Crew data stays local, so team workspace tools are off. Every role keeps history and
+        // memory reads; only a role with write access may write memory.
+        name.starts_with("history_") || matches!(name, "memory_query" | "memory_read" | "memory_topic")
+            || (matches!(name, "memory_write" | "memory_feedback")
+                && scope.role.access() == crate::crew::model::Access::Write)
+            || crew_tools::names(scope.role).any(|tool| tool == name)
+    }
+
+    fn tool_list(&self) -> Vec<Value> {
+        let mut list: Vec<_> = tools().as_array().unwrap().iter().filter(|tool|
+            self.crew_allows(tool["name"].as_str().unwrap_or_default())).cloned().collect();
+        if let Some(scope) = &self.crew {
+            list.extend(crew_tools::definitions(scope.role));
+        }
+        list
+    }
+
     pub fn call(&self, p: &Value) -> Value {
         let name = p["name"].as_str().unwrap_or("");
-        let args = &p["arguments"];
-        let r = match name {
+        let empty = json!({});
+        let args = p.get("arguments").unwrap_or(&empty);
+        let r = if !self.crew_allows(name) {
+            Err(anyhow!("tool {name} is unavailable in this scope"))
+        } else if let Some(scope) = self.crew.as_ref().filter(|_| name.starts_with("crew_")) {
+            self.store.immediate_tx().and_then(|tx| {
+                let result = scope.call(&tx, name, args);
+                tx.commit()?;
+                result
+            })
+        } else {
+            (|| -> Result<String> {
+                if let Some(scope) = &self.crew {
+                    scope.check(&self.store.conn)?;
+                    ensure_local_crew_args(args)?;
+                }
+                match name {
             "history_sessions" => self.sessions(args),
             "history_search" => self.search(args),
             "history_show" => self.show(args),
@@ -233,7 +291,9 @@ impl Server {
             "memory_topic" => self.memory_topic(args),
             "workspace_sessions" => self.workspace_sessions(args),
             "workspace_session_read" => self.workspace_session_read(args),
-            _ => Err(anyhow!("unknown tool {name}")),
+                    _ => Err(anyhow!("unknown tool {name}")),
+                }
+            })()
         };
         match r {
             Ok(text) => json!({"content": [{"type": "text", "text": cap(text, Self::max_chars(args))}]}),
@@ -1217,7 +1277,7 @@ mod tests {
         store.apply_outputs(&seg, &[ToolOutput { call_id: "call2".into(), output: "x".repeat(50_000), is_error: true }]).unwrap();
         store.refresh_segment_stats(&seg).unwrap();
         let sid = store.ensure_session_for_segment(&seg).unwrap();
-        (Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, workspace: None }, sid, dir)
+        (Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, workspace: None, crew: None }, sid, dir)
     }
 
     fn text(v: &Value) -> String {
@@ -1271,7 +1331,7 @@ mod tests {
         store.refresh_segment_stats(&b).unwrap();
         let sid = store.ensure_session_for_segment(&a).unwrap();
         store.attach_segment(&b, &sid).unwrap();
-        let s = Server { store, paths, cfg: Config::default(), session: Some(sid), agent: None, cwd: None, workspace: None };
+        let s = Server { store, paths, cfg: Config::default(), session: Some(sid), agent: None, cwd: None, workspace: None, crew: None };
         let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3"}})));
         let at = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));
         assert!(at("t1 user: first") < at("t2 user: second") && at("t2 user: second") < at("t3 user: third"), "{out}");
@@ -1297,7 +1357,7 @@ mod tests {
         let qa = |key: &str, at: i64, q: &str, ans: Option<&str>| crate::model::SideQa { key: key.into(), asked_at: Some(at), question: q.into(), answer: ans.map(str::to_string) };
         store.upsert_side_questions(AgentKind::Claude, "a", "/history", None, &[qa("a@150", 150, "claude side question", None)]).unwrap();
         store.upsert_side_questions(AgentKind::Codex, "b", "/side", None, &[qa("s#1", 250, "what is 2+2?", Some("FOUR-SIDE"))]).unwrap();
-        let mut s = Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, workspace: None };
+        let mut s = Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, workspace: None, crew: None };
         let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3"}})));
         let at = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));
         let order = [
@@ -1910,6 +1970,7 @@ mod tests {
             agent: Some(AgentKind::Claude),
             cwd: Some(dir.path().join("Projects/misc")),
             workspace: None,
+            crew: None,
         };
         // CLI --workspace overrides FRAG_WORKSPACE env fallback; Server::active_workspace itself is env-independent.
         assert_eq!(
@@ -2105,6 +2166,7 @@ mod tests {
             agent: Some(AgentKind::Claude),
             cwd: Some(cwd),
             workspace: Some("team-a".into()),
+            crew: None,
         };
 
         // Write a personal note and cache notes in team-a and team-b sharing a unique token.
@@ -2251,6 +2313,7 @@ mod tests {
             agent: Some(AgentKind::Claude),
             cwd: Some(dir.path().to_path_buf()),
             workspace: Some("team-redact".into()),
+            crew: None,
         };
 
         let res = rpc_call(

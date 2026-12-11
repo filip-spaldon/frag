@@ -487,3 +487,26 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   - 338 frag tests pass, including command exhaustion and typed cancellation at the runner
     boundary. Offline build and strict all-targets Clippy pass.
   - Open: Crew implementation is a later phase.
+- 2026-12-11 Crew Phase 0 and 2a: protocol spikes and the crew core on a mock driver.
+  - Phase 0: Claude stream-json, Codex app-server v2 and Agy ACP probed in disposable homes;
+    sanitized frames in `tests/fixtures/crew/`, results in SPEC 8.4.
+  - Phase 2a: schema v9, `[crew]` config and presets, model, `Driver` trait with `MockDriver`,
+    engine (routing, plan, test and review loop, try limit, questions, approvals, budgets,
+    follow-up turn, resume), change tracking (snapshots, git, off), crew MCP tools, prompts,
+    `frag crew new|show|log`. SPEC 16.x.
+  - Review fixes: snapshot undo refuses files a task snapshot could not hold and stages every
+    restore before it renames; files added by `before_edit` keep their live bytes; git branch
+    switches and merges never overwrite ignored files; crew MCP tool lists follow the role's
+    access, `memory_write` only for the Executor, no team workspace tools, binding needs both
+    variables and a running crew. A read-only role's edit fails on access before any task check.
+  - v8 to v9 migration checked on a copy of the live store: backup `frag.db.v8-*.bak` (0600),
+    sessions 359, segments 407, items 28486 unchanged, integrity ok. CLI smoke test with a mock
+    script in a temp home: task accepted, show, log, undo.
+  - Second review: a conflicted git revert is aborted; a failed undo rename removes the staged
+    files and names what was restored; a failed capture after undo drops the half-made undo task;
+    a crew role session trashed on its own stays trashed when the crew comes back. A deleted file
+    restored by undo gets 0600 (0700 executable), never wider.
+  - 361 frag tests pass (twice), offline build and strict all-targets Clippy clean.
+  - Open: real drivers (Phase 2b), Coordinator routing score (S7), live edit capture for Claude
+    hooks and Agy, console TUI (Phase 3). Git mode commits every untracked file the Executor
+    creates (`add -A`), including a `.env` that `.gitignore` does not cover.

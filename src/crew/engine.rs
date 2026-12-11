@@ -1,0 +1,933 @@
+use super::changes::{self, DiffStat, EndAction, Tracker};
+use super::config::{CrewConfig, Roles};
+use super::db::{self, EventInput};
+use super::driver::{Answer, Driver, DriverEvent, TurnInput, mock::{MockDriver, Script}};
+use super::model::{Access, Approvals, Check, InboxItem, Questions, Role, Status, Task, TaskId, TaskInput, TaskStatus};
+use super::{prompts, tools};
+use crate::config::Paths;
+use crate::model::now_ms;
+use crate::store::{Store, new_session_id};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::hash::{DefaultHasher, Hasher};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Assignment {
+    role: Role,
+    task: Option<TaskId>,
+    text: String,
+    followup: bool,
+}
+
+impl Assignment {
+    fn new(role: Role, task: Option<TaskId>, text: impl Into<String>) -> Self {
+        Self { role, task, text: text.into(), followup: false }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Turn {
+    key: String,
+    #[serde(flatten)]
+    assignment: Assignment,
+    event_id: i64,
+    consumed: usize,
+    approvals: Option<Approvals>,
+    tools: BTreeMap<String, i64>,
+    granted_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Question {
+    id: i64,
+    asking: Assignment,
+    text: String,
+    options: Vec<String>,
+    sensitive: bool,
+    at_limit: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+enum Waiting {
+    Question(Question),
+    User { id: i64, continuation: Assignment },
+    Permission { id: i64, request: String, path: PathBuf },
+    Retry { id: i64, task: TaskId },
+}
+
+#[derive(Deserialize, Serialize)]
+struct Runtime {
+    config: CrewConfig,
+    goal: String,
+    status: Status,
+    approvals: Approvals,
+    queue: VecDeque<Assignment>,
+    active: Option<Turn>,
+    cursors: BTreeMap<Role, usize>,
+    question_count: BTreeMap<TaskId, u32>,
+    question: Option<Question>,
+    waiting: Option<Waiting>,
+    decisions: Vec<String>,
+    tokens: u64,
+    started_at: i64,
+    fixture: String,
+    pending_write: Option<PathBuf>,
+}
+
+pub struct NewCrew<'a> {
+    pub title: &'a str,
+    pub goal: &'a str,
+    pub folder: &'a Path,
+    pub preset: &'a str,
+    pub extra: &'a [PathBuf],
+    pub bypass_confirmation: Option<&'a str>,
+}
+
+pub struct Engine {
+    store: Store,
+    paths: Paths,
+    sid: String,
+    roles: Roles,
+    tracker: Tracker,
+    runtime: Runtime,
+    script: Script,
+    driver: Option<Box<dyn Driver>>,
+}
+
+pub enum Command {
+    Run,
+    Message(String),
+    Approvals(Approvals, Option<String>),
+    Answer(String),
+    Permission(bool),
+    Pause,
+    Resume,
+    Stop,
+    Undo(TaskId, Option<PathBuf>, String),
+    Finish(EndAction, Option<String>),
+}
+
+impl Engine {
+    pub fn create(store: Store, paths: Paths, cfg: CrewConfig, script: Script, request: NewCrew<'_>) -> Result<Self> {
+        cfg.validate()?;
+        check_approvals(cfg.approvals, request.bypass_confirmation)?;
+        ensure!(!request.title.trim().is_empty() && !request.goal.trim().is_empty(), "crew title and goal are required");
+        let roles = cfg.preset(request.preset)?;
+        let sid = new_session_id();
+        for (&role, config) in &roles {
+            if config.is_some() {
+                prompts::load(&paths.config_dir, role)?;
+            }
+        }
+        let tracker = Tracker::new(cfg.changes, request.folder, &paths.data_dir, &sid, request.extra,
+            (cfg.snapshot_max_files, cfg.snapshot_max_file_mb))?;
+        let runtime = Runtime {
+            approvals: cfg.approvals, config: cfg, goal: request.goal.into(), status: Status::Running,
+            queue: VecDeque::from([Assignment::new(Role::Coordinator, None, request.goal)]), active: None,
+            cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
+            decisions: Vec::new(), tokens: 0, started_at: now_ms(), fixture: fixture_id(&script)?, pending_write: None,
+        };
+        let engine = Self { store, paths, sid, tracker, runtime, roles, script, driver: None };
+        let tx = engine.store.immediate_tx()?;
+        let cwd = engine.tracker.cwd.to_str().context("non-UTF-8 crew folder")?;
+        tx.execute("INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind,named)
+            VALUES(?1,?2,?3,'frag',?4,?4,'crew',1)", params![engine.sid, request.title, cwd, now_ms()])?;
+        tx.execute("INSERT INTO crews(session_id,status,preset,roles_json,approvals,changes_mode,tracked_json,
+            git_branch,base_ref,budget_json,runtime_json,created_at,updated_at)
+            VALUES(?1,'running',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)",
+            params![engine.sid, request.preset, db::encode(&engine.roles)?, engine.runtime.approvals.to_string(),
+            engine.tracker.mode.to_string(), db::encode(&engine.tracker)?, engine.tracker.branch, engine.tracker.base,
+            json!({"tokens":engine.runtime.config.budget_tokens,"minutes":engine.runtime.config.budget_minutes}).to_string(),
+            db::encode(&engine.runtime)?, now_ms()])?;
+        db::init_roles(&tx, &engine.sid, &engine.tracker.cwd, &engine.roles)?;
+        engine.log(&tx, "user", None, request.goal, Value::Null)?;
+        tx.commit()?;
+        Ok(engine)
+    }
+
+    pub fn restore(store: Store, paths: Paths, sid: &str, script: Script) -> Result<Self> {
+        let row = db::crew(&store.conn, sid)?;
+        let runtime: Runtime = serde_json::from_str(&row.runtime)?;
+        ensure!(runtime.fixture == fixture_id(&script)?, "mock fixture does not match the saved crew");
+        let engine = Self {
+            store, paths, sid: sid.into(), roles: row.roles, runtime, script,
+            tracker: serde_json::from_str(&row.tracker)?, driver: None,
+        };
+        Ok(engine)
+    }
+
+    pub fn id(&self) -> &str { &self.sid }
+
+    fn checkpoint(&self, db: &Connection) -> Result<()> {
+        db.execute("UPDATE crews SET status=?2,approvals=?3,tracked_json=?4,runtime_json=?5,updated_at=?6 WHERE session_id=?1",
+            params![self.sid, self.runtime.status.to_string(), self.runtime.approvals.to_string(),
+            self.tracker_json()?, db::encode(&self.runtime)?, now_ms()])?;
+        db.execute("UPDATE sessions SET updated_at=?2 WHERE id=?1", params![self.sid, now_ms()])?;
+        Ok(())
+    }
+
+    fn tracker_json(&self) -> Result<String> { db::encode(&self.tracker) }
+
+    fn log(&self, db: &Connection, kind: &str, turn: Option<&Turn>, text: &str, payload: Value) -> Result<i64> {
+        db::event(db, &self.sid, EventInput { kind, role: turn.map(|t| t.assignment.role),
+            task: turn.and_then(|t| t.assignment.task), parent: turn.map(|t| t.event_id),
+            text: &prompts::short(text, 16_000), payload })
+    }
+
+    pub fn command(&mut self, command: Command) -> Result<()> {
+        if matches!(command, Command::Run) {
+            return Ok(());
+        }
+        let status: String = self.store.conn.query_row("SELECT status FROM sessions WHERE id=?1", [&self.sid], |row| row.get(0))?;
+        ensure!(status == "active", "crew session is not active");
+        let tx = self.store.immediate_tx()?;
+        match command {
+            Command::Run => unreachable!(),
+            Command::Message(text) => {
+                ensure!(!text.trim().is_empty(), "empty crew message");
+                ensure!(matches!(self.runtime.status, Status::Idle | Status::Running | Status::Done), "crew needs a response or resume");
+                let (role, instruction) = text.split_once(' ').and_then(|(first, rest)| {
+                    first.strip_prefix('@')?.parse::<Role>().ok().map(|role| (role, rest))
+                }).unwrap_or((Role::Coordinator, text.as_str()));
+                ensure!(self.roles.get(&role).is_some_and(Option::is_some), "{role} is disabled");
+                ensure!(role != Role::Executor, "executor assignments require a coordinator task");
+                self.runtime.queue.push_back(Assignment::new(role, None, instruction));
+                self.runtime.status = Status::Running;
+                self.log(&tx, "user", None, &text, Value::Null)?;
+            }
+            Command::Approvals(mode, confirmation) => {
+                check_approvals(mode, confirmation.as_deref())?;
+                self.runtime.approvals = mode;
+                self.log(&tx, "approvals", None, &format!("Approvals set to {mode} for new turns"), json!(mode))?;
+            }
+            Command::Pause => {
+                ensure!(self.runtime.status == Status::Running, "crew is not running");
+                self.runtime.status = Status::Paused;
+                self.log(&tx, "paused", None, "Paused by user", Value::Null)?;
+            }
+            Command::Resume => {
+                ensure!(self.runtime.status == Status::Paused, "crew is not paused");
+                ensure!(self.runtime.pending_write.is_none(), "interrupted fixture write requires inspection");
+                self.tracker.check_head()?;
+                self.runtime.status = Status::Running;
+                self.log(&tx, "resumed", None, "Resumed by user", Value::Null)?;
+            }
+            Command::Stop => {
+                if let Some(mut driver) = self.driver.take() {
+                    driver.interrupt()?;
+                    driver.shutdown()?;
+                }
+                self.runtime.queue.clear();
+                self.runtime.active = None;
+                self.runtime.question = None;
+                self.runtime.waiting = None;
+                self.runtime.status = Status::Stopped;
+                tx.execute("UPDATE crew_roles SET status='stopped' WHERE session_id=?1 AND status IN ('running','waiting')",
+                    [&self.sid])?;
+                tx.execute("UPDATE crew_inbox SET status='cancelled',answered_by='you',answered_at=?2
+                    WHERE session_id=?1 AND status IN ('pending','waiting')", params![self.sid, now_ms()])?;
+                self.log(&tx, "stopped", None, "Stopped by user", Value::Null)?;
+            }
+            Command::Answer(text) => {
+                ensure!(!text.trim().is_empty(), "empty answer");
+                let waiting = self.runtime.waiting.clone().context("crew is not waiting for an answer")?;
+                if let Waiting::Retry { id, task } = waiting {
+                    match text.as_str() {
+                        "retry" => {
+                            db::status(&tx, &self.sid, task, TaskStatus::Running)?;
+                            tx.execute("UPDATE crew_tasks SET tries=0 WHERE session_id=?1 AND id=?2", params![self.sid, task])?;
+                        }
+                        "skip" => db::status(&tx, &self.sid, task, TaskStatus::Skipped)?,
+                        "stop" => self.runtime.queue.clear(),
+                        _ => bail!("answer retry, skip, or stop"),
+                    }
+                    self.runtime.waiting = None;
+                    self.runtime.status = if text == "stop" { Status::Stopped } else { Status::Running };
+                    if text != "stop" {
+                        self.runtime.queue.push_front(Assignment::new(Role::Coordinator, Some(task), format!("User chose {text} for task {task}.")));
+                    }
+                    db::resolve(&tx, &self.sid, id, "answered", &json!(text), "you")?;
+                    self.log(&tx, "answer", None, &text, json!({"question_id":id,"answered_by":"you"}))?;
+                    self.checkpoint(&tx)?;
+                    tx.commit()?;
+                    return Ok(());
+                }
+                let (id, mut next) = match waiting {
+                    Waiting::Question(question) => {
+                        self.runtime.question = None;
+                        (question.id, question.asking)
+                    }
+                    Waiting::User { id, continuation } => (id, continuation),
+                    Waiting::Permission { .. } => bail!("permission requires allow or deny"),
+                    Waiting::Retry { .. } => unreachable!(),
+                };
+                self.runtime.waiting = None;
+                db::resolve(&tx, &self.sid, id, "answered", &json!(text), "you")?;
+                next.text = format!("User answer: {text}\nContinue your assignment: {}", next.text);
+                self.runtime.queue.push_front(next);
+                self.runtime.status = Status::Running;
+                self.log(&tx, "answer", None, &text, json!({"question_id":id,"answered_by":"you"}))?;
+            }
+            Command::Permission(allowed) => {
+                let Some(Waiting::Permission { id, request, path }) = self.runtime.waiting.clone() else {
+                    bail!("crew is not waiting for a permission decision");
+                };
+                self.runtime.waiting = None;
+                let active = self.runtime.active.as_mut().context("permission has no active turn")?;
+                if allowed {
+                    active.granted_path = Some(path);
+                }
+                if let Some(driver) = self.driver.as_mut() {
+                    driver.answer(request, Answer::Permission(allowed))?;
+                }
+                db::resolve(&tx, &self.sid, id, "answered", &json!(allowed), "you")?;
+                tx.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2",
+                    params![self.sid, active.assignment.role.to_string()])?;
+                self.runtime.status = Status::Running;
+                self.log(&tx, "permission_answer", None, if allowed { "Allowed one fixture write" } else { "Denied" }, json!(id))?;
+            }
+            Command::Undo(task, path, confirmation) => {
+                ensure!(matches!(self.runtime.status, Status::Done | Status::Stopped | Status::Idle), "crew is still working");
+                self.tracker.undo(task, path.as_deref(), &confirmation)?;
+                self.log(&tx, "undo", None, &format!("Undid task {task}"), json!(path))?;
+            }
+            Command::Finish(action, confirmation) => {
+                ensure!(matches!(self.runtime.status, Status::Done | Status::Stopped | Status::Idle), "crew is still working");
+                self.tracker.finish(action, confirmation.as_deref())?;
+                self.log(&tx, "branch_finished", None, "Crew branch closed", Value::Null)?;
+            }
+        }
+        self.checkpoint(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn step(&mut self) -> Result<bool> {
+        if self.runtime.status != Status::Running {
+            return Ok(false);
+        }
+        let session_status: String = self.store.conn.query_row("SELECT status FROM sessions WHERE id=?1", [&self.sid], |r| r.get(0))?;
+        if session_status != "active" {
+            return Ok(false);
+        }
+        if self.runtime.active.is_none() && self.runtime.queue.is_empty() {
+            self.runtime.status = Status::Done;
+            self.checkpoint(&self.store.conn)?;
+            return Ok(false);
+        }
+        let elapsed = now_ms().saturating_sub(self.runtime.started_at).max(0) as u64;
+        if self.runtime.tokens >= self.runtime.config.budget_tokens || elapsed >= self.runtime.config.budget_minutes.saturating_mul(60_000) {
+            self.pause("Crew budget reached", Value::Null)?;
+            return Ok(false);
+        }
+        if let Some(path) = &self.runtime.pending_write {
+            self.pause("Fixture write interrupted, inspect the file before proceeding", json!(path))?;
+            return Ok(false);
+        }
+        if let Err(error) = self.tracker.check_head() {
+            self.pause(&error.to_string(), Value::Null)?;
+            return Ok(false);
+        }
+        if self.runtime.active.is_none() {
+            self.start_turn()?;
+        }
+        let event = match self.poll() {
+            Ok(event) => event,
+            Err(error) => {
+                self.pause(&format!("Mock driver: {error:#}"), Value::Null)?;
+                return Ok(false);
+            }
+        };
+        let Some(event) = event else {
+            // In Phase 2b real drivers may have no event while MCP calls arrive.
+            thread::sleep(Duration::from_millis(250));
+            return Ok(true);
+        };
+        self.process(event)?;
+        Ok(true)
+    }
+
+    fn start_turn(&mut self) -> Result<()> {
+        let assignment = self.runtime.queue.pop_front().context("no turn queued")?;
+        let role = assignment.role;
+        let tx = self.store.immediate_tx()?;
+        let approvals = matches!(role.access(), Access::Tests | Access::Write).then_some(self.runtime.approvals);
+        let event_id = db::event(&tx, &self.sid, EventInput {
+            kind: "turn", role: Some(role), task: assignment.task, parent: None,
+            text: &assignment.text, payload: json!({"access":role.access(), "approvals":approvals}),
+        })?;
+        tx.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2", params![self.sid, role.to_string()])?;
+        self.runtime.active = Some(Turn { key: uuid::Uuid::new_v4().to_string(), assignment, event_id,
+            consumed: 0, approvals, tools: BTreeMap::new(), granted_path: None });
+        self.checkpoint(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Result<Option<DriverEvent>> {
+        if let Some(driver) = self.driver.as_mut() {
+            return driver.poll();
+        }
+        let active = self.runtime.active.as_ref().context("no active turn")?;
+        let role = active.assignment.role;
+        let cursor = self.runtime.cursors.get(&role).copied().unwrap_or(0);
+        let mut driver = MockDriver::from_script(&self.script, role, cursor);
+        let native_id = self.store.conn.query_row("SELECT native_id FROM crew_roles WHERE session_id=?1 AND role=?2",
+            params![self.sid, role.to_string()], |r| r.get(0))?;
+        let tasks = db::tasks(&self.store.conn, &self.sid)?;
+        let card = prompts::card(&self.sid, &self.runtime.goal, &tasks, active.assignment.task, &self.tracker, &self.runtime.decisions);
+        let instructions = format!("{}\n\n{card}", prompts::load(&self.paths.config_dir, role)?);
+        driver.send(TurnInput {
+            role, text: active.assignment.text.clone(), output_schema: None,
+            instructions, native_id, access: role.access(), approvals: active.approvals,
+        })?;
+        for _ in 0..active.consumed {
+            ensure!(driver.poll()?.is_some(), "saved mock cursor exceeds turn length");
+        }
+        let event = driver.poll()?;
+        self.driver = Some(Box::new(driver));
+        Ok(event)
+    }
+
+    fn pause(&mut self, reason: &str, payload: Value) -> Result<()> {
+        let tx = self.store.immediate_tx()?;
+        self.runtime.status = Status::Paused;
+        self.log(&tx, "paused", self.runtime.active.as_ref(), reason, payload)?;
+        self.checkpoint(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn process(&mut self, event: DriverEvent) -> Result<()> {
+        let mut turn = self.runtime.active.clone().context("event without a turn")?;
+        turn.consumed += 1;
+        if let DriverEvent::MockWrite { path, text } = &event {
+            return self.write_fixture(turn, path, text);
+        }
+        let tx = self.store.immediate_tx()?;
+        let role = turn.assignment.role;
+        let mut terminal = false;
+        match &event {
+            DriverEvent::Ready { native_id, .. } => {
+                tx.execute("UPDATE crew_roles SET native_id=?3 WHERE session_id=?1 AND role=?2",
+                    params![self.sid, role.to_string(), native_id])?;
+            }
+            DriverEvent::Usage { input, output } => add_usage(&tx, &self.sid, &mut self.runtime, role, *input, *output)?,
+            DriverEvent::ToolCall { name, arguments } => {
+                match tools::Scope::bind(&tx, &self.sid, role, None)?.call(&tx, name, arguments) {
+                    Ok(_) => terminal = name == "crew_ask",
+                    Err(error) => {
+                        self.log(&tx, "tool_rejected", Some(&turn), &error.to_string(), json!(name))?;
+                    }
+                }
+            }
+            DriverEvent::Question { text, options, .. } => {
+                let args = json!({"question":text,"options":options,"scope":"sensitive"});
+                tools::validate(role, "crew_ask", &args)?;
+                db::enqueue(&tx, &self.sid, role, &turn.key, "crew_ask", &args)?;
+                terminal = true;
+            }
+            DriverEvent::RateLimited { resets_at } => {
+                self.runtime.status = Status::Paused;
+                self.runtime.queue.push_front(turn.assignment.clone());
+                self.log(&tx, "rate_limit", Some(&turn), "Role rate limited", json!(resets_at))?;
+            }
+            DriverEvent::Exited { code, error } => {
+                self.runtime.status = Status::Paused;
+                self.runtime.queue.push_front(turn.assignment.clone());
+                self.log(&tx, "driver_exit", Some(&turn), error.as_deref().unwrap_or("Role exited"), json!(code))?;
+            }
+            DriverEvent::Permission { id, description, path } => {
+                if turn.approvals == Some(Approvals::Ask) {
+                    let path = write_path(&self.tracker, &self.paths, &turn, path.as_deref().context("permission needs a fixture path")?)?;
+                    let key = db::enqueue(&tx, &self.sid, role, &turn.key, "permission", &json!({"description":description,"path":path}))?;
+                    self.runtime.waiting = Some(Waiting::Permission { id: key, request: id.clone(), path });
+                    self.runtime.status = Status::Waiting;
+                    tx.execute("UPDATE crew_roles SET status='waiting' WHERE session_id=?1 AND role=?2",
+                        params![self.sid, role.to_string()])?;
+                    self.log(&tx, "permission", Some(&turn), description, json!(key))?;
+                } else {
+                    self.log(&tx, "permission_denied", Some(&turn), description, Value::Null)?;
+                }
+            }
+            DriverEvent::TurnDone { text, .. } => {
+                terminal = true;
+                if !text.trim().is_empty() {
+                    self.log(&tx, "message", Some(&turn), text, Value::Null)?;
+                }
+            }
+            DriverEvent::FileChange { path, .. } => {
+                // A fixture cannot claim a write that was never authorized or seen.
+                let task = turn.assignment.task.context("edit has no task")?;
+                let path = write_path(&self.tracker, &self.paths, &turn, path)?;
+                ensure!(self.tracker.tasks.get(&task).is_some_and(|t| t.edited.contains(&path)), "untracked fixture edit");
+                self.log(&tx, "file_change", Some(&turn), &path.display().to_string(), Value::Null)?;
+            }
+            DriverEvent::TextDelta(text) | DriverEvent::Message(text) => {
+                self.log(&tx, "message", Some(&turn), text, Value::Null)?;
+            }
+            DriverEvent::ToolStart { id, name, .. } | DriverEvent::SubagentStart { id, parent: _, name, model: _ } => {
+                let (parent, summary, kind) = match &event {
+                    DriverEvent::ToolStart { parent, summary, .. } => (parent.as_deref(), summary.as_str(), "tool_start"),
+                    DriverEvent::SubagentStart { parent, .. } => (Some(parent.as_str()), "", "subagent_start"),
+                    _ => unreachable!(),
+                };
+                ensure!(role != Role::Coordinator, "coordinator cannot run external tools or subagents");
+                let event_id = db::event(&tx, &self.sid, EventInput { kind, role: Some(role), task: turn.assignment.task,
+                    parent: parent.and_then(|id| turn.tools.get(id).copied()).or(Some(turn.event_id)),
+                    text: &prompts::short(summary, 4_000), payload: json!({"id":id,"name":name}) })?;
+                turn.tools.insert(id.clone(), event_id);
+            }
+            DriverEvent::ToolEnd { id, summary, .. } | DriverEvent::SubagentEnd { id, summary, .. } => {
+                ensure!(role != Role::Coordinator, "coordinator cannot run external tools or subagents");
+                if let DriverEvent::SubagentEnd { tokens, .. } = &event {
+                    add_usage(&tx, &self.sid, &mut self.runtime, role, 0, *tokens)?;
+                }
+                db::event(&tx, &self.sid, EventInput { kind: "tool_result", role: Some(role), task: turn.assignment.task,
+                    parent: turn.tools.get(id).copied().or(Some(turn.event_id)),
+                    text: &prompts::short(summary, 4_000), payload: json!({"id":id}) })?;
+            }
+            DriverEvent::MockWrite { .. } => unreachable!(),
+        }
+
+        // Reading the durable inbox here also picks up calls from the separate MCP process.
+        let inbox = db::inbox(&tx, &self.sid, &turn.key)?;
+        terminal |= inbox.iter().any(|item| item.kind == "crew_ask");
+        if self.runtime.status == Status::Paused {
+            discard_calls(&tx, &self.sid, &inbox)?;
+            close_turn(&tx, &self.sid, &mut self.runtime, &turn, "paused")?;
+        } else if terminal && self.runtime.status == Status::Running {
+            let text = if let DriverEvent::TurnDone { text, .. } = &event { text.as_str() } else { "" };
+            finish_turn(&tx, &self.sid, &mut self.runtime, &mut self.tracker, &self.roles, &turn, &inbox, text)?;
+            close_turn(&tx, &self.sid, &mut self.runtime, &turn, "idle")?;
+        } else {
+            self.runtime.active = Some(turn);
+        }
+        self.checkpoint(&tx)?;
+        tx.commit()?;
+        if self.runtime.active.is_none() && let Some(mut driver) = self.driver.take() {
+            driver.interrupt()?;
+            driver.shutdown()?;
+        }
+        Ok(())
+    }
+
+    fn write_fixture(&mut self, mut turn: Turn, path: &str, text: &str) -> Result<()> {
+        let path = write_path(&self.tracker, &self.paths, &turn, path)?;
+        let task = turn.assignment.task.context("fixture write has no task")?;
+        ensure!(turn.approvals != Some(Approvals::Ask) || turn.granted_path.as_ref() == Some(&path), "fixture write needs permission");
+        ensure!(text.len() <= 1024 * 1024, "fixture write exceeds 1 MiB");
+        self.tracker.before_edit(task, &path)?;
+        self.runtime.pending_write = Some(path.clone());
+        self.checkpoint(&self.store.conn)?;
+        changes::write_file(&path, text.as_bytes(), None)?;
+        turn.granted_path = None;
+        self.runtime.pending_write = None;
+        let tx = self.store.immediate_tx()?;
+        self.log(&tx, "file_change", Some(&turn), &path.display().to_string(), Value::Null)?;
+        self.runtime.active = Some(turn);
+        self.checkpoint(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn write_path(tracker: &Tracker, paths: &Paths, turn: &Turn, path: &str) -> Result<PathBuf> {
+    let path = Path::new(path);
+    ensure!(path.is_relative() && path.components().all(|c| matches!(c, std::path::Component::Normal(_))),
+        "fixture path must be relative to the crew folder");
+    match turn.assignment.role.access() {
+        Access::Write => {}
+        Access::Tests => ensure!(path.starts_with("tests") || path.starts_with("test"), "tester may write only in test directories"),
+        _ => bail!("this role has no write access"),
+    }
+    let path = tracker.cwd.join(path);
+    ensure!([&paths.config_dir, &paths.data_dir, &paths.state_dir].iter().all(|dir| !path.starts_with(dir)),
+        "crew cannot edit Frag state");
+    changes::safe_path(&path)?;
+    Ok(path)
+}
+
+fn check_approvals(mode: Approvals, confirmation: Option<&str>) -> Result<()> {
+    ensure!(mode != Approvals::Bypass || confirmation == Some("bypass"), "type bypass to confirm");
+    Ok(())
+}
+
+fn fixture_id(script: &Script) -> Result<String> {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&serde_json::to_vec(script)?);
+    Ok(format!("{:016x}", hasher.finish()))
+}
+
+fn add_usage(db: &Connection, sid: &str, state: &mut Runtime, role: Role, input: u64, output: u64) -> Result<()> {
+    state.tokens = state.tokens.saturating_add(input).saturating_add(output);
+    db.execute("UPDATE crew_roles SET tokens_in=MIN(9223372036854775807,tokens_in+?3),
+        tokens_out=MIN(9223372036854775807,tokens_out+?4) WHERE session_id=?1 AND role=?2",
+        params![sid, role.to_string(), input.min(i64::MAX as u64) as i64, output.min(i64::MAX as u64) as i64])?;
+    Ok(())
+}
+
+fn close_turn(db: &Connection, sid: &str, state: &mut Runtime, turn: &Turn, status: &str) -> Result<()> {
+    *state.cursors.entry(turn.assignment.role).or_default() += 1;
+    state.active = None;
+    db.execute("UPDATE crew_roles SET status=?3 WHERE session_id=?1 AND role=?2",
+        params![sid, turn.assignment.role.to_string(), status])?;
+    Ok(())
+}
+
+fn discard_calls(db: &Connection, sid: &str, items: &[InboxItem]) -> Result<()> {
+    for item in items {
+        db::resolve(db, sid, item.id, "rejected", &json!("turn ended"), "engine")?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tracker, roles: &Roles,
+               turn: &Turn, inbox: &[InboxItem], text: &str) -> Result<()> {
+    let mut workflow = Workflow { db, sid, state, tracker, roles, turn };
+    if let Some(question) = inbox.iter().find(|item| item.kind == "crew_ask") {
+        for item in inbox.iter().filter(|item| item.id != question.id) {
+            db::resolve(db, sid, item.id, "rejected", &json!("role asked a question"), "engine")?;
+        }
+        return workflow.ask(question);
+    }
+    let mut handed_off = false;
+    let mut handled = false;
+    for item in inbox {
+        if handed_off {
+            db::resolve(db, sid, item.id, "rejected", &json!("turn already handed off"), "engine")?;
+            continue;
+        }
+        let result = workflow.action(item);
+        match result {
+            Ok(outcome) => {
+                handed_off = matches!(outcome, Outcome::Handoff | Outcome::Waiting);
+                handled = true;
+                if outcome != Outcome::Waiting {
+                    db::resolve(db, sid, item.id, "handled", &Value::Null, "engine")?;
+                }
+                workflow.event("handoff", &item.kind, json!(item.id))?;
+            }
+            Err(error) => {
+                db::resolve(db, sid, item.id, "rejected", &json!(error.to_string()), "engine")?;
+                workflow.event("tool_rejected", &error.to_string(), json!(item.id))?;
+            }
+        }
+    }
+
+    let role = turn.assignment.role;
+    if role == Role::Coordinator {
+        if handed_off {
+            return Ok(());
+        }
+        if workflow.state.question.is_none()
+            && !db::tasks(db, sid)?.iter().any(|t| matches!(t.status, TaskStatus::Pending | TaskStatus::Running)) {
+            return Ok(());
+        }
+        if !text.trim().is_empty() && turn.assignment.task.is_none() && !handled && workflow.state.question.is_none() {
+            return Ok(());
+        }
+    } else if handled {
+        return Ok(());
+    }
+
+    if turn.assignment.followup {
+        workflow.state.status = Status::Paused;
+        let mut retry = turn.assignment.clone();
+        retry.followup = false;
+        workflow.state.queue.push_front(retry);
+        workflow.event("paused", "Role ended twice without a valid handoff", Value::Null)?;
+    } else {
+        let mut retry = turn.assignment.clone();
+        retry.followup = true;
+        retry.text.push_str("\nEnd with the crew tool required for this assignment.");
+        workflow.state.queue.push_front(retry);
+        workflow.event("followup", "Role ended without its crew tool", Value::Null)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome { Handled, Handoff, Waiting }
+
+struct Workflow<'a> {
+    db: &'a Connection,
+    sid: &'a str,
+    state: &'a mut Runtime,
+    tracker: &'a mut Tracker,
+    roles: &'a Roles,
+    turn: &'a Turn,
+}
+
+impl Workflow<'_> {
+    fn event(&self, kind: &str, text: &str, payload: Value) -> Result<()> {
+        db::event(self.db, self.sid, EventInput {
+            kind, role: Some(self.turn.assignment.role), task: self.turn.assignment.task,
+            parent: Some(self.turn.event_id), text, payload,
+        })?;
+        Ok(())
+    }
+
+    fn task(&self, id: TaskId) -> Result<Task> {
+        db::tasks(self.db, self.sid)?.into_iter().find(|task| task.id == id).context("task does not belong to this crew")
+    }
+
+    fn queue(&mut self, role: Role, task: Option<TaskId>, text: impl Into<String>) {
+        self.state.queue.push_front(Assignment::new(role, task, text));
+    }
+
+    fn coordinator(&mut self, task: Option<TaskId>, text: &str) {
+        self.queue(Role::Coordinator, task, prompts::digest(self.turn.assignment.role, text));
+    }
+
+    fn action(&mut self, item: &InboxItem) -> Result<Outcome> {
+        let args = &item.payload;
+        let name = item.kind.as_str();
+        tools::validate(self.turn.assignment.role, name, args)?;
+        let task = self.turn.assignment.task;
+        if self.turn.assignment.role == Role::Coordinator && self.state.question.is_some() {
+            ensure!(matches!(name, "crew_answer" | "crew_ask_user"), "answer or forward the pending role question first");
+        }
+        match name {
+            "crew_run" => self.run(args),
+            "crew_set_tasks" | "crew_submit_plan" => {
+                let inputs: Vec<TaskInput> = serde_json::from_value(args["tasks"].clone())?;
+                db::add_tasks(self.db, self.sid, &inputs)?;
+                if name == "crew_submit_plan" {
+                    let titles = inputs.iter().take(6).map(|t| t.title.as_str()).collect::<Vec<_>>().join(", ");
+                    self.event("plan", "Planner submitted a plan", json!(inputs.len()))?;
+                    self.coordinator(task, &format!("Plan submitted: {titles}. Use crew_status for task IDs."));
+                    Ok(Outcome::Handoff)
+                } else {
+                    Ok(Outcome::Handled)
+                }
+            }
+            "crew_task" => {
+                let task = self.task(args["id"].as_i64().unwrap())?;
+                let status = args["status"].as_str().unwrap().parse::<TaskStatus>()?;
+                ensure!(matches!((task.status, status),
+                    (TaskStatus::Pending, TaskStatus::Skipped) | (TaskStatus::Skipped, TaskStatus::Pending)),
+                    "only pending or skipped tasks may be changed manually");
+                db::status(self.db, self.sid, task.id, status)?;
+                self.event("task", args["note"].as_str().unwrap(), json!({"task":task.id,"status":status}))?;
+                Ok(Outcome::Handled)
+            }
+            "crew_answer" => {
+                let question = self.state.question.as_ref().context("no pending role question")?;
+                ensure!(args["question_id"].as_i64() == Some(question.id), "question id does not match");
+                ensure!(!question.sensitive && !question.at_limit, "the user must answer this question");
+                let text = args["text"].as_str().unwrap();
+                db::resolve(self.db, self.sid, question.id, "answered", &json!(text), "coordinator")?;
+                self.event("answer", text, json!({"question_id":question.id,"answered_by":"coordinator"}))?;
+                let question = self.state.question.take().unwrap();
+                let mut next = question.asking;
+                next.text = format!("Coordinator answer: {text}\nContinue your assignment: {}", next.text);
+                self.state.queue.push_front(next);
+                Ok(Outcome::Handoff)
+            }
+            "crew_ask_user" => {
+                let text = args["question"].as_str().unwrap();
+                if let Some(question) = self.state.question.take() {
+                    if args["for"].as_i64() != Some(question.id) {
+                        self.state.question = Some(question);
+                        bail!("forward the matching question id");
+                    }
+                    self.event("ask_user", &question.text, json!({"question_id":question.id,"options":question.options}))?;
+                    self.state.waiting = Some(Waiting::Question(question));
+                    self.state.status = Status::Waiting;
+                    Ok(Outcome::Handoff)
+                } else {
+                    ensure!(args.get("for").is_none(), "no role question to forward");
+                    db::resolve(self.db, self.sid, item.id, "waiting", &Value::Null, "engine")?;
+                    self.state.waiting = Some(Waiting::User { id: item.id, continuation: self.turn.assignment.clone() });
+                    self.state.status = Status::Waiting;
+                    self.event("ask_user", text, json!({"question_id":item.id,"options":args["options"]}))?;
+                    Ok(Outcome::Waiting)
+                }
+            }
+            "crew_done" => {
+                let task = self.task(task.context("executor has no task")?)?;
+                ensure!(task.status == TaskStatus::Running, "task is not executing");
+                let evidence = format!("{}\nVerification: {}", args["summary"].as_str().unwrap(), args["verification"].as_str().unwrap());
+                let stat = self.capture(task.id, false)?;
+                if !stat.files.is_empty() && self.state.config.test == Check::Auto && self.enabled(Role::Tester) {
+                    db::status(self.db, self.sid, task.id, TaskStatus::Testing)?;
+                    self.queue(Role::Tester, Some(task.id), format!("{}\nVerify: {}\n{}",
+                        task.input.title, task.input.verify_md, prompts::digest(Role::Executor, &evidence)));
+                } else {
+                    self.review_or_accept(&task, &stat, &evidence)?;
+                }
+                Ok(Outcome::Handoff)
+            }
+            "crew_test" | "crew_review" => {
+                let task = self.task(task.context("check has no task")?)?;
+                let (status, column, result) = if name == "crew_test" {
+                    (TaskStatus::Testing, "test_json", "result")
+                } else {
+                    (TaskStatus::Reviewing, "review_json", "verdict")
+                };
+                ensure!(task.status == status, "check does not match task state");
+                self.db.execute(&format!("UPDATE crew_tasks SET {column}=?3 WHERE session_id=?1 AND id=?2"),
+                    params![self.sid, task.id, args.to_string()])?;
+                let evidence = prompts::short(&args.to_string(), 700);
+                if args[result] == "fail" {
+                    self.check_failed(&task, &evidence)?;
+                } else if name == "crew_test" {
+                    let stat = self.capture(task.id, false)?;
+                    self.review_or_accept(&task, &stat, &evidence)?;
+                } else {
+                    self.accept(task.id, &evidence)?;
+                }
+                Ok(Outcome::Handoff)
+            }
+            _ => bail!("unknown queued action {name}"),
+        }
+    }
+
+    fn enabled(&self, role: Role) -> bool {
+        self.roles.get(&role).is_some_and(Option::is_some)
+    }
+
+    fn run(&mut self, args: &Value) -> Result<Outcome> {
+        let role = args["role"].as_str().unwrap().parse::<Role>()?;
+        ensure!(role != Role::Coordinator && self.enabled(role), "{role} is unavailable");
+        let text = args["instruction"].as_str().unwrap();
+        let id = args["task"].as_i64();
+        match role {
+            Role::Executor => {
+                let tasks = db::tasks(self.db, self.sid)?;
+                let pending = tasks.iter().find(|t| t.status == TaskStatus::Running)
+                    .or_else(|| tasks.iter().find(|t| t.status == TaskStatus::Pending))
+                    .context("create a pending task before assigning the executor")?;
+                ensure!(id.is_none_or(|id| id == pending.id), "only the next task can be executed");
+                ensure!(pending.tries < self.state.config.max_tries, "task try limit reached");
+                self.tracker.begin_task(pending.id, &pending.input.title)?;
+                self.db.execute("UPDATE crew_tasks SET status='running',tries=tries+1,before_ref=?3,test_json=NULL,review_json=NULL
+                    WHERE session_id=?1 AND id=?2",
+                    params![self.sid, pending.id, self.tracker.tasks[&pending.id].before])?;
+                self.queue(role, Some(pending.id), format!("{text}\nTask: {}\n{}\nVerify: {}",
+                    pending.input.title, pending.input.details_md, pending.input.verify_md));
+            }
+            Role::Planner => {
+                ensure!(id.is_none(), "planner assignments describe the crew goal");
+                self.queue(role, None, text);
+            }
+            Role::Tester | Role::Reviewer => bail!("checks start from the task workflow"),
+            Role::Coordinator => unreachable!(),
+        }
+        Ok(Outcome::Handoff)
+    }
+
+    fn capture(&mut self, id: TaskId, accepted: bool) -> Result<DiffStat> {
+        let stat = self.tracker.end_task(id, accepted)?;
+        let entry = &self.tracker.tasks[&id];
+        self.db.execute("UPDATE crew_tasks SET before_ref=?3,after_ref=?4,diff_stat=?5 WHERE session_id=?1 AND id=?2",
+            params![self.sid, id, entry.before, entry.after, db::encode(&stat)?])?;
+        Ok(stat)
+    }
+
+    fn review_or_accept(&mut self, task: &Task, stat: &DiffStat, evidence: &str) -> Result<()> {
+        if !stat.files.is_empty() && self.state.config.review == Check::Auto && self.enabled(Role::Reviewer) {
+            db::status(self.db, self.sid, task.id, TaskStatus::Reviewing)?;
+            self.queue(Role::Reviewer, Some(task.id), format!("Review {}\n{}\n{}",
+                task.input.title, prompts::short(&stat.stat, 600), prompts::digest(self.turn.assignment.role, evidence)));
+        } else {
+            self.accept(task.id, evidence)?;
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, id: TaskId, evidence: &str) -> Result<()> {
+        let stat = self.capture(id, true)?;
+        db::status(self.db, self.sid, id, TaskStatus::Accepted)?;
+        self.event("accepted", &format!("Accepted task {id}"), json!(stat.files.len()))?;
+        self.coordinator(Some(id), &format!("Task accepted, {} changed files. {evidence}", stat.files.len()));
+        Ok(())
+    }
+
+    fn check_failed(&mut self, task: &Task, evidence: &str) -> Result<()> {
+        self.event("check_failed", evidence, json!(task.tries))?;
+        if task.tries < self.state.config.max_tries {
+            db::status(self.db, self.sid, task.id, TaskStatus::Running)?;
+            self.coordinator(Some(task.id), &format!("Check failed. Assign the Executor a fix. {evidence}"));
+        } else {
+            db::status(self.db, self.sid, task.id, TaskStatus::Blocked)?;
+            let text = format!("Task {} reached the try limit. Retry, skip, or stop?", task.id);
+            let id = db::enqueue(self.db, self.sid, Role::Coordinator, &self.turn.key, "try_limit",
+                &json!({"task":task.id,"question":text,"options":["retry","skip","stop"]}))?;
+            db::resolve(self.db, self.sid, id, "waiting", &Value::Null, "engine")?;
+            self.state.waiting = Some(Waiting::Retry { id, task: task.id });
+            self.state.status = Status::Waiting;
+            self.event("ask_user", &text, json!(id))?;
+        }
+        Ok(())
+    }
+
+    fn ask(&mut self, item: &InboxItem) -> Result<()> {
+        let task = self.turn.assignment.task;
+        let count = self.state.question_count.entry(task.unwrap_or(0)).or_default();
+        let at_limit = *count == self.state.config.max_questions_per_task;
+        if *count > self.state.config.max_questions_per_task {
+            db::resolve(self.db, self.sid, item.id, "rejected", &json!("task question limit reached"), "engine")?;
+            self.state.status = Status::Paused;
+            self.event("paused", "Task question limit reached", json!(item.id))?;
+            return Ok(());
+        }
+        *count = count.saturating_add(1);
+        let scope = item.payload["scope"].as_str();
+        let text = item.payload["question"].as_str().context("question missing text")?;
+        let sensitive = scope == Some("sensitive") || self.state.config.questions == Questions::Assume && scope != Some("ordinary");
+        if self.state.config.questions == Questions::Assume && !sensitive && !at_limit {
+            let note = format!("Use an ordinary, reversible assumption for: {text}. State the assumption in your outcome.");
+            db::resolve(self.db, self.sid, item.id, "answered", &json!(note), "coordinator")?;
+            self.event("assumption_requested", &note, json!(item.id))?;
+            self.state.decisions.push(prompts::short(&note, 180));
+            let mut next = self.turn.assignment.clone();
+            next.text = format!("{note}\n{}", next.text);
+            self.state.queue.push_front(next);
+            return Ok(());
+        }
+        let options: Vec<String> = item.payload.get("options").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default();
+        let question = Question { id: item.id, asking: self.turn.assignment.clone(), text: text.into(),
+            options, sensitive, at_limit };
+        db::resolve(self.db, self.sid, item.id, "waiting", &Value::Null, "engine")?;
+        self.event("question", text, json!({"question_id":item.id,"sensitive":sensitive,"at_limit":at_limit}))?;
+        let direction = if sensitive || at_limit { "Forward to the user using crew_ask_user." } else { "Answer from known context or forward to the user." };
+        self.coordinator(task, &format!("Question {}: {}\n{direction}", item.id, prompts::short(text, 450)));
+        self.state.question = Some(question);
+        Ok(())
+    }
+}
+
+pub fn worker(mut engine: Engine, command: Command) -> Result<String> {
+    thread::Builder::new().name("frag-crew".into()).spawn(move || {
+        let _lock = crate::launch::ActiveSessionLock::try_acquire(&engine.paths, &engine.sid)?;
+        let row = db::crew(&engine.store.conn, &engine.sid)?;
+        engine.runtime = serde_json::from_str(&row.runtime)?;
+        engine.tracker = serde_json::from_str(&row.tracker)?;
+        engine.command(command)?;
+        loop {
+            match engine.step() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    // Recover the durable checkpoint before recording an error. Never persist an
+                    // in-memory transition from a failed transaction.
+                    let row = db::crew(&engine.store.conn, &engine.sid)?;
+                    engine.runtime = serde_json::from_str(&row.runtime)?;
+                    engine.tracker = serde_json::from_str(&row.tracker)?;
+                    engine.pause(&format!("{error:#}"), Value::Null)?;
+                    break;
+                }
+            }
+        }
+        Ok(engine.runtime.status.to_string())
+    })?.join().map_err(|_| anyhow::anyhow!("crew worker panicked"))?
+}

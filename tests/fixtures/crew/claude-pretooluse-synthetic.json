@@ -1,0 +1,10 @@
+{
+  "hook_event_name": "PreToolUse",
+  "cwd": "/home/user/project",
+  "tool_name": "Edit",
+  "tool_input": {
+    "file_path": "/home/user/project/untracked/claude.txt",
+    "old_string": "old",
+    "new_string": "new"
+  }
+}

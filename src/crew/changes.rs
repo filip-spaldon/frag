@@ -1,0 +1,758 @@
+use super::model::{Changes, TaskId};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const EXCLUDES: &str = ".git\ntarget/\nnode_modules/\n.venv/\n";
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct TaskChanges {
+    pub title: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub edited: BTreeSet<PathBuf>,
+    pub accepted: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Tracker {
+    pub mode: Changes,
+    pub cwd: PathBuf,
+    pub roots: Vec<PathBuf>,
+    sid: String,
+    repo: PathBuf,
+    pub branch: Option<String>,
+    pub base: Option<String>,
+    head: Option<String>,
+    max_files: usize,
+    max_bytes: u64,
+    pub edits_only: bool,
+    explicit: BTreeSet<PathBuf>,
+    pub tasks: BTreeMap<TaskId, TaskChanges>,
+    // Paths a task snapshot could not hold (over the size limit, not a regular file).
+    // Undo refuses them, so it never deletes or overwrites content it did not record.
+    #[serde(default)]
+    omitted: BTreeMap<TaskId, BTreeSet<PathBuf>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiffStat {
+    pub files: Vec<PathBuf>,
+    pub stat: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EndAction { Merge, Keep, Discard }
+
+impl Tracker {
+    pub fn new(mode: Changes, cwd: &Path, data: &Path, sid: &str, extra: &[PathBuf],
+               limits: (usize, u64)) -> Result<Self> {
+        ensure!(!sid.is_empty() && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "invalid crew id");
+        let cwd = cwd.canonicalize()?;
+        ensure!(cwd.is_dir(), "crew folder must be a directory");
+        let mut tracker = Self {
+            mode, roots: vec![cwd.clone()], cwd, sid: sid.into(), repo: PathBuf::new(),
+            branch: None, base: None, head: None, tasks: BTreeMap::new(),
+            max_files: limits.0, max_bytes: limits.1.saturating_mul(1024 * 1024),
+            explicit: BTreeSet::new(), edits_only: false, omitted: BTreeMap::new(),
+        };
+        match mode {
+            Changes::Snapshots => {
+                for root in extra {
+                    tracker.roots.push(root.canonicalize()?);
+                }
+                for root in &tracker.roots {
+                    safe_path(root)?;
+                }
+                let stores = data.join("snapshots");
+                fs::DirBuilder::new().recursive(true).mode(0o700).create(&stores)?;
+                ensure!(fs::symlink_metadata(&stores)?.is_dir(), "invalid snapshot directory");
+                tracker.repo = stores.canonicalize()?.join(format!("{sid}.git"));
+                ensure!(tracker.roots.iter().all(|r| !tracker.repo.starts_with(r)), "snapshot store is in a tracked root");
+                fs::DirBuilder::new().mode(0o700).create(&tracker.repo)?;
+                tracker.git(&["init", "--bare", "--template="], &[], None)?;
+                fs::create_dir_all(tracker.repo.join("info"))?;
+                fs::write(tracker.repo.join("info/exclude"), EXCLUDES)?;
+                tracker.edits_only = tracker.scan()?.is_none();
+            }
+            Changes::Git => {
+                ensure!(extra.is_empty(), "git mode cannot track extra roots");
+                tracker.repo = PathBuf::from(tracker.git_text(&["rev-parse", "--show-toplevel"])?);
+                ensure!(tracker.repo == tracker.cwd, "git mode requires the repository root");
+                tracker.clean()?;
+                let base = tracker.git_text(&["symbolic-ref", "--short", "HEAD"])?;
+                let head = tracker.git_text(&["rev-parse", "HEAD"])?;
+                let branch = format!("frag/{sid}");
+                tracker.git(&["switch", "--no-overwrite-ignore", "-c", &branch, &head], &[], None)?;
+                tracker.branch = Some(branch);
+                tracker.base = Some(base);
+                tracker.head = Some(head);
+            }
+            Changes::Off => ensure!(extra.is_empty(), "off mode cannot track extra roots"),
+        }
+        Ok(tracker)
+    }
+
+    pub fn begin_task(&mut self, task: TaskId, title: &str) -> Result<()> {
+        self.check_head()?;
+        if self.tasks.contains_key(&task) {
+            return Ok(());
+        }
+        let before = match self.mode {
+            Changes::Snapshots => {
+                let (tree, omitted) = self.capture()?;
+                self.omitted.insert(task, omitted);
+                Some(tree)
+            }
+            Changes::Git => {
+                self.clean()?;
+                self.head.clone()
+            }
+            Changes::Off => None,
+        };
+        self.tasks.insert(task, TaskChanges { title: title.into(), before, ..TaskChanges::default() });
+        Ok(())
+    }
+
+    // The caller must authorize the path before calling this method.
+    pub fn before_edit(&mut self, task: TaskId, path: &Path) -> Result<()> {
+        self.check_head()?;
+        safe_path(path)?;
+        ensure!(self.tasks.contains_key(&task), "task must begin before edits");
+        if self.mode == Changes::Snapshots && !self.tasks[&task].edited.contains(path) {
+            ensure!(!path.starts_with(&self.repo), "cannot edit the snapshot store");
+            let pathspec = path.strip_prefix("/")?;
+            let before = self.tasks[&task].before.as_deref().context("missing task baseline")?;
+            self.git(&["read-tree", before], &[], None)?;
+            let previous = self.git(&["ls-files", "-z", "--"], &[pathspec.as_os_str()], None)?;
+            if previous.is_empty() {
+                // The live bytes and mode join the task baseline before the edit happens.
+                if self.coverable(path)? {
+                    self.stage(std::iter::once(path))?;
+                    self.tasks.get_mut(&task).unwrap().before = Some(self.save_tree()?);
+                } else if fs::symlink_metadata(path).is_ok() {
+                    self.omitted.entry(task).or_default().insert(path.to_path_buf());
+                }
+            }
+            if self.explicit.len() < self.max_files {
+                self.explicit.insert(path.to_path_buf());
+            } else {
+                self.omitted.entry(task).or_default().insert(path.to_path_buf());
+            }
+        }
+        self.tasks.get_mut(&task).unwrap().edited.insert(path.to_path_buf());
+        Ok(())
+    }
+
+
+    pub fn end_task(&mut self, task: TaskId, accepted: bool) -> Result<DiffStat> {
+        self.check_head()?;
+        let entry = self.tasks.get(&task).context("task has no baseline")?;
+        if entry.accepted {
+            return self.stat(task);
+        }
+        let after = match self.mode {
+            Changes::Snapshots => {
+                let (tree, omitted) = self.capture()?;
+                self.omitted.entry(task).or_default().extend(omitted);
+                Some(tree)
+            }
+            Changes::Git => {
+                self.git(&["add", "-A", "--", "."], &[], None)?;
+                if accepted && !self.git(&["diff", "--cached", "--name-only", "-z"], &[], None)?.is_empty() {
+                    self.git(&["commit", "--no-gpg-sign", "-m", &entry.title,
+                        "-m", &format!("Frag-Session: {}\nFrag-Task: {task}", self.sid)], &[], None)?;
+                    self.head = Some(self.git_text(&["rev-parse", "HEAD"])?);
+                    self.head.clone()
+                } else if accepted {
+                    self.head.clone()
+                } else {
+                    Some(self.save_tree()?)
+                }
+            }
+            Changes::Off => None,
+        };
+        let entry = self.tasks.get_mut(&task).unwrap();
+        entry.after = after;
+        entry.accepted = accepted;
+        self.stat(task)
+    }
+
+    pub fn diff(&self, task: TaskId, path: Option<&Path>) -> Result<String> {
+        let entry = self.tasks.get(&task).context("task has no changes")?;
+        if self.mode == Changes::Off {
+            return Ok(entry.edited.iter().filter(|p| path.is_none_or(|wanted| wanted == *p))
+                .map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
+        }
+        let (before, after) = refs(entry)?;
+        let filter = path.map(|p| self.pathspec(p)).transpose()?;
+        let bytes = self.git(&["diff", "--no-ext-diff", "--no-textconv", "--no-renames", before, after, "--"],
+            &filter.iter().map(|p| p.as_os_str()).collect::<Vec<_>>(), None)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn stat(&self, task: TaskId) -> Result<DiffStat> {
+        let entry = &self.tasks[&task];
+        let outside = entry.edited.iter().filter(|p| self.mode != Changes::Git || !p.starts_with(&self.repo)).cloned();
+        if self.mode == Changes::Off {
+            return Ok(DiffStat { files: outside.collect(), stat: String::new() });
+        }
+        let (before, after) = refs(entry)?;
+        let names = self.git(&["diff", "--name-only", "-z", "--no-renames", before, after, "--"], &[], None)?;
+        let root = if self.mode == Changes::Snapshots { Path::new("/") } else { &self.repo };
+        let mut files: BTreeSet<_> = nul_paths(&names).map(|p| root.join(p)).collect();
+        if self.mode == Changes::Git {
+            files.extend(outside);
+        }
+        let stat = self.git(&["diff", "--stat", "--no-ext-diff", "--no-textconv", before, after, "--"], &[], None)?;
+        Ok(DiffStat { files: files.into_iter().collect(), stat: String::from_utf8_lossy(&stat).into_owned() })
+    }
+
+    pub fn undo(&mut self, task: TaskId, path: Option<&Path>, confirmation: &str) -> Result<()> {
+        ensure!(confirmation == "undo", "type undo to confirm");
+        self.check_head()?;
+        let entry = self.tasks.get(&task).context("task has no changes")?;
+        let (before, after) = refs(entry)?;
+        match self.mode {
+            Changes::Snapshots => {
+                let (before, after) = (before.to_owned(), after.to_owned());
+                let changes = self.stat(task)?.files;
+                let absolute = path.map(|p| self.absolute(p)).transpose()?;
+                let files: Vec<_> = changes.into_iter().filter(|p| absolute.as_ref().is_none_or(|one| one == p)).collect();
+                ensure!(!files.is_empty(), "no matching snapshot changes");
+                let (current, current_omitted) = self.capture()?;
+                let task_omitted = self.omitted.get(&task).cloned().unwrap_or_default();
+                // Check every file before touching any of them.
+                let mut restore = Vec::new();
+                for file in &files {
+                    safe_path(file)?;
+                    ensure!(!task_omitted.contains(file) && !current_omitted.contains(file),
+                        "file is not covered by the task snapshot (size limit or not a regular file): {}", file.display());
+                    let spec = file.strip_prefix("/")?;
+                    let expected = self.snapshot_entry(&after, spec)?;
+                    let actual = self.snapshot_entry(&current, spec)?;
+                    ensure!(expected == actual, "file changed after task: {}", file.display());
+                    let original = self.snapshot_entry(&before, spec)?;
+                    let blob = original.map(|(mode, hash)| {
+                        self.git(&["cat-file", "blob", &hash], &[], None).map(|data| (mode, data))
+                    }).transpose()?;
+                    restore.push((file.clone(), blob));
+                }
+                // Undo is a task of its own: its before tree holds the state it replaces.
+                let id = self.tasks.keys().next().copied().unwrap_or(0).min(0) - 1;
+                self.tasks.insert(id, TaskChanges {
+                    title: format!("Undo task {task}"), before: Some(current), accepted: true, ..TaskChanges::default()
+                });
+                self.omitted.insert(id, current_omitted);
+                let applied = apply_restore(&restore);
+                match self.capture() {
+                    Ok((restored, restored_omitted)) => {
+                        self.tasks.get_mut(&id).unwrap().after = Some(restored);
+                        self.omitted.entry(id).or_default().extend(restored_omitted);
+                    }
+                    Err(err) => {
+                        self.tasks.remove(&id);
+                        self.omitted.remove(&id);
+                        return Err(applied.err().unwrap_or(err));
+                    }
+                }
+                applied?;
+            }
+            Changes::Git => {
+                ensure!(path.is_none() && entry.accepted && before != after, "git undo requires a committed task");
+                self.clean()?;
+                if let Err(err) = self.git(&["revert", "--no-edit", "--no-gpg-sign", after], &[], None) {
+                    // A conflicted revert would leave markers and REVERT_HEAD behind and block every later step.
+                    let _ = self.git(&["revert", "--abort"], &[], None);
+                    return Err(err);
+                }
+                self.head = Some(self.git_text(&["rev-parse", "HEAD"])?);
+            }
+            Changes::Off => bail!("change tracking is off"),
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, action: EndAction, confirmation: Option<&str>) -> Result<()> {
+        ensure!(self.mode == Changes::Git, "no crew branch");
+        self.check_head()?;
+        self.clean()?;
+        if action == EndAction::Discard {
+            ensure!(confirmation == Some("discard"), "type discard to confirm");
+        }
+        let base = self.base.as_deref().context("missing base branch")?;
+        let branch = self.branch.as_deref().context("missing crew branch")?;
+        if action == EndAction::Merge {
+            self.git(&["merge-base", "--is-ancestor", &format!("refs/heads/{base}"), &format!("refs/heads/{branch}")], &[], None)?;
+        }
+        // Never let a branch switch or merge overwrite an ignored local file.
+        self.git(&["switch", "--no-overwrite-ignore", "--", base], &[], None)?;
+        match action {
+            EndAction::Merge => {
+                self.git(&["merge", "--ff-only", "--no-overwrite-ignore", &format!("refs/heads/{branch}")], &[], None)?;
+            }
+            EndAction::Discard => {
+                self.git(&["branch", "-D", "--", branch], &[], None)?;
+            }
+            EndAction::Keep => {}
+        }
+        Ok(())
+    }
+
+    pub fn check_head(&self) -> Result<()> {
+        if self.mode == Changes::Git {
+            let branch = self.git_text(&["symbolic-ref", "--short", "HEAD"])?;
+            let head = self.git_text(&["rev-parse", "HEAD"])?;
+            ensure!(Some(&branch) == self.branch.as_ref() && Some(&head) == self.head.as_ref(),
+                "git HEAD moved outside frag");
+        }
+        Ok(())
+    }
+
+    fn clean(&self) -> Result<()> {
+        let status = self.git(&["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], &[], None)?;
+        ensure!(status.is_empty(), "git mode requires a clean working tree");
+        Ok(())
+    }
+
+    fn capture(&mut self) -> Result<(String, BTreeSet<PathBuf>)> {
+        let found = if self.edits_only { None } else { self.scan()? };
+        ensure!(self.edits_only || found.is_some(), "tracked file count grew past the snapshot limit");
+        let (mut files, mut omitted) = found.unwrap_or_default();
+        files.extend(self.explicit.iter().cloned());
+        let mut included = Vec::new();
+        for file in &files {
+            safe_path(file)?;
+            if self.coverable(file)? {
+                included.push(file.as_path());
+            } else if fs::symlink_metadata(file).is_ok() {
+                omitted.insert(file.clone());
+            }
+        }
+        self.git(&["read-tree", "--empty"], &[], None)?;
+        self.stage(included)?;
+        Ok((self.save_tree()?, omitted))
+    }
+
+    // A path a snapshot can hold: a regular file within the size limit.
+    fn coverable(&self, path: &Path) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => Ok(meta.is_file() && meta.len() <= self.max_bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn scan(&self) -> Result<Option<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)>> {
+        let roots: Vec<_> = self.roots.iter().map(|root| root.strip_prefix("/").map(|p| if p.as_os_str().is_empty() { OsStr::new(".") } else { p.as_os_str() })).collect::<Result<_, _>>()?;
+        let names = self.git(&["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--"], &roots, None)?;
+        let (mut files, mut omitted) = (BTreeSet::new(), BTreeSet::new());
+        for path in nul_paths(&names).map(|p| Path::new("/").join(p)).filter(|p| candidate(p)) {
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && meta.len() <= self.max_bytes => {
+                    files.insert(path);
+                    if files.len() > self.max_files {
+                        return Ok(None);
+                    }
+                }
+                Ok(_) => { omitted.insert(path); }
+                Err(_) => {}
+            }
+        }
+        Ok(Some((files, omitted)))
+    }
+
+    fn stage<'a>(&self, files: impl IntoIterator<Item = &'a Path>) -> Result<()> {
+        let mut input = Vec::new();
+        for file in files {
+            input.extend_from_slice(file.strip_prefix("/")?.as_os_str().as_encoded_bytes());
+            input.push(0);
+        }
+        if !input.is_empty() {
+            self.git(&["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"], &[], Some(&input))?;
+        }
+        Ok(())
+    }
+
+    fn save_tree(&self) -> Result<String> {
+        let tree = self.git_text(&["write-tree"])?;
+        self.git(&["update-ref", &format!("refs/frag/trees/{tree}"), &tree], &[], None)?;
+        Ok(tree)
+    }
+
+    fn snapshot_entry(&self, tree: &str, path: &Path) -> Result<Option<(u32, String)>> {
+        let bytes = self.git(&["ls-tree", "-z", tree, "--"], &[path.as_os_str()], None)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let header = bytes.split(|b| *b == b'\t').next().context("missing tree entry")?;
+        let mut fields = std::str::from_utf8(header)?.split_whitespace();
+        let mode = fields.next().context("missing tree mode")?;
+        ensure!(fields.next() == Some("blob"), "snapshot path is not a regular file");
+        let mode = match mode { "100644" => 0o644, "100755" => 0o755, _ => bail!("unsupported snapshot file mode") };
+        Ok(Some((mode, fields.next().context("missing blob id")?.into())))
+    }
+
+    fn absolute(&self, path: &Path) -> Result<PathBuf> {
+        let absolute = self.cwd.join(path);
+        ensure!(absolute.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_))),
+            "invalid change path");
+        Ok(absolute)
+    }
+
+    fn pathspec(&self, path: &Path) -> Result<PathBuf> {
+        let absolute = self.absolute(path)?;
+        let root = if self.mode == Changes::Snapshots { Path::new("/") } else { &self.repo };
+        Ok(absolute.strip_prefix(root)?.to_path_buf())
+    }
+
+    fn git_text(&self, args: &[&str]) -> Result<String> {
+        Ok(String::from_utf8(self.git(args, &[], None)?)?.trim_end_matches('\n').to_owned())
+    }
+
+    fn git(&self, args: &[&str], paths: &[&OsStr], input: Option<&[u8]>) -> Result<Vec<u8>> {
+        let mut cmd = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"GIT_") {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.args(["--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+            "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.quotePath=false",
+            "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.logAllRefUpdates=false"]);
+        if self.mode == Changes::Snapshots {
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ATTR_NOSYSTEM", "1").current_dir("/").arg("--git-dir").arg(&self.repo);
+            if args.first() != Some(&"init") {
+                cmd.arg("--work-tree=/");
+            }
+        } else {
+            cmd.current_dir(&self.cwd);
+        }
+        if input.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd.args(args).args(paths).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let input_result = input.map(|bytes| child.stdin.take().unwrap().write_all(bytes)).transpose();
+        let output = child.wait_with_output()?;
+        check_git(&output, args.first().copied().unwrap_or("git"))?;
+        input_result?;
+        Ok(output.stdout)
+    }
+}
+
+fn check_git(output: &Output, command: &str) -> Result<()> {
+    ensure!(output.status.success(), "git {command}: {}", String::from_utf8_lossy(&output.stderr).trim());
+    Ok(())
+}
+
+fn refs(entry: &TaskChanges) -> Result<(&str, &str)> {
+    Ok((entry.before.as_deref().context("no before ref")?, entry.after.as_deref().context("no after ref")?))
+}
+
+fn nul_paths(bytes: &[u8]) -> impl Iterator<Item = &Path> {
+    use std::os::unix::ffi::OsStrExt;
+    bytes.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| Path::new(OsStr::from_bytes(s)))
+}
+
+fn candidate(path: &Path) -> bool {
+    !path.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".ssh" | ".claude" | ".codex"
+        | ".agents" | ".gemini" | ".aws" | ".gnupg" | ".env" | ".claude.json" | "target" | "node_modules" | ".venv")))
+        && !path.ancestors().any(|p| [".config/frag", ".local/share/frag", ".local/state/frag"].iter().any(|suffix| p.ends_with(suffix)))
+}
+
+pub fn safe_path(path: &Path) -> Result<()> {
+    ensure!(path.is_absolute() && candidate(path), "protected or relative path");
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        ensure!(matches!(component, Component::RootDir | Component::Normal(_)), "unsafe path component");
+        prefix.push(component);
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => ensure!(!meta.is_symlink() && (prefix == path || meta.is_dir()), "unsafe path {}", prefix.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+fn file_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(meta.is_file() && !meta.is_symlink(), "not a regular file: {}", path.display());
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub fn write_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    safe_path(path)?;
+    let parent = path.parent().context("file has no parent")?;
+    ensure!(parent.is_dir(), "file parent must already exist");
+    let existing = file_metadata(path)?;
+    // An existing file keeps its permissions, including during undo; a restore only
+    // brings back the executable bit the snapshot recorded.
+    let mode = match (existing, mode) {
+        (Some(meta), Some(snapshot)) => restore_exec(meta.permissions().mode() & 0o777, snapshot),
+        (Some(meta), None) => meta.permissions().mode() & 0o777,
+        (None, _) => if mode == Some(0o755) { 0o700 } else { 0o600 },
+    };
+    let tmp = parent.join(format!(".frag-write-{}", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn restore_exec(perms: u32, snapshot: u32) -> u32 {
+    if snapshot == 0o755 { perms | ((perms & 0o444) >> 2) } else { perms & !0o111 }
+}
+
+// Writes every restored file to a temporary sibling first, then renames them all and
+// deletes the files the task created. A failure before the renames changes nothing.
+type Restore = (PathBuf, Option<(u32, Vec<u8>)>);
+
+fn apply_restore(restore: &[Restore]) -> Result<()> {
+    let mut staged = Vec::new();
+    let prepared = (|| -> Result<()> {
+        for (file, blob) in restore {
+            if let Some((mode, data)) = blob {
+                let parent = file.parent().context("file has no parent")?;
+                if !parent.exists() {
+                    safe_path(parent)?;
+                    fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+                }
+                let tmp = parent.join(format!(".frag-undo-{}", uuid::Uuid::new_v4()));
+                staged.push(tmp.clone());
+                write_file(&tmp, data, Some(*mode))?;
+                if let Some(meta) = file_metadata(file)? {
+                    fs::set_permissions(&tmp, fs::Permissions::from_mode(restore_exec(meta.permissions().mode() & 0o777, *mode)))?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = prepared {
+        for tmp in &staged {
+            let _ = fs::remove_file(tmp);
+        }
+        return Err(err);
+    }
+    let mut staged = staged.into_iter();
+    let mut done = Vec::new();
+    for (file, blob) in restore {
+        let step = safe_path(file).and_then(|()| match blob {
+            Some(_) => Ok(fs::rename(staged.next().context("missing staged undo file")?, file)?),
+            None => match fs::remove_file(file) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+                _ => Ok(()),
+            },
+        });
+        if let Err(err) = step {
+            for tmp in staged {
+                let _ = fs::remove_file(tmp);
+            }
+            let done: Vec<_> = done.iter().map(|p: &&PathBuf| p.display().to_string()).collect();
+            return Err(err.context(format!("undo stopped at {}; restored: {}", file.display(),
+                if done.is_empty() { "none".into() } else { done.join(", ") })));
+        }
+        done.push(file);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_track_ignored_and_outside_edits_selectively_and_undo_safely() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let cwd = root.join("work");
+        fs::create_dir(&cwd)?;
+        fs::write(cwd.join(".gitignore"), "ignored\n")?;
+        fs::write(cwd.join("ignored"), "hidden")?;
+        fs::write(cwd.join("main"), "old\n")?;
+        fs::write(cwd.join("unchanged"), "keep")?;
+        let outside = root.join("extra");
+        fs::write(&outside, "outside old\n")?;
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600))?;
+
+        let mut t = Tracker::new(Changes::Snapshots, &cwd, &root.join("data"), "test", &[], (50, 5))?;
+        t.begin_task(1, "Change files")?;
+        t.before_edit(1, &outside)?;
+        fs::write(&outside, "outside new\n")?;
+        fs::write(cwd.join("main"), "new\n")?;
+        fs::write(cwd.join("ignored"), "ignored update\n")?;
+        fs::write(cwd.join("added"), "added\n")?;
+        assert_eq!(t.end_task(1, true)?.files, [outside.clone(), cwd.join("added"), cwd.join("main")]);
+        assert!(t.diff(1, Some(&outside))?.contains("-outside old"));
+        assert!(!t.diff(1, None)?.contains("ignored update"));
+        assert!(t.undo(1, None, "").is_err());
+        t.undo(1, Some(&outside), "undo")?;
+        assert_eq!(fs::read_to_string(&outside)?, "outside old\n");
+        assert_eq!(fs::metadata(&outside)?.permissions().mode() & 0o777, 0o600);
+        t.undo(-1, None, "undo")?;
+        assert_eq!(fs::read_to_string(&outside)?, "outside new\n");
+        t.undo(1, None, "undo")?;
+        assert!(!cwd.join("added").exists());
+        assert_eq!(fs::read_to_string(cwd.join("main"))?, "old\n");
+        assert_eq!(fs::read_to_string(cwd.join("unchanged"))?, "keep");
+        Ok(())
+    }
+
+    #[test]
+    fn undo_refuses_files_the_snapshot_could_not_hold() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let cwd = root.join("work");
+        fs::create_dir(&cwd)?;
+        let big = vec![b'x'; 1024 * 1024 + 1];
+        fs::write(cwd.join("big"), &big)?;
+        fs::write(cwd.join("grows"), "small\n")?;
+        let mut t = Tracker::new(Changes::Snapshots, &cwd, &root.join("data"), "big", &[], (50, 1))?;
+        t.begin_task(1, "Shrink and grow")?;
+        fs::write(cwd.join("big"), "now small\n")?;
+        fs::write(cwd.join("grows"), &big)?;
+        let files = t.end_task(1, true)?.files;
+        assert!(files.contains(&cwd.join("big")) && files.contains(&cwd.join("grows")));
+        for path in ["big", "grows"] {
+            assert!(t.undo(1, Some(Path::new(path)), "undo").is_err());
+        }
+        assert!(t.undo(1, None, "undo").is_err());
+        assert_eq!(fs::read(cwd.join("big"))?, b"now small\n");
+        assert_eq!(fs::read(cwd.join("grows"))?, big);
+        Ok(())
+    }
+
+    #[test]
+    fn undo_restores_outside_file_bytes_and_mode_and_removes_only_created_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let cwd = root.join("work");
+        fs::create_dir(&cwd)?;
+        fs::write(cwd.join("keep"), "keep\n")?;
+        let outside = root.join("tool.sh");
+        fs::write(&outside, b"#!/bin/sh\necho old\n\x00\xff")?;
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o750))?;
+        let mut t = Tracker::new(Changes::Snapshots, &cwd, &root.join("data"), "modes", &[], (50, 5))?;
+        t.begin_task(1, "Edit outside")?;
+        t.before_edit(1, &outside)?;
+        fs::write(&outside, "echo new\n")?;
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o640))?;
+        fs::write(cwd.join("created"), "created\n")?;
+        t.end_task(1, true)?;
+        t.undo(1, Some(Path::new("created")), "undo")?;
+        assert!(!cwd.join("created").exists());
+        assert_eq!(fs::read_to_string(cwd.join("keep"))?, "keep\n");
+        assert_eq!(fs::read_to_string(&outside)?, "echo new\n");
+        t.undo(1, Some(&outside), "undo")?;
+        assert_eq!(fs::read(&outside)?, b"#!/bin/sh\necho old\n\x00\xff");
+        assert_eq!(fs::metadata(&outside)?.permissions().mode() & 0o777, 0o750);
+        // Each undo is a task that can be undone in turn.
+        t.undo(-2, None, "undo")?;
+        assert_eq!(fs::read_to_string(&outside)?, "echo new\n");
+        t.undo(-1, None, "undo")?;
+        assert_eq!(fs::read_to_string(cwd.join("created"))?, "created\n");
+        Ok(())
+    }
+
+    #[test]
+    fn finishing_never_overwrites_an_ignored_local_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        repo(temp.path())?;
+        fs::write(temp.path().join("settings"), "base\n")?;
+        check_git(&Command::new("git").current_dir(temp.path()).args(["add", "settings"]).output()?, "add")?;
+        check_git(&Command::new("git").current_dir(temp.path()).args(["commit", "-m", "Settings"]).output()?, "commit")?;
+        let mut t = Tracker::new(Changes::Git, temp.path(), temp.path(), "ignore", &[], (50, 5))?;
+        t.begin_task(1, "Untrack settings")?;
+        fs::remove_file(temp.path().join("settings"))?;
+        fs::write(temp.path().join(".gitignore"), "settings\n")?;
+        t.end_task(1, true)?;
+        fs::write(temp.path().join("settings"), "local secret\n")?;
+        for action in [EndAction::Keep, EndAction::Discard] {
+            assert!(t.finish(action, Some("discard")).is_err());
+            assert_eq!(fs::read_to_string(temp.path().join("settings"))?, "local secret\n");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conflicted_git_revert_is_aborted() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        repo(temp.path())?;
+        let mut t = Tracker::new(Changes::Git, temp.path(), temp.path(), "revert", &[], (50, 5))?;
+        t.begin_task(1, "Add main")?;
+        fs::write(temp.path().join("main"), "one\n")?;
+        t.end_task(1, true)?;
+        t.begin_task(2, "Change main")?;
+        fs::write(temp.path().join("main"), "two\n")?;
+        t.end_task(2, true)?;
+        assert!(t.undo(1, None, "undo").is_err());
+        assert!(!temp.path().join(".git/REVERT_HEAD").exists());
+        assert_eq!(fs::read_to_string(temp.path().join("main"))?, "two\n");
+        t.begin_task(3, "Still works")?;
+        Ok(())
+    }
+
+    fn repo(path: &Path) -> Result<()> {
+        for args in [
+            &["init", "-b", "base"][..], &["config", "user.name", "Fixture"],
+            &["config", "user.email", "fixture@example.test"],
+            &["commit", "--allow-empty", "-m", "Base"],
+        ] {
+            check_git(&Command::new("git").current_dir(path).args(args).output()?, args[0])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn git_commits_reverts_and_finishes_each_way() -> Result<()> {
+        for action in [EndAction::Merge, EndAction::Keep, EndAction::Discard] {
+            let temp = tempfile::tempdir()?;
+            repo(temp.path())?;
+            let mut t = Tracker::new(Changes::Git, temp.path(), temp.path(), "test", &[], (50, 5))?;
+            t.begin_task(1, "Add a file")?;
+            fs::write(temp.path().join("main"), "new\n")?;
+            t.end_task(1, false)?;
+            assert!(t.diff(1, None)?.contains("+new"));
+            assert!(!t.git_text(&["log", "-1", "--format=%B"])?.contains("Frag-Session"));
+            t.end_task(1, true)?;
+            assert!(t.git_text(&["log", "-1", "--format=%B"])?.contains("Frag-Session: test"));
+            t.git(&["switch", "base"], &[], None)?;
+            assert!(t.check_head().is_err());
+            t.git(&["switch", "frag/test"], &[], None)?;
+            if action == EndAction::Keep {
+                t.undo(1, None, "undo")?;
+                assert!(!temp.path().join("main").exists());
+            }
+            if action == EndAction::Discard {
+                assert!(t.finish(action, None).is_err());
+            }
+            t.finish(action, Some("discard"))?;
+            assert_eq!(t.git_text(&["branch", "--show-current"])?, "base");
+            assert_eq!(temp.path().join("main").exists(), action == EndAction::Merge);
+            assert_eq!(t.git_text(&["branch", "--list", "frag/test"])?.is_empty(), action == EndAction::Discard);
+        }
+        Ok(())
+    }
+}

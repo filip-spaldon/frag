@@ -167,6 +167,7 @@ pub struct Config {
     /// Scope of the shared subagents (`agents/*.md`), by file stem.
     pub subagents: BTreeMap<String, SkillCfg>,
     pub trash: TrashCfg,
+    pub crew: crate::crew::config::CrewConfig,
     pub noise: NoiseCfg,
     #[serde(default)]
     pub memory: MemoryCfg,
@@ -856,6 +857,7 @@ impl Config {
         let table: toml::Table = toml::from_str(&text).with_context(parse_context)?;
         let mut cfg: Config = toml::from_str(&text).with_context(parse_context)?;
         cfg.frag.configured = table.contains_key("frag");
+        cfg.crew.validate().with_context(parse_context)?;
         let memory = table.get("memory").and_then(toml::Value::as_table);
         if let Some(transfer) = table.get("transfer").and_then(toml::Value::as_table) {
             for ((old, new), command) in LEGACY_MEMORY_COMMAND_KEYS.into_iter().zip([

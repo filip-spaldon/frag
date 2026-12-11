@@ -1,0 +1,2 @@
+{"method":"item/completed","params":{"threadId":"<thread>","turnId":"<turn>","item":{"type":"agentMessage","id":"<item>","text":"{\"answer\":\"READY\"}"}}}
+{"method":"turn/completed","params":{"threadId":"<thread>","turn":{"id":"<turn>","items":[],"status":"completed","error":null}}}

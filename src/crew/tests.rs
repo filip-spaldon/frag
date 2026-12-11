@@ -1,0 +1,462 @@
+use super::config::CrewConfig;
+use super::db;
+use super::driver::{DriverEvent, mock::Script};
+use super::engine::{Command, Engine, NewCrew};
+use super::model::{Approvals, Changes, Questions, Role, TaskStatus};
+use super::tools;
+use crate::config::{Config, Paths};
+use crate::mcp::Server;
+use crate::store::Store;
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::fs;
+use std::path::PathBuf;
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    paths: Paths,
+    folder: PathBuf,
+    script: Script,
+}
+
+impl Fixture {
+    fn new(script: Script) -> Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let folder = root.join("work");
+        fs::create_dir(&folder)?;
+        fs::create_dir(folder.join("tests"))?;
+        let paths = Paths::with_home(&root.join("home"));
+        paths.ensure()?;
+        Ok(Self { _temp: temp, paths, folder, script })
+    }
+
+    fn store(&self) -> Result<Store> { Store::open(&self.paths.db) }
+
+    fn create(&self, cfg: CrewConfig) -> Result<Engine> {
+        Engine::create(self.store()?, self.paths.clone(), cfg, self.script.clone(), NewCrew {
+            title: "Mock fixture", goal: "Update the sample", folder: &self.folder, preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })
+    }
+
+    fn restore(&self, id: &str) -> Result<Engine> {
+        Engine::restore(self.store()?, self.paths.clone(), id, self.script.clone())
+    }
+}
+
+fn call(name: &str, arguments: Value) -> DriverEvent {
+    DriverEvent::ToolCall { name: name.into(), arguments }
+}
+
+fn message(text: &str) -> DriverEvent {
+    DriverEvent::TurnDone { text: text.into(), structured: None }
+}
+
+fn write(path: &str, text: &str) -> DriverEvent {
+    DriverEvent::MockWrite { path: path.into(), text: text.into() }
+}
+
+fn task() -> Value {
+    json!({"tasks":[{"title":"Update sample","details_md":"Set the sample value","verify_md":"Inspect the sample"}]})
+}
+
+fn assign(role: Role) -> DriverEvent {
+    call("crew_run", json!({"role":role,"instruction":"Do the next work"}))
+}
+
+fn direct() -> Vec<DriverEvent> {
+    vec![call("crew_set_tasks", task()), assign(Role::Executor)]
+}
+
+fn done() -> DriverEvent {
+    call("crew_done", json!({"summary":"Updated the sample","verification":"Sample checked"}))
+}
+
+fn test(result: &str) -> DriverEvent {
+    call("crew_test", json!({"result":result,"evidence":"Fixture check","failures":[]}))
+}
+
+fn review(verdict: &str) -> DriverEvent {
+    call("crew_review", json!({"verdict":verdict,"findings":[]}))
+}
+
+fn drive(engine: &mut Engine) -> Result<()> {
+    for _ in 0..200 {
+        if !engine.step()? {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("fixture failed to reach a stable state")
+}
+
+fn off() -> CrewConfig {
+    CrewConfig { changes: Changes::Off, ..CrewConfig::default() }
+}
+
+#[test]
+fn routes_question_without_starting_other_roles() -> Result<()> {
+    let fixture = Fixture::new(Script([(Role::Coordinator, vec![vec![message("Use the existing fixture.")]])].into()))?;
+    let mut engine = fixture.create(off())?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    let turns: Vec<_> = db::events(&store.conn, engine.id())?.into_iter().filter(|e| e.kind == "turn").collect();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].role, Some(Role::Coordinator));
+    assert!(db::tasks(&store.conn, engine.id())?.is_empty());
+    assert_eq!(db::crew(&store.conn, engine.id())?.status, "done");
+    Ok(())
+}
+
+#[test]
+fn planner_executor_tester_reviewer_and_retry_order() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![assign(Role::Planner)], vec![assign(Role::Executor)],
+            vec![assign(Role::Executor)], vec![message("Accepted.")]]),
+        (Role::Planner, vec![vec![call("crew_submit_plan", task())]]),
+        (Role::Executor, vec![vec![write("sample", "first"), done()], vec![write("sample", "fixed"), done()]]),
+        (Role::Tester, vec![vec![test("fail")], vec![write("tests/sample", "test fixture"), test("pass")]]),
+        (Role::Reviewer, vec![vec![call("crew_diff", json!({"task":1})), review("pass")]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig::default())?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    let roles: Vec<_> = db::events(&store.conn, engine.id())?.iter().filter(|e| e.kind == "turn").map(|e| e.role.unwrap()).collect();
+    assert_eq!(roles, [Role::Coordinator, Role::Planner, Role::Coordinator, Role::Executor, Role::Tester,
+        Role::Coordinator, Role::Executor, Role::Tester, Role::Reviewer, Role::Coordinator]);
+    let tasks = db::tasks(&store.conn, engine.id())?;
+    assert_eq!(tasks[0].status, TaskStatus::Accepted);
+    assert_eq!(tasks[0].tries, 2);
+    assert!(tasks[0].diff_stat.as_ref().unwrap().contains("tests/sample"));
+    assert_eq!(fs::read_to_string(fixture.folder.join("sample"))?, "fixed");
+    Ok(())
+}
+
+#[test]
+fn reviewer_rejection_counts_toward_try_limit() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![assign(Role::Executor)], vec![assign(Role::Executor)]]),
+        (Role::Executor, (0..3).map(|_| vec![write("sample", "new"), done()]).collect()),
+        (Role::Tester, (0..3).map(|_| vec![test("pass")]).collect()),
+        (Role::Reviewer, (0..3).map(|_| vec![review("fail")]).collect()),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    assert_eq!(db::crew(&store.conn, engine.id())?.status, "waiting");
+    let tasks = db::tasks(&store.conn, engine.id())?;
+    assert_eq!(tasks[0].status, TaskStatus::Blocked);
+    assert_eq!(tasks[0].tries, 3);
+    engine.command(Command::Answer("stop".into()))?;
+    assert_eq!(db::crew(&store.conn, engine.id())?.status, "stopped");
+    Ok(())
+}
+
+#[test]
+fn asks_coordinator_then_user_and_resumes_the_asking_role() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(),
+            vec![call("crew_answer", json!({"question_id":3,"text":"Use local fixture."}))],
+            vec![
+                call("crew_answer", json!({"question_id":5,"text":"Invalid guess"})),
+                call("crew_ask_user", json!({"for":5,"question":"Confirm scope?"})),
+            ],
+            vec![message("Accepted.")],
+        ]),
+        (Role::Executor, vec![
+            vec![call("crew_ask", json!({"question":"Which fixture?","scope":"ordinary"})), write("unexpected", "blocked")],
+            vec![call("crew_ask", json!({"question":"Confirm scope?","scope":"sensitive"}))],
+            vec![done()],
+        ]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    assert_eq!(db::crew(&store.conn, engine.id())?.status, "waiting");
+    assert!(!fixture.folder.join("unexpected").exists());
+    let id = engine.id().to_owned();
+    drop(engine);
+    let mut engine = fixture.restore(&id)?;
+    engine.command(Command::Answer("Use sample only".into()))?;
+    drive(&mut engine)?;
+    let events = db::events(&store.conn, &id)?;
+    assert!(events.iter().any(|e| e.kind == "tool_rejected" && e.text.contains("user must answer")));
+    assert!(events.iter().any(|e| e.kind == "turn" && e.role == Some(Role::Executor) && e.text.contains("Coordinator answer")));
+    assert!(events.iter().any(|e| e.kind == "turn" && e.role == Some(Role::Executor) && e.text.contains("User answer: Use sample only")));
+    assert_eq!(db::tasks(&store.conn, &id)?[0].tries, 1);
+    Ok(())
+}
+
+#[test]
+fn assume_handles_only_ordinary_questions_and_caps_repeats() -> Result<()> {
+    let ordinary = || call("crew_ask", json!({"question":"Use the existing format?","scope":"ordinary"}));
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![call("crew_ask_user", json!({"for":4,"question":"Confirm format?"}))]]),
+        (Role::Executor, vec![vec![ordinary()], vec![ordinary()], vec![ordinary()]]),
+    ].into()))?;
+    let cfg = CrewConfig { max_questions_per_task: 1, questions: Questions::Assume, ..off() };
+    let mut engine = fixture.create(cfg)?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    assert_eq!(db::crew(&store.conn, engine.id())?.status, "waiting");
+    engine.command(Command::Answer("Use JSON".into()))?;
+    drive(&mut engine)?;
+    let events = db::events(&store.conn, engine.id())?;
+    assert_eq!(events.iter().filter(|e| e.kind == "assumption_requested").count(), 1);
+    assert!(events.iter().any(|e| e.kind == "paused" && e.text.contains("question limit")));
+    Ok(())
+}
+
+#[test]
+fn approvals_apply_next_turn_and_pin_one_fixture_write() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![assign(Role::Executor)]]),
+        (Role::Executor, vec![vec![write("sample", "first"), done()], vec![
+            DriverEvent::Permission { id: "p".into(), description: "Change sample".into(), path: Some("sample".into()) },
+            write("sample", "allowed"), write("other", "blocked"), done(),
+        ]]),
+        (Role::Tester, vec![vec![test("fail")]]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    let store = fixture.store()?;
+    while db::events(&store.conn, engine.id())?.iter().filter(|e| e.kind == "turn").count() < 2 {
+        assert!(engine.step()?);
+    }
+    assert!(engine.command(Command::Approvals(Approvals::Bypass, None)).is_err());
+    engine.command(Command::Approvals(Approvals::Ask, None))?;
+    drive(&mut engine)?;
+    assert_eq!(fs::read_to_string(fixture.folder.join("sample"))?, "first");
+    let id = engine.id().to_owned();
+    drop(engine);
+    let mut engine = fixture.restore(&id)?;
+    assert_eq!(db::crew(&store.conn, &id)?.status, "waiting");
+    assert!(engine.command(Command::Answer("allow".into())).is_err());
+    engine.command(Command::Permission(true))?;
+    assert!(drive(&mut engine).unwrap_err().to_string().contains("needs permission"));
+    assert_eq!(fs::read_to_string(fixture.folder.join("sample"))?, "allowed");
+    assert!(!fixture.folder.join("other").exists());
+    let approvals: Vec<_> = db::events(&store.conn, &id)?.into_iter().filter(|e| e.kind == "turn")
+        .map(|e| (e.role.unwrap(), e.payload["approvals"].clone())).collect();
+    assert_eq!(approvals, [(Role::Coordinator, Value::Null), (Role::Executor, json!("auto")),
+        (Role::Tester, json!("ask")), (Role::Coordinator, Value::Null), (Role::Executor, json!("ask"))]);
+    Ok(())
+}
+
+#[test]
+fn budget_and_rate_limit_pause_and_script_resumes_without_replay() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![DriverEvent::RateLimited { resets_at: Some(5) }],
+            vec![DriverEvent::Usage { input: 5, output: 5 }, message("Finished")]]),
+    ].into()))?;
+    let cfg = CrewConfig { budget_tokens: 10, ..off() };
+    let mut engine = fixture.create(cfg)?;
+    drive(&mut engine)?;
+    let id = engine.id().to_owned();
+    let store = fixture.store()?;
+    assert_eq!(db::crew(&store.conn, &id)?.status, "paused");
+    drop(engine);
+    let mut engine = fixture.restore(&id)?;
+    engine.command(Command::Resume)?;
+    drive(&mut engine)?;
+    let events = db::events(&store.conn, &id)?;
+    assert_eq!(events.iter().filter(|e| e.kind == "rate_limit").count(), 1);
+    assert!(events.iter().any(|e| e.kind == "paused" && e.text.contains("budget")));
+    assert!(!events.iter().any(|e| e.text == "Finished"));
+    Ok(())
+}
+
+#[test]
+fn interrupted_turn_restarts_at_durable_cursor() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![message("Finished")]]),
+        (Role::Executor, vec![vec![DriverEvent::Usage { input: 5, output: 2 },
+            write("sample", "new"), done()]]),
+        (Role::Tester, vec![vec![test("pass")]]),
+        (Role::Reviewer, vec![vec![review("pass")]]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    for _ in 0..30 {
+        engine.step()?;
+        if fixture.folder.join("sample").exists() {
+            break;
+        }
+    }
+    assert!(fixture.folder.join("sample").exists());
+    let id = engine.id().to_owned();
+    drop(engine);
+    let mut engine = fixture.restore(&id)?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    let tokens: i64 = store.conn.query_row("SELECT tokens_in+tokens_out FROM crew_roles
+        WHERE role='executor' AND session_id=?1", [&id], |r| r.get(0))?;
+    assert_eq!(tokens, 7);
+    let events = db::events(&store.conn, &id)?;
+    assert_eq!(events.iter().filter(|e| e.kind == "file_change").count(), 1);
+    assert_eq!(db::tasks(&store.conn, &id)?[0].status, TaskStatus::Accepted);
+    Ok(())
+}
+
+#[test]
+fn missing_handoff_gets_one_followup_and_read_only_role_cannot_edit() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![assign(Role::Planner)]]),
+        (Role::Planner, vec![vec![message("No plan yet")], vec![message("Still no plan")]]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    assert_eq!(db::crew(&store.conn, engine.id())?.status, "paused");
+    assert_eq!(db::events(&store.conn, engine.id())?.iter().filter(|e| e.kind == "followup").count(), 1);
+
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![assign(Role::Planner)]]),
+        (Role::Planner, vec![vec![write("sample", "denied"), call("crew_submit_plan", task())]]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    assert!(drive(&mut engine).unwrap_err().to_string().contains("no write access"));
+    assert!(!fixture.folder.join("sample").exists());
+    Ok(())
+}
+
+#[test]
+fn mcp_lists_scoped_tools_and_rejects_stale_connections() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![message("Handed off")]]),
+        (Role::Planner, vec![vec![message("Planning")]]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    assert!(engine.step()?);
+    let store = fixture.store()?;
+    let scope = tools::Scope::bind(&store.conn, engine.id(), Role::Coordinator, None)?;
+    assert!(tools::Scope::bind(&store.conn, engine.id(), Role::Executor, None).is_err());
+    assert!(tools::Scope::bind(&store.conn, engine.id(), Role::Coordinator, Some("wrong-role-session")).is_err());
+    let server = Server { store, paths: fixture.paths.clone(), cfg: Config::default(), session: Some(scope.role_session.clone()),
+        agent: None, cwd: Some(fixture.folder.clone()), workspace: Some("personal".into()), crew: Some(scope) };
+    let list = server.handle(&json!({"id":1,"method":"tools/list"})).unwrap().to_string();
+    assert!(list.contains("crew_run"));
+    assert!(!list.contains("crew_diff"));
+    assert!(list.contains("history_tool_output"));
+    assert_eq!(server.call(&json!({"name":"crew_done","arguments":{"summary":"denied","verification":"denied"}}))["isError"], true);
+    assert_eq!(server.call(&json!({"name":"memory_write","arguments":{}}))["isError"], true);
+    assert_ne!(server.call(&json!({"name":"crew_status"}))["isError"], true);
+    assert_ne!(server.call(&json!({"name":"crew_run","arguments":{"role":"planner","instruction":"Plan"}}))["isError"], true);
+    assert!(engine.step()?); // Coordinator consumes the MCP inbox and hands off.
+    assert!(engine.step()?); // Planner begins a separate turn.
+    assert_eq!(server.call(&json!({"name":"crew_status"}))["isError"], true);
+    let planner = tools::Scope::bind(&server.store.conn, engine.id(), Role::Planner, None)?;
+    assert!(planner.call(&server.store.conn, "crew_run", &json!({"role":"executor","instruction":"denied"})).is_err());
+    assert!(planner.call(&server.store.conn, "crew_ask", &json!({"question":"Which fixture?"}))?.contains("End your turn"));
+    Ok(())
+}
+
+fn scoped(fixture: &Fixture, sid: &str, role: Role) -> Result<Server> {
+    let scope = tools::Scope { sid: sid.into(), role, role_session: format!("{sid}-{role}"), turn: "t".into() };
+    Ok(Server { store: fixture.store()?, paths: fixture.paths.clone(), cfg: Config::default(),
+        session: Some(scope.role_session.clone()), agent: None, cwd: Some(fixture.folder.clone()),
+        workspace: Some("personal".into()), crew: Some(scope) })
+}
+
+fn names(server: &Server) -> Vec<String> {
+    let list = server.handle(&json!({"id":1,"method":"tools/list"})).unwrap();
+    list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
+}
+
+#[test]
+fn mcp_each_role_sees_only_its_own_tools() -> Result<()> {
+    let fixture = Fixture::new(Script(Default::default()))?;
+    let own = [
+        (Role::Coordinator, &["crew_run", "crew_set_tasks", "crew_task", "crew_ask_user", "crew_answer"][..]),
+        (Role::Planner, &["crew_submit_plan", "crew_ask"]),
+        (Role::Executor, &["crew_done", "crew_ask", "memory_write", "memory_feedback"]),
+        (Role::Tester, &["crew_diff", "crew_test", "crew_ask"]),
+        (Role::Reviewer, &["crew_diff", "crew_review", "crew_ask"]),
+    ];
+    let every: Vec<&str> = own.iter().flat_map(|(_, tools)| tools.iter().copied()).collect();
+    for (role, tools) in own {
+        let server = scoped(&fixture, "crew", role)?;
+        let list = names(&server);
+        for common in ["crew_status", "history_search", "history_show", "memory_query", "memory_read"] {
+            assert!(list.iter().any(|n| n == common), "{role} lacks {common}");
+        }
+        for name in &every {
+            assert_eq!(list.iter().any(|n| n == name), tools.contains(name), "{role} and {name}");
+        }
+        assert!(!list.iter().any(|n| n.starts_with("workspace_")), "{role} sees team tools");
+        for name in every.iter().filter(|n| !tools.contains(n)) {
+            let out = server.call(&json!({"name":name,"arguments":{}}));
+            assert_eq!(out["isError"], true, "{role} called {name}");
+            assert!(out.to_string().contains("unavailable"), "{role} called {name}: {out}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mcp_crew_tools_need_a_running_crew_and_both_variables() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![message("Handed off")]]),
+    ].into()))?;
+    let store = fixture.store()?;
+    let server = Server { store, paths: fixture.paths.clone(), cfg: Config::default(), session: None,
+        agent: None, cwd: None, workspace: None, crew: None };
+    assert!(!names(&server).iter().any(|n| n.starts_with("crew_")));
+    assert_eq!(server.call(&json!({"name":"crew_status"}))["isError"], true);
+    let conn = &server.store.conn;
+    assert!(crate::mcp::bind_crew(conn, None, None, None)?.is_none());
+    assert!(crate::mcp::bind_crew(conn, Some("x".into()), None, None).is_err());
+    assert!(crate::mcp::bind_crew(conn, None, Some("planner".into()), None).is_err());
+    assert!(crate::mcp::bind_crew(conn, Some("missing".into()), Some("coordinator".into()), None).is_err());
+    let mut engine = fixture.create(off())?;
+    assert!(engine.step()?);
+    assert!(crate::mcp::bind_crew(conn, Some(engine.id().into()), Some("coordinator".into()), None)?.is_some());
+    assert!(crate::mcp::bind_crew(conn, Some(engine.id().into()), Some("nobody".into()), None).is_err());
+    Ok(())
+}
+
+#[test]
+fn mcp_role_cannot_reach_another_crew_or_a_team_workspace() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![message("Handed off")]]),
+    ].into()))?;
+    let mut a = fixture.create(off())?;
+    let mut b = fixture.create(off())?;
+    assert!(a.step()? && b.step()?);
+    let store = fixture.store()?;
+    let scope_a = tools::Scope::bind(&store.conn, a.id(), Role::Coordinator, None)?;
+    let scope_b = tools::Scope::bind(&store.conn, b.id(), Role::Coordinator, None)?;
+    // A role session of crew B never binds to crew A.
+    assert!(tools::Scope::bind(&store.conn, a.id(), Role::Coordinator, Some(&scope_b.role_session)).is_err());
+    let server = Server { store, paths: fixture.paths.clone(), cfg: Config::default(),
+        session: Some(scope_a.role_session.clone()), agent: None, cwd: Some(fixture.folder.clone()),
+        workspace: Some("personal".into()), crew: Some(scope_a) };
+    let status = server.call(&json!({"name":"crew_status"})).to_string();
+    assert!(status.contains(a.id()) && !status.contains(b.id()), "{status}");
+    let out = server.call(&json!({"name":"history_search","arguments":{"query":"x","workspace":"team"}}));
+    assert_eq!(out["isError"], true);
+    assert!(out.to_string().contains("local"), "{out}");
+    // Crew B's queue holds nothing crew A sent.
+    assert!(server.call(&json!({"name":"crew_task","arguments":{"id":1,"status":"skipped","note":"x"}}))["isError"] != true);
+    let queued: i64 = server.store.conn.query_row("SELECT count(*) FROM crew_inbox WHERE session_id=?1", [b.id()], |r| r.get(0))?;
+    assert_eq!(queued, 0);
+    Ok(())
+}
+
+#[test]
+fn role_session_trashed_on_its_own_stays_trashed_when_the_crew_returns() -> Result<()> {
+    let fixture = Fixture::new(Script([(Role::Coordinator, vec![vec![message("Hi")]])].into()))?;
+    let engine = fixture.create(off())?;
+    let store = fixture.store()?;
+    let roles: Vec<String> = store.conn.prepare("SELECT role_session_id FROM crew_roles WHERE session_id=?1")?
+        .query_map([engine.id()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    assert!(roles.len() >= 2);
+    store.set_status(&roles[0], "trashed")?;
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    store.set_status(engine.id(), "trashed")?;
+    store.set_status(engine.id(), "active")?;
+    let status = |id: &str| -> Result<String> {
+        Ok(store.conn.query_row("SELECT status FROM sessions WHERE id=?1", [id], |r| r.get(0))?)
+    };
+    assert_eq!(status(&roles[0])?, "trashed");
+    assert_eq!(status(&roles[1])?, "active");
+    Ok(())
+}

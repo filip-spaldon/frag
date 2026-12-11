@@ -4,6 +4,7 @@ mod adapters;
 mod bg;
 mod cli;
 mod config;
+mod crew;
 mod curation;
 mod detach;
 mod doctor;
@@ -39,6 +40,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Run or inspect an agent crew
+    Crew {
+        #[command(subcommand)]
+        cmd: crew::cli::CrewCmd,
+    },
     /// Start a new session
     New {
         #[arg(long)]
@@ -461,6 +467,7 @@ fn main() -> Result<()> {
     }));
     let cli = Cli::parse();
     match cli.cmd {
+        Some(Cmd::Crew { cmd }) => crew::cli::run(cmd),
         Some(Cmd::Index { full }) => cli::index(full),
         Some(Cmd::Ls { agent, cwd, workspace, all, json }) => cli::ls(agent, cwd, workspace, all, json),
         Some(Cmd::Search { query, session, all, json }) => cli::search(query, session, all, json),

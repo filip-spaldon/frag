@@ -1,0 +1,147 @@
+use super::config::Roles;
+use super::model::{Event, InboxItem, Role, Task, TaskId, TaskInput, TaskStatus};
+use crate::model::now_ms;
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::path::Path;
+
+pub struct CrewRow {
+    pub cwd: String,
+    pub status: String,
+    pub preset: String,
+    pub roles: Roles,
+    pub approvals: String,
+    pub changes: String,
+    pub tracker: String,
+    pub runtime: String,
+}
+
+pub fn crew(db: &Connection, sid: &str) -> Result<CrewRow> {
+    let (cwd, status, preset, roles, approvals, changes, tracker, runtime): (_, _, _, String, _, _, _, _) = db.query_row(
+        "SELECT s.cwd,c.status,c.preset,c.roles_json,c.approvals,c.changes_mode,c.tracked_json,c.runtime_json
+         FROM crews c JOIN sessions s ON s.id=c.session_id WHERE c.session_id=?1 AND s.status<>'trashed'",
+        [sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+    ).optional()?.context("crew not found")?;
+    Ok(CrewRow { cwd, status, preset, roles: serde_json::from_str(&roles)?, approvals, changes, tracker, runtime })
+}
+
+pub fn init_roles(db: &Connection, sid: &str, cwd: &Path, roles: &Roles) -> Result<()> {
+    for (&role, config) in roles {
+        let child = if config.is_some() {
+            let child = crate::store::new_session_id();
+            db.execute("INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind,parent_id,role,hidden)
+                VALUES(?1,?2,?3,'frag',?4,?4,'role',?5,?2,'crew-role')",
+                params![child, role.to_string(), cwd.to_str().context("non-UTF-8 crew folder")?, now_ms(), sid])?;
+            Some(child)
+        } else {
+            None
+        };
+        db.execute("INSERT INTO crew_roles(session_id,role,agent,model,effort,enabled,role_session_id,status)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,'idle')", params![sid, role.to_string(),
+            config.as_ref().map(|r| r.agent.as_str()), config.as_ref().map(|r| &r.model),
+            config.as_ref().map(|r| &r.effort), config.is_some(), child])?;
+    }
+    Ok(())
+}
+
+pub fn add_tasks(db: &Connection, sid: &str, inputs: &[TaskInput]) -> Result<()> {
+    ensure!(!inputs.is_empty() && inputs.len() <= 100, "expected 1 to 100 tasks");
+    ensure!(inputs.iter().all(|t| !t.title.trim().is_empty() && t.title.len() <= 250
+        && !t.title.chars().any(char::is_control) && !t.verify_md.trim().is_empty()
+        && t.details_md.len() <= 12_000 && t.verify_md.len() <= 4_000), "invalid task title, details, or verification");
+    let last: i64 = db.query_row("SELECT COALESCE(MAX(ord),0) FROM crew_tasks WHERE session_id=?1", [sid], |r| r.get(0))?;
+    for (index, task) in inputs.iter().enumerate() {
+        db.execute("INSERT INTO crew_tasks(session_id,ord,title,details_md,verify_md,status)
+            VALUES(?1,?2,?3,?4,?5,'pending')", params![sid, last + index as i64 + 1, task.title, task.details_md, task.verify_md])?;
+    }
+    Ok(())
+}
+
+pub fn tasks(db: &Connection, sid: &str) -> Result<Vec<Task>> {
+    let mut statement = db.prepare("SELECT id,ord,title,details_md,verify_md,status,tries,before_ref,
+        after_ref,diff_stat,test_json,review_json FROM crew_tasks WHERE session_id=?1 ORDER BY ord")?;
+    let mut rows = statement.query([sid])?;
+    let mut tasks = Vec::new();
+    while let Some(row) = rows.next()? {
+        tasks.push(Task {
+            id: row.get(0)?, ord: row.get(1)?, input: TaskInput { title: row.get(2)?, details_md: row.get(3)?, verify_md: row.get(4)? },
+            status: row.get::<_, String>(5)?.parse()?, tries: row.get(6)?,
+            before_ref: row.get(7)?, after_ref: row.get(8)?, diff_stat: row.get(9)?,
+            test: decode(row.get(10)?)?, review: decode(row.get(11)?)?,
+        });
+    }
+    Ok(tasks)
+}
+
+pub fn status(db: &Connection, sid: &str, id: TaskId, status: TaskStatus) -> Result<()> {
+    ensure!(db.execute("UPDATE crew_tasks SET status=?3 WHERE session_id=?1 AND id=?2",
+        params![sid, id, status.to_string()])? == 1, "task does not belong to this crew");
+    Ok(())
+}
+
+pub struct EventInput<'a> {
+    pub kind: &'a str,
+    pub role: Option<Role>,
+    pub task: Option<TaskId>,
+    pub parent: Option<i64>,
+    pub text: &'a str,
+    pub payload: Value,
+}
+
+pub fn event(db: &Connection, sid: &str, input: EventInput<'_>) -> Result<i64> {
+    db.execute("INSERT INTO crew_events(session_id,ts,kind,role,task_id,parent_id,text,payload_json)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![sid, now_ms(), input.kind, input.role.map(|r| r.to_string()),
+        input.task, input.parent, input.text, input.payload.to_string()])?;
+    Ok(db.last_insert_rowid())
+}
+
+pub fn events(db: &Connection, sid: &str) -> Result<Vec<Event>> {
+    let mut statement = db.prepare("SELECT id,ts,kind,role,task_id,parent_id,text,payload_json
+        FROM crew_events WHERE session_id=?1 ORDER BY id")?;
+    let mut rows = statement.query([sid])?;
+    let mut events = Vec::new();
+    while let Some(row) = rows.next()? {
+        events.push(Event {
+            id: row.get(0)?, ts: row.get(1)?, kind: row.get(2)?,
+            role: row.get::<_, Option<String>>(3)?.map(|s| s.parse()).transpose()?,
+            task_id: row.get(4)?, parent_id: row.get(5)?, text: row.get(6)?,
+            payload: serde_json::from_str(&row.get::<_, String>(7)?)?,
+        });
+    }
+    Ok(events)
+}
+
+pub fn enqueue(db: &Connection, sid: &str, role: Role, turn: &str, kind: &str, args: &Value) -> Result<i64> {
+    db.execute("INSERT INTO crew_inbox(session_id,role,turn_id,kind,payload_json,status,created_at)
+        VALUES(?1,?2,?3,?4,?5,'pending',?6)", params![sid, role.to_string(), turn, kind, args.to_string(), now_ms()])?;
+    Ok(db.last_insert_rowid())
+}
+
+pub fn inbox(db: &Connection, sid: &str, turn: &str) -> Result<Vec<InboxItem>> {
+    let mut statement = db.prepare("SELECT id,kind,payload_json FROM crew_inbox WHERE session_id=?1
+        AND turn_id=?2 AND status='pending' ORDER BY id")?;
+    let mut rows = statement.query(params![sid, turn])?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+        items.push(InboxItem { id: row.get(0)?, kind: row.get(1)?, payload: serde_json::from_str(&row.get::<_, String>(2)?)? });
+    }
+    Ok(items)
+}
+
+pub fn resolve(db: &Connection, sid: &str, id: i64, status: &str, answer: &Value, by: &str) -> Result<()> {
+    ensure!(db.execute("UPDATE crew_inbox SET status=?3, answer_json=?4, answered_by=?5, answered_at=?6
+        WHERE session_id=?1 AND id=?2 AND status IN ('pending','waiting')",
+        params![sid, id, status, answer.to_string(), by, now_ms()])? == 1, "inbox item is no longer pending");
+    Ok(())
+}
+
+pub fn encode(value: &impl Serialize) -> Result<String> {
+    Ok(serde_json::to_string(value)?)
+}
+
+fn decode<T: DeserializeOwned>(value: Option<String>) -> Result<Option<T>> {
+    Ok(value.map(|s| serde_json::from_str(&s)).transpose()?)
+}

@@ -1,0 +1,1 @@
+{"method": "item/completed", "params": {"threadId": "<thread>", "turnId": "<turn>", "completedAtMs": 0, "item": {"type": "fileChange", "id": "<item>", "status": "completed", "changes": [{"path": "untracked/codex.txt", "kind": {"type": "update", "move_path": null}, "diff": "@@ -1 +1 @@\n-parser = 'old'\n+parser = 'new'\n"}]}}}

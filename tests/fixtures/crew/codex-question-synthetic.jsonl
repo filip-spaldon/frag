@@ -1,0 +1,2 @@
+{"receive": {"id": 41, "method": "item/tool/requestUserInput", "params": {"isBlocking": true, "itemId": "<item>", "threadId": "<thread>", "turnId": "<turn>", "questions": [{"id": "indent", "header": "Indentation", "question": "Tabs or spaces?", "options": [{"label": "Spaces", "description": "Indent with spaces"}, {"label": "Tabs", "description": "Indent with tabs"}]}]}}}
+{"send": {"id": 41, "result": {"answers": {"indent": {"answers": ["Spaces"]}}}}}

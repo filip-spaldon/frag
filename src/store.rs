@@ -291,7 +291,15 @@ END;
 "#;
 
 /// `PRAGMA user_version` of the current schema. 0 = a store created before versioning (v1).
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
+
+fn migrate_v9(conn: &Connection) -> Result<()> {
+    add_column(conn, "sessions", "kind", "TEXT NOT NULL DEFAULT 'chat' CHECK(kind IN ('chat','crew','role'))")?;
+    add_column(conn, "sessions", "parent_id", "TEXT REFERENCES sessions(id) ON DELETE CASCADE")?;
+    add_column(conn, "sessions", "role", "TEXT")?;
+    conn.execute_batch(include_str!("crew/schema.sql"))?;
+    Ok(())
+}
 
 /// v1 -> v2: session visibility (`hidden`, `keep`), segment `source`, and the fixed user/injected
 /// classification. Items of segments whose transcript still exists are dropped, so the next
@@ -394,6 +402,9 @@ fn upgrade(conn: &Connection, path: Option<&Path>, version: i64) -> Result<()> {
         // Re-read Codex headers so a side rollout indexed by v7 can be reclassified.
         tx.execute_batch(SIDE_SCHEMA)?;
         tx.execute("UPDATE ingest_state SET offset=0, mtime=-1 WHERE agent='codex'", [])?;
+    }
+    if now < 9 {
+        migrate_v9(&tx)?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -765,6 +776,7 @@ impl Store {
             conn.execute_batch(MEMORY_SCHEMA)?;
             conn.execute_batch(WORKSPACE_SCHEMA)?;
             conn.execute_batch(SIDE_SCHEMA)?;
+            migrate_v9(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         } else {
             conn.execute_batch(SCHEMA)?;
@@ -1541,7 +1553,7 @@ impl Store {
         // A copy verdict stays while the session's own rules find nothing; refresh_copies owns it.
         self.conn.execute(
             "UPDATE sessions SET hidden = CASE WHEN ?2 IS NULL AND ?3 AND hidden='copy' THEN 'copy' ELSE ?2 END
-             WHERE id=?1",
+             WHERE id=?1 AND kind='chat'",
             params![session_id, reason, eligible],
         )?;
         Ok(())
@@ -1625,7 +1637,7 @@ impl Store {
 
     /// Shows a hidden session for good: the curation rules skip it from now on.
     pub fn set_keep(&self, session_id: &str) -> Result<()> {
-        self.conn.execute("UPDATE sessions SET keep=1, hidden=NULL WHERE id=?1", [session_id])?;
+        self.conn.execute("UPDATE sessions SET keep=1, hidden=NULL WHERE id=?1 AND kind<>'role'", [session_id])?;
         Ok(())
     }
 
@@ -1638,10 +1650,21 @@ impl Store {
     /// `active` | `archived` | `trashed`
     pub fn set_status(&self, session_id: &str, status: &str) -> Result<()> {
         let trashed_at = (status == "trashed").then(now_ms);
+        // Crew role sessions follow their crew only when they were in the crew's old state,
+        // so a role session trashed on its own stays in the trash when the crew comes back.
+        let old: Option<(String, Option<i64>)> = self.conn.query_row(
+            "SELECT status, trashed_at FROM sessions WHERE id=?1", [session_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         self.conn.execute(
             "UPDATE sessions SET status=?2, trashed_at=?3, updated_at=?4 WHERE id=?1",
             params![session_id, status, trashed_at, now_ms()],
         )?;
+        if let Some((old_status, old_trashed_at)) = old {
+            self.conn.execute(
+                "UPDATE sessions SET status=?2, trashed_at=?3, updated_at=?4
+                 WHERE parent_id=?1 AND status=?5 AND trashed_at IS ?6",
+                params![session_id, status, trashed_at, now_ms(), old_status, old_trashed_at],
+            )?;
+        }
         Ok(())
     }
 
@@ -1656,13 +1679,18 @@ impl Store {
     pub fn purge_session(&self, session_id: &str) -> Result<()> {
         let tx = self.immediate_tx()?;
         tx.execute(
-            "DELETE FROM ingest_state WHERE path IN (SELECT transcript_path FROM segments WHERE session_id=?1)",
+            "DELETE FROM ingest_state WHERE path IN (SELECT transcript_path FROM segments WHERE session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent_id=?1))",
             [session_id],
         )?;
-        tx.execute("DELETE FROM segments WHERE session_id=?1", [session_id])?;
+        tx.execute("DELETE FROM segments WHERE session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent_id=?1)", [session_id])?;
         tx.execute("DELETE FROM sessions WHERE id=?1", [session_id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn session_children(&self, id: &str) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare("SELECT id FROM sessions WHERE parent_id=?1 ORDER BY id")?;
+        Ok(st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Resolves a full id or a unique prefix.
@@ -3023,5 +3051,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!((llm_item, llm_turns), (42, 4));
+    }
+}
+
+#[cfg(test)]
+mod crew_migration_tests {
+    use super::*;
+
+    #[test]
+    fn v8_upgrade_preserves_chats_and_cascades_crew_lifecycle() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(MEMORY_SCHEMA)?;
+        conn.execute_batch(WORKSPACE_SCHEMA)?;
+        conn.execute_batch(SIDE_SCHEMA)?;
+        conn.execute("INSERT INTO sessions(id,title,cwd,created_at,updated_at) VALUES('old','Old','/work',1,1)", [])?;
+        conn.pragma_update(None, "user_version", 8)?;
+        let store = Store::init(conn, None)?;
+        assert_eq!(store.conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 9);
+        let kind: String = store.conn.query_row("SELECT kind FROM sessions WHERE id='old'", [], |r| r.get(0))?;
+        assert_eq!(kind, "chat");
+        store.conn.execute("UPDATE sessions SET kind='crew' WHERE id='old'", [])?;
+        store.conn.execute("INSERT INTO sessions(id,title,cwd,created_at,updated_at,kind,parent_id,role,hidden)
+            VALUES('child','Executor','/work',1,1,'role','old','executor','crew-role')", [])?;
+        store.set_keep("child")?;
+        assert_eq!(store.session("child")?.hidden.as_deref(), Some("crew-role"));
+        for status in ["archived", "trashed", "active"] {
+            store.set_status("old", status)?;
+            assert_eq!(store.session("child")?.status, status);
+        }
+        store.purge_session("old")?;
+        assert!(store.session("child").is_err());
+        Ok(())
     }
 }

@@ -269,6 +269,23 @@ thread again updates the answer.
 - **Login**: `frag login` → Agy runs `agy` in frag's home; Agy has no login-status command, so
   the state shows as unknown.
 
+### 8.4 Headless protocol probes for Crew
+
+The probes ran against Claude Code 2.1.345, Codex 0.177.1, and Antigravity 1.5.28 in
+disposable homes. `tests/fixtures/crew/` contains sanitized frames for the drivers.
+
+| Adapter | Driver | Verified behavior | Open checks |
+|---|---|---|---|
+| Claude | Bidirectional `stream-json` with host controls | Local requests for interruption and a permission-mode change are acknowledged. A plain print transcript opens by ID, and an isolated Frag index accepts it. The SDK control channel serves a stub MCP tool to the agent. | Authenticated multi-turn continuity, per-role subagent and question events, and the edit hook on a model-generated edit. |
+| Codex | App-server v2 over stdio | A live turn returns JSON conforming to `outputSchema`. A fresh process resumes the same thread. Local probes cover MCP startup, steering, interrupt, a turn-boundary policy change, and Frag ingestion. | Live approval and user-input exchanges, delegation events, and the full add/delete/rename preimage cases. |
+| Agy | ACP over stdio, with one-shot stream JSON as a fallback | ACP negotiates a session, streams an agent message and completes a live turn. Print mode returns a streamed result with `--mode plan`. | Effective per-role model, effort and permissions in ACP, resumed conversational context, preimages, and native persistence in the headless driver. |
+
+Claude and Codex both wrote distinct native transcripts during overlapping local starts.
+Synthetic Claude pre-tool hook input and a synthetic Codex update patch restored an out-of-root
+file byte-for-byte. The first snapshot of 20,000 synthetic files took 0.607 s. The reliable
+fallback for changes without a recoverable preimage is to track the affected path before the
+turn. Claude Coordinator routing requires at least 18 correct classifications on 20 cases.
+
 ## 9. Per-launch injection
 
 ### 9.1 frag's agent homes
@@ -950,6 +967,45 @@ the non-invasive model:
   workspace `Assets` (instructions & skills), note verification/quarantine review, and audit logs.
   `crates/frag-server/docker-compose.yml` targets `pgvector/pgvector:pg19` and `frag server init`
   generates deployment `docker-compose.yml` + `0600` `.env`.
+
+### 16.x Crew (core, Phase 2a)
+
+The full design is `docs/superpowers/specs/2026-12-11-crew-orchestrator-design.md`. What works
+now, without real agents:
+
+- Schema v9 (additive): `sessions.kind/parent_id/role`, tables `crews`, `crew_roles`,
+  `crew_tasks`, `crew_events`, `crew_inbox`. Role sessions are hidden (`crew-role`); archive and
+  trash of a crew session take its role sessions along.
+- `[crew]` config: approvals, changes, test, review, questions, budgets, tries, snapshot limits,
+  role specs `agent:model:effort` or `off`, presets `default`, `cheap`, `review-only` and user
+  presets. Coordinator and Executor cannot be off.
+- Engine on a `Driver` trait with a scripted `MockDriver`: routing through the Coordinator's tool
+  calls, plan then tasks, Tester then Reviewer after each task with changes, 3 tries then a
+  question to you, `crew_ask` via the Coordinator, approvals that apply from each role's next
+  turn, budgets and rate limits that pause, one follow-up turn for a role that ends without its
+  tool, and resume from SQLite after a crash.
+- Changes:
+  - `snapshots`: a private bare repo `<data>/snapshots/<session>.git` with `--work-tree=/`.
+    Undo per task or file is a new task that can itself be undone. A file the task snapshot could
+    not hold (over `snapshot_max_file_mb`, past `snapshot_max_files`, or not a regular file) is
+    listed as omitted; undo refuses it and never deletes or overwrites it. Undo checks every file
+    first, writes restored files to temporary siblings, then renames them. An existing file keeps
+    its permissions; the snapshot restores only the executable bit. A deleted file comes back
+    as 0600 (0700 when executable), never wider. A failed rename removes the staged files and
+    names the files already restored.
+  - `git`: branch `frag/<session>` from a clean base, one commit per accepted task with a
+    `Frag-Session` trailer, revert, end actions merge (fast-forward) / keep / discard. Branch
+    switches and merges use `--no-overwrite-ignore`, so an ignored local file stops the action
+    instead of being overwritten. A conflicted revert is aborted.
+  - `off`: edited files only.
+- `frag mcp` crew tools need both `FRAG_CREW` and `FRAG_ROLE` naming a running crew, an enabled
+  role and its active turn; one without the other is an error. Each role lists only its own crew
+  tools plus `crew_status`, `history_*`, `memory_query`, `memory_read` and `memory_topic`.
+  `memory_write` and `memory_feedback` are for the Executor only. Team workspace tools are off
+  and a `workspace` argument other than `personal` is refused (crew data stays local). Calls
+  write rows of the role's own crew only; a stale connection from an ended turn is refused.
+- CLI: `frag crew show <id>`, `frag crew log <id>`. `frag crew new` runs only with the hidden
+  `--driver mock --script <file>` until the real drivers land (Phase 2b).
 
 ## 17. Initial content (seed)
 

@@ -1,0 +1,2 @@
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"READY"},"messageId":"step-1"}}}
+{"jsonrpc":"2.0","id":90,"result":{"stopReason":"end_turn","usage":{"inputTokens":9287,"outputTokens":27,"cachedReadTokens":0,"cachedWriteTokens":0,"thoughtTokens":25,"totalTokens":9314}}}

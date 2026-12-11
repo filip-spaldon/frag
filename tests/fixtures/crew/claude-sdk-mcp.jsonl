@@ -1,0 +1,3 @@
+{"receive": {"type": "control_request", "request_id": "<mcp-control-request>", "flush": true, "request": {"subtype": "mcp_message", "server_name": "crew", "message": {"method": "tools/list", "jsonrpc": "2.0", "id": 1}}}}
+{"receive": {"type": "system", "subtype": "init", "cwd": "/home/user/project", "session_id": "00000000-0000-4000-8000-000000000002", "tools": ["mcp__crew__crew_ask"], "mcp_servers": [{"name": "crew", "status": "connected", "source": "sdk"}], "model": "claude-haiku-5-5", "permissionMode": "default"}}
+{"receive": {"session_id": "00000000-0000-4000-8000-000000000002", "total_cost_usd": 0, "is_error": true, "num_turns": 1, "subtype": "success", "result": "Not logged in \u00b7 Please run /login", "type": "result"}}

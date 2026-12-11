@@ -113,7 +113,11 @@ pub fn restore_dir(dir: &Path) -> Result<Restored> {
 
 /// Native transcript files of a session, per segment.
 pub fn native_files(store: &Store, sid: &str) -> Result<Vec<(AgentKind, PathBuf)>> {
-    Ok(store.session_segments(sid)?.iter().map(|s| (s.agent, PathBuf::from(&s.transcript_path))).collect())
+    let mut files = Vec::new();
+    for id in std::iter::once(sid.to_string()).chain(store.session_children(sid)?) {
+        files.extend(store.session_segments(&id)?.into_iter().map(|s| (s.agent, PathBuf::from(s.transcript_path))));
+    }
+    Ok(files)
 }
 
 /// Confirmation text for native deletion (SPEC §18): every file, restore and purge info, Codex note.
@@ -172,13 +176,25 @@ pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize
     let ids: Vec<String> = {
         let mut st = store
             .conn
-            .prepare("SELECT id FROM sessions WHERE status='trashed' AND trashed_at IS NOT NULL AND trashed_at < ?1")?;
+            .prepare("SELECT id FROM sessions WHERE status='trashed' AND trashed_at IS NOT NULL AND trashed_at < ?1 AND (parent_id IS NULL OR parent_id NOT IN (SELECT id FROM sessions WHERE status='trashed' AND trashed_at < ?1))")?;
         st.query_map([cutoff], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
     for id in &ids {
+        safe_session_id(id)?;
         let d = session_dir(paths, id);
         if d.exists() {
             fs::remove_dir_all(&d)?;
+        }
+        for child in store.session_children(id)? {
+            safe_session_id(&child)?;
+            let child_dir = session_dir(paths, &child);
+            if child_dir.exists() {
+                fs::remove_dir_all(child_dir)?;
+            }
+        }
+        let snapshots = paths.data_dir.join("snapshots").join(format!("{id}.git"));
+        if snapshots.exists() {
+            fs::remove_dir_all(snapshots)?;
         }
         store.purge_session(id)?;
     }

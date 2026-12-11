@@ -1,5 +1,6 @@
 use super::changes::{self, DiffStat, EndAction, Tracker};
 use super::config::{CrewConfig, Roles};
+use crate::model::AgentKind;
 use super::db::{self, EventInput};
 use super::driver::{Answer, Driver, DriverEvent, DriverSource, TurnInput, mock::MockDriver};
 use super::model::{Access, Approvals, Check, InboxItem, Questions, Role, Status, Task, TaskId, TaskInput, TaskStatus};
@@ -98,7 +99,17 @@ pub struct Engine {
     tracker: Tracker,
     runtime: Runtime,
     source: DriverSource,
-    driver: Option<Box<dyn Driver>>,
+    drivers: BTreeMap<Role, Live>,
+    // Key of the turn already sent to its role's driver; a new key means send (and maybe spawn).
+    sent: Option<String>,
+}
+
+/// A role's live agent process and the spec it was built from.
+struct Live {
+    driver: Box<dyn Driver>,
+    agent: AgentKind,
+    model: String,
+    effort: String,
 }
 
 pub enum Command {
@@ -135,7 +146,7 @@ impl Engine {
             cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
             decisions: Vec::new(), tokens: 0, started_at: now_ms(), fixture: source.fixture_id()?, pending_write: None,
         };
-        let engine = Self { store, paths, sid, tracker, runtime, roles, source, driver: None };
+        let engine = Self { store, paths, sid, tracker, runtime, roles, source, drivers: BTreeMap::new(), sent: None };
         let tx = engine.store.immediate_tx()?;
         let cwd = engine.tracker.cwd.to_str().context("non-UTF-8 crew folder")?;
         tx.execute("INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind,named)
@@ -160,12 +171,19 @@ impl Engine {
         ensure!(runtime.fixture == source.fixture_id()?, "driver source does not match the saved crew");
         let engine = Self {
             store, paths, sid: sid.into(), roles: row.roles, runtime, source,
-            tracker: serde_json::from_str(&row.tracker)?, driver: None,
+            tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), sent: None,
         };
         Ok(engine)
     }
 
     pub fn id(&self) -> &str { &self.sid }
+
+    #[cfg(test)]
+    pub(super) fn set_role_agent(&mut self, role: Role, agent: AgentKind) {
+        if let Some(Some(spec)) = self.roles.get_mut(&role) {
+            spec.agent = agent;
+        }
+    }
 
     fn checkpoint(&self, db: &Connection) -> Result<()> {
         db.execute("UPDATE crews SET status=?2,approvals=?3,tracked_json=?4,runtime_json=?5,updated_at=?6 WHERE session_id=?1",
@@ -222,10 +240,7 @@ impl Engine {
                 self.log(&tx, "resumed", None, "Resumed by user", Value::Null)?;
             }
             Command::Stop => {
-                if let Some(mut driver) = self.driver.take() {
-                    driver.interrupt()?;
-                    driver.shutdown()?;
-                }
+                shutdown_drivers(&mut self.drivers);
                 self.runtime.queue.clear();
                 self.runtime.active = None;
                 self.runtime.question = None;
@@ -286,8 +301,8 @@ impl Engine {
                 if allowed {
                     active.granted_path = Some(path);
                 }
-                if let Some(driver) = self.driver.as_mut() {
-                    driver.answer(request, Answer::Permission(allowed))?;
+                if let Some(live) = self.drivers.get_mut(&active.assignment.role) {
+                    live.driver.answer(request, Answer::Permission(allowed))?;
                 }
                 db::resolve(&tx, &self.sid, id, "answered", &json!(allowed), "you")?;
                 tx.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2",
@@ -302,6 +317,7 @@ impl Engine {
             }
             Command::Finish(action, confirmation) => {
                 ensure!(matches!(self.runtime.status, Status::Done | Status::Stopped | Status::Idle), "crew is still working");
+                shutdown_drivers(&mut self.drivers);
                 self.tracker.finish(action, confirmation.as_deref())?;
                 self.log(&tx, "branch_finished", None, "Crew branch closed", Value::Null)?;
             }
@@ -312,6 +328,9 @@ impl Engine {
     }
 
     pub fn step(&mut self) -> Result<bool> {
+        if matches!(self.runtime.status, Status::Done | Status::Stopped | Status::Idle) {
+            self.shutdown_all();
+        }
         if self.runtime.status != Status::Running {
             return Ok(false);
         }
@@ -321,6 +340,7 @@ impl Engine {
         }
         if self.runtime.active.is_none() && self.runtime.queue.is_empty() {
             self.runtime.status = Status::Done;
+            self.shutdown_all();
             self.checkpoint(&self.store.conn)?;
             return Ok(false);
         }
@@ -343,6 +363,10 @@ impl Engine {
         let event = match self.poll() {
             Ok(event) => event,
             Err(error) => {
+                // A failed driver is not trusted again: the next turn respawns it with a seed.
+                if let Some(role) = self.runtime.active.as_ref().map(|t| t.assignment.role) {
+                    self.drop_driver(role);
+                }
                 self.pause(&format!("{}: {error:#}", self.source.label()), Value::Null)?;
                 return Ok(false);
             }
@@ -376,18 +400,36 @@ impl Engine {
     }
 
     fn poll(&mut self) -> Result<Option<DriverEvent>> {
-        if let Some(driver) = self.driver.as_mut() {
-            return driver.poll();
-        }
         let active = self.runtime.active.as_ref().context("no active turn")?;
         let role = active.assignment.role;
+        if self.sent.as_deref() == Some(active.key.as_str()) && let Some(live) = self.drivers.get_mut(&role) {
+            return live.driver.poll();
+        }
         let cursor = self.runtime.cursors.get(&role).copied().unwrap_or(0);
-        let mut driver: Box<dyn Driver> = match &self.source {
-            DriverSource::Mock(script) => Box::new(MockDriver::from_script(script, role, cursor)),
-            DriverSource::Real(factory) => {
-                let spec = self.roles.get(&role).and_then(Option::as_ref).with_context(|| format!("role {role} is off"))?;
-                factory.build(role, spec, self.runtime.approvals)?
+        let spec = self.roles.get(&role).and_then(Option::as_ref).with_context(|| format!("role {role} is off"))?.clone();
+        let mock = matches!(self.source, DriverSource::Mock(_));
+        // A live driver is reused while its agent matches; a model change goes through set_model.
+        let mut live = self.drivers.remove(&role);
+        if let Some(old) = live.take_if(|l| l.agent != spec.agent) {
+            let _ = old.driver.shutdown();
+        }
+        if let Some(old) = live.as_mut() && (old.model != spec.model || old.effort != spec.effort) {
+            match old.driver.set_model(&spec.model, Some(&spec.effort)) {
+                Ok(_) => (old.model, old.effort) = (spec.model.clone(), spec.effort.clone()),
+                // The live process cannot switch: respawn with a seed.
+                Err(_) => if let Some(old) = live.take() { let _ = old.driver.shutdown(); },
             }
+        }
+        let fresh = live.is_none();
+        let mut live = match live {
+            Some(live) => live,
+            None => Live {
+                driver: match &self.source {
+                    DriverSource::Mock(script) => Box::new(MockDriver::from_script(script, role, cursor)),
+                    DriverSource::Real(factory) => factory.build(role, &spec, self.runtime.approvals)?,
+                },
+                agent: spec.agent, model: spec.model.clone(), effort: spec.effort.clone(),
+            },
         };
         let native_id = self.store.conn.query_row("SELECT native_id FROM crew_roles WHERE session_id=?1 AND role=?2",
             params![self.sid, role.to_string()], |r| r.get(0))?;
@@ -395,21 +437,35 @@ impl Engine {
         let card = prompts::card(&self.sid, &self.runtime.goal, &tasks, active.assignment.task, &self.tracker, &self.runtime.decisions);
         let instructions = format!("{}\n\n{card}", prompts::load(&self.paths.config_dir, role)?);
         // A new process starts a fresh native session: it gets frag's transcript as a seed.
-        let seed = transcript::seed(&self.store.conn, &self.sid, role, &active.key, &card, &self.runtime.decisions, transcript::SEED_BUDGET)?;
-        driver.send(TurnInput {
+        let seed = if fresh {
+            transcript::seed(&self.store.conn, &self.sid, role, &active.key, &card, &self.runtime.decisions, transcript::SEED_BUDGET)?
+        } else {
+            None
+        };
+        live.driver.send(TurnInput {
             role, text: format!("{}{}", seed.unwrap_or_default(), active.assignment.text), output_schema: None,
             instructions, native_id, access: role.access(), approvals: active.approvals,
         })?;
         // Only a script replays: a real agent keeps its own turn state.
-        if matches!(self.source, DriverSource::Mock(_)) {
+        if mock {
             for _ in 0..active.consumed {
-                ensure!(driver.poll()?.is_some(), "saved mock cursor exceeds turn length");
+                ensure!(live.driver.poll()?.is_some(), "saved mock cursor exceeds turn length");
             }
         }
-        let event = driver.poll()?;
-        self.driver = Some(driver);
+        let event = live.driver.poll()?;
+        self.sent = Some(active.key.clone());
+        self.drivers.insert(role, live);
         Ok(event)
     }
+
+    fn drop_driver(&mut self, role: Role) {
+        if let Some(mut live) = self.drivers.remove(&role) {
+            let _ = live.driver.interrupt();
+            let _ = live.driver.shutdown();
+        }
+    }
+
+    fn shutdown_all(&mut self) { shutdown_drivers(&mut self.drivers); }
 
     fn pause(&mut self, reason: &str, payload: Value) -> Result<()> {
         let tx = self.store.immediate_tx()?;
@@ -429,6 +485,7 @@ impl Engine {
         let tx = self.store.immediate_tx()?;
         let role = turn.assignment.role;
         let mut terminal = false;
+        let exited = matches!(event, DriverEvent::Exited { .. });
         transcript::record(&tx, &self.sid, role, &turn.key, &event)?;
         match &event {
             DriverEvent::Ready { native_id, .. } => {
@@ -516,6 +573,7 @@ impl Engine {
         // Reading the durable inbox here also picks up calls from the separate MCP process.
         let inbox = db::inbox(&tx, &self.sid, &turn.key)?;
         terminal |= inbox.iter().any(|item| item.kind == "crew_ask");
+        let mut finished = false;
         if self.runtime.status == Status::Paused {
             discard_calls(&tx, &self.sid, &inbox)?;
             close_turn(&tx, &self.sid, &mut self.runtime, &turn, "paused")?;
@@ -523,14 +581,15 @@ impl Engine {
             let text = if let DriverEvent::TurnDone { text, .. } = &event { text.as_str() } else { "" };
             finish_turn(&tx, &self.sid, &mut self.runtime, &mut self.tracker, &self.roles, &turn, &inbox, text)?;
             close_turn(&tx, &self.sid, &mut self.runtime, &turn, "idle")?;
+            finished = true;
         } else {
             self.runtime.active = Some(turn);
         }
         self.checkpoint(&tx)?;
         tx.commit()?;
-        if self.runtime.active.is_none() && let Some(mut driver) = self.driver.take() {
-            driver.interrupt()?;
-            driver.shutdown()?;
+        // A real driver outlives a finished turn. A mock, an exited process or a turn cut short does not.
+        if self.runtime.active.is_none() && (exited || !finished || matches!(self.source, DriverSource::Mock(_))) {
+            self.drop_driver(role);
         }
         Ok(())
     }
@@ -942,4 +1001,15 @@ pub fn worker(mut engine: Engine, command: Command) -> Result<String> {
         }
         Ok(engine.runtime.status.to_string())
     })?.join().map_err(|_| anyhow::anyhow!("crew worker panicked"))?
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) { self.shutdown_all(); }
+}
+
+fn shutdown_drivers(drivers: &mut BTreeMap<Role, Live>) {
+    for (_, mut live) in std::mem::take(drivers) {
+        let _ = live.driver.interrupt();
+        let _ = live.driver.shutdown();
+    }
 }

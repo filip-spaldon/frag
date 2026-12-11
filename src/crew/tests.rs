@@ -665,3 +665,160 @@ fn seed_trims_oldest_turns_under_the_budget_and_says_so() -> Result<()> {
     assert!(transcript::seed(&store.conn, &sid, Role::Reviewer, "x", "c", &[], transcript::SEED_BUDGET)?.is_none());
     Ok(())
 }
+
+#[derive(Default)]
+struct Stats {
+    builds: Vec<(Role, crate::model::AgentKind)>,
+    sends: Vec<TurnInput>,
+    shutdowns: usize,
+}
+
+type Shared = Arc<Mutex<Stats>>;
+
+/// Builds script drivers that count builds, record every turn input and count shutdowns.
+struct CountingFactory {
+    script: Script,
+    stats: Shared,
+}
+
+struct Counting(MockDriver, Shared);
+
+impl Driver for Counting {
+    fn send(&mut self, turn: TurnInput) -> Result<()> {
+        self.1.lock().unwrap().sends.push(turn.clone());
+        self.0.send(turn)
+    }
+    fn steer(&mut self, text: &str) -> Result<bool> { self.0.steer(text) }
+    fn interrupt(&mut self) -> Result<()> { self.0.interrupt() }
+    fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()> { self.0.answer(id, answer) }
+    fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<Applied> { self.0.set_model(model, effort) }
+    fn native_id(&self) -> Option<&str> { self.0.native_id() }
+    fn poll(&mut self) -> Result<Option<DriverEvent>> { self.0.poll() }
+    fn shutdown(self: Box<Self>) -> Result<()> {
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).shutdowns += 1;
+        Ok(())
+    }
+}
+
+impl DriverFactory for CountingFactory {
+    fn build(&self, role: Role, spec: &RoleConfig, _: Approvals) -> Result<Box<dyn Driver>> {
+        let mut stats = self.stats.lock().unwrap();
+        // A new process continues the script where the earlier ones stopped.
+        let cursor = stats.sends.iter().filter(|t| t.role == role).count();
+        stats.builds.push((role, spec.agent));
+        Ok(Box::new(Counting(MockDriver::from_script(&self.script, role, cursor), self.stats.clone())))
+    }
+}
+
+fn loop_script(coordinator: Vec<Vec<DriverEvent>>) -> Script {
+    Script([
+        (Role::Coordinator, coordinator),
+        (Role::Planner, vec![vec![call("crew_submit_plan", task())]]),
+        (Role::Executor, vec![vec![delta("First pass"), write("sample", "first"), done()], vec![write("sample", "fixed"), done()]]),
+        (Role::Tester, vec![vec![test("fail")], vec![write("tests/sample", "test fixture"), test("pass")]]),
+        (Role::Reviewer, vec![vec![call("crew_diff", json!({"task":1})), review("pass")]]),
+    ].into())
+}
+
+fn counting_crew(fixture: &Fixture, script: &Script) -> Result<(Engine, Shared)> {
+    let stats = Shared::default();
+    let source = DriverSource::Real(Box::new(CountingFactory { script: script.clone(), stats: stats.clone() }));
+    let engine = Engine::create(fixture.store()?, fixture.paths.clone(), CrewConfig::default(), source, NewCrew {
+        title: "Live", goal: "Update the sample", folder: &fixture.folder, preset: "default", extra: &[], bypass_confirmation: None,
+    })?;
+    Ok((engine, stats))
+}
+
+fn seeded(turn: &TurnInput) -> bool { turn.text.starts_with("Context from your earlier work") }
+
+fn count(stats: &Shared, role: Role) -> usize {
+    stats.lock().unwrap().builds.iter().filter(|b| b.0 == role).count()
+}
+
+fn coordinator_sends(stats: &Shared) -> Vec<TurnInput> {
+    stats.lock().unwrap().sends.iter().filter(|t| t.role == Role::Coordinator).cloned().collect()
+}
+
+#[test]
+fn real_roles_keep_one_live_driver_and_later_turns_are_not_seeded() -> Result<()> {
+    let script = loop_script(vec![vec![assign(Role::Planner)], vec![assign(Role::Executor)], vec![assign(Role::Executor)], vec![message("Accepted.")]]);
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&fixture.store()?.conn, engine.id())?.status, "done");
+    let sends = coordinator_sends(&stats);
+    assert_eq!(sends.len(), 4);
+    assert_eq!(count(&stats, Role::Coordinator), 1);
+    assert_eq!(count(&stats, Role::Executor), 1);
+    assert!(sends.iter().all(|t| !seeded(t)), "{sends:?}");
+    // The crew finished: every live driver was shut down.
+    let stats = stats.lock().unwrap();
+    assert_eq!(stats.shutdowns, stats.builds.len());
+    Ok(())
+}
+
+#[test]
+fn exited_driver_is_respawned_with_a_seed() -> Result<()> {
+    let script = loop_script(vec![vec![assign(Role::Planner)], vec![DriverEvent::Exited { code: Some(1), error: None }],
+        vec![assign(Role::Executor)], vec![assign(Role::Executor)], vec![message("Accepted.")]]);
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&fixture.store()?.conn, engine.id())?.status, "paused");
+    assert_eq!(count(&stats, Role::Coordinator), 1);
+    assert_eq!(stats.lock().unwrap().shutdowns, 1, "only the exited coordinator is shut down; the others stay alive");
+    engine.command(Command::Resume)?;
+    drive(&mut engine)?;
+    assert_eq!(count(&stats, Role::Coordinator), 2);
+    let sends = coordinator_sends(&stats);
+    assert!(!seeded(&sends[0]) && !seeded(&sends[1]), "{sends:?}");
+    assert!(seeded(&sends[2]), "{}", sends[2].text);
+    assert!(!seeded(&sends[3]), "{}", sends[3].text);
+    Ok(())
+}
+
+#[test]
+fn agent_change_respawns_the_role_with_a_seed() -> Result<()> {
+    let script = loop_script(vec![vec![assign(Role::Planner)], vec![assign(Role::Executor)], vec![assign(Role::Executor)], vec![message("Accepted.")]]);
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    for _ in 0..200 {
+        engine.step()?;
+        if coordinator_sends(&stats).len() == 2 && db::crew(&fixture.store()?.conn, engine.id())?.runtime.contains("\"active\":null") {
+            break;
+        }
+    }
+    assert_eq!(count(&stats, Role::Coordinator), 1);
+    engine.set_role_agent(Role::Coordinator, crate::model::AgentKind::Codex);
+    drive(&mut engine)?;
+    let sends = coordinator_sends(&stats);
+    assert_eq!(count(&stats, Role::Coordinator), 2);
+    assert_eq!(stats.lock().unwrap().builds.iter().rfind(|b| b.0 == Role::Coordinator).unwrap().1, crate::model::AgentKind::Codex);
+    assert!(!seeded(&sends[0]) && !seeded(&sends[1]) && seeded(&sends[2]), "{sends:?}");
+    Ok(())
+}
+
+#[test]
+fn stop_and_drop_shut_every_live_driver_down() -> Result<()> {
+    let script = loop_script(vec![vec![assign(Role::Planner)], vec![assign(Role::Executor)], vec![assign(Role::Executor)], vec![message("Accepted.")]]);
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    for _ in 0..200 {
+        engine.step()?;
+        if count(&stats, Role::Planner) == 1 && coordinator_sends(&stats).len() == 2 {
+            break;
+        }
+    }
+    let live = stats.lock().unwrap().builds.len();
+    assert!(live >= 2 && stats.lock().unwrap().shutdowns < live);
+    engine.command(Command::Stop)?;
+    assert_eq!(stats.lock().unwrap().shutdowns, live);
+    drop(engine);
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    engine.step()?;
+    engine.step()?;
+    assert_eq!(stats.lock().unwrap().builds.len(), 1);
+    drop(engine);
+    assert_eq!(stats.lock().unwrap().shutdowns, 1);
+    Ok(())
+}

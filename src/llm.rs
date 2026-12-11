@@ -1,5 +1,4 @@
-//! LLM summaries of old turns for transfers (SPEC §10.3 step 4.2). Runs a configurable command
-//! with the prompt on stdin, in a frag-owned directory so no agent transcript lands in a project.
+//! Runs prompts in a frag-owned directory with bounded output and cancellation.
 
 use crate::config::{Config, Paths};
 use anyhow::{Context, Result, bail};
@@ -12,10 +11,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(180);
-/// Upper bound of the dialog sent to the summarizer (keeps head and tail beyond this).
-const MAX_DIALOG_CHARS: usize = 350_000;
 
-/// The user stopped a running transfer.
+/// The user stopped the running command.
 #[derive(Debug)]
 pub struct Cancelled;
 
@@ -27,44 +24,16 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
-/// What a running summary reports.
+/// Events from a running prompt.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Live {
     /// A command starts; its label, e.g. `claude haiku`.
     Start(String),
-    /// Summary characters received so far (`None` for a command that does not stream) and the
+    /// Output characters received so far (`None` for a command that does not stream) and the
     /// time.
     Progress { chars: Option<usize>, elapsed: Duration },
     /// A command failed; the next one is tried.
     Failed { label: String, error: String },
-}
-
-#[derive(Clone, Debug)]
-pub struct Summary {
-    pub text: String,
-    /// Model label for the cache (`--model` argument or the binary name).
-    pub model: String,
-}
-
-pub fn prompt(dialog: &str) -> String {
-    let dialog = clip(dialog);
-    format!(
-        "Produce a dense handoff summary of the conversation below, so that another coding agent can \
-continue the work without reading it. Cover: the goal, decisions made, current state, files changed, \
-commands run and errors met, open questions, next steps. Maximum 1200 words. Keep identifiers, file \
-paths, commands and numbers exact. Reply with the summary only, no preamble.\n\n<conversation>\n{dialog}\n</conversation>\n"
-    )
-}
-
-fn clip(d: &str) -> String {
-    let n = d.chars().count();
-    if n <= MAX_DIALOG_CHARS {
-        return d.to_string();
-    }
-    let half = MAX_DIALOG_CHARS / 2;
-    let head: String = d.chars().take(half).collect();
-    let tail: String = d.chars().skip(n - half).collect();
-    format!("{head}\n[... {} characters omitted ...]\n{tail}", n - 2 * half)
 }
 
 /// `claude haiku` for `claude -p --model haiku`, `codex exec` for `codex exec`.
@@ -77,19 +46,12 @@ fn label_of(cmd: &[String]) -> String {
     }
 }
 
-fn model_of(cmd: &[String]) -> String {
-    cmd.iter()
-        .position(|a| a == "--model" || a == "-m")
-        .and_then(|i| cmd.get(i + 1).cloned())
-        .unwrap_or_else(|| cmd.first().cloned().unwrap_or_default())
-}
-
-/// Codex features a summary run does without: shell, connectors, plugins, hooks, memories,
+/// Codex features the runner disables: shell, connectors, plugins, hooks, memories,
 /// browser, computer and image tools.
 const CODEX_OFF: [&str; 10] =
     ["shell_tool", "unified_exec", "apps", "plugins", "hooks", "memories", "browser_use", "computer_use", "image_generation", "view_image"];
 
-/// Flags that keep a summarizer from acting on what it reads. The dialog is untrusted text, so
+/// Flags that keep the runner from acting on untrusted prompt input.
 /// Claude runs without tools, MCP servers, skills, hooks and plugins, and Codex runs in a
 /// read-only sandbox without the user's config, its shell and connectors, and web search. A
 /// flag the configured command already sets is left to it.
@@ -103,7 +65,7 @@ fn lockdown(base: &str, rest: &[String]) -> Vec<String> {
                 add(&["--no-session-persistence"]);
             }
             if !has("--settings") {
-                // Keeps Claude from creating an auto-memory dir for the summaries cwd.
+                // Keeps Claude from creating an auto-memory directory for the runner.
                 add(&["--settings", r#"{"autoMemoryEnabled":false}"#]);
             }
             for f in ["--safe-mode", "--strict-mcp-config", "--disable-slash-commands"] {
@@ -140,7 +102,7 @@ fn lockdown(base: &str, rest: &[String]) -> Vec<String> {
 
 /// One stdout record at most; the rest of a longer line is dropped.
 const MAX_LINE: usize = 1 << 20;
-/// Summary text kept at most.
+/// Output text kept at most.
 const MAX_TEXT: usize = 1 << 20;
 /// Stderr kept for the error message.
 const MAX_STDERR: usize = 64 << 10;
@@ -196,8 +158,8 @@ fn exited(pid: libc::pid_t) -> std::io::Result<bool> {
     Ok(unsafe { info.si_pid() } != 0)
 }
 
-/// Runs one summary command; the prompt goes to stdin. Claude streams its reply
-/// (`stream-json`), so `on` gets the summary characters written so far; for other commands it
+/// Runs one LLM command; the prompt goes to stdin. Claude streams its reply
+/// (`stream-json`), so `on` gets the reply characters written so far; for other commands it
 /// gets `None` and the time. Fails on timeout, non-zero exit or empty output, and with `Cancelled` as
 /// soon as `cancel` is set. The command runs in its own process group: cancel, timeout and its
 /// exit stop everything it started, so no helper keeps running or holds the pipes open.
@@ -211,7 +173,7 @@ fn run_command(
     on: &mut dyn FnMut(Option<usize>, Duration),
 ) -> Result<String> {
     use std::os::unix::process::CommandExt;
-    let (bin, rest) = cmd.split_first().context("empty summary command")?;
+    let (bin, rest) = cmd.split_first().context("empty LLM command")?;
     let mut c = Command::new(bin);
     c.args(rest);
     for (k, v) in envs {
@@ -299,7 +261,7 @@ fn run_command(
             Err(e) => {
                 kill_group();
                 let _ = child.wait();
-                return Err(e).context("waiting for the summary command");
+                return Err(e).context("waiting for the LLM command");
             }
         }
         if cancel.load(Ordering::Relaxed) {
@@ -322,7 +284,7 @@ fn run_command(
     // Whatever the command left behind would keep running and hold the pipes open. The leader
     // is not reaped yet, so the group id is still ours.
     kill_group();
-    let status = child.wait().context("waiting for the summary command")?;
+    let status = child.wait().context("waiting for the LLM command")?;
     let end = Instant::now() + DRAIN;
     while let Ok(l) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
         take(l, &mut text);
@@ -345,16 +307,15 @@ fn run_command(
     Ok(text)
 }
 
-/// Returned by `run_prompt` when every configured command fails (or none is set), so `summarize`
-/// can map command exhaustion to `Ok(None)` while still propagating setup and cancel errors.
+/// Returned when every configured command fails or none is set.
 #[derive(Debug)]
 struct AllCommandsFailed(Option<anyhow::Error>);
 
 impl std::fmt::Display for AllCommandsFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
-            Some(_) => f.write_str("all summary commands failed"),
-            None => f.write_str("no summary command configured"),
+            Some(_) => f.write_str("all LLM commands failed"),
+            None => f.write_str("no LLM command configured"),
         }
     }
 }
@@ -365,7 +326,7 @@ impl std::error::Error for AllCommandsFailed {
     }
 }
 
-/// Runs an arbitrary locked-down prompt through the configured summary command (with fallback),
+/// Runs an arbitrary locked-down prompt through the configured LLM command (with fallback),
 /// using frag's own agent homes and tool lockdown (no tools, no MCP, no session persistence).
 pub fn run_prompt(
     paths: &Paths,
@@ -373,11 +334,11 @@ pub fn run_prompt(
     prompt_text: &str,
     cancel: &AtomicBool,
     on_live: &mut dyn FnMut(Live),
-) -> Result<Summary> {
+) -> Result<String> {
     let dir = paths.data_dir.join("summaries");
     std::fs::create_dir_all(&dir)?;
     let mut last_err = None;
-    for cmd in [&cfg.transfer.summary_command, &cfg.transfer.fallback_summary_command] {
+    for cmd in [&cfg.memory.llm_command, &cfg.memory.llm_fallback_command] {
         if cmd.is_empty() {
             continue;
         }
@@ -393,7 +354,7 @@ pub fn run_prompt(
         match run_command(cmd, prompt_text, &dir, &envs, TIMEOUT, cancel, &mut |chars, elapsed| {
             on_live(Live::Progress { chars, elapsed })
         }) {
-            Ok(text) => return Ok(Summary { text, model: model_of(cmd) }),
+            Ok(text) => return Ok(text),
             Err(e) if e.is::<Cancelled>() => return Err(e),
             Err(e) => {
                 let error = format!("{e:#}").lines().next().unwrap_or("").to_string();
@@ -403,17 +364,6 @@ pub fn run_prompt(
         }
     }
     Err(anyhow::Error::new(AllCommandsFailed(last_err)))
-}
-
-/// Summarizes a dialog with the configured command, then the fallback, reporting progress to
-/// `on`. `None` when both fail; `Cancelled` when `cancel` is set.
-pub fn summarize(dialog: &str, paths: &Paths, cfg: &Config, cancel: &AtomicBool, on: &mut dyn FnMut(Live)) -> Result<Option<Summary>> {
-    let p = prompt(dialog);
-    match run_prompt(paths, cfg, &p, cancel, on) {
-        Ok(s) => Ok(Some(s)),
-        Err(e) if e.is::<AllCommandsFailed>() => Ok(None),
-        Err(e) => Err(e),
-    }
 }
 
 #[cfg(test)]
@@ -483,7 +433,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"T
     }
 
     #[test]
-    fn summarizers_run_without_tools() {
+    fn agent_prompts_run_without_tools() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let c = lockdown("claude", &s(&["-p", "--model", "haiku"]));
         for f in ["--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"] {
@@ -562,53 +512,59 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"T
     }
 
     #[test]
-    fn clip_keeps_head_and_tail() {
-        let long = "a".repeat(MAX_DIALOG_CHARS) + &"b".repeat(MAX_DIALOG_CHARS);
-        let c = clip(&long);
-        assert!(c.starts_with('a') && c.ends_with('b') && c.contains("omitted"));
-        assert_eq!(model_of(&["claude".into(), "-p".into(), "--model".into(), "haiku".into()]), "haiku");
-        assert_eq!(label_of(&["claude".into(), "-p".into(), "--model".into(), "haiku".into()]), "claude haiku");
-        assert_eq!(label_of(&["/usr/bin/codex".into(), "exec".into()]), "codex exec");
-    }
-
-    #[test]
     fn run_prompt_uses_fallback_and_reports_live() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(home.path());
         let mut cfg = Config::default();
         let sv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        cfg.transfer.summary_command = sv(&["sh", "-c", "exit 2"]);
-        cfg.transfer.fallback_summary_command = sv(&["sh", "-c", "cat", "sh", "--model", "fb"]);
+        cfg.memory.llm_command = sv(&["sh", "-c", "exit 2"]);
+        cfg.memory.llm_fallback_command = sv(&["sh", "-c", "cat", "sh", "--model", "fb"]);
         let no = AtomicBool::new(false);
         let mut events = Vec::new();
         let out = run_prompt(&paths, &cfg, "custom prompt", &no, &mut |ev| events.push(ev)).unwrap();
-        assert_eq!(out.text, "custom prompt");
-        assert_eq!(out.model, "fb");
+        assert_eq!(out, "custom prompt");
         assert!(paths.data_dir.join("summaries").is_dir());
         assert!(matches!(events.first(), Some(Live::Start(_))));
         assert!(events.iter().any(|e| matches!(e, Live::Failed { .. })));
     }
 
     #[test]
-    fn summarize_delegates_and_handles_exhaustion_and_cancel() {
+    fn run_prompt_returns_error_when_all_commands_fail() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(home.path());
         let mut cfg = Config::default();
-        let sv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        cfg.transfer.summary_command = sv(&["sh", "-c", "exit 1"]);
-        cfg.transfer.fallback_summary_command = sv(&["sh", "-c", "exit 1"]);
-        let no = AtomicBool::new(false);
-        assert!(run_prompt(&paths, &cfg, "p", &no, &mut |_| {}).is_err());
-        assert!(summarize("hello", &paths, &cfg, &no, &mut |_| {}).unwrap().is_none());
+        cfg.memory.llm_command = vec!["sh".into(), "-c".into(), "exit 2".into()];
+        cfg.memory.llm_fallback_command = vec!["sh".into(), "-c".into(), "exit 3".into()];
+        let mut failures = 0;
+        let err = run_prompt(&paths, &cfg, "prompt", &AtomicBool::new(false), &mut |event| {
+            if matches!(event, Live::Failed { .. }) {
+                failures += 1;
+            }
+        }).unwrap_err();
+        assert!(err.is::<AllCommandsFailed>(), "{err:#}");
+        assert_eq!(failures, 2);
+    }
 
-        cfg.transfer.summary_command = sv(&["sh", "-c", "cat"]);
-        cfg.transfer.fallback_summary_command.clear();
-        let some = summarize("dialog text", &paths, &cfg, &no, &mut |_| {}).unwrap().unwrap();
-        assert!(some.text.contains("<conversation>\ndialog text\n</conversation>"));
+    #[test]
+    fn run_prompt_returns_cancelled_without_trying_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(home.path());
+        let mut cfg = Config::default();
+        cfg.memory.llm_command = vec!["sh".into(), "-c".into(), "exec sleep 30".into()];
+        cfg.memory.llm_fallback_command = vec!["sh".into(), "-c".into(), "cat".into()];
+        let mut starts = 0;
+        let err = run_prompt(&paths, &cfg, "prompt", &AtomicBool::new(true), &mut |event| {
+            if matches!(event, Live::Start(_)) {
+                starts += 1;
+            }
+        }).unwrap_err();
+        assert!(err.is::<Cancelled>(), "{err:#}");
+        assert_eq!(starts, 1);
+    }
 
-        let yes = AtomicBool::new(true);
-        cfg.transfer.summary_command = sv(&["sh", "-c", "sleep 5"]);
-        let err = summarize("dialog", &paths, &cfg, &yes, &mut |_| {}).unwrap_err();
-        assert!(err.is::<Cancelled>());
+    #[test]
+    fn command_labels_include_model_or_subcommand() {
+        assert_eq!(label_of(&["claude".into(), "-p".into(), "--model".into(), "haiku".into()]), "claude haiku");
+        assert_eq!(label_of(&["/usr/bin/codex".into(), "exec".into()]), "codex exec");
     }
 }

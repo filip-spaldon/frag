@@ -2,7 +2,7 @@
 
 use super::{conversations, field};
 use crate::adapters::{NativeWrite, create_private};
-use crate::model::{Role, TransferDoc, now_ms};
+use crate::model::{Role, NativeDoc, now_ms};
 use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
 use std::fmt::Write as _;
@@ -73,10 +73,10 @@ fn file_uri(path: &Path) -> String {
     uri
 }
 
-pub(super) fn write(root: &Path, doc: &TransferDoc) -> Result<NativeWrite> {
+pub(super) fn write(root: &Path, doc: &NativeDoc) -> Result<NativeWrite> {
     let cwd = Path::new(&doc.cwd);
     if !cwd.is_absolute() {
-        bail!("an Antigravity transfer needs an absolute workspace path");
+        bail!("an Antigravity workspace session needs an absolute path");
     }
     let dir = conversations(root);
     fs::create_dir_all(&dir)?;
@@ -86,11 +86,9 @@ pub(super) fn write(root: &Path, doc: &TransferDoc) -> Result<NativeWrite> {
     create_private(&tmp)?;
     let result = (|| {
         populate(&tmp, doc, &native_id, &file_uri(cwd))?;
-        let bytes = fs::metadata(&tmp)?.len();
         Ok(NativeWrite {
             native_id,
             path,
-            bytes,
             import_offset: doc.messages.len() as u64,
             staged: Some(tmp.clone()),
         })
@@ -101,7 +99,7 @@ pub(super) fn write(root: &Path, doc: &TransferDoc) -> Result<NativeWrite> {
     result
 }
 
-fn populate(db_path: &Path, doc: &TransferDoc, conversation: &str, uri: &str) -> Result<()> {
+fn populate(db_path: &Path, doc: &NativeDoc, conversation: &str, uri: &str) -> Result<()> {
     let mut db = Connection::open(db_path)?;
     let tx = db.transaction()?;
     tx.execute_batch(SCHEMA)?;
@@ -186,7 +184,7 @@ mod tests {
     fn native_history_round_trips_and_ingest_skips_the_imported_chat() {
         let dir = tempfile::tempdir().unwrap();
         let adapter = AgyAdapter::new(dir.path().into());
-        let doc = TransferDoc {
+        let doc = NativeDoc {
             title: "Test conversation".into(),
             cwd: "/tmp/frag test#".into(),
             messages: vec![
@@ -220,6 +218,6 @@ mod tests {
         let db = Connection::open(&written.path).unwrap();
         db.execute("DELETE FROM steps WHERE idx=1", []).unwrap();
         let rewound = adapter.parse(&written.path, written.import_offset).unwrap();
-        assert!(rewound.lost_imported_history);
+        assert!(rewound.items.is_empty(), "rewind must not reimport the remaining copied chat");
     }
 }

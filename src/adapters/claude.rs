@@ -1,10 +1,10 @@
 //! Claude Code adapter: reads `~/.claude/projects/<slug>/<uuid>.jsonl` (SPEC §8.1).
 
-use super::{Adapter, LaunchRequest, ModelInfo, NativeWrite, read_lines_from};
+use super::{Adapter, LaunchRequest, NativeWrite, read_lines_from};
 use crate::config::AgentCfg;
 use crate::curation;
 use crate::markers;
-use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, Role, SideQa, ToolCall, ToolOutput, TransferDoc, parse_ts};
+use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, Role, SideQa, ToolCall, ToolOutput, NativeDoc, parse_ts};
 use crate::noise::{self, Class};
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -52,57 +52,6 @@ pub struct ClaudeAdapter {
 impl ClaudeAdapter {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
-    }
-
-    /// Extra models Claude Code offers this account, such as Fable: `additionalModelOptionsCache`
-    /// in its `.claude.json` (read only). Returns `(id, what it is for)`.
-    fn extra_models(&self) -> Vec<(String, String)> {
-        let files = [Some(self.root.join(".claude.json")), self.root.parent().map(|p| p.join(".claude.json"))];
-        for p in files.into_iter().flatten() {
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
-            let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-            let Some(opts) = v.get("additionalModelOptionsCache").and_then(Value::as_array) else { return Vec::new() };
-            return opts
-                .iter()
-                .filter_map(|o| {
-                    let id = o.get("value")?.as_str()?.to_string();
-                    // "Fable 5.2 · Most capable for ...": the part after the name.
-                    let d = o.get("description").and_then(Value::as_str).unwrap_or("");
-                    Some((id, d.rsplit(" · ").next().unwrap_or(d).to_string()))
-                })
-                .collect();
-        }
-        Vec::new()
-    }
-}
-
-/// Claude model families, strongest first: name, strength, what it is for.
-const FAMILIES: &[(&str, u8, &str)] = &[
-    ("fable", 5, "Most capable, for the hardest and longest-running tasks"),
-    ("opus", 4, "Complex coding and reasoning"),
-    ("sonnet", 3, "Balanced speed and capability"),
-    ("haiku", 2, "Fastest, for simple tasks"),
-];
-
-/// What the picker shows for a Claude model id or alias (`opus`, `claude-opus-5-5`).
-fn claude_model(id: &str, about: Option<String>, window: u64) -> ModelInfo {
-    let low = id.to_lowercase();
-    let fam = FAMILIES.iter().find(|(f, _, _)| low.contains(f));
-    let version = super::version_of(id);
-    let name = match fam {
-        Some((f, _, _)) => f[..1].to_uppercase() + &f[1..],
-        None => id.to_string(),
-    };
-    ModelInfo {
-        id: id.to_string(),
-        label: if version == (0, 0) { name } else { format!("{name} {}", super::version_text(version)) },
-        about: about.filter(|a| !a.is_empty()).or_else(|| fam.map(|f| f.2.to_string())).unwrap_or_default(),
-        strength: fam.map_or(0, |f| f.1),
-        version,
-        legacy: false,
-        window: Some(window),
-        efforts: Vec::new(),
-        default_effort: None,
     }
 }
 
@@ -467,35 +416,6 @@ impl Adapter for ClaudeAdapter {
         });
         Ok(out)
     }
-    fn context_window(&self, model: &str, cfg: &AgentCfg) -> u64 {
-        if let Some(w) = cfg.context_windows.get(model) {
-            return *w;
-        }
-        if model.contains("[1m]") {
-            return 1_000_000;
-        }
-        // A full id (`claude-opus-5-5`, as transcripts record it) falls back to its family alias.
-        let lower = model.to_ascii_lowercase();
-        for family in ["opus", "sonnet", "haiku", "fable"] {
-            if lower.contains(family)
-                && let Some(w) = cfg.context_windows.get(family)
-            {
-                return *w;
-            }
-        }
-        200_000
-    }
-    fn models(&self, cfg: &AgentCfg) -> Vec<ModelInfo> {
-        let mut list: Vec<ModelInfo> = cfg.models.iter().map(|id| claude_model(id, None, self.context_window(id, cfg))).collect();
-        for (id, about) in self.extra_models() {
-            if !list.iter().any(|m| m.id == id) {
-                let w = self.context_window(&id, cfg);
-                list.push(claude_model(&id, Some(about), w));
-            }
-        }
-        super::sort_newest(&mut list);
-        list
-    }
     fn launch_command(&self, req: &LaunchRequest, cfg: &AgentCfg) -> Result<Command> {
         let mut c = Command::new(&cfg.binary);
         c.current_dir(&req.cwd);
@@ -553,7 +473,6 @@ impl Adapter for ClaudeAdapter {
                 "history_search",
                 "history_show",
                 "history_tool_output",
-                "history_transfer",
                 "memory_query",
                 "memory_read",
                 "memory_write",
@@ -599,10 +518,10 @@ impl Adapter for ClaudeAdapter {
         }
         Ok(best.map(|(_, id, p)| (id, p)))
     }
-    fn write_native(&self, doc: &TransferDoc) -> Result<NativeWrite> {
+    fn write_native(&self, doc: &NativeDoc) -> Result<NativeWrite> {
         use std::io::Write;
         if doc.messages.is_empty() {
-            bail!("empty transfer document");
+            bail!("empty native session document");
         }
         let id = uuid::Uuid::new_v4().to_string();
         let cwd = Path::new(&doc.cwd);
@@ -632,7 +551,7 @@ impl Adapter for ClaudeAdapter {
         }
         let mut f = super::create_private(&path)?;
         f.write_all(buf.as_bytes())?;
-        Ok(NativeWrite { native_id: id, path, bytes: buf.len() as u64, import_offset: buf.len() as u64, staged: None })
+        Ok(NativeWrite { native_id: id, path, import_offset: buf.len() as u64, staged: None })
     }
 }
 
@@ -778,19 +697,6 @@ mod tests {
         assert_eq!(a.native_id_from_path(&found[0]).as_deref(), Some("uuid1"));
     }
 
-    #[test]
-    fn context_window_rules() {
-        let a = ClaudeAdapter::new(PathBuf::new());
-        let mut cfg = crate::config::Config::default().agents.claude;
-        assert_eq!(a.context_window("claude-opus-5-5[1m]", &cfg), 1_000_000);
-        assert_eq!(a.context_window("claude-haiku", &cfg), 200_000);
-        cfg.context_windows.insert("m".into(), 123);
-        assert_eq!(a.context_window("m", &cfg), 123);
-        // A full transcript id takes its family alias' window.
-        cfg.context_windows.insert("opus".into(), 1_000_000);
-        assert_eq!(a.context_window("claude-opus-5-5", &cfg), 1_000_000);
-    }
-
     fn req(resume: Option<&str>, print: bool, prompt: Option<&str>) -> LaunchRequest {
         LaunchRequest {
             cwd: "/w".into(),
@@ -890,7 +796,7 @@ mod tests {
     fn write_native_roundtrip() {
         let d = tempfile::tempdir().unwrap();
         let a = ClaudeAdapter::new(d.path().into());
-        let doc = TransferDoc {
+        let doc = NativeDoc {
             title: "t".into(),
             cwd: "/w/x y".into(),
             messages: vec![(Role::User, "header".into()), (Role::Assistant, "ok".into()), (Role::User, "q?".into()), (Role::Assistant, "a!".into())],
@@ -902,7 +808,7 @@ mod tests {
             assert_eq!(std::fs::metadata(&w.path).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert!(w.path.starts_with(d.path().join("projects/-w-x-y")));
-        assert_eq!(w.bytes, std::fs::metadata(&w.path).unwrap().len());
+        assert_eq!(w.import_offset, std::fs::metadata(&w.path).unwrap().len());
         let out = a.parse(&w.path, 0).unwrap();
         let texts: Vec<_> = out.items.iter().filter_map(|i| i.text.clone()).collect();
         assert_eq!(texts, ["header", "ok", "q?", "a!"]);

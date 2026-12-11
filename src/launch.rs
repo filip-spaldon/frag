@@ -42,10 +42,6 @@ pub struct LaunchSpec {
     pub prompt: Option<String>,
     /// Non-interactive: capture stdout (`claude -p` / `codex exec`).
     pub print: bool,
-    /// A seeded transfer: what its pages hold (the last item of each segment), recorded on the
-    /// new segment.
-    pub covers: Option<std::collections::HashMap<String, i64>>,
-    pub agy_seed: Option<crate::transfer_run::AgySeed>,
 }
 
 #[derive(Debug, Default)]
@@ -133,18 +129,9 @@ fn ingest_and_attach(
     if seg.session_id.as_deref() != Some(spec.session_id.as_str()) {
         ctx.store.attach_segment(&seg_id, &spec.session_id)?;
     }
-    if spec.covers.is_some() && spec.resume_native.is_none() {
-        ctx.store.mark_seeded(&seg_id, &spec.session_id)?;
-    }
-    if let Some(c) = &spec.covers
-        && spec.agy_seed.as_ref().is_none_or(|seed| seed.complete())
-        && seg.covers.is_none()
-    {
-        ctx.store.set_covers(&seg_id, c)?;
-    }
     if spec.resume_native.is_none() && let Some(title) = ingested.custom_title {
         ctx.store.sync_title(&spec.session_id, &title)?;
-    } else if spec.resume_native.is_none() && spec.covers.is_none()
+    } else if spec.resume_native.is_none()
         && let Some(title) = seg.title.as_deref()
     {
         ctx.store.sync_title(&spec.session_id, title)?;
@@ -303,7 +290,7 @@ pub fn check_workspace_links(
     Ok(())
 }
 
-/// Keep the same reservation through transfer writes, agent execution and exit sync.
+/// Keep the same reservation through agent execution and exit sync.
 pub fn with_session_lock<T>(
     ctx: &Ctx,
     sid: &str,
@@ -433,9 +420,6 @@ pub(crate) fn launch_locked(ctx: &Ctx, spec: &LaunchSpec, pty: Option<PtyHooks>)
         None
     };
     let log_path = agy_log.as_ref().map(|log| log.0.as_path());
-    if let Some(seed) = &spec.agy_seed {
-        cmd.env("FRAG_AGY_SEED", seed.id.to_string());
-    }
     let started = now_ms();
     ctx.store.conn.execute(
         "INSERT INTO launches (session_id, agent, cwd, started_at, native_id) VALUES (?1,?2,?3,?4,?5)",
@@ -1383,8 +1367,6 @@ mod tests {
             resume_native: Some(native_id.into()),
             prompt: None,
             print: false,
-            covers: None,
-            agy_seed: None,
         };
         let log = d.path().join("frag-agy.log");
         std::fs::write(

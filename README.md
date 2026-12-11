@@ -3,26 +3,21 @@
 A terminal session hub for AI coding agents. frag runs **Claude Code**, **Codex** and
 **Google Antigravity (`agy`)** in its own agent homes, gives them one shared layer of
 instructions, skills, subagents, memory, MCP servers and settings, and keeps a single session
-history across all of them. Start a task in one agent and continue it in another, with the
-conversation carried over.
+history across all of them. Continue a session in the agent of its last native segment.
 
 ## Features
 
-- **One session, many agents.** A frag session is a chain of native sessions. Continue it in
-  the same agent (native resume) or transfer it to another one.
-- **Transfers with history.** The target agent gets a new native session that already contains
-  the dialog, so you see it on screen and the model has it in context. Older turns that do not
-  fit the target's budget are summarized. Tool outputs stay available on demand through frag's
-  MCP server (`history_search`, `history_show`, `history_tool_output`).
+- **Session history.** List, search and read sessions from all supported agents. Older
+  multi-agent sessions retain their full indexed history. Tool outputs are available through
+  the MCP tools `history_search`, `history_show` and `history_tool_output`.
 - **Shared layer** in `~/.config/frag` (a git repo of its own): `AGENTS.md` plus per-agent
   overlays, skills, subagents, memory, shared MCP servers (secrets kept in an untracked
   `mcp.local.toml`) and agent settings.
 - **Separate agent homes.** frag launches agents with `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and a
   separate Antigravity profile. Your own `~/.claude`, `~/.codex` and `~/.gemini` are only read
   (by `frag setup`) and never written.
-- **TUI**: session list with sorting and filters, grouped full-text search, session detail,
-  transfer preview with a live progress dialog, a model picker with an effort slider, and a
-  settings modal. It adapts to narrow and low terminals.
+- **TUI**: session list with sorting and filters, grouped full-text search, session detail
+  and a settings modal. It adapts to narrow and low terminals.
 - **Remembers your choices**: model and effort per session, and the last one used for new
   sessions, including `/model` changes made inside the agent.
 - **Curation**: subagent runs, one-shot `-p`/`exec` calls and empty sessions are hidden by
@@ -55,12 +50,12 @@ Other commands:
 
 ```sh
 frag claude | frag codex | frag agy    # new session here; `frag codex <args>` passes args through
-frag resume <id> --agent codex         # continue a session in another agent
+frag resume <id>                       # resume the last native segment
 frag ls / frag search <text> / frag show <id>
 frag doctor                            # versions, formats, protected paths
 ```
 
-In the TUI press `?` for all keys, `,` for settings, `n` for a new session, `t` to transfer.
+In the TUI press `?` for all keys, `,` for settings, or `n` for a new session.
 
 ## Memory
 

@@ -5,15 +5,14 @@ Status: draft v0.1 · 2026-11-27
 ## 1. Purpose
 
 frag is a single-binary TUI/CLI that is the source of truth for AI coding-agent sessions.
-It creates, continues, searches, archives and deletes sessions across agents (Claude Code and
-Codex first), continues any session in a different agent with its conversation history, and
-runs every agent with one shared set of instructions, skills and memory.
+It creates, resumes, searches, archives and deletes Claude Code, Codex and Antigravity sessions.
+Every agent runs with one shared set of instructions, skills and memory.
 
 ## 2. Goals
 
 - **G1** One place to create, continue, search, archive, reopen and delete sessions of all agents.
-- **G2** Continue a session in another agent without re-briefing: the whole conversation (user
-  messages and agent replies) carries over; tool details stay retrievable on demand.
+- **G2** Resume the last native segment of a session and keep its full indexed history available,
+  including tool details and old segments from other agents.
 - **G3** One shared layer (instructions, skills, memory) for every agent launched through frag,
   versioned in git.
 - **G4** Token-efficient: only what is needed enters the context; the rest is fetched on demand
@@ -42,8 +41,8 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 - **N3** Everything frag adds is passed per launch (CLI flags, env vars) and dies with the
   process (§9).
 - **N4** Agent data is read-only for frag, with two exceptions:
-  1. A transfer in `native` mode creates one new session file in the target agent's sessions
-     directory (§10.6).
+  1. Opening shared workspace history creates one new native session file in the selected
+     agent's frag home (§8, §16.4).
   2. Native session files may be deleted, only after the user's explicit interactive
      confirmation (§18).
 
@@ -68,7 +67,6 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | Turn | One user message plus everything the agent did until the next user message. Turn numbers shown to users and agents (`t1..tn`) are session-global, excluding transferred prefixes: the turns of all segments by the time they began (a segment keeps the order of its own turns; items before a segment's first prompt join the turn before them). Segments get continued out of order (a copy that `frag setup --copy sessions` brings up to date, agents taking turns), so turns of different segments can interleave, and a turn brought in later that began earlier shifts the numbers after it. |
 | Dialog | User messages and agent text replies only: no tool I/O, no reasoning, no injected context. |
 | Marker | One-line summary of a tool call, e.g. `[t58 Bash exit=1] cargo check --workspace`. |
-| Transfer | Continuing a frag session in a different agent. |
 | External session | A native session started outside frag gets its own frag session automatically (`origin = 'external'`, title synced from the segment). `frag attach` / TUI `m` moves its segment into another session; an emptied external session is removed. |
 
 ## 6. Architecture
@@ -77,7 +75,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
             ┌──────────────── frag (single binary) ────────────────┐
   user ───▶ │  TUI / CLI                                            │
             │    │                 │                    │           │
-            │  launcher      transfer engine       MCP server       │
+            │  launcher      workspace sync        MCP server       │
             │    │                 │               (frag mcp)       │
             │    └──────── store: SQLite + FTS5 ───────┘            │
             │                      ▲                                │
@@ -85,7 +83,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
             │                      ▲                                │
             │          adapters:  claude  │  codex                  │
             └──────────────────────┼────────────────────────────────┘
-                                   │ read-only (+ one new file per native transfer)
+                                   │ read-only (+ one new file when opening shared workspace history)
               ~/.claude/projects/**          ~/.codex/sessions/**
 ```
 
@@ -94,7 +92,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | Path | Content | Git |
 |---|---|---|
 | `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md`, `overlays/{claude,codex,agy}.md`, `skills/<name>/SKILL.md`, `agents/claude/*.md`, `memory/` | yes, private remote |
-| `~/.local/share/frag/` | `frag.db`, `generated/`, `transfers/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `env-ws/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
+| `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `env-ws/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
 | `~/.local/state/frag/` | `frag.log` | never |
 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600.
@@ -120,11 +118,10 @@ trait Agent {
     fn id(&self) -> &'static str;                                   // "claude" | "codex"
     fn discover(&self) -> Vec<PathBuf>;                             // native transcript files
     fn parse(&self, path: &Path, from: Offset) -> Result<Parsed>;   // incremental, tolerant
-    fn models(&self) -> Vec<ModelInfo>;                             // name, context window, efforts
     fn launch_new(&self, o: &LaunchOpts) -> Command;
     fn launch_resume(&self, native_id: &str, o: &LaunchOpts) -> Command;
     fn identify_new(&self, l: &LaunchRecord) -> Option<NativeRef>;  // native session created by a launch
-    fn write_native(&self, t: &TransferDoc) -> Result<NativeRef>;   // optional, native transfer mode
+    fn write_native(&self, doc: &NativeDoc) -> Result<NativeWrite>; // new workspace session
 }
 ```
 
@@ -132,8 +129,7 @@ Parsers must ignore unknown record types and count them (`frag doctor` reports t
 tolerate a partial last line (an agent may be writing it).
 
 **Side questions** (Claude `/btw`, Codex `/side`, Agy `/btw`) belong to the frag session of the
-conversation they were asked in. They never become a session of their own and never enter the
-transferred dialog (every agent keeps them out of the main conversation's context too). A parser
+conversation they were asked in. frag keeps them separate from the main conversation. A parser
 that reads a side thread sets `SegmentMeta.side_of` (the parent's native id) and fills
 `ParseOutput.side` (question, answer, time); ingest stores them in `side_questions` (§13) under
 the parent segment and creates no segment. Rows stay when the native file is gone; reading the
@@ -147,7 +143,7 @@ thread again updates the answer.
   Temporary shell directories in tool traffic do not replace the session folder.
 - **Records used**: `user` and `assistant` (`message.content` blocks: `text`, `tool_use`,
   `tool_result`, `thinking`, `image`); `system` with subtype `compact_boundary`; user records
-  with `isCompactSummary: true` (plain-text compaction summary, reusable in transfers); `ai-title`
+  with `isCompactSummary: true` (plain-text compaction summary); `ai-title`
   (session title). Model and effort come from assistant records (`message.model`, `effort`),
   token usage from `message.usage`.
 - **Ignored**: every other record type (`api-request*`, `data-flow-*`, `atis-latch`,
@@ -160,8 +156,7 @@ thread again updates the answer.
   Ingest reads frag's Claude home `history.jsonl` incrementally (its `ingest_state` offset, also
   after each Claude launch poll) and stores each `/btw` question with answer NULL, id
   `claude:<session id>@<ms>`; frag shows "answer not saved by Claude Code".
-- **Thinking blocks** are signed and cannot be replayed to another agent. Store plain thinking
-  text when present; never transfer it.
+- **Thinking blocks** are signed. frag stores the plain thinking text when present.
 - **Launch**: `claude --session-id <uuid> --model <m> --effort <e>` plus the injection flags (§9).
   Resume: `claude --resume <uuid>` plus the same flags.
 - **identify_new**: trivial, the session id is pre-assigned with `--session-id`.
@@ -169,14 +164,6 @@ thread again updates the answer.
   `timestamp`, `cwd` and `message` are accepted by `claude --resume`. User content may be a
   string; assistant content is a list of `text` blocks. Resuming appends to the same file and keeps
   the session id.
-- **Context window**: from `[agents.claude.context_windows]` in config. Opus: 1000000 (D4);
-  models without an entry: 200000.
-- **Models** (TUI picker): the configured `models` (aliases `opus`, `sonnet`, `haiku`) plus the
-  extra models Claude Code offers the account, `additionalModelOptionsCache` in `~/.claude.json`
-  (read only; e.g. `claude-fable-5-2[1m]`). An alias shows the newest version seen in a
-  transcript (`opus` → Opus 5.5). Strength and purpose come from the family: Fable 5, Opus 4,
-  Sonnet 3, Haiku 2. Efforts: the configured list.
-
 ### 8.2 Codex
 
 - **Transcripts**: `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl`. The rollout is the
@@ -198,14 +185,6 @@ thread again updates the answer.
 - **identify_new**: wait for a new rollout whose `session_meta.cwd` equals the launch cwd and
   whose timestamp is at or after the launch time; the first unclaimed match wins. frag never
   starts two Codex launches in the same cwd within 5 s.
-- **Context window**: `~/.codex/models_cache.json`, computed as
-  `context_window × effective_context_window_percent / 100` (e.g. `gpt-6.1-sol`:
-  500000 × 95 % = 475000). Fallback: `session_meta.context_window`.
-- **Models** (TUI picker): `models_cache.json` without the `visibility: "hide"` ones (unless
-  configured): `display_name`, `description`, window, `supported_reasoning_levels` (the efforts of
-  that model, e.g. `low` … `ultra`) and `default_reasoning_level`. Strength comes from the
-  description ("most capable" 5, "go-to" / "everyday" 4, "affordable" / "simpler" 2, else 3);
-  "Previous generation" and "Legacy" models are shown dimmed.
 - **Argument size**: `developer_instructions` is passed inline, so it must stay under 100 KiB
   (Linux `MAX_ARG_STRLEN` is 128 KiB). `frag doctor` warns.
 - **Native write (S2, verified)**: every record needs a top-level `ordinal` (0, 1, 2, ...) next
@@ -218,7 +197,7 @@ thread again updates the answer.
   "content":[{"type":"text","text":…,"text_elements":[]}]}` or `{"type":"AgentMessage",
   "content":[{"type":"Text","text":…}],"phase":"final_answer"}`, with `thread_id`, `turn_id`,
   `started_at_ms` and `completed_at_ms` (verified in an isolated `CODEX_HOME`: without them a
-  resumed transfer shows an empty screen). `codex resume <uuid>` finds
+  resumed workspace session shows an empty screen). `codex resume <uuid>` finds
   the file by its id without any `state_5.sqlite` row and registers the thread itself, so frag
   still never writes Codex databases. Resuming appends to the same file.
 - **`/side`** (0.175.0): a separate rollout, created when the side pane opens. Its
@@ -249,8 +228,7 @@ thread again updates the answer.
   skips it with a warning and copies the rest. Per-conversation title, workspace URIs and the
   internal flag come from the source cache; internal conversations are skipped.
 - **Rewind**: Agy reuses step indices after a rewind, so ingest reconciles the conversation
-  snapshot (the diverging tail is replaced, not appended) and clears `covers` marks the rewind
-  invalidated.
+  snapshot by replacing the diverging tail.
 - **Launch**: `agy --model=<id> --effort=<e>`; resume `agy --conversation=<uuid>` (validated as
   a UUID). Every Agy launch (new or resumed) gets its own `--log-file` and pins `--model` when
   any model is known, so another Agy window changing `settings.json` cannot switch this session's
@@ -270,15 +248,12 @@ thread again updates the answer.
   since the last render, such as `/model`, go back to the shared file first; other keys in
   `agy/settings.json` are ignored, and local keys such as `trustedWorkspaces` stay in Agy's
   own home; setup imports only that allowlist from the user's settings).
-- **Models**: `agy models` of the signed-in frag profile, cached; variants `<family>-<effort>`
-  are grouped into one picker entry with the efforts as the slider. A selection carries the
-  exact variant id to launch.
+- **Models**: frag caches `agy models` from its signed-in profile to resolve saved model ids,
+  display labels and exact effort variants at launch.
 - **Native write**: a new conversation database with synthetic text steps, published by hard
   link after its segment and ingest state are registered (a concurrent scan never sees an
   unregistered file). Verified with Agy 1.5.21: both sides of the chat are shown and the model
   answers from them.
-- **Seeded**: pages live in a per-launch directory (`FRAG_AGY_SEED`); `covers` is recorded only
-  once every page was served.
 - **`/btw`** (1.5.27): a separate conversation database `<side id>.db` with the same schema.
   `trajectory_meta.trajectory_type` is 22 (normal: 4); `parent_references` holds one protobuf row
   whose field 6 is the parent conversation id (field 2 the last copied parent step). The steps
@@ -300,7 +275,7 @@ thread again updates the answer.
 
 frag runs every agent in a home of its own, so a frag-launched agent never reads the user's own
 setup: `CLAUDE_CONFIG_DIR=~/.local/share/frag/env/claude` and
-`CODEX_HOME=~/.local/share/frag/env/codex` (also for the summary commands). The homes hold the
+`CODEX_HOME=~/.local/share/frag/env/codex` (also for LLM memory capture and consolidation). The homes hold the
 agents' login (one login per home: `frag login claude`, `frag login codex`), their sessions and
 what frag gives them, synced from the shared layer at every launch:
 
@@ -355,115 +330,26 @@ tools default to the current frag session. Claude passes its environment to MCP 
 does not (S3), so the env var alone is not enough. All rows of this table were verified in S3–S5;
 the protected paths stayed unchanged.
 
-## 10. Transfer
+## 10. Transcript classification
 
-### 10.1 Trigger
-
-TUI `t` on a session, or `frag resume <session> --agent <other>`.
-
-### 10.2 Budget
-
-- `W` = effective context window of the target model (§8).
-- `O` = target overhead (system prompt, tools, instructions, memory), measured from the
-  first-turn input tokens of the latest segment of that agent and model. Default 30000.
-- `B = min(floor(W × transfer.budget_pct) − O, transfer.max_tokens)`, with `budget_pct`
-  defaulting to 0.60 and `max_tokens` to 200000. The rest of the window stays free for work, so
-  the target does not auto-compact right away. The absolute cap keeps a 1M-token window from
-  turning a transfer into a very expensive context.
-
-### 10.3 Selection: one automatic algorithm
-
-1. Build the dialog of the whole frag session (all segments in order, skipping transferred
-   prefixes) and apply the noise filter (§10.5). The transferred history is the dialog only:
-   user messages and agent replies. Tool calls stay out (they are counted for the digest, and
-   the target agent reads them through `history_show`). Side questions (`side_questions`, §8)
-   are not part of it.
-2. Always include the header (§10.4), **all user messages**, and the last `recent_turns`
-   (default 10) turns in full: user text and agent text.
-3. Fill backwards: add the agent text of older turns, newest first, while the total stays
-   within `B`.
-4. Replace the turns that did not fit (`t1..tj`) with a summary block. Sources, in order:
-   1. Claude compaction summaries that cover the range (free, already plain text).
-   2. An LLM summary of the range's dialog through `transfer.summary_command` (Claude runs
-      with `--output-format stream-json --include-partial-messages`, so the progress follows
-      the written tokens; `esc` kills the command), cached in
-      `summaries`. The dialog is untrusted text, so the summarizer gets nothing to act with:
-      Claude runs with `--safe-mode --tools "" --strict-mcp-config --disable-slash-commands`
-      (no tools, MCP servers, skills, hooks or plugins), and `codex exec` with `-s read-only
-      --ignore-user-config --ignore-rules`, `--disable` for its shell, connectors, plugins,
-      hooks, memories, browser, computer and image tools, and `-c web_search="disabled"`. A flag
-      the configured command already sets is left to it. Codex rejects an unknown `--disable`
-      feature, so on a Codex version without one of them the fallback fails and the digest
-      takes over. The command runs in its own process group: `esc`, the timeout and its exit
-      stop everything it started, and its output is read in bounded batches (a line is cut at
-      1 MB, the text at 1 MB, stderr at 64 KB).
-   3. A deterministic digest when no model is available (e.g. the source agent ran out of
-      quota): counts, files touched, failed commands.
-5. If step 2 alone exceeds `B`, keep the header, the last 5 turns, and a summary of everything
-   older (user messages included in the summary input).
-6. For summarized turns, add a range digest line such as `t1-180: 340 tool calls; files: …` and
-   a pointer to the `history_*` tools.
-
-Token estimates use a per-agent `chars_per_token` (S6, median over usage deltas of 12 large
-sessions per agent): Claude 2.3, Codex 3.5. Actual context size comes from usage logs.
-
-### 10.4 Header
-
-Title, cwd, git branch, the segment chain with agents and models, "you are continuing frag
-session `<id>`", which turns are verbatim and which are summarized, and how to use the history
-tools.
-
-### 10.5 Noise filter
-
-Strip from the dialog (the store keeps everything): `<system-reminder>` blocks, hook output,
-`<local-command-stdout>` and `<command-name>` wrappers (keep a short `[/cmd]` marker), skill
-bodies injected after Skill tool calls, Codex `<environment_context>` / `<user_instructions>`,
-style and statusline injections. Rules are regexes with built-in defaults, extendable in config.
-The rules apply to plain-string message content as well as to content blocks (IDE notices,
-`<task-notification>` and `<local-command-stdout>` arrive as plain strings), and cover the
-notifications of the OpenCode harness when it runs Claude through the SDK (`<subagent …>`,
-`<background-result …>`, `<shell …>`, `<skill …>`).
-
-### 10.6 Delivery modes
-
-- **native**: the adapter writes a new native session containing the transfer as alternating
-  user/assistant text messages (the dialog only, no tool calls), then frag resumes it. The agent
-  shows them as the session history.
-  - Claude: one new JSONL file with minimal fields (§8.1, S1).
-  - Codex: one new rollout file with ordinals (§8.2, S2); no database writes.
-  - Agy: one new conversation database of its own (§8.3); existing databases are never written.
-- **seeded**: zero writes into agent directories. The target starts fresh with a short first
-  prompt asking it to call `history_transfer` until `done: true` (pages of at most 20000 tokens).
-  The content lands in the target transcript as tool results, so it survives later resumes, also
-  outside frag.
-- `transfer.mode = "native" | "seeded"` (default `"native"`; `"auto"` is accepted as an alias for `"native"`).
-
-### 10.7 Bookkeeping
-
-The new segment is stored with `origin = 'transferred'`, `transferred_from`, and `import_lines`
-(native mode) so that ingest skips the written prefix. It is linked at the next position of the
-frag session.
-
-### 10.8 Preview
-
-Shows the session size (dialog / tool I/O / images / reasoning), `W`, `B`, the plan
-(e.g. `#1–#180 summary · #181–#412 verbatim · ≈ 110k of 120k`; the numbers are prompts) and the
-delivery mode.
-`enter` transfers; `e` edits `budget_pct` or forces the full dialog for this transfer only.
+Parsers keep user prompts and replies separate from injected context. The store keeps
+system reminders, hook output, skill bodies and other harness messages outside the main dialog.
+A recognized local command wrapper becomes a short `/command args` item. The rules apply to
+plain-string content and content blocks. The `[noise].extra_patterns` regexes can classify
+additional user-role messages as injected context.
 
 ## 11. MCP server (`frag mcp`, stdio)
 
 All outputs are hard-capped (`max_tokens` default 4000, maximum 20000) and carry
 `truncated: true` plus a hint for a narrower request when cut; the cap covers the whole reply,
-notices included. The transfer pages are exempt: they are cut to their size when written.
+notices included.
 `session` defaults to `FRAG_SESSION_ID`. Side questions (§8) sit after the last turn that began
 at or before they were asked (turn 0 before the first turn; the last turn when the time is
 unknown): `history_show` prints them as `tN btw user: …` / `tN btw agent: …` (Claude:
 `[answer not saved by Claude Code]`) inside the same cap, and `history_search` also matches
 their question and answer (`<session> tN btw: <snippet>`, same session, workspace and hidden
 scoping; when both kinds fill `limit`, side questions take at most half of it).
-`history_transfer` takes no `session`: it serves only
-the pages of the session the server was launched for. Search snippets are at most 200 chars and
+Search snippets are at most 200 chars and
 never come from stored reasoning; unlike local search, they include tool calls and outputs. Turn ranges, turns and offsets
 are checked before any arithmetic, so extreme values are errors. `history_sessions` and `history_search` skip hidden sessions (§13, Hidden
 sessions) unless the search names a session.
@@ -477,7 +363,6 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
 | `history_search` | `query`, `session?`, `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw` |
 | `history_show` | `turns` (`"58"` or `"120-140"`), `session?`, `include_tools=true`, `max_tokens` | turn items, side questions, tool outputs truncated to fit |
 | `history_tool_output` | `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
-| `history_transfer` | `page=0` | seeded-mode transfer pages, `done` flag |
 | `memory_query` | `query`, `scope="auto"`, `workspace="auto"`, `topic?`, `kind?`, `limit=8`, `include_stale=false`, `include_archive=false`, `max_tokens` | compact ranked hits (`id`, `path`, `workspace`, `kind`, `scope`, `score`, `snippet`) |
 | `memory_read` | `id`, `max_tokens` | full note body, metadata, tags, outgoing links and backlinks |
 | `memory_write` | `title`, `body`, `kind="fact"`, `scope="project"`, `description?`, `tags?`, `agent?`, `pinned=true`, `supersedes?` | created/updated curated note path and id (secrets redacted) |
@@ -520,24 +405,25 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
 - **Idempotent**: `UNIQUE(segment_id, source_ref)`, where `source_ref` is the Claude `uuid`, or
   the Codex line number plus payload id.
 - No hooks (N1).
-- Transcripts whose cwd is under frag's data dir are skipped: they come from summary runs
+- Transcripts whose cwd is under frag's data dir are skipped: they can come from LLM memory capture
   (`claude -p --no-session-persistence` / `codex exec --ephemeral` run there as a safety net).
 
 ## 13. Data model
 
 The authoritative schema is `src/store.rs`. Differences from the sketch below: sizes are stored
 as characters (`items.chars` for dialog text or marker, `items.io_chars` for tool input+output)
-and converted to tokens with the target agent's `chars_per_token` at transfer time; `segments`
+and converted to token estimates with the agent's `chars_per_token`. The `segments` table
 caches `title`, `git_branch`, `dialog_chars`, `marker_chars`, `io_chars`, `items_count`, `turns`;
-`segments.import_bytes` (not lines) is the transferred prefix; `sessions.origin` is
-`frag | external`; `sessions.named` (v4) marks a title the user gave in frag.
+`segments.import_bytes` stores the imported file offset (bytes for JSONL, steps for Agy). The session
+origin is `frag | external`. `sessions.named` (v4) marks a title the user gave in frag.
 Otherwise newly discovered native titles and explicit renames update the session title: Claude
 `custom-title` records, and Codex `thread_name` entries in `session_index.jsonl` (frag's Codex home)
 that are not Codex's own name (the first prompt cut short with `…`). A segment first read before
 its first prompt (Codex writes its header at launch) takes its title from a later read; native
 segments left untitled are filled from their first prompt on the next index run.
-Automatically generated titles on transferred segments do not rename the logical session.
-The displayed folder, folder filters and new transfers use the most recently active segment
+Automatically generated titles on workspace imports and legacy transferred segments do not
+rename the logical session.
+The displayed folder and folder filters use the most recently active segment
 with a known folder, falling back to the original session folder.
 Store upgrade v5 invalidates Claude ingest offsets so existing folder changes are picked up
 on the next scan. Indexed items and native transfer prefix offsets are preserved.
@@ -553,9 +439,10 @@ for local caching of remote team workspaces (§16.4).
 Store upgrade v8 adds `side_questions` (side questions asked with `/btw` or `/side`, §8), its
 index and the `side_fts` full-text table; purely additive. Purging a session deletes its side
 questions.
-`summaries.upto_item` holds a fingerprint (FNV-1a) of the summarized dialog,
-so turns that later fall into that part never reuse a summary; `segments.covers` (JSON
-`{segment id: last ord}`) is what a frag transfer gave the segment.
+The v8 schema still holds legacy data, including the `summaries` table and the
+`segments.covers` column. New workspace imports keep the `native` origin and record their
+prefix in `import_bytes`. Detail labels them “workspace import”. Legacy transferred segments
+keep their origin, source segment and existing labels. Ingest skips both kinds of prefix.
 
 ```sql
 CREATE TABLE sessions (
@@ -687,8 +574,7 @@ Cached summaries refer to item ids and are dropped. 3 adds `segments.covers`, wh
 gave its segment: the last item (`ord`) it held of each other segment, recorded by native and
 seeded transfers. The v3 migration (backup `frag.db.v2-<epoch>-<pid>.bak`) fills it for earlier
 transfers with the items the other segments wrote up to the transfer's start. From a v1 store the
-items wait for the next ingest, so those transfers stay without a record and the same rule is
-applied when deciding who is behind.
+items wait for the next ingest, so those transfers keep no coverage record.
 
 ## 14. TUI
 
@@ -715,8 +601,7 @@ shows a hidden session for good.
 | Key | Action |
 |---|---|
 | `↑↓` / `jk` | move |
-| `enter` | continue; reattaches a `[bg]` session (background agents); asks which agent when the session lives in both |
-| `t` | continue in another agent (transfer preview) |
+| `enter` | resume the last native segment or reattach to a `[bg]` session |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
 | `p` | share private session / recover secret-blocked session sync |
 | `n` | new session |
@@ -752,8 +637,8 @@ only `Personal`; `W` searches `W` local sessions plus unpulled `shared_sessions_
 `[remote]`). `R` inside `W` re-indexes local transcripts and runs workspace sync (`syncing workspace…`).
 
 **Open sessions.** A logical session can run in one frag window per local profile, across
-Personal and team workspaces. The session list marks it `[open]`. Continue and Transfer
-refuse a second launch. A workspace snapshot also has a local reservation held from pull and
+Personal and team workspaces. The session list marks it `[open]`. Continue refuses a second
+launch. A workspace snapshot also has a local reservation held from pull and
 server lease acquisition through agent exit or cancellation. Closing an idle frag window cannot
 release another window's lease. Read-only history and the native CLIs remain available.
 
@@ -771,7 +656,7 @@ key is listed in Help, not in the footer. `enter` on a `[bg]` session reattaches
 virtual screen at once, restores the agent's terminal modes (mouse, bracketed paste, focus
 reporting, kitty keyboard flags) and sends `SIGWINCH` to the agent's process group. Resizing the
 terminal resizes every running agent's PTY and virtual screen. The tmux window title follows the
-attached agent. Transfer, delete, archive and pick are blocked on a `[bg]` session. An agent that
+attached agent. Delete, archive and pick are blocked on a `[bg]` session. An agent that
 ends in the background is collected on the next tick (`<title> (Claude) ended`); its exit sync
 (ingest, workspace flush, lease release, auto-capture) runs on its own thread. `q` or `ctrl+c`
 with background agents opens a dialog: `k` stops them all (`SIGTERM` to each process group,
@@ -785,43 +670,23 @@ unchanged and never detach.
 **Known conflicts.** `ctrl+b` was the first default; it collides with tmux prefix `C-b` and
 Claude Code's own `ctrl+b`, so the default is `ctrl+]`. Node agents do not repaint on `SIGWINCH` without a size change; the restored virtual screen covers that.
 
-**Continue** (`enter`). A session with one segment resumes it. Otherwise frag looks at what
-each segment holds: its own items, plus what a transfer gave it (`segments.covers`); a segment
-its agent started holds only its own. A segment misses the prompts and replies of other segments
-it does not hold, whatever their order in the chain: a copy that `frag setup --copy sessions`
-brought up to date after a transfer leaves the transfer behind. Per agent, the segment that
-misses the least counts (the most recently active one on ties):
-- it misses nothing: resume it and move it to the end of the chain. The move happens only after
-  a continuation that happened (the agent exited cleanly or the segment got new prompts), so a
-  failed resume leaves the chain as it was;
-- it misses prompts or replies: catch up through a transfer (§10) into a new session of that
-  agent, with the model and effort of that segment (a transferred segment keeps the effort it
-  was opened with); the dialog shows `N prompts behind` (or `N replies behind` when only answers
-  are new) and the plan.
-
-A session in both agents asks where to continue; the agent with the newest activity (a prompt, or frag opening one of its segments) comes
-first. A session in one agent with several segments needs no choice and goes straight on.
-`frag resume` decides the same way (default agent: the newest activity), and the transfer dialog
-resumes instead whenever its target already has an up-to-date segment that misses nothing (unless
-upgrading a seeded Agy handoff to native). The session's transcripts are
-indexed before the picker decides who is behind, so prompts and replies written outside frag
-count; on `enter` frag checks again and asks to choose anew when the session changed meanwhile.
-A prepared transfer is written only if no segment got new items since it was prepared.
+**Continue** (`enter`) resumes the last native segment in chain order with its own agent,
+model and effort. The same selection applies to `frag resume`. Older segments stay available
+in history and Detail, including transfers created by previous releases.
 
 **Small terminals** (a terminal docked as a strip, e.g. in an IDE): below 16 rows the screen
 drops its spacing (no gap under the tabs, panes keep only their top border with the row range
 on it, no rule under the column names, no column names in search). Dialogs wrap long text
 instead of cutting it; when a dialog is taller than the screen, its blank lines go first, then
-its top padding, then lines from the end of its body, and the keys line always stays. Narrow
-screens: Continue drops the model column, the transfer dialog its mode note and budget hints
-(keys by priority), the detail Overview shows one label and value per line.
+its top padding, then lines from the end of its body, and the keys line always stays.
+On narrow screens the Detail overview shows one label and value per line.
 
 **Search** (`/`): live full-text search over the newest 200 matches, in user messages and agent
 replies only (not tool calls, their outputs, reasoning or injected context). Matches are grouped by
 session: the most recently active session first, and inside a session the newest match first. A
 group header shows the title, the agents, the folder, the number of matches and the last
 activity; a match shows the prompt number, the time, who wrote it (You, Claude,
-Codex, `▸ tool`) and the snippet with the match highlighted. `enter` continues the match's session (asking which agent when it is in both; `esc` returns to the search), `tab` opens its detail at that prompt.
+Codex, `▸ tool`) and the snippet with the match highlighted. `enter` resumes the match's session. `tab` opens Detail at that prompt.
 
 **Detail**: Overview (agents, folder, status, last active, prompts, start, dialog size, tool I/O),
 Segments (agent, model, effort, prompts, started as a native session or a transfer from another
@@ -835,31 +700,7 @@ the session. On short terminals the conversation keeps the space.
 **Small screens.** The key line drops the least important keys first (`enter` and `q` always
 stay); `? Keys` sits at the top right on every width, so the key line does not repeat it. The top
 line drops words, then the inactive tabs. The session list drops Tokens, Turns and Agent before
-Folder and keeps the sorted column. This leaves room for the title and path. On a short screen
-the transfer progress drops blank lines, the setup and the note, then warnings, the title and
-finished steps, so the bar, the state and its keys stay in view.
-
-**Transfer dialog** (`t`): target agent, mode (`native` or `seeded`) and budget cap (`e`), using the
-target agent's remembered or default model and effort, and showing what the target gets: size,
-window and budget, the plan (§10.8) and the summary.
-
-**Transfer progress** (`enter` in the transfer dialog, or a catch-up from Continue). The handoff
-is prepared on a background thread with its own database connection while the TUI shows the
-steps: Index transcripts, Plan, Summary of #a–#b, Build handoff, each with its detail and time,
-plus warnings (e.g. a summary command that failed and the fallback that took over). A thick bar
-(full blocks on a dark track, its edge in eighths of a cell) carries the weighted progress: the
-summary is 80 % of it; while the model reads the dialog it creeps up to 15 % of that step, then
-follows the tokens written against ~1800; a command that does not stream follows the time. The
-bar never moves back. While it runs, a soft highlight crosses it every 3.2 s; it turns green when
-ready and yellow when stopped. Nothing is written into agent folders until the run is ready and
-`enter` opens the target (the native session file, or the seeded pages, are written then). Before
-writing, frag indexes the session again and writes only if it still exists, is not in the trash
-and holds the segments and prompts the run prepared; otherwise nothing is written and the run has
-to be repeated. `esc` during the run cancels it (also between transcripts while indexing) and
-kills a running summary command; a result that arrives after `esc` is dropped. `esc` afterwards
-goes back to the transfer dialog. Quitting the TUI mid-run stops the job as well. A job that ends
-without a result (a crash) shows as failed; its panic is reported in the dialog, not printed over
-the screen.
+Folder and keeps the sorted column. This leaves room for the title and path.
 
 **New session**: agent, folder (default: current dir; `~` expands), optional title (otherwise the
 first prompt or Claude's `ai-title`), using the agent's remembered or default model and effort.
@@ -898,9 +739,8 @@ returns to the list when the agent exits or is detached. Direct CLI launches inh
 frag                                   # TUI
 frag new [--agent claude|codex|agy] [--model M] [--effort E] [--cwd DIR] [--title T]
          [--workspace WS] [--share rw|ro|private] [--print P]
-frag resume <session> [--agent A] [--model M] [--effort E] [--mode native|seeded]
-            [--budget TOKENS] [--dry-run] [--print P]
-                                       # --print: non-interactive run (claude -p / codex exec)
+frag resume <session> [--model M] [--effort E] [--print P]
+                                       # --print: non-interactive run in the last segment's agent
 frag ls [--agent A] [--cwd DIR] [--workspace WS|all] [--all] [--json]
                                        # --all: also archived and hidden sessions
 frag search <query> [--session S] [--all] [--json] # dialog only; --all: also hidden sessions
@@ -1044,8 +884,12 @@ agent hooks (N1):
   `memory.llm_extract = "auto"` (configurable to `"manual"` or `"off"`) and a session reaches
   `min_llm_turns` (default 4), frag spawns a detached background `frag memory capture --session
   <id> --llm --quiet` worker guarded by a per-session `flock` and executed via hardened
-  `summary::run_prompt`. `frag memory consolidate` deduplicates or LLM-promotes active episodes
-  into curated notes, and `frag memory sweep` evaluates decay/expiry in dry-run mode by default
+  `llm::run_prompt`. Extraction and consolidation try `memory.llm_command` first and
+  `memory.llm_fallback_command` if it fails. An empty command is skipped. The runner uses
+  frag's agent homes, bounded output and a timeout. By default it runs Claude and Codex
+  without agent tools, user MCP servers or session persistence.
+  `frag memory consolidate` deduplicates or LLM-promotes active episodes into curated notes.
+  `frag memory sweep` evaluates decay/expiry in dry-run mode by default
   (`--apply` executes archiving and local episode deletion).
 
 ### 16.4 Team Workspaces (`frag-server` & `frag-privacy`)
@@ -1110,8 +954,7 @@ the non-invasive model:
 ## 17. Initial content (seed)
 
 Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `caveman*` and
-`english-output`), `~/.claude/` (`CLAUDE.md`, `agents/`, `skills/session-handoff`,
-`projects/*/memory`), `~/.codex/memories/`. The seed is a copy; sources stay untouched.
+`english-output`), `~/.claude/` (`CLAUDE.md`, `agents/`, `projects/*/memory`), `~/.codex/memories/`. The seed is a copy; sources stay untouched.
 
 - **`AGENTS.md`**: language (think in English; reply in Slovak without diacritics when the user
   writes Slovak; code, comments and commits in English; every agent, D3); response style
@@ -1127,16 +970,15 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 - **`memory/`**: `MEMORY.md` index; `desktop/`, `gaming/`, `home-server/`, `android/`, `cloud/`,
   `projects/{work,flea,streamer-launcher}/`, `tools/claude.md`, and `archive/codex/`
   (`raw_memories.md`, `rollout_summaries/`; never read automatically).
-- **`skills/`**: `english-output` (both agents), `caveman*` (Codex only). `session-handoff` is
-  dropped because frag replaces it.
+- **`skills/`**: `english-output` (both agents), `caveman*` (Codex only).
 - **`agents/claude/`**: `code-reviewer`, `log-triage`, `test-runner`.
 
 ## 18. Safety and privacy
 
 - `frag.db` holds full transcripts, secrets included: mode 0600, never in git, never sent anywhere.
-- The only network use is the agent CLIs themselves, the optional `transfer.summary_command`,
-  which sends the overflow dialog to the chosen model provider, and the optional
-  `[memory.embeddings]` client (loopback-only by default unless `allow_remote = true`).
+- Agent CLIs and configured workspaces can use the network. LLM memory capture and
+  consolidation send their prompts through the configured memory commands. The optional
+  `[memory.embeddings]` client defaults to loopback unless `allow_remote = true`.
 - `src/memory/privacy.rs` and `crates/frag-privacy` scrub/block secrets (API keys, auth headers,
   PEM keys, credentialed URLs, env secrets, high-entropy strings, and `[memory] redact_patterns` /
   workspace `extra_patterns`) before memory notes are indexed or uploaded to a remote workspace
@@ -1154,7 +996,7 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 - Restoring skips a file whose original path is taken (e.g. sync brought back an older copy):
   that file and its manifest entry stay in the trash, frag reports it, and the trash directory
   goes only once nothing is left in it.
-- Native transcripts written by a transfer are created with mode 0600. A native session id must
+- Native transcripts created when opening shared workspace history are created with mode 0600. A native session id must
   be a hyphenated UUID (as in the agents' file names): ingest skips other transcripts, and a
   launch refuses to pass anything else to `--resume` / `resume`, so a crafted file name cannot
   become a command-line option.
@@ -1163,8 +1005,7 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 - Codex native deletion leaves the thread's index row in `state_5.sqlite`, because frag never
   edits Codex databases. Codex then reports "no rollout found" for that thread (S8); the
   confirmation dialog says so.
-- Trash is purged after `trash.purge_after_days` (default 30), with the session's seeded transfer
-  pages (`transfers/<id>.pages.json`). **Purging is irreversible.**
+- Trash is purged after `trash.purge_after_days` (default 30). **Purging is irreversible.**
 - Every destructive TUI action requires an explicit confirmation.
 
 ## 19. Tech stack
@@ -1176,20 +1017,10 @@ first and a PKGBUILD later.
 
 ```toml
 # ~/.config/frag/config.toml
-[transfer]
-mode = "native"               # native | seeded
-budget_pct = 0.60
-max_tokens = 200000
-overhead_tokens = 30000
-recent_turns = 10
-summary_command = ["claude", "-p", "--model", "haiku"]
-fallback_summary_command = ["codex", "exec"]
-
 [agents.claude]
 default_model = "opus"
 default_effort = "high"
 chars_per_token = 2.3
-context_windows = { opus = 1000000, sonnet = 200000, haiku = 200000 }
 
 # Every agent: model and effort default to its most recently active segment (a pick in
 # frag or a native /model change). default_model / default_effort pin them instead.
@@ -1206,6 +1037,8 @@ purge_after_days = 30
 [memory]
 auto_capture = true
 llm_extract = "auto"          # auto | manual | off
+llm_command = ["claude", "-p", "--model", "haiku"]
+llm_fallback_command = ["codex", "exec", "--ephemeral", "--skip-git-repo-check"]
 min_turns = 2
 min_llm_turns = 4
 half_life_days = 45.0
@@ -1218,6 +1051,12 @@ hard_delete_after_days = 180
 # model = "bge-m3"
 ```
 
+On upgrade, `[transfer] summary_command` supplies `[memory] llm_command` when the new key is
+unset. Likewise, `[transfer] fallback_summary_command` supplies `[memory] llm_fallback_command`.
+Each explicit `[memory]` key takes precedence. Empty arrays disable the corresponding command
+in either table. Other legacy transfer settings are ignored. `frag doctor` names any old command
+keys present and where to move them before removing `[transfer]`.
+
 ## 20. Reference material to reuse
 
 - `~/opencode-work/session-import-pilot/bulk_import.py` (class `Converter`), `pilot.py`,
@@ -1227,15 +1066,14 @@ hard_delete_after_days = 180
 - Codex's own Claude import from 2026-09-13 (threads with source `vscode`), e.g.
   `~/.codex/sessions/2026/09/13/rollout-2026-09-13T12-48-20-01a09a61-ddfb-71f3-ac7c-3ce0afebe89b.jsonl`:
   a Codex-accepted rollout that carries foreign history as text (`[external_agent_tool_call: …]`).
-- `~/.claude/skills/session-handoff/SKILL.md`: checklist for the LLM summary prompt.
 - `~/.codex/herdr-agent-state.sh`: Codex hook payload fields (reference only; frag uses no hooks).
 
 ## 21. Spikes (before M1)
 
-- **S1** Claude native transfer: the minimal JSONL that `claude --resume` accepts, with the model
-  able to answer questions about the transferred content. Which fields are required?
-- **S2** Codex native transfer: does `codex resume <uuid>` open a rollout that has no
-  `state_5.sqlite` row? If not, Codex targets use `seeded`.
+- **S1** Claude native session creation: find the minimal JSONL that `claude --resume`
+  accepts when opening shared history.
+- **S2** Codex native session creation: verify that `codex resume <uuid>` opens a rollout
+  without a `state_5.sqlite` row.
 - **S3** Codex per-launch overrides: `-c developer_instructions`, `-c mcp_servers.frag.*` and
   `-c features.memories=false` work, and `config.toml` stays unchanged (checksum).
 - **S4** Claude per-launch flags: skills from `--plugin-dir` are visible; `--settings
@@ -1243,21 +1081,19 @@ hard_delete_after_days = 180
   `settings.json` stays unchanged.
 - **S5** Codex skills via the catalog: the agent reliably reads `SKILL.md` when a skill applies.
 - **S6** Token estimate calibration against usage logs (10 sessions per agent).
-- **S7** Seeded transfer: `history_transfer` pages are kept in the target transcript and survive
-  a resume; check per-tool-output truncation in both agents.
 - **S8** Codex native deletion: how Codex behaves when a thread's rollout file is gone (resume
   picker, `codex resume <uuid>`). Decides whether Codex native deletion is enabled.
 
-**Results (2026-11-27)**: S1, S2, S4, S5, S6, S8 passed as described in §8–§10 and §18. S3
+**Results (2026-11-27)**: S1, S2, S4, S5, S6, S8 passed as described in §8–§9 and §18. S3
 passed except that Codex does not pass env vars to MCP servers (fixed by the `--session` argument).
-S7 is pending until the MCP server exists (M3). Spike scripts: `~/Work/frag-spike/`.
+Spike scripts: `~/Work/frag-spike/`.
 
 ## 22. Milestones
 
-- **M0** Spikes S1–S8.
+- **M0** Adapter and launch spikes.
 - **M1** Store, ingest, read-only adapters, initial backfill (`frag index`), `frag ls / search / show`.
 - **M2** TUI, launching new and resumed sessions, per-launch injection, shared-layer seed.
-- **M3** Transfer in both directions (automatic algorithm, preview, summaries) and the MCP server.
+- **M3** MCP server for session history.
 - **M4** `frag watch`, parallel sessions via herdr or tmux, further adapters.
 
 ## 23. Decisions

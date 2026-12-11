@@ -97,33 +97,10 @@ pub fn selected() -> Style {
 pub fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
-/// The highlight that crosses a running progress bar.
-pub fn sheen() -> Style {
-    fg(Color::Cyan)
-}
 /// The empty part of a progress bar.
 pub fn track() -> Style {
     fg(Color::DarkGray)
 }
-/// The track behind the partly filled cell at the edge of a progress bar.
-pub fn track_bg() -> Style {
-    if colored() { Style::new().bg(Color::DarkGray) } else { Style::new() }
-}
-/// Without colors the track needs a glyph of its own.
-pub fn track_glyph() -> &'static str {
-    if colored() { "█" } else { "░" }
-}
-
-/// A context window: `475k`, `1M`.
-pub fn window(n: u64) -> String {
-    if n >= 1_000_000 && n.is_multiple_of(100_000) {
-        let m = n as f64 / 1e6;
-        if m.fract() == 0.0 { format!("{m:.0}M") } else { format!("{m:.1}M") }
-    } else {
-        format!("{}k", (n + 500) / 1000)
-    }
-}
-
 /// The agents a session lives in, each once, in chain order: `Claude, Codex`.
 pub fn agents(chain: &[AgentKind]) -> Vec<Span<'static>> {
     agent_labels(chain, ", ", AgentKind::name)
@@ -247,9 +224,6 @@ mod tests {
     fn sizes_and_labels() {
         assert_eq!(tokens(400), "<1k tok");
         assert_eq!(tokens(21_600), "22k tok");
-        assert_eq!(window(475_000), "475k");
-        assert_eq!(window(1_000_000), "1M");
-        assert_eq!(window(1_500_000), "1.5M");
         assert_eq!(hidden_label("one-shot"), "one-shot run");
         assert_eq!(hidden_label("subagent"), "subagent");
         let names: Vec<String> = agents(&[AgentKind::Claude, AgentKind::Codex, AgentKind::Claude]).iter().map(|s| s.content.to_string()).collect();

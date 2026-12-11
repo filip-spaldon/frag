@@ -4,7 +4,7 @@
 use crate::adapters;
 use crate::config::{self, AccessRole, AutoPublishMode, Config, Paths, RemoteWorkspaceCfg};
 use crate::memory::{frontmatter, slugify};
-use crate::model::{AgentKind, ItemKind, ParsedItem, Role, SegmentMeta, TransferDoc, now_ms};
+use crate::model::{AgentKind, ItemKind, ParsedItem, Role, SegmentMeta, NativeDoc, now_ms};
 use crate::store::{IngestState, SharedSessionCacheRow, Store};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -2364,7 +2364,7 @@ fn pull_session_from_record(
         messages.push((role, text));
     }
 
-    let doc = TransferDoc {
+    let doc = NativeDoc {
         title: rec.title.clone(),
         cwd: cwd.clone(),
         messages,
@@ -2398,7 +2398,7 @@ fn pull_session_from_record(
         cwd: &cwd,
         meta: &seg_meta,
     })?;
-    store.mark_transferred(&seg_id, None, native_write.import_offset as i64)?;
+    store.mark_imported_prefix(&seg_id, native_write.import_offset as i64)?;
     store.attach_segment(&seg_id, &sid)?;
 
     let parsed_items: Vec<ParsedItem> = rec
@@ -5508,6 +5508,10 @@ mod tests {
             PullOrResumeOutcome::Ready { session_id, remote_version: 1, acquired_lock: true, fast_forwarded: false, .. } => session_id,
             other => panic!("unexpected r1: {other:?}"),
         };
+        let segments = store.session_segments(&sid1).unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].origin, "native");
+        assert!(segments[0].import_bytes > 0);
 
         // 2. Re-open at same version -> reuses sid1 without fast-forward.
         let r2 = pull_or_fast_forward_session(

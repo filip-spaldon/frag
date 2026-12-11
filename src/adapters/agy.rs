@@ -1,12 +1,12 @@
 //! Antigravity CLI 1.5 conversation databases. Read completed chat steps from SQLite.
-//! Frag creates a separate native database for each transfer.
+//! Frag creates a separate native database when opening shared workspace history.
 
 pub(crate) mod catalog;
 mod native;
 
-use super::{Adapter, LaunchRequest, ModelInfo, NativeWrite, valid_native_id};
+use super::{Adapter, LaunchRequest, NativeWrite, valid_native_id};
 use crate::config::AgentCfg;
-use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, TransferDoc};
+use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, NativeDoc};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
@@ -27,7 +27,6 @@ pub fn conversations(root: &Path) -> PathBuf {
 pub fn command(binary: &str, home: &Path) -> Command {
     let mut cmd = Command::new(binary);
     cmd.env("HOME", home)
-        .env_remove("FRAG_AGY_SEED")
         .env_remove("ANTIGRAVITY_GEMINI_DIR")
         .env_remove("ANTIGRAVITY_APP_DATA_DIR")
         .env_remove("ANTIGRAVITY_EXECUTABLE_DATA_DIR");
@@ -322,14 +321,12 @@ impl Adapter for AgyAdapter {
              WHERE status = 3 AND step_format = 0 AND step_type IN (14, 15) ORDER BY idx",
         )?;
         let mut rows = query.query([])?;
-        let mut imported_count = 0;
         while let Some(row) = rows.next()? {
             let idx: i64 = row.get(0)?;
             let step_type: i64 = row.get(1)?;
             let metadata = row.get_ref(2)?.as_blob_or_null()?.unwrap_or_default();
             let payload = row.get_ref(3)?.as_blob_or_null()?.unwrap_or_default();
             if from > 0 && native::is_imported(metadata, &id, idx) {
-                imported_count += 1;
                 continue;
             }
             let ts = timestamp(metadata);
@@ -372,7 +369,6 @@ impl Adapter for AgyAdapter {
                 starts_turn: kind == ItemKind::User,
             });
         }
-        out.lost_imported_history = imported_count < from;
         if let Some(side) = side {
             // Its questions belong to the parent conversation; the copied parent steps do not.
             let items = std::mem::take(&mut out.items);
@@ -401,14 +397,6 @@ impl Adapter for AgyAdapter {
                 .map(|line| line.trim().chars().take(100).collect());
         }
         Ok(out)
-    }
-
-    fn context_window(&self, model: &str, cfg: &AgentCfg) -> u64 {
-        cfg.context_windows.get(model).copied().unwrap_or(200_000)
-    }
-
-    fn models(&self, cfg: &AgentCfg) -> Vec<ModelInfo> {
-        catalog::models(&self.root, cfg)
     }
 
     fn launch_command(&self, req: &LaunchRequest, cfg: &AgentCfg) -> Result<Command> {
@@ -450,13 +438,8 @@ impl Adapter for AgyAdapter {
         if !effort.is_empty() && !uses_variant {
             cmd.arg(format!("--effort={effort}"));
         }
-        if let Some(prompt) = &req.initial_prompt {
-            let flag = if req.print {
-                "--print"
-            } else {
-                "--prompt-interactive"
-            };
-            cmd.arg(format!("{flag}={prompt}"));
+        if req.print && let Some(prompt) = &req.initial_prompt {
+            cmd.arg(format!("--print={prompt}"));
         }
         Ok(cmd)
     }
@@ -471,7 +454,7 @@ impl Adapter for AgyAdapter {
         Ok(None)
     }
 
-    fn write_native(&self, doc: &TransferDoc) -> Result<NativeWrite> {
+    fn write_native(&self, doc: &NativeDoc) -> Result<NativeWrite> {
         native::write(&self.root, doc)
     }
 }
@@ -813,7 +796,7 @@ mod tests {
             frag_session: "session".into(),
             injection: Injection::default(),
             initial_prompt: Some("Continue".into()),
-            print: false,
+            print: true,
             workspace: None,
             home_override: None,
         };
@@ -839,7 +822,7 @@ mod tests {
                 "--conversation=52a7aa6e-91a6-42db-af44-693bee7a3094",
                 "--model=example",
                 "--effort=max",
-                "--prompt-interactive=Continue",
+                "--print=Continue",
             ]
         );
     }

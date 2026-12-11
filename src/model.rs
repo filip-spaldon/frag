@@ -1,4 +1,4 @@
-//! Core types shared by adapters, the store, the transfer engine and the UI.
+//! Core types shared by adapters, the store and the UI.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -71,9 +71,9 @@ pub enum ItemKind {
     /// A plain-text compaction summary written by the agent (Claude `isCompactSummary`).
     CompactSummary,
     /// Context injected by the harness: system reminders, hook output, skill bodies,
-    /// environment context. Stored, never transferred.
+    /// environment context, kept outside the main dialog.
     Injected,
-    /// Plain reasoning text (when available). Stored, never transferred.
+    /// Plain reasoning text when available.
     Reasoning,
 }
 
@@ -99,12 +99,6 @@ impl ItemKind {
             "reasoning" => ItemKind::Reasoning,
             _ => return None,
         })
-    }
-
-    /// Kinds that belong to the dialog (what a transfer carries verbatim).
-    #[allow(dead_code)]
-    pub fn is_dialog(self) -> bool {
-        matches!(self, ItemKind::User | ItemKind::Assistant)
     }
 }
 
@@ -171,7 +165,7 @@ pub struct SegmentMeta {
 }
 
 /// A side question asked inside a session (`/btw`, `/side`), outside its main dialog. The agent
-/// keeps it out of the conversation's context, so frag never transfers it.
+/// keeps it out of the conversation's context.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SideQa {
     /// Stable within the agent: `<side native id>#<n>` (Claude: `<session id>@<asked at>`).
@@ -220,8 +214,6 @@ pub struct ParseOutput {
     pub outputs: Vec<ToolOutput>,
     /// Byte offset just after the last complete line that was consumed.
     pub new_offset: u64,
-    /// A SQLite rewind removed one or more originally transferred chat steps.
-    pub lost_imported_history: bool,
     /// Number of ignored records with an unknown type (reported by `frag doctor`).
     pub unknown_records: u64,
     /// Side questions of a side thread (`meta.side_of`), in the order they were asked.
@@ -234,10 +226,9 @@ pub enum Role {
     Assistant,
 }
 
-/// A rendered transfer: alternating user/assistant text messages to write into a target agent.
+/// Text messages to write into a new native workspace session.
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)] // not every field is read yet
-pub struct TransferDoc {
+pub struct NativeDoc {
     pub title: String,
     pub cwd: String,
     pub messages: Vec<(Role, String)>,

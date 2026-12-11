@@ -5,7 +5,7 @@ pub mod claude;
 pub mod codex;
 
 use crate::config::{AgentCfg, Paths};
-use crate::model::{AgentKind, ParseOutput, TransferDoc};
+use crate::model::{AgentKind, ParseOutput, NativeDoc};
 use anyhow::{Context, Result, bail};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -44,7 +44,7 @@ pub struct LaunchRequest {
     /// frag session id (env `FRAG_SESSION_ID`, MCP `--session`).
     pub frag_session: String,
     pub injection: Injection,
-    /// Optional first prompt (used by seeded transfers).
+    /// Prompt for a non-interactive launch.
     pub initial_prompt: Option<String>,
     /// Non-interactive mode (`claude -p`, `codex exec`): stdout is captured by the caller.
     pub print: bool,
@@ -59,104 +59,11 @@ pub(crate) fn active_workspace(ws: Option<&str>) -> Option<&str> {
         .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("personal"))
 }
 
-/// A model offered in the TUI, with what the picker shows about it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ModelInfo {
-    /// What the agent's model flag gets.
-    pub id: String,
-    /// Display name, e.g. `GPT-6.2-Sol`, `Opus 5.5`.
-    pub label: String,
-    /// What the model is for, one line.
-    pub about: String,
-    /// Capability within the agent's lineup, 1 (light) to 5 (strongest); 0 when unknown.
-    pub strength: u8,
-    /// `(major, minor)`, to list the newest first; `(0, 0)` when unknown.
-    pub version: (u32, u32),
-    /// An older generation, shown dimmed.
-    pub legacy: bool,
-    /// Effective context window in tokens, when known.
-    pub window: Option<u64>,
-    /// Efforts the model supports, lightest first; empty means the configured list.
-    pub efforts: Vec<String>,
-    pub default_effort: Option<String>,
-}
-
-impl ModelInfo {
-    /// A model known by name only.
-    pub fn named(id: &str) -> Self {
-        ModelInfo {
-            id: id.to_string(),
-            label: id.to_string(),
-            about: String::new(),
-            strength: 0,
-            version: version_of(id),
-            legacy: false,
-            window: None,
-            efforts: Vec::new(),
-            default_effort: None,
-        }
-    }
-}
-
-/// A model id without a Claude Code option suffix: `opus[1m]` is `opus`.
-pub fn base_id(id: &str) -> &str {
-    id.split('[').next().unwrap_or(id)
-}
-
-/// `(major, minor)` of the first number in a model id: `gpt-6.2-sol` (6, 2), `claude-opus-5-5`
-/// (5, 5), `gpt-6-astra` (6, 0); `(0, 0)` without a number. A `[1m]` suffix is no version.
-pub fn version_of(id: &str) -> (u32, u32) {
-    let id = base_id(id);
-    let b = id.as_bytes();
-    let Some(start) = b.iter().position(u8::is_ascii_digit) else { return (0, 0) };
-    let num = |from: usize| -> (u32, usize) {
-        let end = b[from..].iter().position(|c| !c.is_ascii_digit()).map_or(b.len(), |e| from + e);
-        (id[from..end].parse().unwrap_or(0), end)
-    };
-    let (major, end) = num(start);
-    // A minor version is short: `-5-5` is 5.5, but `-5-20250929` is a date.
-    let minor = match b.get(end) {
-        Some(b'.' | b'-') if b.get(end + 1).is_some_and(u8::is_ascii_digit) => {
-            let (m, e) = num(end + 1);
-            if e - end - 1 <= 2 { m } else { 0 }
-        }
-        _ => 0,
-    };
-    (major, minor)
-}
-
-#[cfg(test)]
-mod model_tests {
-    use super::*;
-
-    #[test]
-    fn versions_and_aliases() {
-        assert_eq!(version_of("gpt-6.2-sol"), (6, 2));
-        assert_eq!(version_of("gpt-6-astra"), (6, 0));
-        assert_eq!(version_of("claude-opus-5-5"), (5, 5));
-        assert_eq!(version_of("claude-sonnet-4-5-20250929"), (4, 5));
-        assert_eq!(version_of("claude-opus-5-20251101"), (5, 0));
-        assert_eq!(version_of("claude-fable-5-2[1m]"), (5, 2));
-        assert_eq!(version_of("opus[1m]"), (0, 0));
-        assert_eq!(version_of("opus"), (0, 0));
-    }
-}
-
-/// `5.5`, or `6` for a version without a minor number.
-pub fn version_text(v: (u32, u32)) -> String {
-    if v.1 == 0 { v.0.to_string() } else { format!("{}.{}", v.0, v.1) }
-}
-
-/// The newest first; within one version the strongest first. Stable otherwise.
-pub fn sort_newest(list: &mut [ModelInfo]) {
-    list.sort_by_key(|m| std::cmp::Reverse((m.version, m.strength)));
-}
-
+/// A new native transcript staged or published in a frag-owned agent home.
 #[derive(Debug)]
 pub struct NativeWrite {
     pub native_id: String,
     pub path: PathBuf,
-    pub bytes: u64,
     /// Imported bytes for JSONL, or imported step count for SQLite.
     pub import_offset: u64,
     /// A native SQLite file stays hidden from indexing until the segment is registered.
@@ -197,12 +104,6 @@ pub trait Adapter: Send + Sync {
     /// unconsumed and must ignore (and count) unknown record types.
     fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput>;
 
-    /// Effective context window in tokens for a model.
-    fn context_window(&self, model: &str, cfg: &AgentCfg) -> u64;
-
-    /// Models offered in the TUI, newest first.
-    fn models(&self, cfg: &AgentCfg) -> Vec<ModelInfo>;
-
     /// Builds the command for a new or resumed session (SPEC §8, §9).
     fn launch_command(&self, req: &LaunchRequest, cfg: &AgentCfg) -> Result<Command>;
 
@@ -215,8 +116,8 @@ pub trait Adapter: Send + Sync {
         None
     }
 
-    /// Writes a transfer as a new native session (native transfer mode, SPEC §10.6).
-    fn write_native(&self, doc: &TransferDoc) -> Result<NativeWrite>;
+    /// Writes a new native session when opening shared workspace history.
+    fn write_native(&self, doc: &NativeDoc) -> Result<NativeWrite>;
 }
 
 /// TOML basic string (with quotes), escaped.
@@ -385,7 +286,7 @@ mod tests {
             home_override: Some("/tmp/ws-override".into()),
         };
 
-        // Claude: canonical CLAUDE_CONFIG_DIR preserved, FRAG_WORKSPACE set, --workspace in MCP args, all 12 tools allowed.
+        // Claude: canonical CLAUDE_CONFIG_DIR preserved, FRAG_WORKSPACE set, --workspace in MCP args, all remaining tools allowed.
         let cl = claude::ClaudeAdapter::new("/canonical/claude".into());
         let cl_cmd = cl.launch_command(&req, &cfg.agents.claude).unwrap();
         assert!(cl_cmd.get_envs().any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v == Some(std::ffi::OsStr::new("/canonical/claude"))));
@@ -398,12 +299,11 @@ mod tests {
             serde_json::json!(["mcp", "--session", "FS-WS", "--workspace", "frag-team"])
         );
         let allowed = &cl_args[cl_args.iter().position(|x| x == "--allowedTools").unwrap() + 1];
-        let all_12 = [
+        let tools = [
             "history_sessions",
             "history_search",
             "history_show",
             "history_tool_output",
-            "history_transfer",
             "memory_query",
             "memory_read",
             "memory_write",
@@ -412,7 +312,7 @@ mod tests {
             "workspace_sessions",
             "workspace_session_read",
         ];
-        for tool in all_12 {
+        for tool in tools {
             assert!(allowed.contains(&format!("mcp__frag__{tool}")), "missing {tool} in {allowed}");
         }
 

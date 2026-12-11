@@ -136,6 +136,23 @@ fn version(bin: &str) -> String {
     }
 }
 
+fn obsolete_transfer_warning(paths: &Paths) -> Option<String> {
+    let text = fs::read_to_string(paths.config_dir.join("config.toml")).ok()?;
+    let table = toml::from_str::<toml::Table>(&text).ok()?;
+    let transfer = table.get("transfer")?;
+    let moves: Vec<_> = crate::config::LEGACY_MEMORY_COMMAND_KEYS.into_iter()
+        .filter(|&(old, _)| transfer.get(old).is_some())
+        .map(|(old, new)| format!("[transfer] {old} to [memory] {new}"))
+        .collect();
+    if moves.is_empty() {
+        return Some("[transfer] in config.toml is obsolete and can be removed".into());
+    }
+    Some(format!(
+        "[transfer] in config.toml is obsolete. Move {} (including empty arrays) where the [memory] key is unset, then remove [transfer].",
+        moves.join(", ")
+    ))
+}
+
 pub fn run(protected_only: bool) -> Result<()> {
     let ctx = Ctx::open()?;
     if protected_only {
@@ -207,6 +224,10 @@ pub fn run(protected_only: bool) -> Result<()> {
         println!("  {rel}: {}", if ok { "ok" } else { "MISSING" });
     }
 
+    if let Some(warning) = obsolete_transfer_warning(&ctx.paths) {
+        println!("  warning: {warning}");
+    }
+
     println!("memory:");
     if let Err(e) = crate::memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg) {
         println!("  sync warning: {e:#}");
@@ -238,6 +259,27 @@ pub fn run(protected_only: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obsolete_transfer_config_loads_and_warns() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let file = paths.config_dir.join("config.toml");
+        fs::write(&file, "[memory]\nmin_turns = 5\n").unwrap();
+        assert_eq!(obsolete_transfer_warning(&paths), None);
+
+        fs::write(&file, "[transfer]\nmode = 42\n[keys]\ntransfer = \"n\"\n").unwrap();
+        let cfg = crate::config::Config::load(&paths).unwrap();
+        assert_eq!(cfg.memory.llm_command, ["claude", "-p", "--model", "haiku"]);
+        assert_eq!(obsolete_transfer_warning(&paths).as_deref(), Some("[transfer] in config.toml is obsolete and can be removed"));
+
+        fs::write(&file, "[transfer]\nsummary_command = []\nfallback_summary_command = []\n").unwrap();
+        let warning = obsolete_transfer_warning(&paths).unwrap();
+        assert!(warning.contains("[transfer] summary_command to [memory] llm_command"), "{warning}");
+        assert!(warning.contains("[transfer] fallback_summary_command to [memory] llm_fallback_command"), "{warning}");
+        assert!(warning.contains("including empty arrays"), "{warning}");
+    }
 
     #[test]
     fn snapshot_detects_changes() {

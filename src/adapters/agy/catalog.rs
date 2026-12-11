@@ -1,7 +1,6 @@
 //! Models come from the signed-in profile's `agy models` command, which lists ID and label.
 
 use super::command;
-use crate::adapters::ModelInfo;
 use crate::config::AgentCfg;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
@@ -102,96 +101,6 @@ fn split_variant(id: &str) -> Option<(&str, &str)> {
     EFFORTS.contains(&effort).then_some((base, effort))
 }
 
-fn family_label(label: &str) -> &str {
-    label
-        .rsplit_once(" (")
-        .filter(|(_, suffix)| {
-            suffix
-                .strip_suffix(')')
-                .is_some_and(|e| EFFORTS.contains(&e.to_ascii_lowercase().as_str()))
-        })
-        .map_or(label, |(base, _)| base)
-}
-
-fn describe(id: &str, label: &str, cfg: &AgentCfg) -> ModelInfo {
-    let (about, strength) = match id {
-        "gemini-4-neon" => ("Frontier reasoning", 5),
-        "gemini-4-carbon" => ("Complex planning and coding", 5),
-        "gemini-4-hydrogen" => ("Everyday coding", 3),
-        "gemini-pro-orchestrator" | "gemini-pro-orchestrator-neon" => {
-            ("Separate planner and executor", 5)
-        }
-        _ => ("", 0),
-    };
-    ModelInfo {
-        label: label.into(),
-        about: about.into(),
-        strength,
-        window: cfg.context_windows.get(id).copied(),
-        ..ModelInfo::named(id)
-    }
-}
-
-pub(super) fn models(root: &Path, cfg: &AgentCfg) -> Vec<ModelInfo> {
-    let catalog = read(root);
-    let mut families = BTreeMap::new();
-    for (id, label) in &catalog {
-        let (family, effort) = split_variant(id).unwrap_or((id, ""));
-        let info = families
-            .entry(family)
-            .or_insert_with(|| describe(family, family_label(label), cfg));
-        if !effort.is_empty() {
-            info.efforts.push(effort.to_string());
-        }
-    }
-    for (family, info) in &mut families {
-        info.efforts
-            .sort_by_key(|e| EFFORTS.iter().position(|v| v == e));
-        let default = if catalog.contains_key(*family) {
-            info.efforts.insert(0, String::new());
-            info.efforts.first()
-        } else {
-            info.efforts
-                .iter()
-                .find(|e| e.as_str() == "medium")
-                .or_else(|| info.efforts.first())
-        };
-        info.default_effort = default.cloned();
-    }
-    let default_efforts = if families.len() == 1 {
-        let mut efforts = families.values().next().unwrap().efforts.clone();
-        if efforts.first().is_none_or(|e| !e.is_empty()) {
-            efforts.insert(0, String::new());
-        }
-        efforts
-    } else {
-        vec![String::new()]
-    };
-    if !cfg.models.is_empty() {
-        families.retain(|id, _| cfg.models.iter().any(|wanted| wanted == id));
-        for id in &cfg.models {
-            families.entry(id).or_insert_with(|| {
-                let mut info =
-                    describe(id, catalog.get(id).map_or(id.as_str(), String::as_str), cfg);
-                if let Some((_, effort)) = split_variant(id) {
-                    info.efforts.push(effort.into());
-                    info.default_effort = Some(effort.into());
-                }
-                info
-            });
-        }
-    }
-    let mut list = vec![ModelInfo {
-        label: "Agy default".into(),
-        efforts: default_efforts,
-        about: "Use the model selected in Antigravity".into(),
-        ..ModelInfo::named("")
-    }];
-    list.extend(families.into_values());
-    list
-}
-
-/// Translate an effort slider selection to the exact model ID the local CLI reported.
 pub(super) fn selection(root: &Path, model: &str, effort: &str) -> (String, bool) {
     if split_variant(model).is_some_and(|(_, rate)| rate == effort)
         || model.starts_with("gemini-pro-orchestrator")
@@ -220,17 +129,11 @@ pub(super) fn selection(root: &Path, model: &str, effort: &str) -> (String, bool
 mod tests {
     use super::*;
     #[test]
-    fn groups_catalog_efforts_and_passes_the_exact_model() {
+    fn launches_the_exact_model_variant() {
         let dir = tempfile::tempdir().unwrap();
         save(dir.path(), "other output\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n").unwrap();
-        let all = models(dir.path(), &crate::config::AgentsCfg::default().agy);
-        assert_eq!(all.len(), 2);
-        let family = &all[1];
-        assert_eq!(family.label, "Gemini 4 Hydrogen");
-        assert_eq!(family.efforts, ["medium", "high"]);
-        assert_eq!(family.default_effort.as_deref(), Some("medium"));
         assert_eq!(
-            selection(dir.path(), &family.id, "high"),
+            selection(dir.path(), "gemini-4-hydrogen", "high"),
             ("gemini-4-hydrogen-high".into(), true)
         );
     }

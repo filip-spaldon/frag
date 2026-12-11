@@ -12,9 +12,8 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Cell, Clear, Padding, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, BorderType, Cell, Clear, Padding, Paragraph, Row, Table};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
 /// Below this height the screen drops its spacing: no gap under the tabs, panes without a
 /// bottom border, no rule under column names, so a terminal docked as a strip still lists rows.
@@ -324,7 +323,6 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                     ("PgUp PgDn", "Page", 3),
                     ("g G", "Start/End", 4),
                     ("o", "Tool outputs", 2),
-                    ("t", "Transfer", 2),
                     ("e", "Rename", 3),
                     ("esc", "Back", 0),
                 ],
@@ -338,7 +336,6 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                     ("g G", "Start/End", 4),
                     ("o", "Tool outputs", 2),
                     ("enter", "Continue", 0),
-                    ("t", "Transfer", 2),
                     ("e", "Rename", 3),
                     ("esc", "Back", 0),
                 ],
@@ -355,7 +352,6 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         };
         let mut items = vec![
             ("enter", "Continue", 0u8),
-            (k.get(KeyAction::Transfer), "Transfer", 2),
             (k.get(KeyAction::New), "New", 1),
         ];
         if !app.ctx.cfg.workspaces.remote.is_empty() {
@@ -1079,6 +1075,7 @@ fn draw_segments(f: &mut Frame, area: Rect, segs: &[SegmentRow]) {
             let started = match (g.origin.as_str(), g.transferred_from.as_ref().and_then(|f| segs.iter().position(|s| &s.id == f))) {
                 ("transferred", Some(p)) => format!("transfer from #{}", p + 1),
                 ("transferred", None) => "transfer".into(),
+                ("native", _) if g.import_bytes > 0 => "workspace import".into(),
                 _ => "native session".into(),
             };
             Row::new(vec![
@@ -1197,8 +1194,6 @@ fn hint_line(pairs: &[(&str, &str)]) -> Line<'static> {
 fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
     let area = f.area();
     let (title, danger, lines, w, h): (&str, bool, Vec<Line>, u16, u16) = match d {
-        Dialog::Transfer(t) => return draw_transfer(f, t, area),
-        Dialog::Progress(p) => return draw_progress(f, p, area),
         Dialog::Settings(st) => return draw_settings(f, st, app, area),
         Dialog::Publish(p) => return draw_publish(f, p, area),
         Dialog::Usage(u) => return draw_usage(f, u, app, area),
@@ -1211,11 +1206,10 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             let keys: Vec<(String, &'static str)> = vec![
                 ("↑↓  j k".into(), "Move"),
                 ("g  G".into(), "Top / bottom"),
-                ("enter".into(), "Continue (asks which agent when it is in both)"),
+                ("enter".into(), "Continue in last segment's agent or reattach to its bg agent"),
                 (k.detach_key().label(), "In an agent: send it to bg ([bg]; enter returns)"),
                 (String::new(), "change it in Settings → Keys"),
                 (k.get(KeyAction::Stop).into(), "On a [bg] session: stop its agent"),
-                (k.get(KeyAction::Transfer).into(), "Continue in another agent"),
                 (k.get(KeyAction::New).into(), "New session"),
                 (k.get(KeyAction::Rename).into(), "Rename session"),
                 (k.get(KeyAction::Search).into(), "Search, live: enter continues, tab shows details"),
@@ -1431,40 +1425,6 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             }
             let h = v.len() as u16 + 3;
             ("Rename session", false, v, 76, h)
-        }
-        Dialog::Continue(c) => {
-            let w = (92u16.min(area.width) as usize).saturating_sub(6);
-            let mut v = vec![Line::styled(format!("Continue “{}” in:", c.title), bold()), Line::raw("")];
-            for (i, o) in c.opts.iter().enumerate() {
-                let state = if !o.behind() {
-                    "up to date · resumes its session".to_string()
-                } else {
-                    let missed = if o.prompts > 0 {
-                        plural(o.prompts as usize, "prompt", "prompts")
-                    } else {
-                        plural(o.replies as usize, "reply", "replies")
-                    };
-                    format!("{missed} behind · catches up in a new {} session", o.agent.name())
-                };
-                let mut spans = vec![Span::styled(format!("{:<8}", o.agent.name()), theme::agent(o.agent).add_modifier(Modifier::BOLD))];
-                // Narrow: no model column, the state follows the agent.
-                if w >= 60 {
-                    spans.push(Span::raw(format!("{:<18}", truncate(o.model.as_deref().unwrap_or("–"), 17))));
-                }
-                spans.push(Span::raw(state));
-                v.push(row_line(spans, i == c.sel, w));
-                // Narrow: the details start under the agent instead of under the state.
-                let ind = if w >= 60 { 28 } else { 4 };
-                match &o.plan {
-                    Some(Ok(p)) => v.push(Line::from(vec![Span::raw(" ".repeat(ind)), Span::raw(format!("gets {p}"))])),
-                    Some(Err(e)) => v.push(Line::from(vec![Span::raw(" ".repeat(ind)), Span::styled(format!("cannot catch up: {e}"), theme::err())])),
-                    None => {}
-                }
-            }
-            v.push(Line::raw(""));
-            v.push(hint_line(&[("↑↓", "Choose"), ("enter", "Continue"), ("esc", "Cancel")]));
-            let h = v.len() as u16 + 3;
-            ("Continue in", false, v, 92, h)
         }
         Dialog::QuitRunning => {
             let n = app.bg.len();
@@ -2247,230 +2207,3 @@ fn short_window_label(label: &str) -> &str {
 }
 
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const EIGHTHS: [&str; 7] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉"];
-
-fn secs(d: Duration) -> String {
-    format!("{:.1} s", d.as_secs_f64())
-}
-
-/// A transfer being prepared: the steps, a thick bar, then Ready and the keys.
-fn draw_progress(f: &mut Frame, p: &ProgressForm, area: Rect) {
-    let w = 92u16.min(area.width);
-    let iw = (w as usize).saturating_sub(6);
-    let now = Instant::now();
-    let spin = SPIN[(now.duration_since(p.t0).as_millis() / 83) as usize % SPIN.len()];
-    // Each line with its rank: on a short screen the lowest ranks go first (blank lines, the
-    // setup and the note, then warnings, the title and finished steps), so the bar, the state
-    // and its keys stay in view.
-    let mut v: Vec<(u8, Line)> = Vec::new();
-    let agents = vec![
-        Span::styled(p.from.name(), theme::agent(p.from).add_modifier(Modifier::BOLD)),
-        Span::raw(" → "),
-        Span::styled(p.target.name(), theme::agent(p.target).add_modifier(Modifier::BOLD)),
-    ];
-    v.push((3, spread(vec![Span::styled(truncate(&p.title, iw.saturating_sub(20)), bold())], agents, iw)));
-    v.push((1, Line::styled(p.setup.clone(), theme::dim())));
-    v.push((0, Line::raw("")));
-    let detail_w = iw.saturating_sub(3 + 22 + 8);
-    for s in &p.steps {
-        let (icon, icon_style) = match s.state {
-            StepState::Wait => ("○", theme::dim()),
-            StepState::Run => (spin, accent()),
-            StepState::Done => ("✓", theme::ok()),
-            StepState::Stopped => ("✗", theme::warn()),
-        };
-        let time = match (s.state, s.started, s.took) {
-            (StepState::Run, Some(t), _) => secs(now.duration_since(t)),
-            (StepState::Done | StepState::Stopped, _, Some(d)) => secs(d),
-            _ => String::new(),
-        };
-        let detail = if s.state == StepState::Stopped { "stopped".to_string() } else { s.detail.clone() };
-        v.push((if s.state == StepState::Run { 6 } else { 4 }, Line::from(vec![
-            Span::styled(format!("{icon:<3}"), icon_style),
-            Span::styled(format!("{:<22}", truncate(&s.label, 21)), match s.state {
-                StepState::Run => bold(),
-                StepState::Wait => theme::dim(),
-                _ => plain(),
-            }),
-            Span::raw(format!("{:<detail_w$}", truncate(&detail, detail_w))),
-            Span::styled(format!("{time:>8}"), theme::dim()),
-        ])));
-    }
-    for text in &p.warnings {
-        v.push((2, Line::from(vec![Span::raw("   "), Span::styled(format!("⚠ {}", truncate(text, iw.saturating_sub(5))), theme::warn())])));
-    }
-    v.push((0, Line::raw("")));
-    v.push((7, bar_line(p, iw, now)));
-    v.push((0, Line::raw("")));
-    let back = if p.has_back() { "Back to the transfer dialog" } else { "Back" };
-    let open = format!("Open in {}", p.target.name());
-    match &p.phase {
-        RunPhase::Running => v.push((9, hint_line(&[("esc", "Cancel")]))),
-        RunPhase::Stopping => v.push((8, Line::from(vec![Span::styled(format!("{spin} "), accent()), Span::raw("Stopping…")]))),
-        RunPhase::Ready(r) => {
-            let n = r.doc.messages.len();
-            let size = format!("   {n} {} · ≈ {} of {} tokens", if n == 1 { "message" } else { "messages" }, k(r.tokens), k(r.budget));
-            v.push((8, Line::from(vec![Span::styled("✓ Ready", theme::ok()), Span::raw(size)])));
-            let note = if r.mode == "seeded" {
-                format!("Nothing goes into {}'s folders: it starts empty and reads the conversation through frag.", p.target.name())
-            } else {
-                format!("Nothing is written yet: the {} session file is created when you open it.", p.target.name())
-            };
-            v.push((1, Line::styled(note, theme::dim())));
-            v.push((0, Line::raw("")));
-            v.push((9, hint_line(&[("enter", &open), ("esc", back)])));
-        }
-        RunPhase::Cancelled => {
-            v.push((8, Line::styled("Cancelled. Nothing was written; a running summary was stopped.", theme::warn())));
-            v.push((0, Line::raw("")));
-            v.push((9, hint_line(&[("esc", back)])));
-        }
-        RunPhase::Failed(e) => {
-            v.push((8, Line::styled(format!("✗ {}", truncate(e, iw.saturating_sub(2))), theme::err())));
-            v.push((0, Line::raw("")));
-            v.push((9, hint_line(&[("esc", back)])));
-        }
-    }
-    let avail = (area.height as usize).saturating_sub(3).max(1);
-    while v.len() > avail {
-        let low = v.iter().map(|(r, _)| *r).min().unwrap_or(0);
-        if let Some(i) = v.iter().position(|(r, _)| *r == low) {
-            v.remove(i);
-        }
-    }
-    let v: Vec<Line> = v.into_iter().map(|(_, l)| l).collect();
-    let h = (v.len() as u16 + 3).min(area.height);
-    let r = centered(area, w, h);
-    f.render_widget(Clear, r);
-    f.render_widget(Paragraph::new(v).block(frame(&format!("Transfer to {}", p.target.name()), false)), r);
-}
-
-/// The thick progress bar: full blocks on a dark track, its edge in eighths of a cell. While the
-/// run goes on, a soft highlight crosses the filled part every 3.2 s; green when ready, yellow
-/// when stopped.
-fn bar_line(p: &ProgressForm, w: usize, now: Instant) -> Line<'static> {
-    let width = w.saturating_sub(7).max(10);
-    let ready = matches!(p.phase, RunPhase::Ready(_));
-    let stopped = matches!(p.phase, RunPhase::Cancelled | RunPhase::Failed(_));
-    let frac = if ready { 1.0 } else { p.progress().clamp(0.0, 1.0) };
-    let color = if ready { theme::ok() } else if stopped { theme::warn() } else { accent() };
-    let exact = frac * width as f64;
-    let full = (exact.floor() as usize).min(width);
-    let part = ((exact - full as f64) * 8.0) as usize;
-    let x = if p.running() {
-        let c = now.duration_since(p.t0).as_secs_f64() % 3.2;
-        if c < 2.0 { c / 2.0 * (full as f64 + 6.0) - 3.0 } else { -99.0 }
-    } else {
-        -99.0
-    };
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut add = |s: &str, st: Style| match spans.last_mut() {
-        Some(last) if last.style == st => last.content.to_mut().push_str(s),
-        _ => spans.push(Span::styled(s.to_string(), st)),
-    };
-    for i in 0..full {
-        add("█", if (i as f64 - x).abs() < 1.5 { theme::sheen() } else { color });
-    }
-    if full < width {
-        if part > 0 {
-            add(EIGHTHS[part - 1], color.patch(theme::track_bg()));
-        } else {
-            add(theme::track_glyph(), theme::track());
-        }
-        for _ in full + 1..width {
-            add(theme::track_glyph(), theme::track());
-        }
-    }
-    let pct = if ready { theme::ok() } else if stopped { theme::warn() } else { bold() };
-    spans.push(Span::raw("  "));
-    spans.push(Span::styled(format!("{:>3} %", (frac * 100.0).round() as i64), pct));
-    Line::from(spans)
-}
-
-fn draw_transfer(f: &mut Frame, t: &TransferForm, area: Rect) {
-    let w = (100u16.min(area.width) as usize).saturating_sub(6);
-    let enter = if t.resumes { "Resume" } else { "Transfer" };
-    let keys_lines = vec![Line::from(fit_hints(&[("tab", "Next field", 1), ("←→", "Change", 2), ("e", "Budget", 2), ("enter", enter, 0), ("esc", "Cancel", 0)], w))];
-    let kh = 1;
-    let roomy = area.height >= 16;
-    let (gap, pad) = (u16::from(roomy), u16::from(roomy));
-    // Frame, head, 3 fields (Agent, Mode, Budget), gaps, keys.
-    let fixed = 2 + pad + 1 + gap + 3 + gap + gap + kh;
-    let pv_room = if roomy { 6 } else { 0 };
-    let r = centered(area, 100, fixed + pv_room);
-    f.render_widget(Clear, r);
-    let block = frame("Continue in another agent", false).padding(Padding::new(2, 2, pad, 0));
-    let inner = block.inner(r);
-    f.render_widget(block, r);
-    // The fields and the keys come first; the preview gets what is left, and none below 3 lines.
-    let used = 1 + gap + 3 + gap + gap + kh;
-    let pv = match inner.height.saturating_sub(used).min(6) {
-        n if n < 3 => 0,
-        n => n,
-    };
-    let [head, _, fields, _, preview, _, keys] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(gap),
-        Constraint::Length(3),
-        Constraint::Length(gap),
-        Constraint::Length(pv),
-        Constraint::Length(gap),
-        Constraint::Length(kh),
-    ])
-    .areas(inner);
-    let narrow = w < 70;
-
-    let now_in = vec![Span::raw("now in "), Span::styled(t.last_agent.name(), theme::agent(t.last_agent).add_modifier(Modifier::BOLD))];
-    let title = vec![Span::styled(truncate(&t.title, w.saturating_sub(20)), bold())];
-    f.render_widget(Paragraph::new(spread(title, now_in, w)), head);
-
-    let target = t.target.name();
-    let note = match t.mode.cur() {
-        _ if t.resumes => format!("up to date · resumes its {target} session; mode and budget unused"),
-        "seeded" => format!("empty {target} session; the agent reads the conversation via frag"),
-        _ => format!("new {target} session with the conversation as its history"),
-    };
-    let mut mode = field("Mode", t.mode.cur().to_string(), t.field == 1, false);
-    if !narrow {
-        mode.spans.push(Span::raw(format!("   {note}")));
-    }
-    let (cap, mut tail) = match (t.editing.as_ref(), t.cap) {
-        (Some(b), _) => (Span::styled(format!(" {b}▏ "), theme::selected()), Vec::new()),
-        (None, Some(c)) => (Span::raw(format!(" {c} tokens ")), vec![Span::raw("override · ")]),
-        (None, None) => (Span::raw(format!(" {} tokens ", k(t.cap_default as i64))), vec![Span::raw("from config · ")]),
-    };
-    tail.extend(if t.editing.is_some() { hints(&[("enter", "Apply"), ("esc", "Cancel")]) } else { hints(&[("e", "change")]) });
-    let mut budget = vec![Span::raw(format!("  {:<10}", "Budget")), cap, Span::raw("  ")];
-    if !narrow || t.editing.is_some() {
-        budget.extend(tail);
-    }
-    let lines = vec![field("Agent", target.to_string(), t.field == 0, false), mode, Line::from(budget)];
-    f.render_widget(Paragraph::new(lines), fields);
-
-    if pv > 0 {
-        let block = pane(&format!("What {target} gets"), false);
-        let pi = block.inner(preview);
-        f.render_widget(block, preview);
-        let pair = |label: &str, value: String| Line::from(vec![Span::raw(format!("{label:<10}")), Span::styled(value, bold())]);
-        let lines = match &t.preview {
-            Ok(p) => vec![
-                pair(
-                    "Size",
-                    format!(
-                        "{} · dialog {} · tool markers {} · tool I/O {} tokens",
-                        plural(p.turns, "prompt", "prompts"),
-                        k(p.dialog_tokens),
-                        k(p.marker_tokens),
-                        k(p.io_tokens)
-                    ),
-                ),
-                pair("Window", format!("{} · budget {}", theme::window(p.window), k(p.budget))),
-                pair("Plan", p.plan.clone()),
-                pair("Summary", p.summary.clone()),
-            ],
-            Err(e) => vec![Line::styled(format!("preview failed: {}", truncate(e, w)), theme::err())],
-        };
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), pi);
-    }
-    f.render_widget(Paragraph::new(keys_lines), keys);
-}

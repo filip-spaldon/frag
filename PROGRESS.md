@@ -475,3 +475,15 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   - Open: Claude does not persist side answers. Agy capture needs the watcher or an index run
     before the overlay closes. TUI search (`/`) does not search side questions yet.
 - 2026-12-11 Release v0.8.0 (team workspaces with frag-server, background agents, agent side questions; Linux x86_64 + macOS arm64/x86_64 binaries).
+- 2026-12-11 Crew Phase 1: session transfer removed.
+  - Removed transfer planning, seeded delivery, preview and progress, CLI flags, the MCP tool
+    and transfer settings. Continue and `frag resume` open the last native segment.
+  - Old multi-agent history, Detail labels, workspace native writes and SQLite schema v8 remain.
+    New workspace imports use the native origin and the imported prefix. Detail labels them
+    “workspace import”. Help describes last-segment Continue and bg reattachment.
+  - Memory capture and consolidation share the prompt runner in `src/llm.rs`. If a command
+    is unset in `[memory]`, the corresponding legacy `[transfer]` command still applies,
+    including empty arrays. Doctor tells users where to move each old key.
+  - 338 frag tests pass, including command exhaustion and typed cancellation at the runner
+    boundary. Offline build and strict all-targets Clippy pass.
+  - Open: Crew implementation is a later phase.

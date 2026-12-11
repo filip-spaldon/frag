@@ -2,7 +2,7 @@
 
 frag is a Rust TUI/CLI session hub. It runs Claude Code, Codex and Google Antigravity (`agy`)
 in its own agent homes, gives them a shared layer (instructions, skills, subagents, memory, MCP,
-settings) and keeps one session history across agents, with transfers between them.
+settings) and keeps one session history across agents.
 
 ## Read first
 - `SPEC.md`: the design and the source of truth. Section 4 (non-invasive) and section 8
@@ -13,12 +13,11 @@ settings) and keeps one session history across agents, with transfers between th
 
 ## Layout
 - `src/adapters/{claude,codex,agy}.rs` (+ `agy/`): parsing native transcripts, launch arguments,
-  native transfer writes, model catalogs.
+  native session creation for shared workspaces.
 - `src/env.rs`, `src/render.rs`: frag's agent homes (`~/.local/share/frag/env/<agent>`) and what
   the shared layer puts in them.
 - `src/store.rs` (SQLite, migrations), `src/ingest.rs`, `src/curation.rs` (hidden sessions).
-- `src/transfer.rs` (selection algorithm), `src/transfer_run.rs` (prepare and launch),
-  `src/summary.rs` (LLM summary of older turns), `src/standing.rs` (who missed what).
+- `src/llm.rs` (prompt runner for LLM memory capture and consolidation).
 - `src/launch.rs`, `src/cli.rs`, `src/main.rs`, `src/setup.rs` (wizard, login, copies),
   `src/settings.rs` (Settings modal backend), `src/mcp.rs` (`frag mcp` history server),
   `src/doctor.rs`, `src/trash.rs`.
@@ -28,8 +27,8 @@ settings) and keeps one session history across agents, with transfers between th
 ## Hard rules
 - Never write to the user's own agent dirs: `~/.claude`, `~/.codex`, `~/.gemini`, `~/.agents`.
   frag only reads them (setup copies). `frag doctor` lists the protected paths.
-- A transfer writes one new native session file. Never modify an existing agent transcript or an
-  agent database (`state_5.sqlite`, Agy conversation DBs of the user).
+- frag never modifies an existing agent transcript or an agent database. It writes a new native
+  session file only when you open a shared workspace session.
 - Deleting native files needs interactive confirmation. No `--yes`, no MCP tool for it.
 - Live tests of real agents run in an isolated home: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
   `HOME` (Agy), or a temporary `XDG_DATA_HOME` / `XDG_CONFIG_HOME` for frag itself.
@@ -70,5 +69,5 @@ cargo install --offline --path .      # install after a finished change
 Touch every place that matches on `AgentKind`: `model.rs`, `adapters/mod.rs` + adapter,
 `config.rs` (paths, defaults), `env.rs` (home sync), `launch.rs`, `setup.rs` (copy, login),
 `settings.rs`, `mcp.rs`, `doctor.rs` (protected paths, report), `tui/app.rs` + `tui/ui.rs` +
-`tui/theme.rs`, and SPEC section 8. Verify parse, launch, resume, native and seeded transfer in
-both directions against the real CLI in an isolated home.
+`tui/theme.rs`, and SPEC section 8. Verify parsing, launch, resume and opening shared workspace
+history against the real CLI in an isolated home.

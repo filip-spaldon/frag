@@ -9,7 +9,7 @@ use crate::memory::{
 };
 use crate::model::{AgentKind, ItemKind, now_ms};
 use crate::store::{ItemRow, SegmentRow, SessionRow, Store};
-use crate::summary;
+use crate::llm;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{OptionalExtension, params};
@@ -365,7 +365,7 @@ pub fn capture_all_pending(
                     report.notes_superseded += sub.notes_superseded;
                     report.errors.extend(sub.errors);
                 }
-                Err(err) if err.is::<summary::Cancelled>() => break,
+                Err(err) if err.is::<llm::Cancelled>() => break,
                 Err(err) => {
                     report.errors.push(format!("{} (llm): {err:#}", cand.id));
                 }
@@ -509,8 +509,8 @@ pub fn extract_session_llm(
     let existing = load_existing_memory_catalog(store, &project, &session.workspace, EXISTING_CATALOG_LIMIT)?;
     let prompt = build_session_extract_prompt(&default_scope, &existing, &excerpt, &scrubber);
 
-    let llm_out = summary::run_prompt(paths, cfg, &prompt, cancel, &mut |_| {})?;
-    let candidates = parse_candidates(&llm_out.text)?;
+    let llm_out = llm::run_prompt(paths, cfg, &prompt, cancel, &mut |_| {})?;
+    let candidates = parse_candidates(&llm_out)?;
 
     let cwd_opt = (!session.cwd.trim().is_empty()).then(|| PathBuf::from(&session.cwd));
     apply_candidates(
@@ -557,7 +557,7 @@ pub(crate) fn record_llm_capture_watermark(
 }
 
 /// Consolidates active episodes for one project (or all projects).
-/// - `use_llm == true`: synthesizes recurring durable notes per project via `summary::run_prompt`
+/// - `use_llm == true`: synthesizes recurring durable notes per project via `llm::run_prompt`
 ///   and archives consolidated episodes (unless `dry_run`).
 /// - `use_llm == false`: deterministically deduplicates active episodes sharing `origin_session`,
 ///   content hash, or normalized body, archiving redundant copies (unless `dry_run`).
@@ -656,16 +656,16 @@ pub fn consolidate_project(
         let clipped = clip_head_tail(&combined, LLM_EXCERPT_MAX_CHARS);
         let prompt = build_consolidate_prompt(&default_scope, &existing, &clipped, &scrubber);
 
-        let llm_out = match summary::run_prompt(paths, cfg, &prompt, cancel, &mut |_| {}) {
+        let llm_out = match llm::run_prompt(paths, cfg, &prompt, cancel, &mut |_| {}) {
             Ok(out) => out,
-            Err(err) if err.is::<summary::Cancelled>() => return Err(err),
+            Err(err) if err.is::<llm::Cancelled>() => return Err(err),
             Err(err) => {
                 report.errors.push(format!("{proj_slug}: {err:#}"));
                 continue;
             }
         };
 
-        let candidates = match parse_candidates(&llm_out.text) {
+        let candidates = match parse_candidates(&llm_out) {
             Ok(c) => c,
             Err(err) => {
                 report.errors.push(format!("{proj_slug}: {err:#}"));
@@ -2477,12 +2477,12 @@ mod tests {
 ```"#,
             pinned.id, draft.id
         );
-        cfg.transfer.summary_command = vec![
+        cfg.memory.llm_command = vec![
             "sh".into(),
             "-c".into(),
             format!("cat >/dev/null; printf '%s\\n' '{}'", mock_json.replace('\'', "'\\''")),
         ];
-        cfg.transfer.fallback_summary_command.clear();
+        cfg.memory.llm_fallback_command.clear();
         let cancel = AtomicBool::new(false);
 
         // Dry run counts proposed notes without writing or mutating SQLite.
@@ -2549,7 +2549,7 @@ mod tests {
 
         // LLM consolidation writes durable curated note and archives consolidated episodes.
         let cons_json = r#"[{"action":"create","kind":"gotcha","scope":"project:frag","title":"Consolidated Gotcha","description":"Recurring lesson","tags":["sqlite"],"body":"Recurring SQLite gotcha from episodes."}]"#;
-        cfg.transfer.summary_command = vec![
+        cfg.memory.llm_command = vec![
             "sh".into(),
             "-c".into(),
             format!("cat >/dev/null; printf '%s\\n' '{}'", cons_json.replace('\'', "'\\''")),
@@ -2815,8 +2815,8 @@ mod tests {
         let sid = store.ensure_session_for_segment(&seg).unwrap();
 
         // Fail loudly if the LLM command is ever invoked while lock is held.
-        cfg.transfer.summary_command = vec!["false".into()];
-        cfg.transfer.fallback_summary_command.clear();
+        cfg.memory.llm_command = vec!["false".into()];
+        cfg.memory.llm_fallback_command.clear();
 
         let short_id = short_session_id(&sid);
         let held_lock = try_acquire_session_lock(&paths, &short_id)

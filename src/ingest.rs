@@ -135,10 +135,11 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     {
         parsed.meta.title = curation::title_source(&parsed.items).map(|t| noise::one_line(t, 80)).filter(|t| !t.is_empty());
     }
-    // A transfer already has the logical session's title. A title generated from
-    // its local chat must not replace it.
+    // Keep the logical session title when indexing an imported or legacy transferred segment.
     if !parsed.meta.custom_title
-        && seg.as_ref().is_some_and(|s| s.origin == "transferred" || s.transferred_from.is_some() || s.covers.is_some())
+        && seg.as_ref().is_some_and(|s| {
+            s.import_bytes > 0 || s.origin == "transferred" || s.transferred_from.is_some() || s.legacy_coverage
+        })
     {
         parsed.meta.title = None;
     }
@@ -160,11 +161,6 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     } else {
         store.insert_items(&seg_id, &parsed.items)?
     };
-    if agent == AgentKind::Agy && parsed.lost_imported_history
-        && seg.as_ref().is_some_and(|s| s.covers.as_ref().is_some_and(|c| !c.is_empty()))
-    {
-        store.set_covers(&seg_id, &Default::default())?;
-    }
     store.apply_outputs(&seg_id, &parsed.outputs)?;
     store.refresh_segment_stats(&seg_id)?;
     let session_id = store.ensure_session_for_segment(&seg_id)?;
@@ -496,7 +492,7 @@ mod tests {
         let got: Vec<(i64, &str, Option<&str>)> = rows.iter().map(|r| (r.turn, r.question.as_str(), r.answer.as_deref())).collect();
         assert_eq!(got, [(1, "what is 2+2? answer FOUR-SIDE", Some("FOUR-SIDE")), (2, "and the sky?", None)]);
         assert!(rows.iter().all(|r| r.agent == AgentKind::Codex && r.segment_id == segment_id(AgentKind::Codex, parent)));
-        // Side questions are not part of the dialog a transfer carries.
+        // Side questions stay separate from the main conversation.
         assert!(store.session_items(&sid, false).unwrap().iter().all(|i| !i.text.as_deref().unwrap_or("").contains("SIDE")));
 
         // The rows outlive the file.
@@ -610,8 +606,8 @@ mod tests {
             agent: AgentKind::Codex, native_id: &id, transcript_path: &g.to_string_lossy(), cwd: "/w", meta: &meta,
         }).unwrap();
         store.attach_segment(&target, &sid).unwrap();
-        // A seeded transfer is still a transfer before any pages have been read.
-        store.mark_seeded(&target, &sid).unwrap();
+        // Old seeded segments recorded the source even before receiving history.
+        store.conn.execute("UPDATE segments SET transferred_from=?2 WHERE id=?1", [&target, &source.id]).unwrap();
         let prompt = r#"{"type":"response_item","timestamp":"2026-11-27T10:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Follow-up after transfer"}]}}"#;
         std::fs::write(&g, format!("{prompt}\n")).unwrap();
         ingest_file(&store, &codex, &g).unwrap();

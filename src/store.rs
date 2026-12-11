@@ -20,17 +20,6 @@ const SYNC_ALL_TITLES: &str = "UPDATE sessions SET title = (SELECT g.title FROM 
      AND g.title IS NOT NULL AND trim(g.title) != ''
        AND g.title NOT LIKE 'This is a continuation of frag session%');";
 
-/// A prompt or reply, for deciding which segment holds what (`standing`).
-#[derive(Clone, Debug)]
-pub struct DialogMark {
-    pub segment_id: String,
-    pub ord: i64,
-    /// Segment-local turn.
-    pub turn: i64,
-    pub prompt: bool,
-    pub ts: Option<i64>,
-}
-
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
   id          TEXT PRIMARY KEY,
@@ -333,7 +322,7 @@ fn migrate_v2(conn: &Connection) -> Result<()> {
 /// segment it held). Transfers made before v3 recorded nothing; they are taken to have held what
 /// the other segments of their session wrote up to the transfer. Coming from v1 (`backfill`
 /// false), the items are gone until the next ingest rebuilds them: those transfers keep no record
-/// and `standing` applies the same rule when it needs it. The caller holds the transaction.
+/// of coverage. The caller holds the transaction.
 fn migrate_v3(conn: &Connection, backfill: bool) -> Result<()> {
     add_column(conn, "segments", "covers", "TEXT")?;
     if !backfill {
@@ -559,9 +548,8 @@ pub struct SegmentRow {
     pub io_chars: i64,
     pub items_count: i64,
     pub turns: i64,
-    /// What a frag transfer gave this segment: the last item (`ord`) it held of each other
-    /// segment. `None` for a segment its agent started, which knows only its own items.
-    pub covers: Option<HashMap<String, i64>>,
+    /// Legacy transfers with coverage metadata keep the logical session's title.
+    pub legacy_coverage: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -897,83 +885,11 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    // ---------- summaries ----------
-
-    /// Cached summary of older turns of the session. `key` fingerprints the dialog it summarizes
-    /// (stored in `upto_item`), so turns that later fall into that part never reuse it.
-    pub fn cached_summary(&self, session_id: &str, key: i64, method: &str) -> Result<Option<(String, Option<String>)>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT text, model FROM summaries WHERE session_id=?1 AND upto_item=?2 AND method=?3 ORDER BY id DESC LIMIT 1",
-                params![session_id, key, method],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
-    }
-
-    pub fn put_summary(&self, session_id: &str, key: i64, method: &str, model: Option<&str>, text: &str) -> Result<()> {
+    /// Marks a workspace import and the prefix ingest skips. Its origin stays native.
+    pub fn mark_imported_prefix(&self, segment_id: &str, import_bytes: i64) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO summaries (session_id, upto_item, method, model, text, chars, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![session_id, key, method, model, text, text.chars().count() as i64, now_ms()],
-        )?;
-        Ok(())
-    }
-
-    /// Records what a frag transfer gave a segment: the last item (`ord`) it held of each segment.
-    pub fn set_covers(&self, segment_id: &str, covers: &HashMap<String, i64>) -> Result<()> {
-        self.conn.execute("UPDATE segments SET covers=?2 WHERE id=?1", params![segment_id, serde_json::to_string(covers)?])?;
-        Ok(())
-    }
-
-    /// The last item (`ord`) of each segment of a session that has items.
-    pub fn segment_marks(&self, session_id: &str) -> Result<HashMap<String, i64>> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT g.id, MAX(i.ord) FROM segments g JOIN items i ON i.segment_id = g.id
-             WHERE g.session_id=?1 GROUP BY g.id",
-        )?;
-        let rows = st.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// When frag last launched each native session of a session: (agent, native id) -> ms.
-    pub fn last_launches(&self, session_id: &str) -> Result<HashMap<(String, String), i64>> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT agent, native_id, MAX(started_at) FROM launches WHERE session_id=?1 AND native_id IS NOT NULL GROUP BY agent, native_id",
-        )?;
-        let rows = st.query_map([session_id], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Prompts and replies of a session.
-    pub fn dialog_marks(&self, session_id: &str) -> Result<Vec<DialogMark>> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT i.segment_id, i.ord, i.turn, i.kind = 'user', i.ts FROM items i JOIN segments g ON g.id = i.segment_id
-             WHERE g.session_id=?1 AND i.kind IN ('user', 'assistant')",
-        )?;
-        let rows = st.query_map([session_id], |r| {
-            Ok(DialogMark { segment_id: r.get(0)?, ord: r.get(1)?, turn: r.get(2)?, prompt: r.get(3)?, ts: r.get(4)? })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Marks a segment as written by a frag transfer: ingest skips its first `import_bytes`.
-    pub fn mark_transferred(&self, segment_id: &str, from: Option<&str>, import_bytes: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE segments SET origin='transferred', transferred_from=?2, import_bytes=?3 WHERE id=?1",
-            params![segment_id, from, import_bytes],
-        )?;
-        Ok(())
-    }
-
-    /// Remember the source of a seeded transfer even if the agent never reads all pages.
-    /// Its origin stays native because the transcript has no imported prefix.
-    pub fn mark_seeded(&self, segment_id: &str, session_id: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE segments SET transferred_from=(
-               SELECT id FROM segments WHERE session_id=?2 AND id!=?1 ORDER BY position DESC LIMIT 1
-             ) WHERE id=?1 AND transferred_from IS NULL",
-            params![segment_id, session_id],
+            "UPDATE segments SET import_bytes=?2 WHERE id=?1",
+            params![segment_id, import_bytes],
         )?;
         Ok(())
     }
@@ -1009,20 +925,18 @@ impl Store {
     fn write_items(&self, segment_id: &str, items: &[ParsedItem], snapshot: bool) -> Result<usize> {
         let tx = self.immediate_tx()?;
         if snapshot {
-            let (mut kept, mut truncate): (Option<i64>, Option<i64>) = (None, None);
+            let mut truncate = None;
             {
                 let mut stmt = tx.prepare_cached("SELECT id, ord, source_ref, kind, text, ts FROM items WHERE segment_id=?1 ORDER BY ord")?;
                 let mut current = stmt.query([segment_id])?;
                 let mut incoming = items.iter();
                 while let Some(row) = current.next()? {
-                    if incoming.next().is_some_and(|item| {
+                    if !incoming.next().is_some_and(|item| {
                         row.get_ref(2).ok().and_then(|v| v.as_str().ok()) == Some(item.source_ref.as_str())
                             && row.get_ref(3).ok().and_then(|v| v.as_str().ok()) == Some(item.kind.as_str())
                             && row.get_ref(4).ok().and_then(|v| v.as_str_or_null().ok()).flatten() == item.text.as_deref()
                             && row.get::<_, Option<i64>>(5).ok() == Some(item.ts)
                     }) {
-                        kept = Some(row.get::<_, i64>(1)?);
-                    } else {
                         truncate = Some(row.get::<_, i64>(1)?);
                         break;
                     }
@@ -1030,28 +944,6 @@ impl Store {
             }
             if let Some(ord) = truncate {
                 tx.execute("DELETE FROM items WHERE segment_id=?1 AND ord>=?2", params![segment_id, ord])?;
-                // Old transfers covered only the unchanged prefix after the rewind.
-                let mut stmt = tx.prepare_cached("SELECT id, covers FROM segments WHERE covers IS NOT NULL AND
-                    session_id=(SELECT session_id FROM segments WHERE id=?1)")?;
-                let covered = stmt.query_map([segment_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                for (id, value) in covered {
-                    let mut covers: HashMap<String, i64> = serde_json::from_str(&value)?;
-                    let changed = match kept {
-                        Some(k) => covers.get_mut(segment_id).is_some_and(|mark| {
-                            if *mark > k {
-                                *mark = k;
-                                true
-                            } else {
-                                false
-                            }
-                        }),
-                        None => covers.remove(segment_id).is_some(),
-                    };
-                    if changed {
-                        tx.execute("UPDATE segments SET covers=?2 WHERE id=?1", params![id, serde_json::to_string(&covers)?])?;
-                    }
-                }
             }
         }
         let (mut ord, mut turn): (i64, i64) = tx.query_row(
@@ -1250,7 +1142,7 @@ impl Store {
     }
 
     /// Side questions asked in the session, each after the turn it was asked in (`SideRow::turn`),
-    /// in order. They are not part of `session_items` (the dialog a transfer carries).
+    /// in order. They are stored separately from `session_items`.
     pub fn side_questions(&self, session_id: &str) -> Result<Vec<SideRow>> {
         let segments = self.session_segments(session_id)?;
         let mut st = self.conn.prepare_cached(
@@ -1563,13 +1455,13 @@ impl Store {
         Ok(())
     }
 
-    /// Native segments in a session that never got a title (`(segment, session)`). Transfers
-    /// keep theirs empty on purpose: the logical session already has a name.
+    /// Native segments in a session that never got a title (`(segment, session)`). Imported
+    /// and legacy transferred segments already have a logical session title.
     pub fn untitled_segments(&self) -> Result<Vec<(String, String)>> {
         let mut st = self.conn.prepare(
             "SELECT g.id, g.session_id FROM segments g
              WHERE g.session_id IS NOT NULL AND (g.title IS NULL OR trim(g.title) = '')
-               AND g.origin = 'native' AND g.transferred_from IS NULL AND g.covers IS NULL
+               AND g.origin = 'native' AND g.import_bytes = 0 AND g.transferred_from IS NULL AND g.covers IS NULL
                AND EXISTS (SELECT 1 FROM items i WHERE i.segment_id = g.id AND i.kind = 'user')",
         )?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -2019,7 +1911,7 @@ fn layout(segments: &[SegmentRow], items: &[Vec<(i64, Option<i64>)>]) -> HashMap
 }
 
 // The session's original folder is also used to group copies during curation.
-// For display, filtering and transfers, use the most recently active segment with a folder.
+// For display and filtering, use the most recently active segment with a folder.
 const SESSION_CWD: &str = "COALESCE(
     (SELECT g.cwd FROM segments g WHERE g.session_id=s.id AND g.cwd != ''
      ORDER BY COALESCE(g.last_activity_at, g.started_at, 0) DESC, g.position DESC LIMIT 1), s.cwd)";
@@ -2066,7 +1958,7 @@ fn normalize_share_mode(mode: &str) -> Result<&'static str> {
 
 const SEGMENT_SELECT: &str = "SELECT id, session_id, position, agent, native_id, transcript_path, cwd, origin,
     transferred_from, import_bytes, title, model, effort, git_branch, started_at, last_activity_at,
-    context_tokens, dialog_chars, marker_chars, io_chars, items_count, turns, covers FROM segments";
+    context_tokens, dialog_chars, marker_chars, io_chars, items_count, turns, covers IS NOT NULL FROM segments";
 
 fn segment_from_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
     Ok(SegmentRow {
@@ -2092,7 +1984,7 @@ fn segment_from_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
         io_chars: r.get(19)?,
         items_count: r.get(20)?,
         turns: r.get(21)?,
-        covers: r.get::<_, Option<String>>(22)?.and_then(|c| serde_json::from_str(&c).ok()),
+        legacy_coverage: r.get(22)?,
     })
 }
 
@@ -2373,28 +2265,20 @@ mod tests {
     }
 
     #[test]
-    fn agy_rewind_replaces_the_tail_and_invalidates_coverage() {
+    fn agy_rewind_replaces_the_tail() {
         let st = Store::open_in_memory().unwrap();
         let meta = SegmentMeta::default();
-        // Seed another segment first so `items.id` != segment-local `ord` for `a`.
-        let other = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "o", transcript_path: "/o", cwd: "/w", meta: &meta }).unwrap();
-        st.insert_items(&other, &[item("x1", ItemKind::User, "p1", true), item("x2", ItemKind::Assistant, "r1", false)]).unwrap();
         let a = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Agy, native_id: "a", transcript_path: "/a", cwd: "/w", meta: &meta }).unwrap();
-        let b = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Codex, native_id: "b", transcript_path: "/b", cwd: "/w", meta: &meta }).unwrap();
         let first = item("0", ItemKind::User, "original prompt", true);
         let dropped = item("1", ItemKind::Assistant, "abandoned reply", false);
         st.sync_chat_snapshot(&a, &[first.clone(), dropped]).unwrap();
         let sid = st.ensure_session_for_segment(&a).unwrap();
-        st.attach_segment(&b, &sid).unwrap();
-        st.set_covers(&b, &st.segment_marks(&sid).unwrap()).unwrap();
 
         let next = item("1", ItemKind::Assistant, "replacement reply", false);
         assert_eq!(st.sync_chat_snapshot(&a, &[first, next]).unwrap(), 1);
         assert!(st.search("abandoned", None, 10, true).unwrap().is_empty());
         let reply = st.session_items(&sid, false).unwrap().into_iter().find(|row| row.kind == ItemKind::Assistant).unwrap();
         assert_eq!(reply.text.as_deref(), Some("replacement reply"));
-        // `first` has segment-local ord 0; `covers` must lower to 0, not global rowid 3.
-        assert_eq!(st.segment(&b).unwrap().unwrap().covers.unwrap()[&a], 0);
     }
 
     #[test]
@@ -2442,8 +2326,6 @@ mod tests {
         let mut hits: Vec<(String, i64)> = st.search("walrus", Some(&sid), 10, true).unwrap().into_iter().map(|h| (h.segment_id, h.turn)).collect();
         hits.sort();
         assert_eq!(hits, vec![(a.clone(), 3), (b.clone(), 2)]);
-        // A transfer records the last item of each segment it held.
-        assert_eq!(st.segment_marks(&sid).unwrap(), HashMap::from([(a, 3), (b, 1)]));
     }
 
     #[test]
@@ -2458,7 +2340,10 @@ mod tests {
             st.insert_items(&a, &[at("1", ItemKind::User, "q", true, 100), at("2", ItemKind::Assistant, "r", false, 110)]).unwrap();
             let tm = SegmentMeta { started_at: Some(150), ..Default::default() };
             t = st.upsert_segment(&SegmentUpsert { agent: AgentKind::Codex, native_id: "t", transcript_path: "/t", cwd: "/w", meta: &tm }).unwrap();
-            st.mark_transferred(&t, Some(&a), 10).unwrap();
+            st.conn.execute(
+                "UPDATE segments SET origin='transferred', transferred_from=?2, import_bytes=10 WHERE id=?1",
+                [&t, &a],
+            ).unwrap();
             // Brought into the copy after the transfer.
             st.insert_items(&a, &[at("3", ItemKind::Assistant, "late", false, 200)]).unwrap();
             let sid = st.ensure_session_for_segment(&a).unwrap();
@@ -2468,8 +2353,13 @@ mod tests {
         let st = Store::open(&db).unwrap();
         let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(st.segment(&t).unwrap().unwrap().covers, Some(HashMap::from([(a.clone(), 1)])), "what a wrote up to the transfer");
-        assert_eq!(st.segment(&a).unwrap().unwrap().covers, None, "an agent's own segment holds only itself");
+        let coverage = |id: &str| st.conn.query_row(
+            "SELECT covers FROM segments WHERE id=?1", [id], |r| r.get::<_, Option<String>>(0),
+        ).unwrap();
+        let held: HashMap<String, i64> = serde_json::from_str(&coverage(&t).unwrap()).unwrap();
+        assert_eq!(held, HashMap::from([(a.clone(), 1)]));
+        assert_eq!(coverage(&a), None);
+        assert!(st.segment(&t).unwrap().unwrap().legacy_coverage);
     }
 
     #[test]

@@ -631,7 +631,7 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
             })
             .collect(),
         Tab::Config => vec![
-            Entry::file("config.toml", "transfers, agents, scopes, trash", c.join("config.toml")),
+            Entry::file("config.toml", "agents, scopes, memory, trash", c.join("config.toml")),
             Entry::file("mcp.toml", "shared MCP servers for every agent", mcp_file(paths)),
             Entry::file("mcp.local.toml", "their env and header values, this machine only (not in git)", local_mcp_file(paths)),
             Entry::file("claude/settings.json", "Claude's settings in frag (permissions, status line, plugins)", crate::env::claude_settings(paths)),

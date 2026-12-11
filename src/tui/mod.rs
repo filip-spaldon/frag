@@ -104,7 +104,7 @@ fn event_loop(
         {
             app.refresh_agy_models();
         }
-        // A running transfer animates its progress: poll faster and redraw.
+        // Poll faster while the UI shows live activity.
         let animating = app.tick();
         draw(term, app)?;
         if app.want_refresh {

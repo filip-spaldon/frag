@@ -46,12 +46,7 @@ pub fn serve(session: Option<String>, workspace: Option<String>) -> Result<()> {
     let cwd = std::env::var_os("FRAG_CWD")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let agy_seed = if std::env::var_os("FRAG_AGY_MCP").is_some() {
-        std::env::var("FRAG_AGY_SEED").ok().and_then(|id| uuid::Uuid::try_parse(&id).ok())
-    } else {
-        None
-    };
-    let server = Server { store, paths, cfg, session, agent, cwd, agy_seed, workspace };
+    let server = Server { store, paths, cfg, session, agent, cwd, workspace };
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -76,7 +71,6 @@ pub struct Server {
     pub session: Option<String>,
     pub agent: Option<AgentKind>,
     pub cwd: Option<PathBuf>,
-    agy_seed: Option<uuid::Uuid>,
     /// Active workspace override (from `frag mcp --workspace <ws>`).
     pub workspace: Option<String>,
 }
@@ -122,13 +116,6 @@ fn tools() -> Value {
                 "session": {"type": "string"},
                 "offset": {"type": "integer", "default": 0},
                 "max_tokens": {"type": "integer", "default": 4000}
-            }}
-        },
-        {
-            "name": "history_transfer",
-            "description": "Pages of the transferred conversation for this session (seeded transfers). Call with page=0, then the next page until done.",
-            "inputSchema": {"type": "object", "properties": {
-                "page": {"type": "integer", "default": 0}
             }}
         },
         {
@@ -239,7 +226,6 @@ impl Server {
             "history_search" => self.search(args),
             "history_show" => self.show(args),
             "history_tool_output" => self.tool_output(args),
-            "history_transfer" => self.transfer(args),
             "memory_query" => self.memory_query(args),
             "memory_read" => self.memory_read(args),
             "memory_write" => self.memory_write(args),
@@ -250,12 +236,7 @@ impl Server {
             _ => Err(anyhow!("unknown tool {name}")),
         };
         match r {
-            Ok(text) => {
-                // The transfer pages were cut to their size when written; every other reply is
-                // capped here, whatever produced it.
-                let text = if name == "history_transfer" { text } else { cap(text, Self::max_chars(args)) };
-                json!({"content": [{"type": "text", "text": text}]})
-            }
+            Ok(text) => json!({"content": [{"type": "text", "text": cap(text, Self::max_chars(args))}]}),
             Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true}),
         }
     }
@@ -528,40 +509,6 @@ impl Server {
         let slice: String = chars[offset..end].iter().collect();
         let tail = if end < chars.len() { format!("\n[chars {offset}-{end} of {}; next offset {end}]", chars.len()) } else { format!("\n[chars {offset}-{end} of {}; end]", chars.len()) };
         Ok(format!("{head}{slice}{tail}"))
-    }
-
-    fn transfer(&self, args: &Value) -> Result<String> {
-        // Only the handoff of the session this server was launched for: no `session` argument.
-        let sid = match self.session.as_deref() {
-            Some(s) => self.store.resolve_session(s)?,
-            None => bail!("history_transfer works only in a session frag launched"),
-        };
-        if self.store.session(&sid)?.status == "trashed" {
-            bail!("session {} is in the trash", &sid[..8.min(sid.len())]);
-        }
-        let receipt_dir = self.agy_seed.map(|id| crate::transfer_run::agy_seed_dir(&self.paths, &sid, id));
-        let file = match &receipt_dir {
-            Some(dir) => dir.join("pages.json"),
-            None => self.paths.transfers.join(format!("{sid}.pages.json")),
-        };
-        let pages: Vec<String> = serde_json::from_str(
-            &std::fs::read_to_string(&file).with_context(|| format!("no seeded transfer for session {sid}"))?,
-        )?;
-        let page = args["page"].as_u64().unwrap_or(0) as usize;
-        let text = pages.get(page).with_context(|| format!("page {page} does not exist ({} pages)", pages.len()))?;
-        if let Some(dir) = receipt_dir {
-            match crate::adapters::create_private(&dir.join(format!("{page}.read"))) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let status = if page + 1 >= pages.len() {
-            format!("[page {}/{}; done]", page + 1, pages.len())
-        } else {
-            format!("[page {}/{}; call history_transfer with page={}]", page + 1, pages.len(), page + 1)
-        };
-        Ok(format!("{text}\n\n{status}"))
     }
 
     fn effective_cwd(&self) -> Option<PathBuf> {
@@ -1270,7 +1217,7 @@ mod tests {
         store.apply_outputs(&seg, &[ToolOutput { call_id: "call2".into(), output: "x".repeat(50_000), is_error: true }]).unwrap();
         store.refresh_segment_stats(&seg).unwrap();
         let sid = store.ensure_session_for_segment(&seg).unwrap();
-        (Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, agy_seed: None, workspace: None }, sid, dir)
+        (Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, workspace: None }, sid, dir)
     }
 
     fn text(v: &Value) -> String {
@@ -1284,7 +1231,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "frag");
         assert!(s.handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let list = s.handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
         let err = s.handle(&json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
         assert_eq!(err["error"]["code"], -32601);
     }
@@ -1324,7 +1271,7 @@ mod tests {
         store.refresh_segment_stats(&b).unwrap();
         let sid = store.ensure_session_for_segment(&a).unwrap();
         store.attach_segment(&b, &sid).unwrap();
-        let s = Server { store, paths, cfg: Config::default(), session: Some(sid), agent: None, cwd: None, agy_seed: None, workspace: None };
+        let s = Server { store, paths, cfg: Config::default(), session: Some(sid), agent: None, cwd: None, workspace: None };
         let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3"}})));
         let at = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));
         assert!(at("t1 user: first") < at("t2 user: second") && at("t2 user: second") < at("t3 user: third"), "{out}");
@@ -1350,7 +1297,7 @@ mod tests {
         let qa = |key: &str, at: i64, q: &str, ans: Option<&str>| crate::model::SideQa { key: key.into(), asked_at: Some(at), question: q.into(), answer: ans.map(str::to_string) };
         store.upsert_side_questions(AgentKind::Claude, "a", "/history", None, &[qa("a@150", 150, "claude side question", None)]).unwrap();
         store.upsert_side_questions(AgentKind::Codex, "b", "/side", None, &[qa("s#1", 250, "what is 2+2?", Some("FOUR-SIDE"))]).unwrap();
-        let mut s = Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, agy_seed: None, workspace: None };
+        let mut s = Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, workspace: None };
         let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3"}})));
         let at = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));
         let order = [
@@ -1383,21 +1330,6 @@ mod tests {
     }
 
     #[test]
-    fn transfer_pages() {
-        let (s, sid, _d) = server();
-        std::fs::write(s.paths.transfers.join(format!("{sid}.pages.json")), r#"["one","two"]"#).unwrap();
-        assert!(text(&s.call(&json!({"name":"history_transfer","arguments":{}}))).contains("page=1"));
-        assert!(text(&s.call(&json!({"name":"history_transfer","arguments":{"page":1}}))).contains("done"));
-        // Another session's handoff is out of reach, even by name.
-        let other = s.store.create_session("other", "/w", "frag").unwrap();
-        std::fs::write(s.paths.transfers.join(format!("{other}.pages.json")), r#"["secret"]"#).unwrap();
-        let r = text(&s.call(&json!({"name":"history_transfer","arguments":{"session":other}})));
-        assert!(!r.contains("secret"), "{r}");
-        let unbound = Server { store: Store::open_in_memory().unwrap(), paths: s.paths.clone(), cfg: Config::default(), session: None, agent: None, cwd: None, agy_seed: None, workspace: None };
-        assert_eq!(unbound.call(&json!({"name":"history_transfer","arguments":{"session":other}}))["isError"], true);
-    }
-
-    #[test]
     fn hard_caps_and_bounds() {
         let (s, sid, _d) = server();
         // Reasoning stays local.
@@ -1427,9 +1359,6 @@ mod tests {
         let (s, sid, _d) = server();
         s.store.set_status(&sid, "trashed").unwrap();
         let r = s.call(&json!({"name":"history_show","arguments":{"turns":"1"}}));
-        assert_eq!(r["isError"], true);
-        assert!(text(&r).contains("trash"), "{}", text(&r));
-        let r = s.call(&json!({"name":"history_transfer","arguments":{"page":0}}));
         assert_eq!(r["isError"], true);
         assert!(text(&r).contains("trash"), "{}", text(&r));
     }
@@ -1980,7 +1909,6 @@ mod tests {
             session: Some(s_team_a.clone()),
             agent: Some(AgentKind::Claude),
             cwd: Some(dir.path().join("Projects/misc")),
-            agy_seed: None,
             workspace: None,
         };
         // CLI --workspace overrides FRAG_WORKSPACE env fallback; Server::active_workspace itself is env-independent.
@@ -2176,7 +2104,6 @@ mod tests {
             session: None,
             agent: Some(AgentKind::Claude),
             cwd: Some(cwd),
-            agy_seed: None,
             workspace: Some("team-a".into()),
         };
 
@@ -2323,7 +2250,6 @@ mod tests {
             session: None,
             agent: Some(AgentKind::Claude),
             cwd: Some(dir.path().to_path_buf()),
-            agy_seed: None,
             workspace: Some("team-redact".into()),
         };
 

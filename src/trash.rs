@@ -166,8 +166,7 @@ pub fn reopen(store: &Store, paths: &Paths, sid: &str) -> Result<Restored> {
     Ok(n)
 }
 
-/// Deletes sessions trashed longer than `trash.purge_after_days`: store rows, trash dir and the
-/// pages of a seeded transfer.
+/// Deletes sessions trashed longer than `trash.purge_after_days`, including their trash directories.
 pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize> {
     let cutoff = now_ms() - cfg.trash.purge_after_days as i64 * 86_400_000;
     let ids: Vec<String> = {
@@ -180,10 +179,6 @@ pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize
         let d = session_dir(paths, id);
         if d.exists() {
             fs::remove_dir_all(&d)?;
-        }
-        let pages = paths.transfers.join(format!("{id}.pages.json"));
-        if pages.exists() {
-            fs::remove_file(&pages).with_context(|| format!("removing {}", pages.display()))?;
         }
         store.purge_session(id)?;
     }
@@ -296,11 +291,8 @@ mod tests {
             .execute("UPDATE sessions SET trashed_at=?2 WHERE id=?1", rusqlite::params![old, now_ms() - 40 * 86_400_000])
             .unwrap();
         fs::create_dir_all(session_dir(&paths, &old)).unwrap();
-        let pages = paths.transfers.join(format!("{old}.pages.json"));
-        fs::write(&pages, "[]").unwrap();
         assert_eq!(purge_expired(&store, &paths, &cfg).unwrap(), 1);
         assert!(!session_dir(&paths, &old).exists());
-        assert!(!pages.exists(), "the seeded handoff goes with the session");
         assert!(store.session(&old).is_err());
         assert!(store.session(&fresh).is_ok());
     }

@@ -21,7 +21,6 @@ pub struct Paths {
     pub state_dir: PathBuf,
     pub db: PathBuf,
     pub generated: PathBuf,
-    pub transfers: PathBuf,
     pub trash: PathBuf,
 }
 
@@ -59,7 +58,6 @@ impl Paths {
             home: home.to_path_buf(),
             db: data_dir.join("frag.db"),
             generated: data_dir.join("generated"),
-            transfers: data_dir.join("transfers"),
             trash: data_dir.join("trash"),
             config_dir,
             data_dir,
@@ -69,7 +67,7 @@ impl Paths {
 
     /// Creates frag's own directories. The data dir is private (0700).
     pub fn ensure(&self) -> Result<()> {
-        for d in [&self.data_dir, &self.generated, &self.transfers, &self.trash, &self.state_dir, &self.claude_root(), &self.codex_root()] {
+        for d in [&self.data_dir, &self.generated, &self.trash, &self.state_dir, &self.claude_root(), &self.codex_root()] {
             fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
         }
         fs::set_permissions(&self.data_dir, fs::Permissions::from_mode(0o700))?;
@@ -164,7 +162,6 @@ impl Paths {
 #[serde(default)]
 pub struct Config {
     pub frag: FragCfg,
-    pub transfer: TransferCfg,
     pub agents: AgentsCfg,
     pub skills: BTreeMap<String, SkillCfg>,
     /// Scope of the shared subagents (`agents/*.md`), by file stem.
@@ -182,31 +179,12 @@ pub struct Config {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
-pub struct TransferCfg {
-    /// `native` | `seeded`
-    pub mode: String,
-    pub budget_pct: f64,
-    pub max_tokens: u64,
-    pub recent_turns: usize,
-    /// Assumed target overhead (system prompt, tools, instructions) in tokens.
-    pub overhead_tokens: u64,
-    pub summary_command: Vec<String>,
-    pub fallback_summary_command: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default)]
 pub struct AgentCfg {
     /// Executable name or path.
     pub binary: String,
     pub default_model: String,
     pub default_effort: String,
     pub chars_per_token: f64,
-    /// Context window per model name; unknown models fall back to the adapter's logic.
-    pub context_windows: BTreeMap<String, u64>,
-    /// Models offered in the TUI (empty = adapter discovers them).
-    pub models: Vec<String>,
-    pub efforts: Vec<String>,
     /// Claude: offer the bypass-permissions mode in the shift+tab cycle (not on by default):
     /// `--allow-dangerously-skip-permissions`.
     pub allow_bypass_permissions: bool,
@@ -269,6 +247,9 @@ pub struct MemoryCfg {
     pub auto_capture: bool,
     /// `auto` | `manual` | `off`
     pub llm_extract: String,
+    /// Commands for LLM extraction and consolidation, tried in order.
+    pub llm_command: Vec<String>,
+    pub llm_fallback_command: Vec<String>,
     pub min_turns: usize,
     pub min_llm_turns: usize,
     pub episodes_in_config: bool,
@@ -425,7 +406,6 @@ impl EmbeddingsCfg {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyAction {
     New,
-    Transfer,
     Rename,
     Search,
     Filter,
@@ -451,9 +431,8 @@ pub enum KeyAction {
 }
 
 impl KeyAction {
-    pub const ALL: [KeyAction; 22] = [
+    pub const ALL: [KeyAction; 21] = [
         KeyAction::New,
-        KeyAction::Transfer,
         KeyAction::Rename,
         KeyAction::Search,
         KeyAction::Filter,
@@ -479,7 +458,6 @@ impl KeyAction {
     pub fn toml_key(self) -> &'static str {
         match self {
             KeyAction::New => "new",
-            KeyAction::Transfer => "transfer",
             KeyAction::Rename => "rename",
             KeyAction::Search => "search",
             KeyAction::Filter => "filter",
@@ -506,7 +484,6 @@ impl KeyAction {
     pub fn title(self) -> &'static str {
         match self {
             KeyAction::New => "New session",
-            KeyAction::Transfer => "Transfer",
             KeyAction::Rename => "Rename session",
             KeyAction::Search => "Search",
             KeyAction::Filter => "Filter",
@@ -533,7 +510,6 @@ impl KeyAction {
     pub fn default_key(self) -> &'static str {
         match self {
             KeyAction::New => "n",
-            KeyAction::Transfer => "t",
             KeyAction::Rename => "e",
             KeyAction::Search => "/",
             KeyAction::Filter => "f",
@@ -562,7 +538,6 @@ impl KeyAction {
 #[serde(default)]
 pub struct KeysCfg {
     pub new: String,
-    pub transfer: String,
     pub rename: String,
     pub search: String,
     pub filter: String,
@@ -589,7 +564,6 @@ impl Default for KeysCfg {
     fn default() -> Self {
         KeysCfg {
             new: KeyAction::New.default_key().into(),
-            transfer: KeyAction::Transfer.default_key().into(),
             rename: KeyAction::Rename.default_key().into(),
             search: KeyAction::Search.default_key().into(),
             filter: KeyAction::Filter.default_key().into(),
@@ -618,7 +592,6 @@ impl KeysCfg {
     pub fn get(&self, a: KeyAction) -> &str {
         match a {
             KeyAction::New => &self.new,
-            KeyAction::Transfer => &self.transfer,
             KeyAction::Rename => &self.rename,
             KeyAction::Search => &self.search,
             KeyAction::Filter => &self.filter,
@@ -645,7 +618,6 @@ impl KeysCfg {
     pub fn set(&mut self, a: KeyAction, spec: String) {
         let slot = match a {
             KeyAction::New => &mut self.new,
-            KeyAction::Transfer => &mut self.transfer,
             KeyAction::Rename => &mut self.rename,
             KeyAction::Search => &mut self.search,
             KeyAction::Filter => &mut self.filter,
@@ -790,20 +762,6 @@ fn key_matches(code: crossterm::event::KeyCode, mods: crossterm::event::KeyModif
     }
 }
 
-impl Default for TransferCfg {
-    fn default() -> Self {
-        TransferCfg {
-            mode: "native".into(),
-            budget_pct: 0.60,
-            max_tokens: 200_000,
-            recent_turns: 10,
-            overhead_tokens: 30_000,
-            summary_command: vec!["claude".into(), "-p".into(), "--model".into(), "haiku".into()],
-            fallback_summary_command: vec!["codex".into(), "exec".into(), "--ephemeral".into(), "--skip-git-repo-check".into()],
-        }
-    }
-}
-
 impl Default for AgentsCfg {
     fn default() -> Self {
         AgentsCfg {
@@ -812,13 +770,6 @@ impl Default for AgentsCfg {
                 default_model: "opus".into(),
                 default_effort: "high".into(),
                 chars_per_token: 2.3,
-                context_windows: BTreeMap::from([
-                    ("opus".into(), 1_000_000),
-                    ("sonnet".into(), 200_000),
-                    ("haiku".into(), 200_000),
-                ]),
-                models: vec!["opus".into(), "sonnet".into(), "haiku".into()],
-                efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()],
                 allow_bypass_permissions: false,
                 pinned_model: false,
                 pinned_effort: false,
@@ -828,9 +779,6 @@ impl Default for AgentsCfg {
                 default_model: String::new(),
                 default_effort: "low".into(),
                 chars_per_token: 3.5,
-                context_windows: BTreeMap::new(),
-                models: Vec::new(),
-                efforts: vec!["minimal".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()],
                 allow_bypass_permissions: false,
                 pinned_model: false,
                 pinned_effort: false,
@@ -840,9 +788,6 @@ impl Default for AgentsCfg {
                 default_model: String::new(),
                 default_effort: String::new(),
                 chars_per_token: 3.0,
-                context_windows: BTreeMap::new(),
-                models: Vec::new(),
-                efforts: ["", "low", "medium", "high", "xhigh", "max"].into_iter().map(str::to_string).collect(),
                 allow_bypass_permissions: false,
                 pinned_model: false,
                 pinned_effort: false,
@@ -868,6 +813,8 @@ impl Default for MemoryCfg {
         MemoryCfg {
             auto_capture: true,
             llm_extract: "auto".into(),
+            llm_command: vec!["claude".into(), "-p".into(), "--model".into(), "haiku".into()],
+            llm_fallback_command: vec!["codex".into(), "exec".into(), "--ephemeral".into(), "--skip-git-repo-check".into()],
             min_turns: 2,
             min_llm_turns: 4,
             episodes_in_config: false,
@@ -891,6 +838,11 @@ impl Default for EmbeddingsCfg {
     }
 }
 
+pub(crate) const LEGACY_MEMORY_COMMAND_KEYS: [(&str, &str); 2] = [
+    ("summary_command", "llm_command"),
+    ("fallback_summary_command", "llm_fallback_command"),
+];
+
 impl Config {
     /// Loads `config.toml`; a missing file yields defaults. Agent tables merge over defaults
     /// field by field only for fields present in the file (serde `default` per struct).
@@ -900,13 +852,28 @@ impl Config {
             return Ok(Config::default());
         }
         let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-        let mut cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", file.display()))?;
-        cfg.frag.configured = toml::from_str::<toml::Table>(&text).is_ok_and(|t| t.contains_key("frag"));
+        let parse_context = || format!("parsing {}", file.display());
+        let table: toml::Table = toml::from_str(&text).with_context(parse_context)?;
+        let mut cfg: Config = toml::from_str(&text).with_context(parse_context)?;
+        cfg.frag.configured = table.contains_key("frag");
+        let memory = table.get("memory").and_then(toml::Value::as_table);
+        if let Some(transfer) = table.get("transfer").and_then(toml::Value::as_table) {
+            for ((old, new), command) in LEGACY_MEMORY_COMMAND_KEYS.into_iter().zip([
+                &mut cfg.memory.llm_command,
+                &mut cfg.memory.llm_fallback_command,
+            ]) {
+                if !memory.is_some_and(|m| m.contains_key(new)) && let Some(value) = transfer.get(old) {
+                    *command = value.clone().try_into().with_context(|| {
+                        format!("parsing [transfer] {old} in {}", file.display())
+                    })?;
+                }
+            }
+        }
         // Agent sections given partially fall back to the per-agent defaults, not Claude's.
         let defaults = AgentsCfg::default();
-        fill_agent(&mut cfg.agents.codex, &defaults.codex, &text, "codex");
-        fill_agent(&mut cfg.agents.claude, &defaults.claude, &text, "claude");
-        fill_agent(&mut cfg.agents.agy, &defaults.agy, &text, "agy");
+        fill_agent(&mut cfg.agents.codex, &defaults.codex, &table, "codex");
+        fill_agent(&mut cfg.agents.claude, &defaults.claude, &table, "claude");
+        fill_agent(&mut cfg.agents.agy, &defaults.agy, &table, "agy");
         Ok(cfg)
     }
 
@@ -1215,11 +1182,7 @@ fn native_agy_choice(paths: &Paths) -> Option<(Option<String>, Option<String>, i
 
 /// `AgentCfg::default()` is Claude's; when the file defines `[agents.codex]` partially, serde
 /// fills missing fields with Claude defaults. Re-apply the right defaults for keys not present.
-fn fill_agent(agent: &mut AgentCfg, def: &AgentCfg, text: &str, name: &str) {
-    let table: toml::Table = match toml::from_str(text) {
-        Ok(t) => t,
-        Err(_) => return,
-    };
+fn fill_agent(agent: &mut AgentCfg, def: &AgentCfg, table: &toml::Table, name: &str) {
     let present = table
         .get("agents")
         .and_then(|a| a.get(name))
@@ -1240,20 +1203,34 @@ fn fill_agent(agent: &mut AgentCfg, def: &AgentCfg, text: &str, name: &str) {
     if !present.contains_key("chars_per_token") {
         agent.chars_per_token = def.chars_per_token;
     }
-    if !present.contains_key("context_windows") {
-        agent.context_windows = def.context_windows.clone();
-    }
-    if !present.contains_key("models") {
-        agent.models = def.models.clone();
-    }
-    if !present.contains_key("efforts") {
-        agent.efforts = def.efforts.clone();
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_commands_fall_back_to_legacy_keys_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let file = paths.config_dir.join("config.toml");
+        let legacy = "[transfer]\nsummary_command = ['old']\nfallback_summary_command = ['old-fallback']\n";
+        let current = "[memory]\nllm_command = ['new']\nllm_fallback_command = ['new-fallback']\n";
+        for (contents, expected_command, expected_fallback) in [
+            (legacy.to_string(), &["old"][..], &["old-fallback"][..]),
+            (current.to_string(), &["new"][..], &["new-fallback"][..]),
+            (format!("{legacy}{current}"), &["new"][..], &["new-fallback"][..]),
+            ("[transfer]\nsummary_command = []\nfallback_summary_command = []\n".into(), &[][..], &[][..]),
+            (format!("{legacy}[memory]\nllm_command = []\n"), &[][..], &["old-fallback"][..]),
+            (format!("{legacy}[memory]\nllm_fallback_command = []\n"), &["old"][..], &[][..]),
+        ] {
+            fs::write(&file, &contents).unwrap();
+            let cfg = Config::load(&paths).unwrap();
+            assert_eq!(cfg.memory.llm_command, expected_command, "{contents}");
+            assert_eq!(cfg.memory.llm_fallback_command, expected_fallback, "{contents}");
+        }
+    }
 
     #[test]
     fn partial_codex_section_keeps_codex_defaults() {

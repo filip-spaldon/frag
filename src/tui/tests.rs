@@ -6,9 +6,6 @@ use crate::cli::Ctx;
 use crate::config::{Config, Paths};
 use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, SideQa, ToolCall, ToolOutput};
 use crate::store::{SearchHit, SegmentUpsert, Store};
-use crate::transfer_run::{self, Event as JobEvent, Step, TransferSpec};
-use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -64,9 +61,6 @@ fn fx() -> Fx {
     let sa = store.ensure_session_for_segment(&a).unwrap();
     let sb = store.ensure_session_for_segment(&b).unwrap();
     store.attach_segment(&c, &sb).unwrap();
-    // Codex took the session over from Claude: the transfer gave it Claude's items.
-    let held: HashMap<String, i64> = store.segment_marks(&sb).unwrap().into_iter().filter(|(g, _)| *g == b).collect();
-    store.set_covers(&c, &held).unwrap();
     let ctx = Ctx { paths, cfg: Config::default(), store };
     let app = App::with_cwd(ctx, "/work/alpha".into());
     Fx { app, dir, claude_sid: sa, mixed_sid: sb }
@@ -159,93 +153,51 @@ fn enter_sets_pending_resume() {
 }
 
 #[test]
-fn enter_on_mixed_session_asks_where_to_continue() {
+fn detail_labels_native_workspace_imports() {
     let mut f = fx();
+    let store = &f.app.ctx.store;
+    let segments = store.session_segments(&f.mixed_sid).unwrap();
+    store.mark_imported_prefix(&segments[1].id, 10).unwrap();
+    f.app.open_detail(&f.mixed_sid, None);
+    let shown = render(&mut f.app, 120, 30);
+    assert!(shown.contains("workspace import") && shown.contains("native session"), "{shown}");
+    assert!(!shown.contains("transfer"), "{shown}");
+}
+
+#[test]
+fn enter_on_mixed_session_resumes_the_last_native_segment() {
+    let mut f = fx();
+    let cwd = f.dir.path();
+    let native_id = "01a1f4d8-109c-7973-9e6f-a2409f8b6982";
+    let rollout = cwd.join(format!("rollout-2026-12-11T10-00-00-{native_id}.jsonl"));
+    std::fs::write(&rollout, "").unwrap();
+    let store = &f.app.ctx.store;
+    let first = store.session_segments(&f.mixed_sid).unwrap()[0].id.clone();
+    let last = seg(store, AgentKind::Codex, native_id, rollout.to_str().unwrap(), cwd.to_str().unwrap(),
+        "Continued docs", vec![item("1", ItemKind::Assistant, "docs are done", false)]);
+    store.attach_segment(&last, &f.mixed_sid).unwrap();
+    store.conn.execute(
+        "UPDATE segments SET origin='transferred', transferred_from=?2 WHERE id=?1",
+        [&last, &first],
+    ).unwrap();
+    f.app.ctx.cfg.agents.claude.binary = "/bin/false".into();
+    f.app.ctx.cfg.agents.codex.binary = "/bin/true".into();
+    f.app.reload();
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
+    f.app.open_detail(&f.mixed_sid, None);
+    let shown = render(&mut f.app, 120, 30);
+    assert!(shown.contains("transfer from #1") && shown.contains("continue docs"), "{shown}");
     f.app.on_key(code(KeyCode::Enter));
-    assert!(f.app.pending.is_none());
-    let Some(Dialog::Continue(c)) = &f.app.dialog else { panic!("continue dialog") };
-    let opts: Vec<(AgentKind, i64, i64)> = c.opts.iter().map(|o| (o.agent, o.prompts, o.replies)).collect();
-    // Codex holds everything; Claude misses Codex's prompt.
-    assert_eq!(opts, vec![(AgentKind::Codex, 0, 0), (AgentKind::Claude, 1, 0)]);
-    let out = render(&mut f.app, 110, 24);
-    assert!(out.contains("Continue in") && out.contains("up to date · resumes its session"), "{out}");
-    assert!(out.contains("1 prompt behind · catches up in a new Claude session") && out.contains("gets #1–#2 verbatim"), "{out}");
-    // The agent the session went on in last is preselected and resumes its segment.
-    f.app.on_key(code(KeyCode::Enter));
-    assert!(matches!(&f.app.pending, Some(Pending::ResumeSegment { sid, .. }) if *sid == f.mixed_sid));
-    // The other one catches up through a transfer with its own model: the progress dialog
-    // prepares it (here at once), and enter opens it.
-    f.app.pending = None;
-    f.app.on_key(code(KeyCode::Enter));
-    f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(code(KeyCode::Enter));
-    let Some(Dialog::Progress(p)) = &f.app.dialog else { panic!("progress dialog") };
-    let RunPhase::Ready(r) = &p.phase else { panic!("ready") };
-    assert_eq!((r.sid.as_str(), r.target, r.model.as_str()), (f.mixed_sid.as_str(), AgentKind::Claude, "m-1"));
-    assert!(f.app.pending.is_none(), "nothing runs before enter");
-    f.app.on_key(code(KeyCode::Enter));
-    assert!(matches!(&f.app.pending, Some(Pending::Launch(r)) if r.target == AgentKind::Claude));
     assert!(f.app.dialog.is_none());
-}
-
-#[test]
-fn continue_resumes_an_up_to_date_segment() {
-    let mut f = fx();
-    // An empty Codex segment after the Claude one: Claude misses nothing.
-    let a = f.app.ctx.store.session_segments(&f.claude_sid).unwrap()[0].id.clone();
-    let c = seg(&f.app.ctx.store, AgentKind::Codex, "c2", "/nonexistent/c2.jsonl", "/work/alpha", "empty", vec![]);
-    f.app.ctx.store.attach_segment(&c, &f.claude_sid).unwrap();
-    f.app.reload();
-    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
-    f.app.on_key(code(KeyCode::Enter));
-    let out = render(&mut f.app, 110, 24);
-    assert!(out.contains("up to date · resumes its session"), "{out}");
-    f.app.on_key(code(KeyCode::Down));
-    f.app.on_key(code(KeyCode::Enter));
-    match &f.app.pending {
-        Some(Pending::ResumeSegment { sid, seg_id }) => assert_eq!((sid, seg_id), (&f.claude_sid, &a)),
-        other => panic!("expected ResumeSegment, got {other:?}"),
-    }
-    // What the launch does first: the resumed segment becomes the last one.
-    f.app.ctx.store.attach_segment(&a, &f.claude_sid).unwrap();
-    let order: Vec<AgentKind> = f.app.ctx.store.session_segments(&f.claude_sid).unwrap().iter().map(|s| s.agent).collect();
-    assert_eq!(order, vec![AgentKind::Codex, AgentKind::Claude]);
-}
-
-#[test]
-fn a_copy_that_went_on_after_a_transfer_is_never_resumed_stale() {
-    // The user's own Claude went on after frag had transferred the session to Codex and back
-    // to Claude: the copy brought up to date holds a reply the Claude transfer never got.
-    let mut f = fx();
-    {
-        let st = &f.app.ctx.store;
-        let orig = st.session_segments(&f.claude_sid).unwrap()[0].id.clone();
-        let marks = st.segment_marks(&f.claude_sid).unwrap();
-        let cx = seg(st, AgentKind::Codex, "cx", "/nonexistent/cx.jsonl", "/work/alpha", "codex part", vec![item("1", ItemKind::User, "what is it about", true), item("2", ItemKind::Assistant, "pelicans", false)]);
-        st.attach_segment(&cx, &f.claude_sid).unwrap();
-        st.set_covers(&cx, &HashMap::from([(orig.clone(), marks[&orig])])).unwrap();
-        let t = seg(st, AgentKind::Claude, "t", "/nonexistent/t.jsonl", "/work/alpha", "back in claude", vec![]);
-        st.attach_segment(&t, &f.claude_sid).unwrap();
-        st.set_covers(&t, &st.segment_marks(&f.claude_sid).unwrap()).unwrap();
-        st.insert_items(&orig, &[item("6", ItemKind::Assistant, "and one more thing", false)]).unwrap();
-        st.refresh_segment_stats(&orig).unwrap();
-    }
-    f.app.reload();
-    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
-    f.app.on_key(code(KeyCode::Enter));
-    let Some(Dialog::Continue(c)) = &f.app.dialog else { panic!("continue dialog") };
-    // No segment holds everything: Claude's transfer misses the late reply, and so does Codex.
-    let opts: Vec<(AgentKind, i64, i64)> = c.opts.iter().map(|o| (o.agent, o.prompts, o.replies)).collect();
-    assert_eq!(opts, vec![(AgentKind::Claude, 0, 1), (AgentKind::Codex, 0, 1)]);
-    let out = render(&mut f.app, 110, 24);
-    assert!(out.contains("1 reply behind · catches up in a new Claude session") && !out.contains("up to date"), "{out}");
-    // Claude catches up with everything instead of resuming the stale transfer.
-    f.app.on_key(code(KeyCode::Enter));
-    assert!(f.app.pending.is_none());
-    let Some(Dialog::Progress(p)) = &f.app.dialog else { panic!("progress dialog") };
-    let RunPhase::Ready(r) = &p.phase else { panic!("ready") };
-    assert_eq!(r.target, AgentKind::Claude);
+    let pending = f.app.pending.take().expect("enter schedules a native resume");
+    f.app.execute(pending);
+    assert!(f.app.msg.as_ref().is_some_and(|m| !m.err), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+    let launch: (String, String) = f.app.ctx.store.conn.query_row(
+        "SELECT agent, native_id FROM launches WHERE session_id=?1", [&f.mixed_sid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(launch, ("codex".into(), native_id.into()));
+    assert_eq!(f.app.ctx.store.session_segments(&f.mixed_sid).unwrap().len(), 3);
 }
 
 #[test]
@@ -299,7 +251,7 @@ fn detail_shows_side_questions_where_they_were_asked() {
     let pos = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));
     let order = ["found it", "btw  Codex", "what is 2+2? answer FOUR-SIDE", "  FOUR-SIDE", "now fix it", "fixed", "still there?", "no answer recorded"];
     assert!(order.windows(2).all(|w| pos(w[0]) < pos(w[1])), "{out}");
-    // The transfer dialog stays without them.
+    // The main conversation items exclude side questions.
     assert!(st_items_without_side(&f.app, &sid));
     let claude = f.claude_sid.clone();
     f.app.open_detail(&claude, None);
@@ -339,12 +291,9 @@ fn search_opens_detail_at_turn() {
     assert!(out.contains("/ docs"), "{out}");
     let s = f.app.search.as_ref().unwrap();
     assert!(!s.hits.is_empty());
-    // enter continues the match's session: it is in both agents, so frag asks where; esc goes
-    // back to the search.
+    // Enter schedules the matching session's native resume.
     f.app.on_key(code(KeyCode::Enter));
-    let Some(Dialog::Continue(c)) = &f.app.dialog else { panic!("continue dialog") };
-    assert_eq!(c.sid, f.mixed_sid);
-    f.app.on_key(code(KeyCode::Esc));
+    assert!(matches!(f.app.pending.take(), Some(Pending::Resume { sid }) if sid == f.mixed_sid));
     assert!(f.app.dialog.is_none() && f.app.search.is_some());
     // tab opens the details at that prompt.
     f.app.on_key(code(KeyCode::Tab));
@@ -505,78 +454,6 @@ fn new_dialog_marks_folder_state() {
 }
 
 #[test]
-fn transfer_dialog_preview_and_budget_edit() {
-    let mut f = fx();
-    let idx = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
-    f.app.sel = idx;
-    f.app.on_key(ch('t'));
-    let out = render(&mut f.app, 110, 30);
-    assert!(out.contains("Continue in another agent") && out.contains("What Codex gets") && out.contains("Mode"), "{out}");
-    assert!(out.contains("Plan") && out.contains("verbatim") && out.contains("Window"), "{out}");
-    assert!(out.contains("from config"), "{out}");
-    // Edit the budget cap.
-    f.app.on_key(ch('e'));
-    for _ in 0..10 {
-        f.app.on_key(code(KeyCode::Backspace));
-    }
-    type_str(&mut f.app, "6000");
-    f.app.on_key(code(KeyCode::Enter));
-    let Some(Dialog::Transfer(t)) = &f.app.dialog else { panic!() };
-    assert_eq!(t.cap, Some(6000));
-    assert_eq!(t.preview.as_ref().unwrap().budget, 6000);
-    let out = render(&mut f.app, 110, 30);
-    assert!(out.contains("6000 tokens") && out.contains("override"), "{out}");
-    // Change the mode on the mode field (native -> seeded -> native), then confirm.
-    f.app.on_key(code(KeyCode::Tab));
-    f.app.on_key(code(KeyCode::Right));
-    let Some(Dialog::Transfer(t)) = &f.app.dialog else { panic!() };
-    assert_eq!(t.mode.cur(), "seeded");
-    f.app.on_key(code(KeyCode::Left));
-    let Some(Dialog::Transfer(t)) = &f.app.dialog else { panic!() };
-    assert_eq!(t.mode.cur(), "native");
-    f.app.on_key(code(KeyCode::Enter));
-    // The progress dialog: every step done, the bar full, then enter opens Codex.
-    let Some(Dialog::Progress(p)) = &f.app.dialog else { panic!("progress dialog") };
-    let RunPhase::Ready(r) = &p.phase else { panic!("ready") };
-    assert_eq!((r.target, r.mode.as_str(), r.budget), (AgentKind::Codex, "native", 6000));
-    assert!(p.steps.iter().all(|s| s.state == StepState::Done));
-    let out = render(&mut f.app, 110, 30);
-    for want in ["Transfer to Codex", "Claude → Codex", "Index transcripts", "Plan", "not needed, everything fits", "Build handoff", "✓ Ready", "100 %", "████", "enter Open in Codex", "esc Back to the transfer dialog"] {
-        assert!(out.contains(want), "{want}: {out}");
-    }
-    assert!(out.contains("Nothing is written yet: the Codex session file is created when you open it."), "{out}");
-    // esc goes back to the transfer dialog with its settings.
-    f.app.on_key(code(KeyCode::Esc));
-    let Some(Dialog::Transfer(t)) = &f.app.dialog else { panic!("back in the transfer dialog") };
-    assert_eq!(t.cap, Some(6000));
-    assert!(f.app.pending.is_none());
-    f.app.on_key(code(KeyCode::Enter));
-    f.app.on_key(code(KeyCode::Enter));
-    match &f.app.pending {
-        Some(Pending::Launch(r)) => assert_eq!((r.target, r.mode.as_str()), (AgentKind::Codex, "native")),
-        other => panic!("expected Launch, got {other:?}"),
-    }
-}
-
-#[test]
-fn prepare_reports_each_step_and_stops_on_cancel() {
-    let f = fx();
-    let spec = TransferSpec { sid: f.claude_sid.clone(), target: AgentKind::Codex, model: None, effort: None, mode: None, cap: None };
-    let mut events = Vec::new();
-    let r = transfer_run::prepare_transfer(&f.app.ctx, &spec, &mut |e| events.push(e), &AtomicBool::new(false)).unwrap();
-    let done: Vec<Step> = events.iter().filter_map(|e| if let JobEvent::Done { step, .. } = e { Some(*step) } else { None }).collect();
-    assert_eq!(done, Step::ALL.to_vec());
-    assert!(events.contains(&JobEvent::Done { step: Step::Summary, detail: "not needed, everything fits the budget".into() }));
-    assert_eq!(r.mode, "native");
-    assert!(r.doc.messages.len() >= 2 && r.tokens > 0);
-    // A set cancel flag stops before indexing; nothing is planned or written.
-    let mut events = Vec::new();
-    let e = transfer_run::prepare_transfer(&f.app.ctx, &spec, &mut |e| events.push(e), &AtomicBool::new(true)).unwrap_err();
-    assert!(e.is::<crate::summary::Cancelled>(), "{e:#}");
-    assert_eq!(events.len(), 1, "{events:?}");
-}
-
-#[test]
 fn delete_trashes_frag_record_only() {
     let mut f = fx();
     let n = f.app.sessions.len();
@@ -665,8 +542,9 @@ fn attach_picks_segment_then_target() {
 fn help_and_quit() {
     let mut f = fx();
     f.app.on_key(ch('?'));
-    let out = render(&mut f.app, 100, 24);
+    let out = render(&mut f.app, 120, 30);
     assert!(out.contains("Keys") && out.contains("enter continues, tab shows details"), "{out}");
+    assert!(out.contains("Continue in last segment's agent or reattach to its bg agent"), "{out}");
     f.app.on_key(code(KeyCode::Esc));
     assert!(f.app.dialog.is_none() && !f.app.quit);
     f.app.on_key(ch('q'));
@@ -880,31 +758,7 @@ fn every_column_shows_its_name_and_sort_arrow() {
 
 
 #[test]
-fn esc_wins_over_a_queued_ready_and_a_lost_job_fails() {
-    let mut f = fx();
-    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
-    for k in [KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
-        f.app.on_key(code(k));
-    }
-    let Some(Dialog::Progress(p)) = &mut f.app.dialog else { panic!("progress dialog") };
-    p.cancel_with_ready_queued();
-    assert!(matches!(p.phase, RunPhase::Cancelled), "a cancelled run cannot be opened");
-    p.lose_the_job();
-    assert!(matches!(&p.phase, RunPhase::Failed(e) if e.contains("stopped unexpectedly")));
-    f.app.on_key(code(KeyCode::Enter));
-    assert!(f.app.pending.is_none());
-}
-
-#[test]
-fn an_empty_continue_picker_does_not_panic() {
-    let mut f = fx();
-    f.app.dialog = Some(Dialog::Continue(ContinueForm { sid: f.mixed_sid.clone(), title: "gone".into(), opts: vec![], sel: 0 }));
-    f.app.on_key(code(KeyCode::Enter));
-    assert!(f.app.pending.is_none());
-}
-
-#[test]
-fn narrow_dialogs_keep_their_fields_and_keys() {
+fn narrow_new_dialog_keeps_its_fields_and_keys() {
     let mut f = fx();
     f.app.on_key(ch('n'));
     let out = render(&mut f.app, 50, 24);
@@ -912,23 +766,6 @@ fn narrow_dialogs_keep_their_fields_and_keys() {
         assert!(out.contains(want), "{want}:\n{out}");
     }
     assert!(!out.contains("Model") && !out.contains("Effort"), "{out}");
-    // The transfer dialog on a short screen keeps its fields; the preview gives way.
-    f.app.dialog = None;
-    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
-    f.app.on_key(ch('t'));
-    let out = render(&mut f.app, 60, 16);
-    for want in ["Agent", "Mode", "Budget", "enter Transfer"] {
-        assert!(out.contains(want), "{want}:\n{out}");
-    }
-    assert!(!out.contains("Model") && !out.contains("Effort"), "transfer hides model/effort:\n{out}");
-    // A short screen: the transfer is ready and enter is still shown.
-    f.app.dialog = None;
-    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
-    for k in [KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
-        f.app.on_key(code(k));
-    }
-    let out = render(&mut f.app, 60, 10);
-    assert!(out.contains("Ready") && out.contains("enter") && out.contains("Open in Claude"), "{out}");
 }
 
 #[test]
@@ -967,22 +804,12 @@ fn settings_show_the_shared_layer_and_every_agents_mcp() {
 }
 
 #[test]
-fn a_short_strip_lists_sessions_and_dialogs_keep_their_keys() {
+fn a_short_strip_lists_sessions_and_keys() {
     let mut f = fx();
     // A terminal docked as a strip: tabs, column names, both sessions and the keys in 6 rows.
     let out = render(&mut f.app, 160, 6);
     assert!(out.contains("Session") && out.contains("Fix the pelican bug") && out.contains("Write docs"), "{out}");
     assert!(out.contains("1–2 of 2") && out.contains("q Quit"), "{out}");
-    // The continue dialog wraps instead of cutting, and its keys stay on screen.
-    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
-    f.app.on_key(code(KeyCode::Enter));
-    for (w, h) in [(160u16, 8u16), (40, 24), (40, 10)] {
-        let out = render(&mut f.app, w, h);
-        assert!(out.contains("esc Cancel") || out.contains("esc"), "{w}x{h}:\n{out}");
-        assert!(!out.contains('…'), "{w}x{h}: nothing cut:\n{out}");
-    }
-    let out = render(&mut f.app, 40, 24);
-    assert!(out.contains("catches up in a new") && out.contains("Claude session"), "{out}");
 }
 
 #[test]
@@ -998,37 +825,8 @@ fn a_narrow_search_puts_the_session_title_on_its_own_line() {
 }
 
 #[test]
-fn agy_transfer_upgrades_old_seeded_history() {
-    let mut fx = fx();
-    let app = &mut fx.app;
-    let store = &app.ctx.store;
-    app.ctx.cfg.frag.agents.push("agy".into());
-    crate::adapters::agy::catalog::save(
-        &app.ctx.paths.agy_root(),
-        "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n",
-    ).unwrap();
-    let handoff = seg(store, AgentKind::Agy, "seeded-agy", "/seeded-agy.db", "/work/alpha", "Agy handoff", vec![
-        item("0", ItemKind::Injected, "This is a continuation of frag session test", false),
-        item("1", ItemKind::Assistant, "Ready to continue", false),
-    ]);
-    store.attach_segment(&handoff, &fx.claude_sid).unwrap();
-    store.set_covers(&handoff, &store.segment_marks(&fx.claude_sid).unwrap()).unwrap();
-    app.reload();
-    app.sel = app.sessions.iter().position(|row| row.id == fx.claude_sid).unwrap();
-    app.on_key(KeyEvent::from(KeyCode::Char('t')));
-    app.on_key(KeyEvent::from(KeyCode::Left)); // The picker starts on Claude, next after Agy.
-    let Some(Dialog::Transfer(form)) = &app.dialog else { panic!("missing transfer dialog") };
-    assert_eq!(form.target, AgentKind::Agy);
-    assert_eq!(form.mode.items, ["native", "seeded"]);
-    assert_eq!(form.preview.as_ref().unwrap().mode, "native");
-    app.on_key(KeyEvent::from(KeyCode::Enter));
-    assert!(matches!(app.dialog, Some(Dialog::Progress(_))));
-    assert!(app.pending.is_none(), "seeded history must be re-transferred instead of resuming");
-}
-
-#[test]
 fn last_used_model_and_effort_preselect_unless_pinned() {
-    let mut f = fx();
+    let f = fx();
     let mut cfg = Config::default();
     // Fixture segments record model `m-1`, effort `low`.
     cfg.apply_last_used(&f.app.ctx.store, &f.app.ctx.paths);
@@ -1038,11 +836,6 @@ fn last_used_model_and_effort_preselect_unless_pinned() {
     cfg.agents.claude.default_effort = "max".into();
     cfg.apply_last_used(&f.app.ctx.store, &f.app.ctx.paths);
     assert_eq!(cfg.agents.claude.default_effort, "max");
-    f.app.ctx.cfg = cfg;
-    let list = vec![crate::adapters::ModelInfo::named("opus"), crate::adapters::ModelInfo::named("sonnet")];
-    assert_eq!(super::app::find_model(&list, "claude-sonnet-5-5", "low"), Some(1));
-    let agy = vec![crate::adapters::ModelInfo::named("gemini-4-hydrogen")];
-    assert_eq!(super::app::find_model(&agy, "gemini-4-hydrogen-low", "low"), Some(0));
 }
 
 #[test]
@@ -2686,7 +2479,7 @@ fn secret_blocked_recovery_modal_shows_masked_gate1_findings_or_gate2_fallback()
 }
 
 #[test]
-fn cancel_continue_dialog_releases_acquired_rw_lock() {
+fn failed_workspace_resume_releases_acquired_rw_lock() {
     use std::io::{BufRead, BufReader, Read, Write as _};
     use std::net::TcpListener;
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -2862,9 +2655,10 @@ fn cancel_continue_dialog_releases_acquired_rw_lock() {
         .position(|r| matches!(r, ListRow::Local { session, .. } if session.id == sid))
         .unwrap();
 
-    // Press Enter -> acquires lock and opens Dialog::Continue because session has Claude + Codex.
+    // Enter reserves the workspace snapshot before scheduling the native resume.
     f.app.on_key(code(KeyCode::Enter));
-    assert!(matches!(f.app.dialog, Some(Dialog::Continue(_))), "expected Dialog::Continue");
+    assert!(matches!(f.app.pending.take(), Some(Pending::Resume { sid: target }) if target == sid));
+    assert!(f.app.dialog.is_none());
     assert_eq!(locks.load(Ordering::SeqCst), 1);
     let ctx = &f.app.ctx;
     let blocked = crate::launch::with_session_lock::<()>(ctx, &sid, None, || {
@@ -2874,13 +2668,12 @@ fn cancel_continue_dialog_releases_acquired_rw_lock() {
     assert_eq!(unlocks.load(Ordering::SeqCst), 0);
     assert!(crate::workspace::has_active_lock_lease(&f.app.ctx.paths, "frag-team", "snap_multi"));
 
-    // Press Esc -> cancels ContinueForm AND releases acquired rw lock!
-    f.app.on_key(code(KeyCode::Esc));
-    assert!(f.app.dialog.is_none());
-    assert_eq!(unlocks.load(Ordering::SeqCst), 1, "cancelling ContinueForm must unlock session");
+    // An unsuccessful start releases both the server lease and the local reservation.
+    f.app.apply_launch_outcome(Err(anyhow::anyhow!("could not start agent")));
+    assert_eq!(unlocks.load(Ordering::SeqCst), 1, "failed resume must unlock session");
     assert!(
         !crate::workspace::has_active_lock_lease(&f.app.ctx.paths, "frag-team", "snap_multi"),
-        "local lock lease must be removed on ContinueForm cancel"
+        "local lock lease must be removed after a failed resume"
     );
 
     server.join().unwrap();
@@ -2918,8 +2711,6 @@ fn active_session_blocks_reentry_in_both_personal_and_workspace() {
         "{:?}",
         f.app.msg.as_ref().map(|m| m.text.as_str())
     );
-    f.app.on_key(ch('t'));
-    assert!(f.app.dialog.is_none(), "must not open Transfer on already-open Personal session");
 
     // 2. Workspace rw session open in another window (must block BEFORE touching remote server!).
     let w_sid = f.mixed_sid.clone();
@@ -3044,7 +2835,7 @@ fn enter_on_background_session_attaches_and_other_actions_are_blocked() {
     assert!(matches!(&f.app.pending, Some(Pending::Attach { sid: s }) if *s == sid), "{:?}", f.app.pending);
     f.app.pending = None;
     f.app.on_key(code(KeyCode::Esc));
-    for key in ['t', 'd', 'a'] {
+    for key in ['d', 'a'] {
         f.app.on_key(ch(key));
         assert!(f.app.dialog.is_none(), "{key} must not open a dialog on a [bg] session");
         assert!(f.app.msg.as_ref().is_some_and(|m| m.err && m.text.contains("running in bg")), "{key}: {:?}", f.app.msg.as_ref().map(|m| &m.text));

@@ -10,6 +10,7 @@ mod doctor;
 mod env;
 mod ingest;
 mod launch;
+mod llm;
 mod markers;
 mod mcp;
 mod memory;
@@ -19,11 +20,7 @@ mod pty;
 mod render;
 mod settings;
 mod setup;
-mod standing;
 mod store;
-mod summary;
-mod transfer;
-mod transfer_run;
 mod trash;
 mod tui;
 mod usage;
@@ -64,27 +61,16 @@ enum Cmd {
         #[arg(long)]
         share: Option<String>,
     },
-    /// Continue a session, optionally in another agent
+    /// Resume the last native segment of a session
     Resume {
         session: String,
-        #[arg(long)]
-        agent: Option<String>,
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
-        /// native | seeded
-        #[arg(long)]
-        mode: Option<String>,
         /// Non-interactive: send this prompt, print the reply, exit
         #[arg(long)]
         print: Option<String>,
-        /// Show the transfer preview and exit
-        #[arg(long)]
-        dry_run: bool,
-        /// Max tokens of the transferred context (overrides transfer.max_tokens for this run)
-        #[arg(long)]
-        budget: Option<u64>,
     },
     /// List sessions
     Ls {
@@ -485,8 +471,8 @@ fn main() -> Result<()> {
         Some(Cmd::New { agent, model, effort, cwd, title, print, workspace, share }) => {
             cli::new(agent, model, effort, cwd, title, print, workspace, share)
         }
-        Some(Cmd::Resume { session, agent, model, effort, mode, print, dry_run, budget }) => {
-            cli::resume(session, agent, model, effort, mode, print, dry_run, budget)
+        Some(Cmd::Resume { session, model, effort, print }) => {
+            cli::resume(session, model, effort, print)
         }
         Some(Cmd::Rm { session, native }) => cli::rm(session, native),
         Some(Cmd::Usage { agent, cached, json }) => cli::usage(agent, cached, json),

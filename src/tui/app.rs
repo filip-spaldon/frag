@@ -1,6 +1,5 @@
 //! TUI state and key handling. No terminal access here, so it is testable with an in-memory store.
 
-use crate::adapters::{self, ModelInfo};
 use crate::bg;
 use crate::cli::{self, Ctx};
 use crate::ingest;
@@ -8,9 +7,6 @@ use crate::launch;
 use super::theme;
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
-use crate::summary::Cancelled;
-use crate::transfer_run::{self, Event as JobEvent, Preview, Ready, Step, TransferSpec};
-use crate::standing;
 use crate::trash;
 use crate::config::{AccessRole, KeyAction, RemoteWorkspaceCfg, format_key_event};
 use crate::settings::{self, Tab};
@@ -21,7 +17,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -262,16 +257,14 @@ pub struct Msg {
     pub err: bool,
 }
 
-/// Transfer, delete, archive and attach refuse a session whose agent runs in this window.
+/// Delete, archive and attach refuse a session whose agent runs in this window.
 const BG_BLOCKED: &str = "session is running in bg — enter on it to return to its agent";
 
 /// Something that needs the real terminal; the main loop suspends the TUI to run it.
 #[derive(Clone, Debug)]
 pub enum Pending {
-    /// Resumes the only segment of a session.
+    /// Resumes the last segment of a session.
     Resume { sid: String },
-    /// Resumes a segment that misses nothing of the session; it becomes the last one.
-    ResumeSegment { sid: String, seg_id: String },
     New {
         agent: AgentKind,
         cwd: PathBuf,
@@ -279,8 +272,6 @@ pub enum Pending {
         workspace: String,
         share_mode: String,
     },
-    /// Writes a prepared transfer into the target agent and opens it.
-    Launch(Box<Ready>),
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
     Edit { path: PathBuf, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter },
     /// Brings back the agent of a session that runs in the background.
@@ -291,8 +282,7 @@ impl Pending {
     /// The session a launch opens, when known before it runs (a new session gets its id later).
     fn sid(&self) -> Option<&str> {
         match self {
-            Pending::Resume { sid } | Pending::ResumeSegment { sid, .. } | Pending::Attach { sid } => Some(sid),
-            Pending::Launch(r) => Some(&r.sid),
+            Pending::Resume { sid } | Pending::Attach { sid } => Some(sid),
             Pending::New { .. } | Pending::Edit { .. } => None,
         }
     }
@@ -574,49 +564,6 @@ impl UsageForm {
 
 // ---------- forms ----------
 
-#[derive(Clone, Debug)]
-pub struct Choice {
-    pub items: Vec<String>,
-    pub idx: usize,
-}
-
-impl Choice {
-    fn new(items: Vec<String>, current: &str) -> Self {
-        let mut items = items;
-        if !current.is_empty() && !items.iter().any(|i| i == current) {
-            items.insert(0, current.to_string());
-        }
-        let idx = items.iter().position(|i| i == current).unwrap_or(0);
-        Choice { items, idx }
-    }
-    pub fn cur(&self) -> &str {
-        self.items.get(self.idx).map(String::as_str).unwrap_or("")
-    }
-    fn step(&mut self, d: i32) {
-        if self.items.is_empty() {
-            return;
-        }
-        let n = self.items.len() as i32;
-        self.idx = ((self.idx as i32 + d).rem_euclid(n)) as usize;
-    }
-}
-
-/// The picker entry for a model id: exact, an effort variant (`gemini-x-low`), or the alias of
-/// a full transcript id (`claude-opus-5-5` is `opus`).
-pub(crate) fn find_model(list: &[ModelInfo], id: &str, effort: &str) -> Option<usize> {
-    if id.is_empty() {
-        return None;
-    }
-    let base = id.strip_suffix(&format!("-{effort}")).filter(|_| !effort.is_empty()).unwrap_or(id);
-    list.iter().position(|m| m.id == id).or_else(|| list.iter().position(|m| m.id == base)).or_else(|| {
-        let full = id.to_lowercase();
-        list.iter().position(|m| {
-            let alias = adapters::base_id(&m.id).to_lowercase();
-            !alias.contains(|c: char| c.is_ascii_digit()) && full.starts_with("claude-") && full.contains(&format!("-{alias}"))
-        })
-    })
-}
-
 pub struct NewForm {
     pub agent: AgentKind,
     pub cwd: String,
@@ -815,53 +762,6 @@ pub struct RenameForm {
     pub error: Option<String>,
 }
 
-pub struct TransferForm {
-    pub sid: String,
-    pub title: String,
-    pub last_agent: AgentKind,
-    pub target: AgentKind,
-    pub mode: Choice,
-    pub cap: Option<u64>,
-    pub cap_default: u64,
-    /// Text of the budget cap while it is being edited (`e`).
-    pub editing: Option<String>,
-    pub field: usize,
-    pub preview: Result<Preview, String>,
-    /// The target already has every message: Enter resumes its session, no transfer.
-    pub resumes: bool,
-}
-
-impl TransferForm {
-    pub const FIELDS: usize = 2;
-    fn new(ctx: &Ctx, sid: &str, title: &str, last_agent: AgentKind) -> Self {
-        let target = cycle_agent(ctx, last_agent, 1);
-        let mut f = TransferForm {
-            sid: sid.to_string(),
-            title: title.to_string(),
-            last_agent,
-            target,
-            mode: transfer_modes(ctx),
-            cap: None,
-            cap_default: ctx.cfg.transfer.max_tokens,
-            editing: None,
-            field: 0,
-            preview: Err(String::new()),
-            resumes: false,
-        };
-        f.recompute(ctx);
-        f
-    }
-    fn recompute(&mut self, ctx: &Ctx) {
-        let segs = ctx.store.session_segments(&self.sid).unwrap_or_default();
-        self.resumes = matches!(
-            transfer_run::decide_continuation(ctx, &segs, self.target, Some(self.mode.cur()), true),
-            Ok(transfer_run::Continuation::Resume(_))
-        );
-        self.preview = transfer_run::preview(ctx, &self.sid, self.target, None, Some(self.mode.cur()), self.cap)
-            .map_err(|e| format!("{e:#}"));
-    }
-}
-
 pub struct DeleteForm {
     pub sid: String,
     pub title: String,
@@ -885,269 +785,15 @@ pub struct PickForm {
     pub sel: usize,
 }
 
-/// One agent a session can continue in.
-pub struct ContinueOpt {
-    pub agent: AgentKind,
-    /// The agent's segment that misses the least of the session.
-    pub seg_id: String,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    /// Prompts made elsewhere (the other agent, or a copy brought up to date) that it never got.
-    pub prompts: i64,
-    /// Turns made elsewhere whose prompt it got but not every reply.
-    pub replies: i64,
-    /// When behind: what the catch-up session gets (the transfer plan).
-    pub plan: Option<Result<String, String>>,
-}
-
-impl ContinueOpt {
-    pub fn behind(&self) -> bool {
-        self.prompts + self.replies > 0
-    }
-}
-
-/// `enter` on a session that lives in both agents: where to continue.
-pub struct ContinueForm {
-    pub sid: String,
-    pub title: String,
-    /// The agent the session went on in last first.
-    pub opts: Vec<ContinueOpt>,
-    pub sel: usize,
-}
-
-/// The session's segments after indexing their transcripts, so prompts and replies written
-/// outside frag count when deciding who is behind.
-fn fresh_segments(ctx: &Ctx, sid: &str) -> Result<Vec<SegmentRow>> {
-    transfer_run::refresh_session(ctx, &ctx.store.session_segments(sid)?, &AtomicBool::new(false))?;
-    ctx.store.session_segments(sid)
-}
-
-/// The segment the user chose to resume, while it still misses nothing of the session.
-fn current_segment(ctx: &Ctx, sid: &str, seg_id: &str) -> Result<SegmentRow> {
-    let segs = fresh_segments(ctx, sid)?;
-    let st = standing::standings(&ctx.store, &segs)?;
-    match st.iter().find(|s| segs[s.seg].id == seg_id && !s.behind()) {
-        Some(s) => Ok(segs[s.seg].clone()),
-        None => bail!("the session changed since you chose; press enter again"),
-    }
-}
-
-impl ContinueForm {
-    fn new(ctx: &Ctx, sid: &str, title: &str) -> Result<Self> {
-        let segs = fresh_segments(ctx, sid)?;
-        if segs.is_empty() {
-            bail!("session has no segments any more");
-        }
-        let mut opts = Vec::new();
-        for st in standing::standings(&ctx.store, &segs)? {
-            let (agent, s) = (st.agent, &segs[st.seg]);
-            // Synthetic placeholders such as `<synthetic>` are no model to launch with.
-            let model = s.model.clone().filter(|m| !m.starts_with('<'));
-            let plan = st.behind().then(|| {
-                let m = model.clone().unwrap_or_else(|| ctx.cfg.agent(agent).default_model.clone());
-                transfer_run::preview(ctx, sid, agent, Some(&m), None, None).map(|p| p.plan).map_err(|e| format!("{e:#}"))
-            });
-            opts.push(ContinueOpt { agent, seg_id: s.id.clone(), model, effort: s.effort.clone(), prompts: st.prompts, replies: st.replies, plan });
-        }
-        Ok(ContinueForm { sid: sid.to_string(), title: title.to_string(), opts, sel: 0 })
-    }
-}
-
-/// Where a step of a running transfer stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StepState {
-    Wait,
-    Run,
-    Done,
-    Stopped,
-}
-
-pub struct StepView {
-    pub step: Step,
-    pub label: String,
-    pub state: StepState,
-    pub detail: String,
-    pub frac: f64,
-    pub started: Option<Instant>,
-    pub took: Option<Duration>,
-}
-
-pub enum RunPhase {
-    Running,
-    /// `esc` was pressed; the job is stopping.
-    Stopping,
-    Ready(Box<Ready>),
-    Cancelled,
-    Failed(String),
-}
-
-enum JobMsg {
-    Event(JobEvent),
-    Ready(Box<Ready>),
-    Cancelled,
-    Failed(String),
-}
-
-/// A transfer being prepared in the background; `enter` opens the target once it is ready.
-pub struct ProgressForm {
-    pub title: String,
-    pub from: AgentKind,
-    pub target: AgentKind,
-    /// Model, effort and mode on one line.
-    pub setup: String,
-    pub steps: Vec<StepView>,
-    pub warnings: Vec<String>,
-    pub phase: RunPhase,
-    pub t0: Instant,
-    rx: mpsc::Receiver<JobMsg>,
-    cancel: Arc<AtomicBool>,
-    /// The transfer dialog `esc` goes back to.
-    back: Option<Box<TransferForm>>,
-}
-
-impl ProgressForm {
-    /// Share of the work done, 0 to 1.
-    pub fn progress(&self) -> f64 {
-        let total: f64 = self.steps.iter().map(|s| s.step.weight()).sum();
-        let done: f64 = self
-            .steps
-            .iter()
-            .map(|s| {
-                s.step.weight()
-                    * match s.state {
-                        StepState::Done => 1.0,
-                        StepState::Run | StepState::Stopped => s.frac,
-                        StepState::Wait => 0.0,
-                    }
-            })
-            .sum();
-        if total > 0.0 { done / total } else { 0.0 }
-    }
-
-    pub fn running(&self) -> bool {
-        matches!(self.phase, RunPhase::Running | RunPhase::Stopping)
-    }
-
-    pub fn has_back(&self) -> bool {
-        self.back.is_some()
-    }
-
-    fn step_mut(&mut self, step: Step) -> &mut StepView {
-        let i = self.steps.iter().position(|s| s.step == step).unwrap_or(0);
-        &mut self.steps[i]
-    }
-
-    fn apply(&mut self, e: JobEvent) {
-        let now = Instant::now();
-        match e {
-            JobEvent::Run { step, detail, frac } => {
-                let s = self.step_mut(step);
-                if s.state == StepState::Wait {
-                    s.started = Some(now);
-                }
-                s.state = StepState::Run;
-                s.detail = detail;
-                // The bar never moves back.
-                s.frac = frac.clamp(0.0, 1.0).max(s.frac);
-            }
-            JobEvent::Label { step, label } => self.step_mut(step).label = label,
-            JobEvent::Done { step, detail } => {
-                let s = self.step_mut(step);
-                s.took = Some(s.started.map_or(Duration::ZERO, |t| now - t));
-                s.state = StepState::Done;
-                s.detail = detail;
-                s.frac = 1.0;
-            }
-            JobEvent::Warn { text, .. } => self.warnings.push(text),
-        }
-    }
-
-    /// Takes in what the job reported.
-    fn poll(&mut self) {
-        loop {
-            let m = match self.rx.try_recv() {
-                Ok(m) => m,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    // The job ended without a result.
-                    if self.running() {
-                        self.stop_steps();
-                        self.phase = RunPhase::Failed("the transfer job stopped unexpectedly; nothing was written".into());
-                    }
-                    break;
-                }
-            };
-            match m {
-                JobMsg::Event(e) => self.apply(e),
-                // Esc wins over a result already on its way.
-                JobMsg::Ready(_) if self.cancel.load(Ordering::Relaxed) => {
-                    self.stop_steps();
-                    self.phase = RunPhase::Cancelled;
-                }
-                JobMsg::Ready(r) => self.phase = RunPhase::Ready(r),
-                JobMsg::Cancelled => {
-                    self.stop_steps();
-                    self.phase = RunPhase::Cancelled;
-                }
-                JobMsg::Failed(e) => {
-                    self.stop_steps();
-                    self.phase = RunPhase::Failed(e);
-                }
-            }
-        }
-    }
-
-    fn stop_steps(&mut self) {
-        let now = Instant::now();
-        for s in &mut self.steps {
-            if s.state == StepState::Run {
-                s.state = StepState::Stopped;
-                s.took = s.started.map(|t| now - t);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-impl ProgressForm {
-    /// Esc during the last step: the job's Ready is still queued when the cancel lands.
-    pub fn cancel_with_ready_queued(&mut self) {
-        let RunPhase::Ready(r) = std::mem::replace(&mut self.phase, RunPhase::Stopping) else { panic!("not ready") };
-        let (tx, rx) = mpsc::channel();
-        tx.send(JobMsg::Ready(r)).unwrap();
-        self.rx = rx;
-        self.cancel.store(true, Ordering::Relaxed);
-        self.poll();
-    }
-
-    /// The job's thread ends without a result.
-    pub fn lose_the_job(&mut self) {
-        let (_, rx) = mpsc::channel();
-        self.rx = rx;
-        self.phase = RunPhase::Running;
-        self.poll();
-    }
-}
-
-impl Drop for ProgressForm {
-    fn drop(&mut self) {
-        // A dialog closed mid-run stops the job, and with it a running summary command.
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
 pub enum Dialog {
     Settings(SettingsForm),
     Publish(PublishForm),
     Usage(Box<UsageForm>),
-    Progress(Box<ProgressForm>),
-    Continue(ContinueForm),
     New(NewForm),
     PullRemote(PullRemoteForm),
     Divergence(DivergenceForm),
     ShareSession(ShareSessionForm),
     Rename(RenameForm),
-    Transfer(Box<TransferForm>),
     Delete(DeleteForm),
     Pick(PickForm),
     Help,
@@ -1544,11 +1190,6 @@ pub struct App {
 impl App {
     pub fn refresh_agy_models(&mut self) {
         self.ctx.cfg.apply_last_used(&self.ctx.store, &self.ctx.paths);
-        if let Some(Dialog::Transfer(form)) = &mut self.dialog
-            && form.target == AgentKind::Agy
-        {
-            form.recompute(&self.ctx);
-        }
     }
 
     pub fn new(ctx: Ctx) -> Self {
@@ -1859,9 +1500,7 @@ impl App {
         }
         let agent = match &p {
             Pending::New { agent, .. } => Some(*agent),
-            Pending::Launch(r) => Some(r.target),
             Pending::Resume { sid } => self.ctx.store.session(sid).ok().and_then(|s| s.chain.last().copied()),
-            Pending::ResumeSegment { seg_id, .. } => self.ctx.store.segment(seg_id).ok().flatten().map(|g| g.agent),
             Pending::Edit { .. } | Pending::Attach { .. } => None,
         };
         if let Some(a) = agent {
@@ -2164,15 +1803,7 @@ impl App {
     ) -> Result<launch::LaunchOutcome> {
         match p {
             Pending::Resume { sid } => launch::with_session_lock(ctx, sid, reservation, || {
-                let segs = ctx.store.session_segments(sid)?;
-                let seg = segs.last().context("session has no segments")?;
-                let spec = cli::resume_spec(sid, seg, None, None, None);
-                cli::finish_quiet(ctx, sid, launch::launch_locked(ctx, &spec, pty))
-            }),
-            Pending::ResumeSegment { sid, seg_id } => launch::with_session_lock(ctx, sid, reservation, || {
-                let seg = current_segment(ctx, sid, seg_id)?;
-                let spec = cli::resume_spec(sid, &seg, None, None, None);
-                cli::resume_segment_locked(ctx, sid, &seg, &spec, pty)
+                cli::resume_last_locked(ctx, sid, None, None, None, pty)
             }),
             Pending::New { agent, cwd, title, workspace, share_mode } => {
                 let (sid, spec) = if workspace == "personal" && share_mode == "private" {
@@ -2191,9 +1822,6 @@ impl App {
                     )?
                 };
                 cli::finish_quiet(ctx, &sid, launch::launch_with_pty(ctx, &spec, pty, reservation))
-            }
-            Pending::Launch(r) => {
-                cli::finish_quiet(ctx, &r.sid, transfer_run::launch_prepared_with_pty(ctx, r, None, pty, reservation))
             }
             Pending::Edit { .. } => unreachable!("handled by execute"),
             Pending::Attach { .. } => unreachable!("handled by the event loop"),
@@ -2280,10 +1908,6 @@ impl App {
         }
         if keys.matches(KeyAction::Share, k) {
             self.open_share_session();
-            return;
-        }
-        if keys.matches(KeyAction::Transfer, k) {
-            self.open_transfer();
             return;
         }
         if keys.matches(KeyAction::New, k) {
@@ -2723,7 +2347,7 @@ impl App {
         Ok(outcome)
     }
 
-    /// `enter` on a session (the list, or a search match): resume it, or ask where to continue.
+    /// `enter` on a session (the list, or a search match): resume its last segment.
     fn resume_session(&mut self, s: &SessionRow) {
         if self.is_bg(&s.id) {
             self.pending = Some(Pending::Attach { sid: s.id.clone() });
@@ -2739,35 +2363,7 @@ impl App {
         if s.chain.is_empty() {
             return self.error("session has no segments");
         }
-        if s.chain.len() > 1 {
-            let (id, title) = (s.id.clone(), s.title.clone());
-            match ContinueForm::new(&self.ctx, &id, &title) {
-                // One agent with several segments: nothing to choose. Its segment that misses
-                // nothing resumes; otherwise it catches up.
-                Ok(f) if f.opts.len() == 1 => self.confirm(Dialog::Continue(f)),
-                Ok(f) => self.dialog = Some(Dialog::Continue(f)),
-                Err(e) => self.error(format!("{e:#}")),
-            }
-            return;
-        }
         self.pending = Some(Pending::Resume { sid: s.id.clone() });
-    }
-
-    fn open_transfer(&mut self) {
-        let Some(s) = self.selected() else { return };
-        if self.is_bg(&s.id) {
-            return self.error(BG_BLOCKED);
-        }
-        if s.status == "trashed" {
-            return self.error("session is in the trash; press r to restore it first");
-        }
-        if launch::is_session_active(&self.ctx.paths, &s.id) {
-            self.active_sessions.insert(s.id.clone());
-            return self.error("session is already open in another frag window");
-        }
-        let Some(last) = s.chain.last().copied() else { return self.error("session has no segments") };
-        let (id, title) = (s.id.clone(), s.title.clone());
-        self.dialog = Some(Dialog::Transfer(Box::new(TransferForm::new(&self.ctx, &id, &title, last))));
     }
 
     fn open_rename(&mut self) {
@@ -3058,15 +2654,6 @@ impl App {
                     self.act_open();
                 }
             }
-            KeyCode::Char('t') => {
-                if d.remote_snap.is_some() {
-                    self.info("remote session is not pulled locally yet; press f to fork");
-                } else {
-                    let id = d.session.id.clone();
-                    self.select_session(&id);
-                    self.open_transfer();
-                }
-            }
             KeyCode::Char('e') => {
                 if d.remote_snap.is_some() {
                     self.info("remote session is not pulled locally yet; press f to fork");
@@ -3284,7 +2871,6 @@ impl App {
 
     fn dialog_key(&mut self, k: KeyEvent) {
         let mut d = match self.dialog.take() {
-            Some(Dialog::Progress(f)) => return self.progress_key(f, k),
             Some(Dialog::Settings(f)) => return self.settings_key(f, k),
             Some(Dialog::Publish(f)) => return self.publish_key(f, k),
             Some(Dialog::Usage(f)) => return self.usage_key(f, k),
@@ -3300,7 +2886,7 @@ impl App {
             None => return,
         };
         let out = match &mut d {
-            Dialog::Progress(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::QuitRunning => Outcome::Keep,
+            Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::QuitRunning => Outcome::Keep,
             Dialog::Help => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter) {
                     Outcome::Close
@@ -3308,13 +2894,11 @@ impl App {
                     Outcome::Keep
                 }
             }
-            Dialog::Continue(f) => continue_key(f, k),
             Dialog::New(f) => new_key(f, k, &self.ctx),
             Dialog::PullRemote(f) => pull_remote_key(f, k, &self.ctx),
             Dialog::Divergence(f) => divergence_key(f, k),
             Dialog::ShareSession(f) => share_session_key(f, k, &self.ctx),
             Dialog::Rename(f) => rename_key(f, k),
-            Dialog::Transfer(f) => transfer_key(f, k, &self.ctx),
             Dialog::Delete(f) => delete_key(f, k),
             Dialog::Pick(f) => pick_key(f, k),
             Dialog::StopAgent { .. } => match k.code {
@@ -3332,27 +2916,6 @@ impl App {
 
     fn confirm(&mut self, d: Dialog) {
         match d {
-            Dialog::Continue(f) => {
-                let Some(o) = f.opts.get(f.sel).or(f.opts.last()) else {
-                    return self.error("nothing to continue: the session has no segments");
-                };
-                let sid = f.sid.clone();
-                self.pending = Some(if !o.behind() {
-                    Pending::ResumeSegment { sid, seg_id: o.seg_id.clone() }
-                } else {
-                    // Catch up: the agent gets the whole session in a new native session.
-                    let acfg = self.ctx.cfg.agent(o.agent);
-                    let spec = TransferSpec {
-                        sid,
-                        target: o.agent,
-                        model: Some(o.model.clone().unwrap_or_else(|| acfg.default_model.clone())),
-                        effort: Some(o.effort.clone().unwrap_or_else(|| acfg.default_effort.clone())),
-                        mode: None,
-                        cap: None,
-                    };
-                    return self.start_transfer(spec, None);
-                });
-            }
             Dialog::New(mut f) => {
                 let home = self.ctx.paths.home.clone();
                 if folder_state(&home, &f.cwd) == FolderState::Missing {
@@ -3610,24 +3173,6 @@ impl App {
                     self.dialog = Some(Dialog::Rename(f));
                 }
             }
-            Dialog::Transfer(f) => {
-                let segs = self.ctx.store.session_segments(&f.sid).unwrap_or_default();
-                if let Ok(transfer_run::Continuation::Resume(seg)) =
-                    transfer_run::decide_continuation(&self.ctx, &segs, f.target, Some(f.mode.cur()), true)
-                {
-                    self.pending = Some(Pending::ResumeSegment { sid: f.sid.clone(), seg_id: seg.id });
-                } else {
-                    let spec = TransferSpec {
-                        sid: f.sid.clone(),
-                        target: f.target,
-                        model: None,
-                        effort: None,
-                        mode: Some(f.mode.cur().to_string()),
-                        cap: f.cap,
-                    };
-                    self.start_transfer(spec, Some(f));
-                }
-            }
             Dialog::Delete(f) => {
                 let res = if f.native {
                     trash::trash_native(&self.ctx.store, &self.ctx.paths, &f.sid, &f.files).map(|n| format!("trashed, {n} native file(s) moved"))
@@ -3650,55 +3195,8 @@ impl App {
                 self.reload();
             }
             Dialog::StopAgent { sid } => self.stop_agent(&sid),
-            Dialog::Help | Dialog::QuitRunning | Dialog::Progress(_) | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) => {}
+            Dialog::Help | Dialog::QuitRunning | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) => {}
         }
-    }
-
-    /// Prepares a transfer in the background and shows its progress; `back` is the transfer
-    /// dialog `esc` returns to. Nothing is written until `enter` on the finished run.
-    fn start_transfer(&mut self, spec: TransferSpec, back: Option<Box<TransferForm>>) {
-        let target = spec.target;
-        let title = self.ctx.store.session(&spec.sid).map(|s| s.title).unwrap_or_default();
-        let from = self.ctx.store.session_segments(&spec.sid).ok().and_then(|s| s.last().map(|g| g.agent)).unwrap_or(target);
-        let acfg = self.ctx.cfg.agent(spec.target);
-        let model = spec.model.clone().unwrap_or_else(|| acfg.default_model.clone());
-        let effort = spec.effort.clone().unwrap_or_else(|| acfg.default_effort.clone());
-        let mode = transfer_run::resolve_mode(&self.ctx, spec.mode.as_deref()).unwrap_or_default();
-        let setup = [model.as_str(), effort.as_str(), mode.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
-        let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let stop = cancel.clone();
-        let job = move |ctx: &Ctx| {
-            let events = tx.clone();
-            // A panic in the job ends the run with an error instead of leaving the dialog waiting.
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                transfer_run::prepare_transfer(ctx, &spec, &mut |e| {
-                    let _ = events.send(JobMsg::Event(e));
-                }, &stop)
-            }));
-            let _ = tx.send(match res {
-                Err(p) => JobMsg::Failed(format!("internal error: {}", panic_text(p.as_ref()))),
-                Ok(Ok(_)) if stop.load(Ordering::Relaxed) => JobMsg::Cancelled,
-                Ok(Ok(r)) => JobMsg::Ready(Box::new(r)),
-                Ok(Err(e)) if e.is::<Cancelled>() => JobMsg::Cancelled,
-                Ok(Err(e)) => JobMsg::Failed(format!("{e:#}")),
-            });
-        };
-        match self.ctx.reopen() {
-            Some(Ok(ctx)) => {
-                std::thread::spawn(move || job(&ctx));
-            }
-            Some(Err(e)) => return self.error(format!("{e:#}")),
-            // An in-memory store (tests) cannot be shared with a thread: run here.
-            None => job(&self.ctx),
-        }
-        let steps = Step::ALL
-            .into_iter()
-            .map(|step| StepView { step, label: step.label().to_string(), state: StepState::Wait, detail: String::new(), frac: 0.0, started: None, took: None })
-            .collect();
-        let mut f = ProgressForm { title, from, target, setup, steps, warnings: Vec::new(), phase: RunPhase::Running, t0: Instant::now(), rx, cancel, back };
-        f.poll();
-        self.dialog = Some(Dialog::Progress(Box::new(f)));
     }
 
     fn usage_key(&mut self, mut f: Box<UsageForm>, k: KeyEvent) {
@@ -4136,38 +3634,12 @@ impl App {
         self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(&self.ctx, &self.cwd, tab, sel, memory_filter)));
     }
 
-    fn progress_key(&mut self, mut f: Box<ProgressForm>, k: KeyEvent) {
-        let back = matches!(k.code, KeyCode::Esc | KeyCode::Char('q'));
-        match &f.phase {
-            RunPhase::Running if back => {
-                f.cancel.store(true, Ordering::Relaxed);
-                f.phase = RunPhase::Stopping;
-            }
-            RunPhase::Ready(_) if k.code == KeyCode::Enter => {
-                if let RunPhase::Ready(r) = std::mem::replace(&mut f.phase, RunPhase::Cancelled) {
-                    self.pending = Some(Pending::Launch(r));
-                }
-                return;
-            }
-            RunPhase::Ready(_) | RunPhase::Cancelled | RunPhase::Failed(_) if back => {
-                if let Some(mut t) = f.back.take() {
-                    // A summary made by this run is cached now: the preview may change.
-                    t.recompute(&self.ctx);
-                    self.dialog = Some(Dialog::Transfer(t));
-                }
-                return;
-            }
-            _ => {}
-        }
-        self.dialog = Some(Dialog::Progress(f));
-    }
-
     fn refresh_active_sessions(&mut self) {
         self.active_sessions = launch::active_session_ids(&self.ctx.paths);
         self.active_sessions_checked = Instant::now();
     }
 
-    /// Takes in the progress of a running transfer; true while it runs (the screen animates).
+    /// Polls running agents and dialogs. Returns true while the screen animates.
     pub fn tick(&mut self) -> bool {
         if self.active_sessions_checked.elapsed() >= Duration::from_secs(2) {
             self.refresh_active_sessions();
@@ -4211,10 +3683,6 @@ impl App {
             return true;
         }
         match &mut self.dialog {
-            Some(Dialog::Progress(f)) => {
-                f.poll();
-                f.running()
-            }
             Some(Dialog::Usage(f)) => {
                 f.poll();
                 f.refreshing
@@ -4223,7 +3691,7 @@ impl App {
         }
     }
 
-    /// On quit: stops a running transfer and waits a moment for its summary command to end.
+    /// Releases the workspace reservation and stops hosted agents before quitting.
     pub fn shutdown(&mut self) {
         self.release_workspace_open();
         // Never leave an agent behind: stop each, SIGKILL after 3 s, and give the launch threads
@@ -4248,18 +3716,6 @@ impl App {
                 if let Some(h) = a.handle.take().filter(|h| h.is_finished()) {
                     let _ = h.join();
                 }
-            }
-        }
-        let Some(Dialog::Progress(f)) = &mut self.dialog else { return };
-        if !f.running() {
-            return;
-        }
-        f.cancel.store(true, Ordering::Relaxed);
-        let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(2) {
-            match f.rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(JobMsg::Event(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                _ => break,
             }
         }
     }
@@ -4567,83 +4023,6 @@ fn rename_key(f: &mut RenameForm, k: KeyEvent) -> Outcome {
             Outcome::Keep
         }
     }
-}
-
-/// The message of a caught panic.
-fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
-    p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into())
-}
-
-fn continue_key(f: &mut ContinueForm, k: KeyEvent) -> Outcome {
-    let n = f.opts.len();
-    match k.code {
-        KeyCode::Esc | KeyCode::Char('q') => Outcome::Close,
-        KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-            f.sel = (f.sel + 1) % n.max(1);
-            Outcome::Keep
-        }
-        KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
-            f.sel = (f.sel + n.max(1) - 1) % n.max(1);
-            Outcome::Keep
-        }
-        // A catch-up whose plan failed cannot start; the dialog shows why.
-        KeyCode::Enter if matches!(f.opts.get(f.sel).and_then(|o| o.plan.as_ref()), Some(Err(_))) => Outcome::Keep,
-        KeyCode::Enter => Outcome::Done,
-        _ => Outcome::Keep,
-    }
-}
-
-fn transfer_modes(ctx: &Ctx) -> Choice {
-    let cur = transfer_run::resolve_mode(ctx, None).unwrap_or_else(|_| "native".into());
-    Choice::new(vec!["native".into(), "seeded".into()], &cur)
-}
-
-fn transfer_key(f: &mut TransferForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
-    if let Some(buf) = &mut f.editing {
-        match k.code {
-            KeyCode::Esc => f.editing = None,
-            KeyCode::Enter => {
-                let t = buf.trim().to_string();
-                f.editing = None;
-                f.cap = t.parse::<u64>().ok().filter(|v| *v > 0);
-                f.recompute(ctx);
-            }
-            KeyCode::Char(c) if c.is_ascii_digit() => buf.push(c),
-            KeyCode::Backspace => {
-                buf.pop();
-            }
-            _ => {}
-        }
-        return Outcome::Keep;
-    }
-    match k.code {
-        KeyCode::Esc | KeyCode::Char('q') => return Outcome::Close,
-        KeyCode::Enter => return if f.preview.is_ok() { Outcome::Done } else { Outcome::Keep },
-        KeyCode::Char('e') => {
-            f.editing = Some(f.cap.unwrap_or(f.cap_default).to_string());
-            return Outcome::Keep;
-        }
-        _ => {}
-    }
-    if nav(&mut f.field, TransferForm::FIELDS, k) {
-        return Outcome::Keep;
-    }
-    let step = match k.code {
-        KeyCode::Left | KeyCode::Char('h') => -1,
-        KeyCode::Right | KeyCode::Char('l') => 1,
-        _ => return Outcome::Keep,
-    };
-    match f.field {
-        0 => {
-            let target = cycle_agent(ctx, f.target, step);
-            if target != f.target {
-                f.target = target;
-            }
-        }
-        _ => f.mode.step(step),
-    }
-    f.recompute(ctx);
-    Outcome::Keep
 }
 
 fn delete_key(f: &mut DeleteForm, k: KeyEvent) -> Outcome {

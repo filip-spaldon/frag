@@ -420,8 +420,6 @@ pub fn new_spec_in(
         resume_native: None,
         print: print.is_some(),
         prompt: print,
-        covers: None,
-        agy_seed: None,
     };
     Ok((sid, spec))
 }
@@ -504,101 +502,37 @@ pub fn resume_spec(sid: &str, seg: &SegmentRow, model: Option<String>, effort: O
         resume_native: Some(seg.native_id.clone()),
         print: print.is_some(),
         prompt: print,
-        covers: None,
-        agy_seed: None,
     }
 }
 
-/// Resumes one segment of a session. A continuation that happened moves the segment to the end
-/// (attaching it to its own session), after the segments it is up to date with.
-pub fn resume_segment(
+/// Resumes the last native segment while holding the session reservation.
+pub(crate) fn resume_last_locked(
     ctx: &Ctx,
     sid: &str,
-    seg: &SegmentRow,
     model: Option<String>,
     effort: Option<String>,
     print: Option<String>,
-) -> Result<launch::LaunchOutcome> {
-    launch::with_session_lock(ctx, sid, None, || {
-        resume_segment_locked(ctx, sid, seg, &resume_spec(sid, seg, model, effort, print), None)
-    })
-}
-
-pub(crate) fn resume_segment_locked(
-    ctx: &Ctx,
-    sid: &str,
-    seg: &SegmentRow,
-    spec: &LaunchSpec,
     pty: Option<launch::PtyHooks>,
 ) -> Result<launch::LaunchOutcome> {
-    let out = finish_quiet(ctx, sid, launch::launch_locked(ctx, spec, pty))?;
-    let now = ctx.store.segment(&seg.id)?;
-    if now.is_some_and(|s| s.session_id.as_deref() == Some(sid) && (out.success || s.turns > seg.turns)) {
-        ctx.store.attach_segment(&seg.id, sid)?;
+    if ctx.store.session(sid)?.status == "trashed" {
+        bail!("session is in the trash; run `frag reopen {}` first", short(sid));
     }
-    Ok(out)
+    let segs = ctx.store.session_segments(sid)?;
+    let seg = segs.last().context("session has no segments")?;
+    let spec = resume_spec(sid, seg, model, effort, print);
+    finish_quiet(ctx, sid, launch::launch_locked(ctx, &spec, pty))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn resume(
-    session: String,
-    agent: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-    mode: Option<String>,
-    print: Option<String>,
-    dry_run: bool,
-    budget: Option<u64>,
-) -> Result<()> {
+pub fn resume(session: String, model: Option<String>, effort: Option<String>, print: Option<String>) -> Result<()> {
     adapters::validate_model_effort(model.as_deref(), effort.as_deref())?;
     let mut ctx = Ctx::open()?;
     ctx.refresh()?;
     let sid = ctx.store.resolve_session(&session)?;
-    let s = ctx.store.session(&sid)?;
-    if s.status == "trashed" {
-        bail!("session is in the trash; run `frag reopen {}` first", short(&sid));
-    }
-    let segs = ctx.store.session_segments(&sid)?;
-    let standings = crate::standing::standings(&ctx.store, &segs)?;
-    let target = match &agent {
-        Some(a) => parse_agent(a)?,
-        // The agent the session went on in last.
-        None => standings.first().map(|s| s.agent).context("session has no segments")?,
-    };
-    let current = match crate::transfer_run::decide_continuation(&ctx, &segs, target, mode.as_deref(), agent.is_some() || mode.is_some())? {
-        crate::transfer_run::Continuation::Resume(seg) => Some(seg),
-        crate::transfer_run::Continuation::Transfer => None,
-    };
-    if dry_run {
-        match &current {
-            Some(seg) => println!("{} is up to date: resumes its session {}", target.name(), seg.native_id),
-            None => println!("{}", crate::transfer_run::preview(&ctx, &sid, target, model.as_deref(), mode.as_deref(), budget)?.text()),
-        }
-        return Ok(());
-    }
-    let Some(seg) = current else {
-        let pv = crate::transfer_run::preview(&ctx, &sid, target, model.as_deref(), mode.as_deref(), budget)?;
-        eprintln!("{}", pv.text());
-        return transfer_and_launch(&ctx, &sid, target, model, effort, mode, print, budget);
-    };
-    report(&sid, resume_segment(&ctx, &sid, &seg, model, effort, print)?);
+    let out = launch::with_session_lock(&ctx, &sid, None, || {
+        resume_last_locked(&ctx, &sid, model, effort, print, None)
+    })?;
+    report(&sid, out);
     Ok(())
-}
-
-/// Cross-agent continuation (SPEC §10): preview, native write or seeded pages, launch.
-#[allow(clippy::too_many_arguments)]
-pub fn transfer_and_launch(
-    ctx: &Ctx,
-    session_id: &str,
-    target: AgentKind,
-    model: Option<String>,
-    effort: Option<String>,
-    mode: Option<String>,
-    print: Option<String>,
-    budget: Option<u64>,
-) -> Result<()> {
-    let res = crate::transfer_run::transfer_and_launch(ctx, session_id, target, model, effort, mode, print, budget);
-    finish(ctx, session_id, res)
 }
 
 pub fn render_cmd() -> Result<()> {

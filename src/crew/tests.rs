@@ -1,6 +1,6 @@
 use super::config::CrewConfig;
 use super::db;
-use super::driver::{DriverEvent, mock::Script};
+use super::driver::{DriverEvent, DriverSource, StubFactory, mock::Script};
 use super::engine::{Command, Engine, NewCrew};
 use super::model::{Approvals, Changes, Questions, Role, TaskStatus};
 use super::tools;
@@ -458,5 +458,29 @@ fn role_session_trashed_on_its_own_stays_trashed_when_the_crew_returns() -> Resu
     };
     assert_eq!(status(&roles[0])?, "trashed");
     assert_eq!(status(&roles[1])?, "active");
+    Ok(())
+}
+
+#[test]
+fn real_source_fails_with_stub_error_and_stays_resumable() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(), off(), DriverSource::Real(Box::new(StubFactory)), NewCrew {
+        title: "Real", goal: "Update the sample", folder: &fixture.folder, preset: "default", extra: &[], bypass_confirmation: None,
+    })?;
+    drive(&mut engine)?;
+    let id = engine.id().to_owned();
+    let store = fixture.store()?;
+    assert_eq!(db::crew(&store.conn, &id)?.status, "paused");
+    let events = db::events(&store.conn, &id)?;
+    assert!(events.iter().any(|e| e.kind == "paused" && e.text.contains("real claude driver not built yet")), "{events:?}");
+    drop(engine);
+    // A real crew restores only with a real source, and a mock crew only with its script.
+    assert!(fixture.restore(&id).is_err());
+    let mut engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &id, DriverSource::Real(Box::new(StubFactory)))?;
+    engine.command(Command::Resume)?;
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&store.conn, &id)?.status, "paused");
+    let mock = fixture.create(off())?;
+    assert!(Engine::restore(fixture.store()?, fixture.paths.clone(), mock.id(), DriverSource::Real(Box::new(StubFactory))).is_err());
     Ok(())
 }

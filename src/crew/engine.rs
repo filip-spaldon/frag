@@ -1,7 +1,7 @@
 use super::changes::{self, DiffStat, EndAction, Tracker};
 use super::config::{CrewConfig, Roles};
 use super::db::{self, EventInput};
-use super::driver::{Answer, Driver, DriverEvent, TurnInput, mock::{MockDriver, Script}};
+use super::driver::{Answer, Driver, DriverEvent, DriverSource, TurnInput, mock::MockDriver};
 use super::model::{Access, Approvals, Check, InboxItem, Questions, Role, Status, Task, TaskId, TaskInput, TaskStatus};
 use super::{prompts, tools};
 use crate::config::Paths;
@@ -12,7 +12,6 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
-use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -76,7 +75,9 @@ struct Runtime {
     decisions: Vec<String>,
     tokens: u64,
     started_at: i64,
-    fixture: String,
+    // Some(hash) for a mock crew, None for real agents; rows from before the field are mock.
+    #[serde(default)]
+    fixture: Option<String>,
     pending_write: Option<PathBuf>,
 }
 
@@ -96,7 +97,7 @@ pub struct Engine {
     roles: Roles,
     tracker: Tracker,
     runtime: Runtime,
-    script: Script,
+    source: DriverSource,
     driver: Option<Box<dyn Driver>>,
 }
 
@@ -114,7 +115,8 @@ pub enum Command {
 }
 
 impl Engine {
-    pub fn create(store: Store, paths: Paths, cfg: CrewConfig, script: Script, request: NewCrew<'_>) -> Result<Self> {
+    pub fn create(store: Store, paths: Paths, cfg: CrewConfig, source: impl Into<DriverSource>, request: NewCrew<'_>) -> Result<Self> {
+        let source = source.into();
         cfg.validate()?;
         check_approvals(cfg.approvals, request.bypass_confirmation)?;
         ensure!(!request.title.trim().is_empty() && !request.goal.trim().is_empty(), "crew title and goal are required");
@@ -131,9 +133,9 @@ impl Engine {
             approvals: cfg.approvals, config: cfg, goal: request.goal.into(), status: Status::Running,
             queue: VecDeque::from([Assignment::new(Role::Coordinator, None, request.goal)]), active: None,
             cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
-            decisions: Vec::new(), tokens: 0, started_at: now_ms(), fixture: fixture_id(&script)?, pending_write: None,
+            decisions: Vec::new(), tokens: 0, started_at: now_ms(), fixture: source.fixture_id()?, pending_write: None,
         };
-        let engine = Self { store, paths, sid, tracker, runtime, roles, script, driver: None };
+        let engine = Self { store, paths, sid, tracker, runtime, roles, source, driver: None };
         let tx = engine.store.immediate_tx()?;
         let cwd = engine.tracker.cwd.to_str().context("non-UTF-8 crew folder")?;
         tx.execute("INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind,named)
@@ -151,12 +153,13 @@ impl Engine {
         Ok(engine)
     }
 
-    pub fn restore(store: Store, paths: Paths, sid: &str, script: Script) -> Result<Self> {
+    pub fn restore(store: Store, paths: Paths, sid: &str, source: impl Into<DriverSource>) -> Result<Self> {
+        let source = source.into();
         let row = db::crew(&store.conn, sid)?;
         let runtime: Runtime = serde_json::from_str(&row.runtime)?;
-        ensure!(runtime.fixture == fixture_id(&script)?, "mock fixture does not match the saved crew");
+        ensure!(runtime.fixture == source.fixture_id()?, "driver source does not match the saved crew");
         let engine = Self {
-            store, paths, sid: sid.into(), roles: row.roles, runtime, script,
+            store, paths, sid: sid.into(), roles: row.roles, runtime, source,
             tracker: serde_json::from_str(&row.tracker)?, driver: None,
         };
         Ok(engine)
@@ -340,7 +343,7 @@ impl Engine {
         let event = match self.poll() {
             Ok(event) => event,
             Err(error) => {
-                self.pause(&format!("Mock driver: {error:#}"), Value::Null)?;
+                self.pause(&format!("{}: {error:#}", self.source.label()), Value::Null)?;
                 return Ok(false);
             }
         };
@@ -377,7 +380,13 @@ impl Engine {
         let active = self.runtime.active.as_ref().context("no active turn")?;
         let role = active.assignment.role;
         let cursor = self.runtime.cursors.get(&role).copied().unwrap_or(0);
-        let mut driver = MockDriver::from_script(&self.script, role, cursor);
+        let mut driver: Box<dyn Driver> = match &self.source {
+            DriverSource::Mock(script) => Box::new(MockDriver::from_script(script, role, cursor)),
+            DriverSource::Real(factory) => {
+                let spec = self.roles.get(&role).and_then(Option::as_ref).with_context(|| format!("role {role} is off"))?;
+                factory.build(role, spec, self.runtime.approvals)?
+            }
+        };
         let native_id = self.store.conn.query_row("SELECT native_id FROM crew_roles WHERE session_id=?1 AND role=?2",
             params![self.sid, role.to_string()], |r| r.get(0))?;
         let tasks = db::tasks(&self.store.conn, &self.sid)?;
@@ -387,11 +396,14 @@ impl Engine {
             role, text: active.assignment.text.clone(), output_schema: None,
             instructions, native_id, access: role.access(), approvals: active.approvals,
         })?;
-        for _ in 0..active.consumed {
-            ensure!(driver.poll()?.is_some(), "saved mock cursor exceeds turn length");
+        // Only a script replays: a real agent keeps its own turn state.
+        if matches!(self.source, DriverSource::Mock(_)) {
+            for _ in 0..active.consumed {
+                ensure!(driver.poll()?.is_some(), "saved mock cursor exceeds turn length");
+            }
         }
         let event = driver.poll()?;
-        self.driver = Some(Box::new(driver));
+        self.driver = Some(driver);
         Ok(event)
     }
 
@@ -557,12 +569,6 @@ fn write_path(tracker: &Tracker, paths: &Paths, turn: &Turn, path: &str) -> Resu
 fn check_approvals(mode: Approvals, confirmation: Option<&str>) -> Result<()> {
     ensure!(mode != Approvals::Bypass || confirmation == Some("bypass"), "type bypass to confirm");
     Ok(())
-}
-
-fn fixture_id(script: &Script) -> Result<String> {
-    let mut hasher = DefaultHasher::new();
-    hasher.write(&serde_json::to_vec(script)?);
-    Ok(format!("{:016x}", hasher.finish()))
 }
 
 fn add_usage(db: &Connection, sid: &str, state: &mut Runtime, role: Role, input: u64, output: u64) -> Result<()> {

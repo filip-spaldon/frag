@@ -1,9 +1,13 @@
 pub mod mock;
+pub mod process;
 
+use super::config::RoleConfig;
 use super::model::{Access, Approvals, Role};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::Hasher;
 
 pub type RequestId = String;
 
@@ -67,4 +71,52 @@ pub enum DriverEvent {
     ToolCall { name: String, arguments: Value },
     MockWrite { path: String, text: String },
     Permission { id: RequestId, description: String, path: Option<String> },
+}
+
+/// Builds the driver of one role from its spec and the crew's approvals mode. The turn input
+/// carries the role's access on `send`.
+pub trait DriverFactory: Send {
+    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals) -> Result<Box<dyn Driver>>;
+}
+
+/// Placeholder until the real drivers exist: every build fails with a clear error.
+#[allow(dead_code)] // The real CLI path arrives with Phase 2b task 9.
+pub struct StubFactory;
+
+impl DriverFactory for StubFactory {
+    fn build(&self, _: Role, spec: &RoleConfig, _: Approvals) -> Result<Box<dyn Driver>> {
+        anyhow::bail!("real {} driver not built yet", spec.agent)
+    }
+}
+
+/// Where a crew's drivers come from: a script (tests, hidden CLI path) or real agents.
+pub enum DriverSource {
+    Mock(mock::Script),
+    #[allow(dead_code)] // Constructed by the real CLI path (task 9).
+    Real(Box<dyn DriverFactory>),
+}
+
+impl From<mock::Script> for DriverSource {
+    fn from(script: mock::Script) -> Self { Self::Mock(script) }
+}
+
+impl DriverSource {
+    /// Persisted identity: the script hash for a mock crew, `None` for real agents.
+    pub fn fixture_id(&self) -> Result<Option<String>> {
+        Ok(match self {
+            Self::Mock(script) => {
+                let mut hasher = DefaultHasher::new();
+                hasher.write(&serde_json::to_vec(script)?);
+                Some(format!("{:016x}", hasher.finish()))
+            }
+            Self::Real(_) => None,
+        })
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Mock(_) => "Mock driver",
+            Self::Real(_) => "Driver",
+        }
+    }
 }

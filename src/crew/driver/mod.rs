@@ -2,6 +2,7 @@ pub mod mock;
 pub mod process;
 
 use super::config::RoleConfig;
+use crate::model::AgentKind;
 use super::model::{Access, Approvals, Role};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -80,7 +81,6 @@ pub trait DriverFactory: Send {
 }
 
 /// Placeholder until the real drivers exist: every build fails with a clear error.
-#[allow(dead_code)] // The real CLI path arrives with Phase 2b task 9.
 pub struct StubFactory;
 
 impl DriverFactory for StubFactory {
@@ -89,10 +89,23 @@ impl DriverFactory for StubFactory {
     }
 }
 
+/// The real factory: one match on the role's agent, the only place that picks a driver. Each
+/// arm returns the stub error until its protocol adapter exists.
+pub struct RealFactory;
+
+impl DriverFactory for RealFactory {
+    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals) -> Result<Box<dyn Driver>> {
+        match spec.agent {
+            AgentKind::Claude => StubFactory.build(role, spec, approvals),
+            AgentKind::Codex => StubFactory.build(role, spec, approvals),
+            AgentKind::Agy => StubFactory.build(role, spec, approvals),
+        }
+    }
+}
+
 /// Where a crew's drivers come from: a script (tests, hidden CLI path) or real agents.
 pub enum DriverSource {
     Mock(mock::Script),
-    #[allow(dead_code)] // Constructed by the real CLI path (task 9).
     Real(Box<dyn DriverFactory>),
 }
 

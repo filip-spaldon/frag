@@ -114,6 +114,28 @@ pub fn events(db: &Connection, sid: &str) -> Result<Vec<Event>> {
     Ok(events)
 }
 
+pub fn events_after(db: &Connection, sid: &str, after: i64) -> Result<Vec<Event>> {
+    Ok(events(db, sid)?.into_iter().filter(|e| e.id > after).collect())
+}
+
+/// Commands another process left for the running engine (`frag crew pause`, `message`, ...).
+pub fn user_commands(db: &Connection, sid: &str) -> Result<Vec<InboxItem>> {
+    let mut statement = db.prepare("SELECT id,kind,payload_json FROM crew_inbox WHERE session_id=?1
+        AND turn_id='user' AND kind='user_cmd' AND status='pending' ORDER BY id")?;
+    let mut rows = statement.query([sid])?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+        items.push(InboxItem { id: row.get(0)?, kind: row.get(1)?, payload: serde_json::from_str(&row.get::<_, String>(2)?)? });
+    }
+    Ok(items)
+}
+
+/// Status and answer of one inbox item, for a sender waiting to see what the engine did with it.
+pub fn inbox_result(db: &Connection, sid: &str, id: i64) -> Result<(String, Option<String>)> {
+    Ok(db.query_row("SELECT status,answer_json FROM crew_inbox WHERE session_id=?1 AND id=?2",
+        params![sid, id], |r| Ok((r.get(0)?, r.get(1)?)))?)
+}
+
 pub fn enqueue(db: &Connection, sid: &str, role: Role, turn: &str, kind: &str, args: &Value) -> Result<i64> {
     db.execute("INSERT INTO crew_inbox(session_id,role,turn_id,kind,payload_json,status,created_at)
         VALUES(?1,?2,?3,?4,?5,'pending',?6)", params![sid, role.to_string(), turn, kind, args.to_string(), now_ms()])?;

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -110,6 +111,8 @@ struct Live {
     agent: AgentKind,
     model: String,
     effort: String,
+    // Key of a turn closed before the driver's TurnDone: its trailing events are still coming.
+    draining: Option<String>,
 }
 
 pub enum Command {
@@ -123,6 +126,61 @@ pub enum Command {
     Stop,
     Undo(TaskId, Option<PathBuf>, String),
     Finish(EndAction, Option<String>),
+    /// Continue a stopped crew: stop cleared its queue, so the coordinator picks the work up again.
+    Restart,
+}
+
+const DRAIN_LIMIT: Duration = Duration::from_secs(60);
+const DRAIN_EVENTS: usize = 10_000;
+pub const USER_TURN: &str = "user";
+pub const USER_KIND: &str = "user_cmd";
+
+impl Command {
+    /// The form a command takes in the DB inbox when another process sends it to a running engine.
+    pub fn to_wire(&self, request: Option<i64>) -> Value {
+        let (name, args) = match self {
+            Command::Run => ("run", json!({})),
+            Command::Message(text) => ("message", json!({"text":text})),
+            Command::Approvals(mode, confirm) => ("approvals", json!({"mode":mode,"confirm":confirm})),
+            Command::Answer(text) => ("answer", json!({"text":text})),
+            Command::Permission(allowed) => ("permission", json!({"allowed":allowed})),
+            Command::Pause => ("pause", json!({})),
+            Command::Resume => ("resume", json!({})),
+            Command::Stop => ("stop", json!({})),
+            Command::Undo(task, path, confirm) => ("undo", json!({"task":task,"path":path,"confirm":confirm})),
+            Command::Finish(action, confirm) => ("finish", json!({"action":match action {
+                EndAction::Merge => "merge", EndAction::Keep => "keep", EndAction::Discard => "discard",
+            },"confirm":confirm})),
+            Command::Restart => ("restart", json!({})),
+        };
+        json!({"cmd":name,"args":args,"request":request})
+    }
+
+    fn from_wire(wire: &Value) -> Result<(Self, Option<i64>)> {
+        let args = &wire["args"];
+        let text = |key: &str| args[key].as_str().map(str::to_owned);
+        let command = match wire["cmd"].as_str().context("inbox command has no name")? {
+            "run" => Command::Run,
+            "message" => Command::Message(text("text").context("message needs text")?),
+            "approvals" => Command::Approvals(text("mode").context("approvals needs a mode")?.parse()?, text("confirm")),
+            "answer" => Command::Answer(text("text").context("answer needs text")?),
+            "permission" => Command::Permission(args["allowed"].as_bool().context("permission needs a decision")?),
+            "pause" => Command::Pause,
+            "resume" => Command::Resume,
+            "stop" => Command::Stop,
+            "undo" => Command::Undo(args["task"].as_i64().context("undo needs a task")?,
+                text("path").map(PathBuf::from), text("confirm").unwrap_or_default()),
+            "finish" => Command::Finish(match text("action").as_deref() {
+                Some("merge") => EndAction::Merge,
+                Some("keep") => EndAction::Keep,
+                Some("discard") => EndAction::Discard,
+                other => bail!("unknown finish action {other:?}"),
+            }, text("confirm")),
+            "restart" => Command::Restart,
+            other => bail!("unknown crew command {other}"),
+        };
+        Ok((command, wire["request"].as_i64()))
+    }
 }
 
 impl Engine {
@@ -201,6 +259,20 @@ impl Engine {
             text: &prompts::short(text, 16_000), payload })
     }
 
+    /// Applies a user command; `request` names the inbox item an answer is meant for.
+    pub fn apply(&mut self, command: Command, request: Option<i64>) -> Result<()> {
+        if let Some(request) = request && matches!(command, Command::Answer(_) | Command::Permission(_)) {
+            ensure!(self.waiting_id() == Some(request), "crew is not waiting for request {request}");
+        }
+        // A permission request is answered with allow or deny through the same `answer` command.
+        let command = match command {
+            Command::Answer(text) if matches!(self.runtime.waiting, Some(Waiting::Permission { .. }))
+                && matches!(text.as_str(), "allow" | "deny") => Command::Permission(text == "allow"),
+            other => other,
+        };
+        self.command(command)
+    }
+
     pub fn command(&mut self, command: Command) -> Result<()> {
         if matches!(command, Command::Run) {
             return Ok(());
@@ -210,6 +282,15 @@ impl Engine {
         let tx = self.store.immediate_tx()?;
         match command {
             Command::Run => unreachable!(),
+            Command::Restart => {
+                ensure!(self.runtime.status == Status::Stopped, "crew is not stopped");
+                ensure!(self.runtime.pending_write.is_none(), "interrupted fixture write requires inspection");
+                self.tracker.check_head()?;
+                self.runtime.queue.push_back(Assignment::new(Role::Coordinator, None,
+                    "The user restarted the crew after a stop. Review the task list and continue the work."));
+                self.runtime.status = Status::Running;
+                self.log(&tx, "resumed", None, "Restarted by user", Value::Null)?;
+            }
             Command::Message(text) => {
                 ensure!(!text.trim().is_empty(), "empty crew message");
                 ensure!(matches!(self.runtime.status, Status::Idle | Status::Running | Status::Done), "crew needs a response or resume");
@@ -410,6 +491,9 @@ impl Engine {
         let mock = matches!(self.source, DriverSource::Mock(_));
         // A live driver is reused while its agent matches; a model change goes through set_model.
         let mut live = self.drivers.remove(&role);
+        if let Some(old) = live.take_if(|l| l.draining.is_some()) {
+            live = Self::drain(&self.store.conn, &self.sid, role, old)?;
+        }
         if let Some(old) = live.take_if(|l| l.agent != spec.agent) {
             let _ = old.driver.shutdown();
         }
@@ -428,7 +512,7 @@ impl Engine {
                     DriverSource::Mock(script) => Box::new(MockDriver::from_script(script, role, cursor)),
                     DriverSource::Real(factory) => factory.build(role, &spec, self.runtime.approvals)?,
                 },
-                agent: spec.agent, model: spec.model.clone(), effort: spec.effort.clone(),
+                agent: spec.agent, model: spec.model.clone(), effort: spec.effort.clone(), draining: None,
             },
         };
         let native_id = self.store.conn.query_row("SELECT native_id FROM crew_roles WHERE session_id=?1 AND role=?2",
@@ -458,6 +542,28 @@ impl Engine {
         Ok(event)
     }
 
+    /// Reads a driver to the end of a turn the engine closed early, recording what it still says in
+    /// that turn's transcript. A driver that does not finish in time or exits is shut down.
+    fn drain(db: &Connection, sid: &str, role: Role, mut old: Live) -> Result<Option<Live>> {
+        let key = old.draining.take().unwrap_or_default();
+        let deadline = std::time::Instant::now() + DRAIN_LIMIT;
+        for _ in 0..DRAIN_EVENTS {
+            match old.driver.poll() {
+                Ok(Some(DriverEvent::TurnDone { .. })) => {
+                    transcript::record(db, sid, role, &key, &DriverEvent::TurnDone { text: String::new(), structured: None })?;
+                    return Ok(Some(old));
+                }
+                Ok(Some(DriverEvent::Exited { .. })) | Err(_) => break,
+                Ok(Some(event)) => transcript::record(db, sid, role, &key, &event)?,
+                Ok(None) if std::time::Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                Ok(None) => break,
+            }
+        }
+        let _ = old.driver.interrupt();
+        let _ = old.driver.shutdown();
+        Ok(None)
+    }
+
     fn drop_driver(&mut self, role: Role) {
         if let Some(mut live) = self.drivers.remove(&role) {
             let _ = live.driver.interrupt();
@@ -484,6 +590,7 @@ impl Engine {
         }
         let tx = self.store.immediate_tx()?;
         let role = turn.assignment.role;
+        let key = turn.key.clone();
         let mut terminal = false;
         let exited = matches!(event, DriverEvent::Exited { .. });
         transcript::record(&tx, &self.sid, role, &turn.key, &event)?;
@@ -587,6 +694,11 @@ impl Engine {
         }
         self.checkpoint(&tx)?;
         tx.commit()?;
+        // A turn closed before the driver said TurnDone leaves that driver draining.
+        if self.runtime.active.is_none() && !exited && !matches!(event, DriverEvent::TurnDone { .. } | DriverEvent::RateLimited { .. })
+            && let Some(live) = self.drivers.get_mut(&role) {
+            live.draining = Some(key);
+        }
         // A real driver outlives a finished turn. A mock, an exited process or a turn cut short does not.
         if self.runtime.active.is_none() && (exited || !finished || matches!(self.source, DriverSource::Mock(_))) {
             self.drop_driver(role);
@@ -977,27 +1089,127 @@ impl Workflow<'_> {
     }
 }
 
-pub fn worker(mut engine: Engine, command: Command) -> Result<String> {
+pub fn worker(engine: Engine, command: Command) -> Result<String> {
+    drive(engine, command, false)
+}
+
+/// Runs a crew in the terminal: prints one line per event, takes commands other terminals leave
+/// in the DB inbox, and pauses cleanly on Ctrl-C.
+pub fn foreground(engine: Engine, command: Command) -> Result<String> {
+    extern "C" fn on_signal(_: libc::c_int) {
+        INTERRUPT.store(true, Ordering::Relaxed);
+    }
+    INTERRUPT.store(false, Ordering::Relaxed);
+    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: the handler only stores to an atomic flag.
+    let previous = unsafe { (libc::signal(libc::SIGINT, handler), libc::signal(libc::SIGTERM, handler)) };
+    let result = drive(engine, command, true);
+    // SAFETY: restores the handlers saved above.
+    unsafe {
+        libc::signal(libc::SIGINT, previous.0);
+        libc::signal(libc::SIGTERM, previous.1);
+    }
+    result
+}
+
+/// Applies one command to a crew nobody is running, then leaves it as it is.
+pub fn apply_direct(mut engine: Engine, command: Command, request: Option<i64>) -> Result<String> {
+    let _lock = crate::launch::ActiveSessionLock::try_acquire(&engine.paths, &engine.sid)?;
+    engine.reload()?;
+    engine.apply(command, request)?;
+    Ok(engine.runtime.status.to_string())
+}
+
+static INTERRUPT: AtomicBool = AtomicBool::new(false);
+
+impl Engine {
+    fn waiting_id(&self) -> Option<i64> {
+        self.runtime.waiting.as_ref().map(|w| match w {
+            Waiting::Question(q) => q.id,
+            Waiting::User { id, .. } | Waiting::Permission { id, .. } | Waiting::Retry { id, .. } => *id,
+        })
+    }
+
+    fn reload(&mut self) -> Result<()> {
+        let row = db::crew(&self.store.conn, &self.sid)?;
+        self.runtime = serde_json::from_str(&row.runtime)?;
+        self.tracker = serde_json::from_str(&row.tracker)?;
+        Ok(())
+    }
+
+    /// Applies the commands other terminals queued; a failing one is rejected with its error.
+    fn drain_user(&mut self) -> Result<()> {
+        for item in db::user_commands(&self.store.conn, &self.sid)? {
+            let result = Command::from_wire(&item.payload).and_then(|(command, request)| self.apply(command, request));
+            let (status, answer) = match result {
+                Ok(()) => ("applied", Value::Null),
+                Err(error) => ("rejected", json!(format!("{error:#}"))),
+            };
+            // Stop cancels every pending item, its own included.
+            let _ = db::resolve(&self.store.conn, &self.sid, item.id, status, &answer, "user");
+        }
+        Ok(())
+    }
+
+    fn print_new(&self, last: &mut i64) -> Result<()> {
+        for event in db::events_after(&self.store.conn, &self.sid, *last)? {
+            *last = event.id;
+            let time = chrono::DateTime::from_timestamp_millis(event.ts).map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S").to_string()).unwrap_or_default();
+            let who = event.role.map(|r| format!(" {r}")).unwrap_or_default();
+            let task = event.task_id.map(|t| format!("#{t}")).unwrap_or_default();
+            println!("{time} {}{who}{task} {}", event.kind, prompts::short(&event.text.replace('\n', " "), 120));
+        }
+        Ok(())
+    }
+}
+
+fn drive(mut engine: Engine, command: Command, live: bool) -> Result<String> {
     thread::Builder::new().name("frag-crew".into()).spawn(move || {
         let _lock = crate::launch::ActiveSessionLock::try_acquire(&engine.paths, &engine.sid)?;
-        let row = db::crew(&engine.store.conn, &engine.sid)?;
-        engine.runtime = serde_json::from_str(&row.runtime)?;
-        engine.tracker = serde_json::from_str(&row.tracker)?;
+        engine.reload()?;
+        let mut last = if live { db::events(&engine.store.conn, &engine.sid)?.last().map_or(0, |e| e.id) } else { 0 };
         engine.command(command)?;
+        let mut announced = None;
         loop {
+            if live {
+                if INTERRUPT.load(Ordering::Relaxed) {
+                    if engine.runtime.status == Status::Running {
+                        engine.pause("Interrupted by Ctrl-C", Value::Null)?;
+                    }
+                    engine.shutdown_all();
+                    break;
+                }
+                engine.drain_user()?;
+                engine.print_new(&mut last)?;
+            }
             match engine.step() {
                 Ok(true) => {}
+                // A live crew that waits for the user keeps its drivers: the pending request belongs
+                // to the running agent process, so answers arrive through the inbox.
+                Ok(false) if live && engine.runtime.status == Status::Waiting => {
+                    let id = engine.waiting_id();
+                    if announced != id {
+                        announced = id;
+                        engine.print_new(&mut last)?;
+                        if let Some(id) = id {
+                            println!("waiting for you: frag crew answer {} {id} <text>{}", engine.sid,
+                                if matches!(engine.runtime.waiting, Some(Waiting::Permission { .. })) { " (allow or deny)" } else { "" });
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
                 Ok(false) => break,
                 Err(error) => {
                     // Recover the durable checkpoint before recording an error. Never persist an
                     // in-memory transition from a failed transaction.
-                    let row = db::crew(&engine.store.conn, &engine.sid)?;
-                    engine.runtime = serde_json::from_str(&row.runtime)?;
-                    engine.tracker = serde_json::from_str(&row.tracker)?;
+                    engine.reload()?;
                     engine.pause(&format!("{error:#}"), Value::Null)?;
                     break;
                 }
             }
+        }
+        if live {
+            engine.print_new(&mut last)?;
         }
         Ok(engine.runtime.status.to_string())
     })?.join().map_err(|_| anyhow::anyhow!("crew worker panicked"))?

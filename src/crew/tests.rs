@@ -822,3 +822,184 @@ fn stop_and_drop_shut_every_live_driver_down() -> Result<()> {
     assert_eq!(stats.lock().unwrap().shutdowns, 1);
     Ok(())
 }
+
+#[derive(clap::Parser)]
+struct Parsed {
+    #[command(subcommand)]
+    cmd: super::cli::CrewCmd,
+}
+
+#[test]
+fn cli_parses_every_user_subcommand() {
+    use clap::Parser;
+    let ok = |args: &[&str]| {
+        let mut full = vec!["crew"];
+        full.extend_from_slice(args);
+        Parsed::try_parse_from(full).map(|p| p.cmd).map_err(|e| e.to_string())
+    };
+    assert!(ok(&["new", "--prompt", "goal", "--cwd", ".", "--approvals", "ask", "--changes", "off"]).is_ok());
+    assert!(ok(&["show", "abc"]).is_ok());
+    assert!(ok(&["log", "abc"]).is_ok());
+    assert!(ok(&["run", "abc"]).is_ok());
+    assert!(ok(&["message", "abc", "hello", "there"]).is_ok());
+    assert!(ok(&["message", "abc"]).is_err());
+    assert!(ok(&["answer", "abc", "7", "yes", "please"]).is_ok());
+    assert!(ok(&["answer", "abc", "x", "yes"]).is_err());
+    for mode in ["auto", "bypass", "ask"] {
+        assert!(ok(&["approvals", "abc", mode]).is_ok(), "{mode}");
+    }
+    assert!(ok(&["approvals", "abc", "bypass", "--confirm", "bypass"]).is_ok());
+    assert!(ok(&["approvals", "abc", "sometimes"]).is_err());
+    for word in ["pause", "resume", "stop"] {
+        assert!(ok(&[word, "abc"]).is_ok(), "{word}");
+    }
+    assert!(ok(&["undo", "abc", "3", "--confirm", "undo"]).is_ok());
+    assert!(ok(&["undo", "abc", "3"]).is_err());
+    for action in ["merge", "keep", "discard"] {
+        assert!(ok(&["finish", "abc", action]).is_ok(), "{action}");
+    }
+    assert!(ok(&["finish", "abc", "burn"]).is_err());
+    assert!(ok(&["frobnicate", "abc"]).is_err());
+}
+
+fn queue_user(fixture: &Fixture, id: &str, command: Command) -> Result<i64> {
+    db::enqueue(&fixture.store()?.conn, id, Role::Coordinator, super::engine::USER_TURN, super::engine::USER_KIND, &command.to_wire(None))
+}
+
+fn inbox_status(fixture: &Fixture, id: &str, item: i64) -> Result<(String, Option<String>)> {
+    db::inbox_result(&fixture.store()?.conn, id, item)
+}
+
+#[test]
+fn real_factory_dispatches_every_agent_to_the_stub_error() {
+    let spec = |agent| RoleConfig { agent, model: "m".into(), effort: "e".into(), subagents: Vec::new() };
+    for agent in crate::model::AgentKind::ALL {
+        let error = super::driver::RealFactory.build(Role::Coordinator, &spec(agent), Approvals::Auto).err().expect("stub error");
+        assert!(error.to_string().contains(&format!("real {agent} driver not built yet")), "{error}");
+    }
+}
+
+#[test]
+fn crew_run_reports_the_stub_error_of_a_real_crew() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let engine = Engine::create(fixture.store()?, fixture.paths.clone(), off(), DriverSource::Real(Box::new(super::driver::RealFactory)), NewCrew {
+        title: "Real", goal: "Update the sample", folder: &fixture.folder, preset: "default", extra: &[], bypass_confirmation: None,
+    })?;
+    let id = engine.id().to_owned();
+    assert_eq!(super::engine::foreground(engine, Command::Run)?, "paused");
+    let paused = |fixture: &Fixture| -> Result<usize> {
+        Ok(db::events(&fixture.store()?.conn, &id)?.iter().filter(|e| e.kind == "paused" && e.text.contains("not built yet")).count())
+    };
+    assert_eq!(paused(&fixture)?, 1);
+    // `crew run` on the paused crew resumes it, hits the same error and pauses again.
+    let engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &id, DriverSource::Real(Box::new(super::driver::RealFactory)))?;
+    assert_eq!(super::engine::foreground(engine, Command::Resume)?, "paused");
+    assert_eq!(paused(&fixture)?, 2);
+    // Stop, then restart: the coordinator is queued again and the crew runs to the same pause.
+    let engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &id, DriverSource::Real(Box::new(super::driver::RealFactory)))?;
+    super::engine::apply_direct(engine, Command::Stop, None)?;
+    assert_eq!(db::crew(&fixture.store()?.conn, &id)?.status, "stopped");
+    let engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &id, DriverSource::Real(Box::new(super::driver::RealFactory)))?;
+    assert_eq!(super::engine::foreground(engine, Command::Restart)?, "paused");
+    assert_eq!(paused(&fixture)?, 3);
+    Ok(())
+}
+
+#[test]
+fn inbox_commands_reach_a_running_engine() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let engine = fixture.create(off())?;
+    let id = engine.id().to_owned();
+    let bad = queue_user(&fixture, &id, Command::Approvals(Approvals::Bypass, None))?;
+    let approvals = queue_user(&fixture, &id, Command::Approvals(Approvals::Ask, None))?;
+    let message = queue_user(&fixture, &id, Command::Message("@planner look at the tests".into()))?;
+    let pause = queue_user(&fixture, &id, Command::Pause)?;
+    assert_eq!(super::engine::foreground(engine, Command::Run)?, "paused");
+    let store = fixture.store()?;
+    assert_eq!(db::crew(&store.conn, &id)?.approvals, "ask");
+    let events = db::events(&store.conn, &id)?;
+    assert!(events.iter().any(|e| e.kind == "user" && e.text == "@planner look at the tests"));
+    assert!(events.iter().any(|e| e.kind == "paused" && e.text == "Paused by user"));
+    let (status, answer) = inbox_status(&fixture, &id, bad)?;
+    assert_eq!(status, "rejected");
+    assert!(answer.unwrap_or_default().contains("type bypass"));
+    for item in [approvals, message, pause] {
+        assert_eq!(inbox_status(&fixture, &id, item)?.0, "applied");
+    }
+    // The engine is gone: resume applies straight to the saved crew.
+    let engine = fixture.restore(&id)?;
+    assert_eq!(super::engine::apply_direct(engine, Command::Resume, None)?, "running");
+    // A second engine takes a stop from the inbox and cancels what is left.
+    let engine = fixture.restore(&id)?;
+    let stop = queue_user(&fixture, &id, Command::Stop)?;
+    assert_eq!(super::engine::foreground(engine, Command::Run)?, "stopped");
+    assert!(matches!(inbox_status(&fixture, &id, stop)?.0.as_str(), "applied" | "cancelled"));
+    assert_eq!(db::crew(&fixture.store()?.conn, &id)?.status, "stopped");
+    Ok(())
+}
+
+#[test]
+fn answer_checks_the_request_it_is_meant_for() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let mut engine = fixture.create(off())?;
+    assert!(engine.apply(Command::Answer("yes".into()), Some(99)).is_err());
+    assert!(engine.apply(Command::Answer("yes".into()), None).is_err());
+    Ok(())
+}
+
+struct BuildCount(SpyFactory, Arc<Mutex<usize>>);
+
+impl DriverFactory for BuildCount {
+    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals) -> Result<Box<dyn Driver>> {
+        *self.1.lock().unwrap() += 1;
+        self.0.build(role, spec, approvals)
+    }
+}
+
+#[test]
+fn waiting_crew_keeps_its_drivers_and_takes_the_answer_from_the_inbox() -> Result<()> {
+    let script = Script([
+        (Role::Coordinator, vec![direct(),
+            vec![call("crew_ask_user", json!({"for":3,"question":"Confirm scope?"}))],
+            vec![message("Accepted.")],
+        ]),
+        (Role::Executor, vec![
+            vec![call("crew_ask", json!({"question":"Confirm scope?","scope":"sensitive"})), DriverEvent::Message("trailing words".into())],
+            vec![done()],
+        ]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let builds = Arc::new(Mutex::new(0));
+    let factory = BuildCount(SpyFactory { script, skip: Mutex::new(BTreeMap::new()), seen: Seen::default() }, builds.clone());
+    let engine = Engine::create(fixture.store()?, fixture.paths.clone(), off(), DriverSource::Real(Box::new(factory)), NewCrew {
+        title: "Wait", goal: "Update the sample", folder: &fixture.folder, preset: "default", extra: &[], bypass_confirmation: None,
+    })?;
+    let id = engine.id().to_owned();
+    let runner = std::thread::spawn(move || super::engine::foreground(engine, Command::Run));
+    let store = fixture.store()?;
+    let mut waited = 0;
+    while db::crew(&store.conn, &id)?.status != "waiting" {
+        waited += 1;
+        assert!(waited < 400, "crew never waited");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let built = *builds.lock().unwrap();
+    assert!(built >= 1);
+    // Still waiting a moment later: the engine did not exit.
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    assert!(!runner.is_finished());
+    let item = queue_user(&fixture, &id, Command::Answer("Use sample only".into()))?;
+    assert_eq!(runner.join().unwrap()?, "done");
+    assert_eq!(inbox_status(&fixture, &id, item)?.0, "applied");
+    assert_eq!(*builds.lock().unwrap(), built, "a driver was respawned");
+    // The closed turn's trailing event was drained into its own transcript, not into the next turn.
+    let store = fixture.store()?;
+    let session = role_session(&store, &id, Role::Executor)?;
+    let rows: Vec<(String, String)> = store.conn.prepare("SELECT COALESCE(i.text,''),i.source_ref FROM items i JOIN segments g ON g.id=i.segment_id
+        WHERE g.session_id=?1 ORDER BY i.ord")?
+        .query_map([&session], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let trailing = rows.iter().find(|r| r.0 == "trailing words").unwrap_or_else(|| panic!("drained message missing: {rows:?}"));
+    let later: Vec<_> = rows.iter().filter(|r| r.1.split(':').next() != trailing.1.split(':').next()).collect();
+    assert!(later.iter().all(|r| r.0 != "trailing words"), "{rows:?}");
+    Ok(())
+}

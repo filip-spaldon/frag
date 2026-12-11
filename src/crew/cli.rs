@@ -1,8 +1,9 @@
 use super::changes::EndAction;
 use super::db;
 use super::driver::mock::Script;
+use super::driver::{DriverSource, RealFactory};
 use super::engine::{self, Command, Engine, NewCrew};
-use super::model::{Approvals, Changes};
+use super::model::{Approvals, Changes, Role};
 use crate::config::{Config, Paths};
 use crate::store::Store;
 use anyhow::{Context, Result, bail, ensure};
@@ -19,6 +20,24 @@ pub enum CrewCmd {
     Show { id: String },
     /// Show the crew's event log
     Log { id: String },
+    /// Continue a stopped or paused crew in the foreground
+    Run { id: String },
+    /// Send the coordinator a message (start it with @role to address another role)
+    Message { id: String, #[arg(required = true)] text: Vec<String> },
+    /// Answer a question or permission request (allow or deny) the crew is waiting on
+    Answer { id: String, request: i64, #[arg(required = true)] text: Vec<String> },
+    /// Change the approvals mode for new turns
+    Approvals { id: String, mode: Approvals, #[arg(long)] confirm: Option<String> },
+    /// Pause a running crew
+    Pause { id: String },
+    /// Resume a crew that is paused
+    Resume { id: String },
+    /// Stop a crew and clear its queue
+    Stop { id: String },
+    /// Restore a task's recorded files (type `--confirm undo`)
+    Undo { id: String, task: i64, #[arg(long)] path: Option<PathBuf>, #[arg(long)] confirm: String },
+    /// Close the crew branch: merge, keep or discard (discard needs `--confirm discard`)
+    Finish { id: String, action: BranchAction, #[arg(long)] confirm: Option<String> },
     #[command(hide = true)]
     Mock { id: String, #[arg(long)] script: PathBuf, #[command(subcommand)] action: MockAction },
 }
@@ -105,27 +124,102 @@ fn open() -> Result<(Paths, Store)> {
     Ok((paths, store))
 }
 
+fn real_engine(store: Store, paths: Paths, id: &str) -> Result<Engine> {
+    Engine::restore(store, paths, id, DriverSource::Real(Box::new(RealFactory)))
+        .context("cannot open the crew with real agents (a mock crew is driven by `frag crew mock`)")
+}
+
+/// Acts on a crew by id: through the DB inbox when an engine is running it, directly otherwise.
+fn act(id: &str, command: Command, request: Option<i64>) -> Result<()> {
+    let (paths, store) = open()?;
+    let id = store.resolve_session(id)?;
+    db::crew(&store.conn, &id)?;
+    if !crate::launch::is_session_active(&paths, &id) {
+        let engine = real_engine(store, paths, &id)?;
+        let status = engine::apply_direct(engine, command, request)?;
+        println!("{id}\t{status}");
+        if status == "running" {
+            println!("no engine is running this crew; `frag crew run {id}` continues it");
+        }
+        return Ok(());
+    }
+    let item = db::enqueue(&store.conn, &id, Role::Coordinator, engine::USER_TURN, engine::USER_KIND, &command.to_wire(request))?;
+    // The engine reads its inbox between steps; give it a moment to answer.
+    for _ in 0..80 {
+        let (status, answer) = db::inbox_result(&store.conn, &id, item)?;
+        match status.as_str() {
+            "pending" => std::thread::sleep(std::time::Duration::from_millis(250)),
+            "rejected" => bail!("{}", answer.and_then(|a| serde_json::from_str::<String>(&a).ok()).unwrap_or_else(|| "rejected".into())),
+            _ => {
+                println!("{id}\t{} by the running crew", if status == "applied" { "applied" } else { &status });
+                return Ok(());
+            }
+        }
+    }
+    println!("{id}\tqueued as inbox {item}; the engine has not picked it up yet");
+    Ok(())
+}
+
 pub fn run(command: CrewCmd) -> Result<()> {
     match command {
         CrewCmd::New(args) => {
-            if args.driver.as_deref() != Some("mock") {
-                bail!("Real Crew drivers arrive in Phase 2b. Phase 2a uses scripted mock fixtures.");
-            }
-            let script = script(args.script.as_deref().context("--script is required for MockDriver")?)?;
-            let cwd = args.cwd.as_deref().context("--cwd is required for MockDriver")?;
-            let goal = args.prompt.as_deref().context("--prompt is required for MockDriver")?;
+            let mock = match args.driver.as_deref() {
+                Some("mock") => Some(script(args.script.as_deref().context("--script is required for MockDriver")?)?),
+                None => None,
+                Some(other) => bail!("unknown driver {other}"),
+            };
+            let cwd = match (args.cwd.as_deref(), mock.is_some()) {
+                (Some(cwd), _) => cwd.to_owned(),
+                (None, false) => std::env::current_dir()?,
+                (None, true) => bail!("--cwd is required for MockDriver"),
+            };
+            let goal = args.prompt.as_deref().context("--prompt is required: the crew's goal")?;
             let (paths, store) = open()?;
             let mut cfg = Config::load(&paths)?.crew;
             cfg.changes = args.changes.unwrap_or(cfg.changes);
             cfg.approvals = args.approvals.unwrap_or(cfg.approvals);
-            let engine = Engine::create(store, paths, cfg, script, NewCrew {
-                title: args.title.as_deref().unwrap_or("Crew"), goal, folder: cwd, preset: &args.preset,
+            let request = NewCrew {
+                title: args.title.as_deref().unwrap_or("Crew"), goal, folder: &cwd, preset: &args.preset,
                 extra: &args.track, bypass_confirmation: args.confirm_bypass.as_deref(),
-            })?;
+            };
+            let source = match mock {
+                Some(script) => DriverSource::Mock(script),
+                None => DriverSource::Real(Box::new(RealFactory)),
+            };
+            let live = matches!(source, DriverSource::Real(_));
+            let engine = Engine::create(store, paths, cfg, source, request)?;
             let id = engine.id().to_owned();
-            let status = engine::worker(engine, Command::Run)?;
+            let status = if live {
+                println!("crew {id} started; Ctrl-C pauses it, `frag crew show {id}` shows it");
+                engine::foreground(engine, Command::Run)?
+            } else {
+                engine::worker(engine, Command::Run)?
+            };
             println!("{id}\t{status}");
         }
+        CrewCmd::Run { id } => {
+            let (paths, store) = open()?;
+            let id = store.resolve_session(&id)?;
+            let status = db::crew(&store.conn, &id)?.status;
+            let command = match status.as_str() {
+                "paused" => Command::Resume,
+                "stopped" => Command::Restart,
+                "waiting" => bail!("crew is waiting for you: `frag crew answer {id} <request> <text>` (see `frag crew log {id}`)"),
+                _ => Command::Run,
+            };
+            let engine = real_engine(store, paths, &id)?;
+            println!("crew {id} {status}, continuing with fresh seeded sessions; Ctrl-C pauses it");
+            let status = engine::foreground(engine, command)?;
+            println!("{id}\t{status}");
+        }
+        CrewCmd::Message { id, text } => act(&id, Command::Message(text.join(" ")), None)?,
+        CrewCmd::Answer { id, request, text } => act(&id, Command::Answer(text.join(" ")), Some(request))?,
+        CrewCmd::Approvals { id, mode, confirm } => act(&id, Command::Approvals(mode, confirm), None)?,
+        CrewCmd::Pause { id } => act(&id, Command::Pause, None)?,
+        CrewCmd::Resume { id } => act(&id, Command::Resume, None)?,
+        CrewCmd::Stop { id } => act(&id, Command::Stop, None)?,
+        CrewCmd::Undo { id, task, path, confirm } => act(&id, Command::Undo(task, path, confirm), None)?,
+        CrewCmd::Finish { id, action, confirm } => act(&id, MockAction::Finish { action, confirm }.into(), None)?,
         CrewCmd::Mock { id, script: path, action } => {
             let script = script(&path)?;
             let (paths, store) = open()?;

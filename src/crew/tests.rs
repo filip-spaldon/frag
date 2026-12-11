@@ -1,16 +1,20 @@
 use super::config::CrewConfig;
 use super::db;
-use super::driver::{DriverEvent, DriverSource, StubFactory, mock::Script};
+use super::driver::mock::MockDriver;
+use super::driver::{Answer, Applied, Driver, DriverEvent, DriverFactory, DriverSource, RequestId, StubFactory, TurnInput, mock::Script};
+use super::config::RoleConfig;
 use super::engine::{Command, Engine, NewCrew};
 use super::model::{Approvals, Changes, Questions, Role, TaskStatus};
-use super::tools;
+use super::{tools, transcript};
 use crate::config::{Config, Paths};
 use crate::mcp::Server;
 use crate::store::Store;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::fs;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -482,5 +486,182 @@ fn real_source_fails_with_stub_error_and_stays_resumable() -> Result<()> {
     assert_eq!(db::crew(&store.conn, &id)?.status, "paused");
     let mock = fixture.create(off())?;
     assert!(Engine::restore(fixture.store()?, fixture.paths.clone(), mock.id(), DriverSource::Real(Box::new(StubFactory))).is_err());
+    Ok(())
+}
+
+type Seen = Arc<Mutex<Vec<TurnInput>>>;
+
+/// A real-source factory that replays a script and records every first message it is given.
+struct SpyFactory {
+    script: Script,
+    skip: Mutex<BTreeMap<Role, usize>>,
+    seen: Seen,
+}
+
+struct Spy(MockDriver, Seen);
+
+impl Driver for Spy {
+    fn send(&mut self, turn: TurnInput) -> Result<()> {
+        self.1.lock().unwrap().push(turn.clone());
+        self.0.send(turn)
+    }
+    fn steer(&mut self, text: &str) -> Result<bool> { self.0.steer(text) }
+    fn interrupt(&mut self) -> Result<()> { self.0.interrupt() }
+    fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()> { self.0.answer(id, answer) }
+    fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<Applied> { self.0.set_model(model, effort) }
+    fn native_id(&self) -> Option<&str> { self.0.native_id() }
+    fn poll(&mut self) -> Result<Option<DriverEvent>> { self.0.poll() }
+    fn shutdown(self: Box<Self>) -> Result<()> { Ok(()) }
+}
+
+impl DriverFactory for SpyFactory {
+    fn build(&self, role: Role, _: &RoleConfig, _: Approvals) -> Result<Box<dyn Driver>> {
+        let mut skip = self.skip.lock().unwrap();
+        let cursor = skip.entry(role).or_default();
+        let driver = MockDriver::from_script(&self.script, role, *cursor);
+        *cursor += 1;
+        Ok(Box::new(Spy(driver, self.seen.clone())))
+    }
+}
+
+fn spy(script: &Script, skip: BTreeMap<Role, usize>) -> (DriverSource, Seen) {
+    let seen = Seen::default();
+    (DriverSource::Real(Box::new(SpyFactory { script: script.clone(), skip: Mutex::new(skip), seen: seen.clone() })), seen)
+}
+
+fn role_session(store: &Store, sid: &str, role: Role) -> Result<String> {
+    Ok(store.conn.query_row("SELECT role_session_id FROM crew_roles WHERE session_id=?1 AND role=?2", [sid, &role.to_string()], |r| r.get(0))?)
+}
+
+fn history(fixture: &Fixture, session: &str) -> Result<Server> {
+    Ok(Server { store: fixture.store()?, paths: fixture.paths.clone(), cfg: Config::default(), session: Some(session.into()),
+        agent: None, cwd: Some(fixture.folder.clone()), workspace: Some("personal".into()), crew: None })
+}
+
+fn text(value: Value) -> String {
+    value["content"][0]["text"].as_str().unwrap_or_default().to_owned()
+}
+
+fn delta(text: &str) -> DriverEvent { DriverEvent::TextDelta(text.into()) }
+
+#[test]
+fn role_events_become_searchable_items_and_deltas_fold() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![message("Accepted.")]]),
+        (Role::Executor, vec![vec![
+            delta("Cleaning "), delta("pelicans"), DriverEvent::Message("Cleaning pelicans".into()),
+            DriverEvent::ToolStart { id: "b1".into(), parent: None, name: "Bash".into(), summary: "ls walrus".into() },
+            DriverEvent::ToolEnd { id: "b1".into(), ok: true, summary: "x".repeat(20_000) },
+            write("sample", "first"),
+            DriverEvent::FileChange { path: "sample".into(), added: 1, removed: 0, patch: None },
+            delta("All "), delta("done"), done(),
+        ]]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    let session = role_session(&store, engine.id(), Role::Executor)?;
+    let seg: String = store.conn.query_row("SELECT id FROM segments WHERE session_id=?1", [&session], |r| r.get(0))?;
+    let rows: Vec<(String, Option<String>, Option<String>)> = store.conn.prepare("SELECT kind,text,marker FROM items WHERE segment_id=?1 ORDER BY ord")?
+        .query_map([&seg], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let assistant: Vec<_> = rows.iter().filter(|r| r.0 == "assistant").filter_map(|r| r.1.clone()).collect();
+    assert_eq!(assistant, ["Cleaning pelicans", "All done"], "{rows:?}");
+    assert_eq!(rows[0].0, "user");
+    assert!(rows.iter().any(|r| r.2.as_deref().is_some_and(|m| m.contains("file change sample +1 -0"))));
+    let output: String = store.conn.query_row("SELECT tool_output FROM items WHERE segment_id=?1 AND tool_call_id='b1'", [&seg], |r| r.get(0))?;
+    assert!(output.len() < 9_000);
+    let server = history(&fixture, &session)?;
+    let hits = text(server.call(&json!({"name":"history_search","arguments":{"query":"pelicans"}})));
+    assert_eq!(hits.lines().count(), 1, "{hits}");
+    assert!(hits.contains("assistant"));
+    assert!(text(server.call(&json!({"name":"history_search","arguments":{"query":"walrus"}}))).contains("walrus"));
+    let shown = text(server.call(&json!({"name":"history_show","arguments":{"turns":"1"}})));
+    assert!(shown.contains("Cleaning pelicans") && shown.contains("Do the next work"), "{shown}");
+    // Crew role segments have no native file for ingest or trash to touch.
+    let (path, source): (String, String) = store.conn.query_row("SELECT transcript_path,source FROM segments WHERE id=?1", [&seg], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    assert_eq!((path.as_str(), source.as_str()), ("", "crew"));
+    assert!(crate::trash::native_files(&store, engine.id())?.is_empty());
+    let native = store.upsert_segment(&crate::store::SegmentUpsert { agent: crate::model::AgentKind::Claude, native_id: "native1",
+        transcript_path: "/native1.jsonl", cwd: "/w", meta: &Default::default() })?;
+    assert!(store.attach_segment(&native, &session).is_err());
+    Ok(())
+}
+
+#[test]
+fn delta_only_turn_is_recorded_once_with_the_final_text() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![delta("Use the "), delta("fixture."), message("Use the fixture.")]]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    let session = role_session(&store, engine.id(), Role::Coordinator)?;
+    let texts: Vec<String> = store.conn.prepare("SELECT i.text FROM items i JOIN segments s ON s.id=i.segment_id WHERE s.session_id=?1 AND i.kind='assistant'")?
+        .query_map([&session], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    assert_eq!(texts, ["Use the fixture."]);
+    Ok(())
+}
+
+#[test]
+fn respawned_role_gets_a_seed_and_the_first_turn_does_not() -> Result<()> {
+    let script: Script = Script([
+        (Role::Coordinator, vec![vec![assign(Role::Planner)], vec![assign(Role::Executor)],
+            vec![assign(Role::Executor)], vec![message("Accepted.")]]),
+        (Role::Planner, vec![vec![call("crew_submit_plan", task())]]),
+        (Role::Executor, vec![vec![delta("First pass"), write("sample", "first"), done()], vec![write("sample", "fixed"), done()]]),
+        (Role::Tester, vec![vec![test("fail")], vec![write("tests/sample", "test fixture"), test("pass")]]),
+        (Role::Reviewer, vec![vec![call("crew_diff", json!({"task":1})), review("pass")]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (source, seen) = spy(&script, BTreeMap::new());
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(), CrewConfig::default(), source, NewCrew {
+        title: "Spy", goal: "Update the sample", folder: &fixture.folder, preset: "default", extra: &[], bypass_confirmation: None,
+    })?;
+    // Stop once the Executor has finished its first turn, as a frag restart would.
+    for _ in 0..200 {
+        engine.step()?;
+        let status: String = fixture.store()?.conn.query_row("SELECT status FROM crew_roles WHERE session_id=?1 AND role='tester'", [engine.id()], |r| r.get(0))?;
+        if seen.lock().unwrap().iter().any(|t| t.role == Role::Tester) && status == "running" {
+            break;
+        }
+    }
+    let id = engine.id().to_owned();
+    drop(engine);
+    let first = seen.lock().unwrap().iter().find(|t| t.role == Role::Executor).cloned().unwrap();
+    assert!(!first.text.contains("Context from your earlier work"), "{}", first.text);
+    assert!(first.text.starts_with("Do the next work"));
+    // Restart: the cursors resume where the saved crew was; the Executor's second turn is seeded.
+    let skip = BTreeMap::from([(Role::Coordinator, 2), (Role::Planner, 1), (Role::Executor, 1), (Role::Tester, 0)]);
+    let (source, seen) = spy(&script, skip);
+    let mut engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &id, source)?;
+    drive(&mut engine)?;
+    let again = seen.lock().unwrap().iter().find(|t| t.role == Role::Executor).cloned().unwrap();
+    assert!(again.text.starts_with("Context from your earlier work"), "{}", again.text);
+    assert!(again.text.contains("First pass") && again.text.contains("Goal: Update the sample"), "{}", again.text);
+    assert!(again.text.contains("=== Current assignment ===\nDo the next work"));
+    assert!(again.text.len() < transcript::SEED_BUDGET + 100);
+    assert!(!again.text.contains("omitted"));
+    Ok(())
+}
+
+#[test]
+fn seed_trims_oldest_turns_under_the_budget_and_says_so() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let engine = fixture.create(off())?;
+    let store = fixture.store()?;
+    let sid = engine.id().to_owned();
+    for n in 0..12 {
+        let key = format!("k{n}");
+        transcript::user(&store.conn, &sid, Role::Executor, &key, &format!("Step {n}"))?;
+        transcript::record(&store.conn, &sid, Role::Executor, &key, &DriverEvent::Message(format!("Outcome {n} {}", "w".repeat(3_000))))?;
+    }
+    transcript::user(&store.conn, &sid, Role::Executor, "now", "Current step")?;
+    let seed = transcript::seed(&store.conn, &sid, Role::Executor, "now", "Card text", &["Decision A".into()], 6_000)?.unwrap();
+    assert!(seed.len() <= 6_000, "{}", seed.len());
+    assert!(seed.contains("Outcome 11") && seed.contains("Decision A") && seed.contains("Card text"));
+    assert!(seed.contains("older turns omitted") && seed.contains("history_show"), "{}", &seed[..400]);
+    assert!(seed.contains("t1:") && seed.contains("t12:"));
+    assert!(!seed.contains("Current step"));
+    assert!(transcript::seed(&store.conn, &sid, Role::Reviewer, "x", "c", &[], transcript::SEED_BUDGET)?.is_none());
     Ok(())
 }

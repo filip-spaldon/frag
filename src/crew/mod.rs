@@ -6,6 +6,7 @@ pub mod driver;
 pub mod engine;
 pub mod model;
 pub mod prompts;
+pub mod transcript;
 pub mod tools;
 
 #[cfg(test)]

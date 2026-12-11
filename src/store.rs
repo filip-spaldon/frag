@@ -2,7 +2,7 @@
 
 use crate::curation;
 use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, SideQa, ToolOutput, now_ms};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -908,7 +908,12 @@ impl Store {
 
     /// Recomputes the cached size aggregates of a segment.
     pub fn refresh_segment_stats(&self, segment_id: &str) -> Result<()> {
-        self.conn.execute(
+        Self::refresh_segment_stats_on(&self.conn, segment_id)
+    }
+
+    /// `refresh_segment_stats` on a given connection or transaction (crew transcripts).
+    pub fn refresh_segment_stats_on(conn: &Connection, segment_id: &str) -> Result<()> {
+        conn.execute(
             "UPDATE segments SET
                dialog_chars = (SELECT COALESCE(SUM(chars),0) FROM items WHERE segment_id=?1 AND kind IN ('user','assistant')),
                marker_chars = (SELECT COALESCE(SUM(chars),0) FROM items WHERE segment_id=?1 AND kind='tool'),
@@ -1399,6 +1404,13 @@ impl Store {
 
     /// Moves a segment to the end of a session. An external session left empty is deleted.
     pub fn attach_segment(&self, segment_id: &str, session_id: &str) -> Result<()> {
+        // A crew role session holds only the frag-owned transcript the crew engine writes;
+        // native files never attach to it (SPEC: Review 4).
+        let owned: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?2 AND hidden='crew-role')
+               AND NOT EXISTS(SELECT 1 FROM segments WHERE id=?1 AND source='crew')",
+            params![segment_id, session_id], |r| r.get(0))?;
+        ensure!(!owned, "native transcripts never attach to a crew role session");
         let prev: Option<String> = self
             .conn
             .query_row("SELECT session_id FROM segments WHERE id=?1", [segment_id], |r| r.get(0))

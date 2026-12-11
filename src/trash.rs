@@ -115,7 +115,8 @@ pub fn restore_dir(dir: &Path) -> Result<Restored> {
 pub fn native_files(store: &Store, sid: &str) -> Result<Vec<(AgentKind, PathBuf)>> {
     let mut files = Vec::new();
     for id in std::iter::once(sid.to_string()).chain(store.session_children(sid)?) {
-        files.extend(store.session_segments(&id)?.into_iter().map(|s| (s.agent, PathBuf::from(s.transcript_path))));
+        // Frag-owned crew transcripts have no native file.
+        files.extend(store.session_segments(&id)?.into_iter().filter(|s| !s.transcript_path.is_empty()).map(|s| (s.agent, PathBuf::from(s.transcript_path))));
     }
     Ok(files)
 }

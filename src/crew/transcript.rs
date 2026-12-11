@@ -1,0 +1,270 @@
+//! A crew role's transcript in frag's DB (Review 4): every driver event of a role turn becomes
+//! an item of the role's hidden `crew-role` session, in the tables `history_*` reads, and a new
+//! agent process starts from a seed rendered from that transcript.
+use super::driver::DriverEvent;
+use super::model::Role;
+use super::prompts::short;
+use crate::model::{AgentKind, now_ms};
+use crate::store::{Store, segment_id};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+
+/// Tool output kept per tool item.
+const OUTPUT_CAP: usize = 8_000;
+/// One assistant message never grows past this many bytes.
+const MESSAGE_CAP: usize = 100_000;
+/// Size budget of a seed, without the assignment that follows it.
+pub const SEED_BUDGET: usize = 24 * 1024;
+const TURN_CAP: usize = 6_000;
+const SUMMARY_LINES: usize = 60;
+
+/// The frag-owned segment of a role session. It has no native file (`transcript_path` empty,
+/// `source` = 'crew'): ingest never sees it and trash never moves it.
+fn segment(db: &Connection, sid: &str, role: Role) -> Result<Option<String>> {
+    let row: Option<(Option<String>, Option<String>, String)> = db.query_row(
+        "SELECT r.role_session_id, r.agent, s.cwd FROM crew_roles r JOIN sessions s ON s.id=?1
+         WHERE r.session_id=?1 AND r.role=?2", params![sid, role.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    let Some((Some(session), agent, cwd)) = row else { return Ok(None) };
+    if let Some(id) = db.query_row("SELECT id FROM segments WHERE session_id=?1 AND source='crew'", [&session], |r| r.get(0)).optional()? {
+        return Ok(Some(id));
+    }
+    let agent = agent.as_deref().and_then(AgentKind::parse).unwrap_or(AgentKind::Claude);
+    let id = segment_id(agent, &format!("crew-{session}"));
+    let now = now_ms();
+    db.execute("INSERT INTO segments(id,session_id,position,agent,native_id,transcript_path,cwd,title,started_at,last_activity_at,source)
+        VALUES(?1,?2,0,?3,?4,'',?5,?6,?7,?7,'crew')", params![id, session, agent.as_str(), format!("crew-{session}"), cwd, role.to_string(), now])?;
+    Ok(Some(id))
+}
+
+struct Last {
+    id: i64,
+    kind: String,
+    source_ref: String,
+    text: String,
+}
+
+fn last(db: &Connection, seg: &str) -> Result<Option<Last>> {
+    Ok(db.query_row("SELECT id,kind,source_ref,COALESCE(text,'') FROM items WHERE segment_id=?1 ORDER BY ord DESC LIMIT 1",
+        [seg], |r| Ok(Last { id: r.get(0)?, kind: r.get(1)?, source_ref: r.get(2)?, text: r.get(3)? })).optional()?)
+}
+
+struct Row<'a> {
+    kind: &'a str,
+    text: Option<&'a str>,
+    tool: Option<(&'a str, &'a str, &'a str)>, // call id, name, input
+    marker: Option<&'a str>,
+    output: Option<(&'a str, bool)>,
+    suffix: &'a str,
+}
+
+fn push(db: &Connection, seg: &str, key: &str, row: Row<'_>) -> Result<()> {
+    let (ord, turn): (i64, i64) = db.query_row("SELECT COALESCE(MAX(ord),-1)+1, COALESCE(MAX(turn),0) FROM items WHERE segment_id=?1",
+        [seg], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let starts = row.kind == "user";
+    let chars = if row.kind == "tool" { row.marker.map_or(0, |m| m.chars().count()) } else { row.text.map_or(0, |t| t.chars().count()) };
+    let io = row.tool.map_or(0, |t| t.2.len()) + row.output.map_or(0, |o| o.0.len());
+    db.execute("INSERT INTO items(segment_id,ord,turn,kind,text,tool_name,tool_call_id,marker,tool_input,tool_output,tool_error,chars,io_chars,ts,source_ref)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+        params![seg, ord, turn + starts as i64, row.kind, row.text, row.tool.map(|t| t.1), row.tool.map(|t| t.0), row.marker,
+        row.tool.map(|t| t.2), row.output.map(|o| o.0), row.output.map(|o| o.1), chars as i64, io as i64, now_ms(),
+        format!("{key}:{ord}{}", row.suffix)])?;
+    Ok(())
+}
+
+fn marker(db: &Connection, seg: &str, key: &str, text: &str) -> Result<()> {
+    push(db, seg, key, Row { kind: "tool", text: None, tool: Some(("", "crew_event", "")), marker: Some(&short(&one_line(text), 300)), output: None, suffix: "" })
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn set_text(db: &Connection, item: i64, text: &str, source_ref: &str) -> Result<()> {
+    db.execute("UPDATE items SET text=?2, chars=?3, source_ref=?4 WHERE id=?1", params![item, text, text.chars().count() as i64, source_ref])?;
+    Ok(())
+}
+
+/// The prompt of a turn: a user item, which starts a history turn.
+pub fn user(db: &Connection, sid: &str, role: Role, key: &str, text: &str) -> Result<()> {
+    let Some(seg) = segment(db, sid, role)? else { return Ok(()) };
+    push(db, &seg, key, Row { kind: "user", text: Some(text), tool: None, marker: None, output: None, suffix: "" })?;
+    Store::refresh_segment_stats_on(db, &seg)
+}
+
+/// Records one driver event of the role's turn `key`.
+pub fn record(db: &Connection, sid: &str, role: Role, key: &str, event: &DriverEvent) -> Result<()> {
+    let Some(seg) = segment(db, sid, role)? else { return Ok(()) };
+    let mine = format!("{key}:");
+    let open = |l: &Last| l.kind == "assistant" && l.source_ref.starts_with(&mine);
+    match event {
+        DriverEvent::Ready { .. } | DriverEvent::Usage { .. } => return Ok(()),
+        DriverEvent::TextDelta(text) => match last(db, &seg)? {
+            // A run of deltas stays one message until something else is recorded.
+            Some(l) if open(&l) && l.source_ref.ends_with(":d") => {
+                if l.text.len() < MESSAGE_CAP {
+                    set_text(db, l.id, &format!("{}{text}", l.text), &l.source_ref)?;
+                }
+            }
+            _ => push(db, &seg, key, Row { kind: "assistant", text: Some(text), tool: None, marker: None, output: None, suffix: ":d" })?,
+        },
+        DriverEvent::Message(text) | DriverEvent::TurnDone { text, .. } => {
+            let done = matches!(event, DriverEvent::TurnDone { .. });
+            if !text.trim().is_empty() {
+                match last(db, &seg)? {
+                    // The complete text replaces the deltas it was streamed as.
+                    Some(l) if open(&l) && l.source_ref.ends_with(":d") => {
+                        set_text(db, l.id, &short(text, MESSAGE_CAP), l.source_ref.trim_end_matches(":d"))?;
+                    }
+                    Some(l) if done && open(&l) && l.text == *text => {}
+                    _ => push(db, &seg, key, Row { kind: "assistant", text: Some(&short(text, MESSAGE_CAP)), tool: None, marker: None, output: None, suffix: "" })?,
+                }
+            }
+        }
+        DriverEvent::ToolStart { id, name, summary, .. } => {
+            let summary = short(summary, OUTPUT_CAP);
+            let mark = short(&one_line(&format!("{name} {summary}")), 200);
+            push(db, &seg, key, Row { kind: "tool", text: None, tool: Some((id, name, &summary)), marker: Some(&mark), output: None, suffix: "" })?;
+        }
+        DriverEvent::ToolEnd { id, ok, summary } => end(db, &seg, key, id, summary, !ok)?,
+        DriverEvent::SubagentStart { id, parent, name, model } => {
+            let mark = format!("subagent {name}{}", model.as_deref().map(|m| format!(" ({m})")).unwrap_or_default());
+            push(db, &seg, key, Row { kind: "tool", text: None, tool: Some((id, "subagent", parent)), marker: Some(&mark), output: None, suffix: "" })?;
+        }
+        DriverEvent::SubagentEnd { id, tokens, summary } => end(db, &seg, key, id, &format!("{summary}\n({tokens} tokens)"), false)?,
+        DriverEvent::FileChange { path, added, removed, .. } => marker(db, &seg, key, &format!("file change {path} +{added} -{removed}"))?,
+        DriverEvent::Question { text, options, .. } => marker(db, &seg, key, &format!("question: {text} [{}]", options.join(" | ")))?,
+        DriverEvent::Permission { description, .. } => marker(db, &seg, key, &format!("permission request: {description}"))?,
+        DriverEvent::RateLimited { resets_at } => marker(db, &seg, key, &format!("rate limited{}", resets_at.map(|t| format!(" until {t}")).unwrap_or_default()))?,
+        DriverEvent::Exited { code, error } => marker(db, &seg, key, &format!("agent exited code {code:?}: {}", error.as_deref().unwrap_or("")))?,
+        DriverEvent::ToolCall { name, arguments } => {
+            let input = short(&arguments.to_string(), OUTPUT_CAP);
+            let mark = short(&one_line(&format!("{name} {input}")), 200);
+            push(db, &seg, key, Row { kind: "tool", text: None, tool: Some(("", name, &input)), marker: Some(&mark), output: None, suffix: "" })?;
+        }
+        DriverEvent::MockWrite { path, .. } => marker(db, &seg, key, &format!("fixture write {path}"))?,
+    }
+    Store::refresh_segment_stats_on(db, &seg)
+}
+
+fn end(db: &Connection, seg: &str, key: &str, id: &str, summary: &str, error: bool) -> Result<()> {
+    let out = short(summary, OUTPUT_CAP);
+    let n = db.execute("UPDATE items SET tool_output=?3, tool_error=?4, io_chars=length(COALESCE(tool_input,''))+length(?3)
+        WHERE id=(SELECT id FROM items WHERE segment_id=?1 AND tool_call_id=?2 AND kind='tool' ORDER BY ord DESC LIMIT 1)",
+        params![seg, id, out, error])?;
+    if n == 0 {
+        push(db, seg, key, Row { kind: "tool", text: None, tool: Some((id, "tool", "")), marker: Some("tool result"), output: Some((&out, error)), suffix: "" })?;
+    }
+    Ok(())
+}
+
+struct Turn {
+    n: i64,
+    prompt: String,
+    task: Option<i64>,
+    lines: Vec<String>,
+    reply: String,
+    verbatim: String,
+}
+
+/// Earlier turns of the role (every turn but `current`), oldest first.
+fn turns(db: &Connection, sid: &str, role: Role, seg: &str, current: &str) -> Result<Vec<Turn>> {
+    let tasks: Vec<Option<i64>> = db.prepare("SELECT task_id FROM crew_events WHERE session_id=?1 AND kind='turn' AND role=?2 ORDER BY id")?
+        .query_map(params![sid, role.to_string()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut out: Vec<Turn> = Vec::new();
+    let mut statement = db.prepare("SELECT turn,kind,text,marker,tool_output,source_ref FROM items WHERE segment_id=?1 ORDER BY ord")?;
+    let mut rows = statement.query([seg])?;
+    let mine = format!("{current}:");
+    while let Some(row) = rows.next()? {
+        let (n, kind): (i64, String) = (row.get(0)?, row.get(1)?);
+        let (text, marker, output): (Option<String>, Option<String>, Option<String>) = (row.get(2)?, row.get(3)?, row.get(4)?);
+        if row.get::<_, String>(5)?.starts_with(&mine) {
+            continue;
+        }
+        if out.last().is_none_or(|t| t.n != n) {
+            out.push(Turn { n, prompt: String::new(), task: tasks.get(out.len()).copied().flatten(), lines: Vec::new(), reply: String::new(), verbatim: String::new() });
+        }
+        let turn = out.last_mut().expect("pushed above");
+        match kind.as_str() {
+            "user" => turn.prompt = text.unwrap_or_default(),
+            "assistant" => {
+                let text = text.unwrap_or_default();
+                turn.lines.push(format!("Assistant: {text}"));
+                turn.reply = text;
+            }
+            _ => {
+                let mut line = format!("Tool: {}", marker.unwrap_or_default());
+                if let Some(output) = output.filter(|o| !o.is_empty()) {
+                    line.push_str(&format!(" -> {}", short(&one_line(&output), 300)));
+                }
+                turn.lines.push(line);
+            }
+        }
+    }
+    for turn in &mut out {
+        let mut text = format!("--- turn {}{} ---\nPrompt: {}", turn.n, task_label(turn.task), short(&turn.prompt, 1_500));
+        for line in &turn.lines {
+            text.push('\n');
+            text.push_str(&short(line, 1_500));
+        }
+        turn.verbatim = short(&text, TURN_CAP);
+    }
+    Ok(out)
+}
+
+fn task_label(task: Option<i64>) -> String {
+    task.map(|t| format!(" (task {t})")).unwrap_or_default()
+}
+
+/// The first message of a new agent process of `role`: the card, decisions, one line per earlier
+/// turn and the newest turns verbatim within `budget` (oldest dropped first). `None` when the
+/// role has no earlier turn. No LLM call: the text is a deterministic render of frag's transcript.
+pub fn seed(db: &Connection, sid: &str, role: Role, current: &str, card: &str, decisions: &[String], budget: usize) -> Result<Option<String>> {
+    let Some(seg) = segment(db, sid, role)? else { return Ok(None) };
+    let earlier = turns(db, sid, role, &seg, current)?;
+    if earlier.is_empty() {
+        return Ok(None);
+    }
+    let session: String = db.query_row("SELECT session_id FROM segments WHERE id=?1", [&seg], |r| r.get(0)).context("role session")?;
+    let mut head = format!("Context from your earlier work in this crew. frag keeps your transcript; your previous agent session is gone.\n\n{card}\n");
+    if !decisions.is_empty() {
+        head.push_str("\nDecisions so far:");
+        for decision in decisions.iter().rev().take(20).rev() {
+            head.push_str(&format!("\n- {}", short(decision, 300)));
+        }
+        head.push('\n');
+    }
+    head.push_str("\nEarlier turns (one line each):");
+    let skipped = earlier.len().saturating_sub(SUMMARY_LINES);
+    if skipped > 0 {
+        head.push_str(&format!("\n... {skipped} older turns not listed"));
+    }
+    for turn in earlier.iter().skip(skipped) {
+        let outcome = if turn.reply.is_empty() { "no reply".to_string() } else { short(&one_line(&turn.reply), 160) };
+        head.push_str(&format!("\nt{}{}: {} -> {outcome}", turn.n, task_label(turn.task), short(&one_line(&turn.prompt), 100)));
+    }
+    let note_room = 400;
+    let mut room = budget.saturating_sub(head.len() + note_room);
+    let mut kept = 0;
+    for turn in earlier.iter().rev() {
+        let need = turn.verbatim.len() + 1;
+        // The newest turn is always kept (it is already capped to a turn's share).
+        if need > room && kept > 0 {
+            break;
+        }
+        room = room.saturating_sub(need);
+        kept += 1;
+    }
+    let omitted = earlier.len() - kept;
+    let mut text = head;
+    text.push_str("\n\nLast turns, verbatim:");
+    if omitted > 0 {
+        let first = earlier[omitted - 1].n;
+        text.push_str(&format!("\n({omitted} older turns omitted here, up to turn {first}. Use history_show with session {session} to read them.)"));
+    }
+    for turn in &earlier[omitted..] {
+        text.push_str("\n\n");
+        text.push_str(&turn.verbatim);
+    }
+    Ok(Some(format!("{text}\n\n=== Current assignment ===\n")))
+}

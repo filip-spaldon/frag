@@ -3,7 +3,7 @@ use super::config::{CrewConfig, Roles};
 use super::db::{self, EventInput};
 use super::driver::{Answer, Driver, DriverEvent, DriverSource, TurnInput, mock::MockDriver};
 use super::model::{Access, Approvals, Check, InboxItem, Questions, Role, Status, Task, TaskId, TaskInput, TaskStatus};
-use super::{prompts, tools};
+use super::{prompts, tools, transcript};
 use crate::config::Paths;
 use crate::model::now_ms;
 use crate::store::{Store, new_session_id};
@@ -366,7 +366,9 @@ impl Engine {
             text: &assignment.text, payload: json!({"access":role.access(), "approvals":approvals}),
         })?;
         tx.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2", params![self.sid, role.to_string()])?;
-        self.runtime.active = Some(Turn { key: uuid::Uuid::new_v4().to_string(), assignment, event_id,
+        let key = uuid::Uuid::new_v4().to_string();
+        transcript::user(&tx, &self.sid, role, &key, &assignment.text)?;
+        self.runtime.active = Some(Turn { key, assignment, event_id,
             consumed: 0, approvals, tools: BTreeMap::new(), granted_path: None });
         self.checkpoint(&tx)?;
         tx.commit()?;
@@ -392,8 +394,10 @@ impl Engine {
         let tasks = db::tasks(&self.store.conn, &self.sid)?;
         let card = prompts::card(&self.sid, &self.runtime.goal, &tasks, active.assignment.task, &self.tracker, &self.runtime.decisions);
         let instructions = format!("{}\n\n{card}", prompts::load(&self.paths.config_dir, role)?);
+        // A new process starts a fresh native session: it gets frag's transcript as a seed.
+        let seed = transcript::seed(&self.store.conn, &self.sid, role, &active.key, &card, &self.runtime.decisions, transcript::SEED_BUDGET)?;
         driver.send(TurnInput {
-            role, text: active.assignment.text.clone(), output_schema: None,
+            role, text: format!("{}{}", seed.unwrap_or_default(), active.assignment.text), output_schema: None,
             instructions, native_id, access: role.access(), approvals: active.approvals,
         })?;
         // Only a script replays: a real agent keeps its own turn state.
@@ -425,6 +429,7 @@ impl Engine {
         let tx = self.store.immediate_tx()?;
         let role = turn.assignment.role;
         let mut terminal = false;
+        transcript::record(&tx, &self.sid, role, &turn.key, &event)?;
         match &event {
             DriverEvent::Ready { native_id, .. } => {
                 tx.execute("UPDATE crew_roles SET native_id=?3 WHERE session_id=?1 AND role=?2",
@@ -543,6 +548,7 @@ impl Engine {
         self.runtime.pending_write = None;
         let tx = self.store.immediate_tx()?;
         self.log(&tx, "file_change", Some(&turn), &path.display().to_string(), Value::Null)?;
+        transcript::record(&tx, &self.sid, turn.assignment.role, &turn.key, &DriverEvent::MockWrite { path: path.display().to_string(), text: String::new() })?;
         self.runtime.active = Some(turn);
         self.checkpoint(&tx)?;
         tx.commit()?;

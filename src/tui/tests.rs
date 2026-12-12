@@ -5223,3 +5223,6 @@ fn crew_dialog_and_picker_scroll_at_short_and_narrow_sizes() -> anyhow::Result<(
 
 #[path = "crew_role_tests.rs"]
 mod crew_role_tests;
+
+#[path = "crew_screens_tests.rs"]
+mod crew_screens_tests;

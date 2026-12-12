@@ -3679,6 +3679,10 @@ impl App {
                 f.poll();
                 f.refreshing
             }
+            Some(Dialog::CrewNew(f)) => {
+                f.poll_size(&self.ctx);
+                f.size_busy() || self.crew_host.is_running()
+            }
             _ => self.crew_host.is_running(),
         }
     }

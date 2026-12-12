@@ -531,8 +531,19 @@ impl Tracker {
         let branch = self.git_text(&["symbolic-ref", "-q", "--short", "HEAD"]).ok();
         let crew = self.branch.clone().context("crew has no branch")?;
         ensure!(branch.as_deref() == Some(crew.as_str()), "HEAD is not on {crew}: switch back or stop the crew");
+        ensure!(!self.head_rewritten(), "{crew} no longer contains the crew's last commit (reset or rebase): \
+            adopting it would lose crew work, switch back or stop the crew");
         self.head = Some(self.git_text(&["rev-parse", "HEAD"])?);
         Ok(())
+    }
+
+    /// HEAD is on the crew branch but the crew's last commit is not an ancestor of it any more
+    /// (`git reset --hard HEAD~3`, a rebase): adopting it would drop crew commits.
+    pub fn head_rewritten(&self) -> bool {
+        if self.mode != Changes::Git { return false; }
+        let branch = self.git_text(&["symbolic-ref", "-q", "--short", "HEAD"]).ok();
+        let (Some(crew), Some(old)) = (self.branch.as_deref(), self.head.as_deref()) else { return false };
+        branch.as_deref() == Some(crew) && self.git(&["merge-base", "--is-ancestor", old, "HEAD"], &[], None).is_err()
     }
 
     /// The user switched to another branch: go back to the crew branch, only when nothing can be lost
@@ -1121,6 +1132,13 @@ mod tests {
         assert!(t.switch_back().is_err());
         t.adopt_head()?;
         t.check_head()?;
+        // A reset or rebase drops crew commits: adopt refuses and keeps the old head.
+        let old = t.head.clone();
+        t.git(&["reset", "-q", "--hard", "HEAD~1"], &[], None)?;
+        assert!(t.head_rewritten());
+        let error = t.adopt_head().unwrap_err().to_string();
+        assert!(error.contains("reset or rebase"), "{error}");
+        assert_eq!(t.head, old);
         Ok(())
     }
 

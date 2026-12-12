@@ -21,6 +21,8 @@ pub struct Console {
     input: Input,
     /// The approval card the user chose Allow on (never carried over to another card).
     allow: Option<i64>,
+    /// A destructive card option pressed once (card id, key): the same key again confirms it.
+    armed: Option<(i64, crossterm::event::KeyCode)>,
     plan_scroll: u16,
     /// Largest useful scroll, set by the last draw.
     plan_max: std::cell::Cell<u16>,
@@ -231,7 +233,7 @@ impl Console {
         if team { data.card = None; }
         Ok(Self { picker: false, dismissed: None,
             data, sid, external, team, panel: false, tab: Tab::Chat, chat,
-            input: Input::default(), allow: None, plan_scroll: 0, plan_max: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, sub_names: Vec::new(), overwrite: None,
+            input: Input::default(), allow: None, armed: None, plan_scroll: 0, plan_max: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, sub_names: Vec::new(), overwrite: None,
             quotas: super::crew_new::five_hour_quotas(ctx),
         })
     }
@@ -308,6 +310,7 @@ impl Console {
 
     pub(super) fn key(&mut self, ctx: &Ctx, key: crossterm::event::KeyEvent) -> Result<Option<Action>> {
         use crossterm::event::{KeyCode, KeyModifiers};
+        let armed = self.armed.take();
         if let Some((edit, mut text)) = self.role_edit.take() {
             if key.code == KeyCode::Enter && !text.trim().is_empty() {
                 anyhow::ensure!(!self.read_only(), "crew is read-only");
@@ -346,7 +349,13 @@ impl Console {
             if self.read_only() { return Ok(None); }
             if let Some(card) = self.data.card.as_ref().filter(|_| self.input.text().is_empty()) {
                 if let Some(command) = card.key(key) { return Ok(Some(Action::Reply(command, card.id))); }
-                if let Some(choice) = card.choice(key) { return self.card_choice(choice); }
+                if let Some(choice) = card.choice(key) {
+                    if let Some(option) = card.confirms(key) && armed != Some((card.id, key.code)) {
+                        self.armed = Some((card.id, key.code));
+                        anyhow::bail!("press {} again to {option}", key.code);
+                    }
+                    return self.card_choice(choice);
+                }
                 if card.is_permission() {
                     match key.code {
                         KeyCode::Left | KeyCode::Up => { self.allow = None; return Ok(None); }
@@ -430,17 +439,16 @@ impl Console {
                     rest = tail.trim_start();
                     if rest.is_empty() { break; }
                 }
-                if ids.is_empty() { Command::Message(format!("Fix request: {args}")) }
+                // Numbers are the task numbers the Tasks panel and the findings show (`ord`). They pick
+                // tasks only when every one is a proposed task; otherwise `/fix 2024 date regression`
+                // is free text.
+                let picks = !ids.is_empty() && ids.iter().all(|id| self.data.tasks.iter()
+                    .any(|task| task.ord == *id && task.status == crate::crew::model::TaskStatus::Proposed));
+                if !picks { Command::Message(format!("Fix request: {args}")) }
+                else if rest.is_empty() { Command::RunTasks(ids) }
                 else {
-                    // Numbers are the task numbers the Tasks panel and the findings show (`ord`).
-                    for id in &ids {
-                        ensure!(self.data.tasks.iter().any(|task| task.ord == *id), "no task {id}");
-                    }
-                    if rest.is_empty() { Command::RunTasks(ids) }
-                    else {
-                        // Free text after the numbers goes to the Coordinator after the picked tasks.
-                        return Ok(Some(Action::Commands(vec![Command::RunTasks(ids), Command::Message(format!("Fix request: {rest}"))])));
-                    }
+                    // Free text after the numbers goes to the Coordinator after the picked tasks.
+                    return Ok(Some(Action::Commands(vec![Command::RunTasks(ids), Command::Message(format!("Fix request: {rest}"))])));
                 }
             }
             "approvals" if args.is_empty() => {

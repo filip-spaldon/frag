@@ -2818,6 +2818,29 @@ fn crew_list_keeps_state_at_four_sizes_and_hides_role_sessions() -> anyhow::Resu
 }
 
 #[test]
+fn crew_new_folder_size_check_is_debounced_and_ignores_stale_results() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let folder = fx.dir.path().join("big");
+    std::fs::create_dir_all(folder.join("sub"))?;
+    for name in ["a", "b", "c", "sub/a", "sub/b", "sub/c"] { std::fs::write(folder.join(name), "x")?; }
+    fx.app.cwd = folder.display().to_string();
+    fx.app.ctx.cfg.crew.changes = crate::crew::model::Changes::Snapshots;
+    fx.app.ctx.cfg.crew.snapshot_max_files = 2;
+    fx.app.on_key(ch('n'));
+    let state = |fx: &Fx| match &fx.app.dialog { Some(Dialog::CrewNew(form)) => form.size_state(), _ => panic!("expected the dialog") };
+    wait_until("first size check", || { fx.app.tick(); state(&fx).1.is_some() });
+    assert_eq!(state(&fx), (1, Some(2)));
+    // Typing in the folder field starts no check per keystroke, and the old result is stale.
+    fx.app.on_key(code(KeyCode::Down));
+    for c in "/sub".chars() { fx.app.on_key(ch(c)); fx.app.tick(); }
+    assert_eq!(state(&fx), (1, None), "no check while typing");
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    wait_until("debounced size check", || { fx.app.tick(); state(&fx).1.is_some() });
+    assert_eq!(state(&fx).0, 2, "one check after the folder stayed unchanged");
+    Ok(())
+}
+
+#[test]
 fn crew_new_dialog_says_when_a_big_folder_tracks_edited_files_only() -> anyhow::Result<()> {
     let mut fx = fx();
     let folder = fx.dir.path().join("big");
@@ -4258,8 +4281,25 @@ fn crew_head_moved_card_adopts_switches_back_or_stops() -> anyhow::Result<()> {
     }
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     assert!(matches!(console.key(&fx.app.ctx, ch('1'))?, Some(Action::Command(Command::Head(HeadChoice::Adopt)))));
+    // Switch back and stop need the same digit twice; another key in between disarms.
+    assert!(console.key(&fx.app.ctx, ch('3')).err().unwrap().to_string().contains("press 3 again to stop"));
+    assert!(console.key(&fx.app.ctx, ch('2')).is_err());
     assert!(matches!(console.key(&fx.app.ctx, ch('2'))?, Some(Action::Command(Command::Head(HeadChoice::SwitchBack)))));
+    assert!(console.key(&fx.app.ctx, ch('3')).is_err());
     assert!(matches!(console.key(&fx.app.ctx, ch('3'))?, Some(Action::Command(Command::Stop))));
+    // A reset or rebase on the crew branch: no adopt, 1 switches back.
+    fx.app.ctx.store.conn.execute("UPDATE crews SET runtime_json=json_set(runtime_json,'$.head_rewritten',json('true'))
+        WHERE session_id=?1", [&sid])?;
+    fx.app.on_key(code(KeyCode::Esc));
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("1 switch back") && !out.contains("1 adopt"), "{w}x{h}\n{out}");
+    }
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    assert!(console.key(&fx.app.ctx, ch('1')).is_err());
+    assert!(matches!(console.key(&fx.app.ctx, ch('1'))?, Some(Action::Command(Command::Head(HeadChoice::SwitchBack)))));
     Ok(())
 }
 
@@ -4272,6 +4312,7 @@ fn crew_bare_approvals_opens_a_picker_and_fix_numbers_pick_tasks() -> anyhow::Re
     let tasks: Vec<TaskInput> = serde_json::from_value(serde_json::json!([{"title":"One","details_md":"a","verify_md":"b"},
         {"title":"Two","details_md":"a","verify_md":"b"}]))?;
     db::add_tasks(&fx.app.ctx.store.conn, &sid, &tasks)?;
+    fx.app.ctx.store.conn.execute("UPDATE crew_tasks SET status='proposed' WHERE session_id=?1", [&sid])?;
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
     let send = |fx: &mut Fx, text: &str| -> anyhow::Result<Option<Action>> {
@@ -4298,7 +4339,10 @@ fn crew_bare_approvals_opens_a_picker_and_fix_numbers_pick_tasks() -> anyhow::Re
     assert!(matches!(send(&mut fx, "/fix 2 1 keep it small")?, Some(Action::Commands(commands))
         if matches!(&commands[..], [Command::RunTasks(ids), Command::Message(text)] if *ids == [2, 1] && text == "Fix request: keep it small")));
     assert!(matches!(send(&mut fx, "/fix 2")?, Some(Action::Command(Command::RunTasks(ids))) if ids == [2]));
-    assert_eq!(send(&mut fx, "/fix 7").err().unwrap().to_string(), "no task 7");
+    // A number that is not a proposed task makes the whole text a fix request.
+    for text in ["2024 date regression", "7", "2 2024 date regression"] {
+        assert!(matches!(send(&mut fx, &format!("/fix {text}"))?, Some(Action::Command(Command::Message(m))) if m == format!("Fix request: {text}")), "{text}");
+    }
     assert!(matches!(send(&mut fx, "/fix the typo")?, Some(Action::Command(Command::Message(text))) if text == "Fix request: the typo"));
     Ok(())
 }

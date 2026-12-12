@@ -6,7 +6,7 @@ use crate::store::SessionRow;
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Frame, layout::Rect, text::Line, widgets::{Clear, Paragraph}};
-use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, OnceLock}};
+use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, OnceLock}, time::{Duration, Instant}};
 
 pub struct CrewNew {
     pub title: String,
@@ -31,10 +31,22 @@ pub struct CrewNew {
     quotas: Vec<(AgentKind, String)>,
     /// A preset name the user was warned about; enter on the same name overwrites it.
     overwrite: Option<String>,
-    /// The folder whose size a background thread checks, its snapshot file limit, and whether it is
-    /// over the limit (set when the check ends).
-    size: Option<(PathBuf, usize, Arc<OnceLock<bool>>)>,
+    /// The size check of the current folder: its generation, folder, snapshot file limit, and
+    /// whether it is over the limit (set by a background thread when the check ends). At most one runs.
+    size: Option<SizeCheck>,
+    /// Bumped on every folder change: a check of an older generation is stale and ignored.
+    generation: u64,
+    /// The folder to check next and when: typing waits until the folder is unchanged for
+    /// `SIZE_DEBOUNCE`, leaving the field checks at once.
+    wanted: Option<(PathBuf, Instant)>,
+    /// Size checks started (tests count them).
+    scans: usize,
 }
+
+struct SizeCheck { generation: u64, folder: PathBuf, max: usize, big: Arc<OnceLock<bool>> }
+
+/// How long the folder must stay unchanged while typing before its size is checked.
+const SIZE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy)]
 enum Edit { Preset, Model(Role), Effort(Role), Bypass }
@@ -62,6 +74,7 @@ impl CrewNew {
             mock_script: std::env::var_os("FRAG_CREW_MOCK_SCRIPT").map(|path| crate::crew::cli::script(Path::new(&path))).transpose()?,
             error: None, continues: None, fallback: None, track: String::new(), presets, field: 0, git: String::new(),
             git_allowed: false, editing: None, quotas, overwrite: None, size: None,
+            generation: 0, wanted: None, scans: 0,
         };
         form.refresh_folder(ctx);
         Ok(form)
@@ -105,18 +118,7 @@ impl CrewNew {
 
     fn refresh_folder(&mut self, ctx: &Ctx) {
         self.git_allowed = false;
-        if let Some(path) = folder_path(&ctx.paths.home, &self.cwd).filter(|path| path.is_dir())
-            && self.size.as_ref().is_none_or(|(old, _, _)| *old != path)
-        {
-            // Listing a big folder takes a while: the dialog stays usable and says it when it is known.
-            let (max_files, max_bytes) = (ctx.cfg.crew.snapshot_max_files, ctx.cfg.crew.snapshot_max_file_mb * 1024 * 1024);
-            let big = Arc::new(OnceLock::new());
-            let (folder, result) = (path.clone(), big.clone());
-            std::thread::spawn(move || {
-                let _ = result.set(crate::crew::changes::too_many_files(&folder, max_files, max_bytes).unwrap_or(false));
-            });
-            self.size = Some((path, max_files, big));
-        }
+        self.want_size(ctx, Instant::now());
         self.git = (|| {
             let path = folder_path(&ctx.paths.home, &self.cwd)?;
             if !path.is_dir() {
@@ -135,6 +137,45 @@ impl CrewNew {
                 if clean { "clean" } else { "dirty" }, if root_selected { "" } else { " · choose repo root for git mode" }))
         })().unwrap_or_default();
     }
+
+    /// Asks for a size check of the folder in the field, from `at` on. Listing a big folder takes a
+    /// while: the dialog stays usable and says it when it is known.
+    fn want_size(&mut self, ctx: &Ctx, at: Instant) {
+        let path = folder_path(&ctx.paths.home, &self.cwd).filter(|path| path.is_dir());
+        let current = self.size.as_ref().filter(|check| check.generation == self.generation);
+        if path.is_some() && current.is_some_and(|check| Some(&check.folder) == path.as_ref()) && self.wanted.is_none() { return; }
+        self.generation += 1;
+        self.wanted = path.map(|path| (path, at));
+        self.poll_size(ctx);
+    }
+
+    /// Starts the wanted size check once it is due and no other check runs.
+    pub fn poll_size(&mut self, ctx: &Ctx) {
+        let running = self.size.as_ref().is_some_and(|check| check.big.get().is_none());
+        if running || self.wanted.as_ref().is_none_or(|(_, at)| Instant::now() < *at) { return; }
+        let Some((folder, _)) = self.wanted.take() else { return };
+        let (max_files, max_bytes) = (ctx.cfg.crew.snapshot_max_files, ctx.cfg.crew.snapshot_max_file_mb * 1024 * 1024);
+        let big = Arc::new(OnceLock::new());
+        let (path, result) = (folder.clone(), big.clone());
+        std::thread::spawn(move || {
+            let _ = result.set(crate::crew::changes::too_many_files(&path, max_files, max_bytes).unwrap_or(false));
+        });
+        self.scans += 1;
+        self.size = Some(SizeCheck { generation: self.generation, folder, max: max_files, big });
+    }
+
+    /// A size check is wanted or running: the dialog redraws until it ends.
+    pub fn size_busy(&self) -> bool {
+        self.wanted.is_some() || self.size.as_ref().is_some_and(|check| check.big.get().is_none())
+    }
+
+    /// The snapshot file limit when the current folder is known to be over it.
+    fn big_folder(&self) -> Option<usize> {
+        self.size.as_ref().filter(|check| check.generation == self.generation && check.big.get() == Some(&true)).map(|check| check.max)
+    }
+
+    #[cfg(test)]
+    pub(super) fn size_state(&self) -> (usize, Option<usize>) { (self.scans, self.big_folder()) }
 
     pub fn folder(&mut self, ctx: &Ctx) -> Result<PathBuf> {
         self.refresh_folder(ctx);
@@ -202,6 +243,7 @@ impl CrewNew {
                 Field::Title => { text_edit(&mut self.title, key); }
                 Field::Folder => {
                     if text_edit(&mut self.cwd, key) {
+                        self.want_size(ctx, Instant::now() + SIZE_DEBOUNCE);
                         self.git_allowed = false;
                         self.git = "checking on field exit".into();
                     }
@@ -264,9 +306,8 @@ impl CrewNew {
                     Changes::Git => "session branch and task commits",
                     Changes::Off => "edited paths only",
                 };
-                let big = self.size.as_ref().filter(|(_, _, big)| big.get() == Some(&true));
-                match big.filter(|_| self.changes == Changes::Snapshots) {
-                    Some((_, max, _)) => {
+                match self.big_folder().filter(|_| self.changes == Changes::Snapshots) {
+                    Some(max) => {
                         let max = if max % 1000 == 0 { format!("{}k", max / 1000) } else { max.to_string() };
                         format!("Changes       {} · big folder (>{max} files): tracks edited files only", self.changes)
                     }

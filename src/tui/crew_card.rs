@@ -81,6 +81,12 @@ impl Card {
     /// A paused crew the console asks about: git HEAD moved outside frag, or a role hit a rate limit.
     pub fn paused(status: &str, runtime: &Value) -> Option<Self> {
         if status != "paused" { return None; }
+        if runtime["head_moved"].as_bool() == Some(true) && runtime["head_rewritten"].as_bool() == Some(true) {
+            return Some(Self { id: HEAD_ID, role: Role::Coordinator, kind: Kind::Head, title: "Git HEAD moved outside frag".into(),
+                text: "The crew branch no longer contains the crew's last commit (reset or rebase), so adopting it \
+                    would lose crew work. Switch back to the crew branch (clean tree only) or stop the crew.".into(),
+                options: ["switch back", "stop"].map(String::from).into() });
+        }
         if runtime["head_moved"].as_bool() == Some(true) {
             return Some(Self { id: HEAD_ID, role: Role::Coordinator, kind: Kind::Head, title: "Git HEAD moved outside frag".into(),
                 text: "You committed or switched branches. Adopt the new HEAD of the crew branch and continue, \
@@ -126,14 +132,23 @@ impl Card {
             (Kind::Rate, 0) => Choice::Wait,
             (Kind::Rate, 1) => Choice::Model(self.role),
             (Kind::Rate, _) => Choice::Agent(self.role),
-            (Kind::Head, 0) => Choice::Command(Command::Head(HeadChoice::Adopt)),
-            (Kind::Head, 1) => Choice::Command(Command::Head(HeadChoice::SwitchBack)),
-            (Kind::Head, _) => Choice::Command(Command::Stop),
+            (Kind::Head, _) => match self.options[index].as_str() {
+                "adopt" => Choice::Command(Command::Head(HeadChoice::Adopt)),
+                "switch back" => Choice::Command(Command::Head(HeadChoice::SwitchBack)),
+                _ => Choice::Command(Command::Stop),
+            },
             (Kind::Approvals, 0) => Choice::Command(Command::Approvals(Approvals::Auto, None)),
             (Kind::Approvals, 1) => Choice::Command(Command::Approvals(Approvals::Ask, None)),
             (Kind::Approvals, _) => Choice::Bypass,
             (Kind::Answer | Kind::Permission, _) => return None,
         })
+    }
+
+    /// The option a digit picks when it needs a second press first: switch back and stop on the
+    /// HEAD card, so one stray digit never stops the crew.
+    pub fn confirms(&self, key: KeyEvent) -> Option<&str> {
+        let index = self.pick(key)?;
+        Some(self.options[index].as_str()).filter(|option| self.kind == Kind::Head && *option != "adopt")
     }
 
     fn pick(&self, key: KeyEvent) -> Option<usize> {

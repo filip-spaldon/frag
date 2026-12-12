@@ -1092,7 +1092,9 @@ its tokens cover the whole crew.
 stall_minutes` (10; 0 turns it off) pauses with the Chat line `Stalled: no agent events for N min,
 /resume restarts the role` (payload `cause: stall`); the stalled driver is shut down and `/resume`
 respawns the role with a seed, as for other pauses. The clock starts when a turn starts, after
-each driver event, and again after a resume or a wait: waiting for you (question, permission,
+each driver event, after each frag MCP crew tool call of the turn (a new `crew_inbox` row), and
+again after a resume or a wait. A turn with an open tool call (`tool_start` without its result,
+e.g. a 15-minute `cargo test`) never stalls: waiting for you (question, permission,
 try limit) and rate-limit pauses are never stalls. The budget pause carries `cause: budget`.
 
 **Context use per role.** The Roles tab shows the latest reported prompt input, including
@@ -1124,9 +1126,9 @@ command `run_tasks` with `{"tasks":[2,3]}`, sent like any user command through
 `enqueue_user`/`enqueue_running_user`) turns those proposed tasks into `pending`, logs `Run tasks
 2, 3` as a user line and queues a Coordinator turn that assigns the Executor one task at a time;
 it fails for a number that is not a proposed task. The crew must be idle, running or done.
-In the console `/fix 2 3` sends `RunTasks` (leading numbers, checked against the tasks shown);
-text after the numbers follows as a `Fix request: …` message to the Coordinator; `/fix <text>`
-without numbers stays a message. The
+In the console `/fix 2 3` sends `RunTasks` when every leading number is a proposed task's number;
+text after the numbers follows as a `Fix request: …` message to the Coordinator. Otherwise the
+whole text is a message (`/fix 2024 date regression` is `Fix request: 2024 date regression`). The
 Coordinator may also move a proposed task to pending or skipped with `crew_task` (free-text
 picks such as "fix 2 and 3"). A user message ends proposing.
 
@@ -1153,7 +1155,11 @@ resumes the crew).
 branch or its tip moved, it pauses with `head_moved` in the runtime and the Chat shows a card
 `Git HEAD moved outside frag`: `1 adopt` (HEAD is on the crew branch: its new tip becomes the
 crew's HEAD), `2 switch back` (HEAD is elsewhere: only with a clean tree and the crew branch tip
-unchanged, frag switches back), `3 stop`. Adopt and switch back are `Command::Head` (inbox `head`
+unchanged, frag switches back), `3 stop`. Switch back and stop need the same digit twice (`press 3
+again to stop`); any other key disarms. Adopt refuses when the crew's last commit is not an
+ancestor of the new tip (`git merge-base --is-ancestor`, after `git reset --hard HEAD~3` or a
+rebase): the runtime then also has `head_rewritten` and the card says the branch no longer
+contains the crew's last commit and offers only `1 switch back` and `2 stop`. Adopt and switch back are `Command::Head` (inbox `head`
 with `{"choice":"adopt"|"switch_back"}`) and resume the crew; `/resume` keeps failing while HEAD
 differs. Quit with such a crew
 only releases its engine (`Release`); the state stays paused.
@@ -1230,7 +1236,9 @@ active gives way to the title and State.
   repository root on a branch with a commit. `bypass` needs the word typed. When the folder has
   more snapshot candidates than `snapshot_max_files` (default 20k, after the tracker's excludes),
   the Changes row says `big folder (>20k files): tracks edited files only`; a background thread
-  lists the folder, so the dialog does not wait for it. No goal field: the
+  lists the folder, so the dialog does not wait for it. At most one check runs; while the folder is
+  typed, a check starts after it is unchanged for 300 ms (or at once when the focus leaves the
+  field), and the result of a check for an older folder is ignored. No goal field: the
   crew starts idle. To start a new crew from a team workspace, switch to Personal first.
 - `enter` on a crew row opens the console. `enter` on a native session opens the New session
   dialog as "Continue as a crew", with the title and folder filled in and the focus on the

@@ -856,3 +856,18 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 569 workspace tests (twice), strict all-targets Clippy 0 warnings. tmux at 160x8, 120x30, 60x16,
   50x30 (approvals picker, `/fix` error); the HEAD card needs git mode (the mock uses snapshots) and
   is covered by TUI render tests at the four sizes.
+
+### 2026-12-12 · crew phase 12 batch R: review fixes (stall, HEAD, /fix, big folder)
+- Stall detection skips turns with an open tool call (`tool_start` without its result) and
+  restarts its clock on every frag MCP crew tool call of the turn (new `crew_inbox` row) as well
+  as on driver events; silent turns still pause.
+- `Tracker::adopt_head` refuses when the crew's last commit is not an ancestor of the new tip
+  (reset, rebase); the runtime gets `head_rewritten` and the HEAD card offers only switch back and
+  stop, with the reason. Switch back and stop on the HEAD card need the same digit pressed twice.
+- `/fix` treats leading numbers as tasks only when all are proposed tasks; otherwise the whole
+  text is a fix request (`/fix 2024 date regression`).
+- New crew dialog: the big-folder check is debounced (300 ms unchanged folder or field exit), at
+  most one runs, stale results are ignored (generation counter).
+- 571 workspace tests (twice), strict all-targets Clippy 0 warnings. The HEAD card's new variant
+  is covered by TUI render tests at 160x8, 120x30, 60x16 and 50x30 (needs git mode, the mock
+  uses snapshots); no tmux check.

@@ -2625,6 +2625,56 @@ fn a_crew_without_driver_events_pauses_as_stalled_and_resumes() -> Result<()> {
     Ok(())
 }
 
+/// Steps until the executor's turn is active; returns its key.
+fn step_to_executor(engine: &mut Engine) -> Result<String> {
+    for _ in 0..50 {
+        assert!(engine.step()?);
+        if let Some((Role::Executor, key)) = engine.active_role_key() {
+            return Ok(key);
+        }
+    }
+    anyhow::bail!("executor turn never started")
+}
+
+#[test]
+fn an_open_tool_call_or_a_crew_tool_call_is_not_a_stall() -> Result<()> {
+    // A long `cargo test`: tool_start, then no event for an hour.
+    let bash = DriverEvent::ToolStart { id: "t".into(), parent: None, name: "Bash".into(), summary: "cargo test".into() };
+    let script = Script([
+        (Role::Coordinator, vec![direct(), vec![message("Accepted.")]]),
+        (Role::Executor, vec![vec![bash, DriverEvent::SleepMs { ms: 3_600_000 }, done()]]),
+    ].into());
+    let fixture = Fixture::new(script)?;
+    let mut engine = fixture.create(off())?;
+    engine.set_now(1_000);
+    step_to_executor(&mut engine)?;
+    for _ in 0..3 { assert!(engine.step()?); }
+    engine.set_now(1_000 + 60 * 60_000);
+    assert!(engine.step()?, "an open tool call is not a stall");
+    assert_eq!(db::crew(&fixture.store()?.conn, engine.id())?.status, "running");
+
+    // No tool open: a frag MCP crew tool call of the role resets the clock; silence still pauses.
+    let script = Script([
+        (Role::Coordinator, vec![direct(), vec![message("Accepted.")]]),
+        (Role::Executor, vec![vec![DriverEvent::SleepMs { ms: 3_600_000 }, done()]]),
+    ].into());
+    let fixture = Fixture::new(script)?;
+    let mut engine = fixture.create(off())?;
+    engine.set_now(1_000);
+    let key = step_to_executor(&mut engine)?;
+    assert!(engine.step()?);
+    engine.set_now(1_000 + 9 * 60_000);
+    assert!(engine.step()?);
+    db::enqueue(&fixture.store()?.conn, engine.id(), Role::Executor, &key, "crew_note", &json!({}))?;
+    engine.set_now(1_000 + 15 * 60_000);
+    assert!(engine.step()?, "a crew tool call six minutes ago is life");
+    engine.set_now(1_000 + 25 * 60_000);
+    assert!(!engine.step()?, "ten silent minutes still pause");
+    let paused = db::events(&fixture.store()?.conn, engine.id())?.into_iter().rfind(|e| e.kind == "paused").unwrap();
+    assert_eq!(paused.payload["cause"], "stall");
+    Ok(())
+}
+
 #[test]
 fn budget_pause_names_its_cause() -> Result<()> {
     let fixture = Fixture::new(Script([(Role::Coordinator, vec![vec![DriverEvent::Usage { input: 50, output: 0 }, message("Done")]])].into()))?;

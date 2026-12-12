@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -111,6 +111,9 @@ struct Runtime {
     /// The crew paused because git HEAD moved outside frag: the console asks what to do.
     #[serde(default)]
     head_moved: bool,
+    /// The moved HEAD no longer contains the crew's last commit: the console offers no adopt.
+    #[serde(default)]
+    head_rewritten: bool,
     /// The task of a `review-only` start while its Tester and Reviewer run.
     #[serde(default)]
     review: Option<TaskId>,
@@ -161,6 +164,12 @@ pub struct Engine {
     released: bool,
     // When the active turn last showed life (sent or a driver event); stall detection counts from it.
     last_activity: Option<i64>,
+    // Driver tool calls of the active turn started without a result yet (a long `cargo test` sends
+    // no events while it runs); the turn never counts as stalled while one is open.
+    open_tools: BTreeSet<String>,
+    // Newest crew inbox row of the active turn seen by stall detection: a frag MCP crew tool call
+    // of the role is life as well.
+    inbox_seen: Option<i64>,
 }
 
 /// Wait after a reported reset before the crew resumes by itself.
@@ -349,10 +358,10 @@ impl Engine {
             cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
             decisions: Vec::new(), tokens: 0, role_context: BTreeMap::new(),
             started_at: now_ms(), window_at: 0, window_tokens: 0, fixture: source.fixture_id()?, pending_write: None,
-            limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(), memory_accepted: Some(0), head_moved: false,
+            limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(), memory_accepted: Some(0), head_moved: false, head_rewritten: false,
             review: None, propose: false,
         };
-        let mut engine = Self { store, paths, sid, tracker, runtime, owns_memory_pass: false, memory_lease: None, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None };
+        let mut engine = Self { store, paths, sid, tracker, runtime, owns_memory_pass: false, memory_lease: None, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None };
         let tx = engine.store.immediate_tx()?;
         let cwd = engine.tracker.cwd.to_str().context("non-UTF-8 crew folder")?;
         tx.execute("INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind,named)
@@ -403,12 +412,17 @@ impl Engine {
         ensure!(runtime.fixture == source.fixture_id()?, "driver source does not match the saved crew");
         let engine = Self {
             store, paths, sid: sid.into(), roles: row.roles, runtime, owns_memory_pass: false, memory_lease: None, source,
-            tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None,
+            tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None,
         };
         Ok(engine)
     }
 
     pub fn id(&self) -> &str { &self.sid }
+
+    #[cfg(test)]
+    pub fn active_role_key(&self) -> Option<(Role, String)> {
+        self.runtime.active.as_ref().map(|turn| (turn.assignment.role, turn.key.clone()))
+    }
 
     /// Background text that every fresh Coordinator process gets, besides its transcript seed.
     pub fn set_context(&mut self, text: &str) -> Result<()> {
@@ -664,6 +678,7 @@ impl Engine {
                 self.runtime.limits.clear();
                 self.runtime.limit_pause = false;
                 self.runtime.head_moved = false;
+                self.runtime.head_rewritten = false;
                 self.log(&tx, "resumed", None, "Resumed by user", Value::Null)?;
             }
             Command::Head(choice) => {
@@ -677,6 +692,7 @@ impl Engine {
                 self.runtime.new_budget();
                 self.runtime.status = Status::Running;
                 self.runtime.head_moved = false;
+                self.runtime.head_rewritten = false;
                 let text = match choice { HeadChoice::Adopt => "Adopted the new git HEAD", HeadChoice::SwitchBack => "Switched back to the crew branch" };
                 self.log(&tx, "resumed", None, text, Value::Null)?;
             }
@@ -690,6 +706,7 @@ impl Engine {
                 self.runtime.limits.clear();
                 self.runtime.limit_pause = false;
                 self.runtime.head_moved = false;
+                self.runtime.head_rewritten = false;
                 self.runtime.status = Status::Stopped;
                 tx.execute("UPDATE crew_roles SET status='stopped' WHERE session_id=?1 AND status IN ('running','waiting')",
                     [&self.sid])?;
@@ -849,6 +866,7 @@ impl Engine {
         }
         if let Err(error) = self.tracker.check_head() {
             self.runtime.head_moved = true;
+            self.runtime.head_rewritten = self.tracker.head_rewritten();
             self.pause(&error.to_string(), Value::Null)?;
             return Ok(false);
         }
@@ -868,7 +886,7 @@ impl Engine {
             }
         };
         let Some(event) = event else {
-            if self.stalled() {
+            if self.stalled()? {
                 let minutes = self.runtime.config.stall_minutes;
                 if let Some(role) = self.runtime.active.as_ref().map(|t| t.assignment.role) {
                     self.drop_driver(role);
@@ -886,13 +904,25 @@ impl Engine {
         Ok(true)
     }
 
-    /// Whether the active turn has had no driver event for `[crew] stall_minutes`. Waits for the
-    /// user and rate-limit pauses never get here: they are not running.
-    fn stalled(&mut self) -> bool {
+    /// Whether the active turn has had no driver event and no frag MCP crew tool call for
+    /// `[crew] stall_minutes`, with no tool call open. Waits for the user and rate-limit pauses
+    /// never get here: they are not running.
+    fn stalled(&mut self) -> Result<bool> {
         let now = self.now();
+        let key = self.runtime.active.as_ref().map(|turn| turn.key.clone()).unwrap_or_default();
+        let latest: Option<i64> = self.store.conn.query_row("SELECT MAX(id) FROM crew_inbox WHERE session_id=?1 AND turn_id=?2",
+            params![self.sid, key], |row| row.get(0))?;
+        if latest != self.inbox_seen {
+            self.inbox_seen = latest;
+            self.last_activity = Some(now);
+        }
+        if !self.open_tools.is_empty() {
+            self.last_activity = Some(now);
+            return Ok(false);
+        }
         let since = *self.last_activity.get_or_insert(now);
         let minutes = self.runtime.config.stall_minutes;
-        minutes > 0 && now.saturating_sub(since) >= (minutes as i64).saturating_mul(60_000)
+        Ok(minutes > 0 && now.saturating_sub(since) >= (minutes as i64).saturating_mul(60_000))
     }
 
     fn memory_active(&self) -> bool {
@@ -978,6 +1008,7 @@ impl Engine {
         let at = self.runtime.queue.iter().position(|a| self.runnable(a)).context("no turn queued")?;
         let assignment = self.runtime.queue.remove(at).context("no turn queued")?;
         self.last_activity = None;
+        self.open_tools.clear();
         let tx = self.store.immediate_tx()?;
         begin_turn(&tx, &self.sid, &mut self.runtime, assignment, false)?;
         self.checkpoint(&tx)?;
@@ -1165,6 +1196,7 @@ impl Engine {
     }
 
     fn drop_driver(&mut self, role: Role) {
+        self.open_tools.clear();
         if let Some(mut live) = self.drivers.remove(&role) {
             let _ = live.driver.interrupt();
             let _ = live.driver.shutdown();
@@ -1316,6 +1348,7 @@ impl Engine {
                     parent: parent.and_then(|id| turn.tools.get(id).copied()).or(Some(turn.event_id)),
                     text: &prompts::short(summary, 4_000), payload: json!({"id":id,"name":name}) })?;
                 turn.tools.insert(id.clone(), event_id);
+                self.open_tools.insert(id.clone());
             }
             DriverEvent::ToolOutputDelta { id, text } => {
                 db::event(&tx, &self.sid, EventInput { kind: "tool_output", role: Some(role), task: turn.assignment.task,
@@ -1324,6 +1357,7 @@ impl Engine {
             }
             DriverEvent::ToolEnd { id, summary, .. } | DriverEvent::SubagentEnd { id, summary, .. } => {
                 ensure!(role != Role::Coordinator || !matches!(self.source, DriverSource::Mock(_)), "coordinator cannot run external tools or subagents");
+                self.open_tools.remove(id);
                 let mut payload = json!({"id":id});
                 if let DriverEvent::SubagentEnd { tokens, .. } = &event {
                     add_usage(&tx, &self.sid, &mut self.runtime, role, 0, *tokens)?;

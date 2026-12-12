@@ -236,7 +236,7 @@ impl CrewNew {
         self.error = None;
         if let Some((role, open)) = &mut self.picker {
             match open.key(key, picker::Data { catalog: live.models(open.agent()),
-                agents: &ctx.cfg.enabled_agents(), quotas: &self.quotas }) {
+                agents: &ctx.cfg.enabled_agents(), quotas: &self.quotas, hints: &[] }) {
                 picker::Action::Keep => {}
                 picker::Action::Retry(agent) => live.retry_models(agent),
                 picker::Action::Cancel => self.picker = None,
@@ -471,15 +471,9 @@ fn preset_line(form: &CrewNew, focused: bool, width: usize) -> Line<'static> {
     right_hint(labeled("Preset", focused, spans), hint, width)
 }
 
-/// The model as the agent names it now, the effort it takes, and how to show the model.
 fn role_model(spec: &RoleConfig, live: &Live) -> (String, String, Style) {
-    match live.models(spec.agent) {
-        State::Ready(models, _) => match picker::find_model(models, &spec.model) {
-            Some(m) => (picker::model_name(m).into(), picker::valid_effort(m, &spec.effort).into(), theme::plain()),
-            None => (format!("{} not offered", stored_model(&spec.model)), spec.effort.clone(), theme::warn()),
-        },
-        _ => (stored_model(&spec.model).into(), spec.effort.clone(), theme::plain()),
-    }
+    let (model, effort, style) = picker::shown_model(live.models(spec.agent), &spec.model, &spec.effort);
+    (if model.is_empty() { stored_model("").into() } else { model }, effort, style)
 }
 
 /// Cells of the Model column: the longest name of all roles, so the columns stay aligned.
@@ -676,6 +670,6 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
     if let Some((_, open)) = &form.picker {
         frame.buffer_mut().set_style(rect, theme::dim());
         open.draw(frame, area, picker::Data { catalog: live.models(open.agent()),
-            agents: &ctx.cfg.enabled_agents(), quotas: &form.quotas });
+            agents: &ctx.cfg.enabled_agents(), quotas: &form.quotas, hints: &[] });
     }
 }

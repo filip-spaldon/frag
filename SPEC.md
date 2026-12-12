@@ -1023,10 +1023,10 @@ the built-in preset has off stays off (editing its default in Settings keeps it 
 `roles/<role>.md` with complete HTML comments stripped everywhere, including Markdown code,
 then the shared crew rules. Unclosed comment openers are preserved as text. Exact copies of
 current or earlier built-in defaults are ignored after stripping comments and trimming.
-Starting a role never creates the file. The console Roles detail shows `Prompt built-in` or
-`Prompt built-in + roles/<role>.md`. At narrow widths the path can wrap to its own line.
-When vertical space runs short, the console prioritizes the path with `Prompt roles/<role>.md`
-where it fits. The console prompt editor uses the same additions template as Settings.
+Starting a role never creates the file. The console Roles detail shows `Prompt` with
+`built-in` or the path of the additions file, shortened to `roles/<role>.md` (or its end) in a
+narrow pane; in a short terminal `pgdn` reaches it. A team crew shows no local prompt source.
+The console prompt editor uses the same additions template as Settings.
 
 **Flow.** The first console message is the goal. The Coordinator gets the current card (including
 the next runnable task) on each turn and routes by tool calls: plan, then tasks. After each task
@@ -1135,7 +1135,22 @@ matching model's `modelUsage.contextWindow` from the result. Codex uses
 `thread/tokenUsage/updated` with `last.inputTokens` and `modelContextWindow`. Antigravity uses
 the ACP prompt response's `usage.inputTokens` and the session's `usage_update.size`.
 The crew checkpoints the latest sample per role in runtime JSON and clears it when the role
-starts a fresh native session. Missing prompt counts or a missing or zero window show `-`.
+starts a fresh native session. Missing prompt counts or a missing or zero window show `—`.
+
+**Changing a role.** The console never asks you to type an agent, model or effort. `a`, `m` and
+`e` (Roles tab, and the sidebar's selected role from the other tabs), `/agent`, `/model` and
+`/effort [@role] [value]`, and the rate-limit card's `Another agent` and `Another model` open one
+picker with what the agents offer now, above the Message pane. While a console is open (not a
+team crew) frag asks each enabled agent for its models, once per opening. Another agent brings
+its own default model and that model's effort. A command with an offered value applies at once; a
+value that is not offered opens the picker with it as the filter. While the catalog loads the
+change shows `asking <agent>…` and applies when it arrives; `esc` cancels it. When the catalog is
+unavailable, a valid typed name and the saved defaults are accepted. Agent rows show the model the
+role would get, the 5h quota, `same vendor as the Executor` for the Tester and Reviewer, and
+`rate limited until <time>` for an agent at its limit. `o` turns a role on with the crew preset's
+spec, or the agent's live default when the preset's model is not offered. Roles, sidebar, Plan and
+Chat show the resolved live name of a stored alias, and `<name> not offered` for a role whose
+model is gone. Read-only consoles open no picker.
 
 **Fresh role session.** When a role's latest sample reaches `[crew] fresh_context_pct` (70; 0
 turns it off) of its window, its next turn starts a fresh native session seeded from frag's

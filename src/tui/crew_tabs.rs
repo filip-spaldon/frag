@@ -2,11 +2,11 @@ use super::{Console, Overview, RoleState, aligned, handoff_text, home_path, line
 use crate::cli::Ctx;
 use crate::crew::{changes::DiffStat, engine::clock_text, model::{Access, Role, Task}};
 use crate::model::AgentKind;
-use crate::tui::{crew_state::{role_name, task_icon}, theme, ui::{head_fit, wrap_line}};
+use crate::tui::{crew_state::{role_name, task_icon}, theme, ui::{head_fit, tail_fit, wrap_line}};
 use crossterm::event::KeyCode;
 use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}, widgets::Paragraph};
 use serde_json::Value;
-use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, path::Path};
+use std::{cell::Cell, collections::{BTreeMap, BTreeSet}};
 
 const DASH: &str = "—";
 
@@ -34,7 +34,8 @@ impl PlanView {
         self.bounds.set((self.scroll, max));
     }
 
-    pub(super) fn draw(&self, frame: &mut Frame, area: Rect, data: &Overview) {
+    /// `resolve` names a stored model as its agent does now.
+    pub(super) fn draw(&self, frame: &mut Frame, area: Rect, data: &Overview, resolve: impl Fn(AgentKind, &str) -> String) {
         let width = usize::from(area.width);
         let dim = theme::dim();
         let Some(plan) = &data.plan else {
@@ -47,6 +48,8 @@ impl PlanView {
         let current = data.roles.iter().find(|state| state.role == Role::Planner);
         let agent = plan.agent.or_else(|| current.and_then(|state| state.agent));
         let model = plan.model.as_deref().or_else(|| current.map(|state| state.model.as_str()));
+        let model = model.map(|model| agent.map_or_else(|| model.to_owned(), |agent| resolve(agent, model)));
+        let model = model.as_deref();
         let effort = plan.effort.as_deref().or_else(|| current.map(|state| state.effort.as_str()));
         let mut metadata = vec!["Planner".to_owned()];
         metadata.extend([model, effort].into_iter().flatten().filter(|value| !value.is_empty()).map(str::to_owned));
@@ -173,6 +176,8 @@ fn verdict(label: &str, value: Option<&Value>, key: &str) -> Option<String> {
 pub(super) struct RolesView {
     subagents: BTreeMap<AgentKind, Vec<String>>,
     last_tasks: BTreeMap<Role, String>,
+    /// The additions file of each role, or why there is none. Read on refresh, not on every draw.
+    prompts: BTreeMap<Role, String>,
     scroll: usize,
     max: Cell<usize>,
 }
@@ -180,7 +185,17 @@ pub(super) struct RolesView {
 impl RolesView {
     pub(super) fn load(&mut self, ctx: &Ctx, sid: &str, team: bool) -> anyhow::Result<()> {
         self.subagents.clear();
+        self.prompts.clear();
         if !team {
+            let config = &ctx.paths.config_dir;
+            for role in Role::ALL {
+                let source = match crate::crew::prompts::additions(config, role) {
+                    Ok(Some(_)) => home_path(&config.join("roles").join(format!("{role}.md"))),
+                    Ok(None) => "built-in".into(),
+                    Err(_) => "unavailable".into(),
+                };
+                self.prompts.insert(role, source);
+            }
             for (name, _) in crate::settings::subagents(&ctx.paths) {
                 for agent in AgentKind::ALL {
                     if ctx.cfg.subagent_enabled(&name, agent) {
@@ -263,7 +278,8 @@ const COLUMNS: [(&str, usize); 9] = [
     ("Subagents", 9), ("Context", 7), ("Tokens", 6), ("State", 13),
 ];
 
-fn columns(width: usize) -> Vec<(usize, usize)> {
+/// `model`: cells of the longest model name, which gets the cells that are left.
+fn columns(width: usize, model: usize) -> Vec<(usize, usize)> {
     let mut columns = COLUMNS.iter().enumerate().map(|(i, (_, cells))| (i, *cells)).collect::<Vec<_>>();
     let used = |columns: &[(usize, usize)]| 1 + columns.iter().map(|(_, cells)| cells + 1).sum::<usize>();
     for drop in [5, 4, 6, 7, 3, 1, 2, 8] {
@@ -278,6 +294,10 @@ fn columns(width: usize) -> Vec<(usize, usize)> {
     }
     let excess = used(&columns).saturating_sub(width);
     columns[0].1 = columns[0].1.saturating_sub(excess);
+    let spare = width.saturating_sub(used(&columns));
+    if let Some((_, cells)) = columns.iter_mut().find(|(index, _)| *index == 2) {
+        *cells += model.saturating_sub(*cells).min(spare);
+    }
     columns
 }
 
@@ -299,18 +319,18 @@ fn context(data: &Overview, role: Role) -> String {
     data.runtime.role_context.get(&role).map_or_else(|| DASH.into(), |usage| format!("{}%", usage.percent()))
 }
 
-pub(super) fn draw_roles(frame: &mut Frame, area: Rect, console: &Console, config: &Path) {
+pub(super) fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
     let width = usize::from(area.width);
     let height = usize::from(area.height);
     let data = &console.data;
     let view = &console.roles_view;
     let selected = Role::ALL[console.role_index];
-    let columns = columns(width);
+    let columns = columns(width, data.roles.iter().map(|role| Span::raw(console.role_model(role).0).width()).max().unwrap_or(0));
     let mut lines = Vec::new();
     let has_header = height >= 5;
     let header_rows = 2 * usize::from(has_header);
     let details = data.roles.iter().find(|role| role.role == selected)
-        .map_or_else(Vec::new, |role| role_details(console, config, role, width, &columns));
+        .map_or_else(Vec::new, |role| role_details(console, role, width, &columns));
     let picker_rows = if console.subs.is_some() { (console.sub_names.len() + 1).min(height) } else { 0 };
     let table_rows = (height - picker_rows).min(data.roles.len() + header_rows);
     let detail_room = height.saturating_sub(table_rows + 1);
@@ -336,12 +356,13 @@ pub(super) fn draw_roles(frame: &mut Frame, area: Rect, console: &Console, confi
             let enabled = view.enabled_subagents(data, role).len();
             let (state, style) = data.role_state(role);
             let on = role.agent.is_some();
+            let (model, effort, model_style) = console.role_model(role);
 
             let values = [
                 Span::raw(role_name(role.role)),
                 role.agent.map_or(Span::raw(DASH), |agent| Span::styled(agent.name(), theme::agent(agent))),
-                Span::raw(if role.model.is_empty() { DASH.into() } else { role.model.clone() }),
-                Span::styled(if role.effort.is_empty() { DASH.into() } else { role.effort.clone() }, theme::effort(&role.effort)),
+                Span::styled(if model.is_empty() { DASH.into() } else { model }, model_style),
+                Span::styled(if effort.is_empty() { DASH.into() } else { effort.clone() }, theme::effort(&effort)),
                 Span::raw(if on { access_text(role.role) } else { DASH }),
                 Span::raw(if enabled > 0 { format!("{enabled} on") } else { DASH.into() }),
                 Span::raw(if on { context(data, role.role) } else { DASH.into() }),
@@ -381,10 +402,11 @@ fn access_text(role: Role) -> &'static str {
     }
 }
 
-fn role_details(console: &Console, config: &Path, role: &RoleState, width: usize,
+fn role_details(console: &Console, role: &RoleState, width: usize,
     columns: &[(usize, usize)]) -> Vec<Line<'static>> {
     let data = &console.data;
     let label_width = 14.min(width / 2);
+    let editable = !console.read_only();
     let field = |label: &str, value: String, style, key: &str, hint: &str| {
         let hint_width = key.len() + hint.len() + 4;
         let has_hint = !key.is_empty() && width.saturating_sub(label_width) > hint_width + 5;
@@ -396,13 +418,14 @@ fn role_details(console: &Console, config: &Path, role: &RoleState, width: usize
         }
         Line::from(spans)
     };
-    let prompt = if console.team { DASH.into() } else {
-        match crate::crew::prompts::additions(config, role.role) {
-            Ok(Some(_)) => home_path(&config.join("roles").join(format!("{}.md", role.role))),
-            Ok(None) => "built-in".into(),
-            Err(_) => "unavailable".into(),
-        }
-    };
+    let prompt = console.roles_view.prompts.get(&role.role).map_or(DASH, String::as_str);
+    let room = width.saturating_sub(label_width);
+    // The end of the path names the role: it stays readable in a narrow pane, before the key hint.
+    let short = format!("roles/{}.md", role.role);
+    let cells = Span::raw(prompt).width();
+    let prompt = if cells <= room || !prompt.ends_with(&short) { prompt.to_owned() }
+        else if Span::raw(&short).width() <= room { short } else { tail_fit(prompt, room) };
+    let prompt_key = if editable && (Span::raw(&prompt).width() + 9 <= room) { "p" } else { "" };
     let threshold = data.fresh_context_pct;
     let native = role.native.as_deref().filter(|id| !id.is_empty());
     let session = role.agent.map_or_else(|| DASH.into(), |agent| {
@@ -427,24 +450,27 @@ fn role_details(console: &Console, config: &Path, role: &RoleState, width: usize
         state_style = theme::warn();
     }
     let plain = theme::plain();
-    let editable = !console.read_only();
     let last = console.roles_view.last_tasks.get(&role.role).map(String::as_str).unwrap_or(DASH);
     let mut lines = vec![
         Line::styled(head_fit(role_name(role.role), width), theme::bold()),
         field("Role session", session, plain, "", ""),
-        field("Prompt", prompt, plain, if editable { "p" } else { "" }, "Edit"),
+        field("Prompt", prompt, plain, prompt_key, "Edit"),
         field("Subagents", names, plain, if editable && role.agent.is_some()
             && role.role.access() != Access::ToolsOnly { "s" } else { "" }, "Change"),
         field("Last task", last.into(), plain, "", ""),
         field("State", state, state_style, "", ""),
     ];
     if let Some(agent) = role.agent {
-        let missing = |index| !columns.iter().any(|&(i, _)| i == index);
+        let (model, effort, model_style) = console.role_model(role);
+        let effort_style = theme::effort(&effort);
+        let model_cells = Span::raw(&model).width();
+        let missing = |index| !columns.iter().any(|&(i, cells)| i == index && (i != 2 || model_cells <= cells));
         for (index, value, style) in [
             (1, agent.name().into(), theme::agent(agent)),
-            (2, role.model.clone(), plain),
-            (3, role.effort.clone(), theme::effort(&role.effort)),
+            (2, model, model_style),
+            (3, effort, effort_style),
             (4, access_text(role.role).into(), plain),
+            (6, context(data, role.role), plain),
             (7, crate::usage::fmt_tokens(role.tokens), plain),
         ] {
             if missing(index) {

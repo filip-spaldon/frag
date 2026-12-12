@@ -92,7 +92,7 @@ impl Fixture {
 
     fn render(&self, width: u16, height: u16) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| super::super::draw(frame, &self.console, &self.ctx.paths.config_dir, None)).unwrap();
+        terminal.draw(|frame| super::super::draw(frame, &self.console, None)).unwrap();
         terminal.backend().buffer().clone()
     }
 }
@@ -193,18 +193,18 @@ fn narrow_roles_and_detail_scrolling() -> anyhow::Result<()> {
 fn empty_and_folded_plan_scroll_with_keys() -> anyhow::Result<()> {
     let mut fx = Fixture::new()?;
     fx.ctx.store.conn.execute("UPDATE crew_tasks SET details_md=?2 WHERE session_id=?1 AND ord=1",
-        (&fx.console.sid, "A long description with enough words to fill several narrow lines. ".repeat(12) + "End of details."))?;
+        (&fx.console.sid, "A long description with enough words to fill several narrow lines. ".repeat(12) + "END-OF-DETAILS"))?;
     fx.console.refresh(&fx.ctx)?;
     fx.key(KeyCode::Char('2'))?;
     let out = full(&fx.render(50, 30));
-    assert!(out.contains("enter to expand") && !out.contains("End of details."), "{out}");
+    assert!(out.contains("enter to expand") && !out.contains("END-OF-DETAILS"), "{out}");
     fx.key(KeyCode::Enter)?;
     let mut expanded = String::new();
     for _ in 0..45 {
         expanded.push_str(&full(&fx.render(50, 30)));
         fx.key(KeyCode::Down)?;
     }
-    assert!(expanded.contains("End of details.") && expanded.contains("▌ ○ 3"), "{expanded}");
+    assert!(expanded.contains("END-OF-DETAILS") && expanded.contains("▌ ○ 3"), "{expanded}");
     fx.ctx.store.conn.execute("DELETE FROM crew_events WHERE session_id=?1 AND kind='plan'", [&fx.console.sid])?;
     fx.console.refresh(&fx.ctx)?;
     assert!(full(&fx.render(160, 40)).contains("The Coordinator asks the Planner when the work needs a plan."));

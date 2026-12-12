@@ -3,7 +3,7 @@
 use super::{app::text_edit, theme, ui};
 use crate::{live::{ModelInfo, State}, model::AgentKind};
 use crossterm::event::{KeyCode, KeyEvent};
-use ratatui::{Frame, layout::Rect, text::{Line, Span}, widgets::{Clear, Paragraph}};
+use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}, widgets::{Clear, Paragraph}};
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind { Agent, Model, Effort }
@@ -20,6 +20,18 @@ pub(super) struct Data<'a> {
     pub catalog: &'a State<Vec<ModelInfo>>,
     pub agents: &'a [AgentKind],
     pub quotas: &'a [(AgentKind, String)],
+    /// What the console knows about the agents; empty in the dialogs.
+    pub hints: &'a [AgentHint],
+}
+
+pub(super) struct AgentHint {
+    pub agent: AgentKind,
+    /// The model and effort the role gets with this agent.
+    pub profile: String,
+    /// A Tester or Reviewer with this agent has the Executor's vendor.
+    pub same_vendor: bool,
+    /// The agent's usage limit stops a role now.
+    pub limit: Option<String>,
 }
 
 pub(super) struct Picker {
@@ -32,6 +44,8 @@ pub(super) struct Picker {
     pending: Option<String>,
     filter: String,
     index: Option<usize>,
+    /// Why the list opened by itself: the typed value is not offered.
+    notice: Option<String>,
 }
 
 enum Row<'a> { Agent(AgentKind), Model(&'a ModelInfo), Effort(&'a str) }
@@ -53,6 +67,19 @@ pub(super) fn valid_effort<'a>(model: &'a ModelInfo, current: &'a str) -> &'a st
     model.default_effort.as_deref().filter(|effort| model.efforts.iter().any(|e| e == effort))
         .or_else(|| model.efforts.first().map(String::as_str)).unwrap_or_default()
 }
+
+/// The model as the agent names it now, the effort it takes, and how to show the model.
+pub(super) fn shown_model(catalog: &State<Vec<ModelInfo>>, model: &str, effort: &str) -> (String, String, Style) {
+    match catalog {
+        State::Ready(models, _) => match find_model(models, model) {
+            Some(m) => (model_name(m).into(), valid_effort(m, effort).into(), theme::plain()),
+            None => (format!("{} not offered", if model.is_empty() { "default" } else { model }), effort.into(), theme::warn()),
+        },
+        _ => (model.into(), effort.into(), theme::plain()),
+    }
+}
+
+pub(super) fn asking(agent: AgentKind) -> String { format!("asking {}…", agent.name()) }
 
 pub(super) fn quota_spans(agent: AgentKind, quotas: &[(AgentKind, String)]) -> Vec<Span<'static>> {
     let value = quotas.iter().find(|(kind, _)| *kind == agent).map_or("unavailable", |(_, value)| value);
@@ -79,8 +106,15 @@ impl Picker {
     pub(super) fn new(kind: Kind, label: &str, agent: AgentKind, model: &str, effort: &str) -> Self {
         Self {
             label: label.into(), agent, model: model.into(), effort: effort.into(), kind,
-            pending: None, filter: String::new(), index: None,
+            pending: None, filter: String::new(), index: None, notice: None,
         }
+    }
+
+    /// Opens on a typed value the agent does not offer, with the value as the filter.
+    pub(super) fn refused(mut self, value: &str, notice: String) -> Self {
+        self.filter = value.into();
+        self.notice = Some(notice);
+        self
     }
 
     pub(super) fn agent(&self) -> AgentKind { self.agent }
@@ -97,6 +131,14 @@ impl Picker {
             for &agent in data.agents.iter().filter(|agent| agent.name().to_lowercase().contains(&filter)) {
                 if agent == self.agent { selected = rows.len(); }
                 rows.push(Row::Agent(agent));
+            }
+            // An agent at its limit is the one to leave: start on the best other one.
+            let hint = |agent: AgentKind| data.hints.iter().find(|hint| hint.agent == agent);
+            if hint(self.agent).is_some_and(|hint| hint.limit.is_some()) {
+                selected = (0..rows.len()).min_by_key(|&i| {
+                    let Row::Agent(agent) = rows[i] else { return (true, true) };
+                    hint(agent).map_or((false, false), |hint| (hint.limit.is_some(), hint.same_vendor))
+                }).unwrap_or(0);
             }
         } else if let State::Ready(models, _) = data.catalog {
             let model = find_model(models, self.pending.as_deref().unwrap_or(&self.model));
@@ -140,6 +182,7 @@ impl Picker {
                     self.effort = self.preview_effort(model, data.catalog).to_owned();
                     self.pending = Some(model.id.clone());
                     self.filter.clear();
+                    self.notice = None;
                     self.index = model.efforts.iter().position(|effort| effort == &self.effort);
                 }
                 Some(Row::Effort(effort)) => return Action::Apply(match &self.pending {
@@ -148,7 +191,7 @@ impl Picker {
                 }),
                 None => {}
             },
-            _ => if text_edit(&mut self.filter, key) { self.index = None; },
+            _ => if text_edit(&mut self.filter, key) { self.index = None; self.notice = None; },
         }
         Action::Keep
     }
@@ -161,49 +204,67 @@ impl Picker {
         valid_effort(model, current)
     }
 
-    /// Draw within the given layout region. A dialog can pass the whole terminal, while a
-    /// console can pass just its card area.
-    pub(super) fn draw(&self, frame: &mut Frame, area: Rect, data: Data<'_>) {
-        let (rows, selected) = self.rows(&data);
-        let width = area.width.min(102);
-        let mut note = match (self.kind(), data.catalog) {
+    /// What the rows need explained: a refused value, the typed filter, the catalog's state.
+    fn status(&self, data: &Data<'_>) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        if let Some(notice) = &self.notice { lines.push(Line::styled(notice.clone(), theme::warn())); }
+        if !self.filter.is_empty() { lines.push(Line::raw(format!("Filter › {}▏", self.filter))); }
+        if !matches!(self.kind(), Kind::Agent) {
+            match data.catalog {
+                State::Loading => lines.push(Line::styled(asking(self.agent), theme::dim())),
+                State::Unavailable(reason) => lines.push(Line::styled(format!("unavailable · {reason}"), theme::dim())),
+                State::Ready(..) => {}
+            }
+        }
+        lines
+    }
+
+    /// What the list holds, for the edge of its pane.
+    fn note(&self, data: &Data<'_>) -> String {
+        match (self.kind(), data.catalog) {
+            (Kind::Agent, _) if data.hints.iter().any(|hint| hint.same_vendor) => "a different vendor than the Executor".into(),
             (Kind::Agent, _) => "enabled agents · 5h quota".into(),
-            (_, State::Loading) => format!("asking {}…", self.agent.name()),
-            (_, State::Unavailable(reason)) => format!("unavailable · {reason}"),
-            (Kind::Model, _) => "effort follows the model · type to narrow".into(),
-            (Kind::Effort, _) => match data.catalog {
-                State::Ready(models, _) => find_model(models, self.pending.as_deref().unwrap_or(&self.model))
-                    .map_or_else(|| "model not offered".into(), |model| if model.efforts.is_empty() {
-                        format!("{} · no effort setting", model_name(model))
-                    } else { model_name(model).into() }),
-                _ => String::new(),
-            },
-        };
-        if !self.filter.is_empty() { note = format!("Filter › {}▏   {note}", self.filter); }
-        let width_inside = usize::from(width.saturating_sub(4));
-        let note = ui::wrap_line(&Line::styled(note, theme::dim()), width_inside.max(1));
-        let shown_note = note.len().min(usize::from(area.height.saturating_sub(4)));
-        let height = area.height.min((3 + shown_note + rows.len().clamp(1, 12)) as u16);
-        let rect = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
-        let title = match self.kind() {
+            (Kind::Model, State::Ready(..)) => "effort follows the model · type to narrow".into(),
+            (Kind::Effort, State::Ready(models, _)) => find_model(models, self.pending.as_deref().unwrap_or(&self.model))
+                .map_or_else(|| "model not offered".into(), |model| if model.efforts.is_empty() {
+                    format!("{} · no effort setting", model_name(model))
+                } else { model_name(model).into() }),
+            _ => String::new(),
+        }
+    }
+
+    fn title(&self) -> String {
+        match self.kind() {
             Kind::Agent => format!("Agent for {}", self.label),
             Kind::Model => format!("Model for {} · {}", self.label, self.agent.name()),
             Kind::Effort => format!("Effort for {} · {}", self.label, self.agent.name()),
-        };
-        let block = ui::pane(&title, true);
-        let inner = block.inner(rect);
-        frame.render_widget(Clear, rect);
-        frame.render_widget(block, rect);
+        }
+    }
 
-        let mut lines: Vec<_> = note.into_iter().take(shown_note).collect();
-        let room = usize::from(inner.height.saturating_sub(1)).saturating_sub(lines.len());
+    /// The choices around the selected one, at most `room` of them.
+    fn choices(&self, data: &Data<'_>, rows: &[Row<'_>], selected: usize, width: usize, room: usize) -> Vec<Line<'static>> {
+        let profile = data.hints.iter().map(|hint| Line::raw(&hint.profile).width()).max().unwrap_or(0);
         let start = selected.saturating_sub(room.saturating_sub(1));
+        let mut lines = Vec::new();
         for (i, row) in rows.iter().enumerate().skip(start).take(room) {
             let mut spans = vec![Span::raw(if i == selected { "▌ " } else { "  " })];
             match row {
                 Row::Agent(agent) => {
                     spans.push(Span::styled(format!("{:<10}", agent.name()), theme::agent(*agent)));
-                    spans.extend(quota_spans(*agent, data.quotas));
+                    let hint = data.hints.iter().find(|hint| hint.agent == *agent);
+                    if let Some(limit) = hint.and_then(|hint| hint.limit.as_ref()) {
+                        spans.push(Span::styled(limit.clone(), theme::dim()));
+                    } else {
+                        // The quota decides; the model the agent would get is shown where both fit.
+                        if let Some(hint) = hint.filter(|_| profile > 0 && width >= profile + 30) {
+                            let pad = profile + 3 - Line::raw(&hint.profile).width();
+                            spans.push(Span::raw(format!("{}{}", hint.profile, " ".repeat(pad))));
+                        }
+                        spans.extend(quota_spans(*agent, data.quotas));
+                        if hint.is_some_and(|hint| hint.same_vendor) {
+                            spans.push(Span::styled("   same vendor as the Executor", theme::dim()));
+                        }
+                    }
                 }
                 Row::Model(model) => {
                     let effort = self.preview_effort(model, data.catalog);
@@ -223,21 +284,67 @@ impl Picker {
             }
             lines.push(line);
         }
-        if rows.is_empty() && room > 0 && !self.filter.is_empty() {
+        if rows.is_empty() && room > 0 && !self.filter.is_empty() && (matches!(self.kind(), Kind::Agent) || matches!(data.catalog, State::Ready(..))) {
             lines.push(Line::styled("No matches", theme::dim()));
         }
-        if inner.height == 0 { return; }
-        frame.render_widget(Paragraph::new(lines), Rect { height: inner.height - 1, ..inner });
-        let footer = if matches!(data.catalog, State::Unavailable(_)) && !matches!(self.kind(), Kind::Agent) {
-            keys(&[("r", "Retry"), ("esc", "Cancel")])
+        lines
+    }
+
+    /// Title, edge note and at most `cap` rows for a card of the console. With one row the status
+    /// goes to the note, so a choice stays visible.
+    pub(super) fn card(&self, data: &Data<'_>, width: usize, cap: usize) -> (String, String, Vec<Line<'static>>) {
+        let (rows, selected) = self.rows(data);
+        let status = self.status(data);
+        let mut note = self.note(data);
+        let mut lines = Vec::new();
+        if cap > 1 {
+            lines = status.iter().flat_map(|line| ui::wrap_line(line, width.max(1))).take(cap - 1).collect();
+        } else if !status.is_empty() {
+            note = status.iter().map(Line::to_string).collect::<Vec<_>>().join(" · ");
+        }
+        lines.extend(self.choices(data, &rows, selected, width, cap.saturating_sub(lines.len())));
+        if lines.is_empty() { lines.push(status.into_iter().next().unwrap_or_else(|| Line::styled(note.clone(), theme::dim()))); }
+        (self.title(), note, lines)
+    }
+
+    pub(super) fn hints(&self, data: &Data<'_>) -> Vec<(&'static str, &'static str)> {
+        let (rows, selected) = self.rows(data);
+        if matches!(data.catalog, State::Unavailable(_)) && !matches!(self.kind(), Kind::Agent) {
+            vec![("r", "Retry"), ("esc", "Cancel")]
         } else if rows.is_empty() {
-            keys(&[("esc", "Cancel")])
+            vec![("esc", "Cancel")]
         } else {
             let enter = if matches!(rows.get(selected), Some(Row::Model(model)) if !model.efforts.is_empty()) {
                 "Choose effort"
             } else { "Apply" };
-            keys(&[("↑↓", "Choose"), ("enter", enter), ("esc", "Cancel")])
+            vec![("↑↓", "Choose"), ("enter", enter), ("esc", "Cancel")]
+        }
+    }
+
+    /// Draw as a dialog in the middle of `area`.
+    pub(super) fn draw(&self, frame: &mut Frame, area: Rect, data: Data<'_>) {
+        let (rows, selected) = self.rows(&data);
+        let width = area.width.min(102);
+        let mut note = match (self.kind(), data.catalog) {
+            (Kind::Model | Kind::Effort, State::Loading) => asking(self.agent),
+            (Kind::Model | Kind::Effort, State::Unavailable(reason)) => format!("unavailable · {reason}"),
+            _ => self.note(&data),
         };
-        frame.render_widget(Paragraph::new(footer), Rect { y: inner.bottom() - 1, height: 1, ..inner });
+        if !self.filter.is_empty() { note = format!("Filter › {}▏   {note}", self.filter); }
+        let width_inside = usize::from(width.saturating_sub(4));
+        let note = ui::wrap_line(&Line::styled(note, theme::dim()), width_inside.max(1));
+        let shown_note = note.len().min(usize::from(area.height.saturating_sub(4)));
+        let height = area.height.min((3 + shown_note + rows.len().clamp(1, 12)) as u16);
+        let rect = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
+        let block = ui::pane(&self.title(), true);
+        let inner = block.inner(rect);
+        frame.render_widget(Clear, rect);
+        frame.render_widget(block, rect);
+        let mut lines: Vec<_> = note.into_iter().take(shown_note).collect();
+        let room = usize::from(inner.height.saturating_sub(1)).saturating_sub(lines.len());
+        lines.extend(self.choices(&data, &rows, selected, width_inside, room));
+        if inner.height == 0 { return; }
+        frame.render_widget(Paragraph::new(lines), Rect { height: inner.height - 1, ..inner });
+        frame.render_widget(Paragraph::new(keys(&self.hints(&data))), Rect { y: inner.bottom() - 1, height: 1, ..inner });
     }
 }

@@ -1428,6 +1428,9 @@ impl App {
                 Ok(false) => self.error("the editor exited with an error"),
                 Err(error) => self.error(format!("{error:#}")),
             }
+            // The Roles tab says where the role's prompt comes from.
+            if let Screen::Console(console) = &mut self.screen
+                && let Err(error) = console.refresh(&self.ctx) { self.error(format!("{error:#}")); }
         }
     }
 
@@ -2621,6 +2624,12 @@ impl App {
             return;
         }
         let result = console.key(&self.ctx, key);
+        self.console_action(result);
+    }
+
+    /// Carries out what a key, or a catalog that arrived, asks of the open console.
+    fn console_action(&mut self, result: Result<Option<super::console::Action>>) {
+        let Screen::Console(console) = &self.screen else { return };
         let sid = console.sid.clone();
         let result = result.and_then(|command| {
             use super::console::Action;
@@ -2640,6 +2649,10 @@ impl App {
                 Some(Action::Save(name, roles)) => {
                     self.save_crew_preset(&name, &roles)?;
                     self.info(format!("Saved preset {name}"));
+                    Ok(None)
+                }
+                Some(Action::Retry(agent)) => {
+                    self.live.retry_models(agent);
                     Ok(None)
                 }
                 None => Ok(None),
@@ -2723,6 +2736,7 @@ impl App {
     fn open_console(&mut self, sid: String) -> Result<()> {
         let external = !self.crew_host.contains(&sid) && launch::is_session_active(&self.ctx.paths, &sid);
         let mut console = Console::open(&self.ctx, sid.clone(), external)?;
+        console.set_live(&self.ctx, &self.live);
         if let Some(draft) = self.drafts.remove(&sid) { console.restore_draft(&draft); }
         if self.search.is_some() {
             self.search_back = self.search.take();
@@ -3681,8 +3695,12 @@ impl App {
             if let Some(Dialog::CrewNew(form)) = &mut self.dialog { form.resolve_agy_label(models); }
         }
         let quotas = self.live.five_hour(&self.ctx.cfg);
-        if let Screen::Console(console) = &mut self.screen { console.quotas.clone_from(&quotas); }
         if let Some(Dialog::CrewNew(form)) = &mut self.dialog { form.quotas = quotas; }
+        if let Screen::Console(console) = &mut self.screen {
+            console.set_live(&self.ctx, &self.live);
+            let result = console.asked();
+            if !matches!(result, Ok(None)) { self.console_action(result); }
+        }
     }
 
     /// Releases the workspace reservation and pauses running crews before quitting.

@@ -26,6 +26,8 @@ pub(super) struct Chat {
     questions: HashMap<i64, Speaker>,
     turns: HashMap<i64, Event>,
     roles: BTreeMap<Role, RoleDetails>,
+    /// The resolved live name of each model id, from the agents' catalogs.
+    pub(super) names: HashMap<(AgentKind, String), String>,
     task_numbers: HashMap<i64, i64>,
     attempts: HashMap<i64, i64>,
     cwd: PathBuf,
@@ -566,6 +568,9 @@ impl Chat {
                     }
                 });
                 let model = payload["model"].as_str().or_else(|| fallback.and_then(|role| role.model.as_deref()));
+                let resolved = self.agent(row.speaker).zip(model)
+                    .and_then(|(agent, model)| self.names.get(&(agent, model.to_owned())));
+                let model = resolved.map(String::as_str).or(model);
                 let effort = payload["effort"].as_str().or_else(|| fallback.and_then(|role| role.effort.as_deref()));
                 let wide = [model, effort, task.as_deref()].into_iter().flatten().filter(|part| !part.is_empty())
                     .collect::<Vec<_>>().join(" · ");

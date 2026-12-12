@@ -3226,9 +3226,9 @@ fn crew_roles_edits_save_through_the_engine_and_keep_required_roles() -> anyhow:
     fx.app.on_key(code(KeyCode::Down));
     fx.app.on_key(ch('o'));
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("executor is required") && out.contains("Last assignment"), "{out}");
-    fx.app.on_key(ch('m'));
-    type_str(&mut fx.app, "fixture-model");
+    assert!(out.contains("executor is required") && out.contains("Last task"), "{out}");
+    fx.app.on_key(code(KeyCode::Tab));
+    type_str(&mut fx.app, "/model fixture-model");
     fx.app.on_key(code(KeyCode::Enter));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while db::crew(&fx.app.ctx.store.conn, &sid)?.roles[&Role::Executor].as_ref().unwrap().model != "fixture-model" {
@@ -3342,7 +3342,7 @@ fn crew_input_error_line_and_focus_work_at_four_sizes() -> anyhow::Result<()> {
     fx.app.on_key(code(KeyCode::Tab));
     assert!(render(&mut fx.app, 120, 30).contains("tab Input"));
     fx.app.on_key(ch('4'));
-    assert!(render(&mut fx.app, 120, 30).contains("Last assignment"));
+    assert!(render(&mut fx.app, 120, 30).contains("Last task"));
     fx.app.on_key(ch('1'));
     fx.app.on_key(code(KeyCode::Tab));
     fx.app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
@@ -3453,6 +3453,18 @@ fn hosted_sleeping_crew(fx: &mut Fx, title: &str) -> anyhow::Result<String> {
     fx.app.crew_host.start(engine, Command::Run)?;
     fx.app.reload();
     Ok(sid)
+}
+
+/// Pages through the Roles details until a screen satisfies `found`, then goes back to the top.
+fn roles_page(app: &mut App, w: u16, h: u16, found: impl Fn(&str) -> bool) -> bool {
+    let mut seen = false;
+    for _ in 0..30 {
+        seen = found(&render(app, w, h));
+        if seen { break; }
+        app.on_key(code(KeyCode::PageDown));
+    }
+    for _ in 0..30 { app.on_key(code(KeyCode::PageUp)); }
+    seen
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -3687,8 +3699,9 @@ fn crew_roles_show_waiting_for_the_role_that_waits_on_you() -> anyhow::Result<()
     fx.app.on_key(code(KeyCode::Tab));
     fx.app.on_key(ch('4'));
     let out = render(&mut fx.app, 120, 30);
-    let line = out.lines().find(|line| line.contains("Coordinator") && line.contains("tok") || line.starts_with("Coordinator")).unwrap_or_default();
-    assert!(line.contains("waiting") || out.contains("· waiting"), "{out}");
+    // The table row and the State detail both say that the Coordinator waits for you, not that it is idle.
+    assert!(out.lines().any(|line| line.contains("▌ Coordinator  Claude") && line.contains("? asks")), "{out}");
+    assert!(out.lines().any(|line| line.contains("│ State ") && line.contains("? asks")), "{out}");
     Ok(())
 }
 
@@ -3706,16 +3719,18 @@ fn crew_roles_render_context_and_unknown_at_four_sizes() -> anyhow::Result<()> {
     fx.app.on_key(ch('4'));
     for (width, height) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let out = render(&mut fx.app, width, height);
-        assert!(out.contains("ctx") && out.contains("Message"), "{out}");
-        assert!(out.lines().any(|line| line.contains("Coordinator") && line.contains("34%")), "{out}");
-        if height > 8 {
-            assert!(out.lines().any(|line| line.contains("Planner      - ")), "{out}");
-            assert!(out.contains("ctx 34% · 0 turns · Native ID"), "{out}");
+        assert!(out.contains("Message"), "{out}");
+        if width == 160 {
+            assert!(out.lines().any(|line| line.contains("Coordinator") && line.contains("34%")), "{out}");
+            assert!(out.lines().any(|line| line.contains("Planner") && line.contains("—") && !line.contains('%')), "{out}");
         }
+        assert!(roles_page(&mut fx.app, width, height, |out| out.contains("0 turns · context 34%")), "{width}x{height}\n{out}");
     }
+    assert!(roles_page(&mut fx.app, 36, 8, |out| out.lines().any(|line| line.contains("Context") && line.contains("34%"))));
     fx.app.on_key(code(KeyCode::Down));
-    let out = render(&mut fx.app, 160, 8);
-    assert!(out.lines().any(|line| line.contains("Planner") && line.contains("ctx -")), "{out}");
+    for (width, height) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        assert!(roles_page(&mut fx.app, width, height, |out| out.contains("0 turns · context —")), "{width}x{height}");
+    }
     Ok(())
 }
 
@@ -3731,18 +3746,19 @@ fn crew_roles_display_the_prompt_source_at_narrow_and_wide_sizes() -> anyhow::Re
     let file = dir.join("coordinator.md");
     std::fs::create_dir_all(dir)?;
     for (contents, expected) in [
-        ("<!-- reference only -->", "Prompt built-in"),
-        ("<!-- reference only -->\nExtra instructions", "Prompt built-in + roles/coordinator.md"),
+        ("<!-- reference only -->", "built-in"),
+        ("<!-- reference only -->\nExtra instructions", "roles/coordinator.md"),
     ] {
         std::fs::write(&file, contents)?;
-        for (width, height) in [(160, 8), (120, 30), (60, 16), (50, 30), (36, 30)] {
-            let out = render(&mut fx.app, width, height);
-            if width == 36 && expected.contains("roles/") {
-                assert!(out.lines().any(|line| line.trim_end_matches([' ', '│']).ends_with("Prompt built-in +")), "{out}");
-                assert!(out.lines().any(|line| line.trim_end_matches([' ', '│']).ends_with("roles/coordinator.md")), "{out}");
-                continue;
-            }
-            assert!(out.lines().any(|line| line.trim_end_matches([' ', '│']).ends_with(expected)), "{width}x{height}\n{out}");
+        // The source is read on refresh, also after the prompt editor closes.
+        let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+        console.refresh(&fx.app.ctx)?;
+        for (width, height) in [(160, 8), (120, 30), (60, 16), (50, 30), (36, 30), (36, 8)] {
+            // 16 cells are left for the value there: the file name stays.
+            let expected = if width == 36 && height == 30 { expected.trim_start_matches("roles") } else { expected };
+            assert!(roles_page(&mut fx.app, width, height, |out| out.lines().any(|line| line.contains("Prompt ")
+                && line.trim_end_matches([' ', '│']).trim_end_matches("p Edit").trim_end().ends_with(expected))),
+                "{width}x{height} {expected}\n{}", render(&mut fx.app, width, height));
         }
     }
     Ok(())
@@ -3768,13 +3784,14 @@ fn crew_roles_keeps_the_prompt_path_at_36x8_with_a_wrapped_draft() -> anyhow::Re
     let (sid, _) = crew_fixture(&mut fx, "Prompt fixture")?;
     fx.app.screen = Screen::Console(Box::new(super::console::Console::open(&fx.app.ctx, sid, false)?));
     type_str(&mut fx.app, "First visible draft line continues with a tail");
-    fx.app.on_key(code(KeyCode::Tab));
-    fx.app.on_key(ch('4'));
     let dir = fx.app.ctx.paths.config_dir.join("roles");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("coordinator.md"), "Extra instructions")?;
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('4'));
+    let path = |out: &str| out.lines().any(|line| line.contains("Prompt ") && line.trim_end().ends_with("roles/coordinator.md"));
+    assert!(roles_page(&mut fx.app, 36, 8, path));
     let out = render(&mut fx.app, 36, 8);
-    assert!(out.lines().any(|line| line.trim_end().ends_with("Prompt roles/coordinator.md")), "{out}");
     assert!(out.lines().any(|line| line.contains("First visible draft")));
     assert!(out.lines().any(|line| line.contains("with a tail") && !line.contains("First visible draft")));
     Ok(())
@@ -3916,7 +3933,7 @@ fn crew_roles_tab_and_slash_commands_switch_agent_effort_and_optional_roles() ->
         anyhow::bail!("the command never applied")
     }
     let before = planner(&fx)?.unwrap().agent;
-    settle(&mut fx, |fx| fx.app.on_key(ch('a')), |fx| Ok(planner(fx)?.is_some_and(|spec| spec.agent != before)))?;
+    settle(&mut fx, |fx| for key in [ch('a'), code(KeyCode::Down), code(KeyCode::Enter)] { fx.app.on_key(key); }, |fx| Ok(planner(fx)?.is_some_and(|spec| spec.agent != before)))?;
     settle(&mut fx, |fx| fx.app.on_key(ch('o')), |fx| Ok(planner(fx)?.is_none()))?;
     if let Screen::Console(console) = &mut fx.app.screen { console.refresh(&fx.app.ctx)?; }
     let out = render(&mut fx.app, 120, 30);
@@ -4101,8 +4118,8 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
     fx.app.on_key(ch('m'));
     let buffer = render_buffer(&mut fx.app, 160, 40);
     let out = buffer_text(&buffer);
-    assert!(out.contains("Model · Executor ›"), "{out}");
-    assert!(styled_text(&buffer, "Model · Executor", super::theme::key()), "{out}");
+    assert!(out.contains("Model for Executor · Codex"), "{out}");
+    assert!(styled_text(&buffer, "Model for Executor · Codex", super::theme::accent()), "{out}");
     fx.app.on_key(code(KeyCode::Esc));
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] { render(&mut fx.app, w, h); }
     // A new turn of the Executor: the unmatched Scout of the earlier (crashed) turn is not running.
@@ -4362,7 +4379,9 @@ fn crew_of_a_team_workspace_opens_read_only_without_input_cards_undo_or_role_cha
     assert!(out.contains("Coordinator · f Filter"), "{out}");
     fx.app.on_key(ch('4'));
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("Roles") && !out.contains("Prompt"), "{out}");
+    // The reader's own prompt additions do not belong to the team's crew.
+    assert!(out.contains("4 Roles") && out.lines().any(|line| line.contains("│ Prompt        —")), "{out}");
+    assert!(!out.contains("coordinator.md") && !out.contains("built-in") && !out.contains("p Edit"), "{out}");
     // A crew that is not in a team workspace keeps its input.
     fx.app.ctx.store.set_session_workspace(&sid, "personal", "private")?;
     let own = Console::open(&fx.app.ctx, sid, false)?;
@@ -4493,11 +4512,11 @@ fn crew_rate_limit_card_offers_wait_another_model_and_another_agent() -> anyhow:
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     assert!(console.key(&fx.app.ctx, ch('3'))?.is_none());
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("Agent ›"), "{out}");
+    assert!(out.contains("─ Agent for Executor ") && !out.contains("rate limit ─"), "{out}");
     fx.app.on_key(code(KeyCode::Esc));
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     assert!(console.key(&fx.app.ctx, ch('2'))?.is_none());
-    assert!(render(&mut fx.app, 120, 30).contains("Model · Executor ›"));
+    assert!(render(&mut fx.app, 120, 30).contains("─ Model for Executor · Codex "));
     fx.app.on_key(code(KeyCode::Esc));
     // Wait hides the card; it stays hidden while the limit is the same.
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
@@ -5201,3 +5220,6 @@ fn crew_dialog_and_picker_scroll_at_short_and_narrow_sizes() -> anyhow::Result<(
     assert_eq!((coordinator.model.as_str(), coordinator.effort.as_str()), ("model-24", ""));
     Ok(())
 }
+
+#[path = "crew_role_tests.rs"]
+mod crew_role_tests;

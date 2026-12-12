@@ -968,10 +968,10 @@ the non-invasive model:
   `crates/frag-server/docker-compose.yml` targets `pgvector/pgvector:pg19` and `frag server init`
   generates deployment `docker-compose.yml` + `0600` `.env`.
 
-### 16.x Crew (core, Phase 2a)
+### 16.x Crew
 
-The full design is `docs/superpowers/specs/2026-12-11-crew-orchestrator-design.md`. What works
-now, without real agents:
+The full design is `docs/superpowers/specs/2026-12-11-crew-orchestrator-design.md`.
+The mock driver and recorded protocol frames cover the engine without real agents.
 
 - Schema v9 (additive): `sessions.kind/parent_id/role`, tables `crews`, `crew_roles`,
   `crew_tasks`, `crew_events`, `crew_inbox`. Role sessions are hidden (`crew-role`); archive and
@@ -984,6 +984,14 @@ now, without real agents:
   question to you, `crew_ask` via the Coordinator, approvals that apply from each role's next
   turn, budgets and rate limits that pause, one follow-up turn for a role that ends without its
   tool, and resume from SQLite after a crash.
+- Claude roles use a fresh stream-json session with private prompt and MCP files. Each role
+  keeps its process across turns. A rejected live model or permission-mode change starts a
+  fresh process seeded from frag history. The native session ID is informational.
+- Codex roles open a fresh app-server thread and keep it across turns. Model and effort apply
+  on the next turn. Steering and interrupt use the ID from `turn/started`. The driver
+  preserves streamed and completed tool output, including file-change patches.
+- Antigravity roles open a fresh ACP session, verify model, effort and mode selectors, and
+  keep the session across turns. The first prompt includes the role instructions and seed.
 - Changes:
   - `snapshots`: a private bare repo `<data>/snapshots/<session>.git` with `--work-tree=/`.
     Undo per task or file is a new task that can itself be undone. A file the task snapshot could
@@ -992,7 +1000,11 @@ now, without real agents:
     first, writes restored files to temporary siblings, then renames them. An existing file keeps
     its permissions; the snapshot restores only the executable bit. A deleted file comes back
     as 0600 (0700 when executable), never wider. A failed rename removes the staged files and
-    names the files already restored.
+    names the files already restored. The Claude hook waits up to five seconds for frag to
+    capture an edit baseline. For Codex, frag reverses eligible patches on a private copy and
+    records the first verified preimage. Observed edits without a preimage are listed as
+    untracked and cannot be undone. Shell edits outside the tracked roots require advance
+    coverage.
   - `git`: branch `frag/<session>` from a clean base, one commit per accepted task with a
     `Frag-Session` trailer, revert, end actions merge (fast-forward) / keep / discard. Branch
     switches and merges use `--no-overwrite-ignore`, so an ignored local file stops the action
@@ -1003,9 +1015,11 @@ now, without real agents:
   tools plus `crew_status`, `history_*`, `memory_query`, `memory_read` and `memory_topic`.
   `memory_write` and `memory_feedback` are for the Executor only. Team workspace tools are off
   and a `workspace` argument other than `personal` is refused (crew data stays local). Calls
-  write rows of the role's own crew only; a stale connection from an ended turn is refused.
-- CLI: `frag crew show <id>`, `frag crew log <id>`. `frag crew new` runs only with the hidden
-  `--driver mock --script <file>` until the real drivers land (Phase 2b).
+  write rows of the role's own crew only. A connection bound to the current driver can follow
+  that role across turns. Replacing the driver invalidates the old connection.
+- CLI: `frag crew new` starts the configured role drivers and keeps the foreground engine
+  running. `frag crew show <id>` and `frag crew log <id>` read saved progress. The hidden
+  `--driver mock --script <file>` option uses a fixture.
 
 ## 17. Initial content (seed)
 

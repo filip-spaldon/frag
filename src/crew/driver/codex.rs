@@ -1,0 +1,360 @@
+use super::{Answer, Applied, Driver, DriverEvent, PatchKind, RequestId, TurnInput, SHUTDOWN_GRACE, child_event};
+use super::process::Item;
+use super::rpc::Rpc;
+use crate::adapters::{HeadlessRequest, codex::{CodexAdapter, CodexStart}};
+use crate::config::{AgentCfg, Paths};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::process::Command;
+
+struct Pending {
+    id: Value,
+    kind: String,
+    params: Value,
+}
+
+pub(super) struct CodexDriver {
+    rpc: Rpc,
+    thread: String,
+    model: String,
+    effort: String,
+    start_request: Option<u64>,
+    turn: Option<String>,
+    active: bool,
+    interrupt_pending: bool,
+    interrupted: bool,
+    structured: bool,
+    text: String,
+    usage: (u64, u64),
+    events: VecDeque<DriverEvent>,
+    requests: BTreeMap<String, Pending>,
+    started_items: BTreeSet<String>,
+    completed_items: BTreeSet<String>,
+}
+
+impl CodexDriver {
+    pub fn launch(req: HeadlessRequest, cfg: &AgentCfg, paths: &Paths) -> Result<Self> {
+        let (mut command, start) = CodexAdapter::new(paths.codex_root()).headless_command(&req, cfg)?;
+        Self::spawn(&mut command, start)
+    }
+
+    fn spawn(command: &mut Command, start: CodexStart) -> Result<Self> {
+        let mut rpc = Rpc::spawn(command, false)?;
+        rpc.call("initialize", json!({
+            "clientInfo":{"name":"frag","version":env!("CARGO_PKG_VERSION")},
+            "capabilities":{"experimentalApi":true},
+        }))?;
+        rpc.notify("initialized", Value::Null)?;
+        let result = rpc.call("thread/start", start.thread_start_params())?;
+        let thread = result["thread"]["id"].as_str().context("Codex thread/start omitted the thread id")?;
+        let model = result["model"].as_str().unwrap_or(&start.model).to_owned();
+        let events = VecDeque::from([DriverEvent::Ready { native_id: thread.into(), model: model.clone() }]);
+        Ok(Self {
+            rpc, thread: thread.into(), model, effort: start.effort, start_request: None, turn: None,
+            active: false, interrupt_pending: false, interrupted: false, structured: false,
+            text: String::new(), usage: (0, 0), events, requests: BTreeMap::new(),
+            started_items: BTreeSet::new(), completed_items: BTreeSet::new(),
+        })
+    }
+
+    fn frame(&mut self, frame: Value) -> Result<()> {
+        let params = &frame["params"];
+        let Some(method) = frame["method"].as_str() else {
+            if self.start_request.is_some_and(|id| frame["id"] == id) {
+                self.start_request = None;
+                if frame.get("error").is_some() {
+                    self.active = false;
+                    let message = frame["error"]["message"].as_str().unwrap_or("Codex rejected turn/start");
+                    if limited(message) {
+                        self.events.push_back(DriverEvent::RateLimited { resets_at: None });
+                        self.events.push_back(DriverEvent::TurnDone { text: message.into(), structured: None });
+                    } else {
+                        self.events.push_back(DriverEvent::Exited { code: None, error: Some(message.into()) });
+                    }
+                }
+            }
+            return Ok(());
+        };
+        if params["threadId"].as_str().is_some_and(|id| id != self.thread) {
+            if !frame["id"].is_null() { self.rpc.reject(&frame["id"], -32602, "Unexpected Codex thread")?; }
+            return Ok(());
+        }
+        if !frame["id"].is_null() {
+            return self.server_request(method, &frame["id"], params);
+        }
+        if !self.active { return Ok(()); }
+        match method {
+            "turn/started" => {
+                self.turn = Some(params["turn"]["id"].as_str().context("Codex turn/started omitted the turn id")?.into());
+                if self.interrupt_pending { self.interrupt()?; }
+            }
+            "item/agentMessage/delta" | "item/plan/delta" => {
+                if let Some(text) = params["delta"].as_str() {
+                    self.events.push_back(DriverEvent::TextDelta(text.into()));
+                }
+            }
+            "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                if let (Some(id), Some(text)) = (params["itemId"].as_str(), params["delta"].as_str()) {
+                    self.events.push_back(DriverEvent::ToolOutputDelta { id: id.into(), text: text.into() });
+                }
+            }
+            "item/started" => self.item(&params["item"], false),
+            "item/completed" => self.item(&params["item"], true),
+            "thread/tokenUsage/updated" => {
+                let total = &params["tokenUsage"]["total"];
+                let usage = (total["inputTokens"].as_u64().unwrap_or(self.usage.0),
+                    total["outputTokens"].as_u64().unwrap_or(self.usage.1));
+                let input = usage.0.saturating_sub(self.usage.0);
+                let output = usage.1.saturating_sub(self.usage.1);
+                self.usage = usage;
+                if input != 0 || output != 0 { self.events.push_back(DriverEvent::Usage { input, output }); }
+            }
+            "serverRequest/resolved" => { self.requests.remove(&request_key(&params["requestId"])); }
+            "turn/completed" => {
+                let turn = &params["turn"];
+                if self.turn.as_deref().is_some_and(|id| turn["id"] != id) { return Ok(()); }
+                for item in turn["items"].as_array().into_iter().flatten() { self.item(item, true); }
+                let error = &turn["error"];
+                self.turn = None;
+                self.active = false;
+                self.requests.clear();
+                let message = error["message"].as_str().unwrap_or("Codex turn failed");
+                if is_rate_error(error) {
+                    self.events.push_back(DriverEvent::RateLimited { resets_at: None });
+                    self.events.push_back(DriverEvent::Message(message.into()));
+                } else if turn["status"] == "failed" {
+                    self.events.push_back(DriverEvent::Exited { code: None, error: Some(message.into()) });
+                    self.text.clear();
+                    return Ok(());
+                }
+                let structured = if self.structured { serde_json::from_str(&self.text).ok() } else { None };
+                self.events.push_back(DriverEvent::TurnDone { text: std::mem::take(&mut self.text), structured });
+            }
+            "error" if params["willRetry"] != true => {
+                if is_rate_error(&params["error"]) {
+                    self.events.push_back(DriverEvent::RateLimited { resets_at: None });
+                } else if let Some(text) = params["error"]["message"].as_str() {
+                    self.events.push_back(DriverEvent::Message(text.into()));
+                }
+            }
+            "account/rateLimits/updated" => {
+                // LIVE-CHECK: verify that an exhausted bucket alone should pause a live turn.
+                // Capacity telemetry arrives even on successful turns; terminal errors drive pauses.
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn item(&mut self, item: &Value, completed: bool) {
+        let (Some(kind), Some(id)) = (item["type"].as_str(), item["id"].as_str()) else { return };
+        if completed && !self.completed_items.insert(id.into()) { return; }
+        match kind {
+            "agentMessage" | "plan" => {
+                if completed && let Some(text) = item["text"].as_str().filter(|s| !s.is_empty()) {
+                    if kind == "agentMessage" { self.text = text.into(); }
+                    self.events.push_back(DriverEvent::Message(text.into()));
+                }
+            }
+            "userMessage" => {}
+            _ => {
+                let name = match kind {
+                    "mcpToolCall" => format!("mcp__{}__{}", string(&item["server"]), string(&item["tool"])),
+                    "dynamicToolCall" | "collabAgentToolCall" => item["tool"].as_str().unwrap_or(kind).into(),
+                    _ => kind.into(),
+                };
+                if self.started_items.insert(id.into()) {
+                    let summary = ["arguments", "command", "changes", "prompt"].iter()
+                        .find_map(|k| item.get(k)).map_or_else(|| item.to_string(), string);
+                    self.events.push_back(DriverEvent::ToolStart { id: id.into(), parent: None, name, summary });
+                }
+                if completed {
+                    let ok = !matches!(item["status"].as_str(), Some("failed" | "declined"))
+                        && item["success"] != false && item["error"].is_null()
+                        && item["exitCode"].as_i64().is_none_or(|code| code == 0);
+                    self.events.push_back(DriverEvent::ToolEnd { id: id.into(), ok, summary: item.to_string() });
+                    if kind == "fileChange" && ok && item["status"] == "completed" {
+                        for change in item["changes"].as_array().into_iter().flatten() {
+                            if let Some(path) = change["path"].as_str() {
+                                let patch = change["diff"].as_str();
+                                let (added, removed) = patch.map_or((0, 0), patch_counts);
+                                let kind = match change["kind"]["type"].as_str() {
+                                    Some("add") => Some(PatchKind::Add),
+                                    Some("delete") => Some(PatchKind::Delete),
+                                    Some("update") => {
+                                        let destination = change["kind"]["move_path"].as_str().or_else(|| change["kind"]["movePath"].as_str());
+                                        Some(destination.map_or(PatchKind::Update, |path| PatchKind::Move { destination: path.into() }))
+                                    }
+                                    _ => None,
+                                };
+                                self.events.push_back(DriverEvent::FileChange {
+                                    path: path.into(), added, removed, patch: patch.map(str::to_owned), kind,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn server_request(&mut self, method: &str, id: &Value, params: &Value) -> Result<()> {
+        let key = request_key(id);
+        let event = match method {
+            // LIVE-CHECK: the installed schema and synthetic fixture pin these host exchanges.
+            "item/tool/requestUserInput" => {
+                let questions = params["questions"].as_array().context("Codex question list is missing")?;
+                let text = questions.iter().filter_map(|q| q["question"].as_str()).collect::<Vec<_>>().join("\n");
+                let options = questions.first().into_iter().flat_map(|q| q["options"].as_array().into_iter().flatten())
+                    .filter_map(|o| o["label"].as_str().map(str::to_owned)).collect();
+                DriverEvent::Question { id: key.clone(), text, options }
+            }
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/permissions/requestApproval" => {
+                let description = params["reason"].as_str().or_else(|| params["command"].as_str()).unwrap_or(method);
+                DriverEvent::Permission {
+                    id: key.clone(), description: description.into(),
+                    path: params["grantRoot"].as_str().map(str::to_owned),
+                }
+            }
+            _ => return self.rpc.reject(id, -32601, "Unsupported Codex server request"),
+        };
+        self.requests.insert(key, Pending { id: id.clone(), kind: method.into(), params: params.clone() });
+        self.events.push_back(event);
+        Ok(())
+    }
+}
+
+fn input(text: &str) -> Value { json!([{"type":"text","text":text,"text_elements":[]}]) }
+
+fn string(value: &Value) -> String { value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()) }
+
+fn request_key(id: &Value) -> String { string(id) }
+
+fn patch_counts(patch: &str) -> (u32, u32) {
+    patch.lines().fold((0, 0), |(added, removed), line| {
+        if line.starts_with('+') && !line.starts_with("+++ ") { (added + 1, removed) }
+        else if line.starts_with('-') && !line.starts_with("--- ") { (added, removed + 1) }
+        else { (added, removed) }
+    })
+}
+
+fn limited(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    ["usage limit", "rate limit", "rate_limit", "quota", "too many requests"].iter().any(|needle| message.contains(needle))
+}
+
+fn is_rate_error(error: &Value) -> bool {
+    matches!(error["codexErrorInfo"].as_str(), Some("usageLimitExceeded" | "rateLimitExceeded"))
+        || error["codexErrorInfo"].get("usageLimitExceeded").is_some()
+        || error["message"].as_str().is_some_and(limited)
+}
+
+impl Driver for CodexDriver {
+    fn send(&mut self, turn: TurnInput) -> Result<()> {
+        ensure!(!self.active, "Codex turn is already active");
+        let mut params = json!({"threadId":self.thread,"input":input(&turn.text),"model":self.model,"effort":self.effort});
+        self.structured = turn.output_schema.is_some();
+        if let Some(schema) = turn.output_schema { params["outputSchema"] = schema; }
+        self.start_request = Some(self.rpc.request("turn/start", params)?);
+        self.active = true;
+        self.turn = None;
+        self.interrupt_pending = false;
+        self.interrupted = false;
+        self.started_items.clear();
+        self.completed_items.clear();
+        Ok(())
+    }
+
+    fn steer(&mut self, text: &str) -> Result<bool> {
+        let Some(turn) = &self.turn else { return Ok(false); };
+        self.rpc.call("turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"input":input(text)}))?;
+        Ok(true)
+    }
+
+    fn interrupt(&mut self) -> Result<()> {
+        if self.active && !self.interrupted {
+            if let Some(turn) = &self.turn {
+                self.rpc.request("turn/interrupt", json!({"threadId":self.thread,"turnId":turn}))?;
+                self.interrupted = true;
+            } else {
+                self.interrupt_pending = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()> {
+        let request = self.requests.get(&id).context("unknown Codex server request")?;
+        let result = match (request.kind.as_str(), answer) {
+            ("item/tool/requestUserInput", Answer::Text(text)) => {
+                let answers: serde_json::Map<String, Value> = request.params["questions"].as_array().into_iter().flatten()
+                    .filter_map(|q| q["id"].as_str().map(|id| (id.into(), json!({"answers":[text]})))).collect();
+                json!({"answers":answers})
+            }
+            ("item/permissions/requestApproval", Answer::Permission(granted)) => {
+                let permissions = if granted { request.params["permissions"].clone() } else { json!({}) };
+                json!({"permissions":permissions,"scope":"turn"})
+            }
+            ("item/commandExecution/requestApproval" | "item/fileChange/requestApproval", Answer::Permission(granted)) => {
+                json!({"decision":if granted { "accept" } else { "decline" }})
+            }
+            _ => bail!("answer does not match the Codex request"),
+        };
+        self.rpc.reply(&request.id, result)?;
+        self.requests.remove(&id);
+        Ok(())
+    }
+
+    fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<Applied> {
+        crate::adapters::validate_model_effort(Some(model), effort)?;
+        // LIVE-CHECK: model and effort are accepted on turn/start; confirm a different
+        // model is actually used on a second turn of the same thread.
+        self.model = model.into();
+        if let Some(effort) = effort { self.effort = effort.into(); }
+        Ok(Applied::NextTurn)
+    }
+
+    fn native_id(&self) -> Option<&str> { Some(&self.thread) }
+
+    fn poll(&mut self) -> Result<Option<DriverEvent>> {
+        while self.events.is_empty() {
+            match self.rpc.poll() {
+                Some(Item::Json(frame)) => self.frame(frame)?,
+                Some(other) => return Ok(Some(child_event(other))),
+                None => break,
+            }
+        }
+        Ok(self.events.pop_front())
+    }
+
+    fn shutdown(mut self: Box<Self>) -> Result<()> { self.rpc.child.shutdown(SHUTDOWN_GRACE) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn test_start() -> CodexStart {
+        CodexStart { cwd: "/fixture".into(), model: "model".into(), effort: "low".into(), developer_instructions: "role".into(),
+            config: json!({}), sandbox: "workspace-write", approval_policy: "never" }
+    }
+
+    impl CodexDriver {
+        fn test_driver() -> Result<Self> {
+            let mut command = Command::new("python3");
+            command.args(["-u", "-c", r#"
+import json
+f=json.loads(input()); print(json.dumps(dict(id=f['id'], result={})))
+input()
+f=json.loads(input()); print(json.dumps(dict(id=f['id'], result={'thread': {'id': '<thread>'}})))
+"#]);
+            let mut driver = Self::spawn(&mut command, test_start())?;
+            driver.events.clear();
+            Ok(driver)
+        }
+    }
+
+    include!("tests/codex.rs");
+}

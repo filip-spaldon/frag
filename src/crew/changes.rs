@@ -1,3 +1,4 @@
+use super::driver::PatchKind;
 use super::model::{Changes, TaskId};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,8 @@ pub struct Tracker {
     // Undo refuses them, so it never deletes or overwrites content it did not record.
     #[serde(default)]
     omitted: BTreeMap<TaskId, BTreeSet<PathBuf>>,
+    #[serde(default)]
+    untracked_edits: BTreeMap<TaskId, BTreeSet<PathBuf>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -60,7 +63,7 @@ impl Tracker {
             mode, roots: vec![cwd.clone()], cwd, sid: sid.into(), repo: PathBuf::new(),
             branch: None, base: None, head: None, tasks: BTreeMap::new(),
             max_files: limits.0, max_bytes: limits.1.saturating_mul(1024 * 1024),
-            explicit: BTreeSet::new(), edits_only: false, omitted: BTreeMap::new(),
+            explicit: BTreeSet::new(), edits_only: false, omitted: BTreeMap::new(), untracked_edits: BTreeMap::new(),
         };
         match mode {
             Changes::Snapshots => {
@@ -151,6 +154,119 @@ impl Tracker {
     }
 
 
+    /// Records a reported edit even when no trustworthy preimage was available.
+    pub fn observe_edit(&mut self, task: TaskId, path: &Path) -> Result<()> {
+        safe_path(path)?;
+        ensure!(self.tasks.contains_key(&task), "task must begin before edits");
+        let uncovered = match self.mode {
+            Changes::Snapshots => self.needs_preimage(task, path)?,
+            Changes::Git => !path.starts_with(&self.repo),
+            Changes::Off => true,
+        };
+        if uncovered {
+            self.untracked_edits.entry(task).or_default().insert(path.to_path_buf());
+        }
+        self.tasks.get_mut(&task).unwrap().edited.insert(path.to_path_buf());
+        Ok(())
+    }
+
+    fn needs_preimage(&self, task: TaskId, path: &Path) -> Result<bool> {
+        if self.tasks[&task].edited.contains(path) {
+            return Ok(self.untracked_edits.get(&task).is_some_and(|paths| paths.contains(path)));
+        }
+        let before = self.tasks[&task].before.as_deref().context("missing task baseline")?;
+        Ok(self.snapshot_entry(before, path.strip_prefix("/")?)?.is_none())
+    }
+
+    /// Adds the first verified preimage to the task's private tree. None is a verified creation.
+    pub fn record_preimage(&mut self, task: TaskId, path: &Path, bytes: Option<&[u8]>) -> Result<()> {
+        safe_path(path)?;
+        ensure!(self.tasks.contains_key(&task), "task must begin before edits");
+        if self.mode != Changes::Snapshots || !self.needs_preimage(task, path)? {
+            return self.observe_edit(task, path);
+        }
+        ensure!(!path.starts_with(&self.repo), "cannot capture the snapshot store");
+        ensure!(!self.omitted.get(&task).is_some_and(|paths| paths.contains(path)), "file was omitted at the task baseline");
+        ensure!(!self.untracked_edits.get(&task).is_some_and(|paths| paths.contains(path)), "first preimage is already unavailable");
+        ensure!(self.explicit.contains(path) || self.explicit.len() < self.max_files, "explicit snapshot file limit reached");
+        if let Some(bytes) = bytes {
+            ensure!(bytes.len() as u64 <= self.max_bytes, "preimage exceeds snapshot size limit");
+            let mode = if file_metadata(path)?.is_some_and(|meta| meta.permissions().mode() & 0o111 != 0) { "100755" } else { "100644" };
+            let baseline = self.tasks[&task].before.as_deref().context("missing task baseline")?;
+            self.git(&["read-tree", baseline], &[], None)?;
+            let hash = String::from_utf8(self.git(&["hash-object", "-w", "--stdin"], &[], Some(bytes))?)?;
+            let spec = path.strip_prefix("/")?;
+            self.git(&["update-index", "--add", "--cacheinfo", mode, hash.trim_end()], &[spec.as_os_str()], None)?;
+            self.tasks.get_mut(&task).unwrap().before = Some(self.save_tree()?);
+        }
+        self.explicit.insert(path.to_path_buf());
+        self.tasks.get_mut(&task).unwrap().edited.insert(path.to_path_buf());
+        Ok(())
+    }
+
+    pub fn record_patch(&mut self, task: TaskId, path: &Path, kind: &PatchKind, patch: &str) -> Result<()> {
+        safe_path(path)?;
+        ensure!(self.tasks.contains_key(&task), "task must begin before edits");
+        if self.mode != Changes::Snapshots || !self.needs_preimage(task, path)? {
+            return self.observe_edit(task, path);
+        }
+        let bytes = self.reverse_patch(path, kind, patch)?;
+        self.record_preimage(task, path, bytes.as_deref())
+    }
+
+    fn reverse_patch(&self, path: &Path, kind: &PatchKind, patch: &str) -> Result<Option<Vec<u8>>> {
+        ensure!(!path.starts_with(&self.repo), "cannot capture the snapshot store");
+        // Patch headers name one fixed scratch file, never a path supplied by the agent.
+        // LIVE-CHECK: add/delete syntax is inferred. Rename and binary patches stay untracked.
+        let (old, new) = match kind {
+            PatchKind::Update => ("a/preimage", "b/preimage"),
+            PatchKind::Add => ("/dev/null", "b/preimage"),
+            PatchKind::Delete => ("a/preimage", "/dev/null"),
+            PatchKind::Move { .. } => bail!("rename preimage is unavailable"),
+        };
+        ensure!(patch.starts_with("@@ ") && patch.lines().all(|line|
+            line.starts_with("@@ ") || line.starts_with([' ', '+', '-']) || line == r"\ No newline at end of file"),
+            "unsupported file patch");
+        // Reject additional Git path headers even if a malformed hunk could expose them
+        // to the patch parser. Such a line is ambiguous with file content.
+        ensure!(!patch.lines().any(|line| line.starts_with("--- ") || line.starts_with("+++ ")),
+            "patch contains unexpected paths");
+        let meta = file_metadata(path)?;
+        ensure!(meta.is_some() != matches!(kind, PatchKind::Delete), "patch does not match the edited path");
+        let scratch = tempfile::Builder::new().prefix("frag-patch-").tempdir_in(&self.repo)?;
+        let file = scratch.path().join("preimage");
+        if let Some(meta) = meta {
+            ensure!(meta.len() <= self.max_bytes, "postimage exceeds snapshot size limit");
+            let input = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+            use std::io::Read;
+            ensure!(input.metadata()?.is_file(), "postimage changed file type");
+            let mut bytes = Vec::new();
+            input.take(self.max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() as u64 <= self.max_bytes, "postimage exceeds snapshot size limit");
+            fs::write(&file, bytes)?;
+        }
+        let mut cmd = Command::new("git");
+        cmd.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or("/usr/bin:/bin".into()))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CEILING_DIRECTORIES", &self.repo)
+            .current_dir(scratch.path()).args(["apply", "--reverse", "--unidiff-zero", "-"])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn()?;
+        let mut stdin = child.stdin.take().context("missing git apply stdin")?;
+        let written = write!(stdin, "--- {old}\n+++ {new}\n{patch}");
+        drop(stdin);
+        let status = child.wait()?;
+        written?;
+        ensure!(status.success(), "patch does not reverse against the current file");
+        if matches!(kind, PatchKind::Add) {
+            ensure!(!file.exists(), "creation patch did not remove the scratch file");
+            Ok(None)
+        } else {
+            ensure!(file_metadata(&file)?.is_some_and(|meta| meta.len() <= self.max_bytes), "recovered preimage exceeds snapshot size limit");
+            Ok(Some(fs::read(file)?))
+        }
+    }
+
     pub fn end_task(&mut self, task: TaskId, accepted: bool) -> Result<DiffStat> {
         self.check_head()?;
         let entry = self.tasks.get(&task).context("task has no baseline")?;
@@ -191,10 +307,21 @@ impl Tracker {
                 .map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
         }
         let (before, after) = refs(entry)?;
+        let absolute = path.map(|path| self.absolute(path)).transpose()?;
+        if self.mode == Changes::Git && let Some(file) = absolute.as_ref().filter(|file| !file.starts_with(&self.repo)) {
+            return Ok(if entry.edited.contains(file) { format!("untracked edit (no undo) {}\n", file.display()) } else { String::new() });
+        }
         let filter = path.map(|p| self.pathspec(p)).transpose()?;
         let bytes = self.git(&["diff", "--no-ext-diff", "--no-textconv", "--no-renames", before, after, "--"],
             &filter.iter().map(|p| p.as_os_str()).collect::<Vec<_>>(), None)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if let Some(paths) = self.untracked_edits.get(&task) {
+            for file in paths.iter().filter(|file| absolute.as_ref().is_none_or(|wanted| wanted == *file)) {
+                use std::fmt::Write as _;
+                let _ = writeln!(text, "untracked edit (no undo) {}", file.display());
+            }
+        }
+        Ok(text)
     }
 
     fn stat(&self, task: TaskId) -> Result<DiffStat> {
@@ -209,6 +336,9 @@ impl Tracker {
         let mut files: BTreeSet<_> = nul_paths(&names).map(|p| root.join(p)).collect();
         if self.mode == Changes::Git {
             files.extend(outside);
+        }
+        if let Some(untracked) = self.untracked_edits.get(&task) {
+            files.extend(untracked.iter().cloned());
         }
         let stat = self.git(&["diff", "--stat", "--no-ext-diff", "--no-textconv", before, after, "--"], &[], None)?;
         Ok(DiffStat { files: files.into_iter().collect(), stat: String::from_utf8_lossy(&stat).into_owned() })
@@ -232,6 +362,8 @@ impl Tracker {
                 let mut restore = Vec::new();
                 for file in &files {
                     safe_path(file)?;
+                    ensure!(!self.untracked_edits.get(&task).is_some_and(|paths| paths.contains(file)),
+                        "no preimage for untracked edit: {}", file.display());
                     ensure!(!task_omitted.contains(file) && !current_omitted.contains(file),
                         "file is not covered by the task snapshot (size limit or not a regular file): {}", file.display());
                     let spec = file.strip_prefix("/")?;

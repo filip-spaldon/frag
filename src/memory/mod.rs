@@ -233,7 +233,10 @@ fn find_git_root(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
             continue;
         };
         if md.is_dir() {
-            return Some((dir.to_path_buf(), dot_git.join("config")));
+            let config = dot_git.join("config");
+            if config.is_file() || dot_git.join("HEAD").is_file() {
+                return Some((dir.to_path_buf(), config));
+            }
         }
         if md.is_file() {
             let config = resolve_gitfile_config(dir, &dot_git).unwrap_or_else(|| dot_git.join("config"));
@@ -449,6 +452,7 @@ mod tests {
         let work = home.join("Work");
         let work_sub = work.join("flea-task");
         fs::create_dir_all(&work_sub).unwrap();
+        fs::create_dir(home.join(".git")).unwrap();
 
         let w1 = resolve_project(&work, home);
         assert_eq!(w1.slug, "work");

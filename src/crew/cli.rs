@@ -39,6 +39,8 @@ pub enum CrewCmd {
     /// Close the crew branch: merge, keep or discard (discard needs `--confirm discard`)
     Finish { id: String, action: BranchAction, #[arg(long)] confirm: Option<String> },
     #[command(hide = true)]
+    Hook { #[command(subcommand)] action: HookAction },
+    #[command(hide = true)]
     Mock { id: String, #[arg(long)] script: PathBuf, #[command(subcommand)] action: MockAction },
 }
 
@@ -65,6 +67,9 @@ pub struct NewArgs {
     #[arg(long)]
     prompt: Option<String>,
 }
+
+#[derive(Subcommand)]
+pub enum HookAction { PreTool }
 
 #[derive(Subcommand)]
 pub enum MockAction {
@@ -183,6 +188,12 @@ pub(super) fn await_item(store: &Store, id: &str, item: i64, polls: u32, pause: 
 
 pub fn run(command: CrewCmd) -> Result<()> {
     match command {
+        CrewCmd::Hook { action: HookAction::PreTool } => {
+            if let Err(error) = super::hook::run() {
+                eprintln!("{error:#}");
+                std::process::exit(2);
+            }
+        }
         CrewCmd::New(args) => {
             let mock = match args.driver.as_deref() {
                 Some("mock") => Some(script(args.script.as_deref().context("--script is required for MockDriver")?)?),

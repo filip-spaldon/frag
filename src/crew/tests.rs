@@ -354,7 +354,7 @@ fn mcp_lists_scoped_tools_and_rejects_stale_connections() -> Result<()> {
 }
 
 fn scoped(fixture: &Fixture, sid: &str, role: Role) -> Result<Server> {
-    let scope = tools::Scope { sid: sid.into(), role, role_session: format!("{sid}-{role}"), turn: "t".into() };
+    let scope = tools::Scope { sid: sid.into(), role, role_session: format!("{sid}-{role}"), turn: "t".into(), driver_id: None };
     Ok(Server { store: fixture.store()?, paths: fixture.paths.clone(), cfg: Config::default(),
         session: Some(scope.role_session.clone()), agent: None, cwd: Some(fixture.folder.clone()),
         workspace: Some("personal".into()), crew: Some(scope) })
@@ -515,7 +515,7 @@ impl Driver for Spy {
 }
 
 impl DriverFactory for SpyFactory {
-    fn build(&self, role: Role, _: &RoleConfig, _: Approvals) -> Result<Box<dyn Driver>> {
+    fn build(&self, role: Role, _: &RoleConfig, _: Approvals, _: &super::driver::BuildContext<'_>) -> Result<Box<dyn Driver>> {
         let mut skip = self.skip.lock().unwrap();
         let cursor = skip.entry(role).or_default();
         let driver = MockDriver::from_script(&self.script, role, *cursor);
@@ -553,7 +553,7 @@ fn role_events_become_searchable_items_and_deltas_fold() -> Result<()> {
             DriverEvent::ToolStart { id: "b1".into(), parent: None, name: "Bash".into(), summary: "ls walrus".into() },
             DriverEvent::ToolEnd { id: "b1".into(), ok: true, summary: "x".repeat(20_000) },
             write("sample", "first"),
-            DriverEvent::FileChange { path: "sample".into(), added: 1, removed: 0, patch: None },
+            DriverEvent::FileChange { path: "sample".into(), added: 1, removed: 0, patch: None, kind: None },
             delta("All "), delta("done"), done(),
         ]]),
     ].into()))?;
@@ -702,7 +702,7 @@ impl Driver for Counting {
 }
 
 impl DriverFactory for CountingFactory {
-    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals) -> Result<Box<dyn Driver>> {
+    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, _context: &super::driver::BuildContext<'_>) -> Result<Box<dyn Driver>> {
         let mut stats = self.stats.lock().unwrap();
         stats.approvals.push(approvals);
         // A new process continues the script where the earlier ones stopped.
@@ -873,18 +873,9 @@ fn inbox_status(fixture: &Fixture, id: &str, item: i64) -> Result<(String, Optio
 }
 
 #[test]
-fn real_factory_dispatches_every_agent_to_the_stub_error() {
-    let spec = |agent| RoleConfig { agent, model: "m".into(), effort: "e".into(), subagents: Vec::new() };
-    for agent in crate::model::AgentKind::ALL {
-        let error = super::driver::RealFactory.build(Role::Coordinator, &spec(agent), Approvals::Auto).err().expect("stub error");
-        assert!(error.to_string().contains(&format!("real {agent} driver not built yet")), "{error}");
-    }
-}
-
-#[test]
 fn crew_run_reports_the_stub_error_of_a_real_crew() -> Result<()> {
     let fixture = Fixture::new(Script::default())?;
-    let engine = Engine::create(fixture.store()?, fixture.paths.clone(), off(), DriverSource::Real(Box::new(super::driver::RealFactory)), NewCrew {
+    let engine = Engine::create(fixture.store()?, fixture.paths.clone(), off(), DriverSource::Real(Box::new(StubFactory)), NewCrew {
         title: "Real", goal: "Update the sample", folder: &fixture.folder, preset: "default", extra: &[], bypass_confirmation: None,
     })?;
     let id = engine.id().to_owned();
@@ -894,14 +885,14 @@ fn crew_run_reports_the_stub_error_of_a_real_crew() -> Result<()> {
     };
     assert_eq!(paused(&fixture)?, 1);
     // `crew run` on the paused crew resumes it, hits the same error and pauses again.
-    let engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &id, DriverSource::Real(Box::new(super::driver::RealFactory)))?;
+    let engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &id, DriverSource::Real(Box::new(StubFactory)))?;
     assert_eq!(super::engine::foreground(engine, Command::Resume)?, "paused");
     assert_eq!(paused(&fixture)?, 2);
     // Stop, then restart: the coordinator is queued again and the crew runs to the same pause.
-    let engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &id, DriverSource::Real(Box::new(super::driver::RealFactory)))?;
+    let engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &id, DriverSource::Real(Box::new(StubFactory)))?;
     super::engine::apply_direct(engine, Command::Stop, None)?;
     assert_eq!(db::crew(&fixture.store()?.conn, &id)?.status, "stopped");
-    let engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &id, DriverSource::Real(Box::new(super::driver::RealFactory)))?;
+    let engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &id, DriverSource::Real(Box::new(StubFactory)))?;
     assert_eq!(super::engine::foreground(engine, Command::Restart)?, "paused");
     assert_eq!(paused(&fixture)?, 3);
     Ok(())
@@ -1003,28 +994,37 @@ fn answer_checks_the_request_it_is_meant_for() -> Result<()> {
 struct BuildCount(SpyFactory, Arc<Mutex<usize>>);
 
 impl DriverFactory for BuildCount {
-    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals) -> Result<Box<dyn Driver>> {
+    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, context: &super::driver::BuildContext<'_>) -> Result<Box<dyn Driver>> {
         *self.1.lock().unwrap() += 1;
-        self.0.build(role, spec, approvals)
+        self.0.build(role, spec, approvals, context)
     }
 }
 
 #[test]
 fn waiting_crew_keeps_its_drivers_and_takes_the_answer_from_the_inbox() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let outside = fixture.folder.parent().unwrap().join("late-edit");
+    fs::write(&outside, "new\n")?;
     let script = Script([
         (Role::Coordinator, vec![direct(),
             vec![call("crew_ask_user", json!({"for":3,"question":"Confirm scope?"}))],
             vec![message("Accepted.")],
         ]),
         (Role::Executor, vec![
-            vec![call("crew_ask", json!({"question":"Confirm scope?","scope":"sensitive"})), DriverEvent::Message("trailing words".into())],
+            vec![call("crew_ask", json!({"question":"Confirm scope?","scope":"sensitive"})),
+                DriverEvent::ToolStart { id: "edit".into(), parent: None, name: "fileChange".into(), summary: "edit".into() },
+                DriverEvent::ToolOutputDelta { id: "edit".into(), text: "streamed edit output".into() },
+                DriverEvent::ToolEnd { id: "edit".into(), ok: true, summary: "completed edit".into() },
+                DriverEvent::FileChange { path: outside.to_string_lossy().into_owned(), added: 1, removed: 1,
+                    patch: Some("@@ -1 +1 @@\n-old\n+new\n".into()), kind: Some(super::driver::PatchKind::Update) },
+                DriverEvent::Message("trailing words".into())],
             vec![done()],
         ]),
     ].into());
-    let fixture = Fixture::new(script.clone())?;
     let builds = Arc::new(Mutex::new(0));
     let factory = BuildCount(SpyFactory { script, skip: Mutex::new(BTreeMap::new()), seen: Seen::default() }, builds.clone());
-    let engine = Engine::create(fixture.store()?, fixture.paths.clone(), off(), DriverSource::Real(Box::new(factory)), NewCrew {
+    let cfg = CrewConfig { test: super::model::Check::Off, review: super::model::Check::Off, ..CrewConfig::default() };
+    let engine = Engine::create(fixture.store()?, fixture.paths.clone(), cfg, DriverSource::Real(Box::new(factory)), NewCrew {
         title: "Wait", goal: "Update the sample", folder: &fixture.folder, preset: "default", extra: &[], bypass_confirmation: None,
     })?;
     let id = engine.id().to_owned();
@@ -1061,6 +1061,12 @@ fn waiting_crew_keeps_its_drivers_and_takes_the_answer_from_the_inbox() -> Resul
     assert!(order[..at].iter().filter(|r| r.0.starts_with("user:")).count() == 1, "{order:?}");
     let later: Vec<_> = rows.iter().filter(|r| r.1.split(':').next() != trailing.1.split(':').next()).collect();
     assert!(later.iter().all(|r| r.0 != "trailing words"), "{rows:?}");
+    let tool_output: String = store.conn.query_row("SELECT tool_output FROM items WHERE tool_call_id='edit'", [], |row| row.get(0))?;
+    assert_eq!(tool_output, "streamed edit output\ncompleted edit");
+    let row = db::crew(&store.conn, &id)?;
+    let mut tracker: super::changes::Tracker = serde_json::from_str(&row.tracker)?;
+    tracker.undo(1, Some(&outside), "undo")?;
+    assert_eq!(fs::read_to_string(outside)?, "old\n");
     Ok(())
 }
 
@@ -1127,12 +1133,12 @@ fn drain_denies_permissions_interrupts_questions_and_honors_ctrl_c() -> Result<(
         DriverEvent::Permission { id: "p1".into(), description: "write x".into(), path: Some("x".into()) },
         DriverEvent::Question { id: "q1".into(), text: "which?".into(), options: vec![] },
     ].into() };
-    let clean = super::engine::drain_driver(&store.conn, &sid, Role::Executor, &mut driver, "k1", &|| false)?;
+    let clean = super::engine::drain_driver(&store.conn, &sid, Role::Executor, &mut driver, "k1", &|| false, &mut |_| Ok(()))?;
     assert!(clean);
     assert_eq!(*log.lock().unwrap(), ["answer p1 Permission(false)", "interrupt"]);
     // Ctrl-C ends the drain at once and the driver does not count as finished.
     let mut driver = Idle { log: log.clone(), events: [delta("never read")].into() };
-    assert!(!super::engine::drain_driver(&store.conn, &sid, Role::Executor, &mut driver, "k1", &|| true)?);
+    assert!(!super::engine::drain_driver(&store.conn, &sid, Role::Executor, &mut driver, "k1", &|| true, &mut |_| Ok(()))?);
     assert_eq!(driver.events.len(), 1);
     Ok(())
 }
@@ -1240,5 +1246,55 @@ fn run_on_a_waiting_crew_takes_the_answer_after_a_restart() -> Result<()> {
         &Command::Answer("Left".into()).to_wire(Some(request)))?;
     assert_eq!(runner.join().unwrap()?, "done");
     assert_eq!(inbox_status(&fixture, &id, answer)?.0, "applied");
+    Ok(())
+}
+
+#[test]
+fn claude_hook_waits_for_durable_preimage_and_denies_protected_paths() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![message("Finished.")]]),
+        (Role::Executor, vec![vec![done()]]),
+    ].into()))?;
+    let outside = fixture.folder.parent().unwrap().join("outside");
+    fs::write(&outside, b"before")?;
+    let mut engine = fixture.create(CrewConfig { test: super::model::Check::Off, review: super::model::Check::Off, ..CrewConfig::default() })?;
+    let store = fixture.store()?;
+    let scope = loop {
+        assert!(engine.step()?);
+        if let Ok(scope) = tools::Scope::bind(&store.conn, engine.id(), Role::Executor, None) { break scope; }
+    };
+    let id = super::hook::enqueue(&store.conn, &scope, outside.to_str().unwrap())?;
+    let protected = super::hook::enqueue(&store.conn, &scope, fixture.paths.config_dir.join("config.toml").to_str().unwrap())?;
+    assert_eq!(db::inbox_result(&store.conn, engine.id(), id)?.0, "pending");
+    engine.before_edits()?;
+    super::hook::wait(&store.conn, &scope, id, std::time::Instant::now() + std::time::Duration::from_secs(1))?;
+    assert_eq!(db::inbox_result(&store.conn, engine.id(), protected)?.0, "rejected");
+    fs::write(&outside, b"after")?;
+    drive(&mut engine)?;
+    engine.apply(Command::Undo(1, Some(outside.clone()), "undo".into()), None)?;
+    assert_eq!(fs::read(outside)?, b"before");
+    Ok(())
+}
+
+#[test]
+fn mcp_driver_binding_follows_live_turns_and_rejects_replaced_process() -> Result<()> {
+    let fixture = Fixture::new(Script([(Role::Coordinator, vec![vec![message("Reply")]])].into()))?;
+    let mut engine = fixture.create(off())?;
+    assert!(engine.step()?);
+    let store = fixture.store()?;
+    let sid = engine.id();
+    let role = Role::Coordinator;
+    let legacy = tools::Scope::bind(&store.conn, sid, role, None)?;
+    let set = |key: &str, driver: &str| store.conn.execute(
+        "UPDATE crews SET runtime_json=json_set(runtime_json,'$.active.key',?2,'$.active.driver_id',?3) WHERE session_id=?1",
+        rusqlite::params![sid, key, driver]);
+    set(&legacy.turn, "live-one")?;
+    let live = tools::Scope::bind_driver(&store.conn, sid, role, &legacy.role_session, "live-one")?;
+    set("next-turn", "live-one")?;
+    assert!(legacy.check(&store.conn).is_err());
+    live.call(&store.conn, "crew_status", &json!({}))?;
+    assert_eq!(live.current_turn(&store.conn)?, "next-turn");
+    set("replacement-turn", "live-two")?;
+    assert!(live.check(&store.conn).is_err());
     Ok(())
 }

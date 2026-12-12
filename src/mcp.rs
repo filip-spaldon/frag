@@ -47,7 +47,13 @@ pub fn serve(session: Option<String>, workspace: Option<String>) -> Result<()> {
     let cwd = std::env::var_os("FRAG_CWD")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let crew = bind_crew(&store.conn, std::env::var_os("FRAG_CREW"), std::env::var_os("FRAG_ROLE"), session.as_deref())?;
+    let crew = match std::env::var("FRAG_CREW_DRIVER") {
+        Ok(driver) => Some(crew_tools::Scope::bind_driver(&store.conn,
+            &std::env::var("FRAG_CREW")?, std::env::var("FRAG_ROLE")?.parse()?,
+            session.as_deref().context("missing frag role session")?, &driver)?),
+        Err(std::env::VarError::NotPresent) => bind_crew(&store.conn, std::env::var_os("FRAG_CREW"), std::env::var_os("FRAG_ROLE"), session.as_deref())?,
+        Err(error) => return Err(error.into()),
+    };
     let workspace = if crew.is_some() { Some("personal".into()) } else { workspace };
     let session = crew.as_ref().map(|scope| scope.role_session.clone()).or(session);
     let server = Server { store, paths, cfg, session, agent, cwd, workspace, crew };

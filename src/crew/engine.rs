@@ -2,7 +2,7 @@ use super::changes::{self, DiffStat, EndAction, Tracker};
 use super::config::{CrewConfig, Roles};
 use crate::model::AgentKind;
 use super::db::{self, EventInput};
-use super::driver::{Answer, Driver, DriverEvent, DriverSource, TurnInput, mock::MockDriver};
+use super::driver::{BuildContext, Answer, Driver, DriverEvent, DriverSource, TurnInput, mock::MockDriver};
 use super::model::{Access, Approvals, Check, InboxItem, Questions, Role, Status, Task, TaskId, TaskInput, TaskStatus};
 use super::{prompts, tools, transcript};
 use crate::config::Paths;
@@ -42,6 +42,8 @@ struct Turn {
     approvals: Option<Approvals>,
     tools: BTreeMap<String, i64>,
     granted_path: Option<PathBuf>,
+    #[serde(default)]
+    driver_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -58,7 +60,7 @@ struct Question {
 enum Waiting {
     Question(Question),
     User { id: i64, continuation: Assignment },
-    Permission { id: i64, request: String, path: PathBuf },
+    Permission { id: i64, request: String, path: Option<PathBuf> },
     Retry { id: i64, task: TaskId },
 }
 
@@ -109,6 +111,7 @@ pub struct Engine {
 
 /// A role's live agent process and the spec it was built from.
 struct Live {
+    id: Option<String>,
     driver: Box<dyn Driver>,
     agent: AgentKind,
     model: String,
@@ -117,7 +120,13 @@ struct Live {
     approvals: Approvals,
     access: Access,
     // Key of a turn closed before the driver's TurnDone: its trailing events are still coming.
-    draining: Option<String>,
+    draining: Option<Draining>,
+}
+
+struct Draining {
+    key: String,
+    task: Option<TaskId>,
+    event_id: i64,
 }
 
 pub enum Command {
@@ -230,7 +239,8 @@ impl Engine {
     pub fn restore(store: Store, paths: Paths, sid: &str, source: impl Into<DriverSource>) -> Result<Self> {
         let source = source.into();
         let row = db::crew(&store.conn, sid)?;
-        let runtime: Runtime = serde_json::from_str(&row.runtime)?;
+        let mut runtime: Runtime = serde_json::from_str(&row.runtime)?;
+        if let Some(turn) = runtime.active.as_mut() { turn.driver_id = None; }
         ensure!(runtime.fixture == source.fixture_id()?, "driver source does not match the saved crew");
         let engine = Self {
             store, paths, sid: sid.into(), roles: row.roles, runtime, source,
@@ -383,19 +393,19 @@ impl Engine {
                 let Some(Waiting::Permission { id, request, path }) = self.runtime.waiting.clone() else {
                     bail!("crew is not waiting for a permission decision");
                 };
-                self.runtime.waiting = None;
                 let active = self.runtime.active.as_mut().context("permission has no active turn")?;
-                if allowed {
-                    active.granted_path = Some(path);
-                }
                 if let Some(live) = self.drivers.get_mut(&active.assignment.role) {
                     live.driver.answer(request, Answer::Permission(allowed))?;
                 }
+                if allowed {
+                    active.granted_path = path;
+                }
+                self.runtime.waiting = None;
                 db::resolve(&tx, &self.sid, id, "answered", &json!(allowed), "you")?;
                 tx.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2",
                     params![self.sid, active.assignment.role.to_string()])?;
                 self.runtime.status = Status::Running;
-                self.log(&tx, "permission_answer", None, if allowed { "Allowed one fixture write" } else { "Denied" }, json!(id))?;
+                self.log(&tx, "permission_answer", None, if allowed { "Allowed" } else { "Denied" }, json!(id))?;
             }
             Command::Undo(task, path, confirmation) => {
                 ensure!(matches!(self.runtime.status, Status::Done | Status::Stopped | Status::Idle), "crew is still working");
@@ -447,6 +457,7 @@ impl Engine {
         if self.runtime.active.is_none() {
             self.start_turn()?;
         }
+        self.before_edits()?;
         let event = match self.poll() {
             Ok(event) => event,
             Err(error) => {
@@ -467,16 +478,44 @@ impl Engine {
         Ok(true)
     }
 
+    pub(super) fn before_edits(&mut self) -> Result<()> {
+        let turn = self.runtime.active.as_ref().context("missing active turn")?;
+        if !db::has_pending_edit(&self.store.conn, &self.sid, &turn.key)? { return Ok(()); }
+        let tx = self.store.immediate_tx()?;
+        for item in db::inbox(&tx, &self.sid, &turn.key)?.into_iter().filter(|item| item.kind == super::hook::BEFORE_EDIT) {
+            let result = (|| {
+                let task = turn.assignment.task.context("edit has no task")?;
+                let path = item.payload["path"].as_str().context("missing hook path")?;
+                let absolute = edit_path(&self.tracker, &self.paths, turn.assignment.role, Path::new(path))?;
+                self.tracker.before_edit(task, &absolute)?;
+                Ok::<_, anyhow::Error>(absolute)
+            })();
+            match result {
+                Ok(path) => {
+                    db::resolve(&tx, &self.sid, item.id, "handled", &Value::Null, "engine")?;
+                    db::event(&tx, &self.sid, EventInput { kind: "before_edit", role: Some(turn.assignment.role),
+                        task: turn.assignment.task, parent: Some(turn.event_id), text: &path.to_string_lossy(), payload: Value::Null })?;
+                }
+                Err(error) => db::resolve(&tx, &self.sid, item.id, "rejected", &json!(error.to_string()), "engine")?,
+            }
+        }
+        self.checkpoint(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn start_turn(&mut self) -> Result<()> {
-        // The role's previous turn still has trailing events: they belong before the new prompt.
-        let role = self.runtime.queue.front().context("no turn queued")?.role;
-        if let Some(old) = self.drivers.remove(&role) {
-            let old = if old.draining.is_some() { Self::drain(&self.store.conn, &self.sid, role, old, &|| INTERRUPT.load(Ordering::Relaxed))? } else { Some(old) };
-            if let Some(old) = old {
+        // Trailing edits and messages belong to the closed turn. Process them before
+        // another role can accept the task or a new turn starts on the same driver.
+        let draining: Vec<_> = self.drivers.iter().filter_map(|(&role, live)| live.draining.is_some().then_some(role)).collect();
+        for role in draining {
+            let old = self.drivers.remove(&role).context("missing draining driver")?;
+            if let Some(old) = self.drain(role, old)? {
                 self.drivers.insert(role, old);
             }
         }
         let assignment = self.runtime.queue.pop_front().context("no turn queued")?;
+        let role = assignment.role;
         let tx = self.store.immediate_tx()?;
         let approvals = matches!(role.access(), Access::Tests | Access::Write).then_some(self.runtime.approvals);
         let event_id = db::event(&tx, &self.sid, EventInput {
@@ -487,7 +526,8 @@ impl Engine {
         let key = uuid::Uuid::new_v4().to_string();
         transcript::user(&tx, &self.sid, role, &key, &assignment.text)?;
         self.runtime.active = Some(Turn { key, assignment, event_id,
-            consumed: 0, approvals, tools: BTreeMap::new(), granted_path: None });
+            consumed: 0, approvals, tools: BTreeMap::new(), granted_path: None,
+            driver_id: None });
         self.checkpoint(&tx)?;
         tx.commit()?;
         Ok(())
@@ -507,11 +547,18 @@ impl Engine {
         if let Some(old) = live.take_if(|l| l.agent != spec.agent) {
             let _ = old.driver.shutdown();
         }
-        // Approvals and access are fixed when the process starts: a different mode needs a new one.
+        // Some live processes can apply a permission mode at a turn boundary.
         let writes = matches!(role.access(), Access::Tests | Access::Write);
-        if let Some(mut old) = live.take_if(|l| l.access != role.access() || writes && l.approvals != self.runtime.approvals) {
+        if let Some(mut old) = live.take_if(|l| l.access != role.access()) {
             let _ = old.driver.interrupt();
             let _ = old.driver.shutdown();
+        }
+        if let Some(old) = live.as_mut() && writes && old.approvals != self.runtime.approvals {
+            if old.driver.set_approvals(self.runtime.approvals).is_ok() {
+                old.approvals = self.runtime.approvals;
+            } else if let Some(old) = live.take() {
+                let _ = old.driver.shutdown();
+            }
         }
         if let Some(old) = live.as_mut() && (old.model != spec.model || old.effort != spec.effort) {
             match old.driver.set_model(&spec.model, Some(&spec.effort)) {
@@ -520,23 +567,40 @@ impl Engine {
                 Err(_) => if let Some(old) = live.take() { let _ = old.driver.shutdown(); },
             }
         }
-        let fresh = live.is_none();
-        let mut live = match live {
-            Some(live) => live,
-            None => Live {
-                driver: match &self.source {
-                    DriverSource::Mock(script) => Box::new(MockDriver::from_script(script, role, cursor)),
-                    DriverSource::Real(factory) => factory.build(role, &spec, self.runtime.approvals)?,
-                },
-                agent: spec.agent, model: spec.model.clone(), effort: spec.effort.clone(),
-                approvals: self.runtime.approvals, access: role.access(), draining: None,
-            },
-        };
         let native_id = self.store.conn.query_row("SELECT native_id FROM crew_roles WHERE session_id=?1 AND role=?2",
             params![self.sid, role.to_string()], |r| r.get(0))?;
         let tasks = db::tasks(&self.store.conn, &self.sid)?;
         let card = prompts::card(&self.sid, &self.runtime.goal, &tasks, active.assignment.task, &self.tracker, &self.runtime.decisions);
         let instructions = format!("{}\n\n{card}", prompts::load(&self.paths.config_dir, role)?);
+        let fresh = live.is_none();
+        let driver_id = live.as_ref().and_then(|live| live.id.clone())
+            .or_else(|| (!mock).then(|| uuid::Uuid::new_v4().to_string()));
+        if !mock {
+            // Publish the launch binding before an agent can start or reuse its MCP connection.
+            self.runtime.active.as_mut().unwrap().driver_id.clone_from(&driver_id);
+            self.checkpoint(&self.store.conn)?;
+        }
+        let active = self.runtime.active.as_ref().context("no active turn")?;
+        let mut live = match live {
+            Some(live) => live,
+            None => Live {
+                driver: match &self.source {
+                    DriverSource::Mock(script) => Box::new(MockDriver::from_script(script, role, cursor)),
+                    DriverSource::Real(factory) => {
+                        let frag_session: String = self.store.conn.query_row(
+                            "SELECT role_session_id FROM crew_roles WHERE session_id=?1 AND role=?2",
+                            params![self.sid, role.to_string()], |r| r.get(0))?;
+                        factory.build(role, &spec, self.runtime.approvals, &BuildContext {
+                            paths: &self.paths, cwd: &self.tracker.cwd, crew: &self.sid,
+                            frag_session: &frag_session, instructions: &instructions,
+                            driver_id: driver_id.as_deref().context("missing live driver ID")?,
+                        })?
+                    }
+                },
+                id: driver_id, agent: spec.agent, model: spec.model.clone(), effort: spec.effort.clone(),
+                approvals: self.runtime.approvals, access: role.access(), draining: None,
+            },
+        };
         // A new process starts a fresh native session: it gets frag's transcript as a seed.
         let seed = if fresh {
             transcript::seed(&self.store.conn, &self.sid, role, &active.key, &card, &self.runtime.decisions, transcript::SEED_BUDGET)?
@@ -545,7 +609,7 @@ impl Engine {
         };
         live.driver.send(TurnInput {
             role, text: format!("{}{}", seed.unwrap_or_default(), active.assignment.text), output_schema: None,
-            instructions, native_id, access: role.access(), approvals: active.approvals,
+            native_id,
         })?;
         // Only a script replays: a real agent keeps its own turn state.
         if mock {
@@ -562,11 +626,27 @@ impl Engine {
     /// Reads a driver to the end of a turn the engine closed early, recording what it still says in
     /// that turn's transcript. A driver that does not finish in time, exits or is interrupted is
     /// shut down.
-    fn drain(db: &Connection, sid: &str, role: Role, mut old: Live, interrupted: &dyn Fn() -> bool) -> Result<Option<Live>> {
-        let key = old.draining.take().unwrap_or_default();
-        if drain_driver(db, sid, role, old.driver.as_mut(), &key, interrupted)? {
-            return Ok(Some(old));
-        }
+    fn drain(&mut self, role: Role, mut old: Live) -> Result<Option<Live>> {
+        let closed = old.draining.take().context("missing closed turn")?;
+        let db = &self.store.conn;
+        let sid = &self.sid;
+        let paths = &self.paths;
+        let tracker = &mut self.tracker;
+        let mut observe = |event: &DriverEvent| -> Result<()> {
+            if let (Some(task), DriverEvent::FileChange { path, kind, patch, .. }) = (closed.task, event) {
+                let result = track_edit(tracker, paths, role, task, path, kind.as_ref(), patch.as_deref());
+                db::event(db, sid, EventInput {
+                    kind: if result.is_ok() { "file_change" } else { "untracked_edit" },
+                    role: Some(role), task: Some(task), parent: Some(closed.event_id), text: path,
+                    payload: result.err().map_or(Value::Null, |error| json!(error.to_string())),
+                })?;
+            }
+            Ok(())
+        };
+        let clean = drain_driver(db, sid, role, old.driver.as_mut(), &closed.key,
+            &|| INTERRUPT.load(Ordering::Relaxed), &mut observe)?;
+        self.checkpoint(&self.store.conn)?;
+        if clean { return Ok(Some(old)); }
         let _ = old.driver.interrupt();
         let _ = old.driver.shutdown();
         Ok(None)
@@ -599,16 +679,18 @@ impl Engine {
         }
         let tx = self.store.immediate_tx()?;
         let role = turn.assignment.role;
-        let key = turn.key.clone();
+        let closed = Draining { key: turn.key.clone(), task: turn.assignment.task, event_id: turn.event_id };
         let mut terminal = false;
         let exited = matches!(event, DriverEvent::Exited { .. });
         transcript::buffered(&tx, &self.sid, role, &turn.key, &event, &mut self.deltas)?;
         match &event {
             DriverEvent::Ready { native_id, .. } => {
+                let native_id = self.drivers.get(&role).and_then(|live| live.driver.native_id()).unwrap_or(native_id);
                 tx.execute("UPDATE crew_roles SET native_id=?3 WHERE session_id=?1 AND role=?2",
                     params![self.sid, role.to_string(), native_id])?;
             }
             DriverEvent::Usage { input, output } => add_usage(&tx, &self.sid, &mut self.runtime, role, *input, *output)?,
+            DriverEvent::Cost { usd } => { self.log(&tx, "cost", Some(&turn), "", json!({"usd":usd}))?; }
             DriverEvent::ToolCall { name, arguments } => {
                 match tools::Scope::bind(&tx, &self.sid, role, None)?.call(&tx, name, arguments) {
                     Ok(_) => terminal = name == "crew_ask",
@@ -635,7 +717,11 @@ impl Engine {
             }
             DriverEvent::Permission { id, description, path } => {
                 if turn.approvals == Some(Approvals::Ask) {
-                    let path = write_path(&self.tracker, &self.paths, &turn, path.as_deref().context("permission needs a fixture path")?)?;
+                    let path = if matches!(self.source, DriverSource::Mock(_)) {
+                        Some(write_path(&self.tracker, &self.paths, &turn, path.as_deref().context("permission needs a fixture path")?)?)
+                    } else {
+                        path.as_ref().map(PathBuf::from)
+                    };
                     let key = db::enqueue(&tx, &self.sid, role, &turn.key, "permission", &json!({"description":description,"path":path}))?;
                     self.runtime.waiting = Some(Waiting::Permission { id: key, request: id.clone(), path });
                     self.runtime.status = Status::Waiting;
@@ -643,6 +729,9 @@ impl Engine {
                         params![self.sid, role.to_string()])?;
                     self.log(&tx, "permission", Some(&turn), description, json!(key))?;
                 } else {
+                    if let Some(live) = self.drivers.get_mut(&role) {
+                        live.driver.answer(id.clone(), Answer::Permission(false))?;
+                    }
                     self.log(&tx, "permission_denied", Some(&turn), description, Value::Null)?;
                 }
             }
@@ -652,12 +741,19 @@ impl Engine {
                     self.log(&tx, "message", Some(&turn), text, Value::Null)?;
                 }
             }
-            DriverEvent::FileChange { path, .. } => {
-                // A fixture cannot claim a write that was never authorized or seen.
-                let task = turn.assignment.task.context("edit has no task")?;
-                let path = write_path(&self.tracker, &self.paths, &turn, path)?;
-                ensure!(self.tracker.tasks.get(&task).is_some_and(|t| t.edited.contains(&path)), "untracked fixture edit");
-                self.log(&tx, "file_change", Some(&turn), &path.display().to_string(), Value::Null)?;
+            DriverEvent::FileChange { path, patch, kind, .. } => {
+                if matches!(self.source, DriverSource::Mock(_)) {
+                    // A fixture cannot claim a write that was never authorized or seen.
+                    let task = turn.assignment.task.context("edit has no task")?;
+                    let path = write_path(&self.tracker, &self.paths, &turn, path)?;
+                    ensure!(self.tracker.tasks.get(&task).is_some_and(|t| t.edited.contains(&path)), "untracked fixture edit");
+                } else if let Some(task) = turn.assignment.task {
+                    let result = track_edit(&mut self.tracker, &self.paths, role, task, path, kind.as_ref(), patch.as_deref());
+                    if let Err(error) = result {
+                        self.log(&tx, "untracked_edit", Some(&turn), &error.to_string(), json!(path))?;
+                    }
+                }
+                self.log(&tx, "file_change", Some(&turn), path, Value::Null)?;
             }
             DriverEvent::TextDelta(text) | DriverEvent::Message(text) => {
                 self.log(&tx, "message", Some(&turn), text, Value::Null)?;
@@ -668,14 +764,19 @@ impl Engine {
                     DriverEvent::SubagentStart { parent, .. } => (Some(parent.as_str()), "", "subagent_start"),
                     _ => unreachable!(),
                 };
-                ensure!(role != Role::Coordinator, "coordinator cannot run external tools or subagents");
+                ensure!(role != Role::Coordinator || !matches!(self.source, DriverSource::Mock(_)), "coordinator cannot run external tools or subagents");
                 let event_id = db::event(&tx, &self.sid, EventInput { kind, role: Some(role), task: turn.assignment.task,
                     parent: parent.and_then(|id| turn.tools.get(id).copied()).or(Some(turn.event_id)),
                     text: &prompts::short(summary, 4_000), payload: json!({"id":id,"name":name}) })?;
                 turn.tools.insert(id.clone(), event_id);
             }
+            DriverEvent::ToolOutputDelta { id, text } => {
+                db::event(&tx, &self.sid, EventInput { kind: "tool_output", role: Some(role), task: turn.assignment.task,
+                    parent: turn.tools.get(id).copied().or(Some(turn.event_id)),
+                    text: &prompts::short(text, 4_000), payload: json!({"id":id}) })?;
+            }
             DriverEvent::ToolEnd { id, summary, .. } | DriverEvent::SubagentEnd { id, summary, .. } => {
-                ensure!(role != Role::Coordinator, "coordinator cannot run external tools or subagents");
+                ensure!(role != Role::Coordinator || !matches!(self.source, DriverSource::Mock(_)), "coordinator cannot run external tools or subagents");
                 if let DriverEvent::SubagentEnd { tokens, .. } = &event {
                     add_usage(&tx, &self.sid, &mut self.runtime, role, 0, *tokens)?;
                 }
@@ -709,7 +810,12 @@ impl Engine {
         // A turn closed before the driver said TurnDone leaves that driver draining.
         if self.runtime.active.is_none() && !exited && !matches!(event, DriverEvent::TurnDone { .. } | DriverEvent::RateLimited { .. })
             && let Some(live) = self.drivers.get_mut(&role) {
-            live.draining = Some(key);
+            live.draining = Some(closed);
+            // A native question is blocking its own turn. The crew delivers the answer as
+            // the next assignment, so the current process must end this turn first.
+            if matches!(event, DriverEvent::Question { .. }) {
+                let _ = live.driver.interrupt();
+            }
         }
         // A real driver outlives a finished turn. A mock, an exited process or a turn cut short does not.
         if self.runtime.active.is_none() && (exited || !finished || matches!(self.source, DriverSource::Mock(_))) {
@@ -743,7 +849,7 @@ impl Engine {
 /// events. Nobody can answer now: a permission request is denied and a question interrupts the
 /// driver. True when the turn ended cleanly; false on exit, error, timeout or interrupt.
 pub(super) fn drain_driver(db: &Connection, sid: &str, role: Role, driver: &mut dyn Driver, key: &str,
-                           interrupted: &dyn Fn() -> bool) -> Result<bool> {
+                           interrupted: &dyn Fn() -> bool, observe: &mut dyn FnMut(&DriverEvent) -> Result<()>) -> Result<bool> {
     let deadline = std::time::Instant::now() + DRAIN_LIMIT;
     let mut buffer = transcript::Deltas::default();
     let mut clean = false;
@@ -752,14 +858,19 @@ pub(super) fn drain_driver(db: &Connection, sid: &str, role: Role, driver: &mut 
             break;
         }
         match driver.poll() {
-            Ok(Some(DriverEvent::TurnDone { .. })) => {
-                transcript::buffered(db, sid, role, key, &DriverEvent::TurnDone { text: String::new(), structured: None }, &mut buffer)?;
+            Ok(Some(event @ DriverEvent::TurnDone { .. })) => {
+                transcript::buffered(db, sid, role, key, &event, &mut buffer)?;
                 clean = true;
                 break;
             }
-            Ok(Some(DriverEvent::Exited { .. })) | Err(_) => break,
+            Ok(Some(event @ DriverEvent::Exited { .. })) => {
+                transcript::buffered(db, sid, role, key, &event, &mut buffer)?;
+                break;
+            }
+            Err(_) => break,
             Ok(Some(event)) => {
                 transcript::buffered(db, sid, role, key, &event, &mut buffer)?;
+                observe(&event)?;
                 match &event {
                     DriverEvent::Permission { id, .. } if driver.answer(id.clone(), Answer::Permission(false)).is_err() => break,
                     DriverEvent::Question { .. } if driver.interrupt().is_err() => break,
@@ -778,12 +889,40 @@ fn write_path(tracker: &Tracker, paths: &Paths, turn: &Turn, path: &str) -> Resu
     let path = Path::new(path);
     ensure!(path.is_relative() && path.components().all(|c| matches!(c, std::path::Component::Normal(_))),
         "fixture path must be relative to the crew folder");
-    match turn.assignment.role.access() {
+    edit_path(tracker, paths, turn.assignment.role, path)
+}
+
+fn track_edit(tracker: &mut Tracker, paths: &Paths, role: Role, task: TaskId,
+              path: &str, kind: Option<&super::driver::PatchKind>, patch: Option<&str>) -> Result<()> {
+    use super::driver::PatchKind;
+    let absolute = edit_path(tracker, paths, role, Path::new(path))?;
+    match (kind, patch) {
+        (Some(PatchKind::Move { destination }), _) => {
+            tracker.observe_edit(task, &absolute)?;
+            let destination = edit_path(tracker, paths, role, Path::new(destination))?;
+            tracker.observe_edit(task, &destination)
+        }
+        (Some(kind), Some(patch)) => match tracker.record_patch(task, &absolute, kind, patch) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                tracker.observe_edit(task, &absolute)?;
+                Err(error)
+            }
+        },
+        _ => tracker.observe_edit(task, &absolute),
+    }
+}
+
+fn edit_path(tracker: &Tracker, paths: &Paths, role: Role, path: &Path) -> Result<PathBuf> {
+    let path = tracker.cwd.join(path);
+    match role.access() {
         Access::Write => {}
-        Access::Tests => ensure!(path.starts_with("tests") || path.starts_with("test"), "tester may write only in test directories"),
+        Access::Tests => {
+            let relative = path.strip_prefix(&tracker.cwd).context("tester may write only in test directories")?;
+            ensure!(relative.starts_with("tests") || relative.starts_with("test"), "tester may write only in test directories");
+        }
         _ => bail!("this role has no write access"),
     }
-    let path = tracker.cwd.join(path);
     ensure!([&paths.config_dir, &paths.data_dir, &paths.state_dir].iter().all(|dir| !path.starts_with(dir)),
         "crew cannot edit Frag state");
     changes::safe_path(&path)?;
@@ -1182,6 +1321,12 @@ impl Engine {
         let row = db::crew(&self.store.conn, &self.sid)?;
         self.runtime = serde_json::from_str(&row.runtime)?;
         self.tracker = serde_json::from_str(&row.tracker)?;
+        if let Some(active) = self.runtime.active.as_mut()
+            && !self.drivers.contains_key(&active.assignment.role)
+            && active.driver_id.take().is_some()
+        {
+            self.checkpoint(&self.store.conn)?;
+        }
         Ok(())
     }
 

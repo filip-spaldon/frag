@@ -115,26 +115,40 @@ pub struct Scope {
     pub role: Role,
     pub role_session: String,
     pub turn: String,
+    pub(super) driver_id: Option<String>,
 }
 
 impl Scope {
     // Capture the active turn on initialization so an old connection cannot submit to a new one.
     pub fn bind(db: &Connection, sid: &str, role: Role, session: Option<&str>) -> Result<Self> {
-        let (role_session, turn) = active(db, sid, role)?;
+        let (role_session, turn, _) = active(db, sid, role)?;
         ensure!(session.is_none_or(|session| session == role_session), "crew role session mismatch");
-        Ok(Self { sid: sid.into(), role, role_session, turn })
+        Ok(Self { sid: sid.into(), role, role_session, turn, driver_id: None })
     }
 
-    pub fn check(&self, db: &Connection) -> Result<()> {
-        let (role_session, turn) = active(db, &self.sid, self.role)?;
-        ensure!(self.role_session == role_session && self.turn == turn, "crew turn has ended");
-        Ok(())
+    pub fn bind_driver(db: &Connection, sid: &str, role: Role, session: &str, driver_id: &str) -> Result<Self> {
+        let mut scope = Self::bind(db, sid, role, Some(session))?;
+        scope.driver_id = Some(driver_id.into());
+        scope.check(db)?;
+        Ok(scope)
+    }
+
+    pub fn check(&self, db: &Connection) -> Result<()> { self.current_turn(db).map(|_| ()) }
+
+    pub(super) fn current_turn(&self, db: &Connection) -> Result<String> {
+        let (role_session, turn, active_driver) = active(db, &self.sid, self.role)?;
+        let same_binding = match self.driver_id.as_deref() {
+            Some(id) => active_driver.as_deref() == Some(id),
+            None => self.turn == turn,
+        };
+        ensure!(self.role_session == role_session && same_binding, "crew turn or driver has ended");
+        Ok(turn)
     }
 
     pub fn call(&self, db: &Connection, name: &str, args: &Value) -> Result<String> {
         validate(self.role, name, args)?;
-        self.check(db)?;
-        let id = db::enqueue(db, &self.sid, self.role, &self.turn, name, args)?;
+        let turn = self.current_turn(db)?;
+        let id = db::enqueue(db, &self.sid, self.role, &turn, name, args)?;
         match name {
             "crew_status" => {
                 let crew = db::crew(db, &self.sid)?;
@@ -171,12 +185,12 @@ impl Scope {
     }
 }
 
-fn active(db: &Connection, sid: &str, role: Role) -> Result<(String, String)> {
-    let active = db.query_row("SELECT r.role_session_id,json_extract(c.runtime_json,'$.active.key')
+fn active(db: &Connection, sid: &str, role: Role) -> Result<(String, String, Option<String>)> {
+    let active = db.query_row("SELECT r.role_session_id,json_extract(c.runtime_json,'$.active.key'),json_extract(c.runtime_json,'$.active.driver_id')
         FROM crew_roles r JOIN crews c USING(session_id) JOIN sessions s ON s.id=c.session_id
         WHERE r.session_id=?1 AND r.role=?2 AND r.enabled=1 AND c.status='running' AND s.status='active'
           AND json_extract(c.runtime_json,'$.active.role')=?2",
-        params![sid, role.to_string()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        params![sid, role.to_string()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     match active {
         Some(scope) => Ok(scope),
         None => bail!("no active crew turn for {role}"),

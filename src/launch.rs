@@ -56,17 +56,21 @@ pub struct LaunchOutcome {
 }
 
 pub fn build_injection(ctx: &Ctx, agent: AgentKind, cwd: &Path) -> Result<Injection> {
-    if !ctx.cfg.agent_enabled(agent) {
+    shared_injection(&ctx.paths, &ctx.cfg, agent, cwd)
+}
+
+pub(crate) fn shared_injection(paths: &Paths, cfg: &crate::config::Config, agent: AgentKind, cwd: &Path) -> Result<Injection> {
+    if !cfg.agent_enabled(agent) {
         bail!("{} is not set up in frag (frag setup)", agent.name());
     }
     // Every launch: settings, skills and subagents of frag's agent home follow the shared layer
     // (render_if_stale syncs the homes when it renders).
-    if !render::render_if_stale(&ctx.paths, &ctx.cfg)? {
-        crate::env::sync(&ctx.paths, &ctx.cfg)?;
+    if !render::render_if_stale(paths, cfg)? {
+        crate::env::sync(paths, cfg)?;
     }
-    let g = &ctx.paths.generated;
+    let g = &paths.generated;
     let mut inj = Injection {
-        mcp: crate::settings::launch_mcp(&ctx.paths, agent, cwd)?,
+        mcp: crate::settings::launch_mcp(paths, agent, cwd)?,
         memory_dir: None,
         frag_bin: Some(frag_exe()?),
         ..Default::default()
@@ -1241,7 +1245,6 @@ pub(crate) fn write_private_mcp(dir: &Path, json: &str) -> Result<PrivateMcp> {
 }
 
 /// Writes a crew role's system prompt (`prompt-<uuid>.md`, `0600`, same lifetime and sweeper as the MCP file).
-#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
 pub(crate) fn write_private_prompt(dir: &Path, text: &str) -> Result<PrivateMcp> {
     write_private_file(dir, &format!("prompt-{}.md", uuid::Uuid::new_v4()), text)
 }

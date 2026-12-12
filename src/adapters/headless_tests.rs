@@ -17,6 +17,8 @@ fn req(role: Role, approvals: Approvals) -> HeadlessRequest {
     std::fs::write(&instructions, "SHARED").unwrap();
     let shared = McpServer { command: Some("shared-mcp".into()), args: vec!["serve".into()], env: [("API_TOKEN".to_string(), TOKEN.to_string())].into(), ..Default::default() };
     HeadlessRequest {
+        driver_id: "driver1".into(),
+        frag_paths: crate::config::Paths::with_home(std::path::Path::new("/frag-home")),
         cwd: "/work/proj".into(), model: "m1".into(), effort: "low".into(), crew: "crew1".into(), role,
         frag_session: "role-sid".into(), role_prompt: "ROLE".into(), access: role.access(), approvals,
         injection: Injection {
@@ -233,7 +235,11 @@ fn agy_headless_command_and_acp_setup() {
     assert_eq!(servers[0]["name"], "shared");
     let frag = servers.last().unwrap();
     assert_eq!(frag["name"], "frag");
-    assert!(frag["env"].as_array().unwrap().iter().any(|e| e["name"] == "FRAG_CREW" && e["value"] == "crew1"));
+    let env = frag["env"].as_array().unwrap();
+    assert!(env.iter().any(|e| e["name"] == "FRAG_CREW" && e["value"] == "crew1"));
+    assert!(env.iter().any(|e| e["name"] == "FRAG_CREW_DRIVER" && e["value"] == "driver1"));
+    assert!(env.iter().any(|e| e["name"] == "HOME" && e["value"] == "/frag-home"));
+    assert!(env.iter().any(|e| e["name"] == "XDG_DATA_HOME" && e["value"] == "/frag-home/.local/share"));
 }
 
 #[test]
@@ -247,7 +253,7 @@ fn agy_modes_and_bypass_flag() {
     assert_eq!(mode(&setup), "auto");
     let (c, setup) = go(Role::Executor, Approvals::Auto);
     assert!(!args(&c).contains(&"--dangerously-skip-permissions".to_string()));
-    assert_eq!(mode(&setup), "auto");
+    assert_eq!(mode(&setup), "accept-edits");
     assert_eq!(mode(&go(Role::Tester, Approvals::Ask).1), "default");
     for approvals in [Approvals::Auto, Approvals::Ask, Approvals::Bypass] {
         for role in [Role::Planner, Role::Reviewer, Role::Coordinator] {

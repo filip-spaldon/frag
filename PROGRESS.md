@@ -510,3 +510,17 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   - Open: real drivers (Phase 2b), Coordinator routing score (S7), live edit capture for Claude
     hooks and Agy, console TUI (Phase 3). Git mode commits every untracked file the Executor
     creates (`add -A`), including a `.env` that `.gitignore` does not cover.
+- 2026-12-12 Crew Phase 2b task 4: Claude stream-json driver registered. Private launch
+  files, live controls, permission cards, and recorded protocol tests. Offline build,
+  404 tests and strict Clippy pass. Authenticated protocol checks remain for task 10.
+- 2026-12-12 Crew Phase 2b task 5: Codex app-server driver registered. Fresh threads,
+  turn controls, usage, tool and file events, and recorded protocol tests. Offline build,
+  406 tests and strict Clippy pass. Authenticated protocol checks remain for task 10.
+- 2026-12-12 Crew Phase 2b task 6: Antigravity ACP driver registered. Verified selectors,
+  streamed tool and text events, cancel and permissions, and recorded protocol tests. Offline
+  build, 408 tests and strict Clippy pass. Authenticated protocol checks remain for task 10.
+- 2026-12-12 Crew Phase 2b task 7: Claude pre-edit hook, Codex patch preimages and no-undo
+  reporting for uncovered edit events. MCP connections retain their active driver binding
+  across turns. Offline build, 414 tests and strict Clippy pass. Fake Claude CLI smoke
+  exercised MCP across turns, hook acknowledgement, snapshot undo and launch-file cleanup.
+  Authenticated edit and permission checks remain for task 10.

@@ -1,0 +1,79 @@
+use crate::crew::driver::test_support::{fixture, next, turn};
+
+#[test]
+fn parses_recorded_codex_text_and_file_patch() -> Result<()> {
+    let mut driver = CodexDriver::test_driver()?;
+    driver.active = true;
+    driver.structured = true;
+    for line in fixture("codex-live-turn.jsonl").lines() {
+        driver.frame(serde_json::from_str(line)?)?;
+    }
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Message(text)) if text.contains("READY")));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::TurnDone { structured: Some(value), .. }) if value["answer"] == "READY"));
+    let mut driver = CodexDriver::test_driver()?;
+    driver.active = true;
+    driver.frame(serde_json::from_str(&fixture("codex-filechange-synthetic.jsonl"))?)?;
+    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::FileChange { path, added: 1, removed: 1, .. } if path == "untracked/codex.txt")));
+    Ok(())
+}
+
+#[test]
+fn codex_child_checks_requests_and_replays_turn() -> Result<()> {
+    let script = r#"
+import json, sys
+def read(method):
+    msg = json.loads(input())
+    assert msg.get('method') == method, msg
+    return msg
+def send(msg): print(json.dumps(msg), flush=True)
+def reply(msg, result): send(dict(id=msg['id'], result=result))
+def turn_event(method, turn, status='inProgress'):
+    send(dict(method='turn/'+method, params=dict(threadId='<thread>', turn=dict(id=turn, status=status))))
+reply(read('initialize'), {})
+read('initialized')
+msg = read('thread/start')
+assert msg['params']['sandbox'] == 'workspace-write' and 'threadId' not in msg['params']
+reply(msg, {'thread': {'id': '<thread>'}})
+msg = read('turn/start')
+assert msg['params']['input'][0]['text'] == 'seed and prompt'
+assert msg['params']['model'] == 'updated' and msg['params']['effort'] == 'high'
+assert msg['params']['outputSchema']['type'] == 'object'
+reply(msg, {'turn': {'id': '<turn>'}})
+turn_event('started', '<turn>')
+with open(sys.argv[1]) as recorded:
+    question, answer = [json.loads(line) for line in recorded]
+send(question['receive'])
+assert read(None) == answer['send']
+send(dict(id='approval', method='item/commandExecution/requestApproval', params=dict(threadId='<thread>', reason='Run test')))
+assert read(None) == dict(id='approval', result=dict(decision='accept'))
+msg = read('turn/steer')
+assert msg['params']['expectedTurnId'] == '<turn>'
+assert msg['params']['input'][0]['text'] == 'steer'
+reply(msg, {'turnId': '<turn>'})
+msg = read('turn/interrupt')
+assert msg['params']['turnId'] == '<turn>'
+reply(msg, {})
+with open(sys.argv[2]) as recorded:
+    for line in recorded: send(json.loads(line))
+"#;
+    let mut cmd = Command::new("python3");
+    cmd.args(["-u", "-c", script]).args(["codex-question-synthetic.jsonl", "codex-live-turn.jsonl"]
+        .map(|name| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crew").join(name)));
+    let mut driver = CodexDriver::spawn(&mut cmd, test_start())?;
+    assert_eq!(driver.set_model("updated", Some("high"))?, Applied::NextTurn);
+    let mut input = turn("seed and prompt");
+    input.output_schema = Some(json!({"type":"object"}));
+    driver.send(input)?;
+    assert!(!driver.steer("too early")?);
+    assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::Question { id, .. } if id == "41"));
+    driver.answer("41".into(), Answer::Text("Spaces".into()))?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::Permission { path: None, .. }));
+    driver.answer("approval".into(), Answer::Permission(true))?;
+    assert!(driver.steer("steer")?);
+    driver.interrupt()?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::Message(_)));
+    assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { structured: Some(_), .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::Exited { code: Some(0), .. }));
+    Box::new(driver).shutdown()
+}

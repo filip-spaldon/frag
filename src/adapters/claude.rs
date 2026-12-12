@@ -57,7 +57,6 @@ impl ClaudeAdapter {
 }
 
 impl ClaudeAdapter {
-#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
     /// `claude -p` over stream-json for one crew role: frag's home, a fresh native session and no
     /// resume arguments. The read-only roles run in plan mode and never see a write grant.
     pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<Command> {
@@ -95,6 +94,7 @@ impl ClaudeAdapter {
         if req.access == Access::ToolsOnly {
             c.args(["--tools", ""]);
         }
+        // LIVE-CHECK: verify the server-wide allowlist with the external stdio MCP transport.
         c.args(["--allowedTools", "mcp__frag"]);
         req.apply_env(&mut c, AgentKind::Claude);
         c.env("CLAUDE_CONFIG_DIR", &self.root);
@@ -104,7 +104,6 @@ impl ClaudeAdapter {
 
 /// The system prompt of a crew role: shared instructions, then the role prompt. The caller
 /// writes it to a private file and passes the path in `Injection::system_prompt_file`.
-#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
 pub fn headless_system_prompt(req: &super::HeadlessRequest) -> Result<String> {
     let mut text = match &req.injection.instructions_file {
         Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
@@ -120,13 +119,12 @@ pub fn headless_system_prompt(req: &super::HeadlessRequest) -> Result<String> {
 /// The `--mcp-config` JSON of a crew role: shared servers plus `frag mcp` with the crew
 /// environment. The caller writes it to a private file (`launch::write_private_mcp`) and passes
 /// the path in `Injection::mcp_config_file` (secrets stay out of argv).
-#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
 pub fn headless_mcp_json(req: &super::HeadlessRequest) -> Result<String> {
     req.frag_mcp()?;
     let json = mcp_config_json(&req.injection, &req.frag_session, None).context("no MCP servers")?;
     let mut v: serde_json::Value = serde_json::from_str(&json)?;
     let env: serde_json::Map<String, serde_json::Value> =
-        req.crew_env(AgentKind::Claude).into_iter().map(|(k, val)| (k.to_string(), val.into())).collect();
+        req.mcp_env(AgentKind::Claude).into_iter().map(|(k, val)| (k.to_string(), val.into())).collect();
     v["mcpServers"]["frag"]["env"] = env.into();
     Ok(v.to_string())
 }

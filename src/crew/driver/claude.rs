@@ -1,0 +1,263 @@
+use super::{Answer, Applied, Driver, DriverEvent, RequestId, TurnInput, SHUTDOWN_GRACE, START_TIMEOUT, child_event};
+use super::process::{Item, JsonChild};
+use crate::adapters::{HeadlessRequest, claude::{ClaudeAdapter, headless_mcp_json, headless_system_prompt}};
+use crate::config::{AgentCfg, Paths};
+use super::super::model::Approvals;
+use crate::launch::{PrivateMcp, write_private_mcp, write_private_prompt};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::process::Command;
+use std::time::Instant;
+
+pub(super) struct ClaudeDriver {
+    child: JsonChild,
+    _private_files: Option<(PrivateMcp, PrivateMcp)>,
+    _plugin: Option<tempfile::TempDir>,
+    events: VecDeque<DriverEvent>,
+    pending: BTreeMap<String, Value>,
+    native_id: Option<String>,
+    model: String,
+    effort: String,
+    active: bool,
+    approvals: Option<Approvals>,
+    interrupted: bool,
+}
+
+impl ClaudeDriver {
+    pub fn launch(mut req: HeadlessRequest, cfg: &AgentCfg, paths: &Paths) -> Result<Self> {
+        let dir = paths.generated.join("claude");
+        let mcp = write_private_mcp(&dir, &headless_mcp_json(&req)?)?;
+        let prompt = write_private_prompt(&dir, &headless_system_prompt(&req)?)?;
+        req.injection.mcp_config_file = Some(mcp.path.clone());
+        req.injection.system_prompt_file = Some(prompt.path.clone());
+        let plugin = super::super::hook::plugin(&dir)?;
+        req.injection.plugin_dir = Some(plugin.path().to_owned());
+        let mut command = ClaudeAdapter::new(paths.claude_root()).headless_command(&req, cfg)?;
+        command.env("FRAG_CREW_EXECUTABLE", req.injection.frag_bin.as_ref().context("missing frag executable")?);
+        let mut driver = Self::spawn(&mut command, &req.model, &req.effort, Some((mcp, prompt)))?;
+        driver._plugin = Some(plugin);
+        driver.approvals = (req.grant() != crate::adapters::Grant::ReadOnly).then_some(req.approvals);
+        Ok(driver)
+    }
+
+    fn spawn(command: &mut Command, model: &str, effort: &str, files: Option<(PrivateMcp, PrivateMcp)>) -> Result<Self> {
+        let mut driver = Self {
+            child: JsonChild::spawn(command)?, _private_files: files, _plugin: None, events: VecDeque::new(),
+            pending: BTreeMap::new(), native_id: None, model: model.into(), effort: effort.into(),
+            active: false, approvals: None, interrupted: false,
+        };
+        driver.control(json!({"subtype":"initialize","hooks":{}}), true)?;
+        Ok(driver)
+    }
+
+    fn control(&mut self, request: Value, wait: bool) -> Result<()> {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.child.send(&json!({"type":"control_request","request_id":id,"request":request}))?;
+        if !wait { return Ok(()); }
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            let item = self.child.poll_timeout(deadline.saturating_duration_since(Instant::now()))
+                .context("Claude control response timed out")?;
+            match item {
+                Item::Json(frame) => {
+                    let response = &frame["response"];
+                    if frame["type"] == "control_response" && response["request_id"] == id {
+                        ensure!(response["subtype"] == "success", "Claude rejected {}", request["subtype"]);
+                        return Ok(());
+                    }
+                    self.frame(&frame);
+                }
+                other => bail!("Claude closed during {}: {:?}", request["subtype"], child_event(other)),
+            }
+            ensure!(Instant::now() < deadline, "Claude control response timed out");
+        }
+    }
+
+    fn frame(&mut self, frame: &Value) {
+        match frame["type"].as_str() {
+            Some("system") if frame["subtype"] == "init" => {
+                if let Some(id) = frame["session_id"].as_str().filter(|id| self.native_id.as_deref() != Some(*id)) {
+                    self.native_id = Some(id.into());
+                    self.events.push_back(DriverEvent::Ready {
+                        native_id: id.into(), model: frame["model"].as_str().unwrap_or(&self.model).into(),
+                    });
+                }
+            }
+            Some("assistant" | "user") => {
+                let parent = frame["parent_tool_use_id"].as_str().map(str::to_owned);
+                for block in frame["message"]["content"].as_array().into_iter().flatten() {
+                    match block["type"].as_str() {
+                        Some("text") => if let Some(text) = block["text"].as_str() {
+                            self.events.push_back(DriverEvent::Message(text.into()));
+                        },
+                        Some("tool_use") => self.events.push_back(DriverEvent::ToolStart {
+                            id: block["id"].as_str().unwrap_or_default().into(), parent: parent.clone(),
+                            name: block["name"].as_str().unwrap_or("tool").into(), summary: block["input"].to_string(),
+                        }),
+                        Some("tool_result") => self.events.push_back(DriverEvent::ToolEnd {
+                            id: block["tool_use_id"].as_str().unwrap_or_default().into(),
+                            ok: block["is_error"] != true, summary: content(&block["content"]),
+                        }),
+                        _ => {}
+                    }
+                }
+            }
+            Some("control_request") if frame["request"]["subtype"] == "can_use_tool" => {
+                if let Some(id) = frame["request_id"].as_str() {
+                    let request = &frame["request"];
+                    self.pending.insert(id.into(), request.clone());
+                    let tool = request["tool_name"].as_str().unwrap_or("tool");
+                    if tool == "AskUserQuestion" {
+                        // LIVE-CHECK: host questions expose SDK can_use_tool and updatedInput.answers.
+                        let questions = &request["input"]["questions"];
+                        let text = questions.as_array().into_iter().flatten()
+                            .filter_map(|q| q["question"].as_str()).collect::<Vec<_>>().join("\n");
+                        let options = questions[0]["options"].as_array().into_iter().flatten()
+                            .filter_map(|o| o["label"].as_str().map(str::to_owned)).collect();
+                        self.events.push_back(DriverEvent::Question { id: id.into(), text, options });
+                    } else {
+                        self.events.push_back(DriverEvent::Permission {
+                            id: id.into(),
+                            description: format!("{tool} {}", request["input"]),
+                            path: request["input"]["file_path"].as_str().map(str::to_owned),
+                        });
+                    }
+                }
+            }
+            Some("control_cancel_request") => {
+                if let Some(id) = frame["request_id"].as_str() { self.pending.remove(id); }
+            }
+            Some("rate_limit_event") if frame["rate_limit_info"]["status"] == "rejected" => {
+                // LIVE-CHECK: verify authenticated quota frames and reset timestamp units.
+                self.events.push_back(DriverEvent::RateLimited { resets_at: frame["rate_limit_info"]["resetsAt"].as_i64() });
+            }
+            Some("result") => {
+                self.active = false;
+                self.pending.clear();
+                let usage = &frame["usage"];
+                if usage.is_object() {
+                    self.events.push_back(DriverEvent::Usage {
+                        input: ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                            .iter().filter_map(|key| usage[key].as_u64()).fold(0, u64::saturating_add),
+                        output: usage["output_tokens"].as_u64().unwrap_or_default(),
+                    });
+                }
+                if let Some(usd) = frame["total_cost_usd"].as_f64() {
+                    self.events.push_back(DriverEvent::Cost { usd });
+                }
+                let text = frame["result"].as_str().map(str::to_owned).unwrap_or_else(|| {
+                    frame["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")
+                });
+                let lower = text.to_ascii_lowercase();
+                if frame["is_error"] == true {
+                    if lower.contains("rate limit") || lower.contains("usage limit") || lower.contains("quota") {
+                        self.events.push_back(DriverEvent::RateLimited { resets_at: None });
+                    } else if !self.interrupted {
+                        let error = if text.is_empty() {
+                            format!("Claude turn failed ({})", frame["subtype"].as_str().unwrap_or("unknown"))
+                        } else { text };
+                        self.events.push_back(DriverEvent::Exited { code: None, error: Some(error) });
+                        return;
+                    }
+                }
+                self.events.push_back(DriverEvent::TurnDone {
+                    text,
+                    structured: frame.get("structured_output").cloned(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn content(value: &Value) -> String {
+    value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())
+}
+
+impl Driver for ClaudeDriver {
+    fn send(&mut self, turn: TurnInput) -> Result<()> {
+        ensure!(!self.active, "Claude turn is already active");
+        self.child.send(&json!({"type":"user","message":{"role":"user","content":turn.text},
+            "session_id":"","parent_tool_use_id":null}))?;
+        self.active = true;
+        self.interrupted = false;
+        Ok(())
+    }
+
+    fn steer(&mut self, _: &str) -> Result<bool> {
+        // LIVE-CHECK: stream-json can queue another user turn. In-turn steering is unverified.
+        Ok(false)
+    }
+
+    fn interrupt(&mut self) -> Result<()> {
+        if self.active && !self.interrupted {
+            self.control(json!({"subtype":"interrupt"}), false)?;
+            self.interrupted = true;
+        }
+        Ok(())
+    }
+
+    fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()> {
+        let request = self.pending.get(&id).context("unknown Claude host request")?;
+        let mut input = request["input"].clone();
+        let response = match answer {
+            Answer::Permission(false) => json!({"behavior":"deny","message":"Permission denied by frag"}),
+            Answer::Permission(true) => json!({"behavior":"allow","updatedInput":input}),
+            Answer::Text(text) => {
+                ensure!(request["tool_name"] == "AskUserQuestion", "Claude needs a permission decision");
+                let answers: serde_json::Map<String, Value> = input["questions"].as_array().into_iter().flatten()
+                    .filter_map(|q| q["question"].as_str().map(|question| (question.into(), json!(text)))).collect();
+                ensure!(input.is_object(), "invalid Claude question input");
+                input["answers"] = answers.into();
+                json!({"behavior":"allow","updatedInput":input})
+            }
+        };
+        self.child.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}}))?;
+        self.pending.remove(&id);
+        Ok(())
+    }
+
+    fn set_approvals(&mut self, approvals: Approvals) -> Result<()> {
+        if self.approvals == Some(approvals) { return Ok(()); }
+        ensure!(matches!(self.approvals, Some(Approvals::Auto | Approvals::Bypass)) && approvals != Approvals::Ask,
+            "Claude needs a fresh process to change permission prompting");
+        let mode = if approvals == Approvals::Bypass { "bypassPermissions" } else { "auto" };
+        // LIVE-CHECK: Phase 0 acknowledged the control with plan mode. Verify auto/bypass transitions.
+        self.control(json!({"subtype":"set_permission_mode","mode":mode}), true)?;
+        self.approvals = Some(approvals);
+        Ok(())
+    }
+
+    fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<Applied> {
+        crate::adapters::validate_model_effort(Some(model), effort)?;
+        ensure!(effort.is_none_or(|effort| self.effort == effort), "Claude effort requires a fresh process");
+        if self.model != model {
+            // LIVE-CHECK: Claude's SDK exposes this control. Phase 0 did not exercise it.
+            self.control(json!({"subtype":"set_model","model":model}), true)?;
+            self.model = model.into();
+        }
+        Ok(Applied::Now)
+    }
+
+    fn native_id(&self) -> Option<&str> { self.native_id.as_deref() }
+
+    fn poll(&mut self) -> Result<Option<DriverEvent>> {
+        while self.events.is_empty() {
+            match self.child.try_poll() {
+                Some(Item::Json(frame)) => self.frame(&frame),
+                Some(other) => return Ok(Some(child_event(other))),
+                None => break,
+            }
+        }
+        Ok(self.events.pop_front())
+    }
+
+    fn shutdown(mut self: Box<Self>) -> Result<()> { self.child.shutdown(SHUTDOWN_GRACE) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    include!("tests/claude.rs");
+}

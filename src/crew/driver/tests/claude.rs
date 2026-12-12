@@ -1,0 +1,65 @@
+use crate::crew::driver::test_support::{fixture, next, turn};
+
+#[test]
+fn parses_recorded_controls_and_result() -> Result<()> {
+    let mut cmd = Command::new("python3");
+    cmd.args(["-u", "-c", r#"import json; f=json.loads(input()); print(json.dumps(dict(type='control_response', response=dict(subtype='success', request_id=f['request_id']))))"#]);
+    let mut driver = ClaudeDriver::spawn(&mut cmd, "haiku", "low", None)?;
+    for line in fixture("claude-controls.jsonl").lines() {
+        let frame: Value = serde_json::from_str(line)?;
+        if let Some(frame) = frame.get("receive") {
+            driver.frame(frame);
+        }
+    }
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Ready { .. })));
+    assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::Exited { error: Some(error), .. } if error.contains("Not logged in"))));
+    Ok(())
+}
+
+#[test]
+fn claude_child_checks_input_and_replays_turn() -> Result<()> {
+    let script = r#"
+import json, sys
+def read(): return json.loads(sys.stdin.readline())
+def write(value): print(json.dumps(value), flush=True)
+def check(kind): 
+    frame = read()
+    assert frame['request']['subtype'] == kind, frame
+    return frame
+def ack(frame, subtype='success'):
+    write(dict(type='control_response', response=dict(subtype=subtype, request_id=frame['request_id'])))
+ack(check('initialize'))
+frame = read()
+assert frame['session_id'] == '' and frame['message']['content'] == 'seed and prompt'
+write(dict(type='control_request', request_id='p', request=dict(subtype='can_use_tool', tool_name='Bash', input={'command':'pwd'})))
+assert read()['response']['response']['behavior'] == 'deny'
+ack(check('interrupt'))
+with open(sys.argv[1]) as recorded:
+    for line in recorded:
+        frame = json.loads(line).get('receive', {})
+        if frame.get('type') in ['system', 'result']:
+            write(frame)
+            if frame['type'] == 'result': break
+mode = check('set_permission_mode')
+assert mode['request']['mode'] == 'bypassPermissions'
+ack(mode)
+ack(check('set_model'), 'error')
+"#;
+    let mut cmd = Command::new("python3");
+    cmd.args(["-u", "-c", script]).arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/crew/claude-controls.jsonl"));
+    let mut driver = ClaudeDriver::spawn(&mut cmd, "haiku", "low", None)?;
+    driver.send(turn("seed and prompt"))?;
+    assert!(!driver.steer("wait")?);
+    assert!(matches!(next(&mut driver)?, DriverEvent::Permission { path: None, .. }));
+    driver.answer("p".into(), Answer::Permission(false))?;
+    driver.interrupt()?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::Cost { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
+    driver.approvals = Some(Approvals::Auto);
+    driver.set_approvals(Approvals::Bypass)?;
+    let error = driver.set_model("sonnet", Some("low")).unwrap_err();
+    assert!(error.to_string().contains("rejected"));
+    assert!(matches!(next(&mut driver)?, DriverEvent::Exited { code: Some(0), .. }));
+    Box::new(driver).shutdown()
+}

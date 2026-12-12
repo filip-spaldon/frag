@@ -16,7 +16,6 @@ use std::sync::{Mutex, OnceLock};
 
 /// What the driver sends in `thread/start` for a crew role; none of it goes into argv.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
 pub struct CodexStart {
     pub cwd: PathBuf,
     pub model: String,
@@ -32,7 +31,6 @@ pub struct CodexStart {
     pub approval_policy: &'static str,
 }
 
-#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
 impl CodexStart {
     pub fn thread_start_params(&self) -> Value {
         serde_json::json!({
@@ -48,7 +46,6 @@ pub struct CodexAdapter {
 }
 
 impl CodexAdapter {
-#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
     /// `codex app-server` in frag's Codex home, plus the `thread/start` settings of one crew
     /// role. Always a new thread: the driver never sends `thread/resume`.
     pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<(Command, CodexStart)> {
@@ -70,7 +67,7 @@ impl CodexAdapter {
         }
         let (command, args) = req.frag_mcp()?;
         let env: serde_json::Map<String, Value> =
-            req.crew_env(AgentKind::Codex).into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
+            req.mcp_env(AgentKind::Codex).into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
         servers.insert("frag".into(), serde_json::json!({"command": command, "args": args, "env": env}));
         let mut text = inj.instructions_text.clone().unwrap_or_default();
         if !text.is_empty() && !req.role_prompt.is_empty() {

@@ -168,6 +168,11 @@ pub fn enqueue(db: &Connection, sid: &str, role: Role, turn: &str, kind: &str, a
     Ok(db.last_insert_rowid())
 }
 
+pub fn has_pending_edit(db: &Connection, sid: &str, turn: &str) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM crew_inbox WHERE session_id=?1 AND turn_id=?2
+        AND kind=?3 AND status='pending')", params![sid, turn, super::hook::BEFORE_EDIT], |r| r.get(0))?)
+}
+
 pub fn inbox(db: &Connection, sid: &str, turn: &str) -> Result<Vec<InboxItem>> {
     let mut statement = db.prepare("SELECT id,kind,payload_json FROM crew_inbox WHERE session_id=?1
         AND turn_id=?2 AND status='pending' ORDER BY id")?;

@@ -139,7 +139,7 @@ pub fn record(db: &Connection, sid: &str, role: Role, key: &str, event: &DriverE
     let mine = format!("{key}:");
     let open = |l: &Last| l.kind == "assistant" && l.source_ref.starts_with(&mine);
     match event {
-        DriverEvent::Ready { .. } | DriverEvent::Usage { .. } => return Ok(()),
+        DriverEvent::Ready { .. } | DriverEvent::Usage { .. } | DriverEvent::Cost { .. } => return Ok(()),
         DriverEvent::TextDelta(text) => match last(db, &seg)? {
             // A run of deltas stays one message until something else is recorded.
             Some(l) if open(&l) && l.source_ref.ends_with(":d") => {
@@ -167,7 +167,20 @@ pub fn record(db: &Connection, sid: &str, role: Role, key: &str, event: &DriverE
             let mark = short(&one_line(&format!("{name} {summary}")), 200);
             push(db, &seg, key, Row { kind: "tool", text: None, tool: Some((id, name, &summary)), marker: Some(&mark), output: None, suffix: "" })?;
         }
-        DriverEvent::ToolEnd { id, ok, summary } => end(db, &seg, key, id, summary, !ok)?,
+        DriverEvent::ToolOutputDelta { id, text } => {
+            let prior = tool_output(db, &seg, id)?.unwrap_or_default();
+            if prior.len() < OUTPUT_CAP {
+                end(db, &seg, key, id, &format!("{prior}{text}"), false)?;
+            }
+        }
+        DriverEvent::ToolEnd { id, ok, summary } => {
+            let prior = tool_output(db, &seg, id)?.filter(|prior| !prior.is_empty() && !summary.contains(prior));
+            if let Some(prior) = prior {
+                end(db, &seg, key, id, &format!("{prior}\n{summary}"), !ok)?;
+            } else {
+                end(db, &seg, key, id, summary, !ok)?;
+            }
+        }
         DriverEvent::SubagentStart { id, parent, name, model } => {
             let mark = format!("subagent {name}{}", model.as_deref().map(|m| format!(" ({m})")).unwrap_or_default());
             push(db, &seg, key, Row { kind: "tool", text: None, tool: Some((id, "subagent", parent)), marker: Some(&mark), output: None, suffix: "" })?;
@@ -186,6 +199,12 @@ pub fn record(db: &Connection, sid: &str, role: Role, key: &str, event: &DriverE
         DriverEvent::MockWrite { path, .. } => marker(db, &seg, key, &format!("fixture write {path}"))?,
     }
     Store::refresh_segment_stats_on(db, &seg)
+}
+
+fn tool_output(db: &Connection, seg: &str, id: &str) -> Result<Option<String>> {
+    Ok(db.query_row("SELECT tool_output FROM items WHERE segment_id=?1 AND tool_call_id=?2
+        AND kind='tool' ORDER BY ord DESC LIMIT 1", params![seg, id], |row| row.get::<_, Option<String>>(0),
+    ).optional()?.flatten())
 }
 
 fn end(db: &Connection, seg: &str, key: &str, id: &str, summary: &str, error: bool) -> Result<()> {

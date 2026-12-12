@@ -1,51 +1,64 @@
+mod agy;
+mod claude;
+mod codex;
 pub mod mock;
 pub mod process;
+mod rpc;
 
 use super::config::RoleConfig;
-use crate::model::AgentKind;
 use super::model::{Access, Approvals, Role};
+use crate::adapters::HeadlessRequest;
+use crate::config::{Config, Paths};
+use crate::model::AgentKind;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
+use std::path::Path;
+use std::time::Duration;
 
 pub type RequestId = String;
 
-// Real protocol adapters read every field in Phase 2b.
-#[allow(dead_code)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PatchKind {
+    Add,
+    Delete,
+    Update,
+    Move { destination: String },
+}
+
 #[derive(Clone, Debug)]
 pub struct TurnInput {
     pub role: Role,
     pub text: String,
     pub output_schema: Option<Value>,
-    pub instructions: String,
     pub native_id: Option<String>,
-    pub access: Access,
-    pub approvals: Option<Approvals>,
 }
 
-#[allow(dead_code)] // Text answers arrive with the real drivers in Phase 2b.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
+    #[cfg_attr(not(test), allow(dead_code))] // Crew routes text answers through the next assignment.
     Text(String),
     Permission(bool),
 }
 
-#[allow(dead_code)] // A driver that switches at once returns Now (Phase 2b).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Applied {
     Now,
     NextTurn,
 }
 
-// Real protocol adapters implement these methods in Phase 2b.
-#[allow(dead_code)]
 pub trait Driver: Send {
     fn send(&mut self, turn: TurnInput) -> Result<()>;
+    #[allow(dead_code)] // Steering has no CLI entry point yet.
     fn steer(&mut self, text: &str) -> Result<bool>;
     fn interrupt(&mut self) -> Result<()>;
     fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()>;
+    fn set_approvals(&mut self, _: Approvals) -> Result<()> {
+        anyhow::bail!("approval changes require a fresh process")
+    }
     fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<Applied>;
     fn native_id(&self) -> Option<&str>;
     fn poll(&mut self) -> Result<Option<DriverEvent>>;
@@ -60,11 +73,13 @@ pub enum DriverEvent {
     Message(String),
     ToolStart { id: String, parent: Option<String>, name: String, summary: String },
     ToolEnd { id: String, ok: bool, summary: String },
+    ToolOutputDelta { id: String, text: String },
     SubagentStart { id: String, parent: String, name: String, model: Option<String> },
     SubagentEnd { id: String, tokens: u64, summary: String },
-    FileChange { path: String, added: u32, removed: u32, patch: Option<String> },
+    FileChange { path: String, added: u32, removed: u32, patch: Option<String>, #[serde(default)] kind: Option<PatchKind> },
     Question { id: RequestId, text: String, options: Vec<String> },
     Usage { input: u64, output: u64 },
+    Cost { usd: f64 },
     RateLimited { resets_at: Option<i64> },
     TurnDone { text: String, structured: Option<Value> },
     Exited { code: Option<i32>, error: Option<String> },
@@ -74,31 +89,72 @@ pub enum DriverEvent {
     Permission { id: RequestId, description: String, path: Option<String> },
 }
 
-/// Builds the driver of one role from its spec and the crew's approvals mode. The turn input
-/// carries the role's access on `send`.
-pub trait DriverFactory: Send {
-    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals) -> Result<Box<dyn Driver>>;
+pub struct BuildContext<'a> {
+    pub paths: &'a Paths,
+    pub cwd: &'a Path,
+    pub crew: &'a str,
+    pub frag_session: &'a str,
+    pub driver_id: &'a str,
+    pub instructions: &'a str,
 }
 
-/// Placeholder until the real drivers exist: every build fails with a clear error.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+
+fn child_event(item: process::Item) -> DriverEvent {
+    match item {
+        process::Item::Exited { code, signal, stderr } => DriverEvent::Exited {
+            code,
+            error: if stderr.is_empty() { signal.map(|s| format!("agent terminated by signal {s}")) } else { Some(stderr) },
+        },
+        process::Item::Bad(detail) => DriverEvent::Exited { code: None, error: Some(format!("invalid agent protocol frame ({} diagnostic bytes)", detail.len())) },
+        process::Item::Json(_) => unreachable!(),
+    }
+}
+
+/// Builds the driver of one role from its spec and the crew's launch context.
+pub trait DriverFactory: Send {
+    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, context: &BuildContext<'_>) -> Result<Box<dyn Driver>>;
+}
+
+/// Test factory that fails when the engine first needs to launch a role.
+#[cfg(test)]
 pub struct StubFactory;
 
+#[cfg(test)]
 impl DriverFactory for StubFactory {
-    fn build(&self, _: Role, spec: &RoleConfig, _: Approvals) -> Result<Box<dyn Driver>> {
+    fn build(&self, _: Role, spec: &RoleConfig, _: Approvals, _: &BuildContext<'_>) -> Result<Box<dyn Driver>> {
         anyhow::bail!("real {} driver not built yet", spec.agent)
     }
 }
 
-/// The real factory: one match on the role's agent, the only place that picks a driver. Each
-/// arm returns the stub error until its protocol adapter exists.
+/// Starts the headless driver for a role from frag's isolated launch configuration.
 pub struct RealFactory;
 
 impl DriverFactory for RealFactory {
-    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals) -> Result<Box<dyn Driver>> {
+    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, context: &BuildContext<'_>) -> Result<Box<dyn Driver>> {
+        let cfg = Config::load(context.paths)?;
+        let mut injection = crate::launch::shared_injection(context.paths, &cfg, spec.agent, context.cwd)?;
+        if role.access() == Access::ToolsOnly {
+            injection.mcp.clear();
+            // LIVE-CHECK: Codex read-only sandbox and Agy plan mode still expose some
+            // vendor tools. Verify a supported way to remove them from the Coordinator.
+        }
+        injection.instructions_text = match spec.agent {
+            AgentKind::Claude => None,
+            AgentKind::Codex => Some(crate::render::codex_instructions(context.paths, &cfg)),
+            AgentKind::Agy => Some(crate::render::agy_instructions(context.paths)),
+        };
+        let req = HeadlessRequest {
+            cwd: context.cwd.to_owned(), model: spec.model.clone(), effort: spec.effort.clone(),
+            crew: context.crew.to_owned(), role, frag_session: context.frag_session.to_owned(),
+            driver_id: context.driver_id.to_owned(), frag_paths: context.paths.clone(),
+            role_prompt: context.instructions.to_owned(), access: role.access(), approvals, injection,
+        };
         match spec.agent {
-            AgentKind::Claude => StubFactory.build(role, spec, approvals),
-            AgentKind::Codex => StubFactory.build(role, spec, approvals),
-            AgentKind::Agy => StubFactory.build(role, spec, approvals),
+            AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(req, cfg.agent(spec.agent), context.paths)?)),
+            AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(req, cfg.agent(spec.agent), context.paths)?)),
+            AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(req, cfg.agent(spec.agent), context.paths)?)),
         }
     }
 }
@@ -130,6 +186,30 @@ impl DriverSource {
         match self {
             Self::Mock(_) => "Mock driver",
             Self::Real(_) => "Driver",
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+    use anyhow::Context;
+    use std::time::Instant;
+
+    pub fn fixture(name: &str) -> String {
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crew").join(name)).unwrap()
+    }
+
+    pub fn turn(text: &str) -> TurnInput {
+        TurnInput { role: Role::Executor, text: text.into(), output_schema: None, native_id: Some("old-native-id".into()) }
+    }
+
+    pub fn next(driver: &mut dyn Driver) -> Result<DriverEvent> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(event) = driver.poll()? { return Ok(event); }
+            (Instant::now() < deadline).then_some(()).context("timed out waiting for fixture event")?;
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }

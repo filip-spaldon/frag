@@ -63,7 +63,6 @@ pub struct LaunchRequest {
 /// One headless crew process: a fresh native session, no resume of any kind (frag owns the
 /// session, spec Review 4). Built from the same injection as an interactive launch.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
 pub struct HeadlessRequest {
     pub cwd: PathBuf,
     pub model: String,
@@ -73,6 +72,9 @@ pub struct HeadlessRequest {
     pub role: Role,
     /// frag session id of the role (`FRAG_SESSION_ID`, MCP `--session`).
     pub frag_session: String,
+    /// ID of this live driver, for the role MCP connection.
+    pub driver_id: String,
+    pub frag_paths: Paths,
     /// Role prompt appended to the shared instructions.
     pub role_prompt: String,
     pub access: Access,
@@ -83,7 +85,6 @@ pub struct HeadlessRequest {
 /// What a role may do, from its access and the crew's approvals mode. Read-only roles never
 /// get write permissions or bypass, whatever the approvals are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
 pub enum Grant {
     ReadOnly,
     /// Writes inside the workspace; `ask` makes the agent request each approval from frag.
@@ -91,7 +92,6 @@ pub enum Grant {
     Bypass,
 }
 
-#[allow(dead_code)] // Used by the real drivers (Phase 2b tasks 4-6).
 impl HeadlessRequest {
     pub fn grant(&self) -> Grant {
         match (self.access, self.approvals) {
@@ -106,11 +106,24 @@ impl HeadlessRequest {
     pub fn crew_env(&self, agent: AgentKind) -> Vec<(&'static str, String)> {
         vec![
             ("FRAG_CREW", self.crew.clone()),
+            ("FRAG_CREW_DRIVER", self.driver_id.clone()),
             ("FRAG_ROLE", self.role.to_string()),
             ("FRAG_SESSION_ID", self.frag_session.clone()),
             ("FRAG_CWD", self.cwd.to_string_lossy().into_owned()),
             ("FRAG_AGENT", agent.as_str().to_string()),
         ]
+    }
+
+    /// The MCP child uses frag's paths even when the agent runs with a different HOME.
+    pub fn mcp_env(&self, agent: AgentKind) -> Vec<(&'static str, String)> {
+        let mut env = self.crew_env(agent);
+        env.extend([
+            ("HOME", self.frag_paths.home.as_path()),
+            ("XDG_CONFIG_HOME", self.frag_paths.config_dir.parent().unwrap()),
+            ("XDG_DATA_HOME", self.frag_paths.data_dir.parent().unwrap()),
+            ("XDG_STATE_HOME", self.frag_paths.state_dir.parent().unwrap()),
+        ].map(|(key, path)| (key, path.to_string_lossy().into_owned())));
+        env
     }
 
     /// `frag mcp` command and arguments; crew tools need frag's own binary.

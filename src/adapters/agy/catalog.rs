@@ -96,7 +96,7 @@ pub fn id_for_label(root: &Path, label: &str) -> Option<(String, Option<String>)
     Some((id, effort))
 }
 
-fn split_variant(id: &str) -> Option<(&str, &str)> {
+pub(super) fn split_variant(id: &str) -> Option<(&str, &str)> {
     let (base, effort) = id.rsplit_once('-')?;
     EFFORTS.contains(&effort).then_some((base, effort))
 }

@@ -1,6 +1,4 @@
 //! A JSON-lines child process over stdio, shared by the real drivers.
-// The real drivers (Phase 2b tasks 4-6) are the users.
-#![allow(dead_code)]
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -121,6 +119,7 @@ impl JsonChild {
         Ok(Self { child, group, stdin, rx, stderr, reader: Some(reader), reaped: false })
     }
 
+    #[cfg(test)]
     pub fn pid(&self) -> u32 { self.child.id() }
 
     /// Writes one JSON value and a newline to the child.
@@ -228,7 +227,7 @@ impl JsonChild {
 
     /// Closes stdin, gives the child `grace` to exit, then kills its whole group.
     pub fn shutdown(&mut self, grace: Duration) -> Result<()> {
-        self.stdin = None;
+        self.close_stdin();
         let end = Instant::now() + grace;
         while !self.reaped {
             match self.child.try_wait()? {

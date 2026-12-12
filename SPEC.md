@@ -941,7 +941,10 @@ the built-in preset has off stays off (editing its default in Settings keeps it 
 the next runnable task) on each turn and routes by tool calls: plan, then tasks. After each task
 with changes the Tester runs, then the Reviewer. A failed check goes back to the Executor; after
 `max_tries` (3) the Coordinator asks you. A role that ends a turn without its tool gets one
-follow-up turn. Each Executor turn gives the exact `crew_done` fields, `summary` and
+follow-up turn. Crew tools queue actions that the engine applies when the turn ends; their reply
+says so and names no task ID. When the engine rejects a Coordinator action, the Coordinator gets
+the error in its follow-up turn: it fixes the action or, when the goal is complete, ends with a
+summary and no crew tool. Each Executor turn gives the exact `crew_done` fields, `summary` and
 `verification`; the task ID is implicit. The crew resumes from SQLite after a crash.
 
 **Changes modes** (`[crew] changes`, per crew in the New session dialog and `--changes`).
@@ -1169,7 +1172,10 @@ tracked file, then used the scoped approval path to submit `crew_done`. frag acc
 Claude Haiku low denied Explore, general-purpose and a shared subagent through `Agent(name)`
 rules and ran the allowed namespaced plugin subagent. Switching the waiting Executor from Claude
 to Codex started a new process whose seed contained the original transcript marker. Codex
-recovered it, but its own MCP approval policy blocked its `crew_done` in auto mode.
+recovered it, but its own MCP approval policy blocked its `crew_done` in auto mode. Codex treats
+MCP tools without annotations as destructive and refuses them under approval policy `never`, so
+frag's own MCP server entry in a Codex role sets `default_tools_approval_mode = "approve"` (other
+MCP servers keep Codex's default). A Codex-only crew in auto mode then finished a task in 4 turns.
 
 Codex returns Unix seconds in `account/rateLimits/read` and `account/rateLimits/updated`. On a
 terminal quota error, the driver uses the latest reset across exhausted windows, querying the

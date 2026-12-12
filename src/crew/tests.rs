@@ -323,6 +323,23 @@ fn missing_handoff_gets_one_followup_and_read_only_role_cannot_edit() -> Result<
 }
 
 #[test]
+fn rejected_coordinator_action_gets_a_followup_with_its_error() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![assign(Role::Executor)], vec![message("Dispatched")]]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    let events = db::events(&store.conn, engine.id())?;
+    assert_eq!(events.iter().filter(|e| e.kind == "followup").count(), 1);
+    assert!(events.iter().any(|e| e.kind == "turn" && e.text.contains("crew_run rejected: create a pending task")
+        && e.text.contains("no crew tool")));
+    // A summary without a crew tool after the follow-up ends the crew.
+    assert_eq!(db::crew(&store.conn, engine.id())?.status, "done");
+    Ok(())
+}
+
+#[test]
 fn mcp_lists_scoped_tools_and_rejects_stale_connections() -> Result<()> {
     let fixture = Fixture::new(Script([
         (Role::Coordinator, vec![vec![message("Handed off")]]),

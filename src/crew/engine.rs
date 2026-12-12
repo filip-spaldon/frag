@@ -1278,6 +1278,7 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
     }
     let mut handed_off = false;
     let mut handled = false;
+    let mut rejected = Vec::new();
     for item in inbox {
         if handed_off {
             db::resolve(db, sid, item.id, "rejected", &json!("turn already handed off"), "engine")?;
@@ -1296,6 +1297,7 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
             Err(error) => {
                 db::resolve(db, sid, item.id, "rejected", &json!(error.to_string()), "engine")?;
                 workflow.event("tool_rejected", &error.to_string(), json!(item.id))?;
+                rejected.push(format!("{} rejected: {error}", item.kind));
             }
         }
     }
@@ -1305,11 +1307,13 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
         if handed_off {
             return Ok(());
         }
-        if workflow.state.question.is_none()
+        // A rejected action gets a follow-up with its error, even when nothing else is queued.
+        if rejected.is_empty() && workflow.state.question.is_none()
             && !db::tasks(db, sid)?.iter().any(|t| matches!(t.status, TaskStatus::Pending | TaskStatus::Running)) {
             return Ok(());
         }
-        if !text.trim().is_empty() && turn.assignment.task.is_none() && !handled && workflow.state.question.is_none() {
+        if rejected.is_empty() && !text.trim().is_empty() && turn.assignment.task.is_none() && !handled
+            && workflow.state.question.is_none() {
             return Ok(());
         }
     } else if handled {
@@ -1325,7 +1329,15 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
     } else {
         let mut retry = turn.assignment.clone();
         retry.followup = true;
-        retry.text.push_str("\nEnd with the crew tool required for this assignment.");
+        for error in &rejected {
+            retry.text.push_str(&format!("\n{error}"));
+        }
+        if role == Role::Coordinator && !rejected.is_empty() {
+            retry.text.push_str("\nCorrect the rejected action. If the goal is already complete, \
+                end with a short summary for the user and no crew tool.");
+        } else {
+            retry.text.push_str("\nEnd with the crew tool required for this assignment.");
+        }
         workflow.state.queue.push_front(retry);
         workflow.event("followup", "Role ended without its crew tool", Value::Null)?;
     }

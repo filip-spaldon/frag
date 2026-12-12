@@ -649,3 +649,11 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   regression tests and strengthened the existing login test. Offline build, 430 tests, strict
   all-targets Clippy and isolated CLI smoke passed. Mock tmux captures checked at 160x8, 120x30,
   60x16 and 50x30.
+
+- 2026-12-12 Crew: Codex roles in auto mode reach frag's crew tools. Codex refused unannotated
+  MCP tools under approval policy `never`; frag's MCP entry now sets
+  `default_tools_approval_mode = "approve"`. A rejected Coordinator action gets a follow-up turn
+  with the error instead of ending the crew silently, and queued-action replies no longer show an
+  id a model reads as a task id. Live (jail, Codex gpt-6-luna low, 12 turns): a Codex-only crew
+  went from a rejected dispatch to done in 4 turns on the last run. 431 tests, strict Clippy.
+  Open: other MCP servers in a Codex role still need approval under `never` (auto mode).

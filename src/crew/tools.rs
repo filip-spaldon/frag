@@ -201,7 +201,10 @@ pub(super) fn call_active(db: &Connection, sid: &str, role: Role, turn: &str, na
             }
         }
         "crew_ask" => Ok(format!("Question {id} queued. End your turn now and wait for an answer.")),
-        _ => Ok(format!("Crew action {id} queued.")),
+        // Action ids are not task ids: a model that reads one as a task id picks the wrong task.
+        "crew_set_tasks" | "crew_submit_plan" => Ok("Tasks queued; the crew numbers them when your turn ends. \
+            crew_run without `task` runs the next pending task.".into()),
+        _ => Ok(format!("Queued as crew action {id} (not a task id). The crew applies it when your turn ends.")),
     }
 }
 

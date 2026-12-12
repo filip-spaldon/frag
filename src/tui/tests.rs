@@ -2818,6 +2818,30 @@ fn crew_list_keeps_state_at_four_sizes_and_hides_role_sessions() -> anyhow::Resu
 }
 
 #[test]
+fn crew_new_dialog_says_when_a_big_folder_tracks_edited_files_only() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let folder = fx.dir.path().join("big");
+    std::fs::create_dir_all(folder.join("node_modules"))?;
+    for name in ["a", "b", "c", "node_modules/x", "node_modules/y"] { std::fs::write(folder.join(name), "x")?; }
+    fx.app.cwd = folder.display().to_string();
+    fx.app.ctx.cfg.crew.changes = crate::crew::model::Changes::Snapshots;
+    fx.app.ctx.cfg.crew.snapshot_max_files = 2;
+    fx.app.on_key(ch('n'));
+    let start = std::time::Instant::now();
+    let mut out = String::new();
+    while start.elapsed() < std::time::Duration::from_secs(10) {
+        out = render(&mut fx.app, 120, 30);
+        if out.contains("big folder") { break; }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(out.contains("big folder (>2 files): tracks edited files only"), "{out}");
+    assert!(crate::crew::changes::too_many_files(&folder, 2, 1 << 20)?);
+    // node_modules does not count.
+    assert!(!crate::crew::changes::too_many_files(&folder, 3, 1 << 20)?);
+    Ok(())
+}
+
+#[test]
 fn crew_new_dialog_creates_an_idle_mock_crew_and_backs_up_presets() -> anyhow::Result<()> {
     let mut fx = fx();
     fx.app.cwd = fx.dir.path().display().to_string();
@@ -3824,6 +3848,46 @@ fn crew_chat_filter_cycles_through_roles_and_subagents() -> anyhow::Result<()> {
     assert!(out.contains("grep inside") && !out.contains("Spawn helper"), "{out}");
     fx.app.on_key(ch('f'));
     assert!(render(&mut fx.app, 120, 30).contains("reviewer note"));
+    Ok(())
+}
+
+#[test]
+fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::Result<()> {
+    use crate::crew::{db::{self, EventInput}, model::Role};
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Look fixture")?;
+    std::fs::write(crate::usage::cache_path(&fx.app.ctx.paths), json!({"live": {"claude": {"source": "test",
+        "limits": [{"label": "5h", "percent": 0.42, "resets_at_ms": null}], "fetched_at_ms": 0, "stale": false}}}).to_string())?;
+    let add = |kind, role, parent, text, payload| db::event(&fx.app.ctx.store.conn, &sid,
+        EventInput { kind, role, task: None, parent, text, payload });
+    let done = add("subagent_start", Some(Role::Executor), None, "find the search SQL", json!({"name":"Explore"}))?;
+    add("tool_start", Some(Role::Executor), Some(done), "grep one", json!({"name":"Grep"}))?;
+    add("tool_start", Some(Role::Executor), Some(done), "read two", json!({"name":"Read"}))?;
+    add("tool_result", Some(Role::Executor), Some(done), "found it", json!({"id":"s1","tokens":31_000}))?;
+    add("subagent_start", Some(Role::Executor), None, "", json!({"name":"Scout"}))?;
+    let conn = &fx.app.ctx.store.conn;
+    conn.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role='executor'", [&sid])?;
+    conn.execute("INSERT INTO crew_tasks(session_id,ord,title,details_md,verify_md,status,tries,diff_stat)
+        VALUES (?1,1,'Edit','','','accepted',1,?2)", rusqlite::params![sid,
+        json!({"files":["/a","/b"],"stat":" a | 3 ++-\n b | 1 +\n 2 files changed, 3 insertions(+), 1 deletion(-)\n"}).to_string()])?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut fx.app, 160, 40);
+    assert!(out.contains("▸ Executor · Explore · find the search SQL · 2 tools · 31k tok"), "{out}");
+    assert!(out.contains("▸ Scout") && out.contains("5h Claude 42%") && out.contains("2 files +3 -1"), "{out}");
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('4'));
+    assert!(render(&mut fx.app, 160, 40).contains("▸ Scout"));
+    // From the Chat tab: `r` selects the Executor in the sidebar, `m` edits its model.
+    fx.app.on_key(ch('1'));
+    fx.app.on_key(ch('r'));
+    fx.app.on_key(ch('r'));
+    fx.app.on_key(ch('m'));
+    let out = render(&mut fx.app, 160, 40);
+    assert!(out.contains("Model · Executor ›"), "{out}");
+    fx.app.on_key(code(KeyCode::Esc));
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] { render(&mut fx.app, w, h); }
     Ok(())
 }
 

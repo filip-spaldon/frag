@@ -824,3 +824,14 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   and what may break), and the snapshot store count, total and three largest. Three tests added.
   555 workspace tests (twice), strict all-targets Clippy. Open: the verified versions are a
   constant; update them with each new probe run.
+- 2026-12-12 Console look (phase 12 batch B). A subagent Chat line counts its nested tool calls
+  and shows its tokens once it ended (`SubagentEnd` tokens now go into the `tool_result` payload).
+  The Roles box and the Roles tab mark running subagents (open `subagent_start` rows of a running
+  role), also in the one-line summary of a small console. Tasks show `N files +added -removed`
+  from the recorded `git diff --stat` summary. The Crew box shows the 5h quota of the agents in
+  use from the usage cache. Panel keys `r`/`R` select a role in the Roles box and `a m e o` act
+  on it from any tab; the edit prompt names the role. The New session dialog checks the folder
+  size in a background thread and says when snapshots fall back to edited files only. Three
+  tests added. 555 workspace tests (twice), strict all-targets Clippy, tmux with a mock crew at
+  160x8, 120x30, 60x16 and 50x30. Open: Claude subagents have no description text yet, so the
+  line shows the role and subagent name.

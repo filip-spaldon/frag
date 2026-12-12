@@ -1182,7 +1182,10 @@ active gives way to the title and State.
   also (extra snapshot roots), Approvals, Questions, Preset and one row per role (agent, model,
   effort, 5h quota use from the usage cache). `tab` moves, `←→` pick, `^s` saves a preset (the
   previous `config.toml` is backed up and its comments kept), `enter` starts. `git` needs a clean
-  repository root on a branch with a commit. `bypass` needs the word typed. No goal field: the
+  repository root on a branch with a commit. `bypass` needs the word typed. When the folder has
+  more snapshot candidates than `snapshot_max_files` (default 20k, after the tracker's excludes),
+  the Changes row says `big folder (>20k files): tracks edited files only`; a background thread
+  lists the folder, so the dialog does not wait for it. No goal field: the
   crew starts idle. To start a new crew from a team workspace, switch to Personal first.
 - `enter` on a crew row opens the console. `enter` on a native session opens the New session
   dialog as "Continue as a crew", with the title and folder filled in and the focus on the
@@ -1204,14 +1207,21 @@ active gives way to the title and State.
 - Header: title, status, task progress, elapsed time, tokens, approvals. Tabs: `1 Chat`,
   `2 Plan` (appears when a plan exists, opens on a new Planner submission), `3 Diff`, `4 Roles`.
   At 120x30 a left column shows Roles, Tasks and Crew; short or narrow screens (under 37 columns
-  for sidebar plus content, or short height) show a one-line summary. The input (multi-line,
+  for sidebar plus content, or short height) show a one-line summary. The Roles box marks running
+  subagents (`▸ Explore`: a `subagent_start` without its result while the role runs), Tasks show
+  files and lines (`2 files +3 -1`, from the summary of the recorded `git diff --stat`), and Crew
+  shows the 5h quota of the agents in use (`5h Claude 42%`) from the usage cache read when the
+  console opens. The input (multi-line,
   history, `@role` completion with `tab`) is always visible; `tab` toggles focus between input
-  and panel; panel keys `1`-`4` change tabs, `p` pauses; `esc` leaves the console and the crew
+  and panel; panel keys `1`-`4` change tabs, `p` pauses, `r`/`R` select a role in the Roles box
+  and `a m e o` change the selected role from any tab (in Diff, `m` merges while a merge is
+  offered); `esc` leaves the console and the crew
   keeps running in the TUI process. Unsent input is kept per crew. Slash commands: `/pause
   /resume /steer /stop /fix /model /effort /agent /approvals`.
 - Chat: incremental projection of the crew events. Messages, questions and answers show their whole
   text, wrapped; your own long text and engine reports fold after 12 lines. A tool call or
-  subagent is one line. `enter` opens a fold, a tool's output, or a very long message from the
+  subagent is one line; a subagent line counts its nested tool calls and, once it ended, its tokens
+  (`▸ Executor · Explore · 9 tools · 31k tok`). `enter` opens a fold, a tool's output, or a very long message from the
   role transcript. `↑↓` go by row and by line through a row taller than the view, `pgup`/`pgdn`
   scroll also while the input has focus, and at the end the Chat follows new rows. `f` filters by
   role and subagent. Plan: tasks with details and
@@ -1219,7 +1229,7 @@ active gives way to the title and State.
   tasks and files, selected patch, `u` undo with typed confirmation (Git mode undoes committed
   tasks, snapshots undo files), merge/keep/discard through `frag crew finish`; snapshot diffs name
   files relative to the tracked root and a file outside it keeps its absolute path and is marked.
-  Roles: per role config, access, subagents, tokens, state, native ID, last assignment and result.
+  Roles: per role config, access, subagents (running ones marked `▸`), tokens, state, native ID, last assignment and result.
   The `ctx` column and the selected role's session detail show context use.
   `a m e o p ^s s` change agent, model, effort, on/off, prompt, preset, subagents. Saving a
   preset under an existing name asks for a second `enter`. The role a crew waits on you for shows

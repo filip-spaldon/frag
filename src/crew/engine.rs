@@ -1194,12 +1194,14 @@ impl Engine {
             }
             DriverEvent::ToolEnd { id, summary, .. } | DriverEvent::SubagentEnd { id, summary, .. } => {
                 ensure!(role != Role::Coordinator || !matches!(self.source, DriverSource::Mock(_)), "coordinator cannot run external tools or subagents");
+                let mut payload = json!({"id":id});
                 if let DriverEvent::SubagentEnd { tokens, .. } = &event {
                     add_usage(&tx, &self.sid, &mut self.runtime, role, 0, *tokens)?;
+                    payload["tokens"] = json!(tokens);
                 }
                 db::event(&tx, &self.sid, EventInput { kind: "tool_result", role: Some(role), task: turn.assignment.task,
                     parent: turn.tools.get(id).copied().or(Some(turn.event_id)),
-                    text: &prompts::short(summary, 4_000), payload: json!({"id":id}) })?;
+                    text: &prompts::short(summary, 4_000), payload })?;
             }
             DriverEvent::MockWrite { .. } | DriverEvent::SleepMs { .. } => unreachable!(),
         }

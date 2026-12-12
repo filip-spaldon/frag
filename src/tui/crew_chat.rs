@@ -50,6 +50,11 @@ struct ChatRow {
     output: String,
     /// The subagent this line belongs to (its own name on the subagent line).
     sub: Option<String>,
+    /// Row of the subagent run this line is nested in (itself on the subagent line).
+    run: Option<usize>,
+    /// On a subagent line: tool calls nested under it and the tokens it reported at its end.
+    tools: usize,
+    tokens: Option<u64>,
 }
 
 impl Chat {
@@ -64,12 +69,16 @@ impl Chat {
             let name = event.payload["name"].as_str().unwrap_or("Tool");
             let sub = if event.kind == "subagent_start" { Some(name.to_owned()) }
                 else { parent.and_then(|index| self.rows[index].sub.clone()) };
+            let run = if event.kind == "subagent_start" { Some(self.rows.len()) }
+                else { parent.and_then(|index| self.rows[index].run) };
             let label = match event.kind.as_str() {
                 "turn" => {
                     if let Some(key) = event.payload["turn_key"].as_str() { self.turn_keys.insert(event.id, key.to_owned()); }
                     continue;
                 }
                 "tool_result" | "tool_output" => {
+                    if let Some(index) = parent.filter(|&index| self.rows[index].event.kind == "subagent_start")
+                        && let Some(tokens) = event.payload["tokens"].as_u64() { self.rows[index].tokens = Some(tokens); }
                     if let Some(index) = parent {
                         let output = &mut self.rows[index].output;
                         if output.len() < 32_000 {
@@ -83,6 +92,7 @@ impl Chat {
                 "plan" if event.payload["snapshot"] == true => continue,
                 "snapshot_tool" => format!("{role} · Tool"),
                 "tool_start" | "subagent_start" => {
+                    if event.kind == "tool_start" && let Some(index) = run { self.rows[index].tools += 1; }
                     self.tools.insert(event.id, self.rows.len());
                     format!("{role} · {name}")
                 }
@@ -103,7 +113,7 @@ impl Chat {
                 "handoff" => format!("{role} · tool"),
                 kind => format!("{role} · {}", kind.replace('_', " ")),
             };
-            self.rows.push(ChatRow { event, label, depth, output: String::new(), sub });
+            self.rows.push(ChatRow { event, label, depth, output: String::new(), sub, run, tools: 0, tokens: None });
         }
         Ok(())
     }
@@ -268,7 +278,16 @@ impl Chat {
         let wrap = |text: &str, width: usize| text.lines()
             .flat_map(|line| super::ui::wrap_line(&Line::raw(line.to_owned()), width.max(1))).collect::<Vec<_>>();
         if matches!(kind, "tool_start" | "subagent_start" | "snapshot_tool" | "handoff") {
-            let text = truncate(&format!("{indent}{}  {}", row.label, row.event.text), width);
+            let text = if kind == "subagent_start" {
+                // "▸ Explore · what it does · 9 tools · 31k tok"
+                let mut text = format!("{indent}▸ {}", row.label);
+                if !row.event.text.is_empty() { text.push_str(&format!(" · {}", row.event.text)); }
+                text.push_str(&format!(" · {} tool{}", row.tools, if row.tools == 1 { "" } else { "s" }));
+                if let Some(tokens) = row.tokens {
+                    text.push_str(&format!(" · {} tok", crate::usage::fmt_tokens(tokens.min(i64::MAX as u64) as i64)));
+                }
+                truncate(&text, width)
+            } else { truncate(&format!("{indent}{}  {}", row.label, row.event.text), width) };
             let mut lines = vec![Line::styled(text, if selected { theme::selected() } else { theme::dim() })];
             if let Some(detail) = &detail { lines.extend(wrap(detail, width)); }
             return lines;

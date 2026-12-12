@@ -925,3 +925,19 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   New crew dialog `←` on a blocked git goes to snapshots (was off).
 - 3 new tests plus asserts in the approval-card and dirty-tree dialog tests; 580 workspace tests
   (twice), strict all-targets Clippy 0 warnings.
+
+### 2026-12-12 · crew phase 13 batch R2T: Codex review fixes, console side
+- `/fix 2 keep the API`: the note rides inside `Command::RunTasks(numbers, note)` (inbox
+  `run_tasks` gets an optional `"note"`; the old form still reads) and reaches the Coordinator only
+  when the numbers validate. `Action::Commands` is gone.
+- HEAD card: the armed double press is bound to the option text, so a refresh to the rewritten
+  card (2 = stop) does not turn an armed "switch back" into Stop.
+- Rate limit: a model change of a limited role (`SetRole`) drops its limit like an agent change.
+- Review-only on a dirty git tree falls back to snapshots also without a goal (New crew dialog).
+- `wrap_line` wraps by display width (wide CJK characters take two cells).
+- Roles box: running subagents only from the role's current turn.
+- Crew pane: a long folder path keeps its tail on one line; the quota stays visible.
+- Work timer stands still while the crew waits for an answer.
+- 4 new tests plus asserts in the `/fix`, HEAD card, run-tasks, dirty-tree and console-look tests;
+  583 workspace tests (twice), strict all-targets Clippy 0 warnings. tmux mock crew at 160x8,
+  120x30, 60x16, 50x30.

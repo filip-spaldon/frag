@@ -1123,7 +1123,8 @@ review of the current changes instead of a Coordinator plan. frag adds task 1 `R
 changes` whose details hold the scope: in a git repo `git status --short`, the branch against its
 base (`origin/HEAD`, else `main` or `master`: log and diff stat) and `git diff HEAD` (bounded);
 elsewhere the request names the files. In git changes mode on a dirty tree (uncommitted or
-untracked files) a `review-only` crew with a goal starts anyway in snapshots mode for that crew:
+untracked files) a `review-only` crew starts anyway (also without a goal: a New crew from the
+dialog then opens idle) in snapshots mode for that crew:
 it never touches the user's uncommitted files or branch. `frag crew start` prints and the Chat
 shows `Dirty tree: review-only uses snapshots (your uncommitted files and branch stay as they
 are)`; the New crew dialog offers git mode on a dirty repository root only for `review-only` and
@@ -1139,7 +1140,9 @@ command `run_tasks` with `{"tasks":[2,3]}`, sent like any user command through
 2, 3` as a user line and queues a Coordinator turn that assigns the Executor one task at a time;
 it fails for a number that is not a proposed task. The crew must be idle, running or done.
 `frag crew run-tasks <id> 2 3` sends the same command from the CLI. In the console `/fix 2 3` sends `RunTasks` when every leading number is a proposed task's number;
-text after the numbers follows as a `Fix request: …` message to the Coordinator. Otherwise the
+text after the numbers rides in the same command (`RunTasks(numbers, note)`, inbox `"note"`, optional
+so the old form still reads) and reaches the Coordinator as `Fix request: …` only when every number
+validates; a failed pick drops it. Otherwise the
 whole text is a message (`/fix 2024 date regression` is `Fix request: 2024 date regression`). The
 Coordinator may also move a proposed task to pending or skipped with `crew_task` (free-text
 picks such as "fix 2 and 3"). A user message ends proposing.
@@ -1154,8 +1157,8 @@ waits at least 60 s from the hit; repeated hits of one role without a finished t
 wait (cap 15 min) and after 5 the reset counts as unknown (paused until you resume). While a
 task's check (Tester or Reviewer) waits on a limited role, assignments of later tasks are held;
 only Coordinator turns run. A role change resumes the crew when any queued assignment can run.
-Switching the limited role's agent (`/agent`,
-Roles tab `a`) drops its limit and resumes. A hosted engine and `frag crew run` wait in their
+Switching the limited role's agent or model (`/agent`, `/model`,
+Roles tab `a`, `m`) drops its limit and resumes. A hosted engine and `frag crew run` wait in their
 loop for the timer; the TUI hosts paused rate-limited crews on start, and `frag crew run` waits
 for a known future reset instead of resuming at once. The console header shows
 `⏸ rate limit 14:05` and the footer names the role, the time and `/agent`. The Chat shows a card
@@ -1168,7 +1171,8 @@ branch or its tip moved, it pauses with `head_moved` in the runtime and the Chat
 `Git HEAD moved outside frag`: `1 adopt` (HEAD is on the crew branch: its new tip becomes the
 crew's HEAD), `2 switch back` (HEAD is elsewhere: only with a clean tree and the crew branch tip
 unchanged, frag switches back), `3 stop`. Switch back and stop need the same digit twice (`press 3
-again to stop`); any other key disarms. Adopt refuses when the crew's last commit is not an
+again to stop`); any other key disarms, and so does a refreshed card whose digit now names another
+action (2 armed `switch back`, the rewritten card's 2 is `stop`: the next 2 only arms stop). Adopt refuses when the crew's last commit is not an
 ancestor of the new tip (`git merge-base --is-ancestor`, after `git reset --hard HEAD~3` or a
 rebase): the runtime then also has `head_rewritten` and the card says the branch no longer
 contains the crew's last commit and offers only `1 switch back` and `2 stop`. Adopt and switch back are `Command::Head` (inbox `head`
@@ -1280,10 +1284,13 @@ active gives way to the title and State.
   `2 Plan` (appears when a plan exists, opens on a new Planner submission), `3 Diff`, `4 Roles`.
   At 120x30 a left column shows Roles, Tasks and Crew; short or narrow screens (under 37 columns
   for sidebar plus content, or short height) show a one-line summary. The Roles box marks running
-  subagents (`▸ Explore`: a `subagent_start` without its result while the role runs), Tasks show
+  subagents (`▸ Explore`: a `subagent_start` of the role's current turn without its result while the
+  role runs), Tasks show
   files and lines (`2 files +3 -1`, from the summary of the recorded `git diff --stat`), and Crew
   shows the 5h quota of the agents in use (`5h Claude 42%`) from the usage cache read when the
-  console opens. The input (multi-line,
+  console opens; a long folder path shows its tail on one line (`…/nested/folder`) so the quota
+  stays in the pane. The header's work time stands still while the crew waits for an answer
+  (from the question, permission or ask event) and runs again after it. The input (multi-line,
   history, `@role` completion with `tab`) is always visible; `tab` toggles focus between input
   and panel; panel keys `1`-`4` change tabs, `p` pauses, `r`/`R` select a role in the Roles box
   and `a m e o` change the selected role from any tab (in Diff, `m` merges while a merge is
@@ -1291,7 +1298,7 @@ active gives way to the title and State.
   keeps running in the TUI process. Unsent input is kept per crew. Slash commands: `/pause
   /resume /steer /stop /fix /model /effort /agent /approvals`.
 - Chat: incremental projection of the crew events. Messages, questions and answers show their whole
-  text, wrapped; your own long text and engine reports fold after 12 lines. A tool call or
+  text, wrapped by display width (a wide CJK character takes two cells); your own long text and engine reports fold after 12 lines. A tool call or
   subagent is one line; a subagent line counts its nested tool calls and, once it ended, its tokens
   (`▸ Executor · Explore · 9 tools · 31k tok`). `enter` opens a fold, a tool's output, or a very long message from the
   role transcript. `↑↓` go by row and by line through a row taller than the view, `pgup`/`pgdn`

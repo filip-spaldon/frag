@@ -21,8 +21,9 @@ pub struct Console {
     input: Input,
     /// The approval card the user chose Allow on (never carried over to another card).
     allow: Option<i64>,
-    /// A destructive card option pressed once (card id, key): the same key again confirms it.
-    armed: Option<(i64, crossterm::event::KeyCode)>,
+    /// A destructive card option pressed once (card id, key, option): the same key again confirms it,
+    /// only while it still names the same option (a refreshed HEAD card maps `2` to another action).
+    armed: Option<(i64, crossterm::event::KeyCode, String)>,
     plan_scroll: u16,
     /// Largest useful scroll, set by the last draw.
     plan_max: std::cell::Cell<u16>,
@@ -47,8 +48,6 @@ enum Tab { Chat, Plan, Diff, Roles }
 
 pub(super) enum Action {
     Command(Command),
-    /// Commands sent one after another (`/fix 2 3 <text>`); the last request is tracked.
-    Commands(Vec<Command>),
     /// An answer to the request the card shows.
     Reply(Command, i64),
     Edit(Role),
@@ -71,7 +70,8 @@ struct Overview {
     card: Option<Card>,
     /// The older single-agent session this crew continues.
     continued: Option<String>,
-    /// When the last role finished: the clock of a crew that does not work stops there.
+    /// When the last role finished or the crew began to wait for an answer: the clock of a crew
+    /// that does not work stops there.
     worked_until: Option<i64>,
 }
 
@@ -130,7 +130,7 @@ impl Overview {
         let continued = conn.query_row("SELECT json_extract(payload_json,'$.session') FROM crew_events
             WHERE session_id=?1 AND kind='continued' ORDER BY id LIMIT 1", [sid], |r| r.get(0)).optional()?.flatten();
         let worked_until = conn.query_row("SELECT MAX(ts) FROM crew_events WHERE session_id=?1
-            AND kind IN ('message','cost','paused','stopped')", [sid], |r| r.get(0))?;
+            AND kind IN ('message','cost','paused','stopped','question','ask_user','permission')", [sid], |r| r.get(0))?;
         let plan = conn.query_row(
             "SELECT id,COALESCE(json_extract(payload_json,'$.first'),1),
                 COALESCE(json_extract(payload_json,'$.last'),9223372036854775807)
@@ -173,6 +173,9 @@ impl Overview {
                 CASE WHEN r.status IN ('running','waiting') THEN
                     (SELECT group_concat(json_extract(s.payload_json,'$.name'), char(31)) FROM crew_events s
                      WHERE s.session_id=r.session_id AND s.role=r.role AND s.kind='subagent_start'
+                       -- Only the current turn: a crashed earlier turn leaves unmatched starts behind.
+                       AND s.id > COALESCE((SELECT MAX(t.id) FROM crew_events t WHERE t.session_id=r.session_id
+                           AND t.role=r.role AND t.kind='turn'), 0)
                        AND NOT EXISTS(SELECT 1 FROM crew_events e WHERE e.session_id=s.session_id AND e.id>s.id
                            AND e.parent_id=s.id AND e.kind='tool_result')) END
              FROM crew_roles r WHERE r.session_id=?1")?;
@@ -218,7 +221,8 @@ impl Overview {
     /// Work time since the user last started the crew (a message, an answer or a resume).
     fn elapsed(&self) -> String {
         let start = self.runtime.started_at.max(self.runtime.window_at);
-        let end = if matches!(self.row.status.as_str(), "running" | "waiting") { now_ms() } else { self.worked_until.unwrap_or(start) };
+        // A crew that waits for your answer does not work: its clock stands still until the answer.
+        let end = if self.row.status == "running" { now_ms() } else { self.worked_until.unwrap_or(start) };
         let seconds = end.saturating_sub(start).max(0) / 1000;
         if seconds < 60 { format!("{seconds}s") } else { format!("{}m {}s", seconds / 60, seconds % 60) }
     }
@@ -350,8 +354,8 @@ impl Console {
             if let Some(card) = self.data.card.as_ref().filter(|_| self.input.text().is_empty()) {
                 if let Some(command) = card.key(key) { return Ok(Some(Action::Reply(command, card.id))); }
                 if let Some(choice) = card.choice(key) {
-                    if let Some(option) = card.confirms(key) && armed != Some((card.id, key.code)) {
-                        self.armed = Some((card.id, key.code));
+                    if let Some(option) = card.confirms(key) && armed != Some((card.id, key.code, option.to_owned())) {
+                        self.armed = Some((card.id, key.code, option.to_owned()));
                         anyhow::bail!("press {} again to {option}", key.code);
                     }
                     return self.card_choice(choice);
@@ -445,11 +449,8 @@ impl Console {
                 let picks = !ids.is_empty() && ids.iter().all(|id| self.data.tasks.iter()
                     .any(|task| task.ord == *id && task.status == crate::crew::model::TaskStatus::Proposed));
                 if !picks { Command::Message(format!("Fix request: {args}")) }
-                else if rest.is_empty() { Command::RunTasks(ids) }
-                else {
-                    // Free text after the numbers goes to the Coordinator after the picked tasks.
-                    return Ok(Some(Action::Commands(vec![Command::RunTasks(ids), Command::Message(format!("Fix request: {rest}"))])));
-                }
+                // Free text after the numbers rides along: the engine passes it on only when the picks validate.
+                else { Command::RunTasks(ids, (!rest.is_empty()).then(|| rest.to_owned())) }
             }
             "approvals" if args.is_empty() => {
                 ensure!(self.data.card.is_none(), "answer the card first");
@@ -863,7 +864,12 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, console: &Console, tokens: &str) 
         data.tracker.roots.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
     });
     let tracking = if tracking == data.row.cwd { String::new() } else { format!(" · {tracking}") };
-    let mut text = format!("{}\nchanges {}{}\n{} · {tokens} tok · {}", data.row.cwd, data.row.changes, tracking, data.row.approvals, data.elapsed());
+    // The path keeps one line (its tail), so it never pushes the quota out of the pane.
+    let width = usize::from(super::ui::pane("", false).inner(crew).width).max(2);
+    let count = data.row.cwd.chars().count();
+    let cwd = if count <= width { data.row.cwd.clone() }
+        else { format!("…{}", data.row.cwd.chars().skip(count - (width - 1)).collect::<String>()) };
+    let mut text = format!("{cwd}\nchanges {}{}\n{} · {tokens} tok · {}", data.row.changes, tracking, data.row.approvals, data.elapsed());
     let used = data.roles.iter().filter_map(|role| role.agent).fold(Vec::new(), |mut used, agent| {
         if !used.contains(&agent) { used.push(agent); }
         used

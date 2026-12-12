@@ -2271,6 +2271,22 @@ fn switching_the_agent_of_a_limited_role_resumes_the_crew() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn switching_the_model_of_a_limited_role_resumes_the_crew() -> Result<()> {
+    let fixture = limit_fixture(None)?;
+    let mut engine = limited_crew(&fixture)?;
+    let mut spec = db::crew(&fixture.store()?.conn, engine.id())?.roles[&Role::Coordinator].clone().unwrap();
+    // The same spec again is not a switch: the crew stays paused.
+    engine.command(Command::SetRole(Role::Coordinator, Some(spec.clone())))?;
+    assert_eq!(runtime(&fixture, engine.id())?["status"], "paused");
+    spec.model = "another-model".into();
+    engine.command(Command::SetRole(Role::Coordinator, Some(spec)))?;
+    assert_eq!(runtime(&fixture, engine.id())?["status"], "running");
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&fixture.store()?.conn, engine.id())?.status, "done");
+    Ok(())
+}
+
 // Phase 4 task 2: mid-session changes.
 
 fn coordinator_spec(fixture: &Fixture, id: &str) -> Result<RoleConfig> {
@@ -2774,15 +2790,21 @@ fn review_only_starts_with_a_review_and_runs_only_picked_findings() -> Result<()
     assert_eq!(db::crew(&store.conn, engine.id())?.status, "done");
     let proposed = db::events(&store.conn, engine.id())?.into_iter().find(|e| e.kind == "proposed").unwrap();
     assert!(proposed.text.contains("2. Fix off by one\n3. Add the test") && proposed.text.ends_with("/fix 2 3"), "{}", proposed.text);
-    assert!(engine.command(Command::RunTasks(vec![1])).is_err());
-    assert!(engine.command(Command::RunTasks(vec![9])).is_err());
-    engine.command(Command::RunTasks(vec![3]))?;
+    assert!(engine.command(Command::RunTasks(vec![1], None)).is_err());
+    // A failed pick drops its note: nothing reaches the Coordinator.
+    assert!(engine.command(Command::RunTasks(vec![9], Some("keep the API".into()))).is_err());
+    assert!(!db::events(&store.conn, engine.id())?.iter().any(|e| e.text.contains("keep the API")));
+    engine.command(Command::RunTasks(vec![3], None))?;
     drive(&mut engine)?;
     assert_eq!(status(&engine)?, [TaskStatus::Accepted, TaskStatus::Proposed, TaskStatus::Accepted],
         "{:#?}", db::events(&store.conn, engine.id())?.iter().map(|e| (&e.kind, &e.text)).collect::<Vec<_>>());
-    let wire = Command::RunTasks(vec![2, 3]).to_wire(None);
+    let wire = Command::RunTasks(vec![2, 3], None).to_wire(None);
     assert_eq!(wire["cmd"], "run_tasks");
-    assert_eq!(wire["args"]["tasks"], json!([2, 3]));
+    assert_eq!(wire, json!({"cmd":"run_tasks","args":{"tasks":[2, 3]},"request":null}));
+    // The old inbox form (no note) still reads; a note round-trips.
+    assert!(matches!(Command::from_wire(&wire)?, (Command::RunTasks(ids, None), None) if ids == [2, 3]));
+    let wire = Command::RunTasks(vec![2], Some("keep it".into())).to_wire(Some(4));
+    assert!(matches!(Command::from_wire(&wire)?, (Command::RunTasks(ids, Some(note)), Some(4)) if ids == [2] && note == "keep it"));
     Ok(())
 }
 
@@ -2811,7 +2833,7 @@ fn review_only_skips_the_memory_pass_while_findings_wait_for_a_pick() -> Result<
     drive(&mut engine)?;
     assert_eq!(db::crew(&fixture.store()?.conn, &sid)?.status, "done");
     assert_eq!(memory_passes(&fixture, &sid)?, 0, "no pass while a proposed task waits");
-    engine.command(Command::RunTasks(vec![2]))?;
+    engine.command(Command::RunTasks(vec![2], None))?;
     drive(&mut engine)?;
     assert_eq!(memory_passes(&fixture, &sid)?, 1, "one pass once the picked work is done");
     Ok(())
@@ -2841,6 +2863,12 @@ fn review_only_on_a_dirty_git_tree_uses_snapshots_and_other_presets_refuse() -> 
     assert_eq!(engine.changes(), Changes::Snapshots);
     assert_eq!(db::crew(&fixture.store()?.conn, engine.id())?.changes, "snapshots");
         assert!(db::events(&fixture.store()?.conn, engine.id())?.iter().any(|e| e.text == super::engine::REVIEW_SNAPSHOTS));
+    drop(engine);
+    // A New Session form passes no goal: the same fallback applies and the crew opens idle.
+    let engine = Engine::create_with_roles(fixture.store()?, fixture.paths.clone(), cfg.clone(), Script::default(),
+        NewCrew { goal: "", ..request("review-only") }, cfg.preset("review-only")?)?;
+    assert_eq!(engine.changes(), Changes::Snapshots);
+    assert_eq!(db::crew(&fixture.store()?.conn, engine.id())?.status, "idle");
     assert_eq!(git(&["symbolic-ref", "--short", "HEAD"])?, "main");
     assert_eq!(fs::read_to_string(fixture.folder.join("a.txt"))?, "user edit");
     Ok(())

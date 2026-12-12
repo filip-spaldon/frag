@@ -1493,7 +1493,8 @@ fn fit_dialog(f: &mut Frame, area: Rect, title: &str, danger: bool, lines: Vec<L
     f.render_widget(Paragraph::new(v).block(frame(title, danger).padding(Padding::new(2, 2, pad, 0))), r);
 }
 
-/// Breaks a styled line into lines of at most `w` columns, at a space where one is near.
+/// Breaks a styled line into lines of at most `w` columns, at a space where one is near. Columns
+/// are display cells: a wide (CJK) character takes two.
 pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
     let w = w.max(1);
     let cells: Vec<(char, Style)> = l
@@ -1501,42 +1502,44 @@ pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
         .iter()
         .flat_map(|s| s.content.chars().map(move |c| (if c.is_control() { ' ' } else { c }, s.style)))
         .collect();
+    let cell_width = |c: char| Span::raw(&*c.encode_utf8(&mut [0; 4])).width();
+    let widths: Vec<usize> = cells.iter().map(|&(c, _)| cell_width(c)).collect();
     let finish = |spans: Vec<Span<'static>>| {
         let mut line = Line::from(spans).style(l.style);
         line.alignment = l.alignment;
         line
     };
-    if cells.len() <= w {
-        return vec![finish(
-            cells
-                .into_iter()
-                .fold(Vec::<Span<'static>>::new(), |mut acc, (c, st)| {
-                    match acc.last_mut() {
-                        Some(sp) if sp.style == st => sp.content.to_mut().push(c),
-                        _ => acc.push(Span::styled(c.to_string(), st)),
-                    }
-                    acc
-                }),
-        )];
+    let spans_of = |part: &[(char, Style)]| {
+        part.iter().fold(Vec::<Span<'static>>::new(), |mut acc, &(c, st)| {
+            match acc.last_mut() {
+                Some(sp) if sp.style == st => sp.content.to_mut().push(c),
+                _ => acc.push(Span::styled(c.to_string(), st)),
+            }
+            acc
+        })
+    };
+    if widths.iter().sum::<usize>() <= w {
+        return vec![finish(spans_of(&cells))];
     }
     let mut out = Vec::new();
     let mut i = 0;
     while i < cells.len() {
-        let mut end = (i + w).min(cells.len());
+        // The longest run from `i` that fits in `w` cells (at least one character).
+        let mut end = i;
+        let mut used = 0;
+        let mut half = None;
+        while end < cells.len() && (end == i || used + widths[end] <= w) {
+            used += widths[end];
+            end += 1;
+            if half.is_none() && used >= w / 2 { half = Some(end); }
+        }
         if end < cells.len() {
             // Break after the last space of the row, unless that leaves it under half full.
-            if let Some(sp) = (i + w / 2..end).rev().find(|&j| cells[j].0 == ' ') {
+            if let Some(sp) = (half.unwrap_or(end).saturating_sub(1)..end).rev().find(|&j| cells[j].0 == ' ') {
                 end = sp + 1;
             }
         }
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        for &(c, st) in &cells[i..end] {
-            match spans.last_mut() {
-                Some(s) if s.style == st => s.content.to_mut().push(c),
-                _ => spans.push(Span::styled(c.to_string(), st)),
-            }
-        }
-        out.push(finish(spans));
+        out.push(finish(spans_of(&cells[i..end])));
         i = end;
     }
     out

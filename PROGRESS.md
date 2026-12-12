@@ -808,3 +808,10 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   the dialog and cover cancel, a changed model, the lease and preset changes. 551 workspace tests
   (twice), strict all-targets Clippy, tmux on a copy of the real data with the mock driver at
   120x30, 160x8, 60x16 and 50x30. Open: crew turns and tokens in the list.
+
+- 2026-12-12 Crew rows in the list, Detail, `frag ls` and MCP count the crew's own Chat: turns are
+  your messages, the size is the text of messages and tool lines, tool I/O comes from the role
+  transcripts. They showed 0 turns and <1k tokens, because a crew has no segments of its own. The
+  same query covers pulled team crews. One regression test added. 552 workspace tests (twice),
+  strict all-targets Clippy, tmux on a copy of the real data at 120x30, 160x8, 60x16 and 50x30.
+  Open: live check of the automatic resume after a rate limit.

@@ -568,7 +568,8 @@ set them to the background color); palette 8 and 15 only appear together (the se
 Hidden / Trash (`A`/`tab` cycles). Columns: Session (title), Agent (the agents the session lives
 in, each once: `CL` for Claude, `CX` for Codex, `AG` for Agy), Folder (up to 48 columns,
 shortened from the left), Turns (user prompts), Tokens (estimated size of dialog and tool
-markers, shown as `22k` or `<1k`), Last active (`just now`,
+markers, shown as `22k` or `<1k`; a crew row counts your messages and the size of its Chat, not
+the tokens its agents used, which the console header shows), Last active (`just now`,
 `5 min ago`, `3 h ago`, `yesterday`, `4 days ago`, then a date). `s` sorts by the next column
 (text A to Z; prompts, size and time the largest or newest first), `S` reverses; the sorted
 column carries `▲` / `▼`, after its name or before it in the number columns. Every column keeps

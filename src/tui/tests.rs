@@ -2960,6 +2960,33 @@ fn crew_chat_shows_whole_messages_and_scrolls_through_them() -> anyhow::Result<(
 }
 
 #[test]
+fn crew_row_counts_the_turns_and_size_of_its_chat() -> anyhow::Result<()> {
+    use crate::crew::{db::{self, EventInput}, model::Role};
+    use serde_json::{Value, json};
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Counted fixture")?;
+    let before = fx.app.ctx.store.session(&sid)?; // the goal is the first turn
+    let add = |kind, role, text: &str, payload| db::event(&fx.app.ctx.store.conn, &sid,
+        EventInput { kind, role, task: None, parent: None, text, payload });
+    add("user", None, &"u".repeat(3_000), Value::Null)?;
+    add("turn", Some(Role::Coordinator), &"t".repeat(90_000), Value::Null)?;
+    add("message", Some(Role::Coordinator), &"m".repeat(9_000), Value::Null)?;
+    add("tool_start", Some(Role::Executor), &"c".repeat(600), json!({"name":"Bash"}))?;
+    // What a role was sent stays out of the size; its tool output counts as tool I/O.
+    let role: String = fx.app.ctx.store.conn.query_row("SELECT role_session_id FROM crew_roles WHERE session_id=?1 AND role='executor'", [&sid], |r| r.get(0))?;
+    fx.app.ctx.store.conn.execute("INSERT INTO segments(id,session_id,position,agent,native_id,transcript_path,cwd,source,turns,dialog_chars,io_chars)
+        VALUES('crew:role-1',?1,0,'codex','role-1','crew:role-1','/w','crew',5,50000,700)", [&role])?;
+    let row = fx.app.ctx.store.session(&sid)?;
+    assert_eq!((row.turns, row.dialog_chars - before.dialog_chars, row.marker_chars, row.io_chars), (2, 12_000, 600, 700));
+    assert_eq!(before.turns, 1);
+    fx.app.reload();
+    let out = render(&mut fx.app, 160, 30);
+    let line = out.lines().find(|line| line.contains("Counted fixture")).unwrap();
+    assert!(line.contains(" 2 ") && line.contains(" 4k "), "{line}");
+    Ok(())
+}
+
+#[test]
 fn crew_clock_stops_when_the_crew_is_done() -> anyhow::Result<()> {
     let mut fx = fx();
     let (sid, _) = crew_fixture(&mut fx, "Clock fixture")?;

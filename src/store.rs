@@ -1749,14 +1749,20 @@ impl Store {
 
     fn query_sessions(&self, where_: &str, args: &[&dyn rusqlite::ToSql], limit: Option<usize>) -> Result<Vec<SessionRow>> {
         let limit = limit.map(|l| format!(" LIMIT {l}")).unwrap_or_default();
+        // A crew has no segments of its own: its size and turns are those of its Chat. The role
+        // transcripts would count every prompt and crew card again.
+        let chat = |kinds: &str| format!(
+            "(SELECT COALESCE(SUM(length(text)),0) FROM crew_events WHERE session_id=s.id AND kind IN ({kinds}))");
         let sql = format!(
             "SELECT s.id, s.title, {SESSION_CWD}, s.origin, s.status, s.created_at, s.updated_at,
                     (SELECT group_concat(agent, ',') FROM (SELECT agent FROM segments WHERE session_id=s.id ORDER BY position)),
                     (SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id),
-                    (SELECT COALESCE(SUM(dialog_chars),0) FROM segments WHERE session_id=s.id),
-                    (SELECT COALESCE(SUM(marker_chars),0) FROM segments WHERE session_id=s.id),
-                    (SELECT COALESCE(SUM(io_chars),0) FROM segments WHERE session_id=s.id),
-                    (SELECT COALESCE(SUM(turns),0) FROM segments WHERE session_id=s.id),
+                    CASE s.kind WHEN 'crew' THEN {} ELSE (SELECT COALESCE(SUM(dialog_chars),0) FROM segments WHERE session_id=s.id) END,
+                    CASE s.kind WHEN 'crew' THEN {} ELSE (SELECT COALESCE(SUM(marker_chars),0) FROM segments WHERE session_id=s.id) END,
+                    (SELECT COALESCE(SUM(io_chars),0) FROM segments WHERE session_id=s.id
+                        OR (s.kind='crew' AND session_id IN (SELECT id FROM sessions WHERE parent_id=s.id))),
+                    CASE s.kind WHEN 'crew' THEN (SELECT COUNT(*) FROM crew_events WHERE session_id=s.id AND kind='user')
+                        ELSE (SELECT COALESCE(SUM(turns),0) FROM segments WHERE session_id=s.id) END,
                     s.hidden,
                     s.workspace,
                     s.share_mode,
@@ -1766,7 +1772,8 @@ impl Store {
                     s.sync_status,
                     s.redact_on_push
              FROM sessions s {where_}
-             ORDER BY COALESCE((SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id), s.updated_at) DESC{limit}"
+             ORDER BY COALESCE((SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id), s.updated_at) DESC{limit}",
+            chat("'user','message'"), chat("'tool_start','subagent_start','snapshot_tool'"),
         );
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map(args, |r| {

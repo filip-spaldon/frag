@@ -1,4 +1,5 @@
-use crate::crew::model::Role;
+use super::theme;
+use crate::crew::model::{Role, TaskStatus};
 use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::HashMap;
@@ -10,6 +11,27 @@ pub(super) fn role_name(role: Role) -> &'static str {
         Role::Executor => "Executor",
         Role::Tester => "Tester",
         Role::Reviewer => "Reviewer",
+    }
+}
+
+pub(super) fn role_abbreviation(role: Role, short: bool) -> &'static str {
+    let (shortest, abbreviation) = match role {
+        Role::Coordinator => ("Co", "Coord"),
+        Role::Planner => ("Pl", "Plan"),
+        Role::Executor => ("Ex", "Exec"),
+        Role::Tester => ("Te", "Test"),
+        Role::Reviewer => ("Re", "Rev"),
+    };
+    if short { shortest } else { abbreviation }
+}
+
+pub(super) fn task_icon(status: TaskStatus) -> (&'static str, ratatui::style::Style) {
+    match status {
+        TaskStatus::Accepted => ("✓", theme::ok()),
+        TaskStatus::Running | TaskStatus::Testing | TaskStatus::Reviewing => ("◐", theme::key()),
+        TaskStatus::Blocked => ("✗", theme::err()),
+        TaskStatus::Skipped => ("■", theme::dim()),
+        _ => ("○", theme::dim()),
     }
 }
 

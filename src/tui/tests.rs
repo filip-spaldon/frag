@@ -66,11 +66,30 @@ fn fx() -> Fx {
     Fx { app, dir, claude_sid: sa, mixed_sid: sb }
 }
 
-fn render(app: &mut App, w: u16, h: u16) -> String {
+fn render_buffer(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
     let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
     t.draw(|f| ui::draw(f, app)).unwrap();
-    let b = t.backend().buffer();
-    (0..h).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    t.backend().buffer().clone()
+}
+
+fn buffer_text(b: &ratatui::buffer::Buffer) -> String {
+    (0..b.area.height).map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>().join("\n")
+}
+
+fn render(app: &mut App, w: u16, h: u16) -> String {
+    buffer_text(&render_buffer(app, w, h))
+}
+
+fn styled_text(b: &ratatui::buffer::Buffer, text: &str, style: ratatui::style::Style) -> bool {
+    b.content.chunks_exact(usize::from(b.area.width)).any(|row| {
+        row.windows(text.chars().count()).any(|cells| {
+            cells.iter().map(|cell| cell.symbol()).collect::<String>() == text
+                && cells.iter().all(|cell| style.fg.is_none_or(|fg| cell.fg == fg)
+                    && style.bg.is_none_or(|bg| cell.bg == bg)
+                    && cell.modifier.contains(style.add_modifier))
+        })
+    })
 }
 
 fn ch(c: char) -> KeyEvent {
@@ -2932,7 +2951,7 @@ fn crew_console_keeps_input_and_shows_external_ownership_at_four_sizes() -> anyh
     assert!(matches!(fx.app.screen, Screen::Console(_)));
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let out = render(&mut fx.app, w, h);
-        for text in ["Console fixture", "Roles", "Tasks", "Chat", "read-only", "Message"] {
+        for text in ["Console fixture", "Roles", "Tasks", "Chat", "Read-only", "Message"] {
             assert!(out.contains(text), "{text}:\n{out}");
         }
     }
@@ -3064,7 +3083,9 @@ fn crew_clock_stops_when_the_crew_is_done() -> anyhow::Result<()> {
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("1m 5s"), "{out}");
+    assert!(out.contains("✓ Done    1 min ·"), "{out}");
+    let Screen::Console(console) = &fx.app.screen else { panic!("expected console") };
+    assert_eq!(console.elapsed_seconds(), 65);
     Ok(())
 }
 
@@ -3082,7 +3103,9 @@ fn crew_clock_stands_still_while_the_crew_waits_for_an_answer() -> anyhow::Resul
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("2m 5s"), "{out}");
+    assert!(out.contains("! Needs you    2 min ·"), "{out}");
+    let Screen::Console(console) = &fx.app.screen else { panic!("expected console") };
+    assert_eq!(console.elapsed_seconds(), 125);
     Ok(())
 }
 
@@ -3103,8 +3126,8 @@ fn crew_plan_appears_and_sends_feedback_to_the_coordinator() -> anyhow::Result<(
     let sid = engine.id().to_owned();
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
-    let out = render(&mut fx.app, 120, 30);
-    assert!(!out.contains("2 Plan"), "{out}");
+    let buffer = render_buffer(&mut fx.app, 120, 30);
+    assert!(styled_text(&buffer, " 2 Plan ", super::theme::dim()), "{}", buffer_text(&buffer));
     let db = &fx.app.ctx.store.conn;
     db::add_tasks(db, &sid, &[TaskInput { title: "Update sample".into(),
         details_md: "Set the fixture value".into(), verify_md: "Inspect sample".into() }])?;
@@ -3160,7 +3183,9 @@ fn crew_diff_shows_the_patch_and_requires_confirmation_for_file_undo() -> anyhow
     let out = render(&mut fx.app, 120, 30);
     assert!(out.contains("sample.txt") && out.contains("-before fixture") && out.contains("+after fixture"), "{out}");
     fx.app.on_key(ch('u'));
-    assert!(render(&mut fx.app, 120, 30).contains("type undo"));
+    let buffer = render_buffer(&mut fx.app, 120, 30);
+    assert!(buffer_text(&buffer).contains("type undo"));
+    assert!(styled_text(&buffer, "Confirm changes", super::theme::err()));
     assert_eq!(std::fs::read_to_string(&file)?, "after fixture\n");
     type_str(&mut fx.app, "undo");
     fx.app.on_key(code(KeyCode::Enter));
@@ -3311,7 +3336,7 @@ fn crew_input_error_line_and_focus_work_at_four_sizes() -> anyhow::Result<()> {
         assert!(out.contains("unknown command /bogus") && out.contains("/bogus"), "{w}x{h}\n{out}");
     }
     fx.app.on_key(code(KeyCode::Tab));
-    assert!(render(&mut fx.app, 120, 30).contains("Tab Focus") || render(&mut fx.app, 120, 30).contains("tab Focus"));
+    assert!(render(&mut fx.app, 120, 30).contains("tab Input"));
     fx.app.on_key(ch('4'));
     assert!(render(&mut fx.app, 120, 30).contains("Last assignment"));
     fx.app.on_key(ch('1'));
@@ -3381,11 +3406,13 @@ fn crew_approval_card_defaults_to_deny_and_never_takes_letters() -> anyhow::Resu
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
-        let out = render(&mut fx.app, w, h);
-        for text in ["Approval needed", "[Deny]", "Allow"] {
+        let buffer = render_buffer(&mut fx.app, w, h);
+        let out = buffer_text(&buffer);
+        assert!(styled_text(&buffer, " Deny ", super::theme::selected()), "{out}");
+        for text in ["! Approval", "Deny", "Allow"] {
             assert!(out.contains(text), "{text} at {w}x{h}\n{out}");
         }
-        if w >= 60 && h > 8 { assert!(out.contains("Approval needed · Executor"), "{w}x{h}\n{out}"); }
+        if w >= 60 && h > 8 { assert!(out.contains("Approval · Executor"), "{w}x{h}\n{out}"); }
         if w >= 120 { assert!(out.contains("Write file") && out.contains("src/lib.rs"), "{w}x{h}\n{out}"); }
     }
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
@@ -3397,7 +3424,7 @@ fn crew_approval_card_defaults_to_deny_and_never_takes_letters() -> anyhow::Resu
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let Screen::Console(console) = &fx.app.screen else { unreachable!() };
         let _ = console;
-        assert!(render(&mut fx.app, w, h).contains("[Allow]"), "{w}x{h}");
+        assert!(styled_text(&render_buffer(&mut fx.app, w, h), " Allow ", super::theme::selected()), "{w}x{h}");
     }
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
@@ -3592,7 +3619,7 @@ fn enter_on_a_native_session_continues_it_as_a_crew_seeded_from_its_history() ->
         let out = render(&mut fx.app, w, h);
         assert!(out.contains("Continue: Fix") || out.contains("Message"), "{w}x{h}:\n{out}");
     }
-    assert!(render(&mut fx.app, 120, 30).contains(&format!("continues {}", &old[..old.len().min(12)])));
+    assert!(render(&mut fx.app, 120, 30).contains(&format!("Continues {}", &old[..old.len().min(12)])));
     fx.app.shutdown();
     let db = Store::open(&fx.app.ctx.paths.db)?;
     assert_eq!((db.session(&old)?.updated_at, db.session_items(&old, true)?.len()), before);
@@ -3698,11 +3725,11 @@ fn crew_roles_display_the_prompt_source_at_narrow_and_wide_sizes() -> anyhow::Re
         for (width, height) in [(160, 8), (120, 30), (60, 16), (50, 30), (36, 30)] {
             let out = render(&mut fx.app, width, height);
             if width == 36 && expected.contains("roles/") {
-                assert!(out.lines().any(|line| line.trim_end().ends_with("Prompt built-in +")), "{out}");
-                assert!(out.lines().any(|line| line.trim_end().ends_with("roles/coordinator.md")), "{out}");
+                assert!(out.lines().any(|line| line.trim_end_matches([' ', '│']).ends_with("Prompt built-in +")), "{out}");
+                assert!(out.lines().any(|line| line.trim_end_matches([' ', '│']).ends_with("roles/coordinator.md")), "{out}");
                 continue;
             }
-            assert!(out.lines().any(|line| line.trim_end().ends_with(expected)), "{width}x{height}\n{out}");
+            assert!(out.lines().any(|line| line.trim_end_matches([' ', '│']).ends_with(expected)), "{width}x{height}\n{out}");
         }
     }
     Ok(())
@@ -3822,10 +3849,10 @@ fn crew_rate_limit_shows_in_the_list_the_header_and_the_hint() -> anyhow::Result
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let out = render(&mut fx.app, w, h);
         assert!(out.contains("rate limit"), "{w}x{h}\n{out}");
-        assert!(out.contains("/agent") || w < 60, "{w}x{h}\n{out}");
+        assert!(out.contains("3 Another agent") && out.contains("Paused · Executor"), "{w}x{h}\n{out}");
     }
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains(&format!("Executor rate limited until {time}")), "{out}");
+    assert!(out.contains(&format!("resets at {time}")), "{out}");
     {
         let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
         for c in "/agent codex".chars() { console.key(&fx.app.ctx, ch(c))?; }
@@ -3840,7 +3867,7 @@ fn crew_rate_limit_shows_in_the_list_the_header_and_the_hint() -> anyhow::Result
         console.refresh(&fx.app.ctx)?;
     }
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("reset time unknown") && out.contains("rate limit ?"), "{out}");
+    assert!(out.to_lowercase().contains("reset time unknown") && out.contains("Paused · Executor"), "{out}");
     fx.app.on_key(code(KeyCode::Esc));
     fx.app.reload();
     assert!(render(&mut fx.app, 120, 30).contains("rate limit ?"));
@@ -3912,12 +3939,12 @@ fn crew_chat_filter_cycles_through_roles_and_subagents() -> anyhow::Result<()> {
     // Coordinator, Planner, Executor
     for _ in 0..3 { fx.app.on_key(ch('f')); }
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("1 Chat (Executor)") && !out.contains("reviewer note"), "{out}");
+    assert!(out.contains("Executor · f Filter") && !out.contains("reviewer note"), "{out}");
     // Tester, Reviewer, then the first subagent
     for _ in 0..3 { fx.app.on_key(ch('f')); }
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let out = render(&mut fx.app, w, h);
-        assert!(out.contains("Chat (▸ Explore)") || w < 60, "{w}x{h}\n{out}");
+        assert!(out.contains("▸ Explore · f Filter") || w < 60, "{w}x{h}\n{out}");
         assert!(out.contains("find the SQL") || h < 16 || out.contains("Explore"), "{w}x{h}\n{out}");
         assert!(!out.contains("reviewer note"), "{out}");
     }
@@ -3952,7 +3979,7 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
     fx.app.on_key(code(KeyCode::Enter));
     let out = render(&mut fx.app, 160, 40);
     assert!(out.contains("▸ Executor · Explore · find the search SQL · 2 tools · 31k tok"), "{out}");
-    assert!(out.contains("▸ Scout") && out.contains("5h Claude 42%") && out.contains("2 files +3 -1"), "{out}");
+    assert!(out.contains("▸ Scout") && out.contains("CL 42%") && out.contains("+3 −1"), "{out}");
     fx.app.on_key(code(KeyCode::Tab));
     fx.app.on_key(ch('4'));
     assert!(render(&mut fx.app, 160, 40).contains("▸ Scout"));
@@ -3961,8 +3988,10 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
     fx.app.on_key(ch('r'));
     fx.app.on_key(ch('r'));
     fx.app.on_key(ch('m'));
-    let out = render(&mut fx.app, 160, 40);
+    let buffer = render_buffer(&mut fx.app, 160, 40);
+    let out = buffer_text(&buffer);
     assert!(out.contains("Model · Executor ›"), "{out}");
+    assert!(styled_text(&buffer, "Model · Executor", super::theme::key()), "{out}");
     fx.app.on_key(code(KeyCode::Esc));
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] { render(&mut fx.app, w, h); }
     // A new turn of the Executor: the unmatched Scout of the earlier (crashed) turn is not running.
@@ -3978,7 +4007,7 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     console.refresh(&fx.app.ctx)?;
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("5h Claude 42%") && out.contains("…"), "{out}");
+    assert!(out.contains("CL 42%") && out.contains("…"), "{out}");
     Ok(())
 }
 
@@ -3988,19 +4017,20 @@ fn crew_console_sidebar_keeps_effort_hangs_task_lines_and_names_changes() -> any
     let mut fx = fx();
     let (sid, _) = crew_fixture(&mut fx, "Sidebar fixture")?;
     let conn = &fx.app.ctx.store.conn;
-    conn.execute("UPDATE crew_roles SET model='gemini-4-hydrogen-preview',effort='high' WHERE session_id=?1 AND role='reviewer'", [&sid])?;
+    conn.execute("UPDATE crews SET roles_json=json_set(roles_json,'$.reviewer.model','gemini-4-hydrogen-preview-with-an-even-longer-name','$.reviewer.effort','high') WHERE session_id=?1", [&sid])?;
     conn.execute("INSERT INTO crew_tasks(session_id,ord,title,details_md,verify_md,status,tries,diff_stat)
-        VALUES (?1,1,'Update the sample file','','','accepted',1,?2)", rusqlite::params![sid,
+        VALUES (?1,1,'Update the sample file and document the expected output for the verification step','','','accepted',1,?2)", rusqlite::params![sid,
         json!({"files":["/a"],"stat":" a | 1 +\n 1 file changed, 1 insertion(+)\n"}).to_string()])?;
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
     let out = render(&mut fx.app, 120, 30);
     // A long model name gives way: the effort stays visible at the pane edge.
-    assert!(out.lines().any(|line| line.contains("Reviewer") && line.contains("… high")), "{out}");
+    let reviewer_profile = out.lines().skip_while(|line| !line.contains("Reviewer")).nth(1).unwrap_or_default();
+    assert!(reviewer_profile.contains("… · high"), "{out}");
     // A wrapped task line hangs under its title, not at the pane edge.
-    let wrapped = out.lines().skip_while(|line| !line.contains("│ 1 Update the sample")).nth(1).unwrap_or_default();
-    assert!(wrapped.starts_with("│   "), "{wrapped}\n{out}");
-    assert!(out.contains("changes off"), "{out}");
+    let wrapped = out.lines().skip_while(|line| !line.contains("✓ 1  Update the sample")).nth(1).unwrap_or_default();
+    assert!(wrapped.starts_with("  │      "), "{wrapped}\n{out}");
+    assert!(out.contains("Changes   off"), "{out}");
     // The Plan panel names its scroll keys.
     crate::crew::db::event(&fx.app.ctx.store.conn, &sid, crate::crew::db::EventInput { kind: "plan", role: None, task: None,
         parent: None, text: "Planner submitted a plan", payload: json!({}) })?;
@@ -4010,7 +4040,7 @@ fn crew_console_sidebar_keeps_effort_hangs_task_lines_and_names_changes() -> any
     fx.app.on_key(code(KeyCode::Tab));
     fx.app.on_key(ch('2'));
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("↑↓ Scroll · tab Focus · esc Back"), "{out}");
+    assert!(out.contains("↑↓ Scroll") && out.contains("1-4 Tabs") && out.contains("tab Input   esc Back"), "{out}");
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] { render(&mut fx.app, w, h); }
     Ok(())
 }
@@ -4025,8 +4055,8 @@ fn crew_diff_counts_files_in_the_singular() {
 fn crew_card_text_wraps_on_words() {
     let card = super::crew_card::Card::approvals("ask");
     for width in [40u16, 50, 60] {
-        let lines = card.lines(width, 10, false).iter().map(ToString::to_string).collect::<Vec<_>>();
-        for word in ["Bypass", "approvals", "confirmation."] {
+        let lines = card.lines(width, 10, false, 1).iter().map(ToString::to_string).collect::<Vec<_>>();
+        for word in ["Bypass", "approvals.", "confirm."] {
             assert!(lines.iter().any(|line| line.split(' ').any(|part| part == word)), "{word} at {width}: {lines:?}");
         }
     }
@@ -4217,7 +4247,7 @@ fn crew_of_a_team_workspace_opens_read_only_without_input_cards_undo_or_role_cha
     console.key(&fx.app.ctx, ch('1'))?;
     console.key(&fx.app.ctx, ch('f'))?;
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("1 Chat (Coordinator)"), "{out}");
+    assert!(out.contains("Coordinator · f Filter"), "{out}");
     fx.app.on_key(ch('4'));
     let out = render(&mut fx.app, 120, 30);
     assert!(out.contains("Roles") && !out.contains("Prompt"), "{out}");
@@ -4225,7 +4255,8 @@ fn crew_of_a_team_workspace_opens_read_only_without_input_cards_undo_or_role_cha
     fx.app.ctx.store.set_session_workspace(&sid, "personal", "private")?;
     let own = Console::open(&fx.app.ctx, sid, false)?;
     fx.app.screen = Screen::Console(Box::new(own));
-    assert!(render(&mut fx.app, 120, 30).contains("Answer ›"));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("─ Answer ") && out.contains("› Type an answer"), "{out}");
     Ok(())
 }
 
@@ -4342,8 +4373,8 @@ fn crew_rate_limit_card_offers_wait_another_model_and_another_agent() -> anyhow:
     let time = crate::crew::engine::clock_text(reset);
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let out = render(&mut fx.app, w, h);
-        assert!(out.contains("Executor hit a rate limit"), "{w}x{h}\n{out}");
-        if h > 8 { assert!(out.contains(&format!("Resets at {time}")) && out.contains("1 wait"), "{w}x{h}\n{out}"); }
+        assert!(out.contains("Executor paused · rate limit"), "{w}x{h}\n{out}");
+        if h > 8 { assert!(out.contains(&format!("resets at {time}")) && out.contains("1 Wait"), "{w}x{h}\n{out}"); }
     }
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     assert!(console.key(&fx.app.ctx, ch('3'))?.is_none());
@@ -4359,7 +4390,7 @@ fn crew_rate_limit_card_offers_wait_another_model_and_another_agent() -> anyhow:
     assert!(console.key(&fx.app.ctx, ch('1'))?.is_none());
     console.refresh(&fx.app.ctx)?;
     let out = render(&mut fx.app, 120, 30);
-    assert!(!out.contains("hit a rate limit") && out.contains("rate limit"), "{out}");
+    assert!(!out.contains("Executor paused · rate limit") && out.contains("rate limit"), "{out}");
     fx.app.shutdown();
     Ok(())
 }
@@ -4427,7 +4458,7 @@ fn crew_bare_approvals_opens_a_picker_and_fix_numbers_pick_tasks() -> anyhow::Re
     assert!(send(&mut fx, "/approvals")?.is_none());
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let out = render(&mut fx.app, w, h);
-        assert!(out.contains("Approvals") && out.contains("1 auto") && !out.contains("› /approvals"), "{w}x{h}\n{out}");
+        assert!(out.contains("/approvals · now") && out.contains("1 auto") && !out.contains("› /approvals"), "{w}x{h}\n{out}");
     }
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     assert!(matches!(console.key(&fx.app.ctx, ch('2'))?, Some(Action::Command(Command::Approvals(Approvals::Ask, None)))));
@@ -4575,7 +4606,9 @@ fn crew_work_clock_runs_past_a_wait_answered_inside_the_crew() -> anyhow::Result
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
     let out = render(&mut fx.app, 160, 30);
-    assert!(out.contains("3m 0s") && !out.contains("10s"), "{out}");
+    assert!(out.contains("3 min") && !out.contains("10 sec"), "{out}");
+    let Screen::Console(console) = &fx.app.screen else { panic!("expected console") };
+    assert_eq!(console.elapsed_seconds(), 180);
     Ok(())
 }
 
@@ -4593,7 +4626,9 @@ fn crew_work_clock_stops_at_the_wait_not_at_a_later_cost() -> anyhow::Result<()>
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
     let out = render(&mut fx.app, 160, 30);
-    assert!(out.contains("1m 0s") && !out.contains("8m 19s"), "{out}");
+    assert!(out.contains("1 min") && !out.contains("8 min"), "{out}");
+    let Screen::Console(console) = &fx.app.screen else { panic!("expected console") };
+    assert_eq!(console.elapsed_seconds(), 60);
     Ok(())
 }
 
@@ -4611,6 +4646,173 @@ fn crew_pane_long_root_keeps_the_quota_line() -> anyhow::Result<()> {
     for (w, h) in [(160, 30), (120, 30)] {
         let out = render(&mut fx.app, w, h);
         assert!(out.contains("5h") && out.contains("…"), "{w}x{h}\n{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn crew_console_pills_keep_their_text_and_style_after_a_long_title() -> anyhow::Result<()> {
+    use super::{console::Console, theme};
+    use crate::crew::{db, model::TaskInput};
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, &"Long title 日本語 ".repeat(20))?;
+    let conn = &fx.app.ctx.store.conn;
+    db::add_tasks(conn, &sid, &(1..=3).map(|n| TaskInput {
+        title: format!("Task {n}"), details_md: "Change the fixture".into(), verify_md: "Check the fixture".into(),
+    }).collect::<Vec<_>>())?;
+    let task = db::tasks(conn, &sid)?[1].id;
+    conn.execute("UPDATE crew_roles SET tokens_in=1200000 WHERE session_id=?1 AND role='reviewer'", [&sid])?;
+    let cases = [
+        ("idle", None, "pending", false, false, "New", theme::accent()),
+        ("running", Some("coordinator"), "pending", false, false, "Routing", theme::accent()),
+        ("running", Some("planner"), "pending", false, false, "Planning", theme::accent()),
+        ("running", Some("executor"), "running", false, false, "Executing 2/3", theme::accent()),
+        ("running", Some("tester"), "testing", false, false, "Testing 2/3", theme::accent()),
+        ("running", Some("reviewer"), "reviewing", false, false, "Reviewing 2/3", theme::accent()),
+        ("running", Some("coordinator"), "accepted", false, false, "Wrapping up", theme::accent()),
+        ("waiting", None, "pending", false, false, "! Needs you", theme::warn()),
+        ("waiting", None, "pending", true, false, "! Approval", theme::warn()),
+        ("paused", None, "pending", false, true, "Paused · Reviewer", theme::warn()),
+        ("paused", None, "pending", false, false, "Paused", theme::warn()),
+        ("done", None, "accepted", false, false, "✓ Done", theme::ok()),
+        ("stopped", None, "pending", false, false, "Stopped", theme::dim()),
+    ];
+    for (status, role, task_status, permission, limited, label, style) in cases {
+        let conn = &fx.app.ctx.store.conn;
+        conn.execute("UPDATE crew_tasks SET status=?2 WHERE session_id=?1", (&sid, task_status))?;
+        let active = role.map(|role| json!({"role":role,"task":task}));
+        let waiting = permission.then(|| json!({"Permission":{"id":1}}));
+        let limits = if limited { json!({"reviewer":null}) } else { json!({}) };
+        conn.execute("UPDATE crews SET status=?2,runtime_json=json_set(runtime_json,'$.active',json(?3),
+            '$.queue',json('[]'),'$.waiting',json(?4),'$.limit_pause',json(?5),'$.limits',json(?6),'$.tokens',220000)
+            WHERE session_id=?1", rusqlite::params![sid, status, json!(active).to_string(),
+                json!(waiting).to_string(), limited.to_string(), limits.to_string()])?;
+        fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid.clone(), false)?));
+        let buffer = render_buffer(&mut fx.app, 160, 40);
+        let out = buffer_text(&buffer);
+        let head = out.lines().next().unwrap();
+        assert!(head.contains('…') && head.contains("220k tok · approvals auto") && head.trim_end().ends_with("esc Back"), "{head}");
+        assert!(out.contains("1.2M tok"), "{out}");
+        assert!(head.contains(label) && styled_text(&buffer, &format!(" {label} "), theme::filled(style)), "{label}\n{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn crew_console_running_frame_at_five_sizes() -> anyhow::Result<()> {
+    use super::{console::Console, theme};
+    use crate::crew::{db::{self, EventInput}, model::{Role, TaskInput}};
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "frag crew ls a alias fcl")?;
+    let conn = &fx.app.ctx.store.conn;
+    db::add_tasks(conn, &sid, &["frag crew ls in cli.rs", "Tests for crew ls", "Alias fcl in ~/.config/zsh"]
+        .map(|title| TaskInput { title: title.into(), details_md: "Update the fixture".into(), verify_md: "Check the fixture".into() }))?;
+    let tasks = db::tasks(conn, &sid)?;
+    let start = crate::model::now_ms() - 600_000;
+    conn.execute("UPDATE crews SET status='running',approvals='ask',changes_mode='snapshots',
+        runtime_json=json_set(runtime_json,'$.status','running','$.active',json(?2),'$.started_at',?3,
+            '$.window_at',0,'$.tokens',220000),
+        roles_json=json_set(roles_json,'$.coordinator.model','claude-haiku-5-5',
+            '$.planner.model','claude-opus-5-5','$.tester.model','claude-sonnet-5-5'),
+        tracked_json=json_set(tracked_json,'$.mode','snapshots','$.branch','feat/crew','$.tasks',json(?4))
+        WHERE session_id=?1", rusqlite::params![sid, json!({"role":"reviewer","task":tasks[1].id}).to_string(), start,
+            json!({tasks[0].id.to_string(): {"title":tasks[0].input.title,"before":"t1-before","after":"t1-after","edited":[],"accepted":true},
+                   tasks[1].id.to_string(): {"title":tasks[1].input.title,"before":"t2-before","after":null,"edited":[],"accepted":false}}).to_string()])?;
+    conn.execute("UPDATE crew_tasks SET status='accepted',diff_stat=?2 WHERE id=?1", (
+        tasks[0].id, json!({"files":["src/cli.rs"],"stat":"1 file changed, 60 insertions(+), 3 deletions(-)"}).to_string()))?;
+    conn.execute("UPDATE crew_tasks SET status='reviewing',tries=2,test_json='{\"result\":\"pass\"}',diff_stat=?2 WHERE id=?1",
+        (tasks[1].id, json!({"files":["src/crew/tests.rs"],"stat":"1 file changed, 52 insertions(+), 2 deletions(-)"}).to_string()))?;
+    conn.execute("UPDATE crew_roles SET tokens_in=CASE role WHEN 'coordinator' THEN 8000 WHEN 'planner' THEN 88000
+        WHEN 'executor' THEN 97000 WHEN 'tester' THEN 17000 ELSE 10000 END WHERE session_id=?1", [&sid])?;
+    conn.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role='reviewer'", [&sid])?;
+    conn.execute("UPDATE crew_events SET text='Add frag crew ls and a shell alias' WHERE session_id=?1 AND kind='user'", [&sid])?;
+    db::event(conn, &sid, EventInput { kind: "plan", role: Some(Role::Planner), task: None, parent: None,
+        text: "Planner submitted a plan", payload: json!({"first":1,"last":3}) })?;
+    for (role, task, text) in [
+        (Role::Coordinator, tasks[0].id, "Task 1 accepted. Task 2 goes to the Executor."),
+        (Role::Executor, tasks[1].id, "The empty-store case now prints a message."),
+        (Role::Tester, tasks[1].id, "Pass. Empty and filled stores print the right lines."),
+    ] {
+        db::event(conn, &sid, EventInput { kind: "message", role: Some(role), task: Some(task), parent: None,
+            text, payload: json!({}) })?;
+    }
+    db::event(conn, &sid, EventInput { kind: "handoff", role: Some(Role::Executor), task: Some(tasks[1].id), parent: None,
+        text: "crew_done", payload: json!({}) })?;
+    db::event(conn, &sid, EventInput { kind: "turn", role: Some(Role::Reviewer), task: Some(tasks[1].id), parent: None,
+        text: "Read the task diff", payload: json!({}) })?;
+    db::event(conn, &sid, EventInput { kind: "tool_start", role: Some(Role::Reviewer), task: Some(tasks[1].id), parent: None,
+        text: "src/crew/tests.rs", payload: json!({"name":"Read"}) })?;
+    let mut console = Console::open(&fx.app.ctx, sid, false)?;
+    console.quotas = vec![(crate::model::AgentKind::Claude, "33%".into()),
+        (crate::model::AgentKind::Codex, "66%".into()), (crate::model::AgentKind::Agy, "92%".into())];
+    fx.app.screen = Screen::Console(Box::new(console));
+
+    for (w, h) in [(160, 40), (120, 30), (60, 16), (50, 30), (160, 8)] {
+        let buffer = render_buffer(&mut fx.app, w, h);
+        let out = buffer_text(&buffer);
+        for text in ["◆ frag", "Reviewing 2/3", "Roles", "Tasks", "Chat", "Message", "›"] {
+            assert!(out.contains(text), "{text} at {w}x{h}\n{out}");
+        }
+        if w >= 100 && h >= 24 {
+            for text in ["Crew", "1 of 3", "+60 −3", "+52 −2", "try 2", "97k tok", "Changes   snapshots · 3 taken",
+                "CL 33%", "CX 66%", "AG 92%", "a m e o change · 4 Roles", "all roles · f Filter", "↑ History"] {
+                assert!(out.contains(text), "{text} at {w}x{h}\n{out}");
+            }
+            assert!(styled_text(&buffer, " 92% ", theme::err()), "{out}");
+        } else {
+            assert!(out.contains("✓1") && out.contains("◐2") && out.contains("○3"), "{w}x{h}\n{out}");
+        }
+        if w == 160 && h == 40 {
+            assert!(out.contains("Read src/crew/tests.rs") && out.contains("task 2 ✓ passed") && out.contains("✓ plan v1"), "{out}");
+            println!("{out}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn crew_console_card_borders_and_tiny_input() -> anyhow::Result<()> {
+    use super::{console::Console, theme};
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Card fixture")?;
+    let reset = crate::model::now_ms() + 3_600_000;
+    for (status, fields, heading, style) in [
+        ("waiting", json!({"waiting":{"Question":{"id":1,"asking":{"role":"executor"},"text":"Which alias file?","options":["aliases.zsh",".zshrc"]}}}),
+            "Executor asks · via Coordinator", theme::warn()),
+        ("waiting", json!({"waiting":{"Permission":{"id":2,"path":"src/lib.rs"}}}), "Approval · Executor", theme::warn()),
+        ("paused", json!({"limit_pause":true,"limits":{"reviewer":reset}}), "Reviewer paused · rate limit", theme::warn()),
+        ("paused", json!({"head_moved":true}), "Git HEAD moved outside frag", theme::err()),
+        ("idle", json!({}), "/approvals · now auto", theme::accent()),
+    ] {
+        fx.app.ctx.store.conn.execute("UPDATE crews SET status=?2,runtime_json=json_patch(
+            json_remove(runtime_json,'$.waiting','$.limit_pause','$.limits','$.head_moved'),?3) WHERE session_id=?1",
+            (&sid, status, fields.to_string()))?;
+        let mut console = Console::open(&fx.app.ctx, sid.clone(), false)?;
+        if status == "idle" {
+            console.restore_draft("/approvals");
+            assert!(console.key(&fx.app.ctx, code(KeyCode::Enter))?.is_none());
+        }
+        fx.app.screen = Screen::Console(Box::new(console));
+        for (w, h) in [(160, 40), (120, 30), (60, 16), (50, 30), (160, 8)] {
+            let buffer = render_buffer(&mut fx.app, w, h);
+            let out = buffer_text(&buffer);
+            assert!(styled_text(&buffer, heading, style.patch(theme::bold())), "{heading} at {w}x{h}\n{out}");
+            assert!(out.contains(if heading.starts_with("Executor asks") { "Answer" } else { "Message" }), "{out}");
+            assert!(out.contains('›'), "{out}");
+        }
+        if status == "idle" {
+            use crate::crew::{engine::Command, model::Approvals};
+            let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+            console.key(&fx.app.ctx, code(KeyCode::Down))?;
+            let buffer = render_buffer(&mut fx.app, 160, 40);
+            assert!(styled_text(&buffer, "ask    ", theme::selected()));
+            let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+            assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
+                Some(super::console::Action::Command(Command::Approvals(Approvals::Ask, None)))));
+        }
     }
     Ok(())
 }

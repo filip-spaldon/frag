@@ -2568,6 +2568,34 @@ fn crew_ls_lists_active_crews_and_log_follow_stops_when_done() -> Result<()> {
 }
 
 #[test]
+fn moved_head_pauses_and_adopting_it_resumes_the_crew() -> Result<()> {
+    use super::engine::HeadChoice;
+    let fixture = Fixture::new(Script([(Role::Coordinator, vec![vec![message("Done.")]])].into()))?;
+    let git = |args: &[&str]| -> Result<()> {
+        let result = std::process::Command::new("git").args(["-c", "user.name=F", "-c", "user.email=f@example.invalid"])
+            .args(args).current_dir(&fixture.folder).output()?;
+        anyhow::ensure!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["commit", "-q", "--allow-empty", "-m", "Base"])?;
+    let mut engine = fixture.create(CrewConfig { changes: Changes::Git, ..off() })?;
+    let sid = engine.id().to_owned();
+    git(&["commit", "-q", "--allow-empty", "-m", "Mine"])?;
+    assert!(!engine.step()?);
+    assert_eq!(runtime(&fixture, &sid)?["head_moved"], true);
+    assert!(engine.command(Command::Resume).is_err());
+    assert!(engine.command(Command::Head(HeadChoice::SwitchBack)).is_err());
+    let wire = Command::Head(HeadChoice::Adopt).to_wire(None);
+    assert_eq!(wire["args"]["choice"], "adopt");
+    engine.command(Command::Head(HeadChoice::Adopt))?;
+    assert_eq!(runtime(&fixture, &sid)?["head_moved"], false);
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&fixture.store()?.conn, &sid)?.status, "done");
+    Ok(())
+}
+
+#[test]
 fn a_crew_without_driver_events_pauses_as_stalled_and_resumes() -> Result<()> {
     let script = Script([(Role::Coordinator, vec![vec![DriverEvent::SleepMs { ms: 3_600_000 }, message("Late")]])].into());
     let fixture = Fixture::new(script)?;

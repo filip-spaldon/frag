@@ -846,3 +846,13 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   for `/fix 2 3`). Six tests added. 564 workspace tests (twice), strict all-targets Clippy. No
   layout change, so no tmux check. Open: `/fix <numbers>` in the console (batch A2) should send
   `Command::RunTasks`.
+
+### 2026-12-12 · crew phase 12 batch A2: console cards and /fix numbers
+- Rate-limit card in the Chat (wait, another model, another agent); git HEAD moved card (adopt,
+  switch back, stop) with `Command::Head` and `Tracker::adopt_head`/`switch_back` (switch back only
+  with a clean tree and an unchanged crew branch tip); bare `/approvals` opens a picker card (bypass
+  keeps the typed confirmation); `/fix 2 3 [text]` sends A1's `Command::RunTasks` (by task number),
+  text after the numbers goes on as a Coordinator message.
+- 569 workspace tests (twice), strict all-targets Clippy 0 warnings. tmux at 160x8, 120x30, 60x16,
+  50x30 (approvals picker, `/fix` error); the HEAD card needs git mode (the mock uses snapshots) and
+  is covered by TUI render tests at the four sizes.

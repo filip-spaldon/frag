@@ -1067,7 +1067,8 @@ read-only sandbox, Agy plan). Codex write roles run in the `workspace-write` san
 policy `never` (auto) or `untrusted` (ask). `on-request` never asked for edits inside the
 workspace, so `ask` gave no cards; `untrusted` asks for edits and for every command outside
 Codex's own safe list, including reads run through `bash -lc`. `/approvals` and `frag crew approvals` change the mode during the
-run; it applies from each role's next turn. Approval card: Deny/Allow, Deny preselected. Allow
+run (bare `/approvals` opens a picker card: `1 auto · 2 ask · 3 bypass · esc Close`; bypass still asks
+for the typed confirmation); it applies from each role's next turn. Approval card: Deny/Allow, Deny preselected. Allow
 applies only to the card it was chosen on; a new card always starts on Deny. Card keys work only
 while the input is empty and a permission card never takes letters or digits. The engine polls
 native permission waits: a Claude cancellation or a Codex notification that resolves an
@@ -1122,7 +1123,10 @@ shows) and `Pick the ones to fix: /fix 2 3`. Picking: `Command::RunTasks(numbers
 command `run_tasks` with `{"tasks":[2,3]}`, sent like any user command through
 `enqueue_user`/`enqueue_running_user`) turns those proposed tasks into `pending`, logs `Run tasks
 2, 3` as a user line and queues a Coordinator turn that assigns the Executor one task at a time;
-it fails for a number that is not a proposed task. The crew must be idle, running or done. The
+it fails for a number that is not a proposed task. The crew must be idle, running or done.
+In the console `/fix 2 3` sends `RunTasks` (leading numbers, checked against the tasks shown);
+text after the numbers follows as a `Fix request: …` message to the Coordinator; `/fix <text>`
+without numbers stays a message. The
 Coordinator may also move a proposed task to pending or skipped with `crew_task` (free-text
 picks such as "fix 2 and 3"). A user message ends proposing.
 
@@ -1140,7 +1144,18 @@ Switching the limited role's agent (`/agent`,
 Roles tab `a`) drops its limit and resumes. A hosted engine and `frag crew run` wait in their
 loop for the timer; the TUI hosts paused rate-limited crews on start, and `frag crew run` waits
 for a known future reset instead of resuming at once. The console header shows
-`⏸ rate limit 14:05` and the footer names the role, the time and `/agent`. Quit with such a crew
+`⏸ rate limit 14:05` and the footer names the role, the time and `/agent`. The Chat shows a card
+`<Role> hit a rate limit` with the reset: `1 wait` hides the card (the crew resumes by itself),
+`2 another model` and `3 another agent` open the role's model or agent prompt (a `SetRole`, which
+resumes the crew).
+
+**Git HEAD moved outside frag.** In git mode the engine checks HEAD before each turn; when the
+branch or its tip moved, it pauses with `head_moved` in the runtime and the Chat shows a card
+`Git HEAD moved outside frag`: `1 adopt` (HEAD is on the crew branch: its new tip becomes the
+crew's HEAD), `2 switch back` (HEAD is elsewhere: only with a clean tree and the crew branch tip
+unchanged, frag switches back), `3 stop`. Adopt and switch back are `Command::Head` (inbox `head`
+with `{"choice":"adopt"|"switch_back"}`) and resume the crew; `/resume` keeps failing while HEAD
+differs. Quit with such a crew
 only releases its engine (`Release`); the state stays paused.
 
 **Mid-session role changes.** Model and effort apply to the live process at the next turn

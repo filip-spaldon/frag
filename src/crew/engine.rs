@@ -108,6 +108,9 @@ struct Runtime {
     limit_hits: BTreeMap<Role, u32>,
     #[serde(default)]
     memory_accepted: Option<usize>,
+    /// The crew paused because git HEAD moved outside frag: the console asks what to do.
+    #[serde(default)]
+    head_moved: bool,
     /// The task of a `review-only` start while its Tester and Reviewer run.
     #[serde(default)]
     review: Option<TaskId>,
@@ -232,8 +235,19 @@ pub enum Command {
     Restart,
     /// Releases an engine waiting for a rate limit or running a memory pass.
     Release,
+    /// Answers a pause on a git HEAD moved outside frag, then resumes.
+    Head(HeadChoice),
     /// Runs proposed tasks by their number (`ord`, as the console shows them): `/fix 2 3`.
     RunTasks(Vec<i64>),
+}
+
+/// What to do when git HEAD moved outside frag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadChoice {
+    /// Take the new tip of the crew branch (the user committed on it).
+    Adopt,
+    /// Switch back to the crew branch (the user switched away; only with a clean tree).
+    SwitchBack,
 }
 
 const DRAIN_LIMIT: Duration = Duration::from_secs(60);
@@ -260,6 +274,7 @@ impl Command {
                 EndAction::Merge => "merge", EndAction::Keep => "keep", EndAction::Discard => "discard",
             },"confirm":confirm})),
             Command::Restart => ("restart", json!({})),
+            Command::Head(choice) => ("head", json!({"choice":match choice { HeadChoice::Adopt => "adopt", HeadChoice::SwitchBack => "switch_back" }})),
             Command::Release => ("release", json!({})),
             Command::RunTasks(numbers) => ("run_tasks", json!({"tasks":numbers})),
         };
@@ -291,6 +306,11 @@ impl Command {
             }, text("confirm")),
             "restart" => Command::Restart,
             "release" => Command::Release,
+            "head" => Command::Head(match text("choice").as_deref() {
+                Some("adopt") => HeadChoice::Adopt,
+                Some("switch_back") => HeadChoice::SwitchBack,
+                other => bail!("unknown head choice {other:?}"),
+            }),
             "run_tasks" => Command::RunTasks(serde_json::from_value(args["tasks"].clone()).context("run tasks needs task numbers")?),
             other => bail!("unknown crew command {other}"),
         };
@@ -329,7 +349,7 @@ impl Engine {
             cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
             decisions: Vec::new(), tokens: 0, role_context: BTreeMap::new(),
             started_at: now_ms(), window_at: 0, window_tokens: 0, fixture: source.fixture_id()?, pending_write: None,
-            limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(), memory_accepted: Some(0),
+            limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(), memory_accepted: Some(0), head_moved: false,
             review: None, propose: false,
         };
         let mut engine = Self { store, paths, sid, tracker, runtime, owns_memory_pass: false, memory_lease: None, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None };
@@ -643,7 +663,22 @@ impl Engine {
                 self.runtime.status = Status::Running;
                 self.runtime.limits.clear();
                 self.runtime.limit_pause = false;
+                self.runtime.head_moved = false;
                 self.log(&tx, "resumed", None, "Resumed by user", Value::Null)?;
+            }
+            Command::Head(choice) => {
+                ensure!(self.runtime.status == Status::Paused && self.runtime.head_moved, "git HEAD did not move");
+                ensure!(self.runtime.pending_write.is_none(), "interrupted fixture write requires inspection");
+                match choice {
+                    HeadChoice::Adopt => self.tracker.adopt_head()?,
+                    HeadChoice::SwitchBack => self.tracker.switch_back()?,
+                }
+                self.tracker.check_head()?;
+                self.runtime.new_budget();
+                self.runtime.status = Status::Running;
+                self.runtime.head_moved = false;
+                let text = match choice { HeadChoice::Adopt => "Adopted the new git HEAD", HeadChoice::SwitchBack => "Switched back to the crew branch" };
+                self.log(&tx, "resumed", None, text, Value::Null)?;
             }
             Command::Stop => {
                 shutdown_drivers(&mut self.drivers);
@@ -654,6 +689,7 @@ impl Engine {
                 self.runtime.waiting = None;
                 self.runtime.limits.clear();
                 self.runtime.limit_pause = false;
+                self.runtime.head_moved = false;
                 self.runtime.status = Status::Stopped;
                 tx.execute("UPDATE crew_roles SET status='stopped' WHERE session_id=?1 AND status IN ('running','waiting')",
                     [&self.sid])?;
@@ -812,6 +848,7 @@ impl Engine {
             return Ok(false);
         }
         if let Err(error) = self.tracker.check_head() {
+            self.runtime.head_moved = true;
             self.pause(&error.to_string(), Value::Null)?;
             return Ok(false);
         }

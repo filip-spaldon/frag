@@ -525,6 +525,30 @@ impl Tracker {
         Ok(())
     }
 
+    /// The user committed on the crew branch outside frag: its new tip becomes the crew's HEAD.
+    pub fn adopt_head(&mut self) -> Result<()> {
+        ensure!(self.mode == Changes::Git, "only git mode tracks HEAD");
+        let branch = self.git_text(&["symbolic-ref", "-q", "--short", "HEAD"]).ok();
+        let crew = self.branch.clone().context("crew has no branch")?;
+        ensure!(branch.as_deref() == Some(crew.as_str()), "HEAD is not on {crew}: switch back or stop the crew");
+        self.head = Some(self.git_text(&["rev-parse", "HEAD"])?);
+        Ok(())
+    }
+
+    /// The user switched to another branch: go back to the crew branch, only when nothing can be lost
+    /// (clean working tree) and the crew branch still points where the crew left it.
+    pub fn switch_back(&mut self) -> Result<()> {
+        ensure!(self.mode == Changes::Git, "only git mode tracks HEAD");
+        let crew = self.branch.clone().context("crew has no branch")?;
+        let branch = self.git_text(&["symbolic-ref", "-q", "--short", "HEAD"]).ok();
+        ensure!(branch.as_deref() != Some(crew.as_str()), "HEAD is on {crew}: adopt it or stop the crew");
+        let tip = self.git_text(&["rev-parse", &format!("refs/heads/{crew}")])?;
+        ensure!(Some(&tip) == self.head.as_ref(), "{crew} moved too: switch to it and adopt, or stop the crew");
+        self.clean()?;
+        self.git(&["switch", "--no-overwrite-ignore", &crew], &[], None)?;
+        Ok(())
+    }
+
     fn clean(&self) -> Result<()> {
         let status = self.git(&["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], &[], None)?;
         ensure!(status.is_empty(), "git mode requires a clean working tree");
@@ -1075,6 +1099,28 @@ mod tests {
         ] {
             check_git(&Command::new("git").current_dir(path).args(args).output()?, args[0])?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn moved_head_is_adopted_on_the_crew_branch_or_switched_back_when_safe() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        repo(temp.path())?;
+        let mut t = Tracker::new(Changes::Git, temp.path(), temp.path(), "test", &[], (50, 5))?;
+        // Another branch: adopt refuses, switch back refuses a dirty tree, then goes back.
+        t.git(&["switch", "base"], &[], None)?;
+        assert!(t.adopt_head().is_err());
+        fs::write(temp.path().join("dirty"), "x")?;
+        assert!(t.switch_back().is_err());
+        fs::remove_file(temp.path().join("dirty"))?;
+        t.switch_back()?;
+        t.check_head()?;
+        // A user commit on the crew branch: switch back refuses, adopt takes the new tip.
+        t.git(&["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "Mine"], &[], None)?;
+        assert!(t.check_head().is_err());
+        assert!(t.switch_back().is_err());
+        t.adopt_head()?;
+        t.check_head()?;
         Ok(())
     }
 

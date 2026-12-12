@@ -1,4 +1,4 @@
-use super::{crew_card::Card, crew_chat::Chat, crew_diff::Diff, crew_input::Input, crew_state::role_name, theme};
+use super::{crew_card::{Card, Choice}, crew_chat::Chat, crew_diff::Diff, crew_input::Input, crew_state::role_name, theme};
 use crate::cli::{Ctx, truncate};
 use crate::crew::{changes::{DiffStat, Tracker}, config::{RoleConfig, Roles}, db, engine::Command, model::{Approvals, ContextUsage, Role, Task, TaskStatus}};
 use crate::model::{AgentKind, now_ms};
@@ -34,6 +34,10 @@ pub struct Console {
     overwrite: Option<String>,
     /// 5h quota used per agent, read from the usage cache when the console opens.
     quotas: Vec<(AgentKind, String)>,
+    /// The `/approvals` picker card is open.
+    picker: bool,
+    /// A console card the user chose to wait on (rate limit): hidden while it stays the same.
+    dismissed: Option<Card>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +45,8 @@ enum Tab { Chat, Plan, Diff, Roles }
 
 pub(super) enum Action {
     Command(Command),
+    /// Commands sent one after another (`/fix 2 3 <text>`); the last request is tracked.
+    Commands(Vec<Command>),
     /// An answer to the request the card shows.
     Reply(Command, i64),
     Edit(Role),
@@ -116,7 +122,8 @@ impl Overview {
         let row = db::crew(conn, sid)?;
         let tracker = serde_json::from_str(&row.tracker)?;
         let runtime = serde_json::from_str(&row.runtime)?;
-        let card = Card::load(conn, sid, &row.status, &serde_json::from_str(&row.runtime)?)?;
+        let runtime_value = serde_json::from_str(&row.runtime)?;
+        let card = Card::load(conn, sid, &row.status, &runtime_value)?.or_else(|| Card::paused(&row.status, &runtime_value));
         let tasks = db::tasks(conn, sid)?;
         let continued = conn.query_row("SELECT json_extract(payload_json,'$.session') FROM crew_events
             WHERE session_id=?1 AND kind='continued' ORDER BY id LIMIT 1", [sid], |r| r.get(0)).optional()?.flatten();
@@ -184,7 +191,8 @@ impl Overview {
         let mut roles = roles;
         roles.sort_by_key(|r| r.role);
         // The role the crew waits on you for is waiting, not idle.
-        if let Some(card) = &card && let Some(waiting) = roles.iter_mut().find(|r| r.role == card.role && r.status == "idle") {
+        if let Some(card) = card.as_ref().filter(|card| card.takes_answer() || card.is_permission())
+            && let Some(waiting) = roles.iter_mut().find(|r| r.role == card.role && r.status == "idle") {
             waiting.status = "waiting".into();
         }
         Ok(Self { title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, snapshot, branch_open, card, continued, worked_until })
@@ -221,7 +229,7 @@ impl Console {
         let team = ctx.store.session(&sid)?.workspace != "personal";
         let mut data = Overview::load(ctx, &sid)?;
         if team { data.card = None; }
-        Ok(Self {
+        Ok(Self { picker: false, dismissed: None,
             data, sid, external, team, panel: false, tab: Tab::Chat, chat,
             input: Input::default(), allow: None, plan_scroll: 0, plan_max: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, sub_names: Vec::new(), overwrite: None,
             quotas: super::crew_new::five_hour_quotas(ctx),
@@ -244,9 +252,50 @@ impl Console {
             if self.input.text().is_empty() { self.panel = false; }
         }
         self.data = data;
-        if self.team { self.data.card = None; }
+        self.local_card();
         let chat = self.chat.refresh(ctx, &self.sid);
         diff.and(chat)
+    }
+
+    /// Cards the console keeps itself: a dismissed rate-limit card stays hidden, the approvals picker stays open.
+    fn local_card(&mut self) {
+        if self.dismissed.is_some() && self.data.card != self.dismissed { self.dismissed = None; }
+        if self.dismissed.is_some() { self.data.card = None; }
+        if self.picker && self.data.card.is_none() { self.data.card = Some(Card::approvals(&self.data.row.approvals)); }
+        if self.team { self.data.card = None; }
+    }
+
+    fn close_picker(&mut self) -> bool {
+        if !std::mem::take(&mut self.picker) { return false; }
+        if self.data.card.as_ref().is_some_and(Card::is_approvals) { self.data.card = None; }
+        true
+    }
+
+    /// Opens the prompt that changes a role's model, effort or agent.
+    fn open_role_edit(&mut self, role: Role, edit: RoleEdit) -> Result<()> {
+        self.role_spec(role)?;
+        self.role_index = Role::ALL.iter().position(|candidate| *candidate == role).unwrap_or(0);
+        self.role_edit = Some((edit, String::new()));
+        Ok(())
+    }
+
+    fn card_choice(&mut self, choice: Choice) -> Result<Option<Action>> {
+        match choice {
+            Choice::Command(command) => {
+                self.close_picker();
+                return Ok(Some(Action::Command(command)));
+            }
+            Choice::Wait => {
+                self.dismissed = self.data.card.take();
+            }
+            Choice::Model(role) => self.open_role_edit(role, RoleEdit::Model)?,
+            Choice::Agent(role) => self.open_role_edit(role, RoleEdit::Agent)?,
+            Choice::Bypass => {
+                self.close_picker();
+                self.role_edit = Some((RoleEdit::Bypass, String::new()));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn draft(&self) -> &str { self.input.text() }
@@ -297,6 +346,7 @@ impl Console {
             if self.read_only() { return Ok(None); }
             if let Some(card) = self.data.card.as_ref().filter(|_| self.input.text().is_empty()) {
                 if let Some(command) = card.key(key) { return Ok(Some(Action::Reply(command, card.id))); }
+                if let Some(choice) = card.choice(key) { return self.card_choice(choice); }
                 if card.is_permission() {
                     match key.code {
                         KeyCode::Left | KeyCode::Up => { self.allow = None; return Ok(None); }
@@ -353,7 +403,7 @@ impl Console {
         use anyhow::{Context, ensure};
         let text = self.input.text().trim().to_owned();
         let Some(command) = text.strip_prefix('/') else {
-            if let Some(card) = self.data.card.as_ref().filter(|card| !card.is_permission()) {
+            if let Some(card) = self.data.card.as_ref().filter(|card| card.takes_answer()) {
                 return Ok(Some(Action::Reply(Command::Answer(text), card.id)));
             }
             let text = if self.tab == Tab::Plan { format!("Plan change: {text}") } else { text };
@@ -369,7 +419,38 @@ impl Console {
             }
             "stop" => { no_args()?; Command::Stop }
             "steer" => { ensure!(!args.is_empty(), "usage /steer <text>"); Command::Steer(args.into()) }
-            "fix" => { ensure!(!args.is_empty(), "usage /fix <text>"); Command::Message(format!("Fix request: {args}")) }
+            "fix" => {
+                ensure!(!args.is_empty(), "usage /fix <task numbers> [text] or /fix <text>");
+                // Leading numbers pick tasks (findings); the rest is a note for the Coordinator.
+                let mut ids = Vec::new();
+                let mut rest = args;
+                while let Some((word, tail)) = rest.split_once(char::is_whitespace).map_or(Some((rest, "")), Some)
+                    && let Ok(id) = word.trim_end_matches(',').parse::<i64>() {
+                    ids.push(id);
+                    rest = tail.trim_start();
+                    if rest.is_empty() { break; }
+                }
+                if ids.is_empty() { Command::Message(format!("Fix request: {args}")) }
+                else {
+                    // Numbers are the task numbers the Tasks panel and the findings show (`ord`).
+                    for id in &ids {
+                        ensure!(self.data.tasks.iter().any(|task| task.ord == *id), "no task {id}");
+                    }
+                    if rest.is_empty() { Command::RunTasks(ids) }
+                    else {
+                        // Free text after the numbers goes to the Coordinator after the picked tasks.
+                        return Ok(Some(Action::Commands(vec![Command::RunTasks(ids), Command::Message(format!("Fix request: {rest}"))])));
+                    }
+                }
+            }
+            "approvals" if args.is_empty() => {
+                ensure!(self.data.card.is_none(), "answer the card first");
+                self.picker = true;
+                self.local_card();
+                // The picker takes digits: the command leaves the input.
+                self.input.remember();
+                return Ok(None);
+            }
             "approvals" => {
                 let approvals: Approvals = args.parse().context("usage /approvals auto|bypass|ask")?;
                 if approvals == Approvals::Bypass {
@@ -386,9 +467,7 @@ impl Console {
                 let role = target.unwrap_or(if self.tab == Tab::Roles { Role::ALL[self.role_index] } else { limited });
                 let value = if target.is_some() { rest.trim() } else { args };
                 if value.is_empty() {
-                    self.role_spec(role)?;
-                    self.role_index = Role::ALL.iter().position(|candidate| *candidate == role).unwrap_or(0);
-                    self.role_edit = Some((edit, String::new()));
+                    self.open_role_edit(role, edit)?;
                     return Ok(None);
                 }
                 return self.edit_spec(ctx, role, edit, value).map(Some);
@@ -491,7 +570,7 @@ impl Console {
         Ok(None)
     }
 
-    pub(super) fn cancel(&mut self) -> bool { self.role_edit.take().is_some() || self.subs.take().is_some() || self.diff.cancel() }
+    pub(super) fn cancel(&mut self) -> bool { self.role_edit.take().is_some() || self.close_picker() || self.subs.take().is_some() || self.diff.cancel() }
 
     pub(super) fn submitted(&mut self, request: i64) {
         self.pending.push(request);
@@ -514,7 +593,7 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, config: &Path, message:
     let area = frame.area();
     let data = &console.data;
     let compact = area.width < 94 || area.height < 17;
-    let prompt = if console.team { "Read-only" } else if data.card.as_ref().is_some_and(|card| !card.is_permission()) { "Answer" }
+    let prompt = if console.team { "Read-only" } else if data.card.as_ref().is_some_and(Card::takes_answer) { "Answer" }
         else if console.tab == Tab::Plan { "Plan change" } else { "Message" };
     let focused = !console.panel && !console.read_only();
     let input_rows = super::crew_input::wrap(&format!("{prompt} › {}", console.input.display(focused)), usize::from(area.width));

@@ -4206,3 +4206,99 @@ fn remote_preview_and_search_classify_crew_role_and_tool_turns() {
     f.app.on_key(ch('o'));
     assert!(render(&mut f.app, 120, 30).contains("tool_only_phrase"));
 }
+
+#[test]
+fn crew_rate_limit_card_offers_wait_another_model_and_another_agent() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Rate card fixture")?;
+    let reset = crate::model::now_ms() + 3 * 3_600_000;
+    fx.app.ctx.store.conn.execute("UPDATE crews SET status='paused',runtime_json=json_set(runtime_json,'$.status','paused',
+        '$.limit_pause',json('true'),'$.limits',json(?2)) WHERE session_id=?1",
+        rusqlite::params![sid, serde_json::json!({"executor": reset}).to_string()])?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let time = crate::crew::engine::clock_text(reset);
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("Executor hit a rate limit"), "{w}x{h}\n{out}");
+        if h > 8 { assert!(out.contains(&format!("Resets at {time}")) && out.contains("1 wait"), "{w}x{h}\n{out}"); }
+    }
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    assert!(console.key(&fx.app.ctx, ch('3'))?.is_none());
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("Agent ›"), "{out}");
+    fx.app.on_key(code(KeyCode::Esc));
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    assert!(console.key(&fx.app.ctx, ch('2'))?.is_none());
+    assert!(render(&mut fx.app, 120, 30).contains("Model · Executor ›"));
+    fx.app.on_key(code(KeyCode::Esc));
+    // Wait hides the card; it stays hidden while the limit is the same.
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    assert!(console.key(&fx.app.ctx, ch('1'))?.is_none());
+    console.refresh(&fx.app.ctx)?;
+    let out = render(&mut fx.app, 120, 30);
+    assert!(!out.contains("hit a rate limit") && out.contains("rate limit"), "{out}");
+    fx.app.shutdown();
+    Ok(())
+}
+
+#[test]
+fn crew_head_moved_card_adopts_switches_back_or_stops() -> anyhow::Result<()> {
+    use super::console::Action;
+    use crate::crew::engine::{Command, HeadChoice};
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Head card fixture")?;
+    fx.app.ctx.store.conn.execute("UPDATE crews SET status='paused',runtime_json=json_set(runtime_json,'$.status','paused',
+        '$.head_moved',json('true')) WHERE session_id=?1", [&sid])?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("Git HEAD moved outside frag") && out.contains("1 adopt"), "{w}x{h}\n{out}");
+    }
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    assert!(matches!(console.key(&fx.app.ctx, ch('1'))?, Some(Action::Command(Command::Head(HeadChoice::Adopt)))));
+    assert!(matches!(console.key(&fx.app.ctx, ch('2'))?, Some(Action::Command(Command::Head(HeadChoice::SwitchBack)))));
+    assert!(matches!(console.key(&fx.app.ctx, ch('3'))?, Some(Action::Command(Command::Stop))));
+    Ok(())
+}
+
+#[test]
+fn crew_bare_approvals_opens_a_picker_and_fix_numbers_pick_tasks() -> anyhow::Result<()> {
+    use super::console::Action;
+    use crate::crew::{db, engine::Command, model::{Approvals, TaskInput}};
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Picker fixture")?;
+    let tasks: Vec<TaskInput> = serde_json::from_value(serde_json::json!([{"title":"One","details_md":"a","verify_md":"b"},
+        {"title":"Two","details_md":"a","verify_md":"b"}]))?;
+    db::add_tasks(&fx.app.ctx.store.conn, &sid, &tasks)?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let send = |fx: &mut Fx, text: &str| -> anyhow::Result<Option<Action>> {
+        let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+        console.key(&fx.app.ctx, KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))?;
+        for c in text.chars() { console.key(&fx.app.ctx, ch(c))?; }
+        console.key(&fx.app.ctx, code(KeyCode::Enter))
+    };
+    assert!(send(&mut fx, "/approvals")?.is_none());
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("Approvals") && out.contains("1 auto") && !out.contains("› /approvals"), "{w}x{h}\n{out}");
+    }
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    assert!(matches!(console.key(&fx.app.ctx, ch('2'))?, Some(Action::Command(Command::Approvals(Approvals::Ask, None)))));
+    assert!(!render(&mut fx.app, 120, 30).contains("1 auto"));
+    send(&mut fx, "/approvals")?;
+    fx.app.on_key(ch('3'));
+    assert!(render(&mut fx.app, 120, 30).contains("Type bypass to confirm"));
+    fx.app.on_key(code(KeyCode::Esc));
+    send(&mut fx, "/approvals")?;
+    fx.app.on_key(code(KeyCode::Esc));
+    assert!(!render(&mut fx.app, 120, 30).contains("1 auto"));
+    assert!(matches!(send(&mut fx, "/fix 2 1 keep it small")?, Some(Action::Commands(commands))
+        if matches!(&commands[..], [Command::RunTasks(ids), Command::Message(text)] if *ids == [2, 1] && text == "Fix request: keep it small")));
+    assert!(matches!(send(&mut fx, "/fix 2")?, Some(Action::Command(Command::RunTasks(ids))) if ids == [2]));
+    assert_eq!(send(&mut fx, "/fix 7").err().unwrap().to_string(), "no task 7");
+    assert!(matches!(send(&mut fx, "/fix the typo")?, Some(Action::Command(Command::Message(text))) if text == "Fix request: the typo"));
+    Ok(())
+}

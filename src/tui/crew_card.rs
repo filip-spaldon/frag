@@ -1,20 +1,42 @@
 use super::{crew_state::role_name, theme};
-use crate::crew::{engine::Command, model::Role};
+use crate::crew::{engine::{Command, HeadChoice}, model::{Approvals, Role}};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::Line;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
-/// What the crew waits for: a question for you or a permission to write.
+/// What the crew waits for: a question for you or a permission to write, or a choice the console
+/// offers (rate limit, git HEAD moved, approvals picker).
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Card {
     pub id: i64,
     /// The role that waits for the answer.
     pub role: Role,
-    permission: bool,
+    kind: Kind,
     title: String,
     text: String,
     options: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind { Answer, Permission, Rate, Head, Approvals }
+
+/// Ids of the cards the console builds itself: they answer no inbox request.
+const RATE_ID: i64 = -1;
+const HEAD_ID: i64 = -2;
+const APPROVALS_ID: i64 = -3;
+
+/// A choice on a console card (digit keys).
+pub(super) enum Choice {
+    /// Send this command to the engine.
+    Command(Command),
+    /// Rate limit: keep waiting for the reset, hide the card.
+    Wait,
+    /// Rate limit: open the model or agent prompt for the role.
+    Model(Role),
+    Agent(Role),
+    /// Approvals picker: bypass needs the typed confirmation.
+    Bypass,
 }
 
 impl Card {
@@ -30,50 +52,110 @@ impl Card {
         };
         let strings = |value: &Value| value.as_array().map(|list| list.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
         let role = |value: &Value| value.as_str().and_then(|name| name.parse::<Role>().ok());
+        let answer = |id, role, title: String, text: String, options: Vec<String>| Self { id, role, kind: Kind::Answer, title, text, options };
         Ok(Some(match kind.as_str() {
             "Question" => {
                 let asker = role(&waiting["asking"]["role"]).unwrap_or(Role::Executor);
                 let via = if asker == Role::Coordinator { "" } else { " · via Coordinator" };
-                Self { id, role: asker, permission: false, title: format!("{} asks{via}", role_name(asker)),
-                    text: waiting["text"].as_str().unwrap_or_default().into(), options: strings(&waiting["options"]) }
+                answer(id, asker, format!("{} asks{via}", role_name(asker)),
+                    waiting["text"].as_str().unwrap_or_default().into(), strings(&waiting["options"]))
             }
             "User" => {
                 let (text, payload) = event("'ask_user'")?;
-                Self { id, role: Role::Coordinator, permission: false, title: "Coordinator asks".into(), text, options: strings(&payload["options"]) }
+                answer(id, Role::Coordinator, "Coordinator asks".into(), text, strings(&payload["options"]))
             }
             "Permission" => {
                 let (text, _) = event("'permission'")?;
                 let path = waiting["path"].as_str().map(|path| format!(" · {path}")).unwrap_or_default();
                 let role = role(&runtime["active"]["assignment"]["role"]).unwrap_or(Role::Executor);
-                Self { id, role, permission: true, title: "Approval needed".into(), text: format!("{text}{path}"), options: Vec::new() }
+                Self { id, role, kind: Kind::Permission, title: "Approval needed".into(), text: format!("{text}{path}"), options: Vec::new() }
             }
             "Retry" => {
                 let (text, _) = event("'ask_user'")?;
-                Self { id, role: Role::Coordinator, permission: false, title: "Crew asks".into(), text, options: ["retry", "skip", "stop"].map(String::from).into() }
+                answer(id, Role::Coordinator, "Crew asks".into(), text, ["retry", "skip", "stop"].map(String::from).into())
             }
             _ => return Ok(None),
         }))
     }
 
-    pub fn is_permission(&self) -> bool { self.permission }
+    /// A paused crew the console asks about: git HEAD moved outside frag, or a role hit a rate limit.
+    pub fn paused(status: &str, runtime: &Value) -> Option<Self> {
+        if status != "paused" { return None; }
+        if runtime["head_moved"].as_bool() == Some(true) {
+            return Some(Self { id: HEAD_ID, role: Role::Coordinator, kind: Kind::Head, title: "Git HEAD moved outside frag".into(),
+                text: "You committed or switched branches. Adopt the new HEAD of the crew branch and continue, \
+                    switch back to the crew branch (clean tree only), or stop the crew.".into(),
+                options: ["adopt", "switch back", "stop"].map(String::from).into() });
+        }
+        let limits = runtime["limits"].as_object().filter(|limits| runtime["limit_pause"].as_bool() == Some(true) && !limits.is_empty())?;
+        let role = limits.keys().find_map(|name| name.parse::<Role>().ok())?;
+        let resets: Option<Vec<i64>> = limits.values().map(Value::as_i64).collect();
+        let text = match resets.and_then(|resets| resets.into_iter().max()) {
+            Some(at) => format!("Resets at {}, the crew resumes by itself. Or switch the role to another model or agent.",
+                crate::crew::engine::clock_text(at)),
+            None => "Reset time unknown: /resume when it is over. Or switch the role to another model or agent.".into(),
+        };
+        Some(Self { id: RATE_ID, role, kind: Kind::Rate, title: format!("{} hit a rate limit", role_name(role)), text,
+            options: ["wait", "another model", "another agent"].map(String::from).into() })
+    }
+
+    /// The `/approvals` picker.
+    pub fn approvals(current: &str) -> Self {
+        Self { id: APPROVALS_ID, role: Role::Coordinator, kind: Kind::Approvals, title: "Approvals".into(),
+            text: format!("Now {current}. Applies from each role's next turn. Bypass skips write approvals and needs a typed confirmation."),
+            options: ["auto", "ask", "bypass"].map(String::from).into() }
+    }
+
+    pub fn is_permission(&self) -> bool { self.kind == Kind::Permission }
+
+    /// The card waits for an answer to an inbox request: typed text answers it.
+    pub fn takes_answer(&self) -> bool { self.kind == Kind::Answer }
+
+    pub fn is_approvals(&self) -> bool { self.kind == Kind::Approvals }
 
     /// A key typed while the input is empty. Digits pick a question option. Approvals never take letters.
     pub fn key(&self, key: KeyEvent) -> Option<Command> {
-        if self.permission || key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) { return None; }
+        if self.kind != Kind::Answer { return None; }
+        self.pick(key).map(|index| Command::Answer(self.options[index].clone()))
+    }
+
+    /// A digit on a console card: what the chosen option does.
+    pub fn choice(&self, key: KeyEvent) -> Option<Choice> {
+        let index = self.pick(key)?;
+        Some(match (self.kind, index) {
+            (Kind::Rate, 0) => Choice::Wait,
+            (Kind::Rate, 1) => Choice::Model(self.role),
+            (Kind::Rate, _) => Choice::Agent(self.role),
+            (Kind::Head, 0) => Choice::Command(Command::Head(HeadChoice::Adopt)),
+            (Kind::Head, 1) => Choice::Command(Command::Head(HeadChoice::SwitchBack)),
+            (Kind::Head, _) => Choice::Command(Command::Stop),
+            (Kind::Approvals, 0) => Choice::Command(Command::Approvals(Approvals::Auto, None)),
+            (Kind::Approvals, 1) => Choice::Command(Command::Approvals(Approvals::Ask, None)),
+            (Kind::Approvals, _) => Choice::Bypass,
+            (Kind::Answer | Kind::Permission, _) => return None,
+        })
+    }
+
+    fn pick(&self, key: KeyEvent) -> Option<usize> {
+        if self.is_permission() || key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) { return None; }
         let KeyCode::Char(c) = key.code else { return None };
         let index = c.to_digit(10)?.checked_sub(1)? as usize;
-        self.options.get(index).map(|option| Command::Answer(option.clone()))
+        (index < self.options.len()).then_some(index)
     }
 
     pub fn hint(&self, allow: bool) -> String {
-        if self.permission {
+        if self.is_permission() {
             let (deny, allow) = if allow { ("Deny", "[Allow]") } else { ("[Deny]", "Allow") };
             format!("{deny}  {allow} · ←→ Select · enter Confirm")
         }
         else if self.options.is_empty() { "Type your answer · enter Send".into() }
         else {
             let options = self.options.iter().enumerate().map(|(i, option)| format!("{} {option}", i + 1)).collect::<Vec<_>>();
-            format!("{} · or type", options.join(" · "))
+            match self.kind {
+                Kind::Answer => format!("{} · or type", options.join(" · ")),
+                Kind::Approvals => format!("{} · esc Close", options.join(" · ")),
+                _ => options.join(" · "),
+            }
         }
     }
 

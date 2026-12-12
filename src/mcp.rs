@@ -8,7 +8,7 @@ use crate::model::AgentKind;
 use crate::store::{SessionFilter, SharedSessionCacheRow, SideRow, Store};
 use crate::workspace::{
     self, PublishNoteInput, RemoteNoteRecord, RemoteSessionRecord, RemoteSessionSummary,
-    RemoteSessionTurn, RemoteTopicBrief,
+    RemoteTopicBrief,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -207,7 +207,7 @@ fn tools() -> Value {
         },
         {
             "name": "workspace_sessions",
-            "description": "List shared session snapshots in a remote team workspace (read-only view; never modifies private chats). Defaults to active workspace when omitted.",
+            "description": "List shared session snapshots in a remote team workspace, with crew snapshots marked. Defaults to active workspace when omitted.",
             "inputSchema": {"type": "object", "properties": {
                 "workspace": {"type": "string", "description": "Remote workspace name (defaults to active workspace)"},
                 "topic": {"type": "string", "description": "Optional topic slug filter"},
@@ -216,7 +216,7 @@ fn tools() -> Value {
         },
         {
             "name": "workspace_session_read",
-            "description": "Read a shared session snapshot (turns, summary, lock status) from a remote team workspace or local cache. Defaults to active workspace when omitted.",
+            "description": "Read shared turns, summary, lock status, and crew roles and task statuses from a remote workspace or local cache. Defaults to active workspace when omitted.",
             "inputSchema": {"type": "object", "required": ["id"], "properties": {
                 "workspace": {"type": "string", "description": "Remote workspace name (defaults to active workspace)"},
                 "id": {"type": "string", "description": "Shared session snapshot id"},
@@ -985,7 +985,7 @@ impl Server {
             };
             let mut line = format!(
                 "{} | {} | {} | @{author} | v{} | {} turns | {} | topics: {}",
-                r.id, r.access_mode, one_line(&r.title), r.version, r.turn_count, lock_str, topics_str
+                r.id, if r.is_crew { "ro crew" } else { &r.access_mode }, one_line(&r.title), r.version, r.turn_count, lock_str, topics_str
             );
             let sum = one_line(&r.summary);
             if !sum.is_empty() {
@@ -1012,17 +1012,17 @@ impl Server {
         let rec: RemoteSessionRecord = if has_remote_token {
             match workspace::fetch_remote_session(&self.store, &self.paths, &self.cfg, ws_name, id) {
                 Ok(r) => r,
-                Err(err) => {
-                    if let Some(row) = self
-                        .store
-                        .get_shared_session_cache(id)?
-                        .filter(|r| r.workspace.eq_ignore_ascii_case(ws_name))
-                    {
-                        cache_row_to_record(&row)?
-                    } else {
-                        return Err(err);
-                    }
-                }
+                Err(err) => match self
+                    .store
+                    .get_shared_session_cache(id)?
+                    .filter(|r| r.workspace.eq_ignore_ascii_case(ws_name))
+                {
+                    Some(row) if !row.is_list_only() => cache_row_to_record(&row)?,
+                    Some(_) => bail!(
+                        "shared session '{id}' is not cached locally (only its list entry) and the server read failed: {err:#}"
+                    ),
+                    None => return Err(err),
+                },
             }
         } else {
             let row = self
@@ -1055,7 +1055,32 @@ impl Server {
         if !rec.summary.trim().is_empty() {
             out.push_str(&format!("summary: {}\n", one_line(&rec.summary)));
         }
+        if let Some(crew) = rec.crew.as_ref().map(crate::crew::snapshot::Snapshot::from_json) {
+            // An unreadable crew object still leaves the shared chat turns readable.
+            let crew = match crew {
+                Ok(crew) => crew,
+                Err(error) => {
+                    out.push_str(&format!("crew: not shown ({}); chat turns follow\n", one_line(&format!("{error:#}"))));
+                    out.push('\n');
+                    return Ok(Self::append_turns(out, &rec));
+                }
+            };
+            out.push_str(&format!("crew: {} | changes: {}\n", crew.status, crew.changes));
+            for role in crew.roles {
+                let spec = role.agent.map_or_else(|| "off".to_owned(), |agent| {
+                    format!("{agent} {} {}", role.model.as_deref().unwrap_or(""), role.effort.as_deref().unwrap_or(""))
+                });
+                out.push_str(&format!("  {}: {}\n", role.role, one_line(&spec)));
+            }
+            for task in crew.tasks {
+                out.push_str(&format!("  #{} [{}] {}\n", task.number, task.status, one_line(&task.title)));
+            }
+        }
         out.push('\n');
+        Ok(Self::append_turns(out, &rec))
+    }
+
+    fn append_turns(mut out: String, rec: &RemoteSessionRecord) -> String {
         let mut turn_num = 0usize;
         for t in &rec.turns {
             if t.role.eq_ignore_ascii_case("user") || turn_num == 0 {
@@ -1063,7 +1088,7 @@ impl Server {
             }
             out.push_str(&format!("--- t{turn_num} {} ---\n{}\n", t.role, t.text.trim_end()));
         }
-        Ok(out)
+        out
     }
 }
 
@@ -1122,7 +1147,8 @@ fn cached_session_summaries(
         {
             continue;
         }
-        let turns: Vec<RemoteSessionTurn> = serde_json::from_str(&row.turns_json).unwrap_or_default();
+        let is_crew = row.is_crew();
+        let (turns, _) = row.snapshot().unwrap_or_default();
         out.push(RemoteSessionSummary {
             id: row.id,
             workspace_id: row.workspace,
@@ -1135,6 +1161,7 @@ fn cached_session_summaries(
             lock_expires_at: row.lock_expires_at.map(|ms| ms.to_string()),
             version: row.version,
             turn_count: turns.len(),
+            is_crew,
             tools_included: row.tools_included,
             created_at: row.updated_at.to_string(),
             updated_at: row.updated_at.to_string(),
@@ -1144,9 +1171,13 @@ fn cached_session_summaries(
 }
 
 fn cache_row_to_record(row: &SharedSessionCacheRow) -> Result<RemoteSessionRecord> {
+    anyhow::ensure!(
+        !row.is_list_only(),
+        "shared session '{}' is not cached locally (only its list entry); read it while the workspace server is reachable",
+        row.id
+    );
     let topics: Vec<String> = serde_json::from_str(&row.topics_json).unwrap_or_default();
-    let turns: Vec<RemoteSessionTurn> = serde_json::from_str(&row.turns_json)
-        .context("decoding cached shared session turns")?;
+    let (turns, crew) = row.snapshot()?;
     Ok(RemoteSessionRecord {
         id: row.id.clone(),
         workspace_id: row.workspace.clone(),
@@ -1159,6 +1190,7 @@ fn cache_row_to_record(row: &SharedSessionCacheRow) -> Result<RemoteSessionRecor
         lock_expires_at: row.lock_expires_at.map(|ms| ms.to_string()),
         version: row.version,
         turns,
+        crew,
         tools_included: row.tools_included,
         created_at: row.updated_at.to_string(),
         updated_at: row.updated_at.to_string(),
@@ -1254,6 +1286,7 @@ fn cap(text: String, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::RemoteSessionTurn;
     use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, ToolCall, ToolOutput};
     use crate::store::SegmentUpsert;
 
@@ -1803,6 +1836,7 @@ mod tests {
                         ts: None,
                     },
                 ],
+                crew: None,
                 tools_included: false,
                 created_at: "2026-02-01T00:00:00Z".into(),
                 updated_at: "2026-02-01T00:00:00Z".into(),
@@ -1826,6 +1860,37 @@ mod tests {
         assert!(read_out.contains("mode: rw | shared_by: @bob | version: 3 | lock: locked by @alice"), "{read_out}");
         assert!(read_out.contains("Check wheel rule"), "{read_out}");
         assert!(read_out.contains("Verified 4 wheels invariant."), "{read_out}");
+    }
+
+    #[test]
+    fn workspace_session_read_reports_list_only_cache_and_unreadable_crews() {
+        let (s, _, _d) = server();
+        let row = |version: i64, turns_json: &str| SharedSessionCacheRow {
+            id: "snap-c1".into(), workspace: "cache-team".into(), title: "Team crew".into(), summary: String::new(),
+            topics_json: "[]".into(), shared_by: "bob".into(), access_mode: "ro".into(), locked_by: None,
+            lock_expires_at: None, version, turns_json: turns_json.into(), tools_included: false, updated_at: version,
+        };
+        let read = || rpc_call(&s, "workspace_session_read", json!({"workspace": "cache-team", "id": "snap-c1"}));
+        // A list entry whose record was never fetched is a cache miss, not an empty read.
+        for placeholder in [row(0, "{}"), row(0, "[]")] {
+            s.store.upsert_shared_session_cache(&placeholder).unwrap();
+            let out = read();
+            assert_eq!(out["isError"], true, "{}", text(&out));
+            assert!(text(&out).contains("not cached locally"), "{}", text(&out));
+        }
+        // A crew object this frag cannot read still leaves the chat readable.
+        let turns = json!([{"role":"user","text":"Plan the release"},{"role":"executor","text":"Release notes drafted"}]);
+        s.store.upsert_shared_session_cache(&row(2, &json!({"turns": turns, "crew": {"format": 2}}).to_string())).unwrap();
+        let out = read();
+        assert_ne!(out["isError"], true, "{}", text(&out));
+        let out = text(&out);
+        assert!(out.contains("crew: not shown (unsupported crew snapshot format 2"), "{out}");
+        assert!(out.contains("Plan the release") && out.contains("--- t1 executor ---\nRelease notes drafted"), "{out}");
+        let valid = json!({"format":1,"status":"done","changes":"off","roles":[],"plan":null,
+            "tasks":[{"number":1,"title":"Draft notes","description":"","verification":"","status":"accepted","tries":1}]});
+        s.store.upsert_shared_session_cache(&row(3, &json!({"turns": turns, "crew": valid}).to_string())).unwrap();
+        let out = text(&read());
+        assert!(out.contains("#1 [accepted] Draft notes") && out.contains("Release notes drafted"), "{out}");
     }
 
     #[test]
@@ -2105,11 +2170,17 @@ mod tests {
                 summary: "Checked DB locks.".into(),
                 topics: vec!["arch".into()],
                 shared_by: "alice".into(),
-                access_mode: "rw".into(),
+                access_mode: "ro".into(),
                 locked_by: None,
                 lock_expires_at: None,
                 version: 1,
                 turns: vec![RemoteSessionTurn { role: "user".into(), text: "Check DB locks".into(), ts: None }],
+                crew: Some(json!({
+                    "format": 1, "status": "done", "changes": "off",
+                    "roles": [{"role":"executor","agent":"codex","model":"test","effort":"low"}],
+                    "tasks": [{"number":1,"title":"Inspect lock","description":"Read logs",
+                        "verification":"Confirm exit","status":"accepted","tries":1}]
+                })),
                 tools_included: false,
                 created_at: "2026-02-01T00:00:00Z".into(),
                 updated_at: "2026-02-01T00:00:00Z".into(),
@@ -2123,9 +2194,10 @@ mod tests {
         let mt = text(&rpc_call(&s, "memory_topic", json!({"topic": "arch"})));
         assert!(mt.contains("Team Arch Rule"), "{mt}");
         let ws_ls = text(&rpc_call(&s, "workspace_sessions", json!({})));
-        assert!(ws_ls.contains("snap-a1"), "{ws_ls}");
+        assert!(ws_ls.contains("snap-a1 | ro crew"), "{ws_ls}");
         let ws_rd = text(&rpc_call(&s, "workspace_session_read", json!({"id": "snap-a1"})));
         assert!(ws_rd.contains("Check DB locks"), "{ws_rd}");
+        assert!(ws_rd.contains("executor: codex test low") && ws_rd.contains("#1 [accepted] Inspect lock"), "{ws_rd}");
 
         // ro workspace returns clear error hinting workspace: "personal".
         s.workspace = Some("team-ro".into());

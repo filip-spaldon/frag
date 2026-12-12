@@ -1932,6 +1932,8 @@ struct CreateSessionRequest {
     #[serde(default)]
     turns: Vec<SessionTurn>,
     #[serde(default)]
+    crew: Option<Value>,
+    #[serde(default)]
     tools_included: bool,
     #[serde(default)]
     redact: bool,
@@ -1944,6 +1946,7 @@ struct SessionScanInput<'a> {
     summary: &'a str,
     topics: &'a [String],
     turns: &'a [SessionTurn],
+    crew: Option<&'a Value>,
 }
 
 struct SessionScanResult {
@@ -1951,6 +1954,20 @@ struct SessionScanResult {
     summary: String,
     topics: Vec<String>,
     turns: Vec<SessionTurn>,
+    crew: Option<Value>,
+}
+
+const CREW_SNAPSHOT_LIMIT: usize = 768 * 1024;
+
+fn validate_crew_size(crew: &Value) -> Result<(), ApiError> {
+    if !crew.is_object() {
+        return Err(ApiError::bad_request("crew snapshot must be a JSON object"));
+    }
+    if crew.to_string().len() > CREW_SNAPSHOT_LIMIT {
+        return Err(ApiError::simple(StatusCode::PAYLOAD_TOO_LARGE, "crew_too_large",
+            "crew snapshot exceeds 768 KiB"));
+    }
+    Ok(())
 }
 
 async fn scan_session_fields(
@@ -1959,6 +1976,9 @@ async fn scan_session_fields(
     actor: &str,
     input: SessionScanInput<'_>,
 ) -> Result<SessionScanResult, ApiError> {
+    if let Some(crew) = input.crew {
+        validate_crew_size(crew)?;
+    }
     let fw = workspace_firewall(ws);
     let mut all_findings: Vec<Finding> = Vec::new();
     let mut audit_refs: Vec<AuditFindingRef> = Vec::new();
@@ -1993,11 +2013,17 @@ async fn scan_session_fields(
     for (idx, turn) in input.turns.iter().enumerate() {
         let s_text = scan_field("turn", Some(idx), &turn.text);
         s_turns.push(SessionTurn {
-            role: turn.role.clone(),
+            role: if input.crew.is_some() { scan_field("turn role", Some(idx), &turn.role) } else { turn.role.clone() },
             text: s_text,
             ts: turn.ts.clone(),
         });
     }
+
+    let scanned_crew = input.crew.map(|crew| {
+        frag_privacy::scan_json_strings(crew, "crew", false, &mut |location, text| {
+            scan_field(location, None, text)
+        })
+    });
 
     if blocked {
         // Strictly log rule + turn index + line only — never secret text or masked fragments.
@@ -2017,11 +2043,20 @@ async fn scan_session_fields(
         return Err(ApiError::secret_detected(all_findings));
     }
 
+    let crew = match scanned_crew {
+        Some(crew) => {
+            let crew = crew.ok_or_else(|| ApiError::bad_request("crew snapshot keys collide after redaction"))?;
+            validate_crew_size(&crew)?;
+            Some(crew)
+        }
+        None => None,
+    };
     Ok(SessionScanResult {
         title: s_title,
         summary: s_summary,
         topics: normalize_string_list(s_topics, true),
         turns: s_turns,
+        crew,
     })
 }
 
@@ -2045,6 +2080,9 @@ async fn create_session_handler(
         Some(_) => return Err(ApiError::bad_request("access_mode must be 'ro' or 'rw'")),
     };
 
+    if req.crew.is_some() && access_mode != "ro" {
+        return Err(ApiError::forbidden("crew snapshots are read-only"));
+    }
     let policy = effective_scan_policy(&workspace, req.redact);
     let scanned = scan_session_fields(
         &state,
@@ -2057,6 +2095,7 @@ async fn create_session_handler(
             summary: req.summary.as_deref().unwrap_or(""),
             topics: &req.topics,
             turns: &req.turns,
+            crew: req.crew.as_ref(),
         },
     )
     .await?;
@@ -2085,6 +2124,7 @@ async fn create_session_handler(
             lock_expires_at: None,
             version: 1,
             turns: scanned.turns,
+            crew: scanned.crew,
             tools_included: req.tools_included,
             created_at: now,
             updated_at: now,
@@ -2213,6 +2253,8 @@ struct UpdateSessionRequest {
     #[serde(default)]
     expected_version: Option<i64>,
     #[serde(default)]
+    access_mode: Option<String>,
+    #[serde(default)]
     title: Option<String>,
     #[serde(default)]
     summary: Option<String>,
@@ -2220,6 +2262,8 @@ struct UpdateSessionRequest {
     topics: Option<Vec<String>>,
     #[serde(default)]
     turns: Option<Vec<SessionTurn>>,
+    #[serde(default)]
+    crew: Option<Value>,
     #[serde(default)]
     tools_included: Option<bool>,
     #[serde(default)]
@@ -2279,6 +2323,18 @@ async fn update_session_handler(
         return Err(ApiError::forbidden("session is read-only"));
     }
 
+    if (existing.crew.is_some() || req.crew.is_some())
+        && req.access_mode.as_deref().is_some_and(|mode| mode.trim() != "ro")
+    {
+        return Err(ApiError::forbidden("crew snapshots are read-only"));
+    }
+    if existing.crew.is_some() != req.crew.is_some() {
+        return Err(ApiError::bad_request("crew updates require a crew snapshot and cannot change session kind"));
+    }
+    if req.crew.is_some() && (req.turns.is_none() || req.expected_version.is_none() || req.lock_token.is_some()) {
+        return Err(ApiError::bad_request("crew updates require turns and expected_version, without a lock token"));
+    }
+
     let policy = effective_scan_policy(&workspace, req.redact);
     let scanned = scan_session_fields(
         &state,
@@ -2291,6 +2347,7 @@ async fn update_session_handler(
             summary: req.summary.as_deref().unwrap_or(&existing.summary),
             topics: req.topics.as_deref().unwrap_or(&existing.topics),
             turns: req.turns.as_deref().unwrap_or(&existing.turns),
+            crew: req.crew.as_ref(),
         },
     )
     .await?;
@@ -2309,6 +2366,7 @@ async fn update_session_handler(
                 summary: req.summary.map(|_| scanned.summary),
                 topics: req.topics.map(|_| scanned.topics),
                 turns: req.turns.map(|_| scanned.turns),
+                crew: scanned.crew,
                 tools_included: req.tools_included,
                 now: Utc::now(),
             },
@@ -3222,6 +3280,78 @@ mod tests {
         assert!(!turn_text.contains(pg_dsn_pass));
         assert!(!turn_text.contains("/home/alice"));
         assert!(turn_text.contains("<home>/app"));
+    }
+
+    #[tokio::test]
+    async fn crew_snapshots_are_scanned_capped_and_versioned_without_a_lock() {
+        let app = test_app(false);
+        let cookie = setup_admin_and_ws(&app, "team").await;
+        let (owner, _) = create_token(&app, &cookie, "team", "alice", "rw").await;
+        let (member, _) = create_token(&app, &cookie, "team", "bob", "rw").await;
+        let owner = format!("Bearer {owner}");
+        let member = format!("Bearer {member}");
+        let list = "/v1/workspaces/team/sessions";
+        let detail = "/v1/workspaces/team/sessions/snapshot";
+        let secret = "frag_ws_testsecret1234567890";
+        let mut create = json!({
+            "id": "snapshot", "title": "Shared crew", "access_mode": "rw",
+            "turns": [{"role":"executor","text":"Work done"}],
+            "crew": {"format":1,"tasks":[{"executor_summary":format!("Open /home/alice/project {secret}"),
+                "diff":format!("+credential: {secret}")}]}
+        });
+        let (status, _, error) = send(&app, Method::POST, list, Some(&owner), None, Some(create.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(error["message"].as_str().unwrap().contains("read-only"));
+        create["access_mode"] = json!("ro");
+        let (status, _, error) = send(&app, Method::POST, list, Some(&owner), None, Some(create.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error["error"], "secret_detected");
+        assert_eq!(error["findings"].as_array().unwrap().len(), 2);
+        assert!(!error.to_string().contains(secret));
+        let oversized = json!({"title":"Large crew","crew":{"plan":"a".repeat(CREW_SNAPSHOT_LIMIT)}});
+        let (status, _, error) = send(&app, Method::POST, list, Some(&owner), None, Some(oversized)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error["error"], "crew_too_large");
+
+        create["redact"] = json!(true);
+        let (status, _, created) = send(&app, Method::POST, list, Some(&owner), None, Some(create)).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let payload = created["crew"].to_string();
+        assert!(payload.contains("[REDACTED:frag_workspace_token]") && !payload.contains(secret));
+        assert!(payload.contains("<home>/project") && !payload.contains("/home/alice"));
+        let (status, _, listed) = send(&app, Method::GET, list, Some(&member), None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let summary = &listed["sessions"][0];
+        assert_eq!(summary["is_crew"], true);
+        assert!(summary.get("crew").is_none());
+        let (_, _, read) = send(&app, Method::GET, detail, Some(&member), None, None).await;
+        assert_eq!(read["crew"], created["crew"]);
+        let (status, _, _) = send(&app, Method::POST, &format!("{detail}/lock"), Some(&owner), None, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let mut update = json!({"expected_version":1,"turns":[],"crew":{"format":1,"plan":"Updated"}});
+        let (status, _, _) = send(&app, Method::PUT, detail, Some(&member), None, Some(update.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        update["access_mode"] = json!("rw");
+        let (status, _, _) = send(&app, Method::PUT, detail, Some(&owner), None, Some(update.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        update.as_object_mut().unwrap().remove("access_mode");
+        update["lock_token"] = json!("rw-token");
+        let (status, _, _) = send(&app, Method::PUT, detail, Some(&owner), None, Some(update.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        update.as_object_mut().unwrap().remove("lock_token");
+        let clean = update.clone();
+        update["crew"][secret] = json!("secret in an opaque key");
+        let (status, _, error) = send(&app, Method::PUT, detail, Some(&owner), None, Some(update)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error["error"], "secret_detected");
+        assert!(!error.to_string().contains(secret));
+        let (status, _, updated) = send(&app, Method::PUT, detail, Some(&owner), None, Some(clean.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(updated["crew"]["plan"], "Updated");
+        assert_eq!(updated["version"], 2);
+        let (status, _, _) = send(&app, Method::PUT, detail, Some(&owner), None, Some(clean)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

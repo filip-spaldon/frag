@@ -312,6 +312,7 @@ impl Engine {
     }
 
     pub fn restore(store: Store, paths: Paths, sid: &str, source: impl Into<DriverSource>) -> Result<Self> {
+        ensure!(store.session(sid)?.workspace == "personal", "team workspace crew is read-only");
         let source = source.into();
         let row = db::crew(&store.conn, sid)?;
         let mut runtime: Runtime = serde_json::from_str(&row.runtime)?;
@@ -1622,6 +1623,7 @@ impl Workflow<'_> {
 }
 
 pub fn enqueue_user(store: &Store, sid: &str, command: Command, request: Option<i64>) -> Result<i64> {
+    ensure!(store.session(sid)?.workspace == "personal", "team workspace crew is read-only");
     db::enqueue(&store.conn, sid, Role::Coordinator, USER_TURN, USER_KIND, &command.to_wire(request))
 }
 

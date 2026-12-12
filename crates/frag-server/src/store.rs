@@ -132,6 +132,7 @@ pub struct SessionUpdateInput {
     pub summary: Option<String>,
     pub topics: Option<Vec<String>>,
     pub turns: Option<Vec<SessionTurn>>,
+    pub crew: Option<Value>,
     pub tools_included: Option<bool>,
     pub now: DateTime<Utc>,
 }
@@ -1347,6 +1348,9 @@ impl HubStore for InMemoryStore {
         &self,
         session: StoredSharedSession,
     ) -> Result<SharedSessionRecord, StoreError> {
+        if session.crew.is_some() && session.access_mode != "ro" {
+            return Err(StoreError::Forbidden("crew snapshots are read-only".into()));
+        }
         let mut state = self.inner.write().await;
         if !state.workspaces.contains_key(&session.workspace_id) {
             return Err(StoreError::NotFound(format!(
@@ -1490,6 +1494,9 @@ impl HubStore for InMemoryStore {
             .filter(|s| s.workspace_id == ws_id)
             .ok_or_else(|| StoreError::NotFound(format!("session '{session_id}' not found")))?;
 
+        if sess.crew.is_some() != update.crew.is_some() {
+            return Err(StoreError::Forbidden("session snapshot kind cannot be changed".into()));
+        }
         let now = update.now;
         if sess.access_mode == "ro" {
             let allowed = update.caller_role.is_admin()
@@ -1561,6 +1568,9 @@ impl HubStore for InMemoryStore {
         }
         if let Some(topics) = update.topics {
             sess.topics = topics;
+        }
+        if let Some(crew) = update.crew {
+            sess.crew = Some(crew);
         }
         if let Some(turns) = update.turns {
             sess.turns = turns;

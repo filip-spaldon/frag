@@ -690,3 +690,25 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   disposable jails yielded three sanitized usage fixtures. Five regression tests added.
   Offline build, 439 tests twice and strict all-targets Clippy passed. Mock tmux captures
   show known and unknown context at 160x8, 120x30, 60x16 and 50x30.
+
+- 2026-12-12 Crew Phase 8. Team sharing supports read-only crew snapshots (format 1) with
+  role-labelled Chat, roles, tasks and results, the current plan, and optional task diffs capped
+  at 256 KiB. Gate 1 and Gate 2 scan the crew object. PostgreSQL migration 003 stores crew payloads,
+  and the server supports versioned owner/admin updates without leases. Pull uses existing
+  SQLite crew tables and opens the read-only Chat, Plan, Diff and Roles console. MCP lists crews
+  and includes roles and task statuses when reading a snapshot. Added three regression tests
+  and updated TUI and MCP tests. Offline build, 502 workspace tests twice, strict all-targets
+  Clippy, PostgreSQL 18 upgrade/restart, and four-size tmux captures passed. The crew snapshot
+  open item is closed.
+
+- 2026-12-12 Crew Phase 8 review, client side (two reviews: 14 + 6 findings). A continued crew
+  shares only `Continue the earlier session "<title>"` (no session ID, no history seed). Tool rows
+  carry the tool name and one public summary line (never a driver record, output or patch).
+  Diff headers are rebuilt from decoded paths, relative to the tracked roots; files outside the
+  roots are left out. Verdicts keep their keys for Gate 1. `personal` is reserved as a local
+  workspace name. A pull validates the crew format before caching and caches in the import
+  transaction; Enter on a pulled crew loads a newer synced version first. Remote preview and
+  search are crew-aware; MCP reports a list-only cache miss and still shows turns of an
+  unreadable crew object. The share dialog shows build errors as errors. 516 workspace tests
+  (twice), strict all-targets Clippy. Open: server and privacy-crate findings (timestamp and
+  structure validation, key-aware credential scan, server diff budget, NUL, Postgres list query).

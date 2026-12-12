@@ -1397,6 +1397,11 @@ impl Store {
         Ok(counts)
     }
 
+    pub fn has_crew(&self, sid: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM crews WHERE session_id=?1)",
+            [sid], |r| r.get(0))?)
+    }
+
     /// True for a crew or one of its role sessions.
     pub fn is_crew_session(&self, sid: &str) -> Result<bool> {
         Ok(self.conn.query_row(

@@ -55,6 +55,7 @@ struct Overview {
     roles: Vec<RoleState>,
     runtime: Progress,
     plan: Option<Plan>,
+    snapshot: Option<SnapshotDetails>,
     branch_open: bool,
     card: Option<Card>,
     /// The older single-agent session this crew continues.
@@ -65,6 +66,12 @@ struct Plan {
     id: i64,
     first: i64,
     last: i64,
+}
+
+struct SnapshotDetails {
+    plan: String,
+    results: Vec<(i64, Role, String)>,
+    patches: Vec<(i64, String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +117,27 @@ impl Overview {
              FROM crew_events WHERE session_id=?1 AND kind='plan' ORDER BY id DESC LIMIT 1", [sid],
             |r| Ok(Plan { id: r.get(0)?, first: r.get(1)?, last: r.get(2)? }),
         ).optional()?;
+        let snapshot = if row.preset == "snapshot" && row.approvals == "read-only" {
+            let mut details = SnapshotDetails { plan: String::new(), results: Vec::new(), patches: Vec::new() };
+            for event in db::events(conn, sid)? {
+                match event.kind.as_str() {
+                    "plan" => details.plan = event.text,
+                    "snapshot_result" => {
+                        if let Some((task, role)) = event.task_id.zip(event.role) {
+                            details.results.push((task, role, event.text));
+                        }
+                    }
+                    crate::crew::snapshot::DIFF_EVENT => {
+                        let task = tasks.iter().find(|task| Some(task.id) == event.task_id);
+                        let label = task.map_or_else(|| "Truncated".into(),
+                            |task| format!("#{} {}", task.ord, task.input.title));
+                        details.patches.push((event.task_id.unwrap_or(0), label, event.text));
+                    }
+                    _ => {}
+                }
+            }
+            Some(details)
+        } else { None };
         let branch_open = conn.query_row(
             "SELECT git_branch IS NOT NULL AND NOT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND kind='branch_finished')
              FROM crews WHERE session_id=?1", [sid], |r| r.get(0),
@@ -121,7 +149,7 @@ impl Overview {
                 (SELECT COUNT(*) FROM crew_events WHERE session_id=r.session_id AND role=r.role AND kind='turn'),
                 (SELECT text FROM crew_events WHERE session_id=r.session_id AND role=r.role AND kind='turn' ORDER BY id DESC LIMIT 1),
                 (SELECT text FROM crew_events WHERE session_id=r.session_id AND role=r.role
-                    AND kind IN ('message','accepted','check_failed','tool_result','handoff') ORDER BY id DESC LIMIT 1)
+                    AND kind IN ('message','accepted','check_failed','tool_result','handoff','snapshot_result') ORDER BY id DESC LIMIT 1)
              FROM crew_roles r WHERE r.session_id=?1")?;
         let roles = statement.query_map([sid], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?,
             r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
@@ -142,7 +170,7 @@ impl Overview {
         if let Some(card) = &card && let Some(waiting) = roles.iter_mut().find(|r| r.role == card.role && r.status == "idle") {
             waiting.status = "waiting".into();
         }
-        Ok(Self { title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, branch_open, card, continued })
+        Ok(Self { title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, snapshot, branch_open, card, continued })
     }
 
     fn can_finish(&self) -> bool {
@@ -268,7 +296,11 @@ impl Console {
             KeyCode::Char('1') => self.tab = Tab::Chat,
             KeyCode::Char('2') if self.data.plan.is_some() => self.tab = Tab::Plan,
             KeyCode::Char('3') => {
-                self.diff.refresh(&self.data.tracker)?;
+                if let Some(snapshot) = &self.data.snapshot {
+                    self.diff.refresh_snapshot(&self.data.tracker, &snapshot.patches);
+                } else {
+                    self.diff.refresh(&self.data.tracker)?;
+                }
                 self.tab = Tab::Diff;
             }
             KeyCode::Char('4') => self.tab = Tab::Roles,
@@ -494,7 +526,7 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
         .collect::<Vec<_>>();
     one(frame, tabs, Line::from(tabs_line));
     if console.team {
-        one(frame, notice, Line::styled("Team workspace crew · read-only: no input, approvals or changes here", theme::warn()));
+        one(frame, notice, Line::styled("Team workspace crew · read-only", theme::warn()));
     } else if console.external {
         one(frame, notice, Line::styled("Running in another frag process · read-only", theme::warn()));
     }
@@ -511,7 +543,7 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
         let label = match edit { RoleEdit::Agent => "Agent", RoleEdit::Model => "Model", RoleEdit::Effort => "Effort",
             RoleEdit::Preset => "Preset name", RoleEdit::Bypass => "Bypass skips write approvals. Type bypass to confirm" };
         format!("{label} › {text}▏")
-    } else if console.tab == Tab::Diff && console.panel { console.diff.hint(data.can_finish()) }
+    } else if console.tab == Tab::Diff && console.panel { console.diff.hint(!console.read_only(), data.can_finish()) }
     else if console.tab == Tab::Roles && console.panel && console.subs.is_some() {
         "↑↓ Subagent · space Toggle · esc Close".into()
     } else if console.tab == Tab::Roles && console.panel && !console.read_only() {
@@ -582,12 +614,27 @@ fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
 
 fn draw_plan(frame: &mut Frame, area: Rect, data: &Overview, scroll: u16, max: &std::cell::Cell<u16>) {
     let Some(plan) = &data.plan else { return };
-    let lines = data.tasks.iter().filter(|task| (plan.first..=plan.last).contains(&task.ord)).flat_map(|task| [
-        Line::styled(format!("{}. {}", task.ord, task.input.title), theme::bold()),
-        Line::raw(task.input.details_md.clone()),
-        Line::raw(format!("Verify · {}", task.input.verify_md)),
-        Line::raw(""),
-    ]).flat_map(|line| super::ui::wrap_line(&line, usize::from(area.width).max(1))).collect::<Vec<_>>();
+    let lines = if let Some(snapshot) = &data.snapshot {
+        let mut lines = snapshot.plan.lines().map(|line| Line::raw(line.to_owned())).collect::<Vec<_>>();
+        for task in &data.tasks {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(format!("#{} {} · {} · {} tries", task.ord, task.input.title, task.status, task.tries), theme::bold()));
+            if snapshot.plan.is_empty() {
+                lines.push(Line::raw(task.input.details_md.clone()));
+            }
+            for (_, role, text) in snapshot.results.iter().filter(|(id, _, _)| *id == task.id) {
+                lines.push(Line::raw(format!("{} · {text}", role_name(*role))));
+            }
+        }
+        lines
+    } else {
+        data.tasks.iter().filter(|task| (plan.first..=plan.last).contains(&task.ord)).flat_map(|task| [
+            Line::styled(format!("{}. {}", task.ord, task.input.title), theme::bold()),
+            Line::raw(task.input.details_md.clone()),
+            Line::raw(format!("Verify · {}", task.input.verify_md)),
+            Line::raw(""),
+        ]).collect()
+    }.iter().flat_map(|line| super::ui::wrap_line(line, usize::from(area.width).max(1))).collect::<Vec<_>>();
     let most = lines.len().saturating_sub(usize::from(area.height));
     max.set(most.min(usize::from(u16::MAX)) as u16);
     let scroll = usize::from(scroll).min(most);

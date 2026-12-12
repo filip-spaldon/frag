@@ -781,6 +781,38 @@ fn is_code_like(val: &str) -> bool {
         || val.starts_with("cfg.")
 }
 
+/// Transform JSON string values and object keys. Untrusted objects use numeric
+/// locations so a finding in a key cannot put the key itself in diagnostics.
+/// Enable `named_fields` only for objects with trusted, fixed schema keys.
+pub fn scan_json_strings(
+    value: &serde_json::Value,
+    location: &str,
+    named_fields: bool,
+    scan: &mut impl FnMut(&str, &str) -> String,
+) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    Some(match value {
+        Value::String(text) => Value::String(scan(location, text)),
+        Value::Array(values) => Value::Array(values.iter().enumerate()
+            .map(|(index, value)| scan_json_strings(value, &format!("{location}[{index}]"), named_fields, scan))
+            .collect::<Option<_>>()?),
+        Value::Object(values) => {
+            let mut scanned = serde_json::Map::new();
+            for (index, (key, value)) in values.iter().enumerate() {
+                let field = if named_fields { format!("{location}.{key}") }
+                    else { format!("{location}.field[{index}]") };
+                let key = scan(&format!("{field}.key"), key);
+                let value = scan_json_strings(value, &field, named_fields, scan)?;
+                if scanned.insert(key, value).is_some() {
+                    return None;
+                }
+            }
+            Value::Object(scanned)
+        }
+        value => value.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -651,7 +651,8 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
                 ListRow::Remote(snap) => {
                     let spans = vec![
                         if on { Span::styled("▌ ", accent()) } else { Span::raw("  ") },
-                        Span::styled(truncate(&snap.title, session_w.saturating_sub(2)), plain()),
+                        Span::styled(truncate(&if snap.is_crew() { format!("[remote crew] {}", snap.title) }
+                            else { snap.title.clone() }, session_w.saturating_sub(2)), plain()),
                     ];
                     let author = if snap.shared_by.trim().is_empty() { "member" } else { snap.shared_by.trim() };
                     let tail: Vec<Cell> = cols
@@ -824,7 +825,7 @@ fn group_head(
     let mut right = Vec::new();
     if let Some(r) = r {
         let author = if r.shared_by.trim().is_empty() { "member" } else { r.shared_by.trim() };
-        right.push(Span::styled("[remote]", accent().add_modifier(Modifier::BOLD)));
+        right.push(Span::styled(if r.is_crew() { "[remote crew]" } else { "[remote]" }, accent().add_modifier(Modifier::BOLD)));
         right.push(Span::raw(format!(" {} · @{author} · ", r.access_mode)));
     } else if let Some(s) = s {
         right.extend(theme::agents(&s.chain));
@@ -1308,11 +1309,17 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                     let h = v.len() as u16 + 3;
                     ("Secret detected — sync paused", true, v, 78, h)
                 }
-                ShareSessionMode::Share { share_mode, redact, field: active_field, scan, .. } => {
-                    let danger = !scan.clean && !*redact;
+                ShareSessionMode::Share { share_mode, redact, crew_diffs, field: active_field, scan, .. } => {
+                    let danger = scan.error.is_some() || (!scan.clean && !*redact);
                     let ws_val = s.selected_workspace().to_string();
-                    let mode_label = if share_mode == "rw" { "Shared (rw)" } else { "Shared (ro)" };
-                    let gate_line = if scan.clean {
+                    let mode_label = if crew_diffs.is_some() { "Crew snapshot (ro)" }
+                        else if share_mode == "rw" { "Shared (rw)" } else { "Shared (ro)" };
+                    let gate_line = if let Some(error) = &scan.error {
+                        Line::from(vec![
+                            Span::styled("✗ ", theme::err()),
+                            Span::styled(truncate(&format!("Cannot share: {error}"), iw.saturating_sub(2)), theme::err()),
+                        ])
+                    } else if scan.clean {
                         let msg = if scan.stripped_count > 0 {
                             format!("Gate 1: clean ({} path/origin stripped)", scan.stripped_count)
                         } else {
@@ -1355,6 +1362,9 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                     if let Some(e) = &s.error {
                         v.push(Line::raw(""));
                         v.push(Line::styled(truncate(e, iw), theme::err()));
+                    }
+                    if let Some(diffs) = crew_diffs {
+                        v.insert(4, field("Diffs", if *diffs { "ON" } else { "OFF" }.to_owned(), *active_field == 3, false));
                     }
                     let h = v.len() as u16 + 3;
                     ("Share session to workspace", danger, v, 78, h)

@@ -1397,32 +1397,12 @@ pub fn memory_topic(slug: String, ws_opt: Option<String>) -> Result<()> {
     Ok(())
 }
 
-pub fn session_share(
-    sid: String,
-    ws_name: String,
-    mode: String,
-    topics: Vec<String>,
-    include_tools: bool,
-    redact: bool,
-    dry_run: bool,
-) -> Result<()> {
+pub fn session_share(opts: ShareSessionOpts) -> Result<()> {
     let mut ctx = Ctx::open()?;
     ctx.refresh()?;
-    let resolved = ctx.store.resolve_session(&sid)?;
-    let out = workspace::share_session(
-        &ctx.store,
-        &ctx.paths,
-        &ctx.cfg,
-        ShareSessionOpts {
-            session: resolved,
-            workspace: ws_name.clone(),
-            mode,
-            topics,
-            include_tools,
-            redact,
-            dry_run,
-        },
-    )?;
+    let id = short(&opts.session);
+    let ws_name = opts.workspace.clone();
+    let out = workspace::share_session(&ctx.store, &ctx.paths, &ctx.cfg, opts)?;
     if out.dry_run {
         println!(
             "[dry-run] workspace={} turns={} redacted={} stripped={}",
@@ -1436,7 +1416,7 @@ pub fn session_share(
     let rec = out.record.context("missing created shared session record")?;
     println!(
         "shared session {} -> workspace '{}' as {} (mode={}, v{}, turns={}, redacted={}, stripped={})",
-        short(&sid),
+        id,
         plain(&ws_name),
         plain(&rec.id),
         plain(&rec.access_mode),
@@ -1471,7 +1451,7 @@ pub fn session_ls(ws_name: String, topic: Option<String>) -> Result<()> {
         println!(
             "{:<16} {:<3} v{:<3} {:>3}t  {:<18} @{:<12} {}",
             plain(&r.id),
-            plain(&r.access_mode),
+            plain(if r.is_crew { "ro crew" } else { &r.access_mode }),
             r.version,
             r.turn_count,
             plain(&lock),
@@ -1492,8 +1472,9 @@ pub fn session_pull(snap_id: String, ws_name: String) -> Result<()> {
     let ctx = Ctx::open()?;
     let _reservation = reserve_workspace_snapshot(&ctx, &ws_name, &snap_id)?;
     let res = workspace::pull_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id)?;
+    let action = if res.record.crew.is_some() { "open the read-only crew console" } else { "continue it as a crew" };
     println!(
-        "pulled {} (v{}, mode={}) from workspace '{}' -> local session {} (press enter on it in `frag` to continue it as a crew)",
+        "pulled {} (v{}, mode={}) from workspace '{}' -> local session {} (press enter in `frag` to {action})",
         plain(&res.record.id),
         res.record.version,
         plain(&res.record.access_mode),

@@ -38,6 +38,7 @@ use tokio_rustls::client::TlsStream as RustlsClientStream;
 
 const MIGRATION_001: &str = include_str!("../migrations/001_init.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_workspace_assets.sql");
+const MIGRATION_003: &str = include_str!("../migrations/003_crew_snapshots.sql");
 const PGVECTOR_DIM: usize = 1024;
 const POOL_MAX_SIZE: usize = 16;
 
@@ -198,6 +199,10 @@ impl PgStore {
             .batch_execute(MIGRATION_002)
             .await
             .context("running 002_workspace_assets.sql migration")?;
+        client
+            .batch_execute(MIGRATION_003)
+            .await
+            .context("running 003_crew_snapshots.sql migration")?;
 
         let row = client
             .query_one(
@@ -372,6 +377,7 @@ impl PgStore {
             lock_expires_at: row.get("lock_expires_at"),
             version: row.get("version"),
             turns,
+            crew: row.get("crew"),
             tools_included: row.get("tools_included"),
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),
@@ -1648,6 +1654,7 @@ impl HubStore for PgStore {
             .query(
                 "SELECT id, workspace_id, title, summary, topics, shared_by, access_mode,
                         locked_by, lock_token, lock_expires_at, version, turns, tools_included,
+                        CASE WHEN crew IS NULL THEN NULL ELSE '{}'::jsonb END AS crew,
                         created_at, updated_at, now() AS db_now
                  FROM shared_sessions
                  WHERE workspace_id = $1
@@ -1674,7 +1681,7 @@ impl HubStore for PgStore {
         let row = client
             .query_opt(
                 "SELECT id, workspace_id, title, summary, topics, shared_by, access_mode,
-                        locked_by, lock_token, lock_expires_at, version, turns, tools_included,
+                        locked_by, lock_token, lock_expires_at, version, turns, tools_included, crew,
                         created_at, updated_at, now() AS db_now
                  FROM shared_sessions
                  WHERE workspace_id = $1 AND id = $2",
@@ -1702,15 +1709,15 @@ impl HubStore for PgStore {
             .query_one(
                 "INSERT INTO shared_sessions (
                     id, workspace_id, title, summary, topics, shared_by, access_mode,
-                    locked_by, lock_token, lock_expires_at, version, turns, tools_included,
+                    locked_by, lock_token, lock_expires_at, version, turns, tools_included, crew,
                     created_at, updated_at
                  ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7,
-                    NULL, NULL, NULL, 1, $8, $9,
+                    NULL, NULL, NULL, 1, $8, $9, $12,
                     $10, $11
                  )
                  RETURNING id, workspace_id, title, summary, topics, shared_by, access_mode,
-                           locked_by, lock_token, lock_expires_at, version, turns, tools_included,
+                           locked_by, lock_token, lock_expires_at, version, turns, tools_included, crew,
                            created_at, updated_at, now() AS db_now",
                 &[
                     &session.id,
@@ -1724,6 +1731,7 @@ impl HubStore for PgStore {
                     &session.tools_included,
                     &session.created_at,
                     &session.updated_at,
+                    &session.crew,
                 ],
             )
             .await
@@ -1903,10 +1911,12 @@ impl HubStore for PgStore {
                      topics = COALESCE($3, topics),
                      turns = COALESCE($4, turns),
                      tools_included = COALESCE($5, tools_included),
+                     crew = $13::jsonb,
                      version = version + 1,
                      updated_at = now()
                  WHERE id = $6
                    AND workspace_id = $7
+                   AND (crew IS NULL) = ($13::jsonb IS NULL)
                    AND (
                        (
                            access_mode = 'rw'
@@ -1924,7 +1934,7 @@ impl HubStore for PgStore {
                        )
                    )
                  RETURNING id, workspace_id, title, summary, topics, shared_by, access_mode,
-                           locked_by, lock_token, lock_expires_at, version, turns, tools_included,
+                           locked_by, lock_token, lock_expires_at, version, turns, tools_included, crew,
                            created_at, updated_at, now() AS db_now",
                 &[
                     &update.title,
@@ -1939,6 +1949,7 @@ impl HubStore for PgStore {
                     &update.expected_version,
                     &can_write,
                     &is_admin,
+                    &update.crew,
                 ],
             )
             .await

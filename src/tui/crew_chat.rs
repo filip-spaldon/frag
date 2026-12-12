@@ -64,7 +64,9 @@ impl Chat {
                     }
                     continue;
                 }
-                "cost" | "before_edit" | "file_change" => continue,
+                "cost" | "before_edit" | "file_change" | "snapshot_result" | "snapshot_diff" => continue,
+                "plan" if event.payload["snapshot"] == true => continue,
+                "snapshot_tool" => format!("{role} · Tool"),
                 "tool_start" | "subagent_start" => {
                     self.tools.insert(event.id, self.rows.len());
                     format!("{role} · {name}")

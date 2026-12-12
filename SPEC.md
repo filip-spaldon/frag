@@ -359,8 +359,8 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
 | `memory_write` | `title`, `body`, `kind="fact"`, `scope="project"`, `description?`, `tags?`, `agent?`, `pinned=true`, `supersedes?` | created/updated curated note path and id (secrets redacted) |
 | `memory_feedback` | `id`, `signal` (`helpful\|not_helpful\|pin\|unpin\|archive\|restore`) | updated retention/status confirmation |
 | `memory_topic` | `topic`, `workspace="auto"`, `max_tokens` | structured topic brief (`rules`, `decisions`, `gotchas`, `procedures`, `facts`) |
-| `workspace_sessions` | `workspace?`, `topic?`, `limit=20` | read-only list of cached/remote shared session headers |
-| `workspace_session_read` | `id`, `workspace?`, `turns?`, `max_tokens` | read-only shared session turns from cache or remote hub |
+| `workspace_sessions` | `workspace?`, `topic?`, `limit=20` | read-only list of cached/remote shared session headers, marked for crew snapshots |
+| `workspace_session_read` | `id`, `workspace?`, `turns?`, `max_tokens` | read-only shared turns from cache or remote hub, with crew roles and task statuses for crew snapshots |
 
 ## 12. Ingest and sync
 
@@ -709,6 +709,10 @@ frag workspace {ls|join|sync|rm|assets|instructions|skill}
                                        # manage remote team workspaces, instructions & skills
 frag session {share|ls|pull|lock|unlock|push}
                                        # share & collaborate on sessions across a team workspace
+frag session share <id> --workspace W [--mode ro|rw] [--include-tools] [--diffs] [--redact] [--dry-run]
+                                       # crews default to ro and support opt-in recorded task diffs
+frag session push <snapshot> --workspace W --session <original-crew> [--redact]
+                                       # owner/admin refresh of an existing crew snapshot
 frag server init [--dir D] [--external-pg]
                                        # generate docker-compose.yml and 0600 .env for frag-server
 frag mcp                               # MCP server (stdio), spawned by crew role processes
@@ -883,15 +887,41 @@ the non-invasive model:
 - **Auto-capture & sync**: `frag workspace join <url> --workspace <id> --token <tok>` verifies the
   token, stores policy metadata, and runs initial sync (`frag workspace sync` refreshes
   incremental notes into `memory_pages`, session headers into `shared_sessions_cache`, and
-  workspace assets). When `auto_publish` is `live` or `review` on a writable project-matched
+  workspace assets). The name `personal` is reserved for local sessions: join refuses a remote
+  with that name (any case), and a pull never imports into it. When `auto_publish` is `live` or `review` on a writable project-matched
   workspace, background extraction runs Gate 1 `Strict` before publishing, silently quarantining
   notes with secrets.
-- **RO/RW shared session snapshots**: `frag session share <sid> --workspace <ws>
-  [--mode ro|rw]` (default `rw` on `rw`/`admin` workspaces) uploads a sanitized transcript snapshot (`ro` read-only reference or `rw`
-  collaborative handoff). `frag session pull` imports a snapshot into a local frag session that lives in frag's DB only (its segment has no native transcript file); `enter` on it continues it as a crew.
-  Push transcript updates explicitly with `frag session push`. Crews and role sessions stay local.
-  Collaborative `rw` sessions enforce exclusive server-side TTL lock leases (`frag session
-  lock|unlock|push`; `423 Locked` on contention, `409 Conflict` on stale version).
+- **RO/RW shared session snapshots**: `frag session share <sid> --workspace <ws>` defaults to
+  `ro`. Use `--mode rw` for collaborative transcript handoff. A normal pulled snapshot lives in
+  frag's DB, and Enter can continue it as a new crew. Collaborative `rw` sessions enforce exclusive
+  TTL lock leases and version checks. Crew snapshots are always `ro`. A crew snapshot owner or
+  admin can push the whole updated snapshot with `frag session push <snapshot> --workspace <ws>
+  --session <original-crew>`. The push keeps the original topics and tool/diff settings, checks the
+  expected version, and takes no lease. Pull again to load a newer version; in the TUI, Enter on
+  a pulled crew whose cache holds a newer synced version pulls that version first.
+- **Crew snapshot format**: A shared record carries title, summary, topics and Chat turns with user
+  and role labels. A crew continued from an older session shares its first goal only as
+  `Continue the earlier session "<title>" as a crew.` (no local session ID, no history seed).
+  `--include-tools` adds one row per tool call with the tool name and the first line of a public
+  summary (a command, path, pattern, query or URL; never a raw driver record, a tool output or a
+  patch), at most 2 KiB per row and 64 KiB in total. Its optional `crew` JSON object contains
+  `format: 1`, crew status and changes mode, role/agent/model/effort, numbered tasks with their
+  status, tries and saved results (structured Tester and Reviewer verdicts keep their keys as
+  `key: "value"` lines), and the current plan text. The snapshot omits native and role
+  session IDs, runtime state, cards and approval answers. `--diffs` adds recorded unified task
+  patches up to 256 KiB combined and marks truncation (whole lines; a char-boundary cut when no
+  line fits). Patch headers are rebuilt from decoded paths: files in the crew folder are relative
+  to it, files in another tracked root show as `<rootN>/…`, and files outside every tracked root
+  are left out with a count. Gate 1 scans the snapshot before upload
+  and masks the source working directory and tracked roots in text. `--dry-run` reports turn,
+  redaction and path-strip counts. Gate 2 scans the crew JSON strings on create and update.
+  The server stores the object as opaque JSON with a 768 KiB limit, returns `is_crew` on list
+  summaries, and refuses crew locks and collaborative writes. A pull validates the crew object
+  first: an unsupported `format` or a malformed object fails with an error naming the format and
+  leaves the cached record and an earlier import as they were. The validated record is cached in
+  the same transaction as the imported crew rows. Turn labels this frag does not know import as
+  plain messages. `workspace_session_read` shows the chat turns with a note when it cannot read
+  the crew object, and reports a cache miss for a list-only cache entry it cannot fetch.
 - **Embedded Admin Web UI & deployment**: `frag-server` serves an embedded zero-CDN HTML/CSS/JS
   Admin Web UI at `/admin` (accessible dark/light theme) for first-run bootstrap, member & token
   management, workspace `secret_policy` / `auto_publish` / `extra_patterns` configuration,
@@ -1135,13 +1165,16 @@ built-in prompt). User presets list with `r` rename and `x` delete (asked twice)
 through `config.toml` editing that keeps comments, checks that the file and `[crew]` still parse
 and first writes `config.toml.bak.<epoch>`.
 
-**Team workspaces.** Crews are local: events, tasks, role transcripts and diffs have no snapshot
-format and are not scanned by frag-privacy, so sharing a crew (`p`) says "crews stay local" and
-role MCP connections stay on the personal workspace. A crew session that is in a team workspace
-anyway (`sessions.workspace` is not `personal`) opens as a read-only console: Chat, Plan, Diff
-and Roles show, but there is no input, no card, no undo or merge, no role change and no preset
-save, and the engine is never hosted for it. A crew or role row that came from a workspace
-snapshot has no crew data; it opens the read-only Detail with a banner.
+**Team workspaces.** Press `p` on a personal crew to share a read-only snapshot (§16.4).
+The dialog previews Gate 1 and offers redaction and diffs. A snapshot that cannot be built shows
+as an error in the dialog and blocks sharing (redaction does not unblock it). Role sessions cannot
+be shared independently. Enter on a remote crew row pulls its data into frag's SQLite crew tables
+and opens the team console; Enter on a pulled crew loads a newer synced version first. The remote
+preview and search treat role labels (`executor`) as replies and `tool:<role>` rows as tools.
+Chat, Plan, Diff and Roles use the saved snapshot. The console disables input,
+cards, undo, merge, role edits and preset saves. frag never hosts an engine for a team crew.
+`frag crew show` and `frag crew log` can read pulled crews. Role MCP connections remain scoped
+to Personal.
 
 **CLI.** `frag crew new` (`--title`, `--cwd`, `--preset`, `--changes`, `--track`, `--approvals`,
 `--prompt`) starts the configured role drivers and keeps the foreground engine running. `show <id>`
@@ -1202,7 +1235,6 @@ app-server when it lacks a usable update. Agy uses a relative reset time when it
 message includes one. Without a usable reset, the role stays paused. No live check hit quota.
 
 **Open.**
-- A crew snapshot format with a privacy scan, so a team member can read another member's crew.
 - Codex and Agy follow subagent scope instructions when some subagents are allowed. Claude
   enforces scope through deny rules; Codex with none allowed has no agent tools.
 - Live pause and resume at a naturally occurring quota reset.

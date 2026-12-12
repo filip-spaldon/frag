@@ -345,6 +345,9 @@ enum SessionCmd {
         topic: Vec<String>,
         #[arg(long)]
         include_tools: bool,
+        /// Include recorded crew task diffs (up to 256 KiB)
+        #[arg(long)]
+        diffs: bool,
         #[arg(long)]
         redact: bool,
         #[arg(long)]
@@ -468,8 +471,10 @@ fn main() -> Result<()> {
             },
         },
         Some(Cmd::Session { cmd }) => match cmd {
-            SessionCmd::Share { sid, workspace, mode, topic, include_tools, redact, dry_run } => {
-                cli::session_share(sid, workspace, mode, topic, include_tools, redact, dry_run)
+            SessionCmd::Share { sid, workspace, mode, topic, include_tools, diffs, redact, dry_run } => {
+                cli::session_share(workspace::ShareSessionOpts {
+                    session: sid, workspace, mode, topics: topic, include_tools, diffs, redact, dry_run,
+                })
             }
             SessionCmd::Ls { workspace, topic } => cli::session_ls(workspace, topic),
             SessionCmd::Pull { snap_id, workspace } => cli::session_pull(snap_id, workspace),
@@ -630,6 +635,7 @@ mod tests {
             "--topic",
             "deploy",
             "--include-tools",
+            "--diffs",
             "--redact",
             "--dry-run",
         ])
@@ -643,6 +649,7 @@ mod tests {
                         mode,
                         topic,
                         include_tools,
+                        diffs,
                         redact,
                         dry_run,
                     },
@@ -652,6 +659,7 @@ mod tests {
                 assert_eq!(mode, "rw");
                 assert_eq!(topic, vec!["deploy"]);
                 assert!(include_tools);
+                assert!(diffs);
                 assert!(redact);
                 assert!(dry_run);
             }

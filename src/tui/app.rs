@@ -10,7 +10,7 @@ use crate::trash;
 use crate::config::{AccessRole, KeyAction, RemoteWorkspaceCfg, format_key_event};
 use crate::settings::{self, Tab};
 use crate::usage::{self, UsageSnapshot};
-use crate::workspace::{self, LivePushOutcome, PublishNoteInput, PullOrResumeOutcome, RemoteSessionTurn, TurnTimestamp};
+use crate::workspace::{self, LivePushOutcome, PublishNoteInput, PullOrResumeOutcome, ShareSessionOpts, TurnTimestamp};
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
@@ -169,15 +169,23 @@ pub fn active_lock_actor(locked_by: Option<&str>, lock_expires_at: Option<i64>, 
 
 fn parse_turn_ts_ms(ts: Option<&TurnTimestamp>) -> Option<i64> {
     match ts? {
-        TurnTimestamp::Epoch(e) => Some(if *e < 10_000_000_000 { e * 1000 } else { *e }),
+        TurnTimestamp::Epoch(e) => if *e < 10_000_000_000 { e.checked_mul(1000) } else { Some(*e) },
         TurnTimestamp::Iso(s) => chrono::DateTime::parse_from_rfc3339(s.trim())
             .ok()
             .map(|dt| dt.timestamp_millis()),
     }
 }
 
-pub fn parse_cached_turns(turns_json: &str) -> Vec<RemoteSessionTurn> {
-    serde_json::from_str(turns_json).unwrap_or_default()
+/// How a shared turn shows in the remote preview and search. Crew snapshots label role
+/// messages with the role (`executor`) and tool rows with `tool:<role>`.
+fn remote_turn_kind(role: &str) -> ItemKind {
+    if role.eq_ignore_ascii_case("user") {
+        ItemKind::User
+    } else if role.eq_ignore_ascii_case("tool") || role.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("tool:")) {
+        ItemKind::Tool
+    } else {
+        ItemKind::Assistant
+    }
 }
 
 /// Sorts unified list rows; ties keep the most recently active first.
@@ -204,11 +212,11 @@ pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx) {
             SortCol::Prompts => {
                 let ta = match a {
                     ListRow::Local { session, .. } => session.turns,
-                    ListRow::Remote(snap) => parse_cached_turns(&snap.turns_json).len() as i64,
+                    ListRow::Remote(snap) => snap.snapshot().map_or(0, |(turns, _)| turns.len()) as i64,
                 };
                 let tb = match b {
                     ListRow::Local { session, .. } => session.turns,
-                    ListRow::Remote(snap) => parse_cached_turns(&snap.turns_json).len() as i64,
+                    ListRow::Remote(snap) => snap.snapshot().map_or(0, |(turns, _)| turns.len()) as i64,
                 };
                 ta.cmp(&tb)
             }
@@ -314,6 +322,8 @@ pub struct Gate1Status {
     pub findings_summary: Option<String>,
     pub redacted_count: usize,
     pub stripped_count: usize,
+    /// The snapshot could not be built or is refused (not a Gate 1 finding); sharing is blocked.
+    pub error: Option<String>,
 }
 
 /// Confirmation modal for publishing a personal note/episode to a writable team workspace.
@@ -381,6 +391,7 @@ impl PublishForm {
                     findings_summary: None,
                     redacted_count: redacted,
                     stripped_count: stripped,
+                    error: None,
                 };
             }
             Err(err) => {
@@ -400,6 +411,7 @@ impl PublishForm {
                     findings_summary: Some(summary),
                     redacted_count,
                     stripped_count,
+                    error: None,
                 };
             }
         }
@@ -596,6 +608,7 @@ pub enum ShareSessionMode {
         ws_sel: usize,
         share_mode: String,
         redact: bool,
+        crew_diffs: Option<bool>,
         field: usize,
         scan: Gate1Status,
     },
@@ -624,43 +637,42 @@ impl ShareSessionForm {
     }
 
     pub fn recompute_scan(&mut self, ctx: &Ctx) {
-        let ShareSessionMode::Share { workspaces, ws_sel, scan, .. } = &mut self.kind else {
+        let ShareSessionMode::Share { workspaces, ws_sel, share_mode, crew_diffs, scan, .. } = &mut self.kind else {
             return;
         };
         let ws_name = workspaces.get(*ws_sel).map(String::as_str).unwrap_or("");
         let meta = workspace::load_workspace_state(&ctx.paths, ws_name);
         let fw = workspace::build_firewall(&meta.extra_patterns, &ctx.cfg.memory.redact_patterns);
-        let Ok((title, summary, turns)) = workspace::build_session_turns_from_store(&ctx.store, &self.sid, false) else {
-            *scan = Gate1Status { clean: true, ..Default::default() };
-            return;
+        let mut opts = ShareSessionOpts {
+            session: self.sid.clone(), workspace: ws_name.to_owned(), mode: share_mode.clone(),
+            topics: Vec::new(), include_tools: false, diffs: crew_diffs.unwrap_or_default(),
+            redact: false, dry_run: true,
         };
-        match workspace::scan_session_gate1(&fw, &title, &summary, &[], &turns, false) {
-            Ok(s) => {
+        match workspace::scan_local_snapshot_detailed(&ctx.store, &fw, &self.sid, &opts) {
+            Ok(Ok(s)) => {
                 *scan = Gate1Status {
                     clean: true,
                     findings_summary: None,
                     redacted_count: s.redacted_count,
                     stripped_count: s.stripped_count,
+                    error: None,
                 };
             }
-            Err(err) => {
-                let msg = err.to_string();
-                let summary_msg = msg
-                    .strip_prefix("Gate 1 firewall blocked session upload (strict mode): ")
-                    .and_then(|s| s.strip_suffix("; remove secrets or pass --redact"))
-                    .unwrap_or(&msg)
-                    .to_string();
+            Ok(Err(blocked)) => {
+                opts.redact = true;
                 let (redacted_count, stripped_count) =
-                    match workspace::scan_session_gate1(&fw, &title, &summary, &[], &turns, true) {
-                        Ok(s) => (s.redacted_count, s.stripped_count),
-                        Err(_) => (0, 0),
-                    };
+                    workspace::scan_local_snapshot(&ctx.store, &fw, &self.sid, &opts)
+                        .map_or((0, 0), |s| (s.redacted_count, s.stripped_count));
                 *scan = Gate1Status {
                     clean: false,
-                    findings_summary: Some(summary_msg),
+                    findings_summary: Some(blocked.join(", ")),
                     redacted_count,
                     stripped_count,
+                    error: None,
                 };
+            }
+            Err(error) => {
+                *scan = Gate1Status { error: Some(format!("{error:#}")), ..Default::default() };
             }
         }
     }
@@ -1695,15 +1707,12 @@ impl App {
         self.ctx.store.is_crew_session(sid).unwrap_or(false)
     }
 
-    /// A crew row of a team workspace opens read-only. With its crew data here it is the console
-    /// (Chat only, no input, cards, undo or role changes). A row that came from a snapshot has
-    /// no crew data: frag has no crew snapshot format yet (events, tasks, roles and their
-    /// transcripts stay local and are not scanned by frag-privacy), so only its turns show.
+    /// Open a team crew in the read-only console.
     fn open_team_crew(&mut self, sid: &str) {
-        if self.crew_states.contains_key(sid) {
+        if self.ctx.store.has_crew(sid).unwrap_or(false) {
             if let Err(error) = self.open_console(sid.to_owned()) { self.error(format!("{error:#}")); }
         } else {
-            self.open_detail_with_banner(sid, None, Some("crew session from a team workspace — read-only: its crew data (tasks, roles, events) is local to its owner and not shared yet".into()));
+            self.open_detail_with_banner(sid, None, Some("team workspace crew — read-only".into()));
         }
     }
 
@@ -1735,6 +1744,9 @@ impl App {
     }
 
     fn remote_preview_banner(&self, snap: &SharedSessionCacheRow) -> String {
+        if snap.is_crew() {
+            return "remote crew preview · Enter opens the read-only console".into();
+        }
         let my_actor = workspace::load_workspace_state(&self.ctx.paths, &snap.workspace).actor;
         let locker = active_lock_actor(snap.locked_by.as_deref(), snap.lock_expires_at, now_ms());
         let can_write = self
@@ -1756,9 +1768,34 @@ impl App {
         }
     }
 
+    /// Open a pulled team crew. When a sync cached a newer version of its snapshot, pull that
+    /// one first (it replaces the old import), so Enter never reopens a stale crew.
+    fn open_latest_team_crew(&mut self, local: &SessionRow) {
+        let newer = local.remote_snap_id.as_deref()
+            .and_then(|snap| self.ctx.store.get_shared_session_cache(snap).ok().flatten())
+            .filter(|row| row.workspace == local.workspace && row.is_crew() && row.version > local.remote_version);
+        let Some(row) = newer else { return self.open_team_crew(&local.id) };
+        let cwd = Some(PathBuf::from(&local.cwd)).filter(|path| path.is_dir())
+            .or_else(|| folder_path(&self.ctx.paths.home, &self.cwd).filter(|path| path.is_dir()));
+        match workspace::pull_session_with(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg,
+            &local.workspace, &row.id, None, cwd.as_deref())
+        {
+            Ok(pulled) => {
+                self.reload();
+                self.select_session(&pulled.local_session_id);
+                self.info(format!("loaded crew snapshot v{}", pulled.record.version));
+                self.open_team_crew(&pulled.local_session_id);
+            }
+            Err(error) => {
+                self.open_team_crew(&local.id);
+                self.error(format!("showing v{}: loading v{} failed: {error:#}", local.remote_version, row.version));
+            }
+        }
+    }
+
     fn open_local_session(&mut self, s: &SessionRow) {
         if s.workspace != "personal" && self.is_crew_kind(&s.id) {
-            return self.open_team_crew(&s.id);
+            return self.open_latest_team_crew(s);
         }
         if self.crew_states.contains_key(&s.id) {
             if let Err(error) = self.open_console(s.id.clone()) { self.error(format!("{error:#}")); }
@@ -1842,11 +1879,26 @@ impl App {
             return self.error("session is already open in another frag window");
         }
         if let Ok(Some(local)) = self.ctx.store.session_by_remote_snap(&self.workspace, &snap.id) {
-            if self.is_crew_kind(&local.id) { return self.open_team_crew(&local.id); }
+            if self.is_crew_kind(&local.id) { return self.open_latest_team_crew(&local); }
             if launch::is_session_active(&self.ctx.paths, &local.id) {
                 self.active_sessions.insert(local.id);
                 return self.error("session is already open in another frag window");
             }
+        }
+        if snap.is_crew() {
+            let ws = self.workspace.clone();
+            let cwd = folder_path(&self.ctx.paths.home, &self.cwd).filter(|path| path.is_dir());
+            match workspace::pull_session_with(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg,
+                &ws, &snap.id, None, cwd.as_deref())
+            {
+                Ok(pulled) => {
+                    self.reload();
+                    self.select_session(&pulled.local_session_id);
+                    self.open_team_crew(&pulled.local_session_id);
+                }
+                Err(error) => self.error(format!("{error:#}")),
+            }
+            return;
         }
         let can_write = self
             .active_remote_workspace()
@@ -1881,8 +1933,9 @@ impl App {
             self.error("session is in the trash; press r to restore it first");
             return;
         }
-        if self.crew_states.contains_key(&s.id) {
-            self.error("crews stay local: sharing a crew to a team workspace is not supported yet");
+        let crew = self.ctx.store.has_crew(&s.id).unwrap_or(false);
+        if !crew && self.is_crew_kind(&s.id) {
+            self.error("crew role sessions cannot be shared");
             return;
         }
         if s.sync_status == "secret_blocked" {
@@ -1946,8 +1999,9 @@ impl App {
             kind: ShareSessionMode::Share {
                 workspaces,
                 ws_sel,
-                share_mode: "rw".into(),
+                share_mode: if crew { "ro" } else { "rw" }.into(),
                 redact: false,
+                crew_diffs: crew.then_some(false),
                 field: 0,
                 scan: Gate1Status::default(),
             },
@@ -2133,19 +2187,15 @@ impl App {
     }
 
     pub fn open_remote_detail(&mut self, snap: &SharedSessionCacheRow, jump: Option<i64>, banner: String) {
-        let turns = parse_cached_turns(&snap.turns_json);
+        let (turns, _) = snap.snapshot().unwrap_or_default();
         let mut items = Vec::with_capacity(turns.len());
         let mut turn_no = 0i64;
         let mut dialog_chars = 0i64;
         for (idx, t) in turns.iter().enumerate() {
-            let kind = if t.role.eq_ignore_ascii_case("user") {
+            let kind = remote_turn_kind(&t.role);
+            if kind == ItemKind::User {
                 turn_no += 1;
-                ItemKind::User
-            } else if t.role.eq_ignore_ascii_case("tool") {
-                ItemKind::Tool
-            } else {
-                ItemKind::Assistant
-            };
+            }
             let cur_turn = turn_no.max(1);
             let chars = t.text.chars().count() as i64;
             if matches!(kind, ItemKind::User | ItemKind::Assistant) {
@@ -2247,6 +2297,10 @@ impl App {
                         }
                     }
                 }
+            }
+            KeyCode::Char('f') | KeyCode::Enter if d.remote_snap.as_ref().is_some_and(|s| s.is_crew()) => {
+                let snap = d.remote_snap.clone().unwrap();
+                self.open_remote_row(&snap);
             }
             KeyCode::Char('f') if d.remote_snap.is_some() => {
                 let snap = d.remote_snap.clone().unwrap();
@@ -2359,24 +2413,20 @@ impl App {
                             continue;
                         }
                         let remote_sid = format!("remote:{}", row.id);
-                        let turns = parse_cached_turns(&row.turns_json);
+                        let (turns, _) = row.snapshot().unwrap_or_default();
                         let mut turn_no = 0i64;
                         let mut matched_turns = 0usize;
                         for (idx, t) in turns.iter().enumerate() {
-                            if t.role.eq_ignore_ascii_case("user") {
+                            let kind = remote_turn_kind(&t.role);
+                            if kind == ItemKind::User {
                                 turn_no += 1;
                             }
-                            if !t.role.eq_ignore_ascii_case("user") && !t.role.eq_ignore_ascii_case("assistant") {
+                            if kind == ItemKind::Tool {
                                 continue;
                             }
                             let lower = t.text.to_lowercase();
                             if terms.iter().all(|term| lower.contains(term.as_str())) {
                                 matched_turns += 1;
-                                let kind = if t.role.eq_ignore_ascii_case("user") {
-                                    ItemKind::User
-                                } else {
-                                    ItemKind::Assistant
-                                };
                                 hits.push(SearchHit {
                                     item_id: -(idx as i64 + 1),
                                     session_id: remote_sid.clone(),
@@ -2758,6 +2808,11 @@ impl App {
                     false,
                 ) {
                     Ok(PullOrResumeOutcome::Ready { session_id, .. }) => {
+                        if self.is_crew_kind(&session_id) {
+                            self.reload();
+                            self.open_team_crew(&session_id);
+                            return;
+                        }
                         if f.share_as_private {
                             let _ = self.ctx.store.set_session_workspace_sync(&session_id, "private", None, 0, 0);
                         }
@@ -2915,7 +2970,12 @@ impl App {
                             self.info("session downgraded to private");
                         }
                     }
-                    ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, scan, .. } => {
+                    ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, crew_diffs, scan, .. } => {
+                        if let Some(error) = &scan.error {
+                            f.error = Some(format!("cannot share: {error}"));
+                            self.dialog = Some(Dialog::ShareSession(f));
+                            return;
+                        }
                         if !scan.clean && !*redact {
                             f.error = Some("Gate 1 blocked upload: press x to enable Redact secrets".into());
                             self.dialog = Some(Dialog::ShareSession(f));
@@ -2926,6 +2986,24 @@ impl App {
                             self.dialog = Some(Dialog::ShareSession(f));
                             return;
                         };
+                        if let Some(diffs) = *crew_diffs {
+                            let opts = ShareSessionOpts {
+                                session: f.sid.clone(), workspace: ws_name, mode: "ro".into(),
+                                topics: Vec::new(), include_tools: false, diffs, redact: *redact, dry_run: false,
+                            };
+                            match workspace::share_session(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, opts) {
+                                Ok(result) => {
+                                    if let Some(record) = result.record {
+                                        self.info(format!("shared read-only crew snapshot {} (v{})", record.id, record.version));
+                                    }
+                                }
+                                Err(error) => {
+                                    f.error = Some(format!("{error:#}"));
+                                    self.dialog = Some(Dialog::ShareSession(f));
+                                }
+                            }
+                            return;
+                        }
                         let mode = share_mode.clone();
                         let redact = *redact;
                         if let Err(e) = self
@@ -3784,7 +3862,7 @@ fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcom
             KeyCode::Enter => Outcome::Done,
             _ => Outcome::Keep,
         },
-        ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, field, .. } => {
+        ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, crew_diffs, field, .. } => {
             match k.code {
                 KeyCode::Esc | KeyCode::Char('q') => Outcome::Close,
                 KeyCode::Enter => Outcome::Done,
@@ -3792,7 +3870,7 @@ fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcom
                     *redact = !*redact;
                     Outcome::Keep
                 }
-                _ if nav(field, 3, k) => Outcome::Keep,
+                _ if nav(field, if crew_diffs.is_some() { 4 } else { 3 }, k) => Outcome::Keep,
                 KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
                     let step = match k.code {
                         KeyCode::Left => -1i32,
@@ -3804,11 +3882,17 @@ fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcom
                             *ws_sel = ((*ws_sel as i32 + step).rem_euclid(n)) as usize;
                             recompute = true;
                         }
-                        1 if k.code != KeyCode::Char(' ') => {
+                        1 if crew_diffs.is_none() && k.code != KeyCode::Char(' ') => {
                             *share_mode = if share_mode == "rw" { "ro".into() } else { "rw".into() };
                         }
                         2 => {
                             *redact = !*redact;
+                        }
+                        3 => {
+                            if let Some(diffs) = crew_diffs {
+                                *diffs = !*diffs;
+                                recompute = true;
+                            }
                         }
                         _ => {}
                     }

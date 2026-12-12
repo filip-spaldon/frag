@@ -7,6 +7,7 @@ pub mod engine;
 mod hook;
 pub mod model;
 pub mod prompts;
+pub(crate) mod snapshot;
 pub mod transcript;
 pub mod tools;
 

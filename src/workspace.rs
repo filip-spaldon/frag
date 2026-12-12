@@ -3,6 +3,7 @@
 
 use crate::adapters;
 use crate::config::{self, AccessRole, AutoPublishMode, Config, Paths, RemoteWorkspaceCfg};
+use crate::crew::snapshot::{self, Snapshot};
 use crate::memory::{frontmatter, slugify};
 use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, now_ms};
 use crate::store::{SharedSessionCacheRow, Store};
@@ -209,6 +210,8 @@ pub struct RemoteSessionSummary {
     pub version: i64,
     pub turn_count: usize,
     #[serde(default)]
+    pub is_crew: bool,
+    #[serde(default)]
     pub tools_included: bool,
     #[serde(default)]
     #[allow(dead_code)]
@@ -237,11 +240,54 @@ pub struct RemoteSessionRecord {
     #[serde(default)]
     pub turns: Vec<RemoteSessionTurn>,
     #[serde(default)]
+    pub crew: Option<Value>,
+    #[serde(default)]
     pub tools_included: bool,
     #[serde(default)]
     #[allow(dead_code)]
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl TurnTimestamp {
+    pub(crate) fn millis(&self) -> Option<i64> {
+        match self {
+            Self::Epoch(t) => if *t < 10_000_000_000 { t.checked_mul(1000) } else { Some(*t) },
+            Self::Iso(t) => parse_rfc3339_ms(t),
+        }
+    }
+}
+
+/// Normal caches keep their existing array. A crew cache stores an object, with
+/// an empty object marking a crew summary whose full record has yet to be fetched.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CachedSession {
+    Session(Vec<RemoteSessionTurn>),
+    Crew {
+        #[serde(default)]
+        turns: Vec<RemoteSessionTurn>,
+        #[serde(default)]
+        crew: Option<Value>,
+    },
+}
+
+impl SharedSessionCacheRow {
+    pub(crate) fn is_crew(&self) -> bool {
+        self.turns_json.starts_with('{')
+    }
+
+    /// A list-only entry: `list_remote_sessions` saw the summary, but the record was never fetched.
+    pub(crate) fn is_list_only(&self) -> bool {
+        self.turns_json.trim() == "{}" || (self.version == 0 && turns_json_is_empty(&self.turns_json))
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<(Vec<RemoteSessionTurn>, Option<Value>)> {
+        match serde_json::from_str(&self.turns_json).context("decoding cached session snapshot")? {
+            CachedSession::Session(turns) => Ok((turns, None)),
+            CachedSession::Crew { turns, crew } => Ok((turns, crew)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1056,6 +1102,7 @@ pub struct SanitizedSession {
     pub summary: String,
     pub topics: Vec<String>,
     pub turns: Vec<RemoteSessionTurn>,
+    pub crew: Option<Value>,
     pub redacted_count: usize,
     pub stripped_count: usize,
 }
@@ -1069,6 +1116,18 @@ pub fn scan_session_gate1_detailed(
     topics: &[String],
     turns: &[RemoteSessionTurn],
     redact: bool,
+) -> Result<std::result::Result<SanitizedSession, Vec<String>>> {
+    scan_snapshot_gate1_detailed(fw, title, summary, topics, turns, redact, None)
+}
+
+fn scan_snapshot_gate1_detailed(
+    fw: &Firewall,
+    title: &str,
+    summary: &str,
+    topics: &[String],
+    turns: &[RemoteSessionTurn],
+    redact: bool,
+    crew: Option<(&Value, &[String])>,
 ) -> Result<std::result::Result<SanitizedSession, Vec<String>>> {
     let policy = if redact {
         ScanPolicy::Redact
@@ -1086,14 +1145,24 @@ pub fn scan_session_gate1_detailed(
         redacted_count += rep.findings.len();
         if !rep.allowed {
             for f in &rep.findings {
-                if f.masked.is_empty() {
+                if crew.is_some() || f.masked.is_empty() {
                     blocked.push(format!("{field}: {} (line {})", f.rule, f.line));
                 } else {
                     blocked.push(format!("{field}: {} ({}, line {})", f.rule, f.masked, f.line));
                 }
             }
         }
-        rep.sanitized
+        let mut text = rep.sanitized;
+        if let Some((_, roots)) = crew {
+            for root in roots {
+                let hits = text.matches(root).count();
+                if hits != 0 {
+                    text = text.replace(root, "<local-path>");
+                    stripped_count += hits;
+                }
+            }
+        }
+        text
     };
 
     let s_title = scan_field("title", title.trim());
@@ -1115,6 +1184,9 @@ pub fn scan_session_gate1_detailed(
         });
     }
 
+    let scanned_crew = crew.map(|(payload, _)| {
+        frag_privacy::scan_json_strings(payload, "crew", true, &mut scan_field)
+    });
     if !blocked.is_empty() {
         return Ok(Err(blocked));
     }
@@ -1123,11 +1195,21 @@ pub fn scan_session_gate1_detailed(
         bail!("session title cannot be empty");
     }
 
+    let crew = if let Some(payload) = scanned_crew {
+        let payload = payload.context("crew snapshot keys collide after redaction")?;
+        let mut snapshot: Snapshot = serde_json::from_value(payload).context("invalid sanitized crew snapshot")?;
+        snapshot.cap_diffs();
+        Some(serde_json::to_value(snapshot)?)
+    } else {
+        None
+    };
+
     Ok(Ok(SanitizedSession {
         title: s_title,
         summary: s_summary,
         topics: s_topics,
         turns: s_turns,
+        crew,
         redacted_count,
         stripped_count,
     }))
@@ -1142,7 +1224,11 @@ pub fn scan_session_gate1(
     turns: &[RemoteSessionTurn],
     redact: bool,
 ) -> Result<SanitizedSession> {
-    match scan_session_gate1_detailed(fw, title, summary, topics, turns, redact)? {
+    enforce_gate1(scan_session_gate1_detailed(fw, title, summary, topics, turns, redact)?)
+}
+
+fn enforce_gate1(result: std::result::Result<SanitizedSession, Vec<String>>) -> Result<SanitizedSession> {
+    match result {
         Ok(sanitized) => Ok(sanitized),
         Err(blocked) => bail!(
             "Gate 1 firewall blocked session upload (strict mode): {}; remove secrets or pass --redact",
@@ -1191,6 +1277,9 @@ pub fn join_workspace(
 ) -> Result<JoinResult> {
     let ws_id = validate_path_segment("workspace id", &opts.workspace)?
         .to_ascii_lowercase();
+    if ws_id == "personal" {
+        bail!("the workspace name 'personal' is reserved for local sessions; ask the admin for another name");
+    }
     let url = validate_server_url(&opts.url, opts.allow_insecure_http)?;
     let token = opts.token.trim();
     if token.is_empty() {
@@ -1447,6 +1536,7 @@ pub fn sync_workspace_with_token(
                 row.workspace != ws_id
                     || row.version != sum.version
                     || row.updated_at != updated_ms
+                    || row.is_crew() != sum.is_crew
                     || turns_json_is_empty(&row.turns_json)
             }
         };
@@ -1644,6 +1734,10 @@ pub fn cache_remote_session_record(
     ws_name: &str,
     rec: &RemoteSessionRecord,
 ) -> Result<()> {
+    // A crew record this frag cannot read keeps the previous cache entry.
+    if rec.crew.as_ref().is_some_and(|crew| Snapshot::from_json(crew).is_err()) {
+        return Ok(());
+    }
     let row = SharedSessionCacheRow {
         id: rec.id.clone(),
         workspace: ws_name.to_string(),
@@ -1658,7 +1752,11 @@ pub fn cache_remote_session_record(
             .as_deref()
             .and_then(parse_rfc3339_ms),
         version: rec.version,
-        turns_json: serde_json::to_string(&rec.turns)?,
+        turns_json: if let Some(crew) = &rec.crew {
+            json!({"turns": rec.turns, "crew": crew}).to_string()
+        } else {
+            serde_json::to_string(&rec.turns)?
+        },
         tools_included: rec.tools_included,
         updated_at: parse_rfc3339_ms(&rec.updated_at).unwrap_or_else(now_ms),
     };
@@ -2041,6 +2139,7 @@ pub struct ShareSessionOpts {
     pub mode: String,
     pub topics: Vec<String>,
     pub include_tools: bool,
+    pub diffs: bool,
     pub redact: bool,
     pub dry_run: bool,
 }
@@ -2066,7 +2165,7 @@ pub(crate) fn build_session_turns_from_store(
     include_tools: bool,
 ) -> Result<(String, String, Vec<RemoteSessionTurn>)> {
     let sess = store.session(sid)?;
-    anyhow::ensure!(!store.is_crew_session(sid)?, "crews and their role sessions stay local");
+    anyhow::ensure!(!store.is_crew_session(sid)?, "crew and role sessions cannot use transcript sharing");
     if sess.status == "trashed" {
         bail!("session '{}' is in the trash", &sid[..8.min(sid.len())]);
     }
@@ -2133,6 +2232,44 @@ pub(crate) fn build_session_turns_from_store(
     Ok((sess.title, summary, turns))
 }
 
+pub(crate) fn scan_local_snapshot(
+    store: &Store,
+    fw: &Firewall,
+    sid: &str,
+    opts: &ShareSessionOpts,
+) -> Result<SanitizedSession> {
+    enforce_gate1(scan_local_snapshot_detailed(store, fw, sid, opts)?)
+}
+
+/// Like `scan_local_snapshot`, but a Gate 1 block is `Ok(Err(findings))`; every other failure
+/// (a refused session, a snapshot that cannot be built) stays an error.
+pub(crate) fn scan_local_snapshot_detailed(
+    store: &Store,
+    fw: &Firewall,
+    sid: &str,
+    opts: &ShareSessionOpts,
+) -> Result<std::result::Result<SanitizedSession, Vec<String>>> {
+    if !store.has_crew(sid)? {
+        anyhow::ensure!(!opts.diffs, "--diffs is only supported for crew snapshots");
+        let (title, summary, turns) = build_session_turns_from_store(store, sid, opts.include_tools)?;
+        return scan_session_gate1_detailed(fw, &title, &summary, &opts.topics, &turns, opts.redact);
+    }
+    anyhow::ensure!(opts.mode.trim().eq_ignore_ascii_case("ro"), "crew snapshots can only be shared in read-only (ro) mode");
+    let session = store.session(sid)?;
+    anyhow::ensure!(session.workspace == "personal", "share a crew snapshot from its original personal crew");
+    let (crew, turns, mut roots) = snapshot::build(store, sid, opts.include_tools, opts.diffs)?;
+    // The usual session rules can shorten a root to <home>/... before exact root masking.
+    let sanitized_roots = roots.iter().map(|root| fw.scan(root, ScanPolicy::Strict).sanitized)
+        .filter(|root| !root.trim().is_empty()).collect::<Vec<_>>();
+    roots.extend(sanitized_roots);
+    roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    roots.dedup();
+    let title = session.title;
+    let summary = format!("{title} ({} tasks)", crew.tasks.len());
+    let crew = serde_json::to_value(crew)?;
+    scan_snapshot_gate1_detailed(fw, &title, &summary, &opts.topics, &turns, opts.redact, Some((&crew, &roots)))
+}
+
 pub fn share_session(
     store: &Store,
     paths: &Paths,
@@ -2154,10 +2291,8 @@ pub fn share_session(
     }
 
     let sid = store.resolve_session(&opts.session)?;
-    let (title, summary, turns) = build_session_turns_from_store(store, &sid, opts.include_tools)?;
-
     let fw = firewall_for_workspace(paths, cfg, &ws.name);
-    let sanitized = scan_session_gate1(&fw, &title, &summary, &opts.topics, &turns, opts.redact)?;
+    let sanitized = scan_local_snapshot(store, &fw, &sid, &opts)?;
 
     if opts.dry_run {
         return Ok(ShareSessionOutcome {
@@ -2170,7 +2305,7 @@ pub fn share_session(
     }
 
     let ws_id = validate_path_segment("workspace", &ws.name)?;
-    let req_body = json!({
+    let mut req_body = json!({
         "title": sanitized.title,
         "summary": sanitized.summary,
         "topics": sanitized.topics,
@@ -2179,6 +2314,9 @@ pub fn share_session(
         "tools_included": opts.include_tools,
         "redact": opts.redact,
     });
+    if let Some(crew) = sanitized.crew {
+        req_body["crew"] = crew;
+    }
     let path = format!("/v1/workspaces/{}/sessions", pct_encode(&ws_id));
     let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
     let (status, resp_body) = curl_request(target, "POST", &path, Some(&req_body))?;
@@ -2224,7 +2362,8 @@ pub fn list_remote_sessions(
     for sum in &sessions {
         let locked_ms = sum.lock_expires_at.as_deref().and_then(parse_rfc3339_ms);
         if let Some(mut existing) = store.get_shared_session_cache(&sum.id)? {
-            let has_turns = existing.workspace == ws_id && !turns_json_is_empty(&existing.turns_json);
+            let has_turns = existing.workspace == ws_id && existing.is_crew() == sum.is_crew
+                && !turns_json_is_empty(&existing.turns_json);
             existing.workspace = ws_id.clone();
             existing.title = sum.title.clone();
             existing.summary = sum.summary.clone();
@@ -2235,7 +2374,7 @@ pub fn list_remote_sessions(
             existing.lock_expires_at = locked_ms;
             existing.tools_included = sum.tools_included;
             if !has_turns {
-                existing.turns_json = "[]".to_string();
+                existing.turns_json = if sum.is_crew { "{}" } else { "[]" }.into();
                 existing.version = 0;
                 existing.updated_at = 0;
             }
@@ -2252,7 +2391,7 @@ pub fn list_remote_sessions(
                 locked_by: sum.locked_by.clone(),
                 lock_expires_at: locked_ms,
                 version: 0,
-                turns_json: "[]".to_string(),
+                turns_json: if sum.is_crew { "{}" } else { "[]" }.into(),
                 tools_included: sum.tools_included,
                 updated_at: 0,
             })?;
@@ -2269,6 +2408,18 @@ pub fn fetch_remote_session(
     ws_name: &str,
     snap_id: &str,
 ) -> Result<RemoteSessionRecord> {
+    let (ws_id, rec) = fetch_remote_record(paths, cfg, ws_name, snap_id)?;
+    cache_remote_session_record(store, &ws_id, &rec)?;
+    Ok(rec)
+}
+
+/// Fetches a shared record without caching it. Crew pulls cache it with their import.
+fn fetch_remote_record(
+    paths: &Paths,
+    cfg: &Config,
+    ws_name: &str,
+    snap_id: &str,
+) -> Result<(String, RemoteSessionRecord)> {
     let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
     let ws_id = validate_path_segment("workspace", &ws.name)?;
     let clean_id = validate_path_segment("session id", snap_id)?;
@@ -2282,8 +2433,7 @@ pub fn fetch_remote_session(
     ensure_success(status, &body)?;
     let rec: RemoteSessionRecord =
         serde_json::from_str(&body).context("parsing shared session response")?;
-    cache_remote_session_record(store, &ws_id, &rec)?;
-    Ok(rec)
+    Ok((ws_id, rec))
 }
 
 pub fn pull_session(
@@ -2305,7 +2455,10 @@ pub fn pull_session_with(
     agent: Option<AgentKind>,
     cwd: Option<&Path>,
 ) -> Result<PullSessionResult> {
-    let rec = fetch_remote_session(store, paths, cfg, ws_name, snap_id)?;
+    let (ws_id, rec) = fetch_remote_record(paths, cfg, ws_name, snap_id)?;
+    if rec.crew.is_none() {
+        cache_remote_session_record(store, &ws_id, &rec)?;
+    }
     pull_session_from_record(store, paths, cfg, ws_name, rec, agent, cwd)
 }
 
@@ -2319,6 +2472,7 @@ fn pull_session_from_record(
     cwd: Option<&Path>,
 ) -> Result<PullSessionResult> {
     let ws_id = validate_ws_name(ws_name)?;
+    anyhow::ensure!(!ws_id.eq_ignore_ascii_case("personal"), "the workspace name 'personal' is reserved for local sessions");
     let cwd = cwd
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| {
@@ -2327,6 +2481,11 @@ fn pull_session_from_record(
                 .to_string_lossy()
                 .into_owned()
         });
+    if let Some(crew) = &rec.crew {
+        let snapshot = Snapshot::from_json(crew)?;
+        let local_session_id = snapshot::import(store, paths, &ws_id, &cwd, &rec, snapshot)?;
+        return Ok(PullSessionResult { local_session_id, record: rec });
+    }
     let agent = agent.unwrap_or_else(|| {
         cfg.enabled_agents()
             .into_iter()
@@ -2373,10 +2532,7 @@ fn pull_session_from_record(
             } else {
                 ItemKind::Assistant
             };
-            let ts = t.ts.as_ref().and_then(|ts| match ts {
-                TurnTimestamp::Epoch(e) => Some(if *e < 10_000_000_000 { e * 1000 } else { *e }),
-                TurnTimestamp::Iso(s) => parse_rfc3339_ms(s),
-            });
+            let ts = t.ts.as_ref().and_then(TurnTimestamp::millis);
             let text = if t.role.eq_ignore_ascii_case("tool") {
                 format!("[tool]\n{}", t.text)
             } else {
@@ -2610,6 +2766,40 @@ pub fn push_session(
     }
     let ws_id = validate_path_segment("workspace", &ws.name)?;
     let sid = store.resolve_session(session_id)?;
+    if store.has_crew(&sid)? {
+        let snap_id = validate_path_segment("session id", snap_id)?;
+        let existing = fetch_remote_session(store, paths, cfg, &ws_id, &snap_id)?;
+        let crew = existing.crew.as_ref().context("target is not a crew snapshot")?;
+        let previous = Snapshot::from_json(crew)?;
+        let fw = firewall_for_workspace(paths, cfg, &ws_id);
+        let sanitized = scan_local_snapshot(store, &fw, &sid, &ShareSessionOpts {
+            session: sid.clone(),
+            workspace: ws_id.clone(),
+            mode: "ro".into(),
+            topics: existing.topics,
+            include_tools: existing.tools_included,
+            diffs: previous.diffs_included,
+            redact,
+            dry_run: false,
+        })?;
+        let body = json!({
+            "expected_version": existing.version,
+            "title": sanitized.title,
+            "summary": sanitized.summary,
+            "topics": sanitized.topics,
+            "turns": sanitized.turns,
+            "tools_included": existing.tools_included,
+            "crew": sanitized.crew,
+            "redact": redact,
+        });
+        let path = format!("/v1/workspaces/{}/sessions/{}", pct_encode(&ws_id), pct_encode(&snap_id));
+        let target = target_for(ws, &token, DEFAULT_HTTP_TIMEOUT_SECS);
+        let (status, response) = curl_request(target, "PUT", &path, Some(&body))?;
+        ensure_success(status, &response)?;
+        let record = serde_json::from_str(&response).context("parsing pushed crew snapshot")?;
+        cache_remote_session_record(store, &ws_id, &record)?;
+        return Ok(record);
+    }
     let local_sess = store.session(&sid)?;
 
     let is_first_push_recovery = local_sess.remote_snap_id.is_none()
@@ -3624,7 +3814,19 @@ pub fn pull_or_fast_forward_session(
     let ws_id = validate_ws_name(ws_name)?;
     let clean_id = validate_path_segment("session id", snap_id)?;
     crate::launch::check_workspace_links(store, paths, &ws_id, &clean_id, None)?;
-    let remote = fetch_remote_session(store, paths, cfg, &ws_id, &clean_id)?;
+    let (cache_ws, remote) = fetch_remote_record(paths, cfg, &ws_id, &clean_id)?;
+    if remote.crew.is_none() {
+        cache_remote_session_record(store, &cache_ws, &remote)?;
+    } else {
+        let pulled = pull_session_from_record(store, paths, cfg, &ws_id, remote, None, Some(cwd))?;
+        return Ok(PullOrResumeOutcome::Ready {
+            session_id: pulled.local_session_id,
+            remote_snap_id: clean_id,
+            remote_version: pulled.record.version,
+            acquired_lock: false,
+            fast_forwarded: false,
+        });
+    }
     let local = store.session_by_remote_snap(&ws_id, &clean_id)?;
 
     if let Some(ref l) = local {
@@ -3889,7 +4091,7 @@ pub fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
 
 fn turns_json_is_empty(turns_json: &str) -> bool {
     let trimmed = turns_json.trim();
-    trimmed.is_empty()
+    trimmed.is_empty() || trimmed == "{}"
         || (trimmed.starts_with('[')
             && trimmed.ends_with(']')
             && trimmed[1..trimmed.len() - 1].trim().is_empty())
@@ -4267,6 +4469,345 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn crew_snapshot_fixture(paths: &Paths, folder: &Path) -> Result<String> {
+        crew_snapshot_fixture_with_goal(paths, folder, "Review the change")
+    }
+
+    fn crew_snapshot_fixture_with_goal(paths: &Paths, folder: &Path, goal: &str) -> Result<String> {
+        use crate::crew::{config::CrewConfig, driver::mock::Script, engine::{Engine, NewCrew}, model::Changes};
+        let engine = Engine::create(Store::open(&paths.db)?, paths.clone(),
+            CrewConfig { changes: Changes::Snapshots, ..CrewConfig::default() }, Script::default(),
+            NewCrew { title: "Snapshot fixture", goal, folder, preset: "default",
+                extra: &[], bypass_confirmation: None })?;
+        Ok(engine.id().to_owned())
+    }
+
+    #[test]
+    fn crew_snapshot_of_a_continued_crew_shares_a_public_goal_by_default() -> Result<()> {
+        use crate::crew::db;
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(&dir.path().join("home"));
+        paths.ensure()?;
+        let folder = dir.path().join("work");
+        fs::create_dir(&folder)?;
+        let old = "5f1e0c2a-old-session-id";
+        let goal = format!("Continue the earlier session {old} (\"Fix login\") as a crew. It has no native resume: its \
+            history from frag's database follows. Read it, then continue the work; ask the user when the next step is unclear.\n\n\
+            [user] earlier prompt\n[tool] Bash cat notes.txt\nseed-tool-output-sentinel");
+        let sid = crew_snapshot_fixture_with_goal(&paths, &folder, &goal)?;
+        let store = Store::open(&paths.db)?;
+        db::event(&store.conn, &sid, db::EventInput { kind: "continued", role: None, task: None, parent: None,
+            text: &format!("Continues session {old}"), payload: json!({"session": old}) })?;
+        let opts = ShareSessionOpts { session: sid.clone(), workspace: "eng".into(), mode: "ro".into(),
+            topics: Vec::new(), include_tools: false, diffs: false, redact: false, dry_run: true };
+        let scanned = scan_local_snapshot(&store, &build_firewall(&[], &[]), &sid, &opts)?;
+        assert_eq!(scanned.turns[0].text, "Continue the earlier session \"Fix login\" as a crew.");
+        let wire = json!({"crew": scanned.crew, "turns": scanned.turns}).to_string();
+        for private in [old, "seed-tool-output-sentinel", "earlier prompt", "native resume"] {
+            assert!(!wire.contains(private), "leaked {private}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn crew_snapshot_structured_verdict_keeps_credential_context_for_gate1() -> Result<()> {
+        use crate::crew::{db, model::TaskInput};
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(&dir.path().join("home"));
+        paths.ensure()?;
+        let folder = dir.path().join("work");
+        fs::create_dir(&folder)?;
+        let sid = crew_snapshot_fixture(&paths, &folder)?;
+        let store = Store::open(&paths.db)?;
+        db::add_tasks(&store.conn, &sid, &[TaskInput { title: "Login".into(), details_md: "Check".into(), verify_md: "Run".into() }])?;
+        let verdict = json!({"result":"fail","failures":[{"test":"login","password":"hunter2-hunter2"}]});
+        store.conn.execute("UPDATE crew_tasks SET test_json=?2, review_json=?3 WHERE session_id=?1", params![sid,
+            verdict.to_string(), json!({"verdict":"changes","findings":[{"file":"db.rs","db_password":"hunter2-hunter2"}]}).to_string()])?;
+        let fw = build_firewall(&[], &[]);
+        let mut opts = ShareSessionOpts { session: sid.clone(), workspace: "eng".into(), mode: "ro".into(),
+            topics: Vec::new(), include_tools: false, diffs: false, redact: false, dry_run: true };
+        let error = scan_local_snapshot(&store, &fw, &sid, &opts).unwrap_err().to_string();
+        assert!(error.contains("crew.tasks[0].tester_verdict") && error.contains("crew.tasks[0].reviewer_verdict")
+            && !error.contains("hunter2"), "{error}");
+        opts.redact = true;
+        let crew = scan_local_snapshot(&store, &fw, &sid, &opts)?.crew.context("crew")?;
+        let task = &Snapshot::from_json(&crew)?.tasks[0];
+        let (tester, reviewer) = (task.tester_verdict.as_deref().unwrap(), task.reviewer_verdict.as_deref().unwrap());
+        assert!(tester.contains("test: \"login\"") && tester.contains("password: \"[REDACTED:env_secret]\""), "{tester}");
+        assert!(reviewer.contains("file: \"db.rs\"") && !reviewer.contains("hunter2"), "{reviewer}");
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_named_personal_cannot_be_joined_or_pulled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(&dir.path().join("home"));
+        paths.ensure()?;
+        let store = Store::open_in_memory()?;
+        let cfg = Config::load(&paths)?;
+        let joined = join_workspace(&store, &paths, &cfg, JoinOpts { url: "http://127.0.0.1:9".into(),
+            workspace: "Personal".into(), token: "frag_ws_testtoken1234567890".into(), topics: Vec::new(),
+            projects: Vec::new(), ca_cert: None, allow_insecure_http: true });
+        assert!(joined.unwrap_err().to_string().contains("reserved"));
+
+        // A remote that is configured as `personal` anyway never pulls into the local name.
+        let server = MockHttpServer::spawn(|_, _| (200, json!({"id":"snap","workspace_id":"personal","title":"Crew",
+            "access_mode":"ro","version":1,"turns":[],"updated_at":"2026-12-12T09:00:00Z","crew":{"format":1,
+            "status":"done","changes":"off","roles":[],"tasks":[],"plan":null}}).to_string()));
+        config::save_remote_workspace(&paths, &RemoteWorkspaceCfg {
+            name: "personal".into(), url: format!("http://{}", server.addr), role: "ro".into(),
+            allow_insecure_http: true, ..Default::default()
+        })?;
+        config::save_workspace_token(&paths, "personal", "frag_ws_testtoken1234567890")?;
+        let cfg = Config::load(&paths)?;
+        let error = pull_session_with(&store, &paths, &cfg, "personal", "snap", None, Some(dir.path())).unwrap_err();
+        assert!(error.to_string().contains("reserved"), "{error:#}");
+        assert!(store.session_by_remote_snap("personal", "snap")?.is_none());
+        drop(server.finish());
+        Ok(())
+    }
+
+    #[test]
+    fn crew_snapshot_failed_pull_keeps_v1_and_enter_loads_a_newer_synced_version() -> Result<()> {
+        use crate::crew::db;
+        use crate::tui::app::{App, ListRow, Screen};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(&dir.path().join("home"));
+        paths.ensure()?;
+        let folder = dir.path().join("work");
+        fs::create_dir(&folder)?;
+        let record = |version: i64, crew: Value| json!({"id":"crew-snap","workspace_id":"eng","title":"Team crew",
+            "access_mode":"ro","version":version,"updated_at":format!("2026-12-12T09:0{version}:00Z"),
+            "turns":[{"role":"user","text":format!("Goal v{version}")}],"crew":crew});
+        let valid = |title: &str| json!({"format":1,"status":"done","changes":"off",
+            "roles":[{"role":"executor","agent":"codex","model":"m","effort":"low"}],
+            "tasks":[{"number":1,"title":title,"description":"","verification":"","status":"accepted","tries":1}],
+            "plan":null});
+        let served = Arc::new(Mutex::new(record(1, valid("First task"))));
+        let shared = Arc::clone(&served);
+        let server = MockHttpServer::spawn(move |method, path| match (method, path) {
+            ("GET", "/v1/workspaces/eng/sessions/crew-snap") => (200, shared.lock().unwrap().to_string()),
+            _ => (404, "{}".into()),
+        });
+        config::save_remote_workspace(&paths, &RemoteWorkspaceCfg {
+            name: "eng".into(), url: format!("http://{}", server.addr), role: "ro".into(),
+            allow_insecure_http: true, ..Default::default()
+        })?;
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890")?;
+        let cfg = Config::load(&paths)?;
+        let store = Store::open(&paths.db)?;
+        let v1 = pull_session_with(&store, &paths, &cfg, "eng", "crew-snap", None, Some(&folder))?.local_session_id;
+        let still_v1 = |store: &Store| -> Result<()> {
+            assert_eq!(store.get_shared_session_cache("crew-snap")?.unwrap().version, 1);
+            let local = store.session_by_remote_snap("eng", "crew-snap")?.unwrap();
+            assert_eq!((local.id.as_str(), local.remote_version), (v1.as_str(), 1));
+            Ok(())
+        };
+
+        // A malformed v2 and an unknown format fail the pull and leave the cache and import at v1.
+        *served.lock().unwrap() = record(2, json!({"format":1,"status":"done"}));
+        let error = format!("{:#}", pull_session_with(&store, &paths, &cfg, "eng", "crew-snap", None, Some(&folder)).unwrap_err());
+        assert!(error.contains("invalid crew snapshot (format 1)"), "{error}");
+        assert_eq!(fetch_remote_session(&store, &paths, &cfg, "eng", "crew-snap")?.version, 2);
+        still_v1(&store)?;
+        *served.lock().unwrap() = record(2, json!({"format":2,"pages":[]}));
+        let error = format!("{:#}", pull_session_with(&store, &paths, &cfg, "eng", "crew-snap", None, Some(&folder)).unwrap_err());
+        assert!(error.contains("unsupported crew snapshot format 2"), "{error}");
+        still_v1(&store)?;
+
+        // A sync caches v3; Enter on the v1 crew loads v3 instead of reopening v1.
+        *served.lock().unwrap() = record(3, valid("Newer task"));
+        assert_eq!(fetch_remote_session(&store, &paths, &cfg, "eng", "crew-snap")?.version, 3);
+        let ctx = crate::cli::Ctx { paths, cfg, store };
+        let mut app = App::with_cwd(ctx, folder.to_string_lossy().into_owned());
+        app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(app.workspace, "eng");
+        app.sel = app.list_rows.iter().position(|row| matches!(row, ListRow::Local { session, .. } if session.id == v1))
+            .context("v1 crew row")?;
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.screen, Screen::Console(_)), "{:?}", app.msg.as_ref().map(|message| &message.text));
+        let latest = app.ctx.store.session_by_remote_snap("eng", "crew-snap")?.context("v3 import")?;
+        assert_eq!(latest.remote_version, 3);
+        assert_ne!(latest.id, v1);
+        assert_eq!(db::tasks(&app.ctx.store.conn, &latest.id)?[0].input.title, "Newer task");
+        assert_eq!(app.ctx.store.session(&v1)?.status, "archived");
+        drop(server.finish());
+        Ok(())
+    }
+
+    #[test]
+    fn crew_snapshot_gate1_scans_task_summary_and_diff_and_caps_wire_payload() -> Result<()> {
+        use crate::crew::{changes::Tracker, db, model::{Role, TaskInput}};
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(&dir.path().join("home"));
+        paths.ensure()?;
+        let folder = dir.path().join("work");
+        fs::create_dir(&folder)?;
+        let file = folder.join("example.txt");
+        fs::write(&file, "Before\n")?;
+        let sid = crew_snapshot_fixture(&paths, &folder)?;
+        let store = Store::open(&paths.db)?;
+        let db = &store.conn;
+        let secret = "frag_ws_testsecret1234567890";
+        db::add_tasks(db, &sid, &[TaskInput {
+            title: "Task one".into(), details_md: format!("Open {}", file.display()), verify_md: "Read output".into(),
+        }])?;
+        let task = db::tasks(db, &sid)?[0].id;
+        let done = db::enqueue(db, &sid, Role::Executor, "driver-turn-sentinel", "crew_done",
+            &json!({"summary": format!("Executor result {secret} in {}", folder.display())}))?;
+        db::resolve(db, &sid, done, "handled", &Value::Null, "engine")?;
+        for (kind, text, payload) in [
+            ("handoff", "crew_done", json!(done)),
+            ("message", "The patch is ready", json!({"native_id":"native-event-sentinel"})),
+            ("permission_answer", "permission-answer-sentinel", json!("approval")),
+            ("plan", "Planner submitted a plan", json!({"first":1,"last":1})),
+            ("tool_start", "Optional tool row", json!({"name":"Read","id":"driver-tool-sentinel"})),
+        ] {
+            db::event(db, &sid, db::EventInput { kind, role: Some(Role::Executor), task: Some(task),
+                parent: None, text, payload })?;
+        }
+        db.execute("UPDATE crew_roles SET native_id='native-role-sentinel' WHERE session_id=?1", [&sid])?;
+        db.execute("UPDATE crews SET runtime_json=json_set(runtime_json,'$.private','runtime-sentinel') WHERE session_id=?1", [&sid])?;
+        let row = db::crew(db, &sid)?;
+        let mut tracker: Tracker = serde_json::from_str(&row.tracker)?;
+        tracker.begin_task(task, "Task one")?;
+        let mut content = format!("New content with {secret}\n");
+        content.push_str(&"A short but plentiful line of patch text.\n".repeat(9000));
+        fs::write(&file, content)?;
+        tracker.end_task(task, true)?;
+        db.execute("UPDATE crews SET tracked_json=?2 WHERE session_id=?1", params![sid, db::encode(&tracker)?])?;
+
+        let fw = build_firewall(&[], &[]);
+        let mut opts = ShareSessionOpts { session: sid.clone(), workspace: "eng".into(), mode: "ro".into(),
+            topics: Vec::new(), include_tools: false, diffs: true, redact: false, dry_run: true };
+        let error = scan_local_snapshot(&store, &fw, &sid, &opts).unwrap_err().to_string();
+        assert_eq!(error.matches("frag_workspace_token").count(), 2, "{error}");
+        assert!(error.contains("crew.tasks[0].diff") && error.contains("crew.tasks[0].executor_summary")
+            && !error.contains(secret), "{error}");
+
+        opts.redact = true;
+        let scanned = scan_local_snapshot(&store, &fw, &sid, &opts)?;
+        assert_eq!(scanned.redacted_count, 2);
+        assert!(scanned.stripped_count >= 2);
+        assert_eq!(scanned.turns.iter().map(|turn| turn.role.as_str()).collect::<Vec<_>>(), ["user", "executor"]);
+        let crew = scanned.crew.context("crew payload")?;
+        let payload = Snapshot::from_json(&crew)?;
+        let diff = payload.tasks[0].diff.as_deref().context("missing task diff")?;
+        assert!(diff.contains("+++ b/example.txt") && diff.contains("[REDACTED:frag_workspace_token]"));
+        assert!((snapshot::DIFF_LIMIT - 64..=snapshot::DIFF_LIMIT).contains(&diff.len()));
+        assert!(payload.diffs_truncated && payload.plan.is_some());
+        assert!(payload.tasks[0].executor_summary.as_ref().unwrap().contains("[REDACTED:frag_workspace_token]"));
+        let wire = json!({"crew": crew, "turns": scanned.turns}).to_string();
+        for private in [secret, &sid, &row.cwd, "native-role-sentinel", "native-event-sentinel",
+            "driver-turn-sentinel", "driver-tool-sentinel", "runtime-sentinel", "permission-answer-sentinel",
+            "role_session_id", "runtime_json", "tracked_json"] {
+            assert!(!wire.contains(private), "leaked {private}");
+        }
+        opts.include_tools = true;
+        opts.diffs = false;
+        let scanned = scan_local_snapshot(&store, &fw, &sid, &opts)?;
+        assert_eq!(scanned.turns.last().unwrap().role, "tool:executor");
+        assert!(scanned.crew.unwrap()["tasks"][0].get("diff").is_none());
+        let child: String = db.query_row("SELECT role_session_id FROM crew_roles WHERE session_id=?1 AND role='executor'",
+            [&sid], |r| r.get(0))?;
+        assert!(scan_local_snapshot(&store, &fw, &child, &opts).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn crew_snapshot_http_share_push_and_remote_open() -> Result<()> {
+        use crate::crew::{db, engine, model::{Role, TaskInput}};
+        use crate::tui::app::{App, Screen};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(&dir.path().join("home"));
+        paths.ensure()?;
+        let folder = dir.path().join("work");
+        fs::create_dir(&folder)?;
+        let sid = crew_snapshot_fixture(&paths, &folder)?;
+        let store = Store::open(&paths.db)?;
+        db::add_tasks(&store.conn, &sid, &[TaskInput { title: "Check layout".into(), details_md: "Inspect diff".into(),
+            verify_md: "Open the console".into() }])?;
+
+        let mut record = json!({});
+        let endpoint = "/v1/workspaces/eng/sessions";
+        let detail = "/v1/workspaces/eng/sessions/crew-snap";
+        let server = MockHttpServer::spawn_full(move |method, path, _, body| match (method, path) {
+            ("POST", path) if path == endpoint => {
+                record = serde_json::from_str(body).unwrap();
+                assert_eq!(record["access_mode"], "ro");
+                assert_eq!(record["crew"]["format"], 1);
+                record["id"] = json!("crew-snap");
+                record["workspace_id"] = json!("eng");
+                record["version"] = json!(1);
+                record["updated_at"] = json!("2026-12-12T09:00:00Z");
+                (201, record.to_string())
+            }
+            ("GET", path) if path == endpoint => {
+                let mut summary = record.clone();
+                let turns = summary["turns"].as_array().unwrap().len();
+                summary["turn_count"] = json!(turns);
+                summary["is_crew"] = json!(true);
+                summary.as_object_mut().unwrap().remove("crew");
+                (200, json!({"sessions":[summary]}).to_string())
+            }
+            ("GET", path) if path == detail => (200, record.to_string()),
+            ("PUT", path) if path == detail => {
+                let update: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(update["expected_version"], 1);
+                assert!(update.get("lock_token").is_none());
+                for field in ["title", "summary", "topics", "turns", "crew"] {
+                    record[field] = update[field].clone();
+                }
+                record["version"] = json!(2);
+                (200, record.to_string())
+            }
+            _ => (404, "{}".into()),
+        });
+        config::save_remote_workspace(&paths, &RemoteWorkspaceCfg {
+            name: "eng".into(), url: format!("http://{}", server.addr), role: "rw".into(),
+            allow_insecure_http: true, ..Default::default()
+        })?;
+        config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890")?;
+        let cfg = Config::load(&paths)?;
+        let mut opts = ShareSessionOpts { session: sid.clone(), workspace: "eng".into(), mode: "rw".into(),
+            topics: vec!["layout".into()], include_tools: false, diffs: false, redact: false, dry_run: true };
+        assert!(share_session(&store, &paths, &cfg, opts.clone()).unwrap_err().to_string().contains("read-only"));
+        opts.mode = "ro".into();
+        assert!(share_session(&store, &paths, &cfg, opts.clone())?.dry_run);
+        opts.dry_run = false;
+        assert_eq!(share_session(&store, &paths, &cfg, opts)?.record.unwrap().version, 1);
+        assert_eq!(store.session(&sid)?.workspace, "personal");
+
+        db::event(&store.conn, &sid, db::EventInput { kind: "message", role: Some(Role::Executor),
+            task: None, parent: None, text: "Snapshot update", payload: Value::Null })?;
+        assert_eq!(push_session(&store, &paths, &cfg, "eng", "crew-snap", &sid, false)?.version, 2);
+        let reader = Store::open_in_memory()?;
+        let listed = list_remote_sessions(&reader, &paths, &cfg, "eng", None)?;
+        assert!(listed[0].is_crew);
+        assert!(reader.get_shared_session_cache("crew-snap")?.unwrap().is_crew());
+        let ctx = crate::cli::Ctx { paths, cfg, store: reader };
+        let mut app = App::with_cwd(ctx, folder.to_string_lossy().into_owned());
+        app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(app.workspace, "eng");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.screen, Screen::Console(_)), "{:?}", app.msg.as_ref().map(|message| &message.text));
+        assert!(app.pending.is_none());
+        let pulled = app.ctx.store.session_by_remote_snap("eng", "crew-snap")?.context("not pulled")?;
+        assert_eq!((pulled.share_mode.as_str(), pulled.remote_version), ("ro", 2));
+        assert!(db::tasks(&app.ctx.store.conn, &pulled.id)?.iter().any(|task| task.input.title == "Check layout"));
+        assert!(db::events(&app.ctx.store.conn, &pulled.id)?.iter().any(|event| event.text == "Snapshot update"));
+        assert!(engine::enqueue_user(&app.ctx.store, &pulled.id, engine::Command::Pause, None).is_err());
+        let same = pull_session_with(&app.ctx.store, &app.ctx.paths, &app.ctx.cfg, "eng", "crew-snap", None, Some(&folder))?;
+        assert_eq!(same.local_session_id, pulled.id);
+        let requests = server.finish();
+        assert_eq!(requests.iter().filter(|(method, _)| method == "POST").count(), 1);
+        assert!(requests.iter().all(|(_, path)| !path.ends_with("/lock")));
+        Ok(())
     }
 
     #[test]
@@ -5365,7 +5906,7 @@ mod tests {
         for kind in ["crew", "role"] {
             store.conn.execute("UPDATE sessions SET kind=?1 WHERE id=?2", params![kind, sid])?;
             let err = build_session_turns_from_store(&store, &sid, true).unwrap_err();
-            assert!(err.to_string().contains("stay local"));
+            assert!(err.to_string().contains("cannot use transcript sharing"));
         }
         Ok(())
     }

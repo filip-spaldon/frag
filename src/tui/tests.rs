@@ -3803,19 +3803,88 @@ fn crew_row_without_crew_data_in_a_team_workspace_opens_a_read_only_detail() -> 
     assert!(fx.app.pending.is_none(), "no native launch");
     assert!(matches!(fx.app.screen, Screen::Detail(_)), "opens the read-only detail");
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("crew data") && out.contains("read-only"), "{out}");
+    assert!(out.contains("team workspace crew") && out.contains("read-only"), "{out}");
     Ok(())
 }
 
 #[test]
-fn crew_cannot_be_shared_to_a_team_workspace() -> anyhow::Result<()> {
+fn crew_share_dialog_fixes_read_only_and_toggles_diffs() -> anyhow::Result<()> {
     let mut fx = fx();
-    let (sid, _) = crew_fixture(&mut fx, "Local only")?;
+    let (sid, _) = crew_fixture(&mut fx, "Crew share")?;
     team_workspace(&mut fx);
     fx.app.reload();
     fx.app.sel = fx.app.sessions.iter().position(|s| s.id == sid).unwrap();
     fx.app.on_key(ch('p'));
-    assert!(fx.app.dialog.is_none());
-    assert!(fx.app.msg.as_ref().is_some_and(|m| m.err && m.text.contains("crews stay local")), "{:?}", fx.app.msg.as_ref().map(|m| &m.text));
+    assert!(matches!(fx.app.dialog, Some(Dialog::ShareSession(_))));
+    assert!(render(&mut fx.app, 120, 30).contains("Crew snapshot (ro)"));
+    fx.app.on_key(code(KeyCode::Down));
+    fx.app.on_key(code(KeyCode::Right));
+    assert!(render(&mut fx.app, 120, 30).contains("Crew snapshot (ro)"));
+    fx.app.on_key(code(KeyCode::Down));
+    fx.app.on_key(code(KeyCode::Down));
+    fx.app.on_key(ch(' '));
+    let Some(Dialog::ShareSession(form)) = &fx.app.dialog else { unreachable!() };
+    assert!(matches!(&form.kind,
+        ShareSessionMode::Share { share_mode, crew_diffs: Some(true), scan, .. } if share_mode == "ro" && scan.clean));
     Ok(())
+}
+
+#[test]
+fn crew_share_dialog_shows_a_build_error_and_blocks_sharing() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Broken crew")?;
+    fx.app.ctx.store.conn.execute("UPDATE crews SET tracked_json='not json' WHERE session_id=?1", [&sid])?;
+    team_workspace(&mut fx);
+    fx.app.reload();
+    fx.app.sel = fx.app.sessions.iter().position(|s| s.id == sid).unwrap();
+    fx.app.on_key(ch('p'));
+    let Some(Dialog::ShareSession(form)) = &fx.app.dialog else { panic!("share dialog") };
+    let ShareSessionMode::Share { scan, .. } = &form.kind else { unreachable!() };
+    assert!(scan.error.is_some() && scan.findings_summary.is_none() && !scan.clean, "{scan:?}");
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("Cannot share") && !out.contains("Redact secrets") && !out.contains("BLOCKED"), "{out}");
+    // Redact does not unblock it: Enter keeps the dialog with the error.
+    fx.app.on_key(ch('x'));
+    fx.app.on_key(code(KeyCode::Enter));
+    let Some(Dialog::ShareSession(form)) = &fx.app.dialog else { panic!("dialog stays open") };
+    assert!(form.error.as_deref().is_some_and(|e| e.starts_with("cannot share")), "{:?}", form.error);
+    Ok(())
+}
+
+#[test]
+fn remote_preview_and_search_classify_crew_role_and_tool_turns() {
+    use crate::workspace::{RemoteSessionTurn, TurnTimestamp};
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "http://127.0.0.1:9", "rw");
+    let turn = |role: &str, text: &str| RemoteSessionTurn { role: role.into(), text: text.into(), ts: None };
+    seed_remote_session_cache(&f.app.ctx.store, "frag-team", "snap-crew", "Remote crew", "ro", "alice", None, None, vec![
+        turn("user", "Ship the parser"),
+        turn("executor", "executor_reply_phrase landed"),
+        turn("tool:executor", "Bash: cargo test tool_only_phrase"),
+        // An out-of-range epoch must not overflow when converted to milliseconds.
+        RemoteSessionTurn { role: "reviewer".into(), text: "Looks fine".into(), ts: Some(TurnTimestamp::Epoch(i64::MIN)) },
+    ]);
+    f.app.on_key(ch('w'));
+    assert_eq!(f.app.workspace, "frag-team");
+    let search = |f: &mut Fx, query: &str| -> Vec<SearchHit> {
+        f.app.on_key(ch('/'));
+        for c in query.chars() { f.app.on_key(ch(c)); }
+        let hits = f.app.search.as_ref().map(|s| s.hits.clone()).unwrap_or_default();
+        f.app.on_key(code(KeyCode::Esc));
+        hits
+    };
+    let hits = search(&mut f, "executor_reply_phrase");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].kind, ItemKind::Assistant);
+    assert!(search(&mut f, "tool_only_phrase").is_empty(), "tool rows stay out of search");
+
+    let row = f.app.ctx.store.get_shared_session_cache("snap-crew").unwrap().unwrap();
+    f.app.open_remote_detail(&row, None, String::new());
+    let Screen::Detail(d) = &f.app.screen else { panic!("detail") };
+    assert_eq!(d.items.iter().map(|item| item.kind).collect::<Vec<_>>(),
+        [ItemKind::User, ItemKind::Assistant, ItemKind::Tool, ItemKind::Assistant]);
+    let hidden = render(&mut f.app, 120, 30);
+    assert!(hidden.contains("executor_reply_phrase") && !hidden.contains("tool_only_phrase"), "{hidden}");
+    f.app.on_key(ch('o'));
+    assert!(render(&mut f.app, 120, 30).contains("tool_only_phrase"));
 }

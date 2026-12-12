@@ -1378,10 +1378,11 @@ active gives way to the title and State.
   transcript. `↑↓` go by row and by line through a row taller than the view, `pgup`/`pgdn`
   also scroll while the input has focus, and Chat follows new rows at the end. `f` filters by
   role or subagent. Plan: tasks with details and
-  verification; text sent while it is open is a plan change for the Coordinator. Diff: tracked
-  tasks and files, selected patch, `u` undo with typed confirmation (Git mode undoes committed
-  tasks, snapshots undo files), merge/keep/discard through `frag crew finish`; snapshot diffs name
-  files relative to the tracked root and a file outside it keeps its absolute path and is marked.
+  verification; text sent while it is open is a plan change for the Coordinator. Diff lists
+  tasks and indented files with line counts and shows snapshot store or Git branch facts.
+  The selected patch sits beside the list, or below it in a narrow pane. It marks files outside
+  the crew folder and scrolls with PgUp/PgDn. `u` requires typed confirmation for snapshot file
+  or task undo and Git task revert. Git merge, keep and discard use `frag crew finish`.
   Roles: per role config, access, subagents (running ones marked `▸`), tokens, state, native ID, last assignment and result.
   The `ctx` column and the selected role's session detail show context use.
   `a m e o p ^s s` change agent, model, effort, on/off, prompt, preset, subagents. Saving a

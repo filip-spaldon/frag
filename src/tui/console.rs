@@ -316,6 +316,7 @@ impl Console {
         }
         // An error here must not stop the rest of the refresh: report it after the data is stored.
         let diff = if self.tab == Tab::Diff && data.row.tracker != self.data.row.tracker {
+            self.diff.numbers = data.task_numbers();
             self.diff.refresh(&data.tracker)
         } else { Ok(()) };
         if data.card.as_ref().is_some_and(|card| self.data.card.as_ref().is_none_or(|old| old.id != card.id)) {
@@ -471,6 +472,7 @@ impl Console {
             KeyCode::Char('1') => self.tab = Tab::Chat,
             KeyCode::Char('2') if self.data.plan.is_some() => self.tab = Tab::Plan,
             KeyCode::Char('3') => {
+                self.diff.numbers = self.data.task_numbers();
                 if let Some(snapshot) = &self.data.snapshot {
                     self.diff.refresh_snapshot(&self.data.tracker, &snapshot.patches);
                 } else {
@@ -1145,6 +1147,10 @@ impl Overview {
         let waiting = role.status == "waiting" || role.status == "paused"
             || matches!(self.row.status.as_str(), "running" | "waiting" | "paused") && role.role != Role::Coordinator;
         (if waiting { "waiting" } else { "idle" }.into(), theme::plain())
+    }
+
+    fn task_numbers(&self) -> std::collections::BTreeMap<crate::crew::model::TaskId, i64> {
+        self.tasks.iter().map(|task| (task.id, task.ord)).collect()
     }
 
     fn role_activity(&self, role: &RoleState) -> String {

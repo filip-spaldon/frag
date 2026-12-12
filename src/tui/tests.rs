@@ -4486,7 +4486,9 @@ fn crew_rate_limit_card_offers_wait_another_model_and_another_agent() -> anyhow:
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let out = render(&mut fx.app, w, h);
         assert!(out.contains("Executor paused · rate limit"), "{w}x{h}\n{out}");
-        if h > 8 { assert!(out.contains(&format!("resets at {time}")) && out.contains("1 Wait"), "{w}x{h}\n{out}"); }
+        // A reset after midnight names the day (`Sun 00:01`) and may wrap.
+        let words = out.replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        if h > 8 { assert!(words.contains(&format!("resets at {time}")) && out.contains("1 Wait"), "{w}x{h}\n{out}"); }
     }
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     assert!(console.key(&fx.app.ctx, ch('3'))?.is_none());

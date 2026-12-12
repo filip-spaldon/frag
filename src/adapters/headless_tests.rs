@@ -10,11 +10,23 @@ use std::process::Command;
 
 const TOKEN: &str = "tok-secret-123";
 
+/// One shared instructions file: a directory per request filled the temp dir over many runs.
+fn instructions() -> PathBuf {
+    static FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| {
+        let dir = std::env::temp_dir().join("frag-headless-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("instructions.md");
+        // Staged and renamed, so a parallel test run never reads a partial file.
+        let staged = dir.join(format!("instructions.{}.tmp", std::process::id()));
+        std::fs::write(&staged, "SHARED").unwrap();
+        std::fs::rename(&staged, &file).unwrap();
+        file
+    }).clone()
+}
+
 fn req(role: Role, approvals: Approvals) -> HeadlessRequest {
-    let dir = std::env::temp_dir().join(format!("frag-headless-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let instructions = dir.join("instructions.md");
-    std::fs::write(&instructions, "SHARED").unwrap();
+    let instructions = instructions();
     let shared = McpServer { command: Some("shared-mcp".into()), args: vec!["serve".into()], env: [("API_TOKEN".to_string(), TOKEN.to_string())].into(), ..Default::default() };
     HeadlessRequest {
         driver_id: "driver1".into(),

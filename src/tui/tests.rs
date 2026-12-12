@@ -3208,6 +3208,8 @@ fn crew_roles_edits_save_through_the_engine_and_keep_required_roles() -> anyhow:
         engine::{Engine, NewCrew}, model::{Changes, Role}};
     let mut fx = fx();
     fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    let fake = crew_catalog_fixture(&mut fx);
+    offer_fixture_role_options(&fake);
     let paths = fx.app.ctx.paths.clone();
     let script = Script::default();
     let cfg = CrewConfig { changes: Changes::Off, ..CrewConfig::default() };
@@ -3228,7 +3230,12 @@ fn crew_roles_edits_save_through_the_engine_and_keep_required_roles() -> anyhow:
     let out = render(&mut fx.app, 120, 30);
     assert!(out.contains("executor is required") && out.contains("Last task"), "{out}");
     fx.app.on_key(code(KeyCode::Tab));
+    settle_catalogs(&mut fx.app);
     type_str(&mut fx.app, "/model fixture-model");
+    fx.app.on_key(code(KeyCode::Enter));
+    assert!(render(&mut fx.app, 120, 30).contains("Model for Executor"));
+    assert_ne!(db::crew(&fx.app.ctx.store.conn, &sid)?.roles[&Role::Executor].as_ref().unwrap().model, "fixture-model");
+    fx.app.on_key(code(KeyCode::Enter));
     fx.app.on_key(code(KeyCode::Enter));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while db::crew(&fx.app.ctx.store.conn, &sid)?.roles[&Role::Executor].as_ref().unwrap().model != "fixture-model" {
@@ -3301,13 +3308,24 @@ fn crew_input_slash_commands_become_engine_commands_and_unknown_ones_fail() -> a
     use crate::crew::{engine::Command, model::{Approvals, Role}};
     let mut fx = fx();
     crew_fixture(&mut fx, "Input fixture")?;
+    let fake = crew_catalog_fixture(&mut fx);
+    offer_fixture_role_options(&fake);
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
+    settle_catalogs(&mut fx.app);
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     let mut send = |text: &str| -> anyhow::Result<Option<Action>> {
         console.key(&fx.app.ctx, KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))?;
         for c in text.chars() { console.key(&fx.app.ctx, ch(c))?; }
-        let action = console.key(&fx.app.ctx, code(KeyCode::Enter))?;
+        let mut action = console.key(&fx.app.ctx, code(KeyCode::Enter))?;
+        if text.starts_with("/model") || text.starts_with("/effort") {
+            assert!(action.is_none());
+            action = console.key(&fx.app.ctx, code(KeyCode::Enter))?;
+            if text.starts_with("/model") {
+                assert!(action.is_none());
+                action = console.key(&fx.app.ctx, code(KeyCode::Enter))?;
+            }
+        }
         if action.is_some() { console.submitted(0); }
         Ok(action)
     };
@@ -3910,6 +3928,8 @@ fn crew_roles_tab_and_slash_commands_switch_agent_effort_and_optional_roles() ->
     use crate::crew::{db, model::Role};
     let mut fx = fx();
     let (sid, _) = crew_fixture(&mut fx, "Switch fixture")?;
+    let fake = crew_catalog_fixture(&mut fx);
+    offer_fixture_role_options(&fake);
     for agent in [&mut fx.app.ctx.cfg.agents.claude, &mut fx.app.ctx.cfg.agents.codex, &mut fx.app.ctx.cfg.agents.agy] {
         agent.default_model = "model-x".into();
         agent.default_effort = "medium".into();
@@ -3919,6 +3939,7 @@ fn crew_roles_tab_and_slash_commands_switch_agent_effort_and_optional_roles() ->
     fx.app.on_key(code(KeyCode::Tab));
     fx.app.on_key(ch('4'));
     fx.app.on_key(code(KeyCode::Down));
+    settle_catalogs(&mut fx.app);
     let planner = |fx: &Fx| db::crew(&fx.app.ctx.store.conn, &sid).map(|row| row.roles[&Role::Planner].clone());
     // A command can reach a hosted engine just as it ends (this crew has no script); the same command is sent again.
     fn settle(fx: &mut Fx, send: impl Fn(&mut Fx), done: impl Fn(&Fx) -> anyhow::Result<bool>) -> anyhow::Result<()> {
@@ -3941,7 +3962,11 @@ fn crew_roles_tab_and_slash_commands_switch_agent_effort_and_optional_roles() ->
     settle(&mut fx, |fx| fx.app.on_key(ch('o')), |fx| Ok(planner(fx)?.is_some()))?;
     // Back in the input: /effort and /agent name the role with @role.
     fx.app.on_key(code(KeyCode::Tab));
-    settle(&mut fx, |fx| { type_str(&mut fx.app, "/effort @reviewer high"); fx.app.on_key(code(KeyCode::Enter)); },
+    settle(&mut fx, |fx| {
+        type_str(&mut fx.app, "/effort @reviewer high");
+        fx.app.on_key(code(KeyCode::Enter));
+        fx.app.on_key(code(KeyCode::Enter));
+    },
         |fx| Ok(db::crew(&fx.app.ctx.store.conn, &sid)?.roles[&Role::Reviewer].as_ref().unwrap().effort == "high"))?;
     settle(&mut fx, |fx| { type_str(&mut fx.app, "/agent @tester codex"); fx.app.on_key(code(KeyCode::Enter)); },
         |fx| Ok(db::crew(&fx.app.ctx.store.conn, &sid)?.roles[&Role::Tester].as_ref().unwrap().agent == crate::model::AgentKind::Codex))?;
@@ -4312,6 +4337,29 @@ fn settings_roles_tab_edits_defaults_and_manages_presets() {
     f.app.on_key(ch('x'));
     assert!(!f.app.ctx.cfg.crew.presets.contains_key("better"));
     assert!(std::fs::read_to_string(&config).unwrap().contains("# keep me"));
+}
+
+#[test]
+fn settings_roles_picker_retries_unavailable_catalog_without_saving_typed_values() {
+    let mut f = fx();
+    let fake = crew_catalog_fixture(&mut f);
+    *fake.models.lock().unwrap() = Some("catalog offline".into());
+    open_roles_tab(&mut f.app);
+    select_settings_entry(&mut f.app, "Planner default");
+    settle_catalogs(&mut f.app);
+    f.app.on_key(ch('m'));
+    let out = render(&mut f.app, 50, 30);
+    assert!(out.contains("catalog offline") && out.contains("Retry"), "{out}");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.ctx.cfg.crew.roles.is_empty());
+    *fake.models.lock().unwrap() = None;
+    f.app.on_key(ch('r'));
+    wait_until("settings catalog retry", || {
+        f.app.tick_live(crate::model::now_ms());
+        matches!(f.app.live.models(AgentKind::Claude), crate::live::State::Ready(..))
+    });
+    let out = render(&mut f.app, 50, 30);
+    assert!(out.contains("▌ claude-opus-5-5"), "{out}");
 }
 
 #[test]
@@ -4982,6 +5030,20 @@ fn crew_catalog_fixture(fx: &mut Fx) -> std::sync::Arc<crate::live::tests::Fake>
         fake.set(agent, Ok(quota));
     }
     fake
+}
+
+fn offer_fixture_role_options(fake: &crate::live::tests::Fake) {
+    let mut catalogs = fake.catalogs.lock().unwrap();
+    for agent in [AgentKind::Claude, AgentKind::Codex] {
+        let models = catalogs.get_mut(&agent).unwrap();
+        models[0].efforts.push("high".into());
+        let mut model = models[0].clone();
+        model.id = "fixture-model".into();
+        model.resolved = model.id.clone();
+        model.name = model.id.clone();
+        model.default = false;
+        models.push(model);
+    }
 }
 
 fn settle_catalogs(app: &mut App) {

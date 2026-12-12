@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -13,8 +14,10 @@ use std::process::{Command, Output, Stdio};
 #[path = "live_diff.rs"]
 pub mod live_diff;
 
-/// Lists the files of a tracked root against an index that does not exist.
+/// Lists untracked files using the worktree and repository ignore rules.
 const LIST_FILES: &[&str] = &["ls-files", "--others", "--exclude-standard", "-z"];
+const GIT_STATUS: &[&str] = &["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"];
+const STAGE_SNAPSHOT: &[&str] = &["update-index", "--add", "--replace", "-z", "--stdin"];
 const EXCLUDES: &str = ".git\ntarget/\nnode_modules/\n.venv/\n";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -72,8 +75,8 @@ pub fn dirty_tree(folder: &Path) -> bool {
     for (key, _) in std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_")) {
         git.env_remove(key);
     }
-    git.current_dir(folder).args(["-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])
-        .output().is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+    git.current_dir(folder).args(["-c", "core.fsmonitor=false"]).args(GIT_STATUS)
+        .output().is_ok_and(|out| out.status.success() && dirty_status(folder, &out.stdout))
 }
 
 impl Tracker {
@@ -350,7 +353,9 @@ impl Tracker {
                 Some(tree)
             }
             Changes::Git => {
-                self.git(&["add", "-A", "--", "."], &[], None)?;
+                let names = self.git(LIST_FILES, &[], None)?;
+                let paths: Vec<_> = git_candidates(&self.repo, &names).collect();
+                stage_git(&paths, |args, input| self.git(args, &[], input).map(|_| ()))?;
                 if accepted && !self.git(&["diff", "--cached", "--name-only", "-z"], &[], None)?.is_empty() {
                     self.git(&["commit", "--no-gpg-sign", "-m", &entry.title,
                         "-m", &format!("Frag-Session: {}\nFrag-Task: {task}", self.sid)], &[], None)?;
@@ -604,8 +609,8 @@ impl Tracker {
     }
 
     fn clean(&self) -> Result<()> {
-        let status = self.git(&["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], &[], None)?;
-        ensure!(status.is_empty(), "git mode requires a clean working tree");
+        let status = self.git(GIT_STATUS, &[], None)?;
+        ensure!(!dirty_status(&self.repo, &status), "git mode requires a clean working tree");
         Ok(())
     }
 
@@ -676,13 +681,9 @@ impl Tracker {
     }
 
     fn stage<'a>(&self, files: impl IntoIterator<Item = &'a Path>) -> Result<()> {
-        let mut input = Vec::new();
-        for file in files {
-            input.extend_from_slice(file.strip_prefix("/")?.as_os_str().as_encoded_bytes());
-            input.push(0);
-        }
+        let input = snapshot_paths(files)?;
         if !input.is_empty() {
-            self.git(&["update-index", "--add", "--replace", "-z", "--stdin"], &[], Some(&input))?;
+            self.git(STAGE_SNAPSHOT, &[], Some(&input))?;
         }
         Ok(())
     }
@@ -856,6 +857,37 @@ pub fn too_many_files(root: &Path, max_files: usize, max_bytes: u64) -> Result<b
     })();
     let _ = fs::remove_dir_all(&dir);
     result
+}
+
+fn snapshot_paths<'a>(files: impl IntoIterator<Item = &'a Path>) -> Result<Vec<u8>> {
+    let mut input = Vec::new();
+    for file in files {
+        input.extend_from_slice(file.strip_prefix("/")?.as_os_str().as_encoded_bytes());
+        input.push(0);
+    }
+    Ok(input)
+}
+
+fn dirty_status(root: &Path, status: &[u8]) -> bool {
+    nul_paths(status).any(|line| line.as_os_str().as_bytes().strip_prefix(b"?? ")
+        .is_none_or(|path| candidate(&root.join(OsStr::from_bytes(path)))))
+}
+
+fn git_candidates<'a>(root: &'a Path, names: &'a [u8]) -> impl Iterator<Item = &'a Path> {
+    nul_paths(names).filter(|path| candidate(&root.join(path)))
+}
+
+fn stage_git(paths: &[&Path], mut git: impl FnMut(&[&str], Option<&[u8]>) -> Result<()>) -> Result<()> {
+    git(&["add", "-u"], None)?;
+    if !paths.is_empty() {
+        let mut input = Vec::new();
+        for path in paths {
+            input.extend_from_slice(path.as_os_str().as_encoded_bytes());
+            input.push(0);
+        }
+        git(&["add", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(&input))?;
+    }
+    Ok(())
 }
 
 fn candidate(path: &Path) -> bool {

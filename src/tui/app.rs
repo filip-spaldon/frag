@@ -305,7 +305,7 @@ pub struct SettingsForm {
     /// Roles tab: the preset being renamed and its new name.
     pub editing: Option<(String, String)>,
     /// Roles tab: the open agent, model or effort picker of a role default.
-    pub picker: Option<(crate::crew::model::Role, Picker)>,
+    pub(super) picker: Option<(crate::crew::model::Role, Picker)>,
     /// Roles tab: the preset row waiting for a second `x` to be deleted.
     pub confirm: Option<usize>,
 }
@@ -3155,12 +3155,8 @@ impl App {
                         State::Ready(models, _) => crew_picker::find_model(models, "").map(|model| crew_picker::valid_effort(model, "").to_owned()),
                         _ => None,
                     };
-                    let effort = match effort {
-                        Some(effort) => effort,
-                        None => crate::crew::config::CrewConfig::default().preset("default")?.into_values().flatten()
-                            .find(|own| own.agent == agent).map(|own| own.effort).unwrap_or_default(),
-                    };
-                    spec = crate::crew::config::RoleConfig { agent, model: String::new(), effort, subagents: Vec::new() };
+                    spec = crate::crew::config::RoleConfig { agent, model: String::new(),
+                        effort: effort.unwrap_or_default(), subagents: Vec::new() };
                 }
                 Choice::Model { id, effort } => (spec.model, spec.effort) = (id, effort),
                 Choice::Effort(effort) => spec.effort = effort,

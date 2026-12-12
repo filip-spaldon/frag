@@ -17,6 +17,14 @@ use std::path::Path;
 pub(crate) const DIFF_LIMIT: usize = 256 * 1024;
 pub(crate) const DIFF_EVENT: &str = "snapshot_diff";
 
+pub(crate) fn clip_diff(diff: &str, limit: usize) -> &str {
+    if diff.len() <= limit { return diff; }
+    // Prefer a whole line. A long first line is cut at a character boundary.
+    let end = diff.as_bytes()[..limit].iter().rposition(|b| *b == b'\n')
+        .map_or_else(|| diff.floor_char_boundary(limit), |index| index + 1);
+    &diff[..end]
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Snapshot {
     pub format: u32,
@@ -74,10 +82,7 @@ impl Snapshot {
         for task in &mut self.tasks {
             let Some(diff) = task.diff.as_mut() else { continue };
             if diff.len() > remaining {
-                // Cut after the last whole line; a budget with no newline cuts at a char boundary.
-                let end = diff.as_bytes()[..remaining].iter().rposition(|b| *b == b'\n')
-                    .map_or_else(|| diff.floor_char_boundary(remaining), |index| index + 1);
-                diff.truncate(end);
+                diff.truncate(clip_diff(diff, remaining).len());
                 self.diffs_truncated = true;
             }
             remaining -= diff.len();

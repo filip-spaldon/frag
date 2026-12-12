@@ -111,9 +111,13 @@ impl Picker {
     }
 
     /// Opens on a typed value the agent does not offer, with the value as the filter.
-    pub(super) fn refused(mut self, value: &str, notice: String) -> Self {
+    pub(super) fn refused(self, value: &str, notice: String) -> Self {
+        self.filtered(value, Some(notice))
+    }
+
+    pub(super) fn filtered(mut self, value: &str, notice: Option<String>) -> Self {
         self.filter = value.into();
-        self.notice = Some(notice);
+        self.notice = notice;
         self
     }
 
@@ -143,9 +147,10 @@ impl Picker {
         } else if let State::Ready(models, _) = data.catalog {
             let model = find_model(models, self.pending.as_deref().unwrap_or(&self.model));
             if matches!(self.kind(), Kind::Model) {
-                for offered in models.iter().filter(|m| [&m.id, &m.resolved, &m.name, &m.description]
-                    .iter().any(|value| value.to_lowercase().contains(&filter))) {
-                    if model.is_some_and(|m| m.id == offered.id) { selected = rows.len(); }
+                let exact = (!filter.is_empty()).then(|| find_model(models, &self.filter)).flatten();
+                for offered in models.iter().filter(|m| exact.is_some_and(|exact| exact.id == m.id)
+                    || [&m.id, &m.resolved, &m.name, &m.description].iter().any(|value| value.to_lowercase().contains(&filter))) {
+                    if exact.or(model).is_some_and(|m| m.id == offered.id) { selected = rows.len(); }
                     rows.push(Row::Model(offered));
                 }
             } else if let Some(model) = model {
@@ -255,16 +260,18 @@ impl Picker {
                     if let Some(limit) = hint.and_then(|hint| hint.limit.as_ref()) {
                         spans.push(Span::styled(limit.clone(), theme::dim()));
                     } else {
-                        // The quota decides; the model the agent would get is shown where both fit.
-                        if let Some(hint) = hint.filter(|_| profile > 0 && width >= profile + 30) {
+                        let quota = quota_spans(*agent, data.quotas);
+                        let room = width.saturating_sub(spans.iter().chain(&quota).map(Span::width).sum());
+                        let suffix = if hint.is_some_and(|hint| hint.same_vendor) {
+                            if room >= 30 { "   same vendor as the Executor" } else { "   Executor’s vendor" }
+                        } else { "" };
+                        // Keep the quota and vendor hint intact before allocating room for the profile.
+                        if let Some(hint) = hint.filter(|_| profile > 0 && room >= profile + 3 + Line::raw(suffix).width()) {
                             let pad = profile + 3 - Line::raw(&hint.profile).width();
                             spans.push(Span::raw(format!("{}{}", hint.profile, " ".repeat(pad))));
                         }
-                        spans.extend(quota_spans(*agent, data.quotas));
-                        if hint.is_some_and(|hint| hint.same_vendor) {
-                            let room = width.saturating_sub(spans.iter().map(Span::width).sum());
-                            spans.push(Span::styled(if room >= 30 { "   same vendor as the Executor" } else { "   Executor’s vendor" }, theme::dim()));
-                        }
+                        spans.extend(quota);
+                        spans.push(Span::styled(suffix, theme::dim()));
                     }
                 }
                 Row::Model(model) => {

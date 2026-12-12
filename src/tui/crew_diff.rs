@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}};
 use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, ffi::OsStr, fs, os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf}, process, sync::mpsc::{self, Receiver, TryRecvError}, time::{Duration, Instant}};
+    path::{Path, PathBuf}, process, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}, time::{Duration, Instant}};
 use unicode_width::UnicodeWidthStr;
 
 /// Pause between two reads of a running task's changes.
@@ -13,7 +13,18 @@ const LIVE_PAUSE: Duration = Duration::from_secs(2);
 /// Longest time one read may take.
 const LIVE_LIMIT: Duration = Duration::from_secs(10);
 
-type LiveResult = (TaskId, Result<Vec<LiveFile>, String>);
+type LiveResult = (TaskId, Option<String>, Result<Vec<LiveFile>, String>);
+
+static LIVE_WORKER: Mutex<()> = Mutex::new(());
+
+struct LiveJob {
+    receiver: Receiver<Vec<LiveResult>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for LiveJob {
+    fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
+}
 
 /// The uncaptured changes of running tasks, read in the background.
 #[derive(Default)]
@@ -22,9 +33,7 @@ struct Live {
     tasks: BTreeSet<TaskId>,
     /// What the last read found. `note` says why there is no newer value.
     found: BTreeMap<TaskId, (Vec<LiveFile>, Option<String>)>,
-    /// The one read that runs now; it gives the scan back.
-    job: Option<Receiver<(Option<LiveScan>, Vec<LiveResult>)>>,
-    scan: Option<LiveScan>,
+    job: Option<LiveJob>,
     next: Option<Instant>,
 }
 
@@ -186,10 +195,10 @@ impl Diff {
         self.selected = same.or(task).unwrap_or(0);
     }
 
-    /// A task with a baseline that runs now and has no capture yet.
+    /// A task with a baseline and an active Executor turn, including retries.
     fn is_live(&self, tracker: &Tracker, task: TaskId) -> bool {
         tracker.mode != Changes::Off && self.live.tasks.contains(&task)
-            && tracker.tasks.get(&task).is_some_and(|change| change.before.is_some() && change.after.is_none())
+            && tracker.tasks.get(&task).is_some_and(|change| change.before.is_some() && !change.accepted)
     }
 
     fn live_rows(&self, tracker: &Tracker, task: TaskId, change: &TaskChanges, home: Option<&Path>) -> Vec<Change> {
@@ -230,25 +239,32 @@ impl Diff {
     /// Which tasks run now. Reads them at the next `poll` when the tab just opened.
     /// Says whether the set changed: the rows of a task that stopped need a `refresh`.
     pub fn set_running(&mut self, tasks: BTreeSet<TaskId>, opened: bool) -> bool {
-        if opened { self.live.next = None; }
-        self.live.found.retain(|task, _| tasks.contains(task));
         let changed = self.live.tasks != tasks;
+        if changed || opened {
+            self.live.job = None;
+            self.live.next = None;
+            self.live.found.clear();
+        }
         self.live.tasks = tasks;
         changed
+    }
+
+    pub fn close_live(&mut self) {
+        self.live = Live::default();
     }
 
     /// Takes in a finished read and starts the next one when it is due. Never waits.
     pub fn poll(&mut self, tracker: &Tracker, now: Instant) {
         if let Some(job) = &self.live.job {
-            let results = match job.try_recv() {
+            let results = match job.receiver.try_recv() {
                 Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => Vec::new(),
-                Ok((scan, results)) => { self.live.scan = scan; results }
+                Err(TryRecvError::Disconnected) => { self.live.job = None; return; }
+                Ok(results) => results,
             };
             self.live.job = None;
-            // The pause counts from the end: a slow folder is not read without a break.
             self.live.next = Some(now + LIVE_PAUSE);
-            for (task, result) in results {
+            for (task, before, result) in results {
+                if !self.is_live(tracker, task) || tracker.tasks[&task].before != before { continue; }
                 match result {
                     Ok(files) => { self.live.found.insert(task, (files, None)); }
                     Err(note) => self.live.found.entry(task).or_default().1 = Some(note),
@@ -259,17 +275,22 @@ impl Diff {
         }
         let tasks: Vec<TaskId> = self.live.tasks.iter().copied().filter(|task| self.is_live(tracker, *task)).collect();
         if tasks.is_empty() || self.live.next.is_some_and(|next| now < next) { return; }
-        let (tx, rx) = mpsc::channel();
-        let (tracker, scan) = (tracker.clone(), self.live.scan.take());
-        self.live.job = Some(rx);
+        let (tx, receiver) = mpsc::channel();
+        let tracker = tracker.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        self.live.job = Some(LiveJob { receiver, cancelled });
         std::thread::spawn(move || {
+            // A closed console may still be unwinding its cancelled read.
+            let Ok(worker) = LIVE_WORKER.lock() else { return };
             let deadline = Instant::now() + LIVE_LIMIT;
-            let mut scan = scan.map_or_else(LiveScan::new, Ok);
-            let results = tasks.into_iter().map(|task| (task, match &mut scan {
-                Ok(scan) => scan.run(&tracker, task, deadline).map_err(|error| format!("{error:#}")),
-                Err(error) => Err(format!("{error:#}")),
-            })).collect();
-            let _ = tx.send((scan.ok(), results));
+            let results = tasks.into_iter().map(|task| {
+                let result = LiveScan::new(&tracker, &worker_cancelled).and_then(|scan| scan.run(&tracker, task, deadline))
+                    .map_err(|error| format!("{error:#}"));
+                (task, tracker.tasks[&task].before.clone(), result)
+            }).collect();
+            drop(worker);
+            let _ = tx.send(results);
         });
     }
 
@@ -319,8 +340,10 @@ impl Diff {
             };
             std::borrow::Cow::Owned(result.unwrap_or_else(|error| format!("{error:#}")))
         };
-        let multiple = row.file.is_none() && raw.lines().filter(|line| line.starts_with("diff --git ")).take(2).count() > 1;
-        self.patch = patch_lines(&raw, multiple);
+        let preview = crate::crew::snapshot::clip_diff(&raw, crate::crew::snapshot::DIFF_LIMIT);
+        let multiple = row.file.is_none() && preview.lines().filter(|line| line.starts_with("diff --git ")).take(2).count() > 1;
+        self.patch = patch_lines(preview, multiple);
+        if preview.len() < raw.len() { self.patch.push(Line::styled("Patch truncated.", theme::dim())); }
         if self.patch.is_empty() { self.patch.push(Line::styled("No patch recorded.", theme::dim())); }
         if !row.hint.is_empty() {
             self.patch.push(Line::default());

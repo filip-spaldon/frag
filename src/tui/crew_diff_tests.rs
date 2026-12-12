@@ -317,3 +317,63 @@ fn a_task_that_does_not_run_is_not_read() -> Result<()> {
     assert!(text(&terminal(&diff, 108, 30)).contains("Patch available after capture"));
     Ok(())
 }
+
+#[test]
+fn closing_the_diff_or_changing_tasks_invalidates_pending_reads() -> Result<()> {
+    let (_dir, mut tracker, mut diff) = live_fixture(Changes::Snapshots)?;
+    let (tx, receiver) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    diff.live.job = Some(LiveJob { receiver, cancelled: cancelled.clone() });
+    diff.close_live();
+    assert!(cancelled.load(Ordering::Relaxed) && tx.send(Vec::new()).is_err());
+    assert!(diff.live.found.is_empty() && diff.live.tasks.is_empty());
+
+    diff.set_running([4].into(), true);
+    diff.refresh(&tracker)?;
+    let (tx, receiver) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    diff.live.job = Some(LiveJob { receiver, cancelled: cancelled.clone() });
+    assert!(diff.set_running([5].into(), false));
+    assert!(cancelled.load(Ordering::Relaxed) && tx.send(Vec::new()).is_err());
+    assert!(diff.live.found.is_empty());
+
+    diff.set_running([4].into(), true);
+    let (tx, receiver) = mpsc::channel();
+    diff.live.job = Some(LiveJob { receiver, cancelled: Arc::new(AtomicBool::new(false)) });
+    let old = tracker.tasks[&4].before.clone();
+    tracker.tasks.get_mut(&4).unwrap().before = Some("new baseline".into());
+    tx.send(vec![(4, old, Ok(Vec::new()))]).unwrap();
+    diff.poll(&tracker, Instant::now());
+    assert!(diff.live.found.is_empty());
+    Ok(())
+}
+
+#[test]
+fn live_and_captured_patch_previews_share_the_same_limit() -> Result<()> {
+    let (_dir, mut tracker, mut diff) = live_fixture(Changes::Snapshots)?;
+    let large = tracker.cwd.join("large.txt");
+    let line = "long enough to fill the patch budget with complete lines\n";
+    fs::write(&large, line.repeat(crate::crew::snapshot::DIFF_LIMIT / line.len() + 100))?;
+    while diff.rows[diff.selected].task != 4 { moved(&mut diff, &tracker, KeyCode::Down)?; }
+    read_live(&mut diff, &tracker, Instant::now());
+    assert!(diff.patch.iter().any(|line| line.to_string() == "Patch truncated."));
+    tracker.end_task(4, true)?;
+    diff.refresh(&tracker)?;
+    assert!(diff.patch.iter().any(|line| line.to_string() == "Patch truncated."));
+    Ok(())
+}
+
+#[test]
+fn an_executor_retry_updates_an_earlier_capture_until_the_next_capture() -> Result<()> {
+    let (_dir, mut tracker, mut diff) = live_fixture(Changes::Snapshots)?;
+    tracker.end_task(4, false)?;
+    fs::write(tracker.cwd.join("src/new.rs"), "fresh retry\n")?;
+    while diff.rows[diff.selected].task != 4 { moved(&mut diff, &tracker, KeyCode::Down)?; }
+    read_live(&mut diff, &tracker, Instant::now());
+    assert!(diff.patch.iter().any(|line| line.to_string() == "+fresh retry"));
+    diff.set_running(BTreeSet::new(), false);
+    diff.refresh(&tracker)?;
+    assert!(!diff.patch.iter().any(|line| line.to_string() == "+fresh retry"));
+    assert!(diff.patch.iter().any(|line| line.to_string() == "+fresh"));
+    Ok(())
+}

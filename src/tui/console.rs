@@ -76,8 +76,6 @@ enum RoleEdit { Preset, Bypass }
 /// A role change that needs the catalog of the role's agent.
 enum Want {
     Agent(AgentKind),
-    Model(String),
-    Effort(String),
     /// Turn the role on with this spec.
     On(RoleConfig),
 }
@@ -146,6 +144,8 @@ struct Progress {
 
 #[derive(Deserialize)]
 struct Assignment {
+    #[serde(default)]
+    key: Option<String>,
     role: Role,
     task: Option<i64>,
 }
@@ -452,7 +452,14 @@ impl Console {
                     live_picker::Choice::Agent(new) if new == agent => return Ok(None),
                     live_picker::Choice::Agent(new) => return self.change(role, Want::Agent(new)),
                     live_picker::Choice::Model { id, effort } => (spec.model, spec.effort) = (id, effort),
-                    live_picker::Choice::Effort(effort) => return self.change(role, Want::Effort(effort)),
+                    live_picker::Choice::Effort(effort) => {
+                        if spec.model.is_empty() && let State::Ready(models, _) = self.catalog(agent)
+                            && let Some(model) = live_picker::find_model(models, "")
+                        {
+                            spec.model.clone_from(&model.id);
+                        }
+                        spec.effort = effort;
+                    }
                 }
                 return Ok(Some(Action::Command(Command::SetRole(role, Some(spec)))));
             }
@@ -460,78 +467,31 @@ impl Console {
         Ok(None)
     }
 
-    /// Turns a wanted change into a spec the agent accepts. Without its catalog yet, the change
-    /// waits; a value the catalog does not offer opens the picker instead.
+    /// Switches agents or enables a role using its catalog once available.
     fn change(&mut self, role: Role, want: Want) -> Result<Option<Action>> {
-        use anyhow::ensure;
-        ensure!(!self.read_only(), "crew is read-only");
+        anyhow::ensure!(!self.read_only(), "crew is read-only");
         let mut spec = match &want {
             Want::On(spec) => spec.clone(),
-            Want::Agent(agent) => RoleConfig { agent: *agent, ..self.defaults.get(agent).cloned().unwrap_or_else(
-                || RoleConfig { agent: *agent, model: String::new(), effort: String::new(), subagents: Vec::new() }) },
-            Want::Model(_) | Want::Effort(_) => self.role_spec(role)?,
+            Want::Agent(agent) => self.defaults.get(agent).cloned().unwrap_or_else(||
+                RoleConfig { agent: *agent, model: String::new(), effort: String::new(), subagents: Vec::new() }),
         };
-        let name = spec.agent.name();
-        let mut refused = None;
         match self.catalog(spec.agent) {
             State::Loading => {
                 self.asking = Some((role, want));
                 return Ok(None);
             }
-            State::Unavailable(_) => match want {
-                Want::Model(model) => {
-                    ensure!(crate::adapters::valid_model(&model), "invalid model name {model}");
-                    spec.model = model;
-                }
-                Want::Effort(effort) => {
-                    ensure!(crate::adapters::valid_effort(&effort), "invalid effort {effort}");
-                    spec.effort = effort;
-                }
-                // A saved label is no name an agent takes: an empty model is the agent's own default.
-                Want::Agent(_) | Want::On(_) => {
-                    if !crate::adapters::valid_model(&spec.model) { spec.model.clear(); }
-                    if !crate::adapters::valid_effort(&spec.effort) { spec.effort.clear(); }
-                }
-            },
+            State::Unavailable(_) => {
+                if !crate::adapters::valid_model(&spec.model) { spec.model.clear(); }
+                if !crate::adapters::valid_effort(&spec.effort) { spec.effort.clear(); }
+            }
             State::Ready(models, _) => {
-                let current = live_picker::find_model(models, &spec.model);
-                match want {
-                    Want::Agent(_) => (spec.model, spec.effort) = self.live_default(spec.agent, models)?,
-                    Want::On(_) => match current {
-                        Some(model) => {
-                            spec.effort = live_picker::valid_effort(model, &spec.effort).into();
-                            if spec.model.is_empty() { spec.model.clone_from(&model.id); }
-                        }
-                        None => (spec.model, spec.effort) = self.live_default(spec.agent, models)?,
-                    },
-                    Want::Model(value) => match live_picker::find_model(models, &value) {
-                        Some(model) => {
-                            // As in the picker: the effort stays only with the same model.
-                            let effort = if current.is_some_and(|current| current.id == model.id) { spec.effort.as_str() } else { "" };
-                            spec.effort = live_picker::valid_effort(model, effort).into();
-                            spec.model.clone_from(&model.id);
-                        }
-                        None => refused = Some((live_picker::Kind::Model, format!("{value} is not offered by {name}"), value)),
-                    },
-                    Want::Effort(value) => match current {
-                        Some(model) if model.efforts.contains(&value) => {
-                            if spec.model.is_empty() { spec.model.clone_from(&model.id); }
-                            spec.effort = value;
-                        }
-                        Some(model) => {
-                            let model_name = live_picker::model_name(model);
-                            ensure!(!model.efforts.is_empty(), "{model_name} has no effort setting");
-                            refused = Some((live_picker::Kind::Effort, format!("{value} is not an effort of {model_name}"), value));
-                        }
-                        None => refused = Some((live_picker::Kind::Model,
-                            format!("{} is not offered by {name}; choose a model first", spec.model), String::new())),
-                    },
+                if matches!(want, Want::On(_)) && let Some(model) = live_picker::find_model(models, &spec.model) {
+                    spec.effort = live_picker::valid_effort(model, &spec.effort).into();
+                    if spec.model.is_empty() { spec.model.clone_from(&model.id); }
+                } else {
+                    (spec.model, spec.effort) = self.live_default(spec.agent, models)?;
                 }
             }
-        }
-        if let Some((kind, notice, value)) = refused {
-            self.choose = Some((role, Picker::new(kind, role_name(role), spec.agent, &spec.model, &spec.effort).refused(&value, notice)));
-            return Ok(None);
         }
         Ok(Some(Action::Command(Command::SetRole(role, Some(spec)))))
     }
@@ -540,12 +500,18 @@ impl Console {
         let data = Overview::load(ctx, &self.sid)?;
         if data.plan.as_ref().is_some_and(|plan| self.data.plan.as_ref().is_none_or(|old| old.id != plan.id)) {
             self.tab = Tab::Plan;
+            self.diff.close_live();
             self.plan_view = Default::default();
         }
         // An error here must not stop the rest of the refresh: report it after the data is stored.
-        let diff = if self.tab == Tab::Diff && data.row.tracker != self.data.row.tracker {
-            self.diff.numbers = data.task_numbers();
-            self.diff.refresh(&data.tracker)
+        let diff = if self.tab == Tab::Diff {
+            let turn_changed = data.runtime.active.as_ref().and_then(|turn| turn.key.as_ref())
+                != self.data.runtime.active.as_ref().and_then(|turn| turn.key.as_ref());
+            let tasks_changed = self.diff.set_running(self.running_tasks(&data), turn_changed);
+            if tasks_changed || turn_changed || data.row.tracker != self.data.row.tracker {
+                self.diff.numbers = data.task_numbers();
+                self.diff.refresh(&data.tracker)
+            } else { Ok(()) }
         } else { Ok(()) };
         if data.card.as_ref().is_some_and(|card| self.data.card.as_ref().is_none_or(|old| old.id != card.id)) {
             // Allow is chosen on one card only, however the input looks.
@@ -587,6 +553,53 @@ impl Console {
             "{} is disabled; choose an enabled agent with a", spec.agent.name());
         self.role_index = Role::ALL.iter().position(|candidate| *candidate == role).unwrap_or(0);
         self.choose = Some((role, Picker::new(kind, role_name(role), spec.agent, &spec.model, &spec.effort)));
+        Ok(())
+    }
+
+    /// A slash command can prefilter the picker. Enter always selects a live row.
+    fn open_filtered_picker(&mut self, role: Role, mut kind: live_picker::Kind, value: &str) -> Result<()> {
+        let spec = self.role_spec(role)?;
+        let mut filter = value;
+        let mut notice = None;
+        if let State::Ready(models, _) = self.catalog(spec.agent) {
+            match kind {
+                live_picker::Kind::Model if !value.is_empty() && live_picker::find_model(models, value).is_none() => {
+                    notice = Some(format!("{value} is not offered by {}", spec.agent.name()));
+                }
+                live_picker::Kind::Effort => match live_picker::find_model(models, &spec.model) {
+                    Some(model) if !value.is_empty() && !model.efforts.iter().any(|effort| effort == value) => {
+                        notice = Some(format!("{value} is not an effort of {}", live_picker::model_name(model)));
+                    }
+                    None => {
+                        kind = live_picker::Kind::Model;
+                        filter = "";
+                        notice = Some(format!("{} is not offered by {}; choose a model first", spec.model, spec.agent.name()));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        self.open_picker(role, kind)?;
+        self.choose = self.choose.take().map(|(role, picker)| (role, picker.filtered(filter, notice)));
+        Ok(())
+    }
+
+    /// Only the active local Executor turn has uncaptured changes to read.
+    fn running_tasks(&self, data: &Overview) -> std::collections::BTreeSet<crate::crew::model::TaskId> {
+        if self.team || data.snapshot.is_some() || data.row.status != "running" {
+            return Default::default();
+        }
+        data.runtime.active.as_ref().filter(|turn| turn.role == Role::Executor).and_then(|turn| turn.task)
+            .filter(|task| data.tracker.tasks.get(task).is_some_and(|change| !change.accepted))
+            .into_iter().collect()
+    }
+
+    /// Keeps the running task's changes current while the Diff tab is open.
+    pub(super) fn poll_diff(&mut self) -> Result<()> {
+        if self.tab != Tab::Diff || self.data.snapshot.is_some() { return Ok(()); }
+        if self.diff.set_running(self.running_tasks(&self.data), false) { self.diff.refresh(&self.data.tracker)?; }
+        self.diff.poll(&self.data.tracker, std::time::Instant::now());
         Ok(())
     }
 
@@ -702,13 +715,14 @@ impl Console {
             return self.diff.key(&self.data.tracker, key, !self.read_only(), self.data.can_finish()).map(|cmd| cmd.map(Action::Command));
         }
         match key.code {
-            KeyCode::Char('1') => self.tab = Tab::Chat,
-            KeyCode::Char('2') => self.tab = Tab::Plan,
+            KeyCode::Char('1') => { self.tab = Tab::Chat; self.diff.close_live(); }
+            KeyCode::Char('2') => { self.tab = Tab::Plan; self.diff.close_live(); }
             KeyCode::Char('3') => {
                 self.diff.numbers = self.data.task_numbers();
                 if let Some(snapshot) = &self.data.snapshot {
                     self.diff.refresh_snapshot(&self.data.tracker, &snapshot.patches);
                 } else {
+                    self.diff.set_running(self.running_tasks(&self.data), self.tab != Tab::Diff);
                     self.diff.refresh(&self.data.tracker)?;
                 }
                 self.tab = Tab::Diff;
@@ -716,6 +730,7 @@ impl Console {
             KeyCode::Char('4') => {
                 self.roles_view.load(ctx, &self.sid, self.team)?;
                 self.tab = Tab::Roles;
+                self.diff.close_live();
             }
             KeyCode::Char('p') if self.tab != Tab::Roles && !self.read_only() =>
                 return Ok(Some(Action::Command(Command::Pause))),
@@ -800,22 +815,19 @@ impl Console {
                 let role = target.unwrap_or(if self.tab == Tab::Roles { Role::ALL[self.role_index] } else { limited });
                 let value = if target.is_some() { rest.trim() } else { args };
                 let kind = match name { "model" => live_picker::Kind::Model, "effort" => live_picker::Kind::Effort, _ => live_picker::Kind::Agent };
-                let mut action = None;
-                if value.is_empty() {
-                    self.open_picker(role, kind)?;
-                } else {
-                    let spec = self.role_spec(role)?;
-                    let want = match kind {
-                        live_picker::Kind::Model => Some(Want::Model(value.to_owned())),
-                        live_picker::Kind::Effort => Some(Want::Effort(value.to_owned())),
-                        live_picker::Kind::Agent => AgentKind::parse(value).filter(|agent| self.defaults.contains_key(agent)).map(Want::Agent),
-                    };
-                    if let Some(want) = want { action = self.change(role, want)?; }
-                    else {
-                        self.choose = Some((role, Picker::new(kind, role_name(role), spec.agent, &spec.model, &spec.effort)
-                            .refused(value, format!("{value} is not an enabled agent"))));
+                let action = if matches!(kind, live_picker::Kind::Agent) && !value.is_empty() {
+                    if let Some(agent) = AgentKind::parse(value).filter(|agent| self.defaults.contains_key(agent)) {
+                        self.change(role, Want::Agent(agent))?
+                    } else {
+                        self.open_picker(role, kind)?;
+                        self.choose = self.choose.take().map(|(role, picker)|
+                            (role, picker.refused(value, format!("{value} is not an enabled agent"))));
+                        None
                     }
-                }
+                } else {
+                    self.open_filtered_picker(role, kind, value)?;
+                    None
+                };
                 // The picker takes the keys now: the command leaves the input.
                 if action.is_none() { self.input.remember(); }
                 return Ok(action);
@@ -1130,7 +1142,6 @@ fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option
         let agent = match want {
             Want::Agent(agent) => Some(*agent),
             Want::On(spec) => Some(spec.agent),
-            Want::Model(_) | Want::Effort(_) => console.role_spec(*role).ok().map(|spec| spec.agent),
         };
         return Some((format!("Change {}", role_name(*role)), String::new(), theme::accent(),
             vec![Line::styled(agent.map_or_else(String::new, live_picker::asking), theme::dim())]));
@@ -1456,11 +1467,12 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, console: &Console, gap: u16) {
         lines
     }).collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(role_lines).block(pane), roles);
-    draw_tasks(frame, tasks, data);
+    draw_tasks(frame, tasks, console);
     draw_crew(frame, crew, console, quota_rows);
 }
 
-fn draw_tasks(frame: &mut Frame, area: Rect, data: &Overview) {
+fn draw_tasks(frame: &mut Frame, area: Rect, console: &Console) {
+    let data = &console.data;
     let pane = super::ui::crew_pane(title("Tasks", theme::plain()), theme::line());
     let pane = if data.tasks.is_empty() { pane } else {
         pane.title(note(format!("{} of {}", data.tasks_done(), data.tasks.len())))
@@ -1479,8 +1491,9 @@ fn draw_tasks(frame: &mut Frame, area: Rect, data: &Overview) {
         let (icon, style) = task_icon(task.status);
         let prefix = format!("{icon} {}  ", task.ord);
         let mut suffix = Vec::new();
-        if let Some((added, removed)) = task.diff_stat.as_deref().and_then(|s| serde_json::from_str::<DiffStat>(s).ok())
-            .and_then(|s| line_stat(&s.stat)) {
+        let live_stat = (console.tab == Tab::Diff).then(|| console.diff.live_stat(task.id)).flatten();
+        if let Some((added, removed)) = live_stat.or_else(|| task.diff_stat.as_deref()
+            .and_then(|s| serde_json::from_str::<DiffStat>(s).ok()).and_then(|s| line_stat(&s.stat))) {
             suffix.extend([Span::styled(format!("+{added}"), theme::ok()), Span::raw(" "), Span::styled(format!("−{removed}"), theme::err())]);
         }
         let tries = if task.tries > 1 { format!("  try {}", task.tries) } else { String::new() };

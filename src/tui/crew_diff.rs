@@ -1,12 +1,41 @@
 use super::theme;
 use crate::cli::plain;
-use crate::crew::{changes::{EndAction, Tracker, clear_git_env}, engine::Command, model::{Changes, TaskId}};
+use crate::crew::{changes::{EndAction, TaskChanges, Tracker, clear_git_env, live_diff::{LiveFile, LiveScan}}, engine::Command, model::{Changes, TaskId}};
 use anyhow::{Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}};
-use std::{cell::Cell, collections::BTreeMap, ffi::OsStr, fs, os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf}, process};
+use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, ffi::OsStr, fs, os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf}, process, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}, time::{Duration, Instant}};
 use unicode_width::UnicodeWidthStr;
+
+/// Pause between two reads of a running task's changes.
+const LIVE_PAUSE: Duration = Duration::from_secs(2);
+/// Longest time one read may take.
+const LIVE_LIMIT: Duration = Duration::from_secs(10);
+
+type LiveResult = (TaskId, Option<String>, Result<Vec<LiveFile>, String>);
+
+static LIVE_WORKER: Mutex<()> = Mutex::new(());
+
+struct LiveJob {
+    receiver: Receiver<Vec<LiveResult>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for LiveJob {
+    fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
+}
+
+/// The uncaptured changes of running tasks, read in the background.
+#[derive(Default)]
+struct Live {
+    /// The tasks that are running now.
+    tasks: BTreeSet<TaskId>,
+    /// What the last read found. `note` says why there is no newer value.
+    found: BTreeMap<TaskId, (Vec<LiveFile>, Option<String>)>,
+    job: Option<LiveJob>,
+    next: Option<Instant>,
+}
 
 #[derive(Default)]
 pub(super) struct Diff {
@@ -19,6 +48,7 @@ pub(super) struct Diff {
     offset: usize,
     page: Cell<usize>,
     confirm: Option<(ChangeAction, String)>,
+    live: Live,
 }
 
 struct Change {
@@ -67,13 +97,17 @@ impl ChangeAction {
 
 impl Diff {
     pub fn refresh(&mut self, tracker: &Tracker) -> Result<()> {
-        let selection = self.rows.get(self.selected).map(|row| (row.task, row.file.clone()));
+        let selection = self.selection();
         let mut rows = Vec::new();
         // The serialized tracker is also what a reopened crew uses to locate its private store.
         let saved = (tracker.mode == Changes::Snapshots).then(|| serde_json::to_value(tracker).ok()).flatten();
         let store = saved.as_ref().and_then(|saved| saved.get("repo")?.as_str()).map(Path::new);
         let home = std::env::var_os("HOME").map(PathBuf::from);
         for (&task, change) in &tracker.tasks {
+            if self.is_live(tracker, task) {
+                rows.extend(self.live_rows(tracker, task, change, home.as_deref()));
+                continue;
+            }
             let committed = tracker.mode == Changes::Git && change.accepted && change.before != change.after
                 && change.after.is_some();
             let files = if change.after.is_some() || tracker.mode == Changes::Off {
@@ -141,13 +175,139 @@ impl Diff {
                 });
             }
         }
-        let selected = selection.and_then(|selected| rows.iter().position(|row| (row.task, &row.file) == (selected.0, &selected.1)));
-        if selected.is_none() { self.offset = 0; }
-        self.selected = selected.unwrap_or(0);
         self.rows = rows;
+        self.select(selection);
         self.facts = facts(tracker, store, home.as_deref());
         self.read_patch(tracker);
         Ok(())
+    }
+
+    fn selection(&self) -> Option<(TaskId, Option<PathBuf>)> {
+        self.rows.get(self.selected).map(|row| (row.task, row.file.clone()))
+    }
+
+    /// Selects the same change again, or its task when the file is gone.
+    fn select(&mut self, selection: Option<(TaskId, Option<PathBuf>)>) {
+        let at = |file: &Option<PathBuf>, task| self.rows.iter().position(|row| row.task == task && row.file == *file);
+        let same = selection.as_ref().and_then(|(task, file)| at(file, *task));
+        let task = selection.and_then(|(task, _)| at(&None, task));
+        if same.is_none() { self.offset = 0; }
+        self.selected = same.or(task).unwrap_or(0);
+    }
+
+    /// A task with a baseline and an active Executor turn, including retries.
+    fn is_live(&self, tracker: &Tracker, task: TaskId) -> bool {
+        tracker.mode != Changes::Off && self.live.tasks.contains(&task)
+            && tracker.tasks.get(&task).is_some_and(|change| change.before.is_some() && !change.accepted)
+    }
+
+    fn live_rows(&self, tracker: &Tracker, task: TaskId, change: &TaskChanges, home: Option<&Path>) -> Vec<Change> {
+        let found = self.live.found.get(&task);
+        let files = found.map_or(&[][..], |(files, _)| files);
+        let detail = format!("task {}", self.number(task));
+        let mut summary = "running · live".to_owned();
+        if let Some(note) = found.and_then(|(_, note)| note.as_ref()) { summary.push_str(&format!(" · not updated: {note}")); }
+        let row = |file: Option<PathBuf>, label, counts| Change {
+            task, file, label, marker: None, commit: None, counts, detail: detail.clone(), summary: summary.clone(),
+            undo: false, hint: "", untracked: false, snapshot: None,
+        };
+        let mut rows = vec![Change {
+            marker: Some(("◐", theme::accent())), commit: (tracker.mode == Changes::Git).then(|| "no commit".to_owned()),
+            ..row(None, change.title.clone(), self.live_counts(task))
+        }];
+        rows.extend(files.iter().map(|file| {
+            let label = file.path.strip_prefix(&tracker.cwd).map_or_else(|_| home_path(&file.path, home),
+                |relative| relative.to_string_lossy().into_owned());
+            let mut row = row(Some(file.path.clone()), label, file.counts.map(|(added, removed)| Counts { added, removed }));
+            row.untracked = !tracker.has_preimage(task, &file.path);
+            if !file.path.starts_with(&tracker.cwd) { row.detail.push_str(" · outside the repo"); }
+            row
+        }));
+        rows
+    }
+
+    fn live_counts(&self, task: TaskId) -> Option<Counts> {
+        self.live.found.get(&task)?.0.iter().filter_map(|file| file.counts).map(|(added, removed)| Counts { added, removed })
+            .reduce(|total, count| Counts { added: total.added + count.added, removed: total.removed + count.removed })
+    }
+
+    /// The lines a running task added and removed so far, for the Tasks pane.
+    pub fn live_stat(&self, task: TaskId) -> Option<(u64, u64)> {
+        self.live.tasks.contains(&task).then(|| self.live_counts(task)).flatten().map(|counts| (counts.added, counts.removed))
+    }
+
+    /// Which tasks run now. Reads them at the next `poll` when the tab just opened.
+    /// Says whether the set changed: the rows of a task that stopped need a `refresh`.
+    pub fn set_running(&mut self, tasks: BTreeSet<TaskId>, opened: bool) -> bool {
+        let changed = self.live.tasks != tasks;
+        if changed || opened {
+            self.live.job = None;
+            self.live.next = None;
+            self.live.found.clear();
+        }
+        self.live.tasks = tasks;
+        changed
+    }
+
+    pub fn close_live(&mut self) {
+        self.live = Live::default();
+    }
+
+    /// Takes in a finished read and starts the next one when it is due. Never waits.
+    pub fn poll(&mut self, tracker: &Tracker, now: Instant) {
+        if let Some(job) = &self.live.job {
+            let results = match job.receiver.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => { self.live.job = None; return; }
+                Ok(results) => results,
+            };
+            self.live.job = None;
+            self.live.next = Some(now + LIVE_PAUSE);
+            for (task, before, result) in results {
+                if !self.is_live(tracker, task) || tracker.tasks[&task].before != before { continue; }
+                match result {
+                    Ok(files) => { self.live.found.insert(task, (files, None)); }
+                    Err(note) => self.live.found.entry(task).or_default().1 = Some(note),
+                }
+            }
+            self.show_live(tracker);
+            return;
+        }
+        let tasks: Vec<TaskId> = self.live.tasks.iter().copied().filter(|task| self.is_live(tracker, *task)).collect();
+        if tasks.is_empty() || self.live.next.is_some_and(|next| now < next) { return; }
+        let (tx, receiver) = mpsc::channel();
+        let tracker = tracker.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        self.live.job = Some(LiveJob { receiver, cancelled });
+        std::thread::spawn(move || {
+            // A closed console may still be unwinding its cancelled read.
+            let Ok(worker) = LIVE_WORKER.lock() else { return };
+            let deadline = Instant::now() + LIVE_LIMIT;
+            let results = tasks.into_iter().map(|task| {
+                let result = LiveScan::new(&tracker, &worker_cancelled).and_then(|scan| scan.run(&tracker, task, deadline))
+                    .map_err(|error| format!("{error:#}"));
+                (task, tracker.tasks[&task].before.clone(), result)
+            }).collect();
+            drop(worker);
+            let _ = tx.send(results);
+        });
+    }
+
+    /// Replaces the rows of the running tasks only: the others need no Git.
+    fn show_live(&mut self, tracker: &Tracker) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let selection = self.selection();
+        for (&task, change) in &tracker.tasks {
+            if !self.is_live(tracker, task) { continue; }
+            let Some(start) = self.rows.iter().position(|row| row.task == task) else { continue };
+            let end = start + self.rows[start..].iter().take_while(|row| row.task == task).count();
+            let rows = self.live_rows(tracker, task, change, home.as_deref());
+            self.rows.splice(start..end, rows);
+        }
+        let live = selection.as_ref().is_some_and(|(task, _)| self.is_live(tracker, *task));
+        self.select(selection);
+        if live { self.read_patch(tracker); }
     }
 
     pub fn refresh_snapshot(&mut self, tracker: &Tracker, patches: &[(TaskId, String, String)]) {
@@ -168,14 +328,22 @@ impl Diff {
             std::borrow::Cow::Borrowed(patch.as_str())
         } else {
             let result = match tracker.tasks.get(&row.task) {
+                _ if self.is_live(tracker, row.task) => Ok(match self.live.found.get(&row.task) {
+                    None => "Reading the changes…".into(),
+                    Some((files, _)) if files.is_empty() => "No changes yet.".into(),
+                    Some((files, _)) => files.iter().filter(|file| row.file.as_ref().is_none_or(|path| *path == file.path))
+                        .map(|file| file.patch.as_str()).collect(),
+                }),
                 Some(change) if change.after.is_some() || tracker.mode == Changes::Off =>
                     tracker.diff(row.task, row.file.as_deref()),
                 _ => Ok("Patch available after capture".into()),
             };
             std::borrow::Cow::Owned(result.unwrap_or_else(|error| format!("{error:#}")))
         };
-        let multiple = row.file.is_none() && raw.lines().filter(|line| line.starts_with("diff --git ")).take(2).count() > 1;
-        self.patch = patch_lines(&raw, multiple);
+        let preview = crate::crew::snapshot::clip_diff(&raw, crate::crew::snapshot::DIFF_LIMIT);
+        let multiple = row.file.is_none() && preview.lines().filter(|line| line.starts_with("diff --git ")).take(2).count() > 1;
+        self.patch = patch_lines(preview, multiple);
+        if preview.len() < raw.len() { self.patch.push(Line::styled("Patch truncated.", theme::dim())); }
         if self.patch.is_empty() { self.patch.push(Line::styled("No patch recorded.", theme::dim())); }
         if !row.hint.is_empty() {
             self.patch.push(Line::default());

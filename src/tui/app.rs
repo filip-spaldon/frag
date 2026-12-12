@@ -3,7 +3,7 @@
 use crate::cli::{self, Ctx};
 use crate::ingest;
 use crate::launch;
-use super::{console::Console, crew_new::{self, CrewNew}, crew_host::CrewHost, crew_state::{self, CrewState}, theme};
+use super::{console::Console, crew_new::{self, CrewNew}, crew_picker::{self, Picker}, crew_host::CrewHost, crew_state::{self, CrewState}, theme};
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
 use crate::trash;
@@ -302,17 +302,12 @@ pub struct SettingsForm {
     pub memory_filter: settings::MemoryFilter,
     /// When `Some`, the next key press replaces this action's keybinding.
     pub capturing_key: Option<KeyAction>,
-    /// Roles tab: a value being typed (a role default's model or effort, a preset's new name).
-    pub editing: Option<(SettingsEdit, String)>,
+    /// Roles tab: the preset being renamed and its new name.
+    pub editing: Option<(String, String)>,
+    /// Roles tab: the open agent, model or effort picker of a role default.
+    pub(super) picker: Option<(crate::crew::model::Role, Picker)>,
     /// Roles tab: the preset row waiting for a second `x` to be deleted.
     pub confirm: Option<usize>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SettingsEdit {
-    Model(crate::crew::model::Role),
-    Effort(crate::crew::model::Role),
-    Rename(String),
 }
 
 /// Live Gate 1 (`frag-privacy`) pre-flight status shown in the Publish dialog.
@@ -424,7 +419,7 @@ impl SettingsForm {
     }
 
     pub fn with_filter(ctx: &Ctx, cwd: &str, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter) -> Self {
-        let mut f = SettingsForm { tab, sel, entries: Vec::new(), copy: None, memory_filter, capturing_key: None, editing: None, confirm: None };
+        let mut f = SettingsForm { tab, sel, entries: Vec::new(), copy: None, memory_filter, capturing_key: None, editing: None, picker: None, confirm: None };
         f.reload(ctx, cwd);
         f
     }
@@ -3098,6 +3093,7 @@ impl App {
     /// The default spec of a crew role as `default` shows it.
     fn crew_default(&self, role: crate::crew::model::Role) -> crate::crew::config::RoleConfig {
         self.ctx.cfg.crew.preset("default").ok().and_then(|roles| roles.get(&role).cloned().flatten())
+            .or_else(|| self.ctx.cfg.crew.roles.get(&role).cloned())
             .unwrap_or_else(|| crew_new::agent_defaults(&self.ctx, AgentKind::Claude))
     }
 
@@ -3116,38 +3112,66 @@ impl App {
         }
     }
 
-    fn settings_edit_key(&mut self, f: &mut SettingsForm, edit: SettingsEdit, mut text: String, k: KeyEvent) {
-        use crate::crew::config::RoleConfig;
+    /// The name of a preset is typed; enter saves it.
+    fn settings_edit_key(&mut self, f: &mut SettingsForm, old: String, mut text: String, k: KeyEvent) {
         match k.code {
             KeyCode::Esc => {}
             KeyCode::Enter if !text.trim().is_empty() => {
                 let value = text.trim().to_owned();
-                let again = edit.clone();
                 if self.roles_tab_apply(f, |app| {
-                    let paths = app.ctx.paths.clone();
-                    Ok(match edit {
-                        SettingsEdit::Model(role) | SettingsEdit::Effort(role) => {
-                            let mut spec: RoleConfig = app.crew_default(role);
-                            if matches!(edit, SettingsEdit::Model(_)) { spec.model = value; } else { spec.effort = value; }
-                            crate::config::save_crew_role_default(&paths, role, Some(&spec))?;
-                            format!("{role} default: {} {} {}", spec.agent.name(), spec.model, spec.effort)
-                        }
-                        SettingsEdit::Rename(old) => {
-                            crate::config::rename_crew_preset(&paths, &old, &value)?;
-                            format!("preset {old} renamed to {value}")
-                        }
-                    })
+                    crate::config::rename_crew_preset(&app.ctx.paths, &old, &value)?;
+                    Ok(format!("preset {old} renamed to {value}"))
                 }) { return; }
-                f.editing = Some((again, text));
+                f.editing = Some((old, text));
             }
             _ => {
                 text_edit(&mut text, k);
-                f.editing = Some((edit, text));
+                f.editing = Some((old, text));
             }
         }
     }
 
+    fn settings_picker_key(&mut self, f: &mut SettingsForm, role: crate::crew::model::Role, mut picker: Picker, k: KeyEvent) {
+        use crew_picker::{Action, Choice, Data};
+        let agent = picker.agent();
+        let action = picker.key(k, Data { catalog: self.live.models(agent), agents: &self.ctx.cfg.enabled_agents(),
+            quotas: &self.live.five_hour(&self.ctx.cfg), hints: &[] });
+        let choice = match action {
+            Action::Cancel => return,
+            Action::Apply(Choice::Agent(new)) if new == agent => return,
+            Action::Apply(choice) => choice,
+            Action::Keep | Action::Retry(_) => {
+                if let Action::Retry(agent) = action { self.live.retry_models(agent); }
+                f.picker = Some((role, picker));
+                return;
+            }
+        };
+        self.roles_tab_apply(f, |app| {
+            let mut spec = app.crew_default(role);
+            match choice {
+                // No model: the new agent's own default, also when that changes later.
+                Choice::Agent(agent) => {
+                    let effort = match app.live.models(agent) {
+                        State::Ready(models, _) => crew_picker::find_model(models, "").map(|model| crew_picker::valid_effort(model, "").to_owned()),
+                        _ => None,
+                    };
+                    spec = crate::crew::config::RoleConfig { agent, model: String::new(),
+                        effort: effort.unwrap_or_default(), subagents: Vec::new() };
+                }
+                Choice::Model { id, effort } => (spec.model, spec.effort) = (id, effort),
+                Choice::Effort(effort) => spec.effort = effort,
+            }
+            crate::config::save_crew_role_default(&app.ctx.paths, role, Some(&spec))?;
+            Ok(format!("{role} default: {} {} {}", spec.agent.name(), settings::stored_model(&spec.model), spec.effort))
+        });
+    }
+
     fn settings_key(&mut self, mut f: SettingsForm, k: KeyEvent) {
+        if let Some((role, picker)) = f.picker.take() {
+            self.settings_picker_key(&mut f, role, picker, k);
+            self.dialog = Some(Dialog::Settings(f));
+            return;
+        }
         if let Some((edit, text)) = f.editing.take() {
             self.settings_edit_key(&mut f, edit, text, k);
             self.dialog = Some(Dialog::Settings(f));
@@ -3214,32 +3238,26 @@ impl App {
             {
                 let kind = f.entries[f.sel].kind.clone();
                 match (kind, k.code) {
-                    (settings::Kind::CrewRole(role), KeyCode::Char('a')) => {
-                        let next = AgentKind::ALL[(self.crew_default(role).agent.index() + 1) % AgentKind::ALL.len()];
-                        self.roles_tab_apply(&mut f, |app| {
-                            let mut spec = crew_new::agent_defaults(&app.ctx, next);
-                            // No default model or effort for the agent yet: the built-in crew default of it.
-                            if spec.model.is_empty() || spec.effort.is_empty() {
-                                let builtin = crate::crew::config::CrewConfig::default().preset("default")?.into_values().flatten()
-                                    .find(|own| own.agent == next);
-                                if let Some(own) = builtin {
-                                    if spec.model.is_empty() { spec.model = own.model; }
-                                    if spec.effort.is_empty() { spec.effort = own.effort; }
-                                }
-                            }
-                            crate::config::save_crew_role_default(&app.ctx.paths, role, Some(&spec))?;
-                            Ok(format!("{role} default: {} {} {}", spec.agent.name(), spec.model, spec.effort))
-                        });
+                    (settings::Kind::CrewRole(role), KeyCode::Char('a' | 'm' | 'e') | KeyCode::Enter) => {
+                        let spec = self.crew_default(role);
+                        let kind = match k.code {
+                            KeyCode::Char('a') => crew_picker::Kind::Agent,
+                            KeyCode::Char('e') => crew_picker::Kind::Effort,
+                            _ => crew_picker::Kind::Model,
+                        };
+                        if !matches!(kind, crew_picker::Kind::Agent) && !self.ctx.cfg.agent_enabled(spec.agent) {
+                            self.error(format!("{} is disabled; choose an enabled agent with a", spec.agent.name()));
+                        } else {
+                            f.picker = Some((role, Picker::new(kind, crew_state::role_name(role), spec.agent, &spec.model, &spec.effort)));
+                        }
                     }
-                    (settings::Kind::CrewRole(role), KeyCode::Char('m') | KeyCode::Enter) => f.editing = Some((SettingsEdit::Model(role), String::new())),
-                    (settings::Kind::CrewRole(role), KeyCode::Char('e')) => f.editing = Some((SettingsEdit::Effort(role), String::new())),
                     (settings::Kind::CrewRole(role), KeyCode::Char('x')) => {
                         self.roles_tab_apply(&mut f, |app| {
                             crate::config::save_crew_role_default(&app.ctx.paths, role, None)?;
                             Ok(format!("{role} default back to the built-in one"))
                         });
                     }
-                    (settings::Kind::CrewPreset(name), KeyCode::Char('r') | KeyCode::Enter) => f.editing = Some((SettingsEdit::Rename(name.clone()), name)),
+                    (settings::Kind::CrewPreset(name), KeyCode::Char('r') | KeyCode::Enter) => f.editing = Some((name.clone(), name)),
                     (settings::Kind::CrewPreset(name), KeyCode::Char('x')) if f.confirm == Some(f.sel) => {
                         self.roles_tab_apply(&mut f, |app| {
                             crate::config::delete_crew_preset(&app.ctx.paths, &name)?;
@@ -3631,6 +3649,7 @@ impl App {
                     }
                 });
             }
+            if let Err(error) = console.poll_diff() { problem = Some(format!("{error:#}")); }
             if let Some(error) = problem { self.error(error); }
         }
         for (sid, result) in completed {
@@ -3674,6 +3693,10 @@ impl App {
         }
         match &self.dialog {
             Some(Dialog::CrewNew(_)) => {
+                need.quota.extend(&enabled);
+                need.models.clone_from(&enabled);
+            }
+            Some(Dialog::Settings(f)) if f.tab == Tab::Roles => {
                 need.quota.extend(&enabled);
                 need.models.clone_from(&enabled);
             }

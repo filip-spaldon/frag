@@ -785,6 +785,8 @@ files' comments.
 
 On the **Roles** tab, opening a missing role prompt creates an additions file with the built-in
 prompt quoted inside an HTML comment for reference. Write additions outside complete HTML comments.
+Role defaults use the shared agent, model and effort picker (`a`, `m`, `e`). Model and effort
+choices come from the live catalog. Typing filters the list, and `r` retries an unavailable catalog.
 
 On the **Memory** tab, `f` cycles the view filter (`curated` -> `all (+episodes)` -> `team` ->
 `stale/archived`), `p` toggles `pinned` on a personal note, `P` promotes a local episode into
@@ -1085,6 +1087,10 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   overwritten. End actions: merge (fast-forward), keep, discard (typed `discard`). Never pushes.
 - `off`: edited files only, listed from events; no undo.
 - Undo always needs typed confirmation (`undo`). The Diff tab shows tracked tasks and files.
+  While the local Executor runs, the open Diff tab refreshes the current patch in the background
+  about every two seconds. A read uses a temporary Git index and object directory, excludes ignored
+  and protected untracked files, and leaves the repository and snapshot store untouched. Live and
+  captured patch previews use the same size limit. The captured patch takes over when available.
 
 **Approvals and cards.** `[crew] approvals`: `auto` (default; write roles run with the agent's
 automatic mode), `ask` (every permission request becomes a card), `bypass` (needs the typed word
@@ -1144,17 +1150,13 @@ the ACP prompt response's `usage.inputTokens` and the session's `usage_update.si
 The crew checkpoints the latest sample per role in runtime JSON and clears it when the role
 starts a fresh native session. Missing prompt counts or a missing or zero window show `—`.
 
-**Changing a role.** The console never asks you to type an agent, model or effort. `a`, `m` and
-`e` (Roles tab, and the sidebar's selected role from the other tabs), `/agent`, `/model` and
-`/effort [@role] [value]`, and the rate-limit card's `Another agent` and `Another model` open one
-picker with what the agents offer now, above the Message pane. While a console is open (not a
-team crew) frag asks each enabled agent for its models, once per opening. Another agent brings
-its own default model and that model's effort. A command with an offered value applies at once; a
-value that is not offered opens the picker with it as the filter. While the catalog loads the
-change shows `asking <agent>…` and applies when it arrives; `esc` cancels it. When the catalog is
-unavailable, a valid typed name and the saved defaults are accepted. Agent rows show the model the
-role would get, the 5h quota, `same vendor as the Executor` for the Tester and Reviewer, and
-`rate limited until <time>` for an agent at its limit. `o` turns a role on with the crew preset's
+**Changing a role.** `a`, `m` and `e` (Roles tab and the sidebar's selected role), slash
+commands, and the rate-limit card open the shared picker above the Message pane. While a local
+console is open, frag asks each enabled agent for its models. Another agent brings its own default
+model and effort. `/model` and `/effort` take an optional `@role` and filter text. Enter selects
+an offered row. An unavailable catalog offers a retry. Agent rows show the available 5h quota,
+the model when it fits, and a same-vendor hint for the Tester and Reviewer. The hint is shortened
+in narrow panes. A rate-limited agent shows its reset time. `o` turns a role on with the crew preset's
 spec, or the agent's live default when the preset's model is not offered. Roles, sidebar, Plan and
 Chat show the resolved live name of a stored alias, and `<name> not offered` for a role whose
 model is gone. Read-only consoles open no picker.

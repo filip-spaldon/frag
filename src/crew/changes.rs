@@ -6,10 +6,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+#[path = "live_diff.rs"]
+pub mod live_diff;
+
+/// Lists untracked files using the worktree and repository ignore rules.
+const LIST_FILES: &[&str] = &["ls-files", "--others", "--exclude-standard", "-z"];
+const GIT_STATUS: &[&str] = &["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"];
+const STAGE_SNAPSHOT: &[&str] = &["update-index", "--add", "--replace", "-z", "--stdin"];
 const EXCLUDES: &str = ".git\ntarget/\nnode_modules/\n.venv/\n";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -67,8 +75,8 @@ pub fn dirty_tree(folder: &Path) -> bool {
     for (key, _) in std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_")) {
         git.env_remove(key);
     }
-    git.current_dir(folder).args(["-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])
-        .output().is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+    git.current_dir(folder).args(["-c", "core.fsmonitor=false"]).args(GIT_STATUS)
+        .output().is_ok_and(|out| out.status.success() && dirty_status(folder, &out.stdout))
 }
 
 impl Tracker {
@@ -345,7 +353,9 @@ impl Tracker {
                 Some(tree)
             }
             Changes::Git => {
-                self.git(&["add", "-A", "--", "."], &[], None)?;
+                let names = self.git(LIST_FILES, &[], None)?;
+                let paths: Vec<_> = git_candidates(&self.repo, &names).collect();
+                stage_git(&paths, |args, input| self.git(args, &[], input).map(|_| ()))?;
                 if accepted && !self.git(&["diff", "--cached", "--name-only", "-z"], &[], None)?.is_empty() {
                     self.git(&["commit", "--no-gpg-sign", "-m", &entry.title,
                         "-m", &format!("Frag-Session: {}\nFrag-Task: {task}", self.sid)], &[], None)?;
@@ -599,13 +609,21 @@ impl Tracker {
     }
 
     fn clean(&self) -> Result<()> {
-        let status = self.git(&["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], &[], None)?;
-        ensure!(status.is_empty(), "git mode requires a clean working tree");
+        let status = self.git(GIT_STATUS, &[], None)?;
+        ensure!(!dirty_status(&self.repo, &status), "git mode requires a clean working tree");
         Ok(())
     }
 
     fn capture(&mut self) -> Result<(String, BTreeSet<PathBuf>)> {
-        let found = if self.edits_only { None } else { self.scan()? };
+        let (included, omitted) = self.capture_files(|root| self.git_with_worktree(LIST_FILES, &[], None, Some(root)))?;
+        self.git(&["read-tree", "--empty"], &[], None)?;
+        self.stage(included.iter().map(PathBuf::as_path))?;
+        Ok((self.save_tree()?, omitted))
+    }
+
+    /// The files a snapshot taken now holds, and those it cannot hold.
+    fn capture_files(&self, list: impl Fn(&Path) -> Result<Vec<u8>>) -> Result<(Vec<PathBuf>, BTreeSet<PathBuf>)> {
+        let found = if self.edits_only { None } else { self.scan_with(list)? };
         ensure!(self.edits_only || found.is_some(), "tracked file count grew past the snapshot limit");
         let (mut files, mut omitted) = found.unwrap_or_default();
         files.extend(self.explicit.iter().cloned());
@@ -613,14 +631,12 @@ impl Tracker {
         for file in &files {
             safe_path(file)?;
             if self.coverable(file)? {
-                included.push(file.as_path());
+                included.push(file.clone());
             } else if fs::symlink_metadata(file).is_ok() {
                 omitted.insert(file.clone());
             }
         }
-        self.git(&["read-tree", "--empty"], &[], None)?;
-        self.stage(included)?;
-        Ok((self.save_tree()?, omitted))
+        Ok((included, omitted))
     }
 
     // A path a snapshot can hold: a regular file within the size limit.
@@ -633,14 +649,17 @@ impl Tracker {
     }
 
     fn scan(&self) -> Result<Option<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)>> {
+        self.scan_with(|root| self.git_with_worktree(LIST_FILES, &[], None, Some(root)))
+    }
+
+    fn scan_with(&self, list: impl Fn(&Path) -> Result<Vec<u8>>) -> Result<Option<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)>> {
         let mut files = BTreeSet::new();
         let mut omitted = BTreeSet::new();
         for root in &self.roots {
             // With / as the worktree Git lists a nested repository as one directory entry.
             // Enumerate each tracked root in its own worktree with an empty private index.
             let paths = if root.is_dir() {
-                let names = self.git_with_worktree(&["ls-files", "--others", "--exclude-standard", "-z"],
-                    &[], None, Some(root))?;
+                let names = list(root)?;
                 nul_paths(&names).map(|p| root.join(p)).collect()
             } else {
                 vec![root.clone()]
@@ -662,13 +681,9 @@ impl Tracker {
     }
 
     fn stage<'a>(&self, files: impl IntoIterator<Item = &'a Path>) -> Result<()> {
-        let mut input = Vec::new();
-        for file in files {
-            input.extend_from_slice(file.strip_prefix("/")?.as_os_str().as_encoded_bytes());
-            input.push(0);
-        }
+        let input = snapshot_paths(files)?;
         if !input.is_empty() {
-            self.git(&["update-index", "--add", "--replace", "-z", "--stdin"], &[], Some(&input))?;
+            self.git(STAGE_SNAPSHOT, &[], Some(&input))?;
         }
         Ok(())
     }
@@ -749,23 +764,7 @@ impl Tracker {
 
     fn git_with_worktree(&self, args: &[&str], paths: &[&OsStr], input: Option<&[u8]>,
                          worktree: Option<&Path>) -> Result<Vec<u8>> {
-        let mut cmd = Command::new("git");
-        clear_git_env(&mut cmd);
-        cmd.args(["--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-            "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.quotePath=false",
-            "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.logAllRefUpdates=false"]);
-        if self.mode == Changes::Snapshots {
-            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_ATTR_NOSYSTEM", "1").current_dir("/").arg("--git-dir").arg(&self.repo);
-            if let Some(root) = worktree {
-                cmd.current_dir(root).arg("--work-tree").arg(root)
-                    .env("GIT_INDEX_FILE", self.repo.join("scan-index"));
-            } else if args.first() != Some(&"init") {
-                cmd.arg("--work-tree=/");
-            }
-        } else {
-            cmd.current_dir(&self.cwd);
-        }
+        let mut cmd = self.command(worktree, args.first() == Some(&"init"));
         if input.is_some() {
             cmd.stdin(Stdio::piped());
         } else {
@@ -777,6 +776,28 @@ impl Tracker {
         check_git(&output, args.first().copied().unwrap_or("git"))?;
         input_result?;
         Ok(output.stdout)
+    }
+
+    /// `git` for the crew's repository, up to its subcommand.
+    fn command(&self, worktree: Option<&Path>, init: bool) -> Command {
+        let mut cmd = Command::new("git");
+        clear_git_env(&mut cmd);
+        cmd.args(["--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+            "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.quotePath=false",
+            "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.logAllRefUpdates=false"]);
+        if self.mode == Changes::Snapshots {
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ATTR_NOSYSTEM", "1").current_dir("/").arg("--git-dir").arg(&self.repo);
+            if let Some(root) = worktree {
+                cmd.current_dir(root).arg("--work-tree").arg(root)
+                    .env("GIT_INDEX_FILE", self.repo.join("scan-index"));
+            } else if !init {
+                cmd.arg("--work-tree=/");
+            }
+        } else {
+            cmd.current_dir(&self.cwd);
+        }
+        cmd
     }
 }
 
@@ -836,6 +857,37 @@ pub fn too_many_files(root: &Path, max_files: usize, max_bytes: u64) -> Result<b
     })();
     let _ = fs::remove_dir_all(&dir);
     result
+}
+
+fn snapshot_paths<'a>(files: impl IntoIterator<Item = &'a Path>) -> Result<Vec<u8>> {
+    let mut input = Vec::new();
+    for file in files {
+        input.extend_from_slice(file.strip_prefix("/")?.as_os_str().as_encoded_bytes());
+        input.push(0);
+    }
+    Ok(input)
+}
+
+fn dirty_status(root: &Path, status: &[u8]) -> bool {
+    nul_paths(status).any(|line| line.as_os_str().as_bytes().strip_prefix(b"?? ")
+        .is_none_or(|path| candidate(&root.join(OsStr::from_bytes(path)))))
+}
+
+fn git_candidates<'a>(root: &'a Path, names: &'a [u8]) -> impl Iterator<Item = &'a Path> {
+    nul_paths(names).filter(|path| candidate(&root.join(path)))
+}
+
+fn stage_git(paths: &[&Path], mut git: impl FnMut(&[&str], Option<&[u8]>) -> Result<()>) -> Result<()> {
+    git(&["add", "-u"], None)?;
+    if !paths.is_empty() {
+        let mut input = Vec::new();
+        for path in paths {
+            input.extend_from_slice(path.as_os_str().as_encoded_bytes());
+            input.push(0);
+        }
+        git(&["add", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(&input))?;
+    }
+    Ok(())
 }
 
 fn candidate(path: &Path) -> bool {

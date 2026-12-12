@@ -148,7 +148,7 @@ fn sidebar_keys_and_esc_keep_the_role_and_send_nothing() -> anyhow::Result<()> {
 }
 
 #[test]
-fn slash_commands_apply_offered_values_and_open_the_picker_for_others() -> anyhow::Result<()> {
+fn slash_commands_filter_the_live_picker_for_models_and_efforts() -> anyhow::Result<()> {
     for (command, want) in [
         ("/agent @reviewer claude", spec(Role::Reviewer, "claude", "sonnet", "medium")),
         ("/model @planner claude-haiku-5-5", spec(Role::Planner, "claude", "haiku", "low")),
@@ -156,6 +156,15 @@ fn slash_commands_apply_offered_values_and_open_the_picker_for_others() -> anyho
     ] {
         let mut crew = Crew::ready()?;
         crew.command(command);
+        if command.starts_with("/model") || command.starts_with("/effort") {
+            assert!(crew.sent().is_empty(), "{command}");
+            assert!(crew.out().contains(if command.starts_with("/model") { "Model for Planner" } else { "Effort for Planner" }));
+            crew.key(code(KeyCode::Enter));
+            if command.starts_with("/model") {
+                assert!(crew.out().contains("Effort for Planner") && crew.sent().is_empty());
+                crew.key(code(KeyCode::Enter));
+            }
+        }
         assert_eq!(crew.last(), want, "{command}");
         crew.fx.app.shutdown();
     }
@@ -256,9 +265,14 @@ fn without_a_catalog_valid_names_are_accepted_and_the_picker_retries() -> anyhow
     let mut crew = crew.open();
     settle_catalogs(&mut crew.fx.app);
     crew.command("/model @planner --danger");
-    assert!(crew.message().contains("invalid model name") && crew.sent().is_empty(), "{}", crew.message());
+    assert!(crew.out().contains("unavailable · login expired"));
+    crew.key(code(KeyCode::Enter));
+    assert!(crew.sent().is_empty());
+    crew.key(code(KeyCode::Esc));
     crew.command("/model @planner my-model");
-    assert_eq!(crew.last(), spec(Role::Planner, "claude", "my-model", "high"));
+    crew.key(code(KeyCode::Enter));
+    assert!(crew.out().contains("Filter › my-model▏") && crew.sent().is_empty());
+    crew.key(code(KeyCode::Esc));
     // A saved label is not a model name.
     crew.fx.app.ctx.cfg.agents.agy.default_model = "Agy Model (High)".into();
     crew.tick();
@@ -282,6 +296,7 @@ fn rate_limit_card_moves_the_role_to_another_agent_through_the_engine() -> anyho
         // The limited agent is not the first choice.
         assert!(out.contains("Agent for Reviewer") && out.contains("▌ Claude") && out.contains(&limit), "{w}x{h}\n{out}");
         assert!(out.contains("CL 31%") && out.contains("CX 64%"), "{w}x{h}\n{out}");
+        assert!(out.contains(if w == 50 { "CX 64%   Executor’s vendor " } else { "same vendor as the Executor " }), "{w}x{h}\n{out}");
     }
     let out = render(&mut crew.fx.app, 160, 8);
     assert!(out.contains("Agent for Reviewer") && out.contains("▌ Claude"), "{out}");

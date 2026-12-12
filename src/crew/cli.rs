@@ -332,7 +332,7 @@ pub fn run(command: CrewCmd) -> Result<()> {
         }
         CrewCmd::Message { id, text } => act(&id, Command::Message(text.join(" ")), None)?,
         CrewCmd::Answer { id, request, text } => act(&id, Command::Answer(text.join(" ")), Some(request))?,
-        CrewCmd::RunTasks { id, tasks } => act(&id, Command::RunTasks(tasks), None)?,
+        CrewCmd::RunTasks { id, tasks } => act(&id, Command::RunTasks(tasks, None), None)?,
         CrewCmd::Approvals { id, mode, confirm } => act(&id, Command::Approvals(mode, confirm), None)?,
         CrewCmd::Pause { id } => act(&id, Command::Pause, None)?,
         CrewCmd::Resume { id } => act(&id, Command::Resume, None)?,

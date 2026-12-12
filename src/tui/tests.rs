@@ -569,6 +569,19 @@ fn ctrl_modifiers_do_not_trigger_list_actions_and_wrap_line_handles_zero_width()
 }
 
 #[test]
+fn wrap_line_counts_wide_characters_as_two_cells() {
+    // 48 Han characters need 96 cells: at 48 columns that is two full rows, none clipped.
+    let text = "漢".repeat(48);
+    let wrapped = ui::wrap_line(&ratatui::text::Line::raw(text.clone()), 48);
+    assert_eq!(wrapped.len(), 2);
+    assert!(wrapped.iter().all(|l| l.width() <= 48));
+    let joined: String = wrapped.iter().flat_map(|l| l.spans.iter().map(|s| s.content.as_ref())).collect();
+    assert_eq!(joined, text);
+    // An odd width leaves the last cell empty instead of splitting a character.
+    assert!(ui::wrap_line(&ratatui::text::Line::raw("漢漢漢"), 5).iter().all(|l| l.width() <= 5));
+}
+
+#[test]
 fn native_delete_requires_typing_yes() {
     let mut f = fx();
     let idx = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
@@ -3056,6 +3069,24 @@ fn crew_clock_stops_when_the_crew_is_done() -> anyhow::Result<()> {
 }
 
 #[test]
+fn crew_clock_stands_still_while_the_crew_waits_for_an_answer() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Waiting clock fixture")?;
+    let db = &fx.app.ctx.store.conn;
+    let start = crate::model::now_ms() - 86_400_000;
+    db.execute("UPDATE crews SET status='waiting',runtime_json=json_set(runtime_json,'$.status','waiting','$.started_at',?2,'$.window_at',?2) WHERE session_id=?1",
+        rusqlite::params![sid, start])?;
+    crate::crew::db::event(db, &sid, crate::crew::db::EventInput { kind: "ask_user", role: None, task: None, parent: None,
+        text: "Which one?", payload: serde_json::Value::Null })?;
+    db.execute("UPDATE crew_events SET ts=?2 WHERE session_id=?1", rusqlite::params![sid, start + 125_000])?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("2m 5s"), "{out}");
+    Ok(())
+}
+
+#[test]
 fn crew_plan_appears_and_sends_feedback_to_the_coordinator() -> anyhow::Result<()> {
     use crate::crew::{config::CrewConfig, db, driver::mock::Script,
         engine::{Engine, NewCrew}, model::{Changes, Role, TaskInput}};
@@ -3935,6 +3966,20 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
     assert!(out.contains("Model · Executor ›"), "{out}");
     fx.app.on_key(code(KeyCode::Esc));
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] { render(&mut fx.app, w, h); }
+    // A new turn of the Executor: the unmatched Scout of the earlier (crashed) turn is not running.
+    db::event(&fx.app.ctx.store.conn, &sid, EventInput { kind: "turn", role: Some(Role::Executor), task: None, parent: None,
+        text: "Next assignment", payload: json!(null) })?;
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    console.refresh(&fx.app.ctx)?;
+    let out = render(&mut fx.app, 160, 40);
+    assert!(!out.contains("▸ Scout") && out.contains("Executor · Scout"), "{out}");
+    // A long folder path keeps one line of the Crew pane: the quota stays visible at 120x30.
+    let long = format!("/tmp/{}", "deeply-nested-folder/".repeat(8));
+    fx.app.ctx.store.conn.execute("UPDATE sessions SET cwd=?2 WHERE id=?1", rusqlite::params![sid, long])?;
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    console.refresh(&fx.app.ctx)?;
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("5h Claude 42%") && out.contains("…"), "{out}");
     Ok(())
 }
 
@@ -4345,6 +4390,10 @@ fn crew_head_moved_card_adopts_switches_back_or_stops() -> anyhow::Result<()> {
     // A reset or rebase on the crew branch: no adopt, 1 switches back.
     fx.app.ctx.store.conn.execute("UPDATE crews SET runtime_json=json_set(runtime_json,'$.head_rewritten',json('true'))
         WHERE session_id=?1", [&sid])?;
+    // 2 armed "switch back"; the refreshed card maps 2 to stop, so the second press only arms stop.
+    assert!(console.key(&fx.app.ctx, ch('2')).err().unwrap().to_string().contains("switch back"));
+    console.refresh(&fx.app.ctx)?;
+    assert!(console.key(&fx.app.ctx, ch('2')).err().unwrap().to_string().contains("press 2 again to stop"));
     fx.app.on_key(code(KeyCode::Esc));
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
@@ -4391,9 +4440,10 @@ fn crew_bare_approvals_opens_a_picker_and_fix_numbers_pick_tasks() -> anyhow::Re
     send(&mut fx, "/approvals")?;
     fx.app.on_key(code(KeyCode::Esc));
     assert!(!render(&mut fx.app, 120, 30).contains("1 auto"));
-    assert!(matches!(send(&mut fx, "/fix 2 1 keep it small")?, Some(Action::Commands(commands))
-        if matches!(&commands[..], [Command::RunTasks(ids), Command::Message(text)] if *ids == [2, 1] && text == "Fix request: keep it small")));
-    assert!(matches!(send(&mut fx, "/fix 2")?, Some(Action::Command(Command::RunTasks(ids))) if ids == [2]));
+    // The note rides inside RunTasks: the engine drops it when the picks fail.
+    assert!(matches!(send(&mut fx, "/fix 2 1 keep it small")?, Some(Action::Command(Command::RunTasks(ids, Some(note))))
+        if ids == [2, 1] && note == "keep it small"));
+    assert!(matches!(send(&mut fx, "/fix 2")?, Some(Action::Command(Command::RunTasks(ids, None))) if ids == [2]));
     // A number that is not a proposed task makes the whole text a fix request.
     for text in ["2024 date regression", "7", "2 2024 date regression"] {
         assert!(matches!(send(&mut fx, &format!("/fix {text}"))?, Some(Action::Command(Command::Message(m))) if m == format!("Fix request: {text}")), "{text}");

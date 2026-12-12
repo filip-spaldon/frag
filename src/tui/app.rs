@@ -2659,14 +2659,6 @@ impl App {
                     let source = self.crew_source()?;
                     Ok(Some(self.crew_host.submit(&self.ctx, &sid, source, command, None)?))
                 }
-                Some(Action::Commands(commands)) => {
-                    let mut last = None;
-                    for command in commands {
-                        let source = self.crew_source()?;
-                        last = Some(self.crew_host.submit(&self.ctx, &sid, source, command, None)?);
-                    }
-                    Ok(last)
-                }
                 Some(Action::Reply(command, id)) => {
                     let source = self.crew_source()?;
                     Ok(Some(self.crew_host.submit(&self.ctx, &sid, source, command, Some(id))?))

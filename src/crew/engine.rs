@@ -246,8 +246,9 @@ pub enum Command {
     Release,
     /// Answers a pause on a git HEAD moved outside frag, then resumes.
     Head(HeadChoice),
-    /// Runs proposed tasks by their number (`ord`, as the console shows them): `/fix 2 3`.
-    RunTasks(Vec<i64>),
+    /// Runs proposed tasks by their number (`ord`, as the console shows them): `/fix 2 3`. The
+    /// optional note (`/fix 2 keep the API`) reaches the Coordinator only when the numbers validate.
+    RunTasks(Vec<i64>, Option<String>),
 }
 
 /// What to do when git HEAD moved outside frag.
@@ -285,12 +286,15 @@ impl Command {
             Command::Restart => ("restart", json!({})),
             Command::Head(choice) => ("head", json!({"choice":match choice { HeadChoice::Adopt => "adopt", HeadChoice::SwitchBack => "switch_back" }})),
             Command::Release => ("release", json!({})),
-            Command::RunTasks(numbers) => ("run_tasks", json!({"tasks":numbers})),
+            Command::RunTasks(numbers, note) => ("run_tasks", match note {
+                Some(note) => json!({"tasks":numbers,"note":note}),
+                None => json!({"tasks":numbers}),
+            }),
         };
         json!({"cmd":name,"args":args,"request":request})
     }
 
-    fn from_wire(wire: &Value) -> Result<(Self, Option<i64>)> {
+    pub(crate) fn from_wire(wire: &Value) -> Result<(Self, Option<i64>)> {
         let args = &wire["args"];
         let text = |key: &str| args[key].as_str().map(str::to_owned);
         let command = match wire["cmd"].as_str().context("inbox command has no name")? {
@@ -320,7 +324,8 @@ impl Command {
                 Some("switch_back") => HeadChoice::SwitchBack,
                 other => bail!("unknown head choice {other:?}"),
             }),
-            "run_tasks" => Command::RunTasks(serde_json::from_value(args["tasks"].clone()).context("run tasks needs task numbers")?),
+            "run_tasks" => Command::RunTasks(serde_json::from_value(args["tasks"].clone()).context("run tasks needs task numbers")?,
+                text("note")),
             other => bail!("unknown crew command {other}"),
         };
         Ok((command, wire["request"].as_i64()))
@@ -365,7 +370,7 @@ impl Engine {
         }
         // A review-only crew reviews uncommitted work too: on a dirty tree git mode cannot start, so
         // this crew uses private snapshots and never touches the user's files or branch.
-        let review_snapshots = has_goal && request.preset == "review-only" && cfg.changes == Changes::Git
+        let review_snapshots = request.preset == "review-only" && cfg.changes == Changes::Git
             && super::changes::dirty_tree(request.folder);
         if review_snapshots { cfg.changes = Changes::Snapshots; }
         let tracker = Tracker::new(cfg.changes, request.folder, &paths.data_dir, &sid, request.extra,
@@ -623,7 +628,7 @@ impl Engine {
                 self.runtime.status = Status::Running;
                 self.log(&tx, "user", None, &text, Value::Null)?;
             }
-            Command::RunTasks(numbers) => {
+            Command::RunTasks(numbers, note) => {
                 ensure!(!numbers.is_empty(), "name the task numbers to run");
                 ensure!(matches!(self.runtime.status, Status::Idle | Status::Running | Status::Done), "crew needs a response or resume");
                 let tasks = db::tasks(&tx, &self.sid)?;
@@ -633,13 +638,16 @@ impl Engine {
                     db::status(&tx, &self.sid, task.id, TaskStatus::Pending)?;
                 }
                 let list = numbers.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+                let note = note.filter(|note| !note.trim().is_empty());
+                let extra = note.as_ref().map_or_else(String::new, |note| format!("\nFix request: {note}"));
                 self.runtime.queue.push_back(Assignment::new(Role::Coordinator, None, format!(
                     "The user picked proposed tasks {list} to fix; they are pending now. Assign the Executor with crew_run, \
-                    one task at a time. Leave the other proposed tasks alone.")));
+                    one task at a time. Leave the other proposed tasks alone.{extra}")));
                 self.runtime.propose = false;
                 if self.runtime.status != Status::Running { self.runtime.new_budget(); }
                 self.runtime.status = Status::Running;
-                self.log(&tx, "user", None, &format!("Run tasks {list}"), json!({"tasks":numbers}))?;
+                self.log(&tx, "user", None, &format!("Run tasks {list}{}", note.as_ref().map_or_else(String::new, |note| format!(": {note}"))),
+                    json!({"tasks":numbers,"note":note}))?;
             }
             Command::Steer(text) => {
                 ensure!(!text.trim().is_empty(), "steer needs text");
@@ -701,8 +709,8 @@ impl Engine {
                     }
                     self.runtime.limits.remove(&role);
                     self.runtime.role_context.remove(&role);
-                } else if spec.as_ref().is_some_and(|new| previous.as_ref().is_none_or(|old| old.agent != new.agent)) {
-                    // Another agent has its own quota: the old role's limit does not apply to it.
+                } else if spec.as_ref().is_some_and(|new| previous.as_ref().is_none_or(|old| old.agent != new.agent || old.model != new.model)) {
+                    // Another agent or model has its own quota: the old role's limit does not apply to it.
                     self.runtime.limits.remove(&role);
                 }
                 if self.runtime.status == Status::Paused && self.runtime.limit_pause

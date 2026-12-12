@@ -1237,8 +1237,10 @@ rules and ran the allowed namespaced plugin subagent. Switching the waiting Exec
 to Codex started a new process whose seed contained the original transcript marker. Codex
 recovered it, but its own MCP approval policy blocked its `crew_done` in auto mode. Codex treats
 MCP tools without annotations as destructive and refuses them under approval policy `never`, so
-frag's own MCP server entry in a Codex role sets `default_tools_approval_mode = "approve"` (other
-MCP servers keep Codex's default). A Codex-only crew in auto mode then finished a task in 4 turns.
+frag's own MCP server entry in a Codex role sets `default_tools_approval_mode = "approve"`. A
+Codex write role in `auto` or `bypass` sets it on the shared MCP servers too; in `ask` and in
+read-only roles they keep Codex's default (a card under `untrusted`, refused under `never`). A
+Codex-only crew in auto mode then finished a task in 4 turns.
 
 Codex returns Unix seconds in `account/rateLimits/read` and `account/rateLimits/updated`. On a
 terminal quota error, the driver uses the latest reset across exhausted windows, querying the

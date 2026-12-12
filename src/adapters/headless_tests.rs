@@ -209,7 +209,16 @@ fn codex_headless_command_and_thread_start() {
     assert_eq!(frag["default_tools_approval_mode"], "approve");
     let shared = &params["config"]["mcp_servers"]["shared"];
     assert_eq!(shared["command"], "shared-mcp");
-    assert!(shared.get("default_tools_approval_mode").is_none());
+    // Auto and bypass write roles use shared servers without asking; ask and read-only roles
+    // keep Codex's own default.
+    assert_eq!(shared["default_tools_approval_mode"], "approve");
+    let shared_mode = |role, approvals| {
+        let start = adapter.headless_command(&req(role, approvals), &cfg).unwrap().1;
+        start.thread_start_params()["config"]["mcp_servers"]["shared"].get("default_tools_approval_mode").cloned()
+    };
+    assert_eq!(shared_mode(Role::Executor, Approvals::Bypass), Some("approve".into()));
+    assert_eq!(shared_mode(Role::Executor, Approvals::Ask), None);
+    assert_eq!(shared_mode(Role::Reviewer, Approvals::Auto), None);
     assert!(params["config"].get("features").is_none());
     // No subagents allowed: Codex starts without its agent tools.
     let mut none = req(Role::Executor, Approvals::Auto);

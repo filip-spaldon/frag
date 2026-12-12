@@ -727,3 +727,7 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 2026-12-12 TUI: the list key line says "enter Open" on a crew row (local, team or remote crew
   snapshot) and "enter Continue" elsewhere. `frag session pull` help no longer says resumable.
   524 workspace tests, strict Clippy.
+
+- 2026-12-12 Crew: a Codex write role in `auto` or `bypass` approves the shared MCP servers'
+  tools too (`default_tools_approval_mode = "approve"`), as the user decided; `ask` and read-only
+  roles keep Codex's default. 524 workspace tests.

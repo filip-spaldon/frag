@@ -51,18 +51,24 @@ impl CodexAdapter {
     pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<(Command, CodexStart)> {
         req.validate()?;
         let inj = &req.injection;
+        // A write role that runs without asking (auto, bypass) also uses the shared MCP servers
+        // without asking: under approval policy `never` Codex refuses unannotated MCP tools.
+        let approve_shared = matches!(req.grant(), super::Grant::Write { ask: false } | super::Grant::Bypass);
         let mut servers = serde_json::Map::new();
         for (name, m) in &inj.mcp {
             if !crate::settings::valid_name(name) {
                 continue;
             }
-            let v = if let Some(url) = &m.url {
+            let mut v = if let Some(url) = &m.url {
                 serde_json::json!({"url": url, "http_headers": m.headers, "env_http_headers": m.env_headers})
             } else if let Some(command) = &m.command {
                 serde_json::json!({"command": command, "args": m.args, "env": m.env})
             } else {
                 continue;
             };
+            if approve_shared {
+                v["default_tools_approval_mode"] = "approve".into();
+            }
             servers.insert(name.clone(), v);
         }
         let (command, args) = req.frag_mcp()?;

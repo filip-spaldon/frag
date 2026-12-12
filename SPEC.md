@@ -915,8 +915,19 @@ the non-invasive model:
   are left out with a count. Gate 1 scans the snapshot before upload
   and masks the source working directory and tracked roots in text. `--dry-run` reports turn,
   redaction and path-strip counts. Gate 2 scans the crew JSON strings on create and update.
-  The server stores the object as opaque JSON with a 768 KiB limit, returns `is_crew` on list
-  summaries, and refuses crew locks and collaborative writes. A pull validates the crew object
+  The server limits the object to 768 KiB. After redaction it checks the format-1 shape (status,
+  changes, roles, numbered tasks with their types, no diff unless `diffs_included`) and the turn
+  labels (`user`, `crew`, a role name, `tool`, `tool:<role>`); a bad shape or an unknown `format`
+  gets a 422 (`invalid_crew_snapshot`). The task diffs together may hold 256 KiB of stored
+  (redacted) text, else 413. Any U+0000 in a crew or turn string or key is a 422
+  (`invalid_text`), the same on both stores. Every turn timestamp (create and update) must be an
+  RFC 3339 time (stored as UTC) or an epoch number that converts to a real instant, else 422
+  (`invalid_turn`). The firewall keeps key context in JSON: a string under a credential key
+  (`password`, `secret`, `token`, `api_key`, ...) is scanned as `key: "value"`, and short quoted
+  or unquoted values after a credential key are caught in text too. The workspace name `personal`
+  is reserved (workspace creation returns 400). The server returns `is_crew` on list
+  summaries (PostgreSQL counts turns in SQL and reads no chat or crew payload for a list), and
+  refuses crew locks and collaborative writes. A pull validates the crew object
   first: an unsupported `format` or a malformed object fails with an error naming the format and
   leaves the cached record and an earlier import as they were. The validated record is cached in
   the same transaction as the imported crew rows. Turn labels this frag does not know import as

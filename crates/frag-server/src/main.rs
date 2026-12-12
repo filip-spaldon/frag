@@ -2,6 +2,7 @@
 
 mod api;
 mod auth;
+mod crew;
 mod embed;
 mod model;
 mod pg;

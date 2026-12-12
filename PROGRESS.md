@@ -712,3 +712,14 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   unreadable crew object. The share dialog shows build errors as errors. 516 workspace tests
   (twice), strict all-targets Clippy. Open: server and privacy-crate findings (timestamp and
   structure validation, key-aware credential scan, server diff budget, NUL, Postgres list query).
+
+- 2026-12-12 Crew Phase 8 review, server and privacy side. frag-server validates crew snapshots
+  after redaction: format-1 shape and turn labels (422 `invalid_crew_snapshot`, unknown formats
+  named), a 256 KiB budget for stored task diffs (413) and no diff without `diffs_included`, no
+  U+0000 in any string or key (422 `invalid_text`, same on both stores), and canonical turn
+  timestamps on create and update (422 `invalid_turn`). The workspace name `personal` is reserved.
+  PgStore lists count turns in SQL without reading chat or crew payloads. frag-privacy keeps key
+  context in JSON (a value under a credential key is scanned as `key: "value"`) and catches short
+  quoted and unquoted values after credential keys; plain words, counts and `&` references stay
+  allowed. 523 workspace tests (twice), strict all-targets Clippy, PostgreSQL 18 check in a
+  temporary cluster.

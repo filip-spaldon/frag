@@ -1653,8 +1653,9 @@ impl HubStore for PgStore {
         let rows = client
             .query(
                 "SELECT id, workspace_id, title, summary, topics, shared_by, access_mode,
-                        locked_by, lock_token, lock_expires_at, version, turns, tools_included,
-                        CASE WHEN crew IS NULL THEN NULL ELSE '{}'::jsonb END AS crew,
+                        locked_by, lock_expires_at, version, tools_included,
+                        jsonb_array_length(turns)::bigint AS turn_count,
+                        (crew IS NOT NULL) AS is_crew,
                         created_at, updated_at, now() AS db_now
                  FROM shared_sessions
                  WHERE workspace_id = $1
@@ -1667,7 +1668,30 @@ impl HubStore for PgStore {
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             let db_now: DateTime<Utc> = row.get("db_now");
-            out.push(Self::row_to_session(row)?.to_summary(db_now));
+            let locked_by: Option<String> = row.get("locked_by");
+            let lock_expires_at: Option<DateTime<Utc>> = row.get("lock_expires_at");
+            let (locked_by, lock_expires_at) = match (locked_by, lock_expires_at) {
+                (Some(holder), Some(exp)) if exp > db_now => (Some(holder), Some(exp)),
+                _ => (None, None),
+            };
+            let turn_count: i64 = row.get("turn_count");
+            out.push(SharedSessionSummary {
+                id: row.get("id"),
+                workspace_id: row.get("workspace_id"),
+                title: row.get("title"),
+                summary: row.get("summary"),
+                topics: row.get("topics"),
+                shared_by: row.get("shared_by"),
+                access_mode: row.get("access_mode"),
+                locked_by,
+                lock_expires_at,
+                version: row.get("version"),
+                turn_count: usize::try_from(turn_count).unwrap_or(0),
+                is_crew: row.get("is_crew"),
+                tools_included: row.get("tools_included"),
+                created_at: row.get("created_at"),
+                updated_at: row.get("updated_at"),
+            });
         }
         Ok(out)
     }

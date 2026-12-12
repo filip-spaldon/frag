@@ -71,6 +71,7 @@ struct BuiltinPatterns {
     provider_tokens: Vec<(&'static str, Regex)>,
     env_secret_quoted: Regex,
     env_secret_unquoted: Regex,
+    cred_colon: Regex,
     local_path: Regex,
     origin_session: Regex,
 }
@@ -136,6 +137,13 @@ fn builtins() -> &'static BuiltinPatterns {
             r#"(?i)\b((?:[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|PRIVATE_KEY|PASSWORD|PASSWD|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|API_TOKEN|BEARER_TOKEN|SESSION_TOKEN|BOT_TOKEN|PRIVATE_TOKEN|SECRET_TOKEN|WORKSPACE_TOKEN|OAUTH_TOKEN|SERVICE_TOKEN|SECRET)|(?-i:(?:[A-Z0-9_]+_)?TOKEN))\s*=\s*)(\[REDACTED(?::[^\s\]]+)?\]|[^\s'"\n;,)}\]]{8,})"#,
         )
         .expect("valid unquoted env secret regex"),
+        // `key: "value"` / `key: value` after a credential key, including short values. A quoted
+        // value needs 3+ characters; an unquoted one 4+ and a digit or symbol, so prose such as
+        // `password: required` stays alone (counts and `&` references are skipped below).
+        cred_colon: Regex::new(
+            r#"(?i)\b([a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key)["']?[ \t]*:[ \t]*)(?:(["'])([^\n'"]{3,})(["'])|([^\s'"\n;,)}\]]{4,}))"#,
+        )
+        .expect("valid colon credential regex"),
         local_path: Regex::new(
             r"(?:/home/|/Users/|[A-Za-z]:\\[Uu]sers\\)[A-Za-z0-9_-](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?",
         )
@@ -448,6 +456,30 @@ fn scan_internal(
         };
         let s = val.as_str();
         if is_placeholder(s) || is_code_like(s) {
+            continue;
+        }
+        state.record_secret(val.start(), val.end(), "env_secret", FindingCategory::Secret);
+    }
+
+    // 5c. `key: value` credentials with short values (JSON/YAML-like text).
+    for caps in p.cred_colon.captures_iter(text) {
+        let quoted = match (caps.get(2), caps.get(3), caps.get(4)) {
+            (Some(open_q), Some(val), Some(close_q)) if open_q.as_str() == close_q.as_str() => Some(val),
+            _ => None,
+        };
+        let (val, is_quoted) = match (quoted, caps.get(5)) {
+            (Some(val), _) => (val, true),
+            (None, Some(val)) => (val, false),
+            _ => continue,
+        };
+        let s = val.as_str();
+        let trimmed = s.trim();
+        if is_placeholder(trimmed) || is_code_like(trimmed) || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            continue;
+        }
+        // Unquoted: plain words, plain counts (`token: 4096`) and Rust references (`token: &str`)
+        // are prose or code, not credentials.
+        if !is_quoted && (s.chars().all(char::is_alphabetic) || s.chars().all(|c| c.is_ascii_digit()) || s.starts_with('&')) {
             continue;
         }
         state.record_secret(val.start(), val.end(), "env_secret", FindingCategory::Secret);
@@ -781,6 +813,33 @@ fn is_code_like(val: &str) -> bool {
         || val.starts_with("cfg.")
 }
 
+fn is_credential_key(key: &str) -> bool {
+    static KEY: OnceLock<Regex> = OnceLock::new();
+    KEY.get_or_init(|| {
+        Regex::new(r"(?i)(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key)$")
+            .expect("valid credential key regex")
+    })
+    .is_match(key)
+}
+
+/// Scans a string value together with its credential key as `key: "value"`, so a short value
+/// after `password` is seen like the same text in an assignment. Returns the sanitized value.
+fn scan_with_key(key: &str, text: &str, location: &str, scan: &mut impl FnMut(&str, &str) -> String) -> String {
+    // Quotes and newlines would end the value early; the probe line swaps them for `_`.
+    let probe: String = text.chars().map(|c| if matches!(c, '\n' | '\r' | '"' | '\'') { '_' } else { c }).collect();
+    let key_probe: String = key.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let line = format!("{key_probe}: \"{probe}\"");
+    let scanned = scan(location, &line);
+    if scanned == line {
+        return text.to_string();
+    }
+    let prefix = format!("{key_probe}: \"");
+    match scanned.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix('"')) {
+        Some(value) if probe == text => value.to_string(),
+        _ => "[REDACTED:env_secret]".to_string(),
+    }
+}
+
 /// Transform JSON string values and object keys. Untrusted objects use numeric
 /// locations so a finding in a key cannot put the key itself in diagnostics.
 /// Enable `named_fields` only for objects with trusted, fixed schema keys.
@@ -801,8 +860,14 @@ pub fn scan_json_strings(
             for (index, (key, value)) in values.iter().enumerate() {
                 let field = if named_fields { format!("{location}.{key}") }
                     else { format!("{location}.field[{index}]") };
+                let value = match value {
+                    // A credential key gives its string value the context the rules need.
+                    Value::String(text) if is_credential_key(key) => {
+                        Value::String(scan_with_key(key, text, &field, scan))
+                    }
+                    value => scan_json_strings(value, &field, named_fields, scan)?,
+                };
                 let key = scan(&format!("{field}.key"), key);
-                let value = scan_json_strings(value, &field, named_fields, scan)?;
                 if scanned.insert(key, value).is_some() {
                     return None;
                 }
@@ -1030,6 +1095,47 @@ let p4 = secret_key = Vec<String>;
         assert!(report.allowed);
         assert!(report.findings.is_empty());
         assert_eq!(report.sanitized, input);
+    }
+
+    #[test]
+    fn detects_short_and_unquoted_values_after_credential_keys() {
+        let fw = strict_firewall();
+        for text in ["password: \"hunter2\"", "password: hunter2", "{\"token\": \"abc123\"}", "api_key: k3y!"] {
+            let report = fw.scan(text, ScanPolicy::Strict);
+            assert!(!report.allowed, "{text}");
+            assert_eq!(report.findings[0].rule, "env_secret");
+        }
+        let redacted = fw.scan("password: \"hunter2\"\npasswd: hunter2", ScanPolicy::Redact);
+        assert_eq!(redacted.sanitized, "password: \"[REDACTED:env_secret]\"\npasswd: [REDACTED:env_secret]");
+        for text in ["password: required", "the token: expired soon", "secret: \"\"", "password: \"no\"",
+            "password: $DB_PASSWORD", "token: https://example.com/x", "max_tokens: 4096", "secret: 42",
+            "budget token: 600000", "fn auth(token: &str)"]
+        {
+            let report = fw.scan(text, ScanPolicy::Strict);
+            assert!(report.allowed && report.sanitized == text, "{text}");
+        }
+    }
+
+    #[test]
+    fn json_scan_keeps_credential_key_context() {
+        let fw = strict_firewall();
+        let value = serde_json::json!({
+            "password": "hunter2", "note": "hunter2", "nested": [{"apiKey": "ab\"c1"}], "n": 5,
+        });
+        let mut strict_hits = 0;
+        scan_json_strings(&value, "crew", false, &mut |location, text| {
+            let report = fw.scan(text, ScanPolicy::Strict);
+            strict_hits += usize::from(!report.allowed);
+            let _ = location;
+            text.to_string()
+        });
+        assert_eq!(strict_hits, 2);
+        let out = scan_json_strings(&value, "crew", false, &mut |_, text| fw.scan(text, ScanPolicy::Redact).sanitized)
+            .expect("no collision");
+        assert_eq!(out["password"], "[REDACTED:env_secret]");
+        assert_eq!(out["note"], "hunter2");
+        assert_eq!(out["n"], 5);
+        assert_eq!(out["nested"][0]["apiKey"], "[REDACTED:env_secret]");
     }
 
     #[test]

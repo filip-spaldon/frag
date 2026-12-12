@@ -304,6 +304,10 @@ impl ApiError {
         Self::simple(StatusCode::UNAUTHORIZED, "unauthorized", message)
     }
 
+    fn unprocessable(code: &str, message: impl Into<String>) -> Self {
+        Self::simple(StatusCode::UNPROCESSABLE_ENTITY, code, message)
+    }
+
     fn forbidden(message: impl Into<String>) -> Self {
         Self::simple(StatusCode::FORBIDDEN, "forbidden", message)
     }
@@ -1976,6 +1980,12 @@ async fn scan_session_fields(
     actor: &str,
     input: SessionScanInput<'_>,
 ) -> Result<SessionScanResult, ApiError> {
+    let nul = input.title.contains('\0') || input.summary.contains('\0')
+        || input.topics.iter().any(|topic| topic.contains('\0'))
+        || input.turns.iter().any(|turn| turn.role.contains('\0') || turn.text.contains('\0'));
+    if nul || input.crew.is_some_and(crate::crew::has_nul) {
+        return Err(ApiError::unprocessable("invalid_text", "text and keys cannot contain U+0000"));
+    }
     if let Some(crew) = input.crew {
         validate_crew_size(crew)?;
     }
@@ -2047,6 +2057,12 @@ async fn scan_session_fields(
         Some(crew) => {
             let crew = crew.ok_or_else(|| ApiError::bad_request("crew snapshot keys collide after redaction"))?;
             validate_crew_size(&crew)?;
+            crate::crew::validate_snapshot(&crew, &s_turns)
+                .map_err(|message| ApiError::unprocessable("invalid_crew_snapshot", message))?;
+            if crate::crew::diff_bytes(&crew) > crate::crew::DIFF_BUDGET {
+                return Err(ApiError::simple(StatusCode::PAYLOAD_TOO_LARGE, "crew_too_large",
+                    "crew task diffs exceed 256 KiB"));
+            }
             Some(crew)
         }
         None => None,
@@ -2084,6 +2100,8 @@ async fn create_session_handler(
         return Err(ApiError::forbidden("crew snapshots are read-only"));
     }
     let policy = effective_scan_policy(&workspace, req.redact);
+    let turns = crate::crew::canonical_turns(&req.turns)
+        .map_err(|message| ApiError::unprocessable("invalid_turn", message))?;
     let scanned = scan_session_fields(
         &state,
         &workspace,
@@ -2094,7 +2112,7 @@ async fn create_session_handler(
             title: req.title.trim(),
             summary: req.summary.as_deref().unwrap_or(""),
             topics: &req.topics,
-            turns: &req.turns,
+            turns: &turns,
             crew: req.crew.as_ref(),
         },
     )
@@ -2336,6 +2354,8 @@ async fn update_session_handler(
     }
 
     let policy = effective_scan_policy(&workspace, req.redact);
+    let supplied = req.turns.as_deref().map(crate::crew::canonical_turns).transpose()
+        .map_err(|message| ApiError::unprocessable("invalid_turn", message))?;
     let scanned = scan_session_fields(
         &state,
         &workspace,
@@ -2346,7 +2366,7 @@ async fn update_session_handler(
             title: req.title.as_deref().unwrap_or(&existing.title),
             summary: req.summary.as_deref().unwrap_or(&existing.summary),
             topics: req.topics.as_deref().unwrap_or(&existing.topics),
-            turns: req.turns.as_deref().unwrap_or(&existing.turns),
+            turns: supplied.as_deref().unwrap_or(&existing.turns),
             crew: req.crew.as_ref(),
         },
     )
@@ -3282,6 +3302,19 @@ mod tests {
         assert!(turn_text.contains("<home>/app"));
     }
 
+    /// A complete format-1 crew object, as `frag` writes it.
+    fn crew_fixture(tasks: Value, plan: &str, diffs: bool) -> Value {
+        json!({"format":1,"status":"done","changes":"snapshots","plan":plan,"diffs_included":diffs,
+            "diffs_truncated":false,"tasks":tasks,
+            "roles":[{"role":"executor","agent":"codex","model":"m","effort":"high"},
+                     {"role":"planner","agent":null,"model":null,"effort":null}]})
+    }
+
+    fn task(number: u32, diff: Option<String>) -> Value {
+        json!({"number":number,"title":"T","description":"D","verification":"V","status":"accepted",
+            "tries":1,"executor_summary":null,"tester_verdict":null,"reviewer_verdict":null,"diff":diff})
+    }
+
     #[tokio::test]
     async fn crew_snapshots_are_scanned_capped_and_versioned_without_a_lock() {
         let app = test_app(false);
@@ -3296,8 +3329,9 @@ mod tests {
         let mut create = json!({
             "id": "snapshot", "title": "Shared crew", "access_mode": "rw",
             "turns": [{"role":"executor","text":"Work done"}],
-            "crew": {"format":1,"tasks":[{"executor_summary":format!("Open /home/alice/project {secret}"),
-                "diff":format!("+credential: {secret}")}]}
+            "crew": crew_fixture(json!([{"number":1,"title":"Task","description":"Do it","verification":"Check",
+                "status":"accepted","tries":1,"executor_summary":format!("Open /home/alice/project {secret}"),
+                "diff":format!("+credential: {secret}")}]), "Plan", true)
         });
         let (status, _, error) = send(&app, Method::POST, list, Some(&owner), None, Some(create.clone())).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -3329,7 +3363,7 @@ mod tests {
         let (status, _, _) = send(&app, Method::POST, &format!("{detail}/lock"), Some(&owner), None, Some(json!({}))).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
-        let mut update = json!({"expected_version":1,"turns":[],"crew":{"format":1,"plan":"Updated"}});
+        let mut update = json!({"expected_version":1,"turns":[],"crew":crew_fixture(json!([]), "Updated", false)});
         let (status, _, _) = send(&app, Method::PUT, detail, Some(&member), None, Some(update.clone())).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         update["access_mode"] = json!("rw");
@@ -3352,6 +3386,152 @@ mod tests {
         assert_eq!(updated["version"], 2);
         let (status, _, _) = send(&app, Method::PUT, detail, Some(&owner), None, Some(clean)).await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    async fn crew_app() -> (Router, String, String) {
+        let app = test_app(false);
+        let cookie = setup_admin_and_ws(&app, "team").await;
+        let (owner, _) = create_token(&app, &cookie, "team", "alice", "rw").await;
+        (app, format!("Bearer {owner}"), cookie)
+    }
+
+    async fn post_session(app: &Router, auth: &str, body: Value) -> (StatusCode, Value) {
+        let (status, _, value) = send(app, Method::POST, "/v1/workspaces/team/sessions", Some(auth), None, Some(body)).await;
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn turn_timestamps_are_canonical_or_rejected_under_both_policies() {
+        let (app, owner, _) = crew_app().await;
+        for redact in [false, true] {
+            let secret = "frag_ws_testsecret1234567890";
+            for ts in [json!(secret), json!("not a time"), json!(i64::MIN), json!("2026-13-40T00:00:00Z")] {
+                let body = json!({"title":"t","redact":redact,"turns":[{"role":"user","text":"x","ts":ts}]});
+                let (status, error) = post_session(&app, &owner, body).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{ts}");
+                assert_eq!(error["error"], "invalid_turn");
+                assert!(!error.to_string().contains(secret));
+            }
+        }
+        let body = json!({"title":"ok","id":"ts","turns":[
+            {"role":"user","text":"a","ts":"2026-12-12T10:00:00+02:00"},{"role":"user","text":"b","ts":1_700_000_000},
+            {"role":"user","text":"c","ts":1_700_000_000_000_i64}]});
+        let (status, created) = post_session(&app, &owner, body).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["turns"][0]["ts"], "2026-12-12T08:00:00Z");
+        assert_eq!(created["turns"][1]["ts"], 1_700_000_000);
+        let (status, _, error) = send(&app, Method::PUT, "/v1/workspaces/team/sessions/ts", Some(&owner), None,
+            Some(json!({"turns":[{"role":"user","text":"x","ts":"garbage"}]}))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    }
+
+    #[tokio::test]
+    async fn crew_snapshots_with_a_bad_shape_or_nul_text_are_rejected() {
+        let (app, owner, _) = crew_app().await;
+        let good = crew_fixture(json!([task(1, None)]), "Plan", false);
+        let turns = json!([{"role":"user","text":"Goal"},{"role":"executor","text":"Done"},{"role":"tool:executor","text":"ls"}]);
+        let create = |crew: Value, turns: Value| json!({"title":"Crew","access_mode":"ro","turns":turns,"crew":crew});
+        let (status, created) = post_session(&app, &owner, create(good.clone(), turns.clone())).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+
+        let mut cases: Vec<(&str, Value, Value)> = Vec::new();
+        let mut broken = |label, edit: &dyn Fn(&mut Value)| {
+            let mut crew = good.clone();
+            edit(&mut crew);
+            cases.push((label, crew, turns.clone()));
+        };
+        broken("format", &|c| c["format"] = json!(2));
+        broken("no format", &|c| { c.as_object_mut().unwrap().remove("format"); });
+        broken("status", &|c| c["status"] = json!("busy"));
+        broken("no roles", &|c| { c.as_object_mut().unwrap().remove("roles"); });
+        broken("role name", &|c| c["roles"][0]["role"] = json!("boss"));
+        broken("agent", &|c| c["roles"][0]["agent"] = json!("gpt"));
+        broken("task number", &|c| c["tasks"][0]["number"] = json!(0));
+        broken("task title", &|c| c["tasks"][0]["title"] = json!(5));
+        broken("task status", &|c| c["tasks"][0]["status"] = json!("odd"));
+        broken("diff without opt-in", &|c| c["tasks"][0]["diff"] = json!("+x"));
+        cases.push(("turn role", good.clone(), json!([{"role":"assistant","text":"x"}])));
+        cases.push(("tool role", good.clone(), json!([{"role":"tool:boss","text":"x"}])));
+        for (label, crew, turns) in cases {
+            let (status, error) = post_session(&app, &owner, create(crew, turns)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{label}: {error}");
+            assert_eq!(error["error"], "invalid_crew_snapshot", "{label}");
+        }
+        let (_, error) = post_session(&app, &owner, create(json!({"format":9}), json!([]))).await;
+        assert!(error["message"].as_str().unwrap().contains("unsupported crew snapshot format 9"));
+
+        // U+0000 in a crew string, key, turn or title.
+        let mut text = good.clone();
+        text["plan"] = json!("plan\u{0}x");
+        let mut key = good.clone();
+        key["tasks"][0]["a\u{0}b"] = json!(1);
+        for (label, body) in [
+            ("string", create(text, turns.clone())),
+            ("key", create(key, turns.clone())),
+            ("turn", create(good.clone(), json!([{"role":"user","text":"a\u{0}b"}]))),
+            ("title", json!({"title":"a\u{0}b"})),
+        ] {
+            let (status, error) = post_session(&app, &owner, body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{label}");
+            assert_eq!(error["error"], if label == "turn" { "invalid_turn" } else { "invalid_text" }, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn crew_diffs_share_one_budget_after_redaction() {
+        let (app, owner, _) = crew_app().await;
+        let create = |tasks: Vec<Value>, redact: bool| json!({"title":"Crew","access_mode":"ro","redact":redact,
+            "crew":crew_fixture(Value::Array(tasks), "p", true)});
+        let part = "+line\n".repeat(20_000); // 120000 bytes
+        let (status, _) = post_session(&app, &owner, create(vec![task(1, Some(part.clone())), task(2, Some(part.clone()))], false)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, error) = post_session(&app, &owner,
+            create(vec![task(1, Some(part.clone())), task(2, Some(part.clone())), task(3, Some(part.clone()))], false)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error["error"], "crew_too_large");
+        // 218400 bytes as sent; the redaction tag is longer than the key, so the stored text is over budget.
+        let secret_line = "+k=AKIAIOSFODNN7EXAMPLE\n".repeat(9_100);
+        assert!(secret_line.len() <= crate::crew::DIFF_BUDGET);
+        let (status, error) = post_session(&app, &owner, create(vec![task(1, Some(secret_line))], true)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{error}");
+    }
+
+    #[tokio::test]
+    async fn crew_scan_keeps_credential_key_context_for_structured_fields() {
+        let (app, owner, _) = crew_app().await;
+        let mut task = task(1, None);
+        task["executor_summary"] = json!("password: \"hunter2\"");
+        task["tester_verdict"] = json!("failures:\ntoken: abc123");
+        let crew = crew_fixture(json!([task]), "p", false);
+        let body = |redact| json!({"title":"Crew","access_mode":"ro","redact":redact,"crew":crew.clone()});
+        let (status, error) = post_session(&app, &owner, body(false)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error["error"], "secret_detected");
+        assert!(!error.to_string().contains("hunter2"));
+        let (status, created) = post_session(&app, &owner, body(true)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let stored = created["crew"].to_string();
+        assert!(!stored.contains("hunter2") && !stored.contains("abc123") && stored.contains("[REDACTED:env_secret]"));
+        // The same value under an object key.
+        let mut keyed = crew.clone();
+        keyed["extra"] = json!({"password":"hunter2"});
+        let (status, created) = post_session(&app, &owner, json!({"title":"K","access_mode":"ro","redact":true,"crew":keyed.clone()})).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["crew"]["extra"]["password"], "[REDACTED:env_secret]");
+        let (status, _) = post_session(&app, &owner, json!({"title":"K","access_mode":"ro","crew":keyed})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn the_personal_workspace_name_is_reserved() {
+        let app = test_app(false);
+        let cookie = setup_admin_and_ws(&app, "team").await;
+        for id in ["personal", "Personal", " PERSONAL "] {
+            let (status, _, error) = send(&app, Method::POST, "/admin/api/workspaces", None, Some(&cookie),
+                Some(json!({"id":id,"name":"x"}))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{id}: {error}");
+            assert!(error["message"].as_str().unwrap().contains("reserved"));
+        }
     }
 
     #[tokio::test]

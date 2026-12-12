@@ -575,6 +575,9 @@ pub fn normalize_workspace_id(raw: &str) -> Result<String, &'static str> {
     {
         return Err("workspace id may only contain lowercase letters, digits, '-' and '_'");
     }
+    if id == "personal" {
+        return Err("workspace id 'personal' is reserved for local sessions");
+    }
     Ok(id)
 }
 

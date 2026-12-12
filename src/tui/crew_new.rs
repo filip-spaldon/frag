@@ -5,7 +5,7 @@ use crate::{live::{Live, State}, model::AgentKind};
 use crate::store::SessionRow;
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{Frame, layout::Rect, text::{Line, Span}, widgets::{Clear, Paragraph}};
+use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}, widgets::{Clear, Paragraph}};
 use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, OnceLock}, time::{Duration, Instant}};
 
 pub struct CrewNew {
@@ -433,7 +433,7 @@ fn right_hint(mut line: Line<'static>, hint: Line<'static>, width: usize) -> Lin
     line
 }
 
-fn note_rows(line: Line<'static>, note: &str, style: ratatui::style::Style, width: usize) -> Vec<Line<'static>> {
+fn note_rows(line: Line<'static>, note: &str, style: Style, width: usize) -> Vec<Line<'static>> {
     if line.width() + 2 + Line::raw(note).width() <= width {
         let mut line = line;
         line.spans.push(Span::styled(format!("  {note}"), style));
@@ -471,6 +471,22 @@ fn preset_line(form: &CrewNew, focused: bool, width: usize) -> Line<'static> {
     right_hint(labeled("Preset", focused, spans), hint, width)
 }
 
+/// The model as the agent names it now, the effort it takes, and how to show the model.
+fn role_model(spec: &RoleConfig, live: &Live) -> (String, String, Style) {
+    match live.models(spec.agent) {
+        State::Ready(models, _) => match picker::find_model(models, &spec.model) {
+            Some(m) => (picker::model_name(m).into(), picker::valid_effort(m, &spec.effort).into(), theme::plain()),
+            None => (format!("{} not offered", stored_model(&spec.model)), spec.effort.clone(), theme::warn()),
+        },
+        _ => (stored_model(&spec.model).into(), spec.effort.clone(), theme::plain()),
+    }
+}
+
+/// Cells of the Model column: the longest name of all roles, so the columns stay aligned.
+fn model_column(form: &CrewNew, live: &Live) -> usize {
+    form.roles.values().flatten().map(|spec| Line::raw(role_model(spec, live).0).width() + 1).fold(20, usize::max)
+}
+
 fn role_rows(form: &CrewNew, role: Role, focused: bool, live: &Live, width: usize) -> Vec<Line<'static>> {
     let mut spans = vec![Span::styled(if focused { "▌ " } else { "  " }, theme::key()),
         Span::raw(columns(role_name(role), 14))];
@@ -478,19 +494,14 @@ fn role_rows(form: &CrewNew, role: Role, focused: bool, live: &Live, width: usiz
         spans.push(Span::styled("off", theme::dim()));
         return vec![Line::from(spans)];
     };
-    let (model, effort, style) = match live.models(spec.agent) {
-        State::Ready(models, _) => match picker::find_model(models, &spec.model) {
-            Some(m) => (picker::model_name(m).to_owned(), picker::valid_effort(m, &spec.effort), theme::plain()),
-            None => (format!("{} not offered", stored_model(&spec.model)), spec.effort.as_str(), theme::warn()),
-        },
-        _ => (stored_model(&spec.model).into(), spec.effort.as_str(), theme::plain()),
-    };
+    let (model, effort, style) = role_model(spec, live);
+    let effort = effort.as_str();
     spans.push(Span::styled(columns(spec.agent.name(), 9), theme::agent(spec.agent).patch(theme::bold())));
     let quota = picker::quota_spans(spec.agent, &form.quotas);
-    let model_width = 20.max(Line::raw(&model).width() + 1);
-    let effort_width = 9.max(Line::raw(effort).width() + 1);
-    let quota_width = Line::from(quota.clone()).width();
-    if 25 + model_width + effort_width + quota_width <= width && width >= 70 {
+    let model_width = model_column(form, live);
+    let effort_width = 9;
+    // Room for the longest quota text (`CL unavailable`).
+    if width >= 70.max(25 + model_width + effort_width + 14) {
         spans.push(Span::styled(columns(&model, model_width), style));
         spans.push(Span::styled(columns(effort, effort_width), theme::effort(effort)));
         spans.extend(quota);
@@ -605,8 +616,10 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
         .into_iter().chain(Role::ALL.map(Field::Role)) {
         if wide && matches!(field, Field::Changes | Field::Role(Role::Coordinator)) { lines.push(Line::default()); }
         if field == Field::Role(Role::Coordinator) {
-            let header = if width >= 70 { "  Role          Agent    Model               Effort   5h quota" }
-                else { "  Role          Agent    5h quota" };
+            let model = model_column(form, live);
+            let header = if width >= 70.max(25 + model + 9 + 14) {
+                format!("  Role          Agent    {}Effort   5h quota", columns("Model", model))
+            } else { "  Role          Agent    5h quota".into() };
             lines.push(Line::styled(header, theme::bold()));
             lines.push(Line::styled(format!("   {}", "─".repeat(width.saturating_sub(3))), theme::line()));
         }

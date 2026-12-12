@@ -1,0 +1,44 @@
+### route
+HDR ◆ frag   frag crew ls a alias fclPlanning   2 min · 80k tok · approvals auto     esc Back
+ROLES
+  Coordinator  ~  idle
+  CL claude-haiku-5-5 · low  ~  4k tok
+  routed: plan first · 14:02
+  Planner  ~  ◐ planning
+  CL claude-opus-5-5 · high  ~  76k tok
+  history_search
+▌ Executor  ~  waiting
+  CX gpt-6.2-sol · medium  ~  —
+  no task yet
+  Tester  ~  waiting
+  CL claude-sonnet-5-5 · medium  ~  —
+  tries each task with changes
+  Reviewer  ~  waiting
+  AG gemini-4-hydrogen · high  ~  —
+  reads each task with changes
+TASKS 
+No tasks yet. The Coordinator writes them,
+or the Planner when work needs a plan.
+CREW
+Folder    ~/Projects/frag · feat/crew
+Changes   snapshots · 0 taken
+Tracked   folder + ~/.config/zsh
+Approvals auto   /approvals
+Tokens    80k  without cache reads
+Time      2 min
+Quota 5h  CL 31%  CX 64%  AG 12%
+BODY 1 Chat 2 Plan  3 Diff   4 Roles  | all roles · f Filter
+You  #1  ~  14:02
+  pridaj `frag crew ls` (zoznam crew sessions so stavom) a do zsh alias fcl
+
+Coordinator  claude-haiku-5-5 · low  ~  14:02
+  Vacsia zmena: CLI, testy a zsh config mimo repa. Najprv plan, potom Executor.
+  → crew_run planner
+
+Planner  claude-opus-5-5 · high  ~  14:03
+  ▸ memory_query   crew cli   2 hits
+  ▸ Explore  subagent find CLI subcommands and their tests  ~  9 tools · 31k tok
+    ▸ rg -n "Subcommand" src/cli.rs
+    ▸ read src/cli.rs:200-260 · src/crew/mod.rs
+  ▸ history_search "frag ls flags"   3 hits
+FOOT enter Send   @ Role   / Commands   tab Panel   1-4 Tabs   p Pause   ? Keys   esc Back (keeps running)

@@ -1,0 +1,37 @@
+### list
+TOP ◆ frag   Active 174  Archived 7  Hidden 58  Trash 0! 1 in bg needs you     Filter: all sessions    ? Keys
+  Session  ~    State           Folder                        Prompts    Dialog size  Last active ▼
+  ~  
+▌ frag crew ls a alias fcl  ! 3/3 question  ~/Projects/frag                     2       234k tok  just now    
+  TUI search covers side questions  ✓ 5/5 done      ~/Projects/frag                     4       381k tok  2 hours ago 
+  Review: workspace sync before release  ■ 2/4 stopped   ~/Projects/frag                     3        96k tok  yesterday   
+  Fix the login redirect  native          ~/Work                              3         1k tok  3 days ago  
+  Compare two CSV exports  native          ~/Projects/shop                    10         6k tok  4 days ago  
+  Upgrade the web framework  native          ~/Projects/site                    17        11k tok  5 days ago  
+  Services on this machine  native          ~/notes                            24        16k tok  3 days ago  
+  Guest category in the shop  native          ~/Work                             31        21k tok  4 days ago  
+  Document viewer for PDFs  native          ~/Projects/shop                    38        26k tok  5 days ago  
+  Disks behind a USB hub  native          ~/Projects/site                     5        31k tok  3 days ago  
+  Browser extension settings  native          ~/notes                            12        36k tok  4 days ago  
+  Floating window for calls  native          ~/Work                             19        41k tok  5 days ago  
+  Tidy the shell prompt  native          ~/Projects/shop                    26        46k tok  Nov 26      
+  Fix the login redirect  native          ~/Projects/site                    33        51k tok  Nov 25      
+  Compare two CSV exports  native          ~/notes                            40        56k tok  Nov 25      
+  Upgrade the web framework  native          ~/Work                              7         1k tok  Nov 24      
+  Services on this machine  native          ~/Projects/shop                    14         6k tok  Nov 24      
+  Guest category in the shop  native          ~/Projects/site                    21        11k tok  Nov 23      
+  Document viewer for PDFs  native          ~/notes                            28        16k tok  Nov 23      
+  Disks behind a USB hub  native          ~/Work                             35        21k tok  Nov 22      
+  Browser extension settings  native          ~/Projects/shop                    42        26k tok  Nov 22      
+  Floating window for calls  native          ~/Projects/site                     9        31k tok  Nov 21      
+  Tidy the shell prompt  native          ~/notes                            16        36k tok  Nov 21      
+  Fix the login redirect  native          ~/Work                             23        41k tok  Nov 20      
+  Compare two CSV exports  native          ~/Projects/shop                    30        46k tok  Nov 20      
+  Upgrade the web framework  native          ~/Projects/site                    37        51k tok  Nov 19      
+  Services on this machine  native          ~/notes                             4        56k tok  Nov 19      
+  Guest category in the shop  native          ~/Work                             11         1k tok  Nov 18      
+  Document viewer for PDFs  native          ~/Projects/shop                    18         6k tok  Nov 18      
+  Disks behind a USB hub  native          ~/Projects/site                    25        11k tok  Nov 17      
+  Browser extension settings  native          ~/notes                            32        16k tok  Nov 17      
+  Floating window for calls  native          ~/Work                             39        21k tok  Nov 16      
+enter Open   n New session   / Search   v Details   s Sort   f Filter   tab View   k Stop   a Archive   d Delete   q Quit

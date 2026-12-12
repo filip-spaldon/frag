@@ -1,0 +1,65 @@
+### console
+HDR ◆ frag   frag crew ls a alias fclReviewing 2/3   10 min · 220k tok · approvals ask     esc Back
+ROLES
+  Coordinator  ~  idle
+  CL claude-haiku-5-5 · low  ~  8k tok
+  task 2 back, try 2 · 14:11
+  Planner  ~  ✓ plan v1
+  CL claude-opus-5-5 · high  ~  88k tok
+  3 tasks · 14:04
+▌ Executor  ~  waiting
+  CX gpt-6.2-sol · medium  ~  97k tok
+  task 2 try 2 done
+  Tester  ~  waiting
+  CL claude-sonnet-5-5 · medium  ~  17k tok
+  task 2 ✓ passed
+  Reviewer  ~  ◐ task 2
+  AG gemini-4-hydrogen · high  ~  10k tok
+  reading the task diff
+TASKS 1 of 3
+✓ 1  frag crew ls in cli.rs  ~  +60 −3
+◐ 2  Tests for crew ls  try 2  ~  +52 −2
+○ 3  Alias fcl in ~/.config/zsh  ~  
+
+snapshot before and after each task
+task 2 went back once after a test
+CREW
+Folder    ~/Projects/frag · feat/crew
+Changes   snapshots · 3 taken
+Tracked   folder + ~/.config/zsh
+Approvals ask   /approvals
+Tokens    220k  without cache reads
+Time      10 min
+Quota 5h  CL 33%  CX 66%  AG 12%
+BODY 1 Chat  2 Plan   3 Diff   4 Roles  | all roles · f Filter
+  ▸ Bash           frag crew ls · frag crew ls --all   ✓ 2 rows · 3 rows
+  ✓ pass: it builds; 2 crew sessions listed, --all adds the archived one
+
+Reviewer  gemini-4-hydrogen · high · task 1  ~  14:08
+  ✓ accept: matches the task; columns stay aligned for long titles
+
+── frag  task 1 accepted · snapshot t1-after · 2 files +60 −3 · task 2 to Executor  ~  
+
+Executor  gpt-6.2-sol · medium · task 2  ~  14:09
+  ▸ apply_patch    src/crew/tests.rs   +36
+  ▸ exec_command   cargo test --offline --quiet crew::ls   ✗ 1 failed
+  ▸ apply_patch    src/crew/tests.rs   +4 −2
+  ▸ exec_command   cargo test --offline --quiet crew::ls   ✓ 6 passed
+
+Tester  claude-sonnet-5-5 · medium · task 2  ~  14:10
+  ▸ Bash           XDG_DATA_HOME=$(mktemp -d) frag crew ls   ✗ prints nothing
+  ✗ fail: an empty store prints nothing; expected “no crew sessions”, and no test covers it
+
+Coordinator  claude-haiku-5-5 · low  ~  14:11
+  ↩ task 2 back to the Executor (try 2) with the Tester’s failure
+
+Executor  gpt-6.2-sol · medium · task 2, try 2  ~  14:12
+  ▸ apply_patch    src/cli.rs   +3
+  ▸ apply_patch    src/crew/tests.rs   +9
+  ▸ exec_command   cargo test --offline --quiet   ✓ 418 passed
+
+Tester  claude-sonnet-5-5 · medium · task 2, try 2  ~  14:12
+  ▸ Bash           XDG_DATA_HOME=$(mktemp -d) frag crew ls   ✓ no crew sessions
+  ✓ pass: crew::ls 7 tests ✓; an empty and a filled store print the right lines
+
+FOOT enter Send   @ Role   / Commands   tab Panel   1-4 Tabs   p Pause   ? Keys   esc Back (keeps running)

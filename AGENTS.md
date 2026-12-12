@@ -7,6 +7,8 @@ settings) and keeps one session history across agents.
 ## Read first
 - `SPEC.md`: the design and the source of truth. Section 4 (non-invasive) and section 8
   (adapters) matter for almost every change.
+- `docs/design/crew/`: the agreed look of the crew UI, one PNG and text per screen. Compare every
+  crew UI change with captures of the real TUI beside these screens; the spec text is not enough.
 - `PROGRESS.md`: what has been done, with dates. The tail shows the current state and open items.
 - History of the conversation that built frag: frag MCP `history_search` / `history_show`
   (session `55911d822ad0`).
@@ -33,6 +35,8 @@ settings) and keeps one session history across agents.
 - Never write to the user's own agent dirs: `~/.claude`, `~/.codex`, `~/.gemini`, `~/.agents`.
   frag only reads them (setup copies). `frag doctor` lists the protected paths.
 - frag never modifies or writes an agent transcript or an agent database.
+- Live data only: quotas, models, efforts and agent state come from the agent while frag runs.
+  No cache file and no built-in list for them; a failed fetch shows `unavailable`, not an old value.
 - Deleting native files needs interactive confirmation. No `--yes`, no MCP tool for it.
 - Live tests of real agents run in an isolated home: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
   `HOME` (Agy), or a temporary `XDG_DATA_HOME` / `XDG_CONFIG_HOME` for frag itself.

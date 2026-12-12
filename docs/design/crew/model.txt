@@ -1,0 +1,56 @@
+### model
+HDR ◆ frag   frag crew ls a alias fclPaused · Reviewer   14 min · 225k tok · approvals ask     esc Back
+ROLES
+  Coordinator  ~  idle
+  CL claude-haiku-5-5 · low  ~  10k tok
+  answered you · 14:13
+  Planner  ~  ✓ plan v1
+  CL claude-opus-5-5 · high  ~  88k tok
+  3 tasks · 14:04
+  Executor  ~  waiting
+  CX gpt-6.2-sol · medium  ~  97k tok
+  task 2 try 2 done
+  Tester  ~  waiting
+  CL claude-sonnet-5-5 · medium  ~  17k tok
+  task 2 ✓ passed
+▌ Reviewer  ~  ⏸ rate limit
+  AG gemini-4-hydrogen · high  ~  13k tok
+  Agy 5h limit · resets 16:40
+TASKS 1 of 3
+✓ 1  frag crew ls in cli.rs  ~  +60 −3
+◐ 2  Tests for crew ls  try 2  ~  +52 −2
+○ 3  Alias fcl in ~/.config/zsh  ~  
+
+snapshot before and after each task
+task 2 went back once after a test
+CREW
+Folder    ~/Projects/frag · feat/crew
+Changes   snapshots · 3 taken
+Tracked   folder + ~/.config/zsh
+Approvals ask   /approvals
+Tokens    225k  without cache reads
+Time      14 min
+Quota 5h  CL 33%  CX 66%  AG 100%
+BODY  1 Chat   2 Plan   3 Diff  4 Roles | changes apply from the next turn
+  Role          Agent    Model               Effort   Access       Subagents  Context  Tokens  State
+    ~  
+  Coordinator   Claude   claude-haiku-5-5    low      crew tools   —          8%       10k     idle
+  Planner       Claude   claude-opus-5-5     high     read-only    3 on       22%      88k     ✓ plan v1
+  Executor      Codex    gpt-6.2-sol         medium   write        2 on       41%      97k     waiting
+  Tester        Claude   claude-sonnet-5-5   medium   write, tests 2 on       9%       17k     waiting
+▌ Reviewer      Agy      gemini-4-hydrogen   high     read-only    3 on       12%      13k     ⏸ rate limit
+
+Reviewer
+Role session  agy 4c1d77e0 · 3 turns · context 12% · a fresh one past 70%
+Prompt        ~/.config/frag/roles/reviewer.md      p Edit
+Subagents     Explore ✓   code-reviewer ✓   test-runner ✓      s Change
+Last task     task 2, try 2 · the empty-store message and its test
+State         ⏸ paused: Agy 5h limit, resets 16:40
+
+A new agent gets a new role session with the crew card and a digest of the role’s work;
+the old role session stays in history. Model and effort apply from the next turn.
+CARD Model for Reviewer · Claude | effort follows the model
+ ▌ claude-sonnet-5-5 · medium   a good reviewer, moderate quota 
+   claude-opus-5-5 · high       strongest, uses more quota
+   claude-haiku-5-5 · low       cheapest
+FOOT ↑↓ Choose   enter Apply   esc Cancel

@@ -575,6 +575,7 @@ sanitized fixtures to `tests/fixtures/crew/`.
 **Phase 6: later.** Parallel executors, a daemon so crews outlive the TUI, more ACP agents
 (Copilot, Gemini CLI, OpenCode), a cost estimate before start, custom roles, per-hunk undo.
 
+The screens are in this repo as `docs/design/crew/` with the later decisions that override them.
 The design (canvas "frag TUI", rows "frag Crew") was redrawn for this revision: a live demo of a
 whole crew session (https://claude.ai/artifact/5H6Y5LdHMXjjsDQwQsizJj#artboard-CrewDemo, tweak
 `changes` = snapshots or git) and 13 screens that are frozen frames of it.

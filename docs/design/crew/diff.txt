@@ -1,0 +1,52 @@
+### diff
+HDR ◆ frag   frag crew ls a alias fclWrapping up   19 min · 249k tok · approvals ask     esc Back
+ROLES
+  Coordinator  ~  idle
+  CL claude-haiku-5-5 · low  ~  14k tok
+  you answered: aliases.zsh
+  Planner  ~  ✓ plan v1
+  CL claude-opus-5-5 · high  ~  88k tok
+  3 tasks · 14:04
+▌ Executor  ~  idle
+  CX gpt-6.2-sol · medium  ~  105k tok
+  all tasks done
+  Tester  ~  idle
+  CL claude-sonnet-5-5 · medium  ~  20k tok
+  task 3 ✓ passed
+  Reviewer  ~  idle
+  CL claude-sonnet-5-5 · medium  ~  22k tok
+  task 3 ✓ accepted
+TASKS 3 of 3
+✓ 1  frag crew ls in cli.rs  ~  +60 −3
+✓ 2  Tests for crew ls  try 2  ~  +52 −2
+✓ 3  Alias fcl in ~/.config/zsh  ~  +1 −0
+
+snapshot before and after each task
+task 2 went back once after a test
+CREW
+Folder    ~/Projects/frag · feat/crew
+Changes   snapshots · 6 taken
+Tracked   folder + ~/.config/zsh
+Approvals ask   /approvals
+Tokens    249k  without cache reads
+Time      19 min
+Quota 5h  CL 37%  CX 66%  AG 100%
+BODY  1 Chat   2 Plan  3 Diff  4 Roles  | snapshots · 6
+Task / file                            Changes │ ~/.config/zsh/aliases.zsh  task 3 · outside the repo
+                                               │ t3-before → t3-after · private store, folder untouched
+✓ 1  frag crew ls in cli.rs             +60 −3 │ 
+     src/cli.rs                         +42 −3 │ @@ -14,6 +14,7 @@
+     src/crew/mod.rs                    +18 −0 │  alias lg='lazygit'
+✓ 2  Tests for crew ls                  +52 −2 │  alias fl='frag ls'
+     src/cli.rs                          +3 −0 │  alias fs='frag search'
+     src/crew/tests.rs                  +49 −2 │ +alias fcl='frag crew ls'
+✓ 3  Alias fcl                           +1 −0 │ 
+     ~/.config/zsh/aliases.zsh           +1 −0 │ u undo file   U undo task   (type undo to confirm)
+                                               │ 
+6 snapshots · store 1.2 MB                     │ 
+~/.local/share/frag/snapshots/3c81e0.git       │ 
+CARD Undo · task 3 · ~/.config/zsh/aliases.zsh | from snapshot t3-before
+frag restores the file as it was before task 3 (alias fcl goes away).
+Type undo and enter to confirm. The undo is a new snapshot, so you can undo it too.
+esc Keep the change
+FOOT type undo + enter Confirm   esc Keep

@@ -1,0 +1,39 @@
+### narrow (64 columns)
+◆ frag
+TUI search covers side questions
+Executing 3/5
+CL Coord idle  CL Plan ✓  CX Exec !  CL Test ○  AG Rev ○
+Tasks ✓1 ✓2 ◐3 ○4 ○5  try 2 · 378k · 18 min
+1 Chat234
+live
+You  #114:02
+  nech hladanie / v TUI najde aj vedlajsie otazky
+  (/btw, /side) a enter otvori rodicovsky prompt
+Coordinator14:03
+  Brief hotovy. Akceptacia: testy, clippy 0.
+Planner14:06
+  Plan v1: 5 tasks · 2 Plan
+frag  tasks 1, 2 accepted · snapshot t3-before
+Reviewer  task 3, try 114:24
+  ✗ revise: side question is not highlighted
+Coordinator14:24
+  ↩ task 3 back to Executor, try 2
+Executor  task 3, try 214:25
+  ▸ apply_patch   src/tui/app.rs  +14 −6
+  ▸ exec_command  cargo test … tui::search  ✗ 1
+  ▸ apply_patch   src/tui/tests.rs  +8 −3
+  ▸ exec_command  cargo test … tui::search  ✓ 38
+  Side question highlighted; the test asserts it.
+  ! waiting for your approval below
+Approval · Executor · approvals: ask
+cargo install --offline --path .
+outside the sandbox · writes ~/.cargo/bin/frag
+a Allow  A Always  d Deny/approvals to switch
+Message
+› to Coordinator · @role · /command
+a Allow   
+d Deny   
+tab Input   
+1-4 Tabs   
+? Keys   
+esc Back

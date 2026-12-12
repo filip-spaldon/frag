@@ -1,0 +1,55 @@
+### git
+HDR ◆ frag   frag crew ls a alias fclWrapping up   19 min · 249k tok · approvals ask     esc Back
+ROLES
+  Coordinator  ~  idle
+  CL claude-haiku-5-5 · low  ~  14k tok
+  you answered: aliases.zsh
+  Planner  ~  ✓ plan v1
+  CL claude-opus-5-5 · high  ~  88k tok
+  3 tasks · 14:04
+▌ Executor  ~  idle
+  CX gpt-6.2-sol · medium  ~  105k tok
+  all tasks done
+  Tester  ~  idle
+  CL claude-sonnet-5-5 · medium  ~  20k tok
+  task 3 ✓ passed
+  Reviewer  ~  idle
+  CL claude-sonnet-5-5 · medium  ~  22k tok
+  task 3 ✓ accepted
+TASKS 3 of 3
+✓ 1  frag crew ls in cli.rs  ~  +60 −3
+✓ 2  Tests for crew ls  try 2  ~  +52 −2
+✓ 3  Alias fcl in ~/.config/zsh  ~  +1 −0
+
+one commit per accepted task
+task 2 went back once after a test
+CREW
+Folder    ~/Projects/frag · feat/crew
+Changes   git · frag/crew-ls · 2 commits
+Tracked   the repo; outside it a .bak
+Approvals ask   /approvals
+Tokens    249k  without cache reads
+Time      19 min
+Quota 5h  CL 37%  CX 66%  AG 100%
+BODY  1 Chat   2 Plan  3 Diff  4 Roles  | git · frag/crew-ls
+Task / commit / file                   Changes │ 9be17d4  Tests for crew ls · Frag-Session: 3c81e0
+                                               │ 2 files · +52 −2 · on frag/crew-ls
+✓ 1  a41c2e0  crew ls in cli.rs         +60 −3 │ 
+     src/cli.rs                         +42 −3 │ @@ -0,0 +1,49 @@
+     src/crew/mod.rs                    +18 −0 │ +#[test]
+✓ 2  9be17d4  Tests for crew ls         +52 −2 │ +fn crew_ls_prints_one_line_per_session() {
+     src/cli.rs                          +3 −0 │ +    let store = Store::memory();
+     src/crew/tests.rs                  +49 −2 │ +    seed_crew(&store, "frag crew ls a alias fcl");
+✓ 3  no commit  Alias fcl                      │ +    assert_eq!(ls_lines(&store).len(), 1);
+     ~/.config/zsh/aliases.zsh       untracked │ +}
+                                               │ +
+branch frag/crew-ls · 2 commits on feat/crew   │ +#[test]
+nothing is pushed                              │ +fn crew_ls_says_so_when_empty() {
+                                               │ +    let empty = Store::memory();
+                                               │ +    assert_eq!(ls_lines(&empty), ["no crew sessions"]);
+                                               │ +}
+CARD Session branch · frag/crew-ls | all tasks done
+2 commits on top of feat/crew. Task 3 changed a file outside the repo (not tracked).
+
+m Merge into feat/crew (fast-forward)   k Keep the branch   x Discard (type discard)
+FOOT m Merge   k Keep branch   x Discard   ↑↓ Select   u Revert a task   esc Back

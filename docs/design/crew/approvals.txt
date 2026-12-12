@@ -1,0 +1,58 @@
+### approvals
+HDR ◆ frag   frag crew ls a alias fclExecuting 1/3   3 min · 92k tok · approvals auto     esc Back
+ROLES
+  Coordinator  ~  idle
+  CL claude-haiku-5-5 · low  ~  4k tok
+  routed: plan first · 14:02
+  Planner  ~  ✓ plan v1
+  CL claude-opus-5-5 · high  ~  88k tok
+  3 tasks · 14:04
+▌ Executor  ~  waiting
+  CX gpt-6.2-sol · medium  ~  —
+  task 1 is next
+  Tester  ~  waiting
+  CL claude-sonnet-5-5 · medium  ~  —
+  tries each task with changes
+  Reviewer  ~  waiting
+  AG gemini-4-hydrogen · high  ~  —
+  reads each task with changes
+TASKS 0 of 3
+○ 1  frag crew ls in cli.rs  ~  
+○ 2  Tests for crew ls  ~  
+○ 3  Alias fcl in ~/.config/zsh  ~  
+
+snapshot before and after each task
+CREW
+Folder    ~/Projects/frag · feat/crew
+Changes   snapshots · 1 taken
+Tracked   folder + ~/.config/zsh
+Approvals auto   /approvals
+Tokens    92k  without cache reads
+Time      3 min
+Quota 5h  CL 31%  CX 64%  AG 12%
+BODY  1 Chat  2 Plan  3 Diff   4 Roles  | type in the Chat to change it
+Plan v1  Planner · claude-opus-5-5 · high · 14:04 · 3 tasks · used memory and history
+
+Goal  `frag crew ls` lists crew sessions with their state; the zsh alias fcl runs it.
+
+1  frag crew ls in cli.rs
+   Add `crew ls` to the clap tree: id, title, state, tasks done/all, last active.
+   Verify cargo build --offline; frag crew ls in a temp XDG_DATA_HOME
+
+2  Tests for crew ls
+   A unit test for the row format and a CLI test with a filled store.
+   Verify cargo test --offline --quiet crew::ls
+
+3  Alias fcl in ~/.config/zsh
+   One line in aliases.zsh: alias fcl='frag crew ls'. Outside the repo; snapshots track it.
+   Verify zsh -ic "type fcl"
+
+Context   memory: “crew CLI mirrors frag ls flags” · history: frag session 55911d822ad0
+Subagent  Explore · find CLI subcommands and their tests · 9 tools · 31k tok
+
+No approval step. Each task: Executor, then Tester (verify step), then Reviewer (diff).
+CARD /approvals · now auto | applies from each role’s next turn
+   auto     agents work inside their sandbox and ask nothing
+ ▌ ask      frag asks you before edits outside the folder and risky commands 
+   bypass   no sandbox and no questions; type bypass to confirm
+FOOT ↑↓ Choose   enter Apply   esc Close

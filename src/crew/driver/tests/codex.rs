@@ -14,6 +14,12 @@ fn parses_recorded_codex_text_and_file_patch() -> Result<()> {
     driver.active = true;
     driver.frame(serde_json::from_str(&fixture("codex-filechange-synthetic.jsonl"))?)?;
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::FileChange { path, added: 1, removed: 1, .. } if path == "untracked/codex.txt")));
+    // Reasoning is not a tool call.
+    let mut driver = CodexDriver::test_driver()?;
+    driver.active = true;
+    driver.frame(serde_json::json!({"method":"item/completed","params":{"item":
+        {"type":"reasoning","id":"rs_1","content":[],"summary":[]}}}))?;
+    assert!(driver.events.is_empty());
     Ok(())
 }
 

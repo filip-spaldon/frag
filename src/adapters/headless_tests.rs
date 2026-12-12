@@ -214,7 +214,7 @@ fn codex_sandbox_and_approval_by_role_and_mode() {
         }
     }
     let ask = s(Role::Executor, Approvals::Ask);
-    assert_eq!((ask.sandbox, ask.approval_policy), ("workspace-write", "on-request"));
+    assert_eq!((ask.sandbox, ask.approval_policy), ("workspace-write", "untrusted"));
     let bypass = s(Role::Tester, Approvals::Bypass);
     assert_eq!((bypass.sandbox, bypass.approval_policy), ("danger-full-access", "never"));
 }

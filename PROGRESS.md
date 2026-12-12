@@ -657,3 +657,8 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   id a model reads as a task id. Live (jail, Codex gpt-6-luna low, 12 turns): a Codex-only crew
   went from a rejected dispatch to done in 4 turns on the last run. 431 tests, strict Clippy.
   Open: other MCP servers in a Codex role still need approval under `never` (auto mode).
+
+- 2026-12-12 Crew: Codex `ask` uses approval policy `untrusted` instead of `on-request`. Live,
+  `on-request` let a Codex Executor edit README.md with no card; with `untrusted` each command
+  became a card, and allowing both through `frag crew answer` finished the task (4 turns). The
+  Codex driver no longer reports `reasoning` and other non-tool items as tool starts. 431 tests.

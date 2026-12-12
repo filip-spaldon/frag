@@ -27,7 +27,7 @@ pub struct CodexStart {
     pub config: Value,
     /// `read-only`, `workspace-write` or `danger-full-access`.
     pub sandbox: &'static str,
-    /// `never` or `on-request`.
+    /// `never` or `untrusted` (ask: Codex asks before edits and untrusted commands).
     pub approval_policy: &'static str,
 }
 
@@ -79,7 +79,7 @@ impl CodexAdapter {
         text.push_str(&req.role_prompt);
         let (sandbox, approval_policy) = match req.grant() {
             super::Grant::ReadOnly => ("read-only", "never"),
-            super::Grant::Write { ask: true } => ("workspace-write", "on-request"),
+            super::Grant::Write { ask: true } => ("workspace-write", "untrusted"),
             super::Grant::Write { ask: false } => ("workspace-write", "never"),
             super::Grant::Bypass => ("danger-full-access", "never"),
         };

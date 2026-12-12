@@ -178,7 +178,8 @@ impl CodexDriver {
                     self.events.push_back(DriverEvent::Message(text.into()));
                 }
             }
-            "userMessage" => {}
+            // Not tool calls: thinking, hooks and session housekeeping.
+            "userMessage" | "reasoning" | "hookPrompt" | "contextCompaction" | "enteredReviewMode" | "exitedReviewMode" => {}
             _ => {
                 let name = match kind {
                     "mcpToolCall" => format!("mcp__{}__{}", string(&item["server"]), string(&item["tool"])),

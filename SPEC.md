@@ -973,7 +973,10 @@ summary and no crew tool. Each Executor turn gives the exact `crew_done` fields,
 **Approvals and cards.** `[crew] approvals`: `auto` (default; write roles run with the agent's
 automatic mode), `ask` (every permission request becomes a card), `bypass` (needs the typed word
 `bypass`). Read-only roles always use read-only modes (Claude plan or Read/Glob/Grep, Codex
-read-only sandbox, Agy plan). `/approvals` and `frag crew approvals` change the mode during the
+read-only sandbox, Agy plan). Codex write roles run in the `workspace-write` sandbox with approval
+policy `never` (auto) or `untrusted` (ask). `on-request` never asked for edits inside the
+workspace, so `ask` gave no cards; `untrusted` asks for edits and for every command outside
+Codex's own safe list, including reads run through `bash -lc`. `/approvals` and `frag crew approvals` change the mode during the
 run; it applies from each role's next turn. Approval card: Deny/Allow, Deny preselected. Allow
 applies only to the card it was chosen on; a new card always starts on Deny. Card keys work only
 while the input is empty and a permission card never takes letters or digits. The engine polls

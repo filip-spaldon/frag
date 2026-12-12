@@ -86,7 +86,14 @@ impl CodexAdapter {
         let start = CodexStart {
             cwd: req.cwd.clone(), model: req.model.clone(), effort: req.effort.clone(),
             developer_instructions: text,
-            config: serde_json::json!({"mcp_servers": servers, "model_reasoning_effort": req.effort}),
+            config: {
+                let mut config = serde_json::json!({"mcp_servers": servers, "model_reasoning_effort": req.effort});
+                // A role without subagents gets no agent tools at all, not only an instruction.
+                if inj.denied_subagents.iter().any(|name| name == "*") {
+                    config["features"] = serde_json::json!({"multi_agent": false, "multi_agent_v2": false});
+                }
+                config
+            },
             sandbox, approval_policy,
         };
         let mut c = Command::new(&cfg.binary);

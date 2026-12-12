@@ -678,3 +678,8 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   5.5 low in 20 jailed transport turns, with no misses. Offline build, 434 tests (twice) and
   strict all-targets Clippy passed. Open: role prompts seeded into `roles/` keep an old default
   after a built-in prompt changes.
+
+- 2026-12-12 Crew: a Codex role with no subagents allowed (Coordinator, `-`, or none enabled)
+  starts with `features.multi_agent = false` and `multi_agent_v2 = false`. Live, a Codex
+  Executor's rollout listed `spawn_agent` and `wait_agent` while the model said it had none;
+  with the flags both are gone. Codex with some allowed and Agy stay instruction-level. 434 tests.

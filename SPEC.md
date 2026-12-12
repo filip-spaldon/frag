@@ -1039,7 +1039,8 @@ claude-code-guide); with nothing allowed (the Coordinator, or `-`) the whole `Ta
 tools are denied. Enforced, but LIVE-CHECK: the exact rule syntax against a real role. Codex and
 Agy: the home instructions list every subagent, so the role instructions end with a "Subagent
 scope" note (only the listed ones, the home list does not apply, the Coordinator uses none). This
-is instruction-level, not enforced. A subagent file named `-` is ignored (`-` is the none marker). The Chat nests subagent lines under their parent tool line; `f` cycles the filter
+is instruction-level, not enforced, except that a Codex role with nothing allowed starts with
+`features.multi_agent` and `multi_agent_v2` off: Codex then has no `spawn_agent` (checked live). A subagent file named `-` is ignored (`-` is the none marker). The Chat nests subagent lines under their parent tool line; `f` cycles the filter
 through all, each role, then each subagent seen.
 
 **Drivers.**
@@ -1193,7 +1194,8 @@ message includes one. Without a usable reset, the role stays paused. No live che
 **Open.**
 - Context percent per role is unknown.
 - A crew snapshot format with a privacy scan, so a team member can read another member's crew.
-- Codex and Agy follow subagent scope instructions. Claude enforces scope through deny rules.
+- Codex and Agy follow subagent scope instructions when some subagents are allowed. Claude
+  enforces scope through deny rules; Codex with none allowed has no agent tools.
 - Live pause and resume at a naturally occurring quota reset.
 - Phase 5 is done (tasks 8 to 12): frag runs agents only headless as crew roles. `o`, `n`
   without a crew, `frag new`, `frag resume`, the interactive launch path, `write_native`, the PTY

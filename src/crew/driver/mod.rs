@@ -156,7 +156,8 @@ impl DriverFactory for RealFactory {
         let subagents = role_subagents(context.paths, &cfg, role, spec);
         injection.subagents = subagents.iter().map(|(name, _, file)| (name.clone(), file.clone())).collect();
         let allowed: Vec<String> = subagents.iter().map(|(name, _, _)| name.clone()).collect();
-        // Claude: enforced with deny rules. Codex and Agy: the role instructions only say so.
+        // Claude: enforced with deny rules. Codex: no agent tools when none is allowed, otherwise
+        // the role instructions say so, as for Agy.
         injection.denied_subagents = denied_subagents(context.paths, &allowed);
         let scope = crate::render::subagent_scope_note(&allowed);
         injection.instructions_text = match spec.agent {

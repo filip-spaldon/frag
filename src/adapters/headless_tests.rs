@@ -198,6 +198,13 @@ fn codex_headless_command_and_thread_start() {
     let shared = &params["config"]["mcp_servers"]["shared"];
     assert_eq!(shared["command"], "shared-mcp");
     assert!(shared.get("default_tools_approval_mode").is_none());
+    assert!(params["config"].get("features").is_none());
+    // No subagents allowed: Codex starts without its agent tools.
+    let mut none = req(Role::Executor, Approvals::Auto);
+    none.injection.denied_subagents = vec!["*".into()];
+    let (_, start) = adapter.headless_command(&none, &cfg).unwrap();
+    assert_eq!(start.thread_start_params()["config"]["features"],
+        serde_json::json!({"multi_agent": false, "multi_agent_v2": false}));
     assert!(params.get("threadId").is_none());
     no_resume(&args(&c));
 }

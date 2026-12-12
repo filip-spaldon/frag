@@ -1212,6 +1212,18 @@ impl App {
             .is_some_and(|s| s.sync_status == "secret_blocked")
     }
 
+    /// Whether Enter on the selected row opens a crew console (not a session to continue).
+    pub fn selected_opens_crew(&self) -> bool {
+        if self.workspace == "personal" {
+            return self.selected().is_some_and(|s| self.crew_states.contains_key(&s.id));
+        }
+        match self.selected_list_row() {
+            Some(ListRow::Local { session, .. }) => self.is_crew_kind(&session.id) || self.crew_states.contains_key(&session.id),
+            Some(ListRow::Remote(snap)) => snap.is_crew(),
+            None => false,
+        }
+    }
+
     pub fn selected_can_share(&self) -> bool {
         let has_rw = self.ctx.cfg.workspaces.remote.iter().any(|w| {
             matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin))

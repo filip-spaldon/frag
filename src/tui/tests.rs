@@ -248,6 +248,24 @@ fn search_enter_on_a_team_crew_keeps_it_read_only() -> anyhow::Result<()> {
 }
 
 #[test]
+fn enter_hint_says_open_only_for_a_team_crew_row() -> anyhow::Result<()> {
+    let mut f = fx();
+    team_workspace(&mut f);
+    f.app.ctx.store.set_session_workspace(&f.claude_sid, "frag-team", "ro")?;
+    f.app.ctx.store.set_session_workspace(&f.mixed_sid, "frag-team", "ro")?;
+    f.app.ctx.store.conn.execute("UPDATE sessions SET kind='crew' WHERE id=?1", [&f.claude_sid])?;
+    f.app.on_key(ch('w'));
+    let select = |app: &mut App, sid: &str| {
+        app.sel = app.list_rows.iter().position(|r| matches!(r, ListRow::Local { session, .. } if session.id == sid)).unwrap();
+    };
+    select(&mut f.app, &f.claude_sid);
+    assert!(f.app.selected_opens_crew());
+    select(&mut f.app, &f.mixed_sid);
+    assert!(!f.app.selected_opens_crew());
+    Ok(())
+}
+
+#[test]
 fn detail_labels_native_workspace_imports() {
     let mut f = fx();
     let store = &f.app.ctx.store;

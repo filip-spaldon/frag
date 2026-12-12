@@ -360,7 +360,7 @@ enum SessionCmd {
         #[arg(long)]
         topic: Option<String>,
     },
-    /// Pull a remote shared session snapshot into a local resumable session
+    /// Pull a remote shared session snapshot into a local session (a crew snapshot opens read-only)
     Pull {
         snap_id: String,
         #[arg(long)]

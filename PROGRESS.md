@@ -723,3 +723,7 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   quoted and unquoted values after credential keys; plain words, counts and `&` references stay
   allowed. 523 workspace tests (twice), strict all-targets Clippy, PostgreSQL 18 check in a
   temporary cluster.
+
+- 2026-12-12 TUI: the list key line says "enter Open" on a crew row (local, team or remote crew
+  snapshot) and "enter Continue" elsewhere. `frag session pull` help no longer says resumable.
+  524 workspace tests, strict Clippy.

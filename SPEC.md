@@ -579,7 +579,7 @@ shows a hidden session for good.
 | Key | Action |
 |---|---|
 | `↑↓` / `jk` | move |
-| `enter` | crew row: open its console; native session: continue as a new crew seeded from its frag history (the old session stays unchanged) |
+| `enter` | crew row: open its console (the key line says Open); native session: continue as a new crew seeded from its frag history (the old session stays unchanged) |
 | `k` | crew row hosted here: stop the crew (confirmation); other rows: move up |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
 | `p` | share private session / recover secret-blocked session sync |

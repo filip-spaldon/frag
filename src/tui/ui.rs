@@ -335,7 +335,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             View::Trashed => (k.get(KeyAction::Reopen), "Restore"),
         };
         let mut items = vec![
-            ("enter", "Continue", 0u8),
+            ("enter", if app.selected_opens_crew() { "Open" } else { "Continue" }, 0u8),
             (k.get(KeyAction::New), "New crew", 1),
         ];
         if !app.ctx.cfg.workspaces.remote.is_empty() {

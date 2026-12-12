@@ -153,33 +153,6 @@ pub fn agy_instructions(paths: &Paths) -> String {
     rules
 }
 
-pub fn workspace_instructions(paths: &Paths, cfg: &Config, agent: AgentKind, ws: &str) -> String {
-    let mut text = match agent {
-        AgentKind::Claude => claude_instructions(paths),
-        AgentKind::Codex => codex_instructions(paths, cfg),
-        AgentKind::Agy => agy_instructions(paths),
-    };
-    if !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(&format!(
-        "\n---\n# Workspace: {ws}\n\
-         You are working inside team workspace \"{ws}\".\n\
-         Shared memory: `memory_query` and `memory_write` default to workspace \"{ws}\".\n\
-         When the user establishes a reusable team rule, architecture decision, or invariant, call `memory_write` immediately (never include secrets or credentials).\n"
-    ));
-    let ws_inst = crate::workspace::workspace_instructions_path(paths, ws);
-    if let Ok(extra) = fs::read_to_string(&ws_inst) {
-        let trimmed = extra.trim();
-        if !trimmed.is_empty() {
-            text.push('\n');
-            text.push_str(trimmed);
-            text.push('\n');
-        }
-    }
-    text
-}
-
 /// Newest mtime among the sources.
 fn sources_mtime(paths: &Paths) -> Option<SystemTime> {
     fn walk(p: &Path, best: &mut Option<SystemTime>, depth: usize) {

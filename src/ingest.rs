@@ -7,9 +7,9 @@ use crate::{curation, noise};
 use crate::store::{IngestState, SegmentUpsert, Store, segment_id};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
@@ -17,7 +17,6 @@ pub struct FileReport {
     pub changed: bool,
     pub items_inserted: usize,
     pub unknown_records: u64,
-    pub custom_title: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -31,6 +30,7 @@ pub struct IngestReport {
     pub elapsed: Duration,
 }
 
+#[cfg(test)]
 pub fn ingest_file(store: &Store, adapter: &dyn Adapter, path: &Path) -> Result<FileReport> {
     ingest_file_with(store, adapter, path, &[])
 }
@@ -172,8 +172,7 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     }
     store.refresh_hidden(&session_id)?;
     store.put_ingest_state(&state_for(parsed.new_offset as i64))?;
-    let custom_title = if parsed.meta.custom_title { parsed.meta.title } else { None };
-    Ok(FileReport { changed: true, items_inserted: inserted, unknown_records: parsed.unknown_records, custom_title })
+    Ok(FileReport { changed: true, items_inserted: inserted, unknown_records: parsed.unknown_records })
 }
 
 pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<IngestReport> {
@@ -222,37 +221,6 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     }
     rep.elapsed = t0.elapsed();
     Ok(rep)
-}
-
-/// One pass of the Agy `/btw` watcher (SPEC §8.3). Agy deletes a side question's database as
-/// soon as its overlay closes, so while an Agy launch runs, frag reads each side database changed
-/// since `since_ms`. `plain` remembers conversations known not to be side questions. Returns how
-/// many side databases it read.
-pub fn capture_agy_sides(store: &Store, adapter: &dyn Adapter, since_ms: i64, plain: &mut HashSet<PathBuf>) -> usize {
-    let Ok(files) = adapter.discover() else { return 0 };
-    let changed = |p: &Path| {
-        let ms = |m: std::fs::Metadata| m.mtime() * 1000 + m.mtime_nsec() / 1_000_000;
-        let db = std::fs::metadata(p).map(ms).unwrap_or(0);
-        db.max(std::fs::metadata(p.with_extension("db-wal")).map(ms).unwrap_or(0))
-    };
-    let mut read = 0;
-    for f in files {
-        if plain.contains(&f) || changed(&f) < since_ms {
-            continue;
-        }
-        match adapters::agy::is_side_question(&f) {
-            Some(true) => {
-                if ingest_file(store, adapter, &f).is_ok() {
-                    read += 1;
-                }
-            }
-            Some(false) => {
-                plain.insert(f);
-            }
-            None => {}
-        }
-    }
-    read
 }
 
 /// Claude Code keeps a `/btw` side question only in its prompt history (`history.jsonl` in frag's

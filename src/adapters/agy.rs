@@ -1,12 +1,10 @@
 //! Antigravity CLI 1.5 conversation databases. Read completed chat steps from SQLite.
-//! Frag creates a separate native database when opening shared workspace history.
 
 pub(crate) mod catalog;
-mod native;
 
-use super::{Adapter, LaunchRequest, NativeWrite, valid_native_id};
+use super::{Adapter, valid_native_id};
 use crate::config::AgentCfg;
-use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, NativeDoc};
+use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
@@ -54,58 +52,6 @@ pub fn command(binary: &str, home: &Path) -> Command {
         .env_remove("ANTIGRAVITY_APP_DATA_DIR")
         .env_remove("ANTIGRAVITY_EXECUTABLE_DATA_DIR");
     cmd
-}
-
-/// The CLI emits this event once it creates a conversation in its local backend.
-pub fn created_conversation(log: &Path, root: &Path) -> Result<Option<(String, PathBuf)>> {
-    use std::io::{BufRead, BufReader};
-    let file = fs::File::open(log)?;
-    let adapter = AgyAdapter::new(root.to_owned());
-    for line in BufReader::new(file).lines() {
-        let line = line?;
-        let Some((_, rest)) = line.split_once("] Created conversation ") else {
-            continue;
-        };
-        let Some(id) = rest
-            .split_whitespace()
-            .next()
-            .filter(|id| valid_native_id(id))
-        else {
-            continue;
-        };
-        let path = conversations(root).join(format!("{id}.db"));
-        if path.is_file()
-            && adapter.parse(&path, 0).is_ok_and(|parsed| {
-                !parsed.items.is_empty()
-                    && !parsed.meta.is_subagent
-                    && parsed.meta.side_of.is_none()
-            })
-        {
-            return Ok(Some((id.to_string(), path)));
-        }
-    }
-    Ok(None)
-}
-
-/// Last model selected inside an Agy session, read from its per-launch `--log-file`.
-/// Agy logs `Propagating selected model override to backend: label="..."` both at startup
-/// and whenever the user switches models with `/model`.
-pub fn selected_model(log: &Path, root: &Path) -> Option<(String, Option<String>)> {
-    use std::io::{BufRead, BufReader};
-    let file = fs::File::open(log).ok()?;
-    let mut last_label: Option<String> = None;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let Some((_, rest)) = line.split_once("Propagating selected model override to backend: label=\"") else {
-            continue;
-        };
-        let Some((label, _)) = rest.split_once('"') else {
-            continue;
-        };
-        if !label.is_empty() {
-            last_label = Some(label.to_string());
-        }
-    }
-    catalog::id_for_label(root, &last_label?)
 }
 
 /// `trajectory_meta.trajectory_type` of a `/btw` side question (a normal conversation has 4).
@@ -168,17 +114,6 @@ fn side_conversation(db: &Connection, id: &str) -> Option<SideConversation> {
         .and_then(|d| number(d, 2))
         .and_then(|n| i64::try_from(n).ok());
     Some(SideConversation { parent, boundary: boundary.or(copied) })
-}
-
-/// Whether a conversation database is a `/btw` side question; `None` while Agy has not written
-/// its trajectory yet (or the file cannot be read).
-pub fn is_side_question(path: &Path) -> Option<bool> {
-    let id = path.file_stem()?.to_str()?;
-    let db = readonly(path).ok()?;
-    if side_conversation(&db, id).is_some() {
-        return Some(true);
-    }
-    trajectory_type(&db, id).map(|_| false)
 }
 
 fn readonly(path: &Path) -> Result<Connection> {
@@ -346,7 +281,7 @@ impl Adapter for AgyAdapter {
         (path.extension().is_some_and(|e| e == "db") && valid_native_id(id)).then(|| id.into())
     }
 
-    fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput> {
+    fn parse(&self, path: &Path, _from: u64) -> Result<ParseOutput> {
         let db = readonly(path)?;
         // Classify and read steps in the same SQLite snapshot.
         let db = db.unchecked_transaction()?;
@@ -395,9 +330,6 @@ impl Adapter for AgyAdapter {
             let step_type: i64 = row.get(1)?;
             let metadata = row.get_ref(2)?.as_blob_or_null()?.unwrap_or_default();
             let payload = row.get_ref(3)?.as_blob_or_null()?.unwrap_or_default();
-            if from > 0 && native::is_imported(metadata, &id, idx) {
-                continue;
-            }
             let ts = timestamp(metadata);
             if let Some(ts) = ts {
                 out.meta.started_at.get_or_insert(ts);
@@ -468,64 +400,6 @@ impl Adapter for AgyAdapter {
         Ok(out)
     }
 
-    fn launch_command(&self, req: &LaunchRequest, cfg: &AgentCfg) -> Result<Command> {
-        let default_home = self
-            .root
-            .parent()
-            .context("missing Antigravity profile home")?;
-        let home = req.home_override.as_deref().unwrap_or(default_home);
-        let mut cmd = command(&cfg.binary, home);
-        cmd.env("FRAG_SESSION_ID", &req.frag_session);
-        cmd.env("FRAG_AGENT", "agy");
-        cmd.env("FRAG_CWD", &req.cwd);
-        if let Some(ws) = super::active_workspace(req.workspace.as_deref()) {
-            cmd.env("FRAG_WORKSPACE", ws);
-        } else {
-            cmd.env_remove("FRAG_WORKSPACE");
-        }
-        if !req.cwd.as_os_str().is_empty() {
-            cmd.current_dir(&req.cwd);
-        }
-        if let Some(id) = &req.resume {
-            if !valid_native_id(id) {
-                bail!("invalid Antigravity conversation ID");
-            }
-            cmd.arg(format!("--conversation={id}"));
-        }
-        let effort = req.effort.as_deref().unwrap_or_default();
-        if !effort.is_empty() && !super::valid_effort(effort) {
-            bail!("invalid effort level: {effort:?}");
-        }
-        let raw_model = req.model.as_deref().unwrap_or_default();
-        if !raw_model.is_empty() && !super::valid_model(raw_model) {
-            bail!("invalid model name: {raw_model:?}");
-        }
-        let (model, uses_variant) = catalog::selection(&self.root, raw_model, effort);
-        if !model.is_empty() {
-            cmd.arg(format!("--model={model}"));
-        }
-        if !effort.is_empty() && !uses_variant {
-            cmd.arg(format!("--effort={effort}"));
-        }
-        if req.print && let Some(prompt) = &req.initial_prompt {
-            cmd.arg(format!("--print={prompt}"));
-        }
-        Ok(cmd)
-    }
-
-    fn identify_new(
-        &self,
-        _cwd: &Path,
-        _since_ms: i64,
-        _claimed: &[String],
-    ) -> Result<Option<(String, PathBuf)>> {
-        // New Agy sessions are identified from the dedicated log of each launched child.
-        Ok(None)
-    }
-
-    fn write_native(&self, doc: &NativeDoc) -> Result<NativeWrite> {
-        native::write(&self.root, doc)
-    }
 }
 
 // Read only fields used by the CLI's stored CascadeStep protobuf. Unknown fields are skipped.
@@ -656,7 +530,6 @@ fn file_uri(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::Injection;
 
     fn message(tag: u8, value: &[u8]) -> Vec<u8> {
         assert!(value.len() < 128);
@@ -781,7 +654,6 @@ mod tests {
                 }],
                 "boundary step: {boundary}"
             );
-            assert_eq!(is_side_question(&path), Some(true));
         }
         let dir = tempfile::tempdir().unwrap();
         let path = side_db(dir.path(), true, false);
@@ -795,135 +667,9 @@ mod tests {
         // An ordinary conversation, and one Agy has not described yet.
         let db = Connection::open(&path).unwrap();
         db.execute("UPDATE trajectory_meta SET trajectory_type = 4", []).unwrap();
-        assert_eq!(is_side_question(&path), Some(true), "the boundary identifies the copy");
         db.execute("DELETE FROM steps WHERE step_type=101", []).unwrap();
-        assert_eq!(is_side_question(&path), Some(false));
         db.execute("DELETE FROM trajectory_meta", []).unwrap();
-        assert_eq!(is_side_question(&path), None);
         assert!(AgyAdapter::new(dir.path().into()).parse(&path, 0).unwrap().retry);
     }
 
-    #[test]
-    fn btw_watcher_stores_side_questions_under_the_parent_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let conv = conversations(dir.path());
-        fs::create_dir_all(&conv).unwrap();
-        let path = side_db(&conv, true, false);
-        // The parent, an ordinary conversation.
-        let parent = conv.join(format!("{PARENT}.db"));
-        let db = Connection::open(&parent).unwrap();
-        db.execute_batch(
-            "CREATE TABLE trajectory_meta(trajectory_id TEXT, cascade_id TEXT, trajectory_type INT, source INT);
-             CREATE TABLE steps(idx INT, step_type INT, status INT, step_format INT, metadata BLOB, step_payload BLOB);",
-        )
-        .unwrap();
-        db.execute("INSERT INTO trajectory_meta VALUES ('p', ?1, 4, 17)", [PARENT]).unwrap();
-        db.execute(
-            "INSERT INTO steps VALUES (0, 14, 3, 0, ?1, ?2)",
-            (message(1, &[8, 10, 16, 0]), message(19, &message(3, &message(1, b"parent question")))),
-        )
-        .unwrap();
-        drop(db);
-        let store = crate::store::Store::open_in_memory().unwrap();
-        let adapter = AgyAdapter::new(dir.path().into());
-        let mut plain = std::collections::HashSet::new();
-        assert_eq!(crate::ingest::capture_agy_sides(&store, &adapter, 0, &mut plain), 1);
-        assert!(plain.contains(&parent), "the parent is no side question");
-        assert!(store.segment(&format!("agy:{SIDE}")).unwrap().is_none(), "a side question is never a segment");
-        let n: i64 = store.conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 0);
-        // The answer arrives; the row is updated. Then Agy deletes the database.
-        Connection::open(&path)
-            .unwrap()
-            .execute(
-                "INSERT INTO steps VALUES (4, 15, 3, 0, ?1, ?2)",
-                (message(1, &[8, 22, 16, 0]), message(20, &message(1, b"BLUE-SIDE"))),
-            )
-            .unwrap();
-        assert_eq!(crate::ingest::capture_agy_sides(&store, &adapter, 0, &mut plain), 1);
-        fs::remove_file(&path).unwrap();
-        assert_eq!(crate::ingest::capture_agy_sides(&store, &adapter, 0, &mut plain), 0);
-        // Once the parent is indexed, the question shows in its session after the turn it followed.
-        crate::ingest::ingest_file(&store, &adapter, &parent).unwrap();
-        let sid = store.segment(&format!("agy:{PARENT}")).unwrap().unwrap().session_id.unwrap();
-        let rows = store.side_questions(&sid).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!((rows[0].id.as_str(), rows[0].answer.as_deref(), rows[0].turn), (format!("agy:{SIDE}#1").as_str(), Some("BLUE-SIDE"), 1));
-        // Nothing changed since: the watcher reads nothing.
-        assert_eq!(crate::ingest::capture_agy_sides(&store, &adapter, crate::model::now_ms() + 60_000, &mut plain), 0);
-    }
-
-    #[test]
-    fn launches_with_an_isolated_profile_and_native_resume() {
-        let adapter = AgyAdapter::new("/test/frag/env/agy/.gemini".into());
-        let req = LaunchRequest {
-            cwd: "/work".into(),
-            model: Some("example".into()),
-            effort: Some("max".into()),
-            resume: Some("52a7aa6e-91a6-42db-af44-693bee7a3094".into()),
-            new_native_id: None,
-            frag_session: "session".into(),
-            injection: Injection::default(),
-            initial_prompt: Some("Continue".into()),
-            print: true,
-            workspace: None,
-            home_override: None,
-        };
-        let cmd = adapter
-            .launch_command(&req, &crate::config::AgentsCfg::default().agy)
-            .unwrap();
-        assert_eq!(cmd.get_program(), "agy");
-        assert!(
-            cmd.get_envs()
-                .any(|(k, v)| k == "HOME" && v.is_some_and(|p| p == "/test/frag/env/agy"))
-        );
-        assert!(
-            cmd.get_envs()
-                .any(|(k, v)| k == "FRAG_AGENT" && v.is_some_and(|p| p == "agy"))
-        );
-        assert!(
-            cmd.get_envs()
-                .any(|(k, v)| k == "FRAG_CWD" && v.is_some_and(|p| p == "/work"))
-        );
-        assert_eq!(
-            cmd.get_args().collect::<Vec<_>>(),
-            [
-                "--conversation=52a7aa6e-91a6-42db-af44-693bee7a3094",
-                "--model=example",
-                "--effort=max",
-                "--print=Continue",
-            ]
-        );
-    }
-
-    #[test]
-    fn reads_last_selected_model_from_per_launch_log() {
-        let dir = tempfile::tempdir().unwrap();
-        catalog::save(
-            dir.path(),
-            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\n",
-        )
-        .unwrap();
-        let log = dir.path().join("frag-test.log");
-        fs::write(
-            &log,
-            "I1204 12:45:45.011713 128 model_config_manager.go:375] Propagating selected model override to backend: label=\"Gemini 4 Neon (Medium)\"\n\
-             I1204 12:56:37.568956 4543 model_config_manager.go:375] Propagating selected model override to backend: label=\"Claude Opus 5.5 (High)\"\n",
-        )
-        .unwrap();
-        assert_eq!(
-            selected_model(&log, dir.path()),
-            Some(("claude-opus-5-5-high".into(), Some("high".into())))
-        );
-        fs::write(
-            &log,
-            "I1204 13:01:00.000000 1 model_config_manager.go:375] Propagating selected model override to backend: label=\"Orchestrator (Carbon)\"\n",
-        )
-        .unwrap();
-        assert_eq!(
-            selected_model(&log, dir.path()),
-            Some(("gemini-pro-orchestrator".into(), None))
-        );
-        assert_eq!(selected_model(&dir.path().join("missing.log"), dir.path()), None);
-    }
 }

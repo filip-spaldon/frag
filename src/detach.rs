@@ -37,6 +37,8 @@ impl DetachKey {
         Ok(DetachKey { letter: c as u8 })
     }
 
+    // Phase 5 task 10 removes this
+    #[allow(dead_code)]
     pub fn label(&self) -> String {
         format!("ctrl+{}", self.letter as char)
     }

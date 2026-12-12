@@ -4,8 +4,8 @@
 use crate::adapters;
 use crate::config::{self, AccessRole, AutoPublishMode, Config, Paths, RemoteWorkspaceCfg};
 use crate::memory::{frontmatter, slugify};
-use crate::model::{AgentKind, ItemKind, ParsedItem, Role, SegmentMeta, NativeDoc, now_ms};
-use crate::store::{IngestState, SharedSessionCacheRow, Store};
+use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta, now_ms};
+use crate::store::{SharedSessionCacheRow, Store};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, SecondsFormat, Utc};
 use frag_privacy::{CustomRule, Firewall, ScanOptions, ScanPolicy};
@@ -448,6 +448,7 @@ pub fn get_lock_lease(
     Ok(leases.get(&lease_key(workspace, session_id)).cloned())
 }
 
+#[cfg(test)]
 pub fn has_active_lock_lease(paths: &Paths, workspace: &str, session_id: &str) -> bool {
     let Ok(Some(lease)) = get_lock_lease(paths, workspace, session_id) else {
         return false;
@@ -2334,45 +2335,6 @@ fn pull_session_from_record(
             .unwrap_or(AgentKind::Claude)
     });
 
-    let mut messages: Vec<(Role, String)> = Vec::new();
-    let intro = format!(
-        "[Shared session {} from ws:{} by @{} (mode={}, v{})]\n{}",
-        rec.id, ws_id, rec.shared_by, rec.access_mode, rec.version, rec.summary
-    );
-    messages.push((Role::User, intro.trim().to_string()));
-    if rec
-        .turns
-        .first()
-        .is_some_and(|t| t.role.eq_ignore_ascii_case("user"))
-    {
-        messages.push((
-            Role::Assistant,
-            "Loaded shared team session snapshot. Continuing from here.".to_string(),
-        ));
-    }
-    for t in &rec.turns {
-        let role = if t.role.eq_ignore_ascii_case("user") {
-            Role::User
-        } else {
-            Role::Assistant
-        };
-        let text = if t.role.eq_ignore_ascii_case("tool") {
-            format!("[tool]\n{}", t.text)
-        } else {
-            t.text.clone()
-        };
-        messages.push((role, text));
-    }
-
-    let doc = NativeDoc {
-        title: rec.title.clone(),
-        cwd: cwd.clone(),
-        messages,
-    };
-
-    let ad = adapters::adapter(agent, paths);
-    let native_write = ad.write_native(&doc)?;
-
     let share_mode = match rec.access_mode.as_str() {
         "rw" => "rw",
         "ro" => "ro",
@@ -2382,9 +2344,10 @@ fn pull_session_from_record(
     store.set_named(&sid)?;
 
     let now = now_ms();
-    let path_s = native_write.path.to_string_lossy().into_owned();
+    // The pulled history lives in frag's DB only: no native transcript file, so no path.
+    let native_id = format!("pull-{}", uuid::Uuid::new_v4().simple());
     let seg_meta = SegmentMeta {
-        native_id: Some(native_write.native_id.clone()),
+        native_id: Some(native_id.clone()),
         cwd: Some(cwd.clone()),
         title: Some(rec.title.clone()),
         started_at: Some(now),
@@ -2393,12 +2356,11 @@ fn pull_session_from_record(
     };
     let seg_id = store.upsert_segment(&crate::store::SegmentUpsert {
         agent,
-        native_id: &native_write.native_id,
-        transcript_path: &path_s,
+        native_id: &native_id,
+        transcript_path: "",
         cwd: &cwd,
         meta: &seg_meta,
     })?;
-    store.mark_imported_prefix(&seg_id, native_write.import_offset as i64)?;
     store.attach_segment(&seg_id, &sid)?;
 
     let parsed_items: Vec<ParsedItem> = rec
@@ -2436,27 +2398,6 @@ fn pull_session_from_record(
 
     let max_item_id = store.session_max_item_id(&sid)?;
     store.set_session_workspace_sync(&sid, share_mode, Some(&rec.id), rec.version, max_item_id)?;
-
-    native_write.publish()?;
-    let md = fs::metadata(native_write.file()).with_context(|| format!("stat {path_s}"))?;
-    #[cfg(unix)]
-    let (ino, mtime_ms) = {
-        use std::os::unix::fs::MetadataExt;
-        (
-            md.ino() as i64,
-            md.mtime() * 1000 + md.mtime_nsec() / 1_000_000,
-        )
-    };
-    #[cfg(not(unix))]
-    let (ino, mtime_ms) = (0i64, now);
-    store.put_ingest_state(&IngestState {
-        path: path_s,
-        agent,
-        inode: ino,
-        size: md.len() as i64,
-        offset: native_write.import_offset as i64,
-        mtime: mtime_ms,
-    })?;
 
     Ok(PullSessionResult {
         local_session_id: sid,
@@ -5511,7 +5452,9 @@ mod tests {
         let segments = store.session_segments(&sid1).unwrap();
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].origin, "native");
-        assert!(segments[0].import_bytes > 0);
+        // The pulled history lives in frag's DB only: no native transcript file.
+        assert!(segments[0].transcript_path.is_empty());
+        assert_eq!(segments[0].items_count, 2, "the two remote turns");
 
         // 2. Re-open at same version -> reuses sid1 without fast-forward.
         let r2 = pull_or_fast_forward_session(

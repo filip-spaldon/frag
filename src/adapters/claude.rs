@@ -1,21 +1,16 @@
 //! Claude Code adapter: reads `~/.claude/projects/<slug>/<uuid>.jsonl` (SPEC §8.1).
 
-use super::{Adapter, LaunchRequest, NativeWrite, read_lines_from};
+use super::{Adapter, read_lines_from};
 use crate::config::AgentCfg;
 use crate::curation;
 use crate::markers;
-use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, Role, SideQa, ToolCall, ToolOutput, NativeDoc, parse_ts};
+use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, SideQa, ToolCall, ToolOutput, parse_ts};
 use crate::noise::{self, Class};
 use crate::crew::model::Access;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// Claude's project directory name: every character outside `[A-Za-z0-9]` becomes `-`.
-pub fn slug(cwd: &Path) -> String {
-    cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
-}
 
 /// `/btw` side questions from Claude Code's prompt history (`history.jsonl` in its home), read
 /// from byte offset `from`: (native session id, question) and the offset after the last complete
@@ -40,10 +35,6 @@ pub fn btw_questions(history: &Path, from: u64) -> Result<(Vec<(String, SideQa)>
         out.push((sid.to_string(), SideQa { key: format!("{sid}@{at}"), asked_at: ts, question: question.to_string(), answer: None }));
     }
     Ok((out, new_offset))
-}
-
-fn ms_of(t: std::time::SystemTime) -> i64 {
-    t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 pub struct ClaudeAdapter {
@@ -513,143 +504,6 @@ impl Adapter for ClaudeAdapter {
         });
         Ok(out)
     }
-    fn launch_command(&self, req: &LaunchRequest, cfg: &AgentCfg) -> Result<Command> {
-        let mut c = Command::new(&cfg.binary);
-        c.current_dir(&req.cwd);
-        // A prompt must come first: variadic flags below would swallow a trailing positional.
-        if req.print {
-            c.arg("-p");
-        }
-        if let Some(p) = &req.initial_prompt {
-            c.arg(p);
-        }
-        match (&req.resume, &req.new_native_id) {
-            (Some(id), _) => {
-                c.arg("--resume").arg(id);
-            }
-            (None, Some(id)) => {
-                c.arg("--session-id").arg(id);
-            }
-            (None, None) => {}
-        }
-        if let Some(m) = req.model.as_deref().filter(|m| !m.is_empty()) {
-            if !super::valid_model(m) {
-                anyhow::bail!("invalid model name: {m:?}");
-            }
-            c.arg("--model").arg(m);
-        }
-        if cfg.allow_bypass_permissions {
-            // Bypass is one more stop in the shift+tab cycle, never the starting mode.
-            c.arg("--allow-dangerously-skip-permissions");
-        }
-        if let Some(e) = req.effort.as_deref().filter(|e| !e.is_empty()) {
-            if !super::valid_effort(e) {
-                anyhow::bail!("invalid effort level: {e:?}");
-            }
-            c.arg("--effort").arg(e);
-        }
-        let inj = &req.injection;
-        if let Some(f) = &inj.instructions_file {
-            c.arg("--append-system-prompt-file").arg(f);
-        }
-        if let Some(d) = &inj.plugin_dir {
-            c.arg("--plugin-dir").arg(d);
-        }
-        if let Some(mcp_file) = &inj.mcp_config_file {
-            c.arg("--mcp-config").arg(mcp_file);
-        } else if let Some(json) = mcp_config_json(inj, &req.frag_session, req.workspace.as_deref()) {
-            c.arg("--mcp-config").arg(json);
-        }
-        if let Some(m) = &inj.memory_dir {
-            c.arg("--settings").arg(serde_json::json!({"autoMemoryDirectory": m.to_string_lossy()}).to_string());
-        }
-        if req.injection.frag_bin.is_some() {
-            // Frag history and shared memory tools run without a permission prompt (per launch, no settings written).
-            let tools = [
-                "history_sessions",
-                "history_search",
-                "history_show",
-                "history_tool_output",
-                "memory_query",
-                "memory_read",
-                "memory_write",
-                "memory_feedback",
-                "memory_topic",
-                "workspace_sessions",
-                "workspace_session_read",
-            ]
-            .map(|t| format!("mcp__frag__{t}"))
-            .join(",");
-            c.arg("--allowedTools").arg(tools);
-        }
-        c.env("FRAG_SESSION_ID", &req.frag_session);
-        c.env("FRAG_AGENT", "claude");
-        c.env("FRAG_CWD", &req.cwd);
-        if let Some(ws) = super::active_workspace(req.workspace.as_deref()) {
-            c.env("FRAG_WORKSPACE", ws);
-        } else {
-            c.env_remove("FRAG_WORKSPACE");
-        }
-        // frag's own Claude home: the user's ~/.claude stays out of it.
-        c.env("CLAUDE_CONFIG_DIR", &self.root);
-        Ok(c)
-    }
-    fn transcript_path(&self, cwd: &Path, native_id: &str) -> Option<PathBuf> {
-        Some(self.root.join("projects").join(slug(cwd)).join(format!("{native_id}.jsonl")))
-    }
-    fn identify_new(&self, cwd: &Path, since_ms: i64, claimed: &[String]) -> Result<Option<(String, PathBuf)>> {
-        // Ids are pre-assigned (`transcript_path`); this scan is only a fallback.
-        let dir = self.root.join("projects").join(slug(cwd));
-        let Ok(rd) = std::fs::read_dir(&dir) else { return Ok(None) };
-        let mut best: Option<(i64, String, PathBuf)> = None;
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().is_none_or(|x| x != "jsonl") {
-                continue;
-            }
-            let Some(id) = self.native_id_from_path(&p) else { continue };
-            let m = e.metadata().ok().and_then(|m| m.modified().ok()).map(ms_of).unwrap_or(0);
-            if m >= since_ms && !claimed.contains(&id) && best.as_ref().is_none_or(|b| m > b.0) {
-                best = Some((m, id, p));
-            }
-        }
-        Ok(best.map(|(_, id, p)| (id, p)))
-    }
-    fn write_native(&self, doc: &NativeDoc) -> Result<NativeWrite> {
-        use std::io::Write;
-        if doc.messages.is_empty() {
-            bail!("empty native session document");
-        }
-        let id = uuid::Uuid::new_v4().to_string();
-        let cwd = Path::new(&doc.cwd);
-        let dir = self.root.join("projects").join(slug(cwd));
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{id}.jsonl"));
-        let start = chrono::Utc::now();
-        let mut parent: Option<String> = None;
-        let mut buf = String::new();
-        for (i, (role, text)) in doc.messages.iter().enumerate() {
-            let uuid = uuid::Uuid::new_v4().to_string();
-            let ts = (start + chrono::Duration::milliseconds(i as i64)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-            let (ty, message) = match role {
-                Role::User => ("user", serde_json::json!({"role": "user", "content": text})),
-                Role::Assistant => (
-                    "assistant",
-                    serde_json::json!({"role": "assistant", "content": [{"type": "text", "text": text}]}),
-                ),
-            };
-            let rec = serde_json::json!({
-                "type": ty, "uuid": uuid, "parentUuid": parent, "sessionId": id,
-                "timestamp": ts, "cwd": doc.cwd, "message": message,
-            });
-            buf.push_str(&rec.to_string());
-            buf.push('\n');
-            parent = Some(uuid);
-        }
-        let mut f = super::create_private(&path)?;
-        f.write_all(buf.as_bytes())?;
-        Ok(NativeWrite { native_id: id, path, import_offset: buf.len() as u64, staged: None })
-    }
 }
 
 #[cfg(test)]
@@ -794,40 +648,6 @@ mod tests {
         assert_eq!(a.native_id_from_path(&found[0]).as_deref(), Some("uuid1"));
     }
 
-    fn req(resume: Option<&str>, print: bool, prompt: Option<&str>) -> LaunchRequest {
-        LaunchRequest {
-            cwd: "/w".into(),
-            model: Some("haiku".into()),
-            effort: Some("low".into()),
-            resume: resume.map(String::from),
-            new_native_id: resume.is_none().then(|| "NID".to_string()),
-            frag_session: "FS".into(),
-            injection: crate::adapters::Injection {
-                instructions_file: Some("/g/instr.md".into()),
-                plugin_dir: Some("/g/plugin".into()),
-                memory_dir: Some("/m".into()),
-                frag_bin: Some("/bin/frag".into()),
-                instructions_text: None,
-                mcp: vec![(
-                    "web".into(),
-                    crate::settings::McpServer { url: Some("http://x/mcp".into()), env_headers: [("A".into(), "TOK".into())].into(), ..Default::default() },
-                )],
-                mcp_config_file: None,
-                system_prompt_file: None,
-                subagents: Vec::new(),
-                denied_subagents: Vec::new(),
-            },
-            initial_prompt: prompt.map(String::from),
-            print,
-            workspace: None,
-            home_override: None,
-        }
-    }
-
-    fn args(c: &Command) -> Vec<String> {
-        c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
-    }
-
     #[test]
     fn is_attachment_line_only_matches_attachment_records() {
         let att = r#"{"parentUuid":null,"isSidechain":false,"attachment":{"type":"hook_success"},"type":"attachment","uuid":"x"}"#;
@@ -847,81 +667,4 @@ mod tests {
         assert_eq!(o.items[0].text.as_deref(), Some("keep me"));
     }
 
-    #[test]
-    fn launch_new_and_resume() {
-        let a = ClaudeAdapter::new("/r".into());
-        let cfg = crate::config::Config::default();
-        let c = a.launch_command(&req(None, false, None), &cfg.agents.claude).unwrap();
-        let v = args(&c);
-        assert_eq!(&v[..2], ["--session-id", "NID"]);
-        assert!(v.windows(2).any(|w| w == ["--model", "haiku"]));
-        assert!(v.windows(2).any(|w| w == ["--effort", "low"]));
-        assert!(v.windows(2).any(|w| w == ["--append-system-prompt-file", "/g/instr.md"]));
-        assert!(v.windows(2).any(|w| w == ["--plugin-dir", "/g/plugin"]));
-        let mcp = &v[v.iter().position(|x| x == "--mcp-config").unwrap() + 1];
-        let j: Value = serde_json::from_str(mcp).unwrap();
-        assert_eq!(j["mcpServers"]["frag"]["args"], serde_json::json!(["mcp", "--session", "FS"]));
-        // A shared server rides along; a header from an env var stays a reference.
-        assert_eq!(j["mcpServers"]["web"], serde_json::json!({"type": "http", "url": "http://x/mcp", "headers": {"A": "${TOK}"}}));
-        assert!(v.contains(&r#"{"autoMemoryDirectory":"/m"}"#.to_string()));
-        assert_eq!(c.get_current_dir(), Some(Path::new("/w")));
-        assert!(c.get_envs().any(|(k, v)| k == "FRAG_SESSION_ID" && v == Some(std::ffi::OsStr::new("FS"))));
-        assert!(c.get_envs().any(|(k, v)| k == "FRAG_AGENT" && v == Some(std::ffi::OsStr::new("claude"))));
-        assert!(c.get_envs().any(|(k, v)| k == "FRAG_CWD" && v == Some(std::ffi::OsStr::new("/w"))));
-        let allowed = &v[v.iter().position(|x| x == "--allowedTools").unwrap() + 1];
-        for tool in ["memory_query", "memory_read", "memory_write", "memory_feedback"] {
-            assert!(allowed.contains(&format!("mcp__frag__{tool}")), "missing {tool} in {allowed}");
-        }
-
-        let v = args(&a.launch_command(&req(Some("abc"), false, None), &cfg.agents.claude).unwrap());
-        assert_eq!(&v[..2], ["--resume", "abc"]);
-        assert!(!v.contains(&"--allow-dangerously-skip-permissions".to_string()));
-        let mut on = cfg.agents.claude.clone();
-        on.allow_bypass_permissions = true;
-        let v = args(&a.launch_command(&req(Some("abc"), false, None), &on).unwrap());
-        assert!(v.contains(&"--allow-dangerously-skip-permissions".to_string()));
-    }
-
-    #[test]
-    fn prompt_comes_first() {
-        let a = ClaudeAdapter::new("/r".into());
-        let cfg = crate::config::Config::default();
-        let v = args(&a.launch_command(&req(None, true, Some("hi there")), &cfg.agents.claude).unwrap());
-        assert_eq!(&v[..2], ["-p", "hi there"]);
-        let v = args(&a.launch_command(&req(Some("x"), false, Some("hi")), &cfg.agents.claude).unwrap());
-        assert_eq!(&v[..3], ["hi", "--resume", "x"]);
-    }
-
-    #[test]
-    fn write_native_roundtrip() {
-        let d = tempfile::tempdir().unwrap();
-        let a = ClaudeAdapter::new(d.path().into());
-        let doc = NativeDoc {
-            title: "t".into(),
-            cwd: "/w/x y".into(),
-            messages: vec![(Role::User, "header".into()), (Role::Assistant, "ok".into()), (Role::User, "q?".into()), (Role::Assistant, "a!".into())],
-        };
-        let w = a.write_native(&doc).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Only the owner may read a copied conversation.
-            assert_eq!(std::fs::metadata(&w.path).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        assert!(w.path.starts_with(d.path().join("projects/-w-x-y")));
-        assert_eq!(w.import_offset, std::fs::metadata(&w.path).unwrap().len());
-        let out = a.parse(&w.path, 0).unwrap();
-        let texts: Vec<_> = out.items.iter().filter_map(|i| i.text.clone()).collect();
-        assert_eq!(texts, ["header", "ok", "q?", "a!"]);
-        assert_eq!(out.items.iter().filter(|i| i.starts_turn).count(), 2);
-        assert_eq!(a.native_id_from_path(&w.path), Some(w.native_id.clone()));
-        // never overwrites, ids differ
-        assert_ne!(a.write_native(&doc).unwrap().native_id, w.native_id);
-    }
-
-    #[test]
-    fn slug_and_path() {
-        assert_eq!(slug(Path::new("/home/a.b/my_proj")), "-home-a-b-my-proj");
-        let a = ClaudeAdapter::new("/r".into());
-        assert_eq!(a.transcript_path(Path::new("/w x"), "ID").unwrap(), PathBuf::from("/r/projects/-w-x/ID.jsonl"));
-    }
 }

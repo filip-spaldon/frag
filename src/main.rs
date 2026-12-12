@@ -45,39 +45,6 @@ enum Cmd {
         #[command(subcommand)]
         cmd: crew::cli::CrewCmd,
     },
-    /// Start a new session
-    New {
-        #[arg(long)]
-        agent: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long)]
-        effort: Option<String>,
-        #[arg(long)]
-        cwd: Option<PathBuf>,
-        #[arg(long)]
-        title: Option<String>,
-        /// Non-interactive: send this prompt, print the reply, exit
-        #[arg(long)]
-        print: Option<String>,
-        /// Target workspace (personal or configured remote workspace name)
-        #[arg(long, default_value = "personal")]
-        workspace: String,
-        /// Live sharing mode for remote workspaces (rw | ro | private)
-        #[arg(long)]
-        share: Option<String>,
-    },
-    /// Resume the last native segment of a session
-    Resume {
-        session: String,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long)]
-        effort: Option<String>,
-        /// Non-interactive: send this prompt, print the reply, exit
-        #[arg(long)]
-        print: Option<String>,
-    },
     /// List sessions
     Ls {
         #[arg(long)]
@@ -475,12 +442,6 @@ fn main() -> Result<()> {
         Some(Cmd::Archive { session }) => cli::set_status(session, "archived"),
         Some(Cmd::Reopen { session }) => cli::reopen(session),
         Some(Cmd::Rename { session, title }) => cli::rename(session, title.join(" ")),
-        Some(Cmd::New { agent, model, effort, cwd, title, print, workspace, share }) => {
-            cli::new(agent, model, effort, cwd, title, print, workspace, share)
-        }
-        Some(Cmd::Resume { session, model, effort, print }) => {
-            cli::resume(session, model, effort, print)
-        }
         Some(Cmd::Rm { session, native }) => cli::rm(session, native),
         Some(Cmd::Usage { agent, cached, json }) => cli::usage(agent, cached, json),
         Some(Cmd::Render) => cli::render_cmd(),
@@ -764,25 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_task4_workspace_new_ls_mcp_and_asset_commands() {
-        let cli = Cli::try_parse_from(["frag", "new", "--workspace", "team-a", "--share", "rw"]).unwrap();
-        match cli.cmd {
-            Some(Cmd::New { workspace, share, .. }) => {
-                assert_eq!(workspace, "team-a");
-                assert_eq!(share.as_deref(), Some("rw"));
-            }
-            _ => panic!("expected New"),
-        }
-
-        let cli = Cli::try_parse_from(["frag", "new"]).unwrap();
-        match cli.cmd {
-            Some(Cmd::New { workspace, share, .. }) => {
-                assert_eq!(workspace, "personal");
-                assert!(share.is_none());
-            }
-            _ => panic!("expected New default"),
-        }
-
+    fn parses_task4_workspace_ls_mcp_and_asset_commands() {
         let cli = Cli::try_parse_from(["frag", "ls", "--workspace", "team-a"]).unwrap();
         match cli.cmd {
             Some(Cmd::Ls { workspace, .. }) => assert_eq!(workspace.as_deref(), Some("team-a")),

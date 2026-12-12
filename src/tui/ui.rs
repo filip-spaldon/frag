@@ -357,7 +357,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         };
         let mut items = vec![
             ("enter", "Continue", 0u8),
-            (k.get(KeyAction::New), "New", 1),
+            (k.get(KeyAction::New), "New crew", 1),
         ];
         if !app.ctx.cfg.workspaces.remote.is_empty() {
             items.push((k.get(KeyAction::Workspace), "Workspace", 2));
@@ -540,7 +540,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
     if n == 0 && inner.height > 0 {
         let y = inner.y + 3.min(inner.height - 1);
         let mut l = vec![Span::raw("No sessions in this view.   ")];
-        l.extend(hints(&[("n", "New session"), ("tab", "Other views"), ("f", "Filter")]));
+        l.extend(hints(&[("n", "New crew"), ("tab", "Other views"), ("f", "Filter")]));
         f.render_widget(Paragraph::new(Line::from(l)), Rect { y, height: 1, ..inner });
     }
 }
@@ -739,7 +739,7 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
     if n == 0 && inner.height > 0 {
         let y = inner.y + 3.min(inner.height - 1);
         let mut l = vec![Span::raw("No sessions in this workspace.   ")];
-        l.extend(hints(&[("n", "New session"), ("R", "Sync"), ("w", "Workspace"), ("tab", "Other views")]));
+        l.extend(hints(&[("R", "Sync"), ("w", "Workspace"), ("tab", "Other views")]));
         f.render_widget(Paragraph::new(Line::from(l)), Rect { y, height: 1, ..inner });
     }
 }
@@ -1223,11 +1223,8 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("↑↓  j k".into(), "Move"),
                 ("g  G".into(), "Top / bottom"),
                 ("enter".into(), "Open a crew, or continue an old session as one"),
-                ("o".into(), "Resume an old session in its last native agent"),
-                (k.detach_key().label(), "In an agent: send it to bg ([bg]; enter returns)"),
-                (String::new(), "change it in Settings → Keys"),
                 (k.get(KeyAction::Stop).into(), "On a [bg] session or a crew: stop it"),
-                (k.get(KeyAction::New).into(), "New session"),
+                (k.get(KeyAction::New).into(), "New crew"),
                 (k.get(KeyAction::Rename).into(), "Rename session"),
                 (k.get(KeyAction::Search).into(), "Search, live: enter continues, tab shows details"),
                 (k.get(KeyAction::Filter).into(), "Filter: all / agent / this folder"),
@@ -1253,44 +1250,6 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             ("Keys", false, lines, 78, n + 3)
         }
         Dialog::CrewNew(form) => return super::crew_new::draw(f, form),
-        Dialog::New(n) => {
-            let state = folder_state(&app.ctx.paths.home, &n.cwd);
-            let iw = (76u16.min(area.width) as usize).saturating_sub(6);
-            let mut v = vec![
-                field("Agent", n.agent.name().to_string(), n.field == 0, false),
-                folder_field(&n.cwd, state, n.field == 1),
-                field("Title", n.title.clone(), n.field == 2, true),
-            ];
-            if n.workspace != "personal" {
-                let share_label = match n.share_mode.as_str() {
-                    "rw" => "Shared (rw)",
-                    "ro" => "Shared (ro)",
-                    _ => "Private",
-                };
-                if n.can_share {
-                    v.push(field("Sharing", share_label.to_string(), n.field == 3, false));
-                } else {
-                    let mut spans = field_head("Sharing", n.field == 3);
-                    spans.push(Span::styled(" Private ", if n.field == 3 { theme::selected() } else { plain() }));
-                    spans.push(Span::styled("  ro token: private only", theme::warn()));
-                    v.push(Line::from(spans));
-                }
-            }
-            v.push(Line::raw(""));
-            if n.create {
-                let p = folder_path(&app.ctx.paths.home, &n.cwd).map(|p| p.display().to_string()).unwrap_or_default();
-                v.push(Line::styled(format!("Folder {} does not exist. Create it?", truncate_left(&p, iw.saturating_sub(34).clamp(8, 50))), bold()));
-                v.push(Line::from(fit_hints(&[("y enter", "Create and start", 0), ("n esc", "Back", 0)], iw)));
-            } else {
-                v.push(Line::from(fit_hints(&[("tab ↑↓", "Field", 1), ("←→", "Change", 2), ("enter", "Start", 0), ("esc", "Cancel", 0)], iw)));
-            }
-            if let Some(e) = &n.error {
-                v.push(Line::raw(""));
-                v.push(Line::styled(truncate(e, iw), theme::err()));
-            }
-            let h = v.len() as u16 + 3;
-            ("New session", false, v, 76, h)
-        }
         Dialog::PullRemote(p) => {
             let state = folder_state(&app.ctx.paths.home, &p.cwd);
             let iw = (76u16.min(area.width) as usize).saturating_sub(6);

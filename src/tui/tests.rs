@@ -144,12 +144,47 @@ fn filter_cycles_agent_and_cwd() {
     assert_eq!(f.app.sessions.len(), 2);
 }
 
+/// Moves the fixture's in-memory store into a file store (a crew needs the file DB), with a
+/// mock crew source so no real agent can start.
+fn use_file_store(f: &mut Fx) {
+    let path = f.app.ctx.paths.db.to_string_lossy().into_owned();
+    f.app.ctx.store.conn.execute("VACUUM INTO ?1", [&path]).unwrap();
+    f.app.ctx.store = Store::open(&f.app.ctx.paths.db).unwrap();
+    // A crew works in an existing folder.
+    f.app.ctx.store.conn.execute("UPDATE sessions SET cwd=?1", [f.dir.path().to_string_lossy()]).unwrap();
+    f.app.ctx.store.conn.execute("UPDATE segments SET cwd=?1", [f.dir.path().to_string_lossy()]).unwrap();
+    f.app.ctx.cfg.crew.changes = crate::crew::model::Changes::Off;
+    f.app.crew_mock = Some(crate::crew::driver::mock::Script::default());
+    f.app.reload();
+}
+
+/// The crew that continues `old`, from its `continued` event.
+fn continuing_crew(f: &Fx, old: &str) -> Option<String> {
+    f.app.ctx.store.conn.query_row(
+        "SELECT session_id FROM crew_events WHERE kind='continued' AND json_extract(payload_json,'$.session')=?1", [old], |r| r.get(0)).ok()
+}
+
 #[test]
-fn enter_sets_pending_resume() {
+fn o_on_the_list_starts_no_agent() {
     let mut f = fx();
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
     f.app.on_key(ch('o'));
-    assert!(matches!(&f.app.pending, Some(Pending::Resume { sid }) if *sid == f.claude_sid));
+    assert!(f.app.pending.is_none() && f.app.dialog.is_none());
+    assert!(matches!(f.app.screen, Screen::List));
+    let out = render(&mut f.app, 160, 8);
+    assert!(!out.contains("o resume") && !out.contains("resume"), "{out}");
+}
+
+#[test]
+fn enter_continues_an_old_session_as_a_crew() {
+    let mut f = fx();
+    use_file_store(&mut f);
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+    let crew = continuing_crew(&f, &f.claude_sid).expect("a crew continues the session");
+    assert!(matches!(&f.app.screen, Screen::Console(c) if c.sid == crew));
+    f.app.shutdown();
 }
 
 #[test]
@@ -165,7 +200,7 @@ fn detail_labels_native_workspace_imports() {
 }
 
 #[test]
-fn enter_on_mixed_session_resumes_the_last_native_segment() {
+fn enter_on_mixed_session_continues_it_as_a_crew() {
     let mut f = fx();
     let cwd = f.dir.path();
     let native_id = "01a1f4d8-109c-7973-9e6f-a2409f8b6982";
@@ -188,17 +223,17 @@ fn enter_on_mixed_session_resumes_the_last_native_segment() {
     let shown = render(&mut f.app, 120, 30);
     assert!(shown.contains("transfer from #1") && shown.contains("continue docs"), "{shown}");
     f.app.on_key(code(KeyCode::Esc));
+    // `o` starts no agent; enter continues the session as a crew, with no native resume.
     f.app.on_key(ch('o'));
-    assert!(f.app.dialog.is_none());
-    let pending = f.app.pending.take().expect("o schedules a native resume");
-    f.app.execute(pending);
-    assert!(f.app.msg.as_ref().is_some_and(|m| !m.err), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
-    let launch: (String, String) = f.app.ctx.store.conn.query_row(
-        "SELECT agent, native_id FROM launches WHERE session_id=?1", [&f.mixed_sid],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    ).unwrap();
-    assert_eq!(launch, ("codex".into(), native_id.into()));
+    assert!(f.app.dialog.is_none() && f.app.pending.is_none());
+    use_file_store(&mut f);
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(continuing_crew(&f, &f.mixed_sid).is_some());
+    let launches: i64 = f.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM launches", [], |r| r.get(0)).unwrap();
+    assert_eq!(launches, 0);
     assert_eq!(f.app.ctx.store.session_segments(&f.mixed_sid).unwrap().len(), 3);
+    f.app.shutdown();
 }
 
 #[test]
@@ -292,10 +327,13 @@ fn search_opens_detail_at_turn() {
     assert!(out.contains("/ docs"), "{out}");
     let s = f.app.search.as_ref().unwrap();
     assert!(!s.hits.is_empty());
-    // Enter schedules the matching session's native resume.
+    // Enter continues the matching session as a crew; the search stays behind the console.
+    use_file_store(&mut f);
     f.app.on_key(code(KeyCode::Enter));
-    assert!(matches!(f.app.pending.take(), Some(Pending::Resume { sid }) if sid == f.mixed_sid));
-    assert!(f.app.dialog.is_none() && f.app.search.is_some());
+    assert!(continuing_crew(&f, &f.mixed_sid).is_some());
+    assert!(f.app.pending.is_none() && f.app.dialog.is_none() && f.app.search.is_some());
+    f.app.shutdown();
+    f.app.screen = Screen::List;
     // tab opens the details at that prompt.
     f.app.on_key(code(KeyCode::Tab));
     assert!(f.app.search.is_none());
@@ -308,12 +346,14 @@ fn search_opens_detail_at_turn() {
 }
 
 #[test]
-fn enter_on_a_match_of_a_single_agent_session_resumes_it() {
+fn enter_on_a_match_of_a_single_agent_session_continues_it_as_a_crew() {
     let mut f = fx();
+    use_file_store(&mut f);
     f.app.on_key(ch('/'));
     type_str(&mut f.app, "pelican");
     f.app.on_key(code(KeyCode::Enter));
-    assert!(matches!(&f.app.pending, Some(Pending::Resume { sid }) if *sid == f.claude_sid));
+    assert!(continuing_crew(&f, &f.claude_sid).is_some());
+    f.app.shutdown();
 }
 
 #[test]
@@ -372,85 +412,13 @@ fn search_hit_in_second_segment_uses_session_turn() {
 }
 
 #[test]
-fn new_dialog_renders_and_starts() {
-    let mut f = fx();
-    f.app.dialog = Some(Dialog::New(NewForm::new(&f.app.ctx, &f.app.cwd, &f.app.workspace)));
-    let out = render(&mut f.app, 100, 24);
-    assert!(out.contains("New session") && out.contains("Agent") && out.contains("Folder") && out.contains("Title"), "{out}");
-    assert!(!out.contains("Model") && !out.contains("Effort"), "{out}");
-    // Change agent, go to cwd, set an existing dir, then a title.
-    f.app.on_key(code(KeyCode::Right));
-    let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
-    assert_eq!(n.agent, AgentKind::Codex);
-    f.app.on_key(code(KeyCode::Tab));
-    for _ in 0..20 {
-        f.app.on_key(code(KeyCode::Backspace));
-    }
-    let d = f.dir.path().to_string_lossy().into_owned();
-    type_str(&mut f.app, &d);
-    f.app.on_key(code(KeyCode::Tab));
-    type_str(&mut f.app, "My title");
-    f.app.on_key(code(KeyCode::Enter));
-    match &f.app.pending {
-        Some(Pending::New { agent, cwd, title, .. }) => {
-            assert_eq!(*agent, AgentKind::Codex);
-            assert_eq!(cwd, &f.dir.path().canonicalize().unwrap());
-            assert_eq!(title.as_deref(), Some("My title"));
-        }
-        other => panic!("expected New, got {other:?}"),
-    }
-}
-
-/// Opens the new-session dialog with `folder` typed into the Folder field.
-fn new_with_folder(f: &mut Fx, folder: &str) {
-    f.app.dialog = Some(Dialog::New(NewForm::new(&f.app.ctx, &f.app.cwd, &f.app.workspace)));
-    f.app.on_key(code(KeyCode::Tab));
-    for _ in 0..40 {
-        f.app.on_key(code(KeyCode::Backspace));
-    }
-    type_str(&mut f.app, folder);
-}
-
-#[test]
-fn new_dialog_asks_before_creating_a_missing_folder() {
-    let mut f = fx();
-    let missing = f.dir.path().join("new/sub");
-    new_with_folder(&mut f, &missing.to_string_lossy());
-    let out = render(&mut f.app, 110, 24);
-    assert!(out.contains("✗ does not exist"), "{out}");
-    f.app.on_key(code(KeyCode::Enter));
-    let out = render(&mut f.app, 110, 24);
-    assert!(out.contains("does not exist. Create it?") && f.app.pending.is_none(), "{out}");
-    // n goes back without creating anything; the form stays.
-    f.app.on_key(ch('n'));
-    assert!(!missing.exists() && f.app.pending.is_none());
-    let Some(Dialog::New(n)) = &f.app.dialog else { panic!("dialog kept open") };
-    assert!(!n.create);
-    // y creates the folder and starts.
-    f.app.on_key(code(KeyCode::Enter));
-    f.app.on_key(ch('y'));
-    assert!(missing.is_dir());
-    assert!(matches!(&f.app.pending, Some(Pending::New { cwd, .. }) if *cwd == missing.canonicalize().unwrap()));
-}
-
-#[test]
-fn new_dialog_marks_folder_state() {
-    let mut f = fx();
-    let dir = f.dir.path().to_string_lossy().into_owned();
-    new_with_folder(&mut f, &dir);
-    let out = render(&mut f.app, 110, 24);
-    assert!(out.contains("▏ ✓"), "{out}");
-    // A file is no folder.
+fn folder_state_classifies_paths() {
+    let f = fx();
     let file = f.dir.path().join("a-file");
     std::fs::write(&file, "x").unwrap();
-    f.app.on_key(code(KeyCode::Esc));
-    new_with_folder(&mut f, &file.to_string_lossy());
-    let out = render(&mut f.app, 110, 24);
-    assert!(out.contains("✗ not a folder"), "{out}");
-    f.app.on_key(code(KeyCode::Enter));
-    let Some(Dialog::New(n)) = &f.app.dialog else { panic!("dialog kept open") };
-    assert!(n.error.as_deref().unwrap_or("").contains("not a folder") && f.app.pending.is_none());
+    assert_eq!(folder_state(f.dir.path(), &f.dir.path().to_string_lossy()), FolderState::Exists);
     assert_eq!(folder_state(f.dir.path(), "~/a-file"), FolderState::NotDir);
+    assert_eq!(folder_state(f.dir.path(), "~/missing"), FolderState::Missing);
     assert_eq!(folder_state(f.dir.path(), " "), FolderState::Empty);
 }
 
@@ -636,25 +604,6 @@ fn footer_and_columns_fit_any_width() {
 }
 
 #[test]
-fn new_dialog_uses_remembered_defaults_and_wraps_fields() {
-    let mut f = fx();
-    f.app.ctx.cfg.apply_last_used(&f.app.ctx.store, &f.app.ctx.paths);
-    f.app.dialog = Some(Dialog::New(NewForm::new(&f.app.ctx, &f.app.cwd, &f.app.workspace)));
-    // 3 fields: Agent (0) -> Folder (1) -> Title (2) -> Agent (0).
-    for _ in 0..NewForm::FIELDS {
-        f.app.on_key(code(KeyCode::Tab));
-    }
-    let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
-    assert_eq!(n.field, 0);
-    f.app.on_key(code(KeyCode::Right));
-    let Some(Dialog::New(n)) = &f.app.dialog else { panic!() };
-    assert_eq!(n.agent, AgentKind::Codex);
-
-    let (_sid, spec) = crate::cli::new_spec(&f.app.ctx, n.agent, None, None, f.dir.path().to_path_buf(), Some("Demo"), None).unwrap();
-    assert_eq!((spec.model.as_deref(), spec.effort.as_deref()), (Some("m-1"), Some("low")));
-}
-
-#[test]
 fn rename_dialog_from_list_and_detail() {
     let mut f = fx();
     let sid = f.claude_sid.clone();
@@ -820,17 +769,6 @@ fn last_used_model_and_effort_preselect_unless_pinned() {
     cfg.agents.claude.default_effort = "max".into();
     cfg.apply_last_used(&f.app.ctx.store, &f.app.ctx.paths);
     assert_eq!(cfg.agents.claude.default_effort, "max");
-}
-
-#[test]
-fn resume_keeps_the_segments_own_model_and_effort() {
-    let f = fx();
-    let sid = f.app.sessions[0].id.clone();
-    let seg = f.app.ctx.store.session_segments(&sid).unwrap().pop().unwrap();
-    let spec = crate::cli::resume_spec(&sid, &seg, None, None, None);
-    assert_eq!((spec.model.as_deref(), spec.effort.as_deref()), (Some("m-1"), Some("low")));
-    let spec = crate::cli::resume_spec(&sid, &seg, Some("x".into()), Some("high".into()), None);
-    assert_eq!((spec.model.as_deref(), spec.effort.as_deref()), (Some("x"), Some("high")));
 }
 
 #[test]
@@ -1379,76 +1317,18 @@ fn workspace_switcher_cycles_and_filters_sessions_without_mutating_config() {
 }
 
 #[test]
-fn new_form_in_workspace_defaults_to_shared_rw_and_ro_locks_private() {
+fn n_opens_the_crew_dialog_in_personal_and_only_hints_in_a_team_workspace() {
     let mut f = fx();
     add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
-    add_remote_ws(&mut f.app, "readonly-ws", "https://hub.example.com", "ro");
     f.app.reload();
-
-    // 1. Personal workspace: 3 fields only, no Sharing field.
     f.app.on_key(ch('n'));
-    let personal_dialog = render(&mut f.app, 100, 24);
-    assert!(!personal_dialog.contains("Sharing"), "{personal_dialog}");
+    assert!(matches!(f.app.dialog, Some(Dialog::CrewNew(_))));
     f.app.on_key(code(KeyCode::Esc));
-
-    // 2. RW workspace: defaults to Shared (rw), cycles rw -> ro -> private -> rw.
     f.app.on_key(ch('w'));
     assert_eq!(f.app.workspace, "frag-team");
     f.app.on_key(ch('n'));
-    {
-        let Some(Dialog::New(n)) = &f.app.dialog else { panic!("expected New dialog") };
-        assert_eq!(n.workspace, "frag-team");
-        assert!(n.can_share);
-        assert_eq!(n.share_mode, "rw");
-    }
-    let rw_out = render(&mut f.app, 100, 24);
-    assert!(rw_out.contains("Sharing") && rw_out.contains("Shared (rw)"), "{rw_out}");
-
-    // Tab 3 times to Sharing field (0->1->2->3) and cycle options.
-    for _ in 0..3 {
-        f.app.on_key(code(KeyCode::Tab));
-    }
-    f.app.on_key(code(KeyCode::Right));
-    assert_eq!(match &f.app.dialog { Some(Dialog::New(n)) => n.share_mode.as_str(), _ => "" }, "ro");
-    f.app.on_key(code(KeyCode::Right));
-    assert_eq!(match &f.app.dialog { Some(Dialog::New(n)) => n.share_mode.as_str(), _ => "" }, "private");
-    f.app.on_key(code(KeyCode::Right));
-    assert_eq!(match &f.app.dialog { Some(Dialog::New(n)) => n.share_mode.as_str(), _ => "" }, "rw");
-
-    // Set existing dir and submit.
-    f.app.on_key(code(KeyCode::Tab)); // wraps to Agent (0)
-    f.app.on_key(code(KeyCode::Tab)); // Folder (1)
-    for _ in 0..30 {
-        f.app.on_key(code(KeyCode::Backspace));
-    }
-    let d = f.dir.path().to_string_lossy().into_owned();
-    type_str(&mut f.app, &d);
-    f.app.on_key(code(KeyCode::Enter));
-    match &f.app.pending {
-        Some(Pending::New { workspace, share_mode, .. }) => {
-            assert_eq!(workspace, "frag-team");
-            assert_eq!(share_mode, "rw");
-        }
-        other => panic!("expected Pending::New, got {other:?}"),
-    }
-    f.app.pending = None;
-
-    // 3. RO workspace: locked on Private with hint `ro token: private only`.
-    f.app.on_key(ch('w'));
-    assert_eq!(f.app.workspace, "readonly-ws");
-    f.app.on_key(ch('n'));
-    {
-        let Some(Dialog::New(n)) = &f.app.dialog else { panic!("expected New dialog") };
-        assert!(!n.can_share);
-        assert_eq!(n.share_mode, "private");
-    }
-    for _ in 0..3 {
-        f.app.on_key(code(KeyCode::Tab));
-    }
-    f.app.on_key(code(KeyCode::Right));
-    assert_eq!(match &f.app.dialog { Some(Dialog::New(n)) => n.share_mode.as_str(), _ => "" }, "private");
-    let ro_out = render(&mut f.app, 100, 24);
-    assert!(ro_out.contains("Private") && ro_out.contains("ro token: private only"), "{ro_out}");
+    assert!(f.app.dialog.is_none() && f.app.pending.is_none());
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("crews live in Personal")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
 }
 
 #[test]
@@ -1830,13 +1710,14 @@ fn workspace_tui_renders_cleanly_at_all_sizes() {
         assert!(out.contains("enter") && out.contains("Quit"), "{w}x{h}:\n{out}");
         assert!(!out.contains('\x1b'), "{w}x{h}:\n{out}");
     }
-    // New dialog, ShareSession dialog, PullRemote dialog, Divergence dialog also render cleanly at all 4 sizes.
+    // `n` in a team workspace opens no dialog; it says where crews live.
     f.app.on_key(ch('n'));
+    assert!(f.app.dialog.is_none());
     for (w, h) in [(160u16, 8u16), (120, 30), (60, 16), (50, 30)] {
         let out = render(&mut f.app, w, h);
-        assert!(out.contains("New session"), "{w}x{h}:\n{out}");
+        assert!(out.contains("crews live"), "{w}x{h}:\n{out}");
     }
-    f.app.on_key(code(KeyCode::Esc));
+    // ShareSession dialog, PullRemote dialog, Divergence dialog also render cleanly at all 4 sizes.
 
     f.app.sel = f.app.list_rows.iter().position(|r| matches!(r, ListRow::Local { .. })).unwrap();
     f.app.on_key(ch('p'));
@@ -2087,15 +1968,17 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
     assert!(div_out.contains("Session diverged") && div_out.contains("Pull latest remote") && div_out.contains("Keep local as private fork"), "{div_out}");
 
     // Choose option 1 ("Keep local as private fork") -> downgrades to private, clears snap_id, resumes locally.
+    use_file_store(&mut f);
     f.app.on_key(code(KeyCode::Down));
     f.app.on_key(code(KeyCode::Enter));
     let forked = f.app.ctx.store.session(&div_sid).unwrap();
     assert_eq!(forked.share_mode, "private");
     assert_eq!(forked.remote_snap_id, None);
-    assert!(matches!(&f.app.pending, Some(Pending::Resume { sid }) if *sid == div_sid));
-    f.app.pending = None;
+    assert!(f.app.pending.is_none());
+    assert!(continuing_crew(&f, &div_sid).is_some(), "the private fork continues as a crew");
+    f.app.shutdown();
 
-    // 4. PullRemote confirm on unpulled rw session -> pulls into local store and queues Pending::Resume.
+    // 4. PullRemote confirm on unpulled rw session -> pulls into local store and continues it as a crew.
     let mut f2 = fx();
     let ws_url2 = format!("http://{}", srv.addr);
     add_remote_ws(&mut f2.app, "frag-team", &ws_url2, "rw");
@@ -2115,15 +1998,17 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
     f2.app.on_key(ch('w'));
     f2.app.on_key(code(KeyCode::Enter));
     assert!(matches!(&f2.app.dialog, Some(Dialog::PullRemote(_))));
+    use_file_store(&mut f2);
     f2.app.on_key(code(KeyCode::Enter));
-    let pulled_sid = match &f2.app.pending {
-        Some(Pending::Resume { sid }) => sid.clone(),
-        other => panic!("expected Pending::Resume after pull, got {other:?}"),
-    };
-    let pulled_row = f2.app.ctx.store.session(&pulled_sid).unwrap();
+    let pulled_row = f2.app.ctx.store.session_by_remote_snap("frag-team", "snap-div-1").unwrap().expect("pulled");
+    let pulled_sid = pulled_row.id.clone();
     assert_eq!(pulled_row.remote_snap_id.as_deref(), Some("snap-div-1"));
-    f2.app.pending = None;
-    f2.app.apply_launch_outcome(Ok(crate::launch::LaunchOutcome::default()));
+    // The pulled history has no native transcript file, and the crew continues it.
+    assert!(f2.app.ctx.store.session_segments(&pulled_sid).unwrap().iter().all(|s| s.transcript_path.is_empty()));
+    assert!(continuing_crew(&f2, &pulled_sid).is_some());
+    assert!(f2.app.pending.is_none());
+    f2.app.shutdown();
+    f2.app.screen = Screen::List;
 
     // 5. Divergence option 0 ("Pull latest remote & archive local") replaces local with fresh remote session.
     f2.app.ctx.store.insert_items(
@@ -2136,10 +2021,9 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
     f2.app.on_key(code(KeyCode::Enter));
     assert!(matches!(&f2.app.dialog, Some(Dialog::Divergence(_))));
     f2.app.on_key(code(KeyCode::Enter)); // option 0
-    let replaced_sid = match &f2.app.pending {
-        Some(Pending::Resume { sid }) => sid.clone(),
-        other => panic!("expected Pending::Resume after pull latest, got {other:?}"),
-    };
+    let replaced_sid = f2.app.ctx.store.session_by_remote_snap("frag-team", "snap-div-1").unwrap().expect("replaced").id;
+    assert!(continuing_crew(&f2, &replaced_sid).is_some());
+    f2.app.shutdown();
     assert_ne!(replaced_sid, pulled_sid);
     assert_eq!(f2.app.ctx.store.session(&pulled_sid).unwrap().status, "archived");
     assert_eq!(f2.app.ctx.store.session(&replaced_sid).unwrap().remote_version, 3);
@@ -2639,26 +2523,24 @@ fn failed_workspace_resume_releases_acquired_rw_lock() {
         .position(|r| matches!(r, ListRow::Local { session, .. } if session.id == sid))
         .unwrap();
 
-    // Enter reserves the workspace snapshot before scheduling the native resume.
+    use_file_store(&mut f);
+    // Another window holds the snapshot: nothing is pulled, locked or started.
+    let other_window = crate::launch::ActiveSessionLock::try_acquire_workspace(&f.app.ctx.paths, "frag-team", "snap_multi").unwrap();
     f.app.on_key(code(KeyCode::Enter));
-    assert!(matches!(f.app.pending.take(), Some(Pending::Resume { sid: target }) if target == sid));
-    assert!(f.app.dialog.is_none());
-    assert_eq!(locks.load(Ordering::SeqCst), 1);
-    let ctx = &f.app.ctx;
-    let blocked = crate::launch::with_session_lock::<()>(ctx, &sid, None, || {
-        panic!("a second launcher must not pass the workspace reservation")
-    });
-    assert!(blocked.unwrap_err().to_string().contains("already open in another frag window"));
-    assert_eq!(unlocks.load(Ordering::SeqCst), 0);
-    assert!(crate::workspace::has_active_lock_lease(&f.app.ctx.paths, "frag-team", "snap_multi"));
+    assert!(continuing_crew(&f, &sid).is_none());
+    assert_eq!(locks.load(Ordering::SeqCst), 0);
+    drop(other_window);
 
-    // An unsuccessful start releases both the server lease and the local reservation.
-    f.app.apply_launch_outcome(Err(anyhow::anyhow!("could not start agent")));
-    assert_eq!(unlocks.load(Ordering::SeqCst), 1, "failed resume must unlock session");
-    assert!(
-        !crate::workspace::has_active_lock_lease(&f.app.ctx.paths, "frag-team", "snap_multi"),
-        "local lock lease must be removed after a failed resume"
-    );
+    // Enter takes the snapshot reservation and the server lease, seeds the crew from the
+    // session's history, and gives both back: the crew is a separate local session.
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none() && f.app.dialog.is_none());
+    assert!(continuing_crew(&f, &sid).is_some());
+    assert_eq!(locks.load(Ordering::SeqCst), 1);
+    assert_eq!(unlocks.load(Ordering::SeqCst), 1, "the lease is released once the crew is seeded");
+    assert!(!crate::workspace::has_active_lock_lease(&f.app.ctx.paths, "frag-team", "snap_multi"));
+    drop(crate::launch::ActiveSessionLock::try_acquire_workspace(&f.app.ctx.paths, "frag-team", "snap_multi").expect("reservation released"));
+    f.app.shutdown();
 
     server.join().unwrap();
 }
@@ -2688,8 +2570,8 @@ fn active_session_blocks_reentry_in_both_personal_and_workspace() {
     let personal_out = render(&mut f.app, 120, 20);
     assert!(personal_out.contains("[open]"), "expected [open] badge in Personal list:\n{personal_out}");
 
-    f.app.on_key(ch('o'));
-    assert!(f.app.pending.is_none(), "must not launch already-open Personal session");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none(), "must not open already-open Personal session");
     assert!(
         f.app.msg.as_ref().is_some_and(|m| m.text.contains("already open in another frag window")),
         "{:?}",
@@ -2721,8 +2603,10 @@ fn active_session_blocks_reentry_in_both_personal_and_workspace() {
     f.app.on_key(ch('w'));
     assert_eq!(f.app.workspace, "personal");
     f.app.sel = f.app.sessions.iter().position(|s| s.id == p_sid).unwrap();
-    f.app.on_key(ch('o'));
-    assert!(f.app.pending.is_some(), "re-entry must succeed once other window closes");
+    use_file_store(&mut f);
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(continuing_crew(&f, &p_sid).is_some(), "re-entry must succeed once other window closes");
+    f.app.shutdown();
 }
 
 
@@ -2798,10 +2682,10 @@ fn background_session_shows_bg_badge_and_count() {
     link.set_attention_for_test(true);
     let out = render(&mut f.app, 140, 20);
     assert!(out.contains("[bg !]"), "{out}");
-    // Help names the detach key.
+    // No agent can be started from the list, so Help says nothing about detaching or resuming one.
     f.app.on_key(ch('?'));
     let out = render(&mut f.app, 140, 40);
-    assert!(out.contains("ctrl+]") && out.contains("send it to bg") && out.contains("change it in Settings"), "{out}");
+    assert!(out.contains("New crew") && !out.contains("send it to bg") && !out.contains("Resume an old session"), "{out}");
 }
 
 #[test]

@@ -484,7 +484,7 @@ impl KeyAction {
 
     pub fn title(self) -> &'static str {
         match self {
-            KeyAction::New => "New session",
+            KeyAction::New => "New crew",
             KeyAction::Rename => "Rename session",
             KeyAction::Search => "Search",
             KeyAction::Filter => "Filter",

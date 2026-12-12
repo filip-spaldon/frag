@@ -6,9 +6,9 @@ pub mod codex;
 #[cfg(test)]
 mod headless_tests;
 
-use crate::config::{AgentCfg, Paths};
+use crate::config::Paths;
 use crate::crew::model::{Access, Approvals, Role};
-use crate::model::{AgentKind, ParseOutput, NativeDoc};
+use crate::model::{AgentKind, ParseOutput};
 use anyhow::{Context, Result, bail};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -25,8 +25,6 @@ pub struct Injection {
     pub instructions_text: Option<String>,
     /// Claude plugin directory with shared skills and subagents (`--plugin-dir`).
     pub plugin_dir: Option<PathBuf>,
-    /// Shared memory directory (`~/.config/frag/memory`).
-    pub memory_dir: Option<PathBuf>,
     /// frag executable used as the MCP server: `<frag_bin> mcp --session <id>`.
     pub frag_bin: Option<PathBuf>,
     /// Shared MCP servers for this agent (`mcp.toml`), already filtered.
@@ -41,28 +39,6 @@ pub struct Injection {
     pub subagents: Vec<(String, PathBuf)>,
     /// Claude crew roles: subagent names to deny (`--disallowedTools`); `*` denies every subagent.
     pub denied_subagents: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct LaunchRequest {
-    pub cwd: PathBuf,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    /// Native session id to resume; `None` starts a new session.
-    pub resume: Option<String>,
-    /// Pre-assigned native id for a new session (Claude `--session-id`); ignored by Codex.
-    pub new_native_id: Option<String>,
-    /// frag session id (env `FRAG_SESSION_ID`, MCP `--session`).
-    pub frag_session: String,
-    pub injection: Injection,
-    /// Prompt for a non-interactive launch.
-    pub initial_prompt: Option<String>,
-    /// Non-interactive mode (`claude -p`, `codex exec`): stdout is captured by the caller.
-    pub print: bool,
-    /// Active team workspace name (`None` or `Some("personal")` for personal).
-    pub workspace: Option<String>,
-    /// Per-launch isolated agent home override (Codex: `CODEX_HOME`, Agy: `HOME`).
-    pub home_override: Option<PathBuf>,
 }
 
 /// One headless crew process: a fresh native session, no resume of any kind (frag owns the
@@ -158,38 +134,6 @@ pub(crate) fn active_workspace(ws: Option<&str>) -> Option<&str> {
         .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("personal"))
 }
 
-/// A new native transcript staged or published in a frag-owned agent home.
-#[derive(Debug)]
-pub struct NativeWrite {
-    pub native_id: String,
-    pub path: PathBuf,
-    /// Imported bytes for JSONL, or imported step count for SQLite.
-    pub import_offset: u64,
-    /// A native SQLite file stays hidden from indexing until the segment is registered.
-    pub staged: Option<PathBuf>,
-}
-
-impl NativeWrite {
-    pub fn file(&self) -> &Path {
-        self.staged.as_deref().unwrap_or(&self.path)
-    }
-
-    pub fn publish(&self) -> Result<()> {
-        if let Some(staged) = &self.staged {
-            std::fs::hard_link(staged, &self.path).context("publishing native transcript")?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for NativeWrite {
-    fn drop(&mut self) {
-        if let Some(staged) = &self.staged {
-            let _ = std::fs::remove_file(staged);
-        }
-    }
-}
-
 pub trait Adapter: Send + Sync {
     fn kind(&self) -> AgentKind;
 
@@ -203,39 +147,6 @@ pub trait Adapter: Send + Sync {
     /// unconsumed and must ignore (and count) unknown record types.
     fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput>;
 
-    /// Builds the command for a new or resumed session (SPEC §8, §9).
-    fn launch_command(&self, req: &LaunchRequest, cfg: &AgentCfg) -> Result<Command>;
-
-    /// Finds the native session created by a launch started at `since_ms` in `cwd`,
-    /// skipping native ids already claimed by other launches.
-    fn identify_new(&self, cwd: &Path, since_ms: i64, claimed: &[String]) -> Result<Option<(String, PathBuf)>>;
-
-    /// Transcript path when it is known in advance (Claude pre-assigned ids).
-    fn transcript_path(&self, _cwd: &Path, _native_id: &str) -> Option<PathBuf> {
-        None
-    }
-
-    /// Writes a new native session when opening shared workspace history.
-    fn write_native(&self, doc: &NativeDoc) -> Result<NativeWrite>;
-}
-
-/// TOML basic string (with quotes), escaped.
-pub fn toml_string(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => o.push_str(&format!("\\u{:04X}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
 }
 
 pub fn adapter(kind: AgentKind, paths: &Paths) -> Box<dyn Adapter> {
@@ -345,11 +256,6 @@ mod tests {
     }
 
     #[test]
-    fn toml_escaping() {
-        assert_eq!(toml_string("a\"b\\c\nd\te\u{1}"), r#""a\"b\\c\nd\te\u0001""#);
-    }
-
-    #[test]
     fn partial_last_line_is_not_consumed() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("t.jsonl");
@@ -363,85 +269,4 @@ mod tests {
         assert_eq!(off2, 17);
     }
 
-    #[test]
-    fn launch_commands_propagate_frag_workspace_and_claude_allowed_tools() {
-        let cfg = crate::config::Config::default();
-        let req = LaunchRequest {
-            cwd: "/w".into(),
-            model: Some("opus".into()),
-            effort: Some("high".into()),
-            resume: None,
-            new_native_id: Some("11111111-1111-1111-1111-111111111111".into()),
-            frag_session: "FS-WS".into(),
-            injection: Injection {
-                instructions_file: Some("/g/ws/frag-team/claude/instructions.md".into()),
-                plugin_dir: Some("/g/ws/frag-team/claude-plugin".into()),
-                frag_bin: Some("/bin/frag".into()),
-                ..Default::default()
-            },
-            initial_prompt: None,
-            print: false,
-            workspace: Some("frag-team".into()),
-            home_override: Some("/tmp/ws-override".into()),
-        };
-
-        // Claude: canonical CLAUDE_CONFIG_DIR preserved, FRAG_WORKSPACE set, --workspace in MCP args, all remaining tools allowed.
-        let cl = claude::ClaudeAdapter::new("/canonical/claude".into());
-        let cl_cmd = cl.launch_command(&req, &cfg.agents.claude).unwrap();
-        assert!(cl_cmd.get_envs().any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v == Some(std::ffi::OsStr::new("/canonical/claude"))));
-        assert!(cl_cmd.get_envs().any(|(k, v)| k == "FRAG_WORKSPACE" && v == Some(std::ffi::OsStr::new("frag-team"))));
-        let cl_args: Vec<String> = cl_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        let mcp_json = &cl_args[cl_args.iter().position(|x| x == "--mcp-config").unwrap() + 1];
-        let parsed: serde_json::Value = serde_json::from_str(mcp_json).unwrap();
-        assert_eq!(
-            parsed["mcpServers"]["frag"]["args"],
-            serde_json::json!(["mcp", "--session", "FS-WS", "--workspace", "frag-team"])
-        );
-        let allowed = &cl_args[cl_args.iter().position(|x| x == "--allowedTools").unwrap() + 1];
-        let tools = [
-            "history_sessions",
-            "history_search",
-            "history_show",
-            "history_tool_output",
-            "memory_query",
-            "memory_read",
-            "memory_write",
-            "memory_feedback",
-            "memory_topic",
-            "workspace_sessions",
-            "workspace_session_read",
-        ];
-        for tool in tools {
-            assert!(allowed.contains(&format!("mcp__frag__{tool}")), "missing {tool} in {allowed}");
-        }
-
-        // Codex: CODEX_HOME uses home_override, FRAG_WORKSPACE set, --workspace in MCP args.
-        let cx = codex::CodexAdapter::new("/canonical/codex".into());
-        let cx_cmd = cx.launch_command(&req, &cfg.agents.codex).unwrap();
-        assert!(cx_cmd.get_envs().any(|(k, v)| k == "CODEX_HOME" && v == Some(std::ffi::OsStr::new("/tmp/ws-override"))));
-        assert!(cx_cmd.get_envs().any(|(k, v)| k == "FRAG_WORKSPACE" && v == Some(std::ffi::OsStr::new("frag-team"))));
-        let cx_args: Vec<String> = cx_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert!(cx_args.windows(2).any(|w| w == ["-c", r#"mcp_servers.frag.args=["mcp", "--session", "FS-WS", "--workspace", "frag-team"]"#]));
-
-        // Agy: HOME uses home_override, FRAG_WORKSPACE set.
-        let agy = agy::AgyAdapter::new("/canonical/agy/.gemini".into());
-        let agy_cmd = agy.launch_command(&req, &cfg.agents.agy).unwrap();
-        assert!(agy_cmd.get_envs().any(|(k, v)| k == "HOME" && v == Some(std::ffi::OsStr::new("/tmp/ws-override"))));
-        assert!(agy_cmd.get_envs().any(|(k, v)| k == "FRAG_WORKSPACE" && v == Some(std::ffi::OsStr::new("frag-team"))));
-
-        // Personal workspace omits --workspace and does not set FRAG_WORKSPACE.
-        let mut personal_req = req;
-        personal_req.workspace = Some("personal".into());
-        personal_req.home_override = None;
-        let cl_p = cl.launch_command(&personal_req, &cfg.agents.claude).unwrap();
-        assert!(!cl_p.get_envs().any(|(k, v)| k == "FRAG_WORKSPACE" && v.is_some()));
-        let cl_p_args: Vec<String> = cl_p.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        let mcp_p = &cl_p_args[cl_p_args.iter().position(|x| x == "--mcp-config").unwrap() + 1];
-        let parsed_p: serde_json::Value = serde_json::from_str(mcp_p).unwrap();
-        assert_eq!(parsed_p["mcpServers"]["frag"]["args"], serde_json::json!(["mcp", "--session", "FS-WS"]));
-        let cx_p = cx.launch_command(&personal_req, &cfg.agents.codex).unwrap();
-        assert!(cx_p.get_envs().any(|(k, v)| k == "CODEX_HOME" && v == Some(std::ffi::OsStr::new("/canonical/codex"))));
-        let agy_p = agy.launch_command(&personal_req, &cfg.agents.agy).unwrap();
-        assert!(agy_p.get_envs().any(|(k, v)| k == "HOME" && v == Some(std::ffi::OsStr::new("/canonical/agy"))));
-    }
 }

@@ -79,14 +79,13 @@ pub fn run() -> Result<()> {
         let cfg = ctx.cfg.agent(agy).clone();
         std::thread::spawn(move || crate::adapters::agy::catalog::refresh(&root, &cfg, false).unwrap_or(false))
     });
-    let saved_termios = crate::pty::save_termios();
     enter(None)?;
     let res = (|| -> Result<()> {
         let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
         let mut app = App::new(ctx);
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
         app.resume_rate_limited();
-        let res = event_loop(&mut term, &mut app, &mut model_refresh, saved_termios);
+        let res = event_loop(&mut term, &mut app, &mut model_refresh);
         app.shutdown();
         res
     })();
@@ -106,7 +105,6 @@ fn event_loop(
     term: &mut Term,
     app: &mut App,
     model_refresh: &mut Option<std::thread::JoinHandle<bool>>,
-    saved_termios: Option<crate::pty::SavedTermios>,
 ) -> Result<()> {
     while !app.quit {
         if model_refresh.as_ref().is_some_and(|job| job.is_finished())
@@ -144,13 +142,6 @@ fn event_loop(
                 app::Pending::Attach { sid } => match app.bg_link(&sid) {
                     Some(link) => app.begin_attach(link),
                     None => app.reload(),
-                },
-                // Stay inside the alternate screen: the agent runs in a PTY on its own thread,
-                // so the main shell screen is never flashed or polluted. The TUI keeps drawing
-                // ("starting …") until it runs.
-                p => match app.start_hosted(p, saved_termios) {
-                    Ok(link) => app.begin_attach(link),
-                    Err(e) => app.apply_launch_outcome(Err(e)),
                 },
             }
             continue;

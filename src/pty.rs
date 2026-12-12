@@ -1,3 +1,6 @@
+// Phase 5 task 10 removes this: nothing starts a hosted agent any more
+#![allow(dead_code)]
+
 //! PTY helpers for TUI-launched agents (`bg` hosts them).
 //!
 //! An agent runs inside its own pseudo-terminal while `frag` stays in the outer terminal's

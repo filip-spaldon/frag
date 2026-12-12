@@ -12,7 +12,7 @@ use crate::config::{AccessRole, KeyAction, RemoteWorkspaceCfg, format_key_event}
 use crate::settings::{self, Tab};
 use crate::usage::{self, UsageSnapshot};
 use crate::workspace::{self, LivePushOutcome, PublishNoteInput, PullOrResumeOutcome, RemoteSessionTurn, TurnTimestamp};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::collections::{HashMap, HashSet};
@@ -269,30 +269,11 @@ const BG_BLOCKED: &str = "session is running in bg — enter on it to return to 
 /// Something that needs the real terminal; the main loop suspends the TUI to run it.
 #[derive(Clone, Debug)]
 pub enum Pending {
-    /// Resumes the last segment of a session.
-    Resume { sid: String },
-    New {
-        agent: AgentKind,
-        cwd: PathBuf,
-        title: Option<String>,
-        workspace: String,
-        share_mode: String,
-    },
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
     Edit { path: PathBuf, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter },
     CrewEdit { role: crate::crew::model::Role },
     /// Brings back the agent of a session that runs in the background.
     Attach { sid: String },
-}
-
-impl Pending {
-    /// The session a launch opens, when known before it runs (a new session gets its id later).
-    fn sid(&self) -> Option<&str> {
-        match self {
-            Pending::Resume { sid } | Pending::Attach { sid } => Some(sid),
-            Pending::New { .. } | Pending::Edit { .. } | Pending::CrewEdit { .. } => None,
-        }
-    }
 }
 
 /// An agent launched from the TUI: its launch thread hosts it (`bg`) and sends the outcome
@@ -584,19 +565,6 @@ impl UsageForm {
 
 // ---------- forms ----------
 
-pub struct NewForm {
-    pub agent: AgentKind,
-    pub cwd: String,
-    pub title: String,
-    pub workspace: String,
-    pub share_mode: String,
-    pub can_share: bool,
-    pub field: usize,
-    pub error: Option<String>,
-    /// The folder does not exist and the form asks whether to create it.
-    pub create: bool,
-}
-
 /// Whether the folder of a new session can be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FolderState {
@@ -625,36 +593,6 @@ pub fn folder_state(home: &Path, raw: &str) -> FolderState {
         Some(p) if p.is_dir() => FolderState::Exists,
         Some(p) if p.exists() => FolderState::NotDir,
         Some(_) => FolderState::Missing,
-    }
-}
-
-impl NewForm {
-    pub const FIELDS: usize = 3;
-    pub fn field_count(&self) -> usize {
-        if self.workspace == "personal" { Self::FIELDS } else { 4 }
-    }
-    pub(super) fn new(ctx: &Ctx, cwd: &str, workspace: &str) -> Self {
-        let agent = AgentKind::ALL.into_iter().find(|&a| ctx.cfg.agent_enabled(a)).unwrap_or(AgentKind::Claude);
-        let can_share = workspace != "personal"
-            && ctx
-                .cfg
-                .workspaces
-                .remote
-                .iter()
-                .find(|w| w.name == workspace)
-                .is_some_and(|w| matches!(AccessRole::parse(&w.role), Some(AccessRole::Rw | AccessRole::Admin)));
-        let share_mode = if can_share { "rw".to_string() } else { "private".to_string() };
-        NewForm {
-            agent,
-            cwd: cwd.to_string(),
-            title: String::new(),
-            workspace: workspace.to_string(),
-            share_mode,
-            can_share,
-            field: 0,
-            error: None,
-            create: false,
-        }
     }
 }
 
@@ -809,7 +747,6 @@ pub enum Dialog {
     Settings(SettingsForm),
     Publish(PublishForm),
     Usage(Box<UsageForm>),
-    New(NewForm),
     CrewNew(Box<CrewNew>),
     PullRemote(PullRemoteForm),
     Divergence(DivergenceForm),
@@ -1543,50 +1480,8 @@ impl App {
                 Ok(false) => self.error("the editor exited with an error"),
                 Err(error) => self.error(format!("{error:#}")),
             }
-            return;
         }
-        let res = Self::run_pending(&self.ctx, &p, None, self.workspace_reservation());
-        self.apply_launch_outcome(res);
-        self.refresh();
-        self.reopen_detail_if_open();
-    }
-
-    /// Starts a launch on its own thread with the agent hosted in a PTY (`bg`); the caller
-    /// attaches to the returned link. The thread owns the session lock and the workspace
-    /// reservation until its exit sync is done, and releases the server lease if the launch
-    /// did not.
-    pub fn start_hosted(&mut self, p: Pending, termios: Option<crate::pty::SavedTermios>) -> Result<Arc<bg::Link>> {
-        anyhow::ensure!(std::env::var_os("FRAG_CREW_MOCK_SCRIPT").is_none(), "native launch disabled in crew fixture mode");
-        let ctx = self.ctx.reopen().context("an in-memory store cannot host an agent")??;
-        let link = Arc::new(bg::Link::new());
-        if let Some(sid) = p.sid() {
-            link.set_sid(sid);
-        }
-        let agent = match &p {
-            Pending::New { agent, .. } => Some(*agent),
-            Pending::Resume { sid } => self.ctx.store.session(sid).ok().and_then(|s| s.chain.last().copied()),
-            Pending::Edit { .. } | Pending::CrewEdit { .. } | Pending::Attach { .. } => None,
-        };
-        if let Some(a) = agent {
-            link.set_agent(a);
-        }
-        let open = self.workspace_open.take();
-        let (tx, rx) = mpsc::channel();
-        let thread_link = link.clone();
-        let handle = std::thread::Builder::new()
-            .name("frag-agent".into())
-            .spawn(move || {
-                let _finish = bg::FinishOnDrop(thread_link.clone());
-                let hooks = launch::PtyHooks { termios, link: thread_link };
-                let res = Self::run_pending(&ctx, &p, Some(hooks), open.as_ref().map(|o| &o.reservation));
-                if let Some(open) = open {
-                    release_open(&ctx, open);
-                }
-                let _ = tx.send(res);
-            })
-            .context("starting the agent thread")?;
-        self.bg.push(BgAgent { link: link.clone(), handle: Some(handle), rx, announced: false, stopping: None, killed: false, workspace: None });
-        Ok(link)
+        // `Attach` is handled by the event loop.
     }
 
     /// Shows the agent once it runs: until then the TUI draws "starting …" and `esc` leaves it
@@ -1864,39 +1759,6 @@ impl App {
         }
     }
 
-    fn run_pending(
-        ctx: &Ctx,
-        p: &Pending,
-        pty: Option<launch::PtyHooks>,
-        reservation: Option<&launch::ActiveSessionLock>,
-    ) -> Result<launch::LaunchOutcome> {
-        match p {
-            Pending::Resume { sid } => launch::with_session_lock(ctx, sid, reservation, || {
-                cli::resume_last_locked(ctx, sid, None, None, None, pty)
-            }),
-            Pending::New { agent, cwd, title, workspace, share_mode } => {
-                let (sid, spec) = if workspace == "personal" && share_mode == "private" {
-                    cli::new_spec(ctx, *agent, None, None, cwd.clone(), title.as_deref(), None)?
-                } else {
-                    cli::new_spec_in(
-                        ctx,
-                        *agent,
-                        None,
-                        None,
-                        cwd.clone(),
-                        title.as_deref(),
-                        None,
-                        workspace,
-                        Some(share_mode.as_str()),
-                    )?
-                };
-                cli::finish_quiet(ctx, &sid, launch::launch_with_pty(ctx, &spec, pty, reservation))
-            }
-            Pending::Edit { .. } | Pending::CrewEdit { .. } => unreachable!("handled by execute"),
-            Pending::Attach { .. } => unreachable!("handled by the event loop"),
-        }
-    }
-
     // ---------- keys ----------
 
     pub fn on_key(&mut self, k: KeyEvent) {
@@ -1998,8 +1860,8 @@ impl App {
                     Ok(form) => self.dialog = Some(Dialog::CrewNew(Box::new(form))),
                     Err(error) => self.error(format!("{error:#}")),
                 }
-            } else if std::env::var_os("FRAG_CREW_MOCK_SCRIPT").is_none() {
-                self.dialog = Some(Dialog::New(NewForm::new(&self.ctx, &self.cwd, &self.workspace)));
+            } else {
+                self.info("crews live in Personal: press w to switch there, then n");
             }
             return;
         }
@@ -2082,7 +1944,6 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => self.sel = 0,
             KeyCode::Char('G') | KeyCode::End => self.sel = n.saturating_sub(1),
             KeyCode::Enter => self.act_open(),
-            KeyCode::Char('o') if self.workspace == "personal" => self.act_resume(),
             _ => {}
         }
     }
@@ -2143,13 +2004,8 @@ impl App {
             return;
         }
         if self.workspace == "personal" {
-            match self.selected().map(|s| s.id.clone()) {
-                // A native agent still running here: back to it. Any other old session continues as a crew.
-                Some(sid) if !self.is_bg(&sid) => {
-                    if let Err(error) = self.continue_as_crew(&sid) { self.error(format!("{error:#}")); }
-                }
-                _ => self.act_resume(),
-            }
+            // A native agent still running here: back to it. Any other old session continues as a crew.
+            if let Some(session) = self.selected().cloned() { self.open_as_crew(&session); }
             return;
         }
         let Some(row) = self.selected_list_row().cloned() else { return };
@@ -2275,7 +2131,7 @@ impl App {
                         self.info(format!("fast-forwarded to v{remote_version}"));
                     }
                     match self.ctx.store.session(&session_id) {
-                        Ok(target) => self.resume_session(&target),
+                        Ok(target) => self.open_as_crew(&target),
                         Err(e) => self.error(format!("{e:#}")),
                     }
                 }
@@ -2304,7 +2160,7 @@ impl App {
             }
             return;
         }
-        self.resume_session(s);
+        self.open_as_crew(s);
     }
 
     fn open_remote_row(&mut self, snap: &SharedSessionCacheRow) {
@@ -2432,15 +2288,6 @@ impl App {
         self.dialog = Some(Dialog::ShareSession(form));
     }
 
-    fn act_resume(&mut self) {
-        let Some(s) = self.selected().cloned() else { return };
-        self.resume_session(&s);
-    }
-
-    fn workspace_reservation(&self) -> Option<&launch::ActiveSessionLock> {
-        self.workspace_open.as_ref().map(|open| &open.reservation)
-    }
-
     fn release_workspace_open(&mut self) {
         if let Some(open) = self.workspace_open.take() {
             release_open(&self.ctx, open);
@@ -2473,8 +2320,10 @@ impl App {
         Ok(outcome)
     }
 
-    /// `enter` on a session (the list, or a search match): resume its last segment.
-    fn resume_session(&mut self, s: &SessionRow) {
+    /// `enter` on a session: it continues as a crew seeded from its history. A pulled shared
+    /// session holds its server lease and snapshot reservation only while the crew is seeded:
+    /// the crew is a separate local session, nothing of it is written back to the shared one.
+    fn open_as_crew(&mut self, s: &SessionRow) {
         if self.is_bg(&s.id) {
             self.pending = Some(Pending::Attach { sid: s.id.clone() });
             return;
@@ -2486,10 +2335,9 @@ impl App {
             self.active_sessions.insert(s.id.clone());
             return self.error("session is already open in another frag window");
         }
-        if s.chain.is_empty() {
-            return self.error("session has no segments");
-        }
-        self.pending = Some(Pending::Resume { sid: s.id.clone() });
+        let result = self.continue_as_crew(&s.id);
+        self.release_workspace_open();
+        if let Err(error) = result { self.error(format!("{error:#}")); }
     }
 
     fn open_rename(&mut self) {
@@ -3021,7 +2869,6 @@ impl App {
                     Outcome::Keep
                 }
             }
-            Dialog::New(f) => new_key(f, k, &self.ctx),
             Dialog::PullRemote(f) => pull_remote_key(f, k, &self.ctx),
             Dialog::Divergence(f) => divergence_key(f, k),
             Dialog::ShareSession(f) => share_session_key(f, k, &self.ctx),
@@ -3214,31 +3061,6 @@ impl App {
 
     fn confirm(&mut self, d: Dialog) {
         match d {
-            Dialog::New(mut f) => {
-                let home = self.ctx.paths.home.clone();
-                if folder_state(&home, &f.cwd) == FolderState::Missing {
-                    if !f.create {
-                        f.create = true;
-                        self.dialog = Some(Dialog::New(f));
-                        return;
-                    }
-                    f.create = false;
-                    if let Some(p) = folder_path(&home, &f.cwd)
-                        && let Err(e) = std::fs::create_dir_all(&p)
-                    {
-                        f.error = Some(format!("creating {}: {e}", p.display()));
-                        self.dialog = Some(Dialog::New(f));
-                        return;
-                    }
-                }
-                match self.new_pending(&f) {
-                    Ok(p) => self.pending = Some(p),
-                    Err(e) => {
-                        f.error = Some(format!("{e:#}"));
-                        self.dialog = Some(Dialog::New(f));
-                    }
-                }
-            }
             Dialog::PullRemote(mut f) => {
                 let home = self.ctx.paths.home.clone();
                 if folder_state(&home, &f.cwd) == FolderState::Missing {
@@ -3281,7 +3103,10 @@ impl App {
                         self.search_back = None;
                         self.reload();
                         self.select_session(&session_id);
-                        self.pending = Some(Pending::Resume { sid: session_id });
+                        match self.ctx.store.session(&session_id) {
+                            Ok(row) => self.open_as_crew(&row),
+                            Err(e) => self.error(format!("{e:#}")),
+                        }
                     }
                     Ok(PullOrResumeOutcome::LockedByOther { locked_by, .. }) => {
                         let banner = format!("locked by @{locked_by} — read-only (press f to fork private)");
@@ -3322,7 +3147,7 @@ impl App {
                             self.select_session(&session_id);
                             self.info("pulled latest remote & archived local");
                             match self.ctx.store.session(&session_id) {
-                                Ok(row) => self.resume_session(&row),
+                                Ok(row) => self.open_as_crew(&row),
                                 Err(e) => self.error(format!("{e:#}")),
                             }
                         }
@@ -3375,7 +3200,7 @@ impl App {
                     drop(local);
                     self.info("kept local as private fork");
                     if let Ok(row) = self.ctx.store.session(&f.local_session_id) {
-                        self.resume_session(&row);
+                        self.open_as_crew(&row);
                     }
                 }
             }
@@ -4191,22 +4016,6 @@ impl App {
         self.reload();
     }
 
-    fn new_pending(&self, f: &NewForm) -> Result<Pending> {
-        let Some(path) = folder_path(&self.ctx.paths.home, &f.cwd) else { bail!("enter a folder") };
-        let cwd = path.canonicalize().with_context(|| format!("folder {}", path.display()))?;
-        if !cwd.is_dir() {
-            bail!("{} is not a folder", cwd.display());
-        }
-        let title = f.title.trim();
-        Ok(Pending::New {
-            agent: f.agent,
-            cwd,
-            title: (!title.is_empty()).then(|| title.to_string()),
-            workspace: f.workspace.clone(),
-            share_mode: f.share_mode.clone(),
-        })
-    }
-
     // ---------- derived data for the UI ----------
 
     /// Estimated tokens of a session: dialog text, tool markers, tool I/O.
@@ -4303,56 +4112,6 @@ fn highlight_snippet(text: &str, terms: &[String]) -> String {
         out.push('…');
     }
     out
-}
-
-fn cycle_share_mode(cur: &str, step: i32) -> String {
-    const MODES: [&str; 3] = ["rw", "ro", "private"];
-    let i = MODES.iter().position(|&m| m == cur).unwrap_or(0) as i32;
-    MODES[(i + step).rem_euclid(MODES.len() as i32) as usize].to_string()
-}
-
-fn new_key(f: &mut NewForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
-    f.error = None;
-    if f.create {
-        return match k.code {
-            KeyCode::Char('y') | KeyCode::Enter => Outcome::Done,
-            KeyCode::Char('n') | KeyCode::Esc => {
-                f.create = false;
-                Outcome::Keep
-            }
-            _ => Outcome::Keep,
-        };
-    }
-    match k.code {
-        KeyCode::Esc => return Outcome::Close,
-        KeyCode::Enter => return Outcome::Done,
-        _ => {}
-    }
-    let n_fields = f.field_count();
-    if nav(&mut f.field, n_fields, k) {
-        return Outcome::Keep;
-    }
-    let step = match k.code {
-        KeyCode::Left => -1,
-        KeyCode::Right => 1,
-        _ => 0,
-    };
-    match f.field {
-        0 if step != 0 => {
-            f.agent = cycle_agent(ctx, f.agent, step);
-        }
-        1 => {
-            text_edit(&mut f.cwd, k);
-        }
-        2 => {
-            text_edit(&mut f.title, k);
-        }
-        3 if step != 0 && f.can_share => {
-            f.share_mode = cycle_share_mode(&f.share_mode, step);
-        }
-        _ => {}
-    }
-    Outcome::Keep
 }
 
 fn pull_remote_key(f: &mut PullRemoteForm, k: KeyEvent, ctx: &Ctx) -> Outcome {

@@ -1,3 +1,6 @@
+// Phase 5 task 10 removes this: nothing starts a hosted agent any more
+#![allow(dead_code)]
+
 //! Background agents: every agent the TUI launches runs in a PTY hosted by its launch thread,
 //! with a virtual terminal (`vt100`) that mirrors its screen. The TUI attaches to one agent at
 //! a time (its output goes to the real terminal, the keyboard goes to it) and detaches with the

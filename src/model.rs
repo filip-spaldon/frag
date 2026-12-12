@@ -220,20 +220,6 @@ pub struct ParseOutput {
     pub side: Vec<SideQa>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    User,
-    Assistant,
-}
-
-/// Text messages to write into a new native workspace session.
-#[derive(Clone, Debug, Default)]
-pub struct NativeDoc {
-    pub title: String,
-    pub cwd: String,
-    pub messages: Vec<(Role, String)>,
-}
-
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }

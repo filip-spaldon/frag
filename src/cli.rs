@@ -3,13 +3,13 @@
 use crate::config::{self, Config, Paths};
 use crate::adapters;
 use crate::ingest;
-use crate::launch::{self, LaunchSpec, PLACEHOLDER_TITLE};
+use crate::launch;
 use crate::memory::{self, MemoryTier, QueryOpts};
 use crate::render;
 use crate::trash;
 use crate::workspace::{self, JoinOpts, PublishNoteInput, ShareSessionOpts};
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
-use crate::store::{SegmentRow, SessionFilter, SessionRow, Store, Visibility};
+use crate::store::{SessionFilter, SessionRow, Store, Visibility};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::path::PathBuf;
@@ -305,235 +305,6 @@ pub fn attach(segment: String, session: String) -> Result<()> {
     Ok(())
 }
 
-
-fn parse_agent(a: &str) -> Result<AgentKind> {
-    AgentKind::parse(a).with_context(|| format!("unknown agent '{a}' (claude|codex|agy)"))
-}
-
-fn print_outcome(sid: &str, out: &launch::LaunchOutcome) {
-    if let Some(text) = &out.stdout {
-        print!("{}", plain(text));
-        if !text.ends_with('\n') {
-            println!();
-        }
-    }
-    println!("session {sid}");
-    match (&out.native_id, &out.segment_id) {
-        (Some(n), Some(seg)) => println!("linked {seg} (native {n})"),
-        _ => eprintln!("frag: warning: no native transcript found for this launch"),
-    }
-}
-
-/// Creates the frag session and the launch spec of a brand-new native session (personal workspace).
-pub fn new_spec(
-    ctx: &Ctx,
-    kind: AgentKind,
-    model: Option<String>,
-    effort: Option<String>,
-    cwd: PathBuf,
-    title: Option<&str>,
-    print: Option<String>,
-) -> Result<(String, LaunchSpec)> {
-    new_spec_in(ctx, kind, model, effort, cwd, title, print, "personal", None)
-}
-
-/// Creates the frag session and the launch spec of a brand-new native session in a workspace.
-#[allow(clippy::too_many_arguments)]
-pub fn new_spec_in(
-    ctx: &Ctx,
-    kind: AgentKind,
-    model: Option<String>,
-    effort: Option<String>,
-    cwd: PathBuf,
-    title: Option<&str>,
-    print: Option<String>,
-    workspace: &str,
-    share: Option<&str>,
-) -> Result<(String, LaunchSpec)> {
-    let acfg = ctx.cfg.agent(kind);
-    let model = model.unwrap_or_else(|| acfg.default_model.clone());
-    let effort = effort.unwrap_or_else(|| acfg.default_effort.clone());
-    adapters::validate_model_effort(Some(&model), Some(&effort))?;
-
-    let ws_trimmed = workspace.trim();
-    let (ws_name, share_mode) = if ws_trimmed.is_empty() || ws_trimmed.eq_ignore_ascii_case("personal") {
-        let sm = share.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("private");
-        if !sm.eq_ignore_ascii_case("private") {
-            bail!("--share {sm} requires a remote --workspace");
-        }
-        ("personal".to_string(), "private".to_string())
-    } else {
-        let ws_cfg = ctx
-            .cfg
-            .workspaces
-            .remote
-            .iter()
-            .find(|w| w.name.eq_ignore_ascii_case(ws_trimmed))
-            .with_context(|| {
-                format!("remote workspace '{ws_trimmed}' is not configured (run `frag workspace join` first)")
-            })?;
-        let is_writable = matches!(
-            config::AccessRole::parse(&ws_cfg.role),
-            Some(config::AccessRole::Rw | config::AccessRole::Admin)
-        );
-        let sm = match share.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => {
-                let lower = raw.to_ascii_lowercase();
-                if !matches!(lower.as_str(), "rw" | "ro" | "private") {
-                    bail!("invalid --share mode '{raw}' (expected rw, ro, or private)");
-                }
-                if lower != "private" && !is_writable {
-                    bail!(
-                        "workspace '{}' has read-only (ro) role; use --share private",
-                        ws_cfg.name
-                    );
-                }
-                lower
-            }
-            None => {
-                if is_writable {
-                    "rw".to_string()
-                } else {
-                    "private".to_string()
-                }
-            }
-        };
-        (ws_cfg.name.clone(), sm)
-    };
-
-    let sid = ctx.store.create_session_in(
-        title.unwrap_or(PLACEHOLDER_TITLE),
-        &cwd.to_string_lossy(),
-        "frag",
-        &ws_name,
-        &share_mode,
-    )?;
-    if title.is_some_and(|t| !t.trim().is_empty()) {
-        ctx.store.set_named(&sid)?;
-    }
-    let spec = LaunchSpec {
-        session_id: sid.clone(),
-        agent: kind,
-        cwd,
-        model: Some(model),
-        effort: Some(effort),
-        resume_native: None,
-        print: print.is_some(),
-        prompt: print,
-    };
-    Ok((sid, spec))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn new(
-    agent: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-    cwd: Option<PathBuf>,
-    title: Option<String>,
-    print: Option<String>,
-    workspace: String,
-    share: Option<String>,
-) -> Result<()> {
-    let ctx = Ctx::open()?;
-    let kind = match agent {
-        Some(agent) => parse_agent(&agent)?,
-        None => AgentKind::ALL.into_iter().find(|&agent| ctx.cfg.agent_enabled(agent)).context("no agent configured")?,
-    };
-    let cwd = match cwd {
-        Some(c) => c.canonicalize().with_context(|| format!("cwd {}", c.display()))?,
-        None => std::env::current_dir()?,
-    };
-    let (sid, spec) = new_spec_in(&ctx, kind, model, effort, cwd, title.as_deref(), print, &workspace, share.as_deref())?;
-    let res = launch::launch(&ctx, &spec);
-    finish(&ctx, &sid, res)
-}
-
-/// Cleans up after a launch: removes a frag session that never got a segment.
-pub fn finish_quiet(ctx: &Ctx, sid: &str, res: Result<launch::LaunchOutcome>) -> Result<launch::LaunchOutcome> {
-    let empty = ctx.store.session_segments(sid).map(|s| s.is_empty()).unwrap_or(false);
-    match res {
-        Ok(mut out) => {
-            if empty {
-                // Nothing was said: an agent writes its transcript with the first prompt.
-                ctx.store.purge_session(sid)?;
-                out.discarded = true;
-            }
-            Ok(out)
-        }
-        Err(e) => {
-            if empty {
-                let _ = ctx.store.purge_session(sid);
-            }
-            Err(e)
-        }
-    }
-}
-
-/// Prints the outcome after `finish_quiet`.
-fn finish(ctx: &Ctx, sid: &str, res: Result<launch::LaunchOutcome>) -> Result<()> {
-    report(sid, finish_quiet(ctx, sid, res)?);
-    Ok(())
-}
-
-/// Prints what a launch left.
-fn report(sid: &str, out: launch::LaunchOutcome) {
-    if out.discarded {
-        eprintln!("frag: nothing was said, so no session was kept");
-        return;
-    }
-    print_outcome(sid, &out);
-    if !out.success {
-        eprintln!("frag: the agent exited with an error");
-    }
-}
-
-/// Launch spec that continues one segment of a session.
-pub fn resume_spec(sid: &str, seg: &SegmentRow, model: Option<String>, effort: Option<String>, print: Option<String>) -> LaunchSpec {
-    // A resumed segment keeps its own model and effort, not the agent home's defaults.
-    let model = model.or_else(|| seg.model.clone().filter(|m| !m.is_empty() && !m.starts_with('<')));
-    let effort = effort.or_else(|| seg.effort.clone().filter(|e| !e.is_empty()));
-    LaunchSpec {
-        session_id: sid.to_string(),
-        agent: seg.agent,
-        cwd: PathBuf::from(&seg.cwd),
-        model,
-        effort,
-        resume_native: Some(seg.native_id.clone()),
-        print: print.is_some(),
-        prompt: print,
-    }
-}
-
-/// Resumes the last native segment while holding the session reservation.
-pub(crate) fn resume_last_locked(
-    ctx: &Ctx,
-    sid: &str,
-    model: Option<String>,
-    effort: Option<String>,
-    print: Option<String>,
-    pty: Option<launch::PtyHooks>,
-) -> Result<launch::LaunchOutcome> {
-    if ctx.store.session(sid)?.status == "trashed" {
-        bail!("session is in the trash; run `frag reopen {}` first", short(sid));
-    }
-    let segs = ctx.store.session_segments(sid)?;
-    let seg = segs.last().context("session has no segments")?;
-    let spec = resume_spec(sid, seg, model, effort, print);
-    finish_quiet(ctx, sid, launch::launch_locked(ctx, &spec, pty))
-}
-
-pub fn resume(session: String, model: Option<String>, effort: Option<String>, print: Option<String>) -> Result<()> {
-    adapters::validate_model_effort(model.as_deref(), effort.as_deref())?;
-    let mut ctx = Ctx::open()?;
-    ctx.refresh()?;
-    let sid = ctx.store.resolve_session(&session)?;
-    let out = launch::with_session_lock(&ctx, &sid, None, || {
-        resume_last_locked(&ctx, &sid, model, effort, print, None)
-    })?;
-    report(&sid, out);
-    Ok(())
-}
 
 pub fn render_cmd() -> Result<()> {
     let ctx = Ctx::open()?;
@@ -1722,12 +1493,11 @@ pub fn session_pull(snap_id: String, ws_name: String) -> Result<()> {
     let _reservation = reserve_workspace_snapshot(&ctx, &ws_name, &snap_id)?;
     let res = workspace::pull_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id)?;
     println!(
-        "pulled {} (v{}, mode={}) from workspace '{}' -> local session {} (use `frag resume {}`)",
+        "pulled {} (v{}, mode={}) from workspace '{}' -> local session {} (press enter on it in `frag` to continue it as a crew)",
         plain(&res.record.id),
         res.record.version,
         plain(&res.record.access_mode),
         plain(&ws_name),
-        short(&res.local_session_id),
         short(&res.local_session_id),
     );
     Ok(())
@@ -1842,21 +1612,7 @@ mod tests {
     }
 
     #[test]
-    fn new_spec_validates_model_and_effort_before_creating_session() {
-        let d = tempfile::tempdir().unwrap();
-        let ctx = Ctx {
-            paths: Paths::with_home(d.path()),
-            cfg: Config::default(),
-            store: Store::open_in_memory().unwrap(),
-        };
-        assert!(new_spec(&ctx, AgentKind::Claude, Some("--bad".into()), None, d.path().into(), None, None).is_err());
-        assert!(new_spec(&ctx, AgentKind::Claude, None, Some("bad;effort".into()), d.path().into(), None, None).is_err());
-        let n: i64 = ctx.store.conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 0, "no placeholder session should be created on invalid model/effort");
-    }
-
-    #[test]
-    fn new_spec_in_resolves_workspace_and_default_share_mode() {
+    fn ls_workspace_normalization() {
         let d = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
         for (name, role) in [("team-rw", "rw"), ("team-admin", "admin"), ("team-ro", "ro")] {
@@ -1877,31 +1633,6 @@ mod tests {
             cfg,
             store: Store::open_in_memory().unwrap(),
         };
-
-        let (s_pers, _) = new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "personal", None).unwrap();
-        let row = ctx.store.session(&s_pers).unwrap();
-        assert_eq!((row.workspace.as_str(), row.share_mode.as_str()), ("personal", "private"));
-
-        let (s_rw, _) = new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "team-rw", None).unwrap();
-        let row = ctx.store.session(&s_rw).unwrap();
-        assert_eq!((row.workspace.as_str(), row.share_mode.as_str()), ("team-rw", "rw"));
-
-        let (s_adm, _) = new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "team-admin", None).unwrap();
-        let row = ctx.store.session(&s_adm).unwrap();
-        assert_eq!((row.workspace.as_str(), row.share_mode.as_str()), ("team-admin", "rw"));
-
-        let (s_ro, _) = new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "team-ro", None).unwrap();
-        let row = ctx.store.session(&s_ro).unwrap();
-        assert_eq!((row.workspace.as_str(), row.share_mode.as_str()), ("team-ro", "private"));
-
-        let (s_explicit_ro, _) = new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "team-rw", Some("ro")).unwrap();
-        let row = ctx.store.session(&s_explicit_ro).unwrap();
-        assert_eq!((row.workspace.as_str(), row.share_mode.as_str()), ("team-rw", "ro"));
-
-        // Invalid combinations must fail cleanly without creating a session.
-        assert!(new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "team-ro", Some("rw")).is_err());
-        assert!(new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "unknown-ws", None).is_err());
-        assert!(new_spec_in(&ctx, AgentKind::Claude, None, None, d.path().into(), None, None, "personal", Some("rw")).is_err());
 
         // ls --workspace normalization handles case-insensitive personal, all, and configured canonical names.
         assert_eq!(normalize_ls_workspace(&ctx.cfg, None), None);

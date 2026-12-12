@@ -12,13 +12,13 @@ settings) and keeps one session history across agents.
   (session `55911d822ad0`).
 
 ## Layout
-- `src/adapters/{claude,codex,agy}.rs` (+ `agy/`): parsing native transcripts, launch arguments,
-  native session creation for shared workspaces.
+- `src/adapters/{claude,codex,agy}.rs` (+ `agy/`): parsing native transcripts (frag
+  writes no native sessions: shared workspace sessions open as a crew).
 - `src/env.rs`, `src/render.rs`: frag's agent homes (`~/.local/share/frag/env/<agent>`) and what
   the shared layer puts in them.
 - `src/store.rs` (SQLite, migrations), `src/ingest.rs`, `src/curation.rs` (hidden sessions).
 - `src/llm.rs` (prompt runner for LLM memory capture and consolidation).
-- `src/launch.rs`, `src/cli.rs`, `src/main.rs`, `src/setup.rs` (wizard, login, copies),
+- `src/launch.rs` (session and workspace locks, shared-layer injection; no interactive agent launch), `src/cli.rs`, `src/main.rs`, `src/setup.rs` (wizard, login, copies),
   `src/settings.rs` (Settings modal backend), `src/mcp.rs` (`frag mcp` history server),
   `src/doctor.rs`, `src/trash.rs`.
 - `src/tui/`: `app.rs` (state, keys), `ui.rs` (drawing), `theme.rs` (16 terminal colors only),
@@ -27,8 +27,7 @@ settings) and keeps one session history across agents.
 ## Hard rules
 - Never write to the user's own agent dirs: `~/.claude`, `~/.codex`, `~/.gemini`, `~/.agents`.
   frag only reads them (setup copies). `frag doctor` lists the protected paths.
-- frag never modifies an existing agent transcript or an agent database. It writes a new native
-  session file only when you open a shared workspace session.
+- frag never modifies or writes an agent transcript or an agent database.
 - Deleting native files needs interactive confirmation. No `--yes`, no MCP tool for it.
 - Live tests of real agents run in an isolated home: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
   `HOME` (Agy), or a temporary `XDG_DATA_HOME` / `XDG_CONFIG_HOME` for frag itself.
@@ -52,7 +51,7 @@ cargo install --offline --path .      # install after a finished change
 - Do not run `cargo fmt` on the crate: the code is not rustfmt-formatted and it rewrites ~28
   files. Format only lines you change, by hand, in the surrounding style.
 - TUI changes: also check in tmux on the real data at several sizes (e.g. 160x8, 120x30, 60x16,
-  50x30). Do not launch a real agent from the TUI in a test.
+  50x30). frag has no interactive agent launch; never start a real agent in a test (use a mock crew script).
 - A running frag TUI keeps the old binary. Tell the user to restart it (`q`, then `frag`).
 
 ## Workflow
@@ -69,5 +68,5 @@ cargo install --offline --path .      # install after a finished change
 Touch every place that matches on `AgentKind`: `model.rs`, `adapters/mod.rs` + adapter,
 `config.rs` (paths, defaults), `env.rs` (home sync), `launch.rs`, `setup.rs` (copy, login),
 `settings.rs`, `mcp.rs`, `doctor.rs` (protected paths, report), `tui/app.rs` + `tui/ui.rs` +
-`tui/theme.rs`, and SPEC section 8. Verify parsing, launch, resume and opening shared workspace
-history against the real CLI in an isolated home.
+`tui/theme.rs`, and SPEC section 8. Verify parsing, the headless crew driver and `frag login`
+against the real CLI in an isolated home.

@@ -203,12 +203,12 @@ pub fn login_menu() -> Result<()> {
     Ok(())
 }
 
-/// `frag claude` / `frag codex`: without arguments a new frag session in this folder; with
-/// arguments the agent itself in frag's home (`frag claude plugin install x`, `frag codex login
-/// status`), its exit code passed on.
+/// `frag claude` / `frag codex` / `frag agy` with arguments: the agent's own command in frag's
+/// home (`frag claude plugin install x`, `frag codex login status`), its exit code passed on.
+/// Without arguments there is nothing to run: frag no longer starts an agent session itself.
 pub fn run_agent(agent: AgentKind, args: Vec<String>) -> Result<()> {
     if args.is_empty() {
-        return crate::cli::new(Some(agent.as_str().into()), None, None, None, None, None, "personal".into(), None);
+        bail!("frag does not start {} sessions itself: run `frag` and press n to start a crew, or pass an agent command (`frag {} login status`)", agent.name(), agent.as_str());
     }
     let ctx = Ctx::open()?;
     if !ctx.cfg.agent_enabled(agent) {

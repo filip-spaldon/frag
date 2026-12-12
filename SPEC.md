@@ -40,15 +40,12 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 - **N2** Launching `claude` or `codex` directly works exactly as it does without frag.
 - **N3** Everything frag adds is passed per launch (CLI flags, env vars) and dies with the
   process (§9).
-- **N4** Agent data is read-only for frag, with two exceptions:
-  1. Opening shared workspace history creates one new native session file in the selected
-     agent's frag home (§8, §16.4). Crew already seeds fresh role sessions from frag history.
-     This exception ends when Phase 4 replaces the existing shared-workspace open path.
-  2. Native session files may be deleted, only after the user's explicit interactive
-     confirmation (§18).
-
-  Existing native sessions are never modified. Agent databases (e.g. `~/.codex/state_5.sqlite`,
-  `~/.codex/thread_history_1.sqlite`) are never written.
+- **N4** Agent data is read-only for frag, with one exception: native session files may be
+  deleted, only after the user's explicit interactive confirmation (§18). frag never modifies
+  or writes an agent transcript, and never writes an agent database (e.g.
+  `~/.codex/state_5.sqlite`, `~/.codex/thread_history_1.sqlite`). Opening a shared workspace
+  session starts a crew seeded from the session's history in frag's DB (§16.5); no native
+  session file is written (Phase 5 task 8).
 - **N5** The user's own agent configuration (CLAUDE.md, plugins, hooks, Codex config) keeps
   applying inside frag-launched sessions. frag adds; it never removes or overrides.
 - **N6** `frag doctor --protected` checksums the protected paths before and after a launch and
@@ -84,7 +81,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
             │                      ▲                                │
             │          adapters:  claude  │  codex                  │
             └──────────────────────┼────────────────────────────────┘
-                                   │ read-only (+ one new file when opening shared workspace history)
+                                   │ read-only
               ~/.claude/projects/**          ~/.codex/sessions/**
 ```
 
@@ -122,7 +119,6 @@ trait Agent {
     fn launch_new(&self, o: &LaunchOpts) -> Command;
     fn launch_resume(&self, native_id: &str, o: &LaunchOpts) -> Command;
     fn identify_new(&self, l: &LaunchRecord) -> Option<NativeRef>;  // native session created by a launch
-    fn write_native(&self, doc: &NativeDoc) -> Result<NativeWrite>; // new workspace session
 }
 ```
 
@@ -406,8 +402,11 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
   neutralizes `1049`/`1047`/`47` toggles) and its helpers; `pty::run` is gone.
   Exiting an agent resets terminal modes and draws the frag TUI (`syncing session…`) before
   post-exit ingest/refresh, so the underlying shell screen never flashes and no agent exit/resume
-  banners leak into the main terminal when quitting frag. Direct CLI launches (`frag new`,
-  `frag resume`, `frag claude|codex|agy`) still inherit the terminal directly.
+  banners leak into the main terminal when quitting frag. Phase 5 task 9: nothing starts a hosted
+  agent any more (the list `o` and `n`, `frag new`, `frag resume` and the interactive launch path
+  are gone); the host code stays until task 10 removes it. `frag claude|codex|agy <args>` only
+  passes arguments through to the agent's own command in frag's home (`plugin install`,
+  `login status`); without arguments it refuses. `frag login` still runs the agent's own login.
 - **tmux window title**: during an interactive launch inside tmux (`$TMUX` + `$TMUX_PANE`), frag
   renames that pane's window to `frag: <title>` (sanitized, truncated to 24 chars of title, or
   `frag` while untitled), updates it on the 5 s poll if the title changes, and restores
@@ -620,11 +619,10 @@ shows a hidden session for good.
 |---|---|
 | `↑↓` / `jk` | move |
 | `enter` | crew row: open its console; native session: continue as a new crew seeded from its frag history (the old session stays unchanged); `[bg]` row: reattach |
-| `o` | resume the last native segment in its native agent (until Phase 5) |
 | `k` | crew row hosted here: stop the crew (confirmation); other rows: move up |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
 | `p` | share private session / recover secret-blocked session sync |
-| `n` | new session |
+| `n` | new crew (the crew dialog; in a team workspace it only says crews live in Personal) |
 | `e` | rename session |
 | `/` | live full-text search (isolated to active workspace; includes unpulled `[remote]` hits) |
 | `f` | filter: all / Claude / Codex / this folder |
@@ -687,14 +685,14 @@ with background agents opens a dialog: `k` stops them all (`SIGTERM` to each pro
 `ctrl+c` while stopping quits at once. `k` (key action `stop`, rebindable) on a `[bg]` row or in its
 detail screen stops that one agent after a confirm (`y`/`enter`; `n`/`esc` cancels): `SIGTERM`, `SIGKILL`
 after 3 s, the row shows `[bg …]`, and a second `k` kills at once; the session syncs and is reported
-as ended. On any other row `k` keeps moving up (or scrolling). CLI launches (`frag claude|codex|agy`, `frag resume`) are
-unchanged and never detach.
+as ended. On any other row `k` keeps moving up (or scrolling). Interactive launches are gone (Phase 5 task 9), so
+no new `[bg]` agent appears.
 
 **Known conflicts.** `ctrl+b` was the first default; it collides with tmux prefix `C-b` and
 Claude Code's own `ctrl+b`, so the default is `ctrl+]`. Node agents do not repaint on `SIGWINCH` without a size change; the restored virtual screen covers that.
 
-**Continue** (`enter`) resumes the last native segment in chain order with its own agent,
-model and effort. The same selection applies to `frag resume`. Older segments stay available
+**Continue** (`enter`) continues the session as a new crew seeded from its history in frag's
+DB (§16.5); the old session and its native files are only read. Older segments stay available
 in history and Detail, including transfers created by previous releases.
 
 **Small terminals** (a terminal docked as a strip, e.g. in an IDE): below 16 rows the screen
@@ -709,7 +707,7 @@ replies only (not tool calls, their outputs, reasoning or injected context). Mat
 session: the most recently active session first, and inside a session the newest match first. A
 group header shows the title, the agents, the folder, the number of matches and the last
 activity; a match shows the prompt number, the time, who wrote it (You, Claude,
-Codex, `▸ tool`) and the snippet with the match highlighted. `enter` resumes the match's session. `tab` opens Detail at that prompt.
+Codex, `▸ tool`) and the snippet with the match highlighted. `enter` continues the match's session as a crew. `tab` opens Detail at that prompt.
 
 **Detail**: Overview (agents, folder, status, last active, prompts, start, dialog size, tool I/O),
 Segments (agent, model, effort, prompts, started as a native session or a transfer from another
@@ -760,10 +758,8 @@ returns to the list when the agent exits or is detached. Direct CLI launches inh
 
 ```
 frag                                   # TUI
-frag new [--agent claude|codex|agy] [--model M] [--effort E] [--cwd DIR] [--title T]
-         [--workspace WS] [--share rw|ro|private] [--print P]
-frag resume <session> [--model M] [--effort E] [--print P]
-                                       # --print: non-interactive run in the last segment's agent
+frag crew ...                          # crews (§16.5); frag no longer starts an interactive agent
+frag login [agent]                     # the agent's own login flow in frag's home
 frag ls [--agent A] [--cwd DIR] [--workspace WS|all] [--all] [--json]
                                        # --all: also archived and hidden sessions
 frag search <query> [--session S] [--all] [--json] # dialog only; --all: also hidden sessions
@@ -960,9 +956,8 @@ the non-invasive model:
   workspace, background extraction runs Gate 1 `Strict` before publishing, silently quarantining
   notes with secrets.
 - **RO/RW shared sessions & live in-flight sync**: `frag session share <sid> --workspace <ws>
-  [--mode ro|rw]` (or `frag new --workspace <ws> [--share rw|ro|private]`, defaulting to `rw` on
-  `rw`/`admin` workspaces) uploads a sanitized transcript snapshot (`ro` read-only reference or `rw`
-  collaborative handoff). `frag session pull` imports a snapshot into a local resumable frag session.
+  [--mode ro|rw]` (default `rw` on `rw`/`admin` workspaces) uploads a sanitized transcript snapshot (`ro` read-only reference or `rw`
+  collaborative handoff). `frag session pull` imports a snapshot into a local frag session that lives in frag's DB only (its segment has no native transcript file); `enter` on it continues it as a crew.
   During interactive runs in a remote workspace, `LiveSyncWorker` debounces incremental turn pushes
   (20 s debounce / 60 s max lag), debounces auto-capture (30 s), and renews `rw` lock leases every
   5 min while active (stopping heartbeats after 30 min of idle), flushing and unlocking on exit.
@@ -1143,7 +1138,15 @@ active gives way to the title and State.
   the first Coordinator prompt holds a note naming the old session and a bounded newest-first
   history seed (16 KiB of lines, noting omitted lines and pointing to `history_show`); a
   `continued` event links the two (not `parent_id`, which cascades deletes). The old session is
-  only read. `o` resumes the last native segment in its agent (until Phase 5).
+  only read. `o` on the list does nothing (Phase 5 task 9).
+- Shared workspace sessions (Phase 5 task 8): `enter` on a team-workspace session, or on an
+  unpulled `[remote]` row (PullRemote dialog), pulls the snapshot as before (privacy gates, the
+  `rw` server lease, the snapshot and session reservations), then continues the local session as
+  a crew, exactly like a personal one. The lease and reservations are held only while the crew
+  is seeded and are released right after: the crew is a separate personal session and nothing
+  of it is written back to the shared session. A session locked by someone else or open in
+  another window is refused before anything is pulled or locked. `n` in a team workspace only
+  says that crews live in Personal.
 - Header: title, status, task progress, elapsed time, tokens, approvals. Tabs: `1 Chat`,
   `2 Plan` (appears when a plan exists, opens on a new Planner submission), `3 Diff`, `4 Roles`.
   At 120x30 a left column shows Roles, Tasks and Crew; short or narrow screens (under 37 columns
@@ -1239,8 +1242,9 @@ permission in that run, and the scoped approval fix passed protocol tests.
 - A crew snapshot format with a privacy scan, so a team member can read another member's crew.
 - Subagent limits are enforced only for Claude (deny rules, LIVE-CHECK); Codex and Agy follow instructions.
 - Real-agent reset times: Claude reports `resetsAt`; Codex and Agy give none.
-- Phase 5: remove the native TUI (`o`, `frag resume`, PTY host, `write_native`), so shared
-  workspace sessions open as a crew too (ends N4 exception 1).
+- Phase 5: tasks 8 and 9 are done (`o`, `n` without a crew, `frag new`, `frag resume`, the
+  interactive launch path and `write_native` are gone; shared workspace sessions open as a
+  crew). Task 10 removes the PTY host.
 
 ## 17. Initial content (seed)
 
@@ -1287,10 +1291,9 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 - Restoring skips a file whose original path is taken (e.g. sync brought back an older copy):
   that file and its manifest entry stay in the trash, frag reports it, and the trash directory
   goes only once nothing is left in it.
-- Native transcripts created when opening shared workspace history are created with mode 0600. A native session id must
-  be a hyphenated UUID (as in the agents' file names): ingest skips other transcripts, and a
-  launch refuses to pass anything else to `--resume` / `resume`, so a crafted file name cannot
-  become a command-line option.
+- A native session id must be a hyphenated UUID (as in the agents' file names): ingest skips
+  other transcripts, and the crew drivers refuse to pass anything else to `--resume` / `resume`,
+  so a crafted file name cannot become a command-line option.
 - `frag show` and `--print` output escape control characters (newline and tab stay), so a
   transcript cannot drive the terminal.
 - Codex native deletion leaves the thread's index row in `state_5.sqlite`, because frag never

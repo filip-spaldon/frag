@@ -187,6 +187,8 @@ thread again updates the answer.
   `*** Add File:` / `*** Delete File:` lines. Otherwise use the first 80 characters.
 - **Crew process**: `codex app-server` over stdio in frag's Codex home (§8.4); the role's model,
   effort and instructions go in with `thread/start`, MCP servers as overrides (§9).
+  The driver emits tool events for tool items. Function results and subagent lifecycle items
+  do not start separate tool events.
 - **Argument size**: `developer_instructions` is passed inline, so it must stay under 100 KiB
   (Linux `MAX_ARG_STRLEN` is 128 KiB). `frag doctor` warns.
 - **Native write (S2, verified once, no longer used)**: frag wrote a native rollout (top-level
@@ -941,10 +943,13 @@ the built-in preset has off stays off (editing its default in Settings keeps it 
 the next runnable task) on each turn and routes by tool calls: plan, then tasks. After each task
 with changes the Tester runs, then the Reviewer. A failed check goes back to the Executor; after
 `max_tries` (3) the Coordinator asks you. A role that ends a turn without its tool gets one
-follow-up turn. Crew tools queue actions that the engine applies when the turn ends; their reply
-says so and names no task ID. When the engine rejects a Coordinator action, the Coordinator gets
-the error in its follow-up turn: it fixes the action or, when the goal is complete, ends with a
-summary and no crew tool. Each Executor turn gives the exact `crew_done` fields, `summary` and
+follow-up turn. Crew tools queue actions that the engine applies when the turn ends; their replies
+omit action IDs, except for question IDs used to route answers. When the engine rejects a
+Coordinator action, the Coordinator gets the error in its follow-up turn. It fixes the action or,
+when no runnable task remains, ends with a summary and no crew tool. An empty follow-up or a
+summary with work still runnable pauses the crew unless the turn hands off. After the final task
+is accepted, the default Coordinator prompt directs it to report the outcome without tools.
+Each Executor turn gives the exact `crew_done` fields, `summary` and
 `verification`; the task ID is implicit. The crew resumes from SQLite after a crash.
 
 **Changes modes** (`[crew] changes`, per crew in the New session dialog and `--changes`).

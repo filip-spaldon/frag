@@ -340,6 +340,46 @@ fn rejected_coordinator_action_gets_a_followup_with_its_error() -> Result<()> {
 }
 
 #[test]
+fn rejected_coordinator_followup_requires_a_summary_or_handoff() -> Result<()> {
+    for (first, retry) in [
+        (vec![assign(Role::Executor)], ""),
+        (vec![call("crew_set_tasks", task()), assign(Role::Reviewer)], "Updated the sample"),
+    ] {
+        let fixture = Fixture::new(Script([
+            (Role::Coordinator, vec![first, vec![message(retry)]]),
+        ].into()))?;
+        let mut engine = fixture.create(off())?;
+        drive(&mut engine)?;
+        let store = fixture.store()?;
+        assert_eq!(db::crew(&store.conn, engine.id())?.status, "paused");
+        let events = db::events(&store.conn, engine.id())?;
+        assert_eq!(events.iter().filter(|e| e.kind == "followup").count(), 1);
+        assert!(events.iter().any(|e| e.kind == "tool_rejected"));
+    }
+    Ok(())
+}
+
+#[test]
+fn queued_tool_replies_omit_action_ids_and_respect_role_scope() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![message("Handed off")]]),
+        (Role::Planner, vec![vec![message("Planning")]]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    assert!(engine.step()?);
+    let store = fixture.store()?;
+    let scope = tools::Scope::bind(&store.conn, engine.id(), Role::Coordinator, None)?;
+    let reply = scope.call(&store.conn, "crew_run", &json!({"role":"planner","instruction":"Plan"}))?;
+    assert_eq!(reply, "Action queued. The crew applies it when your turn ends.");
+    assert!(engine.step()?);
+    assert!(engine.step()?);
+    let scope = tools::Scope::bind(&store.conn, engine.id(), Role::Planner, None)?;
+    let reply = scope.call(&store.conn, "crew_submit_plan", &task())?;
+    assert_eq!(reply, "Plan queued. The crew applies it when your turn ends.");
+    Ok(())
+}
+
+#[test]
 fn mcp_lists_scoped_tools_and_rejects_stale_connections() -> Result<()> {
     let fixture = Fixture::new(Script([
         (Role::Coordinator, vec![vec![message("Handed off")]]),

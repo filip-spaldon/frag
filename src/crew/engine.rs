@@ -1309,10 +1309,12 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
         }
         // A rejected action gets a follow-up with its error, even when nothing else is queued.
         if rejected.is_empty() && workflow.state.question.is_none()
+            && (!turn.assignment.followup || !text.trim().is_empty())
             && !db::tasks(db, sid)?.iter().any(|t| matches!(t.status, TaskStatus::Pending | TaskStatus::Running)) {
             return Ok(());
         }
-        if rejected.is_empty() && !text.trim().is_empty() && turn.assignment.task.is_none() && !handled
+        if !turn.assignment.followup && rejected.is_empty() && !text.trim().is_empty()
+            && turn.assignment.task.is_none() && !handled
             && workflow.state.question.is_none() {
             return Ok(());
         }

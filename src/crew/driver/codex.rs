@@ -178,9 +178,8 @@ impl CodexDriver {
                     self.events.push_back(DriverEvent::Message(text.into()));
                 }
             }
-            // Not tool calls: thinking, hooks and session housekeeping.
-            "userMessage" | "reasoning" | "hookPrompt" | "contextCompaction" | "enteredReviewMode" | "exitedReviewMode" => {}
-            _ => {
+            "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall"
+            | "webSearch" | "imageView" | "imageGeneration" | "sleep" => {
                 let name = match kind {
                     "mcpToolCall" => format!("mcp__{}__{}", string(&item["server"]), string(&item["tool"])),
                     "dynamicToolCall" | "collabAgentToolCall" => item["tool"].as_str().unwrap_or(kind).into(),
@@ -218,6 +217,7 @@ impl CodexDriver {
                     }
                 }
             }
+            _ => {}
         }
     }
 

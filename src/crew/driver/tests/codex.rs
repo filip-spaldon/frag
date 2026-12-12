@@ -14,11 +14,22 @@ fn parses_recorded_codex_text_and_file_patch() -> Result<()> {
     driver.active = true;
     driver.frame(serde_json::from_str(&fixture("codex-filechange-synthetic.jsonl"))?)?;
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::FileChange { path, added: 1, removed: 1, .. } if path == "untracked/codex.txt")));
-    // Reasoning is not a tool call.
+    Ok(())
+}
+
+#[test]
+fn codex_protocol_bookkeeping_does_not_create_tool_events() -> Result<()> {
     let mut driver = CodexDriver::test_driver()?;
     driver.active = true;
-    driver.frame(serde_json::json!({"method":"item/completed","params":{"item":
-        {"type":"reasoning","id":"rs_1","content":[],"summary":[]}}}))?;
+    for item in [
+        json!({"type":"reasoning","id":"rs_1","content":[],"summary":[]}),
+        json!({"type":"functionCallOutput","id":"out_1","name":"read","output":"ok"}),
+        json!({"type":"subAgentActivity","id":"sub_1","agentThreadId":"child","kind":"started"}),
+    ] {
+        for method in ["item/started", "item/completed"] {
+            driver.frame(json!({"method":method,"params":{"item":item}}))?;
+        }
+    }
     assert!(driver.events.is_empty());
     Ok(())
 }

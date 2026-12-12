@@ -670,3 +670,11 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   itself and to report the outcome without tools once nothing is runnable. Rerun: done in 11
   turns. Agy `ask`: an edit became a card and finished after allow. Open: rerun the S7 routing
   check for the changed Coordinator prompt.
+
+- 2026-12-12 Crew Phase 6 review. A Coordinator retry after a rejected action requires a
+  handoff or a nonempty summary when no task is runnable. Queued replies omit action IDs and
+  the Planner's plan reply no longer suggests an unavailable tool. Codex filters protocol
+  bookkeeping from tool events. Three regression tests added. S7 passed 20/20 on Claude Haiku
+  5.5 low in 20 jailed transport turns, with no misses. Offline build, 434 tests (twice) and
+  strict all-targets Clippy passed. Open: role prompts seeded into `roles/` keep an old default
+  after a built-in prompt changes.

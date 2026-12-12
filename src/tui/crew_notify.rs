@@ -3,7 +3,16 @@ use rusqlite::Connection;
 use std::collections::HashMap;
 use std::ffi::OsString;
 
-/// Desktop notifications for crews that need you or finished. Off unless `[crew] notify = true`.
+/// Why a crew paused last: the `cause` of its latest `paused` event (`budget`, `stall`), if any.
+fn pause_cause(db: &Connection, sid: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    let payload: Option<String> = db.query_row("SELECT payload_json FROM crew_events WHERE session_id=?1 AND kind='paused'
+        ORDER BY id DESC LIMIT 1", [sid], |r| r.get(0)).optional()?.flatten();
+    Ok(payload.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value["cause"].as_str().map(str::to_owned)))
+}
+
+/// Desktop notifications for crews that need you, finished, or paused at a budget or a stall. Off unless `[crew] notify = true`.
 pub(super) struct Notifier {
     program: OsString,
     seen: Option<HashMap<String, String>>,
@@ -19,7 +28,7 @@ impl Notifier {
     }
 
     /// Compares crew states with the last call and sends one notification per crew that changed to
-    /// waiting, done or stopped. The first call only records the states. Nothing is read or sent
+    /// waiting or done, or paused at a budget or a stall. The first call only records the states. Nothing is read or sent
     /// while `enabled` is false.
     pub fn observe(&mut self, db: &Connection, enabled: bool) -> Result<()> {
         if !enabled {
@@ -38,6 +47,11 @@ impl Notifier {
             let text = match status.as_str() {
                 "waiting" => "needs you",
                 "done" => "finished",
+                "paused" => match pause_cause(db, &sid)?.as_deref() {
+                    Some("budget") => "paused: budget reached",
+                    Some("stall") => "paused: stalled",
+                    _ => continue,
+                },
                 _ => continue,
             };
             self.send(&format!("frag crew {text}"), &title);

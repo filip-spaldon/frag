@@ -60,7 +60,7 @@ names!(Status {
 });
 names!(TaskStatus {
     Pending => "pending", Running => "running", Testing => "testing", Reviewing => "reviewing",
-    Accepted => "accepted", Blocked => "blocked", Skipped => "skipped",
+    Accepted => "accepted", Blocked => "blocked", Skipped => "skipped", Proposed => "proposed",
 });
 
 impl Role {

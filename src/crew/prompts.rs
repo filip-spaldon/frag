@@ -120,6 +120,55 @@ pub fn memory_pass(sessions: &str, digest: &str) -> String {
     format!("{MEMORY_PASS_RULES}\n\nRole sessions:\n{sessions}\nTask results:\n{digest}")
 }
 
+/// Title of the task a `review-only` crew starts with.
+pub const REVIEW_TITLE: &str = "Review the current changes";
+
+pub const REVIEW_TESTER: &str = "Review-only start: run the project's tests on the current changes described below. \
+    Change nothing. Report with crew_test: result pass or fail, the evidence, and each failure as one entry in failures.";
+
+pub const REVIEW_REVIEWER: &str = "Review-only start: review the current changes described below for bugs, regressions \
+    and missing tests. Report with crew_review: one finding per problem in findings (file, line, problem, fix), \
+    verdict pass when there is nothing to fix.";
+
+pub const REVIEW_FINDINGS: &str = "The review of the current changes is done. Turn each finding into one task with \
+    crew_set_tasks (title, details_md, verify_md). frag adds these tasks as proposed: they run only when the user picks \
+    them. Do not call crew_run. With no findings, add no task. End with one short line for the user.";
+
+/// What a `review-only` crew reviews: in a git repo the uncommitted changes and the branch against
+/// its base, elsewhere the files the user named in `goal`. Bounded for a task's details.
+pub fn review_scope(cwd: &Path, goal: &str) -> String {
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git").current_dir(cwd).args(args)
+            .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+    };
+    let mut text = format!("User request: {}\n", short(goal, 1_000));
+    if git(&["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
+        text.push_str("Not a git repository: review the files the user names in the request.");
+        return text;
+    }
+    let status = git(&["status", "--short"]).filter(|status| !status.is_empty()).unwrap_or_else(|| "none".into());
+    let _ = write!(text, "Uncommitted changes (git status --short):\n{}\n", short(&status, 2_000));
+    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    let base = git(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).into_iter()
+        .chain(["main", "master"].map(String::from))
+        .find(|base| *base != branch && !base.ends_with(&format!("/{branch}"))
+            && git(&["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")]).is_some());
+    if let Some(base) = base {
+        let log = git(&["log", "--oneline", &format!("{base}..HEAD")]).unwrap_or_default();
+        if !log.is_empty() {
+            let stat = git(&["diff", "--stat", &format!("{base}...HEAD")]).unwrap_or_default();
+            let _ = write!(text, "Branch {branch} against {base} (git diff {base}...HEAD):\n{}\n{}\n",
+                short(&log, 1_500), short(&stat, 2_000));
+        }
+    }
+    let diff = git(&["diff", "HEAD"]).unwrap_or_default();
+    if !diff.is_empty() {
+        let _ = write!(text, "Uncommitted diff (git diff HEAD):\n{}", short(&diff, 4_000));
+    }
+    short(&text, 11_500)
+}
+
 pub fn digest(role: Role, text: &str) -> String {
     format!("{role}: {}", short(text, 700))
 }
@@ -211,6 +260,32 @@ mod tests {
         fs::write(&target, "Additional planning instructions.")?;
         symlink(target, dir.join("planner.md"))?;
         assert_eq!(load(temp.path(), Role::Planner).unwrap_err().to_string(), "role prompt must be a regular file");
+        Ok(())
+    }
+
+    #[test]
+    fn review_scope_lists_uncommitted_changes_and_the_branch_against_its_base() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let git = |args: &[&str]| -> Result<()> {
+            let out = std::process::Command::new("git").current_dir(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output()?;
+            ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(())
+        };
+        assert!(review_scope(dir, "check a.rs").contains("Not a git repository"));
+        git(&["init", "-q", "-b", "main"])?;
+        fs::write(dir.join("a.rs"), "one\n")?;
+        git(&["add", "a.rs"])?;
+        git(&["commit", "-qm", "base"])?;
+        git(&["checkout", "-qb", "topic"])?;
+        fs::write(dir.join("b.rs"), "two\n")?;
+        git(&["add", "b.rs"])?;
+        git(&["commit", "-qm", "branch work"])?;
+        fs::write(dir.join("a.rs"), "changed\n")?;
+        let scope = review_scope(dir, "review");
+        assert!(scope.contains("M a.rs") && scope.contains("Branch topic against main") && scope.contains("branch work")
+            && scope.contains("b.rs") && scope.contains("+changed"), "{scope}");
         Ok(())
     }
 }

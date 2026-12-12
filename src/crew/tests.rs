@@ -2566,3 +2566,118 @@ fn crew_ls_lists_active_crews_and_log_follow_stops_when_done() -> Result<()> {
     assert_eq!(polls.get(), 3);
     Ok(())
 }
+
+#[test]
+fn a_crew_without_driver_events_pauses_as_stalled_and_resumes() -> Result<()> {
+    let script = Script([(Role::Coordinator, vec![vec![DriverEvent::SleepMs { ms: 3_600_000 }, message("Late")]])].into());
+    let fixture = Fixture::new(script)?;
+    let mut engine = fixture.create(off())?;
+    engine.set_now(1_000);
+    assert!(engine.step()?);
+    engine.set_now(1_000 + 9 * 60_000);
+    assert!(engine.step()?, "nine minutes is not a stall yet");
+    engine.set_now(1_000 + 10 * 60_000);
+    assert!(!engine.step()?);
+    let store = fixture.store()?;
+    assert_eq!(db::crew(&store.conn, engine.id())?.status, "paused");
+    let paused = db::events(&store.conn, engine.id())?.into_iter().rfind(|e| e.kind == "paused").unwrap();
+    assert!(paused.text.starts_with("Stalled: no agent events for 10 min"), "{}", paused.text);
+    assert_eq!(paused.payload["cause"], "stall");
+    engine.command(Command::Resume)?;
+    assert_eq!(db::crew(&store.conn, engine.id())?.status, "running");
+    // The clock starts again after a resume; 0 turns detection off.
+    assert!(engine.step()?);
+    let script = Script([(Role::Coordinator, vec![vec![DriverEvent::SleepMs { ms: 3_600_000 }, message("Late")]])].into());
+    let fixture = Fixture::new(script)?;
+    let mut engine = fixture.create(CrewConfig { stall_minutes: 0, ..off() })?;
+    engine.set_now(1_000);
+    assert!(engine.step()?);
+    engine.set_now(1_000 + 600 * 60_000);
+    assert!(engine.step()?);
+    Ok(())
+}
+
+#[test]
+fn budget_pause_names_its_cause() -> Result<()> {
+    let fixture = Fixture::new(Script([(Role::Coordinator, vec![vec![DriverEvent::Usage { input: 50, output: 0 }, message("Done")]])].into()))?;
+    let mut engine = fixture.create(CrewConfig { budget_tokens: 10, ..off() })?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    let paused: Vec<_> = db::events(&store.conn, engine.id())?.into_iter().filter(|e| e.kind == "paused").collect();
+    assert!(paused.iter().all(|e| e.payload["cause"] == "budget"), "{paused:?}");
+    Ok(())
+}
+
+fn fresh_context_run(pct: u8) -> Result<(Vec<TurnInput>, Vec<String>)> {
+    let context = DriverEvent::ContextUsage(ContextUsage::from_counts(Some(750), Some(1000)));
+    let mut first = vec![context];
+    first.extend(direct());
+    let script = Script([
+        (Role::Coordinator, vec![first, vec![message("Accepted.")]]),
+        (Role::Executor, vec![vec![done()]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (source, seen) = spy(&script, BTreeMap::new());
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(), CrewConfig { fresh_context_pct: pct, memory: Memory::Off, ..off() }, source, NewCrew {
+        title: "Fresh", goal: "Update the sample", folder: &fixture.folder, preset: "default", extra: &[], bypass_confirmation: None,
+    })?;
+    drive(&mut engine)?;
+    let fresh = db::events(&fixture.store()?.conn, engine.id())?.into_iter().filter(|e| e.kind == "fresh_session").map(|e| e.text).collect();
+    let turns = seen.lock().unwrap().iter().filter(|t| t.role == Role::Coordinator).cloned().collect();
+    Ok((turns, fresh))
+}
+
+#[test]
+fn a_role_past_the_context_threshold_starts_its_next_turn_fresh_with_a_seed() -> Result<()> {
+    let (turns, fresh) = fresh_context_run(70)?;
+    assert_eq!(turns.len(), 2, "{:#?}", turns.iter().map(|t| &t.text).collect::<Vec<_>>());
+    assert!(turns[1].text.starts_with("Context from your earlier work"), "{}", turns[1].text);
+    assert_eq!(fresh.len(), 1);
+    assert!(fresh[0].starts_with("Context at 75% of the window"), "{}", fresh[0]);
+    let (turns, fresh) = fresh_context_run(0)?;
+    assert!(fresh.is_empty() && !turns[1].text.starts_with("Context from your earlier work"), "{}", turns[1].text);
+    let (_, fresh) = fresh_context_run(80)?;
+    assert!(fresh.is_empty());
+    Ok(())
+}
+
+#[test]
+fn review_only_starts_with_a_review_and_runs_only_picked_findings() -> Result<()> {
+    let finding = |title: &str| json!({"title":title,"details_md":"Fix it","verify_md":"Check it"});
+    let script = Script([
+        (Role::Tester, vec![vec![call("crew_test", json!({"result":"fail","evidence":"1 failing","failures":["parse"]}))]]),
+        (Role::Reviewer, vec![vec![call("crew_review", json!({"verdict":"fail","findings":["off by one","missing test"]}))]]),
+        (Role::Coordinator, vec![
+            vec![call("crew_set_tasks", json!({"tasks":[finding("Fix off by one"), finding("Add the test")]})), message("Two findings.")],
+            vec![assign(Role::Executor)],
+            vec![message("Fixed.")],
+        ]),
+        (Role::Executor, vec![vec![done()]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let cfg = CrewConfig { memory: Memory::Off, ..off() };
+    let roles = cfg.preset("review-only")?;
+    let mut engine = Engine::create_with_roles(fixture.store()?, fixture.paths.clone(), cfg, script, NewCrew {
+        title: "Review", goal: "Review my changes", folder: &fixture.folder, preset: "review-only", extra: &[], bypass_confirmation: None,
+    }, roles)?;
+    let store = fixture.store()?;
+    let tasks = db::tasks(&store.conn, engine.id())?;
+    assert_eq!((tasks.len(), tasks[0].status), (1, TaskStatus::Testing));
+    assert!(tasks[0].input.details_md.contains("Not a git repository"), "{}", tasks[0].input.details_md);
+    drive(&mut engine)?;
+    let status = |engine: &Engine| -> Result<Vec<TaskStatus>> { Ok(db::tasks(&store.conn, engine.id())?.into_iter().map(|t| t.status).collect()) };
+    assert_eq!(status(&engine)?, [TaskStatus::Accepted, TaskStatus::Proposed, TaskStatus::Proposed]);
+    assert_eq!(db::crew(&store.conn, engine.id())?.status, "done");
+    let proposed = db::events(&store.conn, engine.id())?.into_iter().find(|e| e.kind == "proposed").unwrap();
+    assert!(proposed.text.contains("2. Fix off by one\n3. Add the test") && proposed.text.ends_with("/fix 2 3"), "{}", proposed.text);
+    assert!(engine.command(Command::RunTasks(vec![1])).is_err());
+    assert!(engine.command(Command::RunTasks(vec![9])).is_err());
+    engine.command(Command::RunTasks(vec![3]))?;
+    drive(&mut engine)?;
+    assert_eq!(status(&engine)?, [TaskStatus::Accepted, TaskStatus::Proposed, TaskStatus::Accepted],
+        "{:#?}", db::events(&store.conn, engine.id())?.iter().map(|e| (&e.kind, &e.text)).collect::<Vec<_>>());
+    let wire = Command::RunTasks(vec![2, 3]).to_wire(None);
+    assert_eq!(wire["cmd"], "run_tasks");
+    assert_eq!(wire["args"]["tasks"], json!([2, 3]));
+    Ok(())
+}

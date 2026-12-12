@@ -1087,6 +1087,13 @@ start a new budget. An answer, or a rate limit that has reset, starts only the m
 waiting is not work. The header's time counts from the same point and stops when the crew does;
 its tokens cover the whole crew.
 
+**Stall detection.** A running crew whose active turn gets no driver event for `[crew]
+stall_minutes` (10; 0 turns it off) pauses with the Chat line `Stalled: no agent events for N min,
+/resume restarts the role` (payload `cause: stall`); the stalled driver is shut down and `/resume`
+respawns the role with a seed, as for other pauses. The clock starts when a turn starts, after
+each driver event, and again after a resume or a wait: waiting for you (question, permission,
+try limit) and rate-limit pauses are never stalls. The budget pause carries `cause: budget`.
+
 **Context use per role.** The Roles tab shows the latest reported prompt input, including
 cached tokens, as a rounded percentage of the agent's reported context window. Claude uses
 the latest top-level assistant message's input, cache-read and cache-creation counts and the
@@ -1095,6 +1102,29 @@ matching model's `modelUsage.contextWindow` from the result. Codex uses
 the ACP prompt response's `usage.inputTokens` and the session's `usage_update.size`.
 The crew checkpoints the latest sample per role in runtime JSON and clears it when the role
 starts a fresh native session. Missing prompt counts or a missing or zero window show `-`.
+
+**Fresh role session.** When a role's latest sample reaches `[crew] fresh_context_pct` (70; 0
+turns it off) of its window, its next turn starts a fresh native session seeded from frag's
+transcript (the same seeded respawn as an agent change). This happens only when a turn starts,
+never inside one. The Chat shows `<Role> · fresh session` with `Context at N% of the window: this
+turn starts a fresh session seeded from frag's transcript`.
+
+**`review-only` start.** A crew created with the `review-only` preset and a goal starts with a
+review of the current changes instead of a Coordinator plan. frag adds task 1 `Review the current
+changes` whose details hold the scope: in a git repo `git status --short`, the branch against its
+base (`origin/HEAD`, else `main` or `master`: log and diff stat) and `git diff HEAD` (bounded);
+elsewhere the request names the files. The Tester (when on and `test = auto`) runs the tests,
+then the Reviewer (when on and `review = auto`) reports findings; with both off the crew starts
+normally. The last report accepts task 1 and gives the Coordinator all findings: its next
+`crew_set_tasks` adds them as `proposed` tasks, which never run on their own, and the Chat shows
+`Coordinator · proposed` with a numbered list (task numbers are the per-crew `ord` the console
+shows) and `Pick the ones to fix: /fix 2 3`. Picking: `Command::RunTasks(numbers)` (DB inbox
+command `run_tasks` with `{"tasks":[2,3]}`, sent like any user command through
+`enqueue_user`/`enqueue_running_user`) turns those proposed tasks into `pending`, logs `Run tasks
+2, 3` as a user line and queues a Coordinator turn that assigns the Executor one task at a time;
+it fails for a number that is not a proposed task. The crew must be idle, running or done. The
+Coordinator may also move a proposed task to pending or skipped with `crew_task` (free-text
+picks such as "fix 2 and 3"). A user message ends proposing.
 
 **Rate limits.** A `RateLimited` event stops only that role: its assignment goes back to the
 front of the queue, other roles' queued work keeps running, and the crew pauses only when every
@@ -1239,7 +1269,9 @@ active gives way to the title and State.
 - Quit guard: `q` / `ctrl+c` with running crews opens the Quit dialog. `k` pauses every crew hosted here (agents shut down, state saved) and quits; `esc`
   cancels. In the list `k` on a hosted crew row stops it (confirmation).
 - Notifications: `[crew] notify` (default false). When true, `notify-send` runs when a crew starts
-  waiting for you or finishes; a missing binary is ignored.
+  waiting for you (`frag crew needs you`), finishes (`finished`), or pauses at its budget
+  (`paused: budget reached`) or a stall (`paused: stalled`); other pauses do not notify. A missing
+  binary is ignored.
 - Crews are hosted on threads of the TUI process under the crew's session lock and take commands
   from the same DB inbox as the CLI.
 - Mock fixture mode: with `FRAG_CREW_MOCK_SCRIPT=<file>` the TUI creates crews with the mock
@@ -1309,8 +1341,8 @@ list tools between turns; calls require an active turn for its role and the matc
 **Config.** `[crew]`: `approvals`, `changes`, `test` (`auto`/`off`), `review` (`auto`/`off`),
 `memory` (`auto` by default, `off` to skip the pass),
 `questions`, `max_questions_per_task` (3), `max_tries` (3), `budget_tokens` (600000),
-`budget_minutes` (120), `notify` (false), `snapshot_max_files` (20000), `snapshot_max_file_mb`
-(5). `[crew.roles.<role>]` (`agent`, `model`, `effort`, `subagents`) and `[crew.presets.<name>]`
+`budget_minutes` (120), `notify` (false), `stall_minutes` (10, 0 = off), `fresh_context_pct` (70,
+0 = off, at most 100), `snapshot_max_files` (20000), `snapshot_max_file_mb` (5). `[crew.roles.<role>]` (`agent`, `model`, `effort`, `subagents`) and `[crew.presets.<name>]`
 (role = spec string). Unknown keys are rejected.
 
 **Live checks (Phase 2b).** Authenticated checks used read-only credential mounts and disposable

@@ -12,6 +12,18 @@ mod tests {
     }
 
     #[test]
+    fn stall_and_fresh_context_default_and_validate() -> anyhow::Result<()> {
+        let cfg: CrewConfig = toml::from_str("")?;
+        assert_eq!((cfg.stall_minutes, cfg.fresh_context_pct), (10, 70));
+        let cfg: CrewConfig = toml::from_str("stall_minutes = 0\nfresh_context_pct = 0")?;
+        assert_eq!((cfg.stall_minutes, cfg.fresh_context_pct), (0, 0));
+        cfg.validate()?;
+        assert!(toml::from_str::<CrewConfig>("fresh_context_pct = 101")?.validate().is_err());
+        assert!(toml::from_str::<CrewConfig>("stall_minute = 5").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn presets_validate_and_defaults_include_tester() -> anyhow::Result<()> {
         let cfg = CrewConfig::default();
         assert_eq!(cfg.preset("default")?[&Role::Tester].as_ref().unwrap().model, "sonnet");
@@ -120,6 +132,11 @@ pub struct CrewConfig {
     pub budget_tokens: u64,
     pub budget_minutes: u64,
     pub notify: bool,
+    /// Minutes without a driver event before a running crew pauses as stalled; 0 turns it off.
+    pub stall_minutes: u64,
+    /// Context use (percent of the window) past which a role's next turn starts a fresh seeded
+    /// session; 0 turns it off.
+    pub fresh_context_pct: u8,
     pub snapshot_max_files: usize,
     pub snapshot_max_file_mb: u64,
     pub roles: BTreeMap<Role, RoleConfig>,
@@ -139,7 +156,7 @@ impl Default for CrewConfig {
         Self {
             approvals: Approvals::Auto, memory: Memory::Auto, changes: Changes::Snapshots, test: Check::Auto, review: Check::Auto,
             questions: Questions::Ask, max_questions_per_task: 3, max_tries: 3, budget_tokens: 600_000,
-            budget_minutes: 120, notify: false, snapshot_max_files: 20_000, snapshot_max_file_mb: 5,
+            budget_minutes: 120, notify: false, stall_minutes: 10, fresh_context_pct: 70, snapshot_max_files: 20_000, snapshot_max_file_mb: 5,
             roles: BTreeMap::new(), presets: BTreeMap::new(),
         }
     }
@@ -174,6 +191,7 @@ impl CrewConfig {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.max_tries > 0 && self.max_questions_per_task > 0, "crew limits must be positive");
         ensure!(self.budget_tokens > 0 && self.budget_minutes > 0, "crew budgets must be positive");
+        ensure!(self.fresh_context_pct <= 100, "fresh_context_pct must be at most 100");
         ensure!(self.snapshot_max_files > 0 && self.snapshot_max_file_mb > 0, "snapshot limits must be positive");
         for name in self.presets.keys() {
             self.preset(name)?;

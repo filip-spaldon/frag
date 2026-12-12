@@ -835,3 +835,14 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   tests added. 555 workspace tests (twice), strict all-targets Clippy, tmux with a mock crew at
   160x8, 120x30, 60x16 and 50x30. Open: Claude subagents have no description text yet, so the
   line shows the role and subagent name.
+- 2026-12-12 Crew engine gaps (phase 12 batch A1). Stall detection: a running turn with no driver
+  event for `[crew] stall_minutes` (10, 0 = off) pauses with a Chat line and `cause: stall`; waits
+  for you and rate-limit pauses never count. Budget pauses carry `cause: budget`, and
+  `[crew] notify` now also notifies budget and stall pauses. Fresh role session: a role whose last
+  context sample reaches `[crew] fresh_context_pct` (70, 0 = off) starts its next turn in a fresh
+  seeded session, with a `fresh session` Chat line. `review-only` starts with a review of the
+  current changes (task 1 with the git scope, Tester then Reviewer); the Coordinator's findings
+  become `proposed` tasks that run only when picked with `Command::RunTasks` (inbox `run_tasks`,
+  for `/fix 2 3`). Six tests added. 564 workspace tests (twice), strict all-targets Clippy. No
+  layout change, so no tmux check. Open: `/fix <numbers>` in the console (batch A2) should send
+  `Command::RunTasks`.

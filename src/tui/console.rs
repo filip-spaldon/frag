@@ -125,15 +125,23 @@ impl Overview {
         let tracker = serde_json::from_str(&row.tracker)?;
         let runtime = serde_json::from_str(&row.runtime)?;
         let runtime_value = serde_json::from_str(&row.runtime)?;
-        let card = Card::load(conn, sid, &row.status, &runtime_value)?.or_else(|| Card::paused(&row.status, &runtime_value));
+        // The latest pause event names the pause: a new HEAD pause is a new card, never armed by an old one.
+        let pause: i64 = conn.query_row("SELECT COALESCE(MAX(id),0) FROM crew_events WHERE session_id=?1 AND kind='paused'",
+            [sid], |r| r.get(0))?;
+        let card = Card::load(conn, sid, &row.status, &runtime_value)?.or_else(|| Card::paused(&row.status, &runtime_value, pause));
         let tasks = db::tasks(conn, sid)?;
         let continued = conn.query_row("SELECT json_extract(payload_json,'$.session') FROM crew_events
             WHERE session_id=?1 AND kind='continued' ORDER BY id LIMIT 1", [sid], |r| r.get(0)).optional()?.flatten();
         // The clock stops at the event that started the wait; a later cost or message does not move it.
         let start: i64 = runtime_value.get("started_at").and_then(|v| v.as_i64()).unwrap_or(0)
             .max(runtime_value.get("window_at").and_then(|v| v.as_i64()).unwrap_or(0));
-        let worked_until = conn.query_row("SELECT COALESCE((SELECT MIN(ts) FROM crew_events WHERE session_id=?1 AND ts>=?2
-                AND kind IN ('paused','stopped','question','ask_user','permission')),
+        // The current wait is the latest one with no later answer or resume: a wait answered inside the
+        // crew (the Coordinator answers a question) does not stop the clock.
+        let worked_until = conn.query_row("SELECT COALESCE((SELECT w.ts FROM crew_events w WHERE w.session_id=?1 AND w.ts>=?2
+                AND w.kind IN ('paused','stopped','question','ask_user','permission')
+                AND NOT EXISTS(SELECT 1 FROM crew_events r WHERE r.session_id=?1 AND r.id>w.id AND r.kind IN
+                    ('answer','resumed','permission_answer','permission_cancelled','permission_denied','turn'))
+                ORDER BY w.id DESC LIMIT 1),
             (SELECT MAX(ts) FROM crew_events WHERE session_id=?1
                 AND kind IN ('message','cost','paused','stopped','question','ask_user','permission')))",
             rusqlite::params![sid, start], |r| r.get(0))?;
@@ -876,8 +884,8 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, console: &Console, tokens: &str) 
     let tracking = if tracking == data.row.cwd { String::new() } else { format!(" · {tracking}") };
     // The path keeps one line (its tail), so it never pushes the quota out of the pane.
     let width = usize::from(super::ui::pane("", false).inner(crew).width).max(2);
-    let cwd = tail_fit(&data.row.cwd, width);
-    let changes = head_fit(&format!("changes {}{}", data.row.changes, tracking), width);
+    let cwd = super::ui::tail_fit(&data.row.cwd, width);
+    let changes = super::ui::head_fit(&format!("changes {}{}", data.row.changes, tracking), width);
     let mut text = format!("{cwd}\n{changes}\n{} · {tokens} tok · {}", data.row.approvals, data.elapsed());
     let used = data.roles.iter().filter_map(|role| role.agent).fold(Vec::new(), |mut used, agent| {
         if !used.contains(&agent) { used.push(agent); }
@@ -894,42 +902,18 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, console: &Console, tokens: &str) 
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(super::ui::pane("Crew", false)), crew);
 }
 
-/// The tail of `text` in at most `width` display cells, with a leading … when cut.
-fn tail_fit(text: &str, width: usize) -> String {
-    use unicode_width::UnicodeWidthStr;
-    if text.width() <= width { return text.to_owned(); }
-    let mut used = 1;
-    let mut start = text.len();
-    for (i, c) in text.char_indices().rev() {
-        used += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if used > width { break; }
-        start = i;
-    }
-    format!("…{}", &text[start..])
-}
-
-/// The head of `text` in at most `width` display cells, with a trailing … when cut.
-fn head_fit(text: &str, width: usize) -> String {
-    use unicode_width::UnicodeWidthStr;
-    if text.width() <= width { return text.to_owned(); }
-    let mut used = 1;
-    let mut end = 0;
-    for (i, c) in text.char_indices() {
-        used += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if used > width { break; }
-        end = i + c.len_utf8();
-    }
-    format!("{}…", &text[..end])
-}
-
 #[cfg(test)]
 mod look_tests {
     #[test]
     fn fit_counts_display_cells() {
-        assert_eq!(super::tail_fit("/a/日本語", 6), "…本語");
-        assert_eq!(super::tail_fit("/ab", 5), "/ab");
-        assert_eq!(super::head_fit("changes 3 · /very/long", 10), "changes 3…");
-        assert_eq!(super::head_fit("日本語x", 4), "日…");
+        assert_eq!(super::super::ui::tail_fit("/a/日本語", 6), "…本語");
+        assert_eq!(super::super::ui::tail_fit("/ab", 5), "/ab");
+        assert_eq!(super::super::ui::head_fit("changes 3 · /very/long", 10), "changes 3…");
+        assert_eq!(super::super::ui::head_fit("日本語x", 4), "日…");
+        // `#` + U+FE0F is one two-cell grapheme, as `wrap_line` measures it.
+        let keycap = "#\u{fe0f}".repeat(6);
+        assert_eq!(super::super::ui::tail_fit(&keycap, 5), format!("…{}", "#\u{fe0f}".repeat(2)));
+        assert_eq!(super::super::ui::head_fit(&keycap, 5), format!("{}…", "#\u{fe0f}".repeat(2)));
     }
 
     #[test]

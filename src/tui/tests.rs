@@ -4540,6 +4540,47 @@ fn crew_head_card_armed_stop_clears_when_the_card_goes() -> anyhow::Result<()> {
 }
 
 #[test]
+fn crew_head_card_new_pause_between_refreshes_starts_unarmed() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Head rearm fixture")?;
+    let pause = |conn: &rusqlite::Connection| -> rusqlite::Result<()> {
+        conn.execute("INSERT INTO crew_events(session_id,ts,kind,text,payload_json) VALUES(?1,1,'paused','head','null')", [&sid])?;
+        conn.execute("UPDATE crews SET status='paused',runtime_json=json_set(runtime_json,
+            '$.status','paused','$.head_moved',json('true')) WHERE session_id=?1", [&sid])?;
+        Ok(())
+    };
+    pause(&fx.app.ctx.store.conn)?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    assert!(console.key(&fx.app.ctx, ch('3')).is_err());
+    // Resumed and paused on HEAD again before the console refreshed: the old arm must not stop the crew.
+    fx.app.ctx.store.conn.execute("INSERT INTO crew_events(session_id,ts,kind,text,payload_json) VALUES(?1,2,'resumed','','null')", [&sid])?;
+    pause(&fx.app.ctx.store.conn)?;
+    console.refresh(&fx.app.ctx)?;
+    assert!(console.key(&fx.app.ctx, ch('3')).err().unwrap().to_string().contains("press 3 again to stop"));
+    Ok(())
+}
+
+#[test]
+fn crew_work_clock_runs_past_a_wait_answered_inside_the_crew() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Clock answered fixture")?;
+    let conn = &fx.app.ctx.store.conn;
+    conn.execute("UPDATE crews SET status='paused',runtime_json=json_set(runtime_json,'$.status','paused',
+        '$.started_at',1000,'$.window_at',0) WHERE session_id=?1", [&sid])?;
+    for (ts, kind) in [(11_000, "question"), (12_000, "answer"), (181_000, "paused"), (400_000, "cost")] {
+        conn.execute("INSERT INTO crew_events(session_id,ts,kind,text,payload_json) VALUES(?1,?2,?3,'','{}')",
+            rusqlite::params![sid, ts, kind])?;
+    }
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut fx.app, 160, 30);
+    assert!(out.contains("3m 0s") && !out.contains("10s"), "{out}");
+    Ok(())
+}
+
+#[test]
 fn crew_work_clock_stops_at_the_wait_not_at_a_later_cost() -> anyhow::Result<()> {
     let mut fx = fx();
     let (sid, _) = crew_fixture(&mut fx, "Clock fixture")?;

@@ -1186,7 +1186,8 @@ crew's HEAD), `2 switch back` (HEAD is elsewhere: only with a clean tree and the
 unchanged, frag switches back), `3 stop`. Switch back and stop need the same digit twice (`press 3
 again to stop`); any other key disarms, and so does a refreshed card whose digit now names another
 action (2 armed `switch back`, the rewritten card's 2 is `stop`: the next 2 only arms stop), or a
-refresh that shows no card or another card (a later HEAD pause starts unarmed). Adopt refuses when the crew's last commit is not an
+refresh that shows no card or another card (a later HEAD pause starts unarmed: the card's id comes
+from its `paused` event, so a resume and a new pause between two refreshes still give a new card). Adopt refuses when the crew's last commit is not an
 ancestor of the new tip (`git merge-base --is-ancestor`, after `git reset --hard HEAD~3` or a
 rebase): the runtime then also has `head_rewritten` and the card says the branch no longer
 contains the crew's last commit and offers only `1 switch back` and `2 stop`. Adopt and switch back are `Command::Head` (inbox `head`
@@ -1304,11 +1305,13 @@ active gives way to the title and State.
   shows the 5h quota of the agents in use (`5h Claude 42%`) from the usage cache read when the
   console opens; a long folder path shows its tail on one line (`…/nested/folder`) and the
   `changes` line (with extra tracked roots) its head (`changes snapshots · /a/b…`), both measured
-  in display cells, so the quota stays in the pane. The header's work time stands still while the
-  crew waits for an answer: it stops at the first question, permission, ask or pause event since
-  the crew last started (a later cost or message does not move it) and runs again after the
-  answer. Chat and card lines wrap whole grapheme clusters (an emoji ZWJ sequence such as 👩‍💻 never
-  splits) measured by display width. The input (multi-line,
+  in display grapheme clusters (`#` + U+FE0F is one two-cell cluster), so the quota stays in the
+  pane. The header's work time stands still while the crew waits for an answer: it stops at the
+  start of the current wait, the latest question, permission, ask, pause or stop event with no
+  later answer, resume or turn (a wait the Coordinator answered inside the crew does not stop it;
+  a later cost or message does not move it), and runs again after the answer. Chat lines and card
+  text, title and hint wrap or cut whole grapheme clusters (an emoji ZWJ sequence such as 👩‍💻 never
+  splits) measured by display width, with one helper for all of them. The input (multi-line,
   history, `@role` completion with `tab`) is always visible; `tab` toggles focus between input
   and panel; panel keys `1`-`4` change tabs, `p` pauses, `r`/`R` select a role in the Roles box
   and `a m e o` change the selected role from any tab (in Diff, `m` merges while a merge is

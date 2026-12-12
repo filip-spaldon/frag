@@ -977,3 +977,16 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   a later cost event no longer moves it.
 - 5 new tests (1 unit, 4 TUI); 521 workspace tests (twice), strict all-targets Clippy 0 warnings.
   tmux mock crew with a long wide-char path and emoji chat at 160x8, 120x30, 60x16, 50x30.
+
+### 2026-12-12 · crew phase 13 batch R4T: third Codex review fixes, console side
+- HEAD card id comes from its `paused` event: a resume plus a new HEAD pause between two refreshes
+  gives a new card, so an old armed `stop` never confirms it.
+- `tail_fit`/`head_fit` move to `ui.rs` and fit grapheme clusters measured like `wrap_line`
+  (shared `grapheme_cells`); `#` + U+FE0F no longer overflows the crew pane.
+- Work timer freezes at the start of the current unresolved wait (latest wait/pause/stop with no
+  later answer/resume/turn), not at the first wait since start.
+- Cards wrap text with `ui::wrap_line` and cut title/hint with `head_fit` (grapheme clusters,
+  display width) instead of code-point `wrap_text`/`truncate`.
+- 4 new tests (2 TUI, 2 card unit) plus fit asserts; workspace tests pass (twice), strict
+  all-targets Clippy 0 warnings. tmux mock crew with emoji, CJK and `#️` path and card at 160x8,
+  120x30, 60x16, 50x30.

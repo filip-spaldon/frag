@@ -1493,6 +1493,42 @@ fn fit_dialog(f: &mut Frame, area: Rect, title: &str, danger: bool, lines: Vec<L
     f.render_widget(Paragraph::new(v).block(frame(title, danger).padding(Padding::new(2, 2, pad, 0))), r);
 }
 
+/// The grapheme clusters of `text` with their byte offsets and display widths, measured as
+/// `wrap_line` measures them (`#` + U+FE0F is one two-cell cluster).
+pub(super) fn grapheme_cells(text: &str) -> Vec<(usize, usize)> {
+    unicode_segmentation::UnicodeSegmentation::grapheme_indices(text, true)
+        .map(|(i, g)| (i, if g.chars().any(char::is_control) { 1 } else { unicode_width::UnicodeWidthStr::width(g) }))
+        .collect()
+}
+
+/// The tail of `text` in at most `width` display cells, with a leading … when cut.
+pub(super) fn tail_fit(text: &str, width: usize) -> String {
+    let cells = grapheme_cells(text);
+    if cells.iter().map(|(_, w)| w).sum::<usize>() <= width { return text.to_owned(); }
+    let mut used = 1;
+    let mut start = text.len();
+    for (i, w) in cells.iter().rev().map(|(i, w)| (*i, *w)) {
+        used += w;
+        if used > width { break; }
+        start = i;
+    }
+    format!("…{}", &text[start..])
+}
+
+/// The head of `text` in at most `width` display cells, with a trailing … when cut.
+pub(super) fn head_fit(text: &str, width: usize) -> String {
+    let cells = grapheme_cells(text);
+    if cells.iter().map(|(_, w)| w).sum::<usize>() <= width { return text.to_owned(); }
+    let mut used = 1;
+    let mut end = 0;
+    for (n, (_, w)) in cells.iter().enumerate() {
+        used += w;
+        if used > width { break; }
+        end = cells.get(n + 1).map_or(text.len(), |(i, _)| *i);
+    }
+    format!("{}…", &text[..end])
+}
+
 /// Breaks a styled line into lines of at most `w` columns, at a space where one is near. Columns
 /// are display cells: a wide (CJK) character takes two.
 pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {

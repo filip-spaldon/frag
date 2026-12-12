@@ -83,11 +83,16 @@ fn edge(text: impl Into<String>) -> Line<'static> {
     edge_spans(vec![Span::styled(text.into(), theme::on_border())])
 }
 
-fn edge_spans(spans: Vec<Span<'static>>) -> Line<'static> {
+pub(super) fn edge_spans(spans: Vec<Span<'static>>) -> Line<'static> {
     let mut v = vec![Span::raw(" ")];
     v.extend(spans);
     v.push(Span::styled(" ─", line()));
     Line::from(v).right_aligned()
+}
+
+pub(super) fn crew_pane(title: Line<'static>, border: Style) -> Block<'static> {
+    Block::bordered().border_type(BorderType::Rounded).border_style(border)
+        .padding(Padding::horizontal(1)).title(title)
 }
 
 /// Key hints: the key highlighted, then what it does.
@@ -97,7 +102,7 @@ fn hints(pairs: &[(&str, &str)]) -> Vec<Span<'static>> {
 
 /// Key hints that fit `w` columns. Each has a rank, 0 = always shown: a long line first gets
 /// narrower gaps, then loses its highest ranks, the rightmost first.
-fn fit_hints(items: &[(&str, &str, u8)], w: usize) -> Vec<Span<'static>> {
+pub(super) fn fit_hints(items: &[(&str, &str, u8)], w: usize) -> Vec<Span<'static>> {
     let mut keep = vec![true; items.len()];
     let mut gap = 3;
     loop {

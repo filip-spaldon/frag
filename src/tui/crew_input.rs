@@ -1,6 +1,8 @@
 use crate::crew::model::Role;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::VecDeque;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
 pub(super) struct Input {
@@ -92,13 +94,26 @@ impl Input {
     }
 }
 
-/// `text` wrapped to `width` columns (hard wrap by characters, one row per logical line at least).
+/// Hard-wrap input by display cells while keeping its logical line breaks.
 pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
-    text.split('\n').flat_map(|line| {
-        let chars = line.chars().collect::<Vec<_>>();
-        if chars.is_empty() { vec![String::new()] } else { chars.chunks(width).map(|c| c.iter().collect()).collect() }
-    }).collect()
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        let mut row = String::new();
+        let mut cells = 0;
+        for grapheme in line.graphemes(true) {
+            let grapheme = if grapheme.chars().any(char::is_control) { " " } else { grapheme };
+            let size = grapheme.width();
+            if cells > 0 && cells + size > width {
+                rows.push(std::mem::take(&mut row));
+                cells = 0;
+            }
+            row.push_str(if size > width { "…" } else { grapheme });
+            cells += size.min(width);
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 /// The rows to show in `height` rows: the window that holds the cursor (`▏`), else the last rows.

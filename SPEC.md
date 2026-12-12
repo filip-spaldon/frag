@@ -1086,17 +1086,13 @@ read-only sandbox, Agy plan). Codex write roles run in the `workspace-write` san
 policy `never` (auto) or `untrusted` (ask). `on-request` never asked for edits inside the
 workspace, so `ask` gave no cards; `untrusted` asks for edits and for every command outside
 Codex's own safe list, including reads run through `bash -lc`. `/approvals` and `frag crew approvals` change the mode during the
-run (bare `/approvals` opens a picker card: `1 auto · 2 ask · 3 bypass · esc Close`; bypass still asks
-for the typed confirmation); it applies from each role's next turn. Approval card (`Approval needed · <role>`): Deny/Allow, Deny preselected. Allow
-applies only to the card it was chosen on; a new card always starts on Deny. Card keys work only
-while the input is empty and a permission card never takes letters or digits. The engine polls
-native permission waits: a Claude cancellation or a Codex notification that resolves an
-outstanding request closes the matching card. Card text wraps on words. Console sidebar: a role
-row shortens a long model name with `…` so its effort stays visible; a wrapped Tasks line hangs
-under the task title; the Crew pane names the mode (`changes snapshots`, `changes git · <branch>`,
-`changes off`). The Diff tab says `1 file` / `N files`; the Plan panel hint is
-`↑↓ Scroll · tab Focus · esc Back`. In the New crew dialog `←→` on a git mode that the folder does
-not allow moves to the first allowed mode (snapshots).
+run. Bare `/approvals` opens a picker for auto, ask and bypass. Use the arrow keys and
+`enter` or press `1`, `2` or `3`. Bypass still asks for typed confirmation. Changes apply
+from each role's next turn. The approval card shows the requesting role and mode. Choose Deny
+or Allow with the arrow keys and confirm with `enter`. A new card starts on Deny. Card keys
+work while the input is empty. The engine polls native permission waits. An agent cancellation
+or resolution closes the matching card. The Diff tab says `1 file` or `N files`. In the New
+crew dialog, `←→` on a git mode the folder cannot use moves to snapshots.
 
 **Questions.** `[crew] questions`: `ask` (default; roles may ask) or `assume` (they note
 assumptions). A role asks with `crew_ask` and ends its turn; the Coordinator answers from known
@@ -1337,29 +1333,25 @@ active gives way to the title and State.
   session and nothing of it is written back to the shared session. A session locked by someone else or open in
   another window is refused before anything is pulled or locked. `n` in a team workspace only
   says that crews live in Personal.
-- Header: title, status, task progress, elapsed time, tokens, approvals. Tabs: `1 Chat`,
-  `2 Plan` (appears when a plan exists, opens on a new Planner submission), `3 Diff`, `4 Roles`.
-  At 120x30 a left column shows Roles, Tasks and Crew; short or narrow screens (under 37 columns
-  for sidebar plus content, or short height) show a one-line summary. The Roles box marks running
-  subagents (`▸ Explore`: a `subagent_start` of the role's current turn without its result while the
-  role runs), Tasks show
-  files and lines (`2 files +3 -1`, from the summary of the recorded `git diff --stat`), and Crew
-  shows the 5h quota of the agents in use (`5h Claude 42%`, `…` while
-  loading, `unavailable`), kept current while the console is open (§14 Live data); a long folder path shows its tail on one line (`…/nested/folder`) and the
-  `changes` line (with extra tracked roots) its head (`changes snapshots · /a/b…`), both measured
-  in display grapheme clusters (`#` + U+FE0F is one two-cell cluster), so the quota stays in the
-  pane. The header's work time stands still while the crew waits for an answer: it stops at the
-  start of the current wait, the latest question, permission, ask, pause or stop event with no
-  later answer, resume or turn (a wait the Coordinator answered inside the crew does not stop it;
-  a later cost or message does not move it), and runs again after the answer. Chat lines and card
-  text, title and hint wrap or cut whole grapheme clusters (an emoji ZWJ sequence such as 👩‍💻 never
-  splits) measured by display width, with one helper for all of them. The input (multi-line,
-  history, `@role` completion with `tab`) is always visible; `tab` toggles focus between input
-  and panel; panel keys `1`-`4` change tabs, `p` pauses, `r`/`R` select a role in the Roles box
-  and `a m e o` change the selected role from any tab (in Diff, `m` merges while a merge is
-  offered); `esc` leaves the console and the crew
-  keeps running in the TUI process. Unsent input is kept per crew. Slash commands: `/pause
-  /resume /steer /stop /fix /model /effort /agent /approvals`.
+- The console header shows the frag mark, title and a right-aligned filled state pill, followed
+  by elapsed work, tokens, approvals and `esc Back`. The pill identifies routing, planning,
+  task execution, testing, review, wrap-up, waits, pauses and completion. The title shortens
+  first. Work time stops at the event that starts the current wait and resumes after the answer
+  or resume. Time and tokens (input without cache reads, plus output) are plain totals.
+- The left column has rounded Roles, Tasks and Crew panes. Roles show the current state, agent
+  badge, model, effort, token total and recent activity. Running subagents come from unmatched
+  starts in the current turn. Planner activity shows the plan version, task count and clock.
+  Tasks show completion, tries and line counts from the recorded diff. Crew shows folder,
+  tracking, approvals, totals, five-hour usage and any continued session. Short or narrow
+  terminals use two summary rows, compact tabs and, at very low heights, borderless input and cards.
+- The body border carries `1 Chat`, `2 Plan`, `3 Diff` and `4 Roles`. A new plan opens its tab
+  and Plan stays dim until one exists. Question, approval, rate limit, picker and confirmation
+  cards sit above the Message pane. The pane shows the recipient and grows up to four text rows.
+  `alt+enter` inserts a line, `↑` recalls history, and `tab` toggles panel focus or completes
+  an `@role` prefix. Panel keys `1`–`4` change tabs, `p` pauses, `r`/`R` select the role in the
+  sidebar, and `a m e o` change it (in Diff, `m` merges when offered). The footer shows keys
+  for the active pane. `esc` returns to the list while the crew runs. Unsent input stays with
+  the crew. Slash commands include `/pause /resume /steer /stop /fix /model /effort /agent /approvals`.
 - Chat projects events into role-turn blocks. A bold agent-colored role header shows the model,
   effort, task number, retry and local clock. Older turns fall back to the current role
   configuration. At narrow widths the header drops model and effort and tools use less padding.

@@ -76,8 +76,18 @@ pub fn side() -> Style {
 }
 /// The active tab: accent background, text in the terminal's background color.
 pub fn pill() -> Style {
-    let s = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
-    if colored() { s.fg(Color::Blue) } else { s }
+    filled(accent())
+}
+pub fn filled(style: Style) -> Style {
+    style.add_modifier(Modifier::REVERSED | Modifier::BOLD)
+}
+pub fn effort(value: &str) -> Style {
+    match value {
+        "low" | "minimal" => fg(Color::LightCyan),
+        "medium" => fg(Color::Green),
+        "high" | "xhigh" | "max" => warn(),
+        _ => plain(),
+    }
 }
 /// A search match inside a snippet.
 pub fn hit() -> Style {

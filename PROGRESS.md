@@ -555,7 +555,15 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   `Answer` while a question card is open, duplicate card hint in the footer, task lines
   clipped in the sidebar (wrap, `try N` only after a retry), duplicated path in the Crew
   panel, a Roles tab that cut State off below 90 columns (compact rows), footer clipped at 50
-  columns. Offline build, 442 tests, strict all-targets Clippy pass. Open: snapshot diffs
-  show `a/dev/shm/...` (absolute path under the prefix), Roles panel shows `idle` for a Coordinator that is
-  waiting on you, context percent unknown, shared workspace crews, authenticated live check of
+  columns. Review fixes (12 findings, 2026-12-12): failed host start removes the new crew row;
+  bounded join on quit (3 s pause + 2 s join, then detach); a diff error no longer freezes
+  refresh; Allow is bound to the card id (any new card resets it, a fresh arrow press is needed);
+  continue-as-crew history lives in `runtime.context` and reaches every new Coordinator
+  process; host results found during start/submit are reported; a hosted inbox error pauses the
+  crew; reload throttled to 250 ms and the list reloads only while shown; input wraps and
+  follows the cursor; preset save asks before overwriting and keeps role subagents
+  (`agent:model:effort:name,name`); drafts kept per crew; plan scroll clamped. Also: snapshot
+  diff headers are relative to the tracked root (outside files marked) and the waiting role
+  shows `waiting`. Offline build, 455 tests, strict all-targets Clippy pass, tmux re-check at the
+  four sizes. Open: context percent unknown, shared workspace crews, authenticated live check of
   the console with real agents, restart the running TUI to pick up the new binary.

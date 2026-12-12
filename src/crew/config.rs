@@ -38,12 +38,14 @@ impl RoleConfig {
             return Ok(None);
         }
         let (agent, tail) = value.split_once(':').context("expected agent:model:effort or off")?;
-        let (model, effort) = tail.split_once(':').context("expected agent:model:effort or off")?;
+        let (model, tail) = tail.split_once(':').context("expected agent:model:effort or off")?;
+        // An optional fourth part lists the role's subagents: agent:model:effort:name,name
+        let (effort, subagents) = tail.split_once(':').map_or((tail, ""), |(effort, subagents)| (effort, subagents));
         let config = Self {
             agent: AgentKind::parse(agent).context("unknown crew agent")?,
             model: model.into(),
             effort: effort.into(),
-            subagents: Vec::new(),
+            subagents: subagents.split(',').filter(|name| !name.is_empty()).map(String::from).collect(),
         };
         config.validate()?;
         Ok(Some(config))
@@ -53,6 +55,10 @@ impl RoleConfig {
         for value in [&self.model, &self.effort] {
             ensure!(!value.is_empty() && !value.contains([':', '/', '\\'])
                 && !value.chars().any(|c| c.is_whitespace() || c.is_control()), "invalid crew model or effort");
+        }
+        for name in &self.subagents {
+            ensure!(!name.is_empty() && !name.contains([':', ',', '/', '\\'])
+                && !name.chars().any(|c| c.is_whitespace() || c.is_control()), "invalid crew subagent name");
         }
         Ok(())
     }

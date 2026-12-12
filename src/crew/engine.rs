@@ -69,6 +69,9 @@ enum Waiting {
 struct Runtime {
     config: CrewConfig,
     goal: String,
+    /// Background a continued crew needs again after any Coordinator restart (the goal card is short).
+    #[serde(default)]
+    context: String,
     status: Status,
     approvals: Approvals,
     queue: VecDeque<Assignment>,
@@ -232,7 +235,7 @@ impl Engine {
         let tracker = Tracker::new(cfg.changes, request.folder, &paths.data_dir, &sid, request.extra,
             (cfg.snapshot_max_files, cfg.snapshot_max_file_mb))?;
         let runtime = Runtime {
-            approvals: cfg.approvals, config: cfg, goal: request.goal.into(),
+            approvals: cfg.approvals, config: cfg, goal: request.goal.into(), context: String::new(),
             status: if has_goal { Status::Running } else { Status::Idle },
             queue: has_goal.then(|| Assignment::new(Role::Coordinator, None, request.goal)).into_iter().collect(),
             active: None,
@@ -271,6 +274,12 @@ impl Engine {
     }
 
     pub fn id(&self) -> &str { &self.sid }
+
+    /// Background text that every fresh Coordinator process gets, besides its transcript seed.
+    pub fn set_context(&mut self, text: &str) -> Result<()> {
+        self.runtime.context = text.into();
+        self.checkpoint(&self.store.conn)
+    }
 
     #[cfg(test)]
     pub(super) fn set_role_agent(&mut self, role: Role, agent: AgentKind) {
@@ -707,6 +716,11 @@ impl Engine {
             None if !mock && !fresh && role == Role::Coordinator => format!("{card}\n\n{}", active.assignment.text),
             None => active.assignment.text.clone(),
         };
+        // A new Coordinator process also needs the history this crew continues (the card keeps only a short goal).
+        let context = &self.runtime.context;
+        if fresh && role == Role::Coordinator && !context.is_empty() && !text.contains(context.as_str()) {
+            text = format!("Background from the earlier session this crew continues:\n{context}\n\n{text}");
+        }
         if !mock && role == Role::Executor {
             text.push_str("\n\n");
             text.push_str(prompts::executor_handoff(spec.agent));
@@ -1543,8 +1557,12 @@ fn run_loop(mut engine: Engine, command: Command, mode: RunMode) -> Result<Strin
             engine.shutdown_all();
             break;
         }
-        if live {
-            engine.drain_user()?;
+        if live && let Err(error) = engine.drain_user() {
+            if !matches!(mode, RunMode::Hosted(_)) { return Err(error); }
+            // A hosted loop must not end as `running` with no engine: pause like a failed step.
+            engine.reload()?;
+            engine.pause(&format!("{error:#}"), Value::Null)?;
+            break;
         }
         if foreground {
             engine.print_new(&mut last)?;

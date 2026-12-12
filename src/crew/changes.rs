@@ -338,6 +338,7 @@ impl Tracker {
         let bytes = self.git(&["diff", "--no-ext-diff", "--no-textconv", "--no-renames", before, after, "--"],
             &filter.iter().map(|p| p.as_os_str()).collect::<Vec<_>>(), None)?;
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if self.mode == Changes::Snapshots { text = self.relative_headers(&text); }
         if let Some(paths) = self.untracked_edits.get(&task) {
             for file in paths.iter().filter(|file| absolute.as_ref().is_none_or(|wanted| wanted == *file)) {
                 use std::fmt::Write as _;
@@ -571,6 +572,40 @@ impl Tracker {
         Ok(Some((mode, fields.next().context("missing blob id")?.into())))
     }
 
+    /// Snapshot trees are rooted at `/`, so git names files `a/dev/shm/...`. Show them relative to
+    /// the tracked root; a file outside every root keeps its absolute path and is marked.
+    fn relative_headers(&self, text: &str) -> String {
+        let name = |absolute: &str| -> Option<(String, bool)> {
+            let path = Path::new(absolute);
+            std::iter::once(&self.cwd).chain(&self.roots).find_map(|root| path.strip_prefix(root).ok())
+                .map(|relative| (relative.display().to_string(), true)).or(Some((absolute.to_owned(), false)))
+        };
+        let mut out = String::with_capacity(text.len());
+        let mut hunk = false;
+        for line in text.split_inclusive('\n') {
+            let body = line.trim_end_matches('\n');
+            if body.starts_with("@@") { hunk = true; }
+            if body.starts_with("diff --git ") { hunk = false; }
+            let rewritten = if hunk { None } else if let Some(rest) = body.strip_prefix("diff --git a/") {
+                rest.split_once(" b/").filter(|(old, new)| old == new && !old.contains('"')).and_then(|(path, _)| {
+                    let (shown, inside) = name(&format!("/{path}"))?;
+                    Some(if inside { format!("diff --git a/{shown} b/{shown}") }
+                        else { format!("diff --git {shown} [outside tracked root]") })
+                })
+            } else {
+                ["--- a/", "+++ b/"].into_iter().find_map(|prefix| body.strip_prefix(prefix).filter(|path| !path.contains('"')).and_then(|path| {
+                    let (shown, inside) = name(&format!("/{path}"))?;
+                    Some(if inside { format!("{prefix}{shown}") } else { format!("{}{shown} [outside tracked root]", &prefix[..4]) })
+                }))
+            };
+            match rewritten {
+                Some(line) => { out.push_str(&line); out.push('\n'); }
+                None => out.push_str(line),
+            }
+        }
+        out
+    }
+
     fn absolute(&self, path: &Path) -> Result<PathBuf> {
         let absolute = self.cwd.join(path);
         ensure!(absolute.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_))),
@@ -797,6 +832,30 @@ mod tests {
         assert!(!cwd.join("added").exists());
         assert_eq!(fs::read_to_string(cwd.join("main"))?, "old\n");
         assert_eq!(fs::read_to_string(cwd.join("unchanged"))?, "keep");
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_diff_headers_are_relative_and_mark_files_outside_the_root() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let cwd = root.join("work");
+        fs::create_dir(&cwd)?;
+        fs::write(cwd.join("main"), "old\n")?;
+        let outside = root.join("extra");
+        fs::write(&outside, "outside old\n")?;
+        let mut t = Tracker::new(Changes::Snapshots, &cwd, &root.join("data"), "test", &[], (50, 5))?;
+        t.begin_task(1, "Change files")?;
+        t.before_edit(1, &outside)?;
+        fs::write(&outside, "outside new\n")?;
+        fs::write(cwd.join("main"), "-- a/x\n")?;
+        t.end_task(1, true)?;
+        let inside = t.diff(1, Some(&cwd.join("main")))?;
+        assert!(inside.contains("diff --git a/main b/main") && inside.contains("--- a/main") && inside.contains("+++ b/main"), "{inside}");
+        assert!(!inside.contains(root.to_str().unwrap().trim_start_matches('/')), "{inside}");
+        let far = t.diff(1, Some(&outside))?;
+        let shown = outside.display().to_string();
+        assert!(far.contains(&format!("+++ {shown} [outside tracked root]")), "{far}");
         Ok(())
     }
 

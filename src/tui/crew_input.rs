@@ -14,7 +14,11 @@ pub(super) struct Input {
 impl Input {
     pub fn text(&self) -> &str { &self.text }
 
-    pub fn lines(&self) -> usize { self.text.lines().count() + usize::from(self.text.ends_with('\n')) }
+    pub fn set(&mut self, text: &str) {
+        self.clear();
+        self.text = text.into();
+        self.cursor = self.text.len();
+    }
 
     pub fn display(&self, focused: bool) -> String {
         if focused {
@@ -85,5 +89,37 @@ impl Input {
             }
             _ => {}
         }
+    }
+}
+
+/// `text` wrapped to `width` columns (hard wrap by characters, one row per logical line at least).
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    text.split('\n').flat_map(|line| {
+        let chars = line.chars().collect::<Vec<_>>();
+        if chars.is_empty() { vec![String::new()] } else { chars.chunks(width).map(|c| c.iter().collect()).collect() }
+    }).collect()
+}
+
+/// The rows to show in `height` rows: the window that holds the cursor (`▏`), else the last rows.
+pub(super) fn window(rows: &[String], height: usize) -> String {
+    let height = height.max(1);
+    let cursor = rows.iter().position(|row| row.contains('▏')).unwrap_or(rows.len().saturating_sub(1));
+    let start = (cursor + 1).saturating_sub(height);
+    rows.iter().skip(start).take(height).cloned().collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_text_wraps_and_the_window_follows_the_cursor() {
+        let rows = wrap(&format!("Message › {}▏", "word ".repeat(40)), 20);
+        assert!(rows.len() > 4 && rows.iter().all(|row| row.chars().count() <= 20));
+        let shown = window(&rows, 2);
+        assert!(shown.contains('▏') && shown.lines().count() == 2, "{shown}");
+        let mid = wrap("first line▏\nsecond\nthird\nfourth", 20);
+        assert!(window(&mid, 2).starts_with("first line▏"));
     }
 }

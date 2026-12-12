@@ -16,11 +16,16 @@ pub struct Console {
     chat: Chat,
     diff: Diff,
     input: Input,
-    allow: bool,
+    /// The approval card the user chose Allow on (never carried over to another card).
+    allow: Option<i64>,
     plan_scroll: u16,
+    /// Largest useful scroll, set by the last draw.
+    plan_max: std::cell::Cell<u16>,
     pub(super) pending: Vec<i64>,
     role_index: usize,
     role_edit: Option<(RoleEdit, String)>,
+    /// A preset name the user was warned about; enter on the same name overwrites it.
+    overwrite: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,6 +126,10 @@ impl Overview {
             }).collect::<Result<Vec<_>>>()?;
         let mut roles = roles;
         roles.sort_by_key(|r| r.role);
+        // The role the crew waits on you for is waiting, not idle.
+        if let Some(card) = &card && let Some(waiting) = roles.iter_mut().find(|r| r.role == card.role && r.status == "idle") {
+            waiting.status = "waiting".into();
+        }
         Ok(Self { title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, branch_open, card, continued })
     }
 
@@ -140,7 +149,7 @@ impl Console {
         chat.refresh(ctx, &sid)?;
         Ok(Self {
             data: Overview::load(ctx, &sid)?, sid, external, panel: false, tab: Tab::Chat, chat,
-            input: Input::default(), allow: false, plan_scroll: 0, pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None,
+            input: Input::default(), allow: None, plan_scroll: 0, plan_max: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, overwrite: None,
         })
     }
 
@@ -150,17 +159,25 @@ impl Console {
             self.tab = Tab::Plan;
             self.plan_scroll = 0;
         }
-        if self.tab == Tab::Diff && data.row.tracker != self.data.row.tracker {
-            self.diff.refresh(&data.tracker)?;
-        }
-        if data.card.as_ref().is_some_and(|card| self.data.card.as_ref().is_none_or(|old| old.id != card.id))
-            && self.input.text().is_empty() {
-            self.panel = false;
-            self.allow = false;
+        // An error here must not stop the rest of the refresh: report it after the data is stored.
+        let diff = if self.tab == Tab::Diff && data.row.tracker != self.data.row.tracker {
+            self.diff.refresh(&data.tracker)
+        } else { Ok(()) };
+        if data.card.as_ref().is_some_and(|card| self.data.card.as_ref().is_none_or(|old| old.id != card.id)) {
+            // Allow is chosen on one card only, however the input looks.
+            self.allow = None;
+            if self.input.text().is_empty() { self.panel = false; }
         }
         self.data = data;
-        self.chat.refresh(ctx, &self.sid)
+        let chat = self.chat.refresh(ctx, &self.sid);
+        diff.and(chat)
     }
+
+    pub(super) fn draft(&self) -> &str { self.input.text() }
+
+    pub(super) fn restore_draft(&mut self, text: &str) { self.input.set(text); }
+
+    fn allowing(&self) -> bool { self.data.card.as_ref().is_some_and(|card| self.allow == Some(card.id)) }
 
     pub(super) fn key(&mut self, ctx: &Ctx, key: crossterm::event::KeyEvent) -> Result<Option<Action>> {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -169,6 +186,11 @@ impl Console {
                 anyhow::ensure!(!self.external, "crew is read-only");
                 let role = Role::ALL[self.role_index];
                 if matches!(edit, RoleEdit::Preset) {
+                    if ctx.cfg.crew.presets.contains_key(&text) && self.overwrite.as_deref() != Some(&text) {
+                        self.overwrite = Some(text.clone());
+                        self.role_edit = Some((edit, text.clone()));
+                        anyhow::bail!("preset {text} exists: press enter again to overwrite it");
+                    }
                     return Ok(Some(Action::Save(text, self.data.row.roles.clone())));
                 }
                 if matches!(edit, RoleEdit::Bypass) {
@@ -192,9 +214,9 @@ impl Console {
                 if let Some(command) = card.key(key) { return Ok(Some(Action::Reply(command, card.id))); }
                 if card.is_permission() {
                     match key.code {
-                        KeyCode::Left | KeyCode::Up => { self.allow = false; return Ok(None); }
-                        KeyCode::Right | KeyCode::Down => { self.allow = true; return Ok(None); }
-                        KeyCode::Enter => return Ok(Some(Action::Reply(Command::Permission(self.allow), card.id))),
+                        KeyCode::Left | KeyCode::Up => { self.allow = None; return Ok(None); }
+                        KeyCode::Right | KeyCode::Down => { self.allow = Some(card.id); return Ok(None); }
+                        KeyCode::Enter => return Ok(Some(Action::Reply(Command::Permission(self.allow == Some(card.id)), card.id))),
                         _ => {}
                     }
                 }
@@ -222,7 +244,7 @@ impl Console {
                 return Ok(Some(Action::Command(Command::Pause))),
             key if self.tab == Tab::Chat => self.chat.key(ctx, &self.sid, key)?,
             KeyCode::Up if self.tab == Tab::Plan => self.plan_scroll = self.plan_scroll.saturating_sub(1),
-            KeyCode::Down if self.tab == Tab::Plan => self.plan_scroll = self.plan_scroll.saturating_add(1),
+            KeyCode::Down if self.tab == Tab::Plan => self.plan_scroll = (self.plan_scroll + 1).min(self.plan_max.get()),
             _ if self.tab == Tab::Diff =>
                 return self.diff.key(&self.data.tracker, key, !self.external, self.data.can_finish()).map(|cmd| cmd.map(Action::Command)),
             _ if self.tab == Tab::Roles => return self.role_key(ctx, key),
@@ -343,7 +365,7 @@ impl Console {
 
     pub(super) fn submitted(&mut self, request: i64) {
         self.pending.push(request);
-        self.allow = false;
+        self.allow = None;
         if !self.panel { self.input.remember(); }
     }
 
@@ -362,9 +384,13 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
     let area = frame.area();
     let data = &console.data;
     let compact = area.width < 94 || area.height < 17;
-    let input_height = console.input.lines().clamp(1, if compact { 2 } else { 4 }) as u16;
+    let prompt = if data.card.as_ref().is_some_and(|card| !card.is_permission()) { "Answer" }
+        else if console.tab == Tab::Plan { "Plan change" } else { "Message" };
+    let focused = !console.panel && !console.external;
+    let input_rows = super::crew_input::wrap(&format!("{prompt} › {}", console.input.display(focused)), usize::from(area.width));
+    let input_height = input_rows.len().clamp(1, if compact { 2 } else { 4 }) as u16;
     let card = data.card.as_ref().map(|card| card.lines(area.width, 
-        usize::from(area.height.saturating_sub(3 + u16::from(compact) + input_height)).min(5), console.allow));
+        usize::from(area.height.saturating_sub(3 + u16::from(compact) + input_height)).min(5), console.allowing()));
     let [header, summary, body, card_area, input, footer] = Layout::vertical([
         Constraint::Length(1), Constraint::Length(u16::from(compact)),
         Constraint::Min(1), Constraint::Length(card.as_ref().map_or(0, Vec::len) as u16),
@@ -402,16 +428,12 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
     }
     match console.tab {
         Tab::Chat => console.chat.draw(frame, content, console.panel),
-        Tab::Plan => draw_plan(frame, content, data, console.plan_scroll),
+        Tab::Plan => draw_plan(frame, content, data, console.plan_scroll, &console.plan_max),
         Tab::Roles => draw_roles(frame, content, console),
         Tab::Diff => console.diff.draw(frame, content),
     }
-    let prompt = if data.card.as_ref().is_some_and(|card| !card.is_permission()) { "Answer" }
-        else if console.tab == Tab::Plan { "Plan change" } else { "Message" };
-    let focused = !console.panel && !console.external;
-    let input_text = format!("{prompt} › {}", console.input.display(focused));
-    let input_scroll = input_text.lines().count().saturating_sub(usize::from(input.height));
-    frame.render_widget(Paragraph::new(input_text).scroll((input_scroll as u16, 0))
+    let window = super::crew_input::window(&input_rows, usize::from(input.height));
+    frame.render_widget(Paragraph::new(window)
         .style(if focused { theme::accent() } else { theme::dim() }), input);
     let hint = if let Some((edit, text)) = &console.role_edit {
         let label = match edit { RoleEdit::Agent => "Agent", RoleEdit::Model => "Model", RoleEdit::Effort => "Effort",
@@ -421,7 +443,7 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
     else if console.tab == Tab::Roles && console.panel && !console.external {
         "↑↓ Role · a Agent · m Model · e Effort · o On/off · p Prompt · ^s Preset".into()
     } else if focused && frame.area().height < 8 && data.card.as_ref().is_some_and(|_| console.input.text().is_empty()) {
-        data.card.as_ref().map_or_else(String::new, |card| card.hint(console.allow))
+        data.card.as_ref().map_or_else(String::new, |card| card.hint(console.allowing()))
     } else if focused && frame.area().width < 56 { "enter Send · tab Focus · esc Back".into() }
     else if focused { "enter Send · alt+enter New line · tab Focus · esc Back".into() }
     else { "tab Focus · esc Back".into() };
@@ -463,7 +485,7 @@ fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn draw_plan(frame: &mut Frame, area: Rect, data: &Overview, scroll: u16) {
+fn draw_plan(frame: &mut Frame, area: Rect, data: &Overview, scroll: u16, max: &std::cell::Cell<u16>) {
     let Some(plan) = &data.plan else { return };
     let lines = data.tasks.iter().filter(|task| (plan.first..=plan.last).contains(&task.ord)).flat_map(|task| [
         Line::styled(format!("{}. {}", task.ord, task.input.title), theme::bold()),
@@ -471,7 +493,9 @@ fn draw_plan(frame: &mut Frame, area: Rect, data: &Overview, scroll: u16) {
         Line::raw(format!("Verify · {}", task.input.verify_md)),
         Line::raw(""),
     ]).flat_map(|line| super::ui::wrap_line(&line, usize::from(area.width).max(1))).collect::<Vec<_>>();
-    let scroll = usize::from(scroll).min(lines.len().saturating_sub(usize::from(area.height)));
+    let most = lines.len().saturating_sub(usize::from(area.height));
+    max.set(most.min(usize::from(u16::MAX)) as u16);
+    let scroll = usize::from(scroll).min(most);
     frame.render_widget(Paragraph::new(lines.into_iter().skip(scroll).collect::<Vec<_>>()), area);
 }
 

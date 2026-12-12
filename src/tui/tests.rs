@@ -3668,3 +3668,121 @@ fn enter_on_a_native_session_continues_it_as_a_crew_seeded_from_its_history() ->
     assert!(seed.len() <= 16 * 1024 && seed.contains("older lines omitted") && seed.contains("line 399"), "{}", seed.len());
     Ok(())
 }
+
+#[test]
+fn crew_allow_choice_never_carries_over_to_another_approval_card() -> anyhow::Result<()> {
+    use super::console::Action;
+    use crate::crew::engine::Command;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Carry fixture")?;
+    let first = crew_wait(&fx, &sid, json!({"Permission":{"id":0,"request":"r1","path":"a.rs"}}), ("permission", "Write a", json!(1)))?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    console.key(&fx.app.ctx, code(KeyCode::Right))?;
+    for c in "typing".chars() { console.key(&fx.app.ctx, ch(c))?; }
+    let second = crew_wait(&fx, &sid, json!({"Permission":{"id":0,"request":"r2","path":"b.rs"}}), ("permission", "Write b", json!(1)))?;
+    assert_ne!(first, second);
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    console.refresh(&fx.app.ctx)?;
+    for _ in 0..6 { console.key(&fx.app.ctx, code(KeyCode::Backspace))?; }
+    assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
+        Some(Action::Reply(Command::Permission(false), id)) if id == second));
+    console.key(&fx.app.ctx, code(KeyCode::Right))?;
+    assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
+        Some(Action::Reply(Command::Permission(true), id)) if id == second));
+    Ok(())
+}
+
+#[test]
+fn crew_roles_show_waiting_for_the_role_that_waits_on_you() -> anyhow::Result<()> {
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Waiting fixture")?;
+    crew_wait(&fx, &sid, json!({"User":{"id":0,"continuation":{"role":"coordinator","task":null,"text":"Go","followup":false}}}),
+        ("ask_user", "Confirm scope?", json!({"options":null})))?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("waiting"), "{out}");
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('4'));
+    let out = render(&mut fx.app, 120, 30);
+    let line = out.lines().find(|line| line.contains("Coordinator") && line.contains("tok") || line.starts_with("Coordinator")).unwrap_or_default();
+    assert!(line.contains("waiting") || out.contains("· waiting"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn crew_draft_survives_leaving_the_console() -> anyhow::Result<()> {
+    let mut fx = fx();
+    crew_fixture(&mut fx, "Draft fixture")?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    type_str(&mut fx.app, "half a thought");
+    fx.app.on_key(code(KeyCode::Esc));
+    assert!(matches!(fx.app.screen, Screen::List));
+    fx.app.on_key(code(KeyCode::Enter));
+    assert!(render(&mut fx.app, 120, 30).contains("half a thought"));
+    Ok(())
+}
+
+#[test]
+fn crew_preset_save_asks_before_overwriting_a_preset() -> anyhow::Result<()> {
+    use super::console::Action;
+    let mut fx = fx();
+    crew_fixture(&mut fx, "Preset fixture")?;
+    fx.app.ctx.cfg.crew.presets.insert("mine".into(), Default::default());
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    console.key(&fx.app.ctx, code(KeyCode::Tab))?;
+    console.key(&fx.app.ctx, ch('4'))?;
+    console.key(&fx.app.ctx, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))?;
+    for c in "mine".chars() { console.key(&fx.app.ctx, ch(c))?; }
+    let error = console.key(&fx.app.ctx, code(KeyCode::Enter)).err().unwrap().to_string();
+    assert!(error.contains("exists"), "{error}");
+    assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?, Some(Action::Save(name, _)) if name == "mine"));
+    Ok(())
+}
+
+#[test]
+fn crew_console_reloads_at_most_every_quarter_second() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Throttle fixture")?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    fx.app.tick();
+    let other = Store::open(&fx.app.ctx.paths.db)?;
+    other.conn.execute("UPDATE sessions SET title='Renamed once' WHERE id=?1", [&sid])?;
+    fx.app.tick();
+    assert!(!render(&mut fx.app, 120, 30).contains("Renamed once"), "reloaded inside the throttle window");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    fx.app.tick();
+    assert!(render(&mut fx.app, 120, 30).contains("Renamed once"));
+    Ok(())
+}
+
+#[test]
+fn a_crew_that_cannot_start_leaves_no_ghost_row() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fx = fx();
+    fx.app.ctx.cfg.crew.changes = crate::crew::model::Changes::Off;
+    fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    let segment = seg(&fx.app.ctx.store, AgentKind::Claude, "g1", "/nonexistent/g1.jsonl", fx.dir.path().to_str().unwrap(), "Ghost test",
+        vec![item("1", ItemKind::User, "hello", true), item("2", ItemKind::Assistant, "hi", false)]);
+    let old = fx.app.ctx.store.ensure_session_for_segment(&segment)?;
+    let locks = fx.app.ctx.paths.active_sessions_dir();
+    std::fs::create_dir_all(&locks)?;
+    std::fs::set_permissions(&locks, std::fs::Permissions::from_mode(0o500))?;
+    let result = fx.app.continue_as_crew(&old);
+    std::fs::set_permissions(&locks, std::fs::Permissions::from_mode(0o700))?;
+    assert!(result.is_err());
+    let crews: i64 = fx.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM sessions WHERE kind='crew'", [], |r| r.get(0))?;
+    assert_eq!(crews, 0);
+    let rows: i64 = fx.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM crews", [], |r| r.get(0))?;
+    assert_eq!(rows, 0);
+    Ok(())
+}

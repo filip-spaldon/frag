@@ -788,6 +788,27 @@ fn exited_driver_is_respawned_with_a_seed() -> Result<()> {
 }
 
 #[test]
+fn continued_history_reaches_a_respawned_coordinator() -> Result<()> {
+    let script = loop_script(vec![vec![assign(Role::Planner)], vec![DriverEvent::Exited { code: Some(1), error: None }],
+        vec![assign(Role::Executor)], vec![assign(Role::Executor)], vec![message("Accepted.")]]);
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    engine.set_context("HISTORY-MARKER old pelican talk")?;
+    drive(&mut engine)?;
+    engine.command(Command::Resume)?;
+    drive(&mut engine)?;
+    let sends = coordinator_sends(&stats);
+    assert!(sends[0].text.starts_with("Background from the earlier session") && sends[0].text.contains("HISTORY-MARKER"), "{}", sends[0].text);
+    assert!(!sends[1].text.contains("HISTORY-MARKER"), "a live process keeps it");
+    assert!(sends[2].text.contains("HISTORY-MARKER") && seeded_or_background(&sends[2]), "{}", sends[2].text);
+    Ok(())
+}
+
+fn seeded_or_background(turn: &TurnInput) -> bool {
+    turn.text.starts_with("Background from the earlier session")
+}
+
+#[test]
 fn agent_change_respawns_the_role_with_a_seed() -> Result<()> {
     let script = loop_script(vec![vec![assign(Role::Planner)], vec![assign(Role::Executor)], vec![assign(Role::Executor)], vec![message("Accepted.")]]);
     let fixture = Fixture::new(script.clone())?;
@@ -1252,6 +1273,35 @@ fn seed_stays_under_its_budget_with_a_huge_card_and_decisions() -> Result<()> {
         assert!(seed.len() <= budget, "{} > {budget}", seed.len());
         assert!(seed.contains("=== Current assignment ===") && seed.contains("history_show"));
     }
+    Ok(())
+}
+
+#[test]
+fn hosted_loop_pauses_the_crew_when_the_inbox_cannot_be_read() -> Result<()> {
+    let script = Script([
+        (Role::Coordinator, vec![vec![call("crew_ask_user", json!({"question":"Which way?"}))], vec![message("Accepted.")]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (source, _) = spy(&script, BTreeMap::new());
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(), off(), source, NewCrew {
+        title: "Wait", goal: "Update the sample", folder: &fixture.folder, preset: "default", extra: &[], bypass_confirmation: None,
+    })?;
+    let id = engine.id().to_owned();
+    for _ in 0..50 {
+        if !engine.step()? { break; }
+    }
+    drop(engine);
+    let (source, _) = spy(&script, BTreeMap::from([(Role::Coordinator, 1)]));
+    let engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &id, source)?;
+    let hosted = super::engine::host(engine, Command::Run, Default::default(), None)?;
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!hosted.job.is_finished());
+    let store = fixture.store()?;
+    let bad = db::enqueue(&store.conn, &id, Role::Coordinator, super::engine::USER_TURN, super::engine::USER_KIND,
+        &Command::Pause.to_wire(None))?;
+    store.conn.execute("UPDATE crew_inbox SET payload_json='not json' WHERE id=?1", [bad])?;
+    assert_eq!(hosted.job.join().unwrap()?, "paused");
+    assert_eq!(db::crew(&store.conn, &id)?.status, "paused");
     Ok(())
 }
 

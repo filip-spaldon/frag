@@ -987,7 +987,10 @@ pub fn save_crew_preset(paths: &Paths, name: &str, roles: &crate::crew::config::
     let table = item.as_table_like_mut().context("invalid preset table")?;
     for role in crate::crew::model::Role::ALL {
         let value = roles.get(&role).and_then(Option::as_ref).map_or_else(
-            || "off".to_owned(), |spec| format!("{}:{}:{}", spec.agent.as_str(), spec.model, spec.effort));
+            || "off".to_owned(), |spec| {
+                let subagents = if spec.subagents.is_empty() { String::new() } else { format!(":{}", spec.subagents.join(",")) };
+                format!("{}:{}:{}{subagents}", spec.agent.as_str(), spec.model, spec.effort)
+            });
         table.insert(&role.to_string(), toml_edit::value(value));
     }
     let text = doc.to_string();
@@ -1253,6 +1256,20 @@ fn fill_agent(agent: &mut AgentCfg, def: &AgentCfg, table: &toml::Table, name: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_crew_preset_keeps_role_subagents() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let mut roles = Config::default().crew.preset("default").unwrap();
+        roles.get_mut(&crate::crew::model::Role::Executor).unwrap().as_mut().unwrap().subagents = vec!["reviewer-lite".into(), "scout".into()];
+        save_crew_preset(&paths, "mine", &roles).unwrap();
+        let loaded = Config::load(&paths).unwrap().crew.preset("mine").unwrap();
+        let executor = loaded[&crate::crew::model::Role::Executor].as_ref().unwrap();
+        assert_eq!(executor.subagents, ["reviewer-lite", "scout"]);
+        assert_eq!(executor.effort, roles[&crate::crew::model::Role::Executor].as_ref().unwrap().effort);
+    }
 
     #[test]
     fn memory_commands_fall_back_to_legacy_keys_independently() {

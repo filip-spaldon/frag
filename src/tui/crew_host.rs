@@ -12,6 +12,8 @@ pub(super) struct CrewHost {
     jobs: BTreeMap<String, JoinHandle<Result<String>>>,
     changes: Arc<AtomicU64>,
     seen: u64,
+    /// Results of threads that ended while `start` or `submit` ran; the next `poll` reports them.
+    ended: Vec<(String, Result<String>)>,
 }
 
 impl CrewHost {
@@ -55,18 +57,19 @@ impl CrewHost {
         }
     }
 
-    fn poll_finished(&mut self) -> Vec<(String, Result<String>)> {
+    fn poll_finished(&mut self) {
         let finished: Vec<_> = self.jobs.iter().filter(|(_, job)| job.is_finished())
             .map(|(sid, _)| sid.clone()).collect();
-        finished.into_iter().map(|sid| {
+        for sid in finished {
             let result = self.jobs.remove(&sid).unwrap().join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("crew worker panicked")));
-            (sid, result)
-        }).collect()
+            self.ended.push((sid, result));
+        }
     }
 
     pub fn poll(&mut self) -> (bool, Vec<(String, Result<String>)>) {
-        let completed = self.poll_finished();
+        self.poll_finished();
+        let completed = std::mem::take(&mut self.ended);
         let current = self.changes.load(Ordering::Relaxed);
         let changed = self.seen != current || !completed.is_empty();
         self.seen = current;
@@ -74,8 +77,12 @@ impl CrewHost {
     }
 
     pub fn shutdown(&mut self, store: &Store) {
+        self.shutdown_within(store, Duration::from_secs(3), Duration::from_secs(2));
+    }
+
+    fn shutdown_within(&mut self, store: &Store, pause: Duration, join: Duration) {
         self.request_pause(store);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + pause;
         while Instant::now() < deadline && self.jobs.values().any(|job| !job.is_finished()) {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -83,8 +90,41 @@ impl CrewHost {
         for sid in self.running() {
             let _ = engine::enqueue_user(store, &sid, Command::Stop, None);
         }
-        for (_, job) in std::mem::take(&mut self.jobs) {
-            let _ = job.join();
+        // Bounded: an engine stuck in a driver shutdown must not hang the exit. Such a thread is detached.
+        let deadline = Instant::now() + join;
+        while Instant::now() < deadline && self.jobs.values().any(|job| !job.is_finished()) {
+            std::thread::sleep(Duration::from_millis(20));
         }
+        self.poll_finished();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn shutdown_does_not_wait_for_a_stuck_engine_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("frag.db")).unwrap();
+        let (release, stuck) = mpsc::channel::<()>();
+        let mut host = CrewHost::default();
+        host.jobs.insert("stuck".into(), std::thread::spawn(move || { let _ = stuck.recv(); Ok("done".into()) }));
+        let started = Instant::now();
+        host.shutdown_within(&store, Duration::from_millis(50), Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        drop(release);
+    }
+
+    #[test]
+    fn a_result_found_while_starting_is_reported_by_the_next_poll() {
+        let mut host = CrewHost::default();
+        host.jobs.insert("a".into(), std::thread::spawn(|| Err(anyhow::anyhow!("boom"))));
+        while !host.jobs["a"].is_finished() { std::thread::sleep(Duration::from_millis(5)); }
+        host.poll_finished();
+        let (changed, completed) = host.poll();
+        assert!(changed && completed.len() == 1 && completed[0].1.is_err());
+        assert!(host.poll().1.is_empty());
     }
 }

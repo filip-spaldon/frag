@@ -667,7 +667,12 @@ Slash commands: `/pause /resume /steer /stop /fix /model /effort /agent /approva
 - Diff: tracked tasks and files, selected patch, `u` undo with typed confirmation; Git mode
   undoes committed tasks, snapshots undo files; merge/keep use the branch command.
 - Roles: per role config, access, subagents, tokens, state, native ID, last assignment and
-  result; `a m e o p ^s` change agent, model, effort, on/off, prompt, preset.
+  result; `a m e o p ^s` change agent, model, effort, on/off, prompt, preset. Saving a preset
+  under an existing name asks for a second `enter`; a preset role may end in `:name,name` for
+  its subagents. The role a crew waits on you for shows `waiting`.
+- Approval cards: Allow applies to the card it was chosen on; a new card always starts on Deny.
+  Unsent console input is kept per crew while the console is closed. Snapshot diffs name files
+  relative to the tracked root; a file outside it keeps its absolute path and is marked.
 - Cards above the input: a question card ("Executor asks · via Coordinator", numbered options,
   or type an answer) and an approval card (Deny/Allow, Deny preselected). Card keys work only
   while the input is empty; a permission card never takes letters or digits. The input prompt

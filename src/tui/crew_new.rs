@@ -24,6 +24,8 @@ pub struct CrewNew {
     git_allowed: bool,
     editing: Option<(Edit, String)>,
     quotas: Vec<(AgentKind, String)>,
+    /// A preset name the user was warned about; enter on the same name overwrites it.
+    overwrite: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -55,7 +57,7 @@ impl CrewNew {
             questions: cfg.questions, preset: "default".into(), roles: cfg.preset("default")?,
             mock_script: std::env::var_os("FRAG_CREW_MOCK_SCRIPT").map(|path| crate::crew::cli::script(Path::new(&path))).transpose()?,
             error: None, track: String::new(), presets, field: 0, git: String::new(),
-            git_allowed: false, editing: None, quotas,
+            git_allowed: false, editing: None, quotas, overwrite: None,
         };
         form.refresh_folder(ctx);
         Ok(form)
@@ -112,6 +114,11 @@ impl CrewNew {
             match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter => match edit {
+                    Edit::Preset if ctx.cfg.crew.presets.contains_key(&value) && self.overwrite.as_deref() != Some(&value) => {
+                        self.overwrite = Some(value.clone());
+                        self.editing = Some((edit, value.clone()));
+                        anyhow::bail!("preset {value} exists: press enter again to overwrite it");
+                    }
                     Edit::Preset => return Ok(Action::Save(value)),
                     Edit::Bypass if value == "bypass" => return Ok(Action::StartBypass),
                     Edit::Bypass => {

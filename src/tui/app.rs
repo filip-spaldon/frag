@@ -1201,7 +1201,16 @@ pub struct App {
     notifier: super::crew_notify::Notifier,
     pub(super) crew_mock: Option<crate::crew::driver::mock::Script>,
     crew_db_version: i64,
+    /// Engine or DB changes not yet shown. They are applied at most every `CREW_RELOAD`.
+    crew_stale: bool,
+    crew_reloaded: Instant,
+    /// The session list lags behind while the console is open and reloads when it closes.
+    list_stale: bool,
+    /// Unsent console input per crew, kept while the console is closed.
+    drafts: HashMap<String, String>,
 }
+
+const CREW_RELOAD: Duration = Duration::from_millis(250);
 
 impl App {
     pub fn refresh_agy_models(&mut self) {
@@ -1246,6 +1255,10 @@ impl App {
             notifier: Default::default(),
             crew_mock: None,
             crew_db_version: -1,
+            crew_stale: false,
+            crew_reloaded: Instant::now().checked_sub(CREW_RELOAD).unwrap_or_else(Instant::now),
+            list_stale: false,
+            drafts: HashMap::new(),
         };
         a.reload();
         a
@@ -3010,7 +3023,12 @@ impl App {
     fn console_key(&mut self, key: KeyEvent) {
         let Screen::Console(console) = &mut self.screen else { return };
         if key.code == KeyCode::Esc {
-            if !console.cancel() { self.screen = Screen::List; }
+            if !console.cancel() {
+                let draft = console.draft().to_owned();
+                let sid = console.sid.clone();
+                if draft.trim().is_empty() { self.drafts.remove(&sid); } else { self.drafts.insert(sid, draft); }
+                self.screen = Screen::List;
+            }
             return;
         }
         let result = console.key(&self.ctx, key);
@@ -3049,7 +3067,7 @@ impl App {
 
     /// A new crew seeded from an old session's history in frag's DB (no native resume). The old
     /// session and its native files are only read; the crew names it in a `continued` event.
-    fn continue_as_crew(&mut self, old: &str) -> Result<()> {
+    pub(super) fn continue_as_crew(&mut self, old: &str) -> Result<()> {
         use crate::crew::{db::{self, EventInput}, engine::{Engine, NewCrew}, transcript};
         let session = self.ctx.store.session(old)?;
         let history = transcript::history_seed(&self.ctx.store.conn, old, CONTINUE_BUDGET)?
@@ -3062,17 +3080,38 @@ impl App {
             self.crew_source()?, NewCrew { title: &title, goal: &goal, folder: &folder, preset: "default",
             extra: &[], bypass_confirmation: None })?;
         let sid = engine.id().to_owned();
-        db::event(&self.ctx.store.conn, &sid, EventInput { kind: "continued", role: None, task: None, parent: None,
-            text: &format!("Continues session {old}"), payload: serde_json::json!({"session": old}) })?;
-        self.crew_host.start(engine, crate::crew::engine::Command::Run)?;
+        let mut engine = engine;
+        // The goal card keeps a short goal; a restarted Coordinator gets the history from the crew's context.
+        let prepared = engine.set_context(&history).and_then(|()| db::event(&self.ctx.store.conn, &sid, EventInput {
+            kind: "continued", role: None, task: None, parent: None,
+            text: &format!("Continues session {old}"), payload: serde_json::json!({"session": old}) }).map(drop));
+        if let Err(error) = prepared {
+            drop(engine);
+            self.discard_crew(&sid);
+            return Err(error);
+        }
+        self.host_new_crew(engine)?;
         self.reload();
         self.select_session(&sid);
         self.open_console(sid)
     }
 
+    /// Hosts a crew that was just created. One that cannot start would stay `running` with no engine,
+    /// so it is removed again.
+    fn host_new_crew(&mut self, engine: crate::crew::engine::Engine) -> Result<()> {
+        let sid = engine.id().to_owned();
+        self.crew_host.start(engine, crate::crew::engine::Command::Run).inspect_err(|_| self.discard_crew(&sid))
+    }
+
+    fn discard_crew(&self, sid: &str) {
+        let _ = self.ctx.store.conn.execute("DELETE FROM sessions WHERE id=?1 OR parent_id=?1", [sid]);
+    }
+
     fn open_console(&mut self, sid: String) -> Result<()> {
         let external = !self.crew_host.contains(&sid) && launch::is_session_active(&self.ctx.paths, &sid);
-        self.screen = Screen::Console(Box::new(Console::open(&self.ctx, sid, external)?));
+        let mut console = Console::open(&self.ctx, sid.clone(), external)?;
+        if let Some(draft) = self.drafts.remove(&sid) { console.restore_draft(&draft); }
+        self.screen = Screen::Console(Box::new(console));
         Ok(())
     }
 
@@ -3086,7 +3125,7 @@ impl App {
                     form.saved(name);
                 }
                 action @ (crew_new::Action::Start | crew_new::Action::StartBypass) => {
-                    use crate::crew::engine::{Command, Engine, NewCrew};
+                    use crate::crew::engine::{Engine, NewCrew};
                     let folder = form.folder(&self.ctx)?;
                     let mut cfg = self.ctx.cfg.crew.clone();
                     cfg.changes = form.changes;
@@ -3099,7 +3138,7 @@ impl App {
                             bypass_confirmation: matches!(action, crew_new::Action::StartBypass).then_some("bypass"),
                         }, form.roles.clone())?;
                     let sid = engine.id().to_owned();
-                    self.crew_host.start(engine, Command::Run)?;
+                    self.host_new_crew(engine)?;
                     self.crew_mock = form.mock_script.clone();
                     self.reload();
                     self.select_session(&sid);
@@ -3848,13 +3887,21 @@ impl App {
             .unwrap_or(self.crew_db_version);
         let db_changed = version != self.crew_db_version;
         self.crew_db_version = version;
-        if crew_changed || db_changed {
+        self.crew_stale |= crew_changed || db_changed;
+        let due = self.crew_stale && self.crew_reloaded.elapsed() >= CREW_RELOAD;
+        if due { self.crew_stale = false; self.crew_reloaded = Instant::now(); }
+        let in_console = matches!(self.screen, Screen::Console(_));
+        // The list is only reloaded while it can be seen; it catches up when the console closes.
+        if (due && !in_console) || (!in_console && self.list_stale) {
+            self.list_stale = false;
             self.reload();
+        } else if due {
+            self.list_stale = true;
         }
         if let Screen::Console(console) = &mut self.screen {
             console.external = !self.crew_host.contains(&console.sid) && launch::is_session_active(&self.ctx.paths, &console.sid);
             let mut problem = None;
-            if crew_changed || db_changed {
+            if due {
                 if let Err(error) = console.refresh(&self.ctx) { problem = Some(format!("{error:#}")); }
                 console.pending.retain(|id| {
                     use crate::crew::db;

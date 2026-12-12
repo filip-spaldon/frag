@@ -9,6 +9,8 @@ use serde_json::Value;
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Card {
     pub id: i64,
+    /// The role that waits for the answer.
+    pub role: Role,
     permission: bool,
     title: String,
     text: String,
@@ -32,21 +34,22 @@ impl Card {
             "Question" => {
                 let asker = role(&waiting["asking"]["role"]).unwrap_or(Role::Executor);
                 let via = if asker == Role::Coordinator { "" } else { " · via Coordinator" };
-                Self { id, permission: false, title: format!("{} asks{via}", role_name(asker)),
+                Self { id, role: asker, permission: false, title: format!("{} asks{via}", role_name(asker)),
                     text: waiting["text"].as_str().unwrap_or_default().into(), options: strings(&waiting["options"]) }
             }
             "User" => {
                 let (text, payload) = event("'ask_user'")?;
-                Self { id, permission: false, title: "Coordinator asks".into(), text, options: strings(&payload["options"]) }
+                Self { id, role: Role::Coordinator, permission: false, title: "Coordinator asks".into(), text, options: strings(&payload["options"]) }
             }
             "Permission" => {
                 let (text, _) = event("'permission'")?;
                 let path = waiting["path"].as_str().map(|path| format!(" · {path}")).unwrap_or_default();
-                Self { id, permission: true, title: "Approval needed".into(), text: format!("{text}{path}"), options: Vec::new() }
+                let role = role(&runtime["active"]["assignment"]["role"]).unwrap_or(Role::Executor);
+                Self { id, role, permission: true, title: "Approval needed".into(), text: format!("{text}{path}"), options: Vec::new() }
             }
             "Retry" => {
                 let (text, _) = event("'ask_user'")?;
-                Self { id, permission: false, title: "Crew asks".into(), text, options: ["retry", "skip", "stop"].map(String::from).into() }
+                Self { id, role: Role::Coordinator, permission: false, title: "Crew asks".into(), text, options: ["retry", "skip", "stop"].map(String::from).into() }
             }
             _ => return Ok(None),
         }))

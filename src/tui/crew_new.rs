@@ -6,7 +6,7 @@ use crate::store::SessionRow;
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Frame, layout::Rect, text::Line, widgets::{Clear, Paragraph}};
-use std::{path::{Path, PathBuf}, process::Command};
+use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, OnceLock}};
 
 pub struct CrewNew {
     pub title: String,
@@ -31,6 +31,9 @@ pub struct CrewNew {
     quotas: Vec<(AgentKind, String)>,
     /// A preset name the user was warned about; enter on the same name overwrites it.
     overwrite: Option<String>,
+    /// The folder whose size a background thread checks, its snapshot file limit, and whether it is
+    /// over the limit (set when the check ends).
+    size: Option<(PathBuf, usize, Arc<OnceLock<bool>>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -52,17 +55,13 @@ impl CrewNew {
         let cfg = &ctx.cfg.crew;
         let mut presets: Vec<String> = ["default", "cheap", "review-only"].map(str::to_owned).into();
         presets.extend(cfg.presets.keys().filter(|name| !matches!(name.as_str(), "default" | "cheap" | "review-only")).cloned());
-        let quotas = crate::usage::load_snapshot(&ctx.paths, &ctx.store, &ctx.cfg, now_ms()).agents.into_iter()
-            .filter_map(|usage| {
-                let limit = usage.live.limits.iter().find(|limit| limit.label.to_lowercase().contains("5h"))?;
-                Some((usage.agent, format!("{:.0}%{}", limit.percent * 100.0, if usage.live.stale { " cached" } else { "" })))
-            }).collect();
+        let quotas = five_hour_quotas(ctx);
         let mut form = Self {
             title: String::new(), cwd: cwd.into(), changes: cfg.changes, approvals: cfg.approvals,
             questions: cfg.questions, preset: "default".into(), roles: cfg.preset("default")?,
             mock_script: std::env::var_os("FRAG_CREW_MOCK_SCRIPT").map(|path| crate::crew::cli::script(Path::new(&path))).transpose()?,
             error: None, continues: None, fallback: None, track: String::new(), presets, field: 0, git: String::new(),
-            git_allowed: false, editing: None, quotas, overwrite: None,
+            git_allowed: false, editing: None, quotas, overwrite: None, size: None,
         };
         form.refresh_folder(ctx);
         Ok(form)
@@ -106,6 +105,18 @@ impl CrewNew {
 
     fn refresh_folder(&mut self, ctx: &Ctx) {
         self.git_allowed = false;
+        if let Some(path) = folder_path(&ctx.paths.home, &self.cwd).filter(|path| path.is_dir())
+            && self.size.as_ref().is_none_or(|(old, _, _)| *old != path)
+        {
+            // Listing a big folder takes a while: the dialog stays usable and says it when it is known.
+            let (max_files, max_bytes) = (ctx.cfg.crew.snapshot_max_files, ctx.cfg.crew.snapshot_max_file_mb * 1024 * 1024);
+            let big = Arc::new(OnceLock::new());
+            let (folder, result) = (path.clone(), big.clone());
+            std::thread::spawn(move || {
+                let _ = result.set(crate::crew::changes::too_many_files(&folder, max_files, max_bytes).unwrap_or(false));
+            });
+            self.size = Some((path, max_files, big));
+        }
         self.git = (|| {
             let path = folder_path(&ctx.paths.home, &self.cwd)?;
             if !path.is_dir() {
@@ -253,7 +264,14 @@ impl CrewNew {
                     Changes::Git => "session branch and task commits",
                     Changes::Off => "edited paths only",
                 };
-                format!("Changes       {} · {note}", self.changes)
+                let big = self.size.as_ref().filter(|(_, _, big)| big.get() == Some(&true));
+                match big.filter(|_| self.changes == Changes::Snapshots) {
+                    Some((_, max, _)) => {
+                        let max = if max % 1000 == 0 { format!("{}k", max / 1000) } else { max.to_string() };
+                        format!("Changes       {} · big folder (>{max} files): tracks edited files only", self.changes)
+                    }
+                    None => format!("Changes       {} · {note}", self.changes),
+                }
             }
             Field::Track => format!("Track also    {}", self.track),
             Field::Approvals => format!("Approvals     {}", self.approvals),
@@ -270,6 +288,15 @@ impl CrewNew {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Field { Title, Folder, Changes, Track, Approvals, Questions, Preset, Role(Role) }
+
+/// The 5h quota used per agent, from the usage cache (no network).
+pub(super) fn five_hour_quotas(ctx: &Ctx) -> Vec<(AgentKind, String)> {
+    crate::usage::load_snapshot(&ctx.paths, &ctx.store, &ctx.cfg, now_ms()).agents.into_iter()
+        .filter_map(|usage| {
+            let limit = usage.live.limits.iter().find(|limit| limit.label.to_lowercase().contains("5h"))?;
+            Some((usage.agent, format!("{:.0}%{}", limit.percent * 100.0, if usage.live.stale { " cached" } else { "" })))
+        }).collect()
+}
 
 pub(super) fn agent_defaults(ctx: &Ctx, agent: AgentKind) -> RoleConfig {
     let config = ctx.cfg.agent(agent);

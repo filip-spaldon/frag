@@ -32,6 +32,8 @@ pub struct Console {
     sub_names: Vec<String>,
     /// A preset name the user was warned about; enter on the same name overwrites it.
     overwrite: Option<String>,
+    /// 5h quota used per agent, read from the usage cache when the console opens.
+    quotas: Vec<(AgentKind, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,8 @@ struct RoleState {
     status: String,
     tokens: i64,
     subagents: i64,
+    /// Subagents of the role that started and have not ended yet.
+    running: Vec<String>,
     native: Option<String>,
     turns: i64,
     assignment: Option<String>,
@@ -156,16 +160,22 @@ impl Overview {
                 (SELECT COUNT(*) FROM crew_events WHERE session_id=r.session_id AND role=r.role AND kind='turn'),
                 (SELECT text FROM crew_events WHERE session_id=r.session_id AND role=r.role AND kind='turn' ORDER BY id DESC LIMIT 1),
                 (SELECT text FROM crew_events WHERE session_id=r.session_id AND role=r.role
-                    AND kind IN ('message','accepted','check_failed','tool_result','handoff','snapshot_result') ORDER BY id DESC LIMIT 1)
+                    AND kind IN ('message','accepted','check_failed','tool_result','handoff','snapshot_result') ORDER BY id DESC LIMIT 1),
+                CASE WHEN r.status IN ('running','waiting') THEN
+                    (SELECT group_concat(json_extract(s.payload_json,'$.name'), char(31)) FROM crew_events s
+                     WHERE s.session_id=r.session_id AND s.role=r.role AND s.kind='subagent_start'
+                       AND NOT EXISTS(SELECT 1 FROM crew_events e WHERE e.session_id=s.session_id AND e.id>s.id
+                           AND e.parent_id=s.id AND e.kind='tool_result')) END
              FROM crew_roles r WHERE r.session_id=?1")?;
         let roles = statement.query_map([sid], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?,
-            r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
+            r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get::<_, Option<String>>(8)?)))?
             .map(|r| -> Result<_> {
-                let (name, status, tokens, subagents, native, turns, assignment, result) = r?;
+                let (name, status, tokens, subagents, native, turns, assignment, result, running) = r?;
+                let running = running.map_or_else(Vec::new, |names| names.split('\u{1f}').map(str::to_owned).collect());
                 let role = name.parse()?;
                 let spec = row.roles.get(&role).and_then(Option::as_ref);
                 Ok(RoleState {
-                    role, status, tokens, subagents, native, turns, assignment, result,
+                    role, status, tokens, subagents, running, native, turns, assignment, result,
                     agent: spec.map(|spec| spec.agent),
                     model: spec.map_or_else(String::new, |spec| spec.model.clone()),
                     effort: spec.map_or_else(String::new, |spec| spec.effort.clone()),
@@ -214,6 +224,7 @@ impl Console {
         Ok(Self {
             data, sid, external, team, panel: false, tab: Tab::Chat, chat,
             input: Input::default(), allow: None, plan_scroll: 0, plan_max: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, sub_names: Vec::new(), overwrite: None,
+            quotas: super::crew_new::five_hour_quotas(ctx),
         })
     }
 
@@ -320,6 +331,13 @@ impl Console {
             KeyCode::Char('4') => self.tab = Tab::Roles,
             KeyCode::Char('p') if self.tab != Tab::Roles && !self.read_only() =>
                 return Ok(Some(Action::Command(Command::Pause))),
+            // The Roles panel in the sidebar: `r` selects a role, `a m e o` change it from any tab.
+            KeyCode::Char('r') if self.tab != Tab::Roles => self.role_index = (self.role_index + 1) % Role::ALL.len(),
+            KeyCode::Char('R') if self.tab != Tab::Roles =>
+                self.role_index = (self.role_index + Role::ALL.len() - 1) % Role::ALL.len(),
+            KeyCode::Char('a' | 'm' | 'e' | 'o') if self.tab != Tab::Roles
+                && !(self.tab == Tab::Diff && key.code == KeyCode::Char('m') && self.data.can_finish()) =>
+                return self.role_key(ctx, key),
             key if self.tab == Tab::Chat => self.chat.key(ctx, &self.sid, key)?,
             KeyCode::Up if self.tab == Tab::Plan => self.plan_scroll = self.plan_scroll.saturating_sub(1),
             KeyCode::Down if self.tab == Tab::Plan => self.plan_scroll = (self.plan_scroll + 1).min(self.plan_max.get()),
@@ -521,13 +539,14 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, config: &Path, message:
     if compact {
         let active = data.roles.iter().find(|role| role.status == "running" || role.status == "waiting");
         let task = data.tasks.iter().find(|task| !matches!(task.status, TaskStatus::Accepted | TaskStatus::Skipped));
-        let role = active.map_or("—", |role| role_name(role.role));
+        let role = active.map_or_else(|| "—".into(), |role| role.running.iter()
+            .fold(role_name(role.role).to_owned(), |text, name| format!("{text} ▸ {name}")));
         let title = task.map_or("—", |task| task.input.title.as_str());
         one(frame, summary, Line::styled(format!("Roles {role} · Tasks {done}/{} {title}", data.tasks.len()), theme::dim()));
     }
     let right = if compact { body } else {
         let [left, right] = Layout::horizontal([Constraint::Length(37), Constraint::Min(1)]).areas(body);
-        draw_sidebar(frame, left, data, &tokens);
+        draw_sidebar(frame, left, console, &tokens);
         right
     };
     let [tabs, notice, content] = Layout::vertical([
@@ -556,7 +575,10 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, config: &Path, message:
     let hint = if let Some((edit, text)) = &console.role_edit {
         let label = match edit { RoleEdit::Agent => "Agent", RoleEdit::Model => "Model", RoleEdit::Effort => "Effort",
             RoleEdit::Preset => "Preset name", RoleEdit::Bypass => "Bypass skips write approvals. Type bypass to confirm" };
-        format!("{label} › {text}▏")
+        // The sidebar with the selection is hidden on a small terminal: name the role.
+        let role = match edit { RoleEdit::Model | RoleEdit::Effort => format!(" · {}", role_name(Role::ALL[console.role_index])),
+            _ => String::new() };
+        format!("{label}{role} › {text}▏")
     } else if console.tab == Tab::Diff && console.panel { console.diff.hint(!console.read_only(), data.can_finish()) }
     else if console.tab == Tab::Roles && console.panel && console.subs.is_some() {
         "↑↓ Subagent · space Toggle · esc Close".into()
@@ -565,7 +587,8 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, config: &Path, message:
         else { "↑↓ Role · a Agent · m Model · e Effort · o On/off · s Subagents · p Prompt · ^s Preset".into() }
     } else if console.tab == Tab::Chat && console.panel {
         if frame.area().width < 70 { "↑↓ Scroll · enter Expand · f Filter".into() }
-        else { "↑↓ Scroll · enter Expand · f Filter · tab Focus · esc Back".into() }
+        else if frame.area().width < 100 || console.read_only() { "↑↓ Scroll · enter Expand · f Filter · tab Focus · esc Back".into() }
+        else { "↑↓ Scroll · enter Expand · f Filter · r Role · a m e o · tab Focus · esc Back".into() }
     } else if let Some(text) = data.rate_text().filter(|_| focused && console.input.text().is_empty()) {
         if frame.area().width < 70 { "rate limit · /agent switches the agent · /resume".into() }
         else { format!("{text} · /agent <agent> switches it") }
@@ -597,15 +620,16 @@ fn draw_roles(frame: &mut Frame, area: Rect, console: &Console, config: &Path) {
             if spec.subagents.is_empty() { role.subagents.to_string() }
             else if spec.subagents[0] == crate::crew::config::NO_SUBAGENTS { "none".into() } else { spec.subagents.join(", ") }
         });
+        let running = role.running.iter().map(|name| format!(" ▸ {name}")).collect::<String>();
         let ctx = context(role.role);
         let ctx = if full_table { format!("{ctx:<4}") } else { format!("ctx {ctx}") };
         let prefix = format!("{:<12} {ctx}", role_name(role.role));
         let config = role.agent.map_or("off".into(), |agent| format!("{} {} {}", agent.name(), role.model, role.effort));
         let text = if narrow {
             let short = role.agent.map_or("off".into(), |_| format!("{} {}", role.model, role.effort));
-            format!("{prefix} {short} · {} · {}", role.tokens, role.status)
+            format!("{prefix} {short} · {} · {}{running}", role.tokens, role.status)
         } else {
-            format!("{prefix} {config} · {} · {subagents} · {} · {}",
+            format!("{prefix} {config} · {} · {subagents}{running} · {} · {}",
                 role.role.access(), role.tokens, role.status)
         };
         Line::styled(text, if role.role == selected && console.panel { theme::selected() } else { theme::plain() })
@@ -687,34 +711,51 @@ fn draw_plan(frame: &mut Frame, area: Rect, data: &Overview, scroll: u16, max: &
     frame.render_widget(Paragraph::new(lines.into_iter().skip(scroll).collect::<Vec<_>>()), area);
 }
 
-fn role_lines(data: &Overview) -> Vec<Line<'static>> {
-    data.roles.iter().map(|role| {
-        let mut spans = vec![Span::styled(format!("{:<12}", role_name(role.role)), theme::bold())];
+fn role_lines(data: &Overview, selected: Option<Role>, details: bool) -> Vec<Line<'static>> {
+    data.roles.iter().flat_map(|role| {
+        let mark = if selected == Some(role.role) { theme::selected() } else { theme::bold() };
+        let mut spans = vec![Span::styled(format!("{:<12}", role_name(role.role)), mark)];
         if let Some(agent) = role.agent {
             spans.push(Span::styled(agent.name(), theme::agent(agent)));
             spans.push(Span::raw(format!(" {} {}", role.model, role.effort)));
         } else {
             spans.push(Span::raw("off"));
         }
-        Line::from(spans)
+        let running = role.running.iter().map(|name| format!("▸ {name}")).collect::<Vec<_>>().join(" ");
+        if !details && !running.is_empty() { spans.push(Span::styled(format!(" {running}"), theme::dim())); }
+        let mut lines = vec![Line::from(spans)];
+        if details {
+            let subagents = if running.is_empty() { format!("{} subagents", role.subagents) } else { running };
+            lines.push(Line::styled(format!("  {} · {} tok · {subagents}", role.status, role.tokens), theme::dim()));
+        }
+        lines
     }).collect()
 }
 
-fn draw_sidebar(frame: &mut Frame, area: Rect, data: &Overview, tokens: &str) {
+/// "+12 -3" from the summary line of `git diff --stat`, or nothing when it has none.
+fn line_stat(stat: &str) -> Option<String> {
+    let summary = stat.lines().last()?;
+    let count = |word: &str| summary.split(',').find(|part| part.contains(word))
+        .and_then(|part| part.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
+    summary.contains("changed").then(|| format!("+{} -{}", count("insertion"), count("deletion")))
+}
+
+fn draw_sidebar(frame: &mut Frame, area: Rect, console: &Console, tokens: &str) {
+    let data = &console.data;
     let [roles, tasks, crew] = Layout::vertical([
-        Constraint::Length(if area.height >= 23 { 12 } else { 7 }), Constraint::Min(2), Constraint::Length(if data.continued.is_some() { 7 } else { 6 }),
+        Constraint::Length(if area.height >= 23 { 12 } else { 7 }), Constraint::Min(2),
+        Constraint::Length(6 + u16::from(data.continued.is_some()) + u16::from(!console.quotas.is_empty())),
     ]).areas(area);
-    let mut role_lines = role_lines(data);
-    if roles.height >= 12 {
-        role_lines = role_lines.into_iter().zip(&data.roles).flat_map(|(line, role)| [
-            line,
-            Line::styled(format!("  {} · {} tok · {} subagents", role.status, role.tokens, role.subagents), theme::dim()),
-        ]).collect();
-    }
+    let selected = (console.panel && !console.read_only()).then(|| Role::ALL[console.role_index]);
+    let role_lines = role_lines(data, selected, area.height >= 23);
     frame.render_widget(Paragraph::new(role_lines).block(super::ui::pane("Roles", false)), roles);
     let task_lines = data.tasks.iter().map(|task| {
         let diff = task.diff_stat.as_deref().and_then(|stat| serde_json::from_str::<DiffStat>(stat).ok())
-            .map_or_else(String::new, |stat| format!(" · {} files", stat.files.len()));
+            .map_or_else(String::new, |stat| {
+                let files = stat.files.len();
+                let lines = line_stat(&stat.stat).map_or_else(String::new, |lines| format!(" {lines}"));
+                format!(" · {files} file{}{lines}", if files == 1 { "" } else { "s" })
+            });
         let tries = if task.tries > 1 { format!(" · try {}", task.tries) } else { String::new() };
         Line::raw(format!("{} {} · {}{tries}{diff}", task.ord, task.input.title, task.status))
     }).collect::<Vec<_>>();
@@ -724,8 +765,27 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, data: &Overview, tokens: &str) {
     });
     let tracking = if tracking == data.row.cwd { String::new() } else { format!(" · {tracking}") };
     let mut text = format!("{}\n{}{}\n{} · {tokens} tok · {}", data.row.cwd, data.row.changes, tracking, data.row.approvals, data.elapsed());
+    let used = data.roles.iter().filter_map(|role| role.agent).fold(Vec::new(), |mut used, agent| {
+        if !used.contains(&agent) { used.push(agent); }
+        used
+    });
+    let quotas = used.iter().filter_map(|agent| console.quotas.iter().find(|(quota, _)| quota == agent))
+        .map(|(agent, quota)| format!("{} {quota}", agent.name())).collect::<Vec<_>>();
+    if !console.quotas.is_empty() {
+        text.push_str(&format!("\n5h {}", if quotas.is_empty() { "—".into() } else { quotas.join(" · ") }));
+    }
     if let Some(old) = &data.continued {
         text.push_str(&format!("\ncontinues {}", old.chars().take(12).collect::<String>()));
     }
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(super::ui::pane("Crew", false)), crew);
+}
+
+#[cfg(test)]
+mod look_tests {
+    #[test]
+    fn line_stat_reads_the_git_summary() {
+        assert_eq!(super::line_stat(" a | 3 ++-\n 2 files changed, 3 insertions(+), 1 deletion(-)\n").as_deref(), Some("+3 -1"));
+        assert_eq!(super::line_stat(" 1 file changed, 2 deletions(-)").as_deref(), Some("+0 -2"));
+        assert_eq!(super::line_stat(""), None);
+    }
 }

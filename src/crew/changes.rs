@@ -725,6 +725,50 @@ fn nul_paths(bytes: &[u8]) -> impl Iterator<Item = &Path> {
     bytes.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| Path::new(OsStr::from_bytes(s)))
 }
 
+/// Whether snapshots of `root` would track only edited files: more than `max_files` files of at
+/// most `max_bytes` after the tracker's excludes. Lists the folder the way `scan` does, in a
+/// throwaway Git dir under the temp dir, and stops reading at the limit.
+pub fn too_many_files(root: &Path, max_files: usize, max_bytes: u64) -> Result<bool> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::ffi::OsStrExt;
+    let root = root.canonicalize()?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("frag-scan-{}-{nanos}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let result = (|| {
+        let git = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            for (key, _) in std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_")) {
+                cmd.env_remove(key);
+            }
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_INDEX_FILE", dir.join("index")).current_dir(&root)
+                .args(["-c", "core.fsmonitor=false", "-c", "core.excludesFile=/dev/null", "--git-dir"]).arg(dir.join("git"))
+                .args(args).stdin(Stdio::null()).stderr(Stdio::null());
+            cmd
+        };
+        ensure!(git(&["init", "--bare", "--quiet", "--template="]).stdout(Stdio::null()).status()?.success(), "git init failed");
+        fs::create_dir_all(dir.join("git/info"))?;
+        fs::write(dir.join("git/info/exclude"), EXCLUDES)?;
+        let mut child = git(&["--work-tree", "."]).args(["ls-files", "--others", "--exclude-standard", "-z"])
+            .stdout(Stdio::piped()).spawn()?;
+        let mut count = 0;
+        let mut big = false;
+        for name in BufReader::new(child.stdout.take().context("no git output")?).split(0) {
+            let path = root.join(OsStr::from_bytes(&name?));
+            if candidate(&path) && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= max_bytes) {
+                count += 1;
+                if count > max_files { big = true; break; }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Ok(big)
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
 fn candidate(path: &Path) -> bool {
     !path.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".ssh" | ".claude" | ".codex"
         | ".agents" | ".gemini" | ".aws" | ".gnupg" | ".env" | ".claude.json" | "target" | "node_modules" | ".venv")))

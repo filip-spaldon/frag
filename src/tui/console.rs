@@ -66,6 +66,11 @@ struct Plan {
 struct Progress {
     started_at: i64,
     tokens: u64,
+    /// Roles that hit a usage limit: reset time in ms, or null when the agent gave none.
+    #[serde(default)]
+    limits: std::collections::BTreeMap<Role, Option<i64>>,
+    #[serde(default)]
+    limit_pause: bool,
 }
 
 struct RoleState {
@@ -135,6 +140,17 @@ impl Overview {
 
     fn can_finish(&self) -> bool {
         self.branch_open && matches!(self.row.status.as_str(), "done" | "stopped" | "idle")
+    }
+
+    /// The rate-limit pause in words: who waits and until when, or that the reset time is unknown.
+    fn rate_text(&self) -> Option<String> {
+        if self.row.status != "paused" || !self.runtime.limit_pause || self.runtime.limits.is_empty() { return None; }
+        let roles = self.runtime.limits.keys().map(|role| role_name(*role)).collect::<Vec<_>>().join(", ");
+        let resets: Option<Vec<i64>> = self.runtime.limits.values().copied().collect();
+        Some(match resets.and_then(|resets| resets.into_iter().max()) {
+            Some(at) => format!("{roles} rate limited until {} · resumes by itself", crate::crew::engine::clock_text(at)),
+            None => format!("{roles} rate limited · reset time unknown, /resume when it is over"),
+        })
     }
 
     fn elapsed(&self) -> String {
@@ -286,7 +302,8 @@ impl Console {
                 let edit = match name { "model" => RoleEdit::Model, "effort" => RoleEdit::Effort, _ => RoleEdit::Agent };
                 let (first, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
                 let target = first.trim_start_matches('@').parse::<Role>().ok();
-                let role = target.unwrap_or(if self.tab == Tab::Roles { Role::ALL[self.role_index] } else { Role::Executor });
+                let limited = self.data.runtime.limits.keys().next().copied().unwrap_or(Role::Executor);
+                let role = target.unwrap_or(if self.tab == Tab::Roles { Role::ALL[self.role_index] } else { limited });
                 let value = if target.is_some() { rest.trim() } else { args };
                 if value.is_empty() {
                     self.role_spec(role)?;
@@ -399,7 +416,11 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
     if let Some(card) = card { frame.render_widget(Paragraph::new(card), card_area); }
     let done = data.tasks.iter().filter(|task| matches!(task.status, TaskStatus::Accepted | TaskStatus::Skipped)).count();
     let tokens = crate::usage::fmt_tokens(data.runtime.tokens.min(i64::MAX as u64) as i64);
-    let stats = format!("{} {done}/{} · {} · {tokens} tok · {}", data.row.status, data.tasks.len(), data.elapsed(), data.row.approvals);
+    let state = if data.rate_text().is_some() {
+        let reset = data.runtime.limits.values().copied().collect::<Option<Vec<_>>>().and_then(|r| r.into_iter().max());
+        format!("⏸ rate limit {}", reset.map_or("?".into(), crate::crew::engine::clock_text))
+    } else { data.row.status.clone() };
+    let stats = format!("{state} {done}/{} · {} · {tokens} tok · {}", data.tasks.len(), data.elapsed(), data.row.approvals);
     let title = truncate(&data.title, usize::from(area.width).saturating_sub(stats.chars().count() + 3).max(8));
     one(frame, header, Line::from(vec![Span::styled(title, theme::bold()), Span::raw(format!(" · {stats}"))]));
     if compact {
@@ -442,6 +463,9 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
     } else if console.tab == Tab::Diff && console.panel { console.diff.hint(data.can_finish()) }
     else if console.tab == Tab::Roles && console.panel && !console.external {
         "↑↓ Role · a Agent · m Model · e Effort · o On/off · p Prompt · ^s Preset".into()
+    } else if let Some(text) = data.rate_text().filter(|_| focused && console.input.text().is_empty()) {
+        if frame.area().width < 70 { "rate limit · /agent switches the agent · /resume".into() }
+        else { format!("{text} · /agent <agent> switches it") }
     } else if focused && frame.area().height < 8 && data.card.as_ref().is_some_and(|_| console.input.text().is_empty()) {
         data.card.as_ref().map_or_else(String::new, |card| card.hint(console.allowing()))
     } else if focused && frame.area().width < 56 { "enter Send · tab Focus · esc Back".into() }

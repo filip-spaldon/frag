@@ -567,3 +567,18 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   shows `waiting`. Offline build, 455 tests, strict all-targets Clippy pass, tmux re-check at the
   four sizes. Open: context percent unknown, shared workspace crews, authenticated live check of
   the console with real agents, restart the running TUI to pick up the new binary.
+- 2026-12-12 Crew Phase 4 tasks 1-2 (rate limits, mid-session changes). `RateLimited` now stops
+  only that role (`runtime.limits`/`limit_pause`, role status `rate limit`); other roles' queued
+  work continues and the crew pauses when only limited roles have work. Auto resume at reset
+  plus 30 s (`Engine::resume_if_due`, injectable clock `set_now`), no resume after a user
+  pause/stop/resume/restart; unknown reset stays paused with a note; a hosted engine and
+  `frag crew run` wait for the timer; the TUI hosts paused rate-limited crews on start;
+  `Command::Release` lets a quit leave such a crew paused. List State shows `⏸ n/m rate limit
+  14:05` (State column widens to the longest crew label), console header and footer name the role
+  and `/agent` (which defaults to the limited role). Switching the agent of a limited role
+  resumes the crew. Task 2: turning an optional role off with queued work hands it to the
+  Coordinator (event, turn and card decision); the old "outstanding assignment" refusal now
+  covers only a running turn or open question. Tests: 470 (15 new: 12 engine, 3 TUI), build and
+  strict Clippy pass, tmux checks at the four sizes (`~/Work/frag-crew/phase4/tmux-ratelimit.sh`
+  plus the phase 3 script). Open: real-agent reset times (Claude gives `resetsAt`, Codex and Agy
+  none), live check in task 6.

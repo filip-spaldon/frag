@@ -38,6 +38,16 @@ impl CrewHost {
         Ok(hosted.request.expect("hosted command has an inbox ID"))
     }
 
+    /// Hosts a crew nobody runs so its engine can wait for a rate limit and resume it.
+    pub fn resume(&mut self, ctx: &Ctx, sid: &str, source: DriverSource) -> Result<()> {
+        self.poll_finished();
+        ensure!(!self.contains(sid), "crew {sid} is already running here");
+        let engine = Engine::restore(Store::open(&ctx.paths.db)?, ctx.paths.clone(), sid, source)?;
+        let hosted = engine::host(engine, Command::Run, Arc::clone(&self.changes), None)?;
+        self.jobs.insert(sid.to_owned(), hosted.job);
+        Ok(())
+    }
+
     pub fn contains(&self, sid: &str) -> bool { self.jobs.contains_key(sid) }
 
     pub fn is_running(&self) -> bool { self.jobs.values().any(|job| !job.is_finished()) }
@@ -51,9 +61,11 @@ impl CrewHost {
     /// stops) and returns at once. The engines save their state and shut their drivers down.
     pub fn request_pause(&self, store: &Store) {
         for sid in self.running() {
-            let running = store.conn.query_row("SELECT status='running' FROM crews WHERE session_id=?1", [&sid], |r| r.get(0))
-                .unwrap_or(false);
-            let _ = engine::enqueue_user(store, &sid, if running { Command::Pause } else { Command::Stop }, None);
+            let status: String = store.conn.query_row("SELECT status FROM crews WHERE session_id=?1", [&sid], |r| r.get(0))
+                .unwrap_or_default();
+            // A crew paused for a rate limit only waits: it keeps its state and the next frag resumes it.
+            let command = match status.as_str() { "running" => Command::Pause, "paused" => Command::Release, _ => Command::Stop };
+            let _ = engine::enqueue_user(store, &sid, command, None);
         }
     }
 

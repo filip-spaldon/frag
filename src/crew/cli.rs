@@ -233,15 +233,21 @@ pub fn run(command: CrewCmd) -> Result<()> {
             let (paths, store) = open()?;
             let id = store.resolve_session(&id)?;
             let status = db::crew(&store.conn, &id)?.status;
+            let engine = real_engine(store, paths, &id)?;
+            // A rate-limit pause with a known reset resumes by itself: wait for it (or resume at once when it passed).
+            let waiting = if status == "paused" { engine.next_resume() } else { None };
             let command = match status.as_str() {
+                _ if waiting.is_some() => Command::Run,
                 "paused" => Command::Resume,
                 "stopped" => Command::Restart,
                 // A waiting crew stays waiting; its engine takes the answer from the inbox. The role
                 // process is gone, so the turn behind a pending permission is sent again after it.
                 _ => Command::Run,
             };
-            let engine = real_engine(store, paths, &id)?;
-            println!("crew {id} {status}, continuing with fresh seeded sessions; Ctrl-C pauses it");
+            match waiting {
+                Some(at) => println!("crew {id} paused by a rate limit, resumes at {}; Ctrl-C leaves it paused", engine::clock_text(at)),
+                None => println!("crew {id} {status}, continuing with fresh seeded sessions; Ctrl-C pauses it"),
+            }
             let status = engine::foreground(engine, command)?;
             println!("{id}\t{status}");
         }

@@ -87,6 +87,12 @@ struct Runtime {
     #[serde(default)]
     fixture: Option<String>,
     pending_write: Option<PathBuf>,
+    /// Roles whose agent hit a usage limit, with the reset time in ms when the agent said it.
+    #[serde(default)]
+    limits: BTreeMap<Role, Option<i64>>,
+    /// The crew is paused by `limits` alone and resumes by itself after the last reset.
+    #[serde(default)]
+    limit_pause: bool,
 }
 
 pub struct NewCrew<'a> {
@@ -111,6 +117,24 @@ pub struct Engine {
     sent: Option<String>,
     // Text deltas of the open turn, written to its transcript in one piece.
     deltas: transcript::Deltas,
+    // Tests replace the clock; it only decides when a rate limit has ended.
+    fixed_now: Option<i64>,
+    released: bool,
+}
+
+/// Wait after a reported reset before the crew resumes by itself.
+pub const RESUME_MARGIN_MS: i64 = 30_000;
+
+/// Agents report a reset as Unix seconds; the crew keeps milliseconds.
+fn reset_ms(raw: i64) -> i64 {
+    if raw < 100_000_000_000 { raw.saturating_mul(1000) } else { raw }
+}
+
+/// Local time of day of an epoch in ms (with the date when it is not today).
+pub fn clock_text(ms: i64) -> String {
+    let Some(time) = chrono::DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&chrono::Local)) else { return "?".into() };
+    let today = chrono::Local::now().date_naive();
+    if time.date_naive() == today { time.format("%H:%M").to_string() } else { time.format("%a %H:%M").to_string() }
 }
 
 /// A role's live agent process and the spec it was built from.
@@ -151,6 +175,8 @@ pub enum Command {
     Finish(EndAction, Option<String>),
     /// Continue a stopped crew: stop cleared its queue, so the coordinator picks the work up again.
     Restart,
+    /// Ends a hosted engine that only waits for a rate limit; the crew keeps its state.
+    Release,
 }
 
 const DRAIN_LIMIT: Duration = Duration::from_secs(60);
@@ -177,6 +203,7 @@ impl Command {
                 EndAction::Merge => "merge", EndAction::Keep => "keep", EndAction::Discard => "discard",
             },"confirm":confirm})),
             Command::Restart => ("restart", json!({})),
+            Command::Release => ("release", json!({})),
         };
         json!({"cmd":name,"args":args,"request":request})
     }
@@ -205,6 +232,7 @@ impl Command {
                 other => bail!("unknown finish action {other:?}"),
             }, text("confirm")),
             "restart" => Command::Restart,
+            "release" => Command::Release,
             other => bail!("unknown crew command {other}"),
         };
         Ok((command, wire["request"].as_i64()))
@@ -241,8 +269,9 @@ impl Engine {
             active: None,
             cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
             decisions: Vec::new(), tokens: 0, started_at: now_ms(), fixture: source.fixture_id()?, pending_write: None,
+            limits: BTreeMap::new(), limit_pause: false,
         };
-        let engine = Self { store, paths, sid, tracker, runtime, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default() };
+        let engine = Self { store, paths, sid, tracker, runtime, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false };
         let tx = engine.store.immediate_tx()?;
         let cwd = engine.tracker.cwd.to_str().context("non-UTF-8 crew folder")?;
         tx.execute("INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind,named)
@@ -268,7 +297,7 @@ impl Engine {
         ensure!(runtime.fixture == source.fixture_id()?, "driver source does not match the saved crew");
         let engine = Self {
             store, paths, sid: sid.into(), roles: row.roles, runtime, source,
-            tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), sent: None, deltas: Default::default(),
+            tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false,
         };
         Ok(engine)
     }
@@ -286,6 +315,40 @@ impl Engine {
         if let Some(Some(spec)) = self.roles.get_mut(&role) {
             spec.agent = agent;
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_now(&mut self, now: i64) { self.fixed_now = Some(now); }
+
+    fn now(&self) -> i64 { self.fixed_now.unwrap_or_else(now_ms) }
+
+    /// When the crew will resume by itself: after the last reset of a rate-limit pause whose
+    /// reset times are all known. `None` when nothing is scheduled or a reset time is unknown.
+    pub fn next_resume(&self) -> Option<i64> {
+        if self.runtime.status != Status::Paused || !self.runtime.limit_pause { return None; }
+        let mut last = None;
+        for reset in self.runtime.limits.values() {
+            last = last.max(Some((*reset)? + RESUME_MARGIN_MS));
+        }
+        last
+    }
+
+    /// Resumes a crew paused by rate limits when their resets have passed.
+    pub fn resume_if_due(&mut self) -> Result<bool> {
+        let now = self.now();
+        if self.runtime.status != Status::Paused || !self.runtime.limit_pause { return Ok(false); }
+        self.runtime.limits.retain(|_, reset| reset.is_none_or(|at| at + RESUME_MARGIN_MS > now));
+        if !self.runtime.limits.is_empty() {
+            self.checkpoint(&self.store.conn)?;
+            return Ok(false);
+        }
+        let tx = self.store.immediate_tx()?;
+        self.runtime.status = Status::Running;
+        self.runtime.limit_pause = false;
+        self.log(&tx, "resumed", None, "Rate limit reset, resuming", Value::Null)?;
+        self.checkpoint(&tx)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     fn checkpoint(&self, db: &Connection) -> Result<()> {
@@ -322,11 +385,15 @@ impl Engine {
         if matches!(command, Command::Run) {
             return Ok(());
         }
+        if matches!(command, Command::Release) {
+            self.released = self.runtime.status == Status::Paused;
+            return Ok(());
+        }
         let status: String = self.store.conn.query_row("SELECT status FROM sessions WHERE id=?1", [&self.sid], |row| row.get(0))?;
         ensure!(status == "active", "crew session is not active");
         let tx = self.store.immediate_tx()?;
         match command {
-            Command::Run => unreachable!(),
+            Command::Run | Command::Release => unreachable!(),
             Command::Restart => {
                 ensure!(self.runtime.status == Status::Stopped, "crew is not stopped");
                 ensure!(self.runtime.pending_write.is_none(), "interrupted fixture write requires inspection");
@@ -334,6 +401,8 @@ impl Engine {
                 self.runtime.queue.push_back(Assignment::new(Role::Coordinator, None,
                     "The user restarted the crew after a stop. Review the task list and continue the work."));
                 self.runtime.status = Status::Running;
+                self.runtime.limits.clear();
+                self.runtime.limit_pause = false;
                 self.log(&tx, "resumed", None, "Restarted by user", Value::Null)?;
             }
             Command::Message(text) => {
@@ -378,16 +447,39 @@ impl Engine {
                 if spec.is_none() {
                     ensure!(!role.required(), "{role} is required");
                     ensure!(!self.runtime.active.as_ref().is_some_and(|turn| turn.assignment.role == role)
-                        && !self.runtime.queue.iter().any(|assignment| assignment.role == role)
                         && !matches!(&self.runtime.waiting, Some(Waiting::Question(question)) if question.asking.role == role),
-                        "{role} has an outstanding assignment");
+                        "{role} is working on an assignment now");
                 }
                 let mut next = self.roles.clone();
-                next.insert(role, spec.clone());
+                let previous = next.insert(role, spec.clone()).flatten();
                 super::config::validate_roles(&next)?;
                 db::set_role(&tx, &self.sid, &self.tracker.cwd, role, spec.as_ref())?;
                 tx.execute("UPDATE crews SET roles_json=?2 WHERE session_id=?1", params![self.sid, db::encode(&next)?])?;
                 self.log(&tx, "role_changed", None, &format!("Updated {role}"), json!({"role":role}))?;
+                if spec.is_none() {
+                    // Work queued for a role that is now off goes back to the Coordinator, who sees it as a turn and a decision.
+                    let mut handed = 0;
+                    for assignment in self.runtime.queue.iter_mut().filter(|assignment| assignment.role == role) {
+                        *assignment = Assignment::new(Role::Coordinator, assignment.task, format!(
+                            "The user turned {role} off. Its assignment is handed back to you: do it another way or skip it.\nAssignment: {}",
+                            prompts::short(&assignment.text, 1_500)));
+                        handed += 1;
+                    }
+                    if handed > 0 {
+                        let note = format!("{role} was turned off by the user; {handed} queued assignment(s) handed back to the Coordinator");
+                        self.runtime.decisions.push(prompts::short(&note, 180));
+                        self.log(&tx, "handback", None, &note, json!({"role":role,"count":handed}))?;
+                    }
+                    self.runtime.limits.remove(&role);
+                } else if spec.as_ref().is_some_and(|new| previous.as_ref().is_none_or(|old| old.agent != new.agent)) {
+                    // Another agent has its own quota: the old role's limit does not apply to it.
+                    self.runtime.limits.remove(&role);
+                }
+                if self.runtime.status == Status::Paused && self.runtime.limit_pause && self.runtime.limits.is_empty() {
+                    self.runtime.status = Status::Running;
+                    self.runtime.limit_pause = false;
+                    self.log(&tx, "resumed", None, &format!("{role} changed, resuming"), Value::Null)?;
+                }
                 self.checkpoint(&tx)?;
                 tx.commit()?;
                 self.roles = next;
@@ -398,6 +490,7 @@ impl Engine {
                 ensure!(self.runtime.status == Status::Running, "crew is not running");
                 flush_messages(&tx, &self.sid, self.runtime.active.as_ref(), &mut self.deltas)?;
                 self.runtime.status = Status::Paused;
+                self.runtime.limit_pause = false;
                 self.log(&tx, "paused", None, "Paused by user", Value::Null)?;
             }
             Command::Resume => {
@@ -405,6 +498,8 @@ impl Engine {
                 ensure!(self.runtime.pending_write.is_none(), "interrupted fixture write requires inspection");
                 self.tracker.check_head()?;
                 self.runtime.status = Status::Running;
+                self.runtime.limits.clear();
+                self.runtime.limit_pause = false;
                 self.log(&tx, "resumed", None, "Resumed by user", Value::Null)?;
             }
             Command::Stop => {
@@ -414,6 +509,8 @@ impl Engine {
                 self.runtime.active = None;
                 self.runtime.question = None;
                 self.runtime.waiting = None;
+                self.runtime.limits.clear();
+                self.runtime.limit_pause = false;
                 self.runtime.status = Status::Stopped;
                 tx.execute("UPDATE crew_roles SET status='stopped' WHERE session_id=?1 AND status IN ('running','waiting')",
                     [&self.sid])?;
@@ -529,6 +626,18 @@ impl Engine {
         if session_status != "active" {
             return Ok(false);
         }
+        let now = self.now();
+        self.runtime.limits.retain(|_, reset| reset.is_none_or(|at| at + RESUME_MARGIN_MS > now));
+        if self.runtime.active.is_none() && !self.runtime.queue.is_empty()
+            && self.runtime.queue.iter().all(|a| self.runtime.limits.contains_key(&a.role)) {
+            let tx = self.store.immediate_tx()?;
+            self.runtime.status = Status::Paused;
+            self.runtime.limit_pause = true;
+            self.log(&tx, "paused", None, "Waiting for a rate limit to reset", Value::Null)?;
+            self.checkpoint(&tx)?;
+            tx.commit()?;
+            return Ok(false);
+        }
         if self.runtime.active.is_none() && self.runtime.queue.is_empty() {
             self.runtime.status = Status::Done;
             self.shutdown_all();
@@ -614,7 +723,8 @@ impl Engine {
                 return Ok(false);
             }
         }
-        let assignment = self.runtime.queue.pop_front().context("no turn queued")?;
+        let at = self.runtime.queue.iter().position(|a| !self.runtime.limits.contains_key(&a.role)).context("no turn queued")?;
+        let assignment = self.runtime.queue.remove(at).context("no turn queued")?;
         let role = assignment.role;
         let tx = self.store.immediate_tx()?;
         let approvals = matches!(role.access(), Access::Tests | Access::Write).then_some(self.runtime.approvals);
@@ -793,6 +903,7 @@ impl Engine {
     fn pause(&mut self, reason: &str, payload: Value) -> Result<()> {
         let tx = self.store.immediate_tx()?;
         self.runtime.status = Status::Paused;
+        self.runtime.limit_pause = false;
         flush_messages(&tx, &self.sid, self.runtime.active.as_ref(), &mut self.deltas)?;
         self.log(&tx, "paused", self.runtime.active.as_ref(), reason, payload)?;
         self.checkpoint(&tx)?;
@@ -810,6 +921,7 @@ impl Engine {
         let role = turn.assignment.role;
         let closed = Draining { key: turn.key.clone(), task: turn.assignment.task, event_id: turn.event_id };
         let mut terminal = false;
+        let mut limited = false;
         let exited = matches!(event, DriverEvent::Exited { .. });
         let streamed = transcript::buffered(&tx, &self.sid, role, &turn.key, &event, &mut self.deltas)?;
         if let Some(text) = self.deltas.event_text(&event, streamed) {
@@ -838,9 +950,20 @@ impl Engine {
                 terminal = true;
             }
             DriverEvent::RateLimited { resets_at } => {
-                self.runtime.status = Status::Paused;
+                // Only this role waits: its assignment goes back first, other roles keep their work.
+                let reset = resets_at.map(reset_ms);
+                self.runtime.limits.insert(role, reset);
                 self.runtime.queue.push_front(turn.assignment.clone());
-                self.log(&tx, "rate_limit", Some(&turn), "Role rate limited", json!(resets_at))?;
+                limited = true;
+                if self.runtime.queue.iter().all(|a| self.runtime.limits.contains_key(&a.role)) {
+                    self.runtime.status = Status::Paused;
+                    self.runtime.limit_pause = true;
+                }
+                let text = match reset {
+                    Some(at) => format!("{role} rate limited until {}", clock_text(at)),
+                    None => format!("{role} rate limited, reset time unknown: resume it yourself or switch its agent (/agent)"),
+                };
+                self.log(&tx, "rate_limit", Some(&turn), &text, json!({"role":role,"resets_at":reset}))?;
             }
             DriverEvent::Exited { code, error } => {
                 self.runtime.status = Status::Paused;
@@ -930,10 +1053,10 @@ impl Engine {
             }
         }
         let mut finished = false;
-        if self.runtime.status == Status::Paused {
+        if self.runtime.status == Status::Paused || limited {
             flush_messages(&tx, &self.sid, Some(&turn), &mut self.deltas)?;
             discard_calls(&tx, &self.sid, &inbox)?;
-            close_turn(&tx, &self.sid, &mut self.runtime, &turn, "paused")?;
+            close_turn(&tx, &self.sid, &mut self.runtime, &turn, if limited { "rate limit" } else { "paused" })?;
         } else if terminal && self.runtime.status == Status::Running {
             flush_messages(&tx, &self.sid, Some(&turn), &mut self.deltas)?;
             let text = if let DriverEvent::TurnDone { text, .. } = &event { text.as_str() } else { "" };
@@ -1547,6 +1670,7 @@ fn run_loop(mut engine: Engine, command: Command, mode: RunMode) -> Result<Strin
     let foreground = matches!(mode, RunMode::Foreground);
     let mut last = if foreground { db::events(&engine.store.conn, &engine.sid)?.last().map_or(0, |e| e.id) } else { 0 };
     engine.command(command)?;
+    if live { engine.resume_if_due()?; }
     let mut announced = None;
     loop {
         let before = engine.store.conn.total_changes();
@@ -1564,6 +1688,7 @@ fn run_loop(mut engine: Engine, command: Command, mode: RunMode) -> Result<Strin
             engine.pause(&format!("{error:#}"), Value::Null)?;
             break;
         }
+        if engine.released { break; }
         if foreground {
             engine.print_new(&mut last)?;
         }
@@ -1588,6 +1713,12 @@ fn run_loop(mut engine: Engine, command: Command, mode: RunMode) -> Result<Strin
                     }
                 }
                 thread::sleep(Duration::from_millis(250));
+            }
+            // Paused by a rate limit with a known reset: wait here and resume by itself.
+            Ok(false) if live && engine.next_resume().is_some() => {
+                if !engine.resume_if_due()? {
+                    thread::sleep(Duration::from_millis(250));
+                }
             }
             Ok(false) => break,
             Err(error) => {

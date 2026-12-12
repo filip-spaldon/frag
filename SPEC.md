@@ -638,7 +638,7 @@ shows a hidden session for good.
 
 **Crew in the list and TUI (Phase 3).** Crew rows (`kind = crew`) show a State column with a
 glyph, done/total tasks and text: `◐ 2/5 Executor` running (active role), `! 2/5 question` or
-`approval` waiting for you, `⏸ 2/5 paused` or `rate limit`, `✓ 5/5 done` or `merge?` (a Git-mode
+`approval` waiting for you, `⏸ 2/5 paused` or `⏸ 2/5 rate limit 14:05` (reset time, `?` when the agent gave none), `✓ 5/5 done` or `merge?` (a Git-mode
 crew with an open branch decision), `■ stopped`, `○ idle`. Sorting by State puts waiting crews first. Native rows
 show their usual activity there. Role sessions stay hidden and are not counted. At 50 columns
 Last active gives way to the title and State.
@@ -1042,6 +1042,24 @@ The mock driver and recorded protocol frames cover the engine without real agent
   question to you, `crew_ask` via the Coordinator, approvals that apply from each role's next
   turn, budgets and rate limits that pause, one follow-up turn for a role that ends without its
   tool, and resume from SQLite after a crash.
+- Rate limits (Phase 4). A `RateLimited` event stops only that role: its assignment goes back
+  to the front of the queue, other roles' queued work keeps running, and the crew pauses only
+  when every queued assignment belongs to a limited role (`runtime.limits`, `limit_pause`; the
+  role shows `rate limit`). Agents report the reset as Unix seconds. The crew resumes by
+  itself at the reset plus 30 s, unless the user paused, stopped, resumed or restarted it since.
+  With no reset time it stays paused and says so (`reset time unknown`). Switching the limited
+  role's agent (`/agent`, Roles tab `a`) drops its limit and resumes. A hosted engine and
+  `frag crew run` wait in their loop for the timer; the TUI hosts paused rate-limited crews on
+  start, and `frag crew run` waits for a known future reset instead of resuming at once. The
+  console header shows `⏸ rate limit 14:05` and the footer names the role, the time and `/agent`.
+  Quit with such a crew only releases its engine (`Release`); the state stays paused.
+- Mid-session role changes (Phase 4): model and effort apply to the live process at the next
+  turn (respawn with a seed when the process cannot switch), an agent change respawns the role
+  with a seed, and optional roles (Planner, Tester, Reviewer) turn off and on from the Roles tab
+  (`a`, `m`, `e`, `o`) and `/model`, `/effort`, `/agent [@role]`. Turning a role off hands its
+  queued assignments to the Coordinator (a `handback` event, a Coordinator turn and a
+  `Decision:` line in its card); a role with a running turn or an open question cannot be turned
+  off. Coordinator and Executor cannot be turned off.
 - The Coordinator gets the current card, including the next runnable task, on each turn.
   The built-in prompt routes or answers from that card. Each Executor turn gives the exact
   `crew_done` fields, `summary` and `verification`. The current task ID is implicit.

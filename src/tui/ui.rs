@@ -424,9 +424,11 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         .into_iter()
         .filter(|c| *c != SortCol::Hidden || hidden)
         .collect();
+    // A crew label such as "⏸ 12/12 rate limit 14:05" is longer than "native".
+    let state_w = app.crew_states.values().map(|s| s.label.chars().count()).max().unwrap_or(0).clamp(20, 26);
     let fixed = |c: SortCol| match c {
         SortCol::Hidden => 16,
-        SortCol::State => 20,
+        SortCol::State => state_w,
         SortCol::Prompts => 7,
         SortCol::Size => 8,
         SortCol::LastActive => 13,

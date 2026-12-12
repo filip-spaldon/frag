@@ -3786,3 +3786,94 @@ fn a_crew_that_cannot_start_leaves_no_ghost_row() -> anyhow::Result<()> {
     assert_eq!(rows, 0);
     Ok(())
 }
+
+#[test]
+fn crew_rate_limit_shows_in_the_list_the_header_and_the_hint() -> anyhow::Result<()> {
+    use super::console::Action;
+    use crate::crew::{engine::{Command, clock_text}, model::Role};
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Limit fixture")?;
+    let reset = crate::model::now_ms() + 3 * 3_600_000;
+    let set_limits = |fx: &Fx, limits: serde_json::Value| fx.app.ctx.store.conn.execute(
+        "UPDATE crews SET status='paused',runtime_json=json_set(runtime_json,'$.status','paused','$.limit_pause',json('true'),'$.limits',json(?2))
+         WHERE session_id=?1", rusqlite::params![sid, limits.to_string()]);
+    set_limits(&fx, serde_json::json!({"executor": reset}))?;
+    fx.app.reload();
+    let time = clock_text(reset);
+    for (w, h) in [(160, 8), (120, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains(&format!("rate limit {time}")), "{w}x{h}\n{out}");
+    }
+    fx.app.on_key(code(KeyCode::Enter));
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("rate limit"), "{w}x{h}\n{out}");
+        assert!(out.contains("/agent") || w < 60, "{w}x{h}\n{out}");
+    }
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains(&format!("Executor rate limited until {time}")), "{out}");
+    {
+        let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+        for c in "/agent codex".chars() { console.key(&fx.app.ctx, ch(c))?; }
+        // The limited role is the default target of /agent.
+        let action = console.key(&fx.app.ctx, code(KeyCode::Enter))?;
+        assert!(matches!(action, Some(Action::Command(Command::SetRole(Role::Executor, Some(spec)))) if spec.agent == crate::model::AgentKind::Codex));
+    }
+    // No reset time from the agent: the list and the console say so and nothing is scheduled.
+    set_limits(&fx, serde_json::json!({"executor": null}))?;
+    if let Screen::Console(console) = &mut fx.app.screen {
+        console.key(&fx.app.ctx, KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))?;
+        console.refresh(&fx.app.ctx)?;
+    }
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("reset time unknown") && out.contains("rate limit ?"), "{out}");
+    fx.app.on_key(code(KeyCode::Esc));
+    fx.app.reload();
+    assert!(render(&mut fx.app, 120, 30).contains("rate limit ?"));
+    fx.app.shutdown();
+    Ok(())
+}
+
+#[test]
+fn crew_roles_tab_and_slash_commands_switch_agent_effort_and_optional_roles() -> anyhow::Result<()> {
+    use crate::crew::{db, model::Role};
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Switch fixture")?;
+    for agent in [&mut fx.app.ctx.cfg.agents.claude, &mut fx.app.ctx.cfg.agents.codex, &mut fx.app.ctx.cfg.agents.agy] {
+        agent.default_model = "model-x".into();
+        agent.default_effort = "medium".into();
+    }
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('4'));
+    fx.app.on_key(code(KeyCode::Down));
+    let planner = |fx: &Fx| db::crew(&fx.app.ctx.store.conn, &sid).map(|row| row.roles[&Role::Planner].clone());
+    // A command can reach a hosted engine just as it ends (this crew has no script); the same command is sent again.
+    fn settle(fx: &mut Fx, send: impl Fn(&mut Fx), done: impl Fn(&Fx) -> anyhow::Result<bool>) -> anyhow::Result<()> {
+        for _ in 0..5 {
+            send(fx);
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(600);
+            while std::time::Instant::now() < until {
+                if done(fx)? { return Ok(()); }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        anyhow::bail!("the command never applied")
+    }
+    let before = planner(&fx)?.unwrap().agent;
+    settle(&mut fx, |fx| fx.app.on_key(ch('a')), |fx| Ok(planner(fx)?.is_some_and(|spec| spec.agent != before)))?;
+    settle(&mut fx, |fx| fx.app.on_key(ch('o')), |fx| Ok(planner(fx)?.is_none()))?;
+    if let Screen::Console(console) = &mut fx.app.screen { console.refresh(&fx.app.ctx)?; }
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("Planner") && out.contains("off"), "{out}");
+    settle(&mut fx, |fx| fx.app.on_key(ch('o')), |fx| Ok(planner(fx)?.is_some()))?;
+    // Back in the input: /effort and /agent name the role with @role.
+    fx.app.on_key(code(KeyCode::Tab));
+    settle(&mut fx, |fx| { type_str(&mut fx.app, "/effort @reviewer high"); fx.app.on_key(code(KeyCode::Enter)); },
+        |fx| Ok(db::crew(&fx.app.ctx.store.conn, &sid)?.roles[&Role::Reviewer].as_ref().unwrap().effort == "high"))?;
+    settle(&mut fx, |fx| { type_str(&mut fx.app, "/agent @tester codex"); fx.app.on_key(code(KeyCode::Enter)); },
+        |fx| Ok(db::crew(&fx.app.ctx.store.conn, &sid)?.roles[&Role::Tester].as_ref().unwrap().agent == crate::model::AgentKind::Codex))?;
+    fx.app.shutdown();
+    Ok(())
+}

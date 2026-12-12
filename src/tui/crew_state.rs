@@ -27,8 +27,9 @@ pub(super) fn load(db: &Connection) -> Result<HashMap<String, CrewState>> {
                 (SELECT ord FROM crew_tasks WHERE id=json_extract(c.runtime_json,'$.active.task') AND session_id=c.session_id),
                 (SELECT MIN(ord) FROM crew_tasks WHERE session_id=c.session_id AND status NOT IN ('accepted','skipped')),
                 (SELECT MAX(ord) FROM crew_tasks WHERE session_id=c.session_id),0),
-            (SELECT kind FROM crew_events WHERE session_id=c.session_id
-                AND kind IN ('rate_limit','paused','driver_exit','resumed') ORDER BY id DESC LIMIT 1),
+            COALESCE(json_extract(c.runtime_json,'$.limit_pause'),0),
+            (SELECT MAX(value) FROM json_each(c.runtime_json,'$.limits')),
+            (SELECT COUNT(*) FROM json_each(c.runtime_json,'$.limits') WHERE value IS NULL),
             c.git_branch IS NOT NULL AND NOT EXISTS(
                 SELECT 1 FROM crew_events WHERE session_id=c.session_id AND kind='branch_finished')
          FROM crews c")?;
@@ -39,12 +40,16 @@ pub(super) fn load(db: &Connection) -> Result<HashMap<String, CrewState>> {
         let permission = row.get::<_, Option<String>>(3)?.is_some();
         let total: u32 = row.get(4)?;
         let task: u32 = row.get(5)?;
-        let pause: Option<String> = row.get(6)?;
-        let branch_open: bool = row.get(7)?;
+        let limited: bool = row.get(6)?;
+        let reset: Option<i64> = row.get(7)?;
+        let unknown: u32 = row.get(8)?;
+        let branch_open: bool = row.get(9)?;
+        let limit = if unknown > 0 || reset.is_none() { "rate limit ?".to_owned() }
+            else { format!("rate limit {}", crate::crew::engine::clock_text(reset.unwrap_or_default())) };
         let (rank, glyph, state) = match status.as_str() {
             "waiting" => (0, "!", if permission { "approval" } else { "question" }),
             "running" => (1, "◐", role.unwrap_or("running")),
-            "paused" => (2, "⏸", if pause.as_deref() == Some("rate_limit") { "rate limit" } else { "paused" }),
+            "paused" => (2, "⏸", if limited { limit.as_str() } else { "paused" }),
             "done" => (3, "✓", if branch_open { "merge?" } else { "done" }),
             "stopped" => (4, "■", "stopped"),
             _ => (5, "○", "idle"),

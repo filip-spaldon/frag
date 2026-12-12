@@ -3020,6 +3020,24 @@ impl App {
         }
     }
 
+    /// Crews that paused for a rate limit with a known reset keep waiting for it: host them
+    /// again, so a restarted frag resumes them at the reset time (or at once when it passed).
+    pub(super) fn resume_rate_limited(&mut self) {
+        let ids: Vec<String> = self.ctx.store.conn.prepare(
+            "SELECT c.session_id FROM crews c JOIN sessions s ON s.id=c.session_id
+             WHERE c.status='paused' AND s.status='active' AND json_extract(c.runtime_json,'$.limit_pause')=1
+               AND NOT EXISTS(SELECT 1 FROM json_each(c.runtime_json,'$.limits') WHERE value IS NULL)")
+            .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+            .unwrap_or_default();
+        for sid in ids {
+            if self.crew_host.contains(&sid) || launch::is_session_active(&self.ctx.paths, &sid) { continue; }
+            let Ok(source) = self.crew_source() else { continue };
+            if let Err(error) = self.crew_host.resume(&self.ctx, &sid, source) {
+                self.error(format!("Crew {sid}: {error:#}"));
+            }
+        }
+    }
+
     fn console_key(&mut self, key: KeyEvent) {
         let Screen::Console(console) = &mut self.screen else { return };
         if key.code == KeyCode::Esc {

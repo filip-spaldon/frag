@@ -3877,3 +3877,249 @@ fn crew_roles_tab_and_slash_commands_switch_agent_effort_and_optional_roles() ->
     fx.app.shutdown();
     Ok(())
 }
+
+#[test]
+fn crew_chat_filter_cycles_through_roles_and_subagents() -> anyhow::Result<()> {
+    use crate::crew::{db::{self, EventInput}, model::Role};
+    use serde_json::{Value, json};
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Filter fixture")?;
+    let add = |kind, role, parent, text, payload| db::event(&fx.app.ctx.store.conn, &sid,
+        EventInput { kind, role, task: None, parent, text, payload });
+    let parent = add("tool_start", Some(Role::Executor), None, "Spawn helper", json!({"name":"Task"}))?;
+    let sub = add("subagent_start", Some(Role::Executor), Some(parent), "find the SQL", json!({"name":"Explore"}))?;
+    add("tool_start", Some(Role::Executor), Some(sub), "grep inside", json!({"name":"Grep"}))?;
+    add("message", Some(Role::Reviewer), None, "reviewer note", Value::Null)?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    fx.app.on_key(code(KeyCode::Tab));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("Task") && out.contains("Explore") && out.contains("reviewer note"), "{out}");
+    // Coordinator, Planner, Executor
+    for _ in 0..3 { fx.app.on_key(ch('f')); }
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("1 Chat (Executor)") && !out.contains("reviewer note"), "{out}");
+    // Tester, Reviewer, then the first subagent
+    for _ in 0..3 { fx.app.on_key(ch('f')); }
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("Chat (▸ Explore)") || w < 60, "{w}x{h}\n{out}");
+        assert!(out.contains("find the SQL") || h < 16 || out.contains("Explore"), "{w}x{h}\n{out}");
+        assert!(!out.contains("reviewer note"), "{out}");
+    }
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("grep inside") && !out.contains("Spawn helper"), "{out}");
+    fx.app.on_key(ch('f'));
+    assert!(render(&mut fx.app, 120, 30).contains("reviewer note"));
+    Ok(())
+}
+
+#[test]
+fn crew_roles_tab_toggles_shared_subagents_of_a_role() -> anyhow::Result<()> {
+    use super::console::Action;
+    use crate::crew::{engine::Command, model::Role};
+    let mut fx = fx();
+    crew_fixture(&mut fx, "Subagent fixture")?;
+    let agents = fx.app.ctx.paths.config_dir.join("agents");
+    std::fs::create_dir_all(&agents)?;
+    for name in ["lint", "rev"] { std::fs::write(agents.join(format!("{name}.md")), format!("---\ndescription: {name}\n---\n"))?; }
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    console.key(&fx.app.ctx, code(KeyCode::Tab))?;
+    console.key(&fx.app.ctx, ch('4'))?;
+    let error = console.key(&fx.app.ctx, ch('s')).err().unwrap().to_string();
+    assert!(error.contains("uses no subagents"), "{error}");
+    console.key(&fx.app.ctx, code(KeyCode::Down))?;
+    console.key(&fx.app.ctx, code(KeyCode::Down))?;
+    assert!(console.key(&fx.app.ctx, ch('s'))?.is_none());
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("[x] lint") || h < 8, "{w}x{h}\n{out}");
+    }
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    let Some(Action::Command(Command::SetRole(Role::Executor, Some(spec)))) = console.key(&fx.app.ctx, ch(' '))? else { panic!("toggle") };
+    assert_eq!(spec.subagents, ["rev"]);
+    console.key(&fx.app.ctx, code(KeyCode::Down))?;
+    let Some(Action::Command(Command::SetRole(_, Some(spec)))) = console.key(&fx.app.ctx, ch(' '))? else { panic!("toggle") };
+    assert_eq!(spec.subagents, ["lint"]);
+    // esc closes the picker, then the keys act on roles again.
+    assert!(console.cancel());
+    assert!(console.key(&fx.app.ctx, ch('s')).is_ok());
+    Ok(())
+}
+
+fn open_roles_tab(app: &mut App) {
+    app.on_key(ch(','));
+    while !matches!(&app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Roles) {
+        app.on_key(code(KeyCode::Right));
+    }
+}
+
+fn select_settings_entry(app: &mut App, name: &str) {
+    let Some(Dialog::Settings(st)) = &mut app.dialog else { panic!("expected settings dialog") };
+    st.sel = st.entries.iter().position(|e| e.name == name).unwrap_or_else(|| panic!("no entry {name}"));
+}
+
+#[test]
+fn settings_roles_tab_edits_defaults_and_manages_presets() {
+    use crate::crew::model::Role;
+    let mut f = fx();
+    let config = f.app.ctx.paths.config_dir.join("config.toml");
+    std::fs::create_dir_all(&f.app.ctx.paths.config_dir).unwrap();
+    std::fs::write(&config, "# keep me\n").unwrap();
+    crate::config::save_crew_preset(&f.app.ctx.paths, "mine", &f.app.ctx.cfg.crew.preset("default").unwrap()).unwrap();
+    f.app.reload_config().unwrap();
+    open_roles_tab(&mut f.app);
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("Roles") && out.contains("Coordinator"), "{w}x{h}\n{out}");
+    }
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Planner prompt") && out.contains("mine"), "{out}");
+
+    // Default spec: switch the agent, then type a model and an effort.
+    select_settings_entry(&mut f.app, "Planner default");
+    f.app.on_key(ch('a'));
+    assert_eq!(f.app.ctx.cfg.crew.roles[&Role::Planner].agent, crate::model::AgentKind::Codex);
+    f.app.on_key(ch('m'));
+    assert!(render(&mut f.app, 120, 30).contains("Model for planner ›"));
+    type_str(&mut f.app, "gpt-test");
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(ch('e'));
+    type_str(&mut f.app, "high");
+    f.app.on_key(code(KeyCode::Enter));
+    let planner = f.app.ctx.cfg.crew.preset("default").unwrap()[&Role::Planner].clone().unwrap();
+    assert_eq!((planner.model.as_str(), planner.effort.as_str()), ("gpt-test", "high"));
+    let raw = std::fs::read_to_string(&config).unwrap();
+    assert!(raw.contains("# keep me") && raw.contains("[crew.roles.planner]"), "{raw}");
+    let backups = || std::fs::read_dir(&f.app.ctx.paths.config_dir).unwrap().flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("config.toml.bak.")).count();
+    assert!(backups() >= 3);
+    assert!(render(&mut f.app, 120, 30).contains("gpt-test"));
+    // An invalid value keeps the prompt open and writes nothing.
+    f.app.on_key(ch('m'));
+    type_str(&mut f.app, "bad/model");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.msg.as_ref().is_some_and(|m| m.err));
+    assert!(render(&mut f.app, 120, 30).contains("Model for planner ›"));
+    f.app.on_key(code(KeyCode::Esc));
+    assert_eq!(f.app.ctx.cfg.crew.roles[&Role::Planner].model, "gpt-test");
+    f.app.on_key(ch('x'));
+    assert!(!f.app.ctx.cfg.crew.roles.contains_key(&Role::Planner));
+
+    // Presets: rename, then delete after a confirmation.
+    select_settings_entry(&mut f.app, "mine");
+    f.app.on_key(ch('r'));
+    for _ in 0..4 { f.app.on_key(code(KeyCode::Backspace)); }
+    type_str(&mut f.app, "better");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.ctx.cfg.crew.presets.contains_key("better") && !f.app.ctx.cfg.crew.presets.contains_key("mine"));
+    select_settings_entry(&mut f.app, "better");
+    f.app.on_key(ch('x'));
+    assert!(f.app.ctx.cfg.crew.presets.contains_key("better"), "one x only asks");
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        assert!(render(&mut f.app, w, h).contains("x again deletes") || h < 16, "{w}x{h}");
+    }
+    f.app.on_key(ch('x'));
+    assert!(!f.app.ctx.cfg.crew.presets.contains_key("better"));
+    assert!(std::fs::read_to_string(&config).unwrap().contains("# keep me"));
+}
+
+#[test]
+fn settings_roles_tab_prompt_opens_the_editor_on_a_file_with_the_built_in_text() {
+    let mut f = fx();
+    open_roles_tab(&mut f.app);
+    select_settings_entry(&mut f.app, "Reviewer prompt");
+    f.app.on_key(code(KeyCode::Enter));
+    let path = f.app.ctx.paths.config_dir.join("roles/reviewer.md");
+    assert!(matches!(&f.app.pending, Some(super::app::Pending::Edit { path: p, tab: crate::settings::Tab::Roles, .. }) if *p == path));
+    crate::settings::ensure_file(&f.app.ctx.paths, &path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.trim(), crate::crew::prompts::default_prompt(crate::crew::model::Role::Reviewer));
+}
+
+fn team_workspace(f: &mut Fx) {
+    f.app.ctx.cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+        name: "frag-team".into(), url: "https://hub.example.com".into(), role: "rw".into(), ..Default::default()
+    });
+}
+
+#[test]
+fn crew_of_a_team_workspace_opens_read_only_without_input_cards_undo_or_role_changes() -> anyhow::Result<()> {
+    use super::console::Console;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Team crew")?;
+    crew_wait(&fx, &sid, json!({"User":{"id":0,"continuation":{"role":"coordinator","task":null,"text":"Go","followup":false}}}),
+        ("ask_user", "Confirm scope?", json!({"options":null})))?;
+    fx.app.ctx.store.set_session_workspace(&sid, "frag-team", "ro")?;
+    team_workspace(&mut fx);
+    fx.app.reload();
+    fx.app.on_key(ch('w'));
+    assert_eq!(fx.app.workspace, "frag-team");
+    let row = fx.app.list_rows.iter().position(|row| matches!(row, super::app::ListRow::Local { session, .. } if session.id == sid)).expect("crew row in the team list");
+    fx.app.sel = row;
+    fx.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(fx.app.screen, Screen::Console(_)));
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("Team crew") && out.contains("Chat") && out.contains("Read-only"), "{w}x{h}\n{out}");
+        assert!(!out.contains("Message ›") && !out.contains("Answer ›"), "{w}x{h}\n{out}");
+    }
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+    for text in ["hello", "/pause", "/model fast"] {
+        for c in text.chars() { assert!(console.key(&fx.app.ctx, ch(c))?.is_none()); }
+        assert!(console.key(&fx.app.ctx, code(KeyCode::Enter))?.is_none());
+    }
+    assert!(console.draft().is_empty());
+    console.key(&fx.app.ctx, code(KeyCode::Tab))?;
+    for key in ['p', 'u', 'y'] { assert!(console.key(&fx.app.ctx, ch(key))?.is_none(), "{key}"); }
+    console.key(&fx.app.ctx, ch('3'))?;
+    for key in ['u', 'k', 'm', 'd'] { assert!(console.key(&fx.app.ctx, ch(key))?.is_none(), "{key}"); }
+    console.key(&fx.app.ctx, ch('4'))?;
+    for key in ['a', 'm', 'e', 'o', 's', 'p'] { assert!(console.key(&fx.app.ctx, ch(key))?.is_none(), "{key}"); }
+    assert!(console.key(&fx.app.ctx, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))?.is_none());
+    // The Chat still scrolls and filters.
+    console.key(&fx.app.ctx, ch('1'))?;
+    console.key(&fx.app.ctx, ch('f'))?;
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("1 Chat (Coordinator)"), "{out}");
+    // A crew that is not in a team workspace keeps its input.
+    fx.app.ctx.store.set_session_workspace(&sid, "personal", "private")?;
+    let own = Console::open(&fx.app.ctx, sid, false)?;
+    fx.app.screen = Screen::Console(Box::new(own));
+    assert!(render(&mut fx.app, 120, 30).contains("Answer ›"));
+    Ok(())
+}
+
+#[test]
+fn crew_row_without_crew_data_in_a_team_workspace_opens_a_read_only_detail() -> anyhow::Result<()> {
+    let mut fx = fx();
+    team_workspace(&mut fx);
+    let sid = fx.app.ctx.store.create_session_in("Shared crew", "/w", "frag", "frag-team", "ro")?;
+    fx.app.ctx.store.conn.execute("UPDATE sessions SET kind='crew' WHERE id=?1", [&sid])?;
+    fx.app.reload();
+    fx.app.on_key(ch('w'));
+    let row = fx.app.list_rows.iter().position(|row| matches!(row, super::app::ListRow::Local { session, .. } if session.id == sid)).expect("row");
+    fx.app.sel = row;
+    fx.app.on_key(code(KeyCode::Enter));
+    assert!(fx.app.pending.is_none(), "no native launch");
+    assert!(matches!(fx.app.screen, Screen::Detail(_)), "opens the read-only detail");
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("crew data") && out.contains("read-only"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn crew_cannot_be_shared_to_a_team_workspace() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Local only")?;
+    team_workspace(&mut fx);
+    fx.app.reload();
+    fx.app.sel = fx.app.sessions.iter().position(|s| s.id == sid).unwrap();
+    fx.app.on_key(ch('p'));
+    assert!(fx.app.dialog.is_none());
+    assert!(fx.app.msg.as_ref().is_some_and(|m| m.err && m.text.contains("crews stay local")), "{:?}", fx.app.msg.as_ref().map(|m| &m.text));
+    Ok(())
+}

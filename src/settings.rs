@@ -25,12 +25,13 @@ pub enum Tab {
     Memory,
     Workspaces,
     Mcp,
+    Roles,
     Keys,
     Config,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 10] = [
         Tab::Instructions,
         Tab::Skills,
         Tab::Subagents,
@@ -38,6 +39,7 @@ impl Tab {
         Tab::Memory,
         Tab::Workspaces,
         Tab::Mcp,
+        Tab::Roles,
         Tab::Keys,
         Tab::Config,
     ];
@@ -51,6 +53,7 @@ impl Tab {
             Tab::Memory => "Memory",
             Tab::Workspaces => "Workspaces",
             Tab::Mcp => "MCP",
+            Tab::Roles => "Roles",
             Tab::Keys => "Keys",
             Tab::Config => "Config",
         }
@@ -92,6 +95,10 @@ pub enum Kind {
     Skill(String),
     Subagent(String),
     SharedMcp(String),
+    /// The default spec of a crew role (`[crew.roles.<role>]`).
+    CrewRole(crate::crew::model::Role),
+    /// A user crew preset (`[crew.presets.<name>]`).
+    CrewPreset(String),
     /// A server from an agent's own config: shown, copied, never edited.
     NativeMcp(AgentKind, String),
     /// An indexed shared memory page (curated note or episode).
@@ -176,6 +183,41 @@ pub fn subagents(paths: &Paths) -> Vec<(String, PathBuf)> {
                 out.push((stem, f));
             }
         }
+    }
+    out
+}
+
+fn role_title(role: crate::crew::model::Role) -> String {
+    let name = role.to_string();
+    name[..1].to_uppercase() + &name[1..]
+}
+
+/// The crew's Settings tab: default role specs, role prompts and user presets.
+fn roles_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
+    use crate::crew::model::Role;
+    let mut out = Vec::new();
+    let defaults = cfg.crew.preset("default").ok();
+    for role in Role::ALL {
+        let spec = defaults.as_ref().and_then(|roles| roles.get(&role)).and_then(Option::as_ref);
+        let own = cfg.crew.roles.contains_key(&role);
+        out.push(Entry {
+            name: format!("{} default", role_title(role)),
+            detail: spec.map_or("off".into(), |spec| format!("{} · {} · {}", spec.agent.name(), spec.model, spec.effort)),
+            path: None, scope: None, kind: Kind::CrewRole(role),
+            note: own.then(|| "yours".into()),
+        });
+    }
+    for role in Role::ALL {
+        let file = paths.config_dir.join(format!("roles/{role}.md"));
+        let detail = if file.is_file() { describe(&file) } else { "built-in prompt, enter creates the file".into() };
+        out.push(Entry::file(&format!("{} prompt", role_title(role)), &detail, file));
+    }
+    for name in cfg.crew.presets.keys() {
+        let detail = cfg.crew.preset(name).map_or_else(|e| format!("invalid: {e:#}"), |preset| {
+            Role::ALL.iter().map(|role| preset.get(role).and_then(Option::as_ref)
+                .map_or(format!("{role} off"), |spec| format!("{role} {}:{}", spec.agent.as_str(), spec.model))).collect::<Vec<_>>().join(" · ")
+        });
+        out.push(Entry { name: name.clone(), detail, path: None, scope: None, kind: Kind::CrewPreset(name.clone()), note: None });
     }
     out
 }
@@ -610,6 +652,7 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
             }
             out
         }
+        Tab::Roles => roles_entries(paths, cfg),
         Tab::Keys => KeyAction::ALL
             .into_iter()
             .map(|action| {
@@ -1005,7 +1048,13 @@ pub fn ensure_file(paths: &Paths, path: &Path) -> Result<()> {
     if let Some(d) = path.parent() {
         fs::create_dir_all(d)?;
     }
-    if path == local_mcp_file(paths) {
+    let role_prompt = (path.parent() == Some(paths.config_dir.join("roles").as_path()))
+        .then(|| path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.parse::<crate::crew::model::Role>().ok()))
+        .flatten();
+    if let Some(role) = role_prompt {
+        // An empty role prompt would replace the built-in one: start the file from it.
+        write_file(path, &format!("{}\n", crate::crew::prompts::default_prompt(role)), false)
+    } else if path == local_mcp_file(paths) {
         keep_out_of_git(paths)?;
         write_file(path, LOCAL_TEMPLATE, true)
     } else if path == mcp_file(paths) {

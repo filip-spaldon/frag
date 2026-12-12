@@ -582,3 +582,17 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   strict Clippy pass, tmux checks at the four sizes (`~/Work/frag-crew/phase4/tmux-ratelimit.sh`
   plus the phase 3 script). Open: real-agent reset times (Claude gives `resetsAt`, Codex and Agy
   none), live check in task 6.
+- 2026-12-12 Crew Phase 4 tasks 3-5 (subagents per role, Settings Roles tab, team workspaces).
+  Task 3: `RoleConfig::allows_subagent/toggle_subagent` (empty = all, `-` = none); the factory
+  (`driver::role_subagents`) gives Claude only the allowed `agents/<name>.md` in its crew plugin
+  (`hook::plugin`) and Codex/Agy only the allowed subagents in the role instructions
+  (`render::codex_instructions_for`, `subagents_section`); Coordinator gets none; the setting
+  applies at the role's next process. Console Roles tab `s` picker; Chat `f` also filters by
+  subagent (nested lines already existed). Task 4: Settings `Roles` tab (default specs in
+  `[crew.roles]`, which `default` and user presets now follow, role prompts via the editor,
+  preset rename and delete), `config::{save_crew_role_default, rename_crew_preset,
+  delete_crew_preset}` with `.bak.<epoch>`. Task 5: crew sessions of a team workspace open a
+  read-only console (no input, cards, undo, role changes, hosting); snapshot crew rows open a
+  read-only Detail; sharing a crew is refused; missing is a crew snapshot format with a privacy
+  scan. Tests: 481, build and strict Clippy pass, tmux at the four sizes. Open: Claude built-in
+  subagents cannot be removed per role, live check of the plugin agents in task 6.

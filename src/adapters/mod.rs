@@ -36,6 +36,9 @@ pub struct Injection {
     /// Optional `0600` file holding a crew role's full system prompt (Claude headless:
     /// `--append-system-prompt-file`, keeps the text out of argv).
     pub system_prompt_file: Option<PathBuf>,
+    /// Shared subagents a crew role may use (name, file). Claude gets them in its plugin
+    /// directory; Codex and Agy list them in the role instructions.
+    pub subagents: Vec<(String, PathBuf)>,
 }
 
 #[derive(Clone, Debug)]

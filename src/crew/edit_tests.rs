@@ -127,3 +127,72 @@ fn codex_deletion_preserves_executable_mode_or_refuses_undo() -> Result<()> {
     assert_eq!(std::fs::metadata(tracked)?.permissions().mode() & 0o777, 0o700);
     Ok(())
 }
+
+fn subagent_fixture() -> Result<(tempfile::TempDir, crate::config::Paths, crate::config::Config)> {
+    let temp = tempfile::tempdir()?;
+    let paths = crate::config::Paths::with_home(temp.path());
+    paths.ensure()?;
+    std::fs::create_dir_all(paths.config_dir.join("agents"))?;
+    for name in ["lint", "rev"] {
+        std::fs::write(paths.config_dir.join(format!("agents/{name}.md")), format!("---\nname: {name}\ndescription: Does {name}\n---\nBody\n"))?;
+    }
+    Ok((temp, paths.clone(), crate::config::Config::load(&paths)?))
+}
+
+fn spec(subagents: &[&str]) -> super::config::RoleConfig {
+    super::config::RoleConfig { agent: crate::model::AgentKind::Codex, model: "m".into(), effort: "low".into(),
+        subagents: subagents.iter().map(|name| name.to_string()).collect() }
+}
+
+#[test]
+fn role_subagent_list_toggles_between_all_some_and_none() {
+    let all = ["lint".to_owned(), "rev".to_owned()];
+    let mut role = spec(&[]);
+    assert!(role.allows_subagent("lint") && role.allows_subagent("rev"));
+    role.toggle_subagent("lint", &all);
+    assert_eq!(role.subagents, ["rev"]);
+    assert!(!role.allows_subagent("lint"));
+    role.toggle_subagent("rev", &all);
+    assert_eq!(role.subagents, ["-"]);
+    assert!(!role.allows_subagent("rev"));
+    role.toggle_subagent("lint", &all);
+    assert_eq!(role.subagents, ["lint"]);
+    role.toggle_subagent("rev", &all);
+    assert!(role.subagents.is_empty(), "every subagent enabled again is the default");
+}
+
+#[test]
+fn role_launch_gets_only_the_enabled_subagents() -> Result<()> {
+    use super::{driver::role_subagents, model::Role};
+    let (_temp, paths, mut cfg) = subagent_fixture()?;
+    let names = |role, spec: &super::config::RoleConfig, cfg: &crate::config::Config| -> Vec<String> {
+        role_subagents(&paths, cfg, role, spec).into_iter().map(|(name, _, _)| name).collect()
+    };
+    assert_eq!(names(Role::Executor, &spec(&[]), &cfg), ["lint", "rev"]);
+    assert_eq!(names(Role::Executor, &spec(&["rev"]), &cfg), ["rev"]);
+    assert!(names(Role::Executor, &spec(&["-"]), &cfg).is_empty());
+    assert!(names(Role::Coordinator, &spec(&[]), &cfg).is_empty(), "the Coordinator uses none");
+    // Disabled for the agent in the shared config: never offered, whatever the role says.
+    cfg.subagents.insert("lint".into(), crate::config::SkillCfg { agents: Some(vec!["claude".into()]) });
+    assert_eq!(names(Role::Executor, &spec(&[]), &cfg), ["rev"]);
+    Ok(())
+}
+
+#[test]
+fn claude_plugin_holds_only_the_role_subagents_and_codex_instructions_list_them() -> Result<()> {
+    use std::path::PathBuf;
+    let (_temp, paths, cfg) = subagent_fixture()?;
+    let rev: PathBuf = paths.config_dir.join("agents/rev.md");
+    let plugin = super::hook::plugin(&paths.generated, &[("rev".into(), rev)])?;
+    assert!(plugin.path().join("agents/rev.md").is_file());
+    assert!(!plugin.path().join("agents/lint.md").exists());
+    assert!(plugin.path().join("hooks/hooks.json").is_file());
+    let bare = super::hook::plugin(&paths.generated, &[])?;
+    assert!(!bare.path().join("agents").exists());
+    let text = crate::render::codex_instructions_for(&paths, &cfg, &|name| name == "rev");
+    assert!(text.contains("- rev: Does rev") && !text.contains("lint"), "{text}");
+    let none = crate::render::codex_instructions_for(&paths, &cfg, &|_| false);
+    assert!(!none.contains("## Subagents"), "{none}");
+    assert!(crate::render::codex_instructions(&paths, &cfg).contains("- lint:"));
+    Ok(())
+}

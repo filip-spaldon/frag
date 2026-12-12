@@ -102,6 +102,11 @@ pub fn claude_instructions(paths: &Paths) -> String {
 }
 
 pub fn codex_instructions(paths: &Paths, cfg: &Config) -> String {
+    codex_instructions_for(paths, cfg, &|_| true)
+}
+
+/// Codex instructions with only the subagents `allow` accepts (a crew role's subagent list).
+pub fn codex_instructions_for(paths: &Paths, cfg: &Config, allow: &dyn Fn(&str) -> bool) -> String {
     let mut s = base_instructions(paths, "overlays/codex.md");
     let mut agents = crate::settings::subagents_for(paths, cfg, AgentKind::Codex);
     for p in crate::env::claude_plugins(paths) {
@@ -113,11 +118,19 @@ pub fn codex_instructions(paths: &Paths, cfg: &Config) -> String {
             }
         }
     }
-    if !agents.is_empty() {
-        s.push_str("\n\n## Subagents\nSpecialists for delegated work. When one fits, read its file and run it as a separate `codex exec` with that file's instructions and the task, or follow the file yourself.\n");
-        for (name, desc, path) in &agents {
-            s.push_str(&format!("- {name}: {desc} File: {}\n", path.display()));
-        }
+    agents.retain(|(name, _, _)| allow(name));
+    s.push_str(&subagents_section(&agents, "run it as a separate `codex exec` with that file's instructions and the task, or follow the file yourself"));
+    s
+}
+
+/// The "Subagents" instructions block, empty when there are none. `how` says how to run one.
+pub fn subagents_section(agents: &[(String, String, PathBuf)], how: &str) -> String {
+    if agents.is_empty() {
+        return String::new();
+    }
+    let mut s = format!("\n\n## Subagents\nSpecialists for delegated work. When one fits, read its file and {how}.\n");
+    for (name, desc, path) in agents {
+        s.push_str(&format!("- {name}: {desc} File: {}\n", path.display()));
     }
     s
 }

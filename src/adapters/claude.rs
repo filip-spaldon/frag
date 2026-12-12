@@ -793,6 +793,7 @@ mod tests {
                 )],
                 mcp_config_file: None,
                 system_prompt_file: None,
+                subagents: Vec::new(),
             },
             initial_prompt: prompt.map(String::from),
             print,

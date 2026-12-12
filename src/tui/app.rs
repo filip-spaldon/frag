@@ -361,6 +361,17 @@ pub struct SettingsForm {
     pub memory_filter: settings::MemoryFilter,
     /// When `Some`, the next key press replaces this action's keybinding.
     pub capturing_key: Option<KeyAction>,
+    /// Roles tab: a value being typed (a role default's model or effort, a preset's new name).
+    pub editing: Option<(SettingsEdit, String)>,
+    /// Roles tab: the preset row waiting for a second `x` to be deleted.
+    pub confirm: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsEdit {
+    Model(crate::crew::model::Role),
+    Effort(crate::crew::model::Role),
+    Rename(String),
 }
 
 /// Live Gate 1 (`frag-privacy`) pre-flight status shown in the Publish dialog.
@@ -468,7 +479,7 @@ impl SettingsForm {
     }
 
     pub fn with_filter(ctx: &Ctx, cwd: &str, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter) -> Self {
-        let mut f = SettingsForm { tab, sel, entries: Vec::new(), copy: None, memory_filter, capturing_key: None };
+        let mut f = SettingsForm { tab, sel, entries: Vec::new(), copy: None, memory_filter, capturing_key: None, editing: None, confirm: None };
         f.reload(ctx, cwd);
         f
     }
@@ -482,6 +493,8 @@ impl SettingsForm {
         self.sel = self.sel.min(self.entries.len().saturating_sub(1));
         self.copy = None;
         self.capturing_key = None;
+        self.editing = None;
+        self.confirm = None;
     }
 }
 
@@ -2141,8 +2154,29 @@ impl App {
         }
         let Some(row) = self.selected_list_row().cloned() else { return };
         match row {
+            ListRow::Local { session, .. } if self.is_crew_kind(&session.id) => self.open_team_crew(&session.id),
             ListRow::Local { session, .. } => self.open_local_session(&session),
-            ListRow::Remote(snap) => self.open_remote_row(&snap),
+            ListRow::Remote(snap) => match self.ctx.store.session_by_remote_snap(&self.workspace, &snap.id) {
+                Ok(Some(local)) if self.is_crew_kind(&local.id) => self.open_team_crew(&local.id),
+                _ => self.open_remote_row(&snap),
+            },
+        }
+    }
+
+    /// Whether the session is a crew or a crew role session (`sessions.kind`).
+    fn is_crew_kind(&self, sid: &str) -> bool {
+        self.ctx.store.conn.query_row("SELECT kind IN ('crew','role') FROM sessions WHERE id=?1", [sid], |r| r.get(0)).unwrap_or(false)
+    }
+
+    /// A crew row of a team workspace opens read-only. With its crew data here it is the console
+    /// (Chat only, no input, cards, undo or role changes). A row that came from a snapshot has
+    /// no crew data: frag has no crew snapshot format yet (events, tasks, roles and their
+    /// transcripts stay local and are not scanned by frag-privacy), so only its turns show.
+    fn open_team_crew(&mut self, sid: &str) {
+        if self.crew_states.contains_key(sid) {
+            if let Err(error) = self.open_console(sid.to_owned()) { self.error(format!("{error:#}")); }
+        } else {
+            self.open_detail_with_banner(sid, None, Some("crew session from a team workspace — read-only: its crew data (tasks, roles, events) is local to its owner and not shared yet".into()));
         }
     }
 
@@ -2320,6 +2354,10 @@ impl App {
         let Some(s) = self.selected().cloned() else { return };
         if s.status == "trashed" {
             self.error("session is in the trash; press r to restore it first");
+            return;
+        }
+        if self.crew_states.contains_key(&s.id) {
+            self.error("crews stay local: sharing a crew to a team workspace is not supported yet");
             return;
         }
         if s.sync_status == "secret_blocked" {
@@ -3025,7 +3063,7 @@ impl App {
     pub(super) fn resume_rate_limited(&mut self) {
         let ids: Vec<String> = self.ctx.store.conn.prepare(
             "SELECT c.session_id FROM crews c JOIN sessions s ON s.id=c.session_id
-             WHERE c.status='paused' AND s.status='active' AND json_extract(c.runtime_json,'$.limit_pause')=1
+             WHERE c.status='paused' AND s.status='active' AND s.workspace='personal' AND json_extract(c.runtime_json,'$.limit_pause')=1
                AND NOT EXISTS(SELECT 1 FROM json_each(c.runtime_json,'$.limits') WHERE value IS NULL)")
             .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
             .unwrap_or_default();
@@ -3496,7 +3534,64 @@ impl App {
         self.dialog = Some(Dialog::Usage(f));
     }
 
+    /// The default spec of a crew role as `default` shows it.
+    fn crew_default(&self, role: crate::crew::model::Role) -> crate::crew::config::RoleConfig {
+        self.ctx.cfg.crew.preset("default").ok().and_then(|roles| roles.get(&role).cloned().flatten())
+            .unwrap_or_else(|| crew_new::agent_defaults(&self.ctx, AgentKind::Claude))
+    }
+
+    /// Settings, Roles tab: a role default or a preset changes, `config.toml` is backed up first.
+    fn roles_tab_apply(&mut self, f: &mut SettingsForm, change: impl FnOnce(&mut Self) -> anyhow::Result<String>) -> bool {
+        match change(self).and_then(|message| { self.reload_config()?; Ok(message) }) {
+            Ok(message) => {
+                f.reload(&self.ctx, &self.cwd);
+                self.info(message);
+                true
+            }
+            Err(err) => {
+                self.error(format!("{err:#}"));
+                false
+            }
+        }
+    }
+
+    fn settings_edit_key(&mut self, f: &mut SettingsForm, edit: SettingsEdit, mut text: String, k: KeyEvent) {
+        use crate::crew::config::RoleConfig;
+        match k.code {
+            KeyCode::Esc => {}
+            KeyCode::Enter if !text.trim().is_empty() => {
+                let value = text.trim().to_owned();
+                let again = edit.clone();
+                if self.roles_tab_apply(f, |app| {
+                    let paths = app.ctx.paths.clone();
+                    Ok(match edit {
+                        SettingsEdit::Model(role) | SettingsEdit::Effort(role) => {
+                            let mut spec: RoleConfig = app.crew_default(role);
+                            if matches!(edit, SettingsEdit::Model(_)) { spec.model = value; } else { spec.effort = value; }
+                            crate::config::save_crew_role_default(&paths, role, Some(&spec))?;
+                            format!("{role} default: {} {} {}", spec.agent.name(), spec.model, spec.effort)
+                        }
+                        SettingsEdit::Rename(old) => {
+                            crate::config::rename_crew_preset(&paths, &old, &value)?;
+                            format!("preset {old} renamed to {value}")
+                        }
+                    })
+                }) { return; }
+                f.editing = Some((again, text));
+            }
+            _ => {
+                text_edit(&mut text, k);
+                f.editing = Some((edit, text));
+            }
+        }
+    }
+
     fn settings_key(&mut self, mut f: SettingsForm, k: KeyEvent) {
+        if let Some((edit, text)) = f.editing.take() {
+            self.settings_edit_key(&mut f, edit, text, k);
+            self.dialog = Some(Dialog::Settings(f));
+            return;
+        }
         if let Some(action) = f.capturing_key {
             if k.code == KeyCode::Esc {
                 f.capturing_key = None;
@@ -3548,10 +3643,53 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 f.sel = (f.sel + 1).min(n.saturating_sub(1));
                 f.copy = None;
+                f.confirm = None;
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 f.sel = f.sel.saturating_sub(1);
                 f.copy = None;
+                f.confirm = None;
+            }
+            KeyCode::Char('a' | 'm' | 'e') | KeyCode::Enter | KeyCode::Char('x' | 'r')
+                if f.tab == Tab::Roles && f.entries.get(f.sel).is_some_and(|e| matches!(e.kind, settings::Kind::CrewRole(_) | settings::Kind::CrewPreset(_))) =>
+            {
+                let kind = f.entries[f.sel].kind.clone();
+                match (kind, k.code) {
+                    (settings::Kind::CrewRole(role), KeyCode::Char('a')) => {
+                        let next = AgentKind::ALL[(self.crew_default(role).agent.index() + 1) % AgentKind::ALL.len()];
+                        self.roles_tab_apply(&mut f, |app| {
+                            let mut spec = crew_new::agent_defaults(&app.ctx, next);
+                            // No default model or effort for the agent yet: the built-in crew default of it.
+                            if spec.model.is_empty() || spec.effort.is_empty() {
+                                let builtin = crate::crew::config::CrewConfig::default().preset("default")?.into_values().flatten()
+                                    .find(|own| own.agent == next);
+                                if let Some(own) = builtin {
+                                    if spec.model.is_empty() { spec.model = own.model; }
+                                    if spec.effort.is_empty() { spec.effort = own.effort; }
+                                }
+                            }
+                            crate::config::save_crew_role_default(&app.ctx.paths, role, Some(&spec))?;
+                            Ok(format!("{role} default: {} {} {}", spec.agent.name(), spec.model, spec.effort))
+                        });
+                    }
+                    (settings::Kind::CrewRole(role), KeyCode::Char('m') | KeyCode::Enter) => f.editing = Some((SettingsEdit::Model(role), String::new())),
+                    (settings::Kind::CrewRole(role), KeyCode::Char('e')) => f.editing = Some((SettingsEdit::Effort(role), String::new())),
+                    (settings::Kind::CrewRole(role), KeyCode::Char('x')) => {
+                        self.roles_tab_apply(&mut f, |app| {
+                            crate::config::save_crew_role_default(&app.ctx.paths, role, None)?;
+                            Ok(format!("{role} default back to the built-in one"))
+                        });
+                    }
+                    (settings::Kind::CrewPreset(name), KeyCode::Char('r') | KeyCode::Enter) => f.editing = Some((SettingsEdit::Rename(name.clone()), name)),
+                    (settings::Kind::CrewPreset(name), KeyCode::Char('x')) if f.confirm == Some(f.sel) => {
+                        self.roles_tab_apply(&mut f, |app| {
+                            crate::config::delete_crew_preset(&app.ctx.paths, &name)?;
+                            Ok(format!("preset {name} deleted"))
+                        });
+                    }
+                    (settings::Kind::CrewPreset(_), KeyCode::Char('x')) => f.confirm = Some(f.sel),
+                    _ => self.info("a Agent · m Model · e Effort · x Reset for a default; r Rename · x Delete for a preset"),
+                }
             }
             KeyCode::Enter | KeyCode::Char('e') => match f.entries.get(f.sel) {
                 Some(e) if matches!(e.kind, settings::Kind::Keybind { .. }) => {
@@ -3870,7 +4008,7 @@ impl App {
     }
 
     /// Loads `config.toml` again and regenerates what the agents get.
-    fn reload_config(&mut self) -> Result<()> {
+    pub(super) fn reload_config(&mut self) -> Result<()> {
         self.ctx.cfg = crate::config::Config::load(&self.ctx.paths)?;
         crate::render::render(&self.ctx.paths, &self.ctx.cfg)?;
         Ok(())

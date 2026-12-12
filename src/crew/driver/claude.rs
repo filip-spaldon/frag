@@ -31,7 +31,7 @@ impl ClaudeDriver {
         let prompt = write_private_prompt(&dir, &headless_system_prompt(&req)?)?;
         req.injection.mcp_config_file = Some(mcp.path.clone());
         req.injection.system_prompt_file = Some(prompt.path.clone());
-        let plugin = super::super::hook::plugin(&dir)?;
+        let plugin = super::super::hook::plugin(&dir, &req.injection.subagents)?;
         req.injection.plugin_dir = Some(plugin.path().to_owned());
         let mut command = ClaudeAdapter::new(paths.claude_root()).headless_command(&req, cfg)?;
         command.env("FRAG_CREW_EXECUTABLE", req.injection.frag_bin.as_ref().context("missing frag executable")?);

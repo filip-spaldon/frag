@@ -10,6 +10,8 @@ use rusqlite::OptionalExtension;
 pub struct Console {
     pub sid: String,
     pub(super) external: bool,
+    /// The crew belongs to a team workspace: its Chat is shown read-only (no input, cards, undo or role changes).
+    team: bool,
     data: Overview,
     panel: bool,
     tab: Tab,
@@ -24,6 +26,9 @@ pub struct Console {
     pub(super) pending: Vec<i64>,
     role_index: usize,
     role_edit: Option<(RoleEdit, String)>,
+    /// Subagent picker of the selected role (`s` in the Roles tab): the cursor.
+    subs: Option<usize>,
+    sub_names: Vec<String>,
     /// A preset name the user was warned about; enter on the same name overwrites it.
     overwrite: Option<String>,
 }
@@ -163,9 +168,12 @@ impl Console {
     pub(super) fn open(ctx: &Ctx, sid: String, external: bool) -> Result<Self> {
         let mut chat = Chat::default();
         chat.refresh(ctx, &sid)?;
+        let team = ctx.store.session(&sid)?.workspace != "personal";
+        let mut data = Overview::load(ctx, &sid)?;
+        if team { data.card = None; }
         Ok(Self {
-            data: Overview::load(ctx, &sid)?, sid, external, panel: false, tab: Tab::Chat, chat,
-            input: Input::default(), allow: None, plan_scroll: 0, plan_max: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, overwrite: None,
+            data, sid, external, team, panel: false, tab: Tab::Chat, chat,
+            input: Input::default(), allow: None, plan_scroll: 0, plan_max: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, sub_names: Vec::new(), overwrite: None,
         })
     }
 
@@ -185,6 +193,7 @@ impl Console {
             if self.input.text().is_empty() { self.panel = false; }
         }
         self.data = data;
+        if self.team { self.data.card = None; }
         let chat = self.chat.refresh(ctx, &self.sid);
         diff.and(chat)
     }
@@ -193,13 +202,15 @@ impl Console {
 
     pub(super) fn restore_draft(&mut self, text: &str) { self.input.set(text); }
 
+    fn read_only(&self) -> bool { self.external || self.team }
+
     fn allowing(&self) -> bool { self.data.card.as_ref().is_some_and(|card| self.allow == Some(card.id)) }
 
     pub(super) fn key(&mut self, ctx: &Ctx, key: crossterm::event::KeyEvent) -> Result<Option<Action>> {
         use crossterm::event::{KeyCode, KeyModifiers};
         if let Some((edit, mut text)) = self.role_edit.take() {
             if key.code == KeyCode::Enter && !text.trim().is_empty() {
-                anyhow::ensure!(!self.external, "crew is read-only");
+                anyhow::ensure!(!self.read_only(), "crew is read-only");
                 let role = Role::ALL[self.role_index];
                 if matches!(edit, RoleEdit::Preset) {
                     if ctx.cfg.crew.presets.contains_key(&text) && self.overwrite.as_deref() != Some(&text) {
@@ -219,13 +230,16 @@ impl Console {
             self.role_edit = Some((edit, text));
             return Ok(None);
         }
+        if self.subs.is_some() && self.panel && self.tab == Tab::Roles {
+            return self.subagent_key(ctx, key);
+        }
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            if key.code == KeyCode::Tab && !self.panel && !self.external && self.input.complete() { return Ok(None); }
+            if key.code == KeyCode::Tab && !self.panel && !self.read_only() && self.input.complete() { return Ok(None); }
             self.panel = !self.panel;
             return Ok(None);
         }
         if !self.panel {
-            if self.external { return Ok(None); }
+            if self.read_only() { return Ok(None); }
             if let Some(card) = self.data.card.as_ref().filter(|_| self.input.text().is_empty()) {
                 if let Some(command) = card.key(key) { return Ok(Some(Action::Reply(command, card.id))); }
                 if card.is_permission() {
@@ -246,7 +260,7 @@ impl Console {
             return Ok(None);
         }
         if self.tab == Tab::Diff && self.diff.confirming() {
-            return self.diff.key(&self.data.tracker, key, !self.external, self.data.can_finish()).map(|cmd| cmd.map(Action::Command));
+            return self.diff.key(&self.data.tracker, key, !self.read_only(), self.data.can_finish()).map(|cmd| cmd.map(Action::Command));
         }
         match key.code {
             KeyCode::Char('1') => self.tab = Tab::Chat,
@@ -256,13 +270,13 @@ impl Console {
                 self.tab = Tab::Diff;
             }
             KeyCode::Char('4') => self.tab = Tab::Roles,
-            KeyCode::Char('p') if self.tab != Tab::Roles && !self.external =>
+            KeyCode::Char('p') if self.tab != Tab::Roles && !self.read_only() =>
                 return Ok(Some(Action::Command(Command::Pause))),
             key if self.tab == Tab::Chat => self.chat.key(ctx, &self.sid, key)?,
             KeyCode::Up if self.tab == Tab::Plan => self.plan_scroll = self.plan_scroll.saturating_sub(1),
             KeyCode::Down if self.tab == Tab::Plan => self.plan_scroll = (self.plan_scroll + 1).min(self.plan_max.get()),
             _ if self.tab == Tab::Diff =>
-                return self.diff.key(&self.data.tracker, key, !self.external, self.data.can_finish()).map(|cmd| cmd.map(Action::Command)),
+                return self.diff.key(&self.data.tracker, key, !self.read_only(), self.data.can_finish()).map(|cmd| cmd.map(Action::Command)),
             _ if self.tab == Tab::Roles => return self.role_key(ctx, key),
             _ => {}
         }
@@ -338,12 +352,37 @@ impl Console {
         self.data.row.roles.get(&role).and_then(Option::as_ref).cloned().with_context(|| format!("{role} is off"))
     }
 
+    /// Shared subagents enabled for the role's agent.
+    fn available_subagents(&self, ctx: &Ctx, spec: &RoleConfig) -> Vec<String> {
+        crate::settings::subagents_for(&ctx.paths, &ctx.cfg, spec.agent).into_iter().map(|(name, _, _)| name).collect()
+    }
+
+    fn subagent_key(&mut self, ctx: &Ctx, key: crossterm::event::KeyEvent) -> Result<Option<Action>> {
+        use crossterm::event::KeyCode;
+        let role = Role::ALL[self.role_index];
+        let spec = self.role_spec(role)?;
+        let names = self.available_subagents(ctx, &spec);
+        let at = self.subs.unwrap_or(0).min(names.len().saturating_sub(1));
+        match key.code {
+            KeyCode::Up => self.subs = Some(at.saturating_sub(1)),
+            KeyCode::Down => self.subs = Some((at + 1).min(names.len().saturating_sub(1))),
+            KeyCode::Esc | KeyCode::Char('s') | KeyCode::Char('q') => self.subs = None,
+            KeyCode::Char(' ') | KeyCode::Enter if !self.read_only() && !names.is_empty() => {
+                let mut spec = spec;
+                spec.toggle_subagent(&names[at], &names);
+                return Ok(Some(Action::Command(Command::SetRole(role, Some(spec)))));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
     fn role_key(&mut self, ctx: &Ctx, key: crossterm::event::KeyEvent) -> Result<Option<Action>> {
         use crossterm::event::{KeyCode, KeyModifiers};
         match key.code {
             KeyCode::Up => self.role_index = self.role_index.saturating_sub(1),
             KeyCode::Down => self.role_index = (self.role_index + 1).min(Role::ALL.len() - 1),
-            _ if self.external => {}
+            _ if self.read_only() => {}
             _ => {
                 let role = Role::ALL[self.role_index];
                 return Ok(match key.code {
@@ -367,6 +406,14 @@ impl Console {
                         None
                     }
                     KeyCode::Char('p') => Some(Action::Edit(role)),
+                    KeyCode::Char('s') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        let spec = self.role_spec(role)?;
+                        anyhow::ensure!(role.access() != crate::crew::model::Access::ToolsOnly, "{role} uses no subagents");
+                        self.sub_names = self.available_subagents(ctx, &spec);
+                        anyhow::ensure!(!self.sub_names.is_empty(), "no shared subagents for {}", spec.agent.name());
+                        self.subs = Some(0);
+                        None
+                    }
                     KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         self.role_edit = Some((RoleEdit::Preset, String::new()));
                         None
@@ -378,7 +425,7 @@ impl Console {
         Ok(None)
     }
 
-    pub(super) fn cancel(&mut self) -> bool { self.role_edit.take().is_some() || self.diff.cancel() }
+    pub(super) fn cancel(&mut self) -> bool { self.role_edit.take().is_some() || self.subs.take().is_some() || self.diff.cancel() }
 
     pub(super) fn submitted(&mut self, request: i64) {
         self.pending.push(request);
@@ -401,9 +448,9 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
     let area = frame.area();
     let data = &console.data;
     let compact = area.width < 94 || area.height < 17;
-    let prompt = if data.card.as_ref().is_some_and(|card| !card.is_permission()) { "Answer" }
+    let prompt = if console.team { "Read-only" } else if data.card.as_ref().is_some_and(|card| !card.is_permission()) { "Answer" }
         else if console.tab == Tab::Plan { "Plan change" } else { "Message" };
-    let focused = !console.panel && !console.external;
+    let focused = !console.panel && !console.read_only();
     let input_rows = super::crew_input::wrap(&format!("{prompt} › {}", console.input.display(focused)), usize::from(area.width));
     let input_height = input_rows.len().clamp(1, if compact { 2 } else { 4 }) as u16;
     let card = data.card.as_ref().map(|card| card.lines(area.width, 
@@ -436,7 +483,7 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
         right
     };
     let [tabs, notice, content] = Layout::vertical([
-        Constraint::Length(1), Constraint::Length(u16::from(console.external)), Constraint::Min(0),
+        Constraint::Length(1), Constraint::Length(u16::from(console.read_only())), Constraint::Min(0),
     ]).areas(right);
     let tabs_line = [(Tab::Chat, console.chat.label()), (Tab::Plan, "2 Plan".into()),
         (Tab::Diff, "3 Diff".into()), (Tab::Roles, "4 Roles".into())].into_iter()
@@ -444,7 +491,9 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
         .flat_map(|(tab, name)| [Span::styled(name, if tab == console.tab { theme::pill() } else { theme::plain() }), Span::raw("  ")])
         .collect::<Vec<_>>();
     one(frame, tabs, Line::from(tabs_line));
-    if console.external {
+    if console.team {
+        one(frame, notice, Line::styled("Team workspace crew · read-only: no input, approvals or changes here", theme::warn()));
+    } else if console.external {
         one(frame, notice, Line::styled("Running in another frag process · read-only", theme::warn()));
     }
     match console.tab {
@@ -461,8 +510,11 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
             RoleEdit::Preset => "Preset name", RoleEdit::Bypass => "Bypass skips write approvals. Type bypass to confirm" };
         format!("{label} › {text}▏")
     } else if console.tab == Tab::Diff && console.panel { console.diff.hint(data.can_finish()) }
-    else if console.tab == Tab::Roles && console.panel && !console.external {
-        "↑↓ Role · a Agent · m Model · e Effort · o On/off · p Prompt · ^s Preset".into()
+    else if console.tab == Tab::Roles && console.panel && console.subs.is_some() {
+        "↑↓ Subagent · space Toggle · esc Close".into()
+    } else if console.tab == Tab::Roles && console.panel && !console.read_only() {
+        if frame.area().width < 90 { "↑↓ Role · a m e o · s Subagents · p Prompt".into() }
+        else { "↑↓ Role · a Agent · m Model · e Effort · o On/off · s Subagents · p Prompt · ^s Preset".into() }
     } else if let Some(text) = data.rate_text().filter(|_| focused && console.input.text().is_empty()) {
         if frame.area().width < 70 { "rate limit · /agent switches the agent · /resume".into() }
         else { format!("{text} · /agent <agent> switches it") }
@@ -485,7 +537,8 @@ fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
     }
     lines.extend(data.roles.iter().filter(|role| area.height >= 8 || role.role == selected).map(|role| {
         let subagents = data.row.roles.get(&role.role).and_then(Option::as_ref).map_or("—".into(), |spec| {
-            if spec.subagents.is_empty() { role.subagents.to_string() } else { spec.subagents.join(", ") }
+            if spec.subagents.is_empty() { role.subagents.to_string() }
+            else if spec.subagents[0] == crate::crew::config::NO_SUBAGENTS { "none".into() } else { spec.subagents.join(", ") }
         });
         let config = role.agent.map_or("off".into(), |agent| format!("{} {} {}", agent.name(), role.model, role.effort));
         let text = if narrow {
@@ -497,7 +550,16 @@ fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
         };
         Line::styled(text, if role.role == selected && console.panel { theme::selected() } else { theme::plain() })
     }));
-    if let Some(role) = data.roles.iter().find(|role| role.role == selected) {
+    if let Some(at) = console.subs {
+        let spec = data.row.roles.get(&selected).and_then(Option::as_ref);
+        lines.push(Line::styled(format!("Subagents of {selected} · space toggles · esc closes"), theme::bold()));
+        let room = usize::from(area.height).saturating_sub(lines.len()).max(1);
+        let first = (at + 1).saturating_sub(room);
+        lines.extend(console.sub_names.iter().enumerate().skip(first).take(room).map(|(i, name)| {
+            let on = spec.is_some_and(|spec| spec.allows_subagent(name));
+            Line::styled(format!("[{}] {name}", if on { "x" } else { " " }), if i == at { theme::selected() } else { theme::plain() })
+        }));
+    } else if let Some(role) = data.roles.iter().find(|role| role.role == selected) {
         lines.extend([
             Line::raw(""),
             Line::raw(format!("Native ID {} · {} turns", role.native.as_deref().unwrap_or("—"), role.turns)),

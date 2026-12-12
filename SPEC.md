@@ -860,7 +860,8 @@ Tabs: Instructions (`AGENTS.md`, `overlays/claude.md`, `overlays/codex.md`, `ove
 Skills, Subagents, Plugins (what each plugin brings; parts the other agent cannot use are marked
 unsupported), Memory (indexed curated notes and episodes, `MEMORY.md` first), Workspaces (configured
 remote team workspaces with URL, role, `auto_publish`, sync timestamp, cached note/session/skill
-counts, synced skill names, instructions preview, and `R` sync), MCP and Config (`config.toml`,
+counts, synced skill names, instructions preview, and `R` sync), MCP, Roles (crew: default role
+specs, role prompts and user presets, see 16.x Crew) and Config (`config.toml`,
 `mcp.toml`). `enter` opens the file in `$VISUAL` / `$EDITOR` (default `vi`); afterwards frag
 reloads the config and renders again. `1` / `2` / `3` give or take a skill, subagent or shared MCP
 server from Claude / Codex / Agy (`[skills.<n>]`, `[subagents.<n>]` in `config.toml`, `[servers.<n>]`
@@ -1060,6 +1061,32 @@ The mock driver and recorded protocol frames cover the engine without real agent
   queued assignments to the Coordinator (a `handback` event, a Coordinator turn and a
   `Decision:` line in its card); a role with a running turn or an open question cannot be turned
   off. Coordinator and Executor cannot be turned off.
+- Subagents per role (Phase 4). `[crew.roles.<role>] subagents` and the fourth part of a preset
+  spec (`agent:model:effort:name,name`) list the shared subagents a role may use: empty = every
+  subagent enabled for its agent, `-` = none. In the console Roles tab `s` opens a picker for the
+  selected role (`space` toggles, `esc` closes); each toggle is a `SetRole` change. It does not
+  restart the role: the next process gets it. Claude: the crew plugin directory holds only the
+  allowed `agents/<name>.md` next to the edit hook. Codex and Agy: the role instructions list
+  only the allowed subagents (name, description, file). The Coordinator gets none. Claude's
+  built-in subagents (for example Explore) stay available; frag cannot remove them per role.
+  The Chat nests subagent lines under their parent tool line; `f` cycles the filter through
+  all, each role, then each subagent seen (the subagent line and everything under it).
+- Settings Roles tab (Phase 4): "<Role> default" rows edit `[crew.roles.<role>]` (`a` switches
+  the agent to that agent's defaults, `m` and `e` type model and effort, `x` returns to the
+  built-in); the `default` preset and user presets that leave a role out follow it, `cheap` and
+  `review-only` stay fixed. "<Role> prompt" rows open `roles/<role>.md` in `$VISUAL` / `$EDITOR`
+  (a missing file starts from the built-in prompt). User presets list with `r` rename and `x`
+  delete (asked twice). Every write goes through `config.toml` editing that keeps comments,
+  checks that the file and `[crew]` still parse and first writes `config.toml.bak.<epoch>`.
+- Team workspaces (Phase 4). Crews are local: crew events, tasks, role transcripts and diffs
+  have no snapshot format and are not scanned by frag-privacy, so sharing a crew (`p`) says
+  "crews stay local" and role MCP connections stay on the personal workspace. A crew session
+  that is in a team workspace anyway (`sessions.workspace` is not `personal`) opens as a
+  read-only console: the Chat, Plan, Diff and Roles tabs show, but there is no input, no card,
+  no undo or merge, no role change and no preset save, and the engine is never hosted for it
+  (`resume_rate_limited` skips it). A crew or role row that came from a workspace snapshot has
+  no crew data; it opens the read-only Detail with a banner instead of an agent. Missing:
+  a crew snapshot format with its privacy scan, so a team member can read another member's crew.
 - The Coordinator gets the current card, including the next runnable task, on each turn.
   The built-in prompt routes or answers from that card. Each Executor turn gives the exact
   `crew_done` fields, `summary` and `verification`. The current task ID is implicit.

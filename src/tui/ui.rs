@@ -1822,6 +1822,14 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                     Vec::new()
                 }
             }
+            Some(e) if matches!(e.kind, settings::Kind::CrewRole(_)) => vec![
+                "Default for new crews: the `default` preset and presets that leave this role out.".into(),
+                "a switches the agent · m model · e effort · x back to the built-in default ([crew.roles] in config.toml)".into(),
+            ],
+            Some(e) if matches!(e.kind, settings::Kind::CrewPreset(_)) => vec![
+                e.detail.clone(),
+                "r renames · x deletes (asks twice) · [crew.presets] in config.toml, a backup is written first".into(),
+            ],
             Some(e) if e.path.is_some() => vec!["(no file yet: enter creates it)".into()],
             Some(e) => vec![e.detail.clone(), "An agent's own server: frag reads it and never changes it. y copies it into mcp.toml, so every agent gets it.".into()],
             None => Vec::new(),
@@ -1830,7 +1838,16 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             v.push(Line::styled(truncate(&l.replace('\t', "    "), w), theme::dim()));
         }
     }
-    if let Some(action) = st.capturing_key {
+    if let Some((edit, text)) = &st.editing {
+        let label = match edit {
+            super::app::SettingsEdit::Model(role) => format!("Model for {role}"),
+            super::app::SettingsEdit::Effort(role) => format!("Effort for {role}"),
+            super::app::SettingsEdit::Rename(old) => format!("New name for {old}"),
+        };
+        v.push(Line::styled(truncate(&format!("{label} › {text}▏  (enter saves, esc cancels)"), w), theme::warn().add_modifier(Modifier::BOLD)));
+    } else if let Some(e) = sel.filter(|_| st.confirm.is_some()) {
+        v.push(Line::styled(truncate(&format!("x again deletes preset {} from config.toml (a backup is written first)", e.name), w), theme::warn()));
+    } else     if let Some(action) = st.capturing_key {
         v.push(Line::styled(
             truncate(&format!("Press new key for {} (esc to cancel)…", action.title()), w),
             theme::warn().add_modifier(Modifier::BOLD),
@@ -1879,6 +1896,16 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         } else if st.tab == settings::Tab::Workspaces {
             if !app.ctx.cfg.workspaces.remote.is_empty() {
                 keys.push(("R", "Sync", 1));
+            }
+        } else if st.tab == settings::Tab::Roles {
+            if st.editing.is_some() {
+                keys = vec![("enter", "Save", 0), ("esc", "Cancel", 0)];
+            } else {
+                match sel.map(|e| &e.kind) {
+                    Some(settings::Kind::CrewRole(_)) => keys.extend([("a", "Agent", 0), ("m", "Model", 0), ("e", "Effort", 0), ("x", "Reset", 1)]),
+                    Some(settings::Kind::CrewPreset(_)) => keys.extend([("r", "Rename", 0), ("x", "Delete", 0)]),
+                    _ => if sel.is_some_and(|e| e.path.is_some()) { keys.push(("enter", "Edit prompt", 0)); },
+                }
             }
         } else if st.tab == settings::Tab::Keys {
             if st.capturing_key.is_some() {

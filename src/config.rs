@@ -1000,6 +1000,80 @@ pub fn save_crew_preset(paths: &Paths, name: &str, roles: &crate::crew::config::
     write_private_file(&path, &text)
 }
 
+/// Applies `change` to `config.toml` through toml_edit, checks that the result still parses and
+/// that `[crew]` is valid, backs the old text up as `config.toml.bak.<epoch>` and writes it.
+fn edit_config(paths: &Paths, change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {
+    let path = paths.config_dir.join("config.toml");
+    let previous = match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = previous.as_deref().unwrap_or_default().parse()?;
+    change(&mut doc)?;
+    let text = doc.to_string();
+    let config: Config = toml::from_str(&text)?;
+    config.crew.validate()?;
+    if let Some(previous) = previous { backup_text(&path, &previous)?; }
+    write_private_file(&path, &text)
+}
+
+/// The `[crew.presets]` table of a document, when there is one.
+fn preset_table(doc: &mut toml_edit::DocumentMut) -> Option<&mut dyn toml_edit::TableLike> {
+    doc.get_mut("crew")?.as_table_like_mut()?.get_mut("presets")?.as_table_like_mut()
+}
+
+/// Sets (or, with `None`, removes) a role's default spec in `[crew.roles.<role>]`. `default`
+/// and the roles of user presets without their own value follow it. Other keys of the table
+/// (the role's `subagents`) stay.
+pub fn save_crew_role_default(paths: &Paths, role: crate::crew::model::Role, spec: Option<&crate::crew::config::RoleConfig>) -> Result<()> {
+    edit_config(paths, |doc| {
+        let key = role.to_string();
+        let Some(spec) = spec else {
+            if let Some(roles) = doc.get_mut("crew").and_then(|c| c.as_table_like_mut()).and_then(|c| c.get_mut("roles")).and_then(|r| r.as_table_like_mut()) {
+                roles.remove(&key);
+            }
+            return Ok(());
+        };
+        let mut item = doc.as_item_mut();
+        for name in ["crew", "roles", key.as_str()] {
+            let inline = item.is_inline_table();
+            let table = item.as_table_like_mut().with_context(|| format!("invalid table at {name}"))?;
+            let empty = if inline { toml_edit::value(toml_edit::InlineTable::new()) } else { toml_edit::table() };
+            item = table.entry(name).or_insert(empty);
+        }
+        let table = item.as_table_like_mut().context("invalid role table")?;
+        table.insert("agent", toml_edit::value(spec.agent.as_str()));
+        table.insert("model", toml_edit::value(spec.model.as_str()));
+        table.insert("effort", toml_edit::value(spec.effort.as_str()));
+        Ok(())
+    })
+}
+
+/// Renames a user preset (`[crew.presets.<name>]`). The new name follows the save rules.
+pub fn rename_crew_preset(paths: &Paths, old: &str, new: &str) -> Result<()> {
+    anyhow::ensure!(!new.is_empty() && new.len() <= 60 && new.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+        "use 1–60 letters, digits, hyphens or underscores for the preset name");
+    anyhow::ensure!(!matches!(new, "default" | "cheap" | "review-only"), "use a user preset name");
+    anyhow::ensure!(old != new, "the name is the same");
+    edit_config(paths, |doc| {
+        let table = preset_table(doc).context("no user presets")?;
+        anyhow::ensure!(!table.contains_key(new), "preset {new} exists");
+        let item = table.remove(old).with_context(|| format!("no preset {old}"))?;
+        table.insert(new, item);
+        Ok(())
+    })
+}
+
+/// Deletes a user preset. The built-in presets cannot be deleted.
+pub fn delete_crew_preset(paths: &Paths, name: &str) -> Result<()> {
+    edit_config(paths, |doc| {
+        let table = preset_table(doc).context("no user presets")?;
+        table.remove(name).with_context(|| format!("no preset {name}"))?;
+        Ok(())
+    })
+}
+
 pub(crate) fn backup_text(path: &Path, text: &str) -> Result<()> {
     let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     let mut name = path.file_name().context("backup path has no file name")?.to_os_string();
@@ -1269,6 +1343,49 @@ mod tests {
         let executor = loaded[&crate::crew::model::Role::Executor].as_ref().unwrap();
         assert_eq!(executor.subagents, ["reviewer-lite", "scout"]);
         assert_eq!(executor.effort, roles[&crate::crew::model::Role::Executor].as_ref().unwrap().effort);
+    }
+
+    #[test]
+    fn role_defaults_presets_rename_and_delete_back_up_config_toml() {
+        use crate::crew::{config::RoleConfig, model::Role};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let file = paths.config_dir.join("config.toml");
+        fs::write(&file, "# mine\n[frag]\nagents = ['claude']\n").unwrap();
+        let backups = || fs::read_dir(&paths.config_dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("config.toml.bak.")).count();
+        let spec = RoleConfig { agent: AgentKind::Codex, model: "m1".into(), effort: "low".into(), subagents: Vec::new() };
+        save_crew_role_default(&paths, Role::Planner, Some(&spec)).unwrap();
+        assert_eq!(backups(), 1);
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("# mine\n") && text.contains("[crew.roles.planner]"), "{text}");
+        let crew = Config::load(&paths).unwrap().crew;
+        let planner = |crew: &crate::crew::config::CrewConfig, preset: &str| crew.preset(preset).unwrap()[&Role::Planner].clone().unwrap();
+        assert_eq!((planner(&crew, "default").agent, planner(&crew, "default").model.as_str()), (AgentKind::Codex, "m1"));
+        assert!(crew.preset("cheap").unwrap()[&Role::Planner].is_none(), "built-in presets stay");
+        // Changing it again keeps the table's other keys and the comment.
+        save_crew_role_default(&paths, Role::Planner, Some(&RoleConfig { effort: "high".into(), ..spec.clone() })).unwrap();
+        assert_eq!(planner(&Config::load(&paths).unwrap().crew, "default").effort, "high");
+        save_crew_role_default(&paths, Role::Planner, None).unwrap();
+        assert_eq!(planner(&Config::load(&paths).unwrap().crew, "default").agent, AgentKind::Claude);
+        let mut roles = Config::default().crew.preset("default").unwrap();
+        save_crew_preset(&paths, "mine", &roles).unwrap();
+        assert!(Config::load(&paths).unwrap().crew.presets.contains_key("mine"));
+        assert!(rename_crew_preset(&paths, "mine", "cheap").is_err());
+        assert!(rename_crew_preset(&paths, "mine", "bad name").is_err());
+        rename_crew_preset(&paths, "mine", "better").unwrap();
+        let crew = Config::load(&paths).unwrap().crew;
+        assert!(crew.presets.contains_key("better") && !crew.presets.contains_key("mine"));
+        roles.clear();
+        save_crew_preset(&paths, "other", &Config::default().crew.preset("cheap").unwrap()).unwrap();
+        assert!(rename_crew_preset(&paths, "better", "other").is_err(), "no overwrite");
+        delete_crew_preset(&paths, "better").unwrap();
+        assert!(delete_crew_preset(&paths, "better").is_err());
+        let crew = Config::load(&paths).unwrap().crew;
+        assert!(!crew.presets.contains_key("better") && crew.presets.contains_key("other"));
+        assert!(fs::read_to_string(&file).unwrap().starts_with("# mine\n"));
+        assert!(backups() >= 5);
     }
 
     #[test]

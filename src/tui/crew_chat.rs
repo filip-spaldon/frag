@@ -12,11 +12,20 @@ pub(super) struct Chat {
     cursor: i64,
     selected: Option<i64>,
     expanded: Option<(i64, String)>,
-    filter: Option<Role>,
+    filter: Filter,
     rows: Vec<ChatRow>,
     tools: HashMap<i64, usize>,
     questions: HashMap<i64, Role>,
     turn_keys: HashMap<i64, String>,
+}
+
+/// What `f` narrows the Chat to: one role, or one subagent (its line and what runs under it).
+#[derive(Clone, Default, PartialEq)]
+enum Filter {
+    #[default]
+    All,
+    Role(Role),
+    Subagent(String),
 }
 
 struct ChatRow {
@@ -24,6 +33,8 @@ struct ChatRow {
     label: String,
     depth: usize,
     output: String,
+    /// The subagent this line belongs to (its own name on the subagent line).
+    sub: Option<String>,
 }
 
 impl Chat {
@@ -36,6 +47,8 @@ impl Chat {
             let parent = event.parent_id.and_then(|id| self.tools.get(&id)).copied();
             let depth = parent.map_or(0, |index| self.rows[index].depth + 1).min(8);
             let name = event.payload["name"].as_str().unwrap_or("Tool");
+            let sub = if event.kind == "subagent_start" { Some(name.to_owned()) }
+                else { parent.and_then(|index| self.rows[index].sub.clone()) };
             let label = match event.kind.as_str() {
                 "turn" => {
                     if let Some(key) = event.payload["turn_key"].as_str() { self.turn_keys.insert(event.id, key.to_owned()); }
@@ -72,26 +85,46 @@ impl Chat {
                 "handoff" => format!("{role} · tool"),
                 kind => format!("{role} · {}", kind.replace('_', " ")),
             };
-            self.rows.push(ChatRow { event, label, depth, output: String::new() });
+            self.rows.push(ChatRow { event, label, depth, output: String::new(), sub });
         }
         Ok(())
     }
 
     fn visible(&self) -> impl DoubleEndedIterator<Item = &ChatRow> {
-        self.rows.iter().filter(|row| self.filter.is_none_or(|role| row.event.role == Some(role)))
+        self.rows.iter().filter(|row| match &self.filter {
+            Filter::All => true,
+            Filter::Role(role) => row.event.role == Some(*role),
+            Filter::Subagent(name) => row.sub.as_ref() == Some(name),
+        })
     }
 
     pub fn label(&self) -> String {
-        self.filter.map_or_else(|| "1 Chat".into(), |role| format!("1 Chat ({})", role_name(role)))
+        match &self.filter {
+            Filter::All => "1 Chat".into(),
+            Filter::Role(role) => format!("1 Chat ({})", role_name(*role)),
+            Filter::Subagent(name) => format!("1 Chat (▸ {name})"),
+        }
+    }
+
+    /// The next filter: all, each role, each subagent seen so far, all.
+    fn next_filter(&self) -> Filter {
+        let mut names = self.rows.iter().filter_map(|row| row.sub.clone()).collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        match &self.filter {
+            Filter::All => Filter::Role(Role::Coordinator),
+            Filter::Role(role) => match Role::ALL.iter().position(|candidate| candidate == role).and_then(|i| Role::ALL.get(i + 1)) {
+                Some(next) => Filter::Role(*next),
+                None => names.into_iter().next().map_or(Filter::All, Filter::Subagent),
+            },
+            Filter::Subagent(name) => names.into_iter().find(|candidate| candidate > name).map_or(Filter::All, Filter::Subagent),
+        }
     }
 
     pub fn key(&mut self, ctx: &Ctx, sid: &str, key: KeyCode) -> Result<()> {
         match key {
             KeyCode::Char('f') => {
-                self.filter = match self.filter {
-                    None => Some(Role::Coordinator),
-                    Some(role) => Role::ALL.iter().position(|candidate| *candidate == role).and_then(|i| Role::ALL.get(i + 1)).copied(),
-                };
+                self.filter = self.next_filter();
                 self.selected = None;
                 self.expanded = None;
             }
@@ -156,7 +189,7 @@ impl Chat {
         let height = usize::from(area.height);
         let rows: Vec<_> = self.visible().collect();
         if rows.is_empty() {
-            let text = if self.filter.is_none() { "Send a message to start." } else { "No messages for this role." };
+            let text = if self.filter == Filter::All { "Send a message to start." } else { "No messages for this filter." };
             frame.render_widget(Paragraph::new(text), area);
             return;
         }

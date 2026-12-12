@@ -153,10 +153,14 @@ impl DriverFactory for RealFactory {
             // LIVE-CHECK: Codex read-only sandbox and Agy plan mode still expose some
             // vendor tools. Verify a supported way to remove them from the Coordinator.
         }
+        let subagents = role_subagents(context.paths, &cfg, role, spec);
+        injection.subagents = subagents.iter().map(|(name, _, file)| (name.clone(), file.clone())).collect();
         injection.instructions_text = match spec.agent {
             AgentKind::Claude => None,
-            AgentKind::Codex => Some(crate::render::codex_instructions(context.paths, &cfg)),
-            AgentKind::Agy => Some(crate::render::agy_instructions(context.paths)),
+            AgentKind::Codex => Some(crate::render::codex_instructions_for(context.paths, &cfg,
+                &|name| role.access() != Access::ToolsOnly && spec.allows_subagent(name))),
+            AgentKind::Agy => Some(format!("{}{}", crate::render::agy_instructions(context.paths),
+                crate::render::subagents_section(&subagents, "follow it yourself, or give its instructions and the task to a separate process"))),
         };
         let req = HeadlessRequest {
             cwd: context.cwd.to_owned(), model: spec.model.clone(), effort: spec.effort.clone(),
@@ -170,6 +174,17 @@ impl DriverFactory for RealFactory {
             AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(req, cfg.agent(spec.agent), context.paths)?)),
         }
     }
+}
+
+/// The shared subagents a role may use: those enabled for its agent and in its own list. The
+/// Coordinator only coordinates and gets none (design §11).
+pub fn role_subagents(paths: &Paths, cfg: &Config, role: Role, spec: &RoleConfig) -> Vec<(String, String, std::path::PathBuf)> {
+    if role.access() == Access::ToolsOnly {
+        return Vec::new();
+    }
+    let mut agents = crate::settings::subagents_for(paths, cfg, spec.agent);
+    agents.retain(|(name, _, _)| spec.allows_subagent(name));
+    agents
 }
 
 /// Where a crew's drivers come from: a script (tests, hidden CLI path) or real agents.

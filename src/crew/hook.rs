@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 pub(super) const BEFORE_EDIT: &str = "before_edit";
 const DEADLINE: Duration = Duration::from_secs(5);
 
-pub(super) fn plugin(generated: &Path) -> Result<tempfile::TempDir> {
+/// The crew plugin of a Claude role: the edit hook and the subagents the role may use
+/// (`agents/<name>.md`, only these).
+pub(super) fn plugin(generated: &Path, agents: &[(String, std::path::PathBuf)]) -> Result<tempfile::TempDir> {
     let dir = tempfile::Builder::new().prefix("frag-crew-plugin-").tempdir_in(generated)?;
     let root = dir.path();
     std::fs::create_dir(root.join(".claude-plugin"))?;
@@ -23,6 +25,13 @@ pub(super) fn plugin(generated: &Path) -> Result<tempfile::TempDir> {
         "hooks":[{"type":"command","command":"\"$FRAG_CREW_EXECUTABLE\" crew hook pre-tool","timeout":6}]
     }]}});
     std::fs::write(root.join("hooks/hooks.json"), config.to_string())?;
+    if !agents.is_empty() {
+        std::fs::create_dir(root.join("agents"))?;
+        for (name, file) in agents {
+            std::fs::copy(file, root.join("agents").join(format!("{name}.md")))
+                .with_context(|| format!("copying subagent {name}"))?;
+        }
+    }
     Ok(dir)
 }
 

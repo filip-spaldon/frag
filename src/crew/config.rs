@@ -32,7 +32,24 @@ pub struct RoleConfig {
     pub subagents: Vec<String>,
 }
 
+/// `subagents` entry that stands for "no subagents": the empty list means all enabled ones.
+pub const NO_SUBAGENTS: &str = "-";
+
 impl RoleConfig {
+    /// Whether the role may use a shared subagent: an empty list allows all, `-` none.
+    pub fn allows_subagent(&self, name: &str) -> bool {
+        self.subagents.is_empty() || self.subagents.iter().any(|n| n == name)
+    }
+
+    /// Toggles one subagent of `available` (the names enabled for the role's agent). The list
+    /// keeps its order; no names left becomes `-`, every name enabled becomes the empty list.
+    pub fn toggle_subagent(&mut self, name: &str, available: &[String]) {
+        let mut allowed: Vec<String> = available.iter().filter(|n| self.allows_subagent(n)).cloned().collect();
+        if let Some(i) = allowed.iter().position(|n| n == name) { allowed.remove(i); } else { allowed.push(name.into()); }
+        self.subagents = if allowed.len() == available.len() && !available.is_empty() { Vec::new() }
+            else if allowed.is_empty() { vec![NO_SUBAGENTS.into()] } else { allowed };
+    }
+
     fn parse(value: &str) -> Result<Option<Self>> {
         if value == "off" {
             return Ok(None);
@@ -118,9 +135,14 @@ impl CrewConfig {
             _ => anyhow::bail!("unknown crew preset {name}"),
         };
         let custom = self.presets.get(name);
+        // `default` and the roles a user preset leaves out follow `[crew.roles.<role>]` when set.
+        let follows_roles = name == "default" || custom.is_some();
         Role::ALL.into_iter().zip(specs).map(|(role, spec)| {
-            let value = custom.and_then(|preset| preset.get(&role)).map_or(spec, String::as_str);
-            let config = RoleConfig::parse(value).with_context(|| format!("crew preset {name}, role {role}"))?;
+            let value = custom.and_then(|preset| preset.get(&role));
+            let config = match (value, self.roles.get(&role)) {
+                (None, Some(own)) if follows_roles => Some(own.clone()),
+                _ => RoleConfig::parse(value.map_or(spec, String::as_str)).with_context(|| format!("crew preset {name}, role {role}"))?,
+            };
             ensure!(!role.required() || config.is_some(), "{role} is required");
             Ok((role, config))
         }).collect()

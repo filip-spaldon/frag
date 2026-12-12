@@ -55,7 +55,12 @@ impl AgyDriver {
             preamble: Some(setup.preamble), active: None, interrupted: false, structured: false,
             text: String::new(), events: VecDeque::new(), permissions: BTreeMap::new(), tools: BTreeMap::new(),
         };
-        driver.set_options(&setup.options, START_TIMEOUT)?;
+        let mut options = setup.options;
+        // A default model without a thought-level selector cannot accept an effort.
+        if !options.iter().any(|(id, _)| *id == "model") && current(&driver.config, "thought_level").is_none() {
+            options.retain(|(id, _)| *id != "thought_level");
+        }
+        driver.set_options(&options, START_TIMEOUT)?;
         driver.events.push_back(DriverEvent::Ready {
             native_id: driver.session.clone(), model: current(&driver.config, "model").unwrap_or_default().into(),
         });
@@ -334,7 +339,7 @@ impl Driver for AgyDriver {
         crate::adapters::validate_model_effort(Some(model), effort)?;
         let effort = effort.unwrap_or(&self.effort).to_owned();
         let options = acp_model_options(model, &effort);
-        if current(&self.config, "model") != Some(options[0].1.as_str()) {
+        if options.iter().any(|(id, model)| *id == "model" && current(&self.config, id) != Some(model)) {
             self.context_window = None;
         }
         self.set_options(&options, CONTROL_TIMEOUT)?;

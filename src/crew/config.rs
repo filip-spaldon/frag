@@ -35,6 +35,25 @@ mod tests {
     }
 
     #[test]
+    fn role_specs_allow_agent_defaults_and_keep_named_overrides() -> Result<()> {
+        for preset in ["default", "cheap", "review-only"] {
+            let roles = CrewConfig::default().preset(preset)?;
+            validate_roles(&roles)?;
+            for spec in roles.values().flatten().filter(|spec| spec.agent != AgentKind::Claude) {
+                assert!(spec.model.is_empty());
+            }
+        }
+        let cfg: CrewConfig = toml::from_str("[roles.executor]\nagent='codex'\neffort='low'\n[presets.mine]\nreviewer='agy:gemini-custom:high'")?;
+        cfg.validate()?;
+        let roles = cfg.preset("mine")?;
+        assert_eq!(roles[&Role::Executor].as_ref().unwrap().model, "");
+        assert_eq!(roles[&Role::Reviewer].as_ref().unwrap().model, "gemini-custom");
+        assert_eq!(RoleConfig::parse("codex::")?.unwrap().effort, "");
+        assert!(RoleConfig::parse("codex:bad/model:medium").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn presets_validate_and_defaults_include_tester() -> anyhow::Result<()> {
         let cfg = CrewConfig::default();
         assert_eq!(cfg.preset("default")?[&Role::Tester].as_ref().unwrap().model, "sonnet");
@@ -62,7 +81,9 @@ use std::collections::BTreeMap;
 #[serde(deny_unknown_fields)]
 pub struct RoleConfig {
     pub agent: AgentKind,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub effort: String,
     #[serde(default)]
     pub subagents: Vec<String>,
@@ -106,7 +127,7 @@ impl RoleConfig {
 
     fn validate(&self) -> Result<()> {
         for value in [&self.model, &self.effort] {
-            ensure!(!value.is_empty() && !value.contains([':', '/', '\\'])
+            ensure!(!value.contains([':', '/', '\\'])
                 && !value.chars().any(|c| c.is_whitespace() || c.is_control()), "invalid crew model or effort");
         }
         for name in &self.subagents {
@@ -181,12 +202,12 @@ impl Default for CrewConfig {
 
 impl CrewConfig {
     pub fn preset(&self, name: &str) -> Result<Roles> {
-        let defaults = ["claude:haiku:low", "claude:opus:high", "codex:gpt-6.2-sol:medium",
-            "claude:sonnet:medium", "agy:gemini-4-hydrogen:high"];
+        let defaults = ["claude:haiku:low", "claude:opus:high", "codex::medium",
+            "claude:sonnet:medium", "agy::high"];
         let specs = match name {
             "default" => defaults,
-            "cheap" => ["claude:haiku:low", "off", "codex:gpt-6.1-sol:medium", "off", "claude:sonnet:medium"],
-            "review-only" => ["claude:haiku:low", "off", "codex:gpt-6.1-sol:low", "codex:gpt-6.1-sol:low", "claude:opus:high"],
+            "cheap" => ["claude:haiku:low", "off", "codex::medium", "off", "claude:sonnet:medium"],
+            "review-only" => ["claude:haiku:low", "off", "codex::low", "codex::low", "claude:opus:high"],
             _ if self.presets.contains_key(name) => defaults,
             _ => anyhow::bail!("unknown crew preset {name}"),
         };

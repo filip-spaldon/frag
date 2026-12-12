@@ -21,7 +21,6 @@ const EXPIRE_MS: i64 = 2 * INTERVAL_MS;
 
 /// One model an agent offers now.
 #[derive(Clone, Debug, Default, PartialEq)]
-#[allow(dead_code)] // The model picker reads the fields.
 pub struct ModelInfo {
     /// What a role spec stores and the driver sends (`opus`, `gpt-6.2-sol`).
     pub id: String,
@@ -86,11 +85,15 @@ impl Fetch for MockFetch {
     }
 
     fn models(&self, _: &Paths, _: &Config, agent: AgentKind) -> Result<Vec<ModelInfo>, String> {
-        Ok(["a", "b"].map(|id| ModelInfo {
-            id: format!("mock-{agent}-{id}"), resolved: format!("mock-{agent}-{id}-1"), name: format!("Mock {id}"),
-            description: "Mock model".into(), default: id == "a",
+        let ids = match agent {
+            AgentKind::Claude => &["haiku", "sonnet", "opus"][..],
+            _ => &["mock-a", "mock-b"][..],
+        };
+        Ok(ids.iter().enumerate().map(|(i, &id)| ModelInfo {
+            id: id.into(), resolved: format!("mock-{agent}-{id}-1"), name: format!("Mock {id}"),
+            description: "Mock model".into(), default: i == 0,
             efforts: ["low", "medium", "high"].map(str::to_owned).into(), default_effort: Some("medium".into()),
-        }).into())
+        }).collect())
     }
 }
 
@@ -230,6 +233,16 @@ impl Live {
         for agent in agents { self.quotas.get_mut(agent).unwrap().next = 0; }
     }
 
+    /// Retries a catalog on the next tick, skipping the failure backoff.
+    pub fn retry_models(&mut self, agent: AgentKind) {
+        if self.fetch.is_none() { return; }
+        let slot = self.models.get_mut(&agent).unwrap();
+        if matches!(slot.state, State::Unavailable(_)) {
+            slot.state = State::Loading;
+            slot.next = 0;
+        }
+    }
+
     /// Takes in finished fetches and pushed quotas, then starts the fetches that are due.
     pub fn tick(&mut self, paths: &Paths, cfg: &Config, need: &Need, now: i64) {
         let Some(fetch) = self.fetch.clone() else { return };
@@ -305,6 +318,7 @@ pub mod tests {
     pub struct Fake {
         pub quota: Mutex<BTreeMap<AgentKind, Result<f64, String>>>,
         pub models: Mutex<Option<String>>,
+        pub catalogs: Mutex<BTreeMap<AgentKind, Vec<ModelInfo>>>,
         pub calls: Mutex<Vec<(&'static str, AgentKind)>>,
         /// Fetches wait while this is held.
         pub gate: Mutex<()>,
@@ -326,9 +340,11 @@ pub mod tests {
         }
         fn models(&self, _: &Paths, _: &Config, agent: AgentKind) -> Result<Vec<ModelInfo>, String> {
             self.calls.lock().unwrap().push(("models", agent));
+            drop(self.gate.lock().unwrap());
             match self.models.lock().unwrap().clone() {
                 Some(error) => Err(error),
-                None => Ok(vec![ModelInfo { id: format!("{agent}-model"), name: format!("{} Model", agent.name()), efforts: vec!["high".into()], ..Default::default() }]),
+                None => Ok(self.catalogs.lock().unwrap().get(&agent).cloned().unwrap_or_else(||
+                    vec![ModelInfo { id: format!("{agent}-model"), name: format!("{} Model", agent.name()), efforts: vec!["high".into()], ..Default::default() }])),
             }
         }
     }

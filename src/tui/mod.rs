@@ -8,6 +8,7 @@ mod crew_diff;
 mod crew_host;
 mod crew_input;
 mod crew_new;
+mod crew_picker;
 mod crew_notify;
 mod crew_state;
 pub mod theme;

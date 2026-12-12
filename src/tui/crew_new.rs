@@ -1,11 +1,11 @@
-use super::{app::{folder_path, nav, text_edit}, crew_state::role_name, theme};
+use super::{app::{folder_path, nav, text_edit}, crew_picker::{self as picker, Picker}, crew_state::role_name, theme, ui};
 use crate::cli::Ctx;
 use crate::crew::{config::{CrewConfig, RoleConfig, Roles}, driver::{DriverSource, RealFactory, mock::Script}, model::{Approvals, Changes, Questions, Role}};
-use crate::model::AgentKind;
+use crate::{live::{Live, State}, model::AgentKind};
 use crate::store::SessionRow;
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{Frame, layout::Rect, text::Line, widgets::{Clear, Paragraph}};
+use ratatui::{Frame, layout::Rect, text::{Line, Span}, widgets::{Clear, Paragraph}};
 use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, OnceLock}, time::{Duration, Instant}};
 
 pub struct CrewNew {
@@ -20,6 +20,7 @@ pub struct CrewNew {
     pub error: Option<String>,
     /// The older session this crew continues; its history is read when the crew starts.
     pub continues: Option<String>,
+    from: Option<(String, Option<AgentKind>, String)>,
     /// Replaces disabled agents in the preset of a continued session.
     fallback: Option<RoleConfig>,
     track: String,
@@ -30,6 +31,8 @@ pub struct CrewNew {
     /// Git mode is blocked only by uncommitted changes: a review-only crew starts in snapshots then.
     git_dirty: bool,
     editing: Option<(Edit, String)>,
+    picker: Option<(Role, Picker)>,
+    scroll: i32,
     /// 5h quota used per agent, set by `App::tick` from the live service.
     pub(super) quotas: Vec<(AgentKind, String)>,
     /// A preset name the user was warned about; enter on the same name overwrites it.
@@ -52,7 +55,7 @@ struct SizeCheck { generation: u64, folder: PathBuf, max: usize, big: Arc<OnceLo
 const SIZE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy)]
-enum Edit { Preset, Model(Role), Effort(Role), Bypass }
+enum Edit { Preset, Bypass }
 
 pub(super) enum Action { Keep, Cancel, Start, StartBypass, Save(String) }
 
@@ -74,8 +77,8 @@ impl CrewNew {
             title: String::new(), cwd: cwd.into(), changes: cfg.changes, approvals: cfg.approvals,
             questions: cfg.questions, preset: "default".into(), roles: cfg.preset("default")?,
             mock_script: std::env::var_os("FRAG_CREW_MOCK_SCRIPT").map(|path| crate::crew::cli::script(Path::new(&path))).transpose()?,
-            error: None, continues: None, fallback: None, track: String::new(), presets, field: 0, git: String::new(),
-            git_allowed: false, git_dirty: false, editing: None, quotas: Vec::new(), overwrite: None, size: None,
+            error: None, continues: None, from: None, fallback: None, track: String::new(), presets, field: 0, git: String::new(),
+            git_allowed: false, git_dirty: false, editing: None, picker: None, scroll: 0, quotas: Vec::new(), overwrite: None, size: None,
             generation: 0, wanted: None, scans: 0,
         };
         form.refresh_folder(ctx);
@@ -96,6 +99,12 @@ impl CrewNew {
         let mut form = Self::new(ctx, &session.cwd)?;
         form.title = format!("Continue: {}", session.title);
         form.continues = Some(session.id.clone());
+        let segments = ctx.store.session_segments(&session.id)?;
+        let prompts = session.turns;
+        let native = segments.last();
+        form.from = Some((session.title.clone(), native.map(|segment| segment.agent),
+            format!("{prompts} {}{}", if prompts == 1 { "prompt" } else { "prompts" },
+                native.map_or_else(String::new, |segment| format!(" · native session {}", crate::cli::short(&segment.native_id))))));
         form.fallback = Some(fallback);
         form.roles = form.preset_roles(ctx, "default")?;
         form.field = form.fields().iter().position(|field| *field == Field::Role(Role::Coordinator)).unwrap_or(0);
@@ -209,7 +218,7 @@ impl CrewNew {
         else { "git needs a clean repository root on a branch with a commit" }
     }
 
-    fn review_snapshots(&self) -> bool { self.changes == Changes::Git && !self.git_allowed && self.git_dirty && self.preset == "review-only" }
+    fn review_snapshots(&self) -> bool { !self.git_allowed && self.git_dirty && self.preset == "review-only" }
 
     pub fn extra(&self, ctx: &Ctx, folder: &Path) -> Vec<PathBuf> {
         if self.changes != Changes::Snapshots { return Vec::new(); }
@@ -223,8 +232,26 @@ impl CrewNew {
         self.preset = name;
     }
 
-    pub(super) fn key(&mut self, ctx: &Ctx, key: KeyEvent) -> Result<Action> {
+    pub(super) fn key(&mut self, ctx: &Ctx, live: &mut Live, key: KeyEvent) -> Result<Action> {
         self.error = None;
+        if let Some((role, open)) = &mut self.picker {
+            match open.key(key, picker::Data { catalog: live.models(open.agent()),
+                agents: &ctx.cfg.enabled_agents(), quotas: &self.quotas }) {
+                picker::Action::Keep => {}
+                picker::Action::Retry(agent) => live.retry_models(agent),
+                picker::Action::Cancel => self.picker = None,
+                picker::Action::Apply(choice) => {
+                    let spec = self.roles.get_mut(role).and_then(Option::as_mut).expect("picker has an active role");
+                    match choice {
+                        picker::Choice::Agent(agent) => change_agent(spec, agent),
+                        picker::Choice::Model { id, effort } => { spec.model = id; spec.effort = effort; }
+                        picker::Choice::Effort(effort) => spec.effort = effort,
+                    }
+                    self.picker = None;
+                }
+            }
+            return Ok(Action::Keep);
+        }
         if let Some((edit, mut value)) = self.editing.take() {
             match key.code {
                 KeyCode::Esc => {}
@@ -240,11 +267,7 @@ impl CrewNew {
                         self.editing = Some((edit, value));
                         anyhow::bail!("type bypass to confirm");
                     }
-                    Edit::Model(role) | Edit::Effort(role) => {
-                        if let Some(spec) = self.roles.get_mut(&role).and_then(Option::as_mut) {
-                            if matches!(edit, Edit::Model(_)) { spec.model = value; } else { spec.effort = value; }
-                        }
-                    }
+
                 },
                 _ => {
                     text_edit(&mut value, key);
@@ -262,9 +285,13 @@ impl CrewNew {
             KeyCode::Enter if self.approvals == Approvals::Bypass => self.editing = Some((Edit::Bypass, String::new())),
             KeyCode::Enter => return Ok(Action::Start),
             KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.overwrite = None;
                 self.editing = Some((Edit::Preset, String::new()));
             }
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(3),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(3),
             _ if nav(&mut self.field, fields.len(), key) => {
+                self.scroll = 0;
                 if field == Field::Folder { self.refresh_folder(ctx); }
             }
             _ => match field {
@@ -305,56 +332,51 @@ impl CrewNew {
             self.roles.insert(role, spec);
         }
         let Some(spec) = self.roles.get_mut(&role).and_then(Option::as_mut) else { return Ok(()); };
-        match key.code {
-            KeyCode::Left | KeyCode::Right | KeyCode::Char('a') => {
-                let agent = cycle(&AgentKind::ALL, &spec.agent, key);
-                *spec = agent_defaults(ctx, agent);
+        let kind = match key.code {
+            KeyCode::Left | KeyCode::Right => {
+                let agents = ctx.cfg.enabled_agents();
+                if !agents.is_empty() { change_agent(spec, cycle(&agents, &spec.agent, key)); }
+                return Ok(());
             }
-            KeyCode::Char('m') => self.editing = Some((Edit::Model(role), spec.model.clone())),
-            KeyCode::Char('e') => self.editing = Some((Edit::Effort(role), spec.effort.clone())),
-            _ => {}
-        }
+            KeyCode::Char('a') => picker::Kind::Agent,
+            KeyCode::Char('m') => picker::Kind::Model,
+            KeyCode::Char('e') => picker::Kind::Effort,
+            _ => return Ok(()),
+        };
+        ensure!(matches!(kind, picker::Kind::Agent) || ctx.cfg.agent_enabled(spec.agent),
+            "{} is disabled; choose an enabled agent with a", spec.agent.name());
+        self.picker = Some((role, Picker::new(kind, role_name(role), spec.agent, &spec.model, &spec.effort)));
         Ok(())
     }
 
     fn fields(&self) -> Vec<Field> {
-        let mut fields = vec![Field::Title, Field::Folder, Field::Changes];
+        let mut fields = Vec::new();
+        if self.from.is_none() { fields.push(Field::Title); }
+        fields.extend([Field::Folder, Field::Changes]);
         if self.changes == Changes::Snapshots { fields.push(Field::Track); }
         fields.extend([Field::Approvals, Field::Questions, Field::Preset]);
         fields.extend(Role::ALL.map(Field::Role));
         fields
     }
 
-    fn field_text(&self, field: Field) -> String {
-        match field {
-            Field::Title => format!("Title         {}", self.title),
-            Field::Folder => format!("Folder        {} · {}", self.cwd, self.git),
-            Field::Changes => {
-                let note = match self.changes {
-                    Changes::Snapshots => "private snapshots and undo",
-                    Changes::Git if self.review_snapshots() => "dirty tree: review-only uses snapshots",
-                    Changes::Git if !self.git_ok() && self.git != "checking on field exit" => self.git_blocked(),
-                    Changes::Git => "session branch and task commits",
-                    Changes::Off => "edited paths only",
-                };
-                match self.big_folder().filter(|_| self.changes == Changes::Snapshots) {
-                    Some(max) => {
-                        let max = if max % 1000 == 0 { format!("{}k", max / 1000) } else { max.to_string() };
-                        format!("Changes       {} · big folder (>{max} files): tracks edited files only", self.changes)
-                    }
-                    None => format!("Changes       {} · {note}", self.changes),
+    pub(super) fn roles_for_start(&self, ctx: &Ctx, live: &Live) -> Result<Roles> {
+        let mut roles = self.roles.clone();
+        for (role, spec) in &mut roles {
+            let Some(spec) = spec else { continue };
+            if !ctx.cfg.agent_enabled(spec.agent) { continue; }
+            match live.models(spec.agent) {
+                State::Loading => anyhow::bail!("{}: asking {} for models…", role_name(*role), spec.agent.name()),
+                State::Unavailable(_) => {}
+                State::Ready(models, _) => {
+                    let model = picker::find_model(models, &spec.model).with_context(|| format!(
+                        "{}: {} not offered by {}; choose a model with m",
+                        role_name(*role), stored_model(&spec.model), spec.agent.name()))?;
+                    spec.effort = picker::valid_effort(model, &spec.effort).into();
+                    if spec.model.is_empty() { spec.model.clone_from(&model.id); }
                 }
             }
-            Field::Track => format!("Track also    {}", self.track),
-            Field::Approvals => format!("Approvals     {}", self.approvals),
-            Field::Questions => format!("Questions     {}", if self.questions == Questions::Ask { "ask when unclear" } else { "assume and list" }),
-            Field::Preset => format!("Preset        {}", self.preset),
-            Field::Role(role) => self.roles.get(&role).and_then(Option::as_ref).map_or_else(
-                || format!("{:<14}off", role_name(role)), |spec| {
-                    let quota = self.quotas.iter().find(|(agent, _)| *agent == spec.agent).map_or("—", |(_, quota)| quota);
-                    format!("{:<14}{:<11} {:<19} {:<8} {quota}", role_name(role), spec.agent.name(), spec.model, spec.effort)
-                }),
         }
+        Ok(roles)
     }
 }
 
@@ -375,64 +397,272 @@ fn cycle<T: Clone + PartialEq>(choices: &[T], value: &T, key: KeyEvent) -> T {
     choices[(index + offset) % choices.len()].clone()
 }
 
-pub(super) fn draw(frame: &mut Frame, form: &CrewNew) {
-    let area = frame.area();
-    let fields = form.fields();
-    let wide = area.width >= 70 && area.height >= 17;
-    let width = area.width.min(92);
-    // A row whose note does not fit puts the note on wrapped lines under it, below the value column.
-    let block = super::ui::pane(if form.continues.is_some() { "Continue as a crew" } else { "New session" }, true);
-    let room_w = usize::from(block.inner(Rect::new(0, 0, width, 3)).width);
-    let groups: Vec<Vec<String>> = fields.iter().map(|&field| {
-        let text = form.field_text(field);
-        let split = matches!(field, Field::Folder | Field::Changes).then(|| text.get(14..)
-            .and_then(|value| value.find(" · ")).map(|at| 14 + at)).flatten();
-        match split.filter(|_| text.chars().count() > room_w) {
-            Some(at) => std::iter::once(text[..at].to_owned()).chain(super::app::wrap_text(&text[at + " · ".len()..], room_w.saturating_sub(14))
-                .into_iter().map(|line| format!("{:14}{line}", ""))).collect(),
-            None => vec![text],
+fn change_agent(spec: &mut RoleConfig, agent: AgentKind) {
+    if spec.agent != agent {
+        *spec = RoleConfig { agent, model: String::new(), effort: String::new(), subagents: Vec::new() };
+    }
+}
+
+fn stored_model(model: &str) -> &str { if model.is_empty() { "default" } else { model } }
+
+fn columns(text: &str, width: usize) -> String {
+    let text = ui::head_fit(text, width);
+    let used = Line::raw(&text).width();
+    format!("{text}{}", " ".repeat(width.saturating_sub(used)))
+}
+
+fn labeled(label: &str, focused: bool, value: Vec<Span<'static>>) -> Line<'static> {
+    let mut spans = vec![Span::styled(columns(label, 12), if focused { theme::key() } else { theme::dim() })];
+    spans.extend(value);
+    Line::from(spans)
+}
+
+fn radio(name: &str, selected: bool, available: bool) -> Vec<Span<'static>> {
+    if !available {
+        return vec![Span::styled(format!("{} {name}", if selected { "(•)" } else { "( )" }), theme::dim())];
+    }
+    vec![Span::styled(if selected { "(•) " } else { "( ) " }, if selected { theme::key() } else { theme::dim() }),
+        Span::styled(name.to_owned(), if selected { theme::bold() } else { theme::plain() })]
+}
+
+fn right_hint(mut line: Line<'static>, hint: Line<'static>, width: usize) -> Line<'static> {
+    if let Some(gap) = width.checked_sub(line.width() + hint.width()).filter(|gap| *gap >= 2) {
+        line.spans.push(Span::raw(" ".repeat(gap)));
+        line.spans.extend(hint.spans);
+    }
+    line
+}
+
+fn note_rows(line: Line<'static>, note: &str, style: ratatui::style::Style, width: usize) -> Vec<Line<'static>> {
+    if line.width() + 2 + Line::raw(note).width() <= width {
+        let mut line = line;
+        line.spans.push(Span::styled(format!("  {note}"), style));
+        return vec![line];
+    }
+    let indent = 12.min(width / 3);
+    std::iter::once(line).chain(ui::wrap_line(&Line::styled(note.to_owned(), style), width - indent)
+        .into_iter().map(|mut line| {
+            line.spans.insert(0, Span::raw(" ".repeat(indent)));
+            line
+        })).collect()
+}
+
+fn preset_line(form: &CrewNew, focused: bool, width: usize) -> Line<'static> {
+    let hint = picker::keys(&[("ctrl+s", "Save as preset")]);
+    let room = width.saturating_sub(12);
+    let shown = if room >= hint.width() + 24 { room - hint.width() - 3 } else { room };
+    let selected = form.presets.iter().position(|name| *name == form.preset).unwrap_or(0);
+    let size = |name: &str| Line::raw(name).width() + 3;
+    let mut start = selected;
+    let mut used = size(&form.presets[selected]);
+    while start > 0 && used + size(&form.presets[start - 1]) <= shown {
+        start -= 1;
+        used += size(&form.presets[start]);
+    }
+    let mut spans = Vec::new();
+    let mut remaining = shown;
+    for (index, name) in form.presets.iter().enumerate().skip(start) {
+        if index != selected && size(name) > remaining { break; }
+        let title = ui::head_fit(name, remaining.saturating_sub(2));
+        spans.push(Span::styled(format!(" {title} "), if index == selected { theme::pill() } else { theme::plain() }));
+        spans.push(Span::raw(" "));
+        remaining = remaining.saturating_sub(size(name));
+    }
+    right_hint(labeled("Preset", focused, spans), hint, width)
+}
+
+fn role_rows(form: &CrewNew, role: Role, focused: bool, live: &Live, width: usize) -> Vec<Line<'static>> {
+    let mut spans = vec![Span::styled(if focused { "▌ " } else { "  " }, theme::key()),
+        Span::raw(columns(role_name(role), 14))];
+    let Some(spec) = form.roles.get(&role).and_then(Option::as_ref) else {
+        spans.push(Span::styled("off", theme::dim()));
+        return vec![Line::from(spans)];
+    };
+    let (model, effort, style) = match live.models(spec.agent) {
+        State::Ready(models, _) => match picker::find_model(models, &spec.model) {
+            Some(m) => (picker::model_name(m).to_owned(), picker::valid_effort(m, &spec.effort), theme::plain()),
+            None => (format!("{} not offered", stored_model(&spec.model)), spec.effort.as_str(), theme::warn()),
+        },
+        _ => (stored_model(&spec.model).into(), spec.effort.as_str(), theme::plain()),
+    };
+    spans.push(Span::styled(columns(spec.agent.name(), 9), theme::agent(spec.agent).patch(theme::bold())));
+    let quota = picker::quota_spans(spec.agent, &form.quotas);
+    let model_width = 20.max(Line::raw(&model).width() + 1);
+    let effort_width = 9.max(Line::raw(effort).width() + 1);
+    let quota_width = Line::from(quota.clone()).width();
+    if 25 + model_width + effort_width + quota_width <= width && width >= 70 {
+        spans.push(Span::styled(columns(&model, model_width), style));
+        spans.push(Span::styled(columns(effort, effort_width), theme::effort(effort)));
+        spans.extend(quota);
+        return vec![Line::from(spans)];
+    }
+    spans.extend(quota);
+    let mut detail = vec![Span::raw("    "), Span::styled(model, style)];
+    if !effort.is_empty() {
+        detail.push(Span::raw(" · "));
+        detail.push(Span::styled(effort.to_owned(), theme::effort(effort)));
+    }
+    let mut lines = vec![Line::from(spans)];
+    lines.extend(ui::wrap_line(&Line::from(detail), width));
+    lines
+}
+
+fn field_rows(form: &CrewNew, field: Field, focused: bool, live: &Live, width: usize) -> Vec<Line<'static>> {
+    let field_line = |label, spans| labeled(label, focused, spans);
+    let text = |value: &str| vec![Span::raw(value.to_owned())];
+    match field {
+        Field::Title if form.from.is_some() => {
+            let (title, agent, info) = form.from.as_ref().unwrap();
+            let mut source = theme::agents(&agent.iter().copied().collect::<Vec<_>>());
+            if !source.is_empty() { source.push(Span::raw(" · ")); }
+            source.push(Span::raw(info.clone()));
+            vec![field_line("From", text(title)), labeled("", false, source)]
         }
-    }).collect();
-    let total: usize = groups.iter().map(Vec::len).sum();
-    let error_extra = form.error.as_deref().map_or(0, |error| super::app::wrap_text(error, room_w).len().saturating_sub(1));
-    let height = (total as u16 + error_extra as u16 + if wide { 6 } else { 5 }).min(area.height);
-    let rect = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
+        Field::Title => vec![field_line("Title", text(&ui::tail_fit(&form.title, width.saturating_sub(12))))],
+        Field::Folder => {
+            let mut note = if form.git_allowed { format!("✓ {}", form.git) } else { form.git.clone() };
+            if let Some(max) = form.big_folder() { note.push_str(&format!(" · >{} files", file_count(max))); }
+            let style = if form.git_allowed { theme::ok() } else { theme::warn() };
+            let room = width.saturating_sub(12);
+            let folder = if Line::raw(&note).width() + 9 < room {
+                ui::tail_fit(&form.cwd, room - Line::raw(&note).width() - 2)
+            } else { ui::tail_fit(&form.cwd, room) };
+            note_rows(field_line("Folder", text(&folder)), &note, style, width)
+        }
+        Field::Changes => {
+            let snapshot_note = form.big_folder().map_or_else(
+                || "private snapshots of folder + extra paths; undo per task and file".into(),
+                |max| format!("big folder (>{} files): tracks edited files only", file_count(max)));
+            let git_note = if form.review_snapshots() { "dirty tree: review-only uses snapshots" }
+                else if form.git == "not a git repo" { "not a git repo" }
+                else if !form.git_ok() { form.git_blocked() }
+                else { "branch frag/<slug> from HEAD, one commit per accepted task" };
+            [(Changes::Snapshots, snapshot_note.as_str(), true),
+                (Changes::Git, git_note, form.git_ok()),
+                (Changes::Off, "no tracking; the Diff tab lists edited files", true)]
+                .into_iter().flat_map(|(mode, note, available)| {
+                    let mut spans = radio(&mode.to_string(), form.changes == mode, available);
+                    spans.push(Span::raw(" ".repeat(13 - spans.iter().map(Span::width).sum::<usize>())));
+                    spans.push(Span::styled(format!("  {note}"), theme::dim()));
+                    ui::wrap_line(&field_line(if mode == Changes::Snapshots { "Changes" } else { "" }, spans), width)
+                }).collect()
+        }
+        Field::Track => {
+            let available = form.changes == Changes::Snapshots;
+            let path = ui::tail_fit(&form.track, width.saturating_sub(12));
+            let value = if available { text(&path) } else { vec![Span::styled(path, theme::dim())] };
+            let line = field_line("Track also", value);
+            let note = if !available { "available with snapshots" }
+                else if form.from.is_none() { "outside the repo; files agents edit elsewhere are added too" } else { "" };
+            if note.is_empty() || line.width() + 2 + Line::raw(note).width() > width { vec![line] }
+            else { note_rows(line, note, theme::dim(), width) }
+        }
+        Field::Approvals | Field::Questions => {
+            let (label, choices): (_, Vec<(&str, bool)>) = if field == Field::Approvals {
+                ("Approvals", vec![("auto", form.approvals == Approvals::Auto),
+                    ("bypass", form.approvals == Approvals::Bypass), ("ask", form.approvals == Approvals::Ask)])
+            } else {
+                ("Questions", vec![("ask when unclear", form.questions == Questions::Ask),
+                    ("assume and list the assumptions", form.questions == Questions::Assume)])
+            };
+            let mut spans = Vec::new();
+            for (name, selected) in choices {
+                if !spans.is_empty() { spans.push(Span::raw("   ")); }
+                spans.extend(radio(name, selected, true));
+            }
+            let line = field_line(label, spans);
+            if line.width() > width { return ui::wrap_line(&line, width); }
+            vec![if field == Field::Approvals { right_hint(line, Line::styled("/approvals changes it later", theme::dim()), width) } else { line }]
+        }
+        Field::Preset => vec![preset_line(form, focused, width)],
+        Field::Role(role) => role_rows(form, role, focused, live, width),
+    }
+}
+
+fn file_count(count: usize) -> String {
+    if count.is_multiple_of(1000) { format!("{}k", count / 1000) } else { count.to_string() }
+}
+
+pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
+    let area = frame.area();
+    let wide = area.height >= 25;
+    let title = if form.from.is_some() { "Continue as crew" } else { "New session" };
+    let width = area.width.min(102);
+    let height = area.height.min(26);
+    let rect = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 3, width, height);
+    let block = ui::pane(title, true);
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
-    // An error wraps (a narrow terminal would cut the reason); the prompt keeps one line.
-    let error = form.error.as_deref().map(|error| super::app::wrap_text(error, room_w)).unwrap_or_default();
-    let status = error.len().max(1) as u16;
-    let room = usize::from(inner.height.saturating_sub(1 + status + u16::from(wide)));
-    // The first field shown: as many fields before the selected one as fit with all of its lines.
-    let selected = form.field.min(fields.len() - 1);
-    let mut first = selected;
-    let mut used = groups[selected].len();
-    while first > 0 && used + groups[first - 1].len() <= room {
-        first -= 1;
-        used += groups[first].len();
-    }
+    if inner.is_empty() { return; }
+    let width = usize::from(inner.width);
+    let fields = form.fields();
+    let focus = fields[form.field.min(fields.len() - 1)];
     let mut lines = Vec::new();
-    for (i, &field) in fields.iter().enumerate().skip(first) {
-        if wide && field == Field::Role(Role::Coordinator) {
-            lines.push(Line::styled("Role          Agent       Model               Effort   5h used", theme::bold()));
+    let mut focused = 0..1;
+    if wide { lines.push(Line::default()); }
+    for field in [Field::Title, Field::Folder, Field::Changes, Field::Track, Field::Approvals, Field::Questions, Field::Preset]
+        .into_iter().chain(Role::ALL.map(Field::Role)) {
+        if wide && matches!(field, Field::Changes | Field::Role(Role::Coordinator)) { lines.push(Line::default()); }
+        if field == Field::Role(Role::Coordinator) {
+            let header = if width >= 70 { "  Role          Agent    Model               Effort   5h quota" }
+                else { "  Role          Agent    5h quota" };
+            lines.push(Line::styled(header, theme::bold()));
+            lines.push(Line::styled(format!("   {}", "─".repeat(width.saturating_sub(3))), theme::line()));
         }
-        let style = if i == form.field { theme::selected() } else { theme::plain() };
-        lines.extend(groups[i].iter().map(|line| Line::styled(line.clone(), style)));
+        let start = lines.len();
+        lines.extend(field_rows(form, field, focus == field && fields.contains(&field), live, width));
+        if field == focus { focused = start..lines.len(); }
     }
-    lines.truncate(room + usize::from(wide));
-    let prompt = form.editing.as_ref().map(|(edit, text)| {
-        let label = match edit { Edit::Preset => "Preset name", Edit::Model(_) => "Model", Edit::Effort(_) => "Effort",
-            Edit::Bypass => "Bypass skips write approvals. Type bypass to confirm" };
-        format!("{label}  {text}▏")
-    });
-    let hint = if form.editing.is_some() { "enter Confirm · esc Back" }
-        else if matches!(fields.get(form.field), Some(Field::Role(_))) { "enter Start · a Agent m Model e Effort o Off" }
-        else { "enter Start · tab Field · ←→ Pick · ^s Save" };
-    if error.is_empty() {
-        lines.push(Line::styled(prompt.unwrap_or_default(), theme::warn()));
+    let note = if form.from.is_some() {
+        "The crew starts with the history of this session from frag; the native session stays as it is."
+    } else { "Coordinator and Executor are required; Planner, Tester and Reviewer can be off." };
+    lines.extend(ui::wrap_line(&Line::styled(format!("  {note}"), theme::dim()), width));
+    let mut status = Vec::new();
+    if let Some((edit, value)) = &form.editing {
+        let (label, apply) = match edit {
+            Edit::Preset => ("Save roles as preset", "Save"),
+            Edit::Bypass => ("Bypass skips write approvals. Type bypass to confirm", "Confirm"),
+        };
+        let mut spans = vec![Span::styled(label, theme::warn().patch(theme::bold())),
+            Span::raw(format!(" › {value}▏   "))];
+        spans.extend(picker::keys(&[("enter", apply), ("esc", "Cancel")]).spans);
+        status.extend(ui::wrap_line(&Line::from(spans), width));
     }
-    lines.extend(error.into_iter().map(|line| Line::styled(line, theme::warn())));
-    lines.push(Line::styled(hint, theme::key()));
-    frame.render_widget(Paragraph::new(lines), inner);
+    if let Some(error) = &form.error { status.extend(ui::wrap_line(&Line::styled(error.clone(), theme::warn()), width)); }
+    let start = if form.from.is_some() { "Continue" } else { "Start" };
+    let mut keys = vec![("enter", start)];
+    if let Field::Role(role) = focus {
+        if form.roles.get(&role).is_some_and(Option::is_some) { keys.extend([("a", "Agent"), ("m", "Model"), ("e", "Effort")]); }
+        if !role.required() { keys.push(("o", "On/off")); }
+        if width >= 80 { keys.extend([("tab", "Next"), ("ctrl+s", "Save preset")]); }
+        keys.push(("esc", "Cancel"));
+    } else if width < 65 {
+        keys.extend([("tab", "Field"), ("←→", "Set"), ("^s", "Save"), ("esc", "Back")]);
+    } else {
+        keys.extend([("tab", "Next field"), ("←→", "Change"), ("ctrl+s", "Save preset"), ("esc", "Cancel")]);
+    }
+    let footer = picker::key_line(&keys, if width < 65 { " " } else { "   " });
+    let mut footer = ui::wrap_line(&footer, width);
+    footer.truncate(usize::from(inner.height.saturating_sub(1).max(1)));
+    let footer_rows = footer.len() as u16;
+    let status_rows = status.len().min(usize::from(inner.height.saturating_sub(footer_rows + 1)));
+    let body_rows = usize::from(inner.height - footer_rows) - status_rows;
+    if lines.len() > body_rows && footer.len() == 1 {
+        footer[0] = right_hint(footer[0].clone(), picker::keys(&[("Pg↑↓", "Scroll")]), width);
+    }
+    let first = focused.end.saturating_sub(body_rows).min(focused.start);
+    let first = first.saturating_add_signed(form.scroll as isize).min(lines.len().saturating_sub(body_rows));
+    frame.render_widget(Paragraph::new(lines.into_iter().skip(first).take(body_rows).collect::<Vec<_>>()),
+        Rect { height: body_rows as u16, ..inner });
+    let y = inner.bottom() - footer_rows;
+    frame.render_widget(Paragraph::new(status.into_iter().take(status_rows).collect::<Vec<_>>()),
+        Rect { y: y - status_rows as u16, height: status_rows as u16, ..inner });
+    frame.render_widget(Paragraph::new(footer), Rect { y, height: footer_rows, ..inner });
+
+    if let Some((_, open)) = &form.picker {
+        frame.buffer_mut().set_style(rect, theme::dim());
+        open.draw(frame, area, picker::Data { catalog: live.models(open.agent()),
+            agents: &ctx.cfg.enabled_agents(), quotas: &form.quotas });
+    }
 }

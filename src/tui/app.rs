@@ -2671,6 +2671,7 @@ impl App {
     fn start_crew(&mut self, form: &mut CrewNew, bypass: bool) -> Result<()> {
         use crate::crew::{db::{self, EventInput}, engine::{Engine, NewCrew}};
         let folder = form.folder(&self.ctx)?;
+        let roles = form.roles_for_start(&self.ctx, &self.live)?;
         let mut cfg = self.ctx.cfg.crew.clone();
         cfg.changes = form.changes;
         cfg.approvals = form.approvals;
@@ -2688,7 +2689,7 @@ impl App {
                 title: form.title.trim(), goal: &goal, folder: &folder, preset: &form.preset,
                 extra: &form.extra(&self.ctx, &folder),
                 bypass_confirmation: bypass.then_some("bypass"),
-            }, form.roles.clone())?;
+            }, roles)?;
         let sid = engine.id().to_owned();
         if let Some((old, history)) = &seed {
             // The goal card keeps a short goal; a restarted Coordinator gets the history from the crew's context.
@@ -2732,7 +2733,7 @@ impl App {
 
     fn crew_new_key(&mut self, mut form: Box<CrewNew>, key: KeyEvent) {
         let result = (|| -> Result<bool> {
-            match form.key(&self.ctx, key)? {
+            match form.key(&self.ctx, &mut self.live, key)? {
                 crew_new::Action::Cancel => return Ok(true),
                 crew_new::Action::Keep => {}
                 crew_new::Action::Save(name) => {

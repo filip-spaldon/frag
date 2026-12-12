@@ -70,6 +70,14 @@ pub fn agent(a: AgentKind) -> Style {
         AgentKind::Agy => Color::LightMagenta,
     })
 }
+pub fn effort(value: &str) -> Style {
+    match value {
+        "minimal" | "low" => fg(Color::Cyan),
+        "medium" => fg(Color::Green),
+        "" => dim(),
+        _ => warn(),
+    }
+}
 /// The `btw` label of a side question: like a marker, but italic so it stands out without color.
 pub fn side() -> Style {
     accent().add_modifier(Modifier::BOLD | Modifier::ITALIC)
@@ -80,14 +88,6 @@ pub fn pill() -> Style {
 }
 pub fn filled(style: Style) -> Style {
     style.add_modifier(Modifier::REVERSED | Modifier::BOLD)
-}
-pub fn effort(value: &str) -> Style {
-    match value {
-        "low" | "minimal" => fg(Color::LightCyan),
-        "medium" => fg(Color::Green),
-        "high" | "xhigh" | "max" => warn(),
-        _ => plain(),
-    }
 }
 /// A search match inside a snippet.
 pub fn hit() -> Style {

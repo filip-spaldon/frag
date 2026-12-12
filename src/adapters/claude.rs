@@ -56,7 +56,9 @@ impl ClaudeAdapter {
         let inj = &req.injection;
         let mut c = Command::new(&cfg.binary);
         c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
-        c.args(["--model", &req.model, "--effort", &req.effort, "--strict-mcp-config"]);
+        if !req.model.is_empty() { c.args(["--model", &req.model]); }
+        if !req.effort.is_empty() { c.args(["--effort", &req.effort]); }
+        c.arg("--strict-mcp-config");
         // Secrets (server headers, env tokens) and instructions never go through argv.
         let mcp_file = inj.mcp_config_file.as_ref().context("headless Claude needs a private MCP config file")?;
         c.arg("--mcp-config").arg(mcp_file);

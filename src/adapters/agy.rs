@@ -24,12 +24,17 @@ pub struct AcpSetup {
     pub preamble: String,
 }
 
+pub(crate) fn acp_supports_effort(model: &str) -> bool {
+    !model.starts_with("gemini-pro-orchestrator")
+}
+
 pub(crate) fn acp_model_options(model: &str, effort: &str) -> Vec<(&'static str, String)> {
     // ACP exposes base model IDs and a separate thought_level selector, even when the
     // CLI catalog lists variants such as gemini-4-hydrogen-low.
     let model = catalog::split_variant(model).map_or(model, |(base, _)| base);
-    let mut options = vec![("model", model.to_owned())];
-    if !effort.is_empty() && !model.starts_with("gemini-pro-orchestrator") {
+    let mut options = Vec::new();
+    if !model.is_empty() { options.push(("model", model.to_owned())); }
+    if !effort.is_empty() && acp_supports_effort(model) {
         options.push(("thought_level", effort.to_owned()));
     }
     options

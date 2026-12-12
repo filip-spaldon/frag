@@ -952,3 +952,15 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 4 new tests plus asserts in the `/fix`, HEAD card, run-tasks, dirty-tree and console-look tests;
   583 workspace tests (twice), strict all-targets Clippy 0 warnings. tmux mock crew at 160x8,
   120x30, 60x16, 50x30.
+
+## 2026-12-12: R3T, second-round review fixes (TUI)
+- HEAD card: an armed `switch back`/`stop` clears when a refresh shows no card or another card, so a
+  later HEAD pause with the same id needs two presses again.
+- `wrap_line` wraps whole grapheme clusters (`unicode-segmentation`, `unicode-width` now direct deps,
+  already in Cargo.lock) measured by display width.
+- Crew pane: cwd tail and the `changes` line (long extra roots) fit one line by display width with
+  `…`; the 5h quota stays visible.
+- Work timer freezes at the first wait event (question/permission/ask/pause) since the crew started;
+  a later cost event no longer moves it.
+- 5 new tests (1 unit, 4 TUI); 521 workspace tests (twice), strict all-targets Clippy 0 warnings.
+  tmux mock crew with a long wide-char path and emoji chat at 160x8, 120x30, 60x16, 50x30.

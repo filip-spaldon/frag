@@ -36,7 +36,7 @@ pub struct Console {
     /// A preset name the user was warned about; enter on the same name overwrites it.
     overwrite: Option<String>,
     /// 5h quota used per agent, read from the usage cache when the console opens.
-    quotas: Vec<(AgentKind, String)>,
+    pub(super) quotas: Vec<(AgentKind, String)>,
     /// The `/approvals` picker card is open.
     picker: bool,
     /// A console card the user chose to wait on (rate limit): hidden while it stays the same.
@@ -129,8 +129,14 @@ impl Overview {
         let tasks = db::tasks(conn, sid)?;
         let continued = conn.query_row("SELECT json_extract(payload_json,'$.session') FROM crew_events
             WHERE session_id=?1 AND kind='continued' ORDER BY id LIMIT 1", [sid], |r| r.get(0)).optional()?.flatten();
-        let worked_until = conn.query_row("SELECT MAX(ts) FROM crew_events WHERE session_id=?1
-            AND kind IN ('message','cost','paused','stopped','question','ask_user','permission')", [sid], |r| r.get(0))?;
+        // The clock stops at the event that started the wait; a later cost or message does not move it.
+        let start: i64 = runtime_value.get("started_at").and_then(|v| v.as_i64()).unwrap_or(0)
+            .max(runtime_value.get("window_at").and_then(|v| v.as_i64()).unwrap_or(0));
+        let worked_until = conn.query_row("SELECT COALESCE((SELECT MIN(ts) FROM crew_events WHERE session_id=?1 AND ts>=?2
+                AND kind IN ('paused','stopped','question','ask_user','permission')),
+            (SELECT MAX(ts) FROM crew_events WHERE session_id=?1
+                AND kind IN ('message','cost','paused','stopped','question','ask_user','permission')))",
+            rusqlite::params![sid, start], |r| r.get(0))?;
         let plan = conn.query_row(
             "SELECT id,COALESCE(json_extract(payload_json,'$.first'),1),
                 COALESCE(json_extract(payload_json,'$.last'),9223372036854775807)
@@ -269,6 +275,10 @@ impl Console {
         if self.dismissed.is_some() { self.data.card = None; }
         if self.picker && self.data.card.is_none() { self.data.card = Some(Card::approvals(&self.data.row.approvals)); }
         if self.team { self.data.card = None; }
+        // A confirmation is armed on the card shown now; a later card with the same id starts unarmed.
+        if self.armed.as_ref().is_some_and(|(id, ..)| self.data.card.as_ref().is_none_or(|card| card.id != *id)) {
+            self.armed = None;
+        }
     }
 
     fn close_picker(&mut self) -> bool {
@@ -866,10 +876,9 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, console: &Console, tokens: &str) 
     let tracking = if tracking == data.row.cwd { String::new() } else { format!(" · {tracking}") };
     // The path keeps one line (its tail), so it never pushes the quota out of the pane.
     let width = usize::from(super::ui::pane("", false).inner(crew).width).max(2);
-    let count = data.row.cwd.chars().count();
-    let cwd = if count <= width { data.row.cwd.clone() }
-        else { format!("…{}", data.row.cwd.chars().skip(count - (width - 1)).collect::<String>()) };
-    let mut text = format!("{cwd}\nchanges {}{}\n{} · {tokens} tok · {}", data.row.changes, tracking, data.row.approvals, data.elapsed());
+    let cwd = tail_fit(&data.row.cwd, width);
+    let changes = head_fit(&format!("changes {}{}", data.row.changes, tracking), width);
+    let mut text = format!("{cwd}\n{changes}\n{} · {tokens} tok · {}", data.row.approvals, data.elapsed());
     let used = data.roles.iter().filter_map(|role| role.agent).fold(Vec::new(), |mut used, agent| {
         if !used.contains(&agent) { used.push(agent); }
         used
@@ -885,8 +894,44 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, console: &Console, tokens: &str) 
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(super::ui::pane("Crew", false)), crew);
 }
 
+/// The tail of `text` in at most `width` display cells, with a leading … when cut.
+fn tail_fit(text: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    if text.width() <= width { return text.to_owned(); }
+    let mut used = 1;
+    let mut start = text.len();
+    for (i, c) in text.char_indices().rev() {
+        used += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used > width { break; }
+        start = i;
+    }
+    format!("…{}", &text[start..])
+}
+
+/// The head of `text` in at most `width` display cells, with a trailing … when cut.
+fn head_fit(text: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    if text.width() <= width { return text.to_owned(); }
+    let mut used = 1;
+    let mut end = 0;
+    for (i, c) in text.char_indices() {
+        used += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used > width { break; }
+        end = i + c.len_utf8();
+    }
+    format!("{}…", &text[..end])
+}
+
 #[cfg(test)]
 mod look_tests {
+    #[test]
+    fn fit_counts_display_cells() {
+        assert_eq!(super::tail_fit("/a/日本語", 6), "…本語");
+        assert_eq!(super::tail_fit("/ab", 5), "/ab");
+        assert_eq!(super::head_fit("changes 3 · /very/long", 10), "changes 3…");
+        assert_eq!(super::head_fit("日本語x", 4), "日…");
+    }
+
     #[test]
     fn line_stat_reads_the_git_summary() {
         assert_eq!(super::line_stat(" a | 3 ++-\n 2 files changed, 3 insertions(+), 1 deletion(-)\n").as_deref(), Some("+3 -1"));

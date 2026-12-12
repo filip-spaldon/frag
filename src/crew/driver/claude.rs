@@ -124,10 +124,28 @@ impl ClaudeDriver {
                             .filter_map(|o| o["label"].as_str().map(str::to_owned)).collect();
                         self.events.push_back(DriverEvent::Question { id: id.into(), text, options });
                     } else {
+                        let input = &request["input"];
+                        let edit = match tool {
+                            "Edit" => input["old_string"].as_str().zip(input["new_string"].as_str()).map(|(old, new)| {
+                                let patch = [('-', old), ('+', new)].into_iter().flat_map(|(mark, text)|
+                                    text.lines().map(move |line| format!("{mark}{line}"))).collect::<Vec<_>>().join("\n");
+                                let tool = if input["replace_all"] == true { "Edit (all matches)" } else { tool };
+                                super::PermissionEdit { tool: tool.into(), patch: Some(patch) }
+                            }),
+                            "Write" => Some(super::PermissionEdit { tool: tool.into(), patch: None }),
+                            _ => None,
+                        };
+                        let description = if edit.as_ref().is_some_and(|edit| edit.patch.is_some()) {
+                            tool.to_owned()
+                        } else {
+                            let mut details = input.clone();
+                            if let Some(fields) = details.as_object_mut() { fields.remove("file_path"); }
+                            format!("{tool} {details}")
+                        };
                         self.events.push_back(DriverEvent::Permission {
-                            id: id.into(),
-                            description: format!("{tool} {}", request["input"]),
-                            path: request["input"]["file_path"].as_str().map(str::to_owned),
+                            id: id.into(), description,
+                            path: input["file_path"].as_str().map(str::to_owned),
+                            edit,
                         });
                     }
                 }

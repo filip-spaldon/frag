@@ -1,4 +1,4 @@
-use super::{crew_card::{Card, Choice}, crew_chat::Chat, crew_diff::Diff, crew_input::Input,
+use super::{crew_card::{Card, Choice, View as CardViewState}, crew_chat::Chat, crew_diff::Diff, crew_input::Input,
     crew_picker::{self as live_picker, AgentHint, Picker}, crew_state::{role_abbreviation, role_name, task_icon}, theme};
 use crate::cli::Ctx;
 use crate::crew::{changes::{DiffStat, Tracker}, config::{RoleConfig, Roles}, db, engine::Command, model::{Approvals, ContextUsage, Role, Task, TaskStatus}};
@@ -8,7 +8,7 @@ use anyhow::Result;
 use ratatui::{Frame, layout::{Constraint, Layout, Rect}, style::Style, text::{Line, Span}, widgets::{Borders, Paragraph}};
 use serde::Deserialize;
 use rusqlite::OptionalExtension;
-use std::path::Path;
+use std::{cell::Cell, path::Path};
 
 #[path = "crew_tabs.rs"]
 mod crew_tabs;
@@ -25,8 +25,14 @@ pub struct Console {
     chat: Chat,
     diff: Diff,
     input: Input,
-    /// The approval card the user chose Allow on (never carried over to another card).
-    allow: Option<i64>,
+    answer: Option<(i64, Input)>,
+    question_command: Option<Input>,
+    permission_selected: bool,
+    card_offset: usize,
+    card_view: Cell<CardViewState>,
+    /// Request, wrap width, contiguous rows reviewed, and whether review is complete.
+    reviewed: Cell<(i64, usize, usize, bool)>,
+    permission_choice: usize,
     /// A destructive card option pressed once (card id, key, option): the same key again confirms it,
     /// only while it still names the same option (a refreshed HEAD card maps `2` to another action).
     armed: Option<(i64, crossterm::event::KeyCode, String)>,
@@ -38,9 +44,9 @@ pub struct Console {
     /// Subagent picker of the selected role (`s` in the Roles tab): the cursor.
     subs: Option<usize>,
     /// The open agent, model or effort picker and its role.
-    choose: Option<(Role, Picker)>,
+    choose: Option<(Role, Picker, Option<RoleConfig>)>,
     /// A role change that waits for the models of its agent.
-    asking: Option<(Role, Want)>,
+    asking: Option<(Role, Want, Option<RoleConfig>)>,
     /// What the enabled agents offer now, set by `App::tick_live`.
     catalogs: std::collections::BTreeMap<AgentKind, State<Vec<ModelInfo>>>,
     /// The saved model and effort of each enabled agent.
@@ -50,6 +56,7 @@ pub struct Console {
     overwrite: Option<String>,
     /// 5h quota used per agent, set by `App::tick` from the live service.
     pub(super) quotas: Vec<(AgentKind, String)>,
+    rate_quota: Option<(Role, String)>,
     /// The `/approvals` picker card is open.
     picker: bool,
     approval_index: usize,
@@ -179,7 +186,7 @@ impl Overview {
         let permission_wait = runtime_value["waiting"]["Permission"].is_object();
         // The latest pause event names the pause: a new HEAD pause is a new card, never armed by an old one.
         let pause = db::current_pause(conn, sid)?;
-        let card = Card::load(conn, sid, &row.status, Path::new(&row.cwd), &runtime_value)?
+        let card = Card::load(conn, sid, &row.status, Path::new(&row.cwd), &ctx.paths.home, &runtime_value)?
             .or_else(|| Card::paused(&row.status, &runtime_value, pause.as_ref().map_or(0, |p| p.id)));
         let (pause_role, pause_reason) = pause.map_or((None, None), |pause| (pause.role, Some(pause.reason)));
         let tasks = db::tasks(conn, sid)?;
@@ -338,11 +345,13 @@ impl Console {
         let mut data = Overview::load(ctx, &sid)?;
         if team { data.card = None; }
         let folder_branch = if team || data.tracker.branch.is_some() { None } else { folder_branch(&data.row.cwd) };
-        Ok(Self { picker: false, approval_index: 0, dismissed: None, folder_branch,
+        let mut console = Self { picker: false, approval_index: 0, dismissed: None, folder_branch,
             data, sid, external, team, panel: false, tab: Tab::Chat, chat,
-            input: Input::default(), allow: None, armed: None, plan_view: Default::default(), roles_view: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, choose: None, asking: None, catalogs: Default::default(), defaults: Default::default(), sub_names: Vec::new(), overwrite: None,
-            quotas: Vec::new(),
-        })
+            input: Input::default(), answer: None, question_command: None, permission_selected: false, card_offset: 0, card_view: Default::default(), reviewed: Default::default(), permission_choice: 0, armed: None, plan_view: Default::default(), roles_view: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, choose: None, asking: None, catalogs: Default::default(), defaults: Default::default(), sub_names: Vec::new(), overwrite: None,
+            quotas: Vec::new(), rate_quota: None,
+        };
+        console.local_card();
+        Ok(console)
     }
 
     /// Whether the console resolves its model names. A team crew keeps the names its owner stored.
@@ -351,6 +360,16 @@ impl Console {
     /// Takes what the live service knows now.
     pub(super) fn set_live(&mut self, ctx: &Ctx, live: &Live) {
         self.quotas = live.five_hour(&ctx.cfg);
+        self.rate_quota = self.data.card.as_ref().filter(|card| card.is_rate()).and_then(|card| {
+            let agent = self.data.row.roles.get(&card.role)?.as_ref()?.agent;
+            let State::Ready(quota, _) = live.quota(agent) else { return None };
+            let reset = self.data.runtime.limits.get(&card.role).copied().flatten();
+            let window = quota.limits.iter().find(|win| reset.is_some() && win.resets_at_ms == reset)
+                .or_else(|| quota.limits.iter().find(|win| win.percent >= 1.0))
+                .or_else(|| quota.limits.iter().find(|win| win.label.to_lowercase().contains("5h")))?;
+            let label = if window.label.to_lowercase().contains("5h") { "5h" } else { &window.label };
+            Some((card.role, format!("{label} {:.0}%", window.percent * 100.0)))
+        });
         if self.read_only() { (self.choose, self.asking) = (None, None); }
         if self.team { return; }
         let enabled = ctx.cfg.enabled_agents();
@@ -376,8 +395,8 @@ impl Console {
 
     /// The role change that waited for a catalog, once the catalog is known.
     pub(super) fn asked(&mut self) -> Result<Option<Action>> {
-        let Some((role, want)) = self.asking.take() else { return Ok(None) };
-        self.change(role, want)
+        let Some((role, want, original)) = self.asking.take() else { return Ok(None) };
+        self.change(role, want, original)
     }
 
     fn catalog(&self, agent: AgentKind) -> &State<Vec<ModelInfo>> { self.catalogs.get(&agent).unwrap_or(&NO_CATALOG) }
@@ -434,23 +453,25 @@ impl Console {
     }
 
     fn picker_key(&mut self, key: crossterm::event::KeyEvent) -> Result<Option<Action>> {
-        let Some((role, mut picker)) = self.choose.take() else { return Ok(None) };
+        let Some((role, mut picker, original)) = self.choose.take() else { return Ok(None) };
         anyhow::ensure!(!self.read_only(), "crew is read-only");
         let agent = picker.agent();
         match self.with_picker(role, agent, |data| picker.key(key, data)) {
-            live_picker::Action::Keep => self.choose = Some((role, picker)),
+            live_picker::Action::Keep => self.choose = Some((role, picker, original)),
             live_picker::Action::Cancel => {}
             live_picker::Action::Retry(agent) => {
-                self.choose = Some((role, picker));
+                self.choose = Some((role, picker, original));
                 return Ok(Some(Action::Retry(agent)));
             }
             live_picker::Action::Apply(choice) => {
-                let mut spec = self.role_spec(role)?;
-                // A change that was still on its way can give the role another agent meanwhile.
-                anyhow::ensure!(spec.agent == agent, "{} uses {} now", role_name(role), spec.agent.name());
+                let current = self.role_spec(role).ok();
+                anyhow::ensure!(role_identity(current.as_ref()) == role_identity(original.as_ref()),
+                    "{} changed while choosing; reopen the picker", role_name(role));
+                let mut spec = current.filter(|spec| spec.agent == agent).or_else(|| self.defaults.get(&agent).cloned())
+                    .ok_or_else(|| anyhow::anyhow!("{} is disabled", agent.name()))?;
                 match choice {
                     live_picker::Choice::Agent(new) if new == agent => return Ok(None),
-                    live_picker::Choice::Agent(new) => return self.change(role, Want::Agent(new)),
+                    live_picker::Choice::Agent(new) => return self.change(role, Want::Agent(new), original),
                     live_picker::Choice::Model { id, effort } => (spec.model, spec.effort) = (id, effort),
                     live_picker::Choice::Effort(effort) => {
                         if spec.model.is_empty() && let State::Ready(models, _) = self.catalog(agent)
@@ -461,14 +482,14 @@ impl Console {
                         spec.effort = effort;
                     }
                 }
-                return Ok(Some(Action::Command(Command::SetRole(role, Some(spec)))));
+                return Ok(Some(picked_role(role, spec, original.as_ref())));
             }
         }
         Ok(None)
     }
 
     /// Switches agents or enables a role using its catalog once available.
-    fn change(&mut self, role: Role, want: Want) -> Result<Option<Action>> {
+    fn change(&mut self, role: Role, want: Want, original: Option<RoleConfig>) -> Result<Option<Action>> {
         anyhow::ensure!(!self.read_only(), "crew is read-only");
         let mut spec = match &want {
             Want::On(spec) => spec.clone(),
@@ -477,13 +498,15 @@ impl Console {
         };
         match self.catalog(spec.agent) {
             State::Loading => {
-                self.asking = Some((role, want));
+                self.asking = Some((role, want, original));
                 return Ok(None);
             }
-            State::Unavailable(_) => {
-                if !crate::adapters::valid_model(&spec.model) { spec.model.clear(); }
-                if !crate::adapters::valid_effort(&spec.effort) { spec.effort.clear(); }
+            catalog if live_picker::can_retry(catalog) => {
+                let picker = Picker::new(live_picker::Kind::Model, role_name(role), spec.agent, &spec.model, &spec.effort);
+                self.choose = Some((role, picker, original));
+                return Ok(None);
             }
+            State::Unavailable(_) => unreachable!(),
             State::Ready(models, _) => {
                 if matches!(want, Want::On(_)) && let Some(model) = live_picker::find_model(models, &spec.model) {
                     spec.effort = live_picker::valid_effort(model, &spec.effort).into();
@@ -493,7 +516,7 @@ impl Console {
                 }
             }
         }
-        Ok(Some(Action::Command(Command::SetRole(role, Some(spec)))))
+        Ok(Some(picked_role(role, spec, original.as_ref())))
     }
 
     pub(super) fn refresh(&mut self, ctx: &Ctx) -> Result<()> {
@@ -514,9 +537,8 @@ impl Console {
             } else { Ok(()) }
         } else { Ok(()) };
         if data.card.as_ref().is_some_and(|card| self.data.card.as_ref().is_none_or(|old| old.id != card.id)) {
-            // Allow is chosen on one card only, however the input looks.
-            self.allow = None;
-            if self.input.text().is_empty() { self.panel = false; }
+            self.reset_card_view();
+            if self.input.text().is_empty() || data.card.as_ref().is_some_and(Card::takes_answer) { self.panel = false; }
         }
         if data.row.cwd != self.data.row.cwd && !self.team && data.tracker.branch.is_none() {
             self.folder_branch = folder_branch(&data.row.cwd);
@@ -534,10 +556,47 @@ impl Console {
         if self.dismissed.is_some() { self.data.card = None; }
         if self.picker && self.data.card.is_none() { self.data.card = Some(Card::approvals(&self.data.row.approvals)); }
         if self.team { self.data.card = None; }
+        let answer = self.data.card.as_ref().filter(|card| card.takes_answer()).map(|card| card.id);
+        if self.answer.as_ref().map(|(id, _)| *id) != answer {
+            self.answer = answer.map(|id| (id, Input::default()));
+            self.question_command = None;
+        }
         // A confirmation is armed on the card shown now; a later card with the same id starts unarmed.
         if self.armed.as_ref().is_some_and(|(id, ..)| self.data.card.as_ref().is_none_or(|card| card.id != *id)) {
             self.armed = None;
         }
+    }
+
+    fn reset_card_view(&mut self) {
+        self.card_offset = 0;
+        self.card_view.set(CardViewState::default());
+        self.reviewed.set(Default::default());
+        self.permission_choice = 0;
+        self.permission_selected = false;
+    }
+
+    fn active_input(&self) -> &Input {
+        self.question_command.as_ref().or_else(|| self.answer.as_ref().map(|(_, answer)| answer)).unwrap_or(&self.input)
+    }
+
+    fn approval_reviewed(&self, id: i64) -> bool {
+        let (review, _, _, done) = self.reviewed.get();
+        review == id && done
+    }
+
+    fn scroll_card(&mut self, key: crossterm::event::KeyCode) {
+        use crossterm::event::KeyCode;
+        let view = self.card_view.get();
+        if self.data.card.as_ref().is_none_or(|card| card.id != view.id) { return; }
+        // Move at most one visible page so permission review cannot skip a row.
+        let step = if matches!(key, KeyCode::PageUp | KeyCode::PageDown) {
+            view.visible_end.saturating_sub(view.offset).max(1)
+        } else { 1 };
+        self.card_offset = if matches!(key, KeyCode::Up | KeyCode::PageUp) {
+            self.card_offset.saturating_sub(step)
+        } else {
+            self.card_offset.saturating_add(step).min(view.end)
+        };
     }
 
     fn close_picker(&mut self) -> bool {
@@ -552,7 +611,9 @@ impl Console {
         anyhow::ensure!(matches!(kind, live_picker::Kind::Agent) || self.defaults.contains_key(&spec.agent),
             "{} is disabled; choose an enabled agent with a", spec.agent.name());
         self.role_index = Role::ALL.iter().position(|candidate| *candidate == role).unwrap_or(0);
-        self.choose = Some((role, Picker::new(kind, role_name(role), spec.agent, &spec.model, &spec.effort)));
+        let picker = Picker::new(kind, role_name(role), spec.agent, &spec.model, &spec.effort)
+            .with_catalog(self.catalog(spec.agent));
+        self.choose = Some((role, picker, Some(spec)));
         Ok(())
     }
 
@@ -561,6 +622,12 @@ impl Console {
         let spec = self.role_spec(role)?;
         let mut filter = value;
         let mut notice = None;
+        if matches!(kind, live_picker::Kind::Agent) && !value.is_empty()
+            && !self.defaults.keys().any(|agent| agent.name().to_lowercase().contains(&value.to_lowercase())
+                || agent.as_str().contains(&value.to_lowercase()))
+        {
+            notice = Some(format!("{value} is not an enabled agent"));
+        }
         if let State::Ready(models, _) = self.catalog(spec.agent) {
             match kind {
                 live_picker::Kind::Model if !value.is_empty() && live_picker::find_model(models, value).is_none() => {
@@ -581,7 +648,7 @@ impl Console {
             }
         }
         self.open_picker(role, kind)?;
-        self.choose = self.choose.take().map(|(role, picker)| (role, picker.filtered(filter, notice)));
+        self.choose = self.choose.take().map(|(role, picker, spec)| (role, picker.filtered(filter, notice), spec));
         Ok(())
     }
 
@@ -634,8 +701,6 @@ impl Console {
 
     fn read_only(&self) -> bool { self.external || self.team }
 
-    fn allowing(&self) -> bool { self.data.card.as_ref().is_some_and(|card| self.allow == Some(card.id)) }
-
     pub(super) fn key(&mut self, ctx: &Ctx, key: crossterm::event::KeyEvent) -> Result<Option<Action>> {
         use crossterm::event::{KeyCode, KeyModifiers};
         let armed = self.armed.take();
@@ -664,29 +729,61 @@ impl Console {
             return self.subagent_key(ctx, key);
         }
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            if key.code == KeyCode::Tab && !self.panel && !self.read_only() && self.input.complete() { return Ok(None); }
+            if key.code == KeyCode::Tab && !self.panel && !self.read_only() && self.answer.is_none() && self.input.complete() { return Ok(None); }
             self.panel = !self.panel;
             return Ok(None);
         }
         if !self.panel {
-            if self.tab == Tab::Chat && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            if self.tab == Tab::Chat && self.data.card.is_none() && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                 self.chat.key(ctx, &self.sid, key.code)?;
                 return Ok(None);
             }
             if self.read_only() { return Ok(None); }
-            if let Some(card) = self.data.card.as_ref().filter(|_| self.input.text().is_empty()) {
+            if self.answer.is_some() && key.code == KeyCode::F(4) {
+                self.question_command = self.question_command.is_none().then(Input::default);
+                return Ok(None);
+            }
+            if let Some(command) = &mut self.question_command {
+                if key.code == KeyCode::Enter && !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
+                    if command.text().trim().is_empty() { return Ok(None); }
+                    anyhow::ensure!(command.text().trim_start().starts_with('/'), "Enter a slash command or press F4 to answer");
+                    return self.input_command();
+                }
+                command.key(key);
+                return Ok(None);
+            }
+            if let Some(card) = self.data.card.as_ref()
+                && (matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                    || matches!(key.code, KeyCode::Up | KeyCode::Down) && (card.is_permission()
+                        || card.takes_answer() && self.active_input().text().is_empty()))
+            {
+                self.scroll_card(key.code);
+                return Ok(None);
+            }
+            if let Some(card) = self.data.card.as_ref().filter(|card| card.is_permission() || self.active_input().text().is_empty()) {
                 if card.is_approvals() {
                     match key.code {
-                        KeyCode::Up => { self.approval_index = self.approval_index.saturating_sub(1); return Ok(None); }
-                        KeyCode::Down => { self.approval_index = (self.approval_index + 1).min(2); return Ok(None); }
+                        KeyCode::Char(d @ ('1'..='3')) if !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => {
+                            self.approval_index = (d as usize) - ('1' as usize);
+                            self.card_offset = 0;
+                            self.card_view.set(CardViewState::default());
+                            return Ok(None);
+                        }
+                        KeyCode::Up => { self.approval_index = self.approval_index.saturating_sub(1); self.card_offset = 0; self.card_view.set(CardViewState::default()); return Ok(None); }
+                        KeyCode::Down => { self.approval_index = (self.approval_index + 1).min(2); self.card_offset = 0; self.card_view.set(CardViewState::default()); return Ok(None); }
                         KeyCode::Enter => {
+                            let view = self.card_view.get();
+                            if view.id != card.id || view.options & (1 << self.approval_index) == 0 { return Ok(None); }
                             let choice = card.approval_choice(self.approval_index);
                             return self.card_choice(choice);
                         }
                         _ => {}
                     }
                 }
-                if let Some(command) = card.key(key) { return Ok(Some(Action::Reply(command, card.id))); }
+                let view = self.card_view.get();
+                let visible = if view.id == card.id { view.options } else { 0 };
+                if let Some(command) = card.key(key, visible) { return Ok(Some(Action::Reply(command, card.id))); }
+                if card.takes_answer() && card.key(key, u16::MAX).is_some() { return Ok(None); }
                 if let Some(choice) = card.choice(key) {
                     if let Some(option) = card.confirms(key) && armed != Some((card.id, key.code, option.to_owned())) {
                         self.armed = Some((card.id, key.code, option.to_owned()));
@@ -695,13 +792,34 @@ impl Console {
                     return self.card_choice(choice);
                 }
                 if card.is_permission() {
+                    let reviewed = self.approval_reviewed(card.id);
                     match key.code {
-                        KeyCode::Left | KeyCode::Up => { self.allow = None; return Ok(None); }
-                        KeyCode::Right | KeyCode::Down => { self.allow = Some(card.id); return Ok(None); }
-                        KeyCode::Enter => return Ok(Some(Action::Reply(Command::Permission(self.allow == Some(card.id)), card.id))),
+                        KeyCode::Left => { self.permission_choice = self.permission_choice.saturating_sub(1); self.permission_selected = true; return Ok(None); }
+                        KeyCode::Right if reviewed => {
+                            self.permission_choice = (self.permission_choice + 1).min(if card.can_remember() { 2 } else { 1 });
+                            return Ok(None);
+                        }
+                        KeyCode::Right => anyhow::bail!("Read the whole request before allowing"),
+                        KeyCode::Enter if self.input.text().is_empty() || self.permission_selected || self.permission_choice > 0 => {
+                            let command = match self.permission_choice {
+                                0 => Command::Permission(false),
+                                1 if reviewed => Command::Permission(true),
+                                2 if reviewed && card.can_remember() => Command::AlwaysPermission,
+                                _ => anyhow::bail!("Read the whole request before allowing"),
+                            };
+                            return Ok(Some(Action::Reply(command, card.id)));
+                        }
                         _ => {}
                     }
                 }
+            }
+            if let Some((id, answer)) = &mut self.answer {
+                if key.code == KeyCode::Enter && !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
+                    let text = answer.text().trim();
+                    return Ok((!text.is_empty()).then(|| Action::Reply(Command::Answer(text.into()), *id)));
+                }
+                answer.key(key);
+                return Ok(None);
             }
             if key.code == KeyCode::Enter && !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
                 && !self.input.text().trim().is_empty()
@@ -753,11 +871,8 @@ impl Console {
 
     fn input_command(&mut self) -> Result<Option<Action>> {
         use anyhow::{Context, ensure};
-        let text = self.input.text().trim().to_owned();
+        let text = self.active_input().text().trim().to_owned();
         let Some(command) = text.strip_prefix('/') else {
-            if let Some(card) = self.data.card.as_ref().filter(|card| card.takes_answer()) {
-                return Ok(Some(Action::Reply(Command::Answer(text), card.id)));
-            }
             let text = if self.tab == Tab::Plan { format!("Plan change: {text}") } else { text };
             return Ok(Some(Action::Command(Command::Message(text))));
         };
@@ -794,6 +909,7 @@ impl Console {
             "approvals" if args.is_empty() => {
                 ensure!(self.data.card.is_none(), "answer the card first");
                 self.picker = true;
+                self.reset_card_view();
                 self.approval_index = match self.data.row.approvals.as_str() { "ask" => 1, "bypass" => 2, _ => 0 };
                 self.local_card();
                 // The picker takes digits: the command leaves the input.
@@ -815,22 +931,9 @@ impl Console {
                 let role = target.unwrap_or(if self.tab == Tab::Roles { Role::ALL[self.role_index] } else { limited });
                 let value = if target.is_some() { rest.trim() } else { args };
                 let kind = match name { "model" => live_picker::Kind::Model, "effort" => live_picker::Kind::Effort, _ => live_picker::Kind::Agent };
-                let action = if matches!(kind, live_picker::Kind::Agent) && !value.is_empty() {
-                    if let Some(agent) = AgentKind::parse(value).filter(|agent| self.defaults.contains_key(agent)) {
-                        self.change(role, Want::Agent(agent))?
-                    } else {
-                        self.open_picker(role, kind)?;
-                        self.choose = self.choose.take().map(|(role, picker)|
-                            (role, picker.refused(value, format!("{value} is not an enabled agent"))));
-                        None
-                    }
-                } else {
-                    self.open_filtered_picker(role, kind, value)?;
-                    None
-                };
-                // The picker takes the keys now: the command leaves the input.
-                if action.is_none() { self.input.remember(); }
-                return Ok(action);
+                self.open_filtered_picker(role, kind, value)?;
+                if self.question_command.take().is_none() { self.input.remember(); }
+                return Ok(None);
             }
             _ => anyhow::bail!("unknown command /{name}"),
         };
@@ -889,7 +992,7 @@ impl Console {
                             Some(spec) => Want::On(spec),
                             None => Want::Agent(*self.defaults.keys().next().context("enable an agent first")?),
                         };
-                        return self.change(role, want);
+                        return self.change(role, want, None);
                     }
                     KeyCode::Char(c @ ('a' | 'm' | 'e')) => {
                         self.open_picker(role, match c {
@@ -921,10 +1024,24 @@ impl Console {
 
     pub(super) fn submitted(&mut self, request: i64) {
         self.pending.push(request);
-        self.allow = None;
-        if !self.panel { self.input.remember(); }
+        if !self.panel && self.question_command.take().is_none() { self.input.remember(); }
     }
 
+    pub(super) fn submitted_reply(&mut self, request: i64) {
+        self.pending.push(request);
+        if let Some((_, answer)) = &mut self.answer { *answer = Input::default(); }
+        self.permission_choice = 0;
+        self.permission_selected = false;
+    }
+
+}
+
+fn role_identity(spec: Option<&RoleConfig>) -> Option<(AgentKind, &str)> {
+    spec.map(|spec| (spec.agent, spec.model.as_str()))
+}
+
+fn picked_role(role: Role, spec: RoleConfig, original: Option<&RoleConfig>) -> Action {
+    Action::Command(Command::PickedRole(role, spec, role_identity(original).map(|(agent, model)| (agent, model.into()))))
 }
 
 fn ensure_args_empty(args: &str) -> Result<()> {
@@ -938,6 +1055,7 @@ fn one(frame: &mut Frame, rect: Rect, text: impl Into<Line<'static>>) {
 
 pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) {
     let area = frame.area();
+    console.card_view.set(CardViewState::default());
     if area.is_empty() { return; }
     let narrow = area.width < 100 || area.height < 24;
     let bare = area.height < 14 || area.width < 24;
@@ -948,8 +1066,8 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
         if bare && console.panel && console.tab == Tab::Roles { u16::from(area.width < 40) } else { 2 }
     } else { 0 };
     let [header, _, summary, main, _, footer] = Layout::vertical([
-        Constraint::Length(1), Constraint::Length(gap), Constraint::Length(summary_rows),
-        Constraint::Min(0), Constraint::Length(gap), Constraint::Length(u16::from(area.height >= 3)),
+        Constraint::Length(u16::from(area.height > 1)), Constraint::Length(gap), Constraint::Length(summary_rows),
+        Constraint::Min(0), Constraint::Length(gap), Constraint::Length(1),
     ]).areas(area);
     draw_header(frame, header, &console.data, narrow);
     if summary_rows > 0 { draw_summary(frame, summary, &console.data); }
@@ -1015,20 +1133,23 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
     let data = &console.data;
     let width = area.width.saturating_sub(if bare { 0 } else { 4 });
     let focused = !console.panel && !console.read_only();
+    let input = console.active_input();
     let prompt = if console.read_only() { "Message · Read-only" }
+        else if console.question_command.is_some() { "Command" }
         else if data.card.as_ref().is_some_and(Card::takes_answer) { "Answer" } else { "Message" };
-    let addressed = console.input.text().split_whitespace().next().and_then(|s| s.strip_prefix('@'))
+    let addressed = input.text().split_whitespace().next().and_then(|s| s.strip_prefix('@'))
         .and_then(|s| s.parse().ok()).or_else(|| data.card.as_ref().filter(|c| c.takes_answer()).map(|c| c.role));
     let target = role_name(addressed.unwrap_or(Role::Coordinator));
-    let empty = console.input.text().is_empty();
+    let empty = input.text().is_empty();
     let input_prefix = if console.read_only() { if bare { prompt.into() } else { String::new() } }
         else if bare { format!("{prompt} › ") } else { "› ".into() };
     let placeholder = if console.read_only() { "" }
         else if prompt == "Answer" { "Type an answer" }
+        else if prompt == "Command" { "/command · F4 Answer" }
         else if width < 82 || narrow && width < 90 { "to Coordinator · @role · /command" }
         else { "Write to the Coordinator; @role for one role; / for commands such as /approvals" };
     let input_rows = super::crew_input::wrap(&format!("{input_prefix}{}",
-        if empty { placeholder.into() } else { console.input.display(focused) }), usize::from(width));
+        if empty { placeholder.into() } else { input.display(focused) }), usize::from(width));
     let border = if bare { 0 } else { 2 };
     let has_card = !console.team && (data.card.is_some() || console.role_edit.is_some() || console.choosing()
         || console.tab == Tab::Diff && console.panel && console.diff.confirming());
@@ -1040,7 +1161,7 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
         let room = area.height.saturating_sub(reserve + border + input_lines);
         // A list of choices takes more rows than a card where the terminal has them.
         let most = if console.choose.is_some() { (area.height / 3).clamp(5, 12) } else { 5 };
-        let cap = if bare { 1 } else { usize::from((room + 1).clamp(1, most)) };
+        let cap = usize::from((room + if bare { 2 } else { 1 }).clamp(1, if bare { 2 } else { most }));
         console_card(console, width, bare, cap)
     }).flatten();
     let card_height = card.as_ref().map_or(0, |(_, _, _, rows)| rows.len() as u16 + border.max(1));
@@ -1101,7 +1222,20 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
         }
     }
 
-    if let Some((heading, detail, style, rows)) = card {
+    if let Some((mut heading, mut detail, mut style, mut rows)) = card {
+        let actual = usize::from(card_area.height.saturating_sub(border.max(1)));
+        if actual < rows.len() && let Some(view) = console_card(console, width, bare, actual) {
+            (heading, detail, style, rows) = view;
+        }
+        let view = console.card_view.get();
+        if data.card.as_ref().is_some_and(|card| card.is_permission() && card.id == view.id) && view.readable {
+            let (id, width, end, done) = console.reviewed.get();
+            let end = if id == view.id && width == view.width { end } else { 0 };
+            if view.offset <= end {
+                console.reviewed.set((view.id, view.width, end.max(view.visible_end),
+                    (id == view.id && done) || view.offset >= view.end));
+            }
+        }
         if bare {
             let [head, content] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(card_area);
             one(frame, head, Line::styled(heading, style.patch(theme::bold())));
@@ -1133,12 +1267,12 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
 type CardView = (String, String, Style, Vec<Line<'static>>);
 
 fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option<CardView> {
-    if let Some((role, picker)) = &console.choose {
+    if let Some((role, picker, _)) = &console.choose {
         let (mut heading, note, rows) = console.with_picker(*role, picker.agent(), |data| picker.card(&data, usize::from(width), cap));
         if bare && !note.is_empty() { heading = format!("{heading} · {note}"); }
         return Some((heading, note, theme::accent(), rows));
     }
-    if let Some((role, want)) = &console.asking {
+    if let Some((role, want, _)) = &console.asking {
         let agent = match want {
             Want::Agent(agent) => Some(*agent),
             Want::On(spec) => Some(spec.agent),
@@ -1160,31 +1294,50 @@ fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option
             super::ui::wrap_line(&Line::raw(hint), usize::from(width)).into_iter().take(cap).collect()));
     }
     let card = console.data.card.as_ref()?;
-    let rows = card.lines(width, cap, console.allowing(), console.approval_index);
-    let mut heading = card.title.clone();
-    if bare {
-        let detail = if card.description().is_empty() { &card.note } else { card.description() };
-        if !detail.is_empty() {
-            heading.push_str(" · ");
-            heading.push_str(&detail.split_whitespace().collect::<Vec<_>>().join(" "));
-        }
+    let mut rate = None;
+    if card.is_rate() {
+        let agent = console.data.row.roles.get(&card.role).and_then(Option::as_ref).map(|spec| spec.agent);
+        let quota = console.rate_quota.as_ref().filter(|(role, _)| *role == card.role).map(|(_, quota)| quota.as_str());
+        let task = console.data.runtime.queue.iter().find(|turn| turn.role == card.role).and_then(|turn| turn.task)
+            .and_then(|id| console.data.tasks.iter().find(|task| task.id == id));
+        rate = Some(card.with_rate_context(agent, quota, task.map(|task| (task.ord, task.tries))));
     }
-    Some((heading, card.note.clone(), card.style(), rows))
+    let card = rate.as_ref().unwrap_or(card);
+    let index = if card.is_approvals() { console.approval_index } else { console.permission_choice };
+    let narrow_rate = card.is_rate() && !bare
+        && title(&card.title, card.style()).width() + note(&card.note).width() + 2 > usize::from(width);
+    let concise_rate = narrow_rate.then(|| card.with_rate_summary_in_body());
+    let card = concise_rate.as_ref().unwrap_or(card);
+    let (rows, view) = card.lines(width, cap, console.card_offset, index, console.approval_reviewed(card.id));
+    console.card_view.set(view);
+    let mut heading = card.title.clone();
+    let mut note = card.note.clone();
+    if view.end > 0 && !card.is_approvals() {
+        let progress = format!("{} · ↑↓ Read", if view.offset < view.end { "more" } else { "end" });
+        note = if note.is_empty() { progress } else { format!("{progress} · {note}") };
+    }
+    if bare && !note.is_empty() { heading.push_str(&format!(" · {note}")); }
+    Some((heading, note, card.style(), rows))
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option<&str>) {
-    if let Some(message) = message {
-        one(frame, area, Line::styled(super::ui::head_fit(message, usize::from(area.width)), theme::warn()));
-        return;
-    }
-    if !console.panel && !console.read_only() && console.role_edit.is_none() && !console.choosing()
-        && console.data.card.is_none() && console.input.text().is_empty() && let Some(rate) = console.data.rate_text() {
-        one(frame, area, Line::styled(super::ui::head_fit(&rate, usize::from(area.width)), theme::warn()));
+    let width = usize::from(area.width);
+    let tail = footer_end(width, "Back");
+    let room = width.saturating_sub(tail.width() + 1);
+    let rate = (!console.panel && !console.read_only() && console.role_edit.is_none() && !console.choosing()
+        && console.data.card.is_none() && console.input.text().is_empty()).then(|| console.data.rate_text()).flatten();
+    if let Some(message) = message.or(rate.as_deref()) {
+        let text = Span::styled(super::ui::head_fit(message, room), theme::warn());
+        one(frame, area, aligned(vec![text], tail.spans, width));
         return;
     }
     let diff_hint;
-    let keys = if let Some((role, picker)) = &console.choose {
-        console.with_picker(*role, picker.agent(), |data| picker.hints(&data)).into_iter().map(|(key, label)| (key, label, 0)).collect()
+    let keys = if let Some((role, picker, _)) = &console.choose {
+        console.with_picker(*role, picker.agent(), |data| picker.hints(&data)).into_iter().map(|(key, label)| {
+            let label = if width < 64 { match key { "↑↓" if label == "Choose" => "Pick", "enter" => "OK", _ => label } }
+                else { label };
+            (key, label, 0)
+        }).collect()
     } else if console.asking.is_some() {
         vec![("esc", "Cancel", 0)]
     } else if console.role_edit.is_some() || (console.tab == Tab::Diff && console.panel && console.diff.confirming()) {
@@ -1192,8 +1345,26 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
     } else if console.read_only() && !console.panel {
         vec![("tab", "Panel", 0), ("esc", "Back", 0)]
     } else if !console.panel {
-        if let Some(card) = console.data.card.as_ref().filter(|_| console.input.text().is_empty()) {
-            card.footer()
+        if console.question_command.is_some() {
+            vec![("enter", "Send command", 0), ("F4", "Answer", 0), ("tab", "Panel", 2)]
+        } else if let Some(card) = console.data.card.as_ref().filter(|card| card.is_permission() || console.active_input().text().is_empty()) {
+            let mut keys = card.footer();
+            if width < 64 {
+                for (key, label, _) in &mut keys {
+                    *label = match (*key, *label) {
+                        ("←→", _) => "Pick", ("enter", "Confirm" | "Apply") => "OK",
+                        ("enter", "Send answer") => "Answer", ("F4", "Command") => "Cmd", _ => *label,
+                    };
+                    if *key == "pgup/dn" { *key = "Pg↑↓"; }
+                }
+            }
+            if card.is_permission() && !console.approval_reviewed(card.id) {
+                keys.retain(|(key, ..)| *key != "←→");
+                if let Some((_, label, _)) = keys.iter_mut().find(|(key, ..)| *key == "enter") { *label = "Deny"; }
+            }
+            keys
+        } else if console.answer.is_some() {
+            vec![("enter", "Send answer", 0), ("F4", "Command", 1), ("tab", "Panel", 2)]
         } else {
             vec![("enter", "Send", 0), ("@", "Role", 2), ("/", "Commands", 1), ("tab", "Panel", 0),
                 ("esc", "Back (keeps running)", 0)]
@@ -1224,7 +1395,24 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
         keys.extend([("tab", "Input", 0), ("esc", "Back", 0)]);
         keys
     };
-    one(frame, area, Line::from(super::ui::fit_hints(&keys, usize::from(area.width))));
+    let esc = keys.iter().find(|(key, ..)| *key == "esc").map_or("Back", |(_, label, _)| *label);
+    let esc = esc.split_whitespace().next().unwrap_or("Back");
+    let keys = keys.into_iter().filter(|(key, ..)| *key != "esc").map(|(key, label, rank)| (key, label, rank + 1)).collect::<Vec<_>>();
+    let tail = footer_end(width, esc);
+    let hints = super::ui::fit_hints(&keys, width.saturating_sub(tail.width() + 2));
+    one(frame, area, aligned(hints, tail.spans, width));
+}
+
+fn footer_end(width: usize, escape: &str) -> Line<'static> {
+    let full = live_picker::key_line(&[("esc", escape), ("?", "Keys")], "  ");
+    if full.width() <= width { return full; }
+    Line::styled(match width {
+        0 | 1 => "?",
+        2 => "e?",
+        3 => "es?",
+        4 => "esc?",
+        _ => "esc ?",
+    }, theme::key())
 }
 
 impl Overview {
@@ -1284,6 +1472,9 @@ impl Overview {
     fn role_state(&self, role: &RoleState) -> (String, Style) {
         if role.agent.is_none() { return ("off".into(), theme::dim()); }
         if self.runtime.limits.contains_key(&role.role) { return ("⏸ rate limit".into(), theme::warn()); }
+        if role.role == Role::Coordinator && self.card.as_ref().is_some_and(|card| card.forward_reason.is_some()) {
+            return ("! asks you".into(), theme::warn());
+        }
         if let Some(card) = self.card.as_ref().filter(|c| c.role == role.role) {
             if card.takes_answer() { return ("? asks".into(), theme::warn()); }
             if card.is_permission() { return ("! approval".into(), theme::warn()); }
@@ -1314,6 +1505,10 @@ impl Overview {
         }
         if !role.running.is_empty() {
             return role.running.iter().map(|name| format!("▸ {name}")).collect::<Vec<_>>().join("  ");
+        }
+        if role.role == Role::Coordinator
+            && let Some(reason) = self.card.as_ref().and_then(|card| card.forward_reason.as_deref()) {
+            return reason.into();
         }
         if let Some(card) = self.card.as_ref().filter(|c| c.role == role.role)
             && (card.takes_answer() || card.is_permission()) {

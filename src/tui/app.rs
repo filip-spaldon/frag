@@ -2608,6 +2608,10 @@ impl App {
 
     fn console_key(&mut self, key: KeyEvent) {
         let Screen::Console(console) = &mut self.screen else { return };
+        if key.code == KeyCode::Char('?') && !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) {
+            self.dialog = Some(Dialog::Help);
+            return;
+        }
         if key.code == KeyCode::Esc {
             if !console.cancel() {
                 let draft = console.draft().to_owned();
@@ -2626,8 +2630,9 @@ impl App {
     fn console_action(&mut self, result: Result<Option<super::console::Action>>) {
         let Screen::Console(console) = &self.screen else { return };
         let sid = console.sid.clone();
+        use super::console::Action;
+        let reply = matches!(result, Ok(Some(Action::Reply(..))));
         let result = result.and_then(|command| {
-            use super::console::Action;
             match command {
                 Some(Action::Command(command)) => {
                     let source = self.crew_source()?;
@@ -2655,7 +2660,9 @@ impl App {
         });
         match result {
             Ok(Some(request)) => {
-                if let Screen::Console(console) = &mut self.screen { console.submitted(request); }
+                if let Screen::Console(console) = &mut self.screen {
+                    if reply { console.submitted_reply(request); } else { console.submitted(request); }
+                }
             }
             Ok(None) => {}
             Err(error) => self.error(format!("{error:#}")),

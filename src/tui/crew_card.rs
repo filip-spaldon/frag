@@ -1,4 +1,5 @@
 use super::{crew_state::role_name, theme};
+use crate::model::AgentKind;
 use crate::crew::{engine::{Command, HeadChoice}, model::{Approvals, Role}};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Style, text::{Line, Span}};
@@ -18,6 +19,8 @@ pub(super) struct Card {
     pub note: String,
     text: String,
     options: Vec<String>,
+    pub forward_reason: Option<String>,
+    remember_path: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,28 +45,49 @@ pub(super) enum Choice {
     Bypass,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct View {
+    pub id: i64,
+    pub width: usize,
+    pub offset: usize,
+    pub end: usize,
+    pub visible_end: usize,
+    pub readable: bool,
+    pub options: u16,
+}
+
 impl Card {
-    pub fn load(db: &Connection, sid: &str, status: &str, cwd: &Path, runtime: &Value) -> rusqlite::Result<Option<Self>> {
+    pub fn load(db: &Connection, sid: &str, status: &str, cwd: &Path, home: &Path, runtime: &Value) -> rusqlite::Result<Option<Self>> {
         let Some((kind, waiting)) = (status == "waiting").then(|| runtime["waiting"].as_object()).flatten()
             .and_then(|map| map.iter().next()) else { return Ok(None) };
         let Some(id) = waiting["id"].as_i64() else { return Ok(None) };
         let event = |kind: &str| -> rusqlite::Result<(String, Value, Option<i64>, Option<String>)> {
             Ok(db.query_row("SELECT e.text,e.payload_json,t.ord,e.role FROM crew_events e
                 LEFT JOIN crew_tasks t ON t.id=e.task_id AND t.session_id=e.session_id
-                WHERE e.session_id=?1 AND e.kind=?2 ORDER BY e.id DESC LIMIT 1", (sid, kind), |row| {
+                WHERE e.session_id=?1 AND e.kind=?2
+                AND (e.payload_json=json(?3) OR json_extract(e.payload_json,'$.question_id')=?3 OR ?4)
+                ORDER BY e.id DESC LIMIT 1", (sid, kind, id, waiting.get("task").is_some() || waiting.get("continuation").is_some() || kind == "permission" && waiting["description"].is_null()), |row| {
                 Ok((row.get(0)?, serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or(Value::Null), row.get(2)?, row.get(3)?))
             }).optional()?.unwrap_or_default())
         };
         let strings = |value: &Value| value.as_array().map(|list| list.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
         let role = |value: &Value| value.as_str().and_then(|name| name.parse::<Role>().ok());
         let task_note = |tool: &str, task: Option<i64>| task.map_or_else(|| tool.into(), |n| format!("{tool} · task {n}"));
-        let answer = |role, title, note, text, options| Self { id, role, kind: Kind::Answer, title, note, text, options };
+        let answer = |role, title, note, text, options| Self { id, role, kind: Kind::Answer, title, note, text, options,
+            forward_reason: None, remember_path: false };
         Ok(Some(match kind.as_str() {
             "Question" => {
                 let asker = role(&waiting["asking"]["role"]).unwrap_or(Role::Executor);
                 let via = if asker == Role::Coordinator { "" } else { " · via Coordinator" };
-                answer(asker, format!("{} asks{via}", role_name(asker)), task_note("crew_ask", event("question")?.2),
-                    waiting["text"].as_str().unwrap_or_default().into(), strings(&waiting["options"]))
+                let question = waiting["text"].as_str().unwrap_or_default();
+                let (forwarded, payload, _, _) = event("ask_user")?;
+                let mut card = answer(asker, format!("{} asks{via}", role_name(asker)), task_note("crew_ask", event("question")?.2),
+                    question.into(), strings(&waiting["options"]));
+                if asker != Role::Coordinator {
+                    let reason = payload["reason"].as_str().unwrap_or(&forwarded);
+                    card.forward_reason = Some(if reason.is_empty() || reason == question { String::new() } else { reason.into() });
+                }
+                card
             }
             "User" => {
                 let (text, payload, task, _) = event("ask_user")?;
@@ -79,15 +103,41 @@ impl Card {
                     (None, true) => "outside the folder".into(),
                     (None, false) => String::new(),
                 };
-                let text = match path {
-                    Some(path) if !text.contains(path) => format!("{text} · {path}"),
-                    _ => text,
-                };
+                let description = waiting["description"].as_str().unwrap_or(&text);
+                let edit = &waiting["edit"];
+                let patch = edit["patch"].as_str();
+                let tracked = waiting["tracked"].as_bool() == Some(true);
+                let mut text = if let Some(raw) = path {
+                    let label = Path::new(raw).strip_prefix(home).map_or_else(|_| raw.to_owned(),
+                        |relative| format!("~/{}", relative.display()));
+                    if let Some(patch) = patch {
+                        let tool = edit["tool"].as_str().unwrap_or("Edit");
+                        let mut counts = String::new();
+                        let added = patch.lines().filter(|line| line.starts_with('+') && !line.starts_with("+++ ")).count();
+                        let removed = patch.lines().filter(|line| line.starts_with('-') && !line.starts_with("--- ")).count();
+                        if added > 0 { counts.push_str(&format!("  +{added}")); }
+                        if removed > 0 { counts.push_str(&format!("  −{removed}")); }
+                        let patch = patch.lines().filter(|line| !line.starts_with("+++ ") && !line.starts_with("--- "))
+                            .collect::<Vec<_>>().join("\n");
+                        let mut text = format!("{tool} {label}{counts}{}", if tracked { " · tracked by snapshots" } else { "" });
+                        if !matches!(description, "" | "Edit" | "item/fileChange/requestApproval") && description != tool {
+                            let reason = description.replace(raw, "").replace(&label, "");
+                            if !reason.trim().is_empty() { text.push_str(&format!("\n{}", reason.trim())); }
+                        }
+                        text.push_str(&format!("\n{patch}"));
+                        text
+                    } else if description.contains(raw) || description.contains(&label) {
+                        description.replace(raw, &label)
+                    } else {
+                        format!("{description} · {label}")
+                    }
+                } else { description.into() };
+                if patch.is_none() && tracked { text.push_str("\ntracked by snapshots"); }
                 let role = event_role.and_then(|name| name.parse().ok()).or_else(|| role(&runtime["active"]["role"]))
                     .or_else(|| role(&runtime["active"]["assignment"]["role"])).unwrap_or(Role::Executor);
                 let approvals = runtime["approvals"].as_str().unwrap_or("ask");
                 Self { id, role, kind: Kind::Permission, title: format!("Approval · {} · approvals: {approvals}", role_name(role)),
-                    note, text, options: Vec::new() }
+                    note, text, options: Vec::new(), forward_reason: None, remember_path: waiting["remember_path"].as_bool() == Some(true) }
             }
             "Retry" => {
                 let (text, _, task, _) = event("ask_user")?;
@@ -102,18 +152,18 @@ impl Card {
     /// `pause` is the id of the latest `paused` event: each HEAD pause is its own card.
     pub fn paused(status: &str, runtime: &Value, pause: i64) -> Option<Self> {
         if status != "paused" { return None; }
-        let head_id = HEAD_ID - pause.max(0) * 4;
+        let head_id = HEAD_ID.saturating_sub(pause.max(0).saturating_mul(4));
         if runtime["head_moved"].as_bool() == Some(true) && runtime["head_rewritten"].as_bool() == Some(true) {
             return Some(Self { id: head_id, role: Role::Coordinator, kind: Kind::Head, title: "Git HEAD moved outside frag".into(), note: String::new(),
                 text: "The crew branch no longer contains the crew's last commit (reset or rebase), so adopting it \
                     would lose crew work. Switch back to the crew branch (clean tree only) or stop the crew.".into(),
-                options: ["switch back", "stop"].map(String::from).into() });
+                options: ["switch back", "stop"].map(String::from).into(), forward_reason: None, remember_path: false });
         }
         if runtime["head_moved"].as_bool() == Some(true) {
             return Some(Self { id: head_id, role: Role::Coordinator, kind: Kind::Head, title: "Git HEAD moved outside frag".into(), note: String::new(),
                 text: "You committed or switched branches. Adopt the new HEAD of the crew branch and continue, \
                     switch back to the crew branch (clean tree only), or stop the crew.".into(),
-                options: ["adopt", "switch back", "stop"].map(String::from).into() });
+                options: ["adopt", "switch back", "stop"].map(String::from).into(), forward_reason: None, remember_path: false });
         }
         let limits = runtime["limits"].as_object().filter(|limits| runtime["limit_pause"].as_bool() == Some(true) && !limits.is_empty())?;
         let role = limits.keys().find_map(|name| name.parse::<Role>().ok())?;
@@ -126,14 +176,14 @@ impl Card {
         };
         Some(Self { id: RATE_ID, role, kind: Kind::Rate, title: format!("{} paused · rate limit", role_name(role)),
             note: reset.map_or_else(String::new, |at| format!("resets {}", crate::crew::engine::clock_text(at))), text,
-            options: ["Wait for the reset", "Another model", "Another agent"].map(String::from).into() })
+            options: ["Wait for the reset", "Another model", "Another agent"].map(String::from).into(), forward_reason: None, remember_path: false })
     }
 
     /// The `/approvals` picker.
     pub fn approvals(current: &str) -> Self {
         Self { id: APPROVALS_ID, role: Role::Coordinator, kind: Kind::Approvals, title: format!("/approvals · now {current}"),
             note: "applies from each role’s next turn".into(), text: String::new(),
-            options: ["auto", "ask", "bypass"].map(String::from).into() }
+            options: ["auto", "ask", "bypass"].map(String::from).into(), forward_reason: None, remember_path: false }
     }
 
     pub fn description(&self) -> &str { &self.text }
@@ -142,6 +192,33 @@ impl Card {
 
     /// The card waits for an answer to an inbox request: typed text answers it.
     pub fn takes_answer(&self) -> bool { self.kind == Kind::Answer }
+
+    pub fn can_remember(&self) -> bool { self.remember_path }
+
+    pub fn is_rate(&self) -> bool { self.kind == Kind::Rate }
+
+    pub fn with_rate_context(&self, agent: Option<AgentKind>, quota: Option<&str>, task: Option<(i64, u32)>) -> Self {
+        let mut card = self.clone();
+        let quota = quota.map_or_else(String::new, |window| format!(" · {window}"));
+        let task = task.map_or_else(String::new, |(ord, attempt)| if attempt > 1 {
+            format!(" · task {ord}, try {attempt}")
+        } else { format!(" · task {ord}") });
+        if let Some(agent) = agent {
+            card.text = card.text.replace("The agent", agent.name());
+            card.note = [format!("{}{quota}{task}", agent.name()), card.note].into_iter()
+                .filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" · ");
+        } else {
+            card.note.push_str(&task);
+        }
+        card
+    }
+
+    pub fn with_rate_summary_in_body(&self) -> Self {
+        let mut card = self.clone();
+        card.text = format!("{}\n{}", card.note, card.text);
+        card.note.clear();
+        card
+    }
 
     pub fn is_approvals(&self) -> bool { self.kind == Kind::Approvals }
 
@@ -162,9 +239,9 @@ impl Card {
     }
 
     /// A key typed while the input is empty. Digits pick a question option. Approvals never take letters.
-    pub fn key(&self, key: KeyEvent) -> Option<Command> {
+    pub fn key(&self, key: KeyEvent, visible: u16) -> Option<Command> {
         if self.kind != Kind::Answer { return None; }
-        self.pick(key).map(|index| Command::Answer(self.options[index].clone()))
+        self.pick(key).filter(|index| visible & (1 << index) != 0).map(|index| Command::Answer(self.options[index].clone()))
     }
 
     /// A digit on a console card: what the chosen option does.
@@ -174,11 +251,11 @@ impl Card {
             (Kind::Rate, 0) => Choice::Wait,
             (Kind::Rate, 1) => Choice::Model(self.role),
             (Kind::Rate, _) => Choice::Agent(self.role),
-            (Kind::Head, _) => match self.options[index].as_str() {
-                "adopt" => Choice::Command(Command::Head(HeadChoice::Adopt)),
-                "switch back" => Choice::Command(Command::Head(HeadChoice::SwitchBack)),
-                _ => Choice::Command(Command::Stop),
-            },
+            (Kind::Head, _) => Choice::Command(Command::Head(match self.options[index].as_str() {
+                "adopt" => HeadChoice::Adopt,
+                "switch back" => HeadChoice::SwitchBack,
+                _ => HeadChoice::Stop,
+            }, HEAD_ID.saturating_sub(self.id) / 4)),
             (Kind::Approvals, _) => self.approval_choice(index),
             (Kind::Answer | Kind::Permission, _) => return None,
         })
@@ -199,75 +276,120 @@ impl Card {
     }
 
     pub fn footer(&self) -> Vec<(&str, &str, u8)> {
-        const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
         match self.kind {
-            Kind::Permission => vec![("←→", "Choose", 0), ("enter", "Confirm", 0), ("tab", "Input", 0), ("esc", "Back (keeps waiting)", 1)],
+            Kind::Permission => vec![("↑↓", "Read", 0), ("←→", "Choose", 0), ("enter", "Confirm", 0), ("tab", "Input", 2)],
             Kind::Rate => vec![("1", "Wait", 0), ("2", "Model", 0), ("3", "Agent", 0), ("tab", "Input", 1), ("esc", "Back", 0)],
-            Kind::Approvals => vec![("↑↓", "Choose", 0), ("enter", "Apply", 0), ("esc", "Close", 0)],
-            Kind::Head | Kind::Answer => {
-                let mut keys = DIGITS.iter().zip(&self.options).map(|(key, value)| (*key, value.as_str(), 2)).collect::<Vec<_>>();
-                keys.push(("enter", if self.takes_answer() { "Send answer" } else { "Send message" }, 1));
-                keys.push(("esc", "Back (keeps running)", 0));
-                keys
-            }
+            Kind::Approvals => vec![("↑↓", "Choose", 0), ("enter", "Apply", 0), ("pgup/dn", "Read", 0)],
+            Kind::Answer => vec![("pgup/dn", "Read", 0), ("enter", "Send answer", 0), ("F4", "Command", 0),
+                ("1-9", "Option", 2), ("tab", "Panel", 2)],
+            Kind::Head => vec![("1-3", "Choose", 0), ("pgup/dn", "Read", 1)],
         }
     }
 
-    /// Content rows, leaving space for the choices even in a short pane.
-    pub fn lines(&self, width: u16, cap: usize, allow: bool, selected: usize) -> Vec<Line<'static>> {
+    pub fn lines(&self, width: u16, cap: usize, offset: usize, choice: usize, reviewed: bool) -> (Vec<Line<'static>>, View) {
         let width = usize::from(width).max(1);
-        let mut choices = Vec::new();
+        let wrap = |line: Line<'static>| super::ui::wrap_line(&line, width);
+        let request = |text: &str| text.split('\n').filter(|_| !text.is_empty()).flat_map(|line| {
+            let line: String = line.chars().flat_map(|c| if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else { vec![c] }).collect();
+            let style = if self.is_permission() && line.starts_with('+') { theme::ok() }
+                else if self.is_permission() && line.starts_with('-') { theme::err() } else { theme::plain() };
+            wrap(Line::styled(line, style))
+        }).collect::<Vec<_>>();
+        let mut view = View { id: self.id, width, ..View::default() };
         if self.is_permission() {
-            choices.extend([
-                Span::styled(" Deny ", if allow { theme::plain() } else { theme::selected() }),
-                Span::raw("  "),
-                Span::styled(" Allow ", if allow { theme::selected() } else { theme::plain() }),
-                Span::styled("   ←→ ", theme::key()),
-                Span::raw("Choose   "),
-                Span::styled("enter ", theme::key()),
-                Span::raw("Confirm"),
-            ]);
-        } else {
-            for (i, option) in self.options.iter().take(9).enumerate() {
-                if i > 0 { choices.push(Span::raw("   ")); }
-                choices.push(Span::styled(format!("{} ", i + 1), theme::key()));
-                let label = if self.kind == Kind::Rate && i == 0 && width < 62 { "Wait" } else { option };
-                choices.push(Span::raw(label.to_owned()));
+            let rows = request(&self.text);
+            // Keep a dedicated row for the choices. At a single body row, the footer carries Deny.
+            let room = if cap >= 2 { cap - 1 } else { cap };
+            view.end = rows.len().saturating_sub(room.max(1));
+            view.offset = offset.min(view.end);
+            view.visible_end = (view.offset + room).min(rows.len());
+            view.readable = room > 0 && !rows.is_empty() && rows.iter().all(|row| row.width() <= width);
+            let mut shown = rows.into_iter().skip(view.offset).take(room).collect::<Vec<_>>();
+            if cap >= 2 {
+                let allowed = reviewed || view.readable && view.offset == 0 && view.end == 0;
+                let choices = [" Deny ", " Allow ", " Always for this path "];
+                let count = if self.remember_path { 3 } else { 2 };
+                let labels = choices[..count].iter().enumerate().map(|(i, label)| Span::styled(*label,
+                    if i == choice { theme::selected() } else if i > 0 && !allowed { theme::dim() } else { theme::plain() })).collect::<Vec<_>>();
+                let line = Line::from(labels);
+                shown.push(if line.width() <= width { line } else {
+                    Line::styled(super::ui::head_fit(choices[choice], width), theme::selected())
+                });
             }
+            return (shown, view);
         }
-        let mut options = if choices.is_empty() { Vec::new() }
-            else { super::ui::wrap_line(&Line::from(choices), width) };
-        if self.is_approvals() && cap >= 3 {
+        let mut rows = Vec::new();
+        let mut options = Vec::new();
+        if self.is_approvals() {
             let descriptions = [
                 "agents work inside their sandbox and ask nothing",
                 "frag asks you before edits outside the folder and risky commands",
                 "Bypass skips write approvals. Type bypass to confirm.",
             ];
-            let descriptions = self.options.iter().zip(descriptions).enumerate().map(|(i, (name, description))| {
-                let style = if i == selected { theme::selected() } else { theme::plain() };
-                Line::from(vec![Span::styled(format!("{} ", i + 1), theme::key()),
-                    Span::styled(format!("{:<7}  {description}", name), style)])
-            }).collect::<Vec<_>>();
-            let wrapped = descriptions.iter().flat_map(|line| super::ui::wrap_line(line, width)).collect::<Vec<_>>();
-            options = if wrapped.len() <= cap { wrapped } else {
-                descriptions.into_iter().map(|mut line| {
-                    let label = &mut line.spans[1].content;
-                    *label = super::ui::head_fit(label, width.saturating_sub(2)).into();
-                    line
-                }).collect()
-            };
+            for (i, (name, description)) in self.options.iter().zip(descriptions).enumerate() {
+                options.push((i, rows.len()));
+                let style = if i == choice { theme::selected() } else { theme::plain() };
+                rows.extend(wrap(Line::styled(format!("{} {} {name:<7}  {description}", if i == choice { "▌" } else { " " }, i + 1), style))
+                    .into_iter().map(|mut line| {
+                        line.spans.push(Span::styled(" ".repeat(width.saturating_sub(line.width())), style));
+                        line
+                    }));
+            }
+            let start = options[choice].1;
+            let next = options.get(choice + 1).map_or(rows.len(), |(_, row)| *row);
+            view.end = next - start - 1;
+            view.offset = if offset == 0 { start.min(rows.len().saturating_sub(cap.max(1))) }
+                else { (start + offset.min(view.end)).min(rows.len().saturating_sub(1)) };
+        } else {
+            let mut compact = Vec::new();
+            for (i, option) in self.options.iter().take(9).enumerate() {
+                if i > 0 { compact.push(Span::raw("   ")); }
+                compact.push(Span::styled(format!("{} ", i + 1), theme::key()));
+                let label = if self.kind == Kind::Rate && i == 0 && width < 62 { "Wait" } else { option };
+                compact.push(Span::raw(label.to_owned()));
+            }
+            let compact = Line::from(compact);
+            let text = request(&self.text);
+            if self.takes_answer() {
+                rows.extend(text);
+
+            } else if compact.width() <= width && !self.options.is_empty() && cap > 0 {
+                let room = cap - 1;
+                view.end = text.len().saturating_sub(room.max(1));
+                view.offset = offset.min(view.end);
+                view.visible_end = (view.offset + room).min(text.len());
+                let mut shown = text.into_iter().skip(view.offset).take(room).collect::<Vec<_>>();
+                shown.push(compact);
+                return (shown, view);
+            } else {
+                rows.extend(text);
+            }
+            if !self.options.is_empty() && compact.width() <= width {
+                options.extend((0..self.options.len().min(9)).map(|i| (i, rows.len())));
+                rows.push(compact);
+            } else {
+                for (i, option) in self.options.iter().take(9).enumerate() {
+                    options.push((i, rows.len()));
+                    rows.extend(wrap(Line::raw(format!("{} {option}", i + 1))));
+                }
+            }
+            if let Some(reason) = self.forward_reason.as_ref().filter(|reason| !reason.is_empty()) {
+                    rows.extend(wrap(Line::raw(format!("Coordinator: {reason}"))));
+                }
+            view.end = rows.len().saturating_sub(cap.max(1));
+            view.offset = offset.min(view.end);
         }
-        let text = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut rows = if text.is_empty() { Vec::new() } else {
-            super::ui::wrap_line(&Line::raw(text), width)
-        };
-        let room = cap.saturating_sub(options.len());
-        rows.truncate(room);
-        rows.extend(options.into_iter().take(cap.saturating_sub(rows.len())));
-        if self.takes_answer() && rows.len() < cap {
-            rows.push(Line::styled(super::ui::head_fit("or type another answer below", width), theme::dim()));
+        view.visible_end = (view.offset + cap).min(rows.len());
+        for (index, row) in options {
+            if (view.offset..view.visible_end).contains(&row) { view.options |= 1 << index; }
         }
-        rows
+        let mut shown = rows.into_iter().skip(view.offset).take(cap).collect::<Vec<_>>();
+        if self.takes_answer() && shown.len() < cap {
+            shown.push(Line::styled(super::ui::head_fit("or type another answer below", width), theme::dim()));
+        }
+        (shown, view)
     }
 
 }
@@ -281,9 +403,9 @@ mod tests {
     fn card_rows_keep_grapheme_clusters_and_fit_display_cells() {
         let text = format!("{} 👩\u{200d}💻 日本語 {}", "#\u{fe0f}".repeat(9), "#\u{fe0f}".repeat(30));
         let card = Card { id: 1, role: Role::Coordinator, kind: Kind::Answer, title: "Title 👩\u{200d}💻 #\u{fe0f}".into(),
-            note: String::new(), text, options: Vec::new() };
+            note: String::new(), text, options: Vec::new(), forward_reason: None, remember_path: false };
         for width in [8u16, 13, 20] {
-            for line in card.lines(width, 6, false, 0) {
+            for line in card.lines(width, 6, 0, 0, false).0 {
                 let row = line.to_string();
                 assert!(unicode_width::UnicodeWidthStr::width(row.as_str()) <= usize::from(width), "{width}: {row:?}");
                 assert!(!row.starts_with('\u{fe0f}') && !row.starts_with('\u{200d}') && !row.ends_with('\u{200d}'), "{width}: {row:?}");

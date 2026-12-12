@@ -31,6 +31,13 @@ pub enum PatchKind {
     Move { destination: String },
 }
 
+/// A structured single-file edit from a provider's permission protocol.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PermissionEdit {
+    pub tool: String,
+    pub patch: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct TurnInput {
     pub role: Role,
@@ -93,7 +100,7 @@ pub enum DriverEvent {
     ToolCall { name: String, arguments: Value },
     MockWrite { path: String, text: String },
     SleepMs { ms: u64 },
-    Permission { id: RequestId, description: String, path: Option<String> },
+    Permission { id: RequestId, description: String, path: Option<String>, #[serde(default)] edit: Option<PermissionEdit> },
     PermissionCancelled { id: RequestId },
 }
 

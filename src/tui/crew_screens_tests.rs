@@ -327,7 +327,10 @@ impl Events<'_> {
         let permission = "apply_patch ~/.config/zsh/aliases.zsh, outside the folder";
         let id = self.request(executor, "permission", json!({"path":alias}), if stage == "approve" { "waiting" } else { "answered" })?;
         self.child(executor, "permission", permission, json!(id))?;
-        if stage == "approve" { return Ok(json!({"Permission":{"id":id,"path":alias}})); }
+        if stage == "approve" {
+            return Ok(json!({"Permission":{"id":id,"path":alias,"description":"apply_patch",
+                "edit":{"tool":"apply_patch","patch":"+alias fcl='frag crew ls'"},"tracked":true,"remember_path":true}}));
+        }
         self.add(20, EventInput { kind: "permission_answer", role: Some(Role::Executor), task: executor.task,
             parent: Some(executor.id), text: "Allowed", payload: json!(id) })?;
         self.child(executor, "tool_start", &json!([{"path":alias,"diff":"+alias fcl='frag crew ls'"}]).to_string(),
@@ -508,7 +511,7 @@ fn seed_crew(fx: &Fx, name: &str, folder: &Path, alias: &Path) -> anyhow::Result
     };
     let mut runtime: Value = serde_json::from_str(&row.runtime)?;
     let assignment = json!({"role":current,"task":position,"text":GOAL,"followup":false});
-    runtime["queue"] = if status == "running" || status == "waiting" { json!([assignment]) } else { json!([]) };
+    runtime["queue"] = if status == "running" || status == "waiting" || name == "rate" { json!([assignment]) } else { json!([]) };
     runtime["status"] = json!(status);
     runtime["goal"] = json!(if narrow { NARROW_TITLE } else { GOAL });
     runtime["started_at"] = json!(elapsed_to - minutes * 60_000);

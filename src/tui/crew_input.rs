@@ -66,6 +66,7 @@ impl Input {
         let previous = || self.text[..self.cursor].char_indices().next_back().map_or(0, |(index, _)| index);
         match key.code {
             KeyCode::Enter if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) => self.insert("\n"),
+            KeyCode::Char('?') if key.modifiers.contains(KeyModifiers::ALT) => self.insert("?"),
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => self.clear(),
             KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => self.insert(c.encode_utf8(&mut [0; 4])),
             KeyCode::Backspace => {

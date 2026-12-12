@@ -195,7 +195,7 @@ with open(sys.argv[2]) as recorded:
     assert!(matches!(next(&mut driver)?, DriverEvent::Permission { path: None, .. }));
     driver.answer("approval".into(), Answer::Permission(true))?;
     for (request_id, granted) in [("51", true), ("52", false)] {
-        assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, description, path: None }
+        assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, description, path: None, edit: None }
             if id == request_id && description == "Allow phase10 to run marker?"));
         driver.answer(request_id.into(), Answer::Permission(granted))?;
     }

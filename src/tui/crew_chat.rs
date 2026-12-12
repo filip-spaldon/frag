@@ -606,7 +606,10 @@ impl Chat {
                 event.payload["task_ord"], event.payload["try"]), "", width),
             "question" => marked("?", theme::warn(), &format!("asks: {}", event.text), "crew_ask", width),
             "ask_user" if !row.note.is_empty() =>
-                marked("↳ Coordinator:", self.coordinator_style(), "asking you", &row.note, width),
+                marked("↳ Coordinator:", self.coordinator_style(),
+                    event.payload["reason"].as_str().filter(|reason| !reason.is_empty() && *reason != event.text)
+                        .or_else(|| (!event.text.is_empty() && event.text.ends_with("asking you")).then_some(event.text.as_str()))
+                        .unwrap_or("asking you"), &row.note, width),
             "ask_user" => marked("?", theme::warn(), &format!("asks: {}", event.text), "crew_ask_user", width),
             "answer" if event.payload["answered_by"] == "coordinator" =>
                 marked("↳ Coordinator:", self.coordinator_style(), &event.text, "answered without you", width),
@@ -616,6 +619,7 @@ impl Chat {
                 });
                 marked("!", theme::warn(), &format!("approval: {description}"), "approvals: ask", width)
             }
+            "permission_remembered" => marked("✓", theme::ok(), &event.text, "", width),
             "permission_answer" => {
                 let allowed = event.text.eq_ignore_ascii_case("allowed");
                 let (mark, style) = verdict_style(allowed);

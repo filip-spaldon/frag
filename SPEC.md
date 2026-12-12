@@ -1099,12 +1099,13 @@ read-only sandbox, Agy plan). Codex write roles run in the `workspace-write` san
 policy `never` (auto) or `untrusted` (ask). `on-request` never asked for edits inside the
 workspace, so `ask` gave no cards; `untrusted` asks for edits and for every command outside
 Codex's own safe list, including reads run through `bash -lc`. `/approvals` and `frag crew approvals` change the mode during the
-run. Bare `/approvals` opens a picker for auto, ask and bypass. Use the arrow keys and
-`enter` or press `1`, `2` or `3`. Bypass still asks for typed confirmation. Changes apply
-from each role's next turn. The approval card shows the requesting role and mode. Choose Deny
-or Allow with the arrow keys and confirm with `enter`. A new card starts on Deny. Card keys
-work while the input is empty. The engine polls native permission waits. An agent cancellation
-or resolution closes the matching card. The Diff tab says `1 file` or `N files`. In the New
+run. Bare `/approvals` opens auto, ask and bypass. Select with arrows or a digit, then press
+`enter`. Page through descriptions with PgUp/PgDn. Bypass requires typed confirmation, and
+changes apply from each role's next turn. Approval cards start on Deny. Read or scroll through
+the request before choosing Allow. Confirm with `enter`. When the provider supplies a patch,
+the card shows a preview and line counts. A structured single-file edit with an exact,
+symlink-free path can be remembered in memory for the crew run. Chat records each later
+approval granted by that path. Native cancellation or resolution closes the matching card. The Diff tab says `1 file` or `N files`. In the New
 crew dialog, `←→` on a git mode the folder cannot use moves to snapshots.
 
 **Questions.** `[crew] questions`: `ask` (default; roles may ask) or `assume` (they note
@@ -1112,8 +1113,10 @@ assumptions). A role asks with `crew_ask` and ends its turn; the Coordinator ans
 context with `crew_answer` or forwards it with `crew_ask_user`. At most `max_questions_per_task`
 (3) per task; then the Coordinator decides or asks you. Sensitive questions (scope, deletion,
 outside files, public actions) always reach you. The question card shows "Executor asks · via
-Coordinator" with numbered options or a typed answer; the input prompt reads `Answer`. Replies
-carry the request ID, so a stale answer is rejected by the engine.
+Coordinator" and the Coordinator's reason when supplied. Options scroll into view. The Answer
+buffer belongs to the request and accepts literal slash-prefixed text. F4 switches between
+answer and slash-command input. The message draft returns after the question. Replies carry the
+request ID, and the engine rejects stale replies.
 
 **No token or time limit.** Nothing pauses a crew for the tokens it used or the time it ran: you
 watch the quota. Tries per task, questions per task, stall detection and the agents' own rate
@@ -1254,9 +1257,9 @@ refresh that shows no card or another card (a later HEAD pause starts unarmed: t
 from its `paused` event, so a resume and a new pause between two refreshes still give a new card). Adopt refuses when the crew's last commit is not an
 ancestor of the new tip (`git merge-base --is-ancestor`, after `git reset --hard HEAD~3` or a
 rebase): the runtime then also has `head_rewritten` and the card says the branch no longer
-contains the crew's last commit and offers only `1 switch back` and `2 stop`. Adopt and switch back are `Command::Head` (inbox `head`
-with `{"choice":"adopt"|"switch_back"}`) and resume the crew; `/resume` keeps failing while HEAD
-differs. A resume or HEAD choice during the pause first refreshes `head_rewritten`, so a reset
+contains the crew's last commit and offers only `1 switch back` and `2 stop`. All three
+choices send the active pause event ID, and the engine rejects a stale ID before acting. Adopt
+and switch back resume the crew. `/resume` keeps failing while HEAD differs. A resume or HEAD choice during the pause first refreshes `head_rewritten`, so a reset
 made after the pause (commit, pause, `git reset --hard`) switches the card to the rewritten
 variant even when the command fails. `frag crew show` prints `runtime: {head_moved,
 head_rewritten}`. Quit with such a crew
@@ -1389,6 +1392,10 @@ active gives way to the title and State.
   sidebar, and `a m e o` change it (in Diff, `m` merges when offered). The footer shows keys
   for the active pane. `esc` returns to the list while the crew runs. Unsent input stays with
   the crew. Slash commands include `/pause /resume /steer /stop /fix /model /effort /agent /approvals`.
+  Values in agent, model and effort commands filter their live pickers. Confirm a row to apply
+  it. An unavailable catalog leaves the role as it is and offers Retry. F2 opens scrollable
+  details. A refreshed catalog requires renewed confirmation and a pending choice is rejected
+  if its role's agent or model changed. The footer keeps Esc and Keys visible when they fit.
 - Chat projects events into role-turn blocks. A bold agent-colored role header shows the model,
   effort, task number, retry and local clock. Older turns fall back to the current role
   configuration. At narrow widths the header drops model and effort and tools use less padding.

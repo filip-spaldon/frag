@@ -43,9 +43,12 @@ pub(super) struct Picker {
     /// Choosing a model with efforts opens a second step before applying either value.
     pending: Option<String>,
     filter: String,
-    selected: Option<(String, String)>,
+    selected: std::cell::RefCell<Option<(String, String)>>,
     /// Why the list opened by itself: the typed value is not offered.
     notice: Option<String>,
+    generation: std::cell::Cell<Option<Option<i64>>>,
+    details: Option<usize>,
+    detail_end: std::cell::Cell<usize>,
 }
 
 enum Row<'a> { Agent(AgentKind), Model(&'a ModelInfo), Effort(&'a str, &'a str) }
@@ -117,17 +120,25 @@ pub(super) fn key_line(pairs: &[(&str, &str)], gap: &'static str) -> Line<'stati
     Line::from(spans)
 }
 
+fn generation(catalog: &State<Vec<ModelInfo>>) -> Option<i64> {
+    match catalog { State::Ready(_, at) => Some(*at), _ => None }
+}
+
+pub(super) fn can_retry(catalog: &State<Vec<ModelInfo>>) -> bool {
+    matches!(catalog, State::Unavailable(_)) || matches!(catalog, State::Ready(models, _) if models.is_empty())
+}
+
 impl Picker {
     pub(super) fn new(kind: Kind, label: &str, agent: AgentKind, model: &str, effort: &str) -> Self {
         Self {
             label: label.into(), agent, model: model.into(), effort: effort.into(), kind,
-            pending: None, filter: String::new(), selected: None, notice: None,
+            pending: None, filter: String::new(), selected: Default::default(), notice: None, generation: Default::default(), details: None, detail_end: Default::default(),
         }
     }
 
-    /// Opens on a typed value the agent does not offer, with the value as the filter.
-    pub(super) fn refused(self, value: &str, notice: String) -> Self {
-        self.filtered(value, Some(notice))
+    pub(super) fn with_catalog(self, catalog: &State<Vec<ModelInfo>>) -> Self {
+        self.generation.set(Some(generation(catalog)));
+        self
     }
 
     pub(super) fn filtered(mut self, value: &str, notice: Option<String>) -> Self {
@@ -147,7 +158,7 @@ impl Picker {
         let mut selected = 0;
         let mut rows = Vec::new();
         if matches!(self.kind(), Kind::Agent) {
-            for &agent in data.agents.iter().filter(|agent| agent.name().to_lowercase().contains(&filter)) {
+            for &agent in data.agents.iter().filter(|agent| agent.name().to_lowercase().contains(&filter) || agent.as_str().contains(&filter)) {
                 if agent == self.agent { selected = rows.len(); }
                 rows.push(Row::Agent(agent));
             }
@@ -179,7 +190,7 @@ impl Picker {
                 }
             }
         }
-        let selected = match &self.selected {
+        let selected = match self.selected.borrow().as_ref() {
             Some((id, effort)) => rows.iter().position(|row| row.key() == (id.as_str(), effort.as_str())),
             None => (!rows.is_empty()).then_some(selected),
         };
@@ -189,20 +200,38 @@ impl Picker {
     pub(super) fn key(&mut self, key: KeyEvent, data: Data<'_>) -> Action {
         match key.code {
             KeyCode::Esc => return Action::Cancel,
-            KeyCode::Char('r') if !matches!(self.kind(), Kind::Agent) && matches!(data.catalog, State::Unavailable(_)) =>
+            KeyCode::F(2) => {
+                self.details = self.details.is_none().then_some(0);
+                return Action::Keep;
+            }
+            KeyCode::Char('r') if !matches!(self.kind(), Kind::Agent) && can_retry(data.catalog) =>
                 return Action::Retry(self.agent),
             _ => {}
+        }
+        let next = generation(data.catalog);
+        let refreshed = self.generation.replace(Some(next)).is_some_and(|previous| previous != next);
+        if let Some(at) = self.details.as_mut() {
+            match key.code {
+                KeyCode::Up | KeyCode::PageUp => *at = at.saturating_sub(1),
+                KeyCode::Down | KeyCode::PageDown => *at = at.saturating_add(1).min(self.detail_end.get()),
+                _ => {}
+            }
+            return Action::Keep;
+        }
+        if refreshed && !matches!(self.kind(), Kind::Agent) && key.code == KeyCode::Enter {
+            self.notice = Some("Catalog updated · confirm a live row".into());
+            return Action::Keep;
         }
         let (rows, at) = self.rows(&data);
         match key.code {
             KeyCode::Down | KeyCode::Tab if !rows.is_empty() =>
-                self.selected = Some(rows[at.map_or(0, |at| (at + 1) % rows.len())].selection()),
+                *self.selected.get_mut() = Some(rows[at.map_or(0, |at| (at + 1) % rows.len())].selection()),
             KeyCode::Up | KeyCode::BackTab if !rows.is_empty() =>
-                self.selected = Some(rows[at.map_or(rows.len() - 1, |at| (at + rows.len() - 1) % rows.len())].selection()),
+                *self.selected.get_mut() = Some(rows[at.map_or(rows.len() - 1, |at| (at + rows.len() - 1) % rows.len())].selection()),
             KeyCode::PageDown if !rows.is_empty() =>
-                self.selected = Some(rows[at.map_or(0, |at| (at + 5).min(rows.len() - 1))].selection()),
+                *self.selected.get_mut() = Some(rows[at.map_or(0, |at| (at + 5).min(rows.len() - 1))].selection()),
             KeyCode::PageUp if !rows.is_empty() =>
-                self.selected = Some(rows[at.map_or(0, |at| at.saturating_sub(5))].selection()),
+                *self.selected.get_mut() = Some(rows[at.map_or(0, |at| at.saturating_sub(5))].selection()),
             KeyCode::Enter => match at.and_then(|at| rows.get(at)) {
                 Some(Row::Agent(agent)) => return Action::Apply(Choice::Agent(*agent)),
                 Some(Row::Model(model)) if model.efforts.is_empty() =>
@@ -213,7 +242,7 @@ impl Picker {
                     self.pending = Some(model.id.clone());
                     self.filter.clear();
                     self.notice = None;
-                    self.selected = Some((model.id.clone(), self.effort.clone()));
+                    *self.selected.get_mut() = Some((model.id.clone(), self.effort.clone()));
                 }
                 Some(Row::Effort(_, effort)) => return Action::Apply(match &self.pending {
                     Some(model) => Choice::Model { id: model.clone(), effort: (*effort).into() },
@@ -221,7 +250,7 @@ impl Picker {
                 }),
                 None => {}
             },
-            _ => if text_edit(&mut self.filter, key) { self.selected = None; self.notice = None; },
+            _ => if text_edit(&mut self.filter, key) { *self.selected.get_mut() = None; self.notice = None; },
         }
         Action::Keep
     }
@@ -243,6 +272,7 @@ impl Picker {
             match data.catalog {
                 State::Loading => lines.push(Line::styled(asking(self.agent), theme::dim())),
                 State::Unavailable(reason) => lines.push(Line::styled(format!("unavailable · {reason}"), theme::dim())),
+                State::Ready(models, _) if models.is_empty() => lines.push(Line::styled("unavailable · agent offers no models", theme::dim())),
                 State::Ready(..) => {}
             }
         }
@@ -271,9 +301,46 @@ impl Picker {
         }
     }
 
+    fn detail_rows(&self, data: &Data<'_>, width: usize, room: usize, at: usize) -> Vec<Line<'static>> {
+        let (rows, selected) = self.rows(data);
+        let mut lines = self.status(data);
+        match selected.and_then(|i| rows.get(i)) {
+            Some(Row::Agent(agent)) => {
+                lines.push(Line::styled(agent.name(), theme::agent(*agent)));
+                if let Some(hint) = data.hints.iter().find(|hint| hint.agent == *agent) {
+                    if hint.same_vendor {
+                        lines.push(Line::raw("Same vendor as the Executor. A different vendor gives an independent check."));
+                    }
+                    if !hint.profile.is_empty() { lines.push(Line::raw(hint.profile.clone())); }
+                    if let Some(limit) = &hint.limit { lines.push(Line::raw(limit.clone())); }
+                }
+            }
+            Some(Row::Model(model)) => {
+                lines.push(Line::raw(model_name(model).to_owned()));
+                lines.push(Line::raw(model.description.clone()));
+            }
+            Some(Row::Effort(_, effort)) => lines.push(Line::raw((*effort).to_owned())),
+            None if lines.is_empty() => lines.push(Line::raw(self.note(data))),
+            None => {}
+        }
+        let lines: Vec<_> = lines.iter().flat_map(|line| ui::wrap_line(line, width)).collect();
+        let end = lines.len().saturating_sub(room.max(1));
+        self.detail_end.set(end);
+        lines.into_iter().skip(at.min(end)).take(room).collect()
+    }
+
     /// The choices around the selected one, at most `room` of them.
     fn choices(&self, data: &Data<'_>, rows: &[Row<'_>], selected: Option<usize>, width: usize, room: usize) -> Vec<Line<'static>> {
         let profile = data.hints.iter().map(|hint| Line::raw(&hint.profile).width()).max().unwrap_or(0);
+        let model_column = rows.iter().filter_map(|row| match row {
+            Row::Model(model) => {
+                let effort = self.preview_effort(model, data.catalog);
+                let name = Line::raw(model_name(model)).width();
+                Some(name + if effort.is_empty() { 0 } else { 3 + Line::raw(effort).width() }
+                    + if model.default { 10 } else { 0 })
+            }
+            _ => None,
+        }).max().unwrap_or(0);
         let start = selected.unwrap_or(0).saturating_sub(room.saturating_sub(1));
         let mut lines = Vec::new();
         for (i, row) in rows.iter().enumerate().skip(start).take(room) {
@@ -307,7 +374,9 @@ impl Picker {
                         spans.push(Span::styled(effort.to_owned(), theme::effort(effort)));
                     }
                     if model.default { spans.push(Span::styled("   default", theme::dim())); }
-                    if !model.description.is_empty() { spans.push(Span::styled(format!("   {}", model.description), theme::dim())); }
+                    let used = spans.iter().map(Span::width).sum::<usize>();
+                    spans.push(Span::raw(" ".repeat((model_column + 5).saturating_sub(used))));
+                    if !model.description.is_empty() { spans.push(Span::styled(model.description.clone(), theme::dim())); }
                 }
                 Row::Effort(_, effort) => spans.push(Span::styled((*effort).to_owned(), theme::effort(effort))),
             }
@@ -325,13 +394,25 @@ impl Picker {
 
     /// Title, edge note and at most `cap` rows for a card of the console. With one row the status
     /// goes to the note, so a choice stays visible.
+    fn hold_selection(&self, rows: &[Row<'_>], selected: Option<usize>) {
+        if let Some(row) = selected.and_then(|i| rows.get(i)) {
+            self.selected.borrow_mut().get_or_insert_with(|| row.selection());
+        }
+    }
+
     pub(super) fn card(&self, data: &Data<'_>, width: usize, cap: usize) -> (String, String, Vec<Line<'static>>) {
+        if let Some(at) = self.details {
+            return (self.title(), "Details".into(), self.detail_rows(data, width, cap, at));
+        }
         let (rows, selected) = self.rows(data);
+        self.hold_selection(&rows, selected);
         let status = self.status(data);
         let mut note = self.note(data);
         let mut lines = Vec::new();
         if cap > 1 {
             lines = status.iter().flat_map(|line| ui::wrap_line(line, width.max(1))).take(cap - 1).collect();
+        } else if !status.is_empty() && rows.is_empty() {
+            lines = status.iter().rev().flat_map(|line| ui::wrap_line(line, width)).take(cap).collect();
         } else if !status.is_empty() {
             note = status.iter().map(Line::to_string).collect::<Vec<_>>().join(" · ");
         }
@@ -342,8 +423,10 @@ impl Picker {
 
     pub(super) fn hints(&self, data: &Data<'_>) -> Vec<(&'static str, &'static str)> {
         let (rows, selected) = self.rows(data);
-        if matches!(data.catalog, State::Unavailable(_)) && !matches!(self.kind(), Kind::Agent) {
-            vec![("r", "Retry"), ("esc", "Cancel")]
+        if self.details.is_some() {
+            vec![("↑↓", "Scroll"), ("F2", "List"), ("esc", "Cancel")]
+        } else if can_retry(data.catalog) && !matches!(self.kind(), Kind::Agent) {
+            vec![("r", "Retry"), ("F2", "Details"), ("esc", "Cancel")]
         } else if rows.is_empty() {
             vec![("esc", "Cancel")]
         } else {
@@ -354,6 +437,7 @@ impl Picker {
                 } else { "Apply" };
                 keys.push(("enter", enter));
             }
+            keys.push(("F2", "Details"));
             keys.push(("esc", "Cancel"));
             keys
         }
@@ -361,7 +445,9 @@ impl Picker {
 
     /// Draw as a dialog in the middle of `area`.
     pub(super) fn draw(&self, frame: &mut Frame, area: Rect, data: Data<'_>) {
+        if self.generation.get().is_none() { self.generation.set(Some(generation(data.catalog))); }
         let (rows, selected) = self.rows(&data);
+        self.hold_selection(&rows, selected);
         let width = area.width.min(102);
         let mut note = match (self.kind(), data.catalog) {
             (Kind::Model | Kind::Effort, State::Loading) => asking(self.agent),
@@ -372,15 +458,22 @@ impl Picker {
         let width_inside = usize::from(width.saturating_sub(4));
         let note = ui::wrap_line(&Line::styled(note, theme::dim()), width_inside.max(1));
         let shown_note = note.len().min(usize::from(area.height.saturating_sub(4)));
-        let height = area.height.min((3 + shown_note + rows.len().clamp(1, 12)) as u16);
+        let height = if self.details.is_some() { area.height.min(16) }
+            else { area.height.min((3 + shown_note + rows.len().clamp(1, 12)) as u16) };
         let rect = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
         let block = ui::pane(&self.title(), true);
         let inner = block.inner(rect);
         frame.render_widget(Clear, rect);
         frame.render_widget(block, rect);
-        let mut lines: Vec<_> = note.into_iter().take(shown_note).collect();
-        let room = usize::from(inner.height.saturating_sub(1)).saturating_sub(lines.len());
-        lines.extend(self.choices(&data, &rows, selected, width_inside, room));
+        let body = usize::from(inner.height.saturating_sub(1));
+        let lines = if let Some(at) = self.details {
+            self.detail_rows(&data, width_inside, body, at)
+        } else {
+            let mut lines: Vec<_> = note.into_iter().take(shown_note).collect();
+            let room = body.saturating_sub(lines.len());
+            lines.extend(self.choices(&data, &rows, selected, width_inside, room));
+            lines
+        };
         if inner.height == 0 { return; }
         frame.render_widget(Paragraph::new(lines), Rect { height: inner.height - 1, ..inner });
         frame.render_widget(Paragraph::new(keys(&self.hints(&data))), Rect { y: inner.bottom() - 1, height: 1, ..inner });
@@ -406,6 +499,8 @@ mod tests {
         assert!(matches!(key(&mut picker, KeyCode::Enter, &removed), Action::Keep));
 
         assert!(matches!(key(&mut picker, KeyCode::Enter, &original), Action::Keep));
+        assert!(matches!(key(&mut picker, KeyCode::Enter, &original), Action::Keep));
+        assert!(picker.pending.is_some());
         let changed = State::Ready(vec![model("second", &["high"])], 3);
         assert!(matches!(key(&mut picker, KeyCode::Enter, &changed), Action::Keep));
         key(&mut picker, KeyCode::Down, &changed);

@@ -12,6 +12,10 @@ mod tests {
         assert!(cfg.validate().is_err());
         let cfg: CrewConfig = toml::from_str("[presets.cheap]\ntester='codex:gpt-6.1-sol:low'\n")?;
         assert!(cfg.preset("cheap")?[&Role::Tester].is_some());
+        // A role default never turns on a role the built-in preset has off.
+        let cfg: CrewConfig = toml::from_str("[presets.cheap]\ncoordinator='claude:haiku:low'\n[roles.planner]\nagent='codex'\nmodel='m'\neffort='low'\n")?;
+        assert!(cfg.preset("cheap")?[&Role::Planner].is_none() && cfg.preset("cheap")?[&Role::Tester].is_none());
+        assert_eq!(cfg.preset("default")?[&Role::Planner].as_ref().unwrap().model, "m");
         Ok(())
     }
 }
@@ -140,7 +144,8 @@ impl CrewConfig {
         Role::ALL.into_iter().zip(specs).map(|(role, spec)| {
             let value = custom.and_then(|preset| preset.get(&role));
             let config = match (value, self.roles.get(&role)) {
-                (None, Some(own)) if follows_roles => Some(own.clone()),
+                // A role the built-in preset has off stays off: a role default only edits its spec.
+                (None, Some(own)) if follows_roles && spec != "off" => Some(own.clone()),
                 _ => RoleConfig::parse(value.map_or(spec, String::as_str)).with_context(|| format!("crew preset {name}, role {role}"))?,
             };
             ensure!(!role.required() || config.is_some(), "{role} is required");

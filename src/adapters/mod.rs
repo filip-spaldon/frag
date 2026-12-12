@@ -39,6 +39,8 @@ pub struct Injection {
     /// Shared subagents a crew role may use (name, file). Claude gets them in its plugin
     /// directory; Codex and Agy list them in the role instructions.
     pub subagents: Vec<(String, PathBuf)>,
+    /// Claude crew roles: subagent names to deny (`--disallowedTools`); `*` denies every subagent.
+    pub denied_subagents: Vec<String>,
 }
 
 #[derive(Clone, Debug)]

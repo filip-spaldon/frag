@@ -1755,3 +1755,126 @@ fn a_role_cannot_be_turned_off_while_it_works() -> Result<()> {
     assert!(db::crew(&fixture.store()?.conn, engine.id())?.roles[&Role::Planner].is_some());
     Ok(())
 }
+
+// Phase 4 review fixes: limit backoff, resume on a role change, gate holding, gate hand-back.
+
+fn rate_limited(reset: Option<i64>) -> Vec<DriverEvent> {
+    vec![DriverEvent::RateLimited { resets_at: reset }]
+}
+
+#[test]
+fn a_reset_in_the_past_waits_with_a_doubling_backoff_and_then_gives_up() -> Result<()> {
+    let mut turns = vec![rate_limited(Some(1)); 7];
+    turns.push(vec![message("Finished")]);
+    let fixture = Fixture::new(Script([(Role::Coordinator, turns)].into()))?;
+    let mut engine = limited_crew(&fixture)?;
+    let mut now = 0;
+    for hit in 1..=5i64 {
+        let wait = (60_000 * (1 << (hit - 1))).min(900_000);
+        assert_eq!(engine.next_resume(), Some(now + wait), "hit {hit}");
+        now += wait;
+        engine.set_now(now - 1);
+        assert!(!engine.resume_if_due()?, "not before the backoff ends");
+        engine.set_now(now);
+        assert!(engine.resume_if_due()?);
+        drive(&mut engine)?;
+    }
+    assert_eq!(texts(&fixture, engine.id(), "rate_limit")?.len(), 6);
+    assert_eq!(engine.next_resume(), None, "reset unknown after repeated hits");
+    assert!(texts(&fixture, engine.id(), "rate_limit")?[5].contains("reset time unknown"));
+    engine.set_now(i64::MAX / 4);
+    assert!(!engine.resume_if_due()?);
+    Ok(())
+}
+
+#[test]
+fn a_finished_turn_resets_the_limit_hit_count() -> Result<()> {
+    let fixture = limit_fixture(Some(1))?;
+    let mut engine = limited_crew(&fixture)?;
+    assert_eq!(runtime(&fixture, engine.id())?["limit_hits"]["coordinator"], 1);
+    engine.set_now(60_000);
+    assert!(engine.resume_if_due()?);
+    drive(&mut engine)?;
+    assert!(runtime(&fixture, engine.id())?["limit_hits"].get("coordinator").is_none());
+    Ok(())
+}
+
+#[test]
+fn a_role_change_resumes_when_any_queued_work_can_run() -> Result<()> {
+    let script = Script([
+        (Role::Coordinator, vec![direct(), vec![message("ok")]]),
+        (Role::Planner, vec![rate_limited(Some(RESET_S))]),
+        (Role::Executor, vec![rate_limited(Some(RESET_S))]),
+    ].into());
+    let fixture = Fixture::new(script)?;
+    let mut engine = fixture.create(off())?;
+    engine.set_now(0);
+    engine.command(Command::Message("@planner look".into()))?;
+    drive(&mut engine)?;
+    let state = runtime(&fixture, engine.id())?;
+    assert_eq!(state["status"], "paused");
+    assert_eq!(state["limits"].as_object().unwrap().len(), 2, "{state}");
+    engine.command(Command::SetRole(Role::Planner, None))?;
+    let state = runtime(&fixture, engine.id())?;
+    assert_eq!(state["status"], "running", "the Coordinator can run: {state}");
+    assert_eq!(state["limit_pause"], false);
+    assert!(state["limits"]["executor"].is_number(), "the Executor stays limited");
+    Ok(())
+}
+
+#[test]
+fn a_limited_check_gate_holds_the_next_tasks_work() -> Result<()> {
+    let two = json!({"tasks":[
+        {"title":"One","details_md":"","verify_md":"check one"},
+        {"title":"Two","details_md":"","verify_md":"check two"}]});
+    let script = Script([
+        (Role::Coordinator, vec![vec![call("crew_set_tasks", two), assign(Role::Executor)], vec![assign(Role::Executor)]]),
+        (Role::Executor, vec![vec![write("sample", "one"), done()], vec![write("other", "two"), done()]]),
+        (Role::Tester, vec![rate_limited(Some(RESET_S)), vec![test("pass")]]),
+        (Role::Reviewer, vec![vec![review("pass")]]),
+    ].into());
+    let fixture = Fixture::new(script)?;
+    let mut engine = fixture.create(CrewConfig::default())?;
+    engine.set_now(0);
+    for _ in 0..50 {
+        engine.step()?;
+        if runtime(&fixture, engine.id())?["queue"][0]["role"] == "tester" { break; }
+    }
+    engine.command(Command::Message("go on".into()))?;
+    drive(&mut engine)?;
+    let events = db::events(&fixture.store()?.conn, engine.id())?;
+    let executor_turns = events.iter().filter(|e| e.kind == "turn" && e.role == Some(Role::Executor)).count();
+    assert_eq!(executor_turns, 1, "task 2 waits for task 1's tester");
+    let state = runtime(&fixture, engine.id())?;
+    assert_eq!(state["status"], "paused");
+    assert_eq!(state["limit_pause"], true);
+    assert_eq!(state["queue"].as_array().unwrap().len(), 2, "{state}");
+    Ok(())
+}
+
+#[test]
+fn turning_a_check_off_cancels_its_gate_and_hands_back_the_full_text() -> Result<()> {
+    let script = Script([
+        (Role::Coordinator, vec![direct(), vec![message("replanned")]]),
+        (Role::Executor, vec![vec![write("sample", "one"), done()]]),
+        (Role::Tester, vec![rate_limited(Some(RESET_S))]),
+    ].into());
+    let fixture = Fixture::new(script)?;
+    let mut engine = fixture.create(CrewConfig::default())?;
+    engine.set_now(0);
+    drive(&mut engine)?;
+    let state = runtime(&fixture, engine.id())?;
+    assert_eq!(state["queue"][0]["role"], "tester", "{state}");
+    let full = state["queue"][0]["text"].as_str().unwrap().to_owned();
+    let tasks = db::tasks(&fixture.store()?.conn, engine.id())?;
+    assert_eq!(tasks[0].status.to_string(), "testing");
+    engine.command(Command::SetRole(Role::Tester, None))?;
+    let tasks = db::tasks(&fixture.store()?.conn, engine.id())?;
+    assert_eq!(tasks[0].status.to_string(), "running", "the gate is cancelled, not passed");
+    let state = runtime(&fixture, engine.id())?;
+    let text = state["queue"][0]["text"].as_str().unwrap();
+    assert_eq!(state["queue"][0]["role"], "coordinator");
+    assert!(text.contains("check of task 1 is cancelled") && text.ends_with(&full), "{text}");
+    assert_eq!(state["status"], "running");
+    Ok(())
+}

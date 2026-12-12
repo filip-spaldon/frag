@@ -196,3 +196,34 @@ fn claude_plugin_holds_only_the_role_subagents_and_codex_instructions_list_them(
     assert!(crate::render::codex_instructions(&paths, &cfg).contains("- lint:"));
     Ok(())
 }
+
+#[test]
+fn claude_role_denies_every_subagent_it_may_not_use() -> Result<()> {
+    use super::driver::denied_subagents;
+    let (_temp, paths, _cfg) = subagent_fixture()?;
+    let some = denied_subagents(&paths, &["rev".into()]);
+    assert!(some.contains(&"lint".to_owned()) && some.contains(&"Explore".to_owned())
+        && some.contains(&"general-purpose".to_owned()) && !some.contains(&"rev".to_owned()), "{some:?}");
+    assert_eq!(denied_subagents(&paths, &[]), ["*"], "nothing allowed denies all");
+    let rules = crate::adapters::claude::subagent_deny_rules(&some);
+    assert!(rules.contains(&"Task(lint)".to_owned()) && rules.contains(&"Agent(Explore)".to_owned()));
+    assert_eq!(crate::adapters::claude::subagent_deny_rules(&["*".into()]), ["Task", "Agent"]);
+    Ok(())
+}
+
+#[test]
+fn codex_and_agy_role_instructions_state_the_subagent_scope() {
+    let some = crate::render::subagent_scope_note(&["rev".into(), "lint".into()]);
+    assert!(some.contains("only these subagents: rev, lint") && some.contains("home instructions does not apply"), "{some}");
+    let none = crate::render::subagent_scope_note(&[]);
+    assert!(none.contains("uses no subagents") && none.contains("does not apply"), "{none}");
+}
+
+#[test]
+fn a_subagent_named_like_the_none_marker_is_ignored() -> Result<()> {
+    let (_temp, paths, _cfg) = subagent_fixture()?;
+    std::fs::write(paths.config_dir.join("agents/-.md"), "---\nname: -\n---\nBody\n")?;
+    let names: Vec<String> = crate::settings::subagents(&paths).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["lint", "rev"]);
+    Ok(())
+}

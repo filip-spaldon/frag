@@ -179,7 +179,8 @@ pub fn subagents(paths: &Paths) -> Vec<(String, PathBuf)> {
         files.sort();
         for f in files {
             let stem = f.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            if !out.iter().any(|(n, _)| *n == stem) {
+            // `-` is the crew's "no subagents" marker (`NO_SUBAGENTS`), never a subagent name.
+            if stem != crate::crew::config::NO_SUBAGENTS && !out.iter().any(|(n, _)| *n == stem) {
                 out.push((stem, f));
             }
         }
@@ -202,7 +203,11 @@ fn roles_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
         let own = cfg.crew.roles.contains_key(&role);
         out.push(Entry {
             name: format!("{} default", role_title(role)),
-            detail: spec.map_or("off".into(), |spec| format!("{} · {} · {}", spec.agent.name(), spec.model, spec.effort)),
+            detail: spec.map_or_else(|| match cfg.crew.roles.get(&role) {
+                // Off stays off; the saved spec applies when the role is turned on.
+                Some(own) => format!("off (saved: {} · {} · {})", own.agent.name(), own.model, own.effort),
+                None => "off".into(),
+            }, |spec| format!("{} · {} · {}", spec.agent.name(), spec.model, spec.effort)),
             path: None, scope: None, kind: Kind::CrewRole(role),
             note: own.then(|| "yours".into()),
         });

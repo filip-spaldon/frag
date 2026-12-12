@@ -1011,7 +1011,9 @@ straight to the Executor. A role spec is `agent:model:effort`, `off`, or with a 
 | `review-only` | claude haiku low | off | codex gpt-6.1-sol low | codex gpt-6.1-sol low | claude opus high |
 
 User presets live in `[crew.presets.<name>]`. A role a user preset leaves out, and every role of
-`default`, follows `[crew.roles.<role>]` when set; `cheap` and `review-only` stay fixed.
+`default`, follows `[crew.roles.<role>]` when set; `cheap` and `review-only` stay fixed. A role
+the built-in preset has off stays off (editing its default in Settings keeps it off and shows
+`off (saved: ...)`); only a preset or the role's on/off toggle turns it on.
 
 **Flow.** The first console message is the goal. The Coordinator gets the current card (including
 the next runnable task) on each turn and routes by tool calls: plan, then tasks. After each task
@@ -1069,7 +1071,12 @@ front of the queue, other roles' queued work keeps running, and the crew pauses 
 queued assignment belongs to a limited role (`runtime.limits`, `limit_pause`; the role shows
 `rate limit`). Agents report the reset as Unix seconds. The crew resumes by itself at the reset
 plus 30 s, unless the user paused, stopped, resumed or restarted it since. With no reset time it
-stays paused and says so (`reset time unknown`). Switching the limited role's agent (`/agent`,
+stays paused and says so (`reset time unknown`). A reset in the past or inside the margin still
+waits at least 60 s from the hit; repeated hits of one role without a finished turn double the
+wait (cap 15 min) and after 5 the reset counts as unknown (paused until you resume). While a
+task's check (Tester or Reviewer) waits on a limited role, assignments of later tasks are held;
+only Coordinator turns run. A role change resumes the crew when any queued assignment can run.
+Switching the limited role's agent (`/agent`,
 Roles tab `a`) drops its limit and resumes. A hosted engine and `frag crew run` wait in their
 loop for the timer; the TUI hosts paused rate-limited crews on start, and `frag crew run` waits
 for a known future reset instead of resuming at once. The console header shows
@@ -1080,7 +1087,10 @@ only releases its engine (`Release`); the state stays paused.
 (respawn with a seed when the process cannot switch); an agent change respawns the role with a
 seed. Optional roles turn off and on from the Roles tab (`a`, `m`, `e`, `o`) and `/model`,
 `/effort`, `/agent [@role]`. Turning a role off hands its queued assignments to the Coordinator
-(a `handback` event, a Coordinator turn and a `Decision:` line in its card); a role with a
+(a `handback` event, a Coordinator turn with the full assignment text and a `Decision:` line in
+its card). A Tester or Reviewer assignment of a task in `testing` or `reviewing` is a gate: it is
+cancelled explicitly, the task goes back to `running` and the Coordinator re-plans it (for
+example assigns the Executor); it is never passed unchecked. A role with a
 running turn or an open question cannot be turned off. Coordinator and Executor cannot be off.
 
 **Subagents per role.** `[crew.roles.<role>] subagents` and the fourth part of a preset spec
@@ -1089,8 +1099,14 @@ none. In the Roles tab `s` opens a picker (`space` toggles, `esc` closes); each 
 `SetRole` change and does not restart the role: the next process gets it. Claude: the crew plugin
 directory holds only the allowed `agents/<name>.md` next to the edit hook. Codex and Agy: the
 role instructions list only the allowed subagents (name, description, file). The Coordinator gets
-none. Claude's built-in subagents (for example Explore) stay available; frag cannot remove them
-per role. The Chat nests subagent lines under their parent tool line; `f` cycles the filter
+none. Claude: frag's Claude home holds every shared subagent, so the role also gets
+`--disallowedTools` deny rules (`Task(name)` and `Agent(name)`, both spellings) for every shared
+subagent it may not use and for the built-ins (Explore, general-purpose, Plan, statusline-setup,
+claude-code-guide); with nothing allowed (the Coordinator, or `-`) the whole `Task` and `Agent`
+tools are denied. Enforced, but LIVE-CHECK: the exact rule syntax against a real role. Codex and
+Agy: the home instructions list every subagent, so the role instructions end with a "Subagent
+scope" note (only the listed ones, the home list does not apply, the Coordinator uses none). This
+is instruction-level, not enforced. A subagent file named `-` is ignored (`-` is the none marker). The Chat nests subagent lines under their parent tool line; `f` cycles the filter
 through all, each role, then each subagent seen.
 
 **Drivers.**
@@ -1221,7 +1237,7 @@ permission in that run, and the scoped approval fix passed protocol tests.
 - An authenticated Agy handoff with the scoped approval fix (Phase 4 task 6).
 - Context percent per role is unknown.
 - A crew snapshot format with a privacy scan, so a team member can read another member's crew.
-- Claude built-in subagents cannot be removed per role.
+- Subagent limits are enforced only for Claude (deny rules, LIVE-CHECK); Codex and Agy follow instructions.
 - Real-agent reset times: Claude reports `resetsAt`; Codex and Agy give none.
 - Phase 5: remove the native TUI (`o`, `frag resume`, PTY host, `write_native`), so shared
   workspace sessions open as a crew too (ends N4 exception 1).

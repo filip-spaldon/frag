@@ -603,3 +603,13 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   tools per role, config keys, Phase 2b live checks, open items). Section 14 keeps the key table
   and points to 16.5. README: Crew part (start in the TUI and CLI, presets, safety). No code
   changes. Open: authenticated Agy handoff (task 6), Phase 5 removes the native TUI.
+- 2026-12-12 Crew Phase 4 review fixes. Subagent limits: Claude crew roles get
+  `--disallowedTools` deny rules (`Task(x)` and `Agent(x)`) for every shared subagent not allowed
+  and for the built-ins, all of `Task`/`Agent` when none is allowed (LIVE-CHECK); Codex and Agy
+  role instructions end with a "Subagent scope" note (instruction-level only); a subagent named
+  `-` is ignored. Rate limits: wait at least 60 s after a hit even for a past reset, doubling per
+  repeated hit (cap 15 min), reset unknown after 5; a role change resumes when any queued work
+  can run; a limited check gate holds later tasks' assignments. Role-off hand-back keeps the
+  full text and cancels a Tester/Reviewer gate (task back to running). A role the built-in preset
+  has off stays off when a role default is saved. Tests: 490 (9 new), build and strict Clippy pass.
+  Open: LIVE-CHECK of the deny rules, the real Task/Agent tool name and rate-limit backoff.

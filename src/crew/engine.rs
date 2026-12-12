@@ -93,6 +93,9 @@ struct Runtime {
     /// The crew is paused by `limits` alone and resumes by itself after the last reset.
     #[serde(default)]
     limit_pause: bool,
+    /// Consecutive rate-limit hits per role since its last finished turn (backoff, give-up).
+    #[serde(default)]
+    limit_hits: BTreeMap<Role, u32>,
 }
 
 pub struct NewCrew<'a> {
@@ -124,6 +127,22 @@ pub struct Engine {
 
 /// Wait after a reported reset before the crew resumes by itself.
 pub const RESUME_MARGIN_MS: i64 = 30_000;
+/// Shortest wait after a rate-limit hit, whatever reset time the agent reports (a reset in the
+/// past would otherwise respawn the driver in a tight loop). It doubles on every repeated hit.
+const LIMIT_BACKOFF_MS: i64 = 60_000;
+const LIMIT_BACKOFF_MAX_MS: i64 = 900_000;
+/// After this many hits in a row without a finished turn the reset counts as unknown.
+const LIMIT_MAX_HITS: u32 = 5;
+
+fn runnable(state: &Runtime, assignment: &Assignment) -> bool {
+    if state.limits.contains_key(&assignment.role) { return false; }
+    let (Some(task), true) = (assignment.task, assignment.role != Role::Coordinator) else { return true };
+    !state.queue.iter().any(|held| held.task.is_some_and(|gate| gate < task) && state.limits.contains_key(&held.role))
+}
+
+fn limit_backoff_ms(hits: u32) -> i64 {
+    LIMIT_BACKOFF_MS.saturating_mul(1 << hits.saturating_sub(1).min(10)).min(LIMIT_BACKOFF_MAX_MS)
+}
 
 /// Agents report a reset as Unix seconds; the crew keeps milliseconds.
 fn reset_ms(raw: i64) -> i64 {
@@ -269,7 +288,7 @@ impl Engine {
             active: None,
             cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
             decisions: Vec::new(), tokens: 0, started_at: now_ms(), fixture: source.fixture_id()?, pending_write: None,
-            limits: BTreeMap::new(), limit_pause: false,
+            limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(),
         };
         let engine = Self { store, paths, sid, tracker, runtime, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false };
         let tx = engine.store.immediate_tx()?;
@@ -321,6 +340,13 @@ impl Engine {
     pub(super) fn set_now(&mut self, now: i64) { self.fixed_now = Some(now); }
 
     fn now(&self) -> i64 { self.fixed_now.unwrap_or_else(now_ms) }
+
+    /// Whether a queued assignment may start now: its role is not rate limited, and no earlier
+    /// task's check is waiting on a limited role (a later task's edits would mix into that
+    /// task's diff and review). Coordinator turns always may run.
+    fn runnable(&self, assignment: &Assignment) -> bool {
+        runnable(&self.runtime, assignment)
+    }
 
     /// When the crew will resume by itself: after the last reset of a rate-limit pause whose
     /// reset times are all known. `None` when nothing is scheduled or a reset time is unknown.
@@ -459,10 +485,23 @@ impl Engine {
                 if spec.is_none() {
                     // Work queued for a role that is now off goes back to the Coordinator, who sees it as a turn and a decision.
                     let mut handed = 0;
+                    let tasks = db::tasks(&tx, &self.sid)?;
                     for assignment in self.runtime.queue.iter_mut().filter(|assignment| assignment.role == role) {
+                        // A check gate is cancelled explicitly: the task goes back to running, so the
+                        // Coordinator re-plans it (assigns the Executor) instead of leaving it stuck in
+                        // testing or reviewing, or passing it unchecked.
+                        let gate = assignment.task.filter(|_| matches!(role, Role::Tester | Role::Reviewer))
+                            .and_then(|id| tasks.iter().find(|task| task.id == id))
+                            .filter(|task| matches!(task.status, TaskStatus::Testing | TaskStatus::Reviewing));
+                        let note = if let Some(task) = gate {
+                            db::status(&tx, &self.sid, task.id, TaskStatus::Running)?;
+                            format!("The {role} check of task {} is cancelled and the task is running again: re-plan it (for example assign the Executor to finish it).", task.id)
+                        } else {
+                            "Do it another way or skip it.".to_owned()
+                        };
+                        // The full assignment text goes along: the Coordinator needs all of it.
                         *assignment = Assignment::new(Role::Coordinator, assignment.task, format!(
-                            "The user turned {role} off. Its assignment is handed back to you: do it another way or skip it.\nAssignment: {}",
-                            prompts::short(&assignment.text, 1_500)));
+                            "The user turned {role} off. Its assignment is handed back to you. {note}\nAssignment:\n{}", assignment.text));
                         handed += 1;
                     }
                     if handed > 0 {
@@ -475,7 +514,8 @@ impl Engine {
                     // Another agent has its own quota: the old role's limit does not apply to it.
                     self.runtime.limits.remove(&role);
                 }
-                if self.runtime.status == Status::Paused && self.runtime.limit_pause && self.runtime.limits.is_empty() {
+                if self.runtime.status == Status::Paused && self.runtime.limit_pause
+                    && (self.runtime.limits.is_empty() || self.runtime.queue.iter().any(|a| self.runnable(a))) {
                     self.runtime.status = Status::Running;
                     self.runtime.limit_pause = false;
                     self.log(&tx, "resumed", None, &format!("{role} changed, resuming"), Value::Null)?;
@@ -629,7 +669,7 @@ impl Engine {
         let now = self.now();
         self.runtime.limits.retain(|_, reset| reset.is_none_or(|at| at + RESUME_MARGIN_MS > now));
         if self.runtime.active.is_none() && !self.runtime.queue.is_empty()
-            && self.runtime.queue.iter().all(|a| self.runtime.limits.contains_key(&a.role)) {
+            && self.runtime.queue.iter().all(|a| !self.runnable(a)) {
             let tx = self.store.immediate_tx()?;
             self.runtime.status = Status::Paused;
             self.runtime.limit_pause = true;
@@ -723,7 +763,7 @@ impl Engine {
                 return Ok(false);
             }
         }
-        let at = self.runtime.queue.iter().position(|a| !self.runtime.limits.contains_key(&a.role)).context("no turn queued")?;
+        let at = self.runtime.queue.iter().position(|a| self.runnable(a)).context("no turn queued")?;
         let assignment = self.runtime.queue.remove(at).context("no turn queued")?;
         let role = assignment.role;
         let tx = self.store.immediate_tx()?;
@@ -951,16 +991,20 @@ impl Engine {
             }
             DriverEvent::RateLimited { resets_at } => {
                 // Only this role waits: its assignment goes back first, other roles keep their work.
-                let reset = resets_at.map(reset_ms);
+                // A reset in the past (or inside the margin) still waits: backoff, then give up.
+                let hits = { let hits = self.runtime.limit_hits.entry(role).or_insert(0); *hits += 1; *hits };
+                let floor = self.now() + limit_backoff_ms(hits) - RESUME_MARGIN_MS;
+                let reset = resets_at.map(reset_ms).filter(|_| hits <= LIMIT_MAX_HITS).map(|at| at.max(floor));
                 self.runtime.limits.insert(role, reset);
                 self.runtime.queue.push_front(turn.assignment.clone());
                 limited = true;
-                if self.runtime.queue.iter().all(|a| self.runtime.limits.contains_key(&a.role)) {
+                if self.runtime.queue.iter().all(|a| !runnable(&self.runtime, a)) {
                     self.runtime.status = Status::Paused;
                     self.runtime.limit_pause = true;
                 }
                 let text = match reset {
                     Some(at) => format!("{role} rate limited until {}", clock_text(at)),
+                    None if hits > LIMIT_MAX_HITS => format!("{role} hit its rate limit {hits} times in a row, reset time unknown: resume it yourself or switch its agent (/agent)"),
                     None => format!("{role} rate limited, reset time unknown: resume it yourself or switch its agent (/agent)"),
                 };
                 self.log(&tx, "rate_limit", Some(&turn), &text, json!({"role":role,"resets_at":reset}))?;
@@ -991,7 +1035,10 @@ impl Engine {
                 }
             }
             DriverEvent::PermissionCancelled { .. } => {}
-            DriverEvent::TurnDone { .. } => terminal = true,
+            DriverEvent::TurnDone { .. } => {
+                self.runtime.limit_hits.remove(&role);
+                terminal = true;
+            }
             DriverEvent::FileChange { path, patch, kind, .. } => {
                 if matches!(self.source, DriverSource::Mock(_)) {
                     // A fixture cannot claim a write that was never authorized or seen.

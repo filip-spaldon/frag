@@ -98,10 +98,31 @@ impl ClaudeAdapter {
             Access::Tests | Access::Write => {}
         }
         c.args(["--allowedTools", "mcp__frag"]);
+        // LIVE-CHECK: `Task(name)` / `Agent(name)` deny rules (both spellings) remove the
+        // subagent from the Task/Agent tool; verify with a real role that a denied subagent,
+        // built-ins included, is refused and the plugin's allowed one still runs.
+        let deny = subagent_deny_rules(&inj.denied_subagents);
+        if !deny.is_empty() {
+            c.arg("--disallowedTools").arg(deny.join(","));
+        }
         req.apply_env(&mut c, AgentKind::Claude);
         c.env("CLAUDE_CONFIG_DIR", &self.root);
         Ok(c)
     }
+}
+
+/// Deny rules for the subagents a crew role may not use. `*` denies the whole tool; Claude calls
+/// it `Task` in older versions and `Agent` in newer ones, so both are denied.
+pub fn subagent_deny_rules(denied: &[String]) -> Vec<String> {
+    let mut rules = Vec::new();
+    if denied.iter().any(|n| n == "*") {
+        return vec!["Task".into(), "Agent".into()];
+    }
+    for name in denied {
+        rules.push(format!("Task({name})"));
+        rules.push(format!("Agent({name})"));
+    }
+    rules
 }
 
 /// The system prompt of a crew role: shared instructions, then the role prompt. The caller
@@ -794,6 +815,7 @@ mod tests {
                 mcp_config_file: None,
                 system_prompt_file: None,
                 subagents: Vec::new(),
+                denied_subagents: Vec::new(),
             },
             initial_prompt: prompt.map(String::from),
             print,

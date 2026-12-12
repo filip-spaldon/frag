@@ -263,3 +263,21 @@ fn agy_modes_and_bypass_flag() {
         }
     }
 }
+
+#[test]
+fn claude_role_args_deny_subagents() {
+    let mut r = claude_req(Role::Executor, Approvals::Auto);
+    r.injection.denied_subagents = vec!["lint".into(), "Explore".into()];
+    let cmd = crate::adapters::claude::ClaudeAdapter::new("/claude-home".into())
+        .headless_command(&r, &crate::config::Config::default().agents.claude).unwrap();
+    let a = args(&cmd);
+    assert_eq!(value(&a, "--disallowedTools"), "Task(lint),Agent(lint),Task(Explore),Agent(Explore)");
+    r.injection.denied_subagents = vec!["*".into()];
+    let cmd = crate::adapters::claude::ClaudeAdapter::new("/claude-home".into())
+        .headless_command(&r, &crate::config::Config::default().agents.claude).unwrap();
+    assert_eq!(value(&args(&cmd), "--disallowedTools"), "Task,Agent");
+    r.injection.denied_subagents.clear();
+    let cmd = crate::adapters::claude::ClaudeAdapter::new("/claude-home".into())
+        .headless_command(&r, &crate::config::Config::default().agents.claude).unwrap();
+    assert!(!args(&cmd).iter().any(|x| x == "--disallowedTools"));
+}

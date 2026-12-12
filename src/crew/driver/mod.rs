@@ -155,11 +155,15 @@ impl DriverFactory for RealFactory {
         }
         let subagents = role_subagents(context.paths, &cfg, role, spec);
         injection.subagents = subagents.iter().map(|(name, _, file)| (name.clone(), file.clone())).collect();
+        let allowed: Vec<String> = subagents.iter().map(|(name, _, _)| name.clone()).collect();
+        // Claude: enforced with deny rules. Codex and Agy: the role instructions only say so.
+        injection.denied_subagents = denied_subagents(context.paths, &allowed);
+        let scope = crate::render::subagent_scope_note(&allowed);
         injection.instructions_text = match spec.agent {
             AgentKind::Claude => None,
-            AgentKind::Codex => Some(crate::render::codex_instructions_for(context.paths, &cfg,
-                &|name| role.access() != Access::ToolsOnly && spec.allows_subagent(name))),
-            AgentKind::Agy => Some(format!("{}{}", crate::render::agy_instructions(context.paths),
+            AgentKind::Codex => Some(format!("{}{scope}", crate::render::codex_instructions_for(context.paths, &cfg,
+                &|name| role.access() != Access::ToolsOnly && spec.allows_subagent(name)))),
+            AgentKind::Agy => Some(format!("{}{}{scope}", crate::render::agy_instructions(context.paths),
                 crate::render::subagents_section(&subagents, "follow it yourself, or give its instructions and the task to a separate process"))),
         };
         let req = HeadlessRequest {
@@ -185,6 +189,23 @@ pub fn role_subagents(paths: &Paths, cfg: &Config, role: Role, spec: &RoleConfig
     let mut agents = crate::settings::subagents_for(paths, cfg, spec.agent);
     agents.retain(|(name, _, _)| spec.allows_subagent(name));
     agents
+}
+
+/// Claude's built-in subagents. A crew role gets none of them unless it is a shared subagent.
+const CLAUDE_BUILTIN_SUBAGENTS: [&str; 5] = ["Explore", "general-purpose", "Plan", "statusline-setup", "claude-code-guide"];
+
+/// Subagents a Claude crew role must not use: every shared one (frag's Claude home holds them
+/// all) and every built-in one that is not in `allowed`; `*` when nothing is allowed.
+pub fn denied_subagents(paths: &Paths, allowed: &[String]) -> Vec<String> {
+    if allowed.is_empty() {
+        return vec!["*".into()];
+    }
+    let shared = crate::settings::subagents(paths).into_iter().map(|(name, _)| name);
+    let builtin = CLAUDE_BUILTIN_SUBAGENTS.iter().map(|name| name.to_string());
+    let mut denied: Vec<String> = shared.chain(builtin).filter(|name| !allowed.contains(name)).collect();
+    denied.sort();
+    denied.dedup();
+    denied
 }
 
 /// Where a crew's drivers come from: a script (tests, hidden CLI path) or real agents.

@@ -112,7 +112,7 @@ pub fn codex_instructions_for(paths: &Paths, cfg: &Config, allow: &dyn Fn(&str) 
     for p in crate::env::claude_plugins(paths) {
         for a in p.agents {
             let name = a.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            if !agents.iter().any(|(n, _, _)| *n == name) && cfg.subagent_enabled(&name, AgentKind::Codex) {
+            if name != crate::crew::config::NO_SUBAGENTS && !agents.iter().any(|(n, _, _)| *n == name) && cfg.subagent_enabled(&name, AgentKind::Codex) {
                 let (_, d) = parse_frontmatter(&fs::read_to_string(&a).unwrap_or_default());
                 agents.push((name, d.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" "), a));
             }
@@ -133,6 +133,15 @@ pub fn subagents_section(agents: &[(String, String, PathBuf)], how: &str) -> Str
         s.push_str(&format!("- {name}: {desc} File: {}\n", path.display()));
     }
     s
+}
+
+/// Closing note of a Codex or Agy crew role's instructions: the home instructions list every
+/// shared subagent, the role may use only `allowed`. Instruction-level only, not enforced.
+pub fn subagent_scope_note(allowed: &[String]) -> String {
+    if allowed.is_empty() {
+        return "\n\n## Subagent scope\nThis role uses no subagents. The Subagents list in your home instructions does not apply to this role: do not use any subagent.\n".into();
+    }
+    format!("\n\n## Subagent scope\nThis role may use only these subagents: {}. The Subagents list in your home instructions does not apply to this role: do not use any other subagent.\n", allowed.join(", "))
 }
 
 pub fn agy_instructions(paths: &Paths) -> String {

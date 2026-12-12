@@ -68,7 +68,10 @@ impl CodexAdapter {
         let (command, args) = req.frag_mcp()?;
         let env: serde_json::Map<String, Value> =
             req.mcp_env(AgentKind::Codex).into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
-        servers.insert("frag".into(), serde_json::json!({"command": command, "args": args, "env": env}));
+        // frag's own tools are scoped per role. Codex treats tools without annotations as
+        // destructive and refuses them under approval policy `never`, so approve them here.
+        servers.insert("frag".into(), serde_json::json!({"command": command, "args": args, "env": env,
+            "default_tools_approval_mode": "approve"}));
         let mut text = inj.instructions_text.clone().unwrap_or_default();
         if !text.is_empty() && !req.role_prompt.is_empty() {
             text.push_str("\n\n");

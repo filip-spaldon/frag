@@ -194,7 +194,10 @@ fn codex_headless_command_and_thread_start() {
     assert_eq!(frag["args"], serde_json::json!(["mcp", "--session", "role-sid"]));
     assert_eq!(frag["env"]["FRAG_CREW"], "crew1");
     assert_eq!(frag["env"]["FRAG_AGENT"], "codex");
-    assert_eq!(params["config"]["mcp_servers"]["shared"]["command"], "shared-mcp");
+    assert_eq!(frag["default_tools_approval_mode"], "approve");
+    let shared = &params["config"]["mcp_servers"]["shared"];
+    assert_eq!(shared["command"], "shared-mcp");
+    assert!(shared.get("default_tools_approval_mode").is_none());
     assert!(params.get("threadId").is_none());
     no_resume(&args(&c));
 }

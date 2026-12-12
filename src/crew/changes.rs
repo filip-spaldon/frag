@@ -933,7 +933,6 @@ fn apply_restore(restore: &[Restore]) -> Result<()> {
 /// Drops every inherited `GIT_*` variable (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, ...): a git
 /// command frag runs must see the crew folder, not the caller's repository or index.
 pub fn clear_git_env(cmd: &mut Command) {
-    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] { cmd.env_remove(key); }
     for (key, _) in std::env::vars_os() {
         if key.as_encoded_bytes().starts_with(b"GIT_") {
             cmd.env_remove(key);
@@ -1194,4 +1193,3 @@ mod tests {
         Ok(())
     }
 }
-

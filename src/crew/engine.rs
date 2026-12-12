@@ -327,7 +327,6 @@ impl Command {
     }
 }
 
-/// Shown when a review-only crew falls back from git mode to snapshots on a dirty tree.
 /// A review report for the next role: structured findings and failures stay whole, free-text
 /// evidence and notes are cut so one long log cannot crowd them out.
 fn review_handoff(report: &Value) -> String {
@@ -340,6 +339,7 @@ fn review_handoff(report: &Value) -> String {
     report.to_string()
 }
 
+/// Shown when a review-only crew falls back from git mode to snapshots on a dirty tree.
 pub const REVIEW_SNAPSHOTS: &str = "Dirty tree: review-only uses snapshots (your uncommitted files and branch stay as they are)";
 
 impl Engine {

@@ -990,3 +990,20 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 4 new tests (2 TUI, 2 card unit) plus fit asserts; workspace tests pass (twice), strict
   all-targets Clippy 0 warnings. tmux mock crew with emoji, CJK and `#️` path and card at 160x8,
   120x30, 60x16, 50x30.
+
+### 2026-12-12 · crew phase 13 batch R4E: third Codex review fixes, engine side
+- Proposed tasks are user-owned: `crew_task` rejects any change to a proposed task (closes
+  proposed → skipped → pending); only `RunTasks` makes one pending.
+- A proposing (review-report) Coordinator turn cannot dispatch the Planner.
+- Restore migrates runtimes saved before `Assignment.propose`: with `runtime.propose` and no review
+  running, Coordinator assignments carrying the review-findings prompt (queue, active, question,
+  waiting) become proposing.
+- Review capture follows the Tester: the baseline exists only when the Tester runs first, its
+  `crew_test` report captures (before any state change, so a capture error rejects the call and
+  keeps task 1 testing and the review running); no Tester means no refs and no commit. The capture
+  stays inside the event transaction like every task's (pre-existing).
+- `abort_start` deletes the crew branch with `update-ref -d <branch> <start-oid>` and keeps it when
+  checked out in a worktree; a failed cleanup is appended to the start error with the branch name.
+- A rate limit from a role's replaced agent/model (live driver differs from the role spec) only
+  requeues the turn: no limit, no strike for the new model.
+- 7 new tests; 600 workspace tests (twice), strict all-targets Clippy 0 warnings. No TUI change.

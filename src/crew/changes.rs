@@ -153,11 +153,15 @@ impl Tracker {
         if self.mode != Changes::Git { return Ok(()); }
         let (Some(base), Some(branch)) = (self.base.clone(), self.branch.clone()) else { return Ok(()) };
         if self.git_text(&["symbolic-ref", "-q", "--short", "HEAD"]).ok().as_deref() == Some(branch.as_str()) {
-            self.git(&["switch", "--no-overwrite-ignore", "--", &base], &[], None)?;
+            self.git(&["switch", "--no-overwrite-ignore", "--", &base], &[], None)
+                .with_context(|| format!("cannot switch back to {base}: the folder is still on {branch}"))?;
         }
-        let tip = self.git_text(&["rev-parse", &format!("refs/heads/{branch}")])?;
-        ensure!(Some(&tip) == self.head.as_ref(), "{branch} moved: kept");
-        self.git(&["branch", "-D", "--", &branch], &[], None)?;
+        let worktrees = self.git_text(&["worktree", "list", "--porcelain"])?;
+        ensure!(!worktrees.lines().any(|line| line == format!("branch refs/heads/{branch}")), "{branch} is checked out: kept");
+        let start = self.head.as_deref().context("missing start commit")?;
+        // Deleted only while it still points at the start commit: a branch that moved since is kept.
+        self.git(&["update-ref", "-d", &format!("refs/heads/{branch}"), start], &[], None)
+            .with_context(|| format!("{branch} moved or is in use: kept"))?;
         Ok(())
     }
 
@@ -1155,6 +1159,29 @@ mod tests {
         assert_eq!(t.git_text(&["symbolic-ref", "--short", "HEAD"])?, "base");
         assert!(t.git_text(&["rev-parse", "--verify", "-q", "refs/heads/frag/abort"]).is_err());
         assert_eq!(fs::read_to_string(temp.path().join("edit"))?, "x");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_git_start_keeps_a_branch_it_cannot_safely_delete() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("repo");
+        fs::create_dir(&path)?;
+        repo(&path)?;
+        // The base is checked out elsewhere: the switch back fails and says where the folder is.
+        let mut t = Tracker::new(Changes::Git, &path, &path, "busy", &[], (50, 5))?;
+        let other = temp.path().join("other");
+        t.git(&["worktree", "add", "--detach", other.to_str().unwrap()], &[], None)?;
+        check_git(&Command::new("git").current_dir(&other).args(["switch", "base"]).output()?, "switch")?;
+        let error = format!("{:#}", t.abort_start().unwrap_err());
+        assert!(error.contains("still on frag/busy"), "{error}");
+        assert!(t.git_text(&["rev-parse", "--verify", "-q", "refs/heads/frag/busy"]).is_ok());
+        check_git(&Command::new("git").current_dir(&other).args(["switch", "--detach"]).output()?, "switch")?;
+        // The crew branch moved after the switch: the expected-old-OID deletion keeps it.
+        t.git(&["switch", "--", "base"], &[], None)?;
+        t.git(&["update-ref", "refs/heads/frag/busy", &t.git_text(&["commit-tree", "-m", "moved", "HEAD^{tree}"])?], &[], None)?;
+        assert!(format!("{:#}", t.abort_start().unwrap_err()).contains("moved"));
+        assert!(t.git_text(&["rev-parse", "--verify", "-q", "refs/heads/frag/busy"]).is_ok());
         Ok(())
     }
 

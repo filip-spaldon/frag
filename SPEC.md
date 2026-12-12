@@ -675,9 +675,26 @@ leaving native transcript files untouched. `ctrl+u` clears the input field in th
 (`Claude`, `Codex`, `Agy`). Displays live subscription quotas fetched directly from each agent's
 frag-isolated home (`env/claude` OAuth API — reading `.credentials.json` or, on macOS, the
 `CLAUDE_CONFIG_DIR`-scoped login Keychain entry — `env/codex` `app-server` RPC, `env/agy`
-`agy -p /usage`) cached in `~/.local/share/frag/usage-cache.json` (background refresh on open when
-older than 2 min, or manually via `r`), alongside instant offline stats from `frag.db` (today/7d/
-all-time tokens, sessions, prompts, 7-day sparkline/bars, top models).
+`agy -p /usage`), alongside instant offline stats from `frag.db` (today/7d/all-time tokens,
+sessions, prompts, 7-day sparkline/bars, top models).
+
+**Live data** (`src/live.rs`): one service in the TUI process owns the quotas and the model catalogs
+of the enabled agents, in memory only. Nothing is cached in a file (`usage-cache.json` of earlier
+versions is removed at start). The TUI's tick tells it which agents are needed: the roles of an open
+console and of crews hosted here, all enabled agents in the New session dialog, the open tab of the
+Usage dialog. Their quota is fetched on a background thread when it is older than 60 s, one fetch per
+agent at a time; agents nobody looks at are not polled. A failure doubles the wait up to 15 min; `r`
+in the Usage dialog asks at once. A value that could not be renewed stays at most 4 min (the dialog
+then says `not renewed` and why), after that it is `unavailable` with the reason; a value nobody
+renewed because it was not shown is dropped the same way and loads again. Running crew roles push
+the windows their agent reports: Codex `account/rateLimits/updated`, Claude `rate_limit_event`
+warnings and rejections. `frag usage` fetches live and waits, with a timeout per agent.
+
+Model catalogs are asked when a dialog or tab that shows models opens, without a model turn: Claude's
+`initialize` control answer (`models`; its `default` row marks the model it resolves to), Codex
+app-server `model/list` (hidden models skipped), Antigravity's ACP `session/new` `configOptions`
+(`model`, `thought_level`; closed afterwards). The probes use frag's agent homes and an empty
+temporary folder, and end within 20 s. `Live::models(agent)` is loading, ready or unavailable.
 
 **Custom keybindings** (`[keys]` in `config.toml`, editable in Settings -> `Keys` tab): every main
 list action can be rebound interactively (`enter` captures the next key, rejects duplicates, `x`
@@ -706,7 +723,7 @@ frag rename <session> <title...>       # set session title in frag (sets named=1
 frag rm <session> [--native]           # to trash; --native also moves native files (interactive confirmation)
 frag attach <segment> <session>
 frag index [--full]                    # rescan native transcripts
-frag usage [agent] [--cached] [--json] # live subscription quotas + local frag.db stats
+frag usage [agent] [--json]            # live subscription quotas + local frag.db stats
 frag memory {search|ls|show|publish|topics|topic|capture|consolidate|sweep|reindex|stats}
                                        # shared memory search, team publish, capture, decay & index
 frag workspace {ls|join|sync|rm|assets|instructions|skill}
@@ -1289,7 +1306,7 @@ State puts waiting crews first. Role sessions stay hidden and are not counted. A
 active gives way to the title and State.
 - New session dialog (`n`, personal workspace): Title, Folder (with Git status), Changes, Track
   also (extra snapshot roots), Approvals, Questions, Preset and one row per role (agent, model,
-  effort, 5h quota use from the usage cache). `tab` moves, `←→` pick, `^s` saves a preset (the
+  effort, live 5h quota use). `tab` moves, `←→` pick, `^s` saves a preset (the
   previous `config.toml` is backed up and its comments kept), `enter` starts. `git` needs a clean
   repository root on a branch with a commit: on a dirty root (any preset but `review-only`) the
   Changes row says `git needs a clean tree: commit/stash or pick snapshots`, and `enter` shows that
@@ -1326,8 +1343,8 @@ active gives way to the title and State.
   subagents (`▸ Explore`: a `subagent_start` of the role's current turn without its result while the
   role runs), Tasks show
   files and lines (`2 files +3 -1`, from the summary of the recorded `git diff --stat`), and Crew
-  shows the 5h quota of the agents in use (`5h Claude 42%`) from the usage cache read when the
-  console opens; a long folder path shows its tail on one line (`…/nested/folder`) and the
+  shows the 5h quota of the agents in use (`5h Claude 42%`, `…` while
+  loading, `unavailable`), kept current while the console is open (§14 Live data); a long folder path shows its tail on one line (`…/nested/folder`) and the
   `changes` line (with extra tracked roots) its head (`changes snapshots · /a/b…`), both measured
   in display grapheme clusters (`#` + U+FE0F is one two-cell cluster), so the quota stays in the
   pane. The header's work time stands still while the crew waits for an answer: it stops at the
@@ -1369,7 +1386,9 @@ active gives way to the title and State.
 - Crews are hosted on threads of the TUI process under the crew's session lock and take commands
   from the same DB inbox as the CLI.
 - Mock fixture mode: with `FRAG_CREW_MOCK_SCRIPT=<file>` the TUI creates crews with the mock
-  driver, skips the Agy model probe. For tests and the tmux check
+  driver, skips the Agy model probe and gives the live service mock quotas and models
+  (`FRAG_LIVE_MOCK=<file>`: `{"claude": 41, "codex": "reason"}` sets a 5h percentage or a failure,
+  read on every fetch). For tests and the tmux check
   (`tests/fixtures/crew/tmux-console.json`); never set it for normal use.
 
 **Settings Roles tab.** "<Role> default" rows edit `[crew.roles.<role>]` (`a` switches the agent

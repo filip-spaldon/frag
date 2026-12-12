@@ -3928,14 +3928,76 @@ fn crew_chat_filter_cycles_through_roles_and_subagents() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Gives the app a live service whose values the test sets; no agent or network is used.
+fn live_fixture(fx: &mut Fx) -> std::sync::Arc<crate::live::tests::Fake> {
+    let fake = std::sync::Arc::new(crate::live::tests::Fake::default());
+    fx.app.live = crate::live::Live::with(fake.clone());
+    fake
+}
+
+/// Ticks the live service at `now` until no quota fetch runs.
+fn settle_live(app: &mut App, now: i64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    app.tick_live(now);
+    while app.live.refreshing(&AgentKind::ALL) {
+        assert!(std::time::Instant::now() < end, "a fetch did not end");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        app.tick_live(now);
+    }
+}
+
+#[test]
+fn live_quota_changes_in_an_open_console_and_dialogs() -> anyhow::Result<()> {
+    let mut fx = fx();
+    crew_fixture(&mut fx, "Live fixture")?;
+    fx.app.reload();
+    let quotas = live_fixture(&mut fx);
+    let files = |fx: &Fx| -> Vec<_> { std::fs::read_dir(&fx.app.ctx.paths.data_dir).unwrap().flatten().map(|e| e.file_name()).collect() };
+    let before = files(&fx);
+    let t0 = crate::model::now_ms();
+    // The list shows no quota: nothing is asked.
+    settle_live(&mut fx.app, t0);
+    assert!(quotas.calls.lock().unwrap().is_empty());
+    quotas.set(AgentKind::Claude, Ok(0.33));
+    fx.app.on_key(code(KeyCode::Enter));
+    {
+        let _running = quotas.gate.lock().unwrap();
+        fx.app.tick_live(t0);
+        let out = render(&mut fx.app, 160, 40);
+        assert!(out.contains("5h Claude …"), "{out}");
+    }
+    settle_live(&mut fx.app, t0);
+    assert!(render(&mut fx.app, 160, 40).contains("5h Claude 33%"));
+    quotas.set(AgentKind::Claude, Ok(0.57));
+    settle_live(&mut fx.app, t0 + 61_000);
+    assert!(render(&mut fx.app, 160, 40).contains("5h Claude 57%"), "the open console follows");
+    quotas.set(AgentKind::Claude, Err("rate limited (429)"));
+    for minute in [3, 5, 8] { settle_live(&mut fx.app, t0 + minute * 60_000); }
+    let out = render(&mut fx.app, 160, 40);
+    assert!(out.contains("5h Claude unavailable") && !out.contains("57%") && !out.contains("cached"), "{out}");
+    // The Usage dialog says why; `r` asks at once.
+    fx.app.on_key(code(KeyCode::Esc));
+    fx.app.on_key(ch('u'));
+    settle_live(&mut fx.app, t0 + 8 * 60_000);
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("unavailable: rate limited (429)"), "{out}");
+    quotas.set(AgentKind::Claude, Ok(0.05));
+    fx.app.on_key(ch('r'));
+    settle_live(&mut fx.app, t0 + 8 * 60_000);
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("  5%") && !out.contains("429"), "{out}");
+    assert_eq!(files(&fx), before, "no file is written");
+    Ok(())
+}
+
 #[test]
 fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::Result<()> {
     use crate::crew::{db::{self, EventInput}, model::Role};
     use serde_json::json;
     let mut fx = fx();
     let (sid, _) = crew_fixture(&mut fx, "Look fixture")?;
-    std::fs::write(crate::usage::cache_path(&fx.app.ctx.paths), json!({"live": {"claude": {"source": "test",
-        "limits": [{"label": "5h", "percent": 0.42, "resets_at_ms": null}], "fetched_at_ms": 0, "stale": false}}}).to_string())?;
+    let quotas = live_fixture(&mut fx);
+    quotas.set(AgentKind::Claude, Ok(0.42));
     let add = |kind, role, parent, text, payload| db::event(&fx.app.ctx.store.conn, &sid,
         EventInput { kind, role, task: None, parent, text, payload });
     let done = add("subagent_start", Some(Role::Executor), None, "find the search SQL", json!({"name":"Explore"}))?;
@@ -3950,6 +4012,7 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
         json!({"files":["/a","/b"],"stat":" a | 3 ++-\n b | 1 +\n 2 files changed, 3 insertions(+), 1 deletion(-)\n"}).to_string()])?;
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
+    settle_live(&mut fx.app, crate::model::now_ms());
     let out = render(&mut fx.app, 160, 40);
     assert!(out.contains("▸ Executor · Explore · find the search SQL · 2 tools · 31k tok"), "{out}");
     assert!(out.contains("▸ Scout") && out.contains("5h Claude 42%") && out.contains("2 files +3 -1"), "{out}");

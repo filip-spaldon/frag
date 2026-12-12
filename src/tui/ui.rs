@@ -5,9 +5,11 @@ use super::theme::{self, accent, bold, key, line, plain};
 use crate::cli::{self, home_rel, truncate};
 use crate::config::{AccessRole, KeyAction, Paths};
 use crate::launch::PLACEHOLDER_TITLE;
+use crate::live::{Live, State};
 use crate::model::{AgentKind, ItemKind, now_ms};
 use crate::store::{SearchHit, SegmentRow, SessionRow, SharedSessionCacheRow};
 use crate::settings;
+use crate::usage::{AgentUsage, LiveQuota};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -1980,17 +1982,29 @@ fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {
     f.render_widget(Paragraph::new(v), inner);
 }
 
+/// The quota as the Usage dialog shows it; `status` says why there is no value or no newer one.
+fn live_quota(live: &Live, agent: AgentKind) -> LiveQuota {
+    let status = match live.quota(agent) {
+        State::Ready(quota, _) => return LiveQuota { status: live.quota_error(agent).map(str::to_owned), ..quota.clone() },
+        State::Loading => "loading…".to_owned(),
+        State::Unavailable(reason) => format!("unavailable: {reason}"),
+    };
+    LiveQuota { status: Some(status), ..LiveQuota::default() }
+}
+
 fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
     let h = if area.height <= 10 { area.height } else { area.height.saturating_sub(2) };
     let r = centered(area, 110, h);
     f.render_widget(Clear, r);
     let pad = u16::from(r.height > 10);
     let now = now_ms();
-    let title = if u.refreshing {
+    let agents: Vec<AgentUsage> = u.agents.iter().filter(|a| u.shown().contains(&a.agent))
+        .map(|a| AgentUsage { live: live_quota(&app.live, a.agent), ..a.clone() }).collect();
+    let title = if app.live.refreshing(&u.shown()) {
         let spin = SPIN[((u.started.elapsed().as_millis() / 90) as usize) % SPIN.len()];
         format!("Usage {spin} refreshing")
-    } else if u.snapshot.updated_at_ms > 0 {
-        format!("Usage · {}", theme::last_active(Some(u.snapshot.updated_at_ms), now))
+    } else if let Some(oldest) = agents.iter().map(|a| a.live.fetched_at_ms).filter(|&at| at > 0).min() {
+        format!("Usage · {}", theme::last_active(Some(oldest), now))
     } else {
         "Usage".into()
     };
@@ -2027,7 +2041,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
     match u.tab {
         UsageTab::Overview => {
             let narrow = w < 72;
-            for (idx, a) in u.snapshot.agents.iter().enumerate() {
+            for (idx, a) in agents.iter().enumerate() {
                 if idx > 0 && !narrow && ih > 16 {
                     body.push(Line::styled("┄".repeat(w.min(104)), line()));
                 }
@@ -2046,8 +2060,8 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                 if !narrow {
                     let badge = if a.live.limits.is_empty() {
                         a.live.status.clone().unwrap_or_else(|| "no limits".into())
-                    } else if a.live.stale {
-                        format!("{} · stale", a.live.source)
+                    } else if let Some(error) = &a.live.status {
+                        format!("not renewed: {error}")
                     } else {
                         format!("{} · live", a.live.source)
                     };
@@ -2055,7 +2069,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                     let pad_n = w.saturating_sub(used_w + badge.chars().count());
                     if pad_n >= 2 {
                         head.push(Span::raw(" ".repeat(pad_n)));
-                        let badge_style = if a.live.limits.is_empty() || a.live.stale { theme::warn() } else { theme::ok() };
+                        let badge_style = if a.live.limits.is_empty() || a.live.status.is_some() { theme::warn() } else { theme::ok() };
                         head.push(Span::styled(badge, badge_style));
                     }
                 }
@@ -2125,7 +2139,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
             }
         }
         UsageTab::Agent(agent) => {
-            if let Some(a) = u.snapshot.agents.iter().find(|x| x.agent == agent) {
+            if let Some(a) = agents.iter().find(|x| x.agent == agent) {
                 let mut head: Vec<Span<'static>> = vec![Span::styled(a.agent.name().to_string(), theme::agent(a.agent).add_modifier(Modifier::BOLD))];
                 if let Some(t) = a.live.tier.as_deref().filter(|s| !s.is_empty()) {
                     head.push(Span::styled(format!(" · {t}"), theme::dim()));
@@ -2150,7 +2164,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                         body.push(Line::from(row));
                     }
                     if let Some(st) = &a.live.status {
-                        body.push(Line::styled(format!("Note: {st}"), theme::warn()));
+                        body.push(Line::styled(format!("Not renewed: {st}"), theme::warn()));
                     }
                 }
 

@@ -1,4 +1,5 @@
 mod agy;
+pub mod catalog;
 mod claude;
 mod codex;
 pub mod mock;

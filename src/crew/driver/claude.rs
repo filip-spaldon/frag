@@ -75,6 +75,7 @@ impl ClaudeDriver {
     }
 
     fn frame(&mut self, frame: &Value) {
+        if frame["type"] == "rate_limit_event" { crate::live::push(crate::model::AgentKind::Claude, &frame["rate_limit_info"]); }
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "init" => {
                 if let Some(id) = frame["session_id"].as_str().filter(|id| self.native_id.as_deref() != Some(*id)) {

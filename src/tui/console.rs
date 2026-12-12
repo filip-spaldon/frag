@@ -35,7 +35,7 @@ pub struct Console {
     sub_names: Vec<String>,
     /// A preset name the user was warned about; enter on the same name overwrites it.
     overwrite: Option<String>,
-    /// 5h quota used per agent, read from the usage cache when the console opens.
+    /// 5h quota used per agent, set by `App::tick` from the live service.
     pub(super) quotas: Vec<(AgentKind, String)>,
     /// The `/approvals` picker card is open.
     picker: bool,
@@ -252,9 +252,15 @@ impl Console {
         Ok(Self { picker: false, dismissed: None,
             data, sid, external, team, panel: false, tab: Tab::Chat, chat,
             input: Input::default(), allow: None, armed: None, plan_scroll: 0, plan_max: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, sub_names: Vec::new(), overwrite: None,
-            quotas: super::crew_new::five_hour_quotas(ctx),
+            quotas: Vec::new(),
         })
     }
+
+    /// The agents of this crew's roles.
+    pub(super) fn agents(&self) -> Vec<AgentKind> { self.data.roles.iter().filter_map(|role| role.agent).collect() }
+
+    /// Whether the open tab chooses models.
+    pub(super) fn shows_models(&self) -> bool { self.tab == Tab::Roles && !self.read_only() }
 
     pub(super) fn refresh(&mut self, ctx: &Ctx) -> Result<()> {
         let data = Overview::load(ctx, &self.sid)?;

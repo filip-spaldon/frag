@@ -7,25 +7,19 @@ use crate::config::{Config, Paths};
 use crate::model::{AgentKind, now_ms};
 use crate::store::Store;
 use chrono::{DateTime, Local, TimeZone, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-/// Cached live limits older than this are marked stale when displayed.
-pub const STALE_AFTER_MS: i64 = 15 * 60 * 1000;
-/// Auto-refresh live limits on TUI Usage open if cache is older than this.
-pub const AUTO_REFRESH_AFTER_MS: i64 = 2 * 60 * 1000;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct QuotaWindow {
     pub label: String,
     /// Fraction used, clamped to `0.0..=1.0`.
@@ -34,7 +28,7 @@ pub struct QuotaWindow {
     pub resets_at_ms: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct DayBucket {
     /// Local calendar date `YYYY-MM-DD`.
     pub date: String,
@@ -42,14 +36,14 @@ pub struct DayBucket {
     pub sessions: usize,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct ModelStat {
     pub model: String,
     pub sessions: usize,
     pub tokens: i64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct LocalStats {
     pub today_tokens: i64,
     pub today_sessions: usize,
@@ -62,19 +56,18 @@ pub struct LocalStats {
     pub top_models: Vec<ModelStat>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct LiveQuota {
     pub account: Option<String>,
     pub tier: Option<String>,
     pub source: String,
     pub limits: Vec<QuotaWindow>,
     pub fetched_at_ms: i64,
-    pub stale: bool,
     pub status: Option<String>,
     pub reset_credits: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AgentUsage {
     pub agent: AgentKind,
     pub home: String,
@@ -82,37 +75,10 @@ pub struct AgentUsage {
     pub local: LocalStats,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct UsageSnapshot {
     pub agents: Vec<AgentUsage>,
     pub updated_at_ms: i64,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct UsageCache {
-    #[serde(default)]
-    live: HashMap<String, LiveQuota>,
-    #[serde(default)]
-    updated_at_ms: i64,
-}
-
-pub fn cache_path(paths: &Paths) -> PathBuf {
-    paths.data_dir.join("usage-cache.json")
-}
-
-fn read_cache(paths: &Paths) -> UsageCache {
-    let Ok(bytes) = fs::read(cache_path(paths)) else { return UsageCache::default() };
-    serde_json::from_slice(&bytes).unwrap_or_default()
-}
-
-fn write_cache(paths: &Paths, cache: &UsageCache) {
-    let path = cache_path(paths);
-    let tmp = path.with_extension("json.tmp");
-    let Ok(data) = serde_json::to_vec_pretty(cache) else { return };
-    if fs::write(&tmp, &data).is_ok() {
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        let _ = fs::rename(&tmp, &path);
-    }
 }
 
 pub fn agent_home_display(paths: &Paths, agent: AgentKind) -> String {
@@ -124,88 +90,54 @@ pub fn agent_home_display(paths: &Paths, agent: AgentKind) -> String {
     home_rel(paths, &p.to_string_lossy())
 }
 
-/// Instant snapshot: combines cached live quotas with fresh local stats from `frag.db`.
-pub fn load_snapshot(paths: &Paths, store: &Store, cfg: &Config, now: i64) -> UsageSnapshot {
-    let cache = read_cache(paths);
-    let mut agents = Vec::new();
-    for &agent in &cfg.enabled_agents() {
-        let mut live = cache.live.get(agent.as_str()).cloned().unwrap_or_else(|| LiveQuota {
-            source: default_source(agent).into(),
-            status: Some("not fetched yet".into()),
-            ..LiveQuota::default()
-        });
-        if live.fetched_at_ms > 0 && now.saturating_sub(live.fetched_at_ms) > STALE_AFTER_MS {
-            live.stale = true;
-        }
-        let local = store.agent_usage_stats(agent, cfg.agent(agent).chars_per_token, now).unwrap_or_default();
-        agents.push(AgentUsage { agent, home: agent_home_display(paths, agent), live, local });
-    }
-    UsageSnapshot { agents, updated_at_ms: cache.updated_at_ms }
+/// Local stats of an agent from `frag.db`, without its live quota.
+pub fn local_usage(paths: &Paths, store: &Store, cfg: &Config, agent: AgentKind) -> AgentUsage {
+    let local = store.agent_usage_stats(agent, cfg.agent(agent).chars_per_token, now_ms()).unwrap_or_default();
+    AgentUsage { agent, home: agent_home_display(paths, agent), live: LiveQuota::default(), local }
 }
 
-/// Fetches live quotas for enabled agents (or one specific agent) in parallel, updates cache,
-/// and returns the merged snapshot.
-pub fn refresh_snapshot(paths: &Paths, store: &Store, cfg: &Config, filter: Option<AgentKind>) -> UsageSnapshot {
-    let enabled = cfg.enabled_agents();
-    let targets: Vec<AgentKind> = match filter {
-        Some(a) => vec![a],
-        None => enabled.clone(),
-    };
-    let prev_cache = read_cache(paths);
-    let mut handles = Vec::new();
-    for agent in targets {
-        let p = paths.clone();
-        let c = cfg.clone();
-        handles.push(thread::spawn(move || (agent, fetch_live(&p, &c, agent))));
-    }
-
-    let now = now_ms();
-    let mut cache = prev_cache;
-    for h in handles {
-        if let Ok((agent, fresh)) = h.join() {
-            let key = agent.as_str().to_string();
-            let merged = merge_live(cache.live.get(&key), fresh);
-            cache.live.insert(key, merged);
-        }
-    }
-    cache.updated_at_ms = now;
-    write_cache(paths, &cache);
-
-    let mut agents = Vec::new();
-    let list = match filter {
-        Some(a) => vec![a],
-        None => enabled,
-    };
-    for agent in list {
-        let live = cache.live.get(agent.as_str()).cloned().unwrap_or_else(|| LiveQuota {
-            source: default_source(agent).into(),
-            ..LiveQuota::default()
+/// Fetches the live quotas of the enabled agents (or one agent) in parallel and waits for them;
+/// every fetch has its own timeout. The TUI uses `crate::live` instead.
+pub fn fetch_snapshot(paths: &Paths, store: &Store, cfg: &Config, filter: Option<AgentKind>) -> UsageSnapshot {
+    let targets = filter.map_or_else(|| cfg.enabled_agents(), |agent| vec![agent]);
+    let handles: Vec<_> = targets.into_iter().map(|agent| {
+        let (paths, cfg) = (paths.clone(), cfg.clone());
+        (agent, thread::spawn(move || fetch_live(&paths, &cfg, agent)))
+    }).collect();
+    let agents = handles.into_iter().map(|(agent, handle)| {
+        let live = handle.join().unwrap_or_else(|_| LiveQuota {
+            source: default_source(agent).into(), status: Some("fetch failed".into()), ..LiveQuota::default()
         });
-        let local = store.agent_usage_stats(agent, cfg.agent(agent).chars_per_token, now).unwrap_or_default();
-        agents.push(AgentUsage { agent, home: agent_home_display(paths, agent), live, local });
-    }
-    UsageSnapshot { agents, updated_at_ms: now }
+        AgentUsage { live, ..local_usage(paths, store, cfg, agent) }
+    }).collect();
+    UsageSnapshot { agents, updated_at_ms: now_ms() }
 }
 
-fn merge_live(prev: Option<&LiveQuota>, fresh: LiveQuota) -> LiveQuota {
-    // If the fresh fetch succeeded (no error status), use it directly.
-    if fresh.status.is_none() {
-        return fresh;
-    }
-    // Otherwise keep the last known limits marked stale so the UI stays informative.
-    if let Some(old) = prev.filter(|o| !o.limits.is_empty()) {
-        LiveQuota {
-            account: fresh.account.or_else(|| old.account.clone()),
-            tier: fresh.tier.or_else(|| old.tier.clone()),
-            source: fresh.source,
-            limits: old.limits.clone(),
-            fetched_at_ms: old.fetched_at_ms,
-            stale: true,
-            status: fresh.status,
-            reset_credits: fresh.reset_credits.or(old.reset_credits),
+/// The quota windows in a frame a running role got: Codex `rateLimits` of
+/// `account/rateLimits/updated`, Claude `rate_limit_info` of `rate_limit_event`.
+pub fn pushed_windows(agent: AgentKind, frame: &Value) -> Vec<QuotaWindow> {
+    match agent {
+        // Only the general limit: a model's own limit has another id.
+        AgentKind::Codex if frame["limitId"].as_str().is_none_or(|id| id == "codex") => {
+            parse_codex_rate_limits(&serde_json::json!({"rateLimits": frame})).0
         }
-    } else {
-        fresh
+        AgentKind::Claude => {
+            let label = match frame["rateLimitType"].as_str() {
+                Some("five_hour") => "Session (5h)",
+                Some("seven_day") => "Weekly (7d)",
+                _ => return Vec::new(),
+            };
+            // LIVE-CHECK: no recorded frame shows the unit of `utilization`. A warning comes far
+            // above 1%, so there a fraction and a percentage cannot be mixed up.
+            let percent = match frame["status"].as_str() {
+                Some("rejected") => Some(1.0),
+                Some("allowed_warning") => frame.get("utilization").and_then(as_f64).map(normalize_util),
+                _ => None,
+            };
+            let resets_at_ms = frame["resetsAt"].as_i64().filter(|&s| s > 0).map(|s| s * 1000);
+            percent.map(|percent| QuotaWindow { label: label.into(), percent, resets_at_ms }).into_iter().collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -301,7 +233,6 @@ fn fetch_claude_live(paths: &Paths) -> LiveQuota {
         Ok(limits) => {
             out.limits = limits;
             out.fetched_at_ms = now_ms();
-            out.stale = false;
         }
         Err(msg) => out.status = Some(msg),
     }
@@ -550,7 +481,6 @@ fn fetch_codex_live(paths: &Paths, cfg: &Config) -> LiveQuota {
     out.tier = tier;
     out.reset_credits = credits;
     out.fetched_at_ms = now_ms();
-    out.stale = false;
     out
 }
 
@@ -685,7 +615,6 @@ fn fetch_agy_live(paths: &Paths, cfg: &Config) -> LiveQuota {
         Ok(limits) => {
             out.limits = limits;
             out.fetched_at_ms = now_ms();
-            out.stale = false;
         }
         Err(msg) => out.status = Some(msg),
     }
@@ -990,6 +919,21 @@ mod tests {
         assert!((limits[0].percent - 0.125).abs() < 1e-6);
         assert_eq!(limits[1].label, "Weekly (7d)");
         assert!((limits[1].percent - 0.40).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reads_windows_pushed_by_running_roles() {
+        use serde_json::json;
+        let window = |label: &str, percent, resets_at_ms| QuotaWindow { label: label.into(), percent, resets_at_ms };
+        let mut codex = json!({"limitId":"codex","primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":1796600000},"secondary":null});
+        assert_eq!(pushed_windows(AgentKind::Codex, &codex), [window("Session (5h)", 0.42, Some(1_796_600_000_000))]);
+        codex["limitId"] = "one-model".into();
+        assert!(pushed_windows(AgentKind::Codex, &codex).is_empty());
+        let mut claude = json!({"status":"allowed_warning","rateLimitType":"five_hour","utilization":0.9,"resetsAt":1796600000});
+        assert_eq!(pushed_windows(AgentKind::Claude, &claude), [window("Session (5h)", 0.9, Some(1_796_600_000_000))]);
+        claude["status"] = "allowed".into();
+        assert!(pushed_windows(AgentKind::Claude, &claude).is_empty());
+        assert_eq!(pushed_windows(AgentKind::Claude, &json!({"status":"rejected","rateLimitType":"seven_day"})), [window("Weekly (7d)", 1.0, None)]);
     }
 
     #[test]

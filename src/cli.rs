@@ -31,13 +31,6 @@ impl Ctx {
         Ok(Ctx { paths, cfg, store })
     }
 
-    /// A second handle on the same database, for work on another thread; `None` for an
-    /// in-memory store, which cannot be shared (tests).
-    pub fn reopen(&self) -> Option<Result<Ctx>> {
-        let path = self.store.path()?.to_path_buf();
-        Some(Store::open(&path).map(|store| Ctx { paths: self.paths.clone(), cfg: self.cfg.clone(), store }))
-    }
-
     /// Incremental ingest; cheap when nothing changed. Per-file errors go to stderr.
     pub fn refresh(&mut self) -> Result<()> {
         let rep = ingest::run(&self.store, &self.paths, &self.cfg, false)?;
@@ -833,22 +826,14 @@ pub fn memory_stats() -> Result<()> {
     Ok(())
 }
 
-pub fn usage(agent: Option<String>, cached: bool, json: bool) -> Result<()> {
+pub fn usage(agent: Option<String>, json: bool) -> Result<()> {
     let ctx = Ctx::open()?;
     let filter = match agent {
         Some(s) => Some(AgentKind::parse(&s).with_context(|| format!("unknown agent '{s}'"))?),
         None => None,
     };
     let now = now_ms();
-    let snap = if cached {
-        let mut s = crate::usage::load_snapshot(&ctx.paths, &ctx.store, &ctx.cfg, now);
-        if let Some(a) = filter {
-            s.agents.retain(|u| u.agent == a);
-        }
-        s
-    } else {
-        crate::usage::refresh_snapshot(&ctx.paths, &ctx.store, &ctx.cfg, filter)
-    };
+    let snap = crate::usage::fetch_snapshot(&ctx.paths, &ctx.store, &ctx.cfg, filter);
 
     if json {
         println!("{}", serde_json::to_string_pretty(&snap)?);
@@ -874,7 +859,7 @@ pub fn usage(agent: Option<String>, cached: bool, json: bool) -> Result<()> {
         println!("{head}");
         if u.live.limits.is_empty() {
             if let Some(st) = &u.live.status {
-                println!("  limits: {st}");
+                println!("  limits: unavailable ({st})");
             } else {
                 println!("  limits: none");
             }
@@ -884,8 +869,7 @@ pub fn usage(agent: Option<String>, cached: bool, json: bool) -> Result<()> {
                 let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
                 let pct = (w.percent * 100.0).round() as u32;
                 let reset = crate::usage::format_reset(w.resets_at_ms, now, false);
-                let stale = if u.live.stale { " [stale]" } else { "" };
-                println!("  {:<15} {bar} {:>3}%  {reset}{stale}", w.label, pct);
+                println!("  {:<15} {bar} {:>3}%  {reset}", w.label, pct);
             }
             if let Some(st) = &u.live.status {
                 println!("  note: {st}");

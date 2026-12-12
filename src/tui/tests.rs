@@ -4028,6 +4028,7 @@ fn live_quota_changes_in_an_open_console_and_dialogs() -> anyhow::Result<()> {
     }
     settle_live(&mut fx.app, t0);
     assert!(render(&mut fx.app, 160, 40).contains("CL 33%"));
+    assert!(!render(&mut fx.app, 160, 40).contains('…'), "the quota of an unused agent loads too");
     quotas.set(AgentKind::Claude, Ok(0.57));
     settle_live(&mut fx.app, t0 + 61_000);
     assert!(render(&mut fx.app, 160, 40).contains("CL 57%"), "the open console follows");

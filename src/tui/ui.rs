@@ -12,7 +12,7 @@ use crate::settings;
 use crate::usage::{AgentUsage, LiveQuota};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Padding, Paragraph, Row, Table};
 use std::collections::HashMap;
@@ -90,9 +90,11 @@ pub(super) fn edge_spans(spans: Vec<Span<'static>>) -> Line<'static> {
     Line::from(v).right_aligned()
 }
 
-pub(super) fn crew_pane(title: Line<'static>, border: Style) -> Block<'static> {
+pub(super) fn crew_pane(mut title: Line<'static>, border: Style) -> Block<'static> {
+    if let Some(edge) = title.spans.first_mut().filter(|span| span.content == "─") { edge.style = border; }
     Block::bordered().border_type(BorderType::Rounded).border_style(border)
-        .padding(Padding::horizontal(1)).title(title)
+        // Titles and notes are text, not part of the line.
+        .title_style(Style::new().fg(Color::Reset)).padding(Padding::horizontal(1)).title(title)
 }
 
 /// Key hints: the key highlighted, then what it does.

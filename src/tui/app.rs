@@ -3654,7 +3654,7 @@ impl App {
         let enabled = self.ctx.cfg.enabled_agents();
         let mut need = Need { quota: self.crew_agents.clone(), models: Vec::new() };
         if let Screen::Console(console) = &self.screen {
-            need.quota.extend(console.agents());
+            need.quota.extend(&enabled); // The Crew pane lists them all: a role can move to any of them.
             if console.shows_models() { need.models.clone_from(&enabled); }
         }
         match &self.dialog {

@@ -956,6 +956,18 @@ fn short_name(name: &str) -> &str {
     }
 }
 
+/// A tool call in one short text, worded as in the Chat.
+pub(super) fn tool_summary(name: &str, input: &str) -> String {
+    let name = short_name(name);
+    let argument = match name {
+        "exec_command" if !looks_like_json(input) => shell_command(input),
+        "apply_patch" if !looks_like_json(input) => input.to_owned(),
+        "apply_patch" => String::new(),
+        _ => tool_argument(name, input, &parse_json(input)),
+    };
+    format!("{name} {argument}")
+}
+
 fn tool_argument(name: &str, input: &str, value: &Value) -> String {
     let keys: &[&str] = match name {
         "Bash" | "exec_command" | "run_shell_command" | "execute_command" | "terminal" => &["command", "cmd"],

@@ -208,10 +208,10 @@ impl Overview {
                 (SELECT text FROM crew_events WHERE session_id=r.session_id AND role=r.role AND kind='turn' ORDER BY id DESC LIMIT 1),
                 (SELECT CASE WHEN e.kind='handoff' AND e.text='crew_done' AND t.ord IS NOT NULL
                         THEN 'task ' || t.ord || CASE WHEN t.tries > 1 THEN ' try ' || t.tries ELSE '' END || ' done'
-                        ELSE e.text END
+                        WHEN e.kind='handoff' THEN char(31) || e.text ELSE e.text END
                  FROM crew_events e LEFT JOIN crew_tasks t ON t.id=e.task_id AND t.session_id=e.session_id
                  WHERE e.session_id=r.session_id AND e.role=r.role
-                    AND e.kind IN ('message','accepted','check_failed','tool_result','handoff','snapshot_result') ORDER BY e.id DESC LIMIT 1),
+                    AND e.kind IN ('message','accepted','check_failed','handoff','snapshot_result') ORDER BY e.id DESC LIMIT 1),
                 CASE WHEN r.status IN ('running','waiting') THEN
                     (SELECT group_concat(json_extract(s.payload_json,'$.name'), char(31)) FROM crew_events s
                      WHERE s.session_id=r.session_id AND s.role=r.role AND s.kind='subagent_start'
@@ -221,7 +221,8 @@ impl Overview {
                        AND NOT EXISTS(SELECT 1 FROM crew_events e WHERE e.session_id=s.session_id AND e.id>s.id
                            AND e.parent_id=s.id AND e.kind='tool_result')) END,
                 (SELECT CASE WHEN e.kind='tool_start'
-                        THEN COALESCE(json_extract(e.payload_json,'$.name') || ' ', '') || e.text
+                        THEN COALESCE(json_extract(e.payload_json,'$.name'),'Tool') || char(31)
+                            || COALESCE(json_extract(e.payload_json,'$.files[0].path'),e.text)
                         ELSE e.text END
                  FROM crew_events e WHERE e.session_id=r.session_id AND e.role=r.role
                     AND e.kind IN ('tool_start','file_change')
@@ -304,8 +305,6 @@ impl Console {
     }
 
     /// The agents of this crew's roles.
-    pub(super) fn agents(&self) -> Vec<AgentKind> { self.data.roles.iter().filter_map(|role| role.agent).collect() }
-
     /// Whether the open tab chooses models.
     pub(super) fn shows_models(&self) -> bool { self.tab == Tab::Roles && !self.read_only() }
 
@@ -750,11 +749,11 @@ fn aligned(mut left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize
 }
 
 fn title(text: impl Into<String>, style: Style) -> Line<'static> {
-    Line::styled(format!("─ {} ", text.into()), style.patch(theme::bold()))
+    Line::from(vec![Span::raw("─"), Span::styled(format!(" {} ", text.into()), style.patch(theme::bold()))])
 }
 
 fn note(text: impl Into<String>) -> Line<'static> {
-    super::ui::edge_spans(vec![Span::styled(text.into(), theme::dim())])
+    super::ui::edge_spans(vec![Span::raw(text.into())])
 }
 
 fn chat_filter(console: &Console) -> String {
@@ -1182,7 +1181,35 @@ impl Overview {
         }
         let text = if role.status == "running" { role.activity.as_ref().or(role.assignment.as_ref()) }
             else { role.result.as_ref().or(role.activity.as_ref()) };
-        text.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default()
+        let Some(text) = text else {
+            return match role.role {
+                Role::Tester => "tries each task with changes",
+                Role::Reviewer => "reads each task with changes",
+                _ => "",
+            }.into();
+        };
+        let text = match text.split_once('\u{1f}') {
+            Some(("", handoff)) => handoff_text(handoff).to_owned(),
+            Some((name, input)) => super::crew_chat::tool_summary(name, input),
+            None => text.clone(),
+        };
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// What a role did last, for a crew tool that ended its turn.
+fn handoff_text(tool: &str) -> &str {
+    match tool {
+        "crew_run" => "handed work on",
+        "crew_set_tasks" => "set the tasks",
+        "crew_submit_plan" => "sent the plan",
+        "crew_task" => "changed a task",
+        "crew_answer" => "answered a role",
+        "crew_ask_user" => "asked you",
+        "crew_done" => "done",
+        "crew_test" => "tested the work",
+        "crew_review" => "reviewed the work",
+        other => other,
     }
 }
 

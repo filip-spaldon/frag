@@ -2993,6 +2993,10 @@ impl App {
                     let source = self.crew_source()?;
                     Ok(Some(self.crew_host.submit(&self.ctx, &sid, source, command, None)?))
                 }
+                Some(Action::Reply(command, id)) => {
+                    let source = self.crew_source()?;
+                    Ok(Some(self.crew_host.submit(&self.ctx, &sid, source, command, Some(id))?))
+                }
                 Some(Action::Edit(role)) => {
                     self.pending = Some(Pending::CrewEdit { role });
                     Ok(None)

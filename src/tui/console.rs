@@ -1,4 +1,4 @@
-use super::{crew_chat::Chat, crew_diff::Diff, crew_input::Input, crew_state::role_name, theme};
+use super::{crew_card::Card, crew_chat::Chat, crew_diff::Diff, crew_input::Input, crew_state::role_name, theme};
 use crate::cli::{Ctx, truncate};
 use crate::crew::{changes::{DiffStat, Tracker}, config::{RoleConfig, Roles}, db, engine::Command, model::{Approvals, Role, Task, TaskStatus}};
 use crate::model::{AgentKind, now_ms};
@@ -16,6 +16,7 @@ pub struct Console {
     chat: Chat,
     diff: Diff,
     input: Input,
+    allow: bool,
     plan_scroll: u16,
     pub(super) pending: Vec<i64>,
     role_index: usize,
@@ -27,6 +28,8 @@ enum Tab { Chat, Plan, Diff, Roles }
 
 pub(super) enum Action {
     Command(Command),
+    /// An answer to the request the card shows.
+    Reply(Command, i64),
     Edit(Role),
     Save(String, Roles),
 }
@@ -43,6 +46,7 @@ struct Overview {
     runtime: Progress,
     plan: Option<Plan>,
     branch_open: bool,
+    card: Option<Card>,
 }
 
 struct Plan {
@@ -77,6 +81,7 @@ impl Overview {
         let row = db::crew(conn, sid)?;
         let tracker = serde_json::from_str(&row.tracker)?;
         let runtime = serde_json::from_str(&row.runtime)?;
+        let card = Card::load(conn, sid, &row.status, &serde_json::from_str(&row.runtime)?)?;
         let tasks = db::tasks(conn, sid)?;
         let plan = conn.query_row(
             "SELECT id,COALESCE(json_extract(payload_json,'$.first'),1),
@@ -112,7 +117,7 @@ impl Overview {
             }).collect::<Result<Vec<_>>>()?;
         let mut roles = roles;
         roles.sort_by_key(|r| r.role);
-        Ok(Self { title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, branch_open })
+        Ok(Self { title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, branch_open, card })
     }
 
     fn can_finish(&self) -> bool {
@@ -131,7 +136,7 @@ impl Console {
         chat.refresh(ctx, &sid)?;
         Ok(Self {
             data: Overview::load(ctx, &sid)?, sid, external, panel: false, tab: Tab::Chat, chat,
-            input: Input::default(), plan_scroll: 0, pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None,
+            input: Input::default(), allow: false, plan_scroll: 0, pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None,
         })
     }
 
@@ -143,6 +148,11 @@ impl Console {
         }
         if self.tab == Tab::Diff && data.row.tracker != self.data.row.tracker {
             self.diff.refresh(&data.tracker)?;
+        }
+        if data.card.as_ref().is_some_and(|card| self.data.card.as_ref().is_none_or(|old| old.id != card.id))
+            && self.input.text().is_empty() {
+            self.panel = false;
+            self.allow = false;
         }
         self.data = data;
         self.chat.refresh(ctx, &self.sid)
@@ -174,6 +184,17 @@ impl Console {
         }
         if !self.panel {
             if self.external { return Ok(None); }
+            if let Some(card) = self.data.card.as_ref().filter(|_| self.input.text().is_empty()) {
+                if let Some(command) = card.key(key) { return Ok(Some(Action::Reply(command, card.id))); }
+                if card.is_permission() {
+                    match key.code {
+                        KeyCode::Left | KeyCode::Up => { self.allow = false; return Ok(None); }
+                        KeyCode::Right | KeyCode::Down => { self.allow = true; return Ok(None); }
+                        KeyCode::Enter => return Ok(Some(Action::Reply(Command::Permission(self.allow), card.id))),
+                        _ => {}
+                    }
+                }
+            }
             if key.code == KeyCode::Enter && !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
                 && !self.input.text().trim().is_empty()
             {
@@ -210,6 +231,9 @@ impl Console {
         use anyhow::{Context, ensure};
         let text = self.input.text().trim().to_owned();
         let Some(command) = text.strip_prefix('/') else {
+            if let Some(card) = self.data.card.as_ref().filter(|card| !card.is_permission()) {
+                return Ok(Some(Action::Reply(Command::Answer(text), card.id)));
+            }
             let text = if self.tab == Tab::Plan { format!("Plan change: {text}") } else { text };
             return Ok(Some(Action::Command(Command::Message(text))));
         };
@@ -315,6 +339,7 @@ impl Console {
 
     pub(super) fn submitted(&mut self, request: i64) {
         self.pending.push(request);
+        self.allow = false;
         if !self.panel { self.input.remember(); }
     }
 
@@ -333,11 +358,15 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
     let area = frame.area();
     let data = &console.data;
     let compact = area.width < 94 || area.height < 17;
-    let [header, summary, body, input, footer] = Layout::vertical([
+    let input_height = console.input.lines().clamp(1, if compact { 2 } else { 4 }) as u16;
+    let card = data.card.as_ref().map(|card| card.lines(area.width, 
+        usize::from(area.height.saturating_sub(3 + u16::from(compact) + input_height)).min(5), console.allow));
+    let [header, summary, body, card_area, input, footer] = Layout::vertical([
         Constraint::Length(1), Constraint::Length(u16::from(compact)),
-        Constraint::Min(1), Constraint::Length(console.input.lines().clamp(1, if compact { 2 } else { 4 }) as u16),
-        Constraint::Length(1),
+        Constraint::Min(1), Constraint::Length(card.as_ref().map_or(0, Vec::len) as u16),
+        Constraint::Length(input_height), Constraint::Length(1),
     ]).areas(area);
+    if let Some(card) = card { frame.render_widget(Paragraph::new(card), card_area); }
     let done = data.tasks.iter().filter(|task| matches!(task.status, TaskStatus::Accepted | TaskStatus::Skipped)).count();
     let tokens = crate::usage::fmt_tokens(data.runtime.tokens.min(i64::MAX as u64) as i64);
     let stats = format!("{} {done}/{} · {} · {tokens} tok · {}", data.row.status, data.tasks.len(), data.elapsed(), data.row.approvals);
@@ -386,6 +415,8 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
     } else if console.tab == Tab::Diff && console.panel { console.diff.hint(data.can_finish()) }
     else if console.tab == Tab::Roles && console.panel && !console.external {
         "↑↓ Role · a Agent · m Model · e Effort · o On/off · p Prompt · ^s Preset".into()
+    } else if focused && data.card.as_ref().is_some_and(|_| console.input.text().is_empty()) {
+        data.card.as_ref().map_or_else(String::new, |card| card.hint(console.allow))
     } else if focused { "enter Send · alt+enter New line · tab Focus · esc Back".into() }
     else { "tab Focus · esc Back".into() };
     one(frame, footer, Line::styled(message.unwrap_or(&hint).to_owned(), theme::key()));

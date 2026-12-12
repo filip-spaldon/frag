@@ -2,6 +2,7 @@
 
 pub mod app;
 mod console;
+mod crew_card;
 mod crew_chat;
 mod crew_diff;
 mod crew_host;

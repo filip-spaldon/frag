@@ -328,6 +328,18 @@ impl Command {
 }
 
 /// Shown when a review-only crew falls back from git mode to snapshots on a dirty tree.
+/// A review report for the next role: structured findings and failures stay whole, free-text
+/// evidence and notes are cut so one long log cannot crowd them out.
+fn review_handoff(report: &Value) -> String {
+    let mut report = report.clone();
+    if let Some(fields) = report.as_object_mut() {
+        for key in ["evidence", "summary", "notes"] {
+            if let Some(Value::String(text)) = fields.get_mut(key) { *text = prompts::short(text, 1_500); }
+        }
+    }
+    report.to_string()
+}
+
 pub const REVIEW_SNAPSHOTS: &str = "Dirty tree: review-only uses snapshots (your uncommitted files and branch stay as they are)";
 
 impl Engine {
@@ -369,6 +381,8 @@ impl Engine {
             limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(), memory_accepted: Some(0), head_moved: false, head_rewritten: false,
             review: None, propose: false,
         };
+        let review = (has_goal && request.preset == "review-only")
+            .then(|| Self::review_start(&roles, &runtime.config, &tracker.cwd, request.goal)).flatten();
         let mut engine = Self { store, paths, sid, tracker, runtime, owns_memory_pass: false, memory_lease: None, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None };
         let tx = engine.store.immediate_tx()?;
         let cwd = engine.tracker.cwd.to_str().context("non-UTF-8 crew folder")?;
@@ -384,32 +398,36 @@ impl Engine {
         db::init_roles(&tx, &engine.sid, &engine.tracker.cwd, &engine.roles)?;
         if has_goal { engine.log(&tx, "user", None, request.goal, Value::Null)?; }
         if review_snapshots { engine.log(&tx, "review_start", None, REVIEW_SNAPSHOTS, Value::Null)?; }
+        // The review task, its undo baseline and the first check commit with the crew: a crew
+        // never shows as running before its review is ready.
+        if let Some((role, status, prompt, scope)) = review {
+            db::add_tasks(&tx, &engine.sid, &[TaskInput { title: prompts::REVIEW_TITLE.into(), details_md: scope.clone(),
+                verify_md: "Findings reported".into() }])?;
+            let id = db::tasks(&tx, &engine.sid)?.last().context("missing review task")?.id;
+            // The Tester may edit dirty files while it runs the tests: the baseline makes them undoable.
+            engine.tracker.begin_task(id, prompts::REVIEW_TITLE)?;
+            tx.execute("UPDATE crew_tasks SET before_ref=?3 WHERE session_id=?1 AND id=?2",
+                params![engine.sid, id, engine.tracker.tasks[&id].before])?;
+            db::status(&tx, &engine.sid, id, status)?;
+            engine.runtime.queue = [Assignment::new(role, Some(id), format!("{prompt}\n\n{scope}"))].into();
+            engine.runtime.review = Some(id);
+            engine.log(&tx, "review_start", None, "Review of the current changes: findings become proposed tasks, /fix <numbers> runs the ones you pick", Value::Null)?;
+            engine.checkpoint(&tx)?;
+        }
         tx.commit()?;
-        if has_goal && request.preset == "review-only" { engine.start_review(request.goal)?; }
         Ok(engine)
     }
 
     /// A `review-only` crew starts with a review of the current changes instead of a plan: the
     /// Tester runs the tests, the Reviewer reports findings, and the Coordinator turns them into
-    /// proposed tasks that run only when the user picks them (`Command::RunTasks`).
-    fn start_review(&mut self, goal: &str) -> Result<()> {
-        let enabled = |role: Role, check: Check| check == Check::Auto && self.roles.get(&role).is_some_and(Option::is_some);
-        let first = if enabled(Role::Tester, self.runtime.config.test) { (Role::Tester, TaskStatus::Testing, prompts::REVIEW_TESTER) }
-            else if enabled(Role::Reviewer, self.runtime.config.review) { (Role::Reviewer, TaskStatus::Reviewing, prompts::REVIEW_REVIEWER) }
-            else { return Ok(()) };
-        let scope = prompts::review_scope(&self.tracker.cwd, goal);
-        let tx = self.store.immediate_tx()?;
-        let db = &tx;
-        db::add_tasks(db, &self.sid, &[TaskInput { title: prompts::REVIEW_TITLE.into(), details_md: scope.clone(),
-            verify_md: "Findings reported".into() }])?;
-        let id = db::tasks(db, &self.sid)?.last().context("missing review task")?.id;
-        db::status(db, &self.sid, id, first.1)?;
-        self.runtime.queue = [Assignment::new(first.0, Some(id), format!("{}\n\n{scope}", first.2))].into();
-        self.runtime.review = Some(id);
-        self.log(db, "review_start", None, "Review of the current changes: findings become proposed tasks, /fix <numbers> runs the ones you pick", Value::Null)?;
-        self.checkpoint(db)?;
-        tx.commit()?;
-        Ok(())
+    /// proposed tasks that run only when the user picks them (`Command::RunTasks`). Returns the
+    /// first check (role, task status, prompt) and the review scope, prepared before the crew exists.
+    fn review_start(roles: &Roles, cfg: &CrewConfig, cwd: &Path, goal: &str) -> Option<(Role, TaskStatus, &'static str, String)> {
+        let enabled = |role: Role, check: Check| check == Check::Auto && roles.get(&role).is_some_and(Option::is_some);
+        let first = if enabled(Role::Tester, cfg.test) { (Role::Tester, TaskStatus::Testing, prompts::REVIEW_TESTER) }
+            else if enabled(Role::Reviewer, cfg.review) { (Role::Reviewer, TaskStatus::Reviewing, prompts::REVIEW_REVIEWER) }
+            else { return None };
+        Some((first.0, first.1, first.2, prompts::review_scope(cwd, goal)))
     }
 
     pub fn restore(store: Store, paths: Paths, sid: &str, source: impl Into<DriverSource>) -> Result<Self> {
@@ -448,6 +466,23 @@ impl Engine {
             spec.agent = agent;
         }
     }
+
+    /// Drops `dropped`'s driver during a turn of `active` with one open tool call; true when the
+    /// open call survives.
+    #[cfg(test)]
+    pub(super) fn drop_keeps_open_tools(&mut self, active: Role, dropped: Role) -> bool {
+        self.runtime.active = Some(Turn { key: "probe".into(), assignment: Assignment::new(active, None, ""), event_id: 0,
+            consumed: 0, approvals: None, tools: BTreeMap::new(), granted_path: None, driver_id: None, memory_pass: false });
+        self.open_tools.insert("tool".into());
+        self.drop_driver(dropped);
+        let kept = !self.open_tools.is_empty();
+        self.runtime.active = None;
+        self.open_tools.clear();
+        kept
+    }
+
+    #[cfg(test)]
+    pub(super) fn review_handoff_text(report: &Value) -> String { review_handoff(report) }
 
     #[cfg(test)]
     pub(super) fn set_now(&mut self, now: i64) { self.fixed_now = Some(now); }
@@ -1217,7 +1252,10 @@ impl Engine {
     }
 
     fn drop_driver(&mut self, role: Role) {
-        self.open_tools.clear();
+        // Open tool calls belong to the active turn: only dropping its driver ends them.
+        if self.runtime.active.as_ref().is_some_and(|turn| turn.assignment.role == role) {
+            self.open_tools.clear();
+        }
         if let Some(mut live) = self.drivers.remove(&role) {
             let _ = live.driver.interrupt();
             let _ = live.driver.shutdown();
@@ -1829,7 +1867,8 @@ impl Workflow<'_> {
                 let inputs: Vec<TaskInput> = serde_json::from_value(args["tasks"].clone())?;
                 let first: i64 = self.db.query_row("SELECT COALESCE(MAX(ord),0)+1 FROM crew_tasks WHERE session_id=?1", [self.sid], |row| row.get(0))?;
                 db::add_tasks(self.db, self.sid, &inputs)?;
-                if name == "crew_set_tasks" && std::mem::take(&mut self.state.propose) {
+                // Proposal mode lasts until the user picks tasks or writes: every batch stays proposed.
+                if name == "crew_set_tasks" && self.state.propose {
                     self.db.execute("UPDATE crew_tasks SET status='proposed' WHERE session_id=?1 AND ord>=?2", params![self.sid, first])?;
                     let list = inputs.iter().zip(first..).map(|(task, ord)| format!("{ord}. {}", task.title)).collect::<Vec<_>>().join("\n");
                     let numbers = (first..first + inputs.len() as i64).map(|ord| ord.to_string()).collect::<Vec<_>>().join(" ");
@@ -1937,7 +1976,8 @@ impl Workflow<'_> {
         ensure!(task.status == status, "check does not match task state");
         self.db.execute(&format!("UPDATE crew_tasks SET {column}=?3 WHERE session_id=?1 AND id=?2"),
             params![self.sid, task.id, args.to_string()])?;
-        let report = prompts::short(&args.to_string(), 3_000);
+        // Findings and failures go whole; only the free-text evidence is cut.
+        let report = review_handoff(args);
         if name == "crew_test" && self.state.config.review == Check::Auto && self.enabled(Role::Reviewer) {
             db::status(self.db, self.sid, task.id, TaskStatus::Reviewing)?;
             self.queue(Role::Reviewer, Some(task.id), format!("{}\nTester report: {report}\n\n{}",
@@ -1945,7 +1985,7 @@ impl Workflow<'_> {
             return Ok(Outcome::Handoff);
         }
         db::status(self.db, self.sid, task.id, TaskStatus::Accepted)?;
-        let tests = task.test.as_ref().map(|test| format!("Tester: {}\n", prompts::short(&test.to_string(), 3_000))).unwrap_or_default();
+        let tests = task.test.as_ref().map(|test| format!("Tester: {}\n", review_handoff(test))).unwrap_or_default();
         self.state.review = None;
         self.state.propose = true;
         self.event("accepted", "Review finished", Value::Null)?;
@@ -1964,6 +2004,7 @@ impl Workflow<'_> {
         let id = args["task"].as_i64();
         match role {
             Role::Executor => {
+                ensure!(!self.state.propose, "review findings are proposed: the user picks the tasks to fix (/fix <numbers>)");
                 let tasks = db::tasks(self.db, self.sid)?;
                 let pending = tasks.iter().find(|t| t.status == TaskStatus::Running)
                     .or_else(|| tasks.iter().find(|t| t.status == TaskStatus::Pending))

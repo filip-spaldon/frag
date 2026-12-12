@@ -1142,7 +1142,14 @@ it fails for a number that is not a proposed task. The crew must be idle, runnin
 text after the numbers follows as a `Fix request: …` message to the Coordinator. Otherwise the
 whole text is a message (`/fix 2024 date regression` is `Fix request: 2024 date regression`). The
 Coordinator may also move a proposed task to pending or skipped with `crew_task` (free-text
-picks such as "fix 2 and 3"). A user message ends proposing.
+picks such as "fix 2 and 3"). Proposing lasts until the user picks (`RunTasks`) or writes a
+message: every `crew_set_tasks` batch until then is proposed, and `crew_run` for the Executor is
+refused while proposing. The crew row, task 1 (with its undo baseline, so Tester edits to dirty
+files can be undone) and the first check commit in one transaction after the scope is collected.
+Scope git commands drop inherited `GIT_*` variables like the tracker. The Coordinator handoff
+keeps findings and failures whole; only free-text evidence is cut (1,500 bytes). Turning an idle
+role off ends open tool calls only when it owns the active turn. `adopt_head` resolves HEAD to one
+OID, checks ancestry on it and records it.
 
 **Rate limits.** A `RateLimited` event stops only that role: its assignment goes back to the
 front of the queue, other roles' queued work keeps running, and the crew pauses only when every

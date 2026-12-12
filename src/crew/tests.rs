@@ -2787,6 +2787,39 @@ fn review_only_starts_with_a_review_and_runs_only_picked_findings() -> Result<()
 }
 
 #[test]
+fn review_only_keeps_every_batch_proposed_until_the_user_picks() -> Result<()> {
+    let finding = |title: &str| json!({"title":title,"details_md":"Fix it","verify_md":"Check it"});
+    let script = Script([
+        (Role::Tester, vec![vec![call("crew_test", json!({"result":"pass","evidence":"ok"}))]]),
+        (Role::Reviewer, vec![vec![call("crew_review", json!({"verdict":"fail","findings":["a","b"]}))]]),
+        (Role::Coordinator, vec![vec![
+            call("crew_set_tasks", json!({"tasks":[finding("Fix a")]})),
+            call("crew_set_tasks", json!({"tasks":[finding("Fix b")]})),
+            assign(Role::Executor), message("Two findings."),
+        ]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let cfg = CrewConfig { memory: Memory::Off, changes: Changes::Snapshots, ..off() };
+    let roles = cfg.preset("review-only")?;
+    let mut engine = Engine::create_with_roles(fixture.store()?, fixture.paths.clone(), cfg, script, NewCrew {
+        title: "Review", goal: "Review my changes", folder: &fixture.folder, preset: "review-only", extra: &[], bypass_confirmation: None,
+    }, roles)?;
+    let store = fixture.store()?;
+    let tasks = db::tasks(&store.conn, engine.id())?;
+    assert!(tasks[0].before_ref.is_some(), "the review task has an undo baseline");
+    drive(&mut engine)?;
+    let status: Vec<_> = db::tasks(&store.conn, engine.id())?.into_iter().map(|t| t.status).collect();
+    assert_eq!(status, [TaskStatus::Accepted, TaskStatus::Proposed, TaskStatus::Proposed]);
+    assert!(engine.drop_keeps_open_tools(Role::Coordinator, Role::Planner), "an idle role's drop keeps the turn's tools");
+    assert!(!engine.drop_keeps_open_tools(Role::Coordinator, Role::Coordinator));
+    let evidence = "x".repeat(5_000);
+    let findings: Vec<String> = (0..40).map(|n| format!("finding {n}: {}", "y".repeat(80))).collect();
+    let text = Engine::review_handoff_text(&json!({"verdict":"fail","findings":findings,"evidence":evidence}));
+    assert!(text.contains("finding 39") && text.len() < 6_000, "{}", text.len());
+    Ok(())
+}
+
+#[test]
 fn review_only_skips_the_memory_pass_while_findings_wait_for_a_pick() -> Result<()> {
     let finding = |title: &str| json!({"title":title,"details_md":"Fix it","verify_md":"Check it"});
     let script = Script([

@@ -925,3 +925,14 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   New crew dialog `←` on a blocked git goes to snapshots (was off).
 - 3 new tests plus asserts in the approval-card and dirty-tree dialog tests; 580 workspace tests
   (twice), strict all-targets Clippy 0 warnings.
+
+### 2026-12-12 · crew phase 13 batch R2E: review fixes, engine side
+- review-only: proposal mode no longer ends at the first `crew_set_tasks`; it lasts until `RunTasks`
+  or a user message, and the Executor `crew_run` is refused meanwhile.
+- review-only: crew row, review task, its `begin_task` undo baseline and the first check commit in one
+  transaction after the scope is collected (was: crew committed `running` first, no baseline).
+- `review_scope` git commands drop `GIT_*` (shared `changes::clear_git_env`).
+- `adopt_head` checks and records one resolved OID.
+- `drop_driver` clears open tool calls only for the active turn's role.
+- review handoff keeps findings/failures whole; only evidence/summary/notes cut at 1,500 bytes.
+- 2 new tests; 513 bin tests (582 workspace) twice, strict all-targets Clippy 0 warnings. No TUI change.

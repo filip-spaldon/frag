@@ -138,7 +138,9 @@ pub const REVIEW_FINDINGS: &str = "The review of the current changes is done. Tu
 /// its base, elsewhere the files the user named in `goal`. Bounded for a task's details.
 pub fn review_scope(cwd: &Path, goal: &str) -> String {
     let git = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git").current_dir(cwd).args(args)
+        let mut cmd = std::process::Command::new("git");
+        super::changes::clear_git_env(&mut cmd);
+        let out = cmd.current_dir(cwd).args(args)
             .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
     };
@@ -261,6 +263,14 @@ mod tests {
         symlink(target, dir.join("planner.md"))?;
         assert_eq!(load(temp.path(), Role::Planner).unwrap_err().to_string(), "role prompt must be a regular file");
         Ok(())
+    }
+
+    #[test]
+    fn review_scope_git_ignores_the_callers_git_env() {
+        let mut cmd = std::process::Command::new("git");
+        cmd.env("GIT_DIR", "/elsewhere").env("GIT_WORK_TREE", "/elsewhere").env("GIT_INDEX_FILE", "/elsewhere/index");
+        crate::crew::changes::clear_git_env(&mut cmd);
+        assert!(cmd.get_envs().filter(|(key, _)| key.to_string_lossy().starts_with("GIT_")).all(|(_, value)| value.is_none()));
     }
 
     #[test]

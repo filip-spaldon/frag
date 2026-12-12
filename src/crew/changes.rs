@@ -541,9 +541,13 @@ impl Tracker {
         let branch = self.git_text(&["symbolic-ref", "-q", "--short", "HEAD"]).ok();
         let crew = self.branch.clone().context("crew has no branch")?;
         ensure!(branch.as_deref() == Some(crew.as_str()), "HEAD is not on {crew}: switch back or stop the crew");
-        ensure!(!self.head_rewritten(), "{crew} no longer contains the crew's last commit (reset or rebase): \
+        // One OID: the commit checked for ancestry is the commit recorded.
+        let tip = self.git_text(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let old = self.head.clone().context("crew has no HEAD")?;
+        ensure!(self.git(&["merge-base", "--is-ancestor", &old, &tip], &[], None).is_ok(),
+            "{crew} no longer contains the crew's last commit (reset or rebase): \
             adopting it would lose crew work, switch back or stop the crew");
-        self.head = Some(self.git_text(&["rev-parse", "HEAD"])?);
+        self.head = Some(tip);
         Ok(())
     }
 
@@ -722,11 +726,7 @@ impl Tracker {
     fn git_with_worktree(&self, args: &[&str], paths: &[&OsStr], input: Option<&[u8]>,
                          worktree: Option<&Path>) -> Result<Vec<u8>> {
         let mut cmd = Command::new("git");
-        for (key, _) in std::env::vars_os() {
-            if key.as_encoded_bytes().starts_with(b"GIT_") {
-                cmd.env_remove(key);
-            }
-        }
+        clear_git_env(&mut cmd);
         cmd.args(["--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
             "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.quotePath=false",
             "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.logAllRefUpdates=false"]);
@@ -928,6 +928,17 @@ fn apply_restore(restore: &[Restore]) -> Result<()> {
         done.push(file);
     }
     Ok(())
+}
+
+/// Drops every inherited `GIT_*` variable (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, ...): a git
+/// command frag runs must see the crew folder, not the caller's repository or index.
+pub fn clear_git_env(cmd: &mut Command) {
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] { cmd.env_remove(key); }
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            cmd.env_remove(key);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1183,3 +1194,4 @@ mod tests {
         Ok(())
     }
 }
+

@@ -548,22 +548,33 @@ fn a_saved_crew_with_the_removed_budget_keys_resumes_past_them() -> Result<()> {
     let fixture = Fixture::new(Script([(Role::Coordinator, vec![
         vec![DriverEvent::Usage { input: 50, output: 0 }, message("Finished")],
     ])].into()))?;
-    let mut engine = fixture.create(off())?;
+    let engine = fixture.create(off())?;
     let id = engine.id().to_owned();
     let store = fixture.store()?;
     assert!(!db::crew(&store.conn, &id)?.runtime.contains("budget"));
     let budget: String = store.conn.query_row("SELECT budget_json FROM crews WHERE session_id=?1", [&id], |r| r.get(0))?;
     assert_eq!(budget, "{}");
-    engine.command(Command::Pause)?;
     drop(engine);
     // As an older frag saved it: paused at its budget, long after the start.
-    store.conn.execute("UPDATE crews SET budget_json='{\"tokens\":10,\"minutes\":1}',runtime_json=json_set(runtime_json,
-        '$.config.budget_tokens',10,'$.config.budget_minutes',1,'$.window_tokens',0,'$.tokens',600,'$.started_at',1)
-        WHERE session_id=?1", [&id])?;
+    store.conn.execute("UPDATE crews SET status='paused',budget_json='{\"tokens\":10,\"minutes\":1}',runtime_json=json_set(runtime_json,
+        '$.status','paused','$.config.budget_tokens',10,'$.config.budget_minutes',1,
+        '$.window_tokens',0,'$.tokens',600,'$.started_at',1) WHERE session_id=?1", [&id])?;
+    let saved: Value = serde_json::from_str(include_str!("../../tests/fixtures/crew/legacy-budget-pause.json"))?;
+    db::event(&store.conn, &id, db::EventInput {
+        kind: saved["kind"].as_str().unwrap(), role: Some(saved["role"].as_str().unwrap().parse()?),
+        task: None, parent: None, text: saved["text"].as_str().unwrap(), payload: saved["payload"].clone(),
+    })?;
     let mut engine = fixture.restore(&id)?;
+    assert!(!engine.resume_if_due()?);
+    assert!(!engine.step()?);
+    assert_eq!(db::crew(&store.conn, &id)?.status, "paused");
+    assert!(!db::events(&store.conn, &id)?.iter().any(|event| event.kind == "turn"));
+    assert_eq!(db::current_pause(&store.conn, &id)?.unwrap().reason, "Paused. Resume to continue.");
     engine.command(Command::Resume)?;
     drive(&mut engine)?;
     assert_eq!(db::crew(&store.conn, &id)?.status, "done");
+    assert!(db::current_pause(&store.conn, &id)?.is_none());
+    assert_eq!(db::events(&store.conn, &id)?.iter().filter(|event| event.kind == "paused").count(), 1);
     assert_eq!(runtime(&fixture, &id)?["tokens"], 650);
     assert!(!db::crew(&store.conn, &id)?.runtime.contains("budget"));
     Ok(())
@@ -1615,6 +1626,7 @@ fn inbox_commands_reach_a_running_engine() -> Result<()> {
     let events = db::events(&store.conn, &id)?;
     assert!(events.iter().any(|e| e.kind == "user" && e.text == "@planner look at the tests"));
     assert!(events.iter().any(|e| e.kind == "paused" && e.text == "Paused by user"));
+    assert_eq!(db::current_pause(&store.conn, &id)?.unwrap().reason, "Paused by user");
     let (status, answer) = inbox_status(&fixture, &id, bad)?;
     assert_eq!(status, "rejected");
     assert!(answer.unwrap_or_default().contains("type bypass"));
@@ -2352,6 +2364,29 @@ fn model_and_effort_change_reach_the_live_process_without_a_respawn() -> Result<
     assert_eq!(stats.lock().unwrap().models, [("next-model".to_owned(), Some("low".to_owned()))]);
     assert!(coordinator_sends(&stats).iter().all(|t| !seeded(t)));
     assert!(texts(&fixture, engine.id(), "role_changed")?.contains(&"Updated coordinator".to_owned()));
+    Ok(())
+}
+
+#[test]
+fn clearing_either_agy_override_respawns_the_role_with_a_seed() -> Result<()> {
+    for clear_model in [true, false] {
+        let script = standard_script();
+        let fixture = Fixture::new(script.clone())?;
+        let (mut engine, stats) = counting_crew(&fixture, &script)?;
+        let mut spec = coordinator_spec(&fixture, engine.id())?;
+        spec.agent = crate::model::AgentKind::Agy;
+        spec.model = "gemini-4-hydrogen".into();
+        spec.effort = "high".into();
+        engine.command(Command::SetRole(Role::Coordinator, Some(spec.clone())))?;
+        run_until_two_coordinator_turns(&mut engine, &fixture, &stats)?;
+        assert_eq!(count(&stats, Role::Coordinator), 1);
+        if clear_model { spec.model.clear(); } else { spec.effort.clear(); }
+        engine.command(Command::SetRole(Role::Coordinator, Some(spec)))?;
+        drive(&mut engine)?;
+        assert_eq!(count(&stats, Role::Coordinator), 2);
+        assert!(stats.lock().unwrap().models.is_empty());
+        assert!(seeded(&coordinator_sends(&stats)[2]));
+    }
     Ok(())
 }
 

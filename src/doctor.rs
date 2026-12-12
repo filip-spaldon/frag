@@ -11,6 +11,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 pub type Snapshot = BTreeMap<String, String>;
 
@@ -129,7 +130,7 @@ fn protected(ctx: &Ctx) -> Result<()> {
 }
 
 fn version(bin: &str) -> String {
-    match Command::new(bin).arg("--version").output() {
+    match crate::query_child::QueryChild::output(Command::new(bin).arg("--version"), &[], Instant::now() + Duration::from_secs(10)) {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         Ok(o) => format!("error (exit {})", o.status),
         Err(e) => format!("not found ({e})"),

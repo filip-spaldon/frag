@@ -144,20 +144,6 @@ fn read_lines(out: impl Read, tx: mpsc::SyncSender<String>) {
     }
 }
 
-/// True once the child has exited. It is not reaped (`WNOWAIT`), so its pid, and with it the id
-/// of the group it leads, cannot go to another process before `wait`.
-fn exited(pid: libc::pid_t) -> std::io::Result<bool> {
-    // SAFETY: an all-zero siginfo_t is valid; waitid only writes into it.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: plain syscall on our own child; WNOHANG returns at once.
-    let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG) };
-    if r == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: waitid filled `info`; si_pid stays 0 while the child runs.
-    Ok(unsafe { info.si_pid() } != 0)
-}
-
 /// Runs one LLM command; the prompt goes to stdin. Claude streams its reply
 /// (`stream-json`), so `on` gets the reply characters written so far; for other commands it
 /// gets `None` and the time. Fails on timeout, non-zero exit or empty output, and with `Cancelled` as
@@ -255,7 +241,7 @@ fn run_command(
             take(l, &mut text);
         }
         on(stream.then(|| text.chars().count()), t0.elapsed());
-        match exited(group) {
+        match crate::query_child::exited(group) {
             Ok(true) => break,
             Ok(false) => {}
             Err(e) => {

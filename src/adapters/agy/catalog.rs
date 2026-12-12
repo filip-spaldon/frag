@@ -3,40 +3,22 @@
 
 use super::command;
 use crate::live::ModelInfo;
-use anyhow::{Context, Result, bail};
-use std::io::Read;
-use std::os::unix::process::CommandExt;
+use crate::query_child::QueryChild;
+use anyhow::{Context, Result, ensure};
 use std::path::Path;
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 
 /// Runs `agy models` in frag's Agy home until `end` at most.
 pub fn fetch(binary: &str, home: &Path, cwd: &Path, end: Instant) -> Result<Vec<ModelInfo>> {
-    let mut child = command(binary, home).arg("models").env("NO_COLOR", "1").env_remove("FRAG_WORKSPACE").current_dir(cwd)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0)
-        .spawn().with_context(|| format!("cannot run `{binary}`"))?;
-    let group = child.id() as libc::pid_t;
-    let mut stdout = child.stdout.take().context("agy models has no output")?;
-    let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        stdout.read_to_string(&mut text).map(|_| text)
-    });
-    let status = loop {
-        match child.try_wait() {
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
-            Ok(status) => break status,
-            Err(_) => break None,
-        }
-    };
-    // SAFETY: kill(2) only sends a signal; a negative pid names the group the child leads.
-    unsafe { libc::kill(-group, libc::SIGKILL); }
-    let _ = child.wait();
-    let Some(status) = status else { bail!("agy models timed out") };
-    if !status.success() { bail!("agy models failed ({status})"); }
-    let text = reader.join().ok().and_then(Result::ok).context("agy models output is not text")?;
-    Ok(parse(&text))
+    let output = QueryChild::output(command(binary, home).arg("models").env("NO_COLOR", "1")
+        .env_remove("FRAG_WORKSPACE").current_dir(cwd), &[], end).map_err(|error| {
+            let reason = if error.kind() == std::io::ErrorKind::TimedOut { "agy models timed out" } else { "agy models failed" };
+            anyhow::Error::new(error).context(reason)
+        })?;
+    ensure!(output.status.success(), "agy models failed ({})", output.status);
+    Ok(parse(std::str::from_utf8(&output.stdout).context("agy models output is not text")?))
 }
 
 /// One model per base id, in Agy's order, with the efforts it has rows for.
@@ -77,6 +59,7 @@ pub(super) fn split_variant(id: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
     use super::*;
 
     const LIVE: &str = include_str!("../../../tests/fixtures/crew/agy-models-live.tsv");

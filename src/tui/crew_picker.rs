@@ -43,12 +43,27 @@ pub(super) struct Picker {
     /// Choosing a model with efforts opens a second step before applying either value.
     pending: Option<String>,
     filter: String,
-    index: Option<usize>,
+    selected: Option<(String, String)>,
     /// Why the list opened by itself: the typed value is not offered.
     notice: Option<String>,
 }
 
-enum Row<'a> { Agent(AgentKind), Model(&'a ModelInfo), Effort(&'a str) }
+enum Row<'a> { Agent(AgentKind), Model(&'a ModelInfo), Effort(&'a str, &'a str) }
+
+impl Row<'_> {
+    fn key(&self) -> (&str, &str) {
+        match self {
+            Self::Agent(agent) => (agent.as_str(), ""),
+            Self::Model(model) => (&model.id, ""),
+            Self::Effort(model, effort) => (model, effort),
+        }
+    }
+
+    fn selection(&self) -> (String, String) {
+        let (id, effort) = self.key();
+        (id.to_owned(), effort.to_owned())
+    }
+}
 
 pub(super) fn find_model<'a>(models: &'a [ModelInfo], value: &str) -> Option<&'a ModelInfo> {
     let default = || models.iter().find(|model| model.default);
@@ -106,7 +121,7 @@ impl Picker {
     pub(super) fn new(kind: Kind, label: &str, agent: AgentKind, model: &str, effort: &str) -> Self {
         Self {
             label: label.into(), agent, model: model.into(), effort: effort.into(), kind,
-            pending: None, filter: String::new(), index: None, notice: None,
+            pending: None, filter: String::new(), selected: None, notice: None,
         }
     }
 
@@ -123,7 +138,7 @@ impl Picker {
         if self.pending.is_some() { Kind::Effort } else { self.kind }
     }
 
-    fn rows<'a>(&self, data: &'a Data<'a>) -> (Vec<Row<'a>>, usize) {
+    fn rows<'a>(&self, data: &'a Data<'a>) -> (Vec<Row<'a>>, Option<usize>) {
         let filter = self.filter.to_lowercase();
         let mut selected = 0;
         let mut rows = Vec::new();
@@ -141,7 +156,10 @@ impl Picker {
                 }).unwrap_or(0);
             }
         } else if let State::Ready(models, _) = data.catalog {
-            let model = find_model(models, self.pending.as_deref().unwrap_or(&self.model));
+            let model = match &self.pending {
+                Some(id) => models.iter().find(|model| model.id == *id),
+                None => find_model(models, &self.model),
+            };
             if matches!(self.kind(), Kind::Model) {
                 for offered in models.iter().filter(|m| [&m.id, &m.resolved, &m.name, &m.description]
                     .iter().any(|value| value.to_lowercase().contains(&filter))) {
@@ -152,11 +170,14 @@ impl Picker {
                 let current = valid_effort(model, &self.effort);
                 for effort in model.efforts.iter().filter(|effort| effort.to_lowercase().contains(&filter)) {
                     if effort == current { selected = rows.len(); }
-                    rows.push(Row::Effort(effort));
+                    rows.push(Row::Effort(&model.id, effort));
                 }
             }
         }
-        let selected = self.index.unwrap_or(selected).min(rows.len().saturating_sub(1));
+        let selected = match &self.selected {
+            Some((id, effort)) => rows.iter().position(|row| row.key() == (id.as_str(), effort.as_str())),
+            None => (!rows.is_empty()).then_some(selected),
+        };
         (rows, selected)
     }
 
@@ -169,11 +190,15 @@ impl Picker {
         }
         let (rows, at) = self.rows(&data);
         match key.code {
-            KeyCode::Down | KeyCode::Tab if !rows.is_empty() => self.index = Some((at + 1) % rows.len()),
-            KeyCode::Up | KeyCode::BackTab if !rows.is_empty() => self.index = Some((at + rows.len() - 1) % rows.len()),
-            KeyCode::PageDown => self.index = Some((at + 5).min(rows.len().saturating_sub(1))),
-            KeyCode::PageUp => self.index = Some(at.saturating_sub(5)),
-            KeyCode::Enter => match rows.get(at) {
+            KeyCode::Down | KeyCode::Tab if !rows.is_empty() =>
+                self.selected = Some(rows[at.map_or(0, |at| (at + 1) % rows.len())].selection()),
+            KeyCode::Up | KeyCode::BackTab if !rows.is_empty() =>
+                self.selected = Some(rows[at.map_or(rows.len() - 1, |at| (at + rows.len() - 1) % rows.len())].selection()),
+            KeyCode::PageDown if !rows.is_empty() =>
+                self.selected = Some(rows[at.map_or(0, |at| (at + 5).min(rows.len() - 1))].selection()),
+            KeyCode::PageUp if !rows.is_empty() =>
+                self.selected = Some(rows[at.map_or(0, |at| at.saturating_sub(5))].selection()),
+            KeyCode::Enter => match at.and_then(|at| rows.get(at)) {
                 Some(Row::Agent(agent)) => return Action::Apply(Choice::Agent(*agent)),
                 Some(Row::Model(model)) if model.efforts.is_empty() =>
                     return Action::Apply(Choice::Model { id: model.id.clone(), effort: String::new() }),
@@ -183,15 +208,15 @@ impl Picker {
                     self.pending = Some(model.id.clone());
                     self.filter.clear();
                     self.notice = None;
-                    self.index = model.efforts.iter().position(|effort| effort == &self.effort);
+                    self.selected = Some((model.id.clone(), self.effort.clone()));
                 }
-                Some(Row::Effort(effort)) => return Action::Apply(match &self.pending {
+                Some(Row::Effort(_, effort)) => return Action::Apply(match &self.pending {
                     Some(model) => Choice::Model { id: model.clone(), effort: (*effort).into() },
                     None => Choice::Effort((*effort).into()),
                 }),
                 None => {}
             },
-            _ => if text_edit(&mut self.filter, key) { self.index = None; self.notice = None; },
+            _ => if text_edit(&mut self.filter, key) { self.selected = None; self.notice = None; },
         }
         Action::Keep
     }
@@ -242,12 +267,12 @@ impl Picker {
     }
 
     /// The choices around the selected one, at most `room` of them.
-    fn choices(&self, data: &Data<'_>, rows: &[Row<'_>], selected: usize, width: usize, room: usize) -> Vec<Line<'static>> {
+    fn choices(&self, data: &Data<'_>, rows: &[Row<'_>], selected: Option<usize>, width: usize, room: usize) -> Vec<Line<'static>> {
         let profile = data.hints.iter().map(|hint| Line::raw(&hint.profile).width()).max().unwrap_or(0);
-        let start = selected.saturating_sub(room.saturating_sub(1));
+        let start = selected.unwrap_or(0).saturating_sub(room.saturating_sub(1));
         let mut lines = Vec::new();
         for (i, row) in rows.iter().enumerate().skip(start).take(room) {
-            let mut spans = vec![Span::raw(if i == selected { "▌ " } else { "  " })];
+            let mut spans = vec![Span::raw(if Some(i) == selected { "▌ " } else { "  " })];
             match row {
                 Row::Agent(agent) => {
                     spans.push(Span::styled(format!("{:<10}", agent.name()), theme::agent(*agent)));
@@ -276,10 +301,10 @@ impl Picker {
                     if model.default { spans.push(Span::styled("   default", theme::dim())); }
                     if !model.description.is_empty() { spans.push(Span::styled(format!("   {}", model.description), theme::dim())); }
                 }
-                Row::Effort(effort) => spans.push(Span::styled((*effort).to_owned(), theme::effort(effort))),
+                Row::Effort(_, effort) => spans.push(Span::styled((*effort).to_owned(), theme::effort(effort))),
             }
             let mut line = Line::from(spans);
-            if i == selected {
+            if Some(i) == selected {
                 for span in &mut line.spans { span.style = span.style.patch(theme::selected()); }
             }
             lines.push(line);
@@ -314,10 +339,15 @@ impl Picker {
         } else if rows.is_empty() {
             vec![("esc", "Cancel")]
         } else {
-            let enter = if matches!(rows.get(selected), Some(Row::Model(model)) if !model.efforts.is_empty()) {
-                "Choose effort"
-            } else { "Apply" };
-            vec![("↑↓", "Choose"), ("enter", enter), ("esc", "Cancel")]
+            let mut keys = vec![("↑↓", "Choose")];
+            if let Some(selected) = selected {
+                let enter = if matches!(rows.get(selected), Some(Row::Model(model)) if !model.efforts.is_empty()) {
+                    "Choose effort"
+                } else { "Apply" };
+                keys.push(("enter", enter));
+            }
+            keys.push(("esc", "Cancel"));
+            keys
         }
     }
 
@@ -346,5 +376,32 @@ impl Picker {
         if inner.height == 0 { return; }
         frame.render_widget(Paragraph::new(lines), Rect { height: inner.height - 1, ..inner });
         frame.render_widget(Paragraph::new(keys(&self.hints(&data))), Rect { y: inner.bottom() - 1, height: 1, ..inner });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    #[test]
+    fn catalog_refresh_cannot_substitute_a_different_model_or_effort_at_enter() {
+        let model = |id: &str, efforts: &[&str]| ModelInfo {
+            id: id.into(), efforts: efforts.iter().map(|effort| (*effort).into()).collect(), ..Default::default()
+        };
+        let original = State::Ready(vec![model("first", &[]), model("second", &["low", "high"])], 1);
+        let mut picker = Picker::new(Kind::Model, "Executor", AgentKind::Agy, "first", "");
+        let key = |picker: &mut Picker, code, catalog| picker.key(KeyEvent::new(code, KeyModifiers::NONE),
+            Data { catalog, agents: &[], quotas: &[], hints: &[] });
+        key(&mut picker, KeyCode::Down, &original);
+        let removed = State::Ready(vec![model("first", &[]), model("replacement", &[])], 2);
+        assert!(matches!(key(&mut picker, KeyCode::Enter, &removed), Action::Keep));
+
+        assert!(matches!(key(&mut picker, KeyCode::Enter, &original), Action::Keep));
+        let changed = State::Ready(vec![model("second", &["high"])], 3);
+        assert!(matches!(key(&mut picker, KeyCode::Enter, &changed), Action::Keep));
+        key(&mut picker, KeyCode::Down, &changed);
+        assert!(matches!(key(&mut picker, KeyCode::Enter, &changed),
+            Action::Apply(Choice::Model { id, effort }) if id == "second" && effort == "high"));
     }
 }

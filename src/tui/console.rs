@@ -178,15 +178,10 @@ impl Overview {
             .unwrap_or_else(|| crate::crew::config::CrewConfig::default().fresh_context_pct);
         let permission_wait = runtime_value["waiting"]["Permission"].is_object();
         // The latest pause event names the pause: a new HEAD pause is a new card, never armed by an old one.
-        let pause: Option<(i64, Option<String>, String)> = conn.query_row(
-            "SELECT id,role,text FROM crew_events WHERE session_id=?1 AND kind IN ('paused','driver_exit')
-             AND id > COALESCE((SELECT MAX(id) FROM crew_events WHERE session_id=?1 AND kind='resumed'),0)
-             ORDER BY id DESC LIMIT 1",
-            [sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+        let pause = db::current_pause(conn, sid)?;
         let card = Card::load(conn, sid, &row.status, Path::new(&row.cwd), &runtime_value)?
-            .or_else(|| Card::paused(&row.status, &runtime_value, pause.as_ref().map_or(0, |p| p.0)));
-        let (pause_role, pause_reason) = pause.map_or((None, None), |(_, role, text)|
-            (role.and_then(|role| role.parse().ok()), Some(text)));
+            .or_else(|| Card::paused(&row.status, &runtime_value, pause.as_ref().map_or(0, |p| p.id)));
+        let (pause_role, pause_reason) = pause.map_or((None, None), |pause| (pause.role, Some(pause.reason)));
         let tasks = db::tasks(conn, sid)?;
         let continued = conn.query_row("SELECT json_extract(payload_json,'$.session') FROM crew_events
             WHERE session_id=?1 AND kind='continued' ORDER BY id LIMIT 1", [sid], |r| r.get(0)).optional()?.flatten();

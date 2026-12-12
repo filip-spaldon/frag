@@ -1149,6 +1149,13 @@ impl Engine {
                 let _ = old.driver.shutdown();
             }
         }
+        // Agy omits ACP options for defaults, so an existing session would keep its override.
+        if spec.agent == AgentKind::Agy
+            && let Some(old) = live.take_if(|old| (spec.model.is_empty() && !old.model.is_empty())
+                || (spec.effort.is_empty() && !old.effort.is_empty()))
+        {
+            let _ = old.driver.shutdown();
+        }
         if let Some(old) = live.as_mut() && (old.model != spec.model || old.effort != spec.effort) {
             match old.driver.set_model(&spec.model, Some(&spec.effort)) {
                 Ok(_) => (old.model, old.effort) = (spec.model.clone(), spec.effort.clone()),

@@ -10,6 +10,7 @@ mod env;
 mod ingest;
 mod launch;
 mod live;
+mod query_child;
 mod llm;
 mod markers;
 mod mcp;

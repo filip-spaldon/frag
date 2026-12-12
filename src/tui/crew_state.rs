@@ -1,0 +1,65 @@
+use crate::crew::model::Role;
+use anyhow::Result;
+use rusqlite::Connection;
+use std::collections::HashMap;
+
+pub(super) fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Coordinator => "Coordinator",
+        Role::Planner => "Planner",
+        Role::Executor => "Executor",
+        Role::Tester => "Tester",
+        Role::Reviewer => "Reviewer",
+    }
+}
+
+pub(super) struct CrewState {
+    pub label: String,
+    pub rank: u8,
+}
+
+pub(super) fn load(db: &Connection) -> Result<HashMap<String, CrewState>> {
+    let mut statement = db.prepare(
+        "SELECT c.session_id,c.status,json_extract(c.runtime_json,'$.active.role'),
+            json_type(c.runtime_json,'$.waiting.Permission'),
+            (SELECT COUNT(*) FROM crew_tasks t WHERE t.session_id=c.session_id),
+            COALESCE(
+                (SELECT ord FROM crew_tasks WHERE id=json_extract(c.runtime_json,'$.active.task') AND session_id=c.session_id),
+                (SELECT MIN(ord) FROM crew_tasks WHERE session_id=c.session_id AND status NOT IN ('accepted','skipped')),
+                (SELECT MAX(ord) FROM crew_tasks WHERE session_id=c.session_id),0),
+            (SELECT kind FROM crew_events WHERE session_id=c.session_id
+                AND kind IN ('rate_limit','paused','driver_exit','resumed') ORDER BY id DESC LIMIT 1),
+            c.git_branch IS NOT NULL AND NOT EXISTS(
+                SELECT 1 FROM crew_events WHERE session_id=c.session_id AND kind='branch_finished')
+         FROM crews c")?;
+    let rows = statement.query_map([], |row| {
+        let sid: String = row.get(0)?;
+        let status: String = row.get(1)?;
+        let role = row.get::<_, Option<String>>(2)?.and_then(|role| role.parse().ok()).map(role_name);
+        let permission = row.get::<_, Option<String>>(3)?.is_some();
+        let total: u32 = row.get(4)?;
+        let task: u32 = row.get(5)?;
+        let pause: Option<String> = row.get(6)?;
+        let branch_open: bool = row.get(7)?;
+        let (rank, glyph, state) = match status.as_str() {
+            "waiting" => (0, "!", if permission { "approval" } else { "question" }),
+            "running" => (1, "◐", role.unwrap_or("running")),
+            "paused" => (2, "⏸", if pause.as_deref() == Some("rate_limit") { "rate limit" } else { "paused" }),
+            "done" => (3, "✓", if branch_open { "merge?" } else { "done" }),
+            "stopped" => (4, "■", "stopped"),
+            _ => (5, "○", "idle"),
+        };
+        Ok((sid, CrewState { label: format!("{glyph} {task}/{total} {state}"), rank }))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn roles_label(db: &Connection, sid: &str) -> Result<String> {
+    let mut statement = db.prepare("SELECT role,agent FROM crew_roles WHERE session_id=?1")?;
+    let rows = statement.query_map([sid], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?;
+    let roles: HashMap<_, _> = rows.collect::<rusqlite::Result<_>>()?;
+    Ok(Role::ALL.iter().filter_map(|role| {
+        let agent = roles.get(&role.to_string())?.as_deref().and_then(crate::model::AgentKind::parse);
+        Some(format!("{} {}", role_name(*role), agent.map_or("off", crate::model::AgentKind::name)))
+    }).collect::<Vec<_>>().join(" · "))
+}

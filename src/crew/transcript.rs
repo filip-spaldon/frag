@@ -232,6 +232,7 @@ pub fn record(db: &Connection, sid: &str, role: Role, key: &str, event: &DriverE
             push(db, &seg, key, Row { kind: "tool", text: None, tool: Some(("", name, &input)), marker: Some(&mark), output: None, suffix: "" })?;
         }
         DriverEvent::MockWrite { path, .. } => marker(db, &seg, key, &format!("fixture write {path}"))?,
+        DriverEvent::SleepMs { .. } => unreachable!(),
     }
     Store::refresh_segment_stats_on(db, &seg)
 }

@@ -60,6 +60,16 @@ impl RoleConfig {
 
 pub type Roles = BTreeMap<Role, Option<RoleConfig>>;
 
+pub fn validate_roles(roles: &Roles) -> Result<()> {
+    for role in Role::ALL {
+        match roles.get(&role).and_then(Option::as_ref) {
+            Some(spec) => spec.validate().with_context(|| format!("{role}"))?,
+            None => ensure!(!role.required(), "{role} is required"),
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CrewConfig {

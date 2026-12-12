@@ -3,7 +3,7 @@ use super::db;
 use super::driver::mock::Script;
 use super::driver::{DriverSource, RealFactory};
 use super::engine::{self, Command, Engine, NewCrew};
-use super::model::{Approvals, Changes, Role};
+use super::model::{Approvals, Changes};
 use crate::config::{Config, Paths};
 use crate::store::Store;
 use anyhow::{Context, Result, bail, ensure};
@@ -112,7 +112,7 @@ impl From<MockAction> for Command {
     }
 }
 
-fn script(path: &Path) -> Result<Script> {
+pub(crate) fn script(path: &Path) -> Result<Script> {
     const LIMIT: u64 = 8 * 1024 * 1024;
     let file = std::fs::File::open(path).with_context(|| format!("opening fixture {}", path.display()))?;
     ensure!(file.metadata()?.is_file(), "mock fixture must be a regular file");
@@ -148,7 +148,7 @@ fn act(id: &str, command: Command, request: Option<i64>) -> Result<()> {
         }
         return Ok(());
     }
-    let item = db::enqueue(&store.conn, &id, Role::Coordinator, engine::USER_TURN, engine::USER_KIND, &command.to_wire(request))?;
+    let item = engine::enqueue_user(&store, &id, command, request)?;
     // The engine reads its inbox between steps; give it a moment to answer.
     match await_item(&store, &id, item, 80, std::time::Duration::from_millis(250))? {
         Some(status) => println!("{id}\t{} by the running crew", status),

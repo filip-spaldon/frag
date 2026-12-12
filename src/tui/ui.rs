@@ -24,6 +24,11 @@ fn compact(area: Rect) -> bool {
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    if let Screen::Console(console) = &app.screen {
+        super::console::draw(f, console, app.msg.as_ref().map(|msg| msg.text.as_str()));
+        if let Some(dialog) = &app.dialog { draw_dialog(f, dialog, app); }
+        return;
+    }
     let gap_h = u16::from(!compact(f.area()) || app.view == View::Hidden);
     let [top, gap, body, foot] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(gap_h), Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
@@ -58,7 +63,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 // ---------- building blocks ----------
 
 /// A rounded pane with its title on the top border.
-fn pane(title: &str, focus: bool) -> Block<'static> {
+pub(super) fn pane(title: &str, focus: bool) -> Block<'static> {
     let st = if focus { accent() } else { line() };
     Block::bordered()
         .border_type(BorderType::Rounded)
@@ -415,15 +420,13 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
     // Keep room for each header's sort arrow, and drop optional columns on narrow screens.
     let min_title = 21;
     let min_folder = 8;
-    let mut cols: Vec<SortCol> = [SortCol::Hidden, SortCol::Agent, SortCol::Folder, SortCol::Prompts, SortCol::Size, SortCol::LastActive]
+    let mut cols: Vec<SortCol> = [SortCol::Hidden, SortCol::State, SortCol::Folder, SortCol::Prompts, SortCol::Size, SortCol::LastActive]
         .into_iter()
         .filter(|c| *c != SortCol::Hidden || hidden)
         .collect();
-    // Two letters per agent, one space between them, and room for "Agent ▲".
-    let agent_w = (3 * AgentKind::ALL.len() - 1).max(7);
     let fixed = |c: SortCol| match c {
         SortCol::Hidden => 16,
-        SortCol::Agent => agent_w,
+        SortCol::State => 20,
         SortCol::Prompts => 7,
         SortCol::Size => 8,
         SortCol::LastActive => 13,
@@ -432,14 +435,14 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
     let layout = |cols: &[SortCol]| {
         let rest = w.saturating_sub(cols.iter().map(|c| fixed(*c) + 2).sum());
         let folder_w = if cols.contains(&SortCol::Folder) {
-            (rest * 55 / 100).min(48).min(rest.saturating_sub(min_title))
+            (rest * 65 / 100).min(48).min(rest.saturating_sub(min_title))
         } else {
             0
         };
         (rest - folder_w, folder_w)
     };
-    for drop in [SortCol::Size, SortCol::Prompts, SortCol::Agent, SortCol::Folder, SortCol::Hidden, SortCol::LastActive] {
-        if drop == app.sort.col {
+    for drop in [SortCol::Size, SortCol::Prompts, SortCol::Folder, SortCol::Hidden, SortCol::LastActive] {
+        if drop == app.sort.col && (drop != SortCol::LastActive || w >= 58) {
             continue;
         }
         let (session_w, folder_w) = layout(&cols);
@@ -481,15 +484,10 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         .map(|(i, s)| {
             let on = i == app.sel;
             let placeholder = s.title == "untitled" || s.title == PLACEHOLDER_TITLE;
-            let badge = session_badge(app, &s.id);
-            let badge_w = badge.map_or(0, |(b, _)| b.chars().count());
-            let mut title_spans = vec![
+            let title_spans = vec![
                 if on { Span::styled("▌ ", accent()) } else { Span::raw("  ") },
-                Span::styled(truncate(&s.title, session_w.saturating_sub(2 + badge_w)), if placeholder { theme::italic() } else { plain() }),
+                Span::styled(truncate(&s.title, session_w.saturating_sub(2)), if placeholder { theme::italic() } else { plain() }),
             ];
-            if let Some((b, st)) = badge {
-                title_spans.push(Span::styled(b, st));
-            }
             let mut cells = vec![Cell::from(Line::from(title_spans))];
             for c in &cols {
                 cells.push(match c {
@@ -497,7 +495,18 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
                         let reason = theme::hidden_label(s.hidden.as_deref().unwrap_or("")).to_string();
                         Cell::from(Span::styled(reason, theme::warn()))
                     }
-                    SortCol::Agent => Cell::from(Line::from(theme::agent_codes(&s.chain))),
+                    SortCol::State => {
+                        let spans = if let Some(state) = app.crew_states.get(&s.id) {
+                            vec![Span::styled(state.label.clone(), if state.rank == 0 { theme::warn() } else { plain() })]
+                        } else {
+                            let mut native = vec![Span::raw("native")];
+                            if let Some((badge, style)) = session_badge(app, &s.id) {
+                                native.push(Span::styled(badge, style));
+                            }
+                            native
+                        };
+                        Cell::from(Line::from(spans))
+                    }
                     SortCol::Folder => Cell::from(truncate_left(&home_rel(paths, &s.cwd), folder_w)),
                     SortCol::Prompts => Cell::from(Line::from(s.turns.to_string()).right_aligned()),
                     SortCol::Size => Cell::from(Line::from(theme::token_amount(cli::size_tokens(cfg, s))).right_aligned()),
@@ -977,11 +986,16 @@ fn draw_detail_chrome(f: &mut Frame, top: Rect, body: Rect, app: &App, d: &Detai
                 status.push(Span::raw(" · hidden: "));
                 status.push(Span::styled(theme::hidden_label(h).to_string(), theme::warn()));
             }
-            let agents = theme::agents(&s.chain).into_iter().map(|sp| sp.patch_style(bold())).collect();
+            let crew = app.crew_states.contains_key(&s.id);
+            let agents = if crew {
+                v(super::crew_state::roles_label(&app.ctx.store.conn, &s.id).unwrap_or_default())
+            } else {
+                theme::agents(&s.chain).into_iter().map(|sp| sp.patch_style(bold())).collect()
+            };
             let mut size = v(theme::tokens(total));
             size.push(Span::raw(format!("  (text {} · tool markers {})", k(dialog), k(markers))));
             [
-                (("Agent", agents), ("Folder", v(home_rel(&paths, &s.cwd)))),
+                ((if crew { "Roles" } else { "Agent" }, agents), ("Folder", v(home_rel(&paths, &s.cwd)))),
                 (("Status", status), ("Last active", v(theme::last_active(s.last_activity_at.or(Some(s.updated_at)), now)))),
                 (("Prompts", v(s.turns.to_string())), ("Started", v(theme::date_time(started)))),
                 (("Dialog size", size), ("Tool I/O", v(theme::tokens(io)))),
@@ -1235,6 +1249,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 .collect();
             ("Keys", false, lines, 78, n + 3)
         }
+        Dialog::CrewNew(form) => return super::crew_new::draw(f, form),
         Dialog::New(n) => {
             let state = folder_state(&app.ctx.paths.home, &n.cwd);
             let iw = (76u16.min(area.width) as usize).saturating_sub(6);

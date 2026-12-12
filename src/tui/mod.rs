@@ -1,6 +1,13 @@
 //! Terminal UI (SPEC §14). `app` holds state and key handling, `ui` draws, `theme` has the styles.
 
 pub mod app;
+mod console;
+mod crew_chat;
+mod crew_diff;
+mod crew_host;
+mod crew_input;
+mod crew_new;
+mod crew_state;
 pub mod theme;
 pub mod ui;
 
@@ -65,7 +72,7 @@ pub fn run() -> Result<()> {
         prev(info);
     }));
     let agy = crate::model::AgentKind::Agy;
-    let mut model_refresh = ctx.cfg.agent_enabled(agy).then(|| {
+    let mut model_refresh = (std::env::var_os("FRAG_CREW_MOCK_SCRIPT").is_none() && ctx.cfg.agent_enabled(agy)).then(|| {
         let root = ctx.paths.agy_root();
         let cfg = ctx.cfg.agent(agy).clone();
         std::thread::spawn(move || crate::adapters::agy::catalog::refresh(&root, &cfg, false).unwrap_or(false))
@@ -125,7 +132,7 @@ fn event_loop(
         }
         if let Some(p) = app.pending.take() {
             match p {
-                app::Pending::Edit { .. } => {
+                app::Pending::Edit { .. } | app::Pending::CrewEdit { .. } => {
                     // Suspend: normal screen, cooked mode, visible cursor.
                     leave();
                     app.execute(p);

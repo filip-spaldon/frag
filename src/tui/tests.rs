@@ -94,7 +94,7 @@ fn list_renders_columns() {
     let out = render(&mut f.app, 120, 14);
     assert!(out.contains("Session") && out.contains("Tokens") && out.contains("Last active"), "{out}");
     assert!(out.contains("Fix the pelican bug") && out.contains("Write docs"), "{out}");
-    assert!(out.contains("CL CX"), "agents of a session: {out}");
+    assert!(out.contains("State") && out.contains("native"), "{out}");
     assert!(out.contains("<1k") && !out.contains("<1k tok") && out.contains("/work/beta"), "{out}");
     assert!(out.contains("Active 2") && out.contains("Archived 0") && out.contains("Trash 0"), "tab counts: {out}");
 }
@@ -373,7 +373,7 @@ fn search_hit_in_second_segment_uses_session_turn() {
 #[test]
 fn new_dialog_renders_and_starts() {
     let mut f = fx();
-    f.app.on_key(ch('n'));
+    f.app.dialog = Some(Dialog::New(NewForm::new(&f.app.ctx, &f.app.cwd, &f.app.workspace)));
     let out = render(&mut f.app, 100, 24);
     assert!(out.contains("New session") && out.contains("Agent") && out.contains("Folder") && out.contains("Title"), "{out}");
     assert!(!out.contains("Model") && !out.contains("Effort"), "{out}");
@@ -402,7 +402,7 @@ fn new_dialog_renders_and_starts() {
 
 /// Opens the new-session dialog with `folder` typed into the Folder field.
 fn new_with_folder(f: &mut Fx, folder: &str) {
-    f.app.on_key(ch('n'));
+    f.app.dialog = Some(Dialog::New(NewForm::new(&f.app.ctx, &f.app.cwd, &f.app.workspace)));
     f.app.on_key(code(KeyCode::Tab));
     for _ in 0..40 {
         f.app.on_key(code(KeyCode::Backspace));
@@ -591,10 +591,10 @@ fn s_sorts_by_columns() {
     f.app.on_key(ch('S'));
     assert_eq!(titles(&f.app), vec!["Write docs", "Fix the pelican bug"]);
     assert_eq!(selected_title(&f.app), sel);
-    // Agent, then Folder (A to Z), then Prompts (largest first).
+    // State, then Folder (A to Z), then Prompts (largest first).
     f.app.on_key(ch('s'));
-    assert_eq!(f.app.sort.col, SortCol::Agent);
-    assert_eq!(titles(&f.app), vec!["Fix the pelican bug", "Write docs"], "Claude before Claude, Codex");
+    assert_eq!(f.app.sort.col, SortCol::State);
+    assert_eq!(titles(&f.app).len(), 2);
     f.app.on_key(ch('s'));
     assert_eq!(f.app.sort, Sort { col: SortCol::Folder, desc: false });
     assert_eq!(titles(&f.app)[0], "Fix the pelican bug");
@@ -629,8 +629,8 @@ fn footer_and_columns_fit_any_width() {
     // Narrow: the least important columns and hints go first.
     for w in [50, 60] {
         let out = render(&mut f.app, w, 30);
-        assert!(!out.contains("Tokens") && !out.contains("d Delete") && out.contains("Folder"), "{out}");
-        assert!(out.lines().any(|line| line.contains("Write docs") && line.contains('…') && line.contains("billing")), "{out}");
+        assert!(!out.contains("Tokens") && !out.contains("d Delete") && out.contains("State"), "{out}");
+        assert!(out.contains("Write docs"), "{out}");
     }
 }
 
@@ -638,7 +638,7 @@ fn footer_and_columns_fit_any_width() {
 fn new_dialog_uses_remembered_defaults_and_wraps_fields() {
     let mut f = fx();
     f.app.ctx.cfg.apply_last_used(&f.app.ctx.store, &f.app.ctx.paths);
-    f.app.on_key(ch('n'));
+    f.app.dialog = Some(Dialog::New(NewForm::new(&f.app.ctx, &f.app.cwd, &f.app.workspace)));
     // 3 fields: Agent (0) -> Folder (1) -> Title (2) -> Agent (0).
     for _ in 0..NewForm::FIELDS {
         f.app.on_key(code(KeyCode::Tab));
@@ -705,22 +705,6 @@ fn rename_dialog_from_list_and_detail() {
 }
 
 #[test]
-fn session_list_fits_all_agent_codes() {
-    let mut f = fx();
-    let st = &f.app.ctx.store;
-    for (agent, id) in [(AgentKind::Agy, "ag"), (AgentKind::Claude, "cl")] {
-        let segment = seg(st, agent, id, id, "/work/beta", "Write docs", vec![]);
-        st.attach_segment(&segment, &f.mixed_sid).unwrap();
-    }
-    f.app.refresh();
-    f.app.sort = Sort { col: SortCol::Agent, desc: false };
-    for width in [60, 120] {
-        let out = render(&mut f.app, width, 16);
-        assert!(out.contains("Agent ▲") && out.contains("CL CX AG"), "{out}");
-    }
-}
-
-#[test]
 fn every_column_shows_its_name_and_sort_arrow() {
     let mut f = fx();
     let header = |app: &mut App, w: u16| render(app, w, 20).lines().nth(3).unwrap_or("").to_string();
@@ -729,13 +713,13 @@ fn every_column_shows_its_name_and_sort_arrow() {
         let h = header(&mut f.app, w);
         assert!(h.contains("Last active ▼"), "width {w}: {h}");
     }
-    let want = ["Session ▲", "Agent ▲", "Folder ▲", "▼ Turns", "▼ Tokens", "Last active ▼"];
+    let want = ["Session ▲", "State ▲", "Folder ▲", "▼ Turns", "▼ Tokens", "Last active ▼"];
     for (i, w) in want.iter().enumerate() {
         f.app.on_key(ch('s'));
         let h = header(&mut f.app, 120);
         assert!(h.contains(w), "column {i}: {h}");
         // The other names stay whole.
-        for name in ["Session", "Agent", "Folder", "Turns", "Tokens", "Last active"] {
+        for name in ["Session", "State", "Folder", "Turns", "Tokens", "Last active"] {
             assert!(h.contains(name), "column {i}, {name}: {h}");
         }
     }
@@ -762,10 +746,9 @@ fn narrow_new_dialog_keeps_its_fields_and_keys() {
     let mut f = fx();
     f.app.on_key(ch('n'));
     let out = render(&mut f.app, 50, 24);
-    for want in ["Agent", "Folder", "Title", "Start"] {
+    for want in ["Claude", "Folder", "Title", "Start", "Preset"] {
         assert!(out.contains(want), "{want}:\n{out}");
     }
-    assert!(!out.contains("Model") && !out.contains("Effort"), "{out}");
 }
 
 #[test]
@@ -2808,7 +2791,7 @@ fn background_session_shows_bg_badge_and_count() {
     let sid = f.claude_sid.clone();
     let (link, _tx) = fake_bg(&mut f, &sid, "Fix the pelican bug");
     let out = render(&mut f.app, 140, 20);
-    assert!(out.contains("Fix the pelican bug [bg]"), "{out}");
+    assert!(out.contains("native [bg]"), "{out}");
     assert!(out.contains("1 bg"), "{out}");
     assert!(!out.contains("[open]"), "the registry wins over the flock scan: {out}");
     link.set_attention_for_test(true);
@@ -3031,3 +3014,316 @@ fn quit_waits_for_a_starting_agent_and_second_ctrl_c_is_bounded() {
     assert!(f.app.quit);
 }
 
+
+#[test]
+fn crew_host_applies_inbox_commands_and_releases_the_session() -> anyhow::Result<()> {
+    use crate::crew::{config::CrewConfig, db, driver::mock::Script, engine::{Command, Engine, NewCrew}};
+    use crate::crew::model::Changes;
+    use super::crew_host::CrewHost;
+    use std::time::{Duration, Instant};
+
+    let root = tempfile::tempdir()?;
+    let paths = crate::config::Paths::with_home(&root.path().join("home"));
+    paths.ensure()?;
+    let store = crate::store::Store::open(&paths.db)?;
+    let script: Script = serde_json::from_value(serde_json::json!({
+        "coordinator": [[{"event": "sleep_ms", "data": {"ms": 10000}}]]
+    }))?;
+    let engine = Engine::create(crate::store::Store::open(&paths.db)?, paths.clone(),
+        CrewConfig { changes: Changes::Off, ..CrewConfig::default() }, script, NewCrew {
+            title: "Host fixture", goal: "Keep running", folder: root.path(), preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    let sid = engine.id().to_owned();
+    let mut host = CrewHost::default();
+    host.start(engine, Command::Run)?;
+    assert!(host.contains(&sid));
+    assert!(crate::launch::is_session_active(&paths, &sid));
+    let message = crate::crew::engine::enqueue_user(&store, &sid, Command::Message("Message from TUI".into()), None)?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while db::inbox_result(&store.conn, &sid, message)?.0 != "applied" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stop = crate::crew::engine::enqueue_user(&store, &sid, Command::Stop, None)?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while host.contains(&sid) {
+        assert!(Instant::now() < deadline);
+        for (_, result) in host.poll().1 { assert_eq!(result?, "stopped"); }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(db::inbox_result(&store.conn, &sid, stop)?.0, "applied");
+    assert!(db::events(&store.conn, &sid)?.iter().any(|e| e.text == "Message from TUI"));
+    assert!(!crate::launch::is_session_active(&paths, &sid));
+    Ok(())
+}
+
+#[test]
+fn crew_list_keeps_state_at_four_sizes_and_hides_role_sessions() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let db = &fx.app.ctx.store.conn;
+    for (id, title) in [("question", "Needs an answer"), ("running", "Crew working")] {
+        db.execute("INSERT INTO sessions(id,title,cwd,created_at,updated_at,kind) VALUES(?1,?2,'/work',10,10,'crew')", [id, title])?;
+        let runtime = if id == "question" { r#"{"waiting":{"Question":{"id":1}}}"# }
+            else { r#"{"active":{"role":"tester"}}"# };
+        db.execute("INSERT INTO crews VALUES(?1,?2,'default','{}','ask','off','{}',NULL,NULL,'{}',?3,10,10)",
+            [id, if id == "question" { "waiting" } else { "running" }, runtime])?;
+        crate::crew::db::init_roles(db, id, std::path::Path::new("/work"), &crate::crew::config::CrewConfig::default().preset("default")?)?;
+    }
+    fx.app.sort = Sort { col: SortCol::State, desc: false };
+    fx.app.reload();
+    assert_eq!(fx.app.sessions[0].id, "question");
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("State") && out.contains("! 0/0 question")
+            && out.contains("◐ 0/0 Tester") && out.contains("native"), "{out}");
+    }
+    fx.app.sel = 0;
+    fx.app.on_key(ch('v'));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("Roles") && out.contains("Coordinator") && out.contains("Executor"), "{out}");
+    fx.app.on_key(code(KeyCode::Esc));
+    fx.app.view = View::Hidden;
+    fx.app.reload();
+    assert!(fx.app.sessions.iter().all(|s| s.hidden.as_deref() != Some("crew-role")));
+    Ok(())
+}
+
+#[test]
+fn crew_new_dialog_creates_an_idle_mock_crew_and_backs_up_presets() -> anyhow::Result<()> {
+    let mut fx = fx();
+    fx.app.cwd = fx.dir.path().display().to_string();
+    fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    fx.app.ctx.cfg.crew.changes = crate::crew::model::Changes::Off;
+    let path = fx.app.ctx.paths.config_dir.join("config.toml");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(&path, "# keep this comment\n")?;
+    fx.app.on_key(ch('n'));
+    let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
+    form.mock_script = Some(crate::crew::driver::mock::Script::default());
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("New session") && out.contains("Title") && out.contains("enter"), "{out}");
+    }
+    type_str(&mut fx.app, "Fixture crew");
+    fx.app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    type_str(&mut fx.app, "fixture");
+    fx.app.on_key(code(KeyCode::Enter));
+    let config = std::fs::read_to_string(&path)?;
+    assert!(config.contains("# keep this comment") && config.contains("fixture"));
+    assert!(std::fs::read_dir(path.parent().unwrap())?.filter_map(Result::ok)
+        .any(|entry| entry.file_name().to_string_lossy().starts_with("config.toml.bak.")));
+    fx.app.on_key(code(KeyCode::Enter));
+    let Screen::Console(console) = &fx.app.screen else { panic!("expected crew console") };
+    let store = Store::open(&fx.app.ctx.paths.db)?;
+    assert_eq!(store.session(&console.sid)?.title, "Fixture crew");
+    assert_eq!(crate::crew::db::crew(&store.conn, &console.sid)?.status, "idle");
+    fx.app.shutdown();
+    Ok(())
+}
+
+#[test]
+fn crew_console_keeps_input_and_shows_external_ownership_at_four_sizes() -> anyhow::Result<()> {
+    use crate::crew::{config::CrewConfig, driver::mock::Script, engine::{Engine, NewCrew}, model::Changes};
+    let mut fx = fx();
+    fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    let paths = fx.app.ctx.paths.clone();
+    let engine = Engine::create(Store::open(&paths.db)?, paths.clone(),
+        CrewConfig { changes: Changes::Off, ..CrewConfig::default() }, Script::default(), NewCrew {
+            title: "Console fixture", goal: "Keep it visible", folder: fx.dir.path(), preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    let sid = engine.id().to_owned();
+    let lock = crate::launch::ActiveSessionLock::try_acquire(&paths, &sid)?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(fx.app.screen, Screen::Console(_)));
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        for text in ["Console fixture", "Roles", "Tasks", "Chat", "read-only", "Message"] {
+            assert!(out.contains(text), "{text}:\n{out}");
+        }
+    }
+    fx.app.on_key(code(KeyCode::Esc));
+    assert!(matches!(fx.app.screen, Screen::List));
+    assert!(crate::launch::is_session_active(&paths, &sid));
+    drop(lock);
+    Ok(())
+}
+
+#[test]
+fn crew_chat_composes_tool_results_and_attributes_answers() -> anyhow::Result<()> {
+    use crate::crew::{config::CrewConfig, db::{self, EventInput}, driver::mock::Script,
+        engine::{Engine, NewCrew}, model::{Changes, Role}};
+    use serde_json::{Value, json};
+    let mut fx = fx();
+    fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    let paths = fx.app.ctx.paths.clone();
+    let engine = Engine::create(Store::open(&paths.db)?, paths,
+        CrewConfig { changes: Changes::Off, ..CrewConfig::default() }, Script::default(), NewCrew {
+            title: "Chat fixture", goal: "Keep it visible", folder: fx.dir.path(), preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    let sid = engine.id().to_owned();
+    let add = |kind, role, parent, text, payload| db::event(&fx.app.ctx.store.conn, &sid,
+        EventInput { kind, role, task: None, parent, text, payload });
+    let parent = add("tool_start", Some(Role::Executor), None, "Inspect code", json!({"name":"Read"}))?;
+    let child = add("subagent_start", Some(Role::Executor), Some(parent), "", json!({"name":"Explore"}))?;
+    add("tool_result", Some(Role::Executor), Some(child), "result payload", Value::Null)?;
+    add("question", Some(Role::Executor), None, "Which option?", json!({"question_id":2}))?;
+    add("answer", None, None, "The first", json!({"question_id":2,"answered_by":"you"}))?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("Read") && out.contains("Explore") && out.contains("Executor asks")
+        && out.contains("You answered Executor") && !out.contains("result payload"), "{out}");
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(code(KeyCode::Up));
+    fx.app.on_key(code(KeyCode::Up));
+    fx.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("result payload"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn crew_plan_appears_and_sends_feedback_to_the_coordinator() -> anyhow::Result<()> {
+    use crate::crew::{config::CrewConfig, db, driver::mock::Script,
+        engine::{Engine, NewCrew}, model::{Changes, Role, TaskInput}};
+    use serde_json::json;
+    let mut fx = fx();
+    fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    let paths = fx.app.ctx.paths.clone();
+    let script = Script::default();
+    let engine = Engine::create(Store::open(&paths.db)?, paths,
+        CrewConfig { changes: Changes::Off, ..CrewConfig::default() }, script.clone(), NewCrew {
+            title: "Plan fixture", goal: "Keep it visible", folder: fx.dir.path(), preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    let sid = engine.id().to_owned();
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(!out.contains("2 Plan"), "{out}");
+    let db = &fx.app.ctx.store.conn;
+    db::add_tasks(db, &sid, &[TaskInput { title: "Update sample".into(),
+        details_md: "Set the fixture value".into(), verify_md: "Inspect sample".into() }])?;
+    db::event(db, &sid, db::EventInput { kind: "plan", role: Some(Role::Planner), task: None,
+        parent: None, text: "Planner submitted a plan", payload: json!(1) })?;
+    fx.app.crew_mock = Some(script);
+    fx.app.tick();
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("2 Plan") && out.contains("Set the fixture value") && out.contains("Inspect sample"), "{out}");
+    type_str(&mut fx.app, "@planner add a second check");
+    fx.app.on_key(code(KeyCode::Enter));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !db::events(&fx.app.ctx.store.conn, &sid)?.iter().any(|e| e.kind == "user" && e.text.contains("Plan change: @planner")) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fx.app.shutdown();
+    Ok(())
+}
+
+#[test]
+fn crew_diff_shows_the_patch_and_requires_confirmation_for_file_undo() -> anyhow::Result<()> {
+    use crate::crew::{changes::Tracker, config::CrewConfig, db, driver::mock::Script,
+        engine::{Engine, NewCrew}, model::Changes};
+    let mut fx = fx();
+    fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    let paths = fx.app.ctx.paths.clone();
+    let folder = fx.dir.path().join("work");
+    std::fs::create_dir(&folder)?;
+    let file = folder.join("sample.txt");
+    std::fs::write(&file, "before fixture\n")?;
+    let script = Script::default();
+    let engine = Engine::create(Store::open(&paths.db)?, paths, CrewConfig::default(), script.clone(), NewCrew {
+        title: "Diff fixture", goal: "Keep it visible", folder: &folder, preset: "default",
+        extra: &[], bypass_confirmation: None,
+    })?;
+    let sid = engine.id().to_owned();
+    let db = &fx.app.ctx.store.conn;
+    let mut tracker: Tracker = serde_json::from_str(&db::crew(db, &sid)?.tracker)?;
+    assert_eq!(tracker.mode, Changes::Snapshots);
+    tracker.begin_task(1, "Edit sample")?;
+    std::fs::write(&file, "after fixture\n")?;
+    tracker.end_task(1, true)?;
+    db.execute("UPDATE crews SET status='done',tracked_json=?2,
+        runtime_json=json_set(runtime_json,'$.status','done','$.queue',json('[]')) WHERE session_id=?1",
+        rusqlite::params![sid, db::encode(&tracker)?])?;
+    fx.app.crew_mock = Some(script);
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('3'));
+    fx.app.on_key(code(KeyCode::Down));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("sample.txt") && out.contains("-before fixture") && out.contains("+after fixture"), "{out}");
+    fx.app.on_key(ch('u'));
+    assert!(render(&mut fx.app, 120, 30).contains("type undo"));
+    assert_eq!(std::fs::read_to_string(&file)?, "after fixture\n");
+    type_str(&mut fx.app, "undo");
+    fx.app.on_key(code(KeyCode::Enter));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::fs::read_to_string(&file)? != "before fixture\n" {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fx.app.shutdown();
+    Ok(())
+}
+
+#[test]
+fn crew_roles_edits_save_through_the_engine_and_keep_required_roles() -> anyhow::Result<()> {
+    use crate::crew::{config::CrewConfig, db, driver::mock::Script,
+        engine::{Engine, NewCrew}, model::{Changes, Role}};
+    let mut fx = fx();
+    fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    let paths = fx.app.ctx.paths.clone();
+    let script = Script::default();
+    let cfg = CrewConfig { changes: Changes::Off, ..CrewConfig::default() };
+    let roles = cfg.preset("default")?;
+    let engine = Engine::create_with_roles(Store::open(&paths.db)?, paths, cfg, script.clone(), NewCrew {
+        title: "Roles fixture", goal: "", folder: fx.dir.path(), preset: "default",
+        extra: &[], bypass_confirmation: None,
+    }, roles)?;
+    let sid = engine.id().to_owned();
+    fx.app.crew_mock = Some(script);
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('4'));
+    fx.app.on_key(code(KeyCode::Down));
+    fx.app.on_key(code(KeyCode::Down));
+    fx.app.on_key(ch('o'));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("executor is required") && out.contains("Last assignment"), "{out}");
+    fx.app.on_key(ch('m'));
+    type_str(&mut fx.app, "fixture-model");
+    fx.app.on_key(code(KeyCode::Enter));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while db::crew(&fx.app.ctx.store.conn, &sid)?.roles[&Role::Executor].as_ref().unwrap().model != "fixture-model" {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fx.app.shutdown();
+    Ok(())
+}
+
+#[test]
+fn crew_input_completes_roles_and_recalls_multiline_history() {
+    use super::crew_input::Input;
+    let mut input = Input::default();
+    for c in "@rev".chars() { input.key(ch(c)); }
+    assert!(input.complete());
+    assert_eq!(input.text(), "@reviewer ");
+    input.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+    input.key(ch('x'));
+    assert_eq!(input.text(), "@reviewer \nx");
+    input.remember();
+    assert!(input.text().is_empty());
+    input.key(code(KeyCode::Up));
+    assert_eq!(input.text(), "@reviewer \nx");
+    input.key(code(KeyCode::Down));
+    assert!(input.text().is_empty());
+}

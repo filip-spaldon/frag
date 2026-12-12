@@ -1,4 +1,4 @@
-use super::config::Roles;
+use super::config::{RoleConfig, Roles};
 use super::model::{Event, InboxItem, Role, Task, TaskId, TaskInput, TaskStatus};
 use crate::model::now_ms;
 use anyhow::{Context, Result, ensure};
@@ -44,6 +44,28 @@ pub fn init_roles(db: &Connection, sid: &str, cwd: &Path, roles: &Roles) -> Resu
             config.as_ref().map(|r| r.agent.as_str()), config.as_ref().map(|r| &r.model),
             config.as_ref().map(|r| &r.effort), config.is_some(), child])?;
     }
+    Ok(())
+}
+
+pub fn set_role(db: &Connection, sid: &str, cwd: &Path, role: Role, spec: Option<&RoleConfig>) -> Result<()> {
+    let (mut child, previous_agent): (Option<String>, Option<String>) = db.query_row(
+        "SELECT role_session_id,agent FROM crew_roles WHERE session_id=?1 AND role=?2",
+        params![sid, role.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if spec.is_some() && child.is_none() {
+        let id = crate::store::new_session_id();
+        db.execute("INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind,parent_id,role,hidden)
+            VALUES(?1,?2,?3,'frag',?4,?4,'role',?5,?2,'crew-role')",
+            params![id, role.to_string(), cwd.to_str().context("non-UTF-8 crew folder")?, now_ms(), sid])?;
+        child = Some(id);
+    }
+    let agent = spec.map(|spec| spec.agent.as_str());
+    db.execute("UPDATE crew_roles SET agent=?3,model=?4,effort=?5,enabled=?6,role_session_id=?7,
+        native_id=CASE WHEN ?8 THEN NULL ELSE native_id END,
+        status=CASE WHEN NOT ?6 THEN 'off' WHEN status='off' THEN 'idle' ELSE status END
+        WHERE session_id=?1 AND role=?2",
+        params![sid, role.to_string(), agent, spec.map(|spec| &spec.model), spec.map(|spec| &spec.effort),
+            spec.is_some(), child, agent != previous_agent.as_deref()])?;
     Ok(())
 }
 
@@ -99,9 +121,13 @@ pub fn event(db: &Connection, sid: &str, input: EventInput<'_>) -> Result<i64> {
 }
 
 pub fn events(db: &Connection, sid: &str) -> Result<Vec<Event>> {
-    let mut statement = db.prepare("SELECT id,ts,kind,role,task_id,parent_id,text,payload_json
-        FROM crew_events WHERE session_id=?1 ORDER BY id")?;
-    let mut rows = statement.query([sid])?;
+    events_after(db, sid, 0)
+}
+
+pub fn events_after(db: &Connection, sid: &str, after: i64) -> Result<Vec<Event>> {
+    let mut statement = db.prepare_cached("SELECT id,ts,kind,role,task_id,parent_id,text,payload_json
+        FROM crew_events WHERE session_id=?1 AND id>?2 ORDER BY id")?;
+    let mut rows = statement.query(params![sid, after])?;
     let mut events = Vec::new();
     while let Some(row) = rows.next()? {
         events.push(Event {
@@ -112,10 +138,6 @@ pub fn events(db: &Connection, sid: &str) -> Result<Vec<Event>> {
         });
     }
     Ok(events)
-}
-
-pub fn events_after(db: &Connection, sid: &str, after: i64) -> Result<Vec<Event>> {
-    Ok(events(db, sid)?.into_iter().filter(|e| e.id > after).collect())
 }
 
 /// Commands another process left for the running engine (`frag crew pause`, `message`, ...).

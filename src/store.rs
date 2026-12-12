@@ -683,6 +683,7 @@ pub struct SessionFilter {
     /// Statuses to include; empty = active only.
     pub statuses: Vec<String>,
     pub visibility: Visibility,
+    pub exclude_crew_roles: bool,
     pub workspace: Option<String>,
     pub limit: Option<usize>,
 }
@@ -1384,7 +1385,7 @@ impl Store {
         let mut counts = [0usize; 4];
         let mut st = self.conn.prepare(
             "SELECT status, hidden IS NOT NULL, COUNT(*) FROM sessions
-             WHERE (?1 IS NULL OR workspace = ?1)
+             WHERE (?1 IS NULL OR workspace = ?1) AND kind<>'role'
              GROUP BY status, hidden IS NOT NULL",
         )?;
         let rows = st.query_map([workspace], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, i64>(2)?)))?;
@@ -1961,6 +1962,9 @@ fn filter_sql(f: &SessionFilter) -> (String, Vec<String>) {
     let statuses = if f.statuses.is_empty() { vec!["active".to_string()] } else { f.statuses.clone() };
     let list = statuses.iter().map(|s| format!("'{}'", s.replace('\'', ""))).collect::<Vec<_>>().join(",");
     let mut where_ = format!("WHERE s.status IN ({list})");
+    if f.exclude_crew_roles {
+        where_.push_str(" AND s.kind<>'role'");
+    }
     match f.visibility {
         Visibility::Shown => where_.push_str(" AND s.hidden IS NULL"),
         Visibility::Hidden => where_.push_str(" AND s.hidden IS NOT NULL"),

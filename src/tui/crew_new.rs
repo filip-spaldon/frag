@@ -1,0 +1,274 @@
+use super::{app::{folder_path, nav, text_edit}, crew_state::role_name, theme};
+use crate::cli::Ctx;
+use crate::crew::{config::{RoleConfig, Roles}, driver::{DriverSource, RealFactory, mock::Script}, model::{Approvals, Changes, Questions, Role}};
+use crate::model::{AgentKind, now_ms};
+use anyhow::{Context, Result, ensure};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{Frame, layout::Rect, text::Line, widgets::{Clear, Paragraph}};
+use std::{path::{Path, PathBuf}, process::Command};
+
+pub struct CrewNew {
+    pub title: String,
+    pub cwd: String,
+    pub changes: Changes,
+    pub approvals: Approvals,
+    pub questions: Questions,
+    pub preset: String,
+    pub roles: Roles,
+    pub mock_script: Option<Script>,
+    pub error: Option<String>,
+    track: String,
+    presets: Vec<String>,
+    field: usize,
+    git: String,
+    git_allowed: bool,
+    editing: Option<(Edit, String)>,
+    quotas: Vec<(AgentKind, String)>,
+}
+
+#[derive(Clone, Copy)]
+enum Edit { Preset, Model(Role), Effort(Role), Bypass }
+
+pub(super) enum Action { Keep, Cancel, Start, StartBypass, Save(String) }
+
+fn git_output(path: &Path, args: &[&str]) -> Option<String> {
+    let mut git = Command::new("git");
+    for (key, _) in std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_")) {
+        git.env_remove(key);
+    }
+    let output = git.current_dir(path).args(["-c", "core.fsmonitor=false"]).args(args).output().ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
+}
+
+impl CrewNew {
+    pub fn new(ctx: &Ctx, cwd: &str) -> Result<Self> {
+        let cfg = &ctx.cfg.crew;
+        let mut presets: Vec<String> = ["default", "cheap", "review-only"].map(str::to_owned).into();
+        presets.extend(cfg.presets.keys().filter(|name| !matches!(name.as_str(), "default" | "cheap" | "review-only")).cloned());
+        let quotas = crate::usage::load_snapshot(&ctx.paths, &ctx.store, &ctx.cfg, now_ms()).agents.into_iter()
+            .filter_map(|usage| {
+                let limit = usage.live.limits.iter().find(|limit| limit.label.to_lowercase().contains("5h"))?;
+                Some((usage.agent, format!("{:.0}%{}", limit.percent * 100.0, if usage.live.stale { " cached" } else { "" })))
+            }).collect();
+        let mut form = Self {
+            title: String::new(), cwd: cwd.into(), changes: cfg.changes, approvals: cfg.approvals,
+            questions: cfg.questions, preset: "default".into(), roles: cfg.preset("default")?,
+            mock_script: std::env::var_os("FRAG_CREW_MOCK_SCRIPT").map(|path| crate::crew::cli::script(Path::new(&path))).transpose()?,
+            error: None, track: String::new(), presets, field: 0, git: String::new(),
+            git_allowed: false, editing: None, quotas,
+        };
+        form.refresh_folder(ctx);
+        Ok(form)
+    }
+
+    pub fn source(&self) -> DriverSource {
+        self.mock_script.as_ref().map_or_else(|| DriverSource::Real(Box::new(RealFactory)), |script| DriverSource::Mock(script.clone()))
+    }
+
+    fn refresh_folder(&mut self, ctx: &Ctx) {
+        self.git_allowed = false;
+        self.git = (|| {
+            let path = folder_path(&ctx.paths.home, &self.cwd)?;
+            if !path.is_dir() {
+                return Some("folder does not exist".into());
+            }
+            let Some(root) = git_output(&path, &["rev-parse", "--show-toplevel"]) else {
+                return Some("not a git repo".into());
+            };
+            let branch = git_output(&path, &["symbolic-ref", "--short", "HEAD"]);
+            let clean = git_output(&path, &["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])
+                .is_some_and(|status| status.is_empty());
+            let root_selected = path.canonicalize().ok().as_deref() == Some(Path::new(&root));
+            let committed = git_output(&path, &["rev-parse", "--verify", "HEAD"]).is_some();
+            self.git_allowed = root_selected && branch.is_some() && clean && committed;
+            Some(format!("git repo · {} · {}{}", branch.as_deref().unwrap_or("detached"),
+                if clean { "clean" } else { "dirty" }, if root_selected { "" } else { " · choose repo root for git mode" }))
+        })().unwrap_or_default();
+    }
+
+    pub fn folder(&mut self, ctx: &Ctx) -> Result<PathBuf> {
+        self.refresh_folder(ctx);
+        let folder = folder_path(&ctx.paths.home, &self.cwd).context("enter a folder")?;
+        ensure!(folder.is_dir(), "folder does not exist");
+        ensure!(self.changes != Changes::Git || self.git_allowed, "git mode requires a clean repository root on a branch with a commit");
+        Ok(folder)
+    }
+
+    pub fn extra(&self, ctx: &Ctx, folder: &Path) -> Vec<PathBuf> {
+        if self.changes != Changes::Snapshots { return Vec::new(); }
+        self.track.split(',').map(str::trim).filter(|path| !path.is_empty()).filter_map(|path| {
+            if path.starts_with('~') { folder_path(&ctx.paths.home, path) } else { Some(folder.join(path)) }
+        }).collect()
+    }
+
+    pub fn saved(&mut self, name: String) {
+        if !self.presets.contains(&name) { self.presets.push(name.clone()); }
+        self.preset = name;
+    }
+
+    pub(super) fn key(&mut self, ctx: &Ctx, key: KeyEvent) -> Result<Action> {
+        self.error = None;
+        if let Some((edit, mut value)) = self.editing.take() {
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => match edit {
+                    Edit::Preset => return Ok(Action::Save(value)),
+                    Edit::Bypass if value == "bypass" => return Ok(Action::StartBypass),
+                    Edit::Bypass => {
+                        self.editing = Some((edit, value));
+                        anyhow::bail!("type bypass to confirm");
+                    }
+                    Edit::Model(role) | Edit::Effort(role) => {
+                        if let Some(spec) = self.roles.get_mut(&role).and_then(Option::as_mut) {
+                            if matches!(edit, Edit::Model(_)) { spec.model = value; } else { spec.effort = value; }
+                        }
+                    }
+                },
+                _ => {
+                    text_edit(&mut value, key);
+                    self.editing = Some((edit, value));
+                }
+            }
+            return Ok(Action::Keep);
+        }
+        let fields = self.fields();
+        let field = fields[self.field.min(fields.len() - 1)];
+        match key.code {
+            KeyCode::Esc => return Ok(Action::Cancel),
+            KeyCode::Enter if self.approvals == Approvals::Bypass => self.editing = Some((Edit::Bypass, String::new())),
+            KeyCode::Enter => return Ok(Action::Start),
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.editing = Some((Edit::Preset, String::new()));
+            }
+            _ if nav(&mut self.field, fields.len(), key) => {
+                if field == Field::Folder { self.refresh_folder(ctx); }
+            }
+            _ => match field {
+                Field::Title => { text_edit(&mut self.title, key); }
+                Field::Folder => {
+                    if text_edit(&mut self.cwd, key) {
+                        self.git_allowed = false;
+                        self.git = "checking on field exit".into();
+                    }
+                }
+                Field::Track => { text_edit(&mut self.track, key); }
+                Field::Changes if horizontal(key) => {
+                    let modes = if self.git_allowed { &[Changes::Snapshots, Changes::Git, Changes::Off][..] }
+                        else { &[Changes::Snapshots, Changes::Off][..] };
+                    self.changes = cycle(modes, &self.changes, key);
+                }
+                Field::Approvals if horizontal(key) =>
+                    self.approvals = cycle(&[Approvals::Auto, Approvals::Bypass, Approvals::Ask], &self.approvals, key),
+                Field::Questions if horizontal(key) =>
+                    self.questions = cycle(&[Questions::Ask, Questions::Assume], &self.questions, key),
+                Field::Preset if horizontal(key) => {
+                    self.preset = cycle(&self.presets, &self.preset, key);
+                    self.roles = ctx.cfg.crew.preset(&self.preset)?;
+                }
+                Field::Role(role) => self.role_key(ctx, role, key)?,
+                _ => {}
+            }
+        }
+        Ok(Action::Keep)
+    }
+
+    fn role_key(&mut self, ctx: &Ctx, role: Role, key: KeyEvent) -> Result<()> {
+        if key.code == KeyCode::Char('o') && !role.required() {
+            let spec = self.roles.get(&role).and_then(Option::as_ref).is_none()
+                .then(|| ctx.cfg.crew.preset("default")).transpose()?.and_then(|roles| roles[&role].clone());
+            self.roles.insert(role, spec);
+        }
+        let Some(spec) = self.roles.get_mut(&role).and_then(Option::as_mut) else { return Ok(()); };
+        match key.code {
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('a') => {
+                let agent = cycle(&AgentKind::ALL, &spec.agent, key);
+                *spec = agent_defaults(ctx, agent);
+            }
+            KeyCode::Char('m') => self.editing = Some((Edit::Model(role), spec.model.clone())),
+            KeyCode::Char('e') => self.editing = Some((Edit::Effort(role), spec.effort.clone())),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn fields(&self) -> Vec<Field> {
+        let mut fields = vec![Field::Title, Field::Folder, Field::Changes];
+        if self.changes == Changes::Snapshots { fields.push(Field::Track); }
+        fields.extend([Field::Approvals, Field::Questions, Field::Preset]);
+        fields.extend(Role::ALL.map(Field::Role));
+        fields
+    }
+
+    fn field_text(&self, field: Field) -> String {
+        match field {
+            Field::Title => format!("Title         {}", self.title),
+            Field::Folder => format!("Folder        {} · {}", self.cwd, self.git),
+            Field::Changes => {
+                let note = match self.changes {
+                    Changes::Snapshots => "private snapshots and undo",
+                    Changes::Git => "session branch and task commits",
+                    Changes::Off => "edited paths only",
+                };
+                format!("Changes       {} · {note}", self.changes)
+            }
+            Field::Track => format!("Track also    {}", self.track),
+            Field::Approvals => format!("Approvals     {}", self.approvals),
+            Field::Questions => format!("Questions     {}", if self.questions == Questions::Ask { "ask when unclear" } else { "assume and list" }),
+            Field::Preset => format!("Preset        {}", self.preset),
+            Field::Role(role) => self.roles.get(&role).and_then(Option::as_ref).map_or_else(
+                || format!("{:<14}off", role_name(role)), |spec| {
+                    let quota = self.quotas.iter().find(|(agent, _)| *agent == spec.agent).map_or("—", |(_, quota)| quota);
+                    format!("{:<14}{:<11} {:<19} {:<8} {quota}", role_name(role), spec.agent.name(), spec.model, spec.effort)
+                }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field { Title, Folder, Changes, Track, Approvals, Questions, Preset, Role(Role) }
+
+pub(super) fn agent_defaults(ctx: &Ctx, agent: AgentKind) -> RoleConfig {
+    let config = ctx.cfg.agent(agent);
+    RoleConfig { agent, model: config.default_model.clone(), effort: config.default_effort.clone(), subagents: Vec::new() }
+}
+
+fn horizontal(key: KeyEvent) -> bool { matches!(key.code, KeyCode::Left | KeyCode::Right) }
+
+fn cycle<T: Clone + PartialEq>(choices: &[T], value: &T, key: KeyEvent) -> T {
+    let index = choices.iter().position(|choice| choice == value).unwrap_or(0);
+    let offset = if key.code == KeyCode::Left { choices.len() - 1 } else { 1 };
+    choices[(index + offset) % choices.len()].clone()
+}
+
+pub(super) fn draw(frame: &mut Frame, form: &CrewNew) {
+    let area = frame.area();
+    let fields = form.fields();
+    let wide = area.width >= 70 && area.height >= 17;
+    let height = (fields.len() as u16 + if wide { 6 } else { 5 }).min(area.height);
+    let width = area.width.min(92);
+    let rect = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
+    let block = super::ui::pane("New session", true);
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    let room = usize::from(inner.height.saturating_sub(2 + u16::from(wide)));
+    let first = form.field.saturating_add(1).saturating_sub(room);
+    let mut lines = Vec::new();
+    for (i, &field) in fields.iter().enumerate().skip(first).take(room) {
+        if wide && field == Field::Role(Role::Coordinator) {
+            lines.push(Line::styled("Role          Agent       Model               Effort   5h used", theme::bold()));
+        }
+        lines.push(Line::styled(form.field_text(field), if i == form.field { theme::selected() } else { theme::plain() }));
+    }
+    let prompt = form.editing.as_ref().map(|(edit, text)| {
+        let label = match edit { Edit::Preset => "Preset name", Edit::Model(_) => "Model", Edit::Effort(_) => "Effort",
+            Edit::Bypass => "Bypass skips write approvals. Type bypass to confirm" };
+        format!("{label}  {text}▏")
+    });
+    let hint = if form.editing.is_some() { "enter Confirm · esc Back" }
+        else if matches!(fields.get(form.field), Some(Field::Role(_))) { "enter Start · a Agent m Model e Effort o Off" }
+        else { "enter Start · tab Field · ←→ Pick · ^s Save" };
+    lines.push(Line::styled(form.error.as_ref().or(prompt.as_ref()).cloned().unwrap_or_default(), theme::warn()));
+    lines.push(Line::styled(hint, theme::key()));
+    frame.render_widget(Paragraph::new(lines), inner);
+}

@@ -44,7 +44,7 @@ pub struct Tracker {
     untracked_edits: BTreeMap<TaskId, BTreeSet<PathBuf>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct DiffStat {
     pub files: Vec<PathBuf>,
     pub stat: String,
@@ -347,7 +347,7 @@ impl Tracker {
         Ok(text)
     }
 
-    fn stat(&self, task: TaskId) -> Result<DiffStat> {
+    pub fn stat(&self, task: TaskId) -> Result<DiffStat> {
         let entry = &self.tasks[&task];
         let outside = entry.edited.iter().filter(|p| self.mode != Changes::Git || !p.starts_with(&self.repo)).cloned();
         if self.mode == Changes::Off {
@@ -365,6 +365,13 @@ impl Tracker {
         }
         let stat = self.git(&["diff", "--stat", "--no-ext-diff", "--no-textconv", before, after, "--"], &[], None)?;
         Ok(DiffStat { files: files.into_iter().collect(), stat: String::from_utf8_lossy(&stat).into_owned() })
+    }
+
+    pub fn has_preimage(&self, task: TaskId, file: &Path) -> bool {
+        self.mode != Changes::Off
+            && !(self.mode == Changes::Git && !file.starts_with(&self.repo))
+            && !self.omitted.get(&task).is_some_and(|paths| paths.contains(file))
+            && !self.untracked_edits.get(&task).is_some_and(|paths| paths.contains(file))
     }
 
     pub fn undo(&mut self, task: TaskId, path: Option<&Path>, confirmation: &str) -> Result<()> {

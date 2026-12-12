@@ -62,6 +62,7 @@ pub trait Driver: Send {
     fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<Applied>;
     fn native_id(&self) -> Option<&str>;
     fn poll(&mut self) -> Result<Option<DriverEvent>>;
+    fn skip_fixture_event(&mut self) -> Result<bool> { Ok(false) }
     fn shutdown(self: Box<Self>) -> Result<()>;
 }
 
@@ -86,6 +87,7 @@ pub enum DriverEvent {
     // MockDriver passes structured tool calls through the same inbox as MCP.
     ToolCall { name: String, arguments: Value },
     MockWrite { path: String, text: String },
+    SleepMs { ms: u64 },
     Permission { id: RequestId, description: String, path: Option<String> },
     PermissionCancelled { id: RequestId },
 }

@@ -234,6 +234,13 @@ impl ActiveSessionLock {
     }
 }
 
+impl Drop for ActiveSessionLock {
+    fn drop(&mut self) {
+        // A fork can briefly inherit the open file before exec closes its copy.
+        let _ = self._file.unlock();
+    }
+}
+
 /// Returns `true` iff another live frag process currently holds the active lock for `sid`.
 pub fn is_session_active(paths: &Paths, sid: &str) -> bool {
     active_session_lock_path(paths, sid).is_ok_and(|path| is_lock_held(&path))
@@ -1810,8 +1817,10 @@ mod tests {
         // Rejects unsafe path traversal IDs.
         assert!(ActiveSessionLock::try_acquire(&paths, "../evil").is_err());
 
+        let inherited = guard._file.try_clone().unwrap();
         drop(guard);
         assert!(!is_session_active(&paths, "sess-abc"));
+        drop(inherited);
         assert!(active_session_ids(&paths).is_empty());
 
         // Re-acquiring succeeds immediately after drop.

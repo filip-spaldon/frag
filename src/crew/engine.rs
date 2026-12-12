@@ -1,5 +1,5 @@
 use super::changes::{self, DiffStat, EndAction, Tracker};
-use super::config::{CrewConfig, Roles};
+use super::config::{CrewConfig, RoleConfig, Roles};
 use crate::model::AgentKind;
 use super::db::{self, EventInput};
 use super::driver::{BuildContext, Answer, Driver, DriverEvent, DriverSource, TurnInput, mock::MockDriver};
@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -119,6 +120,7 @@ struct Live {
     // What the process was started with: a lower approvals mode needs a new process.
     approvals: Approvals,
     access: Access,
+    prompt: String,
     // Key of a turn closed before the driver's TurnDone: its trailing events are still coming.
     draining: Option<Draining>,
     // Keep serving cancellation frames while displaying one native permission at a time.
@@ -134,7 +136,9 @@ struct Draining {
 pub enum Command {
     Run,
     Message(String),
+    Steer(String),
     Approvals(Approvals, Option<String>),
+    SetRole(Role, Option<RoleConfig>),
     Answer(String),
     Permission(bool),
     Pause,
@@ -157,7 +161,9 @@ impl Command {
         let (name, args) = match self {
             Command::Run => ("run", json!({})),
             Command::Message(text) => ("message", json!({"text":text})),
+            Command::Steer(text) => ("steer", json!({"text":text})),
             Command::Approvals(mode, confirm) => ("approvals", json!({"mode":mode,"confirm":confirm})),
+            Command::SetRole(role, spec) => ("set_role", json!({"role":role,"spec":spec})),
             Command::Answer(text) => ("answer", json!({"text":text})),
             Command::Permission(allowed) => ("permission", json!({"allowed":allowed})),
             Command::Pause => ("pause", json!({})),
@@ -178,9 +184,12 @@ impl Command {
         let command = match wire["cmd"].as_str().context("inbox command has no name")? {
             "run" => Command::Run,
             "message" => Command::Message(text("text").context("message needs text")?),
+            "steer" => Command::Steer(text("text").context("steer needs text")?),
             "approvals" => Command::Approvals(text("mode").context("approvals needs a mode")?.parse()?, text("confirm")),
             "answer" => Command::Answer(text("text").context("answer needs text")?),
             "permission" => Command::Permission(args["allowed"].as_bool().context("permission needs a decision")?),
+            "set_role" => Command::SetRole(text("role").context("role change needs a role")?.parse()?,
+                serde_json::from_value(args.get("spec").context("role change needs a spec")?.clone())?),
             "pause" => Command::Pause,
             "resume" => Command::Resume,
             "stop" => Command::Stop,
@@ -201,11 +210,19 @@ impl Command {
 
 impl Engine {
     pub fn create(store: Store, paths: Paths, cfg: CrewConfig, source: impl Into<DriverSource>, request: NewCrew<'_>) -> Result<Self> {
+        ensure!(!request.goal.trim().is_empty(), "crew title and goal are required");
+        let roles = cfg.preset(request.preset)?;
+        Self::create_with_roles(store, paths, cfg, source, request, roles)
+    }
+
+    pub fn create_with_roles(store: Store, paths: Paths, cfg: CrewConfig, source: impl Into<DriverSource>,
+        request: NewCrew<'_>, roles: Roles) -> Result<Self> {
         let source = source.into();
         cfg.validate()?;
+        super::config::validate_roles(&roles)?;
         check_approvals(cfg.approvals, request.bypass_confirmation)?;
-        ensure!(!request.title.trim().is_empty() && !request.goal.trim().is_empty(), "crew title and goal are required");
-        let roles = cfg.preset(request.preset)?;
+        ensure!(!request.title.trim().is_empty(), "crew title is required");
+        let has_goal = !request.goal.trim().is_empty();
         let sid = new_session_id();
         for (&role, config) in &roles {
             if config.is_some() {
@@ -215,8 +232,10 @@ impl Engine {
         let tracker = Tracker::new(cfg.changes, request.folder, &paths.data_dir, &sid, request.extra,
             (cfg.snapshot_max_files, cfg.snapshot_max_file_mb))?;
         let runtime = Runtime {
-            approvals: cfg.approvals, config: cfg, goal: request.goal.into(), status: Status::Running,
-            queue: VecDeque::from([Assignment::new(Role::Coordinator, None, request.goal)]), active: None,
+            approvals: cfg.approvals, config: cfg, goal: request.goal.into(),
+            status: if has_goal { Status::Running } else { Status::Idle },
+            queue: has_goal.then(|| Assignment::new(Role::Coordinator, None, request.goal)).into_iter().collect(),
+            active: None,
             cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
             decisions: Vec::new(), tokens: 0, started_at: now_ms(), fixture: source.fixture_id()?, pending_write: None,
         };
@@ -227,13 +246,13 @@ impl Engine {
             VALUES(?1,?2,?3,'frag',?4,?4,'crew',1)", params![engine.sid, request.title, cwd, now_ms()])?;
         tx.execute("INSERT INTO crews(session_id,status,preset,roles_json,approvals,changes_mode,tracked_json,
             git_branch,base_ref,budget_json,runtime_json,created_at,updated_at)
-            VALUES(?1,'running',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)",
+            VALUES(?1,?12,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)",
             params![engine.sid, request.preset, db::encode(&engine.roles)?, engine.runtime.approvals.to_string(),
             engine.tracker.mode.to_string(), db::encode(&engine.tracker)?, engine.tracker.branch, engine.tracker.base,
             json!({"tokens":engine.runtime.config.budget_tokens,"minutes":engine.runtime.config.budget_minutes}).to_string(),
-            db::encode(&engine.runtime)?, now_ms()])?;
+            db::encode(&engine.runtime)?, now_ms(), engine.runtime.status.to_string()])?;
         db::init_roles(&tx, &engine.sid, &engine.tracker.cwd, &engine.roles)?;
-        engine.log(&tx, "user", None, request.goal, Value::Null)?;
+        if has_goal { engine.log(&tx, "user", None, request.goal, Value::Null)?; }
         tx.commit()?;
         Ok(engine)
     }
@@ -315,15 +334,56 @@ impl Engine {
                     first.strip_prefix('@')?.parse::<Role>().ok().map(|role| (role, rest))
                 }).unwrap_or((Role::Coordinator, text.as_str()));
                 ensure!(self.roles.get(&role).is_some_and(Option::is_some), "{role} is disabled");
-                ensure!(role != Role::Executor, "executor assignments require a coordinator task");
+                let (role, instruction) = if matches!(role, Role::Executor | Role::Tester | Role::Reviewer) {
+                    // The coordinator owns tasks and can pass the requested input into the matching assignment.
+                    (Role::Coordinator, format!("User message for {role}: {instruction}"))
+                } else {
+                    (role, instruction.to_owned())
+                };
+                if self.runtime.goal.is_empty() {
+                    self.runtime.goal = text.clone();
+                }
                 self.runtime.queue.push_back(Assignment::new(role, None, instruction));
                 self.runtime.status = Status::Running;
                 self.log(&tx, "user", None, &text, Value::Null)?;
+            }
+            Command::Steer(text) => {
+                ensure!(!text.trim().is_empty(), "steer needs text");
+                ensure!(self.runtime.status == Status::Running, "crew has no running turn");
+                let target = self.runtime.active.as_ref().map(|turn| turn.assignment.role);
+                let steered = if let Some(live) = target.and_then(|role| self.drivers.get_mut(&role)) {
+                    live.driver.steer(&text)?
+                } else { false };
+                if !steered {
+                    let target = target.map_or_else(|| "the crew".into(), |role| role.to_string());
+                    self.runtime.queue.push_back(Assignment::new(Role::Coordinator, None, format!("User steering for {target}: {text}")));
+                }
+                self.log(&tx, "user", None, &format!("/steer {text}"), json!({"live":steered}))?;
             }
             Command::Approvals(mode, confirmation) => {
                 check_approvals(mode, confirmation.as_deref())?;
                 self.runtime.approvals = mode;
                 self.log(&tx, "approvals", None, &format!("Approvals set to {mode} for new turns"), json!(mode))?;
+            }
+            Command::SetRole(role, spec) => {
+                if spec.is_none() {
+                    ensure!(!role.required(), "{role} is required");
+                    ensure!(!self.runtime.active.as_ref().is_some_and(|turn| turn.assignment.role == role)
+                        && !self.runtime.queue.iter().any(|assignment| assignment.role == role)
+                        && !matches!(&self.runtime.waiting, Some(Waiting::Question(question)) if question.asking.role == role),
+                        "{role} has an outstanding assignment");
+                }
+                let mut next = self.roles.clone();
+                next.insert(role, spec.clone());
+                super::config::validate_roles(&next)?;
+                db::set_role(&tx, &self.sid, &self.tracker.cwd, role, spec.as_ref())?;
+                tx.execute("UPDATE crews SET roles_json=?2 WHERE session_id=?1", params![self.sid, db::encode(&next)?])?;
+                self.log(&tx, "role_changed", None, &format!("Updated {role}"), json!({"role":role}))?;
+                self.checkpoint(&tx)?;
+                tx.commit()?;
+                self.roles = next;
+                if spec.is_none() { self.drop_driver(role); }
+                return Ok(());
             }
             Command::Pause => {
                 ensure!(self.runtime.status == Status::Running, "crew is not running");
@@ -549,12 +609,12 @@ impl Engine {
         let role = assignment.role;
         let tx = self.store.immediate_tx()?;
         let approvals = matches!(role.access(), Access::Tests | Access::Write).then_some(self.runtime.approvals);
+        let key = uuid::Uuid::new_v4().to_string();
         let event_id = db::event(&tx, &self.sid, EventInput {
             kind: "turn", role: Some(role), task: assignment.task, parent: None,
-            text: &assignment.text, payload: json!({"access":role.access(), "approvals":approvals}),
+            text: &assignment.text, payload: json!({"access":role.access(), "approvals":approvals, "turn_key":key}),
         })?;
         tx.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2", params![self.sid, role.to_string()])?;
-        let key = uuid::Uuid::new_v4().to_string();
         transcript::user(&tx, &self.sid, role, &key, &assignment.text)?;
         self.runtime.active = Some(Turn { key, assignment, event_id,
             consumed: 0, approvals, tools: BTreeMap::new(), granted_path: None,
@@ -574,9 +634,10 @@ impl Engine {
         let cursor = self.runtime.cursors.get(&role).copied().unwrap_or(0);
         let spec = self.roles.get(&role).and_then(Option::as_ref).with_context(|| format!("role {role} is off"))?.clone();
         let mock = matches!(self.source, DriverSource::Mock(_));
-        // A live driver is reused while its agent matches; a model change goes through set_model.
+        let prompt = prompts::load(&self.paths.config_dir, role)?;
+        // Agent and prompt changes need a fresh seeded session. Model changes can apply in place.
         let mut live = self.drivers.remove(&role);
-        if let Some(old) = live.take_if(|l| l.agent != spec.agent) {
+        if let Some(old) = live.take_if(|l| l.agent != spec.agent || l.prompt != prompt) {
             let _ = old.driver.shutdown();
         }
         // Some live processes can apply a permission mode at a turn boundary.
@@ -604,7 +665,7 @@ impl Engine {
             params![self.sid, role.to_string()], |r| r.get(0))?;
         let tasks = db::tasks(&self.store.conn, &self.sid)?;
         let card = prompts::card(&self.sid, &self.runtime.goal, &tasks, active.assignment.task, &self.tracker, &self.runtime.decisions);
-        let instructions = format!("{}\n\n{card}", prompts::load(&self.paths.config_dir, role)?);
+        let instructions = format!("{prompt}\n\n{card}");
         let fresh = live.is_none();
         let driver_id = live.as_ref().and_then(|live| live.id.clone())
             .or_else(|| (!mock).then(|| uuid::Uuid::new_v4().to_string()));
@@ -631,7 +692,7 @@ impl Engine {
                     }
                 },
                 id: driver_id, agent: spec.agent, model: spec.model.clone(), effort: spec.effort.clone(),
-                approvals: self.runtime.approvals, access: role.access(), draining: None,
+                approvals: self.runtime.approvals, access: role.access(), prompt, draining: None,
                 deferred_permissions: VecDeque::new(),
             },
         };
@@ -657,7 +718,7 @@ impl Engine {
         // Only a script replays: a real agent keeps its own turn state.
         if mock {
             for _ in 0..active.consumed {
-                ensure!(live.driver.poll()?.is_some(), "saved mock cursor exceeds turn length");
+                ensure!(live.driver.skip_fixture_event()?, "saved mock cursor exceeds turn length");
             }
         }
         let event = live.driver.poll()?;
@@ -835,7 +896,7 @@ impl Engine {
                     parent: turn.tools.get(id).copied().or(Some(turn.event_id)),
                     text: &prompts::short(summary, 4_000), payload: json!({"id":id}) })?;
             }
-            DriverEvent::MockWrite { .. } => unreachable!(),
+            DriverEvent::MockWrite { .. } | DriverEvent::SleepMs { .. } => unreachable!(),
         }
 
         // Reading the durable inbox here also picks up calls from the separate MCP process.
@@ -1135,7 +1196,8 @@ impl Workflow<'_> {
                 db::add_tasks(self.db, self.sid, &inputs)?;
                 if name == "crew_submit_plan" {
                     let titles = inputs.iter().take(6).map(|t| t.title.as_str()).collect::<Vec<_>>().join(", ");
-                    self.event("plan", "Planner submitted a plan", json!(inputs.len()))?;
+                    let last: i64 = self.db.query_row("SELECT MAX(ord) FROM crew_tasks WHERE session_id=?1", [self.sid], |row| row.get(0))?;
+                    self.event("plan", "Planner submitted a plan", json!({"first":last - inputs.len() as i64 + 1,"last":last}))?;
                     self.coordinator(task, &format!("Plan submitted: {titles}. The crew card has the task IDs."));
                     Ok(Outcome::Handoff)
                 } else {
@@ -1339,6 +1401,10 @@ impl Workflow<'_> {
     }
 }
 
+pub fn enqueue_user(store: &Store, sid: &str, command: Command, request: Option<i64>) -> Result<i64> {
+    db::enqueue(&store.conn, sid, Role::Coordinator, USER_TURN, USER_KIND, &command.to_wire(request))
+}
+
 pub fn worker(engine: Engine, command: Command) -> Result<String> {
     drive(engine, command, false)
 }
@@ -1384,6 +1450,7 @@ impl Engine {
     fn reload(&mut self) -> Result<()> {
         let row = db::crew(&self.store.conn, &self.sid)?;
         self.runtime = serde_json::from_str(&row.runtime)?;
+        self.roles = row.roles;
         self.tracker = serde_json::from_str(&row.tracker)?;
         if let Some(active) = self.runtime.active.as_mut()
             && !self.drivers.contains_key(&active.assignment.role)
@@ -1423,60 +1490,103 @@ impl Engine {
     }
 }
 
+enum RunMode {
+    Worker,
+    Foreground,
+    Hosted(Arc<AtomicU64>),
+}
+
+pub struct Hosted {
+    pub job: JoinHandle<Result<String>>,
+    pub request: Option<i64>,
+}
+
+pub fn host(mut engine: Engine, command: Command, changes: Arc<AtomicU64>,
+    queued: Option<(Command, Option<i64>)>) -> Result<Hosted> {
+    let lock = crate::launch::ActiveSessionLock::try_acquire(&engine.paths, &engine.sid)?;
+    prepare(&mut engine)?;
+    let request = queued.map(|(command, request)| enqueue_user(&engine.store, &engine.sid, command, request)).transpose()?;
+    let job = thread::Builder::new().name("frag-crew".into()).spawn(move || {
+        let _lock = lock;
+        run_loop(engine, command, RunMode::Hosted(changes))
+    })?;
+    Ok(Hosted { job, request })
+}
+
+fn prepare(engine: &mut Engine) -> Result<()> {
+    engine.reload()?;
+    // Commands left from an earlier engine would apply silently now (a stale stop, a discard).
+    db::cancel_stale_user(&engine.store.conn, &engine.sid, "engine restarted before it was applied")?;
+    Ok(())
+}
+
 fn drive(mut engine: Engine, command: Command, live: bool) -> Result<String> {
     thread::Builder::new().name("frag-crew".into()).spawn(move || {
         let _lock = crate::launch::ActiveSessionLock::try_acquire(&engine.paths, &engine.sid)?;
-        engine.reload()?;
-        // Commands left from an earlier engine would apply silently now (a stale stop, a discard).
-        db::cancel_stale_user(&engine.store.conn, &engine.sid, "engine restarted before it was applied")?;
-        let mut last = if live { db::events(&engine.store.conn, &engine.sid)?.last().map_or(0, |e| e.id) } else { 0 };
-        engine.command(command)?;
-        let mut announced = None;
-        loop {
-            if live {
-                if INTERRUPT.load(Ordering::Relaxed) {
-                    if engine.runtime.status == Status::Running {
-                        engine.pause("Interrupted by Ctrl-C", Value::Null)?;
-                    }
-                    engine.shutdown_all();
-                    break;
-                }
-                engine.drain_user()?;
-                engine.print_new(&mut last)?;
+        prepare(&mut engine)?;
+        run_loop(engine, command, if live { RunMode::Foreground } else { RunMode::Worker })
+    })?.join().map_err(|_| anyhow::anyhow!("crew worker panicked"))?
+}
+
+fn run_loop(mut engine: Engine, command: Command, mode: RunMode) -> Result<String> {
+    let live = !matches!(mode, RunMode::Worker);
+    let foreground = matches!(mode, RunMode::Foreground);
+    let mut last = if foreground { db::events(&engine.store.conn, &engine.sid)?.last().map_or(0, |e| e.id) } else { 0 };
+    engine.command(command)?;
+    let mut announced = None;
+    loop {
+        let before = engine.store.conn.total_changes();
+        if foreground && INTERRUPT.load(Ordering::Relaxed) {
+            if engine.runtime.status == Status::Running {
+                engine.pause("Interrupted by Ctrl-C", Value::Null)?;
             }
-            match engine.step() {
-                Ok(true) => {}
-                // A live crew that waits for the user keeps its drivers: the pending request belongs
-                // to the running agent process, so answers arrive through the inbox.
-                Ok(false) if live && engine.runtime.status == Status::Waiting => {
-                    let id = engine.waiting_id();
-                    if announced != id {
-                        announced = id;
-                        engine.print_new(&mut last)?;
-                        if let Some(id) = id {
-                            println!("waiting for you: frag crew answer {} {id} <text>{}", engine.sid,
-                                if matches!(engine.runtime.waiting, Some(Waiting::Permission { .. })) { " (allow or deny)" } else { "" });
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                }
-                Ok(false) => break,
-                Err(error) => {
-                    // Recover the durable checkpoint before recording an error. Never persist an
-                    // in-memory transition from a failed transaction.
-                    engine.reload()?;
-                    engine.pause(&format!("{error:#}"), Value::Null)?;
-                    break;
-                }
-            }
+            engine.shutdown_all();
+            break;
         }
-        // A command that arrived as the engine ended will never be read.
-        let _ = db::cancel_stale_user(&engine.store.conn, &engine.sid, "engine ended before it was applied");
         if live {
+            engine.drain_user()?;
+        }
+        if foreground {
             engine.print_new(&mut last)?;
         }
-        Ok(engine.runtime.status.to_string())
-    })?.join().map_err(|_| anyhow::anyhow!("crew worker panicked"))?
+        // total_changes is connection-local and cheap even for a long transcript.
+        let step = engine.step();
+        if let RunMode::Hosted(changes) = &mode
+            && engine.store.conn.total_changes() != before
+        {
+            changes.fetch_add(1, Ordering::Relaxed);
+        }
+        match step {
+            Ok(true) => {}
+            // Keep the driver alive because a pending permission belongs to its process.
+            Ok(false) if live && engine.runtime.status == Status::Waiting => {
+                let id = engine.waiting_id();
+                if foreground && announced != id {
+                    announced = id;
+                    engine.print_new(&mut last)?;
+                    if let Some(id) = id {
+                        println!("waiting for you: frag crew answer {} {id} <text>{}", engine.sid,
+                            if matches!(engine.runtime.waiting, Some(Waiting::Permission { .. })) { " (allow or deny)" } else { "" });
+                    }
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+            Ok(false) => break,
+            Err(error) => {
+                // Recover the durable checkpoint before recording an error. Never persist an
+                // in-memory transition from a failed transaction.
+                engine.reload()?;
+                engine.pause(&format!("{error:#}"), Value::Null)?;
+                break;
+            }
+        }
+    }
+    // A command that arrived as the engine ended will never be read.
+    let _ = db::cancel_stale_user(&engine.store.conn, &engine.sid, "engine ended before it was applied");
+    if foreground {
+        engine.print_new(&mut last)?;
+    }
+    Ok(engine.runtime.status.to_string())
 }
 
 impl Drop for Engine {

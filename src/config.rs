@@ -964,6 +964,49 @@ impl Config {
     }
 }
 
+pub fn save_crew_preset(paths: &Paths, name: &str, roles: &crate::crew::config::Roles) -> Result<()> {
+    anyhow::ensure!(!name.is_empty() && name.len() <= 60 &&
+        name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+        "use 1–60 letters, digits, hyphens or underscores for the preset name");
+    anyhow::ensure!(!matches!(name, "default" | "cheap" | "review-only"), "use a user preset name");
+    crate::crew::config::validate_roles(roles)?;
+    let path = paths.config_dir.join("config.toml");
+    let previous = match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = previous.as_deref().unwrap_or_default().parse()?;
+    let mut item = doc.as_item_mut();
+    for key in ["crew", "presets", name] {
+        let inline = item.is_inline_table();
+        let table = item.as_table_like_mut().with_context(|| format!("invalid preset table at {key}"))?;
+        let empty = if inline { toml_edit::value(toml_edit::InlineTable::new()) } else { toml_edit::table() };
+        item = table.entry(key).or_insert(empty);
+    }
+    let table = item.as_table_like_mut().context("invalid preset table")?;
+    for role in crate::crew::model::Role::ALL {
+        let value = roles.get(&role).and_then(Option::as_ref).map_or_else(
+            || "off".to_owned(), |spec| format!("{}:{}:{}", spec.agent.as_str(), spec.model, spec.effort));
+        table.insert(&role.to_string(), toml_edit::value(value));
+    }
+    let text = doc.to_string();
+    let config: Config = toml::from_str(&text)?;
+    config.crew.validate()?;
+    if let Some(previous) = previous { backup_text(&path, &previous)?; }
+    write_private_file(&path, &text)
+}
+
+pub(crate) fn backup_text(path: &Path, text: &str) -> Result<()> {
+    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let mut name = path.file_name().context("backup path has no file name")?.to_os_string();
+    name.push(format!(".bak.{epoch}"));
+    let mut output = crate::adapters::create_private(&path.with_file_name(name))?;
+    output.write_all(text.as_bytes())?;
+    output.sync_all()?;
+    Ok(())
+}
+
 fn write_private_file(path: &Path, text: &str) -> Result<()> {
     let parent = path
         .parent()

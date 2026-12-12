@@ -1,6 +1,7 @@
 use super::*;
 use anyhow::{Context, ensure};
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -11,6 +12,7 @@ pub struct MockDriver {
     pub turns: VecDeque<Vec<DriverEvent>>,
     events: VecDeque<DriverEvent>,
     native_id: Option<String>,
+    delayed_until: Option<Instant>,
 }
 
 impl MockDriver {
@@ -41,6 +43,7 @@ impl Driver for MockDriver {
 
     fn interrupt(&mut self) -> Result<()> {
         self.events.clear();
+        self.delayed_until = None;
         Ok(())
     }
 
@@ -50,7 +53,26 @@ impl Driver for MockDriver {
 
     fn native_id(&self) -> Option<&str> { self.native_id.as_deref() }
 
-    fn poll(&mut self) -> Result<Option<DriverEvent>> { Ok(self.events.pop_front()) }
+    fn poll(&mut self) -> Result<Option<DriverEvent>> {
+        let now = Instant::now();
+        if self.delayed_until.is_some_and(|until| now < until) {
+            return Ok(None);
+        }
+        self.delayed_until = None;
+        if let Some(DriverEvent::SleepMs { ms }) = self.events.front() {
+            self.delayed_until = now.checked_add(Duration::from_millis(*ms));
+            self.events.pop_front();
+            return Ok(None);
+        }
+        Ok(self.events.pop_front())
+    }
+
+    fn skip_fixture_event(&mut self) -> Result<bool> {
+        while matches!(self.events.front(), Some(DriverEvent::SleepMs { .. })) {
+            self.events.pop_front();
+        }
+        Ok(self.events.pop_front().is_some())
+    }
 
     fn shutdown(self: Box<Self>) -> Result<()> { Ok(()) }
 }

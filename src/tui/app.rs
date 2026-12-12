@@ -4,7 +4,7 @@ use crate::bg;
 use crate::cli::{self, Ctx};
 use crate::ingest;
 use crate::launch;
-use super::theme;
+use super::{console::Console, crew_new::{self, CrewNew}, crew_host::CrewHost, crew_state::{self, CrewState}, theme};
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
 use crate::trash;
@@ -104,6 +104,7 @@ pub enum SortCol {
     Session,
     Hidden,
     Agent,
+    State,
     Folder,
     Prompts,
     Size,
@@ -111,14 +112,15 @@ pub enum SortCol {
 }
 
 impl SortCol {
-    const ALL: [SortCol; 7] =
-        [SortCol::Session, SortCol::Hidden, SortCol::Agent, SortCol::Folder, SortCol::Prompts, SortCol::Size, SortCol::LastActive];
+    const ALL: [SortCol; 8] =
+        [SortCol::Session, SortCol::Hidden, SortCol::Agent, SortCol::State, SortCol::Folder, SortCol::Prompts, SortCol::Size, SortCol::LastActive];
 
     pub fn title(self) -> &'static str {
         match self {
             SortCol::Session => "Session",
             SortCol::Hidden => "Hidden because",
             SortCol::Agent => "Agent",
+            SortCol::State => "State",
             SortCol::Folder => "Folder",
             SortCol::Prompts => "Turns",
             SortCol::Size => "Tokens",
@@ -230,8 +232,9 @@ pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx) {
 }
 
 /// Sorts the session list; ties keep the most recently active first.
-pub fn sort_sessions(rows: &mut [SessionRow], sort: Sort, ctx: &Ctx) {
+fn sort_sessions(rows: &mut [SessionRow], sort: Sort, ctx: &Ctx, states: &HashMap<String, CrewState>) {
     let active = |s: &SessionRow| s.last_activity_at.unwrap_or(s.updated_at);
+    let rank = |s: &SessionRow| states.get(&s.id).map_or(6, |state| state.rank);
     let text = |s: &SessionRow| -> String {
         match sort.col {
             SortCol::Session => s.title.to_lowercase(),
@@ -243,6 +246,7 @@ pub fn sort_sessions(rows: &mut [SessionRow], sort: Sort, ctx: &Ctx) {
     };
     rows.sort_by(|a, b| {
         let o = match sort.col {
+            SortCol::State => rank(a).cmp(&rank(b)),
             SortCol::Prompts => a.turns.cmp(&b.turns),
             SortCol::Size => cli::size_tokens(&ctx.cfg, a).cmp(&cli::size_tokens(&ctx.cfg, b)),
             SortCol::LastActive => active(a).cmp(&active(b)),
@@ -274,6 +278,7 @@ pub enum Pending {
     },
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
     Edit { path: PathBuf, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter },
+    CrewEdit { role: crate::crew::model::Role },
     /// Brings back the agent of a session that runs in the background.
     Attach { sid: String },
 }
@@ -283,7 +288,7 @@ impl Pending {
     fn sid(&self) -> Option<&str> {
         match self {
             Pending::Resume { sid } | Pending::Attach { sid } => Some(sid),
-            Pending::New { .. } | Pending::Edit { .. } => None,
+            Pending::New { .. } | Pending::Edit { .. } | Pending::CrewEdit { .. } => None,
         }
     }
 }
@@ -613,7 +618,7 @@ impl NewForm {
     pub fn field_count(&self) -> usize {
         if self.workspace == "personal" { Self::FIELDS } else { 4 }
     }
-    fn new(ctx: &Ctx, cwd: &str, workspace: &str) -> Self {
+    pub(super) fn new(ctx: &Ctx, cwd: &str, workspace: &str) -> Self {
         let agent = AgentKind::ALL.into_iter().find(|&a| ctx.cfg.agent_enabled(a)).unwrap_or(AgentKind::Claude);
         let can_share = workspace != "personal"
             && ctx
@@ -790,6 +795,7 @@ pub enum Dialog {
     Publish(PublishForm),
     Usage(Box<UsageForm>),
     New(NewForm),
+    CrewNew(Box<CrewNew>),
     PullRemote(PullRemoteForm),
     Divergence(DivergenceForm),
     ShareSession(ShareSessionForm),
@@ -1135,6 +1141,7 @@ pub fn group_hits(hits: Vec<SearchHit>, last_active: impl Fn(&str) -> Option<i64
 pub enum Screen {
     List,
     Detail(Box<Detail>),
+    Console(Box<Console>),
 }
 
 struct WorkspaceOpen {
@@ -1159,6 +1166,7 @@ pub struct App {
     pub filter: Filter,
     pub sort: Sort,
     pub sessions: Vec<SessionRow>,
+    pub(super) crew_states: HashMap<String, CrewState>,
     /// Unified rows for the current view/workspace (`Local` + unpulled `Remote` in remote workspaces).
     pub list_rows: Vec<ListRow>,
     /// Sessions per view (`View::ALL` order) under the current filter, for the tabs.
@@ -1185,6 +1193,9 @@ pub struct App {
     pub bg: Vec<BgAgent>,
     quitting: Option<Quitting>,
     fg: Option<Fg>,
+    crew_host: CrewHost,
+    pub(super) crew_mock: Option<crate::crew::driver::mock::Script>,
+    crew_db_version: i64,
 }
 
 impl App {
@@ -1205,6 +1216,7 @@ impl App {
             filter: Filter::All,
             sort: Sort::default(),
             sessions: Vec::new(),
+            crew_states: HashMap::new(),
             list_rows: Vec::new(),
             counts: [0; 4],
             sel: 0,
@@ -1225,6 +1237,9 @@ impl App {
             bg: Vec::new(),
             quitting: None,
             fg: None,
+            crew_host: CrewHost::default(),
+            crew_mock: None,
+            crew_db_version: -1,
         };
         a.reload();
         a
@@ -1321,6 +1336,7 @@ impl App {
             cwd_prefix: (self.filter == Filter::Cwd).then(|| self.cwd.clone()),
             statuses: vec![v.status().to_string()],
             visibility: v.visibility(),
+            exclude_crew_roles: true,
             workspace: Some(self.workspace.clone()),
             ..Default::default()
         };
@@ -1342,9 +1358,10 @@ impl App {
             }
         };
 
+        self.crew_states = crew_state::load(&self.ctx.store.conn).unwrap_or_default();
         if self.workspace == "personal" {
             let mut rows = local_rows;
-            sort_sessions(&mut rows, self.sort, &self.ctx);
+            sort_sessions(&mut rows, self.sort, &self.ctx, &self.crew_states);
             self.list_rows = rows
                 .iter()
                 .cloned()
@@ -1418,7 +1435,7 @@ impl App {
             }
             sort_list_rows(&mut list_rows, self.sort, &self.ctx);
             let mut sorted_local = local_rows;
-            sort_sessions(&mut sorted_local, self.sort, &self.ctx);
+            sort_sessions(&mut sorted_local, self.sort, &self.ctx, &self.crew_states);
             self.sessions = sorted_local;
             self.list_rows = list_rows;
             self.counts = counts;
@@ -1482,6 +1499,20 @@ impl App {
         if let Pending::Edit { path, tab, sel, memory_filter } = p {
             return self.edit(&path, tab, sel, memory_filter);
         }
+        if let Pending::CrewEdit { role } = p {
+            let path = self.ctx.paths.config_dir.join("roles").join(format!("{role}.md"));
+            let result = (|| -> Result<bool> {
+                crate::crew::prompts::load(&self.ctx.paths.config_dir, role)?;
+                crate::config::backup_text(&path, &std::fs::read_to_string(&path)?)?;
+                run_editor(&path)
+            })();
+            match result {
+                Ok(true) => self.info(format!("saved {}", path.display())),
+                Ok(false) => self.error("the editor exited with an error"),
+                Err(error) => self.error(format!("{error:#}")),
+            }
+            return;
+        }
         let res = Self::run_pending(&self.ctx, &p, None, self.workspace_reservation());
         self.apply_launch_outcome(res);
         self.refresh();
@@ -1493,6 +1524,7 @@ impl App {
     /// reservation until its exit sync is done, and releases the server lease if the launch
     /// did not.
     pub fn start_hosted(&mut self, p: Pending, termios: Option<crate::pty::SavedTermios>) -> Result<Arc<bg::Link>> {
+        anyhow::ensure!(std::env::var_os("FRAG_CREW_MOCK_SCRIPT").is_none(), "native launch disabled in crew fixture mode");
         let ctx = self.ctx.reopen().context("an in-memory store cannot host an agent")??;
         let link = Arc::new(bg::Link::new());
         if let Some(sid) = p.sid() {
@@ -1501,7 +1533,7 @@ impl App {
         let agent = match &p {
             Pending::New { agent, .. } => Some(*agent),
             Pending::Resume { sid } => self.ctx.store.session(sid).ok().and_then(|s| s.chain.last().copied()),
-            Pending::Edit { .. } | Pending::Attach { .. } => None,
+            Pending::Edit { .. } | Pending::CrewEdit { .. } | Pending::Attach { .. } => None,
         };
         if let Some(a) = agent {
             link.set_agent(a);
@@ -1823,7 +1855,7 @@ impl App {
                 };
                 cli::finish_quiet(ctx, &sid, launch::launch_with_pty(ctx, &spec, pty, reservation))
             }
-            Pending::Edit { .. } => unreachable!("handled by execute"),
+            Pending::Edit { .. } | Pending::CrewEdit { .. } => unreachable!("handled by execute"),
             Pending::Attach { .. } => unreachable!("handled by the event loop"),
         }
     }
@@ -1857,6 +1889,8 @@ impl App {
             self.dialog_key(k);
         } else if self.search.is_some() {
             self.search_key(k);
+        } else if matches!(self.screen, Screen::Console(_)) {
+            self.console_key(k);
         } else if matches!(self.screen, Screen::Detail(_)) {
             self.detail_key(k);
         } else {
@@ -1911,7 +1945,14 @@ impl App {
             return;
         }
         if keys.matches(KeyAction::New, k) {
-            self.dialog = Some(Dialog::New(NewForm::new(&self.ctx, &self.cwd, &self.workspace)));
+            if self.workspace == "personal" {
+                match CrewNew::new(&self.ctx, &self.cwd) {
+                    Ok(form) => self.dialog = Some(Dialog::CrewNew(Box::new(form))),
+                    Err(error) => self.error(format!("{error:#}")),
+                }
+            } else if std::env::var_os("FRAG_CREW_MOCK_SCRIPT").is_none() {
+                self.dialog = Some(Dialog::New(NewForm::new(&self.ctx, &self.cwd, &self.workspace)));
+            }
             return;
         }
         if keys.matches(KeyAction::Rename, k) {
@@ -1944,7 +1985,8 @@ impl App {
                 .into_iter()
                 .filter(|c| {
                     (*c != SortCol::Hidden || self.view == View::Hidden)
-                        && (!remote || !matches!(c, SortCol::Folder | SortCol::Prompts | SortCol::Size))
+                        && (if remote { !matches!(c, SortCol::State | SortCol::Folder | SortCol::Prompts | SortCol::Size) }
+                            else { *c != SortCol::Agent })
                 })
                 .collect();
             let i = cols.iter().position(|c| *c == self.sort.col).map_or(0, |i| (i + 1) % cols.len());
@@ -2019,7 +2061,7 @@ impl App {
         if self.workspace == "personal" {
             let keep = self.selected().map(|s| s.id.clone());
             let mut rows = std::mem::take(&mut self.sessions);
-            sort_sessions(&mut rows, self.sort, &self.ctx);
+            sort_sessions(&mut rows, self.sort, &self.ctx, &self.crew_states);
             self.sessions = rows;
             self.sel = keep.and_then(|id| self.sessions.iter().position(|s| s.id == id)).unwrap_or(0);
         } else {
@@ -2047,6 +2089,10 @@ impl App {
     }
 
     fn act_open(&mut self) {
+        if let Some(sid) = self.selected().filter(|row| self.crew_states.contains_key(&row.id)).map(|row| row.id.clone()) {
+            if let Err(error) = self.open_console(sid) { self.error(format!("{error:#}")); }
+            return;
+        }
         if self.workspace == "personal" {
             self.act_resume();
             return;
@@ -2874,6 +2920,7 @@ impl App {
             Some(Dialog::Settings(f)) => return self.settings_key(f, k),
             Some(Dialog::Publish(f)) => return self.publish_key(f, k),
             Some(Dialog::Usage(f)) => return self.usage_key(f, k),
+            Some(Dialog::CrewNew(f)) => return self.crew_new_key(f, k),
             Some(Dialog::QuitRunning) => {
                 match k.code {
                     KeyCode::Char('k') | KeyCode::Char('K') => self.stop_all_and_quit(),
@@ -2886,7 +2933,7 @@ impl App {
             None => return,
         };
         let out = match &mut d {
-            Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::QuitRunning => Outcome::Keep,
+            Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::QuitRunning | Dialog::CrewNew(_) => Outcome::Keep,
             Dialog::Help => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter) {
                     Outcome::Close
@@ -2911,6 +2958,106 @@ impl App {
             Outcome::Keep => self.dialog = Some(d),
             Outcome::Close => {}
             Outcome::Done => self.confirm(d),
+        }
+    }
+
+    fn save_crew_preset(&mut self, name: &str, roles: &crate::crew::config::Roles) -> Result<()> {
+        crate::config::save_crew_preset(&self.ctx.paths, name, roles)?;
+        self.ctx.cfg.crew.presets = crate::config::Config::load(&self.ctx.paths)?.crew.presets;
+        Ok(())
+    }
+
+    fn crew_source(&self) -> Result<crate::crew::driver::DriverSource> {
+        use crate::crew::driver::{DriverSource, RealFactory};
+        if let Some(script) = &self.crew_mock {
+            Ok(DriverSource::Mock(script.clone()))
+        } else if let Some(path) = std::env::var_os("FRAG_CREW_MOCK_SCRIPT") {
+            Ok(DriverSource::Mock(crate::crew::cli::script(Path::new(&path))?))
+        } else {
+            Ok(DriverSource::Real(Box::new(RealFactory)))
+        }
+    }
+
+    fn console_key(&mut self, key: KeyEvent) {
+        let Screen::Console(console) = &mut self.screen else { return };
+        if key.code == KeyCode::Esc {
+            if !console.cancel() { self.screen = Screen::List; }
+            return;
+        }
+        let result = console.key(&self.ctx, key);
+        let sid = console.sid.clone();
+        let result = result.and_then(|command| {
+            use super::console::Action;
+            match command {
+                Some(Action::Command(command)) => {
+                    let source = self.crew_source()?;
+                    Ok(Some(self.crew_host.submit(&self.ctx, &sid, source, command, None)?))
+                }
+                Some(Action::Edit(role)) => {
+                    self.pending = Some(Pending::CrewEdit { role });
+                    Ok(None)
+                }
+                Some(Action::Save(name, roles)) => {
+                    self.save_crew_preset(&name, &roles)?;
+                    self.info(format!("Saved preset {name}"));
+                    Ok(None)
+                }
+                None => Ok(None),
+            }
+        });
+        match result {
+            Ok(Some(request)) => {
+                if let Screen::Console(console) = &mut self.screen { console.submitted(request); }
+            }
+            Ok(None) => {}
+            Err(error) => self.error(format!("{error:#}")),
+        }
+    }
+
+    fn open_console(&mut self, sid: String) -> Result<()> {
+        let external = !self.crew_host.contains(&sid) && launch::is_session_active(&self.ctx.paths, &sid);
+        self.screen = Screen::Console(Box::new(Console::open(&self.ctx, sid, external)?));
+        Ok(())
+    }
+
+    fn crew_new_key(&mut self, mut form: Box<CrewNew>, key: KeyEvent) {
+        let result = (|| -> Result<bool> {
+            match form.key(&self.ctx, key)? {
+                crew_new::Action::Cancel => return Ok(true),
+                crew_new::Action::Keep => {}
+                crew_new::Action::Save(name) => {
+                    self.save_crew_preset(&name, &form.roles)?;
+                    form.saved(name);
+                }
+                action @ (crew_new::Action::Start | crew_new::Action::StartBypass) => {
+                    use crate::crew::engine::{Command, Engine, NewCrew};
+                    let folder = form.folder(&self.ctx)?;
+                    let mut cfg = self.ctx.cfg.crew.clone();
+                    cfg.changes = form.changes;
+                    cfg.approvals = form.approvals;
+                    cfg.questions = form.questions;
+                    let engine = Engine::create_with_roles(crate::store::Store::open(&self.ctx.paths.db)?,
+                        self.ctx.paths.clone(), cfg, form.source(), NewCrew {
+                            title: form.title.trim(), goal: "", folder: &folder, preset: &form.preset,
+                            extra: &form.extra(&self.ctx, &folder),
+                            bypass_confirmation: matches!(action, crew_new::Action::StartBypass).then_some("bypass"),
+                        }, form.roles.clone())?;
+                    let sid = engine.id().to_owned();
+                    self.crew_host.start(engine, Command::Run)?;
+                    self.crew_mock = form.mock_script.clone();
+                    self.reload();
+                    self.select_session(&sid);
+                    self.open_console(sid)?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        if let Err(error) = &result {
+            form.error = Some(format!("{error:#}"));
+        }
+        if !matches!(result, Ok(true)) {
+            self.dialog = Some(Dialog::CrewNew(form));
         }
     }
 
@@ -3195,7 +3342,7 @@ impl App {
                 self.reload();
             }
             Dialog::StopAgent { sid } => self.stop_agent(&sid),
-            Dialog::Help | Dialog::QuitRunning | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) => {}
+            Dialog::Help | Dialog::QuitRunning | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::CrewNew(_) => {}
         }
     }
 
@@ -3616,15 +3763,7 @@ impl App {
     fn edit(&mut self, path: &Path, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter) {
         let res = (|| -> Result<bool> {
             settings::ensure_file(&self.ctx.paths, path)?;
-            let ed = std::env::var("VISUAL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.trim().is_empty()))
-                .unwrap_or_else(|| "vi".into());
-            let mut parts = ed.split_whitespace();
-            let bin = parts.next().unwrap_or("vi");
-            let st = std::process::Command::new(bin).args(parts).arg(path).status().with_context(|| format!("starting {bin}"))?;
-            Ok(st.success())
+            run_editor(path)
         })();
         match res.and_then(|ok| self.reload_config().map(|_| ok)) {
             Ok(true) => self.info(format!("saved {}", path.display())),
@@ -3641,6 +3780,39 @@ impl App {
 
     /// Polls running agents and dialogs. Returns true while the screen animates.
     pub fn tick(&mut self) -> bool {
+        let (crew_changed, completed) = self.crew_host.poll();
+        let version = self.ctx.store.conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(self.crew_db_version);
+        let db_changed = version != self.crew_db_version;
+        self.crew_db_version = version;
+        if crew_changed || db_changed {
+            self.reload();
+        }
+        if let Screen::Console(console) = &mut self.screen {
+            console.external = !self.crew_host.contains(&console.sid) && launch::is_session_active(&self.ctx.paths, &console.sid);
+            let mut problem = None;
+            if crew_changed || db_changed {
+                if let Err(error) = console.refresh(&self.ctx) { problem = Some(format!("{error:#}")); }
+                console.pending.retain(|id| {
+                    use crate::crew::db;
+                    match db::inbox_result(&self.ctx.store.conn, &console.sid, *id) {
+                        Ok((status, _)) if matches!(status.as_str(), "pending" | "taken") => true,
+                        Ok((status, reason)) if status != "applied" => {
+                            problem = reason.and_then(|text| serde_json::from_str::<String>(&text).ok()).or(Some(status));
+                            false
+                        }
+                        Err(error) => { problem = Some(format!("{error:#}")); false }
+                        _ => false,
+                    }
+                });
+            }
+            if let Some(error) = problem { self.error(error); }
+        }
+        for (sid, result) in completed {
+            if let Err(error) = result {
+                self.error(format!("Crew {sid}: {error:#}"));
+            }
+        }
         if self.active_sessions_checked.elapsed() >= Duration::from_secs(2) {
             self.refresh_active_sessions();
         }
@@ -3687,12 +3859,13 @@ impl App {
                 f.poll();
                 f.refreshing
             }
-            _ => false,
+            _ => self.crew_host.is_running(),
         }
     }
 
     /// Releases the workspace reservation and stops hosted agents before quitting.
     pub fn shutdown(&mut self) {
+        self.crew_host.shutdown(&self.ctx.store);
         self.release_workspace_open();
         // Never leave an agent behind: stop each, SIGKILL after 3 s, and give the launch threads
         // 2 s more for their exit sync. Bounded: this runs after a forced quit too.
@@ -3777,7 +3950,19 @@ impl App {
     }
 }
 
-fn text_edit(s: &mut String, k: KeyEvent) -> bool {
+fn run_editor(path: &Path) -> Result<bool> {
+    let ed = std::env::var("VISUAL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "vi".into());
+    let mut parts = ed.split_whitespace();
+    let bin = parts.next().unwrap_or("vi");
+    let st = std::process::Command::new(bin).args(parts).arg(path).status().with_context(|| format!("starting {bin}"))?;
+    Ok(st.success())
+}
+
+pub(super) fn text_edit(s: &mut String, k: KeyEvent) -> bool {
     match k.code {
         KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
             s.push(c);
@@ -3791,7 +3976,7 @@ fn text_edit(s: &mut String, k: KeyEvent) -> bool {
     }
 }
 
-fn nav(field: &mut usize, n: usize, k: KeyEvent) -> bool {
+pub(super) fn nav(field: &mut usize, n: usize, k: KeyEvent) -> bool {
     match k.code {
         KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % n,
         KeyCode::BackTab | KeyCode::Up => *field = (*field + n - 1) % n,

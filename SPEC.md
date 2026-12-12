@@ -1003,13 +1003,15 @@ required), Planner (read-only, writes the plan with a verify step per task), Exe
 required), Tester (tries each change, may add tests, never changes product code), Reviewer
 (read-only). Planner, Tester and Reviewer can be off. Planner off: the Coordinator gives work
 straight to the Executor. A role spec is `agent:model:effort`, `off`, or with a fourth part
-`agent:model:effort:name,name` (subagents).
+`agent:model:effort:name,name` (subagents). An empty model selects the agent's default
+(`codex::medium`). An empty effort uses the agent's default, including models with no effort
+setting. Named models and efforts remain valid in user presets and role defaults.
 
 | Preset | Coordinator | Planner | Executor | Tester | Reviewer |
 |---|---|---|---|---|---|
-| `default` | claude haiku low | claude opus high | codex gpt-6.2-sol medium | claude sonnet medium | agy gemini-4-hydrogen high |
-| `cheap` | claude haiku low | off | codex gpt-6.1-sol medium | off | claude sonnet medium |
-| `review-only` | claude haiku low | off | codex gpt-6.1-sol low | codex gpt-6.1-sol low | claude opus high |
+| `default` | claude haiku low | claude opus high | codex default medium | claude sonnet medium | agy default high |
+| `cheap` | claude haiku low | off | codex default medium | off | claude sonnet medium |
+| `review-only` | claude haiku low | off | codex default low | codex default low | claude opus high |
 
 User presets live in `[crew.presets.<name>]`. A role a user preset leaves out, and every role of
 `default`, follows `[crew.roles.<role>]` when set; `cheap` and `review-only` stay fixed. A role
@@ -1304,15 +1306,26 @@ you, `⏸ 2/5 paused` or `⏸ 2/5 rate limit 14:05` (`?` when the agent gave no 
 or `merge?` (a Git-mode crew with an open branch decision), `■ stopped`, `○ idle`. Sorting by
 State puts waiting crews first. Role sessions stay hidden and are not counted. At 50 columns Last
 active gives way to the title and State.
-- New session dialog (`n`, personal workspace): Title, Folder (with Git status), Changes, Track
-  also (extra snapshot roots), Approvals, Questions, Preset and one row per role (agent, model,
-  effort, live 5h quota use). `tab` moves, `←→` pick, `^s` saves a preset (the
-  previous `config.toml` is backed up and its comments kept), `enter` starts. `git` needs a clean
-  repository root on a branch with a commit: on a dirty root (any preset but `review-only`) the
+- New session dialog (`n`, personal workspace): rounded pane over the dimmed session list.
+  Title and Folder (with Git status), radio choices for Changes, Approvals and Questions,
+  Track also (extra snapshot roots), a horizontal Preset selector, and a role table with agent,
+  resolved model name, effort and live 5h quota. `tab` or `↑↓` moves the focus, `←→` changes the
+  focused choice, and `enter` starts. The content scrolls in short terminals and the keys stay
+  visible. `ctrl+s` opens the inline Save roles as preset prompt (the previous `config.toml` is
+  backed up and its comments kept).
+  On a role, `a` lists enabled agents with their quotas, `m` lists the agent's live models,
+  `e` lists that model's live efforts, and `o` toggles optional roles. The picker preselects
+  the current choice, scrolls and filters by typing. Choosing a model with efforts opens its
+  effort list before applying the change. A new agent uses its live default; while loading
+  it shows `default`. The catalog loads in the background. An unavailable catalog shows the
+  reason and `r` retries. When ready, a stored model missing from the catalog is marked
+  `not offered` and blocks starting. When unavailable, the stored choice can be used. An empty
+  model is saved on the new crew as the live default's ID if the catalog is ready.
+  `git` needs a clean repository root on a branch with a commit: on a dirty root (any preset but `review-only`) the
   Changes row says `git needs a clean tree: commit/stash or pick snapshots`, and `enter` shows that
   reason instead of starting the crew (the folder's git state is read again on `enter`). When a
-  Folder or Changes note does not fit the dialog's width (60 and 50 columns), it goes on wrapped
-  lines under the row, below the value column; an error line wraps too. `bypass` needs the word typed. When the folder has
+  Folder or Changes note does not fit the dialog's width (60 and 50 columns), it wraps onto
+  additional lines. Errors wrap too. `bypass` needs the word typed. When the folder has
   more snapshot candidates than `snapshot_max_files` (default 20k, after the tracker's excludes),
   the Changes row says `big folder (>20k files): tracks edited files only`; a background thread
   lists the folder, so the dialog does not wait for it. At most one check runs; while the folder is
@@ -1320,8 +1333,8 @@ active gives way to the title and State.
   field), and the result of a check for an older folder is ignored. No goal field: the
   crew starts idle. To start a new crew from a team workspace, switch to Personal first.
 - `enter` on a crew row opens the console. `enter` on a native session opens the New session
-  dialog as "Continue as a crew", with the title and folder filled in and the focus on the
-  Coordinator row. Nothing is created and no agent starts before `enter` there; `esc` goes back.
+  dialog as "Continue as crew", with a From row showing the source title, agent, prompt count
+  and native ID, the source folder filled in, and the focus on the Coordinator row. Nothing is created and no agent starts before `enter` there; `esc` goes back.
   The crew then starts by itself: the first Coordinator prompt holds a note naming the old session and a bounded newest-first
   history seed (16 KiB of lines, noting omitted lines and pointing to `history_show`); a
   `continued` event links the two (not `parent_id`, which cascades deletes). The old session is
@@ -1456,7 +1469,8 @@ list tools between turns; calls require an active turn for its role and the matc
 `questions`, `max_questions_per_task` (3), `max_tries` (3),
 `notify` (false), `stall_minutes` (10, 0 = off), `fresh_context_pct` (70,
 0 = off, at most 100), `snapshot_max_files` (20000), `snapshot_max_file_mb` (5). `[crew.roles.<role>]` (`agent`, `model`, `effort`, `subagents`) and `[crew.presets.<name>]`
-(role = spec string). Unknown keys are rejected, except the removed
+(role = spec string). An omitted or empty `model` uses the agent's default, and an omitted
+or empty `effort` lets the agent choose. Unknown keys are rejected, except the removed
 `budget_tokens` and `budget_minutes`, which are ignored.
 
 **Live checks (Phase 2b).** Authenticated checks used read-only credential mounts and disposable

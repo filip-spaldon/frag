@@ -303,7 +303,9 @@ fn exhausted_reset(limits: &Value) -> Option<i64> {
 impl Driver for CodexDriver {
     fn send(&mut self, turn: TurnInput) -> Result<()> {
         ensure!(!self.active, "Codex turn is already active");
-        let mut params = json!({"threadId":self.thread,"input":input(&turn.text),"model":self.model,"effort":self.effort});
+        let mut params = json!({"threadId":self.thread,"input":input(&turn.text)});
+        if !self.model.is_empty() { params["model"] = json!(self.model); }
+        if !self.effort.is_empty() { params["effort"] = json!(self.effort); }
         self.structured = turn.output_schema.is_some();
         if let Some(schema) = turn.output_schema { params["outputSchema"] = schema; }
         self.start_request = Some(self.rpc.request("turn/start", params)?);

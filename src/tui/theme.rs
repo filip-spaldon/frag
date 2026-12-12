@@ -70,6 +70,14 @@ pub fn agent(a: AgentKind) -> Style {
         AgentKind::Agy => Color::LightMagenta,
     })
 }
+pub fn effort(value: &str) -> Style {
+    match value {
+        "low" => fg(Color::Cyan),
+        "medium" => fg(Color::Green),
+        "" => dim(),
+        _ => warn(),
+    }
+}
 /// The `btw` label of a side question: like a marker, but italic so it stands out without color.
 pub fn side() -> Style {
     accent().add_modifier(Modifier::BOLD | Modifier::ITALIC)

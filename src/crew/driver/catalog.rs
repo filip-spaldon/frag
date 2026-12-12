@@ -160,7 +160,7 @@ fn agy_models(config: &Value) -> Vec<ModelInfo> {
     values(model).iter().map(|option| {
         let id = text(&option["value"]);
         let default = model["currentValue"] == option["value"];
-        let leveled = crate::adapters::agy::acp_model_options(&id, "").iter().any(|(key, _)| *key == "thought_level");
+        let leveled = crate::adapters::agy::acp_supports_effort(&id);
         ModelInfo {
             resolved: id.clone(), name: option["name"].as_str().unwrap_or(&id).into(), description: text(&option["description"]),
             default, efforts: if leveled { efforts.clone() } else { Vec::new() },

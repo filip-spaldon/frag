@@ -1224,7 +1224,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 .collect();
             ("Keys", false, lines, 78, n + 3)
         }
-        Dialog::CrewNew(form) => return super::crew_new::draw(f, form),
+        Dialog::CrewNew(form) => return super::crew_new::draw(f, form, &app.ctx, &app.live),
         Dialog::PullRemote(p) => {
             let state = folder_state(&app.ctx.paths.home, &p.cwd);
             let iw = (76u16.min(area.width) as usize).saturating_sub(6);

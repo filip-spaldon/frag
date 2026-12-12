@@ -33,10 +33,12 @@ pub struct CodexStart {
 
 impl CodexStart {
     pub fn thread_start_params(&self) -> Value {
-        serde_json::json!({
-            "cwd": self.cwd, "model": self.model, "developerInstructions": self.developer_instructions,
+        let mut params = serde_json::json!({
+            "cwd": self.cwd, "developerInstructions": self.developer_instructions,
             "sandbox": self.sandbox, "approvalPolicy": self.approval_policy, "config": self.config,
-        })
+        });
+        if !self.model.is_empty() { params["model"] = serde_json::json!(self.model); }
+        params
     }
 }
 
@@ -93,7 +95,8 @@ impl CodexAdapter {
             cwd: req.cwd.clone(), model: req.model.clone(), effort: req.effort.clone(),
             developer_instructions: text,
             config: {
-                let mut config = serde_json::json!({"mcp_servers": servers, "model_reasoning_effort": req.effort});
+                let mut config = serde_json::json!({"mcp_servers": servers});
+                if !req.effort.is_empty() { config["model_reasoning_effort"] = serde_json::json!(req.effort); }
                 // A role without subagents gets no agent tools at all, not only an instruction.
                 if inj.denied_subagents.iter().any(|name| name == "*") {
                     config["features"] = serde_json::json!({"multi_agent": false, "multi_agent_v2": false});

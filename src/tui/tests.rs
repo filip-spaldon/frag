@@ -231,7 +231,7 @@ fn search_enter_routes_input_to_the_new_crew_and_esc_restores_search() {
     type_str(&mut f.app, "pelican");
     // The dialog shows over the search, and esc goes back to it.
     f.app.on_key(code(KeyCode::Enter));
-    assert!(render(&mut f.app, 120, 30).contains("Continue as a crew"));
+    assert!(render(&mut f.app, 120, 30).contains("Continue as crew"));
     f.app.on_key(code(KeyCode::Esc));
     assert_eq!(f.app.search.as_ref().map(|s| s.query.as_str()), Some("pelican"));
     f.app.on_key(code(KeyCode::Enter));
@@ -3540,6 +3540,7 @@ fn crew_notifications_are_off_by_default_and_a_missing_program_is_ignored() -> a
 fn enter_on_a_native_session_continues_it_as_a_crew_seeded_from_its_history() -> anyhow::Result<()> {
     use crate::crew::{driver::{DriverEvent, mock::Script}, model::Role};
     let mut fx = fx();
+    let fake = crew_catalog_fixture(&mut fx);
     fx.app.ctx.cfg.crew.changes = crate::crew::model::Changes::Off;
     fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
     let mut tool = item("3", ItemKind::Tool, "", false);
@@ -3559,17 +3560,25 @@ fn enter_on_a_native_session_continues_it_as_a_crew_seeded_from_its_history() ->
     fx.app.on_key(code(KeyCode::Enter));
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let out = render(&mut fx.app, w, h);
-        assert!(out.contains("Continue as a crew") && out.contains("Coordinator") && out.contains("enter Start"), "{w}x{h}:\n{out}");
+        assert!(out.contains("Continue as crew") && out.contains("Coordinator") && out.contains("enter Continue"), "{w}x{h}:\n{out}");
     }
-    assert!(render(&mut fx.app, 120, 30).contains("Continue: Fix the pelican bug"));
+    let out = render(&mut fx.app, 160, 40);
+    for text in ["From", "Fix the pelican bug", "Claude · 2 prompts · native session a1",
+        "The crew starts with the history of this session from frag", "▌ Coordinator"] {
+        assert!(out.contains(text), "{text}:\n{out}");
+    }
     fx.app.on_key(code(KeyCode::Esc));
     assert!(fx.app.dialog.is_none() && matches!(fx.app.screen, Screen::List));
     assert_eq!(crews(&fx)?, 0);
     // The Coordinator row has the focus: its model is changed before the first turn.
     fx.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(fx.app.dialog, Some(Dialog::CrewNew(_))), "{:?}", fx.app.msg.as_ref().map(|message| &message.text));
+    settle_catalogs(&mut fx.app);
+    assert!(!fake.calls.lock().unwrap().is_empty());
     fx.app.on_key(ch('m'));
-    for _ in 0.."haiku".len() { fx.app.on_key(code(KeyCode::Backspace)); }
     type_str(&mut fx.app, "opus");
+    fx.app.on_key(code(KeyCode::Enter));
+    assert!(render(&mut fx.app, 160, 40).contains("Effort for Coordinator · Claude"));
     fx.app.on_key(code(KeyCode::Enter));
     assert_eq!(crews(&fx)?, 0);
     fx.app.on_key(code(KeyCode::Enter));
@@ -4052,6 +4061,7 @@ fn crew_console_sidebar_keeps_effort_hangs_task_lines_and_names_changes() -> any
     let (sid, _) = crew_fixture(&mut fx, "Sidebar fixture")?;
     let conn = &fx.app.ctx.store.conn;
     conn.execute("UPDATE crew_roles SET model='gemini-4-hydrogen-preview',effort='high' WHERE session_id=?1 AND role='reviewer'", [&sid])?;
+    conn.execute("UPDATE crews SET roles_json=json_set(roles_json,'$.reviewer.model','gemini-4-hydrogen-preview') WHERE session_id=?1", [&sid])?;
     conn.execute("INSERT INTO crew_tasks(session_id,ord,title,details_md,verify_md,status,tries,diff_stat)
         VALUES (?1,1,'Update the sample file','','','accepted',1,?2)", rusqlite::params![sid,
         json!({"files":["/a"],"stat":" a | 1 +\n 1 file changed, 1 insertion(+)\n"}).to_string()])?;
@@ -4675,5 +4685,276 @@ fn crew_pane_long_root_keeps_the_quota_line() -> anyhow::Result<()> {
         let out = render(&mut fx.app, w, h);
         assert!(out.contains("5h") && out.contains("…"), "{w}x{h}\n{out}");
     }
+    Ok(())
+}
+
+fn crew_catalog_fixture(fx: &mut Fx) -> std::sync::Arc<crate::live::tests::Fake> {
+    use crate::live::ModelInfo;
+    let fake = live_fixture(fx);
+    fx.app.ctx.cfg.frag.agents = AgentKind::ALL.map(|agent| agent.as_str().to_owned()).into();
+    let model = |id: &str, resolved: &str, description: &str, default, efforts: &[&str], effort: &str| ModelInfo {
+        id: id.into(), name: resolved.into(), resolved: resolved.into(), description: description.into(), default,
+        efforts: efforts.iter().map(|effort| (*effort).into()).collect(), default_effort: Some(effort.into()),
+    };
+    fake.catalogs.lock().unwrap().extend([
+        (AgentKind::Claude, vec![
+            model("sonnet", "claude-sonnet-5-5", "a good reviewer, moderate quota", true, &["low", "medium"], "medium"),
+            model("opus", "claude-opus-5-5", "strongest, uses more quota", false, &["high", "max"], "high"),
+            model("haiku", "claude-haiku-5-5", "cheapest", false, &["low"], "low"),
+        ]),
+        (AgentKind::Codex, vec![model("gpt-fixture", "gpt-fixture", "", true, &["low", "medium"], "medium")]),
+        (AgentKind::Agy, vec![model("gemini-fixture", "gemini-fixture", "", true, &["high"], "high")]),
+    ]);
+    for (agent, quota) in [(AgentKind::Claude, 0.31), (AgentKind::Codex, 0.64), (AgentKind::Agy, 0.12)] {
+        fake.set(agent, Ok(quota));
+    }
+    fake
+}
+
+fn settle_catalogs(app: &mut App) {
+    use crate::live::State;
+    let now = crate::model::now_ms();
+    settle_live(app, now);
+    wait_until("live catalogs", || {
+        app.tick_live(now);
+        app.ctx.cfg.enabled_agents().iter().all(|agent| !matches!(app.live.models(*agent), State::Loading))
+    });
+}
+
+fn crew_dialog(app: &mut App) -> &mut super::crew_new::CrewNew {
+    let Some(Dialog::CrewNew(form)) = &mut app.dialog else { panic!("expected crew dialog") };
+    form
+}
+
+/// Extract the whole pane from a 160x40 backend, including its borders and blank rows.
+fn crew_pane(screen: &str, title: &str) -> String {
+    let lines: Vec<_> = screen.lines().collect();
+    let top = lines.iter().position(|line| line.contains(title)).unwrap();
+    let start = lines[top].chars().position(|c| c == '╭').unwrap();
+    let end = lines[top].chars().position(|c| c == '╮').unwrap();
+    let mut pane = Vec::new();
+    for line in &lines[top..] {
+        let line: String = line.chars().skip(start).take(end - start + 1).collect();
+        let bottom = line.starts_with('╰');
+        pane.push(line);
+        if bottom { break; }
+    }
+    pane.join("\n")
+}
+
+#[test]
+fn crew_new_dialog_matches_the_160_by_40_design() -> anyhow::Result<()> {
+    let mut fx = fx();
+    crew_catalog_fixture(&mut fx);
+    let folder = fx.dir.path().join("repo");
+    std::fs::create_dir(&folder)?;
+    for args in [&["init", "-q", "-b", "feat/crew"][..],
+        &["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "Base"]] {
+        assert!(std::process::Command::new("git").current_dir(&folder).args(args).status()?.success());
+    }
+    fx.app.cwd = "~/repo".into();
+    fx.app.on_key(ch('n'));
+    type_str(&mut fx.app, "frag crew ls a alias fcl");
+    for _ in 0..3 { fx.app.on_key(code(KeyCode::Down)); }
+    type_str(&mut fx.app, "~/.config/zsh");
+    for _ in 0..3 { fx.app.on_key(code(KeyCode::Down)); }
+    settle_catalogs(&mut fx.app);
+    let out = crew_pane(&render(&mut fx.app, 160, 40), "New session");
+    assert_eq!(out, r#"╭─ New session ──────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                    │
+│ Title       frag crew ls a alias fcl                                                               │
+│ Folder      ~/repo  ✓ git repo · feat/crew · clean                                                 │
+│                                                                                                    │
+│ Changes     (•) snapshots  private snapshots of folder + extra paths; undo per task and file       │
+│             ( ) git        branch frag/<slug> from HEAD, one commit per accepted task              │
+│             ( ) off        no tracking; the Diff tab lists edited files                            │
+│ Track also  ~/.config/zsh  outside the repo; files agents edit elsewhere are added too             │
+│ Approvals   (•) auto   ( ) bypass   ( ) ask                            /approvals changes it later │
+│ Questions   (•) ask when unclear   ( ) assume and list the assumptions                             │
+│ Preset       default   cheap   review-only                                   ctrl+s Save as preset │
+│                                                                                                    │
+│   Role          Agent    Model               Effort   5h quota                                     │
+│    ─────────────────────────────────────────────────────────────────────────────────────────────── │
+│   Coordinator   Claude   claude-haiku-5-5    low      CL 31%                                       │
+│   Planner       Claude   claude-opus-5-5     high     CL 31%                                       │
+│   Executor      Codex    gpt-fixture         medium   CX 64%                                       │
+│   Tester        Claude   claude-sonnet-5-5   medium   CL 31%                                       │
+│   Reviewer      Agy      gemini-fixture      high     AG 12%                                       │
+│   Coordinator and Executor are required; Planner, Tester and Reviewer can be off.                  │
+│                                                                                                    │
+│                                                                                                    │
+│                                                                                                    │
+│ enter Start   tab Next field   ←→ Change   ctrl+s Save preset   esc Cancel                         │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────╯"#, "\n{out}");
+    fx.app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    type_str(&mut fx.app, "frag");
+    assert!(render(&mut fx.app, 160, 40).contains("Save roles as preset › frag▏   enter Save"));
+    fx.app.on_key(code(KeyCode::Esc));
+    assert_eq!(crew_pane(&render(&mut fx.app, 160, 40), "New session"), out);
+    Ok(())
+}
+
+#[test]
+fn crew_live_picker_updates_in_place_and_retries_with_per_model_efforts() {
+    use crate::crew::model::Role;
+    let mut fx = fx();
+    let fake = crew_catalog_fixture(&mut fx);
+    fx.app.on_key(ch('n'));
+    let spec = crew_dialog(&mut fx.app).roles[&Role::Tester].clone();
+    crew_dialog(&mut fx.app).roles.insert(Role::Reviewer, spec);
+    fx.app.on_key(code(KeyCode::Up));
+    fx.app.on_key(ch('m'));
+    {
+        let _fetching = fake.gate.lock().unwrap();
+        fx.app.tick_live(crate::model::now_ms());
+        let out = render(&mut fx.app, 160, 40);
+        assert!(out.contains("Model for Reviewer · Claude") && out.contains("asking Claude…"), "{out}");
+        assert!(!out.contains("claude-sonnet-5-5"), "{out}");
+        fx.app.on_key(code(KeyCode::Enter));
+        assert!(render(&mut fx.app, 160, 40).contains("asking Claude…"));
+        *fake.models.lock().unwrap() = Some("fixture offline".into());
+    }
+    settle_catalogs(&mut fx.app);
+    let out = render(&mut fx.app, 160, 40);
+    assert!(out.contains("unavailable · fixture offline") && out.contains("r Retry"), "{out}");
+    *fake.models.lock().unwrap() = None;
+    fx.app.on_key(ch('r'));
+    assert!(render(&mut fx.app, 160, 40).contains("asking Claude…"));
+    wait_until("retried Claude catalog", || {
+        fx.app.tick_live(crate::model::now_ms());
+        matches!(fx.app.live.models(AgentKind::Claude), crate::live::State::Ready(..))
+    });
+    let out = crew_pane(&render(&mut fx.app, 160, 40), "Model for Reviewer · Claude");
+    assert!(out.contains("▌ claude-sonnet-5-5 · medium   default") && out.contains("enter Choose effort"), "{out}");
+    type_str(&mut fx.app, "invalid model");
+    let out = crew_pane(&render(&mut fx.app, 160, 40), "Model for Reviewer · Claude");
+    assert!(out.contains("No matches") && !out.contains("claude-sonnet-5-5"), "{out}");
+    fx.app.on_key(code(KeyCode::Enter));
+    assert!(render(&mut fx.app, 160, 40).contains("No matches"));
+    for _ in 0.."invalid model".len() { fx.app.on_key(code(KeyCode::Backspace)); }
+    type_str(&mut fx.app, "opus");
+    fx.app.on_key(code(KeyCode::Enter));
+    let out = crew_pane(&render(&mut fx.app, 160, 40), "Effort for Reviewer · Claude");
+    assert!(out.contains("▌ high") && out.contains("  max") && !out.contains("medium"), "{out}");
+    fx.app.on_key(code(KeyCode::Down));
+    fx.app.on_key(code(KeyCode::Enter));
+    let spec = crew_dialog(&mut fx.app).roles[&Role::Reviewer].as_ref().unwrap();
+    assert_eq!((spec.model.as_str(), spec.effort.as_str()), ("opus", "max"));
+    fx.app.on_key(ch('e'));
+    assert!(render(&mut fx.app, 160, 40).contains("▌ max"));
+}
+
+#[test]
+fn crew_picker_changes_agent_and_create_resolves_empty_model_presets() -> anyhow::Result<()> {
+    use crate::crew::{driver::mock::Script, model::{Changes, Role}};
+    let mut fx = fx();
+    crew_catalog_fixture(&mut fx);
+    fx.app.cwd = "~".into();
+    fx.app.ctx.cfg.crew.changes = Changes::Off;
+    fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    fx.app.on_key(ch('n'));
+    crew_dialog(&mut fx.app).mock_script = Some(Script::default());
+    type_str(&mut fx.app, "Agent change");
+    fx.app.on_key(code(KeyCode::Up));
+    fx.app.on_key(code(KeyCode::Up));
+    fx.app.on_key(ch('a'));
+    let out = render(&mut fx.app, 160, 40);
+    assert!(out.contains("Agent for Tester") && out.contains("▌ Claude") && out.contains("Codex"), "{out}");
+    fx.app.on_key(code(KeyCode::Down));
+    fx.app.on_key(code(KeyCode::Enter));
+    let spec = crew_dialog(&mut fx.app).roles[&Role::Tester].as_ref().unwrap();
+    assert_eq!(spec.agent, AgentKind::Codex);
+    assert!(spec.model.is_empty() && spec.effort.is_empty());
+    assert!(render(&mut fx.app, 160, 40).contains("▌ Tester        Codex    default"));
+    settle_catalogs(&mut fx.app);
+    let out = render(&mut fx.app, 160, 40);
+    assert!(out.contains("▌ Tester        Codex    gpt-fixture") && out.contains("CX 64%"), "{out}");
+    fx.app.on_key(code(KeyCode::Enter));
+    let Screen::Console(console) = &fx.app.screen else { panic!("crew creation failed: {:?}", crew_dialog(&mut fx.app).error) };
+    let roles = crate::crew::db::crew(&fx.app.ctx.store.conn, &console.sid)?.roles;
+    for (role, model, effort) in [(Role::Executor, "gpt-fixture", "medium"), (Role::Tester, "gpt-fixture", "medium"),
+        (Role::Reviewer, "gemini-fixture", "high"), (Role::Coordinator, "haiku", "low")] {
+        let spec = roles[&role].as_ref().unwrap();
+        assert_eq!((spec.model.as_str(), spec.effort.as_str()), (model, effort));
+    }
+    fx.app.shutdown();
+    Ok(())
+}
+
+#[test]
+fn crew_start_names_a_missing_role_model_but_allows_an_unavailable_catalog() -> anyhow::Result<()> {
+    use crate::crew::{driver::mock::Script, model::{Changes, Role}};
+    let mut fx = fx();
+    let fake = crew_catalog_fixture(&mut fx);
+    fx.app.cwd = "~".into();
+    fx.app.ctx.cfg.crew.changes = Changes::Off;
+    fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    fx.app.on_key(ch('n'));
+    type_str(&mut fx.app, "Unavailable model fixture");
+    let form = crew_dialog(&mut fx.app);
+    form.mock_script = Some(Script::default());
+    form.roles.get_mut(&Role::Reviewer).unwrap().as_mut().unwrap().model = "removed-model".into();
+    settle_catalogs(&mut fx.app);
+    assert!(render(&mut fx.app, 160, 40).contains("removed-model not offered"));
+    fx.app.on_key(code(KeyCode::Enter));
+    assert!(crew_dialog(&mut fx.app).error.as_ref().unwrap().contains("Reviewer: removed-model not offered by Agy"));
+    *fake.models.lock().unwrap() = Some("offline".into());
+    fx.app.on_key(code(KeyCode::Esc));
+    let now = crate::model::now_ms();
+    fx.app.tick_live(now);
+    fx.app.on_key(ch('n'));
+    type_str(&mut fx.app, "Unavailable model fixture");
+    let form = crew_dialog(&mut fx.app);
+    form.mock_script = Some(Script::default());
+    form.roles.get_mut(&Role::Reviewer).unwrap().as_mut().unwrap().model = "removed-model".into();
+    wait_until("unavailable catalog", || {
+        fx.app.tick_live(now + 5 * 60_000);
+        matches!(fx.app.live.models(AgentKind::Agy), crate::live::State::Unavailable(_))
+    });
+    let out = render(&mut fx.app, 160, 40);
+    assert!(out.contains("removed-model") && !out.contains("not offered"), "{out}");
+    fx.app.on_key(code(KeyCode::Enter));
+    let Screen::Console(console) = &fx.app.screen else { panic!("crew creation failed: {:?}", crew_dialog(&mut fx.app).error) };
+    let roles = crate::crew::db::crew(&fx.app.ctx.store.conn, &console.sid)?.roles;
+    assert_eq!(roles[&Role::Reviewer].as_ref().unwrap().model, "removed-model");
+    assert!(roles[&Role::Executor].as_ref().unwrap().model.is_empty());
+    fx.app.shutdown();
+    Ok(())
+}
+
+#[test]
+fn crew_dialog_and_picker_scroll_at_short_and_narrow_sizes() -> anyhow::Result<()> {
+    use crate::live::ModelInfo;
+    let mut fx = fx();
+    let fake = crew_catalog_fixture(&mut fx);
+    let mut catalogs = fake.catalogs.lock().unwrap();
+    let claude = catalogs.get_mut(&AgentKind::Claude).unwrap();
+    claude.extend((1..=24).map(|i| ModelInfo {
+        id: format!("model-{i:02}"), description: "fixture".into(), ..ModelInfo::default()
+    }));
+    drop(catalogs);
+    for i in 1..=20 {
+        fx.app.ctx.cfg.crew.presets.insert(format!("preset-{i:02}-long-name"), Default::default());
+    }
+    fx.app.on_key(ch('n'));
+    for _ in 0..6 { fx.app.on_key(code(KeyCode::Down)); }
+    fx.app.on_key(code(KeyCode::Left)); // Last preset is scrolled into the same row.
+    for (w, h) in [(160, 8), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        let preset = out.lines().find(|line| line.contains("Preset") && line.contains("preset-20")).unwrap_or_else(|| panic!("{out}"));
+        assert!(!preset.contains("review-only") && out.contains("enter Start"), "{out}");
+    }
+    fx.app.on_key(code(KeyCode::Down));
+    settle_catalogs(&mut fx.app);
+    fx.app.on_key(ch('m'));
+    for _ in 0..24 { fx.app.on_key(code(KeyCode::Down)); }
+    for (w, h) in [(160, 8), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("▌ model-24") && out.contains("enter Apply"), "{out}");
+    }
+    fx.app.on_key(code(KeyCode::Enter));
+    let roles = &crew_dialog(&mut fx.app).roles;
+    let coordinator = roles[&crate::crew::model::Role::Coordinator].as_ref().unwrap();
+    assert_eq!((coordinator.model.as_str(), coordinator.effort.as_str()), ("model-24", ""));
     Ok(())
 }

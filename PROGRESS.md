@@ -662,3 +662,11 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   `on-request` let a Codex Executor edit README.md with no card; with `untrusted` each command
   became a card, and allowing both through `frag crew answer` finished the task (4 turns). The
   Codex driver no longer reports `reasoning` and other non-tool items as tool starts. 431 tests.
+
+- 2026-12-12 Crew live, mixed agents (jail): Codex Coordinator and Tester, Claude Planner and
+  Reviewer, Agy Executor, snapshots, auto. Plan, edit, test, review and acceptance all ran; a
+  Tester failure went back to the Executor and passed on retry. After acceptance the Codex
+  Coordinator tried to rerun the Tester (rejected); its prompt now says the crew runs checks
+  itself and to report the outcome without tools once nothing is runnable. Rerun: done in 11
+  turns. Agy `ask`: an edit became a card and finished after allow. Open: rerun the S7 routing
+  check for the changed Coordinator prompt.

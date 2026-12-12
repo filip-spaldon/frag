@@ -550,6 +550,7 @@ impl Console {
         // An error here must not stop the rest of the refresh: report it after the data is stored.
         let diff = if self.tab == Tab::Diff && data.row.tracker != self.data.row.tracker {
             self.diff.numbers = data.task_numbers();
+            self.diff.set_running(self.running_tasks(&data), false);
             self.diff.refresh(&data.tracker)
         } else { Ok(()) };
         if data.card.as_ref().is_some_and(|card| self.data.card.as_ref().is_none_or(|old| old.id != card.id)) {
@@ -592,6 +593,24 @@ impl Console {
             "{} is disabled; choose an enabled agent with a", spec.agent.name());
         self.role_index = Role::ALL.iter().position(|candidate| *candidate == role).unwrap_or(0);
         self.choose = Some((role, Picker::new(kind, role_name(role), spec.agent, &spec.model, &spec.effort)));
+        Ok(())
+    }
+
+    /// The tasks whose changes on disk belong to them now: the crew runs, waits or is paused. A team
+    /// crew's folder is not on this machine.
+    fn running_tasks(&self, data: &Overview) -> std::collections::BTreeSet<crate::crew::model::TaskId> {
+        if self.team || data.snapshot.is_some() || !matches!(data.row.status.as_str(), "running" | "waiting" | "paused") {
+            return Default::default();
+        }
+        data.tasks.iter().filter(|task| matches!(task.status,
+            TaskStatus::Running | TaskStatus::Testing | TaskStatus::Reviewing | TaskStatus::Blocked)).map(|task| task.id).collect()
+    }
+
+    /// Keeps the running task's changes current while the Diff tab is open.
+    pub(super) fn poll_diff(&mut self) -> Result<()> {
+        if self.tab != Tab::Diff || self.data.snapshot.is_some() { return Ok(()); }
+        if self.diff.set_running(self.running_tasks(&self.data), false) { self.diff.refresh(&self.data.tracker)?; }
+        self.diff.poll(&self.data.tracker, std::time::Instant::now());
         Ok(())
     }
 
@@ -714,6 +733,7 @@ impl Console {
                 if let Some(snapshot) = &self.data.snapshot {
                     self.diff.refresh_snapshot(&self.data.tracker, &snapshot.patches);
                 } else {
+                    self.diff.set_running(self.running_tasks(&self.data), true);
                     self.diff.refresh(&self.data.tracker)?;
                 }
                 self.tab = Tab::Diff;
@@ -1461,11 +1481,12 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, console: &Console, gap: u16) {
         lines
     }).collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(role_lines).block(pane), roles);
-    draw_tasks(frame, tasks, data);
+    draw_tasks(frame, tasks, console);
     draw_crew(frame, crew, console, quota_rows);
 }
 
-fn draw_tasks(frame: &mut Frame, area: Rect, data: &Overview) {
+fn draw_tasks(frame: &mut Frame, area: Rect, console: &Console) {
+    let data = &console.data;
     let pane = super::ui::crew_pane(title("Tasks", theme::plain()), theme::line());
     let pane = if data.tasks.is_empty() { pane } else {
         pane.title(note(format!("{} of {}", data.tasks_done(), data.tasks.len())))
@@ -1485,7 +1506,7 @@ fn draw_tasks(frame: &mut Frame, area: Rect, data: &Overview) {
         let prefix = format!("{icon} {}  ", task.ord);
         let mut suffix = Vec::new();
         if let Some((added, removed)) = task.diff_stat.as_deref().and_then(|s| serde_json::from_str::<DiffStat>(s).ok())
-            .and_then(|s| line_stat(&s.stat)) {
+            .and_then(|s| line_stat(&s.stat)).or_else(|| (console.tab == Tab::Diff).then(|| console.diff.live_stat(task.id)).flatten()) {
             suffix.extend([Span::styled(format!("+{added}"), theme::ok()), Span::raw(" "), Span::styled(format!("−{removed}"), theme::err())]);
         }
         let tries = if task.tries > 1 { format!("  try {}", task.tries) } else { String::new() };

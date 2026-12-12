@@ -262,7 +262,8 @@ impl Picker {
                         }
                         spans.extend(quota_spans(*agent, data.quotas));
                         if hint.is_some_and(|hint| hint.same_vendor) {
-                            spans.push(Span::styled("   same vendor as the Executor", theme::dim()));
+                            let room = width.saturating_sub(spans.iter().map(Span::width).sum());
+                            spans.push(Span::styled(if room >= 30 { "   same vendor as the Executor" } else { "   Executor’s vendor" }, theme::dim()));
                         }
                     }
                 }

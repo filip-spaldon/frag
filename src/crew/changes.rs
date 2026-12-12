@@ -10,6 +10,11 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+#[path = "live_diff.rs"]
+pub mod live_diff;
+
+/// Lists the files of a tracked root against an index that does not exist.
+const LIST_FILES: &[&str] = &["ls-files", "--others", "--exclude-standard", "-z"];
 const EXCLUDES: &str = ".git\ntarget/\nnode_modules/\n.venv/\n";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -605,7 +610,15 @@ impl Tracker {
     }
 
     fn capture(&mut self) -> Result<(String, BTreeSet<PathBuf>)> {
-        let found = if self.edits_only { None } else { self.scan()? };
+        let (included, omitted) = self.capture_files(|root| self.git_with_worktree(LIST_FILES, &[], None, Some(root)))?;
+        self.git(&["read-tree", "--empty"], &[], None)?;
+        self.stage(included.iter().map(PathBuf::as_path))?;
+        Ok((self.save_tree()?, omitted))
+    }
+
+    /// The files a snapshot taken now holds, and those it cannot hold.
+    fn capture_files(&self, list: impl Fn(&Path) -> Result<Vec<u8>>) -> Result<(Vec<PathBuf>, BTreeSet<PathBuf>)> {
+        let found = if self.edits_only { None } else { self.scan_with(list)? };
         ensure!(self.edits_only || found.is_some(), "tracked file count grew past the snapshot limit");
         let (mut files, mut omitted) = found.unwrap_or_default();
         files.extend(self.explicit.iter().cloned());
@@ -613,14 +626,12 @@ impl Tracker {
         for file in &files {
             safe_path(file)?;
             if self.coverable(file)? {
-                included.push(file.as_path());
+                included.push(file.clone());
             } else if fs::symlink_metadata(file).is_ok() {
                 omitted.insert(file.clone());
             }
         }
-        self.git(&["read-tree", "--empty"], &[], None)?;
-        self.stage(included)?;
-        Ok((self.save_tree()?, omitted))
+        Ok((included, omitted))
     }
 
     // A path a snapshot can hold: a regular file within the size limit.
@@ -633,14 +644,17 @@ impl Tracker {
     }
 
     fn scan(&self) -> Result<Option<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)>> {
+        self.scan_with(|root| self.git_with_worktree(LIST_FILES, &[], None, Some(root)))
+    }
+
+    fn scan_with(&self, list: impl Fn(&Path) -> Result<Vec<u8>>) -> Result<Option<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)>> {
         let mut files = BTreeSet::new();
         let mut omitted = BTreeSet::new();
         for root in &self.roots {
             // With / as the worktree Git lists a nested repository as one directory entry.
             // Enumerate each tracked root in its own worktree with an empty private index.
             let paths = if root.is_dir() {
-                let names = self.git_with_worktree(&["ls-files", "--others", "--exclude-standard", "-z"],
-                    &[], None, Some(root))?;
+                let names = list(root)?;
                 nul_paths(&names).map(|p| root.join(p)).collect()
             } else {
                 vec![root.clone()]
@@ -749,23 +763,7 @@ impl Tracker {
 
     fn git_with_worktree(&self, args: &[&str], paths: &[&OsStr], input: Option<&[u8]>,
                          worktree: Option<&Path>) -> Result<Vec<u8>> {
-        let mut cmd = Command::new("git");
-        clear_git_env(&mut cmd);
-        cmd.args(["--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-            "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.quotePath=false",
-            "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.logAllRefUpdates=false"]);
-        if self.mode == Changes::Snapshots {
-            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_ATTR_NOSYSTEM", "1").current_dir("/").arg("--git-dir").arg(&self.repo);
-            if let Some(root) = worktree {
-                cmd.current_dir(root).arg("--work-tree").arg(root)
-                    .env("GIT_INDEX_FILE", self.repo.join("scan-index"));
-            } else if args.first() != Some(&"init") {
-                cmd.arg("--work-tree=/");
-            }
-        } else {
-            cmd.current_dir(&self.cwd);
-        }
+        let mut cmd = self.command(worktree, args.first() == Some(&"init"));
         if input.is_some() {
             cmd.stdin(Stdio::piped());
         } else {
@@ -777,6 +775,28 @@ impl Tracker {
         check_git(&output, args.first().copied().unwrap_or("git"))?;
         input_result?;
         Ok(output.stdout)
+    }
+
+    /// `git` for the crew's repository, up to its subcommand.
+    fn command(&self, worktree: Option<&Path>, init: bool) -> Command {
+        let mut cmd = Command::new("git");
+        clear_git_env(&mut cmd);
+        cmd.args(["--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+            "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "core.quotePath=false",
+            "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.logAllRefUpdates=false"]);
+        if self.mode == Changes::Snapshots {
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ATTR_NOSYSTEM", "1").current_dir("/").arg("--git-dir").arg(&self.repo);
+            if let Some(root) = worktree {
+                cmd.current_dir(root).arg("--work-tree").arg(root)
+                    .env("GIT_INDEX_FILE", self.repo.join("scan-index"));
+            } else if !init {
+                cmd.arg("--work-tree=/");
+            }
+        } else {
+            cmd.current_dir(&self.cwd);
+        }
+        cmd
     }
 }
 

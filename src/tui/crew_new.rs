@@ -2,6 +2,7 @@ use super::{app::{folder_path, nav, text_edit}, crew_picker::{self as picker, Pi
 use crate::cli::Ctx;
 use crate::crew::{config::{CrewConfig, RoleConfig, Roles}, driver::{DriverSource, RealFactory, mock::Script}, model::{Approvals, Changes, Questions, Role}};
 use crate::{live::{Live, State}, model::AgentKind};
+use crate::settings::stored_model;
 use crate::store::SessionRow;
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -402,8 +403,6 @@ fn change_agent(spec: &mut RoleConfig, agent: AgentKind) {
         *spec = RoleConfig { agent, model: String::new(), effort: String::new(), subagents: Vec::new() };
     }
 }
-
-fn stored_model(model: &str) -> &str { if model.is_empty() { "default" } else { model } }
 
 fn columns(text: &str, width: usize) -> String {
     let text = ui::head_fit(text, width);

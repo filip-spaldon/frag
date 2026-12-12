@@ -1597,6 +1597,15 @@ pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
 
 /// `,`: tabs over the shared layer, the rows of the current one with who gets each, and a
 /// look at the chosen file.
+/// The model and effort of a role default: `default (claude-sonnet-5-5)` when none is stored.
+fn role_default(app: &App, spec: &crate::crew::config::RoleConfig) -> (String, String) {
+    let (model, effort, _) = super::crew_picker::shown_model(app.live.models(spec.agent), &spec.model, &spec.effort);
+    let model = if !spec.model.is_empty() { model }
+        else if matches!(app.live.models(spec.agent), State::Ready(..)) && !model.ends_with("not offered") { format!("default ({model})") }
+        else { "default".into() };
+    (model, effort)
+}
+
 fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     let h = if area.height <= 10 { area.height } else { area.height.saturating_sub(2) };
     let r = centered(area, 110, h);
@@ -1706,9 +1715,14 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                         None => spans.push(Span::raw(" ".repeat(scope_w))),
                     }
                 }
+                // A role default names its model as the agent does now.
+                let detail = match e.kind {
+                    settings::Kind::CrewRole(role) => settings::role_default_detail(&app.ctx.cfg, role, |spec| role_default(app, spec)),
+                    _ => e.detail.clone(),
+                };
                 let detail = match &e.note {
-                    Some(n) => format!("{} · {n}", e.detail),
-                    None => e.detail.clone(),
+                    Some(n) => format!("{detail} · {n}"),
+                    None => detail,
                 };
                 spans.push(Span::styled(truncate(&detail, detail_w), if e.note.is_some() { theme::warn() } else { theme::dim() }));
                 v.push(row_line(spans, i == st.sel, w));
@@ -1805,7 +1819,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             }
             Some(e) if matches!(e.kind, settings::Kind::CrewRole(_)) => vec![
                 "Default for new crews: the `default` preset and presets that leave this role out.".into(),
-                "a switches the agent · m model · e effort · x back to the built-in default ([crew.roles] in config.toml)".into(),
+                "a agent · m model · e effort, from what the agents offer now · x back to the built-in default ([crew.roles] in config.toml)".into(),
             ],
             Some(e) if matches!(e.kind, settings::Kind::CrewPreset(_)) => vec![
                 e.detail.clone(),
@@ -1820,12 +1834,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         }
     }
     if let Some((edit, text)) = &st.editing {
-        let label = match edit {
-            super::app::SettingsEdit::Model(role) => format!("Model for {role}"),
-            super::app::SettingsEdit::Effort(role) => format!("Effort for {role}"),
-            super::app::SettingsEdit::Rename(old) => format!("New name for {old}"),
-        };
-        v.push(Line::styled(truncate(&format!("{label} › {text}▏  (enter saves, esc cancels)"), w), theme::warn().add_modifier(Modifier::BOLD)));
+        v.push(Line::styled(truncate(&format!("New name for {edit} › {text}▏  (enter saves, esc cancels)"), w), theme::warn().add_modifier(Modifier::BOLD)));
     } else if let Some(e) = sel.filter(|_| st.confirm.is_some()) {
         v.push(Line::styled(truncate(&format!("x again deletes preset {} from config.toml (a backup is written first)", e.name), w), theme::warn()));
     } else     if let Some(action) = st.capturing_key {
@@ -1912,6 +1921,11 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         v.push(Line::from(fit_hints(&keys, w)));
     }
     f.render_widget(Paragraph::new(v), inner);
+    if let Some((_, picker)) = &st.picker {
+        f.buffer_mut().set_style(inner, theme::dim());
+        picker.draw(f, area, super::crew_picker::Data { catalog: app.live.models(picker.agent()),
+            agents: &app.ctx.cfg.enabled_agents(), quotas: &app.live.five_hour(&app.ctx.cfg), hints: &[] });
+    }
 }
 
 fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {

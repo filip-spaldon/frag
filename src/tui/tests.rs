@@ -4255,33 +4255,44 @@ fn settings_roles_tab_edits_defaults_and_manages_presets() {
     let out = render(&mut f.app, 120, 30);
     assert!(out.contains("Planner prompt") && out.contains("mine"), "{out}");
 
-    // Default spec: switch the agent, then type a model and an effort.
+    // Default spec: agent, model and effort come from the live lists.
+    crew_catalog_fixture(&mut f);
+    // Saved in the file: every change reads it again.
+    std::fs::write(&config, std::fs::read_to_string(&config).unwrap().replace("# keep me\n", "# keep me\n[frag]\nagents = [\"claude\", \"codex\", \"agy\"]\n")).unwrap();
+    settle_catalogs(&mut f.app);
     select_settings_entry(&mut f.app, "Planner default");
+    assert!(render(&mut f.app, 120, 30).contains("Claude · claude-opus-5-5 · high"));
     f.app.on_key(ch('a'));
-    assert_eq!(f.app.ctx.cfg.crew.roles[&Role::Planner].agent, crate::model::AgentKind::Codex);
-    f.app.on_key(ch('m'));
-    assert!(render(&mut f.app, 120, 30).contains("Model for planner ›"));
-    type_str(&mut f.app, "gpt-test");
+    assert!(render(&mut f.app, 120, 30).contains("Agent for Planner"));
+    f.app.on_key(code(KeyCode::Down));
     f.app.on_key(code(KeyCode::Enter));
+    let saved = |f: &Fx| { let spec = &f.app.ctx.cfg.crew.roles[&Role::Planner]; (spec.agent, spec.model.clone(), spec.effort.clone()) };
+    assert_eq!(saved(&f), (AgentKind::Codex, String::new(), "medium".into()));
+    assert!(render(&mut f.app, 120, 30).contains("Codex · default (gpt-fixture) · medium · yours"));
     f.app.on_key(ch('e'));
-    type_str(&mut f.app, "high");
+    f.app.on_key(code(KeyCode::Up));
     f.app.on_key(code(KeyCode::Enter));
-    let planner = f.app.ctx.cfg.crew.preset("default").unwrap()[&Role::Planner].clone().unwrap();
-    assert_eq!((planner.model.as_str(), planner.effort.as_str()), ("gpt-test", "high"));
+    assert_eq!(saved(&f), (AgentKind::Codex, String::new(), "low".into()));
+    f.app.on_key(ch('m'));
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("Model for Planner · Codex") && out.contains("▌ gpt-fixture"), "{w}x{h}\n{out}");
+    }
+    // A name that is not offered cannot be saved.
+    type_str(&mut f.app, "gpt-typed");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(render(&mut f.app, 120, 30).contains("No matches"));
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(matches!(f.app.dialog, Some(Dialog::Settings(_))) && saved(&f).1.is_empty());
+    f.app.on_key(ch('m'));
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(saved(&f), (AgentKind::Codex, "gpt-fixture".into(), "low".into()));
     let raw = std::fs::read_to_string(&config).unwrap();
     assert!(raw.contains("# keep me") && raw.contains("[crew.roles.planner]"), "{raw}");
     let backups = || std::fs::read_dir(&f.app.ctx.paths.config_dir).unwrap().flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("config.toml.bak.")).count();
     assert!(backups() >= 3);
-    assert!(render(&mut f.app, 120, 30).contains("gpt-test"));
-    // An invalid value keeps the prompt open and writes nothing.
-    f.app.on_key(ch('m'));
-    type_str(&mut f.app, "bad/model");
-    f.app.on_key(code(KeyCode::Enter));
-    assert!(f.app.msg.as_ref().is_some_and(|m| m.err));
-    assert!(render(&mut f.app, 120, 30).contains("Model for planner ›"));
-    f.app.on_key(code(KeyCode::Esc));
-    assert_eq!(f.app.ctx.cfg.crew.roles[&Role::Planner].model, "gpt-test");
     f.app.on_key(ch('x'));
     assert!(!f.app.ctx.cfg.crew.roles.contains_key(&Role::Planner));
 

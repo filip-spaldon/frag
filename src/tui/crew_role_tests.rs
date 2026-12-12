@@ -282,6 +282,7 @@ fn rate_limit_card_moves_the_role_to_another_agent_through_the_engine() -> anyho
         // The limited agent is not the first choice.
         assert!(out.contains("Agent for Reviewer") && out.contains("▌ Claude") && out.contains(&limit), "{w}x{h}\n{out}");
         assert!(out.contains("CL 31%") && out.contains("CX 64%"), "{w}x{h}\n{out}");
+        assert!(out.contains(if w == 50 { "CX 64%   Executor’s vendor " } else { "same vendor as the Executor " }), "{w}x{h}\n{out}");
     }
     let out = render(&mut crew.fx.app, 160, 8);
     assert!(out.contains("Agent for Reviewer") && out.contains("▌ Claude"), "{out}");

@@ -193,21 +193,30 @@ fn role_title(role: crate::crew::model::Role) -> String {
     name[..1].to_uppercase() + &name[1..]
 }
 
+/// A role's default as the Settings tab names it. `show` gives the model and effort of a spec.
+pub fn role_default_detail(cfg: &Config, role: crate::crew::model::Role,
+    show: impl Fn(&crate::crew::config::RoleConfig) -> (String, String)) -> String {
+    let spec = cfg.crew.preset("default").ok().and_then(|roles| roles.get(&role).cloned().flatten());
+    let text = |spec: &crate::crew::config::RoleConfig| {
+        let (model, effort) = show(spec);
+        [spec.agent.name(), &model, &effort].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+    };
+    // Off stays off; the saved spec applies when the role is turned on.
+    spec.map_or_else(|| cfg.crew.roles.get(&role).map_or_else(|| "off".into(), |own| format!("off (saved: {})", text(own))), |spec| text(&spec))
+}
+
+/// The name of a stored model: the agent's own default has none.
+pub fn stored_model(model: &str) -> &str { if model.is_empty() { "default" } else { model } }
+
 /// The crew's Settings tab: default role specs, role prompts and user presets.
 fn roles_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
     use crate::crew::model::Role;
     let mut out = Vec::new();
-    let defaults = cfg.crew.preset("default").ok();
     for role in Role::ALL {
-        let spec = defaults.as_ref().and_then(|roles| roles.get(&role)).and_then(Option::as_ref);
         let own = cfg.crew.roles.contains_key(&role);
         out.push(Entry {
             name: format!("{} default", role_title(role)),
-            detail: spec.map_or_else(|| match cfg.crew.roles.get(&role) {
-                // Off stays off; the saved spec applies when the role is turned on.
-                Some(own) => format!("off (saved: {} · {} · {})", own.agent.name(), own.model, own.effort),
-                None => "off".into(),
-            }, |spec| format!("{} · {} · {}", spec.agent.name(), spec.model, spec.effort)),
+            detail: role_default_detail(cfg, role, |spec| (stored_model(&spec.model).into(), spec.effort.clone())),
             path: None, scope: None, kind: Kind::CrewRole(role),
             note: own.then(|| "yours".into()),
         });
@@ -224,7 +233,7 @@ fn roles_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
     for name in cfg.crew.presets.keys() {
         let detail = cfg.crew.preset(name).map_or_else(|e| format!("invalid: {e:#}"), |preset| {
             Role::ALL.iter().map(|role| preset.get(role).and_then(Option::as_ref)
-                .map_or(format!("{role} off"), |spec| format!("{role} {}:{}", spec.agent.as_str(), spec.model))).collect::<Vec<_>>().join(" · ")
+                .map_or(format!("{role} off"), |spec| format!("{role} {}:{}", spec.agent.as_str(), stored_model(&spec.model)))).collect::<Vec<_>>().join(" · ")
         });
         out.push(Entry { name: name.clone(), detail, path: None, scope: None, kind: Kind::CrewPreset(name.clone()), note: None });
     }

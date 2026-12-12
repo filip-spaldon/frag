@@ -153,6 +153,23 @@ pub fn event(db: &Connection, sid: &str, input: EventInput<'_>) -> Result<i64> {
     Ok(db.last_insert_rowid())
 }
 
+pub struct PauseEvent {
+    pub id: i64,
+    pub role: Option<Role>,
+    pub reason: String,
+}
+
+pub fn current_pause(db: &Connection, sid: &str) -> Result<Option<PauseEvent>> {
+    let row: Option<(i64, Option<String>, String)> = db.query_row(
+        "SELECT id,role,CASE WHEN kind='paused' AND json_extract(payload_json,'$.cause')='budget'
+            THEN 'Paused. Resume to continue.' ELSE text END
+         FROM crew_events WHERE session_id=?1 AND kind IN ('paused','driver_exit')
+         AND id > COALESCE((SELECT MAX(id) FROM crew_events WHERE session_id=?1 AND kind='resumed'),0)
+         ORDER BY id DESC LIMIT 1",
+        [sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    Ok(row.map(|(id, role, reason)| PauseEvent { id, role: role.and_then(|role| role.parse().ok()), reason }))
+}
+
 pub fn events(db: &Connection, sid: &str) -> Result<Vec<Event>> {
     events_after(db, sid, 0)
 }

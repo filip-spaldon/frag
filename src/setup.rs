@@ -15,6 +15,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Item {
@@ -112,7 +113,8 @@ fn ask(q: &str, default: bool) -> Result<bool> {
 }
 
 fn agy_available(cfg: &crate::config::Config) -> bool {
-    Command::new(&cfg.agent(AgentKind::Agy).binary).arg("--version").output().is_ok_and(|o| o.status.success())
+    crate::query_child::QueryChild::output(Command::new(&cfg.agent(AgentKind::Agy).binary).arg("--version"),
+        &[], Instant::now() + Duration::from_secs(10)).is_ok_and(|o| o.status.success())
 }
 
 fn ask_agents() -> Result<Vec<AgentKind>> {
@@ -148,7 +150,8 @@ pub fn login_status(paths: &Paths, agent: AgentKind) -> Option<bool> {
         AgentKind::Codex => ("codex", &["login", "status"], "CODEX_HOME", paths.codex_root()),
         AgentKind::Agy => return None,
     };
-    let o = Command::new(bin).args(args).env(var, home).output().ok()?;
+    let o = crate::query_child::QueryChild::output(Command::new(bin).args(args).env(var, home),
+        &[], Instant::now() + Duration::from_secs(10)).ok()?;
     let text = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
     match agent {
         AgentKind::Claude => serde_json::from_str::<Value>(&text).ok()?.get("loggedIn").and_then(Value::as_bool),

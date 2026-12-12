@@ -17,7 +17,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 15;
 const SEARCH_HTTP_TIMEOUT_SECS: u64 = 3;
@@ -788,32 +789,27 @@ fn curl_request_with_headers(
     let mut cfg_stdin = cfg_lines.join("\n");
     cfg_stdin.push('\n');
 
-    let mut child = Command::new("curl")
-        .args([
-            "-sS",
-            "--proto",
-            proto_spec,
-            "--max-redirs",
-            "0",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            &target.timeout_secs.max(1).to_string(),
-            "-w",
-            "\n%{http_code}",
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let mut command = Command::new("curl");
+    let timeout_secs = target.timeout_secs.clamp(1, i32::MAX as u64);
+    command.args([
+        "--disable",
+        "-sS",
+        "--proto",
+        proto_spec,
+        "--max-redirs",
+        "0",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        &timeout_secs.to_string(),
+        "-w",
+        "\n%{http_code}",
+        "--config",
+        "-",
+    ]);
+    let timeout = Duration::from_secs(timeout_secs) + Duration::from_secs(2);
+    let output = crate::query_child::QueryChild::output(&mut command, cfg_stdin.as_bytes(), Instant::now() + timeout)
         .context("failed to run curl")?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(cfg_stdin.as_bytes())?;
-    }
-    let output = child.wait_with_output().context("waiting for curl")?;
     if !output.status.success() {
         let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
         if err_msg.is_empty() {

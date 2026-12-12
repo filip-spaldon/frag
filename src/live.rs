@@ -8,6 +8,11 @@ use crate::model::{AgentKind, now_ms};
 use crate::usage::{self, LiveQuota};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::ffi::{CStr, CString};
+use std::fs::OpenOptions;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+use std::path::{Component, Path};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -16,7 +21,7 @@ use std::sync::{Arc, Mutex};
 const INTERVAL_MS: i64 = 60_000;
 /// Longest wait after repeated failures.
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
-/// A quota that could not be renewed for this long is not shown any more.
+/// Time before a value expires without a renewal.
 const EXPIRE_MS: i64 = 2 * INTERVAL_MS;
 
 /// One model an agent offers now.
@@ -160,6 +165,90 @@ impl<T> Slot<T> {
     }
 }
 
+struct QuotaSlot {
+    snapshot: Slot<LiveQuota>,
+    /// Full polls and individual pushes can renew different windows.
+    window_at: BTreeMap<String, i64>,
+    reset: Option<i64>,
+}
+
+impl QuotaSlot {
+    fn schedule_reset(&mut self, now: i64) {
+        self.reset = match &self.snapshot.state {
+            State::Ready(quota, _) => quota.limits.iter().filter_map(|window| window.resets_at_ms)
+                .filter(|&reset| reset > now).min(),
+            _ => None,
+        };
+    }
+
+    fn current(&self, window: &usage::QuotaWindow, polled_at: i64, now: i64) -> bool {
+        let at = self.window_at.get(&window.label).copied().unwrap_or(polled_at);
+        (0..=EXPIRE_MS).contains(&(now - at)) && window.resets_at_ms.is_none_or(|reset| reset > now)
+    }
+
+    fn finish(&mut self, result: Result<LiveQuota, String>, now: i64) {
+        self.snapshot.finish(result, now, false);
+        self.window_at.clear();
+        self.schedule_reset(now);
+    }
+
+    fn push(&mut self, windows: Vec<usage::QuotaWindow>, now: i64) {
+        let (quota, at) = match &mut self.snapshot.state {
+            State::Ready(quota, at) => (quota, at),
+            _ => {
+                self.window_at.clear();
+                self.snapshot.state = State::Ready(LiveQuota { source: "running role".into(), ..LiveQuota::default() }, now);
+                let State::Ready(quota, at) = &mut self.snapshot.state else { unreachable!() };
+                (quota, at)
+            }
+        };
+        // Preserve the full poll timestamp for windows the push omitted.
+        for old in &quota.limits { self.window_at.entry(old.label.clone()).or_insert(*at); }
+        for window in windows {
+            self.window_at.insert(window.label.clone(), now);
+            match quota.limits.iter_mut().find(|old| old.label == window.label) {
+                Some(old) => *old = window,
+                None => quota.limits.push(window),
+            }
+        }
+        (*at, quota.fetched_at_ms) = (now, now);
+        self.snapshot.error = None;
+        self.schedule_reset(now);
+    }
+
+    fn tick(&mut self, now: i64) {
+        self.snapshot.expire(now);
+        if self.reset.is_some_and(|reset| reset <= now) {
+            self.snapshot.next = 0;
+            self.schedule_reset(now);
+        }
+    }
+}
+
+/// Removes an obsolete frag file relative to an open directory without traversing symlinks.
+fn remove_old_cache(directory: &Path, file: &CStr) -> std::io::Result<()> {
+    let dir_flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    let base = if directory.is_absolute() { "/" } else { "." };
+    let mut dir: OwnedFd = OpenOptions::new().read(true).custom_flags(dir_flags).open(base)?.into();
+    for component in directory.components() {
+        let Component::Normal(name) = component else {
+            if component == Component::ParentDir { return Err(std::io::ErrorKind::InvalidInput.into()); }
+            continue;
+        };
+        let name = CString::new(name.as_bytes())?;
+        // SAFETY: dir is open and name is one NUL-terminated path component.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), dir_flags | libc::O_CLOEXEC) };
+        if fd == -1 { return Err(std::io::Error::last_os_error()); }
+        // SAFETY: openat returned a new descriptor owned by this function.
+        dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    // SAFETY: dir is open and file is a NUL-terminated filename. unlinkat unlinks symlinks directly.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), file.as_ptr(), 0) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// The agents whose values are on the screen or used by a running crew.
 #[derive(Default)]
 pub struct Need {
@@ -169,10 +258,9 @@ pub struct Need {
 
 pub struct Live {
     fetch: Option<Arc<dyn Fetch>>,
-    quotas: BTreeMap<AgentKind, Slot<LiveQuota>>,
+    quotas: BTreeMap<AgentKind, QuotaSlot>,
     models: BTreeMap<AgentKind, Slot<Vec<ModelInfo>>>,
-    /// Agents whose models were shown at the last tick: a newly opened dialog asks again.
-    model_viewers: Vec<AgentKind>,
+    now: i64,
     tx: Sender<Event>,
     rx: Receiver<Event>,
 }
@@ -185,7 +273,9 @@ impl Live {
         }
         let (tx, rx) = mpsc::channel();
         let off = fetch.is_none();
-        Self { fetch, quotas: slots(off), models: slots(off), model_viewers: Vec::new(), tx, rx }
+        let quotas = slots(off).into_iter().map(|(agent, snapshot)| (agent,
+            QuotaSlot { snapshot, window_at: BTreeMap::new(), reset: None })).collect();
+        Self { fetch, quotas, models: slots(off), now: 0, tx, rx }
     }
 
     /// Fetches nothing. The default of an `App`, so a test never starts an agent.
@@ -198,39 +288,53 @@ impl Live {
     pub fn start(paths: &Paths) -> Self {
         if std::env::var_os("FRAG_CREW_MOCK_SCRIPT").is_some() { return Self::build(Some(Arc::new(MockFetch))); }
         // frag's own files of earlier versions; nothing reads them now.
-        let _ = std::fs::remove_file(paths.data_dir.join("usage-cache.json"));
-        let _ = std::fs::remove_file(paths.agy_root().join("antigravity-cli/cache/frag-models.tsv"));
+        let _ = remove_old_cache(&paths.data_dir, c"usage-cache.json");
+        let _ = remove_old_cache(&paths.agy_root().join("antigravity-cli/cache"), c"frag-models.tsv");
         let live = Self::build(Some(Arc::new(AgentFetch)));
         *PUSH.lock().unwrap_or_else(|e| e.into_inner()) = Some(live.tx.clone());
         live
     }
 
-    pub fn quota(&self, agent: AgentKind) -> &State<LiveQuota> { &self.quotas[&agent].state }
+    pub fn quota(&self, agent: AgentKind) -> State<LiveQuota> {
+        let slot = &self.quotas[&agent];
+        let State::Ready(quota, at) = &slot.snapshot.state else { return slot.snapshot.state.clone() };
+        let mut current = quota.clone();
+        current.limits.retain(|window| slot.current(window, *at, self.now));
+        if current.limits.len() < quota.limits.len() {
+            if current.limits.is_empty() { return State::Unavailable("quota windows expired".into()); }
+            current.status = Some("some quota windows unavailable".into());
+        }
+        State::Ready(current, *at)
+    }
 
     /// The models `agent` offers now. Fetched while a dialog or tab that shows models is open.
     pub fn models(&self, agent: AgentKind) -> &State<Vec<ModelInfo>> { &self.models[&agent].state }
 
-    /// Why the last quota fetch failed while an earlier value is still shown.
-    pub fn quota_error(&self, agent: AgentKind) -> Option<&str> { self.quotas[&agent].error.as_deref() }
-
     /// A quota fetch of one of `agents` is running.
-    pub fn refreshing(&self, agents: &[AgentKind]) -> bool { agents.iter().any(|agent| self.quotas[agent].running) }
+    pub fn refreshing(&self, agents: &[AgentKind]) -> bool { agents.iter().any(|agent| self.quotas[agent].snapshot.running) }
 
     /// The 5h window per enabled agent: `33%`, `…` while loading, `unavailable`, or `—` when the
     /// agent reports no such window. Empty when the service is off.
     pub fn five_hour(&self, cfg: &Config) -> Vec<(AgentKind, String)> {
         if self.fetch.is_none() { return Vec::new(); }
-        cfg.enabled_agents().into_iter().map(|agent| (agent, match self.quota(agent) {
-            State::Loading => "…".into(),
-            State::Unavailable(_) => "unavailable".into(),
-            State::Ready(quota, _) => quota.limits.iter().find(|limit| limit.label.to_lowercase().contains("5h"))
-                .map_or_else(|| "—".into(), |limit| format!("{:.0}%", limit.percent * 100.0)),
-        })).collect()
+        cfg.enabled_agents().into_iter().map(|agent| {
+            let slot = &self.quotas[&agent];
+            let text = match &slot.snapshot.state {
+                State::Loading => "…".into(),
+                State::Unavailable(_) => "unavailable".into(),
+                State::Ready(quota, at) => match quota.limits.iter().find(|limit| limit.label.to_lowercase().contains("5h")) {
+                    Some(limit) if slot.current(limit, *at, self.now) => format!("{:.0}%", limit.percent * 100.0),
+                    Some(_) => "unavailable".into(),
+                    None => "—".into(),
+                },
+            };
+            (agent, text)
+        }).collect()
     }
 
     /// Asks again at the next tick, also during a back-off.
     pub fn force_quota(&mut self, agents: &[AgentKind]) {
-        for agent in agents { self.quotas.get_mut(agent).unwrap().next = 0; }
+        for agent in agents { self.quotas.get_mut(agent).unwrap().snapshot.next = 0; }
     }
 
     /// Retries a catalog on the next tick, skipping the failure backoff.
@@ -246,53 +350,27 @@ impl Live {
     /// Takes in finished fetches and pushed quotas, then starts the fetches that are due.
     pub fn tick(&mut self, paths: &Paths, cfg: &Config, need: &Need, now: i64) {
         let Some(fetch) = self.fetch.clone() else { return };
+        self.now = now;
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Event::Quota(agent, result) => self.quotas.get_mut(&agent).unwrap().finish(result, now, true),
-                Event::Models(agent, result) => self.models.get_mut(&agent).unwrap().finish(result, now, false),
-                Event::Pushed(agent, windows) => self.pushed(agent, windows, now),
+                Event::Quota(agent, result) => self.quotas.get_mut(&agent).unwrap().finish(result, now),
+                Event::Models(agent, result) => self.models.get_mut(&agent).unwrap().finish(result, now, true),
+                Event::Pushed(agent, windows) => self.quotas.get_mut(&agent).unwrap().push(windows, now),
             }
         }
-        for slot in self.quotas.values_mut() { slot.expire(now); }
+        for slot in self.quotas.values_mut() { slot.tick(now); }
+        for slot in self.models.values_mut() { slot.expire(now); }
         for &agent in &need.quota {
-            let slot = self.quotas.get_mut(&agent).unwrap();
+            let slot = &mut self.quotas.get_mut(&agent).unwrap().snapshot;
             if !slot.due(now) { continue; }
             slot.running = true;
             spawn(&fetch, &self.tx, paths, cfg, move |fetch, paths, cfg| Event::Quota(agent, guard(|| fetch.quota(paths, cfg, agent))));
         }
         for &agent in &need.models {
             let slot = self.models.get_mut(&agent).unwrap();
-            let opened = !self.model_viewers.contains(&agent);
-            if opened { slot.expire(now); }
-            if !slot.due(now) || (!opened && matches!(slot.state, State::Ready(..))) { continue; }
+            if !slot.due(now) { continue; }
             slot.running = true;
             spawn(&fetch, &self.tx, paths, cfg, move |fetch, paths, cfg| Event::Models(agent, guard(|| fetch.models(paths, cfg, agent))));
-        }
-        self.model_viewers.clone_from(&need.models);
-    }
-
-    fn pushed(&mut self, agent: AgentKind, windows: Vec<usage::QuotaWindow>, now: i64) {
-        let slot = self.quotas.get_mut(&agent).unwrap();
-        if let State::Ready(quota, at) = &mut slot.state {
-            // The age counts for all windows: it starts again only when every one was renewed.
-            let all = quota.limits.iter().all(|old| windows.iter().any(|new| new.label == old.label));
-            for new in windows {
-                match quota.limits.iter_mut().find(|old| old.label == new.label) {
-                    Some(old) => *old = new,
-                    None => quota.limits.push(new),
-                }
-            }
-            if all {
-                (*at, quota.fetched_at_ms) = (now, now);
-                slot.error = None;
-                slot.failures = 0;
-                slot.next = now + INTERVAL_MS;
-            }
-        } else {
-            // Only what the role reported is known; the next fetch brings the rest.
-            slot.state = State::Ready(LiveQuota {
-                source: "running role".into(), limits: windows, fetched_at_ms: now, ..LiveQuota::default()
-            }, now);
         }
     }
 }
@@ -369,7 +447,7 @@ pub mod tests {
         fn settle(&mut self, quota: &[AgentKind], models: &[AgentKind], now: i64) {
             self.tick(quota, models, now);
             let end = Instant::now() + Duration::from_secs(5);
-            while self.live.quotas.values().any(|s| s.running) || self.live.models.values().any(|s| s.running) {
+            while self.live.quotas.values().any(|s| s.snapshot.running) || self.live.models.values().any(|s| s.running) {
                 assert!(Instant::now() < end, "a fetch did not end");
                 std::thread::sleep(Duration::from_millis(1));
                 self.tick(&[], models, now);
@@ -419,22 +497,23 @@ pub mod tests {
     }
 
     #[test]
-    fn failures_back_off_and_an_unrenewed_value_becomes_unavailable() {
+    fn quota_failures_hide_previous_values_and_back_off() {
         let mut fx = Fx::new();
         fx.settle(&[C], &[], T0);
         fx.fake.set(C, Err("rate limited (429)"));
         fx.settle(&[C], &[], T0 + INTERVAL_MS);
-        assert_eq!((fx.text(C).as_str(), fx.live.quota_error(C)), ("50%", Some("rate limited (429)")));
-        // One more try before the value expires, then the wait doubles.
+        assert_eq!(fx.text(C), "unavailable");
+        assert_eq!(fx.live.quota(C), State::Unavailable("rate limited (429)".into()));
+        // One more try after a minute, then the wait doubles.
         fx.settle(&[C], &[], T0 + 2 * INTERVAL_MS);
-        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (3, "50%"));
+        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (3, "unavailable"));
         fx.settle(&[C], &[], T0 + EXPIRE_MS + 1);
         assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (3, "unavailable"));
         fx.settle(&[C], &[], T0 + 4 * INTERVAL_MS - 1);
         assert_eq!(fx.fake.count("quota"), 3);
         fx.settle(&[C], &[], T0 + 4 * INTERVAL_MS);
         assert_eq!(fx.fake.count("quota"), 4);
-        assert_eq!(*fx.live.quota(C), State::Unavailable("rate limited (429)".into()));
+        assert_eq!(fx.live.quota(C), State::Unavailable("rate limited (429)".into()));
         // `r` does not wait for the back-off; a clock set back does not stop the refresh either.
         fx.live.force_quota(&[C]);
         fx.fake.set(C, Ok(0.2));
@@ -449,35 +528,94 @@ pub mod tests {
     }
 
     #[test]
-    fn models_are_fetched_when_a_dialog_opens() {
+    fn viewed_catalogs_refresh_every_minute_and_expire_after_failure() {
         let mut fx = Fx::new();
         assert_eq!(*fx.live.models(C), State::Loading);
         fx.settle(&[], &[C], T0);
         assert!(matches!(fx.live.models(C), State::Ready(list, _) if list[0].id == "claude-model"));
-        // It stays open: no polling. Reopened later: asked again.
-        fx.settle(&[], &[C], T0 + 10 * INTERVAL_MS);
+        fx.fake.catalogs.lock().unwrap().insert(C, vec![ModelInfo { id: "replacement".into(), ..Default::default() }]);
+        fx.settle(&[], &[C], T0 + INTERVAL_MS - 1);
         assert_eq!(fx.fake.count("models"), 1);
-        fx.settle(&[], &[], T0 + 11 * INTERVAL_MS);
-        *fx.fake.models.lock().unwrap() = Some("timed out".into());
-        fx.settle(&[], &[C], T0 + 12 * INTERVAL_MS);
+        fx.settle(&[], &[C], T0 + INTERVAL_MS);
         assert_eq!(fx.fake.count("models"), 2);
+        assert!(matches!(fx.live.models(C), State::Ready(list, _) if list[0].id == "replacement"));
+
+        *fx.fake.models.lock().unwrap() = Some("timed out".into());
+        fx.settle(&[], &[C], T0 + 2 * INTERVAL_MS);
+        assert!(matches!(fx.live.models(C), State::Ready(..)));
+        fx.settle(&[], &[C], T0 + 3 * INTERVAL_MS + 1);
         assert_eq!(*fx.live.models(C), State::Unavailable("timed out".into()));
         assert_eq!(fx.fake.count("quota"), 0);
     }
 
     #[test]
-    fn pushed_windows_update_the_value_and_its_age_only_when_complete() {
+    fn quota_reset_hides_only_the_ended_window_and_polls_early() {
         let mut fx = Fx::new();
-        fx.live.pushed(C, vec![window("Session (5h)", 0.3)], T0);
-        assert_eq!(fx.text(C), "30%");
-        fx.settle(&[C], &[], T0);
-        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (1, "50%"));
-        fx.live.pushed(C, vec![window("Session (5h)", 0.7)], T0 + 30_000);
-        assert!(matches!(fx.live.quota(C), State::Ready(quota, T0) if quota.limits.len() == 2));
-        fx.live.pushed(C, vec![window("Session (5h)", 0.8), window("Weekly (7d)", 0.2)], T0 + 30_000);
+        let mut short = window("Session (5h)", 0.8);
+        short.resets_at_ms = Some(T0 + 10_000);
+        let weekly = window("Weekly (7d)", 0.2);
+        fx.live.tx.send(Event::Quota(C, Ok(LiveQuota {
+            limits: vec![short, weekly.clone()], ..LiveQuota::default()
+        }))).unwrap();
+        fx.tick(&[C], &[], T0 + 9_999);
         assert_eq!(fx.text(C), "80%");
-        fx.settle(&[C], &[], T0 + INTERVAL_MS);
-        assert_eq!(fx.fake.count("quota"), 1, "a full push replaces a fetch");
+        assert!(!fx.live.refreshing(&[C]));
+        fx.tick(&[C], &[], T0 + 10_000);
+        assert_eq!(fx.text(C), "unavailable");
+        assert!(matches!(fx.live.quota(C), State::Ready(quota, _) if quota.limits == [weekly]));
+        assert!(fx.live.refreshing(&[C]));
+        fx.settle(&[], &[], T0 + 10_000);
+        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (1, "50%"));
+    }
+
+    #[test]
+    fn repeated_partial_pushes_do_not_delay_the_first_poll() {
+        let mut fx = Fx::new();
+        for now in [T0, T0 + 10_000] {
+            fx.live.tx.send(Event::Pushed(C, vec![window("Session (5h)", 0.3)])).unwrap();
+            fx.tick(&[], &[], now);
+            assert_eq!(fx.text(C), "30%");
+        }
+        fx.settle(&[C], &[], T0 + 10_000);
+        assert_eq!(fx.fake.count("quota"), 1);
+        assert!(matches!(fx.live.quota(C), State::Ready(quota, _) if quota.limits.len() == 2));
+    }
+
+    #[test]
+    fn pushes_renew_only_the_reported_window_and_keep_the_poll_deadline() {
+        let mut fx = Fx::new();
+        fx.settle(&[C], &[], T0);
+        for now in [T0 + 30_000, T0 + EXPIRE_MS + 1] {
+            fx.live.tx.send(Event::Pushed(C, vec![window("Session (5h)", 0.7)])).unwrap();
+            fx.tick(&[], &[], now);
+        }
+        assert_eq!(fx.text(C), "70%");
+        assert!(matches!(fx.live.quota(C), State::Ready(quota, _) if quota.limits.len() == 1));
+        fx.settle(&[C], &[], T0 + EXPIRE_MS + 1);
+        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (2, "50%"));
+    }
+
+    #[test]
+    fn obsolete_cache_cleanup_never_traverses_symlinks() {
+        use std::{fs, os::unix::fs::symlink};
+        let fx = Fx::new();
+        // Canonicalize the temporary root to handle platforms with a symlinked temp directory.
+        let root = fx.dir.path().canonicalize().unwrap();
+        let native = root.join("native");
+        let frag = root.join("frag");
+        fs::create_dir(&native).unwrap();
+        fs::create_dir(&frag).unwrap();
+        fs::write(native.join("frag-models.tsv"), "keep").unwrap();
+        symlink(&native, frag.join("cache")).unwrap();
+        assert!(remove_old_cache(&frag.join("cache"), c"frag-models.tsv").is_err());
+        assert_eq!(fs::read_to_string(native.join("frag-models.tsv")).unwrap(), "keep");
+
+        let local = frag.join("local-cache");
+        fs::create_dir(&local).unwrap();
+        symlink(native.join("frag-models.tsv"), local.join("frag-models.tsv")).unwrap();
+        remove_old_cache(&local, c"frag-models.tsv").unwrap();
+        assert!(local.join("frag-models.tsv").symlink_metadata().is_err());
+        assert!(native.join("frag-models.tsv").is_file());
     }
 
     #[test]

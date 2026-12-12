@@ -1,12 +1,10 @@
 //! The models an agent offers now, asked from its own process. No probe runs a model turn.
 
-use super::process::{Item, JsonChild};
-use super::rpc::Rpc;
-use super::{SHUTDOWN_GRACE, child_event, control_read};
 use crate::config::{Config, Paths};
 use crate::live::ModelInfo;
 use crate::model::AgentKind;
-use anyhow::{Context, Result, bail, ensure};
+use crate::query_child::QueryChild;
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -52,40 +50,37 @@ pub fn fetch(paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<Vec<ModelI
     Ok(models)
 }
 
-fn left(end: Instant) -> Duration { end.saturating_duration_since(Instant::now()) }
-
 fn claude(command: &mut Command, end: Instant) -> Result<Vec<ModelInfo>> {
-    let mut child = JsonChild::spawn(command)?;
+    let mut child = QueryChild::spawn(command, end)?;
     child.send(&json!({"type":"control_request","request_id":"1","request":{"subtype":"initialize","hooks":{}}}))?;
-    loop {
-        match control_read(&mut child, end).context("Claude did not answer in time")? {
-            Item::Json(frame) if frame["type"] == "control_response" && frame["response"]["request_id"] == "1" => {
-                ensure!(frame["response"]["subtype"] == "success", "Claude rejected initialize");
-                let _ = child.shutdown(SHUTDOWN_GRACE);
-                return Ok(claude_models(&frame["response"]["response"]));
-            }
-            Item::Json(_) => {}
-            other => bail!("Claude closed: {:?}", child_event(other)),
-        }
-    }
+    let frame = child.reply(end, |frame| frame["type"] == "control_response" && frame["response"]["request_id"] == "1")
+        .context("Claude initialize failed")?;
+    ensure!(frame["response"]["subtype"] == "success", "Claude rejected initialize");
+    Ok(claude_models(&frame["response"]["response"]))
 }
 
 fn codex(command: &mut Command, end: Instant) -> Result<Vec<ModelInfo>> {
-    let mut rpc = Rpc::spawn(command, false)?;
-    rpc.call_timeout("initialize", json!({
+    let mut child = QueryChild::spawn(command, end)?;
+    let call = |child: &mut QueryChild, id, method, params| -> Result<Value> {
+        child.send(&json!({"id":id,"method":method,"params":params}))?;
+        let frame = child.reply(end, |frame| frame["id"] == id && frame.get("method").is_none())
+            .with_context(|| format!("{method} did not answer"))?;
+        ensure!(frame.get("error").is_none(), "{method} rejected: {}", frame["error"]["message"]);
+        frame.get("result").cloned().with_context(|| format!("{method} returned no result"))
+    };
+    call(&mut child, 1, "initialize", json!({
         "clientInfo":{"name":"frag","version":env!("CARGO_PKG_VERSION")},
         "capabilities":{"experimentalApi":true},
-    }), left(end))?;
-    rpc.notify("initialized", Value::Null)?;
+    }))?;
+    child.send(&json!({"method":"initialized"}))?;
     let mut models = Vec::new();
     let mut params = json!({});
-    for _ in 0..MAX_PAGES {
-        let page = rpc.call_timeout("model/list", params, left(end))?;
+    for page_id in 2..2 + MAX_PAGES {
+        let page = call(&mut child, page_id, "model/list", params)?;
         models.extend(codex_models(&page));
         let Some(cursor) = page["nextCursor"].as_str() else { break };
         params = json!({"cursor":cursor});
     }
-    let _ = rpc.child.shutdown(SHUTDOWN_GRACE);
     Ok(models)
 }
 

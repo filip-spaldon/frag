@@ -224,6 +224,7 @@ thread again updates the answer.
   snapshot by replacing the diverging tail.
 - **Crew process**: `agy acp --disable-telemetry` in frag's Agy home (`HOME` set on that child
   only), with model, effort and mode passed as ACP session options (§8.4).
+  Clearing an existing model or effort override starts a fresh, seeded session at the next turn.
 - **Injection** (`frag render`, §9): rules = `AGENTS.md` + `overlays/agy.md` + the frag tools block +
   a pointer to the shared `memory/MEMORY.md` (for browsing; `memory_query` first), written to `.gemini/AGENTS.md`; skills linked into
   `.gemini/config/skills` (skills Agy installs itself become shared); subagents copied into
@@ -682,20 +683,24 @@ sessions, prompts, 7-day sparkline/bars, top models).
 
 **Live data** (`src/live.rs`): one service in the TUI process owns the quotas and the model catalogs
 of the enabled agents, in memory only. Nothing is cached in a file (`usage-cache.json` and
-Agy's `frag-models.tsv` of earlier versions are removed at start). The TUI's tick tells it which agents are needed: the roles of an open
-console and of crews hosted here, all enabled agents in the New session dialog, the open tab of the
-Usage dialog. Their quota is fetched on a background thread when it is older than 60 s, one fetch per
-agent at a time; agents nobody looks at are not polled. Repeated failures double the wait up to 15 min; `r`
-in the Usage dialog asks at once. A value that could not be renewed stays at most 2 min (the dialog
-then says `not renewed` and why), after that it is `unavailable` with the reason; a value nobody
-renewed because it was not shown is dropped the same way and loads again. Running crew roles push
-the windows their agent reports: Codex `account/rateLimits/updated`, Claude `rate_limit_event`. `frag usage` fetches live and waits, with a timeout per agent.
+Agy's `frag-models.tsv` from earlier versions are removed at start without following symlinks).
+The TUI's tick tells it which agents are needed by open consoles, hosted crews, the New session
+dialog and the open Usage tab. Full quota polls run in the background every 60 s while needed,
+one per agent at a time. Repeated failures double the wait up to 15 min and `r` asks at once.
+A failed quota refresh makes the old values unavailable. At a window reset its percentage
+disappears and a new fetch is due. Windows expire after two minutes without renewal. Running
+roles can renew individual windows through Codex `account/rateLimits/updated` and Claude
+`rate_limit_event` pushes. Pushes leave the full-poll schedule intact.
 
-Model catalogs are asked when a dialog or tab that shows models opens, without a model turn: Claude's
-`initialize` control answer (`models`; its `default` row marks the model it resolves to), Codex
-app-server `model/list` (hidden models skipped), Antigravity's `agy models`
-(its default is the label in Agy's settings). The probes use frag's agent homes and an empty
-temporary folder, and end within 20 s. `Live::models(agent)` is loading, ready or unavailable.
+Model catalogs load when needed and refresh every 60 s while viewed. A failed refresh leaves
+the catalog usable for up to two minutes from its last success, then shows the failure. Picker
+acceptance checks the current catalog for the selected model and effort. The probes use Claude's
+`initialize` answer, Codex app-server `model/list` (hidden models skipped), and `agy models`
+(the default comes from Agy's settings). They run in frag's agent homes and an empty temporary
+folder without a model turn. Short agent and curl queries use a deadline and drain both output
+pipes while running. frag stops the process group it created before reaping the child. Curl
+ignores its default configuration and reads bearer headers from stdin. Agy's usage and catalog
+commands clear inherited Antigravity profile-directory overrides.
 
 **Custom keybindings** (`[keys]` in `config.toml`, editable in Settings -> `Keys` tab): every main
 list action can be rebound interactively (`enter` captures the next key, rejects duplicates, `x`
@@ -1114,6 +1119,8 @@ Context use (below) includes the cache. The header's clock counts from your last
 idle or done crew, `/resume`, a restart, an answer or a rate limit that has reset, and stops when
 the crew does. The removed keys `budget_tokens` and `budget_minutes` are still accepted in
 `config.toml` and in saved crews; they do nothing and frag never writes them.
+Crews paused by a legacy token or time budget stay paused until explicit Resume. Their
+current pause reason asks the user to resume, and later turns run without the removed budgets.
 
 **Stall detection.** A running crew whose active turn gets no driver event for `[crew]
 stall_minutes` (10; 0 turns it off) pauses with the Chat line `Stalled: no agent events for N min,

@@ -5,15 +5,15 @@
 use crate::cli::home_rel;
 use crate::config::{Config, Paths};
 use crate::model::{AgentKind, now_ms};
+use crate::query_child::QueryChild;
 use crate::store::Store;
 use chrono::{DateTime, Local, TimeZone, Utc};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -183,11 +183,15 @@ fn fetch_claude_live(paths: &Paths) -> LiveQuota {
         return out;
     };
 
-    let output = run_with_stdin(&mut claude_usage_command(), &claude_auth_header(&token));
+    let output = QueryChild::output(&mut claude_usage_command(CLAUDE_USAGE_URL),
+        claude_auth_header(&token).as_bytes(), Instant::now() + Duration::from_secs(12));
 
-    let Ok(output) = output else {
-        out.status = Some("curl unavailable".into());
-        return out;
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            out.status = Some(if error.kind() == io::ErrorKind::TimedOut { "network timeout" } else { "curl unavailable" }.into());
+            return out;
+        }
     };
     if !output.status.success() {
         out.status = Some("network error".into());
@@ -221,22 +225,15 @@ fn fetch_claude_live(paths: &Paths) -> LiveQuota {
 }
 
 /// The request without its login: every process of the machine can read a command line.
-fn claude_usage_command() -> Command {
+fn claude_usage_command(url: &str) -> Command {
     let mut command = Command::new("curl");
-    command.args(["-sS", "--max-time", "10", "-w", "\n%{http_code}", "-H", "@-", "-H", "anthropic-beta: oauth-2025-04-20",
-        "-H", "Accept: application/json", CLAUDE_USAGE_URL]);
+    command.args(["--disable", "-sS", "--max-time", "10", "-w", "\n%{http_code}", "-H", "@-", "-H", "anthropic-beta: oauth-2025-04-20",
+        "-H", "Accept: application/json", url]);
     command
 }
 
 /// The header curl reads from stdin (`-H @-`).
 fn claude_auth_header(token: &str) -> String { format!("Authorization: Bearer {token}\n") }
-
-fn run_with_stdin(command: &mut Command, input: &str) -> std::io::Result<std::process::Output> {
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    // A child that ended early does not read it; its exit status tells.
-    if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(input.as_bytes()); }
-    child.wait_with_output()
-}
 
 fn read_claude_credentials(root: &Path) -> Option<Value> {
     let creds_path = root.join(".credentials.json");
@@ -269,11 +266,8 @@ fn read_claude_keychain_credentials(root: &Path) -> Option<Value> {
     }
     for dir in candidates {
         let service = claude_keychain_service(&dir);
-        let Ok(out) = Command::new("security")
-            .args(["find-generic-password", "-s", &service, "-w"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
+        let Ok(out) = QueryChild::output(Command::new("security")
+            .args(["find-generic-password", "-s", &service, "-w"]), &[], Instant::now() + Duration::from_secs(10))
         else {
             continue;
         };
@@ -403,62 +397,14 @@ fn fetch_codex_live(paths: &Paths, cfg: &Config) -> LiveQuota {
         out.account = jwt_email(jwt);
     }
 
-    let bin = cfg.agent(AgentKind::Codex).binary.clone();
-    let child = Command::new(&bin)
-        .arg("app-server")
-        .env("CODEX_HOME", &root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-
-    let Ok(mut child) = child else {
+    let bin = &cfg.agent(AgentKind::Codex).binary;
+    let end = Instant::now() + Duration::from_secs(14);
+    let Ok(mut child) = QueryChild::spawn(Command::new(bin).arg("app-server").env("CODEX_HOME", &root), end) else {
         out.status = Some(format!("cannot run `{bin}`"));
         return out;
     };
-
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        out.status = Some("app-server stdin failed".into());
-        return out;
-    };
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        out.status = Some("app-server stdout failed".into());
-        return out;
-    };
-
-    let (tx, rx) = mpsc::channel::<String>();
-    thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-
-    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"frag-usage","version":"1"}}}"#;
-    let init_note = r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#;
-    let read_req = r#"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}"#;
-
-    let ok_write = writeln!(stdin, "{init_req}")
-        .and_then(|_| stdin.flush())
-        .and_then(|_| {
-            // Wait for id:1 reply (up to 6s).
-            let _ = wait_rpc_id(&rx, 1, Duration::from_secs(6));
-            writeln!(stdin, "{init_note}")
-        })
-        .and_then(|_| writeln!(stdin, "{read_req}"))
-        .and_then(|_| stdin.flush())
-        .is_ok();
-
-    let reply = if ok_write { wait_rpc_id(&rx, 2, Duration::from_secs(8)) } else { None };
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
+    let reply = codex_quota_reply(&mut child, end);
+    drop(child);
 
     let Some(msg) = reply else {
         out.status = Some("codex app-server timeout".into());
@@ -484,16 +430,13 @@ fn fetch_codex_live(paths: &Paths, cfg: &Config) -> LiveQuota {
     out
 }
 
-fn wait_rpc_id(rx: &mpsc::Receiver<String>, target_id: i64, timeout: Duration) -> Option<Value> {
-    let deadline = Instant::now() + timeout;
-    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-        let Ok(line) = rx.recv_timeout(rem) else { return None };
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if v.get("id").and_then(Value::as_i64) == Some(target_id) {
-            return Some(v);
-        }
-    }
-    None
+fn codex_quota_reply(child: &mut QueryChild, end: Instant) -> Option<Value> {
+    child.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"clientInfo":{"name":"frag-usage","version":"1"}}})).ok()?;
+    let _ = child.reply(Instant::now() + Duration::from_secs(6), |frame| frame["id"] == 1);
+    child.send(&json!({"jsonrpc":"2.0","method":"initialized","params":{}})).ok()?;
+    child.send(&json!({"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}})).ok()?;
+    child.reply(end, |frame| frame["id"] == 2).ok()
 }
 
 fn parse_codex_rate_limits(result: &Value) -> (Vec<QuotaWindow>, Option<String>, Option<i64>) {
@@ -577,37 +520,14 @@ fn fetch_agy_live(paths: &Paths, cfg: &Config) -> LiveQuota {
     }
     out.account = read_agy_email(&token_path);
 
-    let bin = cfg.agent(AgentKind::Agy).binary.clone();
-    let child = Command::new(&bin)
-        .args(["-p", "/usage", "--output-format", "json", "--log-file", "/dev/null"])
-        .env("HOME", &home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-
-    let Ok(mut child) = child else {
-        out.status = Some(format!("cannot run `{bin}`"));
-        return out;
-    };
-
-    let deadline = Instant::now() + Duration::from_secs(18);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                out.status = Some("agy /usage timeout".into());
-                return out;
-            }
+    let bin = &cfg.agent(AgentKind::Agy).binary;
+    let output = match QueryChild::output(&mut agy_usage_command(bin, &home), &[], Instant::now() + Duration::from_secs(18)) {
+        Ok(output) => output,
+        Err(error) => {
+            out.status = Some(if error.kind() == io::ErrorKind::TimedOut { "agy /usage timeout".into() }
+                else { format!("cannot run `{bin}`") });
+            return out;
         }
-    }
-
-    let Ok(output) = child.wait_with_output() else {
-        out.status = Some("agy /usage failed".into());
-        return out;
     };
 
     let body = String::from_utf8_lossy(&output.stdout);
@@ -619,6 +539,12 @@ fn fetch_agy_live(paths: &Paths, cfg: &Config) -> LiveQuota {
         Err(msg) => out.status = Some(msg),
     }
     out
+}
+
+fn agy_usage_command(binary: &str, home: &Path) -> Command {
+    let mut command = crate::adapters::agy::command(binary, home);
+    command.args(["-p", "/usage", "--output-format", "json", "--log-file", "/dev/null"]);
+    command
 }
 
 fn read_agy_email(token_path: &Path) -> Option<String> {
@@ -907,12 +833,101 @@ mod tests {
 
     #[test]
     fn the_claude_token_goes_through_stdin_only() {
-        let command = claude_usage_command();
+        let command = claude_usage_command(CLAUDE_USAGE_URL);
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy()).collect();
         assert!(args.windows(2).any(|pair| pair == ["-H", "@-"]), "{args:?}");
         assert!(!args.iter().any(|arg| arg.contains("Authorization") || arg.contains("Bearer")), "{args:?}");
-        let echoed = run_with_stdin(&mut Command::new("cat"), &claude_auth_header("secret-token")).unwrap();
+        let echoed = QueryChild::output(&mut Command::new("cat"), claude_auth_header("secret-token").as_bytes(),
+            Instant::now() + Duration::from_secs(2)).unwrap();
         assert_eq!(echoed.stdout, b"Authorization: Bearer secret-token\n");
+    }
+
+    #[test]
+    fn curl_trace_config_cannot_record_the_claude_header() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let trace = dir.path().join("trace");
+        let socket = dir.path().join("http");
+        fs::write(dir.path().join(".curlrc"), format!("trace-ascii = \"{}\"\n", trace.display())).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let token = "dummy-usage-token";
+        let server = thread::spawn(move || {
+            let mut connection = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < end =>
+                        thread::sleep(Duration::from_millis(5)),
+                    Err(error) => panic!("local curl request failed: {error}"),
+                }
+            };
+            connection.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let headers = BufReader::new(&connection).lines().map(Result::unwrap)
+                .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+            connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+            headers
+        });
+        let mut command = claude_usage_command("http://localhost/usage");
+        command.env("CURL_HOME", dir.path()).env("HOME", dir.path()).env("XDG_CONFIG_HOME", dir.path())
+            .args(["--noproxy", "*", "--unix-socket"]).arg(socket);
+        let output = QueryChild::output(&mut command, claude_auth_header(token).as_bytes(), end).unwrap();
+        assert_eq!(output.stdout, b"{}\n200");
+        assert!(server.join().unwrap().iter().any(|header| header == &format!("Authorization: Bearer {token}")));
+        assert!(!trace.exists());
+        assert_eq!(command.get_args().next().unwrap(), "--disable");
+    }
+
+    #[test]
+    fn agy_quota_command_uses_frag_home_and_removes_profile_overrides() {
+        let home = Path::new("/mock/frag/agy");
+        let command = agy_usage_command("agy", home);
+        let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        assert_eq!(env[std::ffi::OsStr::new("HOME")], Some(home.as_os_str()));
+        for name in ["ANTIGRAVITY_GEMINI_DIR", "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_EXECUTABLE_DATA_DIR"] {
+            assert_eq!(env.get(std::ffi::OsStr::new(name)), Some(&None));
+        }
+    }
+
+    #[test]
+    fn agy_usage_drains_both_pipes_before_waiting_for_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(temp.path());
+        let profile = paths.agy_root().join("antigravity-cli");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("antigravity-oauth-token"), r#"{"email":"fixture@example.invalid"}"#).unwrap();
+        let script = temp.path().join("agy-mock");
+        fs::write(&script, r#"#!/bin/sh
+dd if=/dev/zero bs=1024 count=512 >&2 2>/dev/null
+dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\000' ' '
+echo '{"command":{"data":{"groups":[{"displayName":"Gemini","buckets":[{"window":"5h","remainingFraction":0.5}]}]}}}'
+"#).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.agy.binary = script.to_string_lossy().into_owned();
+        let quota = fetch_agy_live(&paths, &cfg);
+        assert_eq!(quota.status, None);
+        assert_eq!(quota.limits[0].percent, 0.5);
+    }
+
+    #[test]
+    fn codex_quota_cleans_up_a_helper_inheriting_stdout() {
+        let end = Instant::now() + Duration::from_secs(3);
+        let script = r#"
+read -r line
+echo '{"id":1,"result":{}}'
+read -r line; read -r line
+sleep 30 &
+printf '{"id":2,"result":{"helper":%s}}\n' "$!"
+"#;
+        let mut child = QueryChild::spawn(Command::new("sh").args(["-c", script]), end).unwrap();
+        let reply = codex_quota_reply(&mut child, end).unwrap();
+        let pid = reply["result"]["helper"].as_u64().unwrap().to_string();
+        drop(child);
+        crate::query_child::tests::assert_process_stopped(&pid);
     }
 
     #[test]

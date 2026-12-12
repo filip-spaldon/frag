@@ -1989,10 +1989,10 @@ fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {
     f.render_widget(Paragraph::new(v), inner);
 }
 
-/// The quota as the Usage dialog shows it; `status` says why there is no value or no newer one.
+/// The quota as the Usage dialog shows it.
 fn live_quota(live: &Live, agent: AgentKind) -> LiveQuota {
     let status = match live.quota(agent) {
-        State::Ready(quota, _) => return LiveQuota { status: live.quota_error(agent).map(str::to_owned), ..quota.clone() },
+        State::Ready(quota, _) => return quota,
         State::Loading => "loading…".to_owned(),
         State::Unavailable(reason) => format!("unavailable: {reason}"),
     };
@@ -2068,7 +2068,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                     let badge = if a.live.limits.is_empty() {
                         a.live.status.clone().unwrap_or_else(|| "no limits".into())
                     } else if let Some(error) = &a.live.status {
-                        format!("not renewed: {error}")
+                        error.clone()
                     } else {
                         format!("{} · live", a.live.source)
                     };
@@ -2171,7 +2171,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                         body.push(Line::from(row));
                     }
                     if let Some(st) = &a.live.status {
-                        body.push(Line::styled(format!("Not renewed: {st}"), theme::warn()));
+                        body.push(Line::styled(st.clone(), theme::warn()));
                     }
                 }
 

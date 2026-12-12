@@ -25,11 +25,14 @@ struct Assignment {
     task: Option<TaskId>,
     text: String,
     followup: bool,
+    // The Coordinator turn that carries a review report: only its crew_set_tasks batches become proposed.
+    #[serde(default)]
+    propose: bool,
 }
 
 impl Assignment {
     fn new(role: Role, task: Option<TaskId>, text: impl Into<String>) -> Self {
-        Self { role, task, text: text.into(), followup: false }
+        Self { role, task, text: text.into(), followup: false, propose: false }
     }
 }
 
@@ -178,6 +181,8 @@ pub const RESUME_MARGIN_MS: i64 = 30_000;
 /// past would otherwise respawn the driver in a tight loop). It doubles on every repeated hit.
 const LIMIT_BACKOFF_MS: i64 = 60_000;
 const LIMIT_BACKOFF_MAX_MS: i64 = 900_000;
+/// Placeholder task id of a review baseline captured before its task row exists.
+const REVIEW_BASELINE: TaskId = 0;
 /// After this many hits in a row without a finished turn the reset counts as unknown.
 const LIMIT_MAX_HITS: u32 = 5;
 
@@ -373,6 +378,7 @@ impl Engine {
         let review_snapshots = request.preset == "review-only" && cfg.changes == Changes::Git
             && super::changes::dirty_tree(request.folder);
         if review_snapshots { cfg.changes = Changes::Snapshots; }
+        let fixture = source.fixture_id()?;
         let tracker = Tracker::new(cfg.changes, request.folder, &paths.data_dir, &sid, request.extra,
             (cfg.snapshot_max_files, cfg.snapshot_max_file_mb))?;
         let runtime = Runtime {
@@ -382,13 +388,29 @@ impl Engine {
             active: None,
             cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
             decisions: Vec::new(), tokens: 0, role_context: BTreeMap::new(),
-            started_at: now_ms(), window_at: 0, window_tokens: 0, fixture: source.fixture_id()?, pending_write: None,
+            started_at: now_ms(), window_at: 0, window_tokens: 0, fixture, pending_write: None,
             limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(), memory_accepted: Some(0), head_moved: false, head_rewritten: false,
             review: None, propose: false,
         };
         let review = (has_goal && request.preset == "review-only")
             .then(|| Self::review_start(&roles, &runtime.config, &tracker.cwd, request.goal)).flatten();
         let mut engine = Self { store, paths, sid, tracker, runtime, owns_memory_pass: false, memory_lease: None, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None };
+        // A git-mode start switched to the crew branch: any failure before the commit goes back.
+        match engine.publish(&request, has_goal, review_snapshots, review) {
+            Ok(()) => Ok(engine),
+            Err(error) => {
+                let _ = engine.tracker.abort_start();
+                Err(error)
+            }
+        }
+    }
+
+    fn publish(&mut self, request: &NewCrew<'_>, has_goal: bool, review_snapshots: bool,
+               review: Option<(Role, TaskStatus, &'static str, String)>) -> Result<()> {
+        let engine = self;
+        // The review baseline (a full snapshot scan) is captured before the write lock: other
+        // crews' edit hooks must not wait on it. It moves to the task id inside the transaction.
+        if review.is_some() { engine.tracker.begin_task(REVIEW_BASELINE, prompts::REVIEW_TITLE)?; }
         let tx = engine.store.immediate_tx()?;
         let cwd = engine.tracker.cwd.to_str().context("non-UTF-8 crew folder")?;
         tx.execute("INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind,named)
@@ -410,7 +432,7 @@ impl Engine {
                 verify_md: "Findings reported".into() }])?;
             let id = db::tasks(&tx, &engine.sid)?.last().context("missing review task")?.id;
             // The Tester may edit dirty files while it runs the tests: the baseline makes them undoable.
-            engine.tracker.begin_task(id, prompts::REVIEW_TITLE)?;
+            engine.tracker.rekey_task(REVIEW_BASELINE, id);
             tx.execute("UPDATE crew_tasks SET before_ref=?3 WHERE session_id=?1 AND id=?2",
                 params![engine.sid, id, engine.tracker.tasks[&id].before])?;
             db::status(&tx, &engine.sid, id, status)?;
@@ -420,7 +442,7 @@ impl Engine {
             engine.checkpoint(&tx)?;
         }
         tx.commit()?;
-        Ok(engine)
+        Ok(())
     }
 
     /// A `review-only` crew starts with a review of the current changes instead of a plan: the
@@ -708,10 +730,12 @@ impl Engine {
                         self.log(&tx, "handback", None, &note, json!({"role":role,"count":handed}))?;
                     }
                     self.runtime.limits.remove(&role);
+                    self.runtime.limit_hits.remove(&role);
                     self.runtime.role_context.remove(&role);
                 } else if spec.as_ref().is_some_and(|new| previous.as_ref().is_none_or(|old| old.agent != new.agent || old.model != new.model)) {
-                    // Another agent or model has its own quota: the old role's limit does not apply to it.
+                    // Another agent or model has its own quota: the old role's limit and strikes do not apply to it.
                     self.runtime.limits.remove(&role);
+                    self.runtime.limit_hits.remove(&role);
                 }
                 if self.runtime.status == Status::Paused && self.runtime.limit_pause
                     && (self.runtime.limits.is_empty() || self.runtime.queue.iter().any(|a| self.runnable(a))) {
@@ -1876,7 +1900,7 @@ impl Workflow<'_> {
                 let first: i64 = self.db.query_row("SELECT COALESCE(MAX(ord),0)+1 FROM crew_tasks WHERE session_id=?1", [self.sid], |row| row.get(0))?;
                 db::add_tasks(self.db, self.sid, &inputs)?;
                 // Proposal mode lasts until the user picks tasks or writes: every batch stays proposed.
-                if name == "crew_set_tasks" && self.state.propose {
+                if name == "crew_set_tasks" && self.proposing() {
                     self.db.execute("UPDATE crew_tasks SET status='proposed' WHERE session_id=?1 AND ord>=?2", params![self.sid, first])?;
                     let list = inputs.iter().zip(first..).map(|(task, ord)| format!("{ord}. {}", task.title)).collect::<Vec<_>>().join("\n");
                     let numbers = (first..first + inputs.len() as i64).map(|ord| ord.to_string()).collect::<Vec<_>>().join(" ");
@@ -1899,6 +1923,9 @@ impl Workflow<'_> {
                     (TaskStatus::Pending, TaskStatus::Skipped) | (TaskStatus::Skipped, TaskStatus::Pending)
                     | (TaskStatus::Proposed, TaskStatus::Pending | TaskStatus::Skipped)),
                     "only pending, skipped or proposed tasks may be changed manually");
+                // Only the user's pick (RunTasks) makes a review finding pending.
+                ensure!(!(self.state.propose && task.status == TaskStatus::Proposed && status == TaskStatus::Pending),
+                    "review findings are proposed: the user picks the tasks to fix (/fix <numbers>)");
                 db::status(self.db, self.sid, task.id, status)?;
                 self.event("task", args["note"].as_str().unwrap(), json!({"task":task.id,"status":status}))?;
                 Ok(Outcome::Handled)
@@ -1996,10 +2023,17 @@ impl Workflow<'_> {
         let tests = task.test.as_ref().map(|test| format!("Tester: {}\n", review_handoff(test))).unwrap_or_default();
         self.state.review = None;
         self.state.propose = true;
+        // Accepted like any task: the after ref makes the Tester's edits undoable.
+        self.capture(task.id, true)?;
         self.event("accepted", "Review finished", Value::Null)?;
         self.queue(Role::Coordinator, None, format!("{}\n{tests}{}: {report}", prompts::REVIEW_FINDINGS, self.turn.assignment.role));
+        self.state.queue[0].propose = true;
         Ok(Outcome::Handoff)
     }
+
+    /// Proposal mode applies to the review-report turn (and its continuations) until the user
+    /// picks tasks or writes; a user request queued during the review runs normally.
+    fn proposing(&self) -> bool { self.state.propose && self.turn.assignment.propose }
 
     fn enabled(&self, role: Role) -> bool {
         self.roles.get(&role).is_some_and(Option::is_some)
@@ -2012,7 +2046,7 @@ impl Workflow<'_> {
         let id = args["task"].as_i64();
         match role {
             Role::Executor => {
-                ensure!(!self.state.propose, "review findings are proposed: the user picks the tasks to fix (/fix <numbers>)");
+                ensure!(!self.proposing(), "review findings are proposed: the user picks the tasks to fix (/fix <numbers>)");
                 let tasks = db::tasks(self.db, self.sid)?;
                 let pending = tasks.iter().find(|t| t.status == TaskStatus::Running)
                     .or_else(|| tasks.iter().find(|t| t.status == TaskStatus::Pending))

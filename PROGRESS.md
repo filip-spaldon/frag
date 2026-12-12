@@ -952,3 +952,16 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 4 new tests plus asserts in the `/fix`, HEAD card, run-tasks, dirty-tree and console-look tests;
   583 workspace tests (twice), strict all-targets Clippy 0 warnings. tmux mock crew at 160x8,
   120x30, 60x16, 50x30.
+
+### 2026-12-12 · crew phase 13 batch R3E: second Codex review fixes, engine side
+- `crew_task` cannot promote a proposed review finding to pending while proposing; only `RunTasks`.
+- The accepted review task records its after ref (`capture(.., true)`), so its Undo works.
+- Review startup captures the baseline before the immediate SQLite transaction (placeholder id,
+  `Tracker::rekey_task` inside the tx); other crews' edit hooks no longer wait on the scan.
+- A git-mode start that fails after the branch switch goes back to the base branch and deletes
+  `frag/<id>` (`Tracker::abort_start`).
+- Proposal mode is scoped to the review-report Coordinator turn (`Assignment.propose`, serde
+  default); a user request queued during the review runs its Executor normally.
+- `SetRole` with another agent or model clears the role's rate-limit hit count too.
+- 3 new tests plus asserts in the review-only proposal test; 588 workspace tests (twice), strict
+  all-targets Clippy 0 warnings. No TUI change.

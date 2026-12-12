@@ -1144,11 +1144,17 @@ text after the numbers rides in the same command (`RunTasks(numbers, note)`, inb
 so the old form still reads) and reaches the Coordinator as `Fix request: …` only when every number
 validates; a failed pick drops it. Otherwise the
 whole text is a message (`/fix 2024 date regression` is `Fix request: 2024 date regression`). The
-Coordinator may also move a proposed task to pending or skipped with `crew_task` (free-text
-picks such as "fix 2 and 3"). Proposing lasts until the user picks (`RunTasks`) or writes a
-message: every `crew_set_tasks` batch until then is proposed, and `crew_run` for the Executor is
-refused while proposing. The crew row, task 1 (with its undo baseline, so Tester edits to dirty
+Coordinator may skip a proposed task with `crew_task`, but only `RunTasks` (or a later user
+message, which ends proposing) makes one pending. Proposing applies to the Coordinator turn that
+carries the review report (and its continuations) until the user picks (`RunTasks`) or writes a
+message: every `crew_set_tasks` batch of that turn is proposed, and `crew_run` for the Executor is
+refused in it. A user message queued while the review ran is a normal turn: its tasks are pending
+and may run. Accepting task 1 records its after ref like any accepted task, so Undo works. The
+review baseline (a snapshot scan) is captured before the SQLite write lock, so other crews' edit
+hooks never wait on it; then the crew row, task 1 (with that baseline, so Tester edits to dirty
 files can be undone) and the first check commit in one transaction after the scope is collected.
+In git mode a start that fails after the switch to `frag/<id>` (for example a file edited during
+preparation) switches back to the original branch and deletes the new branch (`abort_start`).
 Scope git commands drop inherited `GIT_*` variables like the tracker. The Coordinator handoff
 keeps findings and failures whole; only free-text evidence is cut (1,500 bytes). Turning an idle
 role off ends open tool calls only when it owns the active turn. `adopt_head` resolves HEAD to one
@@ -1165,7 +1171,7 @@ wait (cap 15 min) and after 5 the reset counts as unknown (paused until you resu
 task's check (Tester or Reviewer) waits on a limited role, assignments of later tasks are held;
 only Coordinator turns run. A role change resumes the crew when any queued assignment can run.
 Switching the limited role's agent or model (`/agent`, `/model`,
-Roles tab `a`, `m`) drops its limit and resumes. A hosted engine and `frag crew run` wait in their
+Roles tab `a`, `m`) drops its limit and its hit count (a new model starts at hit 1) and resumes. A hosted engine and `frag crew run` wait in their
 loop for the timer; the TUI hosts paused rate-limited crews on start, and `frag crew run` waits
 for a known future reset instead of resuming at once. The console header shows
 `⏸ rate limit 14:05` and the footer names the role, the time and `/agent`. The Chat shows a card

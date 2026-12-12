@@ -2287,6 +2287,18 @@ fn switching_the_model_of_a_limited_role_resumes_the_crew() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_new_model_starts_with_no_rate_limit_strikes() -> Result<()> {
+    let fixture = limit_fixture(Some(RESET_S))?;
+    let mut engine = limited_crew(&fixture)?;
+    assert_eq!(runtime(&fixture, engine.id())?["limit_hits"]["coordinator"], 1);
+    let mut spec = db::crew(&fixture.store()?.conn, engine.id())?.roles[&Role::Coordinator].clone().unwrap();
+    spec.model = "another-model".into();
+    engine.command(Command::SetRole(Role::Coordinator, Some(spec)))?;
+    assert!(runtime(&fixture, engine.id())?["limit_hits"].get("coordinator").is_none());
+    Ok(())
+}
+
 // Phase 4 task 2: mid-session changes.
 
 fn coordinator_spec(fixture: &Fixture, id: &str) -> Result<RoleConfig> {
@@ -2809,6 +2821,37 @@ fn review_only_starts_with_a_review_and_runs_only_picked_findings() -> Result<()
 }
 
 #[test]
+fn review_only_runs_a_user_request_queued_during_the_review() -> Result<()> {
+    let task = |title: &str| json!({"title":title,"details_md":"Fix it","verify_md":"Check it"});
+    let script = Script([
+        (Role::Tester, vec![vec![call("crew_test", json!({"result":"pass","evidence":"ok"}))]]),
+        (Role::Reviewer, vec![vec![call("crew_review", json!({"verdict":"fail","findings":["a"]}))]]),
+        (Role::Coordinator, vec![
+            // The review-report turn: its finding stays proposed.
+            vec![call("crew_set_tasks", json!({"tasks":[task("Fix a")]})), message("One finding.")],
+            // The user's request, queued while the review ran, runs normally.
+            vec![call("crew_set_tasks", json!({"tasks":[task("Fix the README typo")]})), assign(Role::Executor)],
+            vec![message("Fixed.")],
+        ]),
+        (Role::Executor, vec![vec![done()]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let cfg = CrewConfig { memory: Memory::Off, changes: Changes::Snapshots, ..off() };
+    let roles = cfg.preset("review-only")?;
+    let mut engine = Engine::create_with_roles(fixture.store()?, fixture.paths.clone(), cfg, script, NewCrew {
+        title: "Review", goal: "Review my changes", folder: &fixture.folder, preset: "review-only", extra: &[], bypass_confirmation: None,
+    }, roles)?;
+    engine.command(Command::Message("fix the README typo".into()))?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    let tasks = db::tasks(&store.conn, engine.id())?;
+    assert_eq!(tasks.iter().map(|t| t.status).collect::<Vec<_>>(), [TaskStatus::Accepted, TaskStatus::Proposed, TaskStatus::Accepted],
+        "{:#?}", db::events(&store.conn, engine.id())?.iter().map(|e| (&e.kind, &e.text)).collect::<Vec<_>>());
+    assert!(tasks[0].after_ref.is_some(), "the accepted review task records its after ref for undo");
+    Ok(())
+}
+
+#[test]
 fn review_only_keeps_every_batch_proposed_until_the_user_picks() -> Result<()> {
     let finding = |title: &str| json!({"title":title,"details_md":"Fix it","verify_md":"Check it"});
     let script = Script([
@@ -2817,6 +2860,8 @@ fn review_only_keeps_every_batch_proposed_until_the_user_picks() -> Result<()> {
         (Role::Coordinator, vec![vec![
             call("crew_set_tasks", json!({"tasks":[finding("Fix a")]})),
             call("crew_set_tasks", json!({"tasks":[finding("Fix b")]})),
+            // Only the user's pick makes a finding pending.
+            call("crew_task", json!({"id":2,"status":"pending","note":"go"})),
             assign(Role::Executor), message("Two findings."),
         ]]),
     ].into());

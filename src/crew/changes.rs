@@ -141,6 +141,26 @@ impl Tracker {
         Ok(())
     }
 
+    /// Moves a task's baseline to another id: a baseline captured before its task row exists.
+    pub fn rekey_task(&mut self, from: TaskId, to: TaskId) {
+        if let Some(entry) = self.tasks.remove(&from) { self.tasks.insert(to, entry); }
+        if let Some(paths) = self.omitted.remove(&from) { self.omitted.insert(to, paths); }
+    }
+
+    /// Undoes a git-mode start that failed before the crew was saved: back to the base branch,
+    /// and the new crew branch (still at the start commit, nothing on it) is deleted.
+    pub fn abort_start(&mut self) -> Result<()> {
+        if self.mode != Changes::Git { return Ok(()); }
+        let (Some(base), Some(branch)) = (self.base.clone(), self.branch.clone()) else { return Ok(()) };
+        if self.git_text(&["symbolic-ref", "-q", "--short", "HEAD"]).ok().as_deref() == Some(branch.as_str()) {
+            self.git(&["switch", "--no-overwrite-ignore", "--", &base], &[], None)?;
+        }
+        let tip = self.git_text(&["rev-parse", &format!("refs/heads/{branch}")])?;
+        ensure!(Some(&tip) == self.head.as_ref(), "{branch} moved: kept");
+        self.git(&["branch", "-D", "--", &branch], &[], None)?;
+        Ok(())
+    }
+
     // The caller must authorize the path before calling this method.
     pub fn before_edit(&mut self, task: TaskId, path: &Path) -> Result<()> {
         self.check_head()?;
@@ -1120,6 +1140,21 @@ mod tests {
         assert!(!temp.path().join(".git/REVERT_HEAD").exists());
         assert_eq!(fs::read_to_string(temp.path().join("main"))?, "two\n");
         t.begin_task(3, "Still works")?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_git_start_returns_to_the_base_branch() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        repo(temp.path())?;
+        let mut t = Tracker::new(Changes::Git, temp.path(), temp.path(), "abort", &[], (50, 5))?;
+        // Another process edits a file during preparation: the edit stays, the crew branch goes.
+        fs::write(temp.path().join("edit"), "x")?;
+        assert!(t.begin_task(0, "Review").is_err());
+        t.abort_start()?;
+        assert_eq!(t.git_text(&["symbolic-ref", "--short", "HEAD"])?, "base");
+        assert!(t.git_text(&["rev-parse", "--verify", "-q", "refs/heads/frag/abort"]).is_err());
+        assert_eq!(fs::read_to_string(temp.path().join("edit"))?, "x");
         Ok(())
     }
 

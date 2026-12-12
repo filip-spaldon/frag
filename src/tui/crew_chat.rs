@@ -3,9 +3,12 @@ use crate::cli::{Ctx, truncate};
 use crate::crew::{db, model::{Event, Role}};
 use anyhow::Result;
 use crossterm::event::KeyCode;
-use ratatui::{Frame, layout::Rect, text::Line, widgets::Paragraph};
+use ratatui::{Frame, layout::Rect, text::{Line, Span}, widgets::Paragraph};
 use rusqlite::{OptionalExtension, params};
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap};
+
+/// Lines a long paste or report of the engine shows before `enter` opens the rest.
+const FOLD: usize = 12;
 
 #[derive(Default)]
 pub(super) struct Chat {
@@ -17,6 +20,18 @@ pub(super) struct Chat {
     tools: HashMap<i64, usize>,
     questions: HashMap<i64, Role>,
     turn_keys: HashMap<i64, String>,
+    view: RefCell<View>,
+}
+
+/// What the last draw put where, in lines: the keys scroll by it.
+#[derive(Default)]
+struct View {
+    /// Event ID, first line and line after the last one of each visible row.
+    rows: Vec<(i64, usize, usize)>,
+    height: usize,
+    top: usize,
+    /// Bring the selected row into view on the next draw (it was just expanded).
+    reveal: bool,
 }
 
 /// What `f` narrows the Chat to: one role, or one subagent (its line and what runs under it).
@@ -131,21 +146,7 @@ impl Chat {
                 self.selected = None;
                 self.expanded = None;
             }
-            KeyCode::Up | KeyCode::PageUp | KeyCode::Down | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
-                let rows = self.visible().map(|row| row.event.id).collect::<Vec<_>>();
-                let last = rows.len().saturating_sub(1);
-                let current = self.selected.and_then(|id| rows.iter().position(|row| *row == id)).unwrap_or(last);
-                let index = match key {
-                    KeyCode::Up => current.saturating_sub(1),
-                    KeyCode::PageUp => current.saturating_sub(10),
-                    KeyCode::Down => (current + 1).min(last),
-                    KeyCode::PageDown => (current + 10).min(last),
-                    KeyCode::Home => 0,
-                    _ => last,
-                };
-                self.selected = (index < last).then(|| rows[index]);
-                self.expanded = None;
-            }
+            KeyCode::Up | KeyCode::PageUp | KeyCode::Down | KeyCode::PageDown | KeyCode::Home | KeyCode::End => self.scroll(key),
             KeyCode::Enter => {
                 let row = self.selected.and_then(|id| self.visible().find(|row| row.event.id == id)).or_else(|| self.visible().next_back());
                 self.expanded = match row {
@@ -155,10 +156,49 @@ impl Chat {
                     }
                     _ => None,
                 };
+                if let Some((id, _)) = &self.expanded {
+                    self.selected = Some(*id);
+                    self.view.get_mut().reveal = true;
+                }
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Up and down go from row to row, and line by line through a row taller than the view.
+    /// At the end the selection is dropped, so the Chat follows new rows again.
+    fn scroll(&mut self, key: KeyCode) {
+        let View { rows, height, top, .. } = self.view.get_mut();
+        let Some(last) = rows.len().checked_sub(1) else { return };
+        let (height, end) = (*height, rows[last].2);
+        let bottom = end.saturating_sub(height);
+        let at = self.selected.and_then(|id| rows.iter().position(|row| row.0 == id)).unwrap_or(last);
+        let next = match key {
+            KeyCode::Up if rows[at].1 < *top => { *top -= 1; at }
+            KeyCode::Up => {
+                let next = at.saturating_sub(1);
+                if rows[next].1 < *top { *top = rows[next].1.max(rows[next].2.saturating_sub(height)); }
+                next
+            }
+            KeyCode::Down if rows[at].2 > *top + height => { *top += 1; at }
+            KeyCode::Down => {
+                let next = (at + 1).min(last);
+                if rows[next].2 > *top + height { *top = rows[next].1.min(rows[next].2.saturating_sub(height)); }
+                next
+            }
+            KeyCode::PageUp => {
+                *top = top.saturating_sub(height.saturating_sub(1).max(1));
+                if *top == 0 { 0 } else { rows.iter().position(|row| row.2 > *top).unwrap_or(last) }
+            }
+            KeyCode::PageDown => {
+                *top = (*top + height.saturating_sub(1).max(1)).min(bottom);
+                rows.iter().rposition(|row| row.1 < *top + height).unwrap_or(last)
+            }
+            KeyCode::Home => { *top = 0; 0 }
+            _ => { *top = bottom; last }
+        };
+        self.selected = (next < last || *top < bottom).then(|| rows[next].0);
     }
 
     fn full_text(&self, ctx: &Ctx, sid: &str, row: &ChatRow) -> Result<String> {
@@ -197,23 +237,64 @@ impl Chat {
             return;
         }
         let current = self.selected.and_then(|id| rows.iter().position(|r| r.event.id == id)).unwrap_or(rows.len() - 1);
-        let width = usize::from(area.width);
-        let expanded = self.expanded.as_ref().and_then(|(id, detail)| {
-            let row = rows.iter().find(|row| row.event.id == *id)?;
-            let detail = if row.output.is_empty() { detail.clone() } else { format!("{detail}\n{}", row.output) };
-            Some(detail.lines().flat_map(|line| super::ui::wrap_line(&Line::raw(line.to_owned()), width.max(1))).take(height.saturating_sub(1)).collect::<Vec<_>>())
-        }).unwrap_or_default();
-        let room = height.saturating_sub(expanded.len().min(height.saturating_sub(1))).max(1);
-        let end = (current + 1).max(room.min(rows.len()));
+        let width = usize::from(area.width).max(1);
+        let mut view = self.view.borrow_mut();
         let mut lines = Vec::new();
-        for (i, row) in rows.iter().enumerate().take(end).skip(end.saturating_sub(room)) {
-            let text = format!("{}{}  {}", "  ".repeat(row.depth), row.label, row.event.text);
-            lines.push(Line::styled(truncate(&text, width),
-                if panel && i == current { theme::selected() } else { theme::plain() }));
-            if self.expanded.as_ref().is_some_and(|(id, _)| row.event.id == *id) {
-                lines.extend(expanded.iter().take(height.saturating_sub(1)).cloned());
-            }
+        view.rows.clear();
+        for (i, row) in rows.iter().enumerate() {
+            let start = lines.len();
+            lines.extend(self.row_lines(row, width, panel && i == current));
+            view.rows.push((row.event.id, start, lines.len()));
         }
-        frame.render_widget(Paragraph::new(lines), area);
+        let bottom = lines.len().saturating_sub(height);
+        let (_, start, end) = view.rows[current];
+        if self.selected.is_none() {
+            view.top = bottom;
+        } else if (view.reveal && end > view.top + height) || start >= view.top + height || end <= view.top {
+            view.top = start.min(end.saturating_sub(height));
+        }
+        view.top = view.top.min(bottom);
+        view.height = height;
+        view.reveal = false;
+        frame.render_widget(Paragraph::new(lines.into_iter().skip(view.top).take(height).collect::<Vec<_>>()), area);
+    }
+
+    /// One row: messages as whole text, a tool call as one line until `enter` opens it.
+    fn row_lines(&self, row: &ChatRow, width: usize, selected: bool) -> Vec<Line<'static>> {
+        let kind = row.event.kind.as_str();
+        let indent = "  ".repeat(row.depth);
+        let detail = self.expanded.as_ref().filter(|(id, _)| *id == row.event.id).map(|(_, detail)| detail.as_str());
+        let detail = detail.map(|text| if row.output.is_empty() { text.to_owned() } else { format!("{text}\n{}", row.output) });
+        let wrap = |text: &str, width: usize| text.lines()
+            .flat_map(|line| super::ui::wrap_line(&Line::raw(line.to_owned()), width.max(1))).collect::<Vec<_>>();
+        if matches!(kind, "tool_start" | "subagent_start" | "snapshot_tool" | "handoff") {
+            let text = truncate(&format!("{indent}{}  {}", row.label, row.event.text), width);
+            let mut lines = vec![Line::styled(text, if selected { theme::selected() } else { theme::dim() })];
+            if let Some(detail) = &detail { lines.extend(wrap(detail, width)); }
+            return lines;
+        }
+        let style = if selected { theme::selected() } else {
+            match kind {
+                "user" => theme::you(),
+                "message" => theme::key(),
+                "question" | "permission" | "ask_user" | "paused" => theme::warn(),
+                _ => theme::bold(),
+            }
+        };
+        let mut lines = vec![Line::from(vec![Span::raw(indent), Span::styled(truncate(&row.label, width), style)])];
+        // The text stands under its label, so every line of it has the full width.
+        let mut text = wrap(detail.as_deref().unwrap_or(&row.event.text), width.saturating_sub(2));
+        if detail.is_none() && text.len() > FOLD + 1 && !matches!(kind, "message" | "question" | "permission" | "ask_user") {
+            let more = text.len() - FOLD;
+            text.truncate(FOLD);
+            text.push(Line::styled(format!("… {more} more lines · enter opens them"), theme::dim()));
+        }
+        // A short text goes on the line of its label.
+        if let [only] = &text[..] && row.label.chars().count() + only.width() + 4 <= width {
+            lines[0].spans.push(Span::raw("  "));
+            lines[0].spans.extend(text.remove(0).spans);
+        }
+        lines.extend(text.into_iter().map(|mut line| { line.spans.insert(0, Span::raw("  ")); line }));
+        lines
     }
 }

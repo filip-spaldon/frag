@@ -61,6 +61,8 @@ struct Overview {
     card: Option<Card>,
     /// The older single-agent session this crew continues.
     continued: Option<String>,
+    /// When the last role finished: the clock of a crew that does not work stops there.
+    worked_until: Option<i64>,
 }
 
 struct Plan {
@@ -78,6 +80,8 @@ struct SnapshotDetails {
 #[derive(Deserialize)]
 struct Progress {
     started_at: i64,
+    #[serde(default)]
+    window_at: i64,
     tokens: u64,
     #[serde(default)]
     role_context: std::collections::BTreeMap<Role, ContextUsage>,
@@ -112,6 +116,8 @@ impl Overview {
         let tasks = db::tasks(conn, sid)?;
         let continued = conn.query_row("SELECT json_extract(payload_json,'$.session') FROM crew_events
             WHERE session_id=?1 AND kind='continued' ORDER BY id LIMIT 1", [sid], |r| r.get(0)).optional()?.flatten();
+        let worked_until = conn.query_row("SELECT MAX(ts) FROM crew_events WHERE session_id=?1
+            AND kind IN ('message','cost','paused','stopped')", [sid], |r| r.get(0))?;
         let plan = conn.query_row(
             "SELECT id,COALESCE(json_extract(payload_json,'$.first'),1),
                 COALESCE(json_extract(payload_json,'$.last'),9223372036854775807)
@@ -171,7 +177,7 @@ impl Overview {
         if let Some(card) = &card && let Some(waiting) = roles.iter_mut().find(|r| r.role == card.role && r.status == "idle") {
             waiting.status = "waiting".into();
         }
-        Ok(Self { title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, snapshot, branch_open, card, continued })
+        Ok(Self { title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, snapshot, branch_open, card, continued, worked_until })
     }
 
     fn can_finish(&self) -> bool {
@@ -189,8 +195,11 @@ impl Overview {
         })
     }
 
+    /// Work time since the user last started the crew (a message, an answer or a resume).
     fn elapsed(&self) -> String {
-        let seconds = now_ms().saturating_sub(self.runtime.started_at).max(0) / 1000;
+        let start = self.runtime.started_at.max(self.runtime.window_at);
+        let end = if matches!(self.row.status.as_str(), "running" | "waiting") { now_ms() } else { self.worked_until.unwrap_or(start) };
+        let seconds = end.saturating_sub(start).max(0) / 1000;
         if seconds < 60 { format!("{seconds}s") } else { format!("{}m {}s", seconds / 60, seconds % 60) }
     }
 }
@@ -270,6 +279,10 @@ impl Console {
             return Ok(None);
         }
         if !self.panel {
+            if self.tab == Tab::Chat && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                self.chat.key(ctx, &self.sid, key.code)?;
+                return Ok(None);
+            }
             if self.read_only() { return Ok(None); }
             if let Some(card) = self.data.card.as_ref().filter(|_| self.input.text().is_empty()) {
                 if let Some(command) = card.key(key) { return Ok(Some(Action::Reply(command, card.id))); }
@@ -550,13 +563,18 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, config: &Path, message:
     } else if console.tab == Tab::Roles && console.panel && !console.read_only() {
         if frame.area().width < 90 { "↑↓ Role · a m e o · s Subagents · p Prompt".into() }
         else { "↑↓ Role · a Agent · m Model · e Effort · o On/off · s Subagents · p Prompt · ^s Preset".into() }
+    } else if console.tab == Tab::Chat && console.panel {
+        if frame.area().width < 70 { "↑↓ Scroll · enter Expand · f Filter".into() }
+        else { "↑↓ Scroll · enter Expand · f Filter · tab Focus · esc Back".into() }
     } else if let Some(text) = data.rate_text().filter(|_| focused && console.input.text().is_empty()) {
         if frame.area().width < 70 { "rate limit · /agent switches the agent · /resume".into() }
         else { format!("{text} · /agent <agent> switches it") }
     } else if focused && frame.area().height < 8 && data.card.as_ref().is_some_and(|_| console.input.text().is_empty()) {
         data.card.as_ref().map_or_else(String::new, |card| card.hint(console.allowing()))
     } else if focused && frame.area().width < 56 { "enter Send · tab Focus · esc Back".into() }
-    else if focused { "enter Send · alt+enter New line · tab Focus · esc Back".into() }
+    else if focused && console.tab == Tab::Chat && frame.area().width >= 80 {
+        "enter Send · alt+enter New line · pgup/pgdn Scroll · tab Focus · esc Back".into()
+    } else if focused { "enter Send · alt+enter New line · tab Focus · esc Back".into() }
     else { "tab Focus · esc Back".into() };
     one(frame, footer, Line::styled(message.unwrap_or(&hint).to_owned(), theme::key()));
 }

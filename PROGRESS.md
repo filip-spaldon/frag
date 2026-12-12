@@ -786,3 +786,14 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   memory redaction reporting. Offline build, 548 workspace tests twice, strict all-targets
   Clippy, isolated CLI smoke checks and tmux at 160x8, 120x30, 60x16 and 50x30 passed. Earlier
   uploaded versions can still contain private pass rows.
+
+- 2026-12-12 Crew console fixes after the first real use. Chat cut every message to one row, so
+  replies could not be read: it now wraps whole messages, folds long pastes after 12 lines, keeps
+  tool calls on one line and scrolls by line (`pgup`/`pgdn` also from the input). The crew budget
+  counted from the creation of the crew, so every crew paused for good 120 minutes after it was
+  made (or at 600000 tokens) and `/resume` paused again at once: a message, `/resume` or a restart
+  now starts a new budget, and waiting for an answer or a rate limit does not use the minutes. The
+  header clock stops when the crew does. Three regression tests added, all failing before the fix.
+  551 workspace tests, strict all-targets Clippy, tmux on a copy of the real data at 130x34, 160x8,
+  60x16 and 50x30, and a mock crew through its plan and first questions. Open: a crew row in the list shows 0 turns and <1k tokens;
+  Enter on an old session starts the Coordinator at once, without a dialog.

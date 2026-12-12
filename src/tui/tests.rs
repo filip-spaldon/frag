@@ -2875,6 +2875,69 @@ fn crew_chat_composes_tool_results_and_attributes_answers() -> anyhow::Result<()
 }
 
 #[test]
+fn crew_chat_shows_whole_messages_and_scrolls_through_them() -> anyhow::Result<()> {
+    use crate::crew::{db::{self, EventInput}, model::Role};
+    use serde_json::{Value, json};
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Reading fixture")?;
+    let add = |kind, role, text: &str, payload| db::event(&fx.app.ctx.store.conn, &sid,
+        EventInput { kind, role, task: None, parent: None, text, payload });
+    let long = (1..=60).map(|n| format!("- point{n:02} with some words to wrap")).collect::<Vec<_>>().join("\n");
+    add("user", None, &format!("pasted\n{long}\nlastpasted"), Value::Null)?;
+    add("tool_start", Some(Role::Executor), &format!("first line of a command {} toolend", "x".repeat(200)), json!({"name":"Bash"}))?;
+    add("message", Some(Role::Coordinator), &format!("Report\n{long}\nlastpoint"), Value::Null)?;
+    add("message", Some(Role::Coordinator), "Short answer with a second sentence that is longer than one row of a narrow console and ends in finalword", Value::Null)?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    // The newest message is whole at every size, without any key.
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("finalword"), "{w}x{h}\n{out}");
+    }
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("lastpoint") && out.contains("- point60"), "{out}");
+    // Every line of the long message can be reached, up and down, also with page keys from the input.
+    fx.app.on_key(code(KeyCode::Tab));
+    for (key, steps) in [(KeyCode::Up, 90), (KeyCode::Down, 90), (KeyCode::PageUp, 8), (KeyCode::PageDown, 8)] {
+        let mut seen = render(&mut fx.app, 120, 30);
+        for _ in 0..steps {
+            fx.app.on_key(code(key));
+            seen.push_str(&render(&mut fx.app, 120, 30));
+        }
+        for n in 1..=60 { assert!(seen.contains(&format!("- point{n:02}")), "{key:?} skips {n}"); }
+        assert!(seen.contains("Report") && seen.contains("lastpoint"), "{key:?}");
+        if key == KeyCode::Down { fx.app.on_key(code(KeyCode::Tab)); }
+    }
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("finalword"), "{out}");
+    // A tool call stays one line and a long paste is folded until enter.
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(code(KeyCode::Home));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("pasted") && out.contains("more lines") && !out.contains("lastpasted"), "{out}");
+    assert!(out.contains("Bash  first line") && !out.contains("toolend"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn crew_clock_stops_when_the_crew_is_done() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Clock fixture")?;
+    let db = &fx.app.ctx.store.conn;
+    let start = crate::model::now_ms() - 86_400_000;
+    db.execute("UPDATE crews SET status='done',runtime_json=json_set(runtime_json,'$.status','done','$.started_at',?2,'$.window_at',?2) WHERE session_id=?1",
+        rusqlite::params![sid, start])?;
+    crate::crew::db::event(db, &sid, crate::crew::db::EventInput { kind: "message", role: None, task: None, parent: None,
+        text: "Finished", payload: serde_json::Value::Null })?;
+    db.execute("UPDATE crew_events SET ts=?2 WHERE session_id=?1", rusqlite::params![sid, start + 65_000])?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("1m 5s"), "{out}");
+    Ok(())
+}
+
+#[test]
 fn crew_plan_appears_and_sends_feedback_to_the_coordinator() -> anyhow::Result<()> {
     use crate::crew::{config::CrewConfig, db, driver::mock::Script,
         engine::{Engine, NewCrew}, model::{Changes, Role, TaskInput}};

@@ -1071,8 +1071,11 @@ outside files, public actions) always reach you. The question card shows "Execut
 Coordinator" with numbered options or a typed answer; the input prompt reads `Answer`. Replies
 carry the request ID, so a stale answer is rejected by the engine.
 
-**Budgets.** `budget_tokens` (600000) and `budget_minutes` (120) per crew pause it when
-exceeded.
+**Budgets.** `budget_tokens` (600000) and `budget_minutes` (120) pause a crew when the work since
+your last message to an idle or done crew, or since `/resume` or a restart, exceeds them. Those
+start a new budget. An answer, or a rate limit that has reset, starts only the minutes again:
+waiting is not work. The header's time counts from the same point and stops when the crew does;
+its tokens cover the whole crew.
 
 **Context use per role.** The Roles tab shows the latest reported prompt input, including
 cached tokens, as a rounded percentage of the agent's reported context window. Claude uses
@@ -1194,8 +1197,12 @@ active gives way to the title and State.
   and panel; panel keys `1`-`4` change tabs, `p` pauses; `esc` leaves the console and the crew
   keeps running in the TUI process. Unsent input is kept per crew. Slash commands: `/pause
   /resume /steer /stop /fix /model /effort /agent /approvals`.
-- Chat: incremental projection of the crew events; long messages expand from the role transcript;
-  tool rows fold output; `f` filters by role and subagent. Plan: tasks with details and
+- Chat: incremental projection of the crew events. Messages, questions and answers show their whole
+  text, wrapped; your own long text and engine reports fold after 12 lines. A tool call or
+  subagent is one line. `enter` opens a fold, a tool's output, or a very long message from the
+  role transcript. `↑↓` go by row and by line through a row taller than the view, `pgup`/`pgdn`
+  scroll also while the input has focus, and at the end the Chat follows new rows. `f` filters by
+  role and subagent. Plan: tasks with details and
   verification; text sent while it is open is a plan change for the Coordinator. Diff: tracked
   tasks and files, selected patch, `u` undo with typed confirmation (Git mode undoes committed
   tasks, snapshots undo files), merge/keep/discard through `frag crew finish`; snapshot diffs name

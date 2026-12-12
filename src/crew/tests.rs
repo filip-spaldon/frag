@@ -519,6 +519,39 @@ fn budget_and_rate_limit_pause_and_script_resumes_without_replay() -> Result<()>
 }
 
 #[test]
+fn budget_starts_again_with_a_message_or_resume_and_skips_idle_time() -> Result<()> {
+    let usage = || DriverEvent::Usage { input: 10, output: 0 };
+    let fixture = Fixture::new(Script([(Role::Coordinator, vec![
+        vec![message("First")], vec![message("Second")], vec![usage(), message("Third")], vec![message("Fourth")],
+    ])].into()))?;
+    let mut engine = fixture.create(CrewConfig { budget_tokens: 10, ..off() })?;
+    drive(&mut engine)?;
+    let id = engine.id().to_owned();
+    let store = fixture.store()?;
+    drop(engine);
+    // The crew was made long ago (its whole life is over the 120 minutes) and sat idle since.
+    store.conn.execute("UPDATE crews SET runtime_json=json_set(runtime_json,'$.started_at',1,'$.window_at',1) WHERE session_id=?1", [&id])?;
+    let mut engine = fixture.restore(&id)?;
+    engine.command(Command::Message("Go on".into()))?;
+    drive(&mut engine)?;
+    let said = |text: &str| -> Result<bool> { Ok(db::events(&store.conn, &id)?.iter().any(|e| e.kind == "message" && e.text == text)) };
+    assert!(said("Second")?);
+    // Work past the token budget pauses the crew; /resume gives it a new budget.
+    engine.command(Command::Message("More".into()))?;
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&store.conn, &id)?.status, "paused");
+    assert!(db::events(&store.conn, &id)?.iter().any(|e| e.kind == "paused" && e.text.contains("/resume")));
+    engine.command(Command::Resume)?;
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&store.conn, &id)?.status, "done");
+    assert!(said("Third")?);
+    // The totals shown to the user still cover the whole crew.
+    let tokens: i64 = store.conn.query_row("SELECT json_extract(runtime_json,'$.tokens') FROM crews WHERE session_id=?1", [&id], |r| r.get(0))?;
+    assert_eq!(tokens, 10);
+    Ok(())
+}
+
+#[test]
 fn interrupted_turn_restarts_at_durable_cursor() -> Result<()> {
     let fixture = Fixture::new(Script([
         (Role::Coordinator, vec![direct(), vec![message("Finished")]]),

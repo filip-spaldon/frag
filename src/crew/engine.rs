@@ -87,6 +87,12 @@ struct Runtime {
     #[serde(default)]
     role_context: BTreeMap<Role, ContextUsage>,
     started_at: i64,
+    /// Where the current budget starts: time and token total at the last message or resume by the
+    /// user. The time also starts again after a wait (answer, rate limit), which is not work.
+    #[serde(default)]
+    window_at: i64,
+    #[serde(default)]
+    window_tokens: u64,
     // Some(hash) for a mock crew, None for real agents; rows from before the field are mock.
     #[serde(default)]
     fixture: Option<String>,
@@ -106,8 +112,14 @@ struct Runtime {
 
 impl Runtime {
     fn budget_reached(&self) -> bool {
-        let elapsed = now_ms().saturating_sub(self.started_at).max(0) as u64;
-        self.tokens >= self.config.budget_tokens || elapsed >= self.config.budget_minutes.saturating_mul(60_000)
+        let elapsed = now_ms().saturating_sub(self.started_at.max(self.window_at)).max(0) as u64;
+        self.tokens.saturating_sub(self.window_tokens) >= self.config.budget_tokens
+            || elapsed >= self.config.budget_minutes.saturating_mul(60_000)
+    }
+
+    fn new_budget(&mut self) {
+        self.window_at = now_ms();
+        self.window_tokens = self.tokens;
     }
 }
 
@@ -304,7 +316,7 @@ impl Engine {
             active: None,
             cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
             decisions: Vec::new(), tokens: 0, role_context: BTreeMap::new(),
-            started_at: now_ms(), fixture: source.fixture_id()?, pending_write: None,
+            started_at: now_ms(), window_at: 0, window_tokens: 0, fixture: source.fixture_id()?, pending_write: None,
             limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(), memory_accepted: Some(0),
         };
         let engine = Self { store, paths, sid, tracker, runtime, owns_memory_pass: false, memory_lease: None, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false };
@@ -389,6 +401,7 @@ impl Engine {
         let tx = self.store.immediate_tx()?;
         self.runtime.status = Status::Running;
         self.runtime.limit_pause = false;
+        self.runtime.window_at = now_ms();
         self.log(&tx, "resumed", None, "Rate limit reset, resuming", Value::Null)?;
         self.checkpoint(&tx)?;
         tx.commit()?;
@@ -455,6 +468,7 @@ impl Engine {
                 self.tracker.check_head()?;
                 self.runtime.queue.push_back(Assignment::new(Role::Coordinator, None,
                     "The user restarted the crew after a stop. Review the task list and continue the work."));
+                self.runtime.new_budget();
                 self.runtime.status = Status::Running;
                 self.runtime.limits.clear();
                 self.runtime.limit_pause = false;
@@ -477,6 +491,7 @@ impl Engine {
                     self.runtime.goal = text.clone();
                 }
                 self.runtime.queue.push_back(Assignment::new(role, None, instruction));
+                if self.runtime.status != Status::Running { self.runtime.new_budget(); }
                 self.runtime.status = Status::Running;
                 self.log(&tx, "user", None, &text, Value::Null)?;
             }
@@ -548,6 +563,7 @@ impl Engine {
                     && (self.runtime.limits.is_empty() || self.runtime.queue.iter().any(|a| self.runnable(a))) {
                     self.runtime.status = Status::Running;
                     self.runtime.limit_pause = false;
+                    self.runtime.window_at = now_ms();
                     self.log(&tx, "resumed", None, &format!("{role} changed, resuming"), Value::Null)?;
                 }
                 self.checkpoint(&tx)?;
@@ -567,6 +583,7 @@ impl Engine {
                 ensure!(self.runtime.status == Status::Paused, "crew is not paused");
                 ensure!(self.runtime.pending_write.is_none(), "interrupted fixture write requires inspection");
                 self.tracker.check_head()?;
+                self.runtime.new_budget();
                 self.runtime.status = Status::Running;
                 self.runtime.limits.clear();
                 self.runtime.limit_pause = false;
@@ -591,6 +608,7 @@ impl Engine {
             Command::Answer(text) => {
                 ensure!(!text.trim().is_empty(), "empty answer");
                 let waiting = self.runtime.waiting.clone().context("crew is not waiting for an answer")?;
+                self.runtime.window_at = now_ms();
                 if let Waiting::Retry { id, task } = waiting {
                     match text.as_str() {
                         "retry" => {
@@ -640,6 +658,7 @@ impl Engine {
                     active.granted_path = path;
                 }
                 self.runtime.waiting = None;
+                self.runtime.window_at = now_ms();
                 db::resolve(&tx, &self.sid, id, "answered", &json!(allowed), "you")?;
                 tx.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2",
                     params![self.sid, active.assignment.role.to_string()])?;
@@ -726,7 +745,7 @@ impl Engine {
             return Ok(false);
         }
         if self.runtime.budget_reached() {
-            self.pause("Crew budget reached", Value::Null)?;
+            self.pause("Crew budget reached, /resume continues with a new one", Value::Null)?;
             return Ok(false);
         }
         if let Some(path) = &self.runtime.pending_write {

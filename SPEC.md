@@ -1333,13 +1333,19 @@ active gives way to the title and State.
   offered); `esc` leaves the console and the crew
   keeps running in the TUI process. Unsent input is kept per crew. Slash commands: `/pause
   /resume /steer /stop /fix /model /effort /agent /approvals`.
-- Chat: incremental projection of the crew events. Messages, questions and answers show their whole
-  text, wrapped by display width (a wide CJK character takes two cells); your own long text and engine reports fold after 12 lines. A tool call or
-  subagent is one line; a subagent line counts its nested tool calls and, once it ended, its tokens
-  (`▸ Executor · Explore · 9 tools · 31k tok`). `enter` opens a fold, a tool's output, or a very long message from the
-  role transcript. `↑↓` go by row and by line through a row taller than the view, `pgup`/`pgdn`
-  scroll also while the input has focus, and at the end the Chat follows new rows. `f` filters by
-  role and subagent. Plan: tasks with details and
+- Chat projects events into role-turn blocks. A bold agent-colored role header shows the model,
+  effort, task number, retry and local clock. Older turns fall back to the current role
+  configuration. At narrow widths the header drops model and effort and tools use less padding.
+  User blocks have numbered messages or an answer heading. Messages and questions wrap by
+  grapheme and display width. Long engine reports fold after 12 lines.
+  Tool rows show a short name, a readable argument and the result when it is known. A Codex
+  patch shows each file separately with its additions and removals. Subagents show nested
+  tools and report their tool count and tokens. Test and review verdicts, handoffs, questions
+  and approvals have their own markers. Adjacent bookkeeping events share a `frag` rule.
+  `enter` opens tool arguments, output and diffs, folded text, or a long message from the role
+  transcript. `↑↓` go by row and by line through a row taller than the view, `pgup`/`pgdn`
+  also scroll while the input has focus, and Chat follows new rows at the end. `f` filters by
+  role or subagent. Plan: tasks with details and
   verification; text sent while it is open is a plan change for the Coordinator. Diff: tracked
   tasks and files, selected patch, `u` undo with typed confirmation (Git mode undoes committed
   tasks, snapshots undo files), merge/keep/discard through `frag crew finish`; snapshot diffs name

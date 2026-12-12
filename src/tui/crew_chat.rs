@@ -1,14 +1,19 @@
-use super::{crew_state::role_name, theme};
-use crate::cli::{Ctx, truncate};
+use super::{crew_state::role_name, theme, ui};
+use crate::cli::Ctx;
 use crate::crew::{db, model::{Event, Role}};
+use crate::model::AgentKind;
 use anyhow::Result;
 use crossterm::event::KeyCode;
-use ratatui::{Frame, layout::Rect, text::{Line, Span}, widgets::Paragraph};
+use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}, widgets::Paragraph};
 use rusqlite::{OptionalExtension, params};
-use std::{cell::RefCell, collections::HashMap};
+use serde_json::Value;
+use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::{Path, PathBuf}, sync::LazyLock};
 
-/// Lines a long paste or report of the engine shows before `enter` opens the rest.
+/// Lines shown before opening a long engine report.
 const FOLD: usize = 12;
+const HEADER_DETAILS_WIDTH: usize = 65;
+const TOOL_PADDING_WIDTH: usize = 56;
+const TOOL_NAME_WIDTH: usize = 15;
 
 #[derive(Default)]
 pub(super) struct Chat {
@@ -18,9 +23,31 @@ pub(super) struct Chat {
     filter: Filter,
     rows: Vec<ChatRow>,
     tools: HashMap<i64, usize>,
-    questions: HashMap<i64, Role>,
-    turn_keys: HashMap<i64, String>,
+    questions: HashMap<i64, Speaker>,
+    turns: HashMap<i64, Event>,
+    roles: BTreeMap<Role, RoleDetails>,
+    task_numbers: HashMap<i64, i64>,
+    attempts: HashMap<i64, i64>,
+    cwd: PathBuf,
+    home: PathBuf,
+    user_count: usize,
+    plan_count: usize,
     view: RefCell<View>,
+}
+
+#[derive(Default)]
+struct RoleDetails {
+    agent: Option<AgentKind>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Speaker {
+    Role(Role, Option<i64>, Option<i64>),
+    You,
+    Crew,
+    Rule,
 }
 
 /// What the last draw put where, in lines: the keys scroll by it.
@@ -30,7 +57,6 @@ struct View {
     rows: Vec<(i64, usize, usize)>,
     height: usize,
     top: usize,
-    /// Bring the selected row into view on the next draw (it was just expanded).
     reveal: bool,
 }
 
@@ -45,83 +71,269 @@ enum Filter {
 
 struct ChatRow {
     event: Event,
-    label: String,
+    speaker: Speaker,
     depth: usize,
-    output: String,
     /// The subagent this line belongs to (its own name on the subagent line).
     sub: Option<String>,
-    /// Row of the subagent run this line is nested in (itself on the subagent line).
     run: Option<usize>,
-    /// On a subagent line: tool calls nested under it and the tokens it reported at its end.
-    tools: usize,
+    tool: Option<Tool>,
+    /// Inbox arguments of a handled crew tool, when available.
+    args: Value,
+    note: String,
+    hidden: bool,
+}
+
+#[derive(Default)]
+struct Tool {
+    name: String,
+    frag_search: bool,
+    argument: String,
+    detail: String,
+    files: Vec<PatchFile>,
+    streamed: String,
+    result: String,
+    tail: String,
+    result_clipped: bool,
+    ok: Option<bool>,
+    exit: Option<i64>,
+    calls: usize,
+    spawn: bool,
     tokens: Option<u64>,
+}
+
+struct PatchFile {
+    path: String,
+    diff: String,
+    added: u64,
+    removed: u64,
+    counted: bool,
 }
 
 impl Chat {
     pub fn refresh(&mut self, ctx: &Ctx, sid: &str) -> Result<()> {
-        for event in db::events_after(&ctx.store.conn, sid, self.cursor)? {
-            self.cursor = event.id;
-            let role = event.role.map_or("Crew", role_name);
-            let request = event.payload["question_id"].as_i64().or_else(|| event.payload.as_i64());
-            let asker = request.and_then(|id| self.questions.get(&id)).copied().map(role_name);
-            let parent = event.parent_id.and_then(|id| self.tools.get(&id)).copied();
-            let depth = parent.map_or(0, |index| self.rows[index].depth + 1).min(8);
-            let name = event.payload["name"].as_str().unwrap_or("Tool");
-            let sub = if event.kind == "subagent_start" { Some(name.to_owned()) }
-                else { parent.and_then(|index| self.rows[index].sub.clone()) };
-            let run = if event.kind == "subagent_start" { Some(self.rows.len()) }
-                else { parent.and_then(|index| self.rows[index].run) };
-            let label = match event.kind.as_str() {
-                "turn" => {
-                    if let Some(key) = event.payload["turn_key"].as_str() { self.turn_keys.insert(event.id, key.to_owned()); }
-                    continue;
+        let conn = &ctx.store.conn;
+        let events = db::events_after(conn, sid, self.cursor)?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        if self.cursor == 0 {
+            self.cwd = conn.query_row("SELECT cwd FROM sessions WHERE id=?1", [sid],
+                |row| row.get::<_, String>(0))?.into();
+            self.home = ctx.paths.home.clone();
+        }
+        let mut roles = conn.prepare_cached("SELECT role,agent,model,effort FROM crew_roles WHERE session_id=?1")?;
+        self.roles.clear();
+        for row in roles.query_map([sid], |row| Ok((
+            row.get::<_, String>(0)?,
+            RoleDetails { agent: row.get::<_, Option<String>>(1)?.as_deref().and_then(AgentKind::parse),
+                model: row.get(2)?, effort: row.get(3)? },
+        )))? {
+            let (role, details) = row?;
+            if let Ok(role) = role.parse() {
+                self.roles.insert(role, details);
+            }
+        }
+        self.task_numbers = conn.prepare_cached("SELECT id,ord FROM crew_tasks WHERE session_id=?1")?
+            .query_map([sid], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut inbox = conn.prepare_cached("SELECT payload_json FROM crew_inbox WHERE session_id=?1 AND id=?2")?;
+        for event in events {
+            let mut args = Value::Null;
+            if event.kind == "handoff" && let Some(id) = event.payload.as_i64() {
+                let raw: Option<String> = inbox.query_row(params![sid, id], |row| row.get(0)).optional()?;
+                if let Some(raw) = raw {
+                    args = serde_json::from_str(&raw)?;
                 }
-                "tool_result" | "tool_output" => {
-                    if let Some(index) = parent.filter(|&index| self.rows[index].event.kind == "subagent_start")
-                        && let Some(tokens) = event.payload["tokens"].as_u64() { self.rows[index].tokens = Some(tokens); }
-                    if let Some(index) = parent {
-                        let output = &mut self.rows[index].output;
-                        if output.len() < 32_000 {
-                            if event.kind == "tool_result" && !output.is_empty() { output.push('\n'); }
-                            output.push_str(&event.text);
-                        }
-                    }
-                    continue;
-                }
-                "cost" | "before_edit" | "file_change" | "snapshot_result" | "snapshot_diff" => continue,
-                "plan" if event.payload["snapshot"] == true => continue,
-                "snapshot_tool" => format!("{role} · Tool"),
-                "tool_start" | "subagent_start" => {
-                    if event.kind == "tool_start" && let Some(index) = run { self.rows[index].tools += 1; }
-                    self.tools.insert(event.id, self.rows.len());
-                    format!("{role} · {name}")
-                }
-                "user" => "You".into(),
-                "memory_pass" | "memory_error" => "Crew".into(),
-                "message" => role.into(),
-                "question" | "permission" => {
-                    if let Some((id, role)) = request.zip(event.role) { self.questions.insert(id, role); }
-                    format!("{role} asks")
-                }
-                "ask_user" => match asker.filter(|name| *name != "Coordinator") {
-                    Some(name) => format!("{name} asks · via Coordinator"),
-                    None => "Coordinator asks".into(),
-                },
-                "answer" if event.payload["answered_by"] == "coordinator" =>
-                    format!("Coordinator answered {} (without you)", asker.unwrap_or("the question")),
-                "answer" | "permission_answer" => format!("You answered {}", asker.unwrap_or("the crew")),
-                "handoff" => format!("{role} · tool"),
-                kind => format!("{role} · {}", kind.replace('_', " ")),
-            };
-            self.rows.push(ChatRow { event, label, depth, output: String::new(), sub, run, tools: 0, tokens: None });
+            }
+            self.push(event, args);
         }
         Ok(())
     }
 
+    fn push(&mut self, mut event: Event, args: Value) {
+        self.cursor = event.id;
+        let kind = event.kind.as_str();
+        let parent = event.parent_id.and_then(|id| self.tools.get(&id)).copied();
+        let parent_row = parent.map(|index| &self.rows[index]);
+        let turn = parent_row.and_then(|row| match row.speaker {
+            Speaker::Role(_, turn, _) => turn,
+            _ => None,
+        }).or_else(|| event.parent_id.filter(|id| self.turns.contains_key(id)));
+        let task = event.task_id.or_else(|| turn.and_then(|id| self.turns.get(&id)).and_then(|turn| turn.task_id));
+        let mut speaker = event.role.map_or(Speaker::Crew, |role| Speaker::Role(role, turn, task));
+        let request = event.payload["question_id"].as_i64().or_else(|| event.payload.as_i64());
+        let asker = request.and_then(|id| self.questions.get(&id)).copied();
+
+        let mut note = String::new();
+        match kind {
+            "turn" => {
+                if let Some(task) = event.task_id
+                    && let Some(attempt) = self.attempts.get(&task)
+                    && event.payload.is_object() && event.payload["try"].is_null()
+                {
+                    event.payload["try"] = Value::from(attempt + 1);
+                }
+                event.text = String::new();
+                self.turns.insert(event.id, event);
+                return;
+            }
+            "tool_result" | "tool_output" => {
+                if let Some(row) = parent.map(|id| &mut self.rows[id])
+                    && let Some(tool) = row.tool.as_mut()
+                {
+                    tool.receive(&event);
+                    if let Some((id, detail)) = &mut self.expanded && *id == row.event.id {
+                        *detail = tool.expanded();
+                    }
+                }
+                return;
+            }
+            "cost" | "before_edit" | "snapshot_result" | "snapshot_diff" => return,
+            "file_change" => {
+                // Older patch events can end in the middle of JSON. Their file events retain paths.
+                if let Some(tool) = self.rows.iter_mut().rev().take_while(|row| row.speaker == speaker)
+                    .find_map(|row| row.tool.as_mut().filter(|tool| tool.name == "apply_patch"))
+                    && !tool.files.iter().any(|file| file.path == event.text)
+                {
+                    tool.files.push(PatchFile::from_event(&event));
+                }
+                return;
+            }
+            "plan" if event.payload["snapshot"] == true => return,
+            "plan" => {
+                self.plan_count += 1;
+                let count = event.payload["last"].as_i64().zip(event.payload["first"].as_i64())
+                    .map(|(last, first)| last - first + 1);
+                note = format!("plan v{}", self.plan_count);
+                if let Some(count) = count {
+                    note.push_str(&format!(" · {count} {}", if count == 1 { "task" } else { "tasks" }));
+                }
+            }
+            "user" => {
+                self.user_count += 1;
+                speaker = Speaker::You;
+                note = format!("#{}", self.user_count);
+            }
+            "question" | "permission" => {
+                if let Some(id) = request {
+                    self.questions.insert(id, speaker);
+                }
+                if kind == "question" {
+                    self.hide_tool(speaker, "crew_ask");
+                }
+            }
+            "ask_user" => {
+                if let Some(asker) = asker {
+                    speaker = asker;
+                    note = "crew_ask_user".into();
+                } else if let Some(id) = request {
+                    self.questions.insert(id, speaker);
+                }
+            }
+            "answer" if event.payload["answered_by"] == "coordinator" => {
+                speaker = asker.unwrap_or(speaker);
+            }
+            "answer" => {
+                speaker = Speaker::You;
+                note = match asker {
+                    Some(Speaker::Role(role, ..)) => format!("answer for the {}", role_name(role)),
+                    _ => "answer".into(),
+                };
+            }
+            "permission_answer" => speaker = asker.unwrap_or(speaker),
+            "check_failed" => {
+                if let Some((task, attempt)) = event.task_id.zip(request) {
+                    self.attempts.insert(task, attempt);
+                }
+            }
+            "handoff" => {
+                self.hide_tool(speaker, &event.text);
+                if matches!(event.text.as_str(), "crew_test" | "crew_review") && !args.is_null() {
+                    for row in self.rows.iter_mut().rev().take_while(|row| row.event.parent_id == event.parent_id) {
+                        if row.event.kind == "check_failed" {
+                            row.hidden = true;
+                            break;
+                        }
+                    }
+                }
+                match event.text.as_str() {
+                    "crew_test" | "crew_review" => {}
+                    "crew_run" if args["role"] == "executor" => {
+                        if self.rows.last().is_some_and(|row| row.event.kind == "task_dispatched") {
+                            return;
+                        }
+                        if let Some(task) = args["task"].as_i64().or(event.task_id)
+                            && let Some(attempt) = self.attempts.get(&task)
+                        {
+                            note = format!("task {} back to the Executor (try {})", self.task_number(task), attempt + 1);
+                        }
+                    }
+                    "crew_done" | "crew_submit_plan" | "crew_answer" | "crew_ask_user" | "crew_task" | "crew_set_tasks" => return,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+
+        let parent_row = parent.map(|index| &self.rows[index]);
+        let mut tool = match kind {
+            "tool_start" | "snapshot_tool" | "subagent_start" => Some(Tool::new(&event)),
+            _ => None,
+        };
+        let depth = parent_row.map_or(0, |row| row.depth + usize::from(row.sub.is_some())).min(8);
+        let mut sub = parent_row.and_then(|row| row.sub.clone());
+        let mut run = parent_row.and_then(|row| row.run);
+        if let Some(tool) = &mut tool {
+            let explicit = kind == "subagent_start";
+            if explicit || tool.spawn {
+                if explicit && tool.argument.is_empty() {
+                    tool.argument = parent_row.and_then(|row| row.tool.as_ref())
+                        .map_or_else(String::new, |parent| parent.argument.clone());
+                }
+                sub = Some(tool.name.clone());
+                run = Some(self.rows.len());
+            }
+            if let Some(index) = parent_row.and_then(|row| row.run)
+                && let Some(parent) = self.rows[index].tool.as_mut()
+            {
+                parent.calls += 1;
+            }
+            self.tools.insert(event.id, self.rows.len());
+        }
+
+        if matches!(kind, "accepted" | "paused" | "resumed" | "stopped" | "approvals" | "role_changed" | "plan"
+            | "snapshot" | "task" | "continued" | "handback" | "undo")
+            || kind == "task_dispatched" && event.payload["try"] == 1
+        {
+            speaker = Speaker::Rule;
+        }
+        self.rows.push(ChatRow { event, speaker, depth, sub, run, tool, args, note, hidden: false });
+    }
+
+    fn hide_tool(&mut self, speaker: Speaker, name: &str) {
+        if let Some(row) = self.rows.iter_mut().rev()
+            .take_while(|row| row.speaker == speaker || row.speaker == Speaker::Rule
+                || matches!(row.event.kind.as_str(), "answer" | "ask_user"))
+            .find(|row| !row.hidden && row.tool.as_ref().is_some_and(|tool| tool.name == name))
+        {
+            row.hidden = true;
+        }
+    }
+
+    fn task_number(&self, id: i64) -> i64 {
+        self.task_numbers.get(&id).copied().unwrap_or(id)
+    }
+
+    fn agent(&self, speaker: Speaker) -> Option<AgentKind> {
+        let Speaker::Role(role, turn, _) = speaker else { return None };
+        turn.and_then(|id| self.turns.get(&id)).and_then(|event| event.payload["agent"].as_str())
+            .and_then(AgentKind::parse).or_else(|| self.roles.get(&role).and_then(|details| details.agent))
+    }
+
     fn visible(&self) -> impl DoubleEndedIterator<Item = &ChatRow> {
-        self.rows.iter().filter(|row| match &self.filter {
+        self.rows.iter().filter(|row| !row.hidden && match &self.filter {
             Filter::All => true,
-            Filter::Role(role) => row.event.role == Some(*role),
+            Filter::Role(role) => row.event.role == Some(*role)
+                || matches!(row.speaker, Speaker::Role(speaker, ..) if speaker == *role),
             Filter::Subagent(name) => row.sub.as_ref() == Some(name),
         })
     }
@@ -158,7 +370,8 @@ impl Chat {
             }
             KeyCode::Up | KeyCode::PageUp | KeyCode::Down | KeyCode::PageDown | KeyCode::Home | KeyCode::End => self.scroll(key),
             KeyCode::Enter => {
-                let row = self.selected.and_then(|id| self.visible().find(|row| row.event.id == id)).or_else(|| self.visible().next_back());
+                let id = self.selected.or_else(|| self.view.get_mut().rows.last().map(|row| row.0));
+                let row = id.and_then(|id| self.visible().find(|row| row.event.id == id)).or_else(|| self.visible().next_back());
                 self.expanded = match row {
                     Some(row) if self.expanded.as_ref().is_none_or(|(id, _)| *id != row.event.id) => {
                         let detail = self.full_text(ctx, sid, row)?;
@@ -213,9 +426,38 @@ impl Chat {
 
     fn full_text(&self, ctx: &Ctx, sid: &str, row: &ChatRow) -> Result<String> {
         let event = &row.event;
+        let turn = match row.speaker {
+            Speaker::Role(_, id, _) => id.and_then(|id| self.turns.get(&id)),
+            _ => None,
+        };
+        let turn_key = turn.and_then(|turn| turn.payload["turn_key"].as_str());
+        if let Some(tool) = &row.tool {
+            // Legacy rows may have a shorter copy than the searchable role transcript.
+            if (event.text.len() >= 3_997 && event.text.ends_with('…') || tool.result_clipped)
+                && let (Some(key), Some(role), Some(call)) = (turn_key, event.role, event.payload["id"].as_str())
+            {
+                let prefix = format!("{key}:%");
+                let transcript: Option<(Option<String>, Option<String>)> = ctx.store.conn.query_row(
+                    "SELECT i.tool_input,i.tool_output FROM crew_roles r JOIN segments g ON g.session_id=r.role_session_id
+                     JOIN items i ON i.segment_id=g.id WHERE r.session_id=?1 AND r.role=?2
+                     AND i.kind='tool' AND i.source_ref LIKE ?3 AND i.tool_call_id=?4 ORDER BY i.ord DESC LIMIT 1",
+                    params![sid, role.to_string(), prefix, call], |r| Ok((r.get(0)?, r.get(1)?)),
+                ).optional()?;
+                if let Some((input, output)) = transcript {
+                    let recovered = input.filter(|input| input.len() > event.text.len()).map(|text| {
+                        let event = Event { text, ..event.clone() };
+                        Tool::new(&event)
+                    });
+                    let output = output.filter(|text| tool.result_clipped && !text.ends_with('…'))
+                        .map(|text| result_text(&text, &parse_json(&text)));
+                    return Ok(tool.expanded_with(recovered.as_ref(), output.as_deref()));
+                }
+            }
+            return Ok(tool.expanded());
+        }
         let mut detail = event.text.clone();
         if event.kind == "message" && detail.len() >= 15_997
-            && let Some(key) = event.parent_id.and_then(|id| self.turn_keys.get(&id))
+            && let Some(key) = turn_key
             && let Some(role) = event.role
         {
             // Long messages keep their complete bounded text in the role's transcript.
@@ -228,36 +470,75 @@ impl Chat {
                 params![sid, role.to_string(), prefix, visible], |r| r.get(0),
             ).optional()?.unwrap_or(detail);
         }
-        if event.kind == "handoff" && let Some(id) = event.payload.as_i64() {
-            let args: Option<String> = ctx.store.conn.query_row(
-                "SELECT payload_json FROM crew_inbox WHERE session_id=?1 AND id=?2",
-                params![sid, id], |r| r.get(0),
-            ).optional()?;
-            if let Some(args) = args { detail.push_str(&format!("\n{args}")); }
+        if event.kind == "handoff" && !row.args.is_null() {
+            detail.push_str(&format!("\n{}", readable(&row.args, false)));
         }
         Ok(detail)
     }
 
     pub fn draw(&self, frame: &mut Frame, area: Rect, panel: bool) {
         let height = usize::from(area.height);
-        let rows: Vec<_> = self.visible().collect();
+        let width = usize::from(area.width).max(1);
+        let mut view = self.view.borrow_mut();
+        let mut rows: Vec<_> = self.visible().collect();
+        view.rows.clear();
         if rows.is_empty() {
             let text = if self.filter == Filter::All { "Send a message to start." } else { "No messages for this filter." };
             frame.render_widget(Paragraph::new(text), area);
             return;
         }
-        let current = self.selected.and_then(|id| rows.iter().position(|r| r.event.id == id)).unwrap_or(rows.len() - 1);
-        let width = usize::from(area.width).max(1);
-        let mut view = self.view.borrow_mut();
-        let mut lines = Vec::new();
-        view.rows.clear();
-        for (i, row) in rows.iter().enumerate() {
-            let start = lines.len();
-            lines.extend(self.row_lines(row, width, panel && i == current));
-            view.rows.push((row.event.id, start, lines.len()));
+        // The workflow records acceptance before the handoff that reports the verdict.
+        for i in 1..rows.len() {
+            if rows[i - 1].event.kind == "accepted" && rows[i].event.kind == "handoff"
+                && matches!(rows[i].event.text.as_str(), "crew_test" | "crew_review")
+                && rows[i - 1].event.parent_id == rows[i].event.parent_id
+            {
+                rows.swap(i - 1, i);
+            }
         }
+
+        let mut lines = Vec::new();
+        let mut previous = None;
+        let mut i = 0;
+        while let Some(row) = rows.get(i) {
+            let start = lines.len();
+            let new_block = previous != Some(row.speaker) || row.speaker == Speaker::You;
+            if new_block && previous.is_some() {
+                lines.push(Line::default());
+            }
+            if row.speaker == Speaker::Rule {
+                let from = i;
+                while rows.get(i).is_some_and(|row| row.speaker == Speaker::Rule) {
+                    i += 1;
+                }
+                let group = &rows[from..i];
+                let rule = group.iter().map(|row| self.rule_text(row)).collect::<Vec<_>>().join(" · ");
+                lines.push(rule_line(&rule, width));
+            } else {
+                if new_block {
+                    lines.push(self.header(row, width));
+                }
+                lines.extend(self.body(row, width));
+                i += 1;
+            }
+            if let Some((id, detail)) = &self.expanded
+                && *id == row.event.id && (row.tool.is_some() || row.speaker == Speaker::Rule)
+            {
+                lines.extend(wrapped(detail, if row.tool.is_some() { "    " } else { "  " }, width));
+            }
+            view.rows.push((row.event.id, start, lines.len()));
+            previous = Some(row.speaker);
+        }
+
+        let current = self.selected.and_then(|id| view.rows.iter().position(|row| row.0 == id)).unwrap_or(view.rows.len() - 1);
         let bottom = lines.len().saturating_sub(height);
         let (_, start, end) = view.rows[current];
+        if panel {
+            let first = start + usize::from(lines[start].spans.is_empty());
+            if let Some(line) = lines.get_mut(first) {
+                line.style = theme::selected();
+            }
+        }
         if self.selected.is_none() {
             view.top = bottom;
         } else if (view.reveal && end > view.top + height) || start >= view.top + height || end <= view.top {
@@ -269,51 +550,650 @@ impl Chat {
         frame.render_widget(Paragraph::new(lines.into_iter().skip(view.top).take(height).collect::<Vec<_>>()), area);
     }
 
-    /// One row: messages as whole text, a tool call as one line until `enter` opens it.
-    fn row_lines(&self, row: &ChatRow, width: usize, selected: bool) -> Vec<Line<'static>> {
-        let kind = row.event.kind.as_str();
-        let indent = "  ".repeat(row.depth);
-        let detail = self.expanded.as_ref().filter(|(id, _)| *id == row.event.id).map(|(_, detail)| detail.as_str());
-        let detail = detail.map(|text| if row.output.is_empty() { text.to_owned() } else { format!("{text}\n{}", row.output) });
-        let wrap = |text: &str, width: usize| text.lines()
-            .flat_map(|line| super::ui::wrap_line(&Line::raw(line.to_owned()), width.max(1))).collect::<Vec<_>>();
-        if matches!(kind, "tool_start" | "subagent_start" | "snapshot_tool" | "handoff") {
-            let text = if kind == "subagent_start" {
-                // "▸ Explore · what it does · 9 tools · 31k tok"
-                let mut text = format!("{indent}▸ {}", row.label);
-                if !row.event.text.is_empty() { text.push_str(&format!(" · {}", row.event.text)); }
-                text.push_str(&format!(" · {} tool{}", row.tools, if row.tools == 1 { "" } else { "s" }));
-                if let Some(tokens) = row.tokens {
-                    text.push_str(&format!(" · {} tok", crate::usage::fmt_tokens(tokens.min(i64::MAX as u64) as i64)));
-                }
-                truncate(&text, width)
-            } else { truncate(&format!("{indent}{}  {}", row.label, row.event.text), width) };
-            let mut lines = vec![Line::styled(text, if selected { theme::selected() } else { theme::dim() })];
-            if let Some(detail) = &detail { lines.extend(wrap(detail, width)); }
-            return lines;
-        }
-        let style = if selected { theme::selected() } else {
-            match kind {
-                "user" => theme::you(),
-                "message" => theme::key(),
-                "question" | "permission" | "ask_user" | "paused" => theme::warn(),
-                _ => theme::bold(),
+    fn header(&self, row: &ChatRow, width: usize) -> Line<'static> {
+        let (name, style, note, ts) = match row.speaker {
+            Speaker::You => ("You", theme::you(), row.note.clone(), row.event.ts),
+            Speaker::Role(role, id, task) => {
+                let turn = id.and_then(|id| self.turns.get(&id));
+                let payload = turn.map_or(&Value::Null, |event| &event.payload);
+                let fallback = self.roles.get(&role);
+                let task = task.filter(|_| role != Role::Coordinator).map(|task| {
+                    let number = payload["task_ord"].as_i64().unwrap_or_else(|| self.task_number(task));
+                    let attempt = payload["try"].as_i64();
+                    match attempt.filter(|attempt| *attempt > 1) {
+                        Some(attempt) => format!("task {number}, try {attempt}"),
+                        None => format!("task {number}"),
+                    }
+                });
+                let model = payload["model"].as_str().or_else(|| fallback.and_then(|role| role.model.as_deref()));
+                let effort = payload["effort"].as_str().or_else(|| fallback.and_then(|role| role.effort.as_deref()));
+                let wide = [model, effort, task.as_deref()].into_iter().flatten().filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>().join(" · ");
+                let metadata = if width >= HEADER_DETAILS_WIDTH && display_width(&wide) + role_name(role).len() + 8 <= width {
+                    wide
+                } else {
+                    task.unwrap_or_default()
+                };
+                let style = self.agent(row.speaker).map_or_else(theme::bold, |agent| theme::agent(agent).patch(theme::bold()));
+                (role_name(role), style, metadata, turn.map_or(row.event.ts, |event| event.ts))
             }
+            _ => ("Crew", theme::bold(), String::new(), row.event.ts),
         };
-        let mut lines = vec![Line::from(vec![Span::raw(indent), Span::styled(truncate(&row.label, width), style)])];
-        // The text stands under its label, so every line of it has the full width.
-        let mut text = wrap(detail.as_deref().unwrap_or(&row.event.text), width.saturating_sub(2));
-        if detail.is_none() && text.len() > FOLD + 1 && !matches!(kind, "message" | "question" | "permission" | "ask_user") {
-            let more = text.len() - FOLD;
-            text.truncate(FOLD);
-            text.push(Line::styled(format!("… {more} more lines · enter opens them"), theme::dim()));
+        let clock = clock(ts);
+        let mut spans = vec![Span::styled(fit(name, width.saturating_sub(clock.len() + 1)), style)];
+        let available = width.saturating_sub(span_width(&spans) + clock.len() + 3);
+        if !note.is_empty() && available > 0 {
+            spans.push(Span::styled(format!("  {}", fit(&note, available)), theme::dim()));
         }
-        // A short text goes on the line of its label.
-        if let [only] = &text[..] && row.label.chars().count() + only.width() + 4 <= width {
-            lines[0].spans.push(Span::raw("  "));
-            lines[0].spans.extend(text.remove(0).spans);
+        right_aligned(spans, &clock, width)
+    }
+
+    fn body(&self, row: &ChatRow, width: usize) -> Vec<Line<'static>> {
+        if let Some(tool) = &row.tool {
+            return self.tool_lines(row, tool, width);
         }
-        lines.extend(text.into_iter().map(|mut line| { line.spans.insert(0, Span::raw("  ")); line }));
+        let event = &row.event;
+        let detail = self.expanded.as_ref().filter(|(id, _)| *id == event.id).map(|(_, text)| text.as_str());
+        let kind = event.kind.as_str();
+        match kind {
+            "handoff" | "check_failed" => self.handoff(row, detail, width),
+            "task_dispatched" => marked("↩", theme::dim(), &format!("task {} back to the Executor (try {})",
+                event.payload["task_ord"], event.payload["try"]), "", width),
+            "question" => marked("?", theme::warn(), &format!("asks: {}", event.text), "crew_ask", width),
+            "ask_user" if !row.note.is_empty() =>
+                marked("↳ Coordinator:", self.coordinator_style(), "asking you", &row.note, width),
+            "ask_user" => marked("?", theme::warn(), &format!("asks: {}", event.text), "crew_ask_user", width),
+            "answer" if event.payload["answered_by"] == "coordinator" =>
+                marked("↳ Coordinator:", self.coordinator_style(), &event.text, "answered without you", width),
+            "permission" => {
+                let description = event.text.split_once(" {").map_or_else(|| event.text.clone(), |(name, input)| {
+                    format!("{} {}", short_name(name), readable_input(&format!("{{{input}"), false))
+                });
+                marked("!", theme::warn(), &format!("approval: {description}"), "approvals: ask", width)
+            }
+            "permission_answer" => {
+                let allowed = event.text.eq_ignore_ascii_case("allowed");
+                let (mark, style) = verdict_style(allowed);
+                marked(mark, style, &format!("{} by you · {}", event.text.to_lowercase(), clock(event.ts)), "", width)
+            }
+            "rate_limit" => marked("⏸", theme::warn(), &format!("paused: {}", event.text), "", width),
+            _ => {
+                let mut text = wrapped(detail.unwrap_or(&event.text), "  ", width);
+                if detail.is_none() && text.len() > FOLD + 1 && !matches!(kind, "message" | "user" | "answer") {
+                    let more = text.len() - FOLD;
+                    text.truncate(FOLD);
+                    text.push(Line::styled(fit(&format!("  … {more} more lines · enter opens them"), width), theme::dim()));
+                }
+                text
+            }
+        }
+    }
+
+    fn coordinator_style(&self) -> Style {
+        self.roles.get(&Role::Coordinator).and_then(|role| role.agent)
+            .map_or_else(theme::bold, |agent| theme::agent(agent).patch(theme::bold()))
+    }
+
+    fn handoff(&self, row: &ChatRow, detail: Option<&str>, width: usize) -> Vec<Line<'static>> {
+        let event = &row.event;
+        if matches!(event.text.as_str(), "crew_test" | "crew_review") || event.kind == "check_failed" {
+            let old = parse_json(&event.text);
+            let args = if row.args.is_null() { &old } else { &row.args };
+            let tester = event.text == "crew_test" || event.role == Some(Role::Tester);
+            let passed = if tester { args["result"] == "pass" } else { args["verdict"] == "pass" };
+            let label = match (tester, passed) {
+                (true, true) => "pass", (true, false) => "fail",
+                (false, true) => "accept", (false, false) => "revise",
+            };
+            let evidence = ["evidence", "findings", "failures"].iter()
+                .filter_map(|key| args.get(key)).map(|value| readable(value, false))
+                .filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n");
+            let body = if evidence.is_empty() { label.into() } else { format!("{label}: {evidence}") };
+            let (mark, style) = verdict_style(passed);
+            return marked(mark, style, &body, "", width);
+        }
+        let label = if !row.note.is_empty() {
+            row.note.clone()
+        } else if let Some(role) = row.args["role"].as_str() {
+            format!("{} {role}", event.text)
+        } else {
+            event.text.clone()
+        };
+        let mut lines = marked(if row.note.is_empty() { "→" } else { "↩" }, theme::dim(), &label, "", width);
+        if let Some(detail) = detail {
+            lines.extend(wrapped(detail, "    ", width));
+        }
         lines
     }
+
+    fn rule_text(&self, row: &ChatRow) -> String {
+        let event = &row.event;
+        let payload = &event.payload;
+        let task = payload["task_ord"].as_i64().or_else(|| event.task_id.map(|task| self.task_number(task)));
+        match event.kind.as_str() {
+            "accepted" if let Some(task) = task => {
+                let mut segments = vec![format!("task {task} accepted")];
+                if payload["snapshot"] == true {
+                    segments.push(format!("snapshot t{task}-after"));
+                }
+                if let Some(files) = payload["files"].as_i64().or_else(|| payload.as_i64()).filter(|count| *count > 0) {
+                    let summary = payload["stat"].as_str().unwrap_or_default();
+                    let counts = [("insertion", "+"), ("deletion", "−")].into_iter()
+                        .filter_map(|(kind, sign)| git_stat_count(summary, kind).map(|count| format!("{sign}{count}")))
+                        .collect::<Vec<_>>().join(" ");
+                    segments.push(format!("{files} {}{}", if files == 1 { "file" } else { "files" },
+                        if counts.is_empty() { counts } else { format!(" {counts}") }));
+                }
+                if payload["all_done"] == true {
+                    segments.push("all tasks done".into());
+                }
+                segments.join(" · ")
+            }
+            "task_dispatched" if let Some(task) = task => {
+                let snapshot = if payload["snapshot"] == true { format!("snapshot t{task}-before · ") } else { String::new() };
+                format!("{snapshot}task {task} to Executor")
+            }
+            "plan" => row.note.clone(),
+            "role_changed" if let Some(role) = payload["role"].as_str().and_then(|role| role.parse::<Role>().ok()) => {
+                let config = &payload["config"];
+                if let Some(agent) = config["agent"].as_str().and_then(AgentKind::parse) {
+                    let details = [config["model"].as_str(), config["effort"].as_str()].into_iter().flatten()
+                        .filter(|value| !value.is_empty()).collect::<Vec<_>>().join(" · ");
+                    format!("{} → {} {details}, from its next turn", role_name(role), agent.name())
+                } else if payload.get("config").is_some() {
+                    format!("{} off", role_name(role))
+                } else {
+                    event.text.clone()
+                }
+            }
+            "approvals" if let (Some(from), Some(to)) = (payload["from"].as_str(), payload["to"].as_str()) =>
+                format!("approvals {from} → {to} by you · from each role’s next turn"),
+            _ => event.text.clone(),
+        }
+    }
+
+    fn tool_lines(&self, row: &ChatRow, tool: &Tool, width: usize) -> Vec<Line<'static>> {
+        let indent = "  ".repeat(row.depth.min(width.saturating_sub(12) / 2) + 1);
+        if row.run.is_some_and(|run| self.rows[run].event.id == row.event.id) {
+            let mut stats = format!("{} tool{}", tool.calls, if tool.calls == 1 { "" } else { "s" });
+            if let Some(tokens) = tool.tokens {
+                stats.push_str(&format!(" · {} tok", crate::usage::fmt_tokens(tokens.min(i64::MAX as u64) as i64)));
+            }
+            let left = width.saturating_sub(display_width(&stats) + 1);
+            let mut spans = vec![Span::styled(format!("{indent}▸ "), theme::accent()),
+                Span::styled(fit(&tool.name, left.saturating_sub(indent.len() + 2)), theme::brand())];
+            let room = left.saturating_sub(span_width(&spans));
+            spans.push(Span::styled(fit(&format!("  subagent {}", tool.argument), room), theme::dim()));
+            return vec![right_aligned(spans, &stats, width)];
+        }
+        if !tool.files.is_empty() {
+            return tool.files.iter().map(|file| {
+                let path = self.display_path(&file.path);
+                let mut counts = Vec::new();
+                if file.counted && (file.added > 0 || file.removed == 0) {
+                    counts.push(Span::styled(format!("+{}", file.added), theme::ok()));
+                }
+                if file.counted && file.removed > 0 {
+                    if !counts.is_empty() { counts.push(Span::raw(" ")); }
+                    counts.push(Span::styled(format!("−{}", file.removed), theme::err()));
+                }
+                if tool.ok == Some(false) {
+                    if !counts.is_empty() { counts.push(Span::raw("  ")); }
+                    counts.push(Span::styled("✗ failed", theme::err()));
+                }
+                tool_line(&indent, &tool.name, &path, counts, width)
+            }).collect();
+        }
+        let tail = tool.result_tail(width).into_iter().map(|(text, style)| Span::styled(text, style)).collect();
+        vec![tool_line(&indent, &tool.name, &tool.argument, tail, width)]
+    }
+
+    fn display_path(&self, path: &str) -> String {
+        let path = Path::new(path);
+        if !self.cwd.as_os_str().is_empty() && let Ok(relative) = path.strip_prefix(&self.cwd) {
+            return relative.display().to_string();
+        }
+        if !self.home.as_os_str().is_empty() && let Ok(relative) = path.strip_prefix(&self.home) {
+            return format!("~/{}", relative.display());
+        }
+        path.display().to_string()
+    }
 }
+
+impl Tool {
+    fn new(event: &Event) -> Self {
+        let (name, input) = if event.kind == "snapshot_tool" {
+            event.text.split_once(": ").unwrap_or(("Tool", &event.text))
+        } else {
+            (event.payload["name"].as_str().unwrap_or("Tool"), event.text.as_str())
+        };
+        let mut tool = Self {
+            name: short_name(name).into(),
+            frag_search: matches!(name, "mcp__frag__history_search" | "mcp__frag__memory_query"),
+            ..Self::default()
+        };
+        let value = parse_json(input);
+        match tool.name.as_str() {
+            "exec_command" if !looks_like_json(input) => {
+                tool.detail = shell_command(input);
+                tool.argument = tool.detail.clone();
+            }
+            "apply_patch" => {
+                let files = event.payload["files"].as_array().or_else(|| value.as_array()).or_else(|| value["changes"].as_array());
+                tool.files = files.into_iter().flatten().filter_map(PatchFile::from_value).collect();
+                tool.detail = if looks_like_json(input) { String::new() } else { input.to_owned() };
+                tool.argument = tool.detail.clone();
+            }
+            "Agent" | "Task" if value["subagent_type"].is_string() || value["description"].is_string() => {
+                tool.spawn = true;
+                tool.name = value["subagent_type"].as_str().unwrap_or("Agent").into();
+                tool.argument = value["description"].as_str().or_else(|| value["prompt"].as_str()).unwrap_or_default().into();
+                tool.detail = readable(&value, false);
+            }
+            _ => {
+                tool.argument = tool_argument(&tool.name, input, &value);
+                tool.detail = readable_input(input, false);
+            }
+        }
+        tool.detail = if tool.detail == "…" && tool.argument != "…" {
+            format!("{}\n…", tool.argument)
+        } else {
+            tool.detail
+        };
+        tool
+    }
+
+    fn receive(&mut self, event: &Event) {
+        if event.kind == "tool_output" {
+            if self.streamed.len() < 32_000 {
+                self.streamed.push_str(&readable_input(&event.text, false));
+            }
+            return;
+        }
+        let value = if event.payload["complete_output"] == true { Value::Null } else { parse_json(&event.text) };
+        self.ok = event.payload["ok"].as_bool().or_else(|| {
+            if value["isError"] == true || value["success"] == false || !value["error"].is_null()
+                || matches!(value["status"].as_str(), Some("failed" | "declined")) { Some(false) }
+            else if value["status"] == "completed" { Some(true) } else { None }
+        });
+        self.exit = event.payload["exit_code"].as_i64().or_else(|| value["exitCode"].as_i64())
+            .or_else(|| complete_field(&event.text, "exitCode").and_then(|code| code.parse().ok()));
+        self.tokens = event.payload["tokens"].as_u64().or_else(|| subagent_tokens(&event.text));
+        if self.name == "apply_patch" && value["type"] == "fileChange" {
+            if self.files.is_empty() {
+                self.files = value["changes"].as_array().into_iter().flatten().filter_map(PatchFile::from_value).collect();
+            }
+            return;
+        }
+        self.tail = event.payload["output_tail"].as_str().unwrap_or_default().to_owned();
+        self.result_clipped = self.tail.is_empty() && event.text.len() >= 3_997 && event.text.ends_with('…');
+        if event.payload["complete_output"] == true
+            || value["aggregatedOutput"].as_str().is_some_and(|output| !output.is_empty())
+        {
+            self.streamed.clear();
+        }
+        self.result = result_text(&event.text, &value);
+    }
+
+    fn expanded(&self) -> String {
+        self.expanded_with(None, None)
+    }
+
+    fn expanded_with(&self, recovered: Option<&Tool>, output: Option<&str>) -> String {
+        let input = recovered.filter(|input| input.detail != "…").unwrap_or(self);
+        let mut parts = vec![input.detail.as_str()];
+        let files = if input.files.is_empty() { &self.files } else { &input.files };
+        for file in files {
+            parts.extend([file.path.as_str(), file.diff.as_str()]);
+        }
+        if let Some(output) = output {
+            parts.push(output);
+        } else {
+            parts.extend([self.streamed.as_str(), self.result.as_str(), self.tail.as_str()]);
+        }
+        parts.into_iter().filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn result_tail(&self, width: usize) -> Option<(String, Style)> {
+        let output = if !self.tail.is_empty() { &self.tail }
+            else if !self.result.trim().is_empty() { &self.result }
+            else { &self.streamed };
+        let mut failure = self.ok == Some(false) || self.exit.is_some_and(|exit| exit != 0);
+        if let Some((passed, failed)) = test_counts(output) {
+            failure |= failed > 0;
+            let (mark, style) = verdict_style(!failure);
+            if failed > 0 || !failure {
+                let (count, label) = if failure { (failed, "failed") } else { (passed, "passed") };
+                if width < 55 {
+                    return Some((format!("{mark} {count}"), style));
+                }
+                return Some((format!("{mark} {count} {label}"), style));
+            }
+        }
+        let first = output.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+        if failure {
+            let cause = match self.exit.filter(|code| *code != 0) {
+                Some(code) => format!("exit {code}"),
+                None if !first.is_empty() => fit(first, 25),
+                None => "failed".into(),
+            };
+            return Some((format!("✗ {cause}"), theme::err()));
+        }
+        if first.is_empty() || self.name == "Read" || self.name == "read_file" || first.starts_with('…') {
+            return None;
+        }
+        if let Some(hits) = self.hits(output) {
+            return Some((format!("✓ {hits} {}", if hits == 1 { "hit" } else { "hits" }), theme::ok()));
+        }
+        if matches!(self.name.as_str(), "Bash" | "exec_command" | "run_shell_command") {
+            if display_width(first) > 30 {
+                return None;
+            }
+            return Some(if self.ok == Some(true) || self.exit == Some(0) {
+                (format!("✓ {first}"), theme::ok())
+            } else {
+                (first.into(), theme::dim())
+            });
+        }
+        None
+    }
+
+    fn hits(&self, output: &str) -> Option<usize> {
+        if let Some((count, "hit" | "hits")) = output.trim().split_once(' ')
+            && let Ok(count) = count.parse()
+        {
+            return Some(count);
+        }
+        if !self.frag_search || output.ends_with('…') {
+            return None;
+        }
+        if output.trim() == "no matches" {
+            return Some(0);
+        }
+        if self.name == "memory_query" {
+            let count = output.lines().filter(|line| line.starts_with("  path: ") && line.contains("  snippet: ")).count();
+            return (count > 0).then_some(count);
+        }
+        let mut count = 0;
+        for line in output.lines() {
+            let (id, rest) = line.split_once(" t")?;
+            let (turn, _) = rest.split_once(' ')?;
+            if id.len() != 8 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) || turn.parse::<u64>().is_err() {
+                return None;
+            }
+            count += 1;
+        }
+        (count > 0).then_some(count)
+    }
+}
+
+impl PatchFile {
+    fn from_value(value: &Value) -> Option<Self> {
+        let path = value["path"].as_str()?.to_owned();
+        let diff = value["diff"].as_str().unwrap_or_default().to_owned();
+        let added = value["added"].as_u64().unwrap_or_else(|| diff.lines()
+            .filter(|line| line.starts_with('+') && !line.starts_with("+++ ")).count() as u64);
+        let removed = value["removed"].as_u64().unwrap_or_else(|| diff.lines()
+            .filter(|line| line.starts_with('-') && !line.starts_with("--- ")).count() as u64);
+        let counted = value["added"].is_number() || !diff.is_empty();
+        Some(Self { path, diff, added, removed, counted })
+    }
+
+    fn from_event(event: &Event) -> Self {
+        Self { path: event.text.clone(), diff: String::new(),
+            added: 0, removed: 0, counted: false }
+    }
+}
+
+fn short_name(name: &str) -> &str {
+    if let Some(tool) = name.strip_prefix("mcp__").and_then(|name| name.split_once("__")).map(|(_, tool)| tool) {
+        return tool;
+    }
+    match name.strip_prefix("MCP Tool ").unwrap_or(name) {
+        "commandExecution" => "exec_command",
+        "fileChange" => "apply_patch",
+        name => name,
+    }
+}
+
+fn tool_argument(name: &str, input: &str, value: &Value) -> String {
+    let keys: &[&str] = match name {
+        "Bash" | "exec_command" | "run_shell_command" | "execute_command" | "terminal" => &["command", "cmd"],
+        "Read" | "Edit" | "Write" | "MultiEdit" | "read" | "edit" | "write" | "read_file"
+        | "write_file" | "replace" | "view_file" => &["file_path", "path", "AbsolutePath", "file"],
+        "Grep" | "Glob" | "grep" | "glob" | "grep_search" | "find_by_name" => &["pattern", "query", "Query", "Pattern"],
+        "Task" | "Agent" => &["description", "prompt"],
+        _ => &["query", "pattern", "command", "path"],
+    };
+    if let Some(argument) = keys.iter().find_map(|key| {
+        value.get(key).map(|value| readable(value, true)).or_else(|| complete_field(input, key))
+    }) {
+        return if name == "exec_command" { shell_command(&argument) } else { argument };
+    }
+    readable_input(input, true)
+}
+
+fn shell_command(input: &str) -> String {
+    let Some((shell, flags)) = input.split_once(' ') else { return input.into() };
+    if !matches!(shell.rsplit('/').next(), Some("bash" | "sh" | "zsh" | "dash")) {
+        return input.into();
+    }
+    let Some(command) = ["-lc ", "-c ", "-cl "].iter().find_map(|flags_text| flags.strip_prefix(flags_text))
+        else { return input.into() };
+    if command.starts_with('\'') && command.ends_with('\'') && command.len() >= 2 {
+        return command[1..command.len() - 1].replace(r"'\''", "'").replace(r#"'"'"'"#, "'");
+    }
+    if command.starts_with('"') && command.ends_with('"') && command.len() >= 2 {
+        let mut chars = command[1..command.len() - 1].chars().peekable();
+        let mut unwrapped = String::new();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' && chars.peek().is_some_and(|ch| matches!(ch, '\\' | '"' | '$' | '`')) {
+                unwrapped.push(chars.next().unwrap());
+            } else {
+                unwrapped.push(ch);
+            }
+        }
+        return unwrapped;
+    }
+    command.into()
+}
+
+fn parse_json(text: &str) -> Value {
+    // Shell paths and plain output are much more common than JSON scalars.
+    if looks_like_json(text) { serde_json::from_str(text).unwrap_or_default() } else { Value::Null }
+}
+
+fn looks_like_json(text: &str) -> bool {
+    text.trim_start().starts_with(['{', '['])
+}
+
+fn complete_field(input: &str, key: &str) -> Option<String> {
+    if !looks_like_json(input) {
+        return None;
+    }
+    // Old event text may end in the middle of a field. Recover only complete JSON values.
+    let key = format!("\"{key}\"");
+    let start = input.split_once(&key)?.1.trim_start().strip_prefix(':')?.trim_start();
+    let value = serde_json::Deserializer::from_str(start).into_iter::<Value>().next()?.ok()?;
+    Some(readable(&value, true))
+}
+
+fn readable_input(text: &str, compact: bool) -> String {
+    let value = parse_json(text);
+    if value.is_null() {
+        if looks_like_json(text) && text.ends_with('…') { return "…".into(); }
+        return text.to_owned();
+    }
+    readable(&value, compact)
+}
+
+fn readable(value: &Value, compact: bool) -> String {
+    let separator = if compact { " · " } else { "\n" };
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::Array(values) => values.iter().map(|value| readable(value, compact)).filter(|value| !value.is_empty())
+            .collect::<Vec<_>>().join(separator),
+        Value::Object(object) => {
+            if let Some(text) = value["text"].as_str().filter(|_| object.len() == 1 || value["type"].is_string()) {
+                return text.to_owned();
+            }
+            object.iter().filter(|(key, value)| !value.is_null() && key.as_str() != "type")
+                .filter_map(|(key, value)| {
+                    let text = readable(value, compact);
+                    (!text.is_empty()).then(|| format!("{} {text}", key.replace('_', " ")))
+                }).collect::<Vec<_>>().join(separator)
+        }
+    }
+}
+
+fn result_text(text: &str, value: &Value) -> String {
+    for output in [&value["aggregatedOutput"], &value["result"]["content"], &value["content"],
+        &value["rawOutput"], &value["error"]]
+    {
+        if !output.is_null() {
+            return readable(output, false);
+        }
+    }
+    if value["type"].is_string() && value["status"].is_string() {
+        return String::new();
+    }
+    readable_input(text, false)
+}
+
+fn subagent_tokens(text: &str) -> Option<u64> {
+    static TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"total_tokens:\s*([0-9]+)").unwrap());
+    TOKENS.captures(text)?.get(1)?.as_str().parse().ok()
+}
+
+fn test_counts(output: &str) -> Option<(u64, u64)> {
+    static CARGO: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r"(?m)^\s*test result: (?:ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed").unwrap());
+    static PYTEST: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r"(?m)^\s*=+ ([^\r\n]+) in [0-9.]+s =+\s*$").unwrap());
+    static COUNTS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"([0-9]+) (passed|failed|errors?)\b").unwrap());
+    let mut total: Option<(u64, u64)> = None;
+    for capture in CARGO.captures_iter(output) {
+        let (passed, failed) = total.get_or_insert((0, 0));
+        *passed = passed.saturating_add(capture[1].parse().unwrap_or(0));
+        *failed = failed.saturating_add(capture[2].parse().unwrap_or(0));
+    }
+    total.or_else(|| {
+        let mut total: Option<(u64, u64)> = None;
+        for capture in COUNTS.captures_iter(PYTEST.captures(output)?.get(1)?.as_str()) {
+            let (passed, failed) = total.get_or_insert((0, 0));
+            let count = if &capture[2] == "passed" { passed } else { failed };
+            *count = count.saturating_add(capture[1].parse().unwrap_or(0));
+        }
+        total
+    })
+}
+
+fn git_stat_count(summary: &str, kind: &str) -> Option<u64> {
+    summary.split(',').find_map(|part| {
+        let (count, label) = part.trim().split_once(' ')?;
+        label.starts_with(kind).then(|| count.parse().ok()).flatten()
+    })
+}
+
+fn clock(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms).map_or_else(|| "—".into(), |ts| {
+        ts.with_timezone(&chrono::Local).format("%H:%M").to_string()
+    })
+}
+
+fn display_width(text: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(text)
+}
+
+fn span_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(Span::width).sum()
+}
+
+fn one_line(text: &str) -> String {
+    text.lines().take(2).collect::<Vec<_>>().join(" ").chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch }).collect()
+}
+
+fn fit(text: &str, width: usize) -> String {
+    if width == 0 { String::new() } else { ui::head_fit(text, width) }
+}
+
+fn right_aligned(mut spans: Vec<Span<'static>>, right: &str, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(span_width(&spans));
+    spans.push(Span::raw(" ".repeat(room.saturating_sub(display_width(right)))));
+    spans.push(Span::styled(fit(right, room), theme::dim()));
+    Line::from(spans)
+}
+
+fn wrapped(text: &str, prefix: &str, width: usize) -> Vec<Line<'static>> {
+    text.split('\n').flat_map(|line| ui::wrap_line(&Line::raw(line.to_owned()), width.saturating_sub(prefix.len()).max(1)))
+        .map(|mut line| {
+            line.spans.insert(0, Span::raw(prefix.to_owned()));
+            line
+        }).collect()
+}
+
+fn verdict_style(success: bool) -> (&'static str, Style) {
+    if success { ("✓", theme::ok()) } else { ("✗", theme::err()) }
+}
+
+fn marked(mark: &str, style: Style, body: &str, note: &str, width: usize) -> Vec<Line<'static>> {
+    let indent = "  ";
+    let mut lines = Vec::new();
+    for (i, text) in body.split('\n').enumerate() {
+        let mut spans = if i == 0 { vec![Span::styled(format!("{mark} "), style)] } else { vec![] };
+        spans.push(Span::raw(text.to_owned()));
+        if i == 0 && !note.is_empty() {
+            spans.push(Span::styled(format!("  {note}"), theme::dim()));
+        }
+        lines.extend(ui::wrap_line(&Line::from(spans), width.saturating_sub(indent.len()).max(1))
+            .into_iter().map(|mut line| {
+                line.spans.insert(0, Span::raw(indent));
+                line
+            }));
+    }
+    lines
+}
+
+fn rule_line(rule: &str, width: usize) -> Line<'static> {
+    let mut spans = vec![Span::styled("── ", theme::line()), Span::styled("frag  ", theme::key())];
+    let room = width.saturating_sub(span_width(&spans) + 2);
+    spans.push(Span::raw(fit(&one_line(rule), room)));
+    spans.push(Span::styled(format!(" {}", "─".repeat(width.saturating_sub(span_width(&spans) + 1))), theme::line()));
+    Line::from(spans)
+}
+
+fn tool_line(indent: &str, name: &str, argument: &str, mut tail: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    let mut spans = vec![Span::styled(format!("{indent}▸ "), theme::accent())];
+    let path = name == "apply_patch";
+    let padded = width >= TOOL_PADDING_WIDTH;
+    let name_width = if padded { TOOL_NAME_WIDTH } else { width.saturating_sub(span_width(&spans)) / 2 };
+    let name = fit(name, name_width);
+    let pad = if padded { TOOL_NAME_WIDTH.saturating_sub(display_width(&name)) + 1 } else { 2 };
+    spans.push(Span::styled(name, theme::bold()));
+    let left = width.saturating_sub(span_width(&spans) + pad);
+    let separator = if padded { "   " } else { "  " };
+    let argument = one_line(argument);
+    let tail_room = if argument.is_empty() { left } else { left.saturating_sub(separator.len() + 1) };
+    if span_width(&tail) > tail_room {
+        let text = tail.iter().map(|span| span.content.as_ref()).collect::<String>();
+        tail = vec![Span::styled(fit(&text, tail_room), tail[0].style)];
+    }
+    let room = left.saturating_sub(if tail.is_empty() { 0 } else { span_width(&tail) + separator.len() });
+    if !argument.is_empty() && room > 0 {
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::raw(if path { ui::tail_fit(&argument, room) } else { fit(&argument, room) }));
+        if !tail.is_empty() { spans.push(Span::raw(separator)); }
+    } else if !tail.is_empty() {
+        spans.push(Span::raw(" ".repeat(pad)));
+    }
+    spans.extend(tail);
+    Line::from(spans)
+}
+
+#[cfg(test)]
+#[path = "crew_chat_tests.rs"]
+mod tests;

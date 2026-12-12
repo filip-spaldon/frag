@@ -265,7 +265,7 @@ fn string(value: &Value) -> String { value.as_str().map(str::to_owned).unwrap_or
 
 fn request_key(id: &Value) -> String { string(id) }
 
-fn patch_counts(patch: &str) -> (u32, u32) {
+pub(in crate::crew) fn patch_counts(patch: &str) -> (u32, u32) {
     patch.lines().fold((0, 0), |(added, removed), line| {
         if line.starts_with('+') && !line.starts_with("+++ ") { (added + 1, removed) }
         else if line.starts_with('-') && !line.starts_with("--- ") { (added, removed + 1) }

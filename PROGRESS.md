@@ -524,3 +524,13 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   across turns. Offline build, 414 tests and strict Clippy pass. Fake Claude CLI smoke
   exercised MCP across turns, hook acknowledgement, snapshot undo and launch-file cleanup.
   Authenticated edit and permission checks remain for task 10.
+- 2026-12-12 Crew Phase 2b tasks 10–11: 60 authenticated turns in disposable homes.
+  Claude snapshots passed through Tester and Reviewer with history and undo. Claude
+  outside-root hook and undo, second-process question answers, and ask → bypass → ask
+  respawns with a host permission grant were observed. Codex captured an outside-root
+  preimage. Antigravity reported a tracked edit through ACP, with the crew handoff open.
+  Git commit/discard and seeded restart passed with fixture drivers. Authenticated Git
+  completion and restart remain open. Phase 0 routing scored 4/20 on the original prompt.
+  Fixed snapshots at Git roots, Claude MCP availability for read-only roles, Coordinator
+  dispatch instructions, message delta folding, and stop/pause during handoff drain.
+  Offline build, 417 tests, strict all-targets Clippy and diff checks pass.

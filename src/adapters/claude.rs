@@ -58,7 +58,7 @@ impl ClaudeAdapter {
 
 impl ClaudeAdapter {
     /// `claude -p` over stream-json for one crew role: frag's home, a fresh native session and no
-    /// resume arguments. The read-only roles run in plan mode and never see a write grant.
+    /// resume arguments. Read-only roles have a restricted native tool list.
     pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<Command> {
         req.validate()?;
         req.frag_mcp()?;
@@ -78,7 +78,7 @@ impl ClaudeAdapter {
         }
         let grant = req.grant();
         c.arg("--permission-mode").arg(match grant {
-            super::Grant::ReadOnly => "plan",
+            super::Grant::ReadOnly => "manual",
             super::Grant::Write { ask: true } => "manual",
             super::Grant::Write { ask: false } => "auto",
             super::Grant::Bypass => "bypassPermissions",
@@ -91,10 +91,12 @@ impl ClaudeAdapter {
             // Lets `set_permission_mode` move a running write role to bypass.
             c.arg("--allow-dangerously-skip-permissions");
         }
-        if req.access == Access::ToolsOnly {
-            c.args(["--tools", ""]);
+        // Claude plan mode blocks external MCP calls, including the crew's handoffs.
+        match req.access {
+            Access::ToolsOnly => { c.args(["--tools", ""]); }
+            Access::ReadOnly => { c.args(["--tools", "Read,Glob,Grep"]); }
+            Access::Tests | Access::Write => {}
         }
-        // LIVE-CHECK: verify the server-wide allowlist with the external stdio MCP transport.
         c.args(["--allowedTools", "mcp__frag"]);
         req.apply_env(&mut c, AgentKind::Claude);
         c.env("CLAUDE_CONFIG_DIR", &self.root);

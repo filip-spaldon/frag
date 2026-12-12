@@ -42,7 +42,8 @@ frag must not change how Claude Code or Codex behave, and must not change their 
   process (§9).
 - **N4** Agent data is read-only for frag, with two exceptions:
   1. Opening shared workspace history creates one new native session file in the selected
-     agent's frag home (§8, §16.4).
+     agent's frag home (§8, §16.4). Crew already seeds fresh role sessions from frag history.
+     This exception ends when Phase 4 replaces the existing shared-workspace open path.
   2. Native session files may be deleted, only after the user's explicit interactive
      confirmation (§18).
 
@@ -986,15 +987,20 @@ The mock driver and recorded protocol frames cover the engine without real agent
   tool, and resume from SQLite after a crash.
 - Claude roles use a fresh stream-json session with private prompt and MCP files. Each role
   keeps its process across turns. A rejected live model or permission-mode change starts a
-  fresh process seeded from frag history. The native session ID is informational.
+  fresh process seeded from frag history. The native session ID is informational. Claude
+  Coordinator launches expose crew MCP without native tools. Planner and Reviewer can use
+  Read, Glob, and Grep. Both launch in manual mode so Claude allows external MCP calls.
 - Codex roles open a fresh app-server thread and keep it across turns. Model and effort apply
   on the next turn. Steering and interrupt use the ID from `turn/started`. The driver
-  preserves streamed and completed tool output, including file-change patches.
+  preserves streamed and completed tool output, including file-change patches. A read-only
+  sandbox limits permissions for Planner, Reviewer, and Coordinator.
 - Antigravity roles open a fresh ACP session, verify model, effort and mode selectors, and
   keep the session across turns. The first prompt includes the role instructions and seed.
 - Changes:
   - `snapshots`: a private bare repo `<data>/snapshots/<session>.git` with `--work-tree=/`.
-    Undo per task or file is a new task that can itself be undone. A file the task snapshot could
+    Each tracked root is scanned as a worktree, so a Git repository used as a tracked root
+    includes its eligible files. Undo per task or file is a new task that can itself be undone.
+    A file the task snapshot could
     not hold (over `snapshot_max_file_mb`, past `snapshot_max_files`, or not a regular file) is
     listed as omitted; undo refuses it and never deletes or overwrites it. Undo checks every file
     first, writes restored files to temporary siblings, then renames them. An existing file keeps
@@ -1018,8 +1024,26 @@ The mock driver and recorded protocol frames cover the engine without real agent
   write rows of the role's own crew only. A connection bound to the current driver can follow
   that role across turns. Replacing the driver invalidates the old connection.
 - CLI: `frag crew new` starts the configured role drivers and keeps the foreground engine
-  running. `frag crew show <id>` and `frag crew log <id>` read saved progress. The hidden
-  `--driver mock --script <file>` option uses a fixture.
+  running. `frag crew show <id>` and `frag crew log <id>` read saved progress. Agents stream
+  text into one log row per message. Stop and pause commands can interrupt post-handoff
+  draining. `frag crew run <id>` starts fresh native sessions seeded from the role transcript.
+  The hidden `--driver mock --script <file>` option uses a fixture.
+
+Phase 2b authenticated checks used read-only credential mounts and disposable frag homes.
+Claude Haiku 5.5 low completed a snapshots task through Executor, Tester, and Reviewer,
+with role history and undo. A separate Claude run captured and undid an edit outside the
+tracked roots. Sensitive role questions reached a second CLI process and the answers reached
+the Executor. Switching ask → bypass → ask gave the Executor fresh sessions and restored a
+host permission prompt.
+
+Codex GPT-6 Luna low produced an outside-root update patch and frag saved its original bytes.
+Its completion was not accepted in that run. Antigravity Gemini 4 Hydrogen low applied a
+tracked edit and reported the location in ACP. It did not complete the crew handoff. ACP
+MCP environment forwarding and tool discovery succeeded in separate handshake probes.
+Git acceptance and discard and a seeded restart passed in the isolated CLI with fixture
+drivers. Authenticated completion for those scenarios remains open. The Phase 0 routing
+scorer measured 4/20 on the original Coordinator prompt, below the 18/20 target. It treats
+auxiliary status calls as unexpected. A score for the updated Coordinator prompt is open.
 
 ## 17. Initial content (seed)
 

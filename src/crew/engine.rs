@@ -325,6 +325,7 @@ impl Engine {
             }
             Command::Pause => {
                 ensure!(self.runtime.status == Status::Running, "crew is not running");
+                flush_messages(&tx, &self.sid, self.runtime.active.as_ref(), &mut self.deltas)?;
                 self.runtime.status = Status::Paused;
                 self.log(&tx, "paused", None, "Paused by user", Value::Null)?;
             }
@@ -337,7 +338,7 @@ impl Engine {
             }
             Command::Stop => {
                 shutdown_drivers(&mut self.drivers);
-                transcript::flush(&tx, &self.sid, &mut self.deltas)?;
+                flush_messages(&tx, &self.sid, self.runtime.active.as_ref(), &mut self.deltas)?;
                 self.runtime.queue.clear();
                 self.runtime.active = None;
                 self.runtime.question = None;
@@ -454,8 +455,8 @@ impl Engine {
             self.pause(&error.to_string(), Value::Null)?;
             return Ok(false);
         }
-        if self.runtime.active.is_none() {
-            self.start_turn()?;
+        if self.runtime.active.is_none() && !self.start_turn()? {
+            return Ok(false);
         }
         self.before_edits()?;
         let event = match self.poll() {
@@ -504,7 +505,7 @@ impl Engine {
         Ok(())
     }
 
-    fn start_turn(&mut self) -> Result<()> {
+    fn start_turn(&mut self) -> Result<bool> {
         // Trailing edits and messages belong to the closed turn. Process them before
         // another role can accept the task or a new turn starts on the same driver.
         let draining: Vec<_> = self.drivers.iter().filter_map(|(&role, live)| live.draining.is_some().then_some(role)).collect();
@@ -512,6 +513,12 @@ impl Engine {
             let old = self.drivers.remove(&role).context("missing draining driver")?;
             if let Some(old) = self.drain(role, old)? {
                 self.drivers.insert(role, old);
+            }
+            self.drain_user()?;
+            if self.runtime.status != Status::Running { return Ok(false); }
+            if INTERRUPT.load(Ordering::Relaxed) {
+                self.pause("Interrupted by Ctrl-C", Value::Null)?;
+                return Ok(false);
             }
         }
         let assignment = self.runtime.queue.pop_front().context("no turn queued")?;
@@ -530,7 +537,7 @@ impl Engine {
             driver_id: None });
         self.checkpoint(&tx)?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     fn poll(&mut self) -> Result<Option<DriverEvent>> {
@@ -641,10 +648,15 @@ impl Engine {
                     payload: result.err().map_or(Value::Null, |error| json!(error.to_string())),
                 })?;
             }
+            if let DriverEvent::Message(text) = event {
+                db::event(db, sid, EventInput { kind: "message", role: Some(role), task: closed.task,
+                    parent: Some(closed.event_id), text, payload: Value::Null })?;
+            }
             Ok(())
         };
-        let clean = drain_driver(db, sid, role, old.driver.as_mut(), &closed.key,
-            &|| INTERRUPT.load(Ordering::Relaxed), &mut observe)?;
+        let clean = drain_driver(db, sid, role, old.driver.as_mut(), &closed.key, &|| {
+            Ok(INTERRUPT.load(Ordering::Relaxed) || db::has_drain_interrupt(db, sid)?)
+        }, &mut observe)?;
         self.checkpoint(&self.store.conn)?;
         if clean { return Ok(Some(old)); }
         let _ = old.driver.interrupt();
@@ -664,7 +676,7 @@ impl Engine {
     fn pause(&mut self, reason: &str, payload: Value) -> Result<()> {
         let tx = self.store.immediate_tx()?;
         self.runtime.status = Status::Paused;
-        transcript::flush(&tx, &self.sid, &mut self.deltas)?;
+        flush_messages(&tx, &self.sid, self.runtime.active.as_ref(), &mut self.deltas)?;
         self.log(&tx, "paused", self.runtime.active.as_ref(), reason, payload)?;
         self.checkpoint(&tx)?;
         tx.commit()?;
@@ -682,7 +694,10 @@ impl Engine {
         let closed = Draining { key: turn.key.clone(), task: turn.assignment.task, event_id: turn.event_id };
         let mut terminal = false;
         let exited = matches!(event, DriverEvent::Exited { .. });
-        transcript::buffered(&tx, &self.sid, role, &turn.key, &event, &mut self.deltas)?;
+        let streamed = transcript::buffered(&tx, &self.sid, role, &turn.key, &event, &mut self.deltas)?;
+        if let Some(text) = self.deltas.event_text(&event, streamed) {
+            self.log(&tx, "message", Some(&turn), &text, Value::Null)?;
+        }
         match &event {
             DriverEvent::Ready { native_id, .. } => {
                 let native_id = self.drivers.get(&role).and_then(|live| live.driver.native_id()).unwrap_or(native_id);
@@ -735,12 +750,7 @@ impl Engine {
                     self.log(&tx, "permission_denied", Some(&turn), description, Value::Null)?;
                 }
             }
-            DriverEvent::TurnDone { text, .. } => {
-                terminal = true;
-                if !text.trim().is_empty() {
-                    self.log(&tx, "message", Some(&turn), text, Value::Null)?;
-                }
-            }
+            DriverEvent::TurnDone { .. } => terminal = true,
             DriverEvent::FileChange { path, patch, kind, .. } => {
                 if matches!(self.source, DriverSource::Mock(_)) {
                     // A fixture cannot claim a write that was never authorized or seen.
@@ -755,9 +765,7 @@ impl Engine {
                 }
                 self.log(&tx, "file_change", Some(&turn), path, Value::Null)?;
             }
-            DriverEvent::TextDelta(text) | DriverEvent::Message(text) => {
-                self.log(&tx, "message", Some(&turn), text, Value::Null)?;
-            }
+            DriverEvent::TextDelta(_) | DriverEvent::Message(_) => {}
             DriverEvent::ToolStart { id, name, .. } | DriverEvent::SubagentStart { id, parent: _, name, model: _ } => {
                 let (parent, summary, kind) = match &event {
                     DriverEvent::ToolStart { parent, summary, .. } => (parent.as_deref(), summary.as_str(), "tool_start"),
@@ -792,18 +800,17 @@ impl Engine {
         terminal |= inbox.iter().any(|item| item.kind == "crew_ask");
         let mut finished = false;
         if self.runtime.status == Status::Paused {
+            flush_messages(&tx, &self.sid, Some(&turn), &mut self.deltas)?;
             discard_calls(&tx, &self.sid, &inbox)?;
             close_turn(&tx, &self.sid, &mut self.runtime, &turn, "paused")?;
         } else if terminal && self.runtime.status == Status::Running {
+            flush_messages(&tx, &self.sid, Some(&turn), &mut self.deltas)?;
             let text = if let DriverEvent::TurnDone { text, .. } = &event { text.as_str() } else { "" };
             finish_turn(&tx, &self.sid, &mut self.runtime, &mut self.tracker, &self.roles, &turn, &inbox, text)?;
             close_turn(&tx, &self.sid, &mut self.runtime, &turn, "idle")?;
             finished = true;
         } else {
             self.runtime.active = Some(turn);
-        }
-        if self.runtime.active.is_none() {
-            transcript::flush(&tx, &self.sid, &mut self.deltas)?;
         }
         self.checkpoint(&tx)?;
         tx.commit()?;
@@ -837,7 +844,8 @@ impl Engine {
         self.runtime.pending_write = None;
         let tx = self.store.immediate_tx()?;
         self.log(&tx, "file_change", Some(&turn), &path.display().to_string(), Value::Null)?;
-        transcript::buffered(&tx, &self.sid, turn.assignment.role, &turn.key, &DriverEvent::MockWrite { path: path.display().to_string(), text: String::new() }, &mut self.deltas)?;
+        flush_messages(&tx, &self.sid, Some(&turn), &mut self.deltas)?;
+        transcript::record(&tx, &self.sid, turn.assignment.role, &turn.key, &DriverEvent::MockWrite { path: path.display().to_string(), text: String::new() })?;
         self.runtime.active = Some(turn);
         self.checkpoint(&tx)?;
         tx.commit()?;
@@ -845,43 +853,49 @@ impl Engine {
     }
 }
 
-/// Polls `driver` to the TurnDone of the closed turn `key` (at most `DRAIN_LIMIT`), recording its
-/// events. Nobody can answer now: a permission request is denied and a question interrupts the
-/// driver. True when the turn ended cleanly; false on exit, error, timeout or interrupt.
+fn flush_messages(db: &Connection, sid: &str, turn: Option<&Turn>, buffer: &mut transcript::Deltas) -> Result<()> {
+    if let Some(text) = transcript::flush(db, sid, buffer)? {
+        let turn = turn.context("buffered message without a turn")?;
+        db::event(db, sid, EventInput { kind: "message", role: Some(turn.assignment.role),
+            task: turn.assignment.task, parent: Some(turn.event_id), text: &text, payload: Value::Null })?;
+    }
+    Ok(())
+}
+
+/// Polls the closed turn to completion, unless it times out, exits or is interrupted.
 pub(super) fn drain_driver(db: &Connection, sid: &str, role: Role, driver: &mut dyn Driver, key: &str,
-                           interrupted: &dyn Fn() -> bool, observe: &mut dyn FnMut(&DriverEvent) -> Result<()>) -> Result<bool> {
+                           interrupted: &dyn Fn() -> Result<bool>, observe: &mut dyn FnMut(&DriverEvent) -> Result<()>) -> Result<bool> {
     let deadline = std::time::Instant::now() + DRAIN_LIMIT;
     let mut buffer = transcript::Deltas::default();
     let mut clean = false;
     for _ in 0..DRAIN_EVENTS {
-        if interrupted() {
+        if interrupted()? || std::time::Instant::now() >= deadline {
             break;
         }
-        match driver.poll() {
-            Ok(Some(event @ DriverEvent::TurnDone { .. })) => {
-                transcript::buffered(db, sid, role, key, &event, &mut buffer)?;
-                clean = true;
-                break;
-            }
-            Ok(Some(event @ DriverEvent::Exited { .. })) => {
-                transcript::buffered(db, sid, role, key, &event, &mut buffer)?;
-                break;
+        let event = match driver.poll() {
+            Ok(Some(event)) => event,
+            Ok(None) => {
+                thread::sleep(Duration::from_millis(50));
+                continue;
             }
             Err(_) => break,
-            Ok(Some(event)) => {
-                transcript::buffered(db, sid, role, key, &event, &mut buffer)?;
-                observe(&event)?;
-                match &event {
-                    DriverEvent::Permission { id, .. } if driver.answer(id.clone(), Answer::Permission(false)).is_err() => break,
-                    DriverEvent::Question { .. } if driver.interrupt().is_err() => break,
-                    _ => {}
-                }
-            }
-            Ok(None) if std::time::Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-            Ok(None) => break,
+        };
+        let streamed = transcript::buffered(db, sid, role, key, &event, &mut buffer)?;
+        if let Some(text) = buffer.event_text(&event, streamed) {
+            observe(&DriverEvent::Message(text))?;
+        }
+        match &event {
+            DriverEvent::TurnDone { .. } => { clean = true; break; }
+            DriverEvent::Exited { .. } => break,
+            DriverEvent::Permission { id, .. } if driver.answer(id.clone(), Answer::Permission(false)).is_err() => break,
+            DriverEvent::Question { .. } if driver.interrupt().is_err() => break,
+            DriverEvent::Message(_) => {}
+            _ => observe(&event)?,
         }
     }
-    transcript::flush(db, sid, &mut buffer)?;
+    if let Some(text) = transcript::flush(db, sid, &mut buffer)? {
+        observe(&DriverEvent::Message(text))?;
+    }
     Ok(clean)
 }
 

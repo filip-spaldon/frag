@@ -12,6 +12,9 @@ fn parses_recorded_controls_and_result() -> Result<()> {
         }
     }
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Ready { .. })));
+    driver.frame(&serde_json::from_str(&fixture("claude-plan-mcp-live.jsonl"))?);
+    assert!(driver.events.iter().any(|event| matches!(event,
+        DriverEvent::ToolEnd { ok: false, summary, .. } if summary.contains("while in plan mode"))));
     assert!(driver.events.iter().any(|e| matches!(e, DriverEvent::Exited { error: Some(error), .. } if error.contains("Not logged in"))));
     Ok(())
 }

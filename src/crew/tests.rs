@@ -554,7 +554,7 @@ fn role_events_become_searchable_items_and_deltas_fold() -> Result<()> {
             DriverEvent::ToolEnd { id: "b1".into(), ok: true, summary: "x".repeat(20_000) },
             write("sample", "first"),
             DriverEvent::FileChange { path: "sample".into(), added: 1, removed: 0, patch: None, kind: None },
-            delta("All "), delta("done"), done(),
+            done(), delta("All "), delta("done"), DriverEvent::Message("All done".into()), message("All done"),
         ]]),
     ].into()))?;
     let mut engine = fixture.create(off())?;
@@ -566,6 +566,9 @@ fn role_events_become_searchable_items_and_deltas_fold() -> Result<()> {
         .query_map([&seg], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
     let assistant: Vec<_> = rows.iter().filter(|r| r.0 == "assistant").filter_map(|r| r.1.clone()).collect();
     assert_eq!(assistant, ["Cleaning pelicans", "All done"], "{rows:?}");
+    let logged: Vec<_> = db::events(&store.conn, engine.id())?.into_iter()
+        .filter(|event| event.kind == "message").map(|event| event.text).collect();
+    assert_eq!(logged, ["Cleaning pelicans", "All done"]);
     assert_eq!(rows[0].0, "user");
     assert!(rows.iter().any(|r| r.2.as_deref().is_some_and(|m| m.contains("file change sample +1 -0"))));
     let output: String = store.conn.query_row("SELECT tool_output FROM items WHERE segment_id=?1 AND tool_call_id='b1'", [&seg], |r| r.get(0))?;
@@ -1133,13 +1136,43 @@ fn drain_denies_permissions_interrupts_questions_and_honors_ctrl_c() -> Result<(
         DriverEvent::Permission { id: "p1".into(), description: "write x".into(), path: Some("x".into()) },
         DriverEvent::Question { id: "q1".into(), text: "which?".into(), options: vec![] },
     ].into() };
-    let clean = super::engine::drain_driver(&store.conn, &sid, Role::Executor, &mut driver, "k1", &|| false, &mut |_| Ok(()))?;
+    let clean = super::engine::drain_driver(&store.conn, &sid, Role::Executor, &mut driver, "k1", &|| Ok(false), &mut |_| Ok(()))?;
     assert!(clean);
     assert_eq!(*log.lock().unwrap(), ["answer p1 Permission(false)", "interrupt"]);
     // Ctrl-C ends the drain at once and the driver does not count as finished.
     let mut driver = Idle { log: log.clone(), events: [delta("never read")].into() };
-    assert!(!super::engine::drain_driver(&store.conn, &sid, Role::Executor, &mut driver, "k1", &|| true, &mut |_| Ok(()))?);
+    assert!(!super::engine::drain_driver(&store.conn, &sid, Role::Executor, &mut driver, "k1", &|| Ok(true), &mut |_| Ok(()))?);
     assert_eq!(driver.events.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn inbox_stop_and_pause_end_a_closed_turn_drain() -> Result<()> {
+    for command in [Command::Pause, Command::Stop] {
+        let fixture = Fixture::new(Script::default())?;
+        let engine = fixture.create(off())?;
+        let store = fixture.store()?;
+        let sid = engine.id();
+        transcript::user(&store.conn, sid, Role::Executor, "k1", "Work")?;
+        let mut driver = Idle { log: Default::default(), events: [delta("last words")].into() };
+        let check_count = std::cell::Cell::new(0);
+        let mut observed = Vec::new();
+        let clean = super::engine::drain_driver(&store.conn, sid, Role::Executor, &mut driver, "k1", &|| {
+            let count = check_count.get() + 1;
+            check_count.set(count);
+            if count == 2 {
+                db::enqueue(&store.conn, sid, Role::Coordinator, super::engine::USER_TURN,
+                    super::engine::USER_KIND, &command.to_wire(None))?;
+            }
+            db::has_drain_interrupt(&store.conn, sid)
+        }, &mut |event| {
+            if let DriverEvent::Message(text) = event { observed.push(text.clone()); }
+            Ok(())
+        })?;
+        assert!(!clean);
+        assert_eq!(observed, ["last words"]);
+        assert_eq!(db::user_commands(&store.conn, sid)?.len(), 1);
+    }
     Ok(())
 }
 

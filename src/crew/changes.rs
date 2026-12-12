@@ -482,19 +482,29 @@ impl Tracker {
     }
 
     fn scan(&self) -> Result<Option<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)>> {
-        let roots: Vec<_> = self.roots.iter().map(|root| root.strip_prefix("/").map(|p| if p.as_os_str().is_empty() { OsStr::new(".") } else { p.as_os_str() })).collect::<Result<_, _>>()?;
-        let names = self.git(&["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--"], &roots, None)?;
-        let (mut files, mut omitted) = (BTreeSet::new(), BTreeSet::new());
-        for path in nul_paths(&names).map(|p| Path::new("/").join(p)).filter(|p| candidate(p)) {
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_file() && meta.len() <= self.max_bytes => {
-                    files.insert(path);
-                    if files.len() > self.max_files {
-                        return Ok(None);
+        let mut files = BTreeSet::new();
+        let mut omitted = BTreeSet::new();
+        for root in &self.roots {
+            // With / as the worktree Git lists a nested repository as one directory entry.
+            // Enumerate each tracked root in its own worktree with an empty private index.
+            let paths = if root.is_dir() {
+                let names = self.git_with_worktree(&["ls-files", "--others", "--exclude-standard", "-z"],
+                    &[], None, Some(root))?;
+                nul_paths(&names).map(|p| root.join(p)).collect()
+            } else {
+                vec![root.clone()]
+            };
+            for path in paths.into_iter().filter(|p| candidate(p)) {
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_file() && meta.len() <= self.max_bytes => {
+                        files.insert(path);
+                        if files.len() > self.max_files {
+                            return Ok(None);
+                        }
                     }
+                    Ok(_) => { omitted.insert(path); }
+                    Err(_) => {}
                 }
-                Ok(_) => { omitted.insert(path); }
-                Err(_) => {}
             }
         }
         Ok(Some((files, omitted)))
@@ -507,7 +517,7 @@ impl Tracker {
             input.push(0);
         }
         if !input.is_empty() {
-            self.git(&["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"], &[], Some(&input))?;
+            self.git(&["update-index", "--add", "--replace", "-z", "--stdin"], &[], Some(&input))?;
         }
         Ok(())
     }
@@ -549,6 +559,11 @@ impl Tracker {
     }
 
     fn git(&self, args: &[&str], paths: &[&OsStr], input: Option<&[u8]>) -> Result<Vec<u8>> {
+        self.git_with_worktree(args, paths, input, None)
+    }
+
+    fn git_with_worktree(&self, args: &[&str], paths: &[&OsStr], input: Option<&[u8]>,
+                         worktree: Option<&Path>) -> Result<Vec<u8>> {
         let mut cmd = Command::new("git");
         for (key, _) in std::env::vars_os() {
             if key.as_encoded_bytes().starts_with(b"GIT_") {
@@ -561,7 +576,10 @@ impl Tracker {
         if self.mode == Changes::Snapshots {
             cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_ATTR_NOSYSTEM", "1").current_dir("/").arg("--git-dir").arg(&self.repo);
-            if args.first() != Some(&"init") {
+            if let Some(root) = worktree {
+                cmd.current_dir(root).arg("--work-tree").arg(root)
+                    .env("GIT_INDEX_FILE", self.repo.join("scan-index"));
+            } else if args.first() != Some(&"init") {
                 cmd.arg("--work-tree=/");
             }
         } else {
@@ -749,6 +767,29 @@ mod tests {
         assert!(!cwd.join("added").exists());
         assert_eq!(fs::read_to_string(cwd.join("main"))?, "old\n");
         assert_eq!(fs::read_to_string(cwd.join("unchanged"))?, "keep");
+        Ok(())
+    }
+
+    #[test]
+    fn snapshots_cover_shell_edits_in_a_git_worktree() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let cwd = root.join("repo");
+        fs::create_dir(&cwd)?;
+        let readme = cwd.join("README.md");
+        let extra = root.join("outside.txt");
+        fs::write(&readme, "# Fixture\n")?;
+        fs::write(&extra, "outside before\n")?;
+        let init = Command::new("git").current_dir(&cwd).args(["init", "--template=", "-q"]).output()?;
+        check_git(&init, "init")?;
+        let mut tracker = Tracker::new(Changes::Snapshots, &cwd, &root.join("data"), "test", std::slice::from_ref(&extra), (50, 5))?;
+        tracker.begin_task(1, "Edit fixture")?;
+        fs::write(&readme, "# Fixture\nCrew verified.\n")?;
+        fs::write(&extra, "outside after\n")?;
+        assert_eq!(tracker.end_task(1, true)?.files, [extra.clone(), readme.clone()]);
+        tracker.undo(1, None, "undo")?;
+        assert_eq!(fs::read_to_string(readme)?, "# Fixture\n");
+        assert_eq!(fs::read_to_string(extra)?, "outside before\n");
         Ok(())
     }
 

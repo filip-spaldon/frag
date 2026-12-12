@@ -103,34 +103,68 @@ pub struct Deltas {
     role: Option<Role>,
     key: String,
     text: String,
+    last_message: Option<String>,
 }
 
-/// Like `record`, but a text delta only grows the buffer; any other event (and a delta of another
-/// turn) writes the buffered text first, so a stream costs one write per run of deltas.
-pub fn buffered(db: &Connection, sid: &str, role: Role, key: &str, event: &DriverEvent, buffer: &mut Deltas) -> Result<()> {
+/// Records an event and returns any complete streamed message for the crew log.
+pub fn buffered(db: &Connection, sid: &str, role: Role, key: &str, event: &DriverEvent, buffer: &mut Deltas) -> Result<Option<String>> {
+    let previous = if buffer.key != key {
+        let previous = flush(db, sid, buffer)?;
+        buffer.key = key.to_owned();
+        buffer.last_message = None;
+        previous
+    } else {
+        None
+    };
     if let DriverEvent::TextDelta(text) = event {
-        if buffer.role != Some(role) || buffer.key != key {
-            flush(db, sid, buffer)?;
-            (buffer.role, buffer.key) = (Some(role), key.to_owned());
-        }
+        buffer.role = Some(role);
         if buffer.text.len() < MESSAGE_CAP {
             buffer.text.push_str(text);
             let end = buffer.text.floor_char_boundary(MESSAGE_CAP);
             buffer.text.truncate(end);
         }
-        return Ok(());
+        return Ok(previous);
     }
-    flush(db, sid, buffer)?;
-    record(db, sid, role, key, event)
+    if matches!(event, DriverEvent::Ready { .. } | DriverEvent::Usage { .. } | DriverEvent::Cost { .. }) {
+        return Ok(previous);
+    }
+    let flushed = flush(db, sid, buffer)?;
+    record(db, sid, role, key, event)?;
+    Ok(flushed.or(previous))
 }
 
-/// Writes the buffered deltas to the transcript.
-pub fn flush(db: &Connection, sid: &str, buffer: &mut Deltas) -> Result<()> {
+/// Writes the buffered deltas to the transcript and returns the message for the crew log.
+pub fn flush(db: &Connection, sid: &str, buffer: &mut Deltas) -> Result<Option<String>> {
     let text = std::mem::take(&mut buffer.text);
     if let Some(role) = buffer.role.take() && !text.is_empty() {
-        record(db, sid, role, &buffer.key, &DriverEvent::TextDelta(text))?;
+        let event = DriverEvent::TextDelta(text);
+        record(db, sid, role, &buffer.key, &event)?;
+        if let DriverEvent::TextDelta(text) = event {
+            return Ok(Some(text));
+        }
     }
-    Ok(())
+    Ok(None)
+}
+
+impl Deltas {
+    /// Prefer complete text and omit a terminal summary that repeats the last message.
+    pub fn event_text(&mut self, event: &DriverEvent, streamed: Option<String>) -> Option<String> {
+        let text = match event {
+            DriverEvent::Message(text) | DriverEvent::TurnDone { text, .. } if !text.trim().is_empty() => {
+                let text = short(text, MESSAGE_CAP);
+                if matches!(event, DriverEvent::TurnDone { .. }) && streamed.is_none()
+                    && self.last_message.as_ref() == Some(&text) {
+                    return None;
+                }
+                Some(text)
+            }
+            _ => streamed,
+        };
+        if let Some(text) = &text {
+            self.last_message = Some(text.clone());
+        }
+        text
+    }
 }
 
 /// Records one driver event of the role's turn `key`.

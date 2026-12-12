@@ -130,6 +130,13 @@ pub fn user_commands(db: &Connection, sid: &str) -> Result<Vec<InboxItem>> {
     Ok(items)
 }
 
+/// Stop and pause can interrupt a driver while its closed turn drains.
+pub fn has_drain_interrupt(db: &Connection, sid: &str) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM crew_inbox WHERE session_id=?1
+        AND turn_id='user' AND kind='user_cmd' AND status='pending'
+        AND json_extract(payload_json, '$.cmd') IN ('stop','pause'))", [sid], |r| r.get(0))?)
+}
+
 /// Status and answer of one inbox item, for a sender waiting to see what the engine did with it.
 pub fn inbox_result(db: &Connection, sid: &str, id: i64) -> Result<(String, Option<String>)> {
     Ok(db.query_row("SELECT status,answer_json FROM crew_inbox WHERE session_id=?1 AND id=?2",

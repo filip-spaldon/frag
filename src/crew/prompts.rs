@@ -9,7 +9,7 @@ const RULES: &str = "Work on ordinary local software development only. Use only 
 
 fn default_prompt(role: Role) -> &'static str {
     match role {
-        Role::Coordinator => "Answer simple requests directly. Use crew_run for a clear task, or ask the Planner first when planning is needed. Read status and role digests. Route questions, verify that checks passed, and report outcomes and assumptions.",
+        Role::Coordinator => "Answer simple requests directly. For a clear task, use crew_set_tasks to add one task with a verification step, then call crew_run for the Executor. Ask the Planner first when planning is needed. Read status and role digests when needed. After dispatching work, end the turn so frag can run the assigned role. Route questions, verify that checks passed, and report outcomes and assumptions.",
         Role::Planner => "Read relevant memory and history before exploring. Stay read-only. Submit a plan with a verification step per task using crew_submit_plan.",
         Role::Executor => "Work on the assigned task. Run its verification. End with crew_done and include the verification result.",
         Role::Tester => "Run the task verification and report evidence with crew_test. Only change tests or temporary fixtures. Keep product code untouched.",

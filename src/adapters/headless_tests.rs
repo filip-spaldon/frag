@@ -152,14 +152,14 @@ fn claude_permission_modes() {
     for approvals in [Approvals::Auto, Approvals::Ask, Approvals::Bypass] {
         for role in [Role::Planner, Role::Reviewer, Role::Coordinator] {
             let ro = a(role, approvals);
-            assert_eq!(value(&ro, "--permission-mode"), "plan");
+            assert_eq!(value(&ro, "--permission-mode"), "manual");
+            assert_eq!(value(&ro, "--tools"), if role == Role::Coordinator { "" } else { "Read,Glob,Grep" });
             assert!(!ro.contains(&"--allow-dangerously-skip-permissions".to_string()));
             assert!(!ro.iter().any(|x| x.contains("bypass")));
         }
     }
     let coordinator = a(Role::Coordinator, Approvals::Auto);
     assert_eq!(value(&coordinator, "--tools"), "");
-    assert!(!a(Role::Planner, Approvals::Auto).contains(&"--tools".to_string()));
 }
 
 #[test]

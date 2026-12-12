@@ -71,6 +71,16 @@ fn parses_recorded_acp_reply_and_usage() -> Result<()> {
 }
 
 #[test]
+fn parses_recorded_acp_edit_location() -> Result<()> {
+    let mut driver = test_driver(true)?;
+    driver.active = Some(90);
+    driver.frame(serde_json::from_str(&fixture("agy-acp-edit-live.jsonl"))?)?;
+    assert!(driver.events.iter().any(|event| matches!(event,
+        DriverEvent::FileChange { path, patch: None, kind: None, .. } if path == "/fixture/README.md")));
+    Ok(())
+}
+
+#[test]
 fn agy_child_checks_setup_controls_and_fresh_seed() -> Result<()> {
     let mut driver = test_driver(false)?;
     driver.send(turn("seed and prompt"))?;

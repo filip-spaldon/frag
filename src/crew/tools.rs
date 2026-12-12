@@ -59,13 +59,13 @@ pub fn schema(name: &str) -> Value {
 
 pub fn definitions(role: Role) -> impl Iterator<Item = Value> {
     names(role).map(|name| json!({"name":name, "inputSchema":schema(name), "description":match name {
-        "crew_run" => "Assign one role its next turn.",
+        "crew_run" => "Assign one role its next turn. For the Executor, queue crew_set_tasks first if there is no pending task, then end your turn after dispatch.",
         "crew_set_tasks" => "Add verified tasks to the crew plan.",
         "crew_task" => "Skip a pending task or reopen a skipped task.",
         "crew_ask_user" => "Pause for the user's answer. Forward a role's question using its inbox ID in for.",
         "crew_answer" => "Answer the current role question from known context.",
         "crew_submit_plan" => "Submit tasks with verification steps.",
-        "crew_done" => "Finish the executor turn with a summary and verification.",
+        "crew_done" => "Finish the active executor task with summary and verification. The task ID is implicit.",
         "crew_test" => "Report test result and evidence.",
         "crew_review" => "Report review verdict and findings.",
         "crew_ask" => "Ask the Coordinator a question and end this turn. Mark scope, deletion, outside files and public actions sensitive.",

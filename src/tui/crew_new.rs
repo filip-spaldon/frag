@@ -368,7 +368,8 @@ pub(super) fn agent_defaults(ctx: &Ctx, agent: AgentKind) -> RoleConfig {
 fn horizontal(key: KeyEvent) -> bool { matches!(key.code, KeyCode::Left | KeyCode::Right) }
 
 fn cycle<T: Clone + PartialEq>(choices: &[T], value: &T, key: KeyEvent) -> T {
-    let index = choices.iter().position(|choice| choice == value).unwrap_or(0);
+    // A value that is not offered (git on a dirty tree) moves to the first choice.
+    let Some(index) = choices.iter().position(|choice| choice == value) else { return choices[0].clone() };
     let offset = if key.code == KeyCode::Left { choices.len() - 1 } else { 1 };
     choices[(index + offset) % choices.len()].clone()
 }

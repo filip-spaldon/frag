@@ -3354,6 +3354,7 @@ fn crew_approval_card_defaults_to_deny_and_never_takes_letters() -> anyhow::Resu
         for text in ["Approval needed", "[Deny]", "Allow"] {
             assert!(out.contains(text), "{text} at {w}x{h}\n{out}");
         }
+        if w >= 60 && h > 8 { assert!(out.contains("Approval needed · Executor"), "{w}x{h}\n{out}"); }
         if w >= 120 { assert!(out.contains("Write file") && out.contains("src/lib.rs"), "{w}x{h}\n{out}"); }
     }
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
@@ -3938,6 +3939,56 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
 }
 
 #[test]
+fn crew_console_sidebar_keeps_effort_hangs_task_lines_and_names_changes() -> anyhow::Result<()> {
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Sidebar fixture")?;
+    let conn = &fx.app.ctx.store.conn;
+    conn.execute("UPDATE crew_roles SET model='gemini-4-hydrogen-preview',effort='high' WHERE session_id=?1 AND role='reviewer'", [&sid])?;
+    conn.execute("INSERT INTO crew_tasks(session_id,ord,title,details_md,verify_md,status,tries,diff_stat)
+        VALUES (?1,1,'Update the sample file','','','accepted',1,?2)", rusqlite::params![sid,
+        json!({"files":["/a"],"stat":" a | 1 +\n 1 file changed, 1 insertion(+)\n"}).to_string()])?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut fx.app, 120, 30);
+    // A long model name gives way: the effort stays visible at the pane edge.
+    assert!(out.lines().any(|line| line.contains("Reviewer") && line.contains("… high")), "{out}");
+    // A wrapped task line hangs under its title, not at the pane edge.
+    let wrapped = out.lines().skip_while(|line| !line.contains("│ 1 Update the sample")).nth(1).unwrap_or_default();
+    assert!(wrapped.starts_with("│   "), "{wrapped}\n{out}");
+    assert!(out.contains("changes off"), "{out}");
+    // The Plan panel names its scroll keys.
+    crate::crew::db::event(&fx.app.ctx.store.conn, &sid, crate::crew::db::EventInput { kind: "plan", role: None, task: None,
+        parent: None, text: "Planner submitted a plan", payload: json!({}) })?;
+    fx.app.on_key(code(KeyCode::Esc));
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('2'));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("↑↓ Scroll · tab Focus · esc Back"), "{out}");
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] { render(&mut fx.app, w, h); }
+    Ok(())
+}
+
+#[test]
+fn crew_diff_counts_files_in_the_singular() {
+    assert_eq!(super::crew_diff::files_text(1), "1 file");
+    assert_eq!(super::crew_diff::files_text(2), "2 files");
+}
+
+#[test]
+fn crew_card_text_wraps_on_words() {
+    let card = super::crew_card::Card::approvals("ask");
+    for width in [40u16, 50, 60] {
+        let lines = card.lines(width, 10, false).iter().map(ToString::to_string).collect::<Vec<_>>();
+        for word in ["Bypass", "approvals", "confirmation."] {
+            assert!(lines.iter().any(|line| line.split(' ').any(|part| part == word)), "{word} at {width}: {lines:?}");
+        }
+    }
+}
+
+#[test]
 fn crew_roles_tab_toggles_shared_subagents_of_a_role() -> anyhow::Result<()> {
     use super::console::Action;
     use crate::crew::{engine::Command, model::Role};
@@ -4378,6 +4429,16 @@ fn crew_new_dialog_lets_review_only_start_on_a_dirty_git_tree_in_snapshots() -> 
         assert!(flat.contains("git repo · main · dirty"), "{w}x{h}: {flat}");
     }
     let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
+    form.preset = "review-only".into();
+    assert!(form.folder(&fx.app.ctx).is_ok());
+    // Left from a blocked git (default preset) moves to snapshots, the next mode, not to off.
+    form.preset = "default".into();
+    fx.app.on_key(KeyEvent::from(KeyCode::Down));
+    fx.app.on_key(KeyEvent::from(KeyCode::Down));
+    fx.app.on_key(KeyEvent::from(KeyCode::Left));
+    let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
+    assert_eq!(form.changes, crate::crew::model::Changes::Snapshots);
+    form.changes = crate::crew::model::Changes::Git;
     form.preset = "review-only".into();
     assert!(form.folder(&fx.app.ctx).is_ok());
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {

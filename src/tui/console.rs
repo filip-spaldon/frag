@@ -672,7 +672,8 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, config: &Path, message:
     } else if console.tab == Tab::Roles && console.panel && !console.read_only() {
         if frame.area().width < 90 { "↑↓ Role · a m e o · s Subagents · p Prompt".into() }
         else { "↑↓ Role · a Agent · m Model · e Effort · o On/off · s Subagents · p Prompt · ^s Preset".into() }
-    } else if console.tab == Tab::Chat && console.panel {
+    } else if console.tab == Tab::Plan && console.panel { "↑↓ Scroll · tab Focus · esc Back".into() }
+    else if console.tab == Tab::Chat && console.panel {
         if frame.area().width < 70 { "↑↓ Scroll · enter Expand · f Filter".into() }
         else if frame.area().width < 100 || console.read_only() { "↑↓ Scroll · enter Expand · f Filter · tab Focus · esc Back".into() }
         else { "↑↓ Scroll · enter Expand · f Filter · r Role · a m e o · tab Focus · esc Back".into() }
@@ -798,13 +799,18 @@ fn draw_plan(frame: &mut Frame, area: Rect, data: &Overview, scroll: u16, max: &
     frame.render_widget(Paragraph::new(lines.into_iter().skip(scroll).collect::<Vec<_>>()), area);
 }
 
-fn role_lines(data: &Overview, selected: Option<Role>, details: bool) -> Vec<Line<'static>> {
+fn role_lines(data: &Overview, selected: Option<Role>, details: bool, width: usize) -> Vec<Line<'static>> {
     data.roles.iter().flat_map(|role| {
         let mark = if selected == Some(role.role) { theme::selected() } else { theme::bold() };
         let mut spans = vec![Span::styled(format!("{:<12}", role_name(role.role)), mark)];
         if let Some(agent) = role.agent {
             spans.push(Span::styled(agent.name(), theme::agent(agent)));
-            spans.push(Span::raw(format!(" {} {}", role.model, role.effort)));
+            // A long model name gives way to the effort, which would be cut at the pane edge.
+            let room = width.saturating_sub(12 + agent.name().chars().count() + 2 + role.effort.chars().count());
+            let model = if role.model.chars().count() > room && room > 1 {
+                format!("{}…", role.model.chars().take(room - 1).collect::<String>())
+            } else { role.model.clone() };
+            spans.push(Span::raw(format!(" {model} {}", role.effort)));
         } else {
             spans.push(Span::raw("off"));
         }
@@ -834,9 +840,9 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, console: &Console, tokens: &str) 
         Constraint::Length(6 + u16::from(data.continued.is_some()) + u16::from(!console.quotas.is_empty())),
     ]).areas(area);
     let selected = (console.panel && !console.read_only()).then(|| Role::ALL[console.role_index]);
-    let role_lines = role_lines(data, selected, area.height >= 23);
+    let role_lines = role_lines(data, selected, area.height >= 23, usize::from(super::ui::pane("", false).inner(roles).width));
     frame.render_widget(Paragraph::new(role_lines).block(super::ui::pane("Roles", false)), roles);
-    let task_lines = data.tasks.iter().map(|task| {
+    let task_lines = data.tasks.iter().flat_map(|task| {
         let diff = task.diff_stat.as_deref().and_then(|stat| serde_json::from_str::<DiffStat>(stat).ok())
             .map_or_else(String::new, |stat| {
                 let files = stat.files.len();
@@ -844,14 +850,20 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, console: &Console, tokens: &str) 
                 format!(" · {files} file{}{lines}", if files == 1 { "" } else { "s" })
             });
         let tries = if task.tries > 1 { format!(" · try {}", task.tries) } else { String::new() };
-        Line::raw(format!("{} {} · {}{tries}{diff}", task.ord, task.input.title, task.status))
+        // Wrapped lines hang under the title, not under the task number.
+        let indent = task.ord.to_string().len() + 1;
+        let text = format!("{} · {}{tries}{diff}", task.input.title, task.status);
+        let width = usize::from(super::ui::pane("", false).inner(tasks).width).saturating_sub(indent).max(1);
+        super::app::wrap_text(&text, width).into_iter().enumerate().map(move |(i, line)| {
+            Line::raw(if i == 0 { format!("{} {line}", task.ord) } else { format!("{:indent$}{line}", "") })
+        }).collect::<Vec<_>>()
     }).collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(task_lines).wrap(Wrap { trim: false }).block(super::ui::pane("Tasks", false)), tasks);
+    frame.render_widget(Paragraph::new(task_lines).block(super::ui::pane("Tasks", false)), tasks);
     let tracking = data.tracker.branch.clone().unwrap_or_else(|| {
         data.tracker.roots.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
     });
     let tracking = if tracking == data.row.cwd { String::new() } else { format!(" · {tracking}") };
-    let mut text = format!("{}\n{}{}\n{} · {tokens} tok · {}", data.row.cwd, data.row.changes, tracking, data.row.approvals, data.elapsed());
+    let mut text = format!("{}\nchanges {}{}\n{} · {tokens} tok · {}", data.row.cwd, data.row.changes, tracking, data.row.approvals, data.elapsed());
     let used = data.roles.iter().filter_map(|role| role.agent).fold(Vec::new(), |mut used, agent| {
         if !used.contains(&agent) { used.push(agent); }
         used

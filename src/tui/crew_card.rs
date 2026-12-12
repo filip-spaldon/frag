@@ -68,7 +68,7 @@ impl Card {
                 let (text, _) = event("'permission'")?;
                 let path = waiting["path"].as_str().map(|path| format!(" · {path}")).unwrap_or_default();
                 let role = role(&runtime["active"]["assignment"]["role"]).unwrap_or(Role::Executor);
-                Self { id, role, kind: Kind::Permission, title: "Approval needed".into(), text: format!("{text}{path}"), options: Vec::new() }
+                Self { id, role, kind: Kind::Permission, title: format!("Approval needed · {}", role_name(role)), text: format!("{text}{path}"), options: Vec::new() }
             }
             "Retry" => {
                 let (text, _) = event("'ask_user'")?;
@@ -184,8 +184,8 @@ impl Card {
             let merged = crate::cli::truncate(&format!("{} · {text}", self.title), width);
             return [Line::styled(merged, theme::warn()), hint].into_iter().take(cap.max(1)).collect();
         }
-        let chars = text.chars().collect::<Vec<_>>();
-        let mut rows = chars.chunks(width).map(|chunk| chunk.iter().collect::<String>()).collect::<Vec<_>>();
+        // Word wrap: a narrow console never splits a word mid-way ("wr" / "ite").
+        let mut rows = super::app::wrap_text(&text, width);
         if rows.len() > cap - 2 {
             rows.truncate(cap - 2);
             if let Some(last) = rows.last_mut() { *last = crate::cli::truncate(&format!("{last}…"), width); }

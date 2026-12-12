@@ -48,7 +48,7 @@ impl Diff {
                 Changes::Snapshots => change.after.is_some() && !files.is_empty()
                     && files.iter().all(|file| tracker.has_preimage(task, file)),
             };
-            let mut label = format!("#{task} {} · {} files", change.title, files.len());
+            let mut label = format!("#{task} {} · {}", change.title, files_text(files.len()));
             if let Some(summary) = stat.as_ref().and_then(|stat| stat.stat.lines().last()) {
                 label.push_str(&format!(" · {}", summary.trim()));
             }
@@ -169,3 +169,6 @@ impl Diff {
         frame.render_widget(Paragraph::new(lines), patch);
     }
 }
+
+/// "1 file", "2 files".
+pub(super) fn files_text(count: usize) -> String { format!("{count} file{}", if count == 1 { "" } else { "s" }) }

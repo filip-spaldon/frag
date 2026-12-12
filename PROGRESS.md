@@ -911,3 +911,17 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   577 workspace tests (twice), strict all-targets Clippy 0 warnings. tmux: New crew dialog
   (default clean, default dirty+git with enter, review-only dirty+git, big folder) at 160x8,
   120x30, 60x16, 50x30.
+
+### 2026-12-12 · crew phase 12 batch F: review of batch R/L/D, console design pass
+- Review of ed6903e..5392188 (stall/open tools, head_rewritten, review-only snapshot fallback,
+  memory pass vs proposals, `run-tasks`, armed HEAD options, dialog git guard and wrapping): no
+  confirmed bug. Known by-design risks: a tool call without an end keeps stall detection off for
+  its turn; never-picked proposals skip the automatic memory pass.
+- Console fixes from a mock-crew tmux pass (160x8, 120x30, 60x16, 50x30): card text wraps on
+  words (`/approvals` picker split "wr/ite" at 60 columns); permission card title names the role
+  (`Approval needed · Executor`); sidebar role rows shorten a long model so the effort is not cut;
+  wrapped Tasks lines hang under the title; Crew pane says `changes <mode>` instead of a bare
+  `off`; Diff tab `1 file` (was `1 files`); Plan panel hint `↑↓ Scroll · tab Focus · esc Back`;
+  New crew dialog `←` on a blocked git goes to snapshots (was off).
+- 3 new tests plus asserts in the approval-card and dirty-tree dialog tests; 580 workspace tests
+  (twice), strict all-targets Clippy 0 warnings.

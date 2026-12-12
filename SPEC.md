@@ -1069,11 +1069,16 @@ policy `never` (auto) or `untrusted` (ask). `on-request` never asked for edits i
 workspace, so `ask` gave no cards; `untrusted` asks for edits and for every command outside
 Codex's own safe list, including reads run through `bash -lc`. `/approvals` and `frag crew approvals` change the mode during the
 run (bare `/approvals` opens a picker card: `1 auto · 2 ask · 3 bypass · esc Close`; bypass still asks
-for the typed confirmation); it applies from each role's next turn. Approval card: Deny/Allow, Deny preselected. Allow
+for the typed confirmation); it applies from each role's next turn. Approval card (`Approval needed · <role>`): Deny/Allow, Deny preselected. Allow
 applies only to the card it was chosen on; a new card always starts on Deny. Card keys work only
 while the input is empty and a permission card never takes letters or digits. The engine polls
 native permission waits: a Claude cancellation or a Codex notification that resolves an
-outstanding request closes the matching card.
+outstanding request closes the matching card. Card text wraps on words. Console sidebar: a role
+row shortens a long model name with `…` so its effort stays visible; a wrapped Tasks line hangs
+under the task title; the Crew pane names the mode (`changes snapshots`, `changes git · <branch>`,
+`changes off`). The Diff tab says `1 file` / `N files`; the Plan panel hint is
+`↑↓ Scroll · tab Focus · esc Back`. In the New crew dialog `←→` on a git mode that the folder does
+not allow moves to the first allowed mode (snapshots).
 
 **Questions.** `[crew] questions`: `ask` (default; roles may ask) or `assume` (they note
 assumptions). A role asks with `crew_ask` and ends its turn; the Coordinator answers from known

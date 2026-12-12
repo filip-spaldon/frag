@@ -1066,6 +1066,12 @@ struct WorkspaceOpen {
     reservation: launch::ActiveSessionLock,
 }
 
+/// The end of an old session's history, as the seed of the crew that continues it.
+fn continue_history(ctx: &Ctx, old: &str) -> Result<String> {
+    crate::crew::transcript::history_seed(&ctx.store.conn, old, CONTINUE_BUDGET)?
+        .context("this session has no history to continue")
+}
+
 /// Gives the server lease of a pulled `rw` session back (if still held), then the reservation.
 fn release_open(ctx: &Ctx, open: WorkspaceOpen) {
     if workspace::get_lock_lease(&ctx.paths, &open.workspace, &open.snap_id).ok().flatten().is_some() {
@@ -2058,15 +2064,15 @@ impl App {
         Ok(outcome)
     }
 
-    /// `enter` on a session: it continues as a crew seeded from its history. A pulled shared
-    /// session holds its server lease and snapshot reservation only while the crew is seeded:
-    /// the crew is a separate local session, nothing of it is written back to the shared one.
+    /// `enter` on a session: the dialog that continues it as a crew seeded from its history. A
+    /// pulled shared session gives its server lease and snapshot reservation back here: the crew
+    /// reads the local copy and is a separate session, nothing is written back to the shared one.
     fn open_as_crew(&mut self, s: &SessionRow) {
         if s.status == "trashed" {
             return self.error("session is in the trash; press r to restore it first");
         }
         let result = launch::ActiveSessionLock::try_acquire(&self.ctx.paths, &s.id)
-            .and_then(|_source| self.continue_as_crew(&s.id));
+            .and_then(|_source| self.open_continue(&s.id));
         self.release_workspace_open();
         if let Err(error) = result { self.error(format!("{error:#}")); }
     }
@@ -2678,47 +2684,55 @@ impl App {
         }
     }
 
-    /// A new crew seeded from an old session's history in frag's DB (no native resume). The old
-    /// session and its native files are only read; the crew names it in a `continued` event.
-    pub(super) fn continue_as_crew(&mut self, old: &str) -> Result<()> {
-        use crate::crew::{db::{self, EventInput}, engine::{Engine, NewCrew}, transcript};
+    /// Opens the dialog that continues an old session as a crew. Nothing is created or started
+    /// before the user confirms it.
+    pub(super) fn open_continue(&mut self, old: &str) -> Result<()> {
         let session = self.ctx.store.session(old)?;
-        let history = transcript::history_seed(&self.ctx.store.conn, old, CONTINUE_BUDGET)?
-            .context("this session has no history to continue")?;
-        let goal = format!("Continue the earlier session {old} (\"{}\") as a crew. It has no native resume: its history from frag's \
-            database follows. Read it, then continue the work; ask the user when the next step is unclear.\n\n{history}", session.title);
-        let folder = folder_path(&self.ctx.paths.home, &session.cwd).context("the session's folder is unknown")?;
-        let title = format!("Continue: {}", session.title);
-        let cfg = &self.ctx.cfg;
-        let fallback = session.chain.iter().rev().copied().chain(AgentKind::ALL)
-            .find(|&agent| cfg.agent_enabled(agent)).context("set up an agent to continue a session")?;
-        let mut roles = cfg.crew.preset("default")?;
-        let builtins = crate::crew::config::CrewConfig::default().preset("default")?;
-        let builtin = builtins.values().flatten().find(|spec| spec.agent == fallback)
-            .context("no crew defaults for the configured agent")?;
-        let mut defaults = crew_new::agent_defaults(&self.ctx, fallback);
-        if defaults.model.is_empty() { defaults.model.clone_from(&builtin.model); }
-        if defaults.effort.is_empty() { defaults.effort.clone_from(&builtin.effort); }
-        for spec in roles.values_mut().flatten().filter(|spec| !cfg.agent_enabled(spec.agent)) {
-            spec.agent = fallback;
-            spec.model.clone_from(&defaults.model);
-            spec.effort.clone_from(&defaults.effort);
-        }
-        let engine = Engine::create_with_roles(crate::store::Store::open(&self.ctx.paths.db)?, self.ctx.paths.clone(), cfg.crew.clone(),
-            self.crew_source()?, NewCrew { title: &title, goal: &goal, folder: &folder, preset: "default",
-            extra: &[], bypass_confirmation: None }, roles)?;
+        continue_history(&self.ctx, old)?;
+        let mut form = CrewNew::continuing(&self.ctx, &session)?;
+        if let Some(script) = &self.crew_mock { form.mock_script = Some(script.clone()); }
+        self.dialog = Some(Dialog::CrewNew(Box::new(form)));
+        Ok(())
+    }
+
+    /// The crew of the dialog: an idle one, or one seeded from an old session's history in frag's
+    /// DB (no native resume). The old session and its native files are only read; the crew names it
+    /// in a `continued` event.
+    fn start_crew(&mut self, form: &mut CrewNew, bypass: bool) -> Result<()> {
+        use crate::crew::{db::{self, EventInput}, engine::{Engine, NewCrew}};
+        let folder = form.folder(&self.ctx)?;
+        let mut cfg = self.ctx.cfg.crew.clone();
+        cfg.changes = form.changes;
+        cfg.approvals = form.approvals;
+        cfg.questions = form.questions;
+        let _source = form.continues.as_ref().map(|old| launch::ActiveSessionLock::try_acquire(&self.ctx.paths, old)).transpose()?;
+        let seed = form.continues.as_ref().map(|old| Ok::<_, anyhow::Error>((old, continue_history(&self.ctx, old)?))).transpose()?;
+        let goal = match &seed {
+            Some((old, history)) => format!("Continue the earlier session {old} (\"{}\") as a crew. It has no native resume: its history from frag's \
+                database follows. Read it, then continue the work; ask the user when the next step is unclear.\n\n{history}",
+                self.ctx.store.session(old)?.title),
+            None => String::new(),
+        };
+        let mut engine = Engine::create_with_roles(crate::store::Store::open(&self.ctx.paths.db)?,
+            self.ctx.paths.clone(), cfg, form.source(), NewCrew {
+                title: form.title.trim(), goal: &goal, folder: &folder, preset: &form.preset,
+                extra: &form.extra(&self.ctx, &folder),
+                bypass_confirmation: bypass.then_some("bypass"),
+            }, form.roles.clone())?;
         let sid = engine.id().to_owned();
-        let mut engine = engine;
-        // The goal card keeps a short goal; a restarted Coordinator gets the history from the crew's context.
-        let prepared = engine.set_context(&history).and_then(|()| db::event(&self.ctx.store.conn, &sid, EventInput {
-            kind: "continued", role: None, task: None, parent: None,
-            text: &format!("Continues session {old}"), payload: serde_json::json!({"session": old}) }).map(drop));
-        if let Err(error) = prepared {
-            drop(engine);
-            self.discard_crew(&sid);
-            return Err(error);
+        if let Some((old, history)) = &seed {
+            // The goal card keeps a short goal; a restarted Coordinator gets the history from the crew's context.
+            let prepared = engine.set_context(history).and_then(|()| db::event(&self.ctx.store.conn, &sid, EventInput {
+                kind: "continued", role: None, task: None, parent: None,
+                text: &format!("Continues session {old}"), payload: serde_json::json!({"session": old}) }).map(drop));
+            if let Err(error) = prepared {
+                drop(engine);
+                self.discard_crew(&sid);
+                return Err(error);
+            }
         }
         self.host_new_crew(engine)?;
+        self.crew_mock = form.mock_script.clone();
         self.reload();
         self.select_session(&sid);
         self.open_console(sid)
@@ -2756,24 +2770,7 @@ impl App {
                     form.saved(name);
                 }
                 action @ (crew_new::Action::Start | crew_new::Action::StartBypass) => {
-                    use crate::crew::engine::{Engine, NewCrew};
-                    let folder = form.folder(&self.ctx)?;
-                    let mut cfg = self.ctx.cfg.crew.clone();
-                    cfg.changes = form.changes;
-                    cfg.approvals = form.approvals;
-                    cfg.questions = form.questions;
-                    let engine = Engine::create_with_roles(crate::store::Store::open(&self.ctx.paths.db)?,
-                        self.ctx.paths.clone(), cfg, form.source(), NewCrew {
-                            title: form.title.trim(), goal: "", folder: &folder, preset: &form.preset,
-                            extra: &form.extra(&self.ctx, &folder),
-                            bypass_confirmation: matches!(action, crew_new::Action::StartBypass).then_some("bypass"),
-                        }, form.roles.clone())?;
-                    let sid = engine.id().to_owned();
-                    self.host_new_crew(engine)?;
-                    self.crew_mock = form.mock_script.clone();
-                    self.reload();
-                    self.select_session(&sid);
-                    self.open_console(sid)?;
+                    self.start_crew(&mut form, matches!(action, crew_new::Action::StartBypass))?;
                     return Ok(true);
                 }
             }

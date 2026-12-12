@@ -164,6 +164,16 @@ fn continuing_crew(f: &Fx, old: &str) -> Option<String> {
         "SELECT session_id FROM crew_events WHERE kind='continued' AND json_extract(payload_json,'$.session')=?1", [old], |r| r.get(0)).ok()
 }
 
+/// Confirms the dialog that `enter` on an old session opened; no crew exists before that.
+fn confirm_continue(f: &mut Fx) {
+    let Some(Dialog::CrewNew(form)) = &f.app.dialog else {
+        panic!("expected the continue dialog: {:?}", f.app.msg.as_ref().map(|m| &m.text))
+    };
+    let old = form.continues.clone().expect("a continued session");
+    assert!(continuing_crew(f, &old).is_none(), "nothing starts before the user confirms");
+    f.app.on_key(code(KeyCode::Enter));
+}
+
 #[test]
 fn o_on_the_list_starts_no_agent() {
     let mut f = fx();
@@ -181,6 +191,7 @@ fn enter_continues_an_old_session_as_a_crew() {
     use_file_store(&mut f);
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
     f.app.on_key(code(KeyCode::Enter));
+    confirm_continue(&mut f);
     assert!(f.app.pending.is_none());
     let crew = continuing_crew(&f, &f.claude_sid).expect("a crew continues the session");
     assert!(matches!(&f.app.screen, Screen::Console(c) if c.sid == crew));
@@ -194,6 +205,17 @@ fn continuing_an_old_session_uses_only_configured_agents() -> anyhow::Result<()>
     f.app.ctx.cfg.frag.agents = vec!["codex".into()];
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
     f.app.on_key(code(KeyCode::Enter));
+    // Another preset and back still offers only agents that are set up.
+    fn preset(f: &mut Fx, key: KeyCode, name: &str) {
+        f.app.on_key(code(key));
+        let Some(Dialog::CrewNew(form)) = &f.app.dialog else { panic!("expected the continue dialog") };
+        assert_eq!(form.preset, name);
+        assert!(form.roles.values().flatten().all(|spec| spec.agent == AgentKind::Codex), "{name}");
+    }
+    f.app.on_key(code(KeyCode::Up));
+    preset(&mut f, KeyCode::Right, "cheap");
+    preset(&mut f, KeyCode::Left, "default");
+    confirm_continue(&mut f);
     let sid = continuing_crew(&f, &f.claude_sid).expect("a crew with configured agents");
     let roles = crate::crew::db::crew(&f.app.ctx.store.conn, &sid)?.roles;
     assert!(roles.values().all(|role| role.as_ref().is_some_and(|spec| spec.agent == AgentKind::Codex)));
@@ -207,7 +229,13 @@ fn search_enter_routes_input_to_the_new_crew_and_esc_restores_search() {
     use_file_store(&mut f);
     f.app.on_key(ch('/'));
     type_str(&mut f.app, "pelican");
+    // The dialog shows over the search, and esc goes back to it.
     f.app.on_key(code(KeyCode::Enter));
+    assert!(render(&mut f.app, 120, 30).contains("Continue as a crew"));
+    f.app.on_key(code(KeyCode::Esc));
+    assert_eq!(f.app.search.as_ref().map(|s| s.query.as_str()), Some("pelican"));
+    f.app.on_key(code(KeyCode::Enter));
+    confirm_continue(&mut f);
     let sid = continuing_crew(&f, &f.claude_sid).expect("a crew continues the search hit");
     assert!(f.app.search.is_none());
     type_str(&mut f.app, "crew input");
@@ -225,6 +253,7 @@ fn detail_continues_the_shown_session_when_it_is_outside_the_list_filter() {
     f.app.sel = 0;
     f.app.open_detail(&f.claude_sid, None);
     f.app.on_key(code(KeyCode::Enter));
+    confirm_continue(&mut f);
     assert!(continuing_crew(&f, &f.claude_sid).is_some());
     assert!(continuing_crew(&f, &f.mixed_sid).is_none());
     f.app.shutdown();
@@ -307,6 +336,7 @@ fn enter_on_mixed_session_continues_it_as_a_crew() {
     use_file_store(&mut f);
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.mixed_sid).unwrap();
     f.app.on_key(code(KeyCode::Enter));
+    confirm_continue(&mut f);
     assert!(continuing_crew(&f, &f.mixed_sid).is_some());
     let launches: i64 = f.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM launches", [], |r| r.get(0)).unwrap();
     assert_eq!(launches, 0);
@@ -408,6 +438,7 @@ fn search_opens_detail_at_turn() {
     // Enter continues the matching session as a crew; the search stays behind the console.
     use_file_store(&mut f);
     f.app.on_key(code(KeyCode::Enter));
+    confirm_continue(&mut f);
     assert!(continuing_crew(&f, &f.mixed_sid).is_some());
     assert!(f.app.pending.is_none() && f.app.dialog.is_none() && f.app.search.is_none());
     f.app.on_key(code(KeyCode::Esc));
@@ -430,6 +461,7 @@ fn enter_on_a_match_of_a_single_agent_session_continues_it_as_a_crew() {
     f.app.on_key(ch('/'));
     type_str(&mut f.app, "pelican");
     f.app.on_key(code(KeyCode::Enter));
+    confirm_continue(&mut f);
     assert!(continuing_crew(&f, &f.claude_sid).is_some());
     f.app.shutdown();
 }
@@ -2049,6 +2081,7 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
     use_file_store(&mut f);
     f.app.on_key(code(KeyCode::Down));
     f.app.on_key(code(KeyCode::Enter));
+    confirm_continue(&mut f);
     let forked = f.app.ctx.store.session(&div_sid).unwrap();
     assert_eq!(forked.share_mode, "private");
     assert_eq!(forked.remote_snap_id, None);
@@ -2083,6 +2116,7 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
     assert_eq!(pulled_row.remote_snap_id.as_deref(), Some("snap-div-1"));
     // The pulled history has no native transcript file, and the crew continues it.
     assert!(f2.app.ctx.store.session_segments(&pulled_sid).unwrap().iter().all(|s| s.transcript_path.is_empty()));
+    confirm_continue(&mut f2);
     assert!(continuing_crew(&f2, &pulled_sid).is_some());
     assert!(f2.app.pending.is_none());
     f2.app.shutdown();
@@ -2100,6 +2134,7 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
     assert!(matches!(&f2.app.dialog, Some(Dialog::Divergence(_))));
     f2.app.on_key(code(KeyCode::Enter)); // option 0
     let replaced_sid = f2.app.ctx.store.session_by_remote_snap("frag-team", "snap-div-1").unwrap().expect("replaced").id;
+    confirm_continue(&mut f2);
     assert!(continuing_crew(&f2, &replaced_sid).is_some());
     f2.app.shutdown();
     assert_ne!(replaced_sid, pulled_sid);
@@ -2609,13 +2644,17 @@ fn failed_workspace_resume_releases_acquired_rw_lock() {
     assert_eq!(locks.load(Ordering::SeqCst), 0);
     drop(other_window);
 
-    // Enter takes the snapshot reservation and the server lease, seeds the crew from the
-    // session's history, and gives both back: the crew is a separate local session.
+    // Enter takes the snapshot reservation and the server lease to pull, and gives both back
+    // before the dialog: choosing roles does not keep the team out of the session.
     f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(f.app.dialog, Some(Dialog::CrewNew(_))));
+    assert_eq!((locks.load(Ordering::SeqCst), unlocks.load(Ordering::SeqCst)), (1, 1));
+    assert!(!crate::launch::is_session_active(&f.app.ctx.paths, &sid), "source reservation released");
+    confirm_continue(&mut f);
     assert!(f.app.pending.is_none() && f.app.dialog.is_none());
     assert!(continuing_crew(&f, &sid).is_some());
     assert_eq!(locks.load(Ordering::SeqCst), 1);
-    assert_eq!(unlocks.load(Ordering::SeqCst), 1, "the lease is released once the crew is seeded");
+    assert_eq!(unlocks.load(Ordering::SeqCst), 1, "starting the crew takes no second lease");
     assert!(!crate::workspace::has_active_lock_lease(&f.app.ctx.paths, "frag-team", "snap_multi"));
     assert!(!crate::launch::is_session_active(&f.app.ctx.paths, &sid), "source reservation released");
     drop(crate::launch::ActiveSessionLock::try_acquire_workspace(&f.app.ctx.paths, "frag-team", "snap_multi").expect("reservation released"));
@@ -2684,6 +2723,7 @@ fn active_session_blocks_reentry_in_both_personal_and_workspace() {
     f.app.sel = f.app.sessions.iter().position(|s| s.id == p_sid).unwrap();
     use_file_store(&mut f);
     f.app.on_key(code(KeyCode::Enter));
+    confirm_continue(&mut f);
     assert!(continuing_crew(&f, &p_sid).is_some(), "re-entry must succeed once other window closes");
     f.app.shutdown();
 }
@@ -3386,10 +3426,30 @@ fn enter_on_a_native_session_continues_it_as_a_crew_seeded_from_its_history() ->
         vec![vec![DriverEvent::Message("Picked it up".into())]])])));
     fx.app.reload();
     fx.app.sel = fx.app.sessions.iter().position(|s| s.id == old).unwrap();
+    let crews = |fx: &Fx| fx.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM crews", [], |r| r.get::<_, i64>(0));
+    // Enter opens the dialog first: nothing exists or runs until it is confirmed, esc leaves no trace.
+    fx.app.on_key(code(KeyCode::Enter));
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("Continue as a crew") && out.contains("Coordinator") && out.contains("enter Start"), "{w}x{h}:\n{out}");
+    }
+    assert!(render(&mut fx.app, 120, 30).contains("Continue: Fix the pelican bug"));
+    fx.app.on_key(code(KeyCode::Esc));
+    assert!(fx.app.dialog.is_none() && matches!(fx.app.screen, Screen::List));
+    assert_eq!(crews(&fx)?, 0);
+    // The Coordinator row has the focus: its model is changed before the first turn.
+    fx.app.on_key(code(KeyCode::Enter));
+    fx.app.on_key(ch('m'));
+    for _ in 0.."haiku".len() { fx.app.on_key(code(KeyCode::Backspace)); }
+    type_str(&mut fx.app, "opus");
+    fx.app.on_key(code(KeyCode::Enter));
+    assert_eq!(crews(&fx)?, 0);
     fx.app.on_key(code(KeyCode::Enter));
     let Screen::Console(console) = &fx.app.screen else { panic!("expected the crew console") };
     let sid = console.sid.clone();
-    assert!(fx.app.pending.is_none());
+    assert!(fx.app.pending.is_none() && fx.app.dialog.is_none());
+    let roles = crate::crew::db::crew(&fx.app.ctx.store.conn, &sid)?.roles;
+    assert_eq!(roles[&Role::Coordinator].as_ref().unwrap().model, "opus");
     let db = Store::open(&fx.app.ctx.paths.db)?;
     assert_eq!(db.session(&sid)?.title, "Continue: Fix the pelican bug");
     let first = |db: &Store| db.conn.query_row("SELECT i.text FROM items i JOIN segments s ON s.id=i.segment_id
@@ -3601,9 +3661,11 @@ fn a_crew_that_cannot_start_leaves_no_ghost_row() -> anyhow::Result<()> {
     let locks = fx.app.ctx.paths.active_sessions_dir();
     std::fs::create_dir_all(&locks)?;
     std::fs::set_permissions(&locks, std::fs::Permissions::from_mode(0o500))?;
-    let result = fx.app.continue_as_crew(&old);
+    fx.app.crew_mock = Some(crate::crew::driver::mock::Script::default());
+    fx.app.open_continue(&old)?;
+    fx.app.on_key(code(KeyCode::Enter));
     std::fs::set_permissions(&locks, std::fs::Permissions::from_mode(0o700))?;
-    assert!(result.is_err());
+    assert!(matches!(&fx.app.dialog, Some(Dialog::CrewNew(form)) if form.error.is_some()));
     let crews: i64 = fx.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM sessions WHERE kind='crew'", [], |r| r.get(0))?;
     assert_eq!(crews, 0);
     let rows: i64 = fx.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM crews", [], |r| r.get(0))?;

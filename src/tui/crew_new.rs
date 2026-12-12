@@ -1,7 +1,8 @@
 use super::{app::{folder_path, nav, text_edit}, crew_state::role_name, theme};
 use crate::cli::Ctx;
-use crate::crew::{config::{RoleConfig, Roles}, driver::{DriverSource, RealFactory, mock::Script}, model::{Approvals, Changes, Questions, Role}};
+use crate::crew::{config::{CrewConfig, RoleConfig, Roles}, driver::{DriverSource, RealFactory, mock::Script}, model::{Approvals, Changes, Questions, Role}};
 use crate::model::{AgentKind, now_ms};
+use crate::store::SessionRow;
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Frame, layout::Rect, text::Line, widgets::{Clear, Paragraph}};
@@ -17,6 +18,10 @@ pub struct CrewNew {
     pub roles: Roles,
     pub mock_script: Option<Script>,
     pub error: Option<String>,
+    /// The older session this crew continues; its history is read when the crew starts.
+    pub continues: Option<String>,
+    /// Replaces disabled agents in the preset of a continued session.
+    fallback: Option<RoleConfig>,
     track: String,
     presets: Vec<String>,
     field: usize,
@@ -56,11 +61,43 @@ impl CrewNew {
             title: String::new(), cwd: cwd.into(), changes: cfg.changes, approvals: cfg.approvals,
             questions: cfg.questions, preset: "default".into(), roles: cfg.preset("default")?,
             mock_script: std::env::var_os("FRAG_CREW_MOCK_SCRIPT").map(|path| crate::crew::cli::script(Path::new(&path))).transpose()?,
-            error: None, track: String::new(), presets, field: 0, git: String::new(),
+            error: None, continues: None, fallback: None, track: String::new(), presets, field: 0, git: String::new(),
             git_allowed: false, editing: None, quotas, overwrite: None,
         };
         form.refresh_folder(ctx);
         Ok(form)
+    }
+
+    /// The dialog for a crew that continues `session`, on the Coordinator row: the folder and
+    /// title are known, the roles are what is left to choose.
+    pub fn continuing(ctx: &Ctx, session: &SessionRow) -> Result<Self> {
+        let agent = session.chain.iter().rev().copied().chain(AgentKind::ALL)
+            .find(|&agent| ctx.cfg.agent_enabled(agent)).context("set up an agent to continue a session")?;
+        let mut fallback = agent_defaults(ctx, agent);
+        let builtins = CrewConfig::default().preset("default")?;
+        let builtin = builtins.values().flatten().find(|spec| spec.agent == agent)
+            .context("no crew defaults for the configured agent")?;
+        if fallback.model.is_empty() { fallback.model.clone_from(&builtin.model); }
+        if fallback.effort.is_empty() { fallback.effort.clone_from(&builtin.effort); }
+        let mut form = Self::new(ctx, &session.cwd)?;
+        form.title = format!("Continue: {}", session.title);
+        form.continues = Some(session.id.clone());
+        form.fallback = Some(fallback);
+        form.roles = form.preset_roles(ctx, "default")?;
+        form.field = form.fields().iter().position(|field| *field == Field::Role(Role::Coordinator)).unwrap_or(0);
+        Ok(form)
+    }
+
+    fn preset_roles(&self, ctx: &Ctx, name: &str) -> Result<Roles> {
+        let mut roles = ctx.cfg.crew.preset(name)?;
+        if let Some(fallback) = &self.fallback {
+            for spec in roles.values_mut().flatten().filter(|spec| !ctx.cfg.agent_enabled(spec.agent)) {
+                spec.agent = fallback.agent;
+                spec.model.clone_from(&fallback.model);
+                spec.effort.clone_from(&fallback.effort);
+            }
+        }
+        Ok(roles)
     }
 
     pub fn source(&self) -> DriverSource {
@@ -170,7 +207,7 @@ impl CrewNew {
                     self.questions = cycle(&[Questions::Ask, Questions::Assume], &self.questions, key),
                 Field::Preset if horizontal(key) => {
                     self.preset = cycle(&self.presets, &self.preset, key);
-                    self.roles = ctx.cfg.crew.preset(&self.preset)?;
+                    self.roles = self.preset_roles(ctx, &self.preset)?;
                 }
                 Field::Role(role) => self.role_key(ctx, role, key)?,
                 _ => {}
@@ -182,7 +219,7 @@ impl CrewNew {
     fn role_key(&mut self, ctx: &Ctx, role: Role, key: KeyEvent) -> Result<()> {
         if key.code == KeyCode::Char('o') && !role.required() {
             let spec = self.roles.get(&role).and_then(Option::as_ref).is_none()
-                .then(|| ctx.cfg.crew.preset("default")).transpose()?.and_then(|roles| roles[&role].clone());
+                .then(|| self.preset_roles(ctx, "default")).transpose()?.and_then(|roles| roles[&role].clone());
             self.roles.insert(role, spec);
         }
         let Some(spec) = self.roles.get_mut(&role).and_then(Option::as_mut) else { return Ok(()); };
@@ -254,7 +291,7 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew) {
     let height = (fields.len() as u16 + if wide { 6 } else { 5 }).min(area.height);
     let width = area.width.min(92);
     let rect = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
-    let block = super::ui::pane("New session", true);
+    let block = super::ui::pane(if form.continues.is_some() { "Continue as a crew" } else { "New session" }, true);
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);

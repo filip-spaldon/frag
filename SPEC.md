@@ -1174,19 +1174,21 @@ active gives way to the title and State.
   previous `config.toml` is backed up and its comments kept), `enter` starts. `git` needs a clean
   repository root on a branch with a commit. `bypass` needs the word typed. No goal field: the
   crew starts idle. To start a new crew from a team workspace, switch to Personal first.
-- `enter` on a crew row opens the console. `enter` on a native session continues it as a crew:
-  the first Coordinator prompt holds a note naming the old session and a bounded newest-first
+- `enter` on a crew row opens the console. `enter` on a native session opens the New session
+  dialog as "Continue as a crew", with the title and folder filled in and the focus on the
+  Coordinator row. Nothing is created and no agent starts before `enter` there; `esc` goes back.
+  The crew then starts by itself: the first Coordinator prompt holds a note naming the old session and a bounded newest-first
   history seed (16 KiB of lines, noting omitted lines and pointing to `history_show`); a
   `continued` event links the two (not `parent_id`, which cascades deletes). The old session is
-  only read. When a role's default agent is disabled, continuation uses the source session's
+  only read. When a role's agent in the chosen preset is disabled, continuation uses the source session's
   last enabled agent or the first enabled agent. The same continuation is available from search
   and Detail. `o` on the list does nothing (Phase 5 task 9).
 - Shared workspace sessions (Phase 5 task 8): `enter` on a team-workspace session, or on an
   unpulled `[remote]` row (PullRemote dialog), pulls the snapshot as before (privacy gates, the
   `rw` server lease, the snapshot and session reservations), then continues the local session as
-  a crew, exactly like a personal one. The lease and reservations are held only while the crew
-  is seeded and are released right after: the crew is a separate personal session and nothing
-  of it is written back to the shared session. A session locked by someone else or open in
+  a crew, exactly like a personal one. The lease and reservations are held only for the pull and
+  are released when the dialog opens: the crew reads the local copy, is a separate personal
+  session and nothing of it is written back to the shared session. A session locked by someone else or open in
   another window is refused before anything is pulled or locked. `n` in a team workspace only
   says that crews live in Personal.
 - Header: title, status, task progress, elapsed time, tokens, approvals. Tabs: `1 Chat`,

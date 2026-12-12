@@ -55,7 +55,7 @@ frag ls / frag search <text> / frag show <id>
 frag doctor                            # versions, formats, protected paths
 ```
 
-In the TUI press `?` for all keys, `,` for settings, or `n` for a new crew. `enter` on an old session continues it as a crew.
+In the TUI press `?` for all keys, `,` for settings, or `n` for a new crew. `enter` on an old session continues it as a crew after you choose its roles.
 
 ## Crew
 

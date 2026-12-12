@@ -795,5 +795,16 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   now starts a new budget, and waiting for an answer or a rate limit does not use the minutes. The
   header clock stops when the crew does. Three regression tests added, all failing before the fix.
   551 workspace tests, strict all-targets Clippy, tmux on a copy of the real data at 130x34, 160x8,
-  60x16 and 50x30, and a mock crew through its plan and first questions. Open: a crew row in the list shows 0 turns and <1k tokens;
-  Enter on an old session starts the Coordinator at once, without a dialog.
+  60x16 and 50x30, and a mock crew through its plan and first questions. Open: a crew row in
+  the list shows 0 turns and <1k tokens; Enter on an old session starts the Coordinator at once,
+  without a dialog.
+
+- 2026-12-12 Continue as a crew opens a dialog. `enter` on an old session (list, search, Detail, a
+  pulled shared session) shows the New session dialog with the title and folder filled in and the
+  focus on the Coordinator row, so roles, preset, approvals and folder are chosen before any agent
+  starts. `esc` creates nothing and returns to the search it came from. Disabled agents are
+  replaced in every preset picked there. The server lease of a shared session is released when the
+  dialog opens. `n` and continuation share one start path. Existing continuation tests now confirm
+  the dialog and cover cancel, a changed model, the lease and preset changes. 551 workspace tests
+  (twice), strict all-targets Clippy, tmux on a copy of the real data with the mock driver at
+  120x30, 160x8, 60x16 and 50x30. Open: crew turns and tokens in the list.

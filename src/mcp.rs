@@ -284,8 +284,8 @@ impl Server {
     }
 
     fn call_tool(&self, name: &str, args: &Value) -> Result<String> {
-        // The memory handlers manage their own DB transactions. Use the same file lock
-        // as pass closure so the binding stays valid through the entire mutation.
+        // Serialize normal pass closure. The memory handlers also recheck the owner
+        // immediately before publishing a change in case the engine exits uncleanly.
         let _transition = self.crew.as_ref().filter(|scope| scope.role == crate::crew::model::Role::Coordinator
             && matches!(name, "memory_write" | "memory_feedback"))
             .map(|scope| crate::launch::lock_memory_mutation(&self.paths, &scope.sid)).transpose()?;
@@ -874,7 +874,8 @@ impl Server {
             supersedes,
             origin_session: self.session.clone(),
         };
-        let res = memory_index::write_note(&self.store, &self.paths, &self.cfg, &req)?;
+        let res = memory_index::write_note_checked(&self.store, &self.paths, &self.cfg, &req,
+            &|| self.check_memory_commit())?;
         let mut out = format!("saved memory note\nid: {}\npath: {}", res.id, res.rel_path);
         if !res.superseded.is_empty() {
             out.push_str(&format!("\nsuperseded: {}", res.superseded.join(", ")));
@@ -889,7 +890,18 @@ impl Server {
         let id = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("id is required")?;
         let signal = args["signal"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("signal is required")?;
         memory_index::sync(&self.store, &self.paths, &self.cfg)?;
-        memory_index::apply_feedback(&self.store, &self.paths, &self.cfg, id, signal)
+        memory_index::apply_feedback_checked(&self.store, &self.paths, &self.cfg, id, signal,
+            &|| self.check_memory_commit())
+    }
+
+    fn check_memory_commit(&self) -> Result<()> {
+        if let Some(scope) = &self.crew
+            && scope.role == crate::crew::model::Role::Coordinator
+            && !scope.memory_pass(&self.store.conn, &self.paths)
+        {
+            bail!("memory pass owner or driver has ended");
+        }
+        Ok(())
     }
 
     fn memory_topic(&self, args: &Value) -> Result<String> {

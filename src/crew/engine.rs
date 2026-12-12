@@ -3,7 +3,7 @@ use super::config::{CrewConfig, Memory, RoleConfig, Roles};
 use crate::model::AgentKind;
 use super::db::{self, EventInput};
 use super::driver::{BuildContext, Answer, Driver, DriverEvent, DriverSource, TurnInput, mock::MockDriver};
-use super::model::{Access, Approvals, Check, ContextUsage, InboxItem, Questions, Role, Status, Task, TaskId, TaskInput, TaskStatus};
+use super::model::{Access, Approvals, Changes, Check, ContextUsage, InboxItem, Questions, Role, Status, Task, TaskId, TaskInput, TaskStatus};
 use super::{prompts, tools, transcript};
 use crate::config::Paths;
 use crate::model::now_ms;
@@ -1222,7 +1222,7 @@ impl Engine {
             if summary && self.runtime.queue.is_empty() && self.runtime.status == Status::Running {
                 self.runtime.status = Status::Done;
                 if self.runtime.config.memory == Memory::Auto && !self.runtime.budget_reached() {
-                    start_memory = schedule_memory_pass(&tx, &self.sid, &mut self.runtime)?;
+                    start_memory = schedule_memory_pass(&tx, &self.sid, &mut self.runtime, &self.tracker)?;
                 }
             }
         } else {
@@ -1400,7 +1400,7 @@ fn begin_turn(db: &Connection, sid: &str, state: &mut Runtime, assignment: Assig
     Ok(())
 }
 
-fn schedule_memory_pass(db: &Connection, sid: &str, state: &mut Runtime) -> Result<bool> {
+fn schedule_memory_pass(db: &Connection, sid: &str, state: &mut Runtime, tracker: &Tracker) -> Result<bool> {
     let tasks = db::tasks(db, sid)?;
     let accepted = tasks.iter().filter(|task| task.status == TaskStatus::Accepted).count();
     if accepted <= state.memory_accepted.unwrap_or(accepted) {
@@ -1411,7 +1411,7 @@ fn schedule_memory_pass(db: &Connection, sid: &str, state: &mut Runtime) -> Resu
     let sessions = statement.query_map([sid], |row| {
         Ok(format!("{}: {}", row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?.collect::<rusqlite::Result<Vec<_>>>()?.join("\n");
-    let digest = memory_digest(db, sid, &tasks)?;
+    let digest = memory_digest(db, sid, &tasks, tracker)?;
     db::event(db, sid, EventInput { kind: "memory_pass", role: None, task: None, parent: None,
         text: "Memory pass", payload: Value::Null })?;
     begin_turn(db, sid, state, Assignment::new(Role::Coordinator, None, prompts::memory_pass(&sessions, &digest)), true)?;
@@ -1428,16 +1428,17 @@ fn load_runtime(db: &Connection, sid: &str, text: &str) -> Result<Runtime> {
     Ok(runtime)
 }
 
-pub(super) fn memory_digest(db: &Connection, sid: &str, tasks: &[Task]) -> Result<String> {
+pub(super) fn memory_digest(db: &Connection, sid: &str, tasks: &[Task], tracker: &Tracker) -> Result<String> {
     const LIMIT: usize = 6_000;
     const OMITTED: &str = "Older task results omitted. See role history.\n";
     let mut summary = db.prepare_cached("SELECT json_extract(i.payload_json,'$.summary')
         FROM crew_events e JOIN crew_inbox i ON i.id=json_extract(e.payload_json,'$') AND i.session_id=e.session_id
         WHERE e.session_id=?1 AND e.task_id=?2 AND e.kind='handoff' AND e.text='crew_done' AND i.status='handled'
         ORDER BY e.id DESC LIMIT 1")?;
-    let mut undo = db.prepare_cached("SELECT max(CASE WHEN json_type(payload_json)='null' THEN 2 ELSE 1 END)
+    let mut git_undo = db.prepare_cached("SELECT EXISTS(SELECT 1
         FROM crew_events WHERE session_id=?1 AND kind='undo'
-        AND (task_id=?2 OR (task_id IS NULL AND text='Undid task ' || ?2))")?;
+        AND (task_id=?2 OR (task_id IS NULL AND text='Undid task ' || ?2)))")?;
+    let snapshot_undo = if tracker.mode == Changes::Snapshots { tracker.snapshot_undo_statuses() } else { Ok(BTreeMap::new()) };
     let mut digest = String::new();
     for task in tasks.iter().rev() {
         let test = task.test.as_ref().and_then(|v| v["result"].as_str()).unwrap_or("none");
@@ -1447,9 +1448,10 @@ pub(super) fn memory_digest(db: &Connection, sid: &str, tasks: &[Task]) -> Resul
             continue;
         }
         let result: Option<String> = summary.query_row(params![sid, task.id], |row| row.get(0)).optional()?;
-        let undo_status = match undo.query_row(params![sid, task.id], |row| row.get::<_, Option<i64>>(0))? {
-            Some(2) => "; fully undone",
-            Some(1) => "; partially undone",
+        let undo_status = match tracker.mode {
+            Changes::Snapshots => snapshot_undo.as_ref().map_or("; undo status unavailable",
+                |statuses| statuses.get(&task.id).copied().unwrap_or("")),
+            Changes::Git if git_undo.query_row(params![sid, task.id], |row| row.get::<_, bool>(0))? => "; fully undone",
             _ => "",
         };
         let line = format!("#{} {} [{}{}; tries {}] Executor: {} | Tester: {} | Reviewer: {}\n",

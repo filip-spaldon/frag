@@ -243,25 +243,35 @@ fn finish_revokes_a_started_memory_pass_even_if_it_fails() -> Result<()> {
 #[test]
 fn undo_cancels_the_pending_digest_and_marks_historical_acceptance() -> Result<()> {
     use super::model::Check;
-    for (path, status) in [(None, "fully undone"), (Some("first"), "partially undone")] {
+    for (undos, status, remaining) in [
+        (vec![(1, None)], "; fully undone", [false, false]),
+        (vec![(1, Some("first"))], "; partially undone", [false, true]),
+        (vec![(1, Some("first")), (1, Some("second"))], "; fully undone", [false, false]),
+        (vec![(1, None), (-1, Some("first"))], "; partially undone", [true, false]),
+        (vec![(1, None), (-1, None)], "", [true, true]),
+        (vec![(1, None), (-1, None), (-2, None)], "; fully undone", [false, false]),
+    ] {
         let mut fixture = memory_fixture(vec![message("Final summary")], vec![message("Stale digest")])?;
         fixture.script.0.get_mut(&Role::Coordinator).unwrap().remove(3); // Next message adds task 2.
         fixture.script.0.get_mut(&Role::Executor).unwrap()[0] = vec![write("first", "new"), write("second", "new"), done()];
         let mut engine = fixture.create(CrewConfig { changes: Changes::Snapshots, test: Check::Off, review: Check::Off, ..off() })?;
         let sid = engine.id().to_owned();
         while memory_passes(&fixture, &sid)? == 0 { assert!(engine.step()?); }
-        engine.command(Command::Undo(1, path.map(PathBuf::from), "undo".into()))?;
-        assert!(!fixture.folder.join("first").exists());
-        assert_eq!(fixture.folder.join("second").exists(), path.is_some());
+        for (task, path) in undos {
+            engine.command(Command::Undo(task, path.map(PathBuf::from), "undo".into()))?;
+        }
+        assert_eq!(["first", "second"].map(|file| fixture.folder.join(file).exists()), remaining);
         assert!(runtime(&fixture, &sid)?["active"].is_null());
         assert_eq!(runtime(&fixture, &sid)?["memory_accepted"], 1);
+        drop(engine);
+        let mut engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &sid, fixture.script.clone())?;
         engine.command(Command::Message("Do new work".into()))?;
         drive(&mut engine)?;
         assert_eq!(memory_passes(&fixture, &sid)?, 2);
         let events = db::events(&fixture.store()?.conn, &sid)?;
         assert!(!events.iter().any(|e| e.text == "Stale digest"));
         let digest = &events.iter().rev().find(|e| e.kind == "turn" && e.text.contains("Task results:")).unwrap().text;
-        assert!(digest.contains(&format!("#1 Update sample [accepted; {status};")), "{digest}");
+        assert!(digest.contains(&format!("#1 Update sample [accepted{status};")), "{digest}");
     }
     Ok(())
 }
@@ -285,7 +295,8 @@ fn memory_pass_digest_includes_results_and_bounds_output() -> Result<()> {
     failed.test = Some(json!({"result":"pass"}));
     failed.review = Some(json!({"verdict":"fail"}));
     tasks.push(failed.clone());
-    let digest = super::engine::memory_digest(&store.conn, sid, &tasks)?;
+    let tracker = serde_json::from_str(&db::crew(&store.conn, sid)?.tracker)?;
+    let digest = super::engine::memory_digest(&store.conn, sid, &tasks, &tracker)?;
     let result = done();
     let DriverEvent::ToolCall { arguments, .. } = result else { unreachable!() };
     assert!(digest.contains(arguments["summary"].as_str().unwrap()), "{digest}");
@@ -293,7 +304,7 @@ fn memory_pass_digest_includes_results_and_bounds_output() -> Result<()> {
     assert!(digest.contains("[skipped; tries 3] Executor: none | Tester: pass | Reviewer: fail"));
     failed.input.title = "é".repeat(900);
     tasks.resize(200, failed);
-    let digest = super::engine::memory_digest(&store.conn, sid, &tasks)?;
+    let digest = super::engine::memory_digest(&store.conn, sid, &tasks, &tracker)?;
     assert!(digest.len() <= 6_000 && digest.ends_with("See role history.\n"));
     Ok(())
 }
@@ -628,9 +639,9 @@ fn names(server: &Server) -> Vec<String> {
 fn mcp_memory_pass_tools_are_bound_to_the_pass_turn() -> Result<()> {
     let fixture = memory_fixture(vec![message("Final summary")],
         vec![call("crew_status", json!({})), message("Saved a note")])?;
-    let (mut engine, _) = real_memory_crew(&fixture)?;
+    let (mut engine, stats) = real_memory_crew(&fixture)?;
     let sid = engine.id().to_owned();
-    let server = |role| driver_server(&fixture, &sid, role);
+    let server = |role| driver_server(&fixture, &sid, role, &stats);
     let write = json!({"name":"memory_write","arguments":{"title":"Fixture lesson","body":"Verified the fixture value."}});
     let feedback = json!({"name":"memory_feedback","arguments":{"id":"fixture-lesson","signal":"helpful"}});
     assert!(engine.step()?);
@@ -671,12 +682,14 @@ fn mcp_memory_pass_tools_are_bound_to_the_pass_turn() -> Result<()> {
     Ok(())
 }
 
-fn driver_server(fixture: &Fixture, sid: &str, role: Role) -> Result<Server> {
+fn driver_server(fixture: &Fixture, sid: &str, role: Role, stats: &Shared) -> Result<Server> {
     let store = fixture.store()?;
     let active = &runtime(fixture, sid)?["active"];
     anyhow::ensure!(active["role"] == role.to_string(), "different active role");
-    let driver_id = active["driver_id"].as_str().ok_or_else(|| anyhow::anyhow!("no active driver binding"))?;
-    let scope = tools::Scope::bind_driver(&store.conn, sid, role, &role_session(&store, sid, role)?, driver_id)?;
+    let stats = stats.lock().unwrap();
+    let (session, driver_id) = stats.bindings.get(&role).ok_or_else(|| anyhow::anyhow!("driver has not started"))?;
+    assert_eq!(active["driver_id"], driver_id.as_str());
+    let scope = tools::Scope::bind_driver(&store.conn, sid, role, session, driver_id)?;
     Ok(Server { store, paths: fixture.paths.clone(), cfg: Config::default(),
         session: Some(scope.role_session.clone()), agent: None, cwd: Some(fixture.folder.clone()),
         workspace: Some("personal".into()), crew: Some(scope) })
@@ -695,10 +708,10 @@ fn real_memory_crew(fixture: &Fixture) -> Result<(Engine, Shared)> {
 }
 
 fn start_real_memory_pass(fixture: &Fixture) -> Result<(Engine, Server)> {
-    let (mut engine, _) = real_memory_crew(fixture)?;
+    let (mut engine, stats) = real_memory_crew(fixture)?;
     while memory_passes(fixture, engine.id())? == 0 { assert!(engine.step()?); }
     assert!(engine.step()?);
-    let server = driver_server(fixture, engine.id(), Role::Coordinator)?;
+    let server = driver_server(fixture, engine.id(), Role::Coordinator, &stats)?;
     assert!(names(&server).iter().any(|name| name == "memory_write"));
     Ok((engine, server))
 }
@@ -724,6 +737,69 @@ fn a_published_memory_grant_dies_with_its_engine_and_never_replays() -> Result<(
     let events = db::events(&pass.store.conn, &sid)?;
     assert_eq!(events.iter().filter(|e| e.kind == "memory_error").count(), 1);
     assert!(!events.iter().any(|e| e.text == "Must never replay"));
+    Ok(())
+}
+
+#[test]
+fn admitted_memory_mutations_are_refused_after_owner_loss() -> Result<()> {
+    use std::{cell::RefCell, sync::mpsc, thread, time::Duration};
+    thread_local! {
+        static ON_BUSY: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    for action in ["write", "helpful", "archive"] {
+        let fixture = memory_fixture(vec![message("Final summary")], vec![message("Finished pass")])?;
+        let (engine, mut pass) = start_real_memory_pass(&fixture)?;
+        let sid = engine.id().to_owned();
+        let note = pass.call(&json!({"name":"memory_write","arguments":{
+            "title":"Existing note","body":"Verified fixture.","scope":"global","pinned":false
+        }}));
+        assert_ne!(note["isError"], true, "{note}");
+        let root = fixture.paths.memory_dir();
+        let existing = root.join("notes/existing-note.md");
+        let original = fs::read(&existing)?;
+        let locker = fixture.store()?;
+        let salience = || locker.conn.query_row(
+            "SELECT salience FROM memory_pages WHERE path='notes/existing-note.md'", [], |row| row.get::<_, f64>(0));
+        let previous_salience = salience()?;
+        // Force write and archive to wait during their pre-mutation sync. Helpful
+        // can skip that sync's write phase and wait inside its own transaction.
+        if action != "helpful" {
+            fs::write(root.join("notes/unsynced.md"), "# Unsynced fixture")?;
+        }
+        let tx = locker.immediate_tx()?;
+        let request = if action == "write" {
+            json!({"name":"memory_write","arguments":{"title":"Orphaned note","body":"Must not land.",
+                "scope":"global","supersedes":["notes/existing-note.md"]}})
+        } else {
+            json!({"name":"memory_feedback","arguments":{"id":"notes/existing-note.md","signal":action}})
+        };
+        let (blocked, admitted) = mpsc::channel();
+        let (resume, proceed) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            ON_BUSY.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    blocked.send(()).unwrap();
+                    proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+                })));
+            });
+            pass.store.conn.busy_handler(Some(|_| ON_BUSY.with(|slot| {
+                slot.take().is_some_and(|unblock| { unblock(); true })
+            })))?;
+            Ok::<_, anyhow::Error>(pass.call(&request))
+        });
+        admitted.recv_timeout(Duration::from_secs(5))?;
+        drop(engine);
+        assert!(!crate::launch::is_memory_pass_live(&fixture.paths, &sid));
+        tx.rollback()?;
+        resume.send(())?;
+        let response = writer.join().unwrap()?;
+        assert_eq!(response["isError"], true, "{action}: {response}");
+        assert!(response["content"][0]["text"].as_str().unwrap().contains("memory pass owner or driver has ended"), "{response}");
+        assert!(!root.join("notes/orphaned-note.md").exists());
+        assert_eq!(fs::read(&existing)?, original);
+        assert_eq!(salience()?, previous_salience);
+    }
     Ok(())
 }
 
@@ -1143,6 +1219,7 @@ fn seed_trims_oldest_turns_under_the_budget_and_says_so() -> Result<()> {
 #[derive(Default)]
 struct Stats {
     builds: Vec<(Role, crate::model::AgentKind)>,
+    bindings: BTreeMap<Role, (String, String)>,
     sends: Vec<TurnInput>,
     shutdowns: usize,
     approvals: Vec<Approvals>,
@@ -1188,9 +1265,10 @@ impl Driver for Counting {
 }
 
 impl DriverFactory for CountingFactory {
-    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, _context: &super::driver::BuildContext<'_>) -> Result<Box<dyn Driver>> {
+    fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, context: &super::driver::BuildContext<'_>) -> Result<Box<dyn Driver>> {
         let mut stats = self.stats.lock().unwrap();
         stats.approvals.push(approvals);
+        stats.bindings.insert(role, (context.frag_session.into(), context.driver_id.into()));
         // A new process continues the script where the earlier ones stopped.
         let cursor = stats.sends.iter().filter(|t| t.role == role).count();
         stats.builds.push((role, spec.agent));

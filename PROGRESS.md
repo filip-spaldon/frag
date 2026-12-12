@@ -742,11 +742,20 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   loss, and memory mutations serialize with pass closure. Finish, Pause, Stop, TUI exit and
   successful Undo close an active pass while preserving `done`. Worker exit accounts for
   concurrent messages. Legacy runtimes seed the accepted checkpoint, streamed summaries count,
-  and later digests mark undone results. The prompt loader preserves code and unmatched comment
-  openers, and Roles shows the complete prompt source at narrow widths. Ten regression tests
+  and later digests mark undone results. The prompt loader preserves unmatched comment openers,
+  and Roles shows the complete prompt source at narrow widths. Ten regression tests
   added. The grant tests use a stub real-driver factory and assert Executor history content.
   Offline build, 544 workspace tests twice, strict all-targets Clippy and mock Roles captures
   at 160x8, 120x30, 60x16, 50x30 and 36x30 passed.
+  Second review. Memory mutations recheck the engine-owned grant before Markdown publication or
+  SQLite salience commit under the pass closure lock. A crash can still occur between the last
+  check and publication. Snapshot undo records paths, combines separate undos and accounts for
+  reversals without changing the historical acceptance count. The loader strips complete HTML
+  comments everywhere and keeps unclosed openers. The Roles tab prioritizes the additions path
+  when the draft wraps in a short, narrow terminal. The symlink guard test uses an existing target,
+  and grant tests bind from actual driver launch credentials. All five targeted regressions
+  failed with the reviewed behavior. Offline build, 546 workspace tests twice, strict all-targets
+  Clippy and mock Roles captures at 160x8, 120x30, 60x16, 50x30 and 36x8 with a wrapped draft passed.
 
 - 2026-12-12 Crew Phase 9 role prompts. Role files append to the current built-in prompt
   before the shared rules. Role starts create no files. The loader strips HTML comments and

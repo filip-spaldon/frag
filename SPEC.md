@@ -750,7 +750,7 @@ in `mcp.toml`; `agents` missing = every agent, an empty list = none). Scope edit
 files' comments.
 
 On the **Roles** tab, opening a missing role prompt creates an additions file with the built-in
-prompt quoted inside an HTML comment for reference. Write additions outside the comment.
+prompt quoted inside an HTML comment for reference. Write additions outside complete HTML comments.
 
 On the **Memory** tab, `f` cycles the view filter (`curated` -> `all (+episodes)` -> `team` ->
 `stale/archived`), `p` toggles `pinned` on a personal note, `P` promotes a local episode into
@@ -986,12 +986,13 @@ the built-in preset has off stays off (editing its default in Settings keeps it 
 `off (saved: ...)`); only a preset or the role's on/off toggle turns it on.
 
 **Role prompts.** Each role gets the current built-in prompt, optional additions from
-`roles/<role>.md` with complete HTML comments outside Markdown code spans and fences stripped,
+`roles/<role>.md` with complete HTML comments stripped everywhere, including Markdown code,
 then the shared crew rules. Unclosed comment openers are preserved as text. Exact copies of
 current or earlier built-in defaults are ignored after stripping comments and trimming.
 Starting a role never creates the file. The console Roles detail shows `Prompt built-in` or
-`Prompt built-in + roles/<role>.md`, with the path on its own line at narrow widths. The
-console prompt editor uses the same additions template as Settings.
+`Prompt built-in + roles/<role>.md`. At narrow widths the path can wrap to its own line.
+When vertical space runs short, the console prioritizes the path with `Prompt roles/<role>.md`
+where it fits. The console prompt editor uses the same additions template as Settings.
 
 **Flow.** The first console message is the goal. The Coordinator gets the current card (including
 the next runnable task) on each turn and routes by tool calls: plan, then tasks. After each task
@@ -1011,8 +1012,10 @@ after new accepted work starts one extra Coordinator turn while the crew stays `
 A streamed assistant summary counts even when the terminal event has empty text. The pass
 receives role session IDs and a bounded digest of accepted and failed tasks, with Executor
 summaries and Tester/Reviewer verdicts. The digest marks fully or partially undone results
-as historical. The Coordinator consults memory first, saves verified
-reusable lessons locally, gives feedback on disproved notes and reports what it saved in Chat.
+as historical. Snapshot undos record restored paths. Separate path undos count together,
+and undoing a snapshot undo reverses its effect on those paths. The Coordinator consults
+memory first, saves verified reusable lessons locally, gives feedback on disproved notes
+and reports what it saved in Chat.
 The engine checkpoints the historical accepted-task count before the turn. A legacy crew
 without a checkpoint starts from its existing accepted count. New accepted work can qualify
 a continued crew for another pass. Restart, driver failure, quota, budget, Pause, Stop, TUI exit,
@@ -1237,7 +1240,11 @@ Coordinator `crew_run`, `crew_set_tasks`, `crew_task`, `crew_ask_user`, `crew_an
 `crew_ask`; Reviewer `crew_diff`, `crew_review`, `crew_ask`. `memory_write` and `memory_feedback`
 are available to the Executor and to the Coordinator during its memory pass. The pass uses a
 fresh driver connection with history and memory tools. The grant requires the matching driver
-and a live pass owner. Memory writes and feedback are serialized with pass closure.
+and a live pass owner. Memory writes and feedback hold the pass closure lock, then recheck
+the grant immediately before each Markdown rename or SQLite salience commit. A crash can
+still land between that final check and publication because the owner lock and the filesystem
+or SQLite commit are separate operations. A note published while the grant was live can be
+indexed afterward. A write that supersedes several notes publishes each file separately.
 Crew tool calls during the pass are rejected without a follow-up. Team workspace tools are
 off and a `workspace` argument other than
 `personal` is refused. Calls write rows of the role's own crew only. A driver-bound connection can

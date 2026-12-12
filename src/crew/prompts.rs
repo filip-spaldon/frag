@@ -55,78 +55,17 @@ pub fn additions(config: &Path, role: Role) -> Result<Option<String>> {
 
 fn strip_comments(mut text: &str) -> String {
     let mut stripped = String::new();
-    let mut line_start = true;
-    let mut fence = None;
-    while !text.is_empty() {
-        if line_start {
-            let line = text.split_inclusive('\n').next().unwrap();
-            if let Some((marker, width)) = fence {
-                if fence_marker(line).is_some_and(|(m, n, tail)| m == marker && n >= width && tail.trim().is_empty()) {
-                    fence = None;
-                }
-                stripped.push_str(line);
-                text = &text[line.len()..];
-                continue;
-            }
-            if let Some((marker, width, tail)) = fence_marker(line)
-                && (marker != '`' || !tail.contains('`'))
-            {
-                fence = Some((marker, width));
-                stripped.push_str(line);
-                text = &text[line.len()..];
-                continue;
-            }
-        }
-        if let Some(comment) = text.strip_prefix("<!--") {
-            let Some((_, rest)) = comment.split_once("-->") else { break };
-            text = rest;
-            line_start = false;
-            continue;
-        }
-        let ch = text.chars().next().unwrap();
-        let len = match ch {
-            '`' => {
-                let width = text.bytes().take_while(|&b| b == b'`').count();
-                width + code_span_tail(&text[width..], width).unwrap_or(0)
-            }
-            '\\' if text.as_bytes().get(1).is_some_and(u8::is_ascii_punctuation) => 2,
-            _ => ch.len_utf8(),
-        };
-        stripped.push_str(&text[..len]);
-        text = &text[len..];
-        line_start = ch == '\n';
+    while let Some((before, comment)) = text.split_once("<!--") {
+        let Some((_, rest)) = comment.split_once("-->") else { break };
+        stripped.push_str(before);
+        text = rest;
     }
     stripped.push_str(text);
     stripped
 }
 
-fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
-    let rest = line.trim_start_matches(' ');
-    if line.len() - rest.len() > 3 { return None; }
-    let marker = rest.chars().next()?;
-    let width = rest.bytes().take_while(|&b| b == marker as u8).count();
-    (matches!(marker, '`' | '~') && width >= 3).then(|| (marker, width, &rest[width..]))
-}
-
-fn code_span_tail(text: &str, width: usize) -> Option<usize> {
-    let mut offset = 0;
-    for (index, line) in text.split_inclusive('\n').enumerate() {
-        if index > 0 && (line.trim().is_empty() || fence_marker(line).is_some()) { break; }
-        let mut rest = line;
-        while let Some(start) = rest.find('`') {
-            let run = rest[start..].bytes().take_while(|&b| b == b'`').count();
-            rest = &rest[start + run..];
-            if run == width {
-                return Some(offset + line.len() - rest.len());
-            }
-        }
-        offset += line.len();
-    }
-    None
-}
-
 pub fn additions_template(role: Role) -> String {
-    format!("<!--\nThis file holds additions appended after the built-in prompt.\n\nBuilt-in prompt for reference:\n> {}\n-->\n",
+    format!("<!--\nThis file holds additions appended after the built-in prompt.\nComplete HTML comments are stripped everywhere, including Markdown code.\nUnclosed comment openers are kept as text.\n\nBuilt-in prompt for reference:\n> {}\n-->\n",
         default_prompt(role))
 }
 
@@ -221,17 +160,20 @@ mod tests {
     }
 
     #[test]
-    fn comment_markup_in_code_and_unclosed_comments_survive_loading() -> Result<()> {
+    fn complete_comments_are_stripped_even_in_markdown_code() -> Result<()> {
         let temp = tempfile::tempdir()?;
         fs::create_dir(temp.path().join("roles"))?;
-        let additions = concat!(
-            "Recognize a literal `<!--` opener and a `` `<!-- literal -->` `` span.\n",
-            "   ````html\n<!-- sample -->\n```\n<!-- still code -->\n   ````\n",
-            "~~~ html\n<!-- sample -->\n~~~\n",
+        let source = concat!(
+            "# Heading with unmatched `\n",
+            "<!-- private ` note -->\n",
+            "Inline `<!-- sample -->`.\n",
+            "```html\n<!-- fenced -->\n```\n",
+            "    <!-- indented -->\n",
             "Keep these instructions. <!-- unmatched\nAnd keep this line."
         );
-        fs::write(temp.path().join("roles/planner.md"), format!("<!-- discard -->\n{additions}"))?;
-        assert_eq!(super::additions(temp.path(), Role::Planner)?.as_deref(), Some(additions));
+        let expected = "# Heading with unmatched `\n\nInline ``.\n```html\n\n```\n    \nKeep these instructions. <!-- unmatched\nAnd keep this line.";
+        fs::write(temp.path().join("roles/planner.md"), source)?;
+        assert_eq!(additions(temp.path(), Role::Planner)?.as_deref(), Some(expected));
         Ok(())
     }
 
@@ -263,8 +205,10 @@ mod tests {
         assert!(load(temp.path(), Role::Planner).is_err());
         fs::remove_file(&dir)?;
         fs::create_dir(&dir)?;
-        symlink(dest.path().join("missing.md"), dir.join("planner.md"))?;
-        assert!(load(temp.path(), Role::Planner).is_err());
+        let target = dest.path().join("valid.md");
+        fs::write(&target, "Additional planning instructions.")?;
+        symlink(target, dir.join("planner.md"))?;
+        assert_eq!(load(temp.path(), Role::Planner).unwrap_err().to_string(), "role prompt must be a regular file");
         Ok(())
     }
 }

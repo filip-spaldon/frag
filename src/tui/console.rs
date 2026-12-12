@@ -602,22 +602,33 @@ fn draw_roles(frame: &mut Frame, area: Rect, console: &Console, config: &Path) {
             Line::styled(format!("[{}] {name}", if on { "x" } else { " " }), if i == at { theme::selected() } else { theme::plain() })
         }));
     } else if let Some(role) = data.roles.iter().find(|role| role.role == selected) {
-        if usize::from(area.height) > lines.len() + 2 {
-            lines.push(Line::raw(""));
-        }
+        let detail_room = usize::from(area.height).saturating_sub(lines.len());
         match crate::crew::prompts::additions(config, selected) {
             Ok(Some(_)) => {
                 let path = format!("roles/{selected}.md");
                 let prompt = format!("Prompt built-in + {path}");
-                if prompt.len() > usize::from(area.width) {
-                    lines.push(Line::raw("Prompt built-in +"));
-                    lines.extend(super::ui::wrap_line(&Line::raw(path), usize::from(area.width)));
-                } else {
+                let width = usize::from(area.width);
+                if prompt.len() <= width {
+                    if detail_room > 2 { lines.push(Line::raw("")); }
                     lines.push(Line::raw(prompt));
+                } else {
+                    let compact = format!("Prompt {path}");
+                    let path_lines = super::ui::wrap_line(&Line::raw(path), width);
+                    if detail_room > path_lines.len() {
+                        if detail_room > path_lines.len() + 2 { lines.push(Line::raw("")); }
+                        lines.push(Line::raw("Prompt built-in +"));
+                        lines.extend(path_lines);
+                    } else if compact.len() <= width {
+                        lines.push(Line::raw(compact));
+                    } else {
+                        lines.extend(path_lines);
+                    }
                 }
             }
-            Ok(None) => lines.push(Line::raw("Prompt built-in")),
-            Err(_) => lines.push(Line::raw("Prompt unavailable")),
+            source => {
+                if detail_room > 2 { lines.push(Line::raw("")); }
+                lines.push(Line::raw(if source.is_ok() { "Prompt built-in" } else { "Prompt unavailable" }));
+            }
         }
         lines.extend([
             Line::raw(format!("ctx {} · {} turns · Native ID {}", context(selected), role.turns, role.native.as_deref().unwrap_or("—"))),

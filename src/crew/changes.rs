@@ -19,6 +19,14 @@ pub struct TaskChanges {
     pub after: Option<String>,
     pub edited: BTreeSet<PathBuf>,
     pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undo: Option<SnapshotUndo>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct SnapshotUndo {
+    task: TaskId,
+    paths: BTreeSet<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -375,6 +383,44 @@ impl Tracker {
             && !self.untracked_edits.get(&task).is_some_and(|paths| paths.contains(file))
     }
 
+    pub(super) fn snapshot_undo_statuses(&self) -> Result<BTreeMap<TaskId, &'static str>> {
+        let mut history: BTreeMap<TaskId, (TaskId, bool, BTreeSet<PathBuf>)> = BTreeMap::new();
+        let mut undone: BTreeMap<TaskId, BTreeSet<PathBuf>> = BTreeMap::new();
+        // Snapshot undo entries are numbered -1, -2, ... in execution order.
+        for (&id, entry) in self.tasks.range(..0).rev() {
+            if entry.after.is_none() { continue; }
+            let (parent, mut paths) = if let Some(undo) = &entry.undo {
+                (undo.task, undo.paths.clone())
+            } else {
+                let Some(parent) = entry.title.strip_prefix("Undo task ").and_then(|task| task.parse().ok()) else { continue };
+                (parent, self.stat(id)?.files.into_iter().collect())
+            };
+            let (task, reversing) = if parent >= 0 {
+                (parent, true)
+            } else {
+                let Some((task, reversing, affected)) = history.get(&parent) else { continue };
+                paths.retain(|path| affected.contains(path));
+                (*task, !reversing)
+            };
+            let current = undone.entry(task).or_default();
+            if reversing {
+                current.extend(paths.iter().cloned());
+            } else {
+                current.retain(|path| !paths.contains(path));
+            }
+            history.insert(id, (task, reversing, paths));
+        }
+        let mut statuses = BTreeMap::new();
+        for (task, undone) in undone.into_iter().filter(|(_, paths)| !paths.is_empty()) {
+            let files = self.stat(task)?.files;
+            let count = files.iter().filter(|path| undone.contains(*path)).count();
+            if count > 0 {
+                statuses.insert(task, if count == files.len() { "; fully undone" } else { "; partially undone" });
+            }
+        }
+        Ok(statuses)
+    }
+
     pub fn undo(&mut self, task: TaskId, path: Option<&Path>, confirmation: &str) -> Result<()> {
         ensure!(confirmation == "undo", "type undo to confirm");
         self.check_head()?;
@@ -426,6 +472,7 @@ impl Tracker {
                     }
                 }
                 applied?;
+                self.tasks.get_mut(&id).unwrap().undo = Some(SnapshotUndo { task, paths: files.into_iter().collect() });
             }
             Changes::Git => {
                 ensure!(path.is_none() && entry.accepted && before != after, "git undo requires a committed task");

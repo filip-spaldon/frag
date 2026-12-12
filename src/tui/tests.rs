@@ -3472,6 +3472,24 @@ fn crew_draft_survives_leaving_the_console() -> anyhow::Result<()> {
 }
 
 #[test]
+fn crew_roles_keeps_the_prompt_path_at_36x8_with_a_wrapped_draft() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Prompt fixture")?;
+    fx.app.screen = Screen::Console(Box::new(super::console::Console::open(&fx.app.ctx, sid, false)?));
+    type_str(&mut fx.app, "First visible draft line continues with a tail");
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('4'));
+    let dir = fx.app.ctx.paths.config_dir.join("roles");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("coordinator.md"), "Extra instructions")?;
+    let out = render(&mut fx.app, 36, 8);
+    assert!(out.lines().any(|line| line.trim_end().ends_with("Prompt roles/coordinator.md")), "{out}");
+    assert!(out.lines().any(|line| line.contains("First visible draft")));
+    assert!(out.lines().any(|line| line.contains("with a tail") && !line.contains("First visible draft")));
+    Ok(())
+}
+
+#[test]
 fn crew_preset_save_asks_before_overwriting_a_preset() -> anyhow::Result<()> {
     use super::console::Action;
     let mut fx = fx();
@@ -3780,6 +3798,8 @@ fn settings_roles_tab_prompt_opens_the_editor_on_an_additions_template() {
     crate::settings::ensure_file(&f.app.ctx.paths, &path).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.starts_with("<!--\nThis file holds additions appended after the built-in prompt."));
+    assert!(text.contains("Complete HTML comments are stripped everywhere, including Markdown code."));
+    assert!(text.contains("Unclosed comment openers are kept as text."));
     let role = crate::crew::model::Role::Reviewer;
     assert!(text.contains(&format!("> {}\n-->\n", crate::crew::prompts::default_prompt(role))));
     assert_eq!(crate::crew::prompts::additions(&f.app.ctx.paths.config_dir, role).unwrap(), None);

@@ -12,17 +12,22 @@ settings) and keeps one session history across agents.
   (session `55911d822ad0`).
 
 ## Layout
-- `src/adapters/{claude,codex,agy}.rs` (+ `agy/`): parsing native transcripts (frag
-  writes no native sessions: shared workspace sessions open as a crew).
+- `src/adapters/{claude,codex,agy}.rs` (+ `agy/`): parsing native transcripts and building
+  the headless crew commands (frag writes no native sessions: shared workspace sessions open as a crew).
 - `src/env.rs`, `src/render.rs`: frag's agent homes (`~/.local/share/frag/env/<agent>`) and what
   the shared layer puts in them.
 - `src/store.rs` (SQLite, migrations), `src/ingest.rs`, `src/curation.rs` (hidden sessions).
 - `src/llm.rs` (prompt runner for LLM memory capture and consolidation).
-- `src/launch.rs` (session and workspace locks, shared-layer injection; no interactive agent launch and no PTY host: agents run only as crews, `frag login` is the only command that starts one), `src/cli.rs`, `src/main.rs`, `src/setup.rs` (wizard, login, copies),
-  `src/settings.rs` (Settings modal backend), `src/mcp.rs` (`frag mcp` history server),
-  `src/doctor.rs`, `src/trash.rs`.
+- `src/launch.rs` (session and workspace locks, shared-layer injection, private config files),
+  `src/cli.rs`, `src/main.rs`, `src/setup.rs` (wizard, `frag login`, copies),
+  `src/settings.rs` (Settings modal backend), `src/mcp.rs` (`frag mcp` history and crew server),
+  `src/doctor.rs`, `src/trash.rs`, `src/usage.rs` (quotas).
+- `src/crew/` (engine, drivers per agent, roles, changes tracking, `frag crew` CLI, SQLite schema),
+  `src/memory/` (shared memory index, capture), `src/workspace.rs` (team workspaces).
+- No interactive agent launch and no PTY host: agents run only as crew roles (headless);
+  `frag login` is the only command that starts an agent's own interface.
 - `src/tui/`: `app.rs` (state, keys), `ui.rs` (drawing), `theme.rs` (16 terminal colors only),
-  `tests.rs`.
+  `crew_*.rs` and `console.rs` (crew list, dialog, console, chat, diff), `tests.rs`.
 
 ## Hard rules
 - Never write to the user's own agent dirs: `~/.claude`, `~/.codex`, `~/.gemini`, `~/.agents`.
@@ -66,7 +71,7 @@ cargo install --offline --path .      # install after a finished change
 
 ## Adding or changing an agent
 Touch every place that matches on `AgentKind`: `model.rs`, `adapters/mod.rs` + adapter,
-`config.rs` (paths, defaults), `env.rs` (home sync), `launch.rs`, `setup.rs` (copy, login),
+`config.rs` (paths, defaults), `env.rs` (home sync), `launch.rs`, `crew/driver/`, `setup.rs` (copy, login),
 `settings.rs`, `mcp.rs`, `doctor.rs` (protected paths, report), `tui/app.rs` + `tui/ui.rs` +
 `tui/theme.rs`, and SPEC section 8. Verify parsing, the headless crew driver and `frag login`
 against the real CLI in an isolated home.

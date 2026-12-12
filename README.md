@@ -3,7 +3,8 @@
 A terminal session hub for AI coding agents. frag runs **Claude Code**, **Codex** and
 **Google Antigravity (`agy`)** in its own agent homes, gives them one shared layer of
 instructions, skills, subagents, memory, MCP servers and settings, and keeps a single session
-history across all of them. Continue a session in the agent of its last native segment.
+history across all of them. frag runs the agents only headless, as the roles of a crew;
+any session, including an old one, continues as a crew.
 
 ## Features
 
@@ -13,13 +14,13 @@ history across all of them. Continue a session in the agent of its last native s
 - **Shared layer** in `~/.config/frag` (a git repo of its own): `AGENTS.md` plus per-agent
   overlays, skills, subagents, memory, shared MCP servers (secrets kept in an untracked
   `mcp.local.toml`) and agent settings.
-- **Separate agent homes.** frag launches agents with `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and a
+- **Separate agent homes.** frag runs agents with `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and a
   separate Antigravity profile. Your own `~/.claude`, `~/.codex` and `~/.gemini` are only read
   (by `frag setup`) and never written.
 - **TUI**: session list with sorting and filters, grouped full-text search, session detail
   and a settings modal. It adapts to narrow and low terminals.
-- **Remembers your choices**: model and effort per session, and the last one used for new
-  sessions, including `/model` changes made inside the agent.
+- **Per-role choices**: agent, model and effort per crew role, with role defaults and presets in
+  `config.toml` (Settings, Roles tab).
 - **Curation**: subagent runs, one-shot `-p`/`exec` calls and empty sessions are hidden by
   default (`frag ls --all` shows them). Deletion goes to a trash first.
 
@@ -49,7 +50,7 @@ frag          # open the TUI
 Other commands:
 
 ```sh
-frag login [agent]                     # log in to frag's home of an agent
+frag login [agent]                     # log in to frag's home of an agent (the only agent process outside a crew)
 frag ls / frag search <text> / frag show <id>
 frag doctor                            # versions, formats, protected paths
 ```
@@ -96,7 +97,7 @@ Out of the box, frag gives Claude, Codex and Agy a shared memory system with zer
   **local session episodes** in `~/.local/share/frag/memory/episodes/` (mode `0700`, outside git).
 - **Derived SQLite FTS5 / graph / decay index** inside `frag.db`, with diacritic-insensitive
   matching, `[[wikilinks]]` 1-hop expansion, salience/time decay and automatic secret redaction.
-- **Automatic work capture** on interactive agent exit and `frag watch` idle (zero-LLM episode
+- **Automatic work capture** on `frag memory capture` and `frag watch` idle (zero-LLM episode
   plus detached background extraction when enabled), shared across agents via MCP tools
   (`memory_query`, `memory_read`, `memory_write`, `memory_feedback`).
 

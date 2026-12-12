@@ -24,9 +24,11 @@ Every agent runs with one shared set of instructions, skills and memory.
 
 - Agents other than Claude Code and Codex (the adapter trait keeps the door open: OpenCode,
   Gemini CLI, ...).
-- Replacing agent UIs: frag launches the real `claude` / `codex` TUIs.
+- Replacing agent UIs: frag runs the agents headless as crew roles and draws its own console;
+  `frag login` is the only place an agent's own interface runs.
 - Syncing sessions between machines.
-- Running several agents in parallel inside frag (later, via herdr or tmux).
+- Running several agents at the same time inside one crew: its roles take turns, one process
+  active at once (§16.5).
 
 ## 4. Hard requirement: non-invasive
 
@@ -47,8 +49,8 @@ frag must not change how Claude Code or Codex behave, and must not change their 
   session starts a crew seeded from the session's history in frag's DB (§16.5); no native
   session file is written (Phase 5 task 8).
 - **N5** The user's own agent configuration (CLAUDE.md, plugins, hooks, Codex config) keeps
-  applying inside frag-launched sessions. frag adds; it never removes or overrides.
-- **N6** `frag doctor --protected` checksums the protected paths before and after a launch and
+  applying inside crew roles. frag adds; it never removes or overrides.
+- **N6** `frag doctor --protected` checksums the protected paths before and after a crew run and
   reports any change. It hashes file contents and directory entries (never `.`/`..`, whose mtimes
   change whenever an agent writes into its home). `~/.claude.json` is excluded because Claude
   rewrites it itself on every run; frag still never writes it. Claude also creates
@@ -95,7 +97,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600.
 
-`generated/` holds per-launch artifacts, regenerated when sources change (mtime check at each launch):
+`generated/` holds per-process artifacts, regenerated when sources change (mtime check when a crew process starts):
 
 - `claude/instructions.md`: `AGENTS.md` + `overlays/claude.md` + the frag tools block
 - `claude/plugin/`: `.claude-plugin/plugin.json`, `skills/` (symlinks to config skills scoped to Claude), `agents/`
@@ -112,15 +114,20 @@ server's `initialize` instructions say the same in one paragraph.
 ## 8. Agent adapters
 
 ```rust
-trait Agent {
-    fn id(&self) -> &'static str;                                   // "claude" | "codex"
-    fn discover(&self) -> Vec<PathBuf>;                             // native transcript files
-    fn parse(&self, path: &Path, from: Offset) -> Result<Parsed>;   // incremental, tolerant
-    fn launch_new(&self, o: &LaunchOpts) -> Command;
-    fn launch_resume(&self, native_id: &str, o: &LaunchOpts) -> Command;
-    fn identify_new(&self, l: &LaunchRecord) -> Option<NativeRef>;  // native session created by a launch
+trait Adapter {
+    fn kind(&self) -> AgentKind;                                    // Claude | Codex | Agy
+    fn discover(&self) -> Result<Vec<PathBuf>>;                     // native transcript files
+    fn native_id_from_path(&self, path: &Path) -> Option<String>;
+    fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput>; // incremental, tolerant
 }
 ```
+
+The adapter only reads. frag starts no interactive agent and writes no native session: an
+agent process runs headless as a crew role. Each driver builds its own command from a
+`HeadlessRequest` (`src/adapters/mod.rs`: cwd, model, effort, role, approvals and the shared
+injection, §9) and the crew starts a fresh native session per role process, never a resume (§16.5).
+The native transcript that process writes is indexed like any other. The only agent command
+frag runs on its own is the agent's login (`frag login`, §14).
 
 Parsers must ignore unknown record types and count them (`frag doctor` reports them), and must
 tolerate a partial last line (an agent may be writing it).
@@ -150,17 +157,16 @@ thread again updates the answer.
 - **`/btw`** (2.1.340): the answer is never written to disk (an in-memory panel) and the session
   JSONL has no record of it. Only the question is kept, in the home's prompt history
   `history.jsonl` (`{"display":"/btw <question>","timestamp":<ms>,"sessionId":<native id>}`).
-  Ingest reads frag's Claude home `history.jsonl` incrementally (its `ingest_state` offset, also
-  after each Claude launch poll) and stores each `/btw` question with answer NULL, id
+  Ingest reads frag's Claude home `history.jsonl` incrementally (its `ingest_state` offset;
+  `ingest::sync_claude_btw`) and stores each `/btw` question with answer NULL, id
   `claude:<session id>@<ms>`; frag shows "answer not saved by Claude Code".
 - **Thinking blocks** are signed. frag stores the plain thinking text when present.
-- **Launch**: `claude --session-id <uuid> --model <m> --effort <e>` plus the injection flags (§9).
-  Resume: `claude --resume <uuid>` plus the same flags.
-- **identify_new**: trivial, the session id is pre-assigned with `--session-id`.
-- **Native write (S1, verified)**: records with only `type`, `uuid`, `parentUuid`, `sessionId`,
-  `timestamp`, `cwd` and `message` are accepted by `claude --resume`. User content may be a
-  string; assistant content is a list of `text` blocks. Resuming appends to the same file and keeps
-  the session id.
+- **Crew process**: `claude -p --input-format stream-json --output-format stream-json --verbose`
+  with `--model`, `--effort`, `--strict-mcp-config`, `--mcp-config` and
+  `--append-system-prompt-file` (both `0600` files, so secrets and prompts stay out of argv),
+  `--plugin-dir`, `--permission-mode`, `--allowedTools mcp__frag` and, per role, `--tools` and
+  `--disallowedTools` (§16.5). The native session id arrives in the `system/init` frame.
+
 ### 8.2 Codex
 
 - **Transcripts**: `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl`. The rollout is the
@@ -177,26 +183,13 @@ thread again updates the answer.
 - **Markers**: the `exec` custom tool carries JavaScript (`tools.exec_command({cmd:"…"})`), so
   extract the `cmd` strings. For `apply_patch`, list the files from `*** Update File:` /
   `*** Add File:` / `*** Delete File:` lines. Otherwise use the first 80 characters.
-- **Launch**: `codex -C <cwd> -m <m> -c model_reasoning_effort=<e>` plus the injection overrides
-  (§9). Resume: `codex resume <uuid>` plus the same overrides.
-- **identify_new**: wait for a new rollout whose `session_meta.cwd` equals the launch cwd and
-  whose timestamp is at or after the launch time; the first unclaimed match wins. frag never
-  starts two Codex launches in the same cwd within 5 s.
+- **Crew process**: `codex app-server` over stdio in frag's Codex home (§8.4); the role's model,
+  effort and instructions go in with `thread/start`, MCP servers as overrides (§9).
 - **Argument size**: `developer_instructions` is passed inline, so it must stay under 100 KiB
   (Linux `MAX_ARG_STRLEN` is 128 KiB). `frag doctor` warns.
-- **Native write (S2, verified)**: every record needs a top-level `ordinal` (0, 1, 2, ...) next
-  to `timestamp`, `type` and `payload`; `session_meta.payload.history_mode` is `"paginated"`.
-  Without ordinals Codex fails with "final paginated rollout record ... is missing an ordinal".
-  Layout per turn: `event_msg` `task_started` (`turn_id`), `response_item` messages (`input_text`
-  for user, `output_text` for assistant), `event_msg` `task_complete`. The model reads the
-  `response_item`s, but the Codex UI (0.172) draws the history only from `event_msg`
-  `item_completed` records, so every message also gets one: `item` `{"type":"UserMessage",
-  "content":[{"type":"text","text":…,"text_elements":[]}]}` or `{"type":"AgentMessage",
-  "content":[{"type":"Text","text":…}],"phase":"final_answer"}`, with `thread_id`, `turn_id`,
-  `started_at_ms` and `completed_at_ms` (verified in an isolated `CODEX_HOME`: without them a
-  resumed workspace session shows an empty screen). `codex resume <uuid>` finds
-  the file by its id without any `state_5.sqlite` row and registers the thread itself, so frag
-  still never writes Codex databases. Resuming appends to the same file.
+- **Native write (S2, verified once, no longer used)**: frag wrote a native rollout (top-level
+  `ordinal`, `history_mode` `"paginated"`, `item_completed` events) to open a shared workspace
+  session in Codex. Phase 5 task 8 removed that path; a shared session now opens as a crew.
 - **`/side`** (0.175.0): a separate rollout, created when the side pane opens. Its
   `session_meta` has `thread_source: "tui_side_chat"`, `forked_from_id: <parent id>` and
   `forked_from_ordinal_exclusive`; no parent history is copied. Content: developer
@@ -207,8 +200,7 @@ thread again updates the answer.
   to `archived_sessions/`. Discovery checks that folder in the canonical and workspace homes,
   caches the header classification and returns only side chats. A rollout without the boundary
   contributes no side turns. The parent rollout gets no record.
-  `identify_new` never picks a side chat. A side chat without `forked_from_id` is skipped like a
-  subagent.
+  A side chat without `forked_from_id` is skipped like a subagent.
 - **Missing rollout (S8, verified)**: resuming a thread whose rollout file is gone fails cleanly
   with "no rollout found for thread id ..."; the index row stays in `state_5.sqlite`.
 
@@ -226,14 +218,8 @@ thread again updates the answer.
   internal flag come from the source cache; internal conversations are skipped.
 - **Rewind**: Agy reuses step indices after a rewind, so ingest reconciles the conversation
   snapshot by replacing the diverging tail.
-- **Launch**: `agy --model=<id> --effort=<e>`; resume `agy --conversation=<uuid>` (validated as
-  a UUID). Every Agy launch (new or resumed) gets its own `--log-file` and pins `--model` when
-  any model is known, so another Agy window changing `settings.json` cannot switch this session's
-  model live. For fresh launches, frag binds the segment to the id in the child's
-  "Created conversation <id>" line, not by cwd and time. On poll and exit, frag reads the last
-  `Propagating selected model override to backend: label="..."` line from that launch's log and
-  records the session's own model and effort on its segment (other agents also record their launch
-  model when a new segment has none yet).
+- **Crew process**: `agy acp --disable-telemetry` in frag's Agy home (`HOME` set on that child
+  only), with model, effort and mode passed as ACP session options (§8.4).
 - **Injection** (`frag render`, §9): rules = `AGENTS.md` + `overlays/agy.md` + the frag tools block +
   a pointer to the shared `memory/MEMORY.md` (for browsing; `memory_query` first), written to `.gemini/AGENTS.md`; skills linked into
   `.gemini/config/skills` (skills Agy installs itself become shared); subagents copied into
@@ -246,25 +232,19 @@ thread again updates the answer.
   `agy/settings.json` are ignored, and local keys such as `trustedWorkspaces` stay in Agy's
   own home; setup imports only that allowlist from the user's settings).
 - **Models**: frag caches `agy models` from its signed-in profile to resolve saved model ids,
-  display labels and exact effort variants at launch.
-- **Native write**: a new conversation database with synthetic text steps, published by hard
-  link after its segment and ingest state are registered (a concurrent scan never sees an
-  unregistered file). Verified with Agy 1.5.21: both sides of the chat are shown and the model
-  answers from them.
+  display labels and exact effort variants when a role starts.
 - **`/btw`** (1.5.27): a separate conversation database `<side id>.db` with the same schema.
   `trajectory_meta.trajectory_type` is 22 (normal: 4); `parent_references` holds one protobuf row
   whose field 6 is the parent conversation id (field 2 the last copied parent step). The steps
   start with a byte copy of the parent's steps, then a boundary step (`step_type` 101 with
   `"side_question_boundary"` in field 114.3), then the question (14) and answer (15); follow-ups
   are further pairs. Only the steps after the boundary are read (id `agy:<side id>#<n>`).
-  Agy deletes the database as soon as the overlay is dismissed or the agent exits, so while an
-  Agy launch runs (TUI-hosted and CLI), a watcher thread with its own store connection polls the
-  conversations folder every 2 s for databases changed since the launch, reads the side ones
-  read-only and stores their questions; it makes one last pass when the agent exits, before the
-  exit ingest. Outside a frag launch, a side question is caught only by an index run while its
-  overlay is open. A side database without a parent reference is skipped.
-- **Login**: `frag login` → Agy runs `agy` in frag's home; Agy has no login-status command, so
-  the state shows as unknown.
+  Agy deletes the database as soon as the overlay is dismissed or the agent exits. frag has no
+  Agy side watcher any more (it belonged to the interactive launch, removed in Phase 5): a side
+  question is caught only by an index run while its overlay is open. A side database without a
+  parent reference is skipped.
+- **Login**: `frag login` runs `agy` in frag's home; Agy has no login-status command, so the
+  state shows as unknown.
 
 ### 8.4 Headless protocol probes for Crew
 
@@ -283,19 +263,19 @@ file byte-for-byte. The first snapshot of 20,000 synthetic files took 0.607 s. T
 fallback for changes without a recoverable preimage is to track the affected path before the
 turn. Claude Coordinator routing requires at least 18 correct classifications on 20 cases.
 
-## 9. Per-launch injection
+## 9. Per-process injection
 
 ### 9.1 frag's agent homes
 
-frag runs every agent in a home of its own, so a frag-launched agent never reads the user's own
+frag runs every agent in a home of its own, so a crew role never reads the user's own
 setup: `CLAUDE_CONFIG_DIR=~/.local/share/frag/env/claude` and
 `CODEX_HOME=~/.local/share/frag/env/codex` (also for LLM memory capture and consolidation). The homes hold the
 agents' login (one login per home: `frag login claude`, `frag login codex`), their sessions and
-what frag gives them, synced from the shared layer whenever a crew starts:
+what frag gives them, synced from the shared layer whenever a crew process starts:
 
 - Claude: `settings.json` = `claude/settings.json` of the shared layer plus
   `autoMemoryDirectory`; `skills/` = links to the shared skills given to Claude; `agents/` =
-  copies of its subagents (Claude ignores linked agent files). Instructions come per launch
+  copies of its subagents (Claude ignores linked agent files). Instructions come per process
   (`--append-system-prompt-file`), MCP servers too (`--mcp-config`: shared and `frag`).
 - Codex: `config.toml` = `codex/config.toml` plus `features.memories = false`; `AGENTS.md` =
   shared rules, the Codex overlay and the subagent catalog; `skills/` = links to its skills.
@@ -315,26 +295,22 @@ goes back to the shared file key by key before frag writes the copy again; frag'
 frag's. A skill or agent file the agent installed itself in its frag home keeps its place.
 `~/.claude` and `~/.codex` are read only by `frag setup` and the Settings' copy actions.
 
-The table below lists the flags frag still passes per launch.
-
-All injection happens through flags and env vars of the launched process (N3).
+The table below lists the injection mechanisms verified in spikes S3–S5; crew processes use them
+(exact command lines: `src/adapters/`, `src/crew/driver/`, §8.4). All injection happens through
+flags, protocol messages and env vars of the process (N3).
 
 | Need | Claude Code | Codex |
 |---|---|---|
 | Shared instructions | `--append-system-prompt-file generated/claude/instructions.md` | `-c developer_instructions=<rendered text>` |
 | Skills | `--plugin-dir generated/claude/plugin` | skills catalog inside `developer_instructions` (§16) |
 | Memory | `--settings '{"autoMemoryDirectory":"~/.config/frag/memory"}'` | `-c features.memories=false` + memory section in instructions |
-| History MCP | `--mcp-config generated/claude/mcp-<uuid>.json` (`0600` temp file, removed on exit; stale unlocked files swept on launch/render) | `-c mcp_servers.frag.command="frag" -c 'mcp_servers.frag.args=["mcp","--session","<id>"]'` |
-| Model / effort | `--model`, `--effort` | `-m`, `-c model_reasoning_effort=` |
-| Session id | `--session-id <uuid>` (pre-assigned) | detected after start (§8.2) |
+| History MCP | `--mcp-config generated/claude/mcp-<uuid>.json` (`0600` temp file, removed when the process ends; stale unlocked files swept on render) | `-c mcp_servers.frag.command="frag" -c 'mcp_servers.frag.args=["mcp","--session","<id>"]'` |
+| Model / effort | `--model`, `--effort` | `-m`, `-c model_reasoning_effort=` (crew: `thread/start`) |
 | frag session | env `FRAG_SESSION_ID` | env `FRAG_SESSION_ID` |
 
-Claude launches also pass `--allowedTools` for the five read-only `mcp__frag__history_*` tools, so
-the agent does not ask for permission to read history. Variadic flags (`--mcp-config`,
-`--allowedTools`, ...) would swallow a positional prompt, so a prompt always comes first.
-
-Codex placement (verified): interactive resume is `codex resume <id> -C <cwd> <options>`; print
-mode is `codex exec --skip-git-repo-check -C <cwd> resume <id> <options> "<prompt>"`.
+Claude crew processes also pass `--allowedTools mcp__frag`, so the agent does not ask for
+permission to use frag's MCP tools. Variadic flags (`--mcp-config`, `--allowedTools`, ...) would
+swallow a positional prompt, so the crew sends prompts over stdin, never as an argument.
 
 The frag session id reaches the MCP server as an argument (`frag mcp --session <id>`), so history
 tools default to the current frag session. Claude passes its environment to MCP servers, but Codex
@@ -385,12 +361,10 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
 ## 12. Ingest and sync
 
 - **Startup rescan**: compare inode, size and mtime with `ingest_state`; parse only new bytes.
-- **Live**: an inotify watcher on both roots runs whenever frag runs, including while a launched
-  agent holds the terminal (frag waits as its parent process).
-- **On agent exit**: a final ingest of that transcript, deterministic zero-LLM memory episode
-  capture (local FTS5 sync only so exit never blocks on HTTP embeddings, plus detached background
-  LLM extraction when `memory.llm_extract = "auto"` and `turns >= min_llm_turns`; §16.3), then a
-  UI refresh.
+- **Live**: an inotify watcher on the native roots runs whenever frag runs, including while a
+  crew is working.
+- **Memory capture** no longer runs on agent exit (frag has no interactive agent). It runs from
+  `frag memory capture` and `frag watch` idle (§16.3).
 - **No interactive agent launch**: frag does not host an agent on a PTY any more (Phase 5 task 10
   removed `src/bg.rs`, `src/pty.rs`, `src/detach.rs`, the detach key, `[bg]` rows and the
   `frag claude|codex|agy <args>` pass-through). Agents run only as crews (§16.5); `frag login` is
@@ -506,7 +480,7 @@ CREATE TABLE summaries (
   created_at  INTEGER NOT NULL
 );
 
-CREATE TABLE launches (                               -- launches waiting for identify_new
+CREATE TABLE launches (                               -- legacy: rows of old interactive launches; no longer written
   id          INTEGER PRIMARY KEY,
   session_id  TEXT NOT NULL REFERENCES sessions(id),
   agent       TEXT NOT NULL,
@@ -559,10 +533,10 @@ OpenCode import (`~/opencode-work/session-import-pilot/revise_imports.py`) and l
 | `copy` | the user messages are a strict prefix of another session's, with the same first agent and cwd (forks, resumed copies) |
 
 For other slash commands the arguments are the request. A session is never hidden when frag
-created it (`origin = frag`), when frag launched it (a `launches` row), or after `reopen`
+created it (`origin = frag`), when an older release launched it (a `launches` row), or after `reopen`
 (`sessions.keep = 1`). Ingest recomputes the per-session reasons for each changed transcript
 and the copy rule once per run. Hidden sessions stay in the store: `frag ls --all`,
-`frag search --all` and the TUI `hidden` view show them; `frag show` and `frag resume` take
+`frag search --all` and the TUI `hidden` view show them; `frag show` takes
 them by id. The fallback title (no Claude `ai-title`) is the first user message with a request.
 
 **Schema versions** (`PRAGMA user_version`): 0/1 is the first release; 2 adds `sessions.hidden`,
@@ -617,7 +591,7 @@ shows a hidden session for good.
 | `R` | re-index native transcripts (and sync active remote workspace) |
 | `?` / `q` | help / quit |
 
-**Crew in the list and console.** Crew rows, the New session dialog, the console, the quit guard,
+**Crew in the list and console.** Crew rows, the New crew dialog, the console, the quit guard,
 notifications and the mock fixture mode are in section 16.5.
 
 **Workspaces (`w`, `p`, `R`).** Workspace selection (`App::workspace`) is strictly process-local
@@ -644,7 +618,7 @@ only `Personal`; `W` searches `W` local sessions plus unpulled `shared_sessions_
 Personal and team workspaces. The session list marks it `[open]`. Continue refuses a second
 open. A workspace snapshot also has a local reservation held from pull and
 server lease acquisition until the crew is seeded or the open is cancelled. Closing an idle frag window cannot
-release another window's lease. Read-only history and the native CLIs remain available.
+release another window's lease. Read-only history remains available.
 
 **Running crews.** `q` or `ctrl+c` with crews running opens a dialog: `k` pauses them all (each
 keeps its state and resumes from the list), waits for them and quits; `n` or `esc` cancels; a
@@ -684,11 +658,9 @@ stay); `? Keys` sits at the top right on every width, so the key line does not r
 line drops words, then the inactive tabs. The session list drops Tokens, Turns and Agent before
 Folder and keeps the sorted column. This leaves room for the title and path.
 
-**New session**: agent, folder (default: current dir; `~` expands), optional title (otherwise the
-first prompt or Claude's `ai-title`), using the agent's remembered or default model and effort.
-The folder is green with `✓` when it exists and red with `✗ does not exist` / `✗ not a folder`
-otherwise. Starting with a missing folder asks "Create it?": `y` creates it and starts, `n` goes
-back.
+**New crew** (`n`, Personal only; in a team workspace it only says crews live in Personal): the
+crew dialog asks for the folder (default: current dir; `~` expands), changes mode, approvals and
+preset (§16.5). The folder must exist; a missing one is refused with "folder does not exist".
 
 **Rename session** (`e` in the list or detail view, or `frag rename`): updates the session title in
 frag's store and marks it named (`sessions.named = 1`) so transcript sync does not overwrite it,
@@ -714,7 +686,9 @@ error; `frag doctor` warns once that they can be removed.
 ```
 frag                                   # TUI
 frag crew ...                          # crews (§16.5); frag no longer starts an interactive agent
-frag login [agent]                     # the agent's own login flow in frag's home
+frag login [agent]                     # the agent's own login flow in frag's home (the only agent process outside a crew)
+frag setup [--agents A,B] [--copy items] [--yes]  # choose agents, copy from your own agents
+frag watch                             # keep the index live, capture memory after idle
 frag ls [--agent A] [--cwd DIR] [--workspace WS|all] [--all] [--json]
                                        # --all: also archived and hidden sessions
 frag search <query> [--session S] [--all] [--json] # dialog only; --all: also hidden sessions
@@ -733,7 +707,7 @@ frag session {share|ls|pull|lock|unlock|push}
                                        # share & collaborate on sessions across a team workspace
 frag server init [--dir D] [--external-pg]
                                        # generate docker-compose.yml and 0600 .env for frag-server
-frag mcp                               # MCP server (stdio), spawned by launched agents
+frag mcp                               # MCP server (stdio), spawned by crew role processes
 frag render                            # regenerate generated/
 frag doctor [--protected]              # versions, unknown records, arg sizes, protected-path checksums
 ```
@@ -853,8 +827,8 @@ agent hooks (N1):
   `github_pat_`, `AIza`, `xox*`, `AKIA`), `Bearer`/`Basic` authorization headers, PEM private
   keys, credentialed URLs, env/config secrets, and custom `[memory] redact_patterns` before
   indexing, writing via `memory_write`, or capturing episodes.
-- **Hookless automatic capture & maintenance**: deterministic zero-LLM episode capture runs on
-  interactive agent exit and after 5 minutes of session idle in `frag watch`. When
+- **Hookless automatic capture & maintenance**: deterministic zero-LLM episode capture runs
+  from `frag memory capture` and after 5 minutes of session idle in `frag watch`. When
   `memory.llm_extract = "auto"` (configurable to `"manual"` or `"off"`) and a session reaches
   `min_llm_turns` (default 4), frag spawns a detached background `frag memory capture --session
   <id> --llm --quiet` worker guarded by a per-session `flock` and executed via hardened
@@ -877,15 +851,16 @@ the non-invasive model:
   `tsvector` FTS hybrid search) under `ro`, `rw`, or `admin` bearer-token roles. Bearer tokens live
   in `workspaces.local.toml` (mode `0600`), sync cursors and workspace regexes in
   `workspaces-state.json` (`0600`), and shared session leases in `session-locks.json` (`0600`).
-- **Hybrid per-launch isolation & workspace assets**: Workspace instructions and skills live in
+- **Hybrid per-process isolation & workspace assets**: Workspace instructions and skills live in
   `workspaces/<ws>/{instructions.md,skills/,assets.json}` (synced via `/v1/workspaces/{ws}/assets`,
-  `/instructions`, `/skills/{name}` and editable from the `Assets` tab in the Admin Web UI). At
-  launch inside a remote workspace `W`, frag passes `FRAG_WORKSPACE=W` and `--workspace W` on the
+  `/instructions`, `/skills/{name}` and editable from the `Assets` tab in the Admin Web UI). When
+  an agent process runs inside a remote workspace `W`, frag passes `FRAG_WORKSPACE=W` and `--workspace W` on the
   MCP server command while isolating assets per launch without leaking across concurrent terminals:
   Claude keeps canonical `CLAUDE_CONFIG_DIR` (for macOS Keychain compatibility) and loads workspace
   instructions + `--plugin-dir generated/ws/<ws>/claude-plugin`; Codex and Agy use per-workspace
   `CODEX_HOME` / `HOME` overlays under `env-ws/<ws>/{codex,agy}/` with merged `AGENTS.md` and
-  `skills/`.
+  `skills/`. Crew role processes run in Personal and have `FRAG_WORKSPACE` removed from their
+  environment.
 - **Dual-gate privacy firewall & `0600` quarantine (`crates/frag-privacy`)**:
   - *Gate 1 (client pre-flight)*: `scan_note_gate1` / `scan_session_gate1` runs before any HTTP
     request. In `Strict` mode (default), any detected provider key, credentialed URL, PEM block,
@@ -899,7 +874,7 @@ the non-invasive model:
     (`0700` dir, `0600` files).
 - **Decision 1A history isolation & Decision 2A recovery**: History searches (`/` in TUI,
   `frag ls --workspace`, MCP `history_sessions` / `history_search`) are strictly isolated to the active
-  workspace. When live in-flight session sync hits a Gate 1/Gate 2 secret under `strict` policy,
+  workspace. When session sync hits a Gate 1/Gate 2 secret under `strict` policy,
   the session records `sync_status = "secret_blocked"` (pausing automatic retries until resolved)
   and the user recovers via TUI `p` (`Enable redact-on-push & retry sync` or `Downgrade session to
   private`).
@@ -912,9 +887,8 @@ the non-invasive model:
 - **RO/RW shared sessions & live in-flight sync**: `frag session share <sid> --workspace <ws>
   [--mode ro|rw]` (default `rw` on `rw`/`admin` workspaces) uploads a sanitized transcript snapshot (`ro` read-only reference or `rw`
   collaborative handoff). `frag session pull` imports a snapshot into a local frag session that lives in frag's DB only (its segment has no native transcript file); `enter` on it continues it as a crew.
-  During interactive runs in a remote workspace, `LiveSyncWorker` debounces incremental turn pushes
-  (20 s debounce / 60 s max lag), debounces auto-capture (30 s), and renews `rw` lock leases every
-  5 min while active (stopping heartbeats after 30 min of idle), flushing and unlocking on exit.
+  There is no in-flight sync: the interactive-run `LiveSyncWorker` went with the interactive
+  launch (Phase 5); push with `frag session push`.
   Collaborative `rw` sessions enforce exclusive server-side TTL lock leases (`frag session
   lock|unlock|push`; `423 Locked` on contention, `409 Conflict` on stale version).
 - **Embedded Admin Web UI & deployment**: `frag-server` serves an embedded zero-CDN HTML/CSS/JS
@@ -1121,15 +1095,14 @@ active gives way to the title and State.
   `waiting`.
 - Cards above the input: question card and approval card (see above). A crew owned by another
   frag process opens read-only.
-- Quit guard: `q` / `ctrl+c` with background agents or running crews opens the Quit dialog
-  listing both. `k` pauses every crew hosted here (agents shut down, state saved) and quits; `esc`
+- Quit guard: `q` / `ctrl+c` with running crews opens the Quit dialog. `k` pauses every crew hosted here (agents shut down, state saved) and quits; `esc`
   cancels. In the list `k` on a hosted crew row stops it (confirmation).
 - Notifications: `[crew] notify` (default false). When true, `notify-send` runs when a crew starts
   waiting for you or finishes; a missing binary is ignored.
 - Crews are hosted on threads of the TUI process under the crew's session lock and take commands
   from the same DB inbox as the CLI.
 - Mock fixture mode: with `FRAG_CREW_MOCK_SCRIPT=<file>` the TUI creates crews with the mock
-  driver, blocks native launches and skips the Agy model probe. For tests and the tmux check
+  driver, skips the Agy model probe. For tests and the tmux check
   (`tests/fixtures/crew/tmux-console.json`); never set it for normal use.
 
 **Settings Roles tab.** "<Role> default" rows edit `[crew.roles.<role>]` (`a` switches the agent
@@ -1196,10 +1169,10 @@ permission in that run, and the scoped approval fix passed protocol tests.
 - A crew snapshot format with a privacy scan, so a team member can read another member's crew.
 - Subagent limits are enforced only for Claude (deny rules, LIVE-CHECK); Codex and Agy follow instructions.
 - Real-agent reset times: Claude reports `resetsAt`; Codex and Agy give none.
-- Phase 5: tasks 8 and 9 are done (`o`, `n` without a crew, `frag new`, `frag resume`, the
-  interactive launch path and `write_native` are gone; shared workspace sessions open as a
-  crew). Task 10 removed the PTY host, the detach key, `[bg]` rows, `allow_bypass_permissions`
-  and the `frag claude|codex|agy` pass-through.
+- Phase 5 is done (tasks 7 to 12): frag runs agents only headless as crew roles. `o`, `n`
+  without a crew, `frag new`, `frag resume`, the interactive launch path, `write_native`, the PTY
+  host, the detach key, `[bg]` rows, `allow_bypass_permissions` and the `frag claude|codex|agy`
+  pass-through are gone. `frag login` is the only interactive agent process.
 
 ## 17. Initial content (seed)
 
@@ -1341,9 +1314,10 @@ Spike scripts: `~/Work/frag-spike/`.
 
 - **M0** Adapter and launch spikes.
 - **M1** Store, ingest, read-only adapters, initial backfill (`frag index`), `frag ls / search / show`.
-- **M2** TUI, launching new and resumed sessions, per-launch injection, shared-layer seed.
+- **M2** TUI, per-process injection, shared-layer seed (launching new and resumed sessions
+  shipped here, replaced by crews in Phase 5).
 - **M3** MCP server for session history.
-- **M4** `frag watch`, parallel sessions via herdr or tmux, further adapters.
+- **M4** `frag watch`, further adapters (parallel sessions: crews, §16.5).
 
 ## 23. Decisions
 

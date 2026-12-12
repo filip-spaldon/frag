@@ -613,3 +613,23 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   full text and cancels a Tester/Reviewer gate (task back to running). A role the built-in preset
   has off stays off when a role default is saved. Tests: 490 (9 new), build and strict Clippy pass.
   Open: LIVE-CHECK of the deny rules, the real Task/Agent tool name and rate-limit backoff.
+- 2026-12-12 Crew Phase 5 (remove the native TUI), tasks 8 to 12. Shared workspace sessions pull
+  into frag's DB only and open as a crew (no native file; `write_native`, `NativeWrite`,
+  `NativeDoc` gone). No interactive agent launch: `o`, `n` without a crew, `frag new`,
+  `frag resume`, `frag claude|codex|agy <args>`, `launch`/`identify_new`, the Agy side watcher,
+  `LiveSyncWorker` and the live-sync/capture-on-exit code are removed. The PTY host is removed
+  (`src/bg.rs`, `src/pty.rs`, `src/detach.rs`, `[bg]` rows, attach, detach key, `vt100`);
+  `allow_bypass_permissions` and `[keys] detach` are ignored and `frag doctor` warns once. Kept:
+  parsing and ingest of all adapters, Detail, search, memory, usage, workspaces, the shared layer
+  and homes, `frag doctor`, `frag login` (argument building in `login_spec`, new test), crew list
+  markers, `k` on a crew row and the quit guard. `launches` stays as a legacy table (old rows
+  still keep sessions unhidden). SPEC §3, §4, §8 (trait `Adapter`, crew processes instead of
+  launch/identify/native write), §9, §12, §14, §15, §16 and §22, README and AGENTS.md now match.
+  Tests: 419 (490 before Phase 5): about 78 tests of removed code went with it (native write
+  round trips, launch/identify/model tests, live sync and capture, the New dialog, `[bg]`
+  attach/stop/quit, PTY, detach key, tmux title), 7 were added; build and strict Clippy pass,
+  tmux at 160x8, 120x30, 60x16, 50x30. Open: authenticated Agy handoff and LIVE-CHECKs from
+  Phase 4 (Claude `Task`/`Agent` deny rules, real rate-limit reset times), a crew snapshot
+  format with a privacy scan, memory capture no longer runs on agent exit (only
+  `frag memory capture` and `frag watch` idle), the frag skill text under `~/.config/frag`
+  still lists removed commands (outside this repo).

@@ -51,7 +51,7 @@ settings) and keeps one session history across agents.
 cargo build --offline
 cargo test --offline --quiet          # all tests must pass
 cargo clippy --offline --quiet        # no new warnings (baseline: 0)
-cargo install --offline --path .      # install after a finished change
+cargo install --offline --locked --path .   # install after a finished change (lockfile pins a yanked serde)
 ```
 - Do not run `cargo fmt` on the crate: the code is not rustfmt-formatted and it rewrites ~28
   files. Format only lines you change, by hand, in the surrounding style.

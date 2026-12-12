@@ -2596,6 +2596,32 @@ fn moved_head_pauses_and_adopting_it_resumes_the_crew() -> Result<()> {
 }
 
 #[test]
+fn a_reset_during_a_head_pause_marks_the_head_rewritten() -> Result<()> {
+    let fixture = Fixture::new(Script([(Role::Coordinator, vec![vec![message("Done.")]])].into()))?;
+    let git = |args: &[&str]| -> Result<()> {
+        let result = std::process::Command::new("git").args(["-c", "user.name=F", "-c", "user.email=f@example.invalid"])
+            .args(args).current_dir(&fixture.folder).output()?;
+        anyhow::ensure!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["commit", "-q", "--allow-empty", "-m", "Base"])?;
+    git(&["commit", "-q", "--allow-empty", "-m", "Crew tip"])?;
+    let mut engine = fixture.create(CrewConfig { changes: Changes::Git, ..off() })?;
+    let sid = engine.id().to_owned();
+    git(&["commit", "-q", "--allow-empty", "-m", "Mine"])?;
+    assert!(!engine.step()?);
+    assert_eq!(runtime(&fixture, &sid)?["head_rewritten"], false);
+    // While paused the user resets past the crew's tip: a resume attempt shows it, so the card
+    // no longer offers adopting.
+    git(&["reset", "-q", "--hard", "HEAD~2"])?;
+    assert!(engine.command(Command::Resume).is_err());
+    assert_eq!(runtime(&fixture, &sid)?["head_moved"], true);
+    assert_eq!(runtime(&fixture, &sid)?["head_rewritten"], true);
+    Ok(())
+}
+
+#[test]
 fn a_crew_without_driver_events_pauses_as_stalled_and_resumes() -> Result<()> {
     let script = Script([(Role::Coordinator, vec![vec![DriverEvent::SleepMs { ms: 3_600_000 }, message("Late")]])].into());
     let fixture = Fixture::new(script)?;

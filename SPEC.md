@@ -693,6 +693,7 @@ frag                                   # TUI
 frag crew ...                          # crews (§16.5); frag no longer starts an interactive agent
 frag crew ls [--all] [--json]          # crews, newest first; --all: also archived
 frag crew log <id> [--follow]          # event rows as JSON lines; --follow until the crew stops
+frag crew run-tasks <id> <n>...        # run proposed tasks by number (the console's /fix 2 3)
 frag login [agent]                     # the agent's own login flow in frag's home (the only agent process outside a crew)
 frag setup [--agents A,B] [--copy items] [--yes]  # choose agents, copy from your own agents
 frag watch                             # keep the index live, capture memory after idle
@@ -1126,7 +1127,7 @@ command `run_tasks` with `{"tasks":[2,3]}`, sent like any user command through
 `enqueue_user`/`enqueue_running_user`) turns those proposed tasks into `pending`, logs `Run tasks
 2, 3` as a user line and queues a Coordinator turn that assigns the Executor one task at a time;
 it fails for a number that is not a proposed task. The crew must be idle, running or done.
-In the console `/fix 2 3` sends `RunTasks` when every leading number is a proposed task's number;
+`frag crew run-tasks <id> 2 3` sends the same command from the CLI. In the console `/fix 2 3` sends `RunTasks` when every leading number is a proposed task's number;
 text after the numbers follows as a `Fix request: …` message to the Coordinator. Otherwise the
 whole text is a message (`/fix 2024 date regression` is `Fix request: 2024 date regression`). The
 Coordinator may also move a proposed task to pending or skipped with `crew_task` (free-text
@@ -1161,7 +1162,10 @@ ancestor of the new tip (`git merge-base --is-ancestor`, after `git reset --hard
 rebase): the runtime then also has `head_rewritten` and the card says the branch no longer
 contains the crew's last commit and offers only `1 switch back` and `2 stop`. Adopt and switch back are `Command::Head` (inbox `head`
 with `{"choice":"adopt"|"switch_back"}`) and resume the crew; `/resume` keeps failing while HEAD
-differs. Quit with such a crew
+differs. A resume or HEAD choice during the pause first refreshes `head_rewritten`, so a reset
+made after the pause (commit, pause, `git reset --hard`) switches the card to the rewritten
+variant even when the command fails. `frag crew show` prints `runtime: {head_moved,
+head_rewritten}`. Quit with such a crew
 only releases its engine (`Release`); the state stays paused.
 
 **Mid-session role changes.** Model and effort apply to the live process at the next turn

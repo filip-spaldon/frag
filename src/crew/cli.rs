@@ -39,6 +39,8 @@ pub enum CrewCmd {
     Message { id: String, #[arg(required = true)] text: Vec<String> },
     /// Answer a question or permission request (allow or deny) the crew is waiting on
     Answer { id: String, request: i64, #[arg(required = true)] text: Vec<String> },
+    /// Run proposed tasks by their numbers (the console's `/fix 2 3`)
+    RunTasks { id: String, #[arg(required = true)] tasks: Vec<i64> },
     /// Change the approvals mode for new turns
     Approvals { id: String, mode: Approvals, #[arg(long)] confirm: Option<String> },
     /// Pause a running crew
@@ -328,6 +330,7 @@ pub fn run(command: CrewCmd) -> Result<()> {
         }
         CrewCmd::Message { id, text } => act(&id, Command::Message(text.join(" ")), None)?,
         CrewCmd::Answer { id, request, text } => act(&id, Command::Answer(text.join(" ")), Some(request))?,
+        CrewCmd::RunTasks { id, tasks } => act(&id, Command::RunTasks(tasks), None)?,
         CrewCmd::Approvals { id, mode, confirm } => act(&id, Command::Approvals(mode, confirm), None)?,
         CrewCmd::Pause { id } => act(&id, Command::Pause, None)?,
         CrewCmd::Resume { id } => act(&id, Command::Resume, None)?,
@@ -351,6 +354,7 @@ pub fn run(command: CrewCmd) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&json!({
                 "id":id, "title":session.title, "cwd":row.cwd, "status":row.status, "preset":row.preset,
                 "approvals":row.approvals, "changes":row.changes, "roles":row.roles, "tasks":tasks,
+                "runtime":runtime_summary(&row.runtime)?,
             }))?);
         }
         CrewCmd::Ls { all, json } => {
@@ -375,4 +379,22 @@ pub fn run(command: CrewCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The runtime flags `frag crew show` prints: why a paused crew waits on git HEAD.
+fn runtime_summary(runtime: &str) -> Result<serde_json::Value> {
+    let runtime: serde_json::Value = serde_json::from_str(runtime)?;
+    let flag = |key: &str| runtime[key].as_bool().unwrap_or(false);
+    Ok(json!({"head_moved":flag("head_moved"), "head_rewritten":flag("head_rewritten")}))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn show_prints_head_flags() -> anyhow::Result<()> {
+        let summary = super::runtime_summary(r#"{"head_moved":true,"head_rewritten":true,"queue":[]}"#)?;
+        assert_eq!(summary, serde_json::json!({"head_moved":true,"head_rewritten":true}));
+        assert_eq!(super::runtime_summary("{}")?["head_moved"], false);
+        Ok(())
+    }
 }

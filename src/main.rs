@@ -506,6 +506,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_crew_run_tasks() {
+        let cli = Cli::try_parse_from(["frag", "crew", "run-tasks", "abc", "2", "3"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Crew { cmd: crew::cli::CrewCmd::RunTasks { id, tasks } }) => assert_eq!((id.as_str(), tasks), ("abc", vec![2, 3])),
+            _ => panic!("expected Crew RunTasks"),
+        }
+        assert!(Cli::try_parse_from(["frag", "crew", "run-tasks", "abc"]).is_err());
+    }
+
+    #[test]
     fn parses_memory_subcommands_and_defaults() {
         let cli = Cli::try_parse_from(["frag", "memory", "search", "auth", "bug"]).unwrap();
         match cli.cmd {

@@ -528,6 +528,15 @@ impl Engine {
         }
         let status: String = self.store.conn.query_row("SELECT status FROM sessions WHERE id=?1", [&self.sid], |row| row.get(0))?;
         ensure!(status == "active", "crew session is not active");
+        // HEAD can move again during a HEAD pause (a reset after a commit): keep the flag current,
+        // even when the resume below fails, so the card offers only what can work.
+        if self.runtime.status == Status::Paused && self.runtime.head_moved && matches!(command, Command::Resume | Command::Head(_)) {
+            let rewritten = self.tracker.head_rewritten();
+            if rewritten != self.runtime.head_rewritten {
+                self.runtime.head_rewritten = rewritten;
+                self.checkpoint(&self.store.conn)?;
+            }
+        }
         let undo_pass = self.memory_active() && matches!(command, Command::Undo(..));
         let transition = undo_pass.then(|| crate::launch::lock_memory_mutation(&self.paths, &self.sid)).transpose()?;
         let tx = self.store.immediate_tx()?;

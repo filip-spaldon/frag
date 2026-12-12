@@ -871,3 +871,20 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 571 workspace tests (twice), strict all-targets Clippy 0 warnings. The HEAD card's new variant
   is covered by TUI render tests at 160x8, 120x30, 60x16 and 50x30 (needs git mode, the mock
   uses snapshots); no tmux check.
+
+### 2026-12-12 · crew phase 12 live check: review-only, /fix, fresh session, HEAD pause
+- Live run in a bwrap jail (Claude Haiku 5.5 low for every role, 16 transport turns): a
+  `review-only` git-mode crew reviewed a branch commit that broke `add.sh` (Tester FAIL, Reviewer
+  finding, `Coordinator · proposed` with `Pick the ones to fix: /fix 2`); picking task 2 ran
+  Executor, Tester and Reviewer to done with one memory pass; `fresh_context_pct = 1` gave the
+  Chat line `Context at 1% of the window: this turn starts a fresh session`; a commit on the crew
+  branch paused with `git HEAD moved outside frag`.
+- New `frag crew run-tasks <id> <n>...`: the CLI form of `/fix 2 3` (`Command::RunTasks`).
+- `frag crew show` prints `runtime: {head_moved, head_rewritten}`.
+- Fix: a reset made during a HEAD pause left `head_rewritten` false, so the card offered adopt;
+  a resume or HEAD choice now refreshes the flag first (regression test).
+- Open: git mode needs a clean tree, so `review-only` can review uncommitted changes only in
+  snapshots mode; the crew config is frozen at creation (`fresh_context_pct` edits apply to new
+  crews only); a review-only crew runs a memory pass when it stops at the proposals and again
+  after the fixes.
+- 574 workspace tests (twice), strict all-targets Clippy 0 warnings. No TUI change.

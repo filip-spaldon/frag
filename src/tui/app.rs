@@ -9,14 +9,14 @@ use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, Sh
 use crate::trash;
 use crate::config::{AccessRole, KeyAction, RemoteWorkspaceCfg, format_key_event};
 use crate::settings::{self, Tab};
-use crate::usage::{self, UsageSnapshot};
+use crate::live::{Live, Need};
+use crate::usage::{self, AgentUsage};
 use crate::workspace::{self, LivePushOutcome, PublishNoteInput, PullOrResumeOutcome, ShareSessionOpts, TurnTimestamp};
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -470,59 +470,27 @@ impl UsageTab {
 
 pub struct UsageForm {
     pub tab: UsageTab,
-    pub snapshot: UsageSnapshot,
-    pub refreshing: bool,
+    /// Local stats per agent. The quotas are read from the live service when drawing.
+    pub agents: Vec<AgentUsage>,
     pub started: Instant,
-    rx: Option<mpsc::Receiver<UsageSnapshot>>,
 }
 
 impl UsageForm {
     pub fn new(ctx: &Ctx) -> Self {
-        let now = now_ms();
-        let snapshot = usage::load_snapshot(&ctx.paths, &ctx.store, &ctx.cfg, now);
-        let stale = snapshot.updated_at_ms == 0 || now.saturating_sub(snapshot.updated_at_ms) > usage::AUTO_REFRESH_AFTER_MS;
-        let mut f = UsageForm {
-            tab: UsageTab::Overview,
-            snapshot,
-            refreshing: false,
-            started: Instant::now(),
-            rx: None,
-        };
-        if stale && ctx.store.path().is_some() {
-            f.trigger_refresh(ctx);
-        }
-        f
+        let mut form = UsageForm { tab: UsageTab::Overview, agents: Vec::new(), started: Instant::now() };
+        form.load_local(ctx);
+        form
     }
 
-    pub fn trigger_refresh(&mut self, ctx: &Ctx) {
-        if self.refreshing {
-            return;
-        }
-        let Some(reopened) = ctx.reopen() else { return };
-        let Ok(bg_ctx) = reopened else { return };
-        let (tx, rx) = mpsc::channel();
-        self.refreshing = true;
-        self.started = Instant::now();
-        self.rx = Some(rx);
-        std::thread::spawn(move || {
-            let snap = usage::refresh_snapshot(&bg_ctx.paths, &bg_ctx.store, &bg_ctx.cfg, None);
-            let _ = tx.send(snap);
-        });
+    fn load_local(&mut self, ctx: &Ctx) {
+        self.agents = ctx.cfg.enabled_agents().into_iter().map(|agent| usage::local_usage(&ctx.paths, &ctx.store, &ctx.cfg, agent)).collect();
     }
 
-    pub fn poll(&mut self) {
-        let Some(rx) = &self.rx else { return };
-        match rx.try_recv() {
-            Ok(snap) => {
-                self.snapshot = snap;
-                self.refreshing = false;
-                self.rx = None;
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.refreshing = false;
-                self.rx = None;
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
+    /// The agents whose quota the open tab shows.
+    pub fn shown(&self) -> Vec<AgentKind> {
+        match self.tab {
+            UsageTab::Overview => self.agents.iter().map(|a| a.agent).collect(),
+            UsageTab::Agent(agent) => vec![agent],
         }
     }
 }
@@ -1113,6 +1081,10 @@ pub struct App {
     workspace_open: Option<WorkspaceOpen>,
     quitting: Option<Quitting>,
     pub(super) crew_host: CrewHost,
+    /// Live quotas and model catalogs; off until `tui::run` starts it.
+    pub live: Live,
+    /// Agents of the crews hosted here, read every 2 s: their quota is kept current.
+    crew_agents: Vec<AgentKind>,
     notifier: super::crew_notify::Notifier,
     pub(super) crew_mock: Option<crate::crew::driver::mock::Script>,
     crew_db_version: i64,
@@ -1165,6 +1137,8 @@ impl App {
             workspace_open: None,
             quitting: None,
             crew_host: CrewHost::default(),
+            live: Live::off(),
+            crew_agents: Vec::new(),
             notifier: Default::default(),
             crew_mock: None,
             crew_db_version: -1,
@@ -3101,10 +3075,9 @@ impl App {
                 }
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
-                f.trigger_refresh(&self.ctx);
-                if f.refreshing {
-                    self.info("refreshing live quotas…");
-                }
+                f.load_local(&self.ctx);
+                self.live.force_quota(&f.shown());
+                self.info("refreshing live quotas…");
             }
             _ => {}
         }
@@ -3656,7 +3629,11 @@ impl App {
         }
         if self.active_sessions_checked.elapsed() >= Duration::from_secs(2) {
             self.refresh_active_sessions();
+            self.crew_agents = self.crew_host.running().iter()
+                .filter_map(|sid| crate::crew::db::crew(&self.ctx.store.conn, sid).ok())
+                .flat_map(|crew| crew.roles.into_values().flatten().map(|spec| spec.agent)).collect();
         }
+        self.tick_live(now_ms());
         if let Some(q) = self.quitting {
             if !self.crew_host.is_running() || q.force_until.is_some_and(|t| Instant::now() >= t) {
                 self.quit = true;
@@ -3667,16 +3644,36 @@ impl App {
             return true;
         }
         match &mut self.dialog {
-            Some(Dialog::Usage(f)) => {
-                f.poll();
-                f.refreshing
-            }
+            Some(Dialog::Usage(f)) => self.live.refreshing(&f.shown()),
             Some(Dialog::CrewNew(f)) => {
                 f.poll_size(&self.ctx);
                 f.size_busy() || self.crew_host.is_running()
             }
             _ => self.crew_host.is_running(),
         }
+    }
+
+    /// Tells the live service what is shown and gives the open screen its current numbers.
+    pub(super) fn tick_live(&mut self, now: i64) {
+        let enabled = self.ctx.cfg.enabled_agents();
+        let mut need = Need { quota: self.crew_agents.clone(), models: Vec::new() };
+        if let Screen::Console(console) = &self.screen {
+            need.quota.extend(console.agents());
+            if console.shows_models() { need.models.clone_from(&enabled); }
+        }
+        match &self.dialog {
+            Some(Dialog::CrewNew(_)) => {
+                need.quota.extend(&enabled);
+                need.models.clone_from(&enabled);
+            }
+            Some(Dialog::Usage(f)) => need.quota.extend(f.shown()),
+            _ => {}
+        }
+        need.quota.retain(|agent| enabled.contains(agent));
+        self.live.tick(&self.ctx.paths, &self.ctx.cfg, &need, now);
+        let quotas = self.live.five_hour(&self.ctx.cfg);
+        if let Screen::Console(console) = &mut self.screen { console.quotas.clone_from(&quotas); }
+        if let Some(Dialog::CrewNew(form)) = &mut self.dialog { form.quotas = quotas; }
     }
 
     /// Releases the workspace reservation and pauses running crews before quitting.

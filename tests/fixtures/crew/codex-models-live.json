@@ -1,0 +1,74 @@
+{
+ "data": [
+  {
+   "id": "gpt-6.3-astra",
+   "model": "gpt-6.3-astra",
+   "displayName": "GPT-6.3-Astra",
+   "description": "Our most capable and intuitive model.",
+   "hidden": false,
+   "supportedReasoningEfforts": [
+    {
+     "reasoningEffort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "reasoningEffort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "reasoningEffort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    }
+   ],
+   "defaultReasoningEffort": "low",
+   "isDefault": true
+  },
+  {
+   "id": "gpt-6.2-sol",
+   "model": "gpt-6.2-sol",
+   "displayName": "GPT-6.2-Sol",
+   "description": "Fast, go-to model for coding and everyday work.",
+   "hidden": false,
+   "supportedReasoningEfforts": [
+    {
+     "reasoningEffort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "reasoningEffort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "reasoningEffort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    }
+   ],
+   "defaultReasoningEffort": "low",
+   "isDefault": false
+  },
+  {
+   "id": "hidden-model",
+   "model": "hidden-model",
+   "displayName": "GPT-6.2-Sol",
+   "description": "Fast, go-to model for coding and everyday work.",
+   "hidden": true,
+   "supportedReasoningEfforts": [
+    {
+     "reasoningEffort": "low",
+     "description": "Fast responses with lighter reasoning"
+    },
+    {
+     "reasoningEffort": "medium",
+     "description": "Balances speed and reasoning depth for everyday tasks"
+    },
+    {
+     "reasoningEffort": "high",
+     "description": "Greater reasoning depth for complex problems"
+    }
+   ],
+   "defaultReasoningEffort": "low",
+   "isDefault": false
+  }
+ ],
+ "nextCursor": null
+}

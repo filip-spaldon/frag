@@ -7,6 +7,9 @@ files. The fixtures keep only the agent reply and turn completion.
 Phase 2b added projections of an authenticated Antigravity edit update and
 Claude's MCP error in plan mode. Paths and IDs use fixture values.
 
+`claude-models-live.json` and `codex-models-live.json` are shortened model lists
+answered without a login; the `hidden-model` row of the Codex list is constructed.
+
 The three `context-live` files project authenticated turns from disposable,
 credential-mounted jails onto usage and window fields. Claude's second result
 keeps its cumulative model counts to test that the context sample uses the

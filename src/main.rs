@@ -9,6 +9,7 @@ mod doctor;
 mod env;
 mod ingest;
 mod launch;
+mod live;
 mod llm;
 mod markers;
 mod mcp;
@@ -110,9 +111,6 @@ enum Cmd {
     Usage {
         /// Optional agent filter (claude | codex | agy)
         agent: Option<String>,
-        /// Use cached quotas without querying live endpoints
-        #[arg(long)]
-        cached: bool,
         #[arg(long)]
         json: bool,
     },
@@ -425,7 +423,7 @@ fn main() -> Result<()> {
         Some(Cmd::Reopen { session }) => cli::reopen(session),
         Some(Cmd::Rename { session, title }) => cli::rename(session, title.join(" ")),
         Some(Cmd::Rm { session, native }) => cli::rm(session, native),
-        Some(Cmd::Usage { agent, cached, json }) => cli::usage(agent, cached, json),
+        Some(Cmd::Usage { agent, json }) => cli::usage(agent, json),
         Some(Cmd::Render) => cli::render_cmd(),
         Some(Cmd::Memory { cmd }) => match cmd {
             MemoryCmd::Search { query, scope, workspace, topic, kind, all, json } => {

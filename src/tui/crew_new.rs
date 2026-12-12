@@ -1,7 +1,7 @@
 use super::{app::{folder_path, nav, text_edit}, crew_state::role_name, theme};
 use crate::cli::Ctx;
 use crate::crew::{config::{CrewConfig, RoleConfig, Roles}, driver::{DriverSource, RealFactory, mock::Script}, model::{Approvals, Changes, Questions, Role}};
-use crate::model::{AgentKind, now_ms};
+use crate::model::AgentKind;
 use crate::store::SessionRow;
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -30,7 +30,8 @@ pub struct CrewNew {
     /// Git mode is blocked only by uncommitted changes: a review-only crew starts in snapshots then.
     git_dirty: bool,
     editing: Option<(Edit, String)>,
-    quotas: Vec<(AgentKind, String)>,
+    /// 5h quota used per agent, set by `App::tick` from the live service.
+    pub(super) quotas: Vec<(AgentKind, String)>,
     /// A preset name the user was warned about; enter on the same name overwrites it.
     overwrite: Option<String>,
     /// The size check of the current folder: its generation, folder, snapshot file limit, and
@@ -69,13 +70,12 @@ impl CrewNew {
         let cfg = &ctx.cfg.crew;
         let mut presets: Vec<String> = ["default", "cheap", "review-only"].map(str::to_owned).into();
         presets.extend(cfg.presets.keys().filter(|name| !matches!(name.as_str(), "default" | "cheap" | "review-only")).cloned());
-        let quotas = five_hour_quotas(ctx);
         let mut form = Self {
             title: String::new(), cwd: cwd.into(), changes: cfg.changes, approvals: cfg.approvals,
             questions: cfg.questions, preset: "default".into(), roles: cfg.preset("default")?,
             mock_script: std::env::var_os("FRAG_CREW_MOCK_SCRIPT").map(|path| crate::crew::cli::script(Path::new(&path))).transpose()?,
             error: None, continues: None, fallback: None, track: String::new(), presets, field: 0, git: String::new(),
-            git_allowed: false, git_dirty: false, editing: None, quotas, overwrite: None, size: None,
+            git_allowed: false, git_dirty: false, editing: None, quotas: Vec::new(), overwrite: None, size: None,
             generation: 0, wanted: None, scans: 0,
         };
         form.refresh_folder(ctx);
@@ -350,15 +350,6 @@ impl CrewNew {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Field { Title, Folder, Changes, Track, Approvals, Questions, Preset, Role(Role) }
-
-/// The 5h quota used per agent, from the usage cache (no network).
-pub(super) fn five_hour_quotas(ctx: &Ctx) -> Vec<(AgentKind, String)> {
-    crate::usage::load_snapshot(&ctx.paths, &ctx.store, &ctx.cfg, now_ms()).agents.into_iter()
-        .filter_map(|usage| {
-            let limit = usage.live.limits.iter().find(|limit| limit.label.to_lowercase().contains("5h"))?;
-            Some((usage.agent, format!("{:.0}%{}", limit.percent * 100.0, if usage.live.stale { " cached" } else { "" })))
-        }).collect()
-}
 
 pub(super) fn agent_defaults(ctx: &Ctx, agent: AgentKind) -> RoleConfig {
     let config = ctx.cfg.agent(agent);

@@ -512,8 +512,6 @@ pub type LastChoice = (Option<String>, Option<String>, i64);
 
 pub struct Store {
     pub conn: Connection,
-    /// The database file; `None` for an in-memory store.
-    path: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -751,11 +749,6 @@ impl Store {
         Ok(Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?)
     }
 
-    /// The database file; `None` for an in-memory store.
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
-
     #[allow(dead_code)] // used by tests
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?, None)
@@ -790,7 +783,7 @@ impl Store {
                 conn.execute_batch(SIDE_SCHEMA)?;
             }
         }
-        Ok(Store { conn, path: path.map(Path::to_path_buf) })
+        Ok(Store { conn })
     }
 
     // ---------- ingest state ----------

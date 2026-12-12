@@ -81,6 +81,7 @@ pub fn run() -> Result<()> {
     let res = (|| -> Result<()> {
         let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
         let mut app = App::new(ctx);
+        app.live = crate::live::Live::start(&app.ctx.paths);
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
         app.resume_rate_limited();
         let res = event_loop(&mut term, &mut app, &mut model_refresh);

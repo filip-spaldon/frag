@@ -89,6 +89,7 @@ impl CodexDriver {
         }
         if method == "account/rateLimits/updated" {
             self.rate_limits = params["rateLimits"].clone();
+            crate::live::push(crate::model::AgentKind::Codex, &self.rate_limits);
             return Ok(());
         }
         if !self.active { return Ok(()); }

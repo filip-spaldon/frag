@@ -16,10 +16,23 @@ use std::path::{Path, PathBuf};
 pub enum CrewCmd {
     /// Start a crew
     New(NewArgs),
+    /// List crews, newest activity first
+    Ls {
+        /// Include crews whose session is archived
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Show a crew's current state and tasks
     Show { id: String },
     /// Show the crew's event log
-    Log { id: String },
+    Log {
+        id: String,
+        /// Keep printing new events until the crew stops (Ctrl-C exits)
+        #[arg(long, short)]
+        follow: bool,
+    },
     /// Continue a stopped or paused crew in the foreground
     Run { id: String },
     /// Send the coordinator a message (start it with @role to address another role)
@@ -185,6 +198,68 @@ pub(super) fn await_item(store: &Store, id: &str, item: i64, polls: u32, pause: 
     }
 }
 
+pub(super) fn ls_text(crews: &[db::CrewSummary], now: i64) -> String {
+    use crate::cli::{relative_time, short, truncate};
+    let mut text = String::new();
+    for crew in crews {
+        let archived = if crew.session_status == "active" { String::new() } else { format!("  [{}]", crew.session_status) };
+        let task = crew.current_task.as_deref().map(|t| truncate(t, 32)).unwrap_or_else(|| "-".into());
+        text.push_str(&format!(
+            "{:<8}  {:<32}  {:<8} {:>3}/{:<3} {:<32}  {:<8} {:<9} {}{archived}\n",
+            short(&crew.id), truncate(&crew.title, 32), crew.status, crew.tasks_done, crew.tasks_total, task,
+            crew.approvals, crew.changes, relative_time(Some(crew.last_activity_at), now),
+        ));
+    }
+    text
+}
+
+/// Prints the events after `after` as JSON lines; returns the last id printed (or `after`).
+fn print_events(store: &Store, id: &str, after: i64, out: &mut impl std::io::Write) -> Result<i64> {
+    let mut last = after;
+    for event in db::events_after(&store.conn, id, after)? {
+        writeln!(out, "{}", serde_json::to_string(&event)?)?;
+        last = event.id;
+    }
+    out.flush()?;
+    Ok(last)
+}
+
+static FOLLOW_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `frag crew log --follow`: polls the DB for new events until the crew is stopped or done, or
+/// Ctrl-C (which only ends the follow; the crew keeps running).
+fn follow_log(store: &Store, id: &str, out: &mut impl std::io::Write, pause: std::time::Duration) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    extern "C" fn on_signal(_: libc::c_int) {
+        FOLLOW_STOP.store(true, Ordering::Relaxed);
+    }
+    FOLLOW_STOP.store(false, Ordering::Relaxed);
+    let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: the handler only stores to an atomic flag.
+    let previous = unsafe { libc::signal(libc::SIGINT, handler) };
+    let result = follow_until(store, id, out, pause, || FOLLOW_STOP.load(Ordering::Relaxed));
+    // SAFETY: restores the handler saved above.
+    unsafe { libc::signal(libc::SIGINT, previous) };
+    result
+}
+
+pub(super) fn follow_until(store: &Store, id: &str, out: &mut impl std::io::Write, pause: std::time::Duration, stop: impl Fn() -> bool) -> Result<()> {
+    let mut last = 0;
+    loop {
+        last = print_events(store, id, last, out)?;
+        let status = db::crew(&store.conn, id)?.status;
+        if matches!(status.as_str(), "stopped" | "done") {
+            // Events written together with the final status.
+            print_events(store, id, last, out)?;
+            return Ok(());
+        }
+        if stop() {
+            return Ok(());
+        }
+        std::thread::sleep(pause);
+    }
+}
+
 pub fn run(command: CrewCmd) -> Result<()> {
     match command {
         CrewCmd::Hook { action: HookAction::PreTool } => {
@@ -278,12 +353,24 @@ pub fn run(command: CrewCmd) -> Result<()> {
                 "approvals":row.approvals, "changes":row.changes, "roles":row.roles, "tasks":tasks,
             }))?);
         }
-        CrewCmd::Log { id } => {
+        CrewCmd::Ls { all, json } => {
+            let (_, store) = open()?;
+            let crews = db::list(&store.conn, all)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&crews)?);
+            } else {
+                print!("{}", ls_text(&crews, crate::model::now_ms()));
+            }
+        }
+        CrewCmd::Log { id, follow } => {
             let (_, store) = open()?;
             let id = store.resolve_session(&id)?;
             db::crew(&store.conn, &id)?;
-            for event in db::events(&store.conn, &id)? {
-                println!("{}", serde_json::to_string(&event)?);
+            let mut out = std::io::stdout();
+            if follow {
+                follow_log(&store, &id, &mut out, std::time::Duration::from_millis(500))?;
+            } else {
+                print_events(&store, &id, 0, &mut out)?;
             }
         }
     }

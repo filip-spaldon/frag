@@ -2529,3 +2529,40 @@ fn turning_a_check_off_cancels_its_gate_and_hands_back_the_full_text() -> Result
     assert_eq!(state["status"], "running");
     Ok(())
 }
+
+#[test]
+fn crew_ls_lists_active_crews_and_log_follow_stops_when_done() -> Result<()> {
+    let fixture = Fixture::new(Script([(Role::Coordinator, vec![vec![message("Use the existing fixture.")]])].into()))?;
+    let mut first = fixture.create(off())?;
+    drive(&mut first)?;
+    let second = fixture.create(off())?;
+    let store = fixture.store()?;
+    db::add_tasks(&store.conn, second.id(), &serde_json::from_value::<Vec<super::model::TaskInput>>(task()["tasks"].clone())?)?;
+    let tasks = db::tasks(&store.conn, second.id())?;
+    db::status(&store.conn, second.id(), tasks[0].id, TaskStatus::Running)?;
+    store.conn.execute("UPDATE crews SET updated_at=updated_at+60000 WHERE session_id=?1", [second.id()])?;
+
+    let crews = db::list(&store.conn, false)?;
+    assert_eq!(crews.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), [second.id(), first.id()]);
+    assert_eq!((crews[0].current_task.as_deref(), crews[0].tasks_done, crews[0].tasks_total), (Some("Update sample"), 0, 1));
+    assert_eq!((crews[1].status.as_str(), crews[1].changes.as_str()), ("done", "off"));
+    let text = super::cli::ls_text(&crews, crews[0].last_activity_at);
+    assert!(text.lines().next().unwrap().contains("Update sample"), "{text}");
+
+    store.set_status(first.id(), "archived")?;
+    assert_eq!(db::list(&store.conn, false)?.len(), 1);
+    let all = db::list(&store.conn, true)?;
+    assert_eq!(all.len(), 2);
+    assert!(super::cli::ls_text(&all, 0).contains("[archived]"));
+
+    // The done crew: follow prints every event once and returns without being stopped.
+    let mut out = Vec::new();
+    super::cli::follow_until(&store, first.id(), &mut out, std::time::Duration::ZERO, || panic!("must not wait"))?;
+    assert_eq!(String::from_utf8(out)?.lines().count(), db::events(&store.conn, first.id())?.len());
+    // A crew that keeps running: follow waits until the stop flag (Ctrl-C).
+    let polls = std::cell::Cell::new(0);
+    let mut out = Vec::new();
+    super::cli::follow_until(&store, second.id(), &mut out, std::time::Duration::ZERO, || { polls.set(polls.get() + 1); polls.get() > 2 })?;
+    assert_eq!(polls.get(), 3);
+    Ok(())
+}

@@ -691,6 +691,8 @@ error; `frag doctor` warns once that they can be removed.
 ```
 frag                                   # TUI
 frag crew ...                          # crews (§16.5); frag no longer starts an interactive agent
+frag crew ls [--all] [--json]          # crews, newest first; --all: also archived
+frag crew log <id> [--follow]          # event rows as JSON lines; --follow until the crew stops
 frag login [agent]                     # the agent's own login flow in frag's home (the only agent process outside a crew)
 frag setup [--agents A,B] [--copy items] [--yes]  # choose agents, copy from your own agents
 frag watch                             # keep the index live, capture memory after idle
@@ -720,6 +722,13 @@ frag mcp                               # MCP server (stdio), spawned by crew rol
 frag render                            # regenerate generated/
 frag doctor [--protected]              # versions, unknown records, arg sizes, protected-path checksums
 ```
+
+`frag doctor` also has a `crew:` part. For each enabled agent it compares the installed
+`--version` with the version the headless protocol was probed with (§8.4: Claude Code 2.1.345,
+Codex 0.177.1, Antigravity 1.5.28) and prints `ok`, `untested-newer` or `too-old` with the
+protocol parts that may break. It only reads `--version` and never starts an agent session. It
+reports the crew snapshot stores (`<data>/snapshots/*.git`): count, total size and the three
+largest.
 
 ## 16. Shared layer
 
@@ -1248,8 +1257,12 @@ cards, undo, merge, role edits and preset saves. frag never hosts an engine for 
 to Personal and reject bindings to pulled crews.
 
 **CLI.** `frag crew new` (`--title`, `--cwd`, `--preset`, `--changes`, `--track`, `--approvals`,
-`--prompt`) starts the configured role drivers and keeps the foreground engine running. `show <id>`
-and `log <id>` read saved progress; agents stream text into one log row per message. `run <id>`
+`--prompt`) starts the configured role drivers and keeps the foreground engine running. `ls
+[--all] [--json]` lists crews, newest activity first: id, title, status, tasks done/total, current
+task, approvals, changes mode, last activity; `--all` adds crews whose session is archived (as
+`frag ls`). `show <id>` and `log <id>` read saved progress; agents stream text into one log row per
+message. `log <id> --follow` (`-f`) polls the DB and prints new event rows until the crew is
+stopped or done; Ctrl-C ends the follow and leaves the crew as it is. `run <id>`
 continues a stopped or paused crew with fresh native sessions seeded from the role transcript (and
 waits for a known rate-limit reset). On a done crew with an interrupted memory pass, `run` clears
 the stale pass, records the interruption and exits with status `done`. `message <id> <text>`

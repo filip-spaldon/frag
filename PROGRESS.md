@@ -815,3 +815,12 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   same query covers pulled team crews. One regression test added. 552 workspace tests (twice),
   strict all-targets Clippy, tmux on a copy of the real data at 120x30, 160x8, 60x16 and 50x30.
   Open: live check of the automatic resume after a rate limit.
+
+- 2026-12-12 Crew CLI and doctor (phase 12 batch C). `frag crew ls [--all] [--json]` lists crews,
+  newest activity first, with status, tasks done/total, current task, approvals, changes mode and
+  last activity; `--all` adds archived crews. `frag crew log <id> --follow` polls the DB until the
+  crew is stopped or done; Ctrl-C ends it with exit 0. `frag doctor` has a `crew:` part: per enabled
+  agent the installed version against the SPEC 8.4 probe versions (ok / untested-newer / too-old
+  and what may break), and the snapshot store count, total and three largest. Three tests added.
+  555 workspace tests (twice), strict all-targets Clippy. Open: the verified versions are a
+  constant; update them with each new probe run.

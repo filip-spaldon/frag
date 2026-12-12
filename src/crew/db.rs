@@ -28,6 +28,39 @@ pub fn crew(db: &Connection, sid: &str) -> Result<CrewRow> {
     Ok(CrewRow { cwd, status, preset, roles: serde_json::from_str(&roles)?, approvals, changes, tracker, runtime })
 }
 
+/// One line of `frag crew ls`.
+#[derive(Debug, Serialize)]
+pub struct CrewSummary {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub session_status: String,
+    pub current_task: Option<String>,
+    pub tasks_done: i64,
+    pub tasks_total: i64,
+    pub approvals: String,
+    pub changes: String,
+    pub last_activity_at: i64,
+}
+
+/// Crews, newest activity first. Without `all` only crews whose session is active (as `frag ls`).
+pub fn list(db: &Connection, all: bool) -> Result<Vec<CrewSummary>> {
+    let mut statement = db.prepare_cached("SELECT c.session_id,s.title,c.status,s.status,
+            (SELECT title FROM crew_tasks t WHERE t.session_id=c.session_id
+               AND t.status IN ('running','testing','reviewing') ORDER BY ord LIMIT 1),
+            (SELECT COUNT(*) FROM crew_tasks t WHERE t.session_id=c.session_id AND t.status IN ('accepted','skipped')),
+            (SELECT COUNT(*) FROM crew_tasks t WHERE t.session_id=c.session_id),
+            c.approvals,c.changes_mode,
+            MAX(c.updated_at,COALESCE((SELECT MAX(ts) FROM crew_events e WHERE e.session_id=c.session_id),0)) AS last
+         FROM crews c JOIN sessions s ON s.id=c.session_id
+         WHERE s.status<>'trashed' AND (?1 OR s.status='active') ORDER BY last DESC, c.session_id")?;
+    let rows = statement.query_map([all], |r| Ok(CrewSummary {
+        id: r.get(0)?, title: r.get(1)?, status: r.get(2)?, session_status: r.get(3)?, current_task: r.get(4)?,
+        tasks_done: r.get(5)?, tasks_total: r.get(6)?, approvals: r.get(7)?, changes: r.get(8)?, last_activity_at: r.get(9)?,
+    }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 pub fn init_roles(db: &Connection, sid: &str, cwd: &Path, roles: &Roles) -> Result<()> {
     for (&role, config) in roles {
         let child = if config.is_some() {

@@ -169,15 +169,79 @@ fn obsolete_launch_keys(paths: &Paths) -> Option<String> {
     (!found.is_empty()).then(|| format!("{} in config.toml no longer do anything (frag has no interactive agent launch) and can be removed", found.join(", ")))
 }
 
+/// Versions the headless crew protocol was verified against (SPEC 8.4) and what a different
+/// version may break.
+fn crew_protocol(kind: AgentKind) -> ([u64; 3], &'static str) {
+    match kind {
+        AgentKind::Claude => ([2, 1, 345], "stream-json control requests (interrupt, permission mode), the SDK MCP channel, the pre-tool edit hook"),
+        AgentKind::Codex => ([0, 177, 1], "app-server v2 (outputSchema turns, thread resume, steer, interrupt, approvals)"),
+        AgentKind::Agy => ([1, 5, 28], "ACP protocol version 1 sessions and streaming, the print-mode stream-json fallback"),
+    }
+}
+
+/// The first `x.y.z` in a `--version` output.
+fn parse_version(text: &str) -> Option<[u64; 3]> {
+    text.split(|c: char| !(c.is_ascii_digit() || c == '.')).find_map(|word| {
+        let parts: Vec<u64> = word.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+        (parts.len() >= 3).then(|| [parts[0], parts[1], parts[2]])
+    })
+}
+
+/// One `crew capabilities` line for an agent's `--version` output.
+fn crew_capability(kind: AgentKind, output: &str) -> String {
+    let (verified, risk) = crew_protocol(kind);
+    let tested = format!("{}.{}.{}", verified[0], verified[1], verified[2]);
+    match parse_version(output) {
+        None => format!("unknown version ({output}); verified with {tested}"),
+        Some(v) if v == verified => format!("ok ({tested})"),
+        Some(v) if v > verified => format!("untested-newer ({}.{}.{}, verified {tested}); may break: {risk}", v[0], v[1], v[2]),
+        Some(v) => format!("too-old ({}.{}.{}, needs {tested}); may break: {risk}", v[0], v[1], v[2]),
+    }
+}
+
+/// Sizes of the crew snapshot stores (`<data>/snapshots/*.git`), largest first.
+fn snapshot_stores(paths: &Paths) -> Vec<(String, u64)> {
+    fn size(p: &Path) -> u64 {
+        match fs::symlink_metadata(p) {
+            Ok(m) if m.is_dir() => fs::read_dir(p).map(|d| d.flatten().map(|e| size(&e.path())).sum()).unwrap_or(0),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        }
+    }
+    let mut stores: Vec<(String, u64)> = fs::read_dir(paths.data_dir.join("snapshots")).map(|d| d.flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".git"))
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), size(&e.path())))
+        .collect()).unwrap_or_default();
+    stores.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    stores
+}
+
+fn crew_report(ctx: &Ctx, versions: &BTreeMap<AgentKind, String>) {
+    println!("crew:");
+    for k in AgentKind::ALL {
+        if ctx.cfg.agent_enabled(k) {
+            println!("  {k} capabilities: {}", crew_capability(k, &versions[&k]));
+        }
+    }
+    let stores = snapshot_stores(&ctx.paths);
+    let total: u64 = stores.iter().map(|s| s.1).sum();
+    println!("  snapshot stores: {} ({:.1} MiB) in {}", stores.len(), total as f64 / 1048576.0, ctx.paths.data_dir.join("snapshots").display());
+    for (name, bytes) in stores.iter().take(3) {
+        println!("    {name}: {:.1} MiB", *bytes as f64 / 1048576.0);
+    }
+}
+
 pub fn run(protected_only: bool) -> Result<()> {
     let ctx = Ctx::open()?;
     if protected_only {
         protected(&ctx)?;
     }
     println!("versions:");
+    let mut versions = BTreeMap::new();
     for k in AgentKind::ALL {
-        let bin = &ctx.cfg.agent(k).binary;
-        println!("  {k}: {}", version(bin));
+        let text = version(&ctx.cfg.agent(k).binary);
+        println!("  {k}: {text}");
+        versions.insert(k, text);
     }
     println!("  frag: {}", env!("CARGO_PKG_VERSION"));
 
@@ -247,6 +311,8 @@ pub fn run(protected_only: bool) -> Result<()> {
         println!("  warning: {warning}");
     }
 
+    crew_report(&ctx, &versions);
+
     println!("memory:");
     if let Err(e) = crate::memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg) {
         println!("  sync warning: {e:#}");
@@ -312,6 +378,34 @@ mod tests {
         crate::config::Config::load(&paths).unwrap();
         let warning = obsolete_launch_keys(&paths).unwrap();
         assert!(warning.contains("[agents.claude] allow_bypass_permissions, [keys] detach"), "{warning}");
+    }
+
+    #[test]
+    fn crew_capability_compares_with_the_probed_version() {
+        assert_eq!(parse_version("2.1.345 (Claude Code)"), Some([2, 1, 345]));
+        assert_eq!(parse_version("codex-cli 0.177.1"), Some([0, 177, 1]));
+        assert_eq!(parse_version("not found"), None);
+        assert_eq!(crew_capability(AgentKind::Claude, "2.1.345 (Claude Code)"), "ok (2.1.345)");
+        let newer = crew_capability(AgentKind::Codex, "codex-cli 0.180.0");
+        assert!(newer.starts_with("untested-newer (0.180.0, verified 0.177.1); may break: app-server"), "{newer}");
+        let old = crew_capability(AgentKind::Agy, "antigravity 1.4.9");
+        assert!(old.starts_with("too-old (1.4.9, needs 1.5.28)"), "{old}");
+        assert!(crew_capability(AgentKind::Agy, "not found (x)").starts_with("unknown version"));
+    }
+
+    #[test]
+    fn snapshot_stores_are_sized_largest_first() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        assert!(snapshot_stores(&paths).is_empty());
+        let root = paths.data_dir.join("snapshots");
+        fs::create_dir_all(root.join("a.git/objects")).unwrap();
+        fs::create_dir_all(root.join("b.git")).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::write(root.join("a.git/objects/x"), vec![0u8; 10]).unwrap();
+        fs::write(root.join("b.git/y"), vec![0u8; 30]).unwrap();
+        fs::write(root.join("other/z"), vec![0u8; 99]).unwrap();
+        assert_eq!(snapshot_stores(&paths), vec![("b.git".into(), 30), ("a.git".into(), 10)]);
     }
 
     #[test]

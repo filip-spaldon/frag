@@ -99,6 +99,27 @@ fn parses_recorded_acp_edit_location() -> Result<()> {
 }
 
 #[test]
+fn agy_quota_preserves_reported_reset_time() -> Result<()> {
+    let mut driver = test_driver("parser")?;
+    driver.events.clear();
+    driver.active = Some((90, Role::Executor));
+    let fixture = fixture("agy-quota-synthetic.jsonl");
+    let mut lines = fixture.lines();
+    let before = chrono::Utc::now().timestamp();
+    for line in lines.by_ref().take(2) { driver.frame(serde_json::from_str(line)?)?; }
+    let after = chrono::Utc::now().timestamp();
+    let delay = 4 * 3600 + 33 * 60;
+    assert!(matches!(driver.events[1], DriverEvent::RateLimited { resets_at: Some(at) }
+        if (before + delay..=after + delay).contains(&at)));
+
+    driver.events.clear();
+    driver.active = Some((91, Role::Executor));
+    driver.frame(serde_json::from_str(lines.next().unwrap())?)?;
+    assert!(matches!(driver.events[0], DriverEvent::RateLimited { resets_at: None }));
+    Ok(())
+}
+
+#[test]
 fn agy_child_checks_setup_controls_and_fresh_seed() -> Result<()> {
     let mut driver = test_driver("driver")?;
     driver.send(turn("seed and prompt"))?;

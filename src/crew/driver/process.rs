@@ -20,7 +20,7 @@ const QUEUE: usize = 1024;
 /// How long a child that closed stdout may keep running before its group is killed.
 const FINISH_GRACE: Duration = Duration::from_millis(500);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Item {
     Json(Value),
     /// A line that could not be used: oversized or not JSON. The text is cut short.

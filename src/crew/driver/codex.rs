@@ -7,6 +7,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::Command;
+use std::time::Duration;
+
+const RATE_LIMIT_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Pending {
     id: Value,
@@ -27,6 +30,7 @@ pub(super) struct CodexDriver {
     structured: bool,
     text: String,
     usage: (u64, u64),
+    rate_limits: Value,
     events: VecDeque<DriverEvent>,
     requests: BTreeMap<String, Pending>,
     started_items: BTreeSet<String>,
@@ -53,7 +57,7 @@ impl CodexDriver {
         Ok(Self {
             rpc, thread: thread.into(), model, effort: start.effort, start_request: None, turn: None,
             active: false, interrupt_pending: false, interrupted: false, structured: false,
-            text: String::new(), usage: (0, 0), events, requests: BTreeMap::new(),
+            text: String::new(), usage: (0, 0), rate_limits: Value::Null, events, requests: BTreeMap::new(),
             started_items: BTreeSet::new(), completed_items: BTreeSet::new(),
         })
     }
@@ -67,7 +71,7 @@ impl CodexDriver {
                     self.active = false;
                     let message = frame["error"]["message"].as_str().unwrap_or("Codex rejected turn/start");
                     if limited(message) {
-                        self.events.push_back(DriverEvent::RateLimited { resets_at: None });
+                        self.rate_limited();
                         self.events.push_back(DriverEvent::TurnDone { text: message.into(), structured: None });
                     } else {
                         self.events.push_back(DriverEvent::Exited { code: None, error: Some(message.into()) });
@@ -82,6 +86,10 @@ impl CodexDriver {
         }
         if !frame["id"].is_null() {
             return self.server_request(method, &frame["id"], params);
+        }
+        if method == "account/rateLimits/updated" {
+            self.rate_limits = params["rateLimits"].clone();
+            return Ok(());
         }
         if !self.active { return Ok(()); }
         match method {
@@ -126,7 +134,7 @@ impl CodexDriver {
                 self.requests.clear();
                 let message = error["message"].as_str().unwrap_or("Codex turn failed");
                 if is_rate_error(error) {
-                    self.events.push_back(DriverEvent::RateLimited { resets_at: None });
+                    self.rate_limited();
                     self.events.push_back(DriverEvent::Message(message.into()));
                 } else if turn["status"] == "failed" {
                     self.events.push_back(DriverEvent::Exited { code: None, error: Some(message.into()) });
@@ -138,18 +146,26 @@ impl CodexDriver {
             }
             "error" if params["willRetry"] != true => {
                 if is_rate_error(&params["error"]) {
-                    self.events.push_back(DriverEvent::RateLimited { resets_at: None });
+                    self.rate_limited();
                 } else if let Some(text) = params["error"]["message"].as_str() {
                     self.events.push_back(DriverEvent::Message(text.into()));
                 }
             }
-            "account/rateLimits/updated" => {
-                // LIVE-CHECK: verify that an exhausted bucket alone should pause a live turn.
-                // Capacity telemetry arrives even on successful turns; terminal errors drive pauses.
-            }
             _ => {}
         }
         Ok(())
+    }
+
+    fn rate_limited(&mut self) {
+        // Capacity telemetry also arrives on successful turns. Consult it only on a terminal error.
+        let now = chrono::Utc::now().timestamp();
+        let resets_at = exhausted_reset(&self.rate_limits).filter(|at| *at > now).or_else(|| {
+            let result = self.rpc.call_timeout("account/rateLimits/read", json!({}), RATE_LIMIT_READ_TIMEOUT).ok()?;
+            let limits = result.get("rateLimits").filter(|limits| !limits.is_null())
+                .unwrap_or(&result["rateLimitsByLimitId"]["codex"]);
+            exhausted_reset(limits)
+        });
+        self.events.push_back(DriverEvent::RateLimited { resets_at });
     }
 
     fn item(&mut self, item: &Value, completed: bool) {
@@ -255,6 +271,18 @@ fn is_rate_error(error: &Value) -> bool {
         || error["message"].as_str().is_some_and(limited)
 }
 
+fn exhausted_reset(limits: &Value) -> Option<i64> {
+    let mut latest = None;
+    for window in [&limits["primary"], &limits["secondary"]] {
+        if window["usedPercent"].as_f64().is_some_and(|used| used >= 100.0)
+            && let Some(at) = window["resetsAt"].as_i64().filter(|at| *at > 0)
+        {
+            latest = latest.max(Some(at));
+        }
+    }
+    latest
+}
+
 impl Driver for CodexDriver {
     fn send(&mut self, turn: TurnInput) -> Result<()> {
         ensure!(!self.active, "Codex turn is already active");
@@ -341,6 +369,13 @@ impl Driver for CodexDriver {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn exhausted_reset_takes_the_latest_known_exhausted_window() {
+        let limits = json!({"primary": {"usedPercent": 100.0}, "secondary": {"usedPercent": 100, "resetsAt": 1800000000}});
+        assert_eq!(exhausted_reset(&limits), Some(1800000000));
+        assert_eq!(exhausted_reset(&json!({"primary": {"usedPercent": 40, "resetsAt": 1700000000}})), None);
+    }
 
     fn test_start() -> CodexStart {
         CodexStart { cwd: "/fixture".into(), model: "model".into(), effort: "low".into(), developer_instructions: "role".into(),

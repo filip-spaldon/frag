@@ -62,7 +62,11 @@ impl Rpc {
                     ensure!(self.backlog.len() < 1024, "{method} returned too many interleaved frames");
                     self.backlog.push_back(item);
                 }
-                _ => bail!("{method}: {:?}", child_event(item)),
+                _ => {
+                    // Keep the exit queued: the driver's next poll reports it too.
+                    self.backlog.push_back(item.clone());
+                    bail!("{method}: {:?}", child_event(item));
+                }
             }
         }
     }

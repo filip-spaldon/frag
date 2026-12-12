@@ -18,6 +18,46 @@ fn parses_recorded_codex_text_and_file_patch() -> Result<()> {
 }
 
 #[test]
+fn codex_rate_limit_uses_telemetry_only_on_terminal_error() -> Result<()> {
+    let mut driver = CodexDriver::test_driver()?;
+    let fixture = fixture("codex-rate-limits-synthetic.jsonl");
+    let mut lines = fixture.lines();
+    driver.frame(serde_json::from_str(lines.next().unwrap())?)?;
+    assert!(driver.events.is_empty());
+    driver.active = true;
+    driver.frame(serde_json::from_str(lines.next().unwrap())?)?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::RateLimited { resets_at: Some(4070908800) })));
+    Ok(())
+}
+
+#[test]
+fn codex_reads_rate_limits_when_no_notification_is_available() -> Result<()> {
+    let script = r#"
+import json, sys
+def read(method):
+    msg = json.loads(input())
+    assert msg['method'] == method, msg
+    return msg
+def reply(msg, result): print(json.dumps(dict(id=msg['id'], result=result)), flush=True)
+reply(read('initialize'), {})
+read('initialized')
+reply(read('thread/start'), {'thread': {'id': '<thread>'}})
+request = read('account/rateLimits/read')
+assert request['params'] == {}
+reply(request, json.loads(sys.argv[1]))
+"#;
+    let fixture = fixture("codex-rate-limits-synthetic.jsonl");
+    let mut command = Command::new("python3");
+    command.args(["-u", "-c", script, fixture.lines().nth(2).unwrap()]);
+    let mut driver = CodexDriver::spawn(&mut command, test_start())?;
+    driver.events.clear();
+    driver.active = true;
+    driver.frame(serde_json::from_str(fixture.lines().nth(1).unwrap())?)?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::RateLimited { resets_at: Some(4071000000) })));
+    Ok(())
+}
+
+#[test]
 fn codex_child_checks_requests_and_replays_turn() -> Result<()> {
     let script = r#"
 import json, sys

@@ -126,7 +126,10 @@ impl AgyDriver {
                 let error = frame["error"]["message"].as_str();
                 let text = std::mem::take(&mut self.text);
                 if limited(&text) || error.is_some_and(limited) {
-                    self.events.push_back(DriverEvent::RateLimited { resets_at: None });
+                    let now = chrono::Utc::now().timestamp();
+                    let resets_at = error.and_then(|error| quota_reset(error, now))
+                        .or_else(|| quota_reset(&text, now));
+                    self.events.push_back(DriverEvent::RateLimited { resets_at });
                 } else if let Some(error) = error {
                     self.events.push_back(DriverEvent::Exited { code: None, error: Some(error.into()) });
                     return Ok(());
@@ -219,7 +222,30 @@ fn current<'a>(config: &'a Value, id: &str) -> Option<&'a str> {
 
 fn limited(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("individual quota reached") || lower.contains("quota exhausted") || lower.contains("rate limit exceeded")
+    ["individual quota reached", "quota exhausted", "exhausted your quota", "usage limit reached", "rate limit exceeded"]
+        .iter().any(|needle| lower.contains(needle))
+}
+
+fn quota_reset(text: &str, now: i64) -> Option<i64> {
+    use std::sync::LazyLock;
+    static RESET: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r"(?i)\b(?:will reset|resets?) in ((?:[0-9]+\s+(?:days?|hours?|minutes?|seconds?)(?:,\s*|\s+and\s+|\s+)?)+)"
+    ).expect("valid quota reset regex"));
+    let duration = RESET.captures(text)?.get(1)?.as_str();
+    let mut parts = duration.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|part| !part.is_empty() && !part.eq_ignore_ascii_case("and"));
+    let mut reset = now;
+    while let Some(number) = parts.next() {
+        let seconds = match parts.next()?.to_ascii_lowercase().trim_end_matches('s') {
+            "day" => 86400,
+            "hour" => 3600,
+            "minute" => 60,
+            "second" => 1,
+            _ => return None,
+        };
+        reset = reset.checked_add(number.parse::<i64>().ok()?.checked_mul(seconds)?)?;
+    }
+    Some(reset)
 }
 
 fn string(value: &Value) -> String { value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()) }

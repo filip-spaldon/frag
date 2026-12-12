@@ -53,8 +53,7 @@ Non-goals for v1
 - Parallel executors.
 - Approval gates. You can still say "show me the plan first" or use `/pause`.
 - Crews that keep running after frag exits (bg agents do not either; later: a daemon).
-- Free agent-to-agent chat. Every handoff goes through the Coordinator and frag: logged and
-  budgeted.
+- Free agent-to-agent chat. Every handoff goes through the Coordinator and frag, and is logged.
 - Opening a role in its agent's native TUI.
 
 ## 2. Vocabulary
@@ -189,7 +188,7 @@ session's agent. The Executor resumes that native session headless (`claude --re
  TUI console ─┐                            ┌─ ClaudeDriver  claude -p stream-json
               ├─▶ crew::Engine ───────────▶├─ CodexDriver   codex app-server v2
  CLI frag crew┘   routing, auto review,    ├─ AgyDriver     agy stream-json or acp (spike S3)
-                  budgets, change tracking └─ MockDriver    tests
+                  change tracking        └─ MockDriver    tests
                      │ ▲          │                  │ native sessions in frag's homes
                      ▼ │          ▼                  ▼
               SQLite: crews,   ChangeTracker    existing ingest ▶ role sessions (items, search,
@@ -204,7 +203,7 @@ session's agent. The Executor resumes that native session headless (`claude --re
   process (where bg agents run today), talking to the UI over a channel. An event loop, not a
   fixed pipeline: your messages and role results go to the Coordinator; its tool calls start role
   turns; frag adds the deterministic parts (state before a task, review after a task with
-  changes, try limit, budgets). Every change goes to SQLite first and the console renders from
+  changes, try limit). Every change goes to SQLite first and the console renders from
   the DB. After a restart frag loads the session, resumes the native role sessions and goes on.
 - **Driver trait** (`src/crew/driver/mod.rs`):
 
@@ -378,8 +377,8 @@ It applies from each role's next turn; a running Claude turn may switch at once 
 `set_permission_mode`, spike S10). `bypass` needs a typed confirmation. The header and the Crew
 panel show the current mode, and the Chat logs every change.
 
-Also: budgets per session (tokens, minutes), tries per task, stall detection (no events for N
-minutes): pause and notify. Crew data stays local; sharing to a team workspace goes through
+Also: tries per task and stall detection (no events for N minutes): pause and notify. A crew has
+no token or time limit. Crew data stays local; sharing to a team workspace goes through
 frag-privacy.
 
 ## 11. Subagents
@@ -388,7 +387,7 @@ frag-privacy.
   (`subagent_enabled(name, agent)`), as sessions do today.
 - Chat: a subagent run is one line under its role ("▸ Explore · find the search SQL · 9 tools
   · 31k tok"), `enter` expands it. The Roles panel and tab 4 show running subagents. Their tokens
-  count to the role and to the budget.
+  count to the role.
 - Claude: nested by `parent_tool_use_id`. Codex: the `codex exec` command item, linked to the
   subagent rollout that ingest hides as `subagent`. Agy: spike S6.
 - Optional filter per role (`subagents = [...]`, or `s` in tab 4); how to enforce it per agent is
@@ -454,8 +453,6 @@ review = "auto"                # auto: the Reviewer reads every task with change
 questions = "ask"              # ask: roles ask when unclear | assume: they note assumptions
 max_questions_per_task = 3
 max_tries = 3
-budget_tokens = 600000
-budget_minutes = 120
 notify = true
 snapshot_max_files = 20000
 snapshot_max_file_mb = 5
@@ -548,7 +545,7 @@ sanitized fixtures to `tests/fixtures/crew/`.
 - `src/crew/{mod,model,engine,prompts,changes}.rs`, `src/crew/driver/{mod,claude,codex,agy,mock}.rs`.
 - Migration (§7), store queries, curation reason `crew-role`, `headless_command` per adapter.
 - `frag mcp` crew tools and inbox; role prompts seeded into the shared layer; built-in presets.
-- Routing, automatic test and review, questions, change tracking in all three modes, budgets,
+- Routing, automatic test and review, questions, change tracking in all three modes,
   persistence, resume after restart.
 - CLI `frag crew new/show/log`.
 - Done when: engine tests on MockDriver (routing, test and review loop, questions, try limit,
@@ -594,7 +591,7 @@ whole crew session (https://claude.ai/artifact/5H6Y5LdHMXjjsDQwQsizJj#artboard-C
 
 - Routing quality of a small Coordinator: a tiny toolset, examples in its prompt, deterministic
   review and try limits in frag, `@role` to bypass it, its model changeable like any role.
-- Automation does damage: snapshots or the session branch with undo, read-only roles, budgets,
+- Automation does damage: snapshots or the session branch with undo, read-only roles,
   bypass only when you choose it, the `.bak` rule outside tracked paths.
 - Shell edits outside the tracked set are not seen: the crew card names the tracked roots; add
   paths in the dialog.
@@ -608,8 +605,7 @@ whole crew session (https://claude.ai/artifact/5H6Y5LdHMXjjsDQwQsizJj#artboard-C
   Codex `exec --json` with `exec resume`, Agy stream-json or ACP).
 - No native TUI: no hands-on takeover. `@role` messages, `/steer`, the Diff undo and Continue as
   crew cover it; Phase 5 comes only after the console has proven itself.
-- Quota and cost: one task uses several agents. Cheap Coordinator, presets, budgets, usage per
-  role.
+- Quota and cost: one task uses several agents. Cheap Coordinator, presets, usage per role.
 - Context growth: digests for the Coordinator, the crew card, fresh role sessions past 70%.
 - TUI size (`app.rs` has 4.7k lines): new modules with thin hooks; removing transfer and the PTY
   host shrinks it.

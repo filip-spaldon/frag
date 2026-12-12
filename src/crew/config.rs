@@ -24,6 +24,17 @@ mod tests {
     }
 
     #[test]
+    fn removed_budget_keys_load_and_are_never_written() -> anyhow::Result<()> {
+        let cfg: crate::config::Config = toml::from_str("[crew]\nbudget_tokens = 600000\nbudget_minutes = 0\nmax_tries = 2\n")?;
+        cfg.crew.validate()?;
+        assert_eq!(cfg.crew.max_tries, 2);
+        assert!(!toml::to_string(&cfg.crew)?.contains("budget"));
+        assert!(!serde_json::to_string(&cfg.crew)?.contains("budget"));
+        assert!(toml::from_str::<CrewConfig>("budget_hours = 1").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn presets_validate_and_defaults_include_tester() -> anyhow::Result<()> {
         let cfg = CrewConfig::default();
         assert_eq!(cfg.preset("default")?[&Role::Tester].as_ref().unwrap().model, "sonnet");
@@ -44,7 +55,7 @@ mod tests {
 use super::model::{Approvals, Changes, Check, Questions, Role};
 use crate::model::AgentKind;
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -129,10 +140,9 @@ pub struct CrewConfig {
     pub questions: Questions,
     pub max_questions_per_task: u32,
     pub max_tries: u32,
-    pub budget_tokens: u64,
-    pub budget_minutes: u64,
     pub notify: bool,
-    /// Minutes without a driver event before a running crew pauses as stalled; 0 turns it off.
+    /// Minutes without a driver event before a running crew pauses as stalled, or its memory pass
+    /// ends; 0 turns it off, and then nothing bounds a hung turn or memory pass.
     pub stall_minutes: u64,
     /// Context use (percent of the window) past which a role's next turn starts a fresh seeded
     /// session; 0 turns it off.
@@ -141,6 +151,12 @@ pub struct CrewConfig {
     pub snapshot_max_file_mb: u64,
     pub roles: BTreeMap<Role, RoleConfig>,
     pub presets: BTreeMap<String, BTreeMap<Role, String>>,
+    /// Removed limits. Saved crews and user configs may still have the keys: they load with any
+    /// value, do nothing and are never written again.
+    #[serde(rename = "budget_tokens", skip_serializing)]
+    pub legacy_budget_tokens: IgnoredAny,
+    #[serde(rename = "budget_minutes", skip_serializing)]
+    pub legacy_budget_minutes: IgnoredAny,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -155,9 +171,10 @@ impl Default for CrewConfig {
     fn default() -> Self {
         Self {
             approvals: Approvals::Auto, memory: Memory::Auto, changes: Changes::Snapshots, test: Check::Auto, review: Check::Auto,
-            questions: Questions::Ask, max_questions_per_task: 3, max_tries: 3, budget_tokens: 600_000,
-            budget_minutes: 120, notify: false, stall_minutes: 10, fresh_context_pct: 70, snapshot_max_files: 20_000, snapshot_max_file_mb: 5,
+            questions: Questions::Ask, max_questions_per_task: 3, max_tries: 3,
+            notify: false, stall_minutes: 10, fresh_context_pct: 70, snapshot_max_files: 20_000, snapshot_max_file_mb: 5,
             roles: BTreeMap::new(), presets: BTreeMap::new(),
+            legacy_budget_tokens: IgnoredAny, legacy_budget_minutes: IgnoredAny,
         }
     }
 }
@@ -190,7 +207,6 @@ impl CrewConfig {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(self.max_tries > 0 && self.max_questions_per_task > 0, "crew limits must be positive");
-        ensure!(self.budget_tokens > 0 && self.budget_minutes > 0, "crew budgets must be positive");
         ensure!(self.fresh_context_pct <= 100, "fresh_context_pct must be at most 100");
         ensure!(self.snapshot_max_files > 0 && self.snapshot_max_file_mb > 0, "snapshot limits must be positive");
         for name in self.presets.keys() {

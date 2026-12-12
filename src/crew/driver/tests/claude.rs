@@ -7,7 +7,7 @@ fn claude_context_uses_latest_main_prompt_and_its_model_window() -> Result<()> {
     let mut driver = ClaudeDriver::spawn(&mut cmd, "claude-haiku-5-5", "low", None)?;
     let recorded = fixture("claude-context-live.jsonl");
     let mut lines = recorded.lines();
-    for (input, preceding_input) in [(7950, 100), (7989, 200)] {
+    for (input, new_input, preceding_input) in [(7950, 7301, 100), (7989, 418, 200)] {
         driver.events.clear();
         driver.frame(&json!({"type":"assistant","message":{"model":"claude-haiku-5-5","usage":{"input_tokens":preceding_input}}}));
         driver.frame(&serde_json::from_str(lines.next().unwrap())?);
@@ -15,6 +15,8 @@ fn claude_context_uses_latest_main_prompt_and_its_model_window() -> Result<()> {
             "model":"claude-haiku-5-5","usage":{"input_tokens":300}
         }}));
         driver.frame(&serde_json::from_str(lines.next().unwrap())?);
+        // New input and cache writes count; cache reads (649, 7571) only fill the context.
+        assert!(matches!(driver.events[0], DriverEvent::Usage { input, .. } if input == new_input));
         assert!(matches!(driver.events[1], DriverEvent::ContextUsage(Some(usage))
             if usage.input == input && usage.window.get() == 1_000_000));
     }

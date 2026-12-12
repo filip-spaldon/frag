@@ -121,9 +121,10 @@ impl AgyDriver {
                 self.permissions.clear();
                 let result = &frame["result"];
                 let usage = &result["usage"];
+                let (new_input, prompt) = input_tokens(usage);
                 if usage.is_object() {
                     self.events.push_back(DriverEvent::Usage {
-                        input: usage["inputTokens"].as_u64().unwrap_or_default(),
+                        input: new_input.unwrap_or_default(),
                         output: usage["outputTokens"].as_u64().unwrap_or_default(),
                     });
                 }
@@ -140,7 +141,7 @@ impl AgyDriver {
                 } else {
                     // ACP used includes generated tokens. Use the prompt response input count.
                     self.events.push_back(DriverEvent::ContextUsage(super::ContextUsage::from_counts(
-                        usage["inputTokens"].as_u64(), self.context_window,
+                        prompt, self.context_window,
                     )));
                 }
                 let structured = if self.structured { serde_json::from_str(&text).ok() } else { None };
@@ -258,6 +259,27 @@ fn quota_reset(text: &str, now: i64) -> Option<i64> {
 }
 
 fn string(value: &Value) -> String { value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()) }
+
+/// New input (without cache reads) and the whole prompt (with them) of an ACP `usage`.
+///
+/// Every recorded reply has `cachedReadTokens: 0`, so the fixtures alone do not prove whether
+/// `inputTokens` includes them. They do show that `totalTokens` is the whole context (it equals
+/// `usage_update.used`) and is input plus output, with thought tokens inside the output. So a reply
+/// whose total is input plus output has its cache reads inside the input. One whose total also
+/// adds the cache reads reports them apart. Any other reply is taken as it is.
+fn input_tokens(usage: &Value) -> (Option<u64>, Option<u64>) {
+    let Some(input) = usage["inputTokens"].as_u64() else { return (None, None) };
+    let cached = usage["cachedReadTokens"].as_u64().unwrap_or_default();
+    let total = usage["totalTokens"].as_u64();
+    let sum = input.saturating_add(usage["outputTokens"].as_u64().unwrap_or_default());
+    if total == Some(sum) {
+        (Some(input.saturating_sub(cached)), Some(input))
+    } else if total == Some(sum.saturating_add(cached)) {
+        (Some(input), Some(input.saturating_add(cached)))
+    } else {
+        (Some(input), Some(input))
+    }
+}
 
 impl Driver for AgyDriver {
     fn send(&mut self, turn: TurnInput) -> Result<()> {

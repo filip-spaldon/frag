@@ -141,7 +141,6 @@ fn memory_pass_is_skipped_for_other_exit_paths() -> Result<()> {
         (vec![message("Final summary")], Some(Command::Stop), "stopped"),
         (vec![DriverEvent::Exited { code: Some(1), error: None }], None, "paused"),
         (vec![DriverEvent::RateLimited { resets_at: None }], None, "paused"),
-        (vec![DriverEvent::Usage { input: 600_000, output: 1 }, message("Final summary")], None, "paused"),
     ] {
         let fixture = memory_fixture(final_turn, vec![message("Unexpected pass")])?;
         let mut engine = fixture.create(off())?;
@@ -496,13 +495,12 @@ fn approvals_apply_next_turn_and_pin_one_fixture_write() -> Result<()> {
 }
 
 #[test]
-fn budget_and_rate_limit_pause_and_script_resumes_without_replay() -> Result<()> {
+fn rate_limit_pause_and_script_resumes_without_replay() -> Result<()> {
     let fixture = Fixture::new(Script([
         (Role::Coordinator, vec![vec![DriverEvent::RateLimited { resets_at: Some(5) }],
             vec![DriverEvent::Usage { input: 5, output: 5 }, message("Finished")]]),
     ].into()))?;
-    let cfg = CrewConfig { budget_tokens: 10, ..off() };
-    let mut engine = fixture.create(cfg)?;
+    let mut engine = fixture.create(off())?;
     drive(&mut engine)?;
     let id = engine.id().to_owned();
     let store = fixture.store()?;
@@ -513,41 +511,61 @@ fn budget_and_rate_limit_pause_and_script_resumes_without_replay() -> Result<()>
     drive(&mut engine)?;
     let events = db::events(&store.conn, &id)?;
     assert_eq!(events.iter().filter(|e| e.kind == "rate_limit").count(), 1);
-    assert!(events.iter().any(|e| e.kind == "paused" && e.text.contains("budget")));
-    assert!(!events.iter().any(|e| e.text == "Finished"));
+    assert_eq!(events.iter().filter(|e| e.kind == "message" && e.text == "Finished").count(), 1);
+    assert_eq!(db::crew(&store.conn, &id)?.status, "done");
     Ok(())
 }
 
 #[test]
-fn budget_starts_again_with_a_message_or_resume_and_skips_idle_time() -> Result<()> {
-    let usage = || DriverEvent::Usage { input: 10, output: 0 };
+fn tokens_and_time_never_pause_a_crew_and_the_clock_restarts() -> Result<()> {
+    let usage = || DriverEvent::Usage { input: 5_000_000, output: 1 };
     let fixture = Fixture::new(Script([(Role::Coordinator, vec![
-        vec![message("First")], vec![message("Second")], vec![usage(), message("Third")], vec![message("Fourth")],
+        vec![usage(), message("First")], vec![usage(), message("Second")],
     ])].into()))?;
-    let mut engine = fixture.create(CrewConfig { budget_tokens: 10, ..off() })?;
+    let mut engine = fixture.create(off())?;
+    // The crew started long ago and works on one turn since.
+    engine.set_started_at(1);
     drive(&mut engine)?;
     let id = engine.id().to_owned();
     let store = fixture.store()?;
-    drop(engine);
-    // The crew was made long ago (its whole life is over the 120 minutes) and sat idle since.
-    store.conn.execute("UPDATE crews SET runtime_json=json_set(runtime_json,'$.started_at',1,'$.window_at',1) WHERE session_id=?1", [&id])?;
-    let mut engine = fixture.restore(&id)?;
+    assert_eq!(db::crew(&store.conn, &id)?.status, "done");
+    assert_eq!(runtime(&fixture, &id)?["window_at"], 0);
+    // A message to the finished crew starts the clock again.
+    let before = crate::model::now_ms();
     engine.command(Command::Message("Go on".into()))?;
+    assert!(runtime(&fixture, &id)?["window_at"].as_i64().unwrap() >= before);
     drive(&mut engine)?;
-    let said = |text: &str| -> Result<bool> { Ok(db::events(&store.conn, &id)?.iter().any(|e| e.kind == "message" && e.text == text)) };
-    assert!(said("Second")?);
-    // Work past the token budget pauses the crew; /resume gives it a new budget.
-    engine.command(Command::Message("More".into()))?;
-    drive(&mut engine)?;
-    assert_eq!(db::crew(&store.conn, &id)?.status, "paused");
-    assert!(db::events(&store.conn, &id)?.iter().any(|e| e.kind == "paused" && e.text.contains("/resume")));
+    let events = db::events(&store.conn, &id)?;
+    assert!(events.iter().any(|e| e.kind == "message" && e.text == "Second"));
+    assert!(!events.iter().any(|e| e.kind == "paused"));
+    // The totals shown to the user cover the whole crew.
+    assert_eq!(runtime(&fixture, &id)?["tokens"], 10_000_002);
+    Ok(())
+}
+
+#[test]
+fn a_saved_crew_with_the_removed_budget_keys_resumes_past_them() -> Result<()> {
+    let fixture = Fixture::new(Script([(Role::Coordinator, vec![
+        vec![DriverEvent::Usage { input: 50, output: 0 }, message("Finished")],
+    ])].into()))?;
+    let mut engine = fixture.create(off())?;
+    let id = engine.id().to_owned();
+    let store = fixture.store()?;
+    assert!(!db::crew(&store.conn, &id)?.runtime.contains("budget"));
+    let budget: String = store.conn.query_row("SELECT budget_json FROM crews WHERE session_id=?1", [&id], |r| r.get(0))?;
+    assert_eq!(budget, "{}");
+    engine.command(Command::Pause)?;
+    drop(engine);
+    // As an older frag saved it: paused at its budget, long after the start.
+    store.conn.execute("UPDATE crews SET budget_json='{\"tokens\":10,\"minutes\":1}',runtime_json=json_set(runtime_json,
+        '$.config.budget_tokens',10,'$.config.budget_minutes',1,'$.window_tokens',0,'$.tokens',600,'$.started_at',1)
+        WHERE session_id=?1", [&id])?;
+    let mut engine = fixture.restore(&id)?;
     engine.command(Command::Resume)?;
     drive(&mut engine)?;
     assert_eq!(db::crew(&store.conn, &id)?.status, "done");
-    assert!(said("Third")?);
-    // The totals shown to the user still cover the whole crew.
-    let tokens: i64 = store.conn.query_row("SELECT json_extract(runtime_json,'$.tokens') FROM crews WHERE session_id=?1", [&id], |r| r.get(0))?;
-    assert_eq!(tokens, 10);
+    assert_eq!(runtime(&fixture, &id)?["tokens"], 650);
+    assert!(!db::crew(&store.conn, &id)?.runtime.contains("budget"));
     Ok(())
 }
 
@@ -2729,14 +2747,55 @@ fn an_open_tool_call_or_a_crew_tool_call_is_not_a_stall() -> Result<()> {
     Ok(())
 }
 
+/// Steps a crew of `source` until its memory pass waits on a silent agent, at `now` = 1000.
+fn step_to_silent_memory_pass(fixture: &Fixture, engine: &mut Engine) -> Result<()> {
+    engine.set_now(1_000);
+    while memory_passes(fixture, engine.id())? == 0 { assert!(engine.step()?); }
+    for _ in 0..3 { assert!(engine.step()?); }
+    Ok(())
+}
+
 #[test]
-fn budget_pause_names_its_cause() -> Result<()> {
-    let fixture = Fixture::new(Script([(Role::Coordinator, vec![vec![DriverEvent::Usage { input: 50, output: 0 }, message("Done")]])].into()))?;
-    let mut engine = fixture.create(CrewConfig { budget_tokens: 10, ..off() })?;
-    drive(&mut engine)?;
+fn a_silent_memory_pass_ends_as_stalled_and_keeps_the_crew_done() -> Result<()> {
+    let silent = || vec![DriverEvent::SleepMs { ms: 3_600_000 }, message("Late")];
+    let fixture = memory_fixture(vec![message("Final summary")], silent())?;
+    let mut engine = fixture.create(off())?;
+    step_to_silent_memory_pass(&fixture, &mut engine)?;
+    engine.set_now(1_000 + 9 * 60_000);
+    assert!(engine.step()?, "nine minutes is not a stall yet");
+    engine.set_now(1_000 + 10 * 60_000);
+    assert!(!engine.step()?);
+    let sid = engine.id().to_owned();
     let store = fixture.store()?;
-    let paused: Vec<_> = db::events(&store.conn, engine.id())?.into_iter().filter(|e| e.kind == "paused").collect();
-    assert!(paused.iter().all(|e| e.payload["cause"] == "budget"), "{paused:?}");
+    assert_eq!(db::crew(&store.conn, &sid)?.status, "done");
+    assert!(runtime(&fixture, &sid)?["active"].is_null());
+    let events = db::events(&store.conn, &sid)?;
+    let errors: Vec<_> = events.iter().filter(|e| e.kind == "memory_error").map(|e| e.text.as_str()).collect();
+    assert_eq!(errors, ["Memory pass stalled: no agent events for 10 min"]);
+    assert!(!events.iter().any(|e| e.kind == "paused"));
+    // The crew still takes work, and the ended pass does not run again.
+    engine.command(Command::Message("Summarize".into()))?;
+    drive(&mut engine)?;
+    assert_eq!(memory_passes(&fixture, &sid)?, 1);
+
+    // With stall detection off nothing bounds the pass.
+    let fixture = memory_fixture(vec![message("Final summary")], silent())?;
+    let mut engine = fixture.create(CrewConfig { stall_minutes: 0, ..off() })?;
+    step_to_silent_memory_pass(&fixture, &mut engine)?;
+    engine.set_now(1_000 + 600 * 60_000);
+    assert!(engine.step()?);
+    Ok(())
+}
+
+#[test]
+fn an_open_tool_call_keeps_a_memory_pass_alive() -> Result<()> {
+    let tool = DriverEvent::ToolStart { id: "t".into(), parent: None, name: "memory_query".into(), summary: "lessons".into() };
+    let fixture = memory_fixture(vec![message("Final summary")], vec![tool, DriverEvent::SleepMs { ms: 3_600_000 }, message("Late")])?;
+    let (mut engine, _) = real_memory_crew(&fixture)?;
+    step_to_silent_memory_pass(&fixture, &mut engine)?;
+    engine.set_now(1_000 + 60 * 60_000);
+    assert!(engine.step()?, "an open tool call is not a stall");
+    assert_eq!(runtime(&fixture, engine.id())?["active"]["memory_pass"], true);
     Ok(())
 }
 

@@ -29,7 +29,8 @@ pub(super) struct CodexDriver {
     interrupted: bool,
     structured: bool,
     text: String,
-    usage: (u64, u64),
+    /// Last reported thread totals: input (with cached input), cached input, output.
+    usage: (u64, u64, u64),
     rate_limits: Value,
     events: VecDeque<DriverEvent>,
     requests: BTreeMap<String, Pending>,
@@ -57,7 +58,7 @@ impl CodexDriver {
         Ok(Self {
             rpc, thread: thread.into(), model, effort: start.effort, start_request: None, turn: None,
             active: false, interrupt_pending: false, interrupted: false, structured: false,
-            text: String::new(), usage: (0, 0), rate_limits: Value::Null, events, requests: BTreeMap::new(),
+            text: String::new(), usage: (0, 0, 0), rate_limits: Value::Null, events, requests: BTreeMap::new(),
             started_items: BTreeSet::new(), completed_items: BTreeSet::new(),
         })
     }
@@ -114,9 +115,11 @@ impl CodexDriver {
                 let token_usage = &params["tokenUsage"];
                 let total = &token_usage["total"];
                 let usage = (total["inputTokens"].as_u64().unwrap_or(self.usage.0),
-                    total["outputTokens"].as_u64().unwrap_or(self.usage.1));
-                let input = usage.0.saturating_sub(self.usage.0);
-                let output = usage.1.saturating_sub(self.usage.1);
+                    total["cachedInputTokens"].as_u64().unwrap_or(self.usage.1),
+                    total["outputTokens"].as_u64().unwrap_or(self.usage.2));
+                // inputTokens includes cachedInputTokens; only the rest is new.
+                let input = usage.0.saturating_sub(self.usage.0).saturating_sub(usage.1.saturating_sub(self.usage.1));
+                let output = usage.2.saturating_sub(self.usage.2);
                 self.usage = usage;
                 if input != 0 || output != 0 { self.events.push_back(DriverEvent::Usage { input, output }); }
                 // last.inputTokens already includes cachedInputTokens.

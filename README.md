@@ -87,7 +87,7 @@ Safety:
 - Changes are tracked: `snapshots` (private store, per task or file undo), `git` (a branch
   `frag/<session>`, one commit per accepted task, never pushed) or `off`. Undo and discarding
   a branch need typed confirmation.
-- Budgets (tokens, minutes) and rate limits pause the crew; it resumes by itself after a reset.
+- A crew has no token or time limit. An agent's rate limit pauses it; it resumes by itself after a reset.
 
 ## Memory
 

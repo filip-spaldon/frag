@@ -3508,15 +3508,14 @@ fn crew_notifications_are_off_by_default_and_a_missing_program_is_ignored() -> a
     set("waiting")?;
     on.observe(db, true)?;
     wait_until("notification", || std::fs::read_to_string(&log).is_ok_and(|text| text.contains("needs you") && text.contains("Sleeping crew")));
-    // Budget and stall pauses notify; a pause by the user does not.
+    // Stall pauses notify; a pause by the user does not.
     let pause = |cause: serde_json::Value| -> anyhow::Result<()> {
         crate::crew::db::event(db, &sid, crate::crew::db::EventInput { kind: "paused", role: None, task: None, parent: None,
             text: "paused", payload: cause })?;
         set("paused")?;
         Ok(())
     };
-    for (cause, text) in [(serde_json::Value::Null, "paused by you"), (serde_json::json!({"cause":"stall"}), "paused: stalled"),
-        (serde_json::json!({"cause":"budget"}), "paused: budget reached")] {
+    for (cause, text) in [(serde_json::Value::Null, "paused by you"), (serde_json::json!({"cause":"stall"}), "paused: stalled")] {
         set("running")?;
         on.observe(db, true)?;
         pause(cause)?;
@@ -3526,7 +3525,7 @@ fn crew_notifications_are_off_by_default_and_a_missing_program_is_ignored() -> a
         }
     }
     std::thread::sleep(std::time::Duration::from_millis(100));
-    assert_eq!(std::fs::read_to_string(&log)?.matches("frag crew paused").count(), 2);
+    assert_eq!(std::fs::read_to_string(&log)?.matches("frag crew paused").count(), 1);
     // A missing program never fails.
     let mut missing = Notifier::with_program("/nonexistent/notify-send");
     set("running")?;

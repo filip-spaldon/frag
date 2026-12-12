@@ -79,6 +79,8 @@ pub enum DriverEvent {
     SubagentEnd { id: String, tokens: u64, summary: String },
     FileChange { path: String, added: u32, removed: u32, patch: Option<String>, #[serde(default)] kind: Option<PatchKind> },
     Question { id: RequestId, text: String, options: Vec<String> },
+    /// Tokens since the last report. `input` is new input only, without cache reads: agents send the
+    /// whole cached prompt again with every model call. `ContextUsage` includes the cache.
     Usage { input: u64, output: u64 },
     ContextUsage(Option<ContextUsage>),
     Cost { usd: f64 },

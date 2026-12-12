@@ -4,12 +4,12 @@ use crate::crew::driver::test_support::{fixture, next, turn};
 fn codex_context_uses_last_input_with_cache_and_reported_window() -> Result<()> {
     let mut driver = CodexDriver::test_driver()?;
     driver.active = true;
-    for (line, (id, input)) in fixture("codex-context-live.jsonl").lines()
-        .zip([("turn-1", 13703), ("turn-2", 13719)])
+    for (line, (id, input, new_input)) in fixture("codex-context-live.jsonl").lines()
+        .zip([("turn-1", 13703, 3975), ("turn-2", 13719, 3991)])
     {
         driver.turn = Some(id.into());
         driver.frame(serde_json::from_str(line)?)?;
-        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: used, output: 5 }) if used == input));
+        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: used, output: 5 }) if used == new_input));
         assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(Some(usage)))
             if usage.input == input && usage.window.get() == 258400));
     }
@@ -21,6 +21,35 @@ fn codex_context_uses_last_input_with_cache_and_reported_window() -> Result<()> 
     frame["params"]["tokenUsage"]["modelContextWindow"] = Value::Null;
     driver.frame(frame)?;
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(None))));
+    Ok(())
+}
+
+#[test]
+fn codex_usage_counts_only_new_input_over_many_cached_calls() -> Result<()> {
+    let mut driver = CodexDriver::test_driver()?;
+    driver.active = true;
+    driver.turn = Some("turn-1".into());
+    let mut counted = (0, 0);
+    let mut update = |total: Value| -> Result<(u64, u64)> {
+        driver.frame(json!({"method":"thread/tokenUsage/updated","params":{"turnId":"turn-1",
+            "tokenUsage":{"total":total,"last":{"inputTokens":50_000},"modelContextWindow":258_400}}}))?;
+        while let Some(event) = driver.events.pop_front() {
+            match event {
+                DriverEvent::Usage { input, output } => counted = (counted.0 + input, counted.1 + output),
+                DriverEvent::ContextUsage(usage) => assert_eq!(usage.unwrap().input, 50_000),
+                other => panic!("{other:?}"),
+            }
+        }
+        Ok(counted)
+    };
+    // Every call sends a prompt of 50k again and all but 1k of it comes from the cache.
+    for call in 1..=20 {
+        let seen = update(json!({"inputTokens":call * 50_000,"cachedInputTokens":(call - 1) * 49_000,"outputTokens":call * 10}))?;
+        assert_eq!(seen, (50_000 + (call - 1) * 1_000, call * 10));
+    }
+    // Without the field all new input counts, and totals that fall count nothing.
+    assert_eq!(update(json!({"inputTokens":1_000_500,"outputTokens":200}))?, (69_500, 200));
+    assert_eq!(update(json!({"inputTokens":10,"cachedInputTokens":5,"outputTokens":1}))?, (69_500, 200));
     Ok(())
 }
 

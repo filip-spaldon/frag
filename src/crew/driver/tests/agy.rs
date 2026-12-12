@@ -107,6 +107,27 @@ fn agy_context_combines_acp_window_and_prompt_input() -> Result<()> {
 }
 
 #[test]
+fn agy_cache_reads_count_for_the_context_but_not_as_new_input() -> Result<()> {
+    let recorded = fixture("agy-context-live.jsonl");
+    let reply: Value = serde_json::from_str(recorded.lines().last().unwrap())?;
+    // The recorded counts (10102 in, 2 out) with cache reads: inside the input when the total is
+    // input plus output, apart from it when the total adds them, unknown otherwise.
+    for (total, new_input, context) in [(10_104, 1_102, 10_102), (19_104, 10_102, 19_102), (5, 10_102, 10_102)] {
+        let mut driver = test_driver("parser")?;
+        driver.events.clear();
+        driver.context_window = Some(1_048_576);
+        driver.active = Some((90, Role::Executor));
+        let mut reply = reply.clone();
+        reply["result"]["usage"]["cachedReadTokens"] = json!(9_000);
+        reply["result"]["usage"]["totalTokens"] = json!(total);
+        driver.frame(reply)?;
+        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input, output: 2 }) if input == new_input));
+        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(Some(usage))) if usage.input == context));
+    }
+    Ok(())
+}
+
+#[test]
 fn parses_recorded_acp_edit_location() -> Result<()> {
     let mut driver = test_driver("parser")?;
     driver.active = Some((90, Role::Executor));

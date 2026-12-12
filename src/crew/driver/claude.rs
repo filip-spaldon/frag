@@ -148,7 +148,7 @@ impl ClaudeDriver {
                 let usage = &frame["usage"];
                 if usage.is_object() {
                     self.events.push_back(DriverEvent::Usage {
-                        input: prompt_tokens(usage).unwrap_or_default(),
+                        input: sum_tokens(usage, &["input_tokens", "cache_creation_input_tokens"]).unwrap_or_default(),
                         output: usage["output_tokens"].as_u64().unwrap_or_default(),
                     });
                 }
@@ -191,8 +191,11 @@ fn content(value: &Value) -> String {
 }
 
 fn prompt_tokens(usage: &Value) -> Option<u64> {
-    ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
-        .iter().filter_map(|key| usage[key].as_u64()).reduce(u64::saturating_add)
+    sum_tokens(usage, &["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"])
+}
+
+fn sum_tokens(usage: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().filter_map(|key| usage[key].as_u64()).reduce(u64::saturating_add)
 }
 
 impl Driver for ClaudeDriver {

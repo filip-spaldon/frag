@@ -1032,7 +1032,7 @@ memory first, saves verified reusable lessons locally, gives feedback on disprov
 and reports what it saved in Chat.
 The engine checkpoints the historical accepted-task count before the turn. A legacy crew
 without a checkpoint starts from its existing accepted count. New accepted work can qualify
-a continued crew for another pass. Restart, driver failure, quota, budget, Pause, Stop, TUI exit,
+a continued crew for another pass. Restart, driver failure, quota, a stall, Pause, Stop, TUI exit,
 branch Finish and successful Undo can end the pass with a Chat event while keeping the crew done.
 Finish closes the pass before attempting the branch operation. An Undo invalidates the current
 digest. A user message ends an active pass and continues the crew, including when submitted
@@ -1088,11 +1088,16 @@ outside files, public actions) always reach you. The question card shows "Execut
 Coordinator" with numbered options or a typed answer; the input prompt reads `Answer`. Replies
 carry the request ID, so a stale answer is rejected by the engine.
 
-**Budgets.** `budget_tokens` (600000) and `budget_minutes` (120) pause a crew when the work since
-your last message to an idle or done crew, or since `/resume` or a restart, exceeds them. Those
-start a new budget. An answer, or a rate limit that has reset, starts only the minutes again:
-waiting is not work. The header's time counts from the same point and stops when the crew does;
-its tokens cover the whole crew.
+**No token or time limit.** Nothing pauses a crew for the tokens it used or the time it ran: you
+watch the quota. Tries per task, questions per task, stall detection and the agents' own rate
+limits remain. Token counts are new input plus output over the whole crew. Cache reads are left
+out, because an agent sends its cached prompt again with every model call: Codex `inputTokens`
+minus `cachedInputTokens`, Claude `input_tokens` plus `cache_creation_input_tokens`, Antigravity
+`inputTokens` minus `cachedReadTokens` when `totalTokens` shows that the input includes them.
+Context use (below) includes the cache. The header's clock counts from your last message to an
+idle or done crew, `/resume`, a restart, an answer or a rate limit that has reset, and stops when
+the crew does. The removed keys `budget_tokens` and `budget_minutes` are still accepted in
+`config.toml` and in saved crews; they do nothing and frag never writes them.
 
 **Stall detection.** A running crew whose active turn gets no driver event for `[crew]
 stall_minutes` (10; 0 turns it off) pauses with the Chat line `Stalled: no agent events for N min,
@@ -1101,7 +1106,11 @@ respawns the role with a seed, as for other pauses. The clock starts when a turn
 each driver event, after each frag MCP crew tool call of the turn (a new `crew_inbox` row), and
 again after a resume or a wait. A turn with an open tool call (`tool_start` without its result,
 e.g. a 15-minute `cargo test`) never stalls: waiting for you (question, permission,
-try limit) and rate-limit pauses are never stalls. The budget pause carries `cause: budget`.
+try limit) and rate-limit pauses are never stalls.
+A memory pass has the same clock and the same exception for open tool calls: when it stalls, frag
+shuts its driver down and ends it with the Chat line `Memory pass stalled: no agent events for N
+min`; the crew stays done. With `stall_minutes = 0` nothing bounds a hung turn or memory pass: it
+runs until the agent ends it or you pause, stop or quit.
 
 **Context use per role.** The Roles tab shows the latest reported prompt input, including
 cached tokens, as a rounded percentage of the agent's reported context window. Claude uses
@@ -1354,8 +1363,8 @@ active gives way to the title and State.
 - Quit guard: `q` / `ctrl+c` with running crews opens the Quit dialog. `k` pauses every crew hosted here (agents shut down, state saved) and quits; `esc`
   cancels. In the list `k` on a hosted crew row stops it (confirmation).
 - Notifications: `[crew] notify` (default false). When true, `notify-send` runs when a crew starts
-  waiting for you (`frag crew needs you`), finishes (`finished`), or pauses at its budget
-  (`paused: budget reached`) or a stall (`paused: stalled`); other pauses do not notify. A missing
+  waiting for you (`frag crew needs you`), finishes (`finished`), or pauses at a stall
+  (`paused: stalled`); other pauses do not notify. A missing
   binary is ignored.
 - Crews are hosted on threads of the TUI process under the crew's session lock and take commands
   from the same DB inbox as the CLI.
@@ -1425,10 +1434,11 @@ list tools between turns; calls require an active turn for its role and the matc
 
 **Config.** `[crew]`: `approvals`, `changes`, `test` (`auto`/`off`), `review` (`auto`/`off`),
 `memory` (`auto` by default, `off` to skip the pass),
-`questions`, `max_questions_per_task` (3), `max_tries` (3), `budget_tokens` (600000),
-`budget_minutes` (120), `notify` (false), `stall_minutes` (10, 0 = off), `fresh_context_pct` (70,
+`questions`, `max_questions_per_task` (3), `max_tries` (3),
+`notify` (false), `stall_minutes` (10, 0 = off), `fresh_context_pct` (70,
 0 = off, at most 100), `snapshot_max_files` (20000), `snapshot_max_file_mb` (5). `[crew.roles.<role>]` (`agent`, `model`, `effort`, `subagents`) and `[crew.presets.<name>]`
-(role = spec string). Unknown keys are rejected.
+(role = spec string). Unknown keys are rejected, except the removed
+`budget_tokens` and `budget_minutes`, which are ignored.
 
 **Live checks (Phase 2b).** Authenticated checks used read-only credential mounts and disposable
 frag homes. Claude Haiku 5.5 low completed a snapshots task through Executor, Tester and Reviewer,

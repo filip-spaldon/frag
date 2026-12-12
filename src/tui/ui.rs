@@ -1220,10 +1220,11 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             let keys: Vec<(String, &'static str)> = vec![
                 ("↑↓  j k".into(), "Move"),
                 ("g  G".into(), "Top / bottom"),
-                ("enter".into(), "Continue in last segment's agent or reattach to its bg agent"),
+                ("enter".into(), "Open a crew, or continue an old session as one"),
+                ("o".into(), "Resume an old session in its last native agent"),
                 (k.detach_key().label(), "In an agent: send it to bg ([bg]; enter returns)"),
                 (String::new(), "change it in Settings → Keys"),
-                (k.get(KeyAction::Stop).into(), "On a [bg] session: stop its agent"),
+                (k.get(KeyAction::Stop).into(), "On a [bg] session or a crew: stop it"),
                 (k.get(KeyAction::New).into(), "New session"),
                 (k.get(KeyAction::Rename).into(), "Rename session"),
                 (k.get(KeyAction::Search).into(), "Search, live: enter continues, tab shows details"),
@@ -1442,16 +1443,24 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             ("Rename session", false, v, 76, h)
         }
         Dialog::QuitRunning => {
-            let n = app.bg.len();
-            let mut v = vec![Line::styled(format!("{} still running in this window:", plural(n, "agent is", "agents are")), bold())];
-            for a in app.bg.iter().take(8) {
-                v.push(Line::raw(format!("  • {}", truncate(&a.label(), 60))));
+            let crews = app.crew_host.running();
+            let n = app.bg.len() + crews.len();
+            let mut v = vec![Line::styled(format!("{} still running in this window:", plural(n, "agent or crew is", "agents or crews are")), bold())];
+            let mut labels: Vec<String> = app.bg.iter().map(|a| a.label()).collect();
+            labels.extend(crews.iter().map(|sid| format!("crew {}", app.ctx.store.session(sid).map(|s| s.title).unwrap_or_else(|_| sid.clone()))));
+            for label in labels.iter().take(8) {
+                v.push(Line::raw(format!("  • {}", truncate(label, 60))));
             }
             if n > 8 {
                 v.push(Line::raw(format!("  … and {} more", n - 8)));
             }
             v.push(Line::raw(""));
-            v.push(Line::raw("Stopping ends each agent (SIGTERM, then SIGKILL after 3 s) and syncs its session."));
+            if !app.bg.is_empty() {
+                v.push(Line::raw("Stopping ends each agent (SIGTERM, then SIGKILL after 3 s) and syncs its session."));
+            }
+            if !crews.is_empty() {
+                v.push(Line::raw("A crew pauses, shuts its agents down and keeps its state; resume it from the list."));
+            }
             v.push(Line::raw(""));
             v.push(hint_line(&[("k", "Stop all and quit"), ("esc n", "Cancel")]));
             let h = v.len() as u16 + 3;
@@ -1465,6 +1474,15 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             v.push(hint_line(&[("y enter", "Stop"), ("n esc", "Cancel")]));
             let h = v.len() as u16 + 3;
             ("Stop agent", true, v, 70, h)
+        }
+        Dialog::StopCrew { sid } => {
+            let title = app.ctx.store.session(sid).map(|s| s.title).unwrap_or_default();
+            let mut v = vec![Line::styled(format!("Stop crew {}?", truncate(&title, 50)), bold())];
+            v.push(Line::raw("Its agents shut down and the queue is cleared. Changes stay in place."));
+            v.push(Line::raw(""));
+            v.push(hint_line(&[("y enter", "Stop"), ("n esc", "Cancel")]));
+            let h = v.len() as u16 + 3;
+            ("Stop crew", true, v, 76, h)
         }
         Dialog::Delete(x) => {
             let mut v = vec![Line::styled(format!("Move session “{}” to the trash?", truncate(&x.title, 50)), bold())];

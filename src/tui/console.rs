@@ -47,6 +47,8 @@ struct Overview {
     plan: Option<Plan>,
     branch_open: bool,
     card: Option<Card>,
+    /// The older single-agent session this crew continues.
+    continued: Option<String>,
 }
 
 struct Plan {
@@ -83,6 +85,8 @@ impl Overview {
         let runtime = serde_json::from_str(&row.runtime)?;
         let card = Card::load(conn, sid, &row.status, &serde_json::from_str(&row.runtime)?)?;
         let tasks = db::tasks(conn, sid)?;
+        let continued = conn.query_row("SELECT json_extract(payload_json,'$.session') FROM crew_events
+            WHERE session_id=?1 AND kind='continued' ORDER BY id LIMIT 1", [sid], |r| r.get(0)).optional()?.flatten();
         let plan = conn.query_row(
             "SELECT id,COALESCE(json_extract(payload_json,'$.first'),1),
                 COALESCE(json_extract(payload_json,'$.last'),9223372036854775807)
@@ -117,7 +121,7 @@ impl Overview {
             }).collect::<Result<Vec<_>>>()?;
         let mut roles = roles;
         roles.sort_by_key(|r| r.role);
-        Ok(Self { title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, branch_open, card })
+        Ok(Self { title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, branch_open, card, continued })
     }
 
     fn can_finish(&self) -> bool {
@@ -475,7 +479,7 @@ fn role_lines(data: &Overview) -> Vec<Line<'static>> {
 
 fn draw_sidebar(frame: &mut Frame, area: Rect, data: &Overview, tokens: &str) {
     let [roles, tasks, crew] = Layout::vertical([
-        Constraint::Length(if area.height >= 23 { 12 } else { 7 }), Constraint::Min(2), Constraint::Length(6),
+        Constraint::Length(if area.height >= 23 { 12 } else { 7 }), Constraint::Min(2), Constraint::Length(if data.continued.is_some() { 7 } else { 6 }),
     ]).areas(area);
     let mut role_lines = role_lines(data);
     if roles.height >= 12 {
@@ -494,6 +498,9 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, data: &Overview, tokens: &str) {
     let tracking = data.tracker.branch.clone().unwrap_or_else(|| {
         data.tracker.roots.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
     });
-    let text = format!("{}\n{} · {}\n{} · {tokens} tok · {}", data.row.cwd, data.row.changes, tracking, data.row.approvals, data.elapsed());
+    let mut text = format!("{}\n{} · {}\n{} · {tokens} tok · {}", data.row.cwd, data.row.changes, tracking, data.row.approvals, data.elapsed());
+    if let Some(old) = &data.continued {
+        text.push_str(&format!("\ncontinues {}", old.chars().take(12).collect::<String>()));
+    }
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(super::ui::pane("Crew", false)), crew);
 }

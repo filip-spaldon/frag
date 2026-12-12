@@ -94,7 +94,7 @@ impl Default for CrewConfig {
         Self {
             approvals: Approvals::Auto, changes: Changes::Snapshots, test: Check::Auto, review: Check::Auto,
             questions: Questions::Ask, max_questions_per_task: 3, max_tries: 3, budget_tokens: 600_000,
-            budget_minutes: 120, notify: true, snapshot_max_files: 20_000, snapshot_max_file_mb: 5,
+            budget_minutes: 120, notify: false, snapshot_max_files: 20_000, snapshot_max_file_mb: 5,
             roles: BTreeMap::new(), presets: BTreeMap::new(),
         }
     }

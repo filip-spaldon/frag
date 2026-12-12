@@ -342,6 +342,48 @@ fn partial(db: &Connection, seg: &str, current: &str, cap: usize) -> Result<Vec<
     Ok(lines.split_off(lines.len() - keep))
 }
 
+/// The history of an older single-agent session in frag's DB as plain text, for a crew that
+/// continues it (Review 4: no native resume). Newest lines first until `budget` is used; the note
+/// at the top names the omitted older lines. `None` when the session has no dialog.
+pub fn history_seed(db: &Connection, session: &str, budget: usize) -> Result<Option<String>> {
+    let mut statement = db.prepare("SELECT i.kind,i.text,i.marker,i.tool_output FROM items i JOIN segments s ON s.id=i.segment_id
+        WHERE s.session_id=?1 ORDER BY s.position,i.ord")?;
+    let mut rows = statement.query([session])?;
+    let mut lines = Vec::new();
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        let (text, marker, output): (Option<String>, Option<String>, Option<String>) = (row.get(1)?, row.get(2)?, row.get(3)?);
+        lines.push(match kind.as_str() {
+            "user" => format!("User: {}", short(text.as_deref().unwrap_or_default(), 1_500)),
+            "assistant" => format!("Assistant: {}", short(text.as_deref().unwrap_or_default(), 1_500)),
+            "tool" => {
+                let mut line = format!("Tool: {}", marker.unwrap_or_default());
+                if let Some(output) = output.filter(|o| !o.is_empty()) {
+                    line.push_str(&format!(" -> {}", short(&one_line(&output), 200)));
+                }
+                short(&line, 400)
+            }
+            _ => continue,
+        });
+    }
+    if !lines.iter().any(|line| line.starts_with("User:") || line.starts_with("Assistant:")) {
+        return Ok(None);
+    }
+    let mut room = budget.saturating_sub(NOTE_ROOM);
+    let kept = lines.iter().rev().take_while(|line| {
+        let fits = line.len() < room;
+        room = room.saturating_sub(line.len() + 1);
+        fits
+    }).count();
+    let omitted = lines.len() - kept;
+    let mut text = String::new();
+    if omitted > 0 {
+        text.push_str(&format!("({omitted} older lines omitted. Use history_show with session {session} to read them.)\n"));
+    }
+    text.push_str(&lines[omitted..].join("\n"));
+    Ok(Some(text))
+}
+
 /// The first message of a new agent process of `role`: the card, decisions, one line per earlier
 /// turn, the newest earlier turns verbatim and what the current turn already did, all within
 /// `budget` (card and decisions are capped, the oldest lines and turns are dropped first).

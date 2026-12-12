@@ -148,7 +148,7 @@ fn filter_cycles_agent_and_cwd() {
 fn enter_sets_pending_resume() {
     let mut f = fx();
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
-    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(ch('o'));
     assert!(matches!(&f.app.pending, Some(Pending::Resume { sid }) if *sid == f.claude_sid));
 }
 
@@ -187,9 +187,10 @@ fn enter_on_mixed_session_resumes_the_last_native_segment() {
     f.app.open_detail(&f.mixed_sid, None);
     let shown = render(&mut f.app, 120, 30);
     assert!(shown.contains("transfer from #1") && shown.contains("continue docs"), "{shown}");
-    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(code(KeyCode::Esc));
+    f.app.on_key(ch('o'));
     assert!(f.app.dialog.is_none());
-    let pending = f.app.pending.take().expect("enter schedules a native resume");
+    let pending = f.app.pending.take().expect("o schedules a native resume");
     f.app.execute(pending);
     assert!(f.app.msg.as_ref().is_some_and(|m| !m.err), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
     let launch: (String, String) = f.app.ctx.store.conn.query_row(
@@ -544,7 +545,7 @@ fn help_and_quit() {
     f.app.on_key(ch('?'));
     let out = render(&mut f.app, 120, 30);
     assert!(out.contains("Keys") && out.contains("enter continues, tab shows details"), "{out}");
-    assert!(out.contains("Continue in last segment's agent or reattach to its bg agent"), "{out}");
+    assert!(out.contains("continue an old session as one"), "{out}");
     f.app.on_key(code(KeyCode::Esc));
     assert!(f.app.dialog.is_none() && !f.app.quit);
     f.app.on_key(ch('q'));
@@ -2687,7 +2688,7 @@ fn active_session_blocks_reentry_in_both_personal_and_workspace() {
     let personal_out = render(&mut f.app, 120, 20);
     assert!(personal_out.contains("[open]"), "expected [open] badge in Personal list:\n{personal_out}");
 
-    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(ch('o'));
     assert!(f.app.pending.is_none(), "must not launch already-open Personal session");
     assert!(
         f.app.msg.as_ref().is_some_and(|m| m.text.contains("already open in another frag window")),
@@ -2720,7 +2721,7 @@ fn active_session_blocks_reentry_in_both_personal_and_workspace() {
     f.app.on_key(ch('w'));
     assert_eq!(f.app.workspace, "personal");
     f.app.sel = f.app.sessions.iter().position(|s| s.id == p_sid).unwrap();
-    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(ch('o'));
     assert!(f.app.pending.is_some(), "re-entry must succeed once other window closes");
 }
 
@@ -3503,5 +3504,167 @@ fn crew_approval_card_defaults_to_deny_and_never_takes_letters() -> anyhow::Resu
         Some(Action::Reply(Command::Permission(true), reply)) if reply == id));
     console.key(&fx.app.ctx, code(KeyCode::Left))?;
     assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?, Some(Action::Reply(Command::Permission(false), _))));
+    Ok(())
+}
+
+/// A running mock crew in the app's host: its Coordinator turn sleeps, so it stays visible.
+fn hosted_sleeping_crew(fx: &mut Fx, title: &str) -> anyhow::Result<String> {
+    use crate::crew::{config::CrewConfig, driver::{DriverEvent, mock::Script}, engine::{Command, Engine, NewCrew}, model::{Changes, Role}};
+    fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    let paths = fx.app.ctx.paths.clone();
+    let script = Script(std::collections::BTreeMap::from([(Role::Coordinator, vec![vec![DriverEvent::SleepMs { ms: 120_000 }]])]));
+    let engine = Engine::create(Store::open(&paths.db)?, paths,
+        CrewConfig { changes: Changes::Off, ..CrewConfig::default() }, script.clone(), NewCrew {
+            title, goal: "Keep running", folder: fx.dir.path(), preset: "default", extra: &[], bypass_confirmation: None,
+        })?;
+    let sid = engine.id().to_owned();
+    fx.app.crew_mock = Some(script);
+    fx.app.crew_host.start(engine, Command::Run)?;
+    fx.app.reload();
+    Ok(sid)
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn quit_with_a_running_crew_asks_then_pauses_or_cancels() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let sid = hosted_sleeping_crew(&mut fx, "Sleeping crew")?;
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("◐"), "{w}x{h}:\n{out}");
+    }
+    fx.app.on_key(ch('q'));
+    assert!(!fx.app.quit && matches!(fx.app.dialog, Some(Dialog::QuitRunning)));
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("Quit") || h < 12, "{w}x{h}:\n{out}");
+    }
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("crew Sleeping crew") && out.contains("Stop all and quit"), "{out}");
+    fx.app.on_key(code(KeyCode::Esc));
+    assert!(fx.app.dialog.is_none() && !fx.app.quit && fx.app.crew_host.contains(&sid));
+    fx.app.on_key(ch('q'));
+    fx.app.on_key(ch('k'));
+    assert!(!fx.app.quit, "quits once the crew is paused");
+    wait_until("crew pause and quit", || { fx.app.tick(); fx.app.quit });
+    fx.app.shutdown();
+    assert_eq!(crate::crew::db::crew(&Store::open(&fx.app.ctx.paths.db)?.conn, &sid)?.status, "paused");
+    Ok(())
+}
+
+#[test]
+fn k_on_a_crew_row_stops_it_after_confirmation() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let sid = hosted_sleeping_crew(&mut fx, "Sleeping crew")?;
+    fx.app.sel = fx.app.sessions.iter().position(|s| s.id == sid).unwrap();
+    fx.app.on_key(ch('k'));
+    assert!(matches!(&fx.app.dialog, Some(Dialog::StopCrew { sid: s }) if *s == sid));
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("Stop crew") || h < 12, "{w}x{h}:\n{out}");
+    }
+    fx.app.on_key(ch('n'));
+    assert!(fx.app.dialog.is_none() && fx.app.crew_host.contains(&sid));
+    assert_eq!(crate::crew::db::crew(&fx.app.ctx.store.conn, &sid)?.status, "running");
+    fx.app.on_key(ch('k'));
+    fx.app.on_key(ch('y'));
+    wait_until("crew stop", || { fx.app.tick(); !fx.app.crew_host.is_running() });
+    assert_eq!(crate::crew::db::crew(&fx.app.ctx.store.conn, &sid)?.status, "stopped");
+    Ok(())
+}
+
+#[test]
+fn crew_notifications_are_off_by_default_and_a_missing_program_is_ignored() -> anyhow::Result<()> {
+    use super::crew_notify::Notifier;
+    assert!(!crate::crew::config::CrewConfig::default().notify);
+    let mut fx = fx();
+    let sid = hosted_sleeping_crew(&mut fx, "Sleeping crew")?;
+    fx.app.shutdown();
+    let db = &fx.app.ctx.store.conn;
+    let log = fx.dir.path().join("notified");
+    let program = fx.dir.path().join("fake-notify-send");
+    std::fs::write(&program, format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()))?;
+    std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let set = |status: &str| db.execute("UPDATE crews SET status=?2 WHERE session_id=?1", rusqlite::params![sid, status]);
+    // Disabled: nothing is read or sent.
+    let mut off = Notifier::with_program(&program);
+    set("running")?;
+    off.observe(db, false)?;
+    set("waiting")?;
+    off.observe(db, false)?;
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!log.exists());
+    // Enabled: the first call only records, a change to waiting or done notifies.
+    let mut on = Notifier::with_program(&program);
+    set("running")?;
+    on.observe(db, true)?;
+    set("waiting")?;
+    on.observe(db, true)?;
+    wait_until("notification", || std::fs::read_to_string(&log).is_ok_and(|text| text.contains("needs you") && text.contains("Sleeping crew")));
+    // A missing program never fails.
+    let mut missing = Notifier::with_program("/nonexistent/notify-send");
+    set("running")?;
+    missing.observe(db, true)?;
+    set("done")?;
+    missing.observe(db, true)?;
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    Ok(())
+}
+
+#[test]
+fn enter_on_a_native_session_continues_it_as_a_crew_seeded_from_its_history() -> anyhow::Result<()> {
+    use crate::crew::{driver::{DriverEvent, mock::Script}, model::Role};
+    let mut fx = fx();
+    fx.app.ctx.cfg.crew.changes = crate::crew::model::Changes::Off;
+    fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    let mut tool = item("3", ItemKind::Tool, "", false);
+    tool.text = None;
+    tool.tool = Some(ToolCall { call_id: "c1".into(), name: "Bash".into(), input: "{}".into(), marker: "Bash ls".into(), ..Default::default() });
+    let segment = seg(&fx.app.ctx.store, AgentKind::Claude, "a1", "/nonexistent/a1.jsonl", fx.dir.path().to_str().unwrap(), "Fix the pelican bug", vec![
+        item("1", ItemKind::User, "find the pelican bug", true), item("2", ItemKind::Assistant, "looking at it now", false), tool,
+        item("4", ItemKind::User, "thanks, next", true), item("5", ItemKind::Assistant, "done", false)]);
+    let old = fx.app.ctx.store.ensure_session_for_segment(&segment)?;
+    let before = (fx.app.ctx.store.session(&old)?.updated_at, fx.app.ctx.store.session_items(&old, true)?.len());
+    fx.app.crew_mock = Some(Script(std::collections::BTreeMap::from([(Role::Coordinator,
+        vec![vec![DriverEvent::Message("Picked it up".into())]])])));
+    fx.app.reload();
+    fx.app.sel = fx.app.sessions.iter().position(|s| s.id == old).unwrap();
+    fx.app.on_key(code(KeyCode::Enter));
+    let Screen::Console(console) = &fx.app.screen else { panic!("expected the crew console") };
+    let sid = console.sid.clone();
+    assert!(fx.app.pending.is_none());
+    let db = Store::open(&fx.app.ctx.paths.db)?;
+    assert_eq!(db.session(&sid)?.title, "Continue: Fix the pelican bug");
+    let first = |db: &Store| db.conn.query_row("SELECT i.text FROM items i JOIN segments s ON s.id=i.segment_id
+        JOIN crew_roles r ON r.role_session_id=s.session_id WHERE r.session_id=?1 AND r.role=?2 AND i.kind='user'
+        ORDER BY i.ord LIMIT 1", rusqlite::params![sid, Role::Coordinator.to_string()], |r| r.get::<_, String>(0));
+    wait_until("coordinator turn", || first(&Store::open(&fx.app.ctx.paths.db).unwrap()).is_ok());
+    let prompt = first(&db)?;
+    assert!(prompt.contains("User: find the pelican bug") && prompt.contains("Assistant: looking at it now")
+        && prompt.contains("Tool: Bash ls") && prompt.contains(&old), "{prompt}");
+    assert!(prompt.len() <= crate::crew::transcript::SEED_BUDGET, "{}", prompt.len());
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("Continue: Fix") || out.contains("Message"), "{w}x{h}:\n{out}");
+    }
+    assert!(render(&mut fx.app, 120, 30).contains(&format!("continues {}", &old[..old.len().min(12)])));
+    fx.app.shutdown();
+    let db = Store::open(&fx.app.ctx.paths.db)?;
+    assert_eq!((db.session(&old)?.updated_at, db.session_items(&old, true)?.len()), before);
+    // A long history is cut to the budget and says what it left out.
+    let seg = db.conn.query_row("SELECT id FROM segments WHERE session_id=?1 LIMIT 1", [&old], |r| r.get::<_, String>(0))?;
+    for n in 0..400 {
+        db.conn.execute("INSERT INTO items(segment_id,ord,turn,kind,text,chars,io_chars,source_ref)
+            VALUES(?1,?2,9,'user',?3,1,0,?4)", rusqlite::params![seg, 1000 + n, format!("line {n} {}", "x".repeat(200)), format!("long:{n}")])?;
+    }
+    let seed = crate::crew::transcript::history_seed(&db.conn, &old, 16 * 1024)?.unwrap();
+    assert!(seed.len() <= 16 * 1024 && seed.contains("older lines omitted") && seed.contains("line 399"), "{}", seed.len());
     Ok(())
 }

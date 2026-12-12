@@ -5,6 +5,7 @@ use anyhow::{Result, ensure};
 use std::collections::BTreeMap;
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct CrewHost {
@@ -37,7 +38,22 @@ impl CrewHost {
 
     pub fn contains(&self, sid: &str) -> bool { self.jobs.contains_key(sid) }
 
-    pub fn is_running(&self) -> bool { !self.jobs.is_empty() }
+    pub fn is_running(&self) -> bool { self.jobs.values().any(|job| !job.is_finished()) }
+
+    /// Sessions whose engine thread still runs here.
+    pub fn running(&self) -> Vec<String> {
+        self.jobs.iter().filter(|(_, job)| !job.is_finished()).map(|(sid, _)| sid.clone()).collect()
+    }
+
+    /// Asks every hosted crew to pause (a crew that cannot pause, such as one waiting for you,
+    /// stops) and returns at once. The engines save their state and shut their drivers down.
+    pub fn request_pause(&self, store: &Store) {
+        for sid in self.running() {
+            let running = store.conn.query_row("SELECT status='running' FROM crews WHERE session_id=?1", [&sid], |r| r.get(0))
+                .unwrap_or(false);
+            let _ = engine::enqueue_user(store, &sid, if running { Command::Pause } else { Command::Stop }, None);
+        }
+    }
 
     fn poll_finished(&mut self) -> Vec<(String, Result<String>)> {
         let finished: Vec<_> = self.jobs.iter().filter(|(_, job)| job.is_finished())
@@ -58,8 +74,14 @@ impl CrewHost {
     }
 
     pub fn shutdown(&mut self, store: &Store) {
-        for sid in self.jobs.keys() {
-            let _ = engine::enqueue_user(store, sid, Command::Stop, None);
+        self.request_pause(store);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && self.jobs.values().any(|job| !job.is_finished()) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // A crew that ignored the pause (it changed state meanwhile) is stopped.
+        for sid in self.running() {
+            let _ = engine::enqueue_user(store, &sid, Command::Stop, None);
         }
         for (_, job) in std::mem::take(&mut self.jobs) {
             let _ = job.join();

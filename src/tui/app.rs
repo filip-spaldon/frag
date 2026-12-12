@@ -262,6 +262,8 @@ pub struct Msg {
 }
 
 /// Delete, archive and attach refuse a session whose agent runs in this window.
+/// History of an old session put into the first Coordinator turn of the crew that continues it.
+const CONTINUE_BUDGET: usize = 16 * 1024;
 const BG_BLOCKED: &str = "session is running in bg — enter on it to return to its agent";
 
 /// Something that needs the real terminal; the main loop suspends the TUI to run it.
@@ -807,6 +809,8 @@ pub enum Dialog {
     QuitRunning,
     /// Stop key on a `[bg]` session: stop that agent (its session syncs), or cancel.
     StopAgent { sid: String },
+    /// Stop key on a crew row: stop that crew (it keeps its state), or cancel.
+    StopCrew { sid: String },
 }
 
 enum Outcome {
@@ -1193,7 +1197,8 @@ pub struct App {
     pub bg: Vec<BgAgent>,
     quitting: Option<Quitting>,
     fg: Option<Fg>,
-    crew_host: CrewHost,
+    pub(super) crew_host: CrewHost,
+    notifier: super::crew_notify::Notifier,
     pub(super) crew_mock: Option<crate::crew::driver::mock::Script>,
     crew_db_version: i64,
 }
@@ -1238,6 +1243,7 @@ impl App {
             quitting: None,
             fg: None,
             crew_host: CrewHost::default(),
+            notifier: Default::default(),
             crew_mock: None,
             crew_db_version: -1,
         };
@@ -1772,6 +1778,7 @@ impl App {
         for a in &self.bg {
             bg::stop(&a.link);
         }
+        self.crew_host.request_pause(&self.ctx.store);
         self.quitting = Some(Quitting { since: Instant::now(), killed: false, force_until: None });
         self.busy = Some(self.quit_status());
     }
@@ -1797,6 +1804,10 @@ impl App {
             return format!("waiting for {} to start…   {hint}", a.label());
         }
         let n = self.bg.len();
+        let crews = self.crew_host.running().len();
+        if n == 0 {
+            return format!("pausing {crews} crew{}, saving their state…   {hint}", if crews == 1 { "" } else { "s" });
+        }
         format!("stopping {n} agent{}, syncing their sessions…   {hint}", if n == 1 { "" } else { "s" })
     }
 
@@ -1903,7 +1914,7 @@ impl App {
 
     /// Quits, or first asks what to do with agents that still run.
     fn request_quit(&mut self) {
-        if self.bg.is_empty() {
+        if self.bg.is_empty() && !self.crew_host.is_running() {
             self.quit = true;
         } else {
             self.dialog = Some(Dialog::QuitRunning);
@@ -1926,6 +1937,17 @@ impl App {
         {
             // Only on a [bg] row; elsewhere `k` still moves up.
             self.request_stop(&sid);
+            return;
+        }
+        if keys.matches(KeyAction::Stop, k)
+            && let Some(sid) = self.selected().map(|s| s.id.clone()).filter(|sid| self.crew_states.contains_key(sid))
+        {
+            // Only on a crew row; elsewhere `k` still moves up.
+            if self.crew_host.contains(&sid) {
+                self.dialog = Some(Dialog::StopCrew { sid });
+            } else {
+                self.info("this crew is not running in this window");
+            }
             return;
         }
         if keys.matches(KeyAction::Settings, k) {
@@ -2034,6 +2056,7 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => self.sel = 0,
             KeyCode::Char('G') | KeyCode::End => self.sel = n.saturating_sub(1),
             KeyCode::Enter => self.act_open(),
+            KeyCode::Char('o') if self.workspace == "personal" => self.act_resume(),
             _ => {}
         }
     }
@@ -2094,7 +2117,13 @@ impl App {
             return;
         }
         if self.workspace == "personal" {
-            self.act_resume();
+            match self.selected().map(|s| s.id.clone()) {
+                // A native agent still running here: back to it. Any other old session continues as a crew.
+                Some(sid) if !self.is_bg(&sid) => {
+                    if let Err(error) = self.continue_as_crew(&sid) { self.error(format!("{error:#}")); }
+                }
+                _ => self.act_resume(),
+            }
             return;
         }
         let Some(row) = self.selected_list_row().cloned() else { return };
@@ -2948,7 +2977,7 @@ impl App {
             Dialog::Rename(f) => rename_key(f, k),
             Dialog::Delete(f) => delete_key(f, k),
             Dialog::Pick(f) => pick_key(f, k),
-            Dialog::StopAgent { .. } => match k.code {
+            Dialog::StopAgent { .. } | Dialog::StopCrew { .. } => match k.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => Outcome::Done,
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Outcome::Close,
                 _ => Outcome::Keep,
@@ -3016,6 +3045,29 @@ impl App {
             Ok(None) => {}
             Err(error) => self.error(format!("{error:#}")),
         }
+    }
+
+    /// A new crew seeded from an old session's history in frag's DB (no native resume). The old
+    /// session and its native files are only read; the crew names it in a `continued` event.
+    fn continue_as_crew(&mut self, old: &str) -> Result<()> {
+        use crate::crew::{db::{self, EventInput}, engine::{Engine, NewCrew}, transcript};
+        let session = self.ctx.store.session(old)?;
+        let history = transcript::history_seed(&self.ctx.store.conn, old, CONTINUE_BUDGET)?
+            .context("this session has no history to continue")?;
+        let goal = format!("Continue the earlier session {old} (\"{}\") as a crew. It has no native resume: its history from frag's \
+            database follows. Read it, then continue the work; ask the user when the next step is unclear.\n\n{history}", session.title);
+        let folder = folder_path(&self.ctx.paths.home, &session.cwd).context("the session's folder is unknown")?;
+        let title = format!("Continue: {}", session.title);
+        let engine = Engine::create(crate::store::Store::open(&self.ctx.paths.db)?, self.ctx.paths.clone(), self.ctx.cfg.crew.clone(),
+            self.crew_source()?, NewCrew { title: &title, goal: &goal, folder: &folder, preset: "default",
+            extra: &[], bypass_confirmation: None })?;
+        let sid = engine.id().to_owned();
+        db::event(&self.ctx.store.conn, &sid, EventInput { kind: "continued", role: None, task: None, parent: None,
+            text: &format!("Continues session {old}"), payload: serde_json::json!({"session": old}) })?;
+        self.crew_host.start(engine, crate::crew::engine::Command::Run)?;
+        self.reload();
+        self.select_session(&sid);
+        self.open_console(sid)
     }
 
     fn open_console(&mut self, sid: String) -> Result<()> {
@@ -3346,6 +3398,10 @@ impl App {
                 self.reload();
             }
             Dialog::StopAgent { sid } => self.stop_agent(&sid),
+            Dialog::StopCrew { sid } => match crate::crew::engine::enqueue_user(&self.ctx.store, &sid, crate::crew::engine::Command::Stop, None) {
+                Ok(_) => self.info("stopping the crew…"),
+                Err(error) => self.error(format!("{error:#}")),
+            },
             Dialog::Help | Dialog::QuitRunning | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::CrewNew(_) => {}
         }
     }
@@ -3785,6 +3841,9 @@ impl App {
     /// Polls running agents and dialogs. Returns true while the screen animates.
     pub fn tick(&mut self) -> bool {
         let (crew_changed, completed) = self.crew_host.poll();
+        if crew_changed && let Err(error) = self.notifier.observe(&self.ctx.store.conn, self.ctx.cfg.crew.notify) {
+            self.error(format!("notifications: {error:#}"));
+        }
         let version = self.ctx.store.conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
             .unwrap_or(self.crew_db_version);
         let db_changed = version != self.crew_db_version;
@@ -3831,7 +3890,7 @@ impl App {
         }
         self.escalate_stops();
         if let Some(q) = self.quitting {
-            if self.bg.is_empty() || q.force_until.is_some_and(|t| Instant::now() >= t) {
+            if (self.bg.is_empty() && !self.crew_host.is_running()) || q.force_until.is_some_and(|t| Instant::now() >= t) {
                 self.quit = true;
             } else if !q.killed && q.since.elapsed() >= Duration::from_secs(3) {
                 for a in &self.bg {

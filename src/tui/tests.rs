@@ -4501,3 +4501,76 @@ fn crew_new_dialog_lets_review_only_start_on_a_dirty_git_tree_in_snapshots() -> 
     assert!(flat.contains("dirty tree: review-only uses snapshots"), "{flat}");
     Ok(())
 }
+
+#[test]
+fn wrap_line_keeps_grapheme_clusters_whole() {
+    // 👩‍💻 is three code points joined by ZWJ; it must never split across rows.
+    let text = "ab👩‍💻cd👩‍💻".repeat(4);
+    for w in 1..8 {
+        let wrapped = ui::wrap_line(&ratatui::text::Line::raw(text.clone()), w);
+        let joined: String = wrapped.iter().flat_map(|l| l.spans.iter().map(|s| s.content.to_string())).collect();
+        assert_eq!(joined, text, "w={w}");
+        for line in &wrapped {
+            let row: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(!row.starts_with('\u{200d}') && !row.ends_with('\u{200d}'), "w={w} {row:?}");
+            assert!(row.matches('\u{200d}').count() == row.matches("👩\u{200d}💻").count(), "w={w} {row:?}");
+        }
+    }
+}
+
+#[test]
+fn crew_head_card_armed_stop_clears_when_the_card_goes() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Head arm fixture")?;
+    let pause = |conn: &rusqlite::Connection| conn.execute("UPDATE crews SET status='paused',runtime_json=json_set(runtime_json,
+        '$.status','paused','$.head_moved',json('true')) WHERE session_id=?1", [&sid]);
+    pause(&fx.app.ctx.store.conn)?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    assert!(console.key(&fx.app.ctx, ch('3')).is_err());
+    // The card goes away (resumed elsewhere), then the same HEAD pause comes back.
+    fx.app.ctx.store.conn.execute("UPDATE crews SET status='running',runtime_json=json_set(runtime_json,'$.status','running',
+        '$.head_moved',json('false')) WHERE session_id=?1", [&sid])?;
+    console.refresh(&fx.app.ctx)?;
+    pause(&fx.app.ctx.store.conn)?;
+    console.refresh(&fx.app.ctx)?;
+    assert!(console.key(&fx.app.ctx, ch('3')).err().unwrap().to_string().contains("press 3 again to stop"));
+    Ok(())
+}
+
+#[test]
+fn crew_work_clock_stops_at_the_wait_not_at_a_later_cost() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Clock fixture")?;
+    let conn = &fx.app.ctx.store.conn;
+    conn.execute("UPDATE crews SET status='waiting',runtime_json=json_set(runtime_json,'$.status','waiting',
+        '$.started_at',1000,'$.window_at',0) WHERE session_id=?1", [&sid])?;
+    for (ts, kind) in [(61_000, "permission"), (500_000, "cost")] {
+        conn.execute("INSERT INTO crew_events(session_id,ts,kind,text,payload_json) VALUES(?1,?2,?3,'','{}')",
+            rusqlite::params![sid, ts, kind])?;
+    }
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut fx.app, 160, 30);
+    assert!(out.contains("1m 0s") && !out.contains("8m 19s"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn crew_pane_long_root_keeps_the_quota_line() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Root fixture")?;
+    let root = format!("/tmp/{}", "日本語/very-long-extra-root".repeat(6));
+    fx.app.ctx.store.conn.execute("UPDATE crews SET tracked_json=json_set(tracked_json,'$.roots',json_array(?2))
+        WHERE session_id=?1", rusqlite::params![sid, root])?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+    console.quotas = vec![(crate::model::AgentKind::Claude, "42%".into())];
+    for (w, h) in [(160, 30), (120, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("5h") && out.contains("…"), "{w}x{h}\n{out}");
+    }
+    Ok(())
+}

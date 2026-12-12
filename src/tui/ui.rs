@@ -1497,23 +1497,28 @@ fn fit_dialog(f: &mut Frame, area: Rect, title: &str, danger: bool, lines: Vec<L
 /// are display cells: a wide (CJK) character takes two.
 pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
     let w = w.max(1);
-    let cells: Vec<(char, Style)> = l
+    // Cells are whole grapheme clusters (an emoji ZWJ sequence stays one), measured by display width.
+    let cells: Vec<(String, Style)> = l
         .spans
         .iter()
-        .flat_map(|s| s.content.chars().map(move |c| (if c.is_control() { ' ' } else { c }, s.style)))
+        .flat_map(|s| {
+            unicode_segmentation::UnicodeSegmentation::graphemes(s.content.as_ref(), true).map(move |g| {
+                let g = if g.chars().any(char::is_control) { " ".to_owned() } else { g.to_owned() };
+                (g, s.style)
+            })
+        })
         .collect();
-    let cell_width = |c: char| Span::raw(&*c.encode_utf8(&mut [0; 4])).width();
-    let widths: Vec<usize> = cells.iter().map(|&(c, _)| cell_width(c)).collect();
+    let widths: Vec<usize> = cells.iter().map(|(g, _)| unicode_width::UnicodeWidthStr::width(g.as_str())).collect();
     let finish = |spans: Vec<Span<'static>>| {
         let mut line = Line::from(spans).style(l.style);
         line.alignment = l.alignment;
         line
     };
-    let spans_of = |part: &[(char, Style)]| {
-        part.iter().fold(Vec::<Span<'static>>::new(), |mut acc, &(c, st)| {
+    let spans_of = |part: &[(String, Style)]| {
+        part.iter().fold(Vec::<Span<'static>>::new(), |mut acc, (g, st)| {
             match acc.last_mut() {
-                Some(sp) if sp.style == st => sp.content.to_mut().push(c),
-                _ => acc.push(Span::styled(c.to_string(), st)),
+                Some(sp) if sp.style == *st => sp.content.to_mut().push_str(g),
+                _ => acc.push(Span::styled(g.clone(), *st)),
             }
             acc
         })
@@ -1535,7 +1540,7 @@ pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
         }
         if end < cells.len() {
             // Break after the last space of the row, unless that leaves it under half full.
-            if let Some(sp) = (half.unwrap_or(end).saturating_sub(1)..end).rev().find(|&j| cells[j].0 == ' ') {
+            if let Some(sp) = (half.unwrap_or(end).saturating_sub(1)..end).rev().find(|&j| cells[j].0 == " ") {
                 end = sp + 1;
             }
         }

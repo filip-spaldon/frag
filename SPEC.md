@@ -1185,7 +1185,8 @@ branch or its tip moved, it pauses with `head_moved` in the runtime and the Chat
 crew's HEAD), `2 switch back` (HEAD is elsewhere: only with a clean tree and the crew branch tip
 unchanged, frag switches back), `3 stop`. Switch back and stop need the same digit twice (`press 3
 again to stop`); any other key disarms, and so does a refreshed card whose digit now names another
-action (2 armed `switch back`, the rewritten card's 2 is `stop`: the next 2 only arms stop). Adopt refuses when the crew's last commit is not an
+action (2 armed `switch back`, the rewritten card's 2 is `stop`: the next 2 only arms stop), or a
+refresh that shows no card or another card (a later HEAD pause starts unarmed). Adopt refuses when the crew's last commit is not an
 ancestor of the new tip (`git merge-base --is-ancestor`, after `git reset --hard HEAD~3` or a
 rebase): the runtime then also has `head_rewritten` and the card says the branch no longer
 contains the crew's last commit and offers only `1 switch back` and `2 stop`. Adopt and switch back are `Command::Head` (inbox `head`
@@ -1301,9 +1302,13 @@ active gives way to the title and State.
   role runs), Tasks show
   files and lines (`2 files +3 -1`, from the summary of the recorded `git diff --stat`), and Crew
   shows the 5h quota of the agents in use (`5h Claude 42%`) from the usage cache read when the
-  console opens; a long folder path shows its tail on one line (`…/nested/folder`) so the quota
-  stays in the pane. The header's work time stands still while the crew waits for an answer
-  (from the question, permission or ask event) and runs again after it. The input (multi-line,
+  console opens; a long folder path shows its tail on one line (`…/nested/folder`) and the
+  `changes` line (with extra tracked roots) its head (`changes snapshots · /a/b…`), both measured
+  in display cells, so the quota stays in the pane. The header's work time stands still while the
+  crew waits for an answer: it stops at the first question, permission, ask or pause event since
+  the crew last started (a later cost or message does not move it) and runs again after the
+  answer. Chat and card lines wrap whole grapheme clusters (an emoji ZWJ sequence such as 👩‍💻 never
+  splits) measured by display width. The input (multi-line,
   history, `@role` completion with `tab`) is always visible; `tab` toggles focus between input
   and panel; panel keys `1`-`4` change tabs, `p` pauses, `r`/`R` select a role in the Roles box
   and `a m e o` change the selected role from any tab (in Diff, `m` merges while a merge is

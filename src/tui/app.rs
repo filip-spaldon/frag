@@ -9,7 +9,7 @@ use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, Sh
 use crate::trash;
 use crate::config::{AccessRole, KeyAction, RemoteWorkspaceCfg, format_key_event};
 use crate::settings::{self, Tab};
-use crate::live::{Live, Need};
+use crate::live::{Live, Need, State};
 use crate::usage::{self, AgentUsage};
 use crate::workspace::{self, LivePushOutcome, PublishNoteInput, PullOrResumeOutcome, ShareSessionOpts, TurnTimestamp};
 use anyhow::{Context, Result};
@@ -1100,10 +1100,6 @@ pub struct App {
 const CREW_RELOAD: Duration = Duration::from_millis(250);
 
 impl App {
-    pub fn refresh_agy_models(&mut self) {
-        self.ctx.cfg.apply_last_used(&self.ctx.store, &self.ctx.paths);
-    }
-
     pub fn new(ctx: Ctx) -> Self {
         let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         Self::with_cwd(ctx, cwd)
@@ -3669,8 +3665,20 @@ impl App {
             Some(Dialog::Usage(f)) => need.quota.extend(f.shown()),
             _ => {}
         }
+        // Agy saves its model as a label: ask for the models once to know the id.
+        let agy = AgentKind::Agy;
+        let label = &self.ctx.cfg.agents.agy.default_model;
+        if enabled.contains(&agy) && !need.models.contains(&agy) && !label.is_empty() && !crate::adapters::valid_model(label)
+            && !matches!(self.live.models(agy), State::Ready(..))
+        {
+            need.models.push(agy);
+        }
         need.quota.retain(|agent| enabled.contains(agent));
         self.live.tick(&self.ctx.paths, &self.ctx.cfg, &need, now);
+        if let State::Ready(models, _) = self.live.models(agy) {
+            self.ctx.cfg.resolve_agy_label(models);
+            if let Some(Dialog::CrewNew(form)) = &mut self.dialog { form.resolve_agy_label(models); }
+        }
         let quotas = self.live.five_hour(&self.ctx.cfg);
         if let Screen::Console(console) = &mut self.screen { console.quotas.clone_from(&quotas); }
         if let Some(Dialog::CrewNew(form)) = &mut self.dialog { form.quotas = quotas; }

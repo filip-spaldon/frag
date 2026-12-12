@@ -235,8 +235,10 @@ thread again updates the answer.
   since the last render, such as `/model`, go back to the shared file first; other keys in
   `agy/settings.json` are ignored, and local keys such as `trustedWorkspaces` stay in Agy's
   own home; setup imports only that allowlist from the user's settings).
-- **Models**: frag caches `agy models` from its signed-in profile to resolve saved model ids,
-  display labels and exact effort variants when a role starts.
+- **Models**: `agy models` lists one `id<TAB>label` row per model and effort and needs no login.
+  frag groups the rows by base id (`gemini-4-hydrogen` with low to xhigh), the id and effort a
+  role stores and ACP takes. Agy saves `/model` as a label; frag shows the label until the live
+  models (§14) give its id. Nothing is kept in a file.
 - **`/btw`** (1.5.27): a separate conversation database `<side id>.db` with the same schema.
   `trajectory_meta.trajectory_type` is 22 (normal: 4); `parent_references` holds one protobuf row
   whose field 6 is the parent conversation id (field 2 the last copied parent step). The steps
@@ -679,21 +681,20 @@ frag-isolated home (`env/claude` OAuth API — reading `.credentials.json` or, o
 sessions, prompts, 7-day sparkline/bars, top models).
 
 **Live data** (`src/live.rs`): one service in the TUI process owns the quotas and the model catalogs
-of the enabled agents, in memory only. Nothing is cached in a file (`usage-cache.json` of earlier
-versions is removed at start). The TUI's tick tells it which agents are needed: the roles of an open
+of the enabled agents, in memory only. Nothing is cached in a file (`usage-cache.json` and
+Agy's `frag-models.tsv` of earlier versions are removed at start). The TUI's tick tells it which agents are needed: the roles of an open
 console and of crews hosted here, all enabled agents in the New session dialog, the open tab of the
 Usage dialog. Their quota is fetched on a background thread when it is older than 60 s, one fetch per
-agent at a time; agents nobody looks at are not polled. A failure doubles the wait up to 15 min; `r`
-in the Usage dialog asks at once. A value that could not be renewed stays at most 4 min (the dialog
+agent at a time; agents nobody looks at are not polled. Repeated failures double the wait up to 15 min; `r`
+in the Usage dialog asks at once. A value that could not be renewed stays at most 2 min (the dialog
 then says `not renewed` and why), after that it is `unavailable` with the reason; a value nobody
 renewed because it was not shown is dropped the same way and loads again. Running crew roles push
-the windows their agent reports: Codex `account/rateLimits/updated`, Claude `rate_limit_event`
-warnings and rejections. `frag usage` fetches live and waits, with a timeout per agent.
+the windows their agent reports: Codex `account/rateLimits/updated`, Claude `rate_limit_event`. `frag usage` fetches live and waits, with a timeout per agent.
 
 Model catalogs are asked when a dialog or tab that shows models opens, without a model turn: Claude's
 `initialize` control answer (`models`; its `default` row marks the model it resolves to), Codex
-app-server `model/list` (hidden models skipped), Antigravity's ACP `session/new` `configOptions`
-(`model`, `thought_level`; closed afterwards). The probes use frag's agent homes and an empty
+app-server `model/list` (hidden models skipped), Antigravity's `agy models`
+(its default is the label in Agy's settings). The probes use frag's agent homes and an empty
 temporary folder, and end within 20 s. `Live::models(agent)` is loading, ready or unavailable.
 
 **Custom keybindings** (`[keys]` in `config.toml`, editable in Settings -> `Keys` tab): every main
@@ -1392,7 +1393,7 @@ active gives way to the title and State.
 - Crews are hosted on threads of the TUI process under the crew's session lock and take commands
   from the same DB inbox as the CLI.
 - Mock fixture mode: with `FRAG_CREW_MOCK_SCRIPT=<file>` the TUI creates crews with the mock
-  driver, skips the Agy model probe and gives the live service mock quotas and models
+  driver, asks no agent for models and gives the live service mock quotas and models
   (`FRAG_LIVE_MOCK=<file>`: `{"claude": 41, "codex": "reason"}` sets a 5h percentage or a failure,
   read on every fetch). For tests and the tmux check
   (`tests/fixtures/crew/tmux-console.json`); never set it for normal use.

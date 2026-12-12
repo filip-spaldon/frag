@@ -219,9 +219,6 @@ pub fn login(paths: &Paths, agent: AgentKind) -> Result<()> {
         if !status.success() {
             bail!("Agy login failed");
         }
-        if let Err(e) = adapters::agy::catalog::refresh(&paths.agy_root(), cfg.agent(agent), true) {
-            eprintln!("frag: could not refresh Agy models yet: {e:#}");
-        }
         return Ok(());
     }
     let (args, var, home) = login_spec(paths, agent);

@@ -71,12 +71,6 @@ pub fn run() -> Result<()> {
         leave();
         prev(info);
     }));
-    let agy = crate::model::AgentKind::Agy;
-    let mut model_refresh = (std::env::var_os("FRAG_CREW_MOCK_SCRIPT").is_none() && ctx.cfg.agent_enabled(agy)).then(|| {
-        let root = ctx.paths.agy_root();
-        let cfg = ctx.cfg.agent(agy).clone();
-        std::thread::spawn(move || crate::adapters::agy::catalog::refresh(&root, &cfg, false).unwrap_or(false))
-    });
     enter(None)?;
     let res = (|| -> Result<()> {
         let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
@@ -84,7 +78,7 @@ pub fn run() -> Result<()> {
         app.live = crate::live::Live::start(&app.ctx.paths);
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
         app.resume_rate_limited();
-        let res = event_loop(&mut term, &mut app, &mut model_refresh);
+        let res = event_loop(&mut term, &mut app);
         app.shutdown();
         res
     })();
@@ -100,17 +94,8 @@ fn refresh_with_status(term: &mut Term, app: &mut App, text: &str) -> Result<()>
     Ok(())
 }
 
-fn event_loop(
-    term: &mut Term,
-    app: &mut App,
-    model_refresh: &mut Option<std::thread::JoinHandle<bool>>,
-) -> Result<()> {
+fn event_loop(term: &mut Term, app: &mut App) -> Result<()> {
     while !app.quit {
-        if model_refresh.as_ref().is_some_and(|job| job.is_finished())
-            && model_refresh.take().unwrap().join().unwrap_or(false)
-        {
-            app.refresh_agy_models();
-        }
         // Poll faster while the UI shows live activity.
         let animating = app.tick();
         draw(term, app)?;

@@ -859,10 +859,11 @@ impl Config {
             // Codex writes no session file before the first prompt, so a `/model` in a session
             // left without one only survives in its home config.toml (`model`,
             // `model_reasoning_effort`). It wins when it changed after the last segment.
-            // Agy saves `/model` in antigravity-cli/settings.json, likewise before any prompt.
+            // Agy saves `/model` in antigravity-cli/settings.json, likewise before any prompt. It is
+            // a label, shown as it is until `resolve_agy_label` knows the live models.
             let native = match kind {
                 AgentKind::Codex => native_codex_choice(paths),
-                AgentKind::Agy => native_agy_choice(paths),
+                AgentKind::Agy => agy_label(paths).map(|(label, ms)| (Some(label), None, ms)),
                 AgentKind::Claude => None,
             };
             if let Some(native) = native
@@ -878,6 +879,15 @@ impl Config {
             if !a.pinned_effort && let Some(e) = effort {
                 a.default_effort = e;
             }
+        }
+    }
+
+    /// Replaces the label Agy saved as its model by the model id and effort.
+    pub fn resolve_agy_label(&mut self, models: &[crate::live::ModelInfo]) {
+        let agy = &mut self.agents.agy;
+        if let Some((id, effort)) = crate::adapters::agy::catalog::resolve_label(models, &agy.default_model) {
+            agy.default_model = id;
+            if !agy.pinned_effort && let Some(effort) = effort { agy.default_effort = effort; }
         }
     }
 
@@ -1263,15 +1273,12 @@ fn native_codex_choice(paths: &Paths) -> Option<(Option<String>, Option<String>,
     model.is_some().then(|| (model, get("model_reasoning_effort"), ms))
 }
 
-/// Model, effort and modification time (ms) of frag's Agy settings (`model` is a label).
-fn native_agy_choice(paths: &Paths) -> Option<(Option<String>, Option<String>, i64)> {
-    let root = paths.agy_root();
-    let file = root.join("antigravity-cli/settings.json");
+/// The model label and modification time (ms) of frag's Agy settings.
+pub fn agy_label(paths: &Paths) -> Option<(String, i64)> {
+    let file = paths.agy_root().join("antigravity-cli/settings.json");
     let ms = fs::metadata(&file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
     let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).ok()?).ok()?;
-    let label = doc.get("model")?.as_str()?;
-    let (id, effort) = crate::adapters::agy::catalog::id_for_label(&root, label)?;
-    Some((Some(id), effort, ms))
+    doc.get("model")?.as_str().filter(|label| !label.is_empty()).map(|label| (label.to_owned(), ms))
 }
 
 /// `AgentCfg::default()` is Claude's; when the file defines `[agents.codex]` partially, serde

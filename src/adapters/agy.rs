@@ -281,7 +281,7 @@ impl Adapter for AgyAdapter {
         (path.extension().is_some_and(|e| e == "db") && valid_native_id(id)).then(|| id.into())
     }
 
-    fn parse(&self, path: &Path, _from: u64) -> Result<ParseOutput> {
+    fn parse(&self, path: &Path, from: u64) -> Result<ParseOutput> {
         let db = readonly(path)?;
         // Classify and read steps in the same SQLite snapshot.
         let db = db.unchecked_transaction()?;
@@ -330,6 +330,12 @@ impl Adapter for AgyAdapter {
             let step_type: i64 = row.get(1)?;
             let metadata = row.get_ref(2)?.as_blob_or_null()?.unwrap_or_default();
             let payload = row.get_ref(3)?.as_blob_or_null()?.unwrap_or_default();
+            // Legacy workspace pulls already indexed these synthetic steps in frag's DB.
+            if from > 0 && field(metadata, 12).is_some_and(|step| {
+                step == format!("{}-f2a6-8a67-8000-{idx:012x}", &id[..8]).as_bytes()
+            }) {
+                continue;
+            }
             let ts = timestamp(metadata);
             if let Some(ts) = ts {
                 out.meta.started_at.get_or_insert(ts);
@@ -596,6 +602,26 @@ mod tests {
                 (ItemKind::Assistant, "Fixed the test")
             ]
         );
+    }
+
+    #[test]
+    fn incremental_ingest_skips_legacy_imports_by_step_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "e2223761-ef31-45c1-bc66-4b018b633211";
+        let path = dir.path().join(format!("{id}.db"));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE steps(idx INT, step_type INT, status INT,
+            step_format INT, metadata BLOB, step_payload BLOB);").unwrap();
+        let insert = "INSERT INTO steps VALUES (?1,14,3,0,?2,?3)";
+        let chat = |text| message(19, &message(3, &message(1, text)));
+        let legacy = message(12, b"e2223761-f2a6-8a67-8000-000000000001");
+        db.execute(insert, (1, &legacy, chat(b"Already indexed"))).unwrap();
+        db.execute(insert, (0, message(12, b"native-step"), chat(b"New after rewind"))).unwrap();
+        let adapter = AgyAdapter::new(dir.path().into());
+        assert_eq!(adapter.parse(&path, 0).unwrap().items.len(), 2);
+        let incremental = adapter.parse(&path, 2).unwrap();
+        assert_eq!(incremental.items.len(), 1);
+        assert_eq!(incremental.items[0].text.as_deref(), Some("New after rewind"));
     }
 
     const PARENT: &str = "91413f9b-0000-4000-8000-000000000001";

@@ -53,7 +53,7 @@ impl Item {
             Item::Mcp => "MCP servers",
             Item::Settings => "settings (permissions, status line, hooks, model, features)",
             Item::Plugins => "plugins (Claude's marketplace plugins, Codex's plugins)",
-            Item::Sessions => "sessions (copies; resumable in frag)",
+            Item::Sessions => "sessions (copies; continue as crews)",
         }
     }
 
@@ -85,19 +85,11 @@ pub fn cmd(agents: Option<String>, copy: Option<String>, yes: bool) -> Result<()
         None if interactive => ask_items()?,
         None => Item::ALL.to_vec(),
     };
-    run(&ctx, &Plan { agents: agents.clone(), items }, &mut |l| println!("{l}"))?;
+    run(&ctx, &Plan { agents, items }, &mut |l| println!("{l}"))?;
     if ask_memory {
         setup_memory_interactive(&ctx)?;
     }
-    if interactive {
-        for a in agents {
-            if ask(&format!("Log in to frag's {} now?", a.name()), true)? {
-                login(&ctx.paths, a)?;
-            }
-        }
-    } else {
-        println!("Log in once per agent with frag login");
-    }
+    println!("Log in once per agent with frag login");
     Ok(())
 }
 
@@ -203,11 +195,11 @@ pub fn login_menu() -> Result<()> {
     Ok(())
 }
 
-/// Program, arguments, home variable and home of the login of Claude or Codex.
-fn login_spec(paths: &Paths, agent: AgentKind) -> (&'static str, &'static [&'static str], &'static str, PathBuf) {
+/// Arguments and environment for the login of Claude or Codex.
+fn login_spec(paths: &Paths, agent: AgentKind) -> (&'static [&'static str], &'static str, PathBuf) {
     match agent {
-        AgentKind::Claude => ("claude", &["auth", "login"], "CLAUDE_CONFIG_DIR", paths.claude_root()),
-        AgentKind::Codex => ("codex", &["login"], "CODEX_HOME", paths.codex_root()),
+        AgentKind::Claude => (&["auth", "login"], "CLAUDE_CONFIG_DIR", paths.claude_root()),
+        AgentKind::Codex => (&["login"], "CODEX_HOME", paths.codex_root()),
         AgentKind::Agy => unreachable!("Agy logs in through its own command"),
     }
 }
@@ -215,13 +207,13 @@ fn login_spec(paths: &Paths, agent: AgentKind) -> (&'static str, &'static [&'sta
 /// Logs in to frag's home of an agent (its own login: the user's stays as it is).
 pub fn login(paths: &Paths, agent: AgentKind) -> Result<()> {
     paths.ensure()?;
+    let cfg = crate::config::Config::load(paths)?;
+    let bin = &cfg.agent(agent).binary;
     if agent == AgentKind::Agy {
-        let cfg = crate::config::Config::load(paths)?;
         if !cfg.agent_enabled(agent) {
             bail!("Agy is not set up in frag (frag setup)");
         }
         fs::create_dir_all(paths.agy_root())?;
-        let bin = &cfg.agent(agent).binary;
         let status = adapters::agy::command(bin, &paths.agy_home())
             .args(["acp", "--login"]).status().with_context(|| format!("starting {bin}"))?;
         if !status.success() {
@@ -232,7 +224,7 @@ pub fn login(paths: &Paths, agent: AgentKind) -> Result<()> {
         }
         return Ok(());
     }
-    let (bin, args, var, home) = login_spec(paths, agent);
+    let (args, var, home) = login_spec(paths, agent);
     let st = Command::new(bin).args(args).env(var, &home).status().with_context(|| format!("starting {bin}"))?;
     if !st.success() {
         bail!("{bin} login failed");
@@ -1036,14 +1028,24 @@ mod tests {
     }
 
     #[test]
-    fn login_runs_the_agents_own_command_in_frags_home() {
+    fn login_uses_configured_binaries_and_frag_homes() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(d.path());
-        let (bin, args, var, home) = login_spec(&paths, AgentKind::Claude);
-        assert_eq!((bin, args, var), ("claude", &["auth", "login"][..], "CLAUDE_CONFIG_DIR"));
-        assert_eq!(home, paths.claude_root());
-        let (bin, args, var, home) = login_spec(&paths, AgentKind::Codex);
-        assert_eq!((bin, args, var), ("codex", &["login"][..], "CODEX_HOME"));
-        assert_eq!(home, paths.codex_root());
+        paths.ensure()?;
+        fs::create_dir_all(&paths.config_dir)?;
+        let config = format!("[agents.claude]\nbinary = {:?}\n[agents.codex]\nbinary = {:?}\n",
+            d.path().join("mock-claude"), d.path().join("mock-codex"));
+        fs::write(paths.config_dir.join("config.toml"), config)?;
+        for (agent, binary, args, home_var, home) in [
+            (AgentKind::Claude, "mock-claude", "auth login", "CLAUDE_CONFIG_DIR", paths.claude_root()),
+            (AgentKind::Codex, "mock-codex", "login", "CODEX_HOME", paths.codex_root()),
+        ] {
+            let script = d.path().join(binary);
+            fs::write(&script, format!("#!/bin/sh\n[ \"$*\" = '{args}' ] && [ \"${home_var}\" = '{}' ]\n", home.display()))?;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+            login(&paths, agent)?;
+        }
+        Ok(())
     }
 }

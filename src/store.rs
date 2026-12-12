@@ -1397,6 +1397,13 @@ impl Store {
         Ok(counts)
     }
 
+    /// True for a crew or one of its role sessions.
+    pub fn is_crew_session(&self, sid: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND kind IN ('crew','role'))",
+            [sid], |r| r.get(0))?)
+    }
+
     /// Moves a segment to the end of a session. An external session left empty is deleted.
     pub fn attach_segment(&self, segment_id: &str, session_id: &str) -> Result<()> {
         // A crew role session holds only the frag-owned transcript the crew engine writes;

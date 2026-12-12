@@ -1679,29 +1679,20 @@ impl App {
     }
 
     fn act_open(&mut self) {
-        if let Some(sid) = self.selected().filter(|row| self.crew_states.contains_key(&row.id)).map(|row| row.id.clone()) {
-            if let Err(error) = self.open_console(sid) { self.error(format!("{error:#}")); }
-            return;
-        }
         if self.workspace == "personal" {
-            // A native agent still running here: back to it. Any other old session continues as a crew.
-            if let Some(session) = self.selected().cloned() { self.open_as_crew(&session); }
+            if let Some(session) = self.selected().cloned() { self.open_local_session(&session); }
             return;
         }
         let Some(row) = self.selected_list_row().cloned() else { return };
         match row {
-            ListRow::Local { session, .. } if self.is_crew_kind(&session.id) => self.open_team_crew(&session.id),
             ListRow::Local { session, .. } => self.open_local_session(&session),
-            ListRow::Remote(snap) => match self.ctx.store.session_by_remote_snap(&self.workspace, &snap.id) {
-                Ok(Some(local)) if self.is_crew_kind(&local.id) => self.open_team_crew(&local.id),
-                _ => self.open_remote_row(&snap),
-            },
+            ListRow::Remote(snap) => self.open_remote_row(&snap),
         }
     }
 
     /// Whether the session is a crew or a crew role session (`sessions.kind`).
     fn is_crew_kind(&self, sid: &str) -> bool {
-        self.ctx.store.conn.query_row("SELECT kind IN ('crew','role') FROM sessions WHERE id=?1", [sid], |r| r.get(0)).unwrap_or(false)
+        self.ctx.store.is_crew_session(sid).unwrap_or(false)
     }
 
     /// A crew row of a team workspace opens read-only. With its crew data here it is the console
@@ -1759,13 +1750,20 @@ impl App {
         } else if snap.access_mode == "ro" {
             "read-only (ro) — press f to fork a private local copy".to_string()
         } else if can_write {
-            "remote rw preview — press Enter on list to lock & edit, or f to fork privately".to_string()
+            "remote rw preview — press Enter on list to continue as a crew, or f to fork privately".to_string()
         } else {
             "read-only workspace role — press f to fork a private local copy".to_string()
         }
     }
 
     fn open_local_session(&mut self, s: &SessionRow) {
+        if s.workspace != "personal" && self.is_crew_kind(&s.id) {
+            return self.open_team_crew(&s.id);
+        }
+        if self.crew_states.contains_key(&s.id) {
+            if let Err(error) = self.open_console(s.id.clone()) { self.error(format!("{error:#}")); }
+            return;
+        }
         if s.status == "trashed" {
             return self.error("session is in the trash; press r to restore it first");
         }
@@ -1843,11 +1841,12 @@ impl App {
         if launch::is_workspace_session_active(&self.ctx.paths, &self.workspace, &snap.id) {
             return self.error("session is already open in another frag window");
         }
-        if let Ok(Some(local)) = self.ctx.store.session_by_remote_snap(&self.workspace, &snap.id)
-            && launch::is_session_active(&self.ctx.paths, &local.id)
-        {
-            self.active_sessions.insert(local.id);
-            return self.error("session is already open in another frag window");
+        if let Ok(Some(local)) = self.ctx.store.session_by_remote_snap(&self.workspace, &snap.id) {
+            if self.is_crew_kind(&local.id) { return self.open_team_crew(&local.id); }
+            if launch::is_session_active(&self.ctx.paths, &local.id) {
+                self.active_sessions.insert(local.id);
+                return self.error("session is already open in another frag window");
+            }
         }
         let can_write = self
             .active_remote_workspace()
@@ -1997,11 +1996,8 @@ impl App {
         if s.status == "trashed" {
             return self.error("session is in the trash; press r to restore it first");
         }
-        if launch::is_session_active(&self.ctx.paths, &s.id) {
-            self.active_sessions.insert(s.id.clone());
-            return self.error("session is already open in another frag window");
-        }
-        let result = self.continue_as_crew(&s.id);
+        let result = launch::ActiveSessionLock::try_acquire(&self.ctx.paths, &s.id)
+            .and_then(|_source| self.continue_as_crew(&s.id));
         self.release_workspace_open();
         if let Err(error) = result { self.error(format!("{error:#}")); }
     }
@@ -2272,9 +2268,8 @@ impl App {
                         .unwrap_or_else(|| "read-only session".into());
                     self.info(msg);
                 } else {
-                    let id = d.session.id.clone();
-                    self.select_session(&id);
-                    self.act_open();
+                    let session = d.session.clone();
+                    self.open_local_session(&session);
                 }
             }
             KeyCode::Char('e') => {
@@ -2580,6 +2575,7 @@ impl App {
                 let sid = console.sid.clone();
                 if draft.trim().is_empty() { self.drafts.remove(&sid); } else { self.drafts.insert(sid, draft); }
                 self.screen = Screen::List;
+                self.search = self.search_back.take();
             }
             return;
         }
@@ -2628,9 +2624,24 @@ impl App {
             database follows. Read it, then continue the work; ask the user when the next step is unclear.\n\n{history}", session.title);
         let folder = folder_path(&self.ctx.paths.home, &session.cwd).context("the session's folder is unknown")?;
         let title = format!("Continue: {}", session.title);
-        let engine = Engine::create(crate::store::Store::open(&self.ctx.paths.db)?, self.ctx.paths.clone(), self.ctx.cfg.crew.clone(),
+        let cfg = &self.ctx.cfg;
+        let fallback = session.chain.iter().rev().copied().chain(AgentKind::ALL)
+            .find(|&agent| cfg.agent_enabled(agent)).context("set up an agent to continue a session")?;
+        let mut roles = cfg.crew.preset("default")?;
+        let builtins = crate::crew::config::CrewConfig::default().preset("default")?;
+        let builtin = builtins.values().flatten().find(|spec| spec.agent == fallback)
+            .context("no crew defaults for the configured agent")?;
+        let mut defaults = crew_new::agent_defaults(&self.ctx, fallback);
+        if defaults.model.is_empty() { defaults.model.clone_from(&builtin.model); }
+        if defaults.effort.is_empty() { defaults.effort.clone_from(&builtin.effort); }
+        for spec in roles.values_mut().flatten().filter(|spec| !cfg.agent_enabled(spec.agent)) {
+            spec.agent = fallback;
+            spec.model.clone_from(&defaults.model);
+            spec.effort.clone_from(&defaults.effort);
+        }
+        let engine = Engine::create_with_roles(crate::store::Store::open(&self.ctx.paths.db)?, self.ctx.paths.clone(), cfg.crew.clone(),
             self.crew_source()?, NewCrew { title: &title, goal: &goal, folder: &folder, preset: "default",
-            extra: &[], bypass_confirmation: None })?;
+            extra: &[], bypass_confirmation: None }, roles)?;
         let sid = engine.id().to_owned();
         let mut engine = engine;
         // The goal card keeps a short goal; a restarted Coordinator gets the history from the crew's context.
@@ -2663,6 +2674,9 @@ impl App {
         let external = !self.crew_host.contains(&sid) && launch::is_session_active(&self.ctx.paths, &sid);
         let mut console = Console::open(&self.ctx, sid.clone(), external)?;
         if let Some(draft) = self.drafts.remove(&sid) { console.restore_draft(&draft); }
+        if self.search.is_some() {
+            self.search_back = self.search.take();
+        }
         self.screen = Screen::Console(Box::new(console));
         Ok(())
     }

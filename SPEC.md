@@ -5,14 +5,15 @@ Status: draft v0.1 · 2026-11-27
 ## 1. Purpose
 
 frag is a single-binary TUI/CLI that is the source of truth for AI coding-agent sessions.
-It creates, resumes, searches, archives and deletes Claude Code, Codex and Antigravity sessions.
+It creates crews and lets you continue, search, archive and delete sessions from Claude Code,
+Codex and Antigravity.
 Every agent runs with one shared set of instructions, skills and memory.
 
 ## 2. Goals
 
 - **G1** One place to create, continue, search, archive, reopen and delete sessions of all agents.
-- **G2** Resume the last native segment of a session and keep its full indexed history available,
-  including tool details and old segments from other agents.
+- **G2** Continue older sessions as crews and keep their full indexed history available,
+  including tool details and segments from other agents.
 - **G3** One shared layer (instructions, skills, memory) for every agent launched through frag,
   versioned in git.
 - **G4** Token-efficient: only what is needed enters the context; the rest is fetched on demand
@@ -22,11 +23,12 @@ Every agent runs with one shared set of instructions, skills and memory.
 
 ## 3. Non-goals (v1)
 
-- Agents other than Claude Code and Codex (the adapter trait keeps the door open: OpenCode,
+- Agents other than Claude Code, Codex and Antigravity (the adapter trait keeps the door open: OpenCode,
   Gemini CLI, ...).
 - Replacing agent UIs: frag runs the agents headless as crew roles and draws its own console;
   `frag login` is the only place an agent's own interface runs.
-- Syncing sessions between machines.
+- Syncing full native transcripts between machines. Team workspaces exchange scanned session
+  snapshots (§16.4).
 - Running several agents at the same time inside one crew: its roles take turns, one process
   active at once (§16.5).
 
@@ -48,8 +50,8 @@ frag must not change how Claude Code or Codex behave, and must not change their 
   `~/.codex/state_5.sqlite`, `~/.codex/thread_history_1.sqlite`). Opening a shared workspace
   session starts a crew seeded from the session's history in frag's DB (§16.5); no native
   session file is written (Phase 5 task 8).
-- **N5** The user's own agent configuration (CLAUDE.md, plugins, hooks, Codex config) keeps
-  applying inside crew roles. frag adds; it never removes or overrides.
+- **N5** Crew roles use frag's homes and shared settings. The user's own agent configuration
+  stays in place. Setup can copy selected settings into frag's homes.
 - **N6** `frag doctor --protected` checksums the protected paths before and after a crew run and
   reports any change. It hashes file contents and directory entries (never `.`/`..`, whose mtimes
   change whenever an agent writes into its home). `~/.claude.json` is excluded because Claude
@@ -786,11 +788,9 @@ extraction (`[memory] auto_capture`, `llm_extract`), runs a silent 300 ms loopba
 local Ollama (`127.0.0.1:11434`) and LM Studio (`127.0.0.1:1234`) servers to offer optional
 `[memory.embeddings]` configuration when an embedding model is found, and performs an initial
 `memory::index::sync` when embeddings are enabled.
-Afterwards each agent needs one login in its frag home: `frag login` lists the agents frag runs
-with their login state and starts the chosen agent's own interactive login (`frag login claude`
-goes straight there). frag is the only way to use the agents: `frag claude|codex|agy` no longer
-exist. `frag setup --agents claude,codex
---copy all --yes` runs it without questions.
+After setup, use `frag login` to see the configured agents and their login state and to log
+in to their frag homes. `frag login claude` starts Claude's login directly.
+`frag setup --agents claude,codex --copy all --yes` runs setup without questions.
 
 ### 16.3 Memory system
 
@@ -884,11 +884,10 @@ the non-invasive model:
   workspace assets). When `auto_publish` is `live` or `review` on a writable project-matched
   workspace, background extraction runs Gate 1 `Strict` before publishing, silently quarantining
   notes with secrets.
-- **RO/RW shared sessions & live in-flight sync**: `frag session share <sid> --workspace <ws>
+- **RO/RW shared session snapshots**: `frag session share <sid> --workspace <ws>
   [--mode ro|rw]` (default `rw` on `rw`/`admin` workspaces) uploads a sanitized transcript snapshot (`ro` read-only reference or `rw`
   collaborative handoff). `frag session pull` imports a snapshot into a local frag session that lives in frag's DB only (its segment has no native transcript file); `enter` on it continues it as a crew.
-  There is no in-flight sync: the interactive-run `LiveSyncWorker` went with the interactive
-  launch (Phase 5); push with `frag session push`.
+  Push transcript updates explicitly with `frag session push`. Crews and role sessions stay local.
   Collaborative `rw` sessions enforce exclusive server-side TTL lock leases (`frag session
   lock|unlock|push`; `423 Locked` on contention, `409 Conflict` on stale version).
 - **Embedded Admin Web UI & deployment**: `frag-server` serves an embedded zero-CDN HTML/CSS/JS
@@ -1061,12 +1060,14 @@ active gives way to the title and State.
   effort, 5h quota use from the usage cache). `tab` moves, `←→` pick, `^s` saves a preset (the
   previous `config.toml` is backed up and its comments kept), `enter` starts. `git` needs a clean
   repository root on a branch with a commit. `bypass` needs the word typed. No goal field: the
-  crew starts idle. Shared workspace `n` keeps the legacy single-agent flow.
+  crew starts idle. To start a new crew from a team workspace, switch to Personal first.
 - `enter` on a crew row opens the console. `enter` on a native session continues it as a crew:
   the first Coordinator prompt holds a note naming the old session and a bounded newest-first
   history seed (16 KiB of lines, noting omitted lines and pointing to `history_show`); a
   `continued` event links the two (not `parent_id`, which cascades deletes). The old session is
-  only read. `o` on the list does nothing (Phase 5 task 9).
+  only read. When a role's default agent is disabled, continuation uses the source session's
+  last enabled agent or the first enabled agent. The same continuation is available from search
+  and Detail. `o` on the list does nothing (Phase 5 task 9).
 - Shared workspace sessions (Phase 5 task 8): `enter` on a team-workspace session, or on an
   unpulled `[remote]` row (PullRemote dialog), pulls the snapshot as before (privacy gates, the
   `rw` server lease, the snapshot and session reservations), then continues the local session as
@@ -1163,13 +1164,24 @@ outside-root update and undo restored the exact bytes. Antigravity Gemini 4 Hydr
 reread the tracked file and requested `frag/crew_done` with valid arguments; frag denied the ACP
 permission in that run, and the scoped approval fix passed protocol tests.
 
+**Live checks (Phase 4).** In the disposable CLI jail, Agy Hydrogen low edited and reread the
+tracked file, then used the scoped approval path to submit `crew_done`. frag accepted the task.
+Claude Haiku low denied Explore, general-purpose and a shared subagent through `Agent(name)`
+rules and ran the allowed namespaced plugin subagent. Switching the waiting Executor from Claude
+to Codex started a new process whose seed contained the original transcript marker. Codex
+recovered it, but its own MCP approval policy blocked its `crew_done` in auto mode.
+
+Codex returns Unix seconds in `account/rateLimits/read` and `account/rateLimits/updated`. On a
+terminal quota error, the driver uses the latest reset across exhausted windows, querying the
+app-server when it lacks a usable update. Agy uses a relative reset time when its ACP quota
+message includes one. Without a usable reset, the role stays paused. No live check hit quota.
+
 **Open.**
-- An authenticated Agy handoff with the scoped approval fix (Phase 4 task 6).
 - Context percent per role is unknown.
 - A crew snapshot format with a privacy scan, so a team member can read another member's crew.
-- Subagent limits are enforced only for Claude (deny rules, LIVE-CHECK); Codex and Agy follow instructions.
-- Real-agent reset times: Claude reports `resetsAt`; Codex and Agy give none.
-- Phase 5 is done (tasks 7 to 12): frag runs agents only headless as crew roles. `o`, `n`
+- Codex and Agy follow subagent scope instructions. Claude enforces scope through deny rules.
+- Live pause and resume at a naturally occurring quota reset.
+- Phase 5 is done (tasks 8 to 12): frag runs agents only headless as crew roles. `o`, `n`
   without a crew, `frag new`, `frag resume`, the interactive launch path, `write_native`, the PTY
   host, the detach key, `[bg]` rows, `allow_bypass_permissions` and the `frag claude|codex|agy`
   pass-through are gone. `frag login` is the only interactive agent process.
@@ -1219,10 +1231,9 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 - Restoring skips a file whose original path is taken (e.g. sync brought back an older copy):
   that file and its manifest entry stay in the trash, frag reports it, and the trash directory
   goes only once nothing is left in it.
-- A native session id must be a hyphenated UUID (as in the agents' file names): ingest skips
-  other transcripts, and the crew drivers refuse to pass anything else to `--resume` / `resume`,
-  so a crafted file name cannot become a command-line option.
-- `frag show` and `--print` output escape control characters (newline and tab stay), so a
+- A native session id must be a hyphenated UUID (as in the agents' file names). Ingest skips
+  other transcripts.
+- `frag show` escapes control characters (newline and tab stay), so a
   transcript cannot drive the terminal.
 - Codex native deletion leaves the thread's index row in `state_5.sqlite`, because frag never
   edits Codex databases. Codex then reports "no rollout found" for that thread (S8); the

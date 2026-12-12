@@ -188,6 +188,66 @@ fn enter_continues_an_old_session_as_a_crew() {
 }
 
 #[test]
+fn continuing_an_old_session_uses_only_configured_agents() -> anyhow::Result<()> {
+    let mut f = fx();
+    use_file_store(&mut f);
+    f.app.ctx.cfg.frag.agents = vec!["codex".into()];
+    f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
+    f.app.on_key(code(KeyCode::Enter));
+    let sid = continuing_crew(&f, &f.claude_sid).expect("a crew with configured agents");
+    let roles = crate::crew::db::crew(&f.app.ctx.store.conn, &sid)?.roles;
+    assert!(roles.values().all(|role| role.as_ref().is_some_and(|spec| spec.agent == AgentKind::Codex)));
+    f.app.shutdown();
+    Ok(())
+}
+
+#[test]
+fn search_enter_routes_input_to_the_new_crew_and_esc_restores_search() {
+    let mut f = fx();
+    use_file_store(&mut f);
+    f.app.on_key(ch('/'));
+    type_str(&mut f.app, "pelican");
+    f.app.on_key(code(KeyCode::Enter));
+    let sid = continuing_crew(&f, &f.claude_sid).expect("a crew continues the search hit");
+    assert!(f.app.search.is_none());
+    type_str(&mut f.app, "crew input");
+    assert!(matches!(&f.app.screen, Screen::Console(c) if c.sid == sid && c.draft() == "crew input"));
+    f.app.on_key(code(KeyCode::Esc));
+    assert_eq!(f.app.search.as_ref().map(|s| s.query.as_str()), Some("pelican"));
+    f.app.shutdown();
+}
+
+#[test]
+fn detail_continues_the_shown_session_when_it_is_outside_the_list_filter() {
+    let mut f = fx();
+    use_file_store(&mut f);
+    f.app.sessions.retain(|session| session.id != f.claude_sid);
+    f.app.sel = 0;
+    f.app.open_detail(&f.claude_sid, None);
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(continuing_crew(&f, &f.claude_sid).is_some());
+    assert!(continuing_crew(&f, &f.mixed_sid).is_none());
+    f.app.shutdown();
+}
+
+#[test]
+fn search_enter_on_a_team_crew_keeps_it_read_only() -> anyhow::Result<()> {
+    let mut f = fx();
+    team_workspace(&mut f);
+    f.app.ctx.store.set_session_workspace(&f.claude_sid, "frag-team", "ro")?;
+    f.app.ctx.store.conn.execute("UPDATE sessions SET kind='crew' WHERE id=?1", [&f.claude_sid])?;
+    use_file_store(&mut f);
+    f.app.on_key(ch('w'));
+    f.app.on_key(ch('/'));
+    type_str(&mut f.app, "pelican");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(f.app.screen, Screen::Detail(_)));
+    assert!(render(&mut f.app, 120, 30).contains("read-only"));
+    assert!(continuing_crew(&f, &f.claude_sid).is_none());
+    Ok(())
+}
+
+#[test]
 fn detail_labels_native_workspace_imports() {
     let mut f = fx();
     let store = &f.app.ctx.store;
@@ -331,9 +391,8 @@ fn search_opens_detail_at_turn() {
     use_file_store(&mut f);
     f.app.on_key(code(KeyCode::Enter));
     assert!(continuing_crew(&f, &f.mixed_sid).is_some());
-    assert!(f.app.pending.is_none() && f.app.dialog.is_none() && f.app.search.is_some());
-    f.app.shutdown();
-    f.app.screen = Screen::List;
+    assert!(f.app.pending.is_none() && f.app.dialog.is_none() && f.app.search.is_none());
+    f.app.on_key(code(KeyCode::Esc));
     // tab opens the details at that prompt.
     f.app.on_key(code(KeyCode::Tab));
     assert!(f.app.search.is_none());
@@ -343,6 +402,7 @@ fn search_opens_detail_at_turn() {
     f.app.on_key(code(KeyCode::Esc));
     assert!(matches!(f.app.screen, Screen::List));
     assert_eq!(f.app.search.as_ref().map(|s| s.query.as_str()), Some("docs"));
+    f.app.shutdown();
 }
 
 #[test]
@@ -2170,7 +2230,7 @@ fn remote_workspace_sort_skips_hidden_columns_and_rw_preview_banner_accurate() {
     };
     assert_eq!(
         banner,
-        "remote rw preview — press Enter on list to lock & edit, or f to fork privately"
+        "remote rw preview — press Enter on list to continue as a crew, or f to fork privately"
     );
 }
 
@@ -2539,6 +2599,7 @@ fn failed_workspace_resume_releases_acquired_rw_lock() {
     assert_eq!(locks.load(Ordering::SeqCst), 1);
     assert_eq!(unlocks.load(Ordering::SeqCst), 1, "the lease is released once the crew is seeded");
     assert!(!crate::workspace::has_active_lock_lease(&f.app.ctx.paths, "frag-team", "snap_multi"));
+    assert!(!crate::launch::is_session_active(&f.app.ctx.paths, &sid), "source reservation released");
     drop(crate::launch::ActiveSessionLock::try_acquire_workspace(&f.app.ctx.paths, "frag-team", "snap_multi").expect("reservation released"));
     f.app.shutdown();
 

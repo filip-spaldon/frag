@@ -633,3 +633,19 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   format with a privacy scan, memory capture no longer runs on agent exit (only
   `frag memory capture` and `frag watch` idle), the frag skill text under `~/.config/frag`
   still lists removed commands (outside this repo).
+
+- 2026-12-12 Crew Phase 4 task 6. Agy Hydrogen low completed an authenticated Executor handoff
+  through scoped ACP approval. Claude Haiku low denied three named subagents and ran the allowed
+  plugin subagent. A live switch to Codex seeded the next Executor from frag's transcript. Codex
+  recovered the marker, but its auto-mode MCP approval blocked the handoff. No natural quota hit.
+  Codex and Agy drivers now preserve reported reset times. Offline build, 422 tests and strict
+  all-targets Clippy passed.
+
+- 2026-12-12 Crew Phase 5 review. Guided setup directs users to frag login, which honors the
+  configured Claude and Codex binaries. Search and Detail open the intended crew and leave team
+  crews read-only. Continuing an old session holds its source reservation while seeding and
+  uses enabled agents. Workspace snapshot export refuses crews and roles. Incremental Agy
+  ingest skips legacy synthetic steps already indexed by old workspace imports. Added seven
+  regression tests and strengthened the existing login test. Offline build, 430 tests, strict
+  all-targets Clippy and isolated CLI smoke passed. Mock tmux captures checked at 160x8, 120x30,
+  60x16 and 50x30.

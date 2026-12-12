@@ -2066,6 +2066,7 @@ pub(crate) fn build_session_turns_from_store(
     include_tools: bool,
 ) -> Result<(String, String, Vec<RemoteSessionTurn>)> {
     let sess = store.session(sid)?;
+    anyhow::ensure!(!store.is_crew_session(sid)?, "crews and their role sessions stay local");
     if sess.status == "trashed" {
         bail!("session '{}' is in the trash", &sid[..8.min(sid.len())]);
     }
@@ -5355,6 +5356,18 @@ mod tests {
         assert_eq!(puts[1].1.get("lock_token").and_then(Value::as_str), Some("tok_renewed"));
 
         let _ = server.finish();
+    }
+
+    #[test]
+    fn workspace_snapshot_export_refuses_crews_and_roles() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let sid = store.create_session("Local transcript", "/work", "frag")?;
+        for kind in ["crew", "role"] {
+            store.conn.execute("UPDATE sessions SET kind=?1 WHERE id=?2", params![kind, sid])?;
+            let err = build_session_turns_from_store(&store, &sid, true).unwrap_err();
+            assert!(err.to_string().contains("stay local"));
+        }
+        Ok(())
     }
 
     #[test]

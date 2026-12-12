@@ -3,7 +3,7 @@ use super::config::{CrewConfig, RoleConfig, Roles};
 use crate::model::AgentKind;
 use super::db::{self, EventInput};
 use super::driver::{BuildContext, Answer, Driver, DriverEvent, DriverSource, TurnInput, mock::MockDriver};
-use super::model::{Access, Approvals, Check, InboxItem, Questions, Role, Status, Task, TaskId, TaskInput, TaskStatus};
+use super::model::{Access, Approvals, Check, ContextUsage, InboxItem, Questions, Role, Status, Task, TaskId, TaskInput, TaskStatus};
 use super::{prompts, tools, transcript};
 use crate::config::Paths;
 use crate::model::now_ms;
@@ -82,6 +82,8 @@ struct Runtime {
     waiting: Option<Waiting>,
     decisions: Vec<String>,
     tokens: u64,
+    #[serde(default)]
+    role_context: BTreeMap<Role, ContextUsage>,
     started_at: i64,
     // Some(hash) for a mock crew, None for real agents; rows from before the field are mock.
     #[serde(default)]
@@ -287,7 +289,8 @@ impl Engine {
             queue: has_goal.then(|| Assignment::new(Role::Coordinator, None, request.goal)).into_iter().collect(),
             active: None,
             cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
-            decisions: Vec::new(), tokens: 0, started_at: now_ms(), fixture: source.fixture_id()?, pending_write: None,
+            decisions: Vec::new(), tokens: 0, role_context: BTreeMap::new(),
+            started_at: now_ms(), fixture: source.fixture_id()?, pending_write: None,
             limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(),
         };
         let engine = Self { store, paths, sid, tracker, runtime, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false };
@@ -510,6 +513,7 @@ impl Engine {
                         self.log(&tx, "handback", None, &note, json!({"role":role,"count":handed}))?;
                     }
                     self.runtime.limits.remove(&role);
+                    self.runtime.role_context.remove(&role);
                 } else if spec.as_ref().is_some_and(|new| previous.as_ref().is_none_or(|old| old.agent != new.agent)) {
                     // Another agent has its own quota: the old role's limit does not apply to it.
                     self.runtime.limits.remove(&role);
@@ -826,11 +830,16 @@ impl Engine {
         let card = prompts::card(&self.sid, &self.runtime.goal, &tasks, active.assignment.task, &self.tracker, &self.runtime.decisions);
         let instructions = format!("{prompt}\n\n{card}");
         let fresh = live.is_none();
+        // A mock may resume by skipping events whose effects were already checkpointed.
+        let reset_context = fresh && (!mock || active.consumed == 0)
+            && self.runtime.role_context.remove(&role).is_some();
         let driver_id = live.as_ref().and_then(|live| live.id.clone())
             .or_else(|| (!mock).then(|| uuid::Uuid::new_v4().to_string()));
         if !mock {
             // Publish the launch binding before an agent can start or reuse its MCP connection.
             self.runtime.active.as_mut().unwrap().driver_id.clone_from(&driver_id);
+        }
+        if !mock || reset_context {
             self.checkpoint(&self.store.conn)?;
         }
         let active = self.runtime.active.as_ref().context("no active turn")?;
@@ -906,7 +915,11 @@ impl Engine {
         let sid = &self.sid;
         let paths = &self.paths;
         let tracker = &mut self.tracker;
+        let role_context = &mut self.runtime.role_context;
         let mut observe = |event: &DriverEvent| -> Result<()> {
+            if let DriverEvent::ContextUsage(usage) = event {
+                update_context(role_context, role, *usage);
+            }
             if let (Some(task), DriverEvent::FileChange { path, kind, patch, .. }) = (closed.task, event) {
                 let result = track_edit(tracker, paths, role, task, path, kind.as_ref(), patch.as_deref());
                 db::event(db, sid, EventInput {
@@ -974,6 +987,7 @@ impl Engine {
                     params![self.sid, role.to_string(), native_id])?;
             }
             DriverEvent::Usage { input, output } => add_usage(&tx, &self.sid, &mut self.runtime, role, *input, *output)?,
+            DriverEvent::ContextUsage(usage) => update_context(&mut self.runtime.role_context, role, *usage),
             DriverEvent::Cost { usd } => { self.log(&tx, "cost", Some(&turn), "", json!({"usd":usd}))?; }
             DriverEvent::ToolCall { name, arguments } => {
                 match tools::call_active(&tx, &self.sid, role, &turn.key, name, arguments) {
@@ -1198,6 +1212,14 @@ pub(super) fn drain_driver(db: &Connection, sid: &str, role: Role, driver: &mut 
         observe(&DriverEvent::Message(text))?;
     }
     Ok(clean)
+}
+
+fn update_context(context: &mut BTreeMap<Role, ContextUsage>, role: Role, usage: Option<ContextUsage>) {
+    if let Some(usage) = usage {
+        context.insert(role, usage);
+    } else {
+        context.remove(&role);
+    }
 }
 
 fn write_path(tracker: &Tracker, paths: &Paths, turn: &Turn, path: &str) -> Result<PathBuf> {

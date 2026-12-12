@@ -1,6 +1,6 @@
 use super::{crew_card::Card, crew_chat::Chat, crew_diff::Diff, crew_input::Input, crew_state::role_name, theme};
 use crate::cli::{Ctx, truncate};
-use crate::crew::{changes::{DiffStat, Tracker}, config::{RoleConfig, Roles}, db, engine::Command, model::{Approvals, Role, Task, TaskStatus}};
+use crate::crew::{changes::{DiffStat, Tracker}, config::{RoleConfig, Roles}, db, engine::Command, model::{Approvals, ContextUsage, Role, Task, TaskStatus}};
 use crate::model::{AgentKind, now_ms};
 use anyhow::Result;
 use ratatui::{Frame, layout::{Constraint, Layout, Rect}, text::{Line, Span}, widgets::{Paragraph, Wrap}};
@@ -71,6 +71,8 @@ struct Plan {
 struct Progress {
     started_at: i64,
     tokens: u64,
+    #[serde(default)]
+    role_context: std::collections::BTreeMap<Role, ContextUsage>,
     /// Roles that hit a usage limit: reset time in ms, or null when the agent gave none.
     #[serde(default)]
     limits: std::collections::BTreeMap<Role, Option<i64>>,
@@ -531,22 +533,29 @@ fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
     let selected = Role::ALL[console.role_index];
     let mut lines = Vec::new();
     let narrow = area.width < 90;
-    if area.height >= 8 {
-        let header = if narrow { "Role         Model · Effort · Tokens · State" } else { "Role         Agent · Model · Effort · Access · Subagents · Context · Tokens · State" };
+    let full_table = area.height >= 8;
+    let context = |role| data.runtime.role_context.get(&role)
+        .map_or_else(|| "-".into(), |usage| format!("{}%", usage.percent()));
+    if full_table {
+        let header = if narrow { "Role         ctx  Model · Effort · Tokens · State" }
+            else { "Role         ctx  Agent · Model · Effort · Access · Subagents · Tokens · State" };
         lines.push(Line::styled(header, theme::bold()));
     }
-    lines.extend(data.roles.iter().filter(|role| area.height >= 8 || role.role == selected).map(|role| {
+    lines.extend(data.roles.iter().filter(|role| full_table || role.role == selected).map(|role| {
         let subagents = data.row.roles.get(&role.role).and_then(Option::as_ref).map_or("—".into(), |spec| {
             if spec.subagents.is_empty() { role.subagents.to_string() }
             else if spec.subagents[0] == crate::crew::config::NO_SUBAGENTS { "none".into() } else { spec.subagents.join(", ") }
         });
+        let ctx = context(role.role);
+        let ctx = if full_table { format!("{ctx:<4}") } else { format!("ctx {ctx}") };
+        let prefix = format!("{:<12} {ctx}", role_name(role.role));
         let config = role.agent.map_or("off".into(), |agent| format!("{} {} {}", agent.name(), role.model, role.effort));
         let text = if narrow {
             let short = role.agent.map_or("off".into(), |_| format!("{} {}", role.model, role.effort));
-            format!("{:<12} {short} · {} · {}", role_name(role.role), role.tokens, role.status)
+            format!("{prefix} {short} · {} · {}", role.tokens, role.status)
         } else {
-            format!("{:<12} {config} · {} · {subagents} · — · {} · {}",
-                role_name(role.role), role.role.access(), role.tokens, role.status)
+            format!("{prefix} {config} · {} · {subagents} · {} · {}",
+                role.role.access(), role.tokens, role.status)
         };
         Line::styled(text, if role.role == selected && console.panel { theme::selected() } else { theme::plain() })
     }));
@@ -562,7 +571,7 @@ fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
     } else if let Some(role) = data.roles.iter().find(|role| role.role == selected) {
         lines.extend([
             Line::raw(""),
-            Line::raw(format!("Native ID {} · {} turns", role.native.as_deref().unwrap_or("—"), role.turns)),
+            Line::raw(format!("ctx {} · {} turns · Native ID {}", context(selected), role.turns, role.native.as_deref().unwrap_or("—"))),
             Line::raw(format!("Prompt roles/{selected}.md")),
             Line::raw(format!("Last assignment · {}", role.assignment.as_deref().unwrap_or("—"))),
             Line::raw(format!("Last result · {}", role.result.as_deref().unwrap_or("—"))),

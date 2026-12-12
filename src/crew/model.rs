@@ -1,6 +1,24 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::num::NonZeroU64;
 use std::str::FromStr;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ContextUsage {
+    pub input: u64,
+    pub window: NonZeroU64,
+}
+
+impl ContextUsage {
+    pub fn from_counts(input: Option<u64>, window: Option<u64>) -> Option<Self> {
+        Some(Self { input: input?, window: NonZeroU64::new(window?)? })
+    }
+
+    pub fn percent(self) -> u128 {
+        let window = u128::from(self.window.get());
+        (u128::from(self.input) * 100 + window / 2) / window
+    }
+}
 
 macro_rules! names {
     ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {

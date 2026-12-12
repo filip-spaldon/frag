@@ -84,7 +84,25 @@ fn parses_recorded_acp_reply_and_usage() -> Result<()> {
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Ready { .. })));
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::TextDelta(text)) if text == "READY"));
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: 9287, output: 27 })));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(None))));
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::TurnDone { text, .. }) if text == "READY"));
+    Ok(())
+}
+
+#[test]
+fn agy_context_combines_acp_window_and_prompt_input() -> Result<()> {
+    let mut driver = test_driver("parser")?;
+    driver.events.clear();
+    let recorded = fixture("agy-context-live.jsonl");
+    let mut lines = recorded.lines();
+    driver.frame(serde_json::from_str(lines.next().unwrap())?)?;
+    assert!(driver.events.is_empty());
+    assert_eq!(driver.context_window, Some(1_048_576));
+    driver.active = Some((90, Role::Executor));
+    for line in lines { driver.frame(serde_json::from_str(line)?)?; }
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: 10102, output: 2 })));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(Some(usage)))
+        if usage.input == 10102 && usage.window.get() == 1_048_576));
     Ok(())
 }
 
@@ -130,11 +148,13 @@ fn agy_child_checks_setup_controls_and_fresh_seed() -> Result<()> {
     driver.interrupt()?;
     assert!(matches!(next(&mut driver)?, DriverEvent::TextDelta(_)));
     assert!(matches!(next(&mut driver)?, DriverEvent::Usage { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::ContextUsage(None)));
     assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
     assert_eq!(driver.set_model("gemini-4-carbon-low", Some("low"))?, Applied::Now);
     driver.send(turn("another turn"))?;
     assert!(matches!(next(&mut driver)?, DriverEvent::TextDelta(_)));
     assert!(matches!(next(&mut driver)?, DriverEvent::Usage { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::ContextUsage(None)));
     assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
     assert!(matches!(next(&mut driver)?, DriverEvent::Exited { code: Some(0), .. }));
     Box::new(driver).shutdown()
@@ -151,6 +171,7 @@ fn agy_interrupt_cancels_pending_permissions_before_cancelling_the_turn() -> Res
     assert!(driver.permissions.is_empty());
     assert!(matches!(next(&mut driver)?, DriverEvent::TextDelta(_)));
     assert!(matches!(next(&mut driver)?, DriverEvent::Usage { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::ContextUsage(None)));
     assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
     Box::new(driver).shutdown()
 }
@@ -169,6 +190,7 @@ fn agy_allows_only_the_current_roles_own_frag_mcp_tools() -> Result<()> {
             driver.answer(tool.into(), Answer::Permission(false))?;
         }
     }
+    assert!(matches!(next(&mut driver)?, DriverEvent::ContextUsage(None)));
     assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
     assert!(matches!(next(&mut driver)?, DriverEvent::Exited { code: Some(0), .. }));
     Box::new(driver).shutdown()

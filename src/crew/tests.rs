@@ -4,7 +4,7 @@ use super::driver::mock::MockDriver;
 use super::driver::{Answer, Applied, Driver, DriverEvent, DriverFactory, DriverSource, RequestId, StubFactory, TurnInput, mock::Script};
 use super::config::RoleConfig;
 use super::engine::{Command, Engine, NewCrew};
-use super::model::{Approvals, Changes, Questions, Role, TaskStatus};
+use super::model::{Approvals, Changes, ContextUsage, Questions, Role, TaskStatus};
 use super::{tools, transcript};
 use crate::config::{Config, Paths};
 use crate::mcp::Server;
@@ -589,6 +589,38 @@ impl DriverFactory for SpyFactory {
 fn spy(script: &Script, skip: BTreeMap<Role, usize>) -> (DriverSource, Seen) {
     let seen = Seen::default();
     (DriverSource::Real(Box::new(SpyFactory { script: script.clone(), skip: Mutex::new(skip), seen: seen.clone() })), seen)
+}
+
+#[test]
+fn role_context_persists_latest_sample_and_clears_on_native_respawn() -> Result<()> {
+    let context = |input| DriverEvent::ContextUsage(ContextUsage::from_counts(Some(input), Some(1000)));
+    let script = Script(BTreeMap::from([(Role::Coordinator, vec![
+        vec![context(320), DriverEvent::Usage { input: 660, output: 10 }, context(340), message("Finished")],
+        vec![message("Finished again")],
+    ])]));
+    let fixture = Fixture::new(script.clone())?;
+    let (source, _) = spy(&script, BTreeMap::new());
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(), off(), source, NewCrew {
+        title: "Context fixture", goal: "Summarize", folder: &fixture.folder, preset: "default",
+        extra: &[], bypass_confirmation: None,
+    })?;
+    drive(&mut engine)?;
+    let sid = engine.id().to_owned();
+    drop(engine);
+
+    let store = fixture.store()?;
+    let runtime = || -> Result<Value> { Ok(serde_json::from_str(&db::crew(&store.conn, &sid)?.runtime)?) };
+    let (source, _) = spy(&script, BTreeMap::from([(Role::Coordinator, 1)]));
+    let mut engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &sid, source)?;
+    let previous = runtime()?;
+    assert_eq!(previous["role_context"], json!({"coordinator":{"input":340,"window":1000}}));
+    assert_eq!(previous["tokens"], 670);
+    engine.command(Command::Message("Summarize again".into()))?;
+    assert!(engine.step()?);
+    assert_eq!(runtime()?["role_context"], json!({}));
+    drive(&mut engine)?;
+    assert_eq!(runtime()?["tokens"], 670);
+    Ok(())
 }
 
 fn role_session(store: &Store, sid: &str, role: Role) -> Result<String> {

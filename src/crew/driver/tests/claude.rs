@@ -1,6 +1,30 @@
 use crate::crew::driver::test_support::{fixture, next, turn};
 
 #[test]
+fn claude_context_uses_latest_main_prompt_and_its_model_window() -> Result<()> {
+    let mut cmd = Command::new("python3");
+    cmd.args(["-u", "-c", r#"import json; f=json.loads(input()); print(json.dumps(dict(type='control_response', response=dict(subtype='success', request_id=f['request_id']))))"#]);
+    let mut driver = ClaudeDriver::spawn(&mut cmd, "claude-haiku-5-5", "low", None)?;
+    let recorded = fixture("claude-context-live.jsonl");
+    let mut lines = recorded.lines();
+    for (input, preceding_input) in [(7950, 100), (7989, 200)] {
+        driver.events.clear();
+        driver.frame(&json!({"type":"assistant","message":{"model":"claude-haiku-5-5","usage":{"input_tokens":preceding_input}}}));
+        driver.frame(&serde_json::from_str(lines.next().unwrap())?);
+        driver.frame(&json!({"type":"assistant","parent_tool_use_id":"child","message":{
+            "model":"claude-haiku-5-5","usage":{"input_tokens":300}
+        }}));
+        driver.frame(&serde_json::from_str(lines.next().unwrap())?);
+        assert!(matches!(driver.events[1], DriverEvent::ContextUsage(Some(usage))
+            if usage.input == input && usage.window.get() == 1_000_000));
+    }
+    driver.events.clear();
+    driver.frame(&json!({"type":"result","subtype":"success"}));
+    assert!(matches!(driver.events[0], DriverEvent::ContextUsage(None)));
+    Ok(())
+}
+
+#[test]
 fn parses_recorded_controls_and_result() -> Result<()> {
     let mut cmd = Command::new("python3");
     cmd.args(["-u", "-c", r#"import json; f=json.loads(input()); print(json.dumps(dict(type='control_response', response=dict(subtype='success', request_id=f['request_id']))))"#]);

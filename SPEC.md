@@ -999,6 +999,15 @@ carry the request ID, so a stale answer is rejected by the engine.
 **Budgets.** `budget_tokens` (600000) and `budget_minutes` (120) per crew pause it when
 exceeded.
 
+**Context use per role.** The Roles tab shows the latest reported prompt input, including
+cached tokens, as a rounded percentage of the agent's reported context window. Claude uses
+the latest top-level assistant message's input, cache-read and cache-creation counts and the
+matching model's `modelUsage.contextWindow` from the result. Codex uses
+`thread/tokenUsage/updated` with `last.inputTokens` and `modelContextWindow`. Antigravity uses
+the ACP prompt response's `usage.inputTokens` and the session's `usage_update.size`.
+The crew checkpoints the latest sample per role in runtime JSON and clears it when the role
+starts a fresh native session. Missing prompt counts or a missing or zero window show `-`.
+
 **Rate limits.** A `RateLimited` event stops only that role: its assignment goes back to the
 front of the queue, other roles' queued work keeps running, and the crew pauses only when every
 queued assignment belongs to a limited role (`runtime.limits`, `limit_pause`; the role shows
@@ -1102,7 +1111,8 @@ active gives way to the title and State.
   tasks and files, selected patch, `u` undo with typed confirmation (Git mode undoes committed
   tasks, snapshots undo files), merge/keep/discard through `frag crew finish`; snapshot diffs name
   files relative to the tracked root and a file outside it keeps its absolute path and is marked.
-  Roles: per role config, access, subagents, tokens, state, native ID, last assignment and result;
+  Roles: per role config, access, subagents, tokens, state, native ID, last assignment and result.
+  The `ctx` column and the selected role's session detail show context use.
   `a m e o p ^s s` change agent, model, effort, on/off, prompt, preset, subagents. Saving a
   preset under an existing name asks for a second `enter`. The role a crew waits on you for shows
   `waiting`.
@@ -1192,7 +1202,6 @@ app-server when it lacks a usable update. Agy uses a relative reset time when it
 message includes one. Without a usable reset, the role stays paused. No live check hit quota.
 
 **Open.**
-- Context percent per role is unknown.
 - A crew snapshot format with a privacy scan, so a team member can read another member's crew.
 - Codex and Agy follow subagent scope instructions when some subagents are allowed. Claude
   enforces scope through deny rules; Codex with none allowed has no agent tools.

@@ -3384,6 +3384,33 @@ fn crew_roles_show_waiting_for_the_role_that_waits_on_you() -> anyhow::Result<()
 }
 
 #[test]
+fn crew_roles_render_context_and_unknown_at_four_sizes() -> anyhow::Result<()> {
+    use super::console::Console;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Context fixture")?;
+    fx.app.ctx.store.conn.execute(
+        "UPDATE crews SET runtime_json=json_set(runtime_json,'$.role_context',json(?2)) WHERE session_id=?1",
+        (&sid, r#"{"coordinator":{"input":339,"window":1000}}"#),
+    )?;
+    fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid, false)?));
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('4'));
+    for (width, height) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, width, height);
+        assert!(out.contains("ctx") && out.contains("Message"), "{out}");
+        assert!(out.lines().any(|line| line.contains("Coordinator") && line.contains("34%")), "{out}");
+        if height > 8 {
+            assert!(out.lines().any(|line| line.contains("Planner      - ")), "{out}");
+            assert!(out.contains("ctx 34% · 0 turns · Native ID"), "{out}");
+        }
+    }
+    fx.app.on_key(code(KeyCode::Down));
+    let out = render(&mut fx.app, 160, 8);
+    assert!(out.lines().any(|line| line.contains("Planner") && line.contains("ctx -")), "{out}");
+    Ok(())
+}
+
+#[test]
 fn crew_draft_survives_leaving_the_console() -> anyhow::Result<()> {
     let mut fx = fx();
     crew_fixture(&mut fx, "Draft fixture")?;

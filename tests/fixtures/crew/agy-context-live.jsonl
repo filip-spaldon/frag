@@ -1,0 +1,3 @@
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"usage_update","used":0,"size":1048576}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"usage_update","used":10104,"size":1048576}}}
+{"jsonrpc":"2.0","id":90,"result":{"stopReason":"end_turn","usage":{"inputTokens":10102,"outputTokens":2,"cachedReadTokens":0,"cachedWriteTokens":0,"thoughtTokens":0,"totalTokens":10104}}}

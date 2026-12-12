@@ -683,3 +683,10 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   starts with `features.multi_agent = false` and `multi_agent_v2 = false`. Live, a Codex
   Executor's rollout listed `spawn_agent` and `wait_agent` while the model said it had none;
   with the flags both are gone. Codex with some allowed and Agy stay instruction-level. 434 tests.
+
+- 2026-12-12 Crew Phase 7. The Roles table and selected role detail show context use from
+  Claude stream-json, Codex app-server and Antigravity ACP. The latest prompt sample is
+  checkpointed in runtime JSON and cleared on native respawn. Six authenticated turns in
+  disposable jails yielded three sanitized usage fixtures. Five regression tests added.
+  Offline build, 439 tests twice and strict all-targets Clippy passed. Mock tmux captures
+  show known and unknown context at 160x8, 120x30, 60x16 and 50x30.

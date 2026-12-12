@@ -2,7 +2,7 @@ use super::{Answer, Applied, Driver, DriverEvent, RequestId, TurnInput, CONTROL_
 use super::process::{Item, JsonChild};
 use crate::adapters::{HeadlessRequest, claude::{ClaudeAdapter, headless_mcp_json, headless_system_prompt}};
 use crate::config::{AgentCfg, Paths};
-use super::super::model::Approvals;
+use super::super::model::{Approvals, ContextUsage};
 use crate::launch::{PrivateMcp, write_private_mcp, write_private_prompt};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ pub(super) struct ClaudeDriver {
     model: String,
     effort: String,
     active: bool,
+    prompt_usage: Option<(String, u64)>,
     approvals: Option<Approvals>,
     interrupted: bool,
 }
@@ -45,7 +46,7 @@ impl ClaudeDriver {
         let mut driver = Self {
             child: JsonChild::spawn(command)?, _private_files: files, _plugin: None, events: VecDeque::new(),
             pending: BTreeMap::new(), native_id: None, model: model.into(), effort: effort.into(),
-            active: false, approvals: None, interrupted: false,
+            active: false, prompt_usage: None, approvals: None, interrupted: false,
         };
         driver.control(json!({"subtype":"initialize","hooks":{}}), Some(START_TIMEOUT))?;
         Ok(driver)
@@ -85,7 +86,13 @@ impl ClaudeDriver {
             }
             Some("assistant" | "user") => {
                 let parent = frame["parent_tool_use_id"].as_str().map(str::to_owned);
-                for block in frame["message"]["content"].as_array().into_iter().flatten() {
+                let message = &frame["message"];
+                if frame["type"] == "assistant" && parent.is_none()
+                    && let (Some(model), Some(input)) = (message["model"].as_str(), prompt_tokens(&message["usage"]))
+                {
+                    self.prompt_usage = Some((model.into(), input));
+                }
+                for block in message["content"].as_array().into_iter().flatten() {
                     match block["type"].as_str() {
                         Some("text") => if let Some(text) = block["text"].as_str() {
                             self.events.push_back(DriverEvent::Message(text.into()));
@@ -141,10 +148,15 @@ impl ClaudeDriver {
                 let usage = &frame["usage"];
                 if usage.is_object() {
                     self.events.push_back(DriverEvent::Usage {
-                        input: ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
-                            .iter().filter_map(|key| usage[key].as_u64()).fold(0, u64::saturating_add),
+                        input: prompt_tokens(usage).unwrap_or_default(),
                         output: usage["output_tokens"].as_u64().unwrap_or_default(),
                     });
+                }
+                let context = self.prompt_usage.take().and_then(|(model, input)| {
+                    ContextUsage::from_counts(Some(input), frame["modelUsage"][model]["contextWindow"].as_u64())
+                });
+                if context.is_some() || frame["subtype"] == "success" {
+                    self.events.push_back(DriverEvent::ContextUsage(context));
                 }
                 if let Some(usd) = frame["total_cost_usd"].as_f64() {
                     self.events.push_back(DriverEvent::Cost { usd });
@@ -178,12 +190,18 @@ fn content(value: &Value) -> String {
     value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())
 }
 
+fn prompt_tokens(usage: &Value) -> Option<u64> {
+    ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+        .iter().filter_map(|key| usage[key].as_u64()).reduce(u64::saturating_add)
+}
+
 impl Driver for ClaudeDriver {
     fn send(&mut self, turn: TurnInput) -> Result<()> {
         ensure!(!self.active, "Claude turn is already active");
         self.child.send(&json!({"type":"user","message":{"role":"user","content":turn.text},
             "session_id":"","parent_tool_use_id":null}))?;
         self.active = true;
+        self.prompt_usage = None;
         self.interrupted = false;
         Ok(())
     }

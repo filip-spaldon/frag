@@ -125,7 +125,7 @@ pub fn buffered(db: &Connection, sid: &str, role: Role, key: &str, event: &Drive
         }
         return Ok(previous);
     }
-    if matches!(event, DriverEvent::Ready { .. } | DriverEvent::Usage { .. } | DriverEvent::Cost { .. }) {
+    if matches!(event, DriverEvent::Ready { .. } | DriverEvent::Usage { .. } | DriverEvent::ContextUsage(_) | DriverEvent::Cost { .. }) {
         return Ok(previous);
     }
     let flushed = flush(db, sid, buffer)?;
@@ -173,7 +173,7 @@ pub fn record(db: &Connection, sid: &str, role: Role, key: &str, event: &DriverE
     let mine = format!("{key}:");
     let open = |l: &Last| l.kind == "assistant" && l.source_ref.starts_with(&mine);
     match event {
-        DriverEvent::Ready { .. } | DriverEvent::Usage { .. } | DriverEvent::Cost { .. } => return Ok(()),
+        DriverEvent::Ready { .. } | DriverEvent::Usage { .. } | DriverEvent::ContextUsage(_) | DriverEvent::Cost { .. } => return Ok(()),
         DriverEvent::TextDelta(text) => match last(db, &seg)? {
             // A run of deltas stays one message until something else is recorded.
             Some(l) if open(&l) && l.source_ref.ends_with(":d") => {

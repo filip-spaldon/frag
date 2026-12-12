@@ -1,6 +1,30 @@
 use crate::crew::driver::test_support::{fixture, next, turn};
 
 #[test]
+fn codex_context_uses_last_input_with_cache_and_reported_window() -> Result<()> {
+    let mut driver = CodexDriver::test_driver()?;
+    driver.active = true;
+    for (line, (id, input)) in fixture("codex-context-live.jsonl").lines()
+        .zip([("turn-1", 13703), ("turn-2", 13719)])
+    {
+        driver.turn = Some(id.into());
+        driver.frame(serde_json::from_str(line)?)?;
+        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: used, output: 5 }) if used == input));
+        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(Some(usage)))
+            if usage.input == input && usage.window.get() == 258400));
+    }
+    let mut frame: Value = serde_json::from_str(fixture("codex-context-live.jsonl").lines().last().unwrap())?;
+    frame["params"]["turnId"] = json!("turn-1");
+    driver.frame(frame.clone())?;
+    assert!(driver.events.is_empty());
+    frame["params"]["turnId"] = json!("turn-2");
+    frame["params"]["tokenUsage"]["modelContextWindow"] = Value::Null;
+    driver.frame(frame)?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(None))));
+    Ok(())
+}
+
+#[test]
 fn parses_recorded_codex_text_and_file_patch() -> Result<()> {
     let mut driver = CodexDriver::test_driver()?;
     driver.active = true;

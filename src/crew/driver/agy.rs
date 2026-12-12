@@ -22,6 +22,7 @@ pub(super) struct AgyDriver {
     session: String,
     effort: String,
     config: Value,
+    context_window: Option<u64>,
     preamble: Option<String>,
     active: Option<(u64, Role)>,
     interrupted: bool,
@@ -50,7 +51,7 @@ impl AgyDriver {
         let result = rpc.call("session/new", json!({"cwd":setup.cwd,"mcpServers":setup.mcp_servers}))?;
         let session = result["sessionId"].as_str().context("Antigravity omitted the session id")?;
         let mut driver = Self {
-            rpc, session: session.into(), effort, config: result["configOptions"].clone(),
+            rpc, session: session.into(), effort, config: result["configOptions"].clone(), context_window: None,
             preamble: Some(setup.preamble), active: None, interrupted: false, structured: false,
             text: String::new(), events: VecDeque::new(), permissions: BTreeMap::new(), tools: BTreeMap::new(),
         };
@@ -83,6 +84,9 @@ impl AgyDriver {
             return Ok(());
         }
         match frame["method"].as_str() {
+            Some("session/update") if params["update"]["sessionUpdate"] == "usage_update" => {
+                self.context_window = params["update"]["size"].as_u64();
+            }
             Some("session/update") if self.active.is_some() => self.update(&params["update"]),
             Some("session/request_permission") if !frame["id"].is_null() => {
                 if self.interrupted {
@@ -133,6 +137,11 @@ impl AgyDriver {
                 } else if let Some(error) = error {
                     self.events.push_back(DriverEvent::Exited { code: None, error: Some(error.into()) });
                     return Ok(());
+                } else {
+                    // ACP used includes generated tokens. Use the prompt response input count.
+                    self.events.push_back(DriverEvent::ContextUsage(super::ContextUsage::from_counts(
+                        usage["inputTokens"].as_u64(), self.context_window,
+                    )));
                 }
                 let structured = if self.structured { serde_json::from_str(&text).ok() } else { None };
                 self.events.push_back(DriverEvent::TurnDone { text: error.map(str::to_owned).unwrap_or(text), structured });
@@ -302,7 +311,11 @@ impl Driver for AgyDriver {
         ensure!(self.active.is_none(), "Antigravity configuration requires an idle session");
         crate::adapters::validate_model_effort(Some(model), effort)?;
         let effort = effort.unwrap_or(&self.effort).to_owned();
-        self.set_options(&acp_model_options(model, &effort), CONTROL_TIMEOUT)?;
+        let options = acp_model_options(model, &effort);
+        if current(&self.config, "model") != Some(options[0].1.as_str()) {
+            self.context_window = None;
+        }
+        self.set_options(&options, CONTROL_TIMEOUT)?;
         self.effort = effort;
         Ok(Applied::Now)
     }

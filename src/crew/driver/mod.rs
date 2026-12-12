@@ -6,7 +6,7 @@ pub mod process;
 mod rpc;
 
 use super::config::RoleConfig;
-use super::model::{Access, Approvals, Role};
+use super::model::{Access, Approvals, ContextUsage, Role};
 use crate::adapters::HeadlessRequest;
 use crate::config::{Config, Paths};
 use crate::model::AgentKind;
@@ -80,6 +80,7 @@ pub enum DriverEvent {
     FileChange { path: String, added: u32, removed: u32, patch: Option<String>, #[serde(default)] kind: Option<PatchKind> },
     Question { id: RequestId, text: String, options: Vec<String> },
     Usage { input: u64, output: u64 },
+    ContextUsage(Option<ContextUsage>),
     Cost { usd: f64 },
     RateLimited { resets_at: Option<i64> },
     TurnDone { text: String, structured: Option<Value> },

@@ -110,13 +110,19 @@ impl CodexDriver {
             "item/started" => self.item(&params["item"], false),
             "item/completed" => self.item(&params["item"], true),
             "thread/tokenUsage/updated" => {
-                let total = &params["tokenUsage"]["total"];
+                if self.turn.as_deref().is_some_and(|id| params["turnId"] != id) { return Ok(()); }
+                let token_usage = &params["tokenUsage"];
+                let total = &token_usage["total"];
                 let usage = (total["inputTokens"].as_u64().unwrap_or(self.usage.0),
                     total["outputTokens"].as_u64().unwrap_or(self.usage.1));
                 let input = usage.0.saturating_sub(self.usage.0);
                 let output = usage.1.saturating_sub(self.usage.1);
                 self.usage = usage;
                 if input != 0 || output != 0 { self.events.push_back(DriverEvent::Usage { input, output }); }
+                // last.inputTokens already includes cachedInputTokens.
+                self.events.push_back(DriverEvent::ContextUsage(super::ContextUsage::from_counts(
+                    token_usage["last"]["inputTokens"].as_u64(), token_usage["modelContextWindow"].as_u64(),
+                )));
             }
             "serverRequest/resolved" => {
                 let id = request_key(&params["requestId"]);

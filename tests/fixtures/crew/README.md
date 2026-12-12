@@ -6,3 +6,9 @@ files. The fixtures keep only the agent reply and turn completion.
 
 Phase 2b added projections of an authenticated Antigravity edit update and
 Claude's MCP error in plan mode. Paths and IDs use fixture values.
+
+The three `context-live` files project authenticated turns from disposable,
+credential-mounted jails onto usage and window fields. Claude's second result
+keeps its cumulative model counts to test that the context sample uses the
+latest prompt. Codex keeps both last and total usage. Antigravity keeps its
+initial and final ACP context updates and the prompt response usage.

@@ -3822,6 +3822,12 @@ fn crew_of_a_team_workspace_opens_read_only_without_input_cards_undo_or_role_cha
     let (sid, _) = crew_fixture(&mut fx, "Team crew")?;
     crew_wait(&fx, &sid, json!({"User":{"id":0,"continuation":{"role":"coordinator","task":null,"text":"Go","followup":false}}}),
         ("ask_user", "Confirm scope?", json!({"options":null})))?;
+    crate::crew::db::event(&fx.app.ctx.store.conn, &sid, crate::crew::db::EventInput {
+        kind: "message", role: None, task: None, parent: None, text: "Memory pass ended early", payload: json!(null),
+    })?;
+    let roles = fx.app.ctx.paths.config_dir.join("roles");
+    std::fs::create_dir_all(&roles)?;
+    std::fs::write(roles.join("coordinator.md"), "Reader's local addition.")?;
     fx.app.ctx.store.set_session_workspace(&sid, "frag-team", "ro")?;
     team_workspace(&mut fx);
     fx.app.reload();
@@ -3835,6 +3841,7 @@ fn crew_of_a_team_workspace_opens_read_only_without_input_cards_undo_or_role_cha
         let out = render(&mut fx.app, w, h);
         assert!(out.contains("Team crew") && out.contains("Chat") && out.contains("Read-only"), "{w}x{h}\n{out}");
         assert!(!out.contains("Message ›") && !out.contains("Answer ›"), "{w}x{h}\n{out}");
+        if h >= 16 { assert!(out.contains("Memory pass ended early"), "{w}x{h}\n{out}"); }
     }
     let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
     for text in ["hello", "/pause", "/model fast"] {
@@ -3854,6 +3861,9 @@ fn crew_of_a_team_workspace_opens_read_only_without_input_cards_undo_or_role_cha
     console.key(&fx.app.ctx, ch('f'))?;
     let out = render(&mut fx.app, 120, 30);
     assert!(out.contains("1 Chat (Coordinator)"), "{out}");
+    fx.app.on_key(ch('4'));
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("Roles") && !out.contains("Prompt"), "{out}");
     // A crew that is not in a team workspace keeps its input.
     fx.app.ctx.store.set_session_workspace(&sid, "personal", "private")?;
     let own = Console::open(&fx.app.ctx, sid, false)?;

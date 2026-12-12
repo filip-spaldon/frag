@@ -217,6 +217,44 @@ fn streamed_summaries_schedule_and_complete_a_memory_pass() -> Result<()> {
 }
 
 #[test]
+fn memory_pass_prompt_and_history_stay_separate_from_normal_work() -> Result<()> {
+    let fixture = memory_fixture(vec![message("Final summary")], vec![
+        DriverEvent::ToolStart { id: "read".into(), parent: None,
+            name: "mcp__frag__memory_read".into(), summary: "Private query".into() },
+        DriverEvent::ToolEnd { id: "read".into(), ok: true, summary: "Private note body".into() },
+        message("Private pass result"),
+    ])?;
+    let roles = fixture.paths.config_dir.join("roles");
+    fs::create_dir_all(&roles)?;
+    fs::write(roles.join("coordinator.md"), "Use this local role addition.")?;
+    let (mut engine, stats) = real_memory_crew(&fixture)?;
+    drive(&mut engine)?;
+    // Keep an ordinary turn after the pass in the next history seed too.
+    engine.command(Command::Message("Summarize".into()))?;
+    drive(&mut engine)?;
+    engine.command(Command::Message("Do one more task".into()))?;
+    assert!(engine.step()?);
+    assert!(engine.step()?);
+    let store = fixture.store()?;
+    let sid = engine.id();
+    let executor = role_session(&store, sid, Role::Executor)?;
+    let sent = coordinator_sends(&stats);
+    assert!(sent[2].text.contains(&executor) && sent[2].text.contains("Task results:"));
+    let normal = &sent[4].text;
+    for private in [executor.as_str(), "Task results:", "Private query", "Private note body", "Private pass result"] {
+        assert!(!normal.contains(private), "{normal}");
+    }
+    assert!(normal.contains("Final summary") && normal.contains("Status only"), "{normal}");
+    let stats = stats.lock().unwrap();
+    let instructions: Vec<_> = stats.builds.iter().zip(&stats.instructions)
+        .filter_map(|((role, _), prompt)| (*role == Role::Coordinator).then_some(prompt)).collect();
+    assert!(instructions.first().unwrap().contains("Use this local role addition."));
+    let pass = instructions.iter().find(|prompt| prompt.contains("Review its work for shared memory")).unwrap();
+    assert!(!pass.contains("Use this local role addition.") && !pass.contains("crew_run"), "{pass}");
+    Ok(())
+}
+
+#[test]
 fn finish_revokes_a_started_memory_pass_even_if_it_fails() -> Result<()> {
     use super::changes::EndAction;
     for dirty in [false, true] {
@@ -717,6 +755,30 @@ fn start_real_memory_pass(fixture: &Fixture) -> Result<(Engine, Server)> {
 }
 
 #[test]
+fn memory_pass_writes_locally_and_reports_redaction() -> Result<()> {
+    let fixture = memory_fixture(vec![message("Final summary")], vec![message("Saved one note")])?;
+    let (_engine, mut pass) = start_real_memory_pass(&fixture)?;
+    pass.cfg.memory.redact_patterns.push("fixture-private-value".into());
+    let args = json!({"title":"Local lesson","body":"Verified, with fixture-private-value omitted."});
+    for workspace in ["auto", "eng"] {
+        let mut args = args.clone();
+        args["workspace"] = json!(workspace);
+        let response = pass.call(&json!({"name":"memory_write","arguments":args}));
+        assert_eq!(response["isError"], true, "{response}");
+        assert!(text(response).contains("crew history and memory are local"));
+    }
+    let response = pass.call(&json!({"name":"memory_write","arguments":args}));
+    assert_ne!(response["isError"], true, "{response}");
+    let report = text(response);
+    assert!(report.contains("warning: redacted 1 secret(s)"), "{report}");
+    let path = report.lines().find_map(|line| line.strip_prefix("path: ")).unwrap();
+    let contents = fs::read_to_string(fixture.paths.memory_dir().join(path))?;
+    assert!(contents.contains("Verified, with") && !contents.contains("fixture-private-value"), "{contents}");
+    assert!(!fixture.paths.quarantine_dir().exists());
+    Ok(())
+}
+
+#[test]
 fn a_published_memory_grant_dies_with_its_engine_and_never_replays() -> Result<()> {
     let fixture = memory_fixture(vec![message("Final summary")], vec![message("Must never replay")])?;
     let (engine, pass) = start_real_memory_pass(&fixture)?;
@@ -729,8 +791,8 @@ fn a_published_memory_grant_dies_with_its_engine_and_never_replays() -> Result<(
     let response = pass.call(&json!({"name":"memory_write","arguments":{"title":"Stale lesson","body":"This must be rejected."}}));
     assert_eq!(response["isError"], true);
     assert_eq!(pass.call(&json!({"name":"memory_query","arguments":{"query":"fixture"}}))["isError"], true);
-    let mut engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &sid, DriverSource::Real(Box::new(StubFactory)))?;
-    drive(&mut engine)?;
+    let engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &sid, DriverSource::Real(Box::new(StubFactory)))?;
+    assert_eq!(super::engine::foreground(engine, Command::Run)?, "done");
     assert_eq!(db::crew(&pass.store.conn, &sid)?.status, "done");
     assert!(runtime(&fixture, &sid)?["active"].is_null());
     assert_eq!(memory_passes(&fixture, &sid)?, 1);
@@ -1219,6 +1281,7 @@ fn seed_trims_oldest_turns_under_the_budget_and_says_so() -> Result<()> {
 #[derive(Default)]
 struct Stats {
     builds: Vec<(Role, crate::model::AgentKind)>,
+    instructions: Vec<String>,
     bindings: BTreeMap<Role, (String, String)>,
     sends: Vec<TurnInput>,
     shutdowns: usize,
@@ -1272,6 +1335,7 @@ impl DriverFactory for CountingFactory {
         // A new process continues the script where the earlier ones stopped.
         let cursor = stats.sends.iter().filter(|t| t.role == role).count();
         stats.builds.push((role, spec.agent));
+        stats.instructions.push(context.instructions.into());
         Ok(Box::new(Counting(MockDriver::from_script(&self.script, role, cursor), self.stats.clone(), false)))
     }
 }

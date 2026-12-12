@@ -907,6 +907,9 @@ the non-invasive model:
 - **Crew snapshot format**: A shared record carries title, summary, topics and Chat turns with user
   and role labels. A crew continued from an older session shares its first goal only as
   `Continue the earlier session "<title>" as a crew.` (no local session ID, no history seed).
+  Memory passes share generic Crew status rows (`Memory pass` and, on interruption or error,
+  `Memory pass ended early`). Their prompts, role session IDs, replies, tool rows and diagnostic
+  details stay in local history, including when tools are requested for the snapshot.
   `--include-tools` adds one row per tool call with the tool name and the first line of a public
   summary (a command, path, pattern, query or URL; never a raw driver record, a tool output or a
   patch), at most 2 KiB per row and 64 KiB in total. Its optional `crew` JSON object contains
@@ -985,7 +988,7 @@ User presets live in `[crew.presets.<name>]`. A role a user preset leaves out, a
 the built-in preset has off stays off (editing its default in Settings keeps it off and shows
 `off (saved: ...)`); only a preset or the role's on/off toggle turns it on.
 
-**Role prompts.** Each role gets the current built-in prompt, optional additions from
+**Role prompts.** Ordinary role turns get the current built-in prompt, optional additions from
 `roles/<role>.md` with complete HTML comments stripped everywhere, including Markdown code,
 then the shared crew rules. Unclosed comment openers are preserved as text. Exact copies of
 current or earlier built-in defaults are ignored after stripping comments and trimming.
@@ -1228,17 +1231,20 @@ as an error in the dialog and blocks sharing (redaction does not unblock it). Ro
 be shared independently. Enter on a remote crew row pulls its data into frag's SQLite crew tables
 and opens the team console; Enter on a pulled crew loads a newer synced version first. The remote
 preview and search treat role labels (`executor`) as replies and `tool:<role>` rows as tools.
-Chat, Plan, Diff and Roles use the saved snapshot. The console disables input,
+Chat, Plan, Diff and Roles use the saved snapshot. Roles displays the saved role configuration
+without reading prompt additions from the reader's machine. The console disables input,
 cards, undo, merge, role edits and preset saves. frag never hosts an engine for a team crew.
 `frag crew show` and `frag crew log` can read pulled crews. Role MCP connections remain scoped
-to Personal.
+to Personal and reject bindings to pulled crews.
 
 **CLI.** `frag crew new` (`--title`, `--cwd`, `--preset`, `--changes`, `--track`, `--approvals`,
 `--prompt`) starts the configured role drivers and keeps the foreground engine running. `show <id>`
 and `log <id>` read saved progress; agents stream text into one log row per message. `run <id>`
 continues a stopped or paused crew with fresh native sessions seeded from the role transcript (and
-waits for a known rate-limit reset). `message <id> <text>` (start with `@role` to address another
-role), `answer <id> <request> <text>` (also allow or deny for a permission request),
+waits for a known rate-limit reset). On a done crew with an interrupted memory pass, `run` clears
+the stale pass, records the interruption and exits with status `done`. `message <id> <text>`
+(start with `@role` to address another role), `answer <id> <request> <text>`
+(also allow or deny for a permission request),
 `approvals <id> <auto|ask|bypass>`, `pause`, `resume`, `stop` (clears the queue), `undo <id> <task>
 [--path] --confirm undo`, `finish <id> merge|keep|discard` (discard needs `--confirm discard`). With a
 running engine the commands go through the DB inbox; without one they act directly. Stop and pause
@@ -1253,7 +1259,8 @@ Coordinator `crew_run`, `crew_set_tasks`, `crew_task`, `crew_ask_user`, `crew_an
 `crew_submit_plan`, `crew_ask`; Executor `crew_done`, `crew_ask`; Tester `crew_diff`, `crew_test`,
 `crew_ask`; Reviewer `crew_diff`, `crew_review`, `crew_ask`. `memory_write` and `memory_feedback`
 are available to the Executor and to the Coordinator during its memory pass. The pass uses a
-fresh driver connection with history and memory tools. The grant requires the matching driver
+fresh driver connection with history and memory tools and dedicated instructions. Later
+Coordinator history seeds omit memory-pass turns. The grant requires the matching driver
 and a live pass owner. Memory writes and feedback hold the pass closure lock, then recheck
 the grant immediately before each Markdown rename or SQLite salience commit. A crash can
 still land between that final check and publication because the owner lock and the filesystem
@@ -1261,7 +1268,9 @@ or SQLite commit are separate operations. A note published while the grant was l
 indexed afterward. A write that supersedes several notes publishes each file separately.
 Crew tool calls during the pass are rejected without a follow-up. Team workspace tools are
 off and a `workspace` argument other than
-`personal` is refused. Calls write rows of the role's own crew only. A driver-bound connection can
+`personal` is refused. The pass saves local notes through the personal scrubber and reports
+the redaction count in the tool result when it finds secrets. Team firewall quarantine applies
+to remote publishes. Calls write rows of the role's own crew only. A driver-bound connection can
 list tools between turns; calls require an active turn for its role and the matching driver ID.
 
 **Config.** `[crew]`: `approvals`, `changes`, `test` (`auto`/`off`), `review` (`auto`/`off`),

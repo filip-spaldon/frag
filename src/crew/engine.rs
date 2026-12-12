@@ -860,7 +860,11 @@ impl Engine {
         let cursor = self.runtime.cursors.get(&role).copied().unwrap_or(0);
         let spec = self.roles.get(&role).and_then(Option::as_ref).with_context(|| format!("role {role} is off"))?.clone();
         let mock = matches!(self.source, DriverSource::Mock(_));
-        let prompt = prompts::load(&self.paths.config_dir, role)?;
+        let prompt = if active.memory_pass {
+            prompts::MEMORY_PASS_RULES.to_owned()
+        } else {
+            prompts::load(&self.paths.config_dir, role)?
+        };
         // Agent and prompt changes need a fresh seeded session. Model changes can apply in place.
         let mut live = self.drivers.remove(&role);
         if let Some(old) = live.take_if(|l| l.agent != spec.agent || l.prompt != prompt) {

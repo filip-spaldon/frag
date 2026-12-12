@@ -124,6 +124,16 @@ pub fn events(db: &Connection, sid: &str) -> Result<Vec<Event>> {
     events_after(db, sid, 0)
 }
 
+/// Scheduling writes the marker and its turn consecutively in the same transaction, including
+/// in older runtimes. Later events can refer to the turn by ID or the transcript by key.
+pub fn memory_turns(db: &Connection, sid: &str) -> Result<Vec<(i64, String)>> {
+    let mut statement = db.prepare_cached("SELECT turn.id,json_extract(turn.payload_json,'$.turn_key')
+        FROM crew_events marker JOIN crew_events turn ON turn.id=(
+            SELECT id FROM crew_events WHERE session_id=?1 AND id>marker.id ORDER BY id LIMIT 1
+        ) WHERE marker.session_id=?1 AND marker.kind='memory_pass' AND turn.kind='turn'")?;
+    Ok(statement.query_map([sid], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
 pub fn events_after(db: &Connection, sid: &str, after: i64) -> Result<Vec<Event>> {
     let mut statement = db.prepare_cached("SELECT id,ts,kind,role,task_id,parent_id,text,payload_json
         FROM crew_events WHERE session_id=?1 AND id>?2 ORDER BY id")?;

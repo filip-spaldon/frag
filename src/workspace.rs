@@ -4720,7 +4720,7 @@ mod tests {
 
     #[test]
     fn crew_snapshot_http_share_push_and_remote_open() -> Result<()> {
-        use crate::crew::{db, engine, model::{Role, TaskInput}};
+        use crate::crew::{db, driver::{DriverSource, StubFactory}, engine, model::{Role, TaskInput}, tools::Scope};
         use crate::tui::app::{App, Screen};
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let dir = tempfile::tempdir()?;
@@ -4732,6 +4732,20 @@ mod tests {
         let store = Store::open(&paths.db)?;
         db::add_tasks(&store.conn, &sid, &[TaskInput { title: "Check layout".into(), details_md: "Inspect diff".into(),
             verify_md: "Open the console".into() }])?;
+        let role_id: String = store.conn.query_row(
+            "SELECT role_session_id FROM crew_roles WHERE session_id=?1 AND role='coordinator'",
+            [&sid], |row| row.get(0))?;
+        let event = |kind, parent, text: &str, payload| db::event(&store.conn, &sid, db::EventInput {
+            kind, role: Some(Role::Coordinator), task: None, parent, text, payload,
+        });
+        event("message", None, "Public summary", Value::Null)?;
+        event("tool_start", None, "Public check", json!({"name":"check"}))?;
+        event("memory_pass", None, "Memory pass", Value::Null)?;
+        let turn = event("turn", None, &format!("Role sessions: {role_id}"), json!({"turn_key":"pass"}))?;
+        let tool = event("tool_start", Some(turn), r#"{"query":"Private query"}"#, json!({"name":"memory_query"}))?;
+        event("tool_start", Some(tool), "Private nested call", json!({"name":"nested"}))?;
+        event("message", Some(turn), "Private note text", Value::Null)?;
+        event("memory_error", None, "Private driver diagnostic", Value::Null)?;
 
         let mut record = json!({});
         let endpoint = "/v1/workspaces/eng/sessions";
@@ -4741,6 +4755,11 @@ mod tests {
                 record = serde_json::from_str(body).unwrap();
                 assert_eq!(record["access_mode"], "ro");
                 assert_eq!(record["crew"]["format"], 1);
+                let turns = record["turns"].as_array().unwrap();
+                for text in ["Public summary", "check: Public check", "Memory pass", "Memory pass ended early"] {
+                    assert!(turns.iter().any(|turn| turn["text"] == text), "{turns:?}");
+                }
+                assert!(!body.contains("Private") && !body.contains(&role_id), "{body}");
                 record["id"] = json!("crew-snap");
                 record["workspace_id"] = json!("eng");
                 record["version"] = json!(1);
@@ -4775,7 +4794,7 @@ mod tests {
         config::save_workspace_token(&paths, "eng", "frag_ws_testtoken1234567890")?;
         let cfg = Config::load(&paths)?;
         let mut opts = ShareSessionOpts { session: sid.clone(), workspace: "eng".into(), mode: "rw".into(),
-            topics: vec!["layout".into()], include_tools: false, diffs: false, redact: false, dry_run: true };
+            topics: vec!["layout".into()], include_tools: true, diffs: false, redact: false, dry_run: true };
         assert!(share_session(&store, &paths, &cfg, opts.clone()).unwrap_err().to_string().contains("read-only"));
         opts.mode = "ro".into();
         assert!(share_session(&store, &paths, &cfg, opts.clone())?.dry_run);
@@ -4786,7 +4805,8 @@ mod tests {
         db::event(&store.conn, &sid, db::EventInput { kind: "message", role: Some(Role::Executor),
             task: None, parent: None, text: "Snapshot update", payload: Value::Null })?;
         assert_eq!(push_session(&store, &paths, &cfg, "eng", "crew-snap", &sid, false)?.version, 2);
-        let reader = Store::open_in_memory()?;
+        let reader_db = dir.path().join("reader.db");
+        let reader = Store::open(&reader_db)?;
         let listed = list_remote_sessions(&reader, &paths, &cfg, "eng", None)?;
         assert!(listed[0].is_crew);
         assert!(reader.get_shared_session_cache("crew-snap")?.unwrap().is_crew());
@@ -4800,8 +4820,19 @@ mod tests {
         let pulled = app.ctx.store.session_by_remote_snap("eng", "crew-snap")?.context("not pulled")?;
         assert_eq!((pulled.share_mode.as_str(), pulled.remote_version), ("ro", 2));
         assert!(db::tasks(&app.ctx.store.conn, &pulled.id)?.iter().any(|task| task.input.title == "Check layout"));
-        assert!(db::events(&app.ctx.store.conn, &pulled.id)?.iter().any(|event| event.text == "Snapshot update"));
+        let events = db::events(&app.ctx.store.conn, &pulled.id)?;
+        assert!(events.iter().any(|event| event.text == "Snapshot update"));
+        for marker in ["Memory pass", "Memory pass ended early"] {
+            assert!(events.iter().any(|event| event.kind == "message" && event.role.is_none() && event.text == marker));
+        }
         assert!(engine::enqueue_user(&app.ctx.store, &pulled.id, engine::Command::Pause, None).is_err());
+        let result = engine::Engine::restore(Store::open(&reader_db)?, app.ctx.paths.clone(), &pulled.id,
+            DriverSource::Real(Box::new(StubFactory)));
+        assert!(matches!(result, Err(error) if error.to_string().contains("team workspace crew is read-only")));
+        let role_id: String = app.ctx.store.conn.query_row(
+            "SELECT role_session_id FROM crew_roles WHERE session_id=?1 AND role='coordinator'",
+            [&pulled.id], |row| row.get(0))?;
+        assert!(Scope::bind_driver(&app.ctx.store.conn, &pulled.id, Role::Coordinator, &role_id, "fixture").is_err());
         let same = pull_session_with(&app.ctx.store, &app.ctx.paths, &app.ctx.cfg, "eng", "crew-snap", None, Some(&folder))?;
         assert_eq!(same.local_session_id, pulled.id);
         let requests = server.finish();

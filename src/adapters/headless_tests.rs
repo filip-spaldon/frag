@@ -219,6 +219,10 @@ fn codex_headless_command_and_thread_start() {
     assert_eq!(shared_mode(Role::Executor, Approvals::Bypass), Some("approve".into()));
     assert_eq!(shared_mode(Role::Executor, Approvals::Ask), None);
     assert_eq!(shared_mode(Role::Reviewer, Approvals::Auto), None);
+    let coordinator = adapter.headless_command(&req(Role::Coordinator, Approvals::Ask), &cfg).unwrap().1;
+    assert_eq!((coordinator.sandbox, coordinator.approval_policy), ("read-only", "never"));
+    assert_eq!(coordinator.thread_start_params()["config"]["mcp_servers"]["frag"]["default_tools_approval_mode"],
+        "approve");
     assert!(params["config"].get("features").is_none());
     // No subagents allowed: Codex starts without its agent tools.
     let mut none = req(Role::Executor, Approvals::Auto);

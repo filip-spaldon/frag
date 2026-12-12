@@ -245,6 +245,7 @@ pub fn run(command: CrewCmd) -> Result<()> {
             };
             match waiting {
                 Some(at) => println!("crew {id} paused by a rate limit, resumes at {}; Ctrl-C leaves it paused", engine::clock_text(at)),
+                None if status == "done" => {}
                 None => println!("crew {id} {status}, continuing with fresh seeded sessions; Ctrl-C pauses it"),
             }
             let status = engine::foreground(engine, command)?;

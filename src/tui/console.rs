@@ -603,8 +603,8 @@ fn draw_roles(frame: &mut Frame, area: Rect, console: &Console, config: &Path) {
         }));
     } else if let Some(role) = data.roles.iter().find(|role| role.role == selected) {
         let detail_room = usize::from(area.height).saturating_sub(lines.len());
-        match crate::crew::prompts::additions(config, selected) {
-            Ok(Some(_)) => {
+        match (!console.team).then(|| crate::crew::prompts::additions(config, selected)) {
+            Some(Ok(Some(_))) => {
                 let path = format!("roles/{selected}.md");
                 let prompt = format!("Prompt built-in + {path}");
                 let width = usize::from(area.width);
@@ -625,10 +625,11 @@ fn draw_roles(frame: &mut Frame, area: Rect, console: &Console, config: &Path) {
                     }
                 }
             }
-            source => {
+            Some(source) => {
                 if detail_room > 2 { lines.push(Line::raw("")); }
                 lines.push(Line::raw(if source.is_ok() { "Prompt built-in" } else { "Prompt unavailable" }));
             }
+            None => {}
         }
         lines.extend([
             Line::raw(format!("ctx {} · {} turns · Native ID {}", context(selected), role.turns, role.native.as_deref().unwrap_or("—"))),

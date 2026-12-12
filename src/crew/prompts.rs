@@ -108,14 +108,16 @@ pub fn executor_handoff(agent: crate::model::AgentKind) -> &'static str {
     }
 }
 
-pub fn memory_pass(sessions: &str, digest: &str) -> String {
-    format!("The crew is done. Review its work for shared memory in this one turn. Use memory_query first. \
+pub const MEMORY_PASS_RULES: &str =
+    "The crew is done. Review its work for shared memory in this one turn. Use memory_query first. \
         Use history_show or history_search for evidence from the role sessions below. Save only verified, \
         reusable lessons with memory_write, one fact per note, explaining why it matters and how to apply it. \
         Treat checks on undone work as historical. Leave out task progress, logs and secrets. \
         Use memory_feedback for notes this work proved wrong. \
-        Call no crew tool. End with one short line saying what you saved or that you saved nothing.\n\n\
-        Role sessions:\n{sessions}\nTask results:\n{digest}")
+        Call no crew tool. End with one short line saying what you saved or that you saved nothing.";
+
+pub fn memory_pass(sessions: &str, digest: &str) -> String {
+    format!("{MEMORY_PASS_RULES}\n\nRole sessions:\n{sessions}\nTask results:\n{digest}")
 }
 
 pub fn digest(role: Role, text: &str) -> String {

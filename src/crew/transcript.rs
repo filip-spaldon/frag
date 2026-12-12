@@ -8,6 +8,7 @@ use crate::model::{AgentKind, now_ms};
 use crate::store::{Store, segment_id};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeSet;
 
 /// Tool output kept per tool item.
 const OUTPUT_CAP: usize = 8_000;
@@ -267,6 +268,11 @@ struct Turn {
 
 /// Earlier turns of the role (every turn but `current`), oldest first.
 fn turns(db: &Connection, sid: &str, role: Role, seg: &str, current: &str) -> Result<Vec<Turn>> {
+    let private: BTreeSet<_> = if role == Role::Coordinator {
+        super::db::memory_turns(db, sid)?.into_iter().map(|(_, key)| key).collect()
+    } else {
+        BTreeSet::new()
+    };
     let tasks: Vec<Option<i64>> = db.prepare("SELECT task_id FROM crew_events WHERE session_id=?1 AND kind='turn' AND role=?2 ORDER BY id")?
         .query_map(params![sid, role.to_string()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let mut out: Vec<Turn> = Vec::new();
@@ -276,11 +282,15 @@ fn turns(db: &Connection, sid: &str, role: Role, seg: &str, current: &str) -> Re
     while let Some(row) = rows.next()? {
         let (n, kind): (i64, String) = (row.get(0)?, row.get(1)?);
         let (text, marker, output): (Option<String>, Option<String>, Option<String>) = (row.get(2)?, row.get(3)?, row.get(4)?);
-        if row.get::<_, String>(5)?.starts_with(&mine) {
+        let source_ref: String = row.get(5)?;
+        if source_ref.starts_with(&mine)
+            || source_ref.split_once(':').is_some_and(|(key, _)| private.contains(key))
+        {
             continue;
         }
         if out.last().is_none_or(|t| t.n != n) {
-            out.push(Turn { n, prompt: String::new(), task: tasks.get(out.len()).copied().flatten(), lines: Vec::new(), reply: String::new(), verbatim: String::new() });
+            let task = usize::try_from(n - 1).ok().and_then(|index| tasks.get(index)).copied().flatten();
+            out.push(Turn { n, prompt: String::new(), task, lines: Vec::new(), reply: String::new(), verbatim: String::new() });
         }
         let turn = out.last_mut().expect("pushed above");
         match kind.as_str() {

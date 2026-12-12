@@ -143,7 +143,8 @@ pub(crate) fn build(store: &Store, sid: &str, include_tools: bool, include_diffs
             format!("{}. {}\n{}\nVerify · {}", task.number, task.title, task.description, task.verification)
         }).collect::<Vec<_>>().join("\n\n")
     });
-    let turns = chat_turns(&events, include_tools);
+    let private_turns = db::memory_turns(&tx, sid)?.into_iter().map(|(id, _)| id).collect();
+    let turns = chat_turns(&events, include_tools, private_turns);
     let roots = tracker.roots.iter().map(|root| root.as_path()).chain(std::iter::once(tracker.cwd.as_path()))
         .chain(std::iter::once(Path::new(&row.cwd)))
         .filter(|root| root.is_absolute() && root.parent().is_some())
@@ -223,14 +224,22 @@ fn tool_text(event: &Event) -> String {
     if text.len() <= TOOL_TURN_LIMIT { text } else { format!("{}…", &text[..text.floor_char_boundary(TOOL_TURN_LIMIT - 3)]) }
 }
 
-fn chat_turns(events: &[Event], include_tools: bool) -> Vec<RemoteSessionTurn> {
+fn chat_turns(events: &[Event], include_tools: bool, mut private: BTreeSet<i64>) -> Vec<RemoteSessionTurn> {
     let continued = events.iter().any(|event| event.kind == "continued");
     let mut goal = true;
     let mut budget = TOOL_TEXT_LIMIT;
     let mut omitted = 0usize;
     let mut turns: Vec<RemoteSessionTurn> = Vec::new();
     for event in events {
+        if event.parent_id.is_some_and(|parent| private.contains(&parent)) {
+            private.insert(event.id);
+        }
+        if private.contains(&event.id) {
+            continue;
+        }
         let (role, text) = match event.kind.as_str() {
+            "memory_pass" => ("crew".to_owned(), "Memory pass".to_owned()),
+            "memory_error" => ("crew".to_owned(), "Memory pass ended early".to_owned()),
             "user" => {
                 let first = std::mem::take(&mut goal);
                 let public = first.then(|| public_goal(&event.text, continued)).flatten();
@@ -442,7 +451,7 @@ mod tests {
             event(8, "tool_start", &format!("cargo {}", "x".repeat(5000)), json!({"id":"call_3","name":"commandExecution"})),
             event(9, "tool_output", "patched-secret-line", json!({"id":"call_3"})),
         ];
-        let turns = chat_turns(&events, true);
+        let turns = chat_turns(&events, true, BTreeSet::new());
         let texts = turns.iter().map(|turn| turn.text.as_str()).collect::<Vec<_>>();
         assert_eq!(&texts[..6], ["Fix the bug", "fileChange", "fileChange", "webSearch: rust floor_char_boundary",
             "Bash: cargo test", "commandExecution"], "{texts:?}");
@@ -451,12 +460,12 @@ mod tests {
         for private in ["patched-secret-line", "call_item_sentinel", "call_search_sentinel", "/srv/private", "@@", "diff --git"] {
             assert!(!wire.contains(private), "leaked {private}: {wire}");
         }
-        assert!(chat_turns(&events, false).iter().all(|turn| !turn.role.starts_with("tool")));
+        assert!(chat_turns(&events, false, BTreeSet::new()).iter().all(|turn| !turn.role.starts_with("tool")));
 
         // The tool text of a whole snapshot has a ceiling.
         let many = (0..100).map(|id| event(id, "tool_start", &format!("run {}", "y".repeat(3000)),
             json!({"name":"commandExecution"}))).collect::<Vec<_>>();
-        let turns = chat_turns(&many, true);
+        let turns = chat_turns(&many, true, BTreeSet::new());
         assert!(turns.iter().map(|turn| turn.text.len()).sum::<usize>() <= TOOL_TEXT_LIMIT + 64);
         assert!(turns.last().unwrap().text.contains("more tool rows omitted"), "{:?}", turns.last());
     }
@@ -469,15 +478,15 @@ mod tests {
         let events = vec![event(1, "user", goal, Value::Null),
             event(2, "continued", "Continues session 0123abcd-old-id", json!({"session":"0123abcd-old-id"})),
             event(3, "user", "Continue the earlier session plan please", Value::Null)];
-        let turns = chat_turns(&events, false);
+        let turns = chat_turns(&events, false, BTreeSet::new());
         assert_eq!(turns[0].text, "Continue the earlier session \"Fix login\" as a crew.");
         assert_eq!(turns[1].text, "Continue the earlier session plan please");
         // Older crews are found by the goal alone; a `continued` event alone still hides the goal.
-        assert_eq!(chat_turns(&events[..1], false)[0].text, turns[0].text);
+        assert_eq!(chat_turns(&events[..1], false, BTreeSet::new())[0].text, turns[0].text);
         let odd = [event(1, "user", "Pick up session 0123abcd-old-id", Value::Null), events[1].clone()];
-        assert_eq!(chat_turns(&odd, false)[0].text, "Continue an earlier session as a crew.");
+        assert_eq!(chat_turns(&odd, false, BTreeSet::new())[0].text, "Continue an earlier session as a crew.");
         let plain = [event(1, "user", "Continue the earlier session work on the parser", Value::Null)];
-        assert_eq!(chat_turns(&plain, false)[0].text, "Continue the earlier session work on the parser");
+        assert_eq!(chat_turns(&plain, false, BTreeSet::new())[0].text, "Continue the earlier session work on the parser");
     }
 
     #[test]

@@ -141,7 +141,7 @@ impl Scope {
         ensure!(!driver_id.is_empty(), "missing crew driver ID");
         let role_session: String = db.query_row("SELECT r.role_session_id
             FROM crew_roles r JOIN sessions s ON s.id=r.session_id
-            WHERE r.session_id=?1 AND r.role=?2 AND r.enabled=1 AND s.status='active'",
+            WHERE r.session_id=?1 AND r.role=?2 AND r.enabled=1 AND s.status='active' AND s.workspace='personal'",
             params![sid, role.to_string()], |r| r.get(0)).optional()?.context("no enabled crew role")?;
         ensure!(session == role_session, "crew role session mismatch");
         // MCP discovery can happen between turns. Every tool call checks the active driver.
@@ -227,7 +227,7 @@ fn active(db: &Connection, sid: &str, role: Role) -> Result<(String, String, Opt
     let active = db.query_row("SELECT r.role_session_id,json_extract(c.runtime_json,'$.active.key'),json_extract(c.runtime_json,'$.active.driver_id'),
         c.status='done'
         FROM crew_roles r JOIN crews c USING(session_id) JOIN sessions s ON s.id=c.session_id
-        WHERE r.session_id=?1 AND r.role=?2 AND r.enabled=1 AND s.status='active'
+        WHERE r.session_id=?1 AND r.role=?2 AND r.enabled=1 AND s.status='active' AND s.workspace='personal'
           AND (c.status='running' OR (c.status='done' AND r.role='coordinator' AND json_extract(c.runtime_json,'$.active.memory_pass')=1))
           AND json_extract(c.runtime_json,'$.active.role')=?2",
         params![sid, role.to_string()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;

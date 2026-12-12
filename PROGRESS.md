@@ -776,3 +776,13 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   Codex 0.177.3 schemas offer no named spawn allowlist, so partial subagent scope still relies
   on instructions. Ten transport requests including the Agy constructor failure. Offline build,
   546 workspace tests twice and strict all-targets Clippy passed.
+
+- 2026-12-12 Crew Phase 11 integration review. Share and push keep memory-pass prompts, replies,
+  tool rows and diagnostics local, and pulled Chat renders generic pass status. Later Coordinator
+  seeds skip pass history. The pass uses dedicated instructions, and pulled Roles no longer shows
+  the reader's prompt source. Pulled crews reject driver MCP bindings as well as engine restore
+  and CLI commands. Running a done crew clears a stale pass without launching a driver or
+  announcing a restart. Coverage confirms Codex's frag MCP pre-approval in ask mode and personal
+  memory redaction reporting. Offline build, 548 workspace tests twice, strict all-targets
+  Clippy, isolated CLI smoke checks and tmux at 160x8, 120x30, 60x16 and 50x30 passed. Earlier
+  uploaded versions can still contain private pass rows.

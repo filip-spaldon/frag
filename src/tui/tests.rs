@@ -3947,6 +3947,35 @@ fn settle_live(app: &mut App, now: i64) {
 }
 
 #[test]
+fn agy_model_label_becomes_an_id_once_the_models_are_known() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let fake = live_fixture(&mut fx);
+    fx.app.ctx.cfg.frag.agents.push("agy".into());
+    fx.app.ctx.cfg.agents.agy.default_model = "Agy Model (High)".into();
+    let mut form = super::crew_new::CrewNew::new(&fx.app.ctx, "/work")?;
+    let role = crate::crew::model::Role::Executor;
+    form.roles.insert(role, Some(super::crew_new::agent_defaults(&fx.app.ctx, AgentKind::Agy)));
+    assert_eq!(form.roles[&role].as_ref().unwrap().model, "Agy Model (High)");
+    fx.app.dialog = Some(Dialog::CrewNew(Box::new(form)));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fx.app.ctx.cfg.agents.agy.default_model != "agy-model" {
+        assert!(std::time::Instant::now() < end, "the label was not resolved");
+        fx.app.tick_live(crate::model::now_ms());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let Some(Dialog::CrewNew(form)) = &fx.app.dialog else { panic!("expected the dialog") };
+    let spec = form.roles[&role].as_ref().unwrap();
+    assert_eq!((spec.model.as_str(), spec.effort.as_str()), ("agy-model", "high"));
+    assert_eq!(fx.app.ctx.cfg.agents.agy.default_effort, "high");
+    // In the list a known id asks for nothing, an unknown label asks once.
+    let models = || fake.calls.lock().unwrap().iter().filter(|call| **call == ("models", AgentKind::Agy)).count();
+    fx.app.dialog = None;
+    fx.app.tick_live(crate::model::now_ms());
+    assert_eq!(models(), 1);
+    Ok(())
+}
+
+#[test]
 fn live_quota_changes_in_an_open_console_and_dialogs() -> anyhow::Result<()> {
     let mut fx = fx();
     crew_fixture(&mut fx, "Live fixture")?;

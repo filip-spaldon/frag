@@ -102,6 +102,16 @@ impl CrewNew {
         Ok(form)
     }
 
+    /// Roles that got Agy's saved model label before its models were known get the id.
+    pub(super) fn resolve_agy_label(&mut self, models: &[crate::live::ModelInfo]) {
+        for spec in self.roles.values_mut().flatten().chain(&mut self.fallback).filter(|spec| spec.agent == AgentKind::Agy) {
+            if let Some((id, effort)) = crate::adapters::agy::catalog::resolve_label(models, &spec.model) {
+                spec.model = id;
+                if let Some(effort) = effort { spec.effort = effort; }
+            }
+        }
+    }
+
     fn preset_roles(&self, ctx: &Ctx, name: &str) -> Result<Roles> {
         let mut roles = ctx.cfg.crew.preset(name)?;
         if let Some(fallback) = &self.fallback {

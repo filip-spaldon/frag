@@ -17,7 +17,7 @@ const INTERVAL_MS: i64 = 60_000;
 /// Longest wait after repeated failures.
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
 /// A quota that could not be renewed for this long is not shown any more.
-const EXPIRE_MS: i64 = 4 * INTERVAL_MS;
+const EXPIRE_MS: i64 = 2 * INTERVAL_MS;
 
 /// One model an agent offers now.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -142,8 +142,8 @@ impl<T> Slot<T> {
                 self.next = now + INTERVAL_MS;
             }
             Err(error) => {
-                self.failures += 1;
                 self.next = now + (INTERVAL_MS << self.failures.min(8)).min(MAX_BACKOFF_MS);
+                self.failures += 1;
                 if !keep || !matches!(self.state, State::Ready(..)) { self.state = State::Unavailable(error.clone()); }
                 self.error = Some(error);
             }
@@ -194,8 +194,9 @@ impl Live {
     /// The service of a running TUI: mock values in mock fixture mode, else the real agents.
     pub fn start(paths: &Paths) -> Self {
         if std::env::var_os("FRAG_CREW_MOCK_SCRIPT").is_some() { return Self::build(Some(Arc::new(MockFetch))); }
-        // frag's own quota file of earlier versions; nothing reads it now.
+        // frag's own files of earlier versions; nothing reads them now.
         let _ = std::fs::remove_file(paths.data_dir.join("usage-cache.json"));
+        let _ = std::fs::remove_file(paths.agy_root().join("antigravity-cli/cache/frag-models.tsv"));
         let live = Self::build(Some(Arc::new(AgentFetch)));
         *PUSH.lock().unwrap_or_else(|e| e.into_inner()) = Some(live.tx.clone());
         live
@@ -204,7 +205,6 @@ impl Live {
     pub fn quota(&self, agent: AgentKind) -> &State<LiveQuota> { &self.quotas[&agent].state }
 
     /// The models `agent` offers now. Fetched while a dialog or tab that shows models is open.
-    #[allow(dead_code)] // For the model picker.
     pub fn models(&self, agent: AgentKind) -> &State<Vec<ModelInfo>> { &self.models[&agent].state }
 
     /// Why the last quota fetch failed while an earlier value is still shown.
@@ -328,7 +328,7 @@ pub mod tests {
             self.calls.lock().unwrap().push(("models", agent));
             match self.models.lock().unwrap().clone() {
                 Some(error) => Err(error),
-                None => Ok(vec![ModelInfo { id: format!("{agent}-model"), ..Default::default() }]),
+                None => Ok(vec![ModelInfo { id: format!("{agent}-model"), name: format!("{} Model", agent.name()), efforts: vec!["high".into()], ..Default::default() }]),
             }
         }
     }
@@ -409,21 +409,23 @@ pub mod tests {
         fx.fake.set(C, Err("rate limited (429)"));
         fx.settle(&[C], &[], T0 + INTERVAL_MS);
         assert_eq!((fx.text(C).as_str(), fx.live.quota_error(C)), ("50%", Some("rate limited (429)")));
-        // The next try waits two intervals.
-        fx.settle(&[C], &[], T0 + 3 * INTERVAL_MS - 1);
-        assert_eq!(fx.fake.count("quota"), 2);
-        fx.settle(&[C], &[], T0 + 3 * INTERVAL_MS);
+        // One more try before the value expires, then the wait doubles.
+        fx.settle(&[C], &[], T0 + 2 * INTERVAL_MS);
         assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (3, "50%"));
         fx.settle(&[C], &[], T0 + EXPIRE_MS + 1);
         assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (3, "unavailable"));
+        fx.settle(&[C], &[], T0 + 4 * INTERVAL_MS - 1);
+        assert_eq!(fx.fake.count("quota"), 3);
+        fx.settle(&[C], &[], T0 + 4 * INTERVAL_MS);
+        assert_eq!(fx.fake.count("quota"), 4);
         assert_eq!(*fx.live.quota(C), State::Unavailable("rate limited (429)".into()));
         // `r` does not wait for the back-off; a clock set back does not stop the refresh either.
         fx.live.force_quota(&[C]);
         fx.fake.set(C, Ok(0.2));
-        fx.settle(&[C], &[], T0 + EXPIRE_MS + 2);
-        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (4, "20%"));
+        fx.settle(&[C], &[], T0 + 4 * INTERVAL_MS + 1);
+        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (5, "20%"));
         fx.settle(&[C], &[], T0 - 100 * INTERVAL_MS);
-        assert_eq!(fx.fake.count("quota"), 5);
+        assert_eq!(fx.fake.count("quota"), 6);
         // A first fetch that fails has nothing to keep.
         fx.fake.set(AgentKind::Codex, Err("not signed in"));
         fx.settle(&[AgentKind::Codex], &[], T0);

@@ -127,13 +127,10 @@ pub fn pushed_windows(agent: AgentKind, frame: &Value) -> Vec<QuotaWindow> {
                 Some("seven_day") => "Weekly (7d)",
                 _ => return Vec::new(),
             };
-            // LIVE-CHECK: no recorded frame shows the unit of `utilization`. A warning comes far
-            // above 1%, so there a fraction and a percentage cannot be mixed up.
-            let percent = match frame["status"].as_str() {
-                Some("rejected") => Some(1.0),
-                Some("allowed_warning") => frame.get("utilization").and_then(as_f64).map(normalize_util),
-                _ => None,
-            };
+            // Unlike the usage endpoint, the event gives a fraction (the Claude Code 2.1 schema:
+            // "the fraction of the window used (usually 0-1)").
+            let percent = if frame["status"] == "rejected" { Some(1.0) }
+                else { frame.get("utilization").and_then(as_f64).map(|used| used.clamp(0.0, 1.0)) };
             let resets_at_ms = frame["resetsAt"].as_i64().filter(|&s| s > 0).map(|s| s * 1000);
             percent.map(|percent| QuotaWindow { label: label.into(), percent, resets_at_ms }).into_iter().collect()
         }
@@ -186,23 +183,7 @@ fn fetch_claude_live(paths: &Paths) -> LiveQuota {
         return out;
     };
 
-    let output = Command::new("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            "10",
-            "-w",
-            "\n%{http_code}",
-            "-H",
-            &format!("Authorization: Bearer {token}"),
-            "-H",
-            "anthropic-beta: oauth-2025-04-20",
-            "-H",
-            "Accept: application/json",
-            CLAUDE_USAGE_URL,
-        ])
-        .stdin(Stdio::null())
-        .output();
+    let output = run_with_stdin(&mut claude_usage_command(), &claude_auth_header(&token));
 
     let Ok(output) = output else {
         out.status = Some("curl unavailable".into());
@@ -237,6 +218,24 @@ fn fetch_claude_live(paths: &Paths) -> LiveQuota {
         Err(msg) => out.status = Some(msg),
     }
     out
+}
+
+/// The request without its login: every process of the machine can read a command line.
+fn claude_usage_command() -> Command {
+    let mut command = Command::new("curl");
+    command.args(["-sS", "--max-time", "10", "-w", "\n%{http_code}", "-H", "@-", "-H", "anthropic-beta: oauth-2025-04-20",
+        "-H", "Accept: application/json", CLAUDE_USAGE_URL]);
+    command
+}
+
+/// The header curl reads from stdin (`-H @-`).
+fn claude_auth_header(token: &str) -> String { format!("Authorization: Bearer {token}\n") }
+
+fn run_with_stdin(command: &mut Command, input: &str) -> std::io::Result<std::process::Output> {
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    // A child that ended early does not read it; its exit status tells.
+    if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(input.as_bytes()); }
+    child.wait_with_output()
 }
 
 fn read_claude_credentials(root: &Path) -> Option<Value> {
@@ -377,7 +376,8 @@ fn parse_claude_usage(body: &str) -> Result<Vec<QuotaWindow>, String> {
         if let Some(bucket) = v.get(key).and_then(Value::as_object)
             && let Some(util) = bucket.get("utilization").and_then(as_f64)
         {
-            let percent = normalize_util(util);
+            // This endpoint reports a percentage: 1.0 is 1 %.
+            let percent = percent_used(util);
             let resets_at_ms = bucket.get("resets_at").and_then(Value::as_str).and_then(parse_iso_ms);
             limits.push(QuotaWindow { label: label.into(), percent, resets_at_ms });
         }
@@ -555,7 +555,7 @@ fn parse_codex_rate_limits(result: &Value) -> (Vec<QuotaWindow>, Option<String>,
                 .map(|s| s * 1000);
             limits.push(QuotaWindow {
                 label,
-                percent: (used / 100.0).clamp(0.0, 1.0),
+                percent: percent_used(used),
                 resets_at_ms,
             });
         }
@@ -766,10 +766,8 @@ fn as_f64(v: &Value) -> Option<f64> {
         .filter(|x| x.is_finite())
 }
 
-fn normalize_util(u: f64) -> f64 {
-    let frac = if u > 1.0 { u / 100.0 } else { u };
-    frac.clamp(0.0, 1.0)
-}
+/// A value from 0 to 100 as a fraction.
+fn percent_used(percent: f64) -> f64 { (percent / 100.0).clamp(0.0, 1.0) }
 
 fn parse_iso_ms(s: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(s.trim()).ok().map(|dt| dt.timestamp_millis())
@@ -900,6 +898,24 @@ mod tests {
     }
 
     #[test]
+    fn claude_utilization_is_a_percentage() {
+        for (used, percent) in [(0.5, 0.005), (1.0, 0.01), (100.0, 1.0)] {
+            let body = serde_json::json!({"five_hour": {"utilization": used}}).to_string();
+            assert!((parse_claude_usage(&body).unwrap()[0].percent - percent).abs() < 1e-9, "{used}");
+        }
+    }
+
+    #[test]
+    fn the_claude_token_goes_through_stdin_only() {
+        let command = claude_usage_command();
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy()).collect();
+        assert!(args.windows(2).any(|pair| pair == ["-H", "@-"]), "{args:?}");
+        assert!(!args.iter().any(|arg| arg.contains("Authorization") || arg.contains("Bearer")), "{args:?}");
+        let echoed = run_with_stdin(&mut Command::new("cat"), &claude_auth_header("secret-token")).unwrap();
+        assert_eq!(echoed.stdout, b"Authorization: Bearer secret-token\n");
+    }
+
+    #[test]
     fn parses_codex_rate_limits_payload() {
         let v: Value = serde_json::from_str(r#"{
             "rateLimitsByLimitId": {
@@ -932,6 +948,9 @@ mod tests {
         let mut claude = json!({"status":"allowed_warning","rateLimitType":"five_hour","utilization":0.9,"resetsAt":1796600000});
         assert_eq!(pushed_windows(AgentKind::Claude, &claude), [window("Session (5h)", 0.9, Some(1_796_600_000_000))]);
         claude["status"] = "allowed".into();
+        claude["utilization"] = 0.01.into();
+        assert!((pushed_windows(AgentKind::Claude, &claude)[0].percent - 0.01).abs() < 1e-9);
+        claude.as_object_mut().unwrap().remove("utilization");
         assert!(pushed_windows(AgentKind::Claude, &claude).is_empty());
         assert_eq!(pushed_windows(AgentKind::Claude, &json!({"status":"rejected","rateLimitType":"seven_day"})), [window("Weekly (7d)", 1.0, None)]);
     }

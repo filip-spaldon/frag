@@ -29,7 +29,7 @@ pub(crate) fn acp_model_options(model: &str, effort: &str) -> Vec<(&'static str,
     // CLI catalog lists variants such as gemini-4-hydrogen-low.
     let model = catalog::split_variant(model).map_or(model, |(base, _)| base);
     let mut options = vec![("model", model.to_owned())];
-    if !model.starts_with("gemini-pro-orchestrator") {
+    if !effort.is_empty() && !model.starts_with("gemini-pro-orchestrator") {
         options.push(("thought_level", effort.to_owned()));
     }
     options

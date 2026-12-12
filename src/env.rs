@@ -506,7 +506,6 @@ mod tests {
         let cfg = Config::load(&paths).unwrap();
         sync_agy(&paths, &cfg).unwrap();
         let root = paths.agy_root();
-        write(&root.join("antigravity-cli/cache/frag-models.tsv"), "gemini-x-low\tGemini X (Low)\ngemini-x-high\tGemini X (High)\n").unwrap();
         let env = root.join("antigravity-cli/settings.json");
         fs::write(&env, "{\n  \"model\": \"Gemini X (High)\"\n}\n").unwrap();
         sync_agy(&paths, &cfg).unwrap();
@@ -515,7 +514,10 @@ mod tests {
         let store = crate::store::Store::open_in_memory().unwrap();
         let mut cfg = Config::default();
         cfg.apply_last_used(&store, &paths);
-        assert_eq!((cfg.agents.agy.default_model.as_str(), cfg.agents.agy.default_effort.as_str()), ("gemini-x-high", "high"));
+        // The label is shown until the live models are known.
+        assert_eq!(cfg.agents.agy.default_model, "Gemini X (High)");
+        cfg.resolve_agy_label(&crate::adapters::agy::catalog::parse("gemini-x-low\tGemini X (Low)\ngemini-x-high\tGemini X (High)\n"));
+        assert_eq!((cfg.agents.agy.default_model.as_str(), cfg.agents.agy.default_effort.as_str()), ("gemini-x", "high"));
     }
 
     #[test]

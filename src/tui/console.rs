@@ -9,6 +9,9 @@ use serde::Deserialize;
 use rusqlite::OptionalExtension;
 use std::path::Path;
 
+#[path = "crew_tabs.rs"]
+mod crew_tabs;
+
 pub struct Console {
     pub sid: String,
     pub(super) external: bool,
@@ -26,9 +29,8 @@ pub struct Console {
     /// A destructive card option pressed once (card id, key, option): the same key again confirms it,
     /// only while it still names the same option (a refreshed HEAD card maps `2` to another action).
     armed: Option<(i64, crossterm::event::KeyCode, String)>,
-    plan_scroll: u16,
-    /// Largest useful scroll, set by the last draw.
-    plan_max: std::cell::Cell<u16>,
+    plan_view: crew_tabs::PlanView,
+    roles_view: crew_tabs::RolesView,
     pub(super) pending: Vec<i64>,
     role_index: usize,
     role_edit: Option<(RoleEdit, String)>,
@@ -77,6 +79,8 @@ struct Overview {
     /// that does not work stops there.
     worked_until: Option<i64>,
     pause_role: Option<Role>,
+    pause_reason: Option<String>,
+    fresh_context_pct: u8,
     permission_wait: bool,
 }
 
@@ -86,6 +90,9 @@ struct Plan {
     last: i64,
     ts: i64,
     version: i64,
+    agent: Option<AgentKind>,
+    model: Option<String>,
+    effort: Option<String>,
 }
 
 struct SnapshotDetails {
@@ -107,6 +114,8 @@ struct Progress {
     limits: std::collections::BTreeMap<Role, Option<i64>>,
     #[serde(default)]
     limit_pause: bool,
+    #[serde(default)]
+    goal: String,
     active: Option<Assignment>,
     #[serde(default)]
     queue: Vec<Assignment>,
@@ -125,7 +134,6 @@ struct RoleState {
     effort: String,
     status: String,
     tokens: i64,
-    subagents: i64,
     /// Subagents of the role that started and have not ended yet.
     running: Vec<String>,
     native: Option<String>,
@@ -142,16 +150,20 @@ impl Overview {
         let tracker = serde_json::from_str(&row.tracker)?;
         let runtime = serde_json::from_str(&row.runtime)?;
         let runtime_value: serde_json::Value = serde_json::from_str(&row.runtime)?;
+        let fresh_context_pct = runtime_value["config"]["fresh_context_pct"].as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .unwrap_or_else(|| crate::crew::config::CrewConfig::default().fresh_context_pct);
         let permission_wait = runtime_value["waiting"]["Permission"].is_object();
         // The latest pause event names the pause: a new HEAD pause is a new card, never armed by an old one.
-        let pause: Option<(i64, Option<String>)> = conn.query_row(
-            "SELECT id,role FROM crew_events WHERE session_id=?1 AND kind IN ('paused','driver_exit')
+        let pause: Option<(i64, Option<String>, String)> = conn.query_row(
+            "SELECT id,role,text FROM crew_events WHERE session_id=?1 AND kind IN ('paused','driver_exit')
              AND id > COALESCE((SELECT MAX(id) FROM crew_events WHERE session_id=?1 AND kind='resumed'),0)
              ORDER BY id DESC LIMIT 1",
-            [sid], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            [sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
         let card = Card::load(conn, sid, &row.status, Path::new(&row.cwd), &runtime_value)?
             .or_else(|| Card::paused(&row.status, &runtime_value, pause.as_ref().map_or(0, |p| p.0)));
-        let pause_role = pause.and_then(|(_, role)| role?.parse().ok());
+        let (pause_role, pause_reason) = pause.map_or((None, None), |(_, role, text)|
+            (role.and_then(|role| role.parse().ok()), Some(text)));
         let tasks = db::tasks(conn, sid)?;
         let continued = conn.query_row("SELECT json_extract(payload_json,'$.session') FROM crew_events
             WHERE session_id=?1 AND kind='continued' ORDER BY id LIMIT 1", [sid], |r| r.get(0)).optional()?.flatten();
@@ -169,11 +181,19 @@ impl Overview {
                 AND kind IN ('message','cost','paused','stopped','question','ask_user','permission')))",
             rusqlite::params![sid, start], |r| r.get(0))?;
         let plan = conn.query_row(
-            "SELECT id,COALESCE(json_extract(payload_json,'$.first'),1),
-                COALESCE(json_extract(payload_json,'$.last'),9223372036854775807),ts,
-                (SELECT COUNT(*) FROM crew_events WHERE session_id=?1 AND kind='plan')
-             FROM crew_events WHERE session_id=?1 AND kind='plan' ORDER BY id DESC LIMIT 1", [sid],
-            |r| Ok(Plan { id: r.get(0)?, first: r.get(1)?, last: r.get(2)?, ts: r.get(3)?, version: r.get(4)? }),
+            "SELECT p.id,COALESCE(json_extract(p.payload_json,'$.first'),1),
+                COALESCE(json_extract(p.payload_json,'$.last'),9223372036854775807),p.ts,
+                (SELECT COUNT(*) FROM crew_events WHERE session_id=?1 AND kind='plan'),
+                json_extract(t.payload_json,'$.agent'),json_extract(t.payload_json,'$.model'),
+                json_extract(t.payload_json,'$.effort')
+             FROM crew_events p LEFT JOIN crew_events t ON t.id=COALESCE(p.parent_id,
+                (SELECT id FROM crew_events WHERE session_id=?1 AND kind='turn' AND role='planner'
+                 AND id<p.id ORDER BY id DESC LIMIT 1))
+             AND t.session_id=p.session_id AND t.kind='turn' AND t.role='planner'
+             WHERE p.session_id=?1 AND p.kind='plan' ORDER BY p.id DESC LIMIT 1", [sid],
+            |r| Ok(Plan { id: r.get(0)?, first: r.get(1)?, last: r.get(2)?, ts: r.get(3)?, version: r.get(4)?,
+                agent: r.get::<_, Option<String>>(5)?.as_deref().and_then(AgentKind::parse),
+                model: r.get(6)?, effort: r.get(7)? }),
         ).optional()?;
         let snapshot = if row.preset == "snapshot" && row.approvals == "read-only" {
             let mut details = SnapshotDetails { plan: String::new(), results: Vec::new(), patches: Vec::new() };
@@ -202,9 +222,12 @@ impl Overview {
         )?;
         let mut statement = conn.prepare(
             "SELECT r.role,r.status,r.tokens_in+r.tokens_out,
-                (SELECT COUNT(*) FROM crew_events WHERE session_id=r.session_id AND role=r.role AND kind='subagent_start'),
                 r.native_id,
-                (SELECT COUNT(*) FROM crew_events WHERE session_id=r.session_id AND role=r.role AND kind='turn'),
+                (SELECT COUNT(*) FROM crew_events WHERE session_id=r.session_id AND role=r.role AND kind='turn'
+                    AND id>=COALESCE((SELECT parent_id FROM crew_events WHERE session_id=r.session_id
+                        AND role=r.role AND kind='fresh_session' ORDER BY id DESC LIMIT 1),0)
+                    AND id>COALESCE((SELECT id FROM crew_events WHERE session_id=r.session_id AND role=r.role
+                        AND kind='turn' AND json_extract(payload_json,'$.agent')<>r.agent ORDER BY id DESC LIMIT 1),0)),
                 (SELECT text FROM crew_events WHERE session_id=r.session_id AND role=r.role AND kind='turn' ORDER BY id DESC LIMIT 1),
                 (SELECT CASE WHEN e.kind='handoff' AND e.text='crew_done' AND t.ord IS NOT NULL
                         THEN 'task ' || t.ord || CASE WHEN t.tries > 1 THEN ' try ' || t.tries ELSE '' END || ' done'
@@ -231,14 +254,14 @@ impl Overview {
                  ORDER BY e.id DESC LIMIT 1)
              FROM crew_roles r WHERE r.session_id=?1")?;
         let roles = statement.query_map([sid], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?,
-            r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get::<_, Option<String>>(8)?, r.get(9)?)))?
+            r.get(4)?, r.get(5)?, r.get(6)?, r.get::<_, Option<String>>(7)?, r.get(8)?)))?
             .map(|r| -> Result<_> {
-                let (name, status, tokens, subagents, native, turns, assignment, result, running, activity) = r?;
+                let (name, status, tokens, native, turns, assignment, result, running, activity) = r?;
                 let running = running.map_or_else(Vec::new, |names| names.split('\u{1f}').map(str::to_owned).collect());
                 let role = name.parse()?;
                 let spec = row.roles.get(&role).and_then(Option::as_ref);
                 Ok(RoleState {
-                    role, status, tokens, subagents, running, native, turns, assignment, result, activity,
+                    role, status, tokens, running, native, turns, assignment, result, activity,
                     agent: spec.map(|spec| spec.agent),
                     model: spec.map_or_else(String::new, |spec| spec.model.clone()),
                     effort: spec.map_or_else(String::new, |spec| spec.effort.clone()),
@@ -257,7 +280,7 @@ impl Overview {
                 role.running.clear();
             }
         }
-        Ok(Self { title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, snapshot, branch_open, card, continued, worked_until, pause_role, permission_wait })
+        Ok(Self { title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, snapshot, branch_open, card, continued, worked_until, pause_role, pause_reason, fresh_context_pct, permission_wait })
     }
 
     fn can_finish(&self) -> bool {
@@ -299,7 +322,7 @@ impl Console {
         let folder_branch = if team || data.tracker.branch.is_some() { None } else { folder_branch(&data.row.cwd) };
         Ok(Self { picker: false, approval_index: 0, dismissed: None, folder_branch,
             data, sid, external, team, panel: false, tab: Tab::Chat, chat,
-            input: Input::default(), allow: None, armed: None, plan_scroll: 0, plan_max: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, sub_names: Vec::new(), overwrite: None,
+            input: Input::default(), allow: None, armed: None, plan_view: Default::default(), roles_view: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, sub_names: Vec::new(), overwrite: None,
             quotas: Vec::new(),
         })
     }
@@ -312,7 +335,7 @@ impl Console {
         let data = Overview::load(ctx, &self.sid)?;
         if data.plan.as_ref().is_some_and(|plan| self.data.plan.as_ref().is_none_or(|old| old.id != plan.id)) {
             self.tab = Tab::Plan;
-            self.plan_scroll = 0;
+            self.plan_view = Default::default();
         }
         // An error here must not stop the rest of the refresh: report it after the data is stored.
         let diff = if self.tab == Tab::Diff && data.row.tracker != self.data.row.tracker {
@@ -329,6 +352,7 @@ impl Console {
         }
         self.data = data;
         self.local_card();
+        if self.tab == Tab::Roles { self.roles_view.load(ctx, &self.sid, self.team)?; }
         let chat = self.chat.refresh(ctx, &self.sid);
         diff.and(chat)
     }
@@ -470,7 +494,7 @@ impl Console {
         }
         match key.code {
             KeyCode::Char('1') => self.tab = Tab::Chat,
-            KeyCode::Char('2') if self.data.plan.is_some() => self.tab = Tab::Plan,
+            KeyCode::Char('2') => self.tab = Tab::Plan,
             KeyCode::Char('3') => {
                 self.diff.numbers = self.data.task_numbers();
                 if let Some(snapshot) = &self.data.snapshot {
@@ -480,7 +504,10 @@ impl Console {
                 }
                 self.tab = Tab::Diff;
             }
-            KeyCode::Char('4') => self.tab = Tab::Roles,
+            KeyCode::Char('4') => {
+                self.roles_view.load(ctx, &self.sid, self.team)?;
+                self.tab = Tab::Roles;
+            }
             KeyCode::Char('p') if self.tab != Tab::Roles && !self.read_only() =>
                 return Ok(Some(Action::Command(Command::Pause))),
             // The Roles panel in the sidebar: `r` selects a role, `a m e o` change it from any tab.
@@ -491,8 +518,7 @@ impl Console {
                 && !(self.tab == Tab::Diff && key.code == KeyCode::Char('m') && self.data.can_finish()) =>
                 return self.role_key(ctx, key),
             key if self.tab == Tab::Chat => self.chat.key(ctx, &self.sid, key)?,
-            KeyCode::Up if self.tab == Tab::Plan => self.plan_scroll = self.plan_scroll.saturating_sub(1),
-            KeyCode::Down if self.tab == Tab::Plan => self.plan_scroll = (self.plan_scroll + 1).min(self.plan_max.get()),
+            key if self.tab == Tab::Plan => self.plan_view.key(key),
             _ if self.tab == Tab::Diff =>
                 return self.diff.key(&self.data.tracker, key, !self.read_only(), self.data.can_finish()).map(|cmd| cmd.map(Action::Command)),
             _ if self.tab == Tab::Roles => return self.role_key(ctx, key),
@@ -624,8 +650,12 @@ impl Console {
     fn role_key(&mut self, ctx: &Ctx, key: crossterm::event::KeyEvent) -> Result<Option<Action>> {
         use crossterm::event::{KeyCode, KeyModifiers};
         match key.code {
-            KeyCode::Up => self.role_index = self.role_index.saturating_sub(1),
-            KeyCode::Down => self.role_index = (self.role_index + 1).min(Role::ALL.len() - 1),
+            KeyCode::Up | KeyCode::Down => {
+                self.role_index = if key.code == KeyCode::Up { self.role_index.saturating_sub(1) }
+                    else { (self.role_index + 1).min(Role::ALL.len() - 1) };
+                self.roles_view.reset_scroll();
+            }
+            KeyCode::PageUp | KeyCode::PageDown => self.roles_view.scroll(key.code),
             _ if self.read_only() => {}
             _ => {
                 let role = Role::ALL[self.role_index];
@@ -845,8 +875,8 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, config: &Path, n
     if !content.is_empty() {
         match console.tab {
             Tab::Chat => console.chat.draw(frame, content, console.panel),
-            Tab::Plan => draw_plan(frame, content, data, console.plan_scroll, &console.plan_max),
-            Tab::Roles => draw_roles(frame, content, console, config),
+            Tab::Plan => console.plan_view.draw(frame, content, data),
+            Tab::Roles => crew_tabs::draw_roles(frame, content, console, config),
             Tab::Diff => console.diff.draw(frame, content),
         }
     }
@@ -946,13 +976,14 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
         vec![("↑↓", "Subagent", 0), ("space", "Toggle", 0), ("esc", "Close", 0)]
     } else {
         let mut keys = match console.tab {
-            Tab::Plan => vec![("↑↓", "Scroll", 1)],
+            Tab::Plan => vec![("↑↓", "Scroll", 1), ("enter", "Fold/expand", 2)],
             Tab::Roles if !console.read_only() => vec![("↑↓", "Role", 0), ("a m e o", "Change", 1),
                 ("s", "Subagents", 2), ("p", "Prompt", 2), ("ctrl+s", "Preset", 2)],
             Tab::Roles => vec![("↑↓", "Role", 1)],
             Tab::Chat => vec![("↑↓", "Scroll", 1), ("enter", "Expand", 2), ("f", "Filter", 1), ("r", "Role", 2)],
             Tab::Diff => Vec::new(),
         };
+        if console.tab == Tab::Roles && console.roles_view.can_scroll() { keys.push(("pgup/pgdn", "Details", 2)); }
         keys.push(("1-4", "Tabs", 1));
         if !console.read_only() && console.tab != Tab::Roles {
             if console.data.row.status == "running" { keys.push(("p", "Pause", 2)); }
@@ -962,115 +993,6 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
         keys
     };
     one(frame, area, Line::from(super::ui::fit_hints(&keys, usize::from(area.width))));
-}
-
-fn draw_roles(frame: &mut Frame, area: Rect, console: &Console, config: &Path) {
-    let data = &console.data;
-    let selected = Role::ALL[console.role_index];
-    let mut lines = Vec::new();
-    let narrow = area.width < 90;
-    let full_table = area.height >= 8;
-    let context = |role| data.runtime.role_context.get(&role)
-        .map_or_else(|| "-".into(), |usage| format!("{}%", usage.percent()));
-    if full_table {
-        let header = if narrow { "Role         ctx  Model · Effort · Tokens · State" }
-            else { "Role         ctx  Agent · Model · Effort · Access · Subagents · Tokens · State" };
-        lines.push(Line::styled(header, theme::bold()));
-    }
-    lines.extend(data.roles.iter().filter(|role| full_table || role.role == selected).map(|role| {
-        let subagents = data.row.roles.get(&role.role).and_then(Option::as_ref).map_or("—".into(), |spec| {
-            if spec.subagents.is_empty() { role.subagents.to_string() }
-            else if spec.subagents[0] == crate::crew::config::NO_SUBAGENTS { "none".into() } else { spec.subagents.join(", ") }
-        });
-        let running = role.running.iter().map(|name| format!(" ▸ {name}")).collect::<String>();
-        let ctx = context(role.role);
-        let ctx = if full_table { format!("{ctx:<4}") } else { format!("ctx {ctx}") };
-        let prefix = format!("{:<12} {ctx}", role_name(role.role));
-        let config = role.agent.map_or("off".into(), |agent| format!("{} {} {}", agent.name(), role.model, role.effort));
-        let text = if narrow {
-            let short = role.agent.map_or("off".into(), |_| format!("{} {}", role.model, role.effort));
-            format!("{prefix} {short} · {} · {}{running}", role.tokens, role.status)
-        } else {
-            format!("{prefix} {config} · {} · {subagents}{running} · {} · {}",
-                role.role.access(), role.tokens, role.status)
-        };
-        Line::styled(text, if role.role == selected && console.panel { theme::selected() } else { theme::plain() })
-    }));
-    if let Some(at) = console.subs {
-        let spec = data.row.roles.get(&selected).and_then(Option::as_ref);
-        lines.push(Line::styled(format!("Subagents of {selected} · space toggles · esc closes"), theme::bold()));
-        let room = usize::from(area.height).saturating_sub(lines.len()).max(1);
-        let first = (at + 1).saturating_sub(room);
-        lines.extend(console.sub_names.iter().enumerate().skip(first).take(room).map(|(i, name)| {
-            let on = spec.is_some_and(|spec| spec.allows_subagent(name));
-            Line::styled(format!("[{}] {name}", if on { "x" } else { " " }), if i == at { theme::selected() } else { theme::plain() })
-        }));
-    } else if let Some(role) = data.roles.iter().find(|role| role.role == selected) {
-        let detail_room = usize::from(area.height).saturating_sub(lines.len());
-        match (!console.team).then(|| crate::crew::prompts::additions(config, selected)) {
-            Some(Ok(Some(_))) => {
-                let path = format!("roles/{selected}.md");
-                let prompt = format!("Prompt built-in + {path}");
-                let width = usize::from(area.width);
-                if prompt.len() <= width {
-                    if detail_room > 2 { lines.push(Line::raw("")); }
-                    lines.push(Line::raw(prompt));
-                } else {
-                    let compact = format!("Prompt {path}");
-                    let path_lines = super::ui::wrap_line(&Line::raw(path), width);
-                    if detail_room > path_lines.len() {
-                        if detail_room > path_lines.len() + 2 { lines.push(Line::raw("")); }
-                        lines.push(Line::raw("Prompt built-in +"));
-                        lines.extend(path_lines);
-                    } else if compact.len() <= width {
-                        lines.push(Line::raw(compact));
-                    } else {
-                        lines.extend(path_lines);
-                    }
-                }
-            }
-            Some(source) => {
-                if detail_room > 2 { lines.push(Line::raw("")); }
-                lines.push(Line::raw(if source.is_ok() { "Prompt built-in" } else { "Prompt unavailable" }));
-            }
-            None => {}
-        }
-        lines.extend([
-            Line::raw(format!("ctx {} · {} turns · Native ID {}", context(selected), role.turns, role.native.as_deref().unwrap_or("—"))),
-            Line::raw(format!("Last assignment · {}", role.assignment.as_deref().unwrap_or("—"))),
-            Line::raw(format!("Last result · {}", role.result.as_deref().unwrap_or("—"))),
-        ]);
-    }
-    frame.render_widget(Paragraph::new(lines), area);
-}
-
-fn draw_plan(frame: &mut Frame, area: Rect, data: &Overview, scroll: u16, max: &std::cell::Cell<u16>) {
-    let Some(plan) = &data.plan else { return };
-    let lines = if let Some(snapshot) = &data.snapshot {
-        let mut lines = snapshot.plan.lines().map(|line| Line::raw(line.to_owned())).collect::<Vec<_>>();
-        for task in &data.tasks {
-            lines.push(Line::raw(""));
-            lines.push(Line::styled(format!("#{} {} · {} · {} tries", task.ord, task.input.title, task.status, task.tries), theme::bold()));
-            if snapshot.plan.is_empty() {
-                lines.push(Line::raw(task.input.details_md.clone()));
-            }
-            for (_, role, text) in snapshot.results.iter().filter(|(id, _, _)| *id == task.id) {
-                lines.push(Line::raw(format!("{} · {text}", role_name(*role))));
-            }
-        }
-        lines
-    } else {
-        data.tasks.iter().filter(|task| (plan.first..=plan.last).contains(&task.ord)).flat_map(|task| [
-            Line::styled(format!("{}. {}", task.ord, task.input.title), theme::bold()),
-            Line::raw(task.input.details_md.clone()),
-            Line::raw(format!("Verify · {}", task.input.verify_md)),
-            Line::raw(""),
-        ]).collect()
-    }.iter().flat_map(|line| super::ui::wrap_line(line, usize::from(area.width).max(1))).collect::<Vec<_>>();
-    let most = lines.len().saturating_sub(usize::from(area.height));
-    max.set(most.min(usize::from(u16::MAX)) as u16);
-    let scroll = usize::from(scroll).min(most);
-    frame.render_widget(Paragraph::new(lines.into_iter().skip(scroll).collect::<Vec<_>>()), area);
 }
 
 impl Overview {

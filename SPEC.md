@@ -636,60 +636,8 @@ shows a hidden session for good.
 | `R` | re-index native transcripts (and sync active remote workspace) |
 | `?` / `q` | help / quit |
 
-**Crew in the list and TUI (Phase 3).** Crew rows (`kind = crew`) show a State column with a
-glyph, done/total tasks and text: `◐ 2/5 Executor` running (active role), `! 2/5 question` or
-`approval` waiting for you, `⏸ 2/5 paused` or `⏸ 2/5 rate limit 14:05` (reset time, `?` when the agent gave none), `✓ 5/5 done` or `merge?` (a Git-mode
-crew with an open branch decision), `■ stopped`, `○ idle`. Sorting by State puts waiting crews first. Native rows
-show their usual activity there. Role sessions stay hidden and are not counted. At 50 columns
-Last active gives way to the title and State.
-
-**New session dialog (`n`, personal workspace).** Title, Folder (with Git status: repo, branch,
-clean or dirty), Changes (`snapshots` / `git` / `off`; `git` needs a clean repository root on a
-branch with a commit), Track also (extra snapshot roots), Approvals, Questions, Preset and one
-row per role (agent, model, effort, 5h quota use from the usage cache). `tab` moves between
-fields, `←→` pick, `^s` saves a preset (the previous `config.toml` is backed up first and its
-comments are kept), `enter` starts. `bypass` approvals need the word `bypass` typed. There is
-no goal field: the crew starts idle and the first message in the console is its goal. Shared
-workspace `n` keeps the legacy single-agent flow.
-
-**Crew console.** `enter` on a crew row. Header line: title, status, task progress, elapsed
-time, tokens, approvals. Tabs: `1 Chat`, `2 Plan` (appears when a plan exists, opens on a
-new Planner submission), `3 Diff`, `4 Roles`. At 120x30 a left column shows Roles, Tasks and
-Crew; short or narrow screens (under 37 columns for the sidebar plus content, or short height)
-show a one-line summary instead. The input line (multi-line, history, `@role` completion with
-`tab`) is always visible. `tab` toggles focus between input and panel; panel keys `1`-`4`
-change tabs, `p` pauses. `esc` leaves the console; the crew keeps running in the TUI process.
-Slash commands: `/pause /resume /steer /stop /fix /model /effort /agent /approvals`.
-- Chat: incremental projection of the crew events; long messages expand from the role
-  transcript; tool rows fold output and nest under subagents; `f` cycles a role filter.
-- Plan: tasks with details and verification; text sent while it is open is a plan change for
-  the Coordinator.
-- Diff: tracked tasks and files, selected patch, `u` undo with typed confirmation; Git mode
-  undoes committed tasks, snapshots undo files; merge/keep use the branch command.
-- Roles: per role config, access, subagents, tokens, state, native ID, last assignment and
-  result; `a m e o p ^s` change agent, model, effort, on/off, prompt, preset. Saving a preset
-  under an existing name asks for a second `enter`; a preset role may end in `:name,name` for
-  its subagents. The role a crew waits on you for shows `waiting`.
-- Approval cards: Allow applies to the card it was chosen on; a new card always starts on Deny.
-  Unsent console input is kept per crew while the console is closed. Snapshot diffs name files
-  relative to the tracked root; a file outside it keeps its absolute path and is marked.
-- Cards above the input: a question card ("Executor asks · via Coordinator", numbered options,
-  or type an answer) and an approval card (Deny/Allow, Deny preselected). Card keys work only
-  while the input is empty; a permission card never takes letters or digits. The input prompt
-  reads `Answer` while a question card is open. Replies carry the request ID, so a stale answer
-  is rejected by the engine.
-- A crew owned by another frag process opens read-only.
-
-**Quit guard.** `q` / `ctrl+c` with background agents or running crews opens the Quit dialog
-listing both. `k` pauses every crew hosted here (agents shut down, state saved) and quits;
-`esc` cancels.
-
-**Notifications.** `[crew] notify` (default false). When true, a `notify-send` is sent when a
-crew starts waiting for you or finishes; a missing binary is ignored.
-
-**Mock fixture mode.** With `FRAG_CREW_MOCK_SCRIPT=<file>` the TUI creates crews with the
-mock driver, blocks native launches and skips the Agy model probe. Used by tests and by the
-tmux check (`tests/fixtures/crew/tmux-console.json`); never set it for normal use.
+**Crew in the list and console.** Crew rows, the New session dialog, the console, the quit guard,
+notifications and the mock fixture mode are in section 16.5.
 
 **Workspaces (`w`, `p`, `R`).** Workspace selection (`App::workspace`) is strictly process-local
 and never written to `config.toml`, so concurrent terminals stay isolated. When remote workspaces
@@ -861,7 +809,7 @@ Skills, Subagents, Plugins (what each plugin brings; parts the other agent canno
 unsupported), Memory (indexed curated notes and episodes, `MEMORY.md` first), Workspaces (configured
 remote team workspaces with URL, role, `auto_publish`, sync timestamp, cached note/session/skill
 counts, synced skill names, instructions preview, and `R` sync), MCP, Roles (crew: default role
-specs, role prompts and user presets, see 16.x Crew) and Config (`config.toml`,
+specs, role prompts and user presets, see 16.5 Crew) and Config (`config.toml`,
 `mcp.toml`). `enter` opens the file in `$VISUAL` / `$EDITOR` (default `vi`); afterwards frag
 reloads the config and renders again. `1` / `2` / `3` give or take a skill, subagent or shared MCP
 server from Claude / Codex / Agy (`[skills.<n>]`, `[subagents.<n>]` in `config.toml`, `[servers.<n>]`
@@ -1027,148 +975,256 @@ the non-invasive model:
   `crates/frag-server/docker-compose.yml` targets `pgvector/pgvector:pg19` and `frag server init`
   generates deployment `docker-compose.yml` + `0600` `.env`.
 
-### 16.x Crew
+### 16.5 Crew
 
-The full design is `docs/superpowers/specs/2026-12-11-crew-orchestrator-design.md`.
-The mock driver and recorded protocol frames cover the engine without real agents.
+Crew is frag's own way to run the agents. The design is
+`docs/superpowers/specs/2026-12-11-crew-orchestrator-design.md`. The mock driver and recorded
+protocol frames (`tests/fixtures/crew/`, §8.4) cover the engine without real agents. Schema v9
+(additive): `sessions.kind/parent_id/role`, tables `crews`, `crew_roles`, `crew_tasks`,
+`crew_events`, `crew_inbox`.
 
-- Schema v9 (additive): `sessions.kind/parent_id/role`, tables `crews`, `crew_roles`,
-  `crew_tasks`, `crew_events`, `crew_inbox`. Role sessions are hidden (`crew-role`); archive and
-  trash of a crew session take its role sessions along.
-- `[crew]` config: approvals, changes, test, review, questions, budgets, tries, snapshot limits,
-  role specs `agent:model:effort` or `off`, presets `default`, `cheap`, `review-only` and user
-  presets. Coordinator and Executor cannot be off.
-- Engine on a `Driver` trait with a scripted `MockDriver`: routing through the Coordinator's tool
-  calls, plan then tasks, Tester then Reviewer after each task with changes, 3 tries then a
-  question to you, `crew_ask` via the Coordinator, approvals that apply from each role's next
-  turn, budgets and rate limits that pause, one follow-up turn for a role that ends without its
-  tool, and resume from SQLite after a crash.
-- Rate limits (Phase 4). A `RateLimited` event stops only that role: its assignment goes back
-  to the front of the queue, other roles' queued work keeps running, and the crew pauses only
-  when every queued assignment belongs to a limited role (`runtime.limits`, `limit_pause`; the
-  role shows `rate limit`). Agents report the reset as Unix seconds. The crew resumes by
-  itself at the reset plus 30 s, unless the user paused, stopped, resumed or restarted it since.
-  With no reset time it stays paused and says so (`reset time unknown`). Switching the limited
-  role's agent (`/agent`, Roles tab `a`) drops its limit and resumes. A hosted engine and
-  `frag crew run` wait in their loop for the timer; the TUI hosts paused rate-limited crews on
-  start, and `frag crew run` waits for a known future reset instead of resuming at once. The
-  console header shows `⏸ rate limit 14:05` and the footer names the role, the time and `/agent`.
-  Quit with such a crew only releases its engine (`Release`); the state stays paused.
-- Mid-session role changes (Phase 4): model and effort apply to the live process at the next
-  turn (respawn with a seed when the process cannot switch), an agent change respawns the role
-  with a seed, and optional roles (Planner, Tester, Reviewer) turn off and on from the Roles tab
-  (`a`, `m`, `e`, `o`) and `/model`, `/effort`, `/agent [@role]`. Turning a role off hands its
-  queued assignments to the Coordinator (a `handback` event, a Coordinator turn and a
-  `Decision:` line in its card); a role with a running turn or an open question cannot be turned
-  off. Coordinator and Executor cannot be turned off.
-- Subagents per role (Phase 4). `[crew.roles.<role>] subagents` and the fourth part of a preset
-  spec (`agent:model:effort:name,name`) list the shared subagents a role may use: empty = every
-  subagent enabled for its agent, `-` = none. In the console Roles tab `s` opens a picker for the
-  selected role (`space` toggles, `esc` closes); each toggle is a `SetRole` change. It does not
-  restart the role: the next process gets it. Claude: the crew plugin directory holds only the
-  allowed `agents/<name>.md` next to the edit hook. Codex and Agy: the role instructions list
-  only the allowed subagents (name, description, file). The Coordinator gets none. Claude's
-  built-in subagents (for example Explore) stay available; frag cannot remove them per role.
-  The Chat nests subagent lines under their parent tool line; `f` cycles the filter through
-  all, each role, then each subagent seen (the subagent line and everything under it).
-- Settings Roles tab (Phase 4): "<Role> default" rows edit `[crew.roles.<role>]` (`a` switches
-  the agent to that agent's defaults, `m` and `e` type model and effort, `x` returns to the
-  built-in); the `default` preset and user presets that leave a role out follow it, `cheap` and
-  `review-only` stay fixed. "<Role> prompt" rows open `roles/<role>.md` in `$VISUAL` / `$EDITOR`
-  (a missing file starts from the built-in prompt). User presets list with `r` rename and `x`
-  delete (asked twice). Every write goes through `config.toml` editing that keeps comments,
-  checks that the file and `[crew]` still parse and first writes `config.toml.bak.<epoch>`.
-- Team workspaces (Phase 4). Crews are local: crew events, tasks, role transcripts and diffs
-  have no snapshot format and are not scanned by frag-privacy, so sharing a crew (`p`) says
-  "crews stay local" and role MCP connections stay on the personal workspace. A crew session
-  that is in a team workspace anyway (`sessions.workspace` is not `personal`) opens as a
-  read-only console: the Chat, Plan, Diff and Roles tabs show, but there is no input, no card,
-  no undo or merge, no role change and no preset save, and the engine is never hosted for it
-  (`resume_rate_limited` skips it). A crew or role row that came from a workspace snapshot has
-  no crew data; it opens the read-only Detail with a banner instead of an agent. Missing:
-  a crew snapshot format with its privacy scan, so a team member can read another member's crew.
-- The Coordinator gets the current card, including the next runnable task, on each turn.
-  The built-in prompt routes or answers from that card. Each Executor turn gives the exact
-  `crew_done` fields, `summary` and `verification`. The current task ID is implicit.
-- Claude roles use a fresh stream-json session with private prompt and MCP files. Each role
-  keeps its process across turns. A rejected live model or permission-mode change starts a
-  fresh process seeded from frag history. The native session ID is informational. Claude
-  Coordinator launches expose crew MCP without native tools. Planner and Reviewer can use
-  Read, Glob, and Grep. Both launch in manual mode so Claude allows external MCP calls.
-- Codex roles open a fresh app-server thread and keep it across turns. Model and effort apply
-  on the next turn. Steering and interrupt use the ID from `turn/started`. The driver
-  preserves streamed and completed tool output, including file-change patches. A read-only
-  sandbox limits permissions for Planner, Reviewer, and Coordinator.
-- Antigravity roles open a fresh ACP session, verify model, effort and mode selectors, and
+**Ownership (Review 4).**
+- frag is the only way to use the agents. Agents only execute. frag owns the session, the
+  transcript, memory, skills, MCP tools and instructions; all of it is passed per launch. The
+  user's own agent homes are never read for a crew run.
+- frag's DB is the source of truth: the engine records every driver event as the transcript. It
+  never ingests native role transcripts. Native session files the agents write in frag's homes
+  are their own business.
+- No native resume. A role keeps one live agent process while the crew runs (one live driver per
+  role). A new process (frag restart, agent change, idle stop, crash) starts a fresh native
+  session seeded with a compact render of frag's transcript (task card, decisions, a summary and
+  the last turns); details stay reachable through `history_*`.
+- Role sessions are hidden (`crew-role`). Archive and trash of a crew session take its role
+  sessions along. Old sessions stay in the DB; continuing one starts a crew seeded from it.
+
+**Roles and presets.** Coordinator (routes, answers small things, no file tools, no subagents;
+required), Planner (read-only, writes the plan with a verify step per task), Executor (writes;
+required), Tester (tries each change, may add tests, never changes product code), Reviewer
+(read-only). Planner, Tester and Reviewer can be off. Planner off: the Coordinator gives work
+straight to the Executor. A role spec is `agent:model:effort`, `off`, or with a fourth part
+`agent:model:effort:name,name` (subagents).
+
+| Preset | Coordinator | Planner | Executor | Tester | Reviewer |
+|---|---|---|---|---|---|
+| `default` | claude haiku low | claude opus high | codex gpt-6.2-sol medium | claude sonnet medium | agy gemini-4-hydrogen high |
+| `cheap` | claude haiku low | off | codex gpt-6.1-sol medium | off | claude sonnet medium |
+| `review-only` | claude haiku low | off | codex gpt-6.1-sol low | codex gpt-6.1-sol low | claude opus high |
+
+User presets live in `[crew.presets.<name>]`. A role a user preset leaves out, and every role of
+`default`, follows `[crew.roles.<role>]` when set; `cheap` and `review-only` stay fixed.
+
+**Flow.** The first console message is the goal. The Coordinator gets the current card (including
+the next runnable task) on each turn and routes by tool calls: plan, then tasks. After each task
+with changes the Tester runs, then the Reviewer. A failed check goes back to the Executor; after
+`max_tries` (3) the Coordinator asks you. A role that ends a turn without its tool gets one
+follow-up turn. Each Executor turn gives the exact `crew_done` fields, `summary` and
+`verification`; the task ID is implicit. The crew resumes from SQLite after a crash.
+
+**Changes modes** (`[crew] changes`, per crew in the New session dialog and `--changes`).
+- `snapshots` (default): a private bare repo `<data>/snapshots/<session>.git` with
+  `--work-tree=/`. Each tracked root is scanned as a worktree, so a Git repository used as a
+  tracked root includes its eligible files. Undo per task or file is a new task that can itself
+  be undone. A file the snapshot could not hold (over `snapshot_max_file_mb`, past
+  `snapshot_max_files`, or not a regular file) is listed as omitted; undo refuses it and never
+  deletes or overwrites it. Undo checks every file first, writes restored files to temporary
+  siblings, then renames them. An existing file keeps its permissions; the snapshot restores
+  only the executable bit. A deleted file comes back as 0600 (0700 when executable), never wider.
+  A failed rename removes the staged files and names the files already restored. The Claude hook
+  acquires an immediate transaction for binding and enqueue, then waits up to five seconds for
+  frag to capture an edit baseline. For Codex, frag reverses eligible patches on a private copy
+  and checks that forward application reproduces the observed bytes. Deletion undo requires a
+  recorded baseline mode. Observed edits without a preimage are listed as untracked and cannot be
+  undone. Shell edits outside the tracked roots require advance coverage.
+- `git`: branch `frag/<session>` from a clean base (a clean repository root on a branch with a
+  commit), one commit per accepted task with a `Frag-Session` trailer. Undo is a revert commit;
+  history is never rewritten; a conflicted revert is aborted. Branch switches and merges use
+  `--no-overwrite-ignore`, so an ignored local file stops the action instead of being
+  overwritten. End actions: merge (fast-forward), keep, discard (typed `discard`). Never pushes.
+- `off`: edited files only, listed from events; no undo.
+- Undo always needs typed confirmation (`undo`). The Diff tab shows tracked tasks and files.
+
+**Approvals and cards.** `[crew] approvals`: `auto` (default; write roles run with the agent's
+automatic mode), `ask` (every permission request becomes a card), `bypass` (needs the typed word
+`bypass`). Read-only roles always use read-only modes (Claude plan or Read/Glob/Grep, Codex
+read-only sandbox, Agy plan). `/approvals` and `frag crew approvals` change the mode during the
+run; it applies from each role's next turn. Approval card: Deny/Allow, Deny preselected. Allow
+applies only to the card it was chosen on; a new card always starts on Deny. Card keys work only
+while the input is empty and a permission card never takes letters or digits. The engine polls
+native permission waits: a Claude cancellation or a Codex notification that resolves an
+outstanding request closes the matching card.
+
+**Questions.** `[crew] questions`: `ask` (default; roles may ask) or `assume` (they note
+assumptions). A role asks with `crew_ask` and ends its turn; the Coordinator answers from known
+context with `crew_answer` or forwards it with `crew_ask_user`. At most `max_questions_per_task`
+(3) per task; then the Coordinator decides or asks you. Sensitive questions (scope, deletion,
+outside files, public actions) always reach you. The question card shows "Executor asks · via
+Coordinator" with numbered options or a typed answer; the input prompt reads `Answer`. Replies
+carry the request ID, so a stale answer is rejected by the engine.
+
+**Budgets.** `budget_tokens` (600000) and `budget_minutes` (120) per crew pause it when
+exceeded.
+
+**Rate limits.** A `RateLimited` event stops only that role: its assignment goes back to the
+front of the queue, other roles' queued work keeps running, and the crew pauses only when every
+queued assignment belongs to a limited role (`runtime.limits`, `limit_pause`; the role shows
+`rate limit`). Agents report the reset as Unix seconds. The crew resumes by itself at the reset
+plus 30 s, unless the user paused, stopped, resumed or restarted it since. With no reset time it
+stays paused and says so (`reset time unknown`). Switching the limited role's agent (`/agent`,
+Roles tab `a`) drops its limit and resumes. A hosted engine and `frag crew run` wait in their
+loop for the timer; the TUI hosts paused rate-limited crews on start, and `frag crew run` waits
+for a known future reset instead of resuming at once. The console header shows
+`⏸ rate limit 14:05` and the footer names the role, the time and `/agent`. Quit with such a crew
+only releases its engine (`Release`); the state stays paused.
+
+**Mid-session role changes.** Model and effort apply to the live process at the next turn
+(respawn with a seed when the process cannot switch); an agent change respawns the role with a
+seed. Optional roles turn off and on from the Roles tab (`a`, `m`, `e`, `o`) and `/model`,
+`/effort`, `/agent [@role]`. Turning a role off hands its queued assignments to the Coordinator
+(a `handback` event, a Coordinator turn and a `Decision:` line in its card); a role with a
+running turn or an open question cannot be turned off. Coordinator and Executor cannot be off.
+
+**Subagents per role.** `[crew.roles.<role>] subagents` and the fourth part of a preset spec
+list the shared subagents a role may use: empty = every subagent enabled for its agent, `-` =
+none. In the Roles tab `s` opens a picker (`space` toggles, `esc` closes); each toggle is a
+`SetRole` change and does not restart the role: the next process gets it. Claude: the crew plugin
+directory holds only the allowed `agents/<name>.md` next to the edit hook. Codex and Agy: the
+role instructions list only the allowed subagents (name, description, file). The Coordinator gets
+none. Claude's built-in subagents (for example Explore) stay available; frag cannot remove them
+per role. The Chat nests subagent lines under their parent tool line; `f` cycles the filter
+through all, each role, then each subagent seen.
+
+**Drivers.**
+- Claude roles use a fresh stream-json session with private prompt and MCP files and keep their
+  process across turns. A rejected live model or permission-mode change starts a fresh process
+  seeded from frag history. The native session ID is informational. The Coordinator exposes crew
+  MCP without native tools. Planner and Reviewer can use Read, Glob and Grep. Both launch in
+  manual mode so Claude allows external MCP calls.
+- Codex roles open a fresh app-server thread and keep it across turns. Model and effort apply on
+  the next turn. Steering and interrupt use the ID from `turn/started`. The driver preserves
+  streamed and completed tool output, including file-change patches. A read-only sandbox limits
+  Planner, Reviewer and Coordinator.
+- Antigravity roles open a fresh ACP session, verify the model, effort and mode selectors, and
   keep the session across turns. The first prompt includes the role instructions and seed.
-  Interrupt answers pending ACP permissions with `cancelled` before cancelling the turn.
-  The driver may grant one-time approval to MCP calls addressed to the role's own frag
-  crew tools. The frag MCP server checks the driver identity, role, and arguments.
-- The engine polls native permission waits. A Claude cancellation or a Codex notification
-  resolving an outstanding request closes the matching permission card. Live control and
-  steering reads have a 500 ms deadline per request and observe Ctrl-C while waiting.
-- Changes:
-  - `snapshots`: a private bare repo `<data>/snapshots/<session>.git` with `--work-tree=/`.
-    Each tracked root is scanned as a worktree, so a Git repository used as a tracked root
-    includes its eligible files. Undo per task or file is a new task that can itself be undone.
-    A file the task snapshot could
-    not hold (over `snapshot_max_file_mb`, past `snapshot_max_files`, or not a regular file) is
-    listed as omitted; undo refuses it and never deletes or overwrites it. Undo checks every file
-    first, writes restored files to temporary siblings, then renames them. An existing file keeps
-    its permissions; the snapshot restores only the executable bit. A deleted file comes back
-    as 0600 (0700 when executable), never wider. A failed rename removes the staged files and
-    names the files already restored. The Claude hook acquires an immediate transaction for
-    binding and enqueue, then waits up to five seconds for frag to capture an edit baseline. For Codex, frag
-    reverses eligible patches on a private copy and checks that forward application reproduces
-    the observed bytes. Deletion undo requires a recorded baseline mode. Observed edits
-    without a preimage are listed as untracked and cannot be undone. Shell edits outside
-    the tracked roots require advance coverage.
-  - `git`: branch `frag/<session>` from a clean base, one commit per accepted task with a
-    `Frag-Session` trailer, revert, end actions merge (fast-forward) / keep / discard. Branch
-    switches and merges use `--no-overwrite-ignore`, so an ignored local file stops the action
-    instead of being overwritten. A conflicted revert is aborted.
-  - `off`: edited files only.
-- `frag mcp` crew tools need `FRAG_CREW` and `FRAG_ROLE` naming a crew and an enabled role.
-  Real crews also require `FRAG_CREW_DRIVER` and the role's session ID. Each role lists its
-  own crew tools plus `crew_status`, `history_*`, `memory_query`, `memory_read` and `memory_topic`.
-  `memory_write` and `memory_feedback` are for the Executor only. Team workspace tools are off
-  and a `workspace` argument other than `personal` is refused (crew data stays local). Calls
-  write rows of the role's own crew only. A driver-bound connection can list tools between
-  turns. Calls require an active turn for its role and the matching driver ID.
-- TUI (Phase 3, section 14): the New session dialog, the console with Chat, Plan, Diff and
-  Roles, question and approval cards, a quit guard, `[crew] notify` (default false) and
-  continue-as-crew. Crews are hosted on threads of the TUI process under the crew's session
-  lock and take commands from the same DB inbox as the CLI. Continue-as-crew (`enter` on a
-  native session) starts a crew whose first Coordinator prompt holds a note naming the old
-  session and a bounded newest-first history seed (16 KiB of lines, noting omitted lines and
-  pointing to `history_show`); a `continued` event links the two (not `parent_id`, which
-  cascades deletes). The old session is only read. Native resume moved to `o`.
-- CLI: `frag crew new` starts the configured role drivers and keeps the foreground engine
-  running. `frag crew show <id>` and `frag crew log <id>` read saved progress. Agents stream
-  text into one log row per message. Stop and pause commands can interrupt post-handoff
-  draining. `frag crew run <id>` starts fresh native sessions seeded from the role transcript.
-  The hidden `--driver mock --script <file>` option uses a fixture.
+  Interrupt answers pending ACP permissions with `cancelled` before cancelling the turn. The
+  driver may grant one-time approval to MCP calls addressed to the role's own frag crew tools;
+  the frag MCP server checks the driver identity, role and arguments.
+- Live control and steering reads have a 500 ms deadline per request and observe Ctrl-C while
+  waiting.
 
-Phase 2b authenticated checks used read-only credential mounts and disposable frag homes.
-Claude Haiku 5.5 low completed a snapshots task through Executor, Tester, and Reviewer,
-with role history and undo. A separate Claude run captured and undid an edit outside the
-tracked roots. Sensitive role questions reached a second CLI process and the answers reached
-the Executor. Switching ask → bypass → ask gave the Executor fresh sessions and restored a
-host permission prompt.
+**Console and list.** Crew rows (`kind = crew`) show a State column with a glyph, done/total
+tasks and text: `◐ 2/5 Executor` running (active role), `! 2/5 question` or `approval` waiting for
+you, `⏸ 2/5 paused` or `⏸ 2/5 rate limit 14:05` (`?` when the agent gave no reset), `✓ 5/5 done`
+or `merge?` (a Git-mode crew with an open branch decision), `■ stopped`, `○ idle`. Sorting by
+State puts waiting crews first. Role sessions stay hidden and are not counted. At 50 columns Last
+active gives way to the title and State.
+- New session dialog (`n`, personal workspace): Title, Folder (with Git status), Changes, Track
+  also (extra snapshot roots), Approvals, Questions, Preset and one row per role (agent, model,
+  effort, 5h quota use from the usage cache). `tab` moves, `←→` pick, `^s` saves a preset (the
+  previous `config.toml` is backed up and its comments kept), `enter` starts. `git` needs a clean
+  repository root on a branch with a commit. `bypass` needs the word typed. No goal field: the
+  crew starts idle. Shared workspace `n` keeps the legacy single-agent flow.
+- `enter` on a crew row opens the console. `enter` on a native session continues it as a crew:
+  the first Coordinator prompt holds a note naming the old session and a bounded newest-first
+  history seed (16 KiB of lines, noting omitted lines and pointing to `history_show`); a
+  `continued` event links the two (not `parent_id`, which cascades deletes). The old session is
+  only read. `o` resumes the last native segment in its agent (until Phase 5).
+- Header: title, status, task progress, elapsed time, tokens, approvals. Tabs: `1 Chat`,
+  `2 Plan` (appears when a plan exists, opens on a new Planner submission), `3 Diff`, `4 Roles`.
+  At 120x30 a left column shows Roles, Tasks and Crew; short or narrow screens (under 37 columns
+  for sidebar plus content, or short height) show a one-line summary. The input (multi-line,
+  history, `@role` completion with `tab`) is always visible; `tab` toggles focus between input
+  and panel; panel keys `1`-`4` change tabs, `p` pauses; `esc` leaves the console and the crew
+  keeps running in the TUI process. Unsent input is kept per crew. Slash commands: `/pause
+  /resume /steer /stop /fix /model /effort /agent /approvals`.
+- Chat: incremental projection of the crew events; long messages expand from the role transcript;
+  tool rows fold output; `f` filters by role and subagent. Plan: tasks with details and
+  verification; text sent while it is open is a plan change for the Coordinator. Diff: tracked
+  tasks and files, selected patch, `u` undo with typed confirmation (Git mode undoes committed
+  tasks, snapshots undo files), merge/keep/discard through `frag crew finish`; snapshot diffs name
+  files relative to the tracked root and a file outside it keeps its absolute path and is marked.
+  Roles: per role config, access, subagents, tokens, state, native ID, last assignment and result;
+  `a m e o p ^s s` change agent, model, effort, on/off, prompt, preset, subagents. Saving a
+  preset under an existing name asks for a second `enter`. The role a crew waits on you for shows
+  `waiting`.
+- Cards above the input: question card and approval card (see above). A crew owned by another
+  frag process opens read-only.
+- Quit guard: `q` / `ctrl+c` with background agents or running crews opens the Quit dialog
+  listing both. `k` pauses every crew hosted here (agents shut down, state saved) and quits; `esc`
+  cancels. In the list `k` on a hosted crew row stops it (confirmation).
+- Notifications: `[crew] notify` (default false). When true, `notify-send` runs when a crew starts
+  waiting for you or finishes; a missing binary is ignored.
+- Crews are hosted on threads of the TUI process under the crew's session lock and take commands
+  from the same DB inbox as the CLI.
+- Mock fixture mode: with `FRAG_CREW_MOCK_SCRIPT=<file>` the TUI creates crews with the mock
+  driver, blocks native launches and skips the Agy model probe. For tests and the tmux check
+  (`tests/fixtures/crew/tmux-console.json`); never set it for normal use.
 
-Round 2 used 36 additional model turns. Claude Git mode accepted a task after Tester and
-Reviewer, created one commit with the crew trailer and discarded the branch, restoring
-the original bytes. An authenticated stop at a pending Edit left the file unchanged.
-`frag crew run` started a fresh Executor, whose seed carried a marker from the old
-transcript. The Executor reused the marker, completed the edit after host approval, and
-snapshot undo restored the file. The unchanged routing scorer gave Haiku 5.5 low 19/20
-with the updated Coordinator prompt. The status-only case still called `crew_status`.
+**Settings Roles tab.** "<Role> default" rows edit `[crew.roles.<role>]` (`a` switches the agent
+to that agent's defaults, `m` and `e` type model and effort, `x` returns to the built-in). "<Role>
+prompt" rows open `roles/<role>.md` in `$VISUAL` / `$EDITOR` (a missing file starts from the
+built-in prompt). User presets list with `r` rename and `x` delete (asked twice). Every write goes
+through `config.toml` editing that keeps comments, checks that the file and `[crew]` still parse
+and first writes `config.toml.bak.<epoch>`.
 
-Codex GPT-6 Luna low completed the handoff for an outside-root update, and undo restored
-the exact original bytes. Antigravity Gemini 4 Hydrogen low edited and reread the tracked
-file and requested `frag/crew_done` with valid arguments. frag denied the ACP permission in
-that run. The scoped approval fix passed protocol tests. An authenticated Agy handoff
-with that fix remains open.
+**Team workspaces.** Crews are local: events, tasks, role transcripts and diffs have no snapshot
+format and are not scanned by frag-privacy, so sharing a crew (`p`) says "crews stay local" and
+role MCP connections stay on the personal workspace. A crew session that is in a team workspace
+anyway (`sessions.workspace` is not `personal`) opens as a read-only console: Chat, Plan, Diff
+and Roles show, but there is no input, no card, no undo or merge, no role change and no preset
+save, and the engine is never hosted for it. A crew or role row that came from a workspace
+snapshot has no crew data; it opens the read-only Detail with a banner.
+
+**CLI.** `frag crew new` (`--title`, `--cwd`, `--preset`, `--changes`, `--track`, `--approvals`,
+`--prompt`) starts the configured role drivers and keeps the foreground engine running. `show <id>`
+and `log <id>` read saved progress; agents stream text into one log row per message. `run <id>`
+continues a stopped or paused crew with fresh native sessions seeded from the role transcript (and
+waits for a known rate-limit reset). `message <id> <text>` (start with `@role` to address another
+role), `answer <id> <request> <text>` (also allow or deny for a permission request),
+`approvals <id> <auto|ask|bypass>`, `pause`, `resume`, `stop` (clears the queue), `undo <id> <task>
+[--path] --confirm undo`, `finish <id> merge|keep|discard` (discard needs `--confirm discard`). With a
+running engine the commands go through the DB inbox; without one they act directly. Stop and pause
+can interrupt post-handoff draining. The hidden `--driver mock --script <file>` option and
+`frag crew mock` use a fixture.
+
+**MCP crew tools.** `frag mcp` crew tools need `FRAG_CREW` and `FRAG_ROLE` naming a crew and an
+enabled role. Real crews also require `FRAG_CREW_DRIVER` and the role's session ID. Every role
+lists `crew_status`, `history_*`, `memory_query`, `memory_read` and `memory_topic`, plus its own:
+Coordinator `crew_run`, `crew_set_tasks`, `crew_task`, `crew_ask_user`, `crew_answer`; Planner
+`crew_submit_plan`, `crew_ask`; Executor `crew_done`, `crew_ask`; Tester `crew_diff`, `crew_test`,
+`crew_ask`; Reviewer `crew_diff`, `crew_review`, `crew_ask`. `memory_write` and `memory_feedback`
+are for the Executor only. Team workspace tools are off and a `workspace` argument other than
+`personal` is refused. Calls write rows of the role's own crew only. A driver-bound connection can
+list tools between turns; calls require an active turn for its role and the matching driver ID.
+
+**Config.** `[crew]`: `approvals`, `changes`, `test` (`auto`/`off`), `review` (`auto`/`off`),
+`questions`, `max_questions_per_task` (3), `max_tries` (3), `budget_tokens` (600000),
+`budget_minutes` (120), `notify` (false), `snapshot_max_files` (20000), `snapshot_max_file_mb`
+(5). `[crew.roles.<role>]` (`agent`, `model`, `effort`, `subagents`) and `[crew.presets.<name>]`
+(role = spec string). Unknown keys are rejected.
+
+**Live checks (Phase 2b).** Authenticated checks used read-only credential mounts and disposable
+frag homes. Claude Haiku 5.5 low completed a snapshots task through Executor, Tester and Reviewer,
+with role history and undo. A separate Claude run captured and undid an edit outside the tracked
+roots. Sensitive role questions reached a second CLI process and the answers reached the Executor.
+Switching ask, bypass, ask gave the Executor fresh sessions and restored a host permission prompt.
+Round 2 (36 turns): Claude Git mode accepted a task after Tester and Reviewer, created one commit
+with the crew trailer and discarded the branch, restoring the original bytes. An authenticated
+stop at a pending Edit left the file unchanged. `frag crew run` started a fresh Executor whose
+seed carried a marker from the old transcript; it reused the marker, completed the edit after host
+approval, and snapshot undo restored the file. The routing scorer gave Haiku 5.5 low 19/20; the
+status-only case still called `crew_status`. Codex GPT-6 Luna low completed the handoff for an
+outside-root update and undo restored the exact bytes. Antigravity Gemini 4 Hydrogen low edited and
+reread the tracked file and requested `frag/crew_done` with valid arguments; frag denied the ACP
+permission in that run, and the scoped approval fix passed protocol tests.
+
+**Open.**
+- An authenticated Agy handoff with the scoped approval fix (Phase 4 task 6).
+- Context percent per role is unknown.
+- A crew snapshot format with a privacy scan, so a team member can read another member's crew.
+- Claude built-in subagents cannot be removed per role.
+- Real-agent reset times: Claude reports `resetsAt`; Codex and Agy give none.
+- Phase 5: remove the native TUI (`o`, `frag resume`, PTY host, `write_native`), so shared
+  workspace sessions open as a crew too (ends N4 exception 1).
 
 ## 17. Initial content (seed)
 

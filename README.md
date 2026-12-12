@@ -57,6 +57,38 @@ frag doctor                            # versions, formats, protected paths
 
 In the TUI press `?` for all keys, `,` for settings, or `n` for a new session.
 
+## Crew
+
+A crew is a team of agents that works on one task in your folder. A Coordinator routes the work,
+an optional Planner writes the plan, an Executor edits, an optional Tester tries each change and
+an optional Reviewer reads it. Every role has its own agent, model and effort. frag keeps the
+session, the history and the shared layer; the agents only execute.
+
+Start one in the TUI with `n` (pick folder, changes mode, approvals and preset), then type the
+goal in the console. `enter` on an older session continues it as a crew. From the CLI:
+
+```sh
+frag crew new --preset default --changes snapshots --prompt "add a --json flag"
+frag crew show <id> | frag crew log <id>
+frag crew message <id> "also update the docs"
+frag crew pause|resume|stop <id>
+frag crew undo <id> <task> --confirm undo
+frag crew finish <id> merge|keep|discard
+```
+
+Presets: `default` (all five roles), `cheap` (Coordinator, Executor, Reviewer on cheaper models)
+and `review-only` (reviews current changes, no Planner). Save your own with `ctrl+s`; they go to
+`[crew.presets.<name>]` in `config.toml`.
+
+Safety:
+- Approvals default to `auto`. `ask` shows a card for every permission request (Deny is
+  preselected); `bypass` needs the typed word `bypass`.
+- Planner and Reviewer are read-only. The Coordinator has no file tools.
+- Changes are tracked: `snapshots` (private store, per task or file undo), `git` (a branch
+  `frag/<session>`, one commit per accepted task, never pushed) or `off`. Undo and discarding
+  a branch need typed confirmation.
+- Budgets (tokens, minutes) and rate limits pause the crew; it resumes by itself after a reset.
+
 ## Memory
 
 Out of the box, frag gives Claude, Codex and Agy a shared memory system with zero extra setup:

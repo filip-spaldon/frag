@@ -596,3 +596,10 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   read-only Detail; sharing a crew is refused; missing is a crew snapshot format with a privacy
   scan. Tests: 481, build and strict Clippy pass, tmux at the four sizes. Open: Claude built-in
   subagents cannot be removed per role, live check of the plugin agents in task 6.
+- 2026-12-12 Crew Phase 4 task 7 (docs only). SPEC: new section 16.5 Crew replaces the scattered
+  16.x notes and the crew text of section 14 (ownership from Review 4, roles and presets, changes
+  modes and undo, approvals and cards, questions, budgets, rate limits, mid-session changes,
+  subagents per role, drivers, console and list, Settings Roles tab, team workspaces, CLI, MCP
+  tools per role, config keys, Phase 2b live checks, open items). Section 14 keeps the key table
+  and points to 16.5. README: Crew part (start in the TUI and CLI, presets, safety). No code
+  changes. Open: authenticated Agy handoff (task 6), Phase 5 removes the native TUI.

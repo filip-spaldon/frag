@@ -62,7 +62,10 @@ impl Chat {
                     if let Some((id, role)) = request.zip(event.role) { self.questions.insert(id, role); }
                     format!("{role} asks")
                 }
-                "ask_user" => format!("{} asks · via Coordinator", asker.unwrap_or("Coordinator")),
+                "ask_user" => match asker.filter(|name| *name != "Coordinator") {
+                    Some(name) => format!("{name} asks · via Coordinator"),
+                    None => "Coordinator asks".into(),
+                },
                 "answer" if event.payload["answered_by"] == "coordinator" =>
                     format!("Coordinator answered {} (without you)", asker.unwrap_or("the question")),
                 "answer" | "permission_answer" => format!("You answered {}", asker.unwrap_or("the crew")),

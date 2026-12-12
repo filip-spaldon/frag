@@ -619,7 +619,9 @@ shows a hidden session for good.
 | Key | Action |
 |---|---|
 | `↑↓` / `jk` | move |
-| `enter` | resume the last native segment or reattach to a `[bg]` session |
+| `enter` | crew row: open its console; native session: continue as a new crew seeded from its frag history (the old session stays unchanged); `[bg]` row: reattach |
+| `o` | resume the last native segment in its native agent (until Phase 5) |
+| `k` | crew row hosted here: stop the crew (confirmation); other rows: move up |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
 | `p` | share private session / recover secret-blocked session sync |
 | `n` | new session |
@@ -633,6 +635,56 @@ shows a hidden session for good.
 | `m` | move a segment into another session |
 | `R` | re-index native transcripts (and sync active remote workspace) |
 | `?` / `q` | help / quit |
+
+**Crew in the list and TUI (Phase 3).** Crew rows (`kind = crew`) show a State column with a
+glyph, done/total tasks and text: `◐ 2/5 Executor` running (active role), `! 2/5 question` or
+`approval` waiting for you, `⏸ 2/5 paused` or `rate limit`, `✓ 5/5 done` or `merge?` (a Git-mode
+crew with an open branch decision), `■ stopped`, `○ idle`. Sorting by State puts waiting crews first. Native rows
+show their usual activity there. Role sessions stay hidden and are not counted. At 50 columns
+Last active gives way to the title and State.
+
+**New session dialog (`n`, personal workspace).** Title, Folder (with Git status: repo, branch,
+clean or dirty), Changes (`snapshots` / `git` / `off`; `git` needs a clean repository root on a
+branch with a commit), Track also (extra snapshot roots), Approvals, Questions, Preset and one
+row per role (agent, model, effort, 5h quota use from the usage cache). `tab` moves between
+fields, `←→` pick, `^s` saves a preset (the previous `config.toml` is backed up first and its
+comments are kept), `enter` starts. `bypass` approvals need the word `bypass` typed. There is
+no goal field: the crew starts idle and the first message in the console is its goal. Shared
+workspace `n` keeps the legacy single-agent flow.
+
+**Crew console.** `enter` on a crew row. Header line: title, status, task progress, elapsed
+time, tokens, approvals. Tabs: `1 Chat`, `2 Plan` (appears when a plan exists, opens on a
+new Planner submission), `3 Diff`, `4 Roles`. At 120x30 a left column shows Roles, Tasks and
+Crew; short or narrow screens (under 37 columns for the sidebar plus content, or short height)
+show a one-line summary instead. The input line (multi-line, history, `@role` completion with
+`tab`) is always visible. `tab` toggles focus between input and panel; panel keys `1`-`4`
+change tabs, `p` pauses. `esc` leaves the console; the crew keeps running in the TUI process.
+Slash commands: `/pause /resume /steer /stop /fix /model /effort /agent /approvals`.
+- Chat: incremental projection of the crew events; long messages expand from the role
+  transcript; tool rows fold output and nest under subagents; `f` cycles a role filter.
+- Plan: tasks with details and verification; text sent while it is open is a plan change for
+  the Coordinator.
+- Diff: tracked tasks and files, selected patch, `u` undo with typed confirmation; Git mode
+  undoes committed tasks, snapshots undo files; merge/keep use the branch command.
+- Roles: per role config, access, subagents, tokens, state, native ID, last assignment and
+  result; `a m e o p ^s` change agent, model, effort, on/off, prompt, preset.
+- Cards above the input: a question card ("Executor asks · via Coordinator", numbered options,
+  or type an answer) and an approval card (Deny/Allow, Deny preselected). Card keys work only
+  while the input is empty; a permission card never takes letters or digits. The input prompt
+  reads `Answer` while a question card is open. Replies carry the request ID, so a stale answer
+  is rejected by the engine.
+- A crew owned by another frag process opens read-only.
+
+**Quit guard.** `q` / `ctrl+c` with background agents or running crews opens the Quit dialog
+listing both. `k` pauses every crew hosted here (agents shut down, state saved) and quits;
+`esc` cancels.
+
+**Notifications.** `[crew] notify` (default false). When true, a `notify-send` is sent when a
+crew starts waiting for you or finishes; a missing binary is ignored.
+
+**Mock fixture mode.** With `FRAG_CREW_MOCK_SCRIPT=<file>` the TUI creates crews with the
+mock driver, blocks native launches and skips the Agy model probe. Used by tests and by the
+tmux check (`tests/fixtures/crew/tmux-console.json`); never set it for normal use.
 
 **Workspaces (`w`, `p`, `R`).** Workspace selection (`App::workspace`) is strictly process-local
 and never written to `config.toml`, so concurrent terminals stay isolated. When remote workspaces
@@ -1033,6 +1085,14 @@ The mock driver and recorded protocol frames cover the engine without real agent
   and a `workspace` argument other than `personal` is refused (crew data stays local). Calls
   write rows of the role's own crew only. A driver-bound connection can list tools between
   turns. Calls require an active turn for its role and the matching driver ID.
+- TUI (Phase 3, section 14): the New session dialog, the console with Chat, Plan, Diff and
+  Roles, question and approval cards, a quit guard, `[crew] notify` (default false) and
+  continue-as-crew. Crews are hosted on threads of the TUI process under the crew's session
+  lock and take commands from the same DB inbox as the CLI. Continue-as-crew (`enter` on a
+  native session) starts a crew whose first Coordinator prompt holds a note naming the old
+  session and a bounded newest-first history seed (16 KiB of lines, noting omitted lines and
+  pointing to `history_show`); a `continued` event links the two (not `parent_id`, which
+  cascades deletes). The old session is only read. Native resume moved to `o`.
 - CLI: `frag crew new` starts the configured role drivers and keeps the foreground engine
   running. `frag crew show <id>` and `frag crew log <id>` read saved progress. Agents stream
   text into one log row per message. Stop and pause commands can interrupt post-handoff

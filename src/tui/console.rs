@@ -406,7 +406,8 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
         Tab::Roles => draw_roles(frame, content, console),
         Tab::Diff => console.diff.draw(frame, content),
     }
-    let prompt = if console.tab == Tab::Plan { "Plan change" } else { "Message" };
+    let prompt = if data.card.as_ref().is_some_and(|card| !card.is_permission()) { "Answer" }
+        else if console.tab == Tab::Plan { "Plan change" } else { "Message" };
     let focused = !console.panel && !console.external;
     let input_text = format!("{prompt} › {}", console.input.display(focused));
     let input_scroll = input_text.lines().count().saturating_sub(usize::from(input.height));
@@ -419,9 +420,10 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
     } else if console.tab == Tab::Diff && console.panel { console.diff.hint(data.can_finish()) }
     else if console.tab == Tab::Roles && console.panel && !console.external {
         "↑↓ Role · a Agent · m Model · e Effort · o On/off · p Prompt · ^s Preset".into()
-    } else if focused && data.card.as_ref().is_some_and(|_| console.input.text().is_empty()) {
+    } else if focused && frame.area().height < 8 && data.card.as_ref().is_some_and(|_| console.input.text().is_empty()) {
         data.card.as_ref().map_or_else(String::new, |card| card.hint(console.allow))
-    } else if focused { "enter Send · alt+enter New line · tab Focus · esc Back".into() }
+    } else if focused && frame.area().width < 56 { "enter Send · tab Focus · esc Back".into() }
+    else if focused { "enter Send · alt+enter New line · tab Focus · esc Back".into() }
     else { "tab Focus · esc Back".into() };
     one(frame, footer, Line::styled(message.unwrap_or(&hint).to_owned(), theme::key()));
 }
@@ -430,14 +432,23 @@ fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
     let data = &console.data;
     let selected = Role::ALL[console.role_index];
     let mut lines = Vec::new();
-    if area.height >= 8 { lines.push(Line::styled("Role         Agent · Model · Effort · Access · Subagents · Context · Tokens · State", theme::bold())); }
+    let narrow = area.width < 90;
+    if area.height >= 8 {
+        let header = if narrow { "Role         Model · Effort · Tokens · State" } else { "Role         Agent · Model · Effort · Access · Subagents · Context · Tokens · State" };
+        lines.push(Line::styled(header, theme::bold()));
+    }
     lines.extend(data.roles.iter().filter(|role| area.height >= 8 || role.role == selected).map(|role| {
         let subagents = data.row.roles.get(&role.role).and_then(Option::as_ref).map_or("—".into(), |spec| {
             if spec.subagents.is_empty() { role.subagents.to_string() } else { spec.subagents.join(", ") }
         });
         let config = role.agent.map_or("off".into(), |agent| format!("{} {} {}", agent.name(), role.model, role.effort));
-        let text = format!("{:<12} {config} · {} · {subagents} · — · {} · {}",
-            role_name(role.role), role.role.access(), role.tokens, role.status);
+        let text = if narrow {
+            let short = role.agent.map_or("off".into(), |_| format!("{} {}", role.model, role.effort));
+            format!("{:<12} {short} · {} · {}", role_name(role.role), role.tokens, role.status)
+        } else {
+            format!("{:<12} {config} · {} · {subagents} · — · {} · {}",
+                role_name(role.role), role.role.access(), role.tokens, role.status)
+        };
         Line::styled(text, if role.role == selected && console.panel { theme::selected() } else { theme::plain() })
     }));
     if let Some(role) = data.roles.iter().find(|role| role.role == selected) {
@@ -492,13 +503,15 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, data: &Overview, tokens: &str) {
     let task_lines = data.tasks.iter().map(|task| {
         let diff = task.diff_stat.as_deref().and_then(|stat| serde_json::from_str::<DiffStat>(stat).ok())
             .map_or_else(String::new, |stat| format!(" · {} files", stat.files.len()));
-        Line::raw(format!("{} {} · {} · try {}{diff}", task.ord, task.input.title, task.status, task.tries))
+        let tries = if task.tries > 1 { format!(" · try {}", task.tries) } else { String::new() };
+        Line::raw(format!("{} {} · {}{tries}{diff}", task.ord, task.input.title, task.status))
     }).collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(task_lines).block(super::ui::pane("Tasks", false)), tasks);
+    frame.render_widget(Paragraph::new(task_lines).wrap(Wrap { trim: false }).block(super::ui::pane("Tasks", false)), tasks);
     let tracking = data.tracker.branch.clone().unwrap_or_else(|| {
         data.tracker.roots.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
     });
-    let mut text = format!("{}\n{} · {}\n{} · {tokens} tok · {}", data.row.cwd, data.row.changes, tracking, data.row.approvals, data.elapsed());
+    let tracking = if tracking == data.row.cwd { String::new() } else { format!(" · {tracking}") };
+    let mut text = format!("{}\n{}{}\n{} · {tokens} tok · {}", data.row.cwd, data.row.changes, tracking, data.row.approvals, data.elapsed());
     if let Some(old) = &data.continued {
         text.push_str(&format!("\ncontinues {}", old.chars().take(12).collect::<String>()));
     }

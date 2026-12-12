@@ -543,3 +543,19 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   marker from the seed. Agy reached the correct MCP call and exposed an ACP approval
   denial. Scoped approval passed a protocol fixture and awaits an authenticated
   handoff. Offline build, 425 tests, strict all-targets Clippy and diff checks pass.
+- 2026-12-12 Crew Phase 3 (console TUI, tasks 1-13). The TUI hosts crews on threads of its own
+  process: List State column (waits first), New session dialog with presets, the console (Chat,
+  Plan, Diff, Roles, input with `@role` and slash commands), question and approval cards, Stop
+  crew confirmation, quit guard, `[crew] notify` (default now false) and continue-as-crew
+  (`enter` on a native session; native resume moved to `o`). tmux check at 160x8, 120x30, 60x16
+  and 50x30 with a mock fixture (`tests/fixtures/crew/tmux-console.json`, script in
+  `~/Work/frag-crew/phase3/tmux-check.sh`, captures in `captures/`): create, question card,
+  role question, plan, diff, roles, list State, quit guard all readable. Fixed from the
+  captures: redundant "via Coordinator" on the Coordinator's own question, input prompt
+  `Answer` while a question card is open, duplicate card hint in the footer, task lines
+  clipped in the sidebar (wrap, `try N` only after a retry), duplicated path in the Crew
+  panel, a Roles tab that cut State off below 90 columns (compact rows), footer clipped at 50
+  columns. Offline build, 442 tests, strict all-targets Clippy pass. Open: snapshot diffs
+  show `a/dev/shm/...` (absolute path under the prefix), Roles panel shows `idle` for a Coordinator that is
+  waiting on you, context percent unknown, shared workspace crews, authenticated live check of
+  the console with real agents, restart the running TUI to pick up the new binary.

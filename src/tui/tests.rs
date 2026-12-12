@@ -3437,7 +3437,7 @@ fn crew_question_card_names_the_role_and_answers_through_the_inbox() -> anyhow::
     fx.app.on_key(code(KeyCode::Enter));
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let out = render(&mut fx.app, w, h);
-        for text in ["Executor asks · via Coordinator", "1 json", "2 toml", "Message"] {
+        for text in ["Executor asks · via Coordinator", "1 json", "2 toml", "Answer"] {
             assert!(out.contains(text), "{text} at {w}x{h}\n{out}");
         }
         if h > 8 { assert!(out.contains("Which format?"), "{w}x{h}\n{out}"); }

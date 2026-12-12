@@ -1,0 +1,223 @@
+{
+ "coordinator": [
+  [
+   {
+    "event": "sleep_ms",
+    "data": {
+     "ms": 1500
+    }
+   },
+   {
+    "event": "tool_call",
+    "data": {
+     "name": "crew_ask_user",
+     "arguments": {
+      "question": "Which layout should the sample use?",
+      "options": [
+       "flat",
+       "nested"
+      ]
+     }
+    }
+   }
+  ],
+  [
+   {
+    "event": "sleep_ms",
+    "data": {
+     "ms": 500
+    }
+   },
+   {
+    "event": "tool_call",
+    "data": {
+     "name": "crew_run",
+     "arguments": {
+      "role": "planner",
+      "instruction": "Do the next work"
+     }
+    }
+   }
+  ],
+  [
+   {
+    "event": "sleep_ms",
+    "data": {
+     "ms": 500
+    }
+   },
+   {
+    "event": "tool_call",
+    "data": {
+     "name": "crew_run",
+     "arguments": {
+      "role": "executor",
+      "instruction": "Do the next work"
+     }
+    }
+   }
+  ],
+  [
+   {
+    "event": "sleep_ms",
+    "data": {
+     "ms": 500
+    }
+   },
+   {
+    "event": "tool_call",
+    "data": {
+     "name": "crew_ask_user",
+     "arguments": {
+      "for": 7,
+      "question": "The Executor asks: may it also remove the old sample file?"
+     }
+    }
+   }
+  ],
+  [
+   {
+    "event": "sleep_ms",
+    "data": {
+     "ms": 120000
+    }
+   },
+   {
+    "event": "turn_done",
+    "data": {
+     "text": "Accepted.",
+     "structured": null
+    }
+   }
+  ]
+ ],
+ "planner": [
+  [
+   {
+    "event": "sleep_ms",
+    "data": {
+     "ms": 1500
+    }
+   },
+   {
+    "event": "text_delta",
+    "data": "Reading the sample. "
+   },
+   {
+    "event": "tool_call",
+    "data": {
+     "name": "crew_submit_plan",
+     "arguments": {
+      "tasks": [
+       {
+        "title": "Update sample",
+        "details_md": "Set the sample value to the flat layout.",
+        "verify_md": "Inspect the sample file."
+       },
+       {
+        "title": "Add a check",
+        "details_md": "Add one fixture check.",
+        "verify_md": "Run the check."
+       }
+      ]
+     }
+    }
+   }
+  ]
+ ],
+ "executor": [
+  [
+   {
+    "event": "sleep_ms",
+    "data": {
+     "ms": 1500
+    }
+   },
+   {
+    "event": "tool_call",
+    "data": {
+     "name": "crew_ask",
+     "arguments": {
+      "question": "May I also remove the old sample file?",
+      "scope": "sensitive"
+     }
+    }
+   }
+  ],
+  [
+   {
+    "event": "sleep_ms",
+    "data": {
+     "ms": 1500
+    }
+   },
+   {
+    "event": "mock_write",
+    "data": {
+     "path": "sample",
+     "text": "flat"
+    }
+   },
+   {
+    "event": "tool_call",
+    "data": {
+     "name": "crew_done",
+     "arguments": {
+      "summary": "Updated the sample",
+      "verification": "Sample checked"
+     }
+    }
+   }
+  ]
+ ],
+ "tester": [
+  [
+   {
+    "event": "sleep_ms",
+    "data": {
+     "ms": 1500
+    }
+   },
+   {
+    "event": "tool_call",
+    "data": {
+     "name": "crew_test",
+     "arguments": {
+      "result": "pass",
+      "evidence": "Fixture check",
+      "failures": []
+     }
+    }
+   }
+  ]
+ ],
+ "reviewer": [
+  [
+   {
+    "event": "sleep_ms",
+    "data": {
+     "ms": 1500
+    }
+   },
+   {
+    "event": "tool_call",
+    "data": {
+     "name": "crew_diff",
+     "arguments": {
+      "task": 1
+     }
+    }
+   },
+   {
+    "event": "tool_call",
+    "data": {
+     "name": "crew_review",
+     "arguments": {
+      "verdict": "pass",
+      "findings": []
+     }
+    }
+   }
+  ]
+ ]
+}

@@ -327,6 +327,9 @@ impl Command {
     }
 }
 
+/// Shown when a review-only crew falls back from git mode to snapshots on a dirty tree.
+pub const REVIEW_SNAPSHOTS: &str = "Dirty tree: review-only uses snapshots (your uncommitted files and branch stay as they are)";
+
 impl Engine {
     pub fn create(store: Store, paths: Paths, cfg: CrewConfig, source: impl Into<DriverSource>, request: NewCrew<'_>) -> Result<Self> {
         ensure!(!request.goal.trim().is_empty(), "crew title and goal are required");
@@ -334,7 +337,7 @@ impl Engine {
         Self::create_with_roles(store, paths, cfg, source, request, roles)
     }
 
-    pub fn create_with_roles(store: Store, paths: Paths, cfg: CrewConfig, source: impl Into<DriverSource>,
+    pub fn create_with_roles(store: Store, paths: Paths, mut cfg: CrewConfig, source: impl Into<DriverSource>,
         request: NewCrew<'_>, roles: Roles) -> Result<Self> {
         let source = source.into();
         cfg.validate()?;
@@ -348,6 +351,11 @@ impl Engine {
                 prompts::load(&paths.config_dir, role)?;
             }
         }
+        // A review-only crew reviews uncommitted work too: on a dirty tree git mode cannot start, so
+        // this crew uses private snapshots and never touches the user's files or branch.
+        let review_snapshots = has_goal && request.preset == "review-only" && cfg.changes == Changes::Git
+            && super::changes::dirty_tree(request.folder);
+        if review_snapshots { cfg.changes = Changes::Snapshots; }
         let tracker = Tracker::new(cfg.changes, request.folder, &paths.data_dir, &sid, request.extra,
             (cfg.snapshot_max_files, cfg.snapshot_max_file_mb))?;
         let runtime = Runtime {
@@ -375,6 +383,7 @@ impl Engine {
             db::encode(&engine.runtime)?, now_ms(), engine.runtime.status.to_string()])?;
         db::init_roles(&tx, &engine.sid, &engine.tracker.cwd, &engine.roles)?;
         if has_goal { engine.log(&tx, "user", None, request.goal, Value::Null)?; }
+        if review_snapshots { engine.log(&tx, "review_start", None, REVIEW_SNAPSHOTS, Value::Null)?; }
         tx.commit()?;
         if has_goal && request.preset == "review-only" { engine.start_review(request.goal)?; }
         Ok(engine)
@@ -418,6 +427,9 @@ impl Engine {
     }
 
     pub fn id(&self) -> &str { &self.sid }
+
+    /// The changes mode this crew tracks with (a review-only crew may fall back to snapshots).
+    pub fn changes(&self) -> Changes { self.tracker.mode }
 
     #[cfg(test)]
     pub fn active_role_key(&self) -> Option<(Role, String)> {
@@ -1419,7 +1431,9 @@ impl Engine {
             finished = true;
             if summary && self.runtime.queue.is_empty() && self.runtime.status == Status::Running {
                 self.runtime.status = Status::Done;
-                if self.runtime.config.memory == Memory::Auto && !self.runtime.budget_reached() {
+                // Proposed tasks wait for the user's pick: the crew is not finished, the pass runs after the picked work.
+                let proposed = db::tasks(&tx, &self.sid)?.iter().any(|task| task.status == TaskStatus::Proposed);
+                if self.runtime.config.memory == Memory::Auto && !self.runtime.budget_reached() && !proposed {
                     start_memory = schedule_memory_pass(&tx, &self.sid, &mut self.runtime, &self.tracker)?;
                 }
             }

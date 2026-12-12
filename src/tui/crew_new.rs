@@ -27,6 +27,8 @@ pub struct CrewNew {
     field: usize,
     git: String,
     git_allowed: bool,
+    /// Git mode is blocked only by uncommitted changes: a review-only crew starts in snapshots then.
+    git_dirty: bool,
     editing: Option<(Edit, String)>,
     quotas: Vec<(AgentKind, String)>,
     /// A preset name the user was warned about; enter on the same name overwrites it.
@@ -73,7 +75,7 @@ impl CrewNew {
             questions: cfg.questions, preset: "default".into(), roles: cfg.preset("default")?,
             mock_script: std::env::var_os("FRAG_CREW_MOCK_SCRIPT").map(|path| crate::crew::cli::script(Path::new(&path))).transpose()?,
             error: None, continues: None, fallback: None, track: String::new(), presets, field: 0, git: String::new(),
-            git_allowed: false, editing: None, quotas, overwrite: None, size: None,
+            git_allowed: false, git_dirty: false, editing: None, quotas, overwrite: None, size: None,
             generation: 0, wanted: None, scans: 0,
         };
         form.refresh_folder(ctx);
@@ -118,6 +120,7 @@ impl CrewNew {
 
     fn refresh_folder(&mut self, ctx: &Ctx) {
         self.git_allowed = false;
+        self.git_dirty = false;
         self.want_size(ctx, Instant::now());
         self.git = (|| {
             let path = folder_path(&ctx.paths.home, &self.cwd)?;
@@ -133,6 +136,7 @@ impl CrewNew {
             let root_selected = path.canonicalize().ok().as_deref() == Some(Path::new(&root));
             let committed = git_output(&path, &["rev-parse", "--verify", "HEAD"]).is_some();
             self.git_allowed = root_selected && branch.is_some() && clean && committed;
+            self.git_dirty = root_selected && branch.is_some() && !clean && committed;
             Some(format!("git repo · {} · {}{}", branch.as_deref().unwrap_or("detached"),
                 if clean { "clean" } else { "dirty" }, if root_selected { "" } else { " · choose repo root for git mode" }))
         })().unwrap_or_default();
@@ -181,9 +185,15 @@ impl CrewNew {
         self.refresh_folder(ctx);
         let folder = folder_path(&ctx.paths.home, &self.cwd).context("enter a folder")?;
         ensure!(folder.is_dir(), "folder does not exist");
-        ensure!(self.changes != Changes::Git || self.git_allowed, "git mode requires a clean repository root on a branch with a commit");
+        ensure!(self.changes != Changes::Git || self.git_ok(), "git mode requires a clean repository root on a branch with a commit");
         Ok(folder)
     }
+
+    /// Git mode can be chosen: a clean repository root, or a dirty one for a review-only crew
+    /// (which then starts in snapshots).
+    fn git_ok(&self) -> bool { self.git_allowed || (self.git_dirty && self.preset == "review-only") }
+
+    fn review_snapshots(&self) -> bool { self.changes == Changes::Git && !self.git_allowed && self.git_dirty && self.preset == "review-only" }
 
     pub fn extra(&self, ctx: &Ctx, folder: &Path) -> Vec<PathBuf> {
         if self.changes != Changes::Snapshots { return Vec::new(); }
@@ -245,12 +255,13 @@ impl CrewNew {
                     if text_edit(&mut self.cwd, key) {
                         self.want_size(ctx, Instant::now() + SIZE_DEBOUNCE);
                         self.git_allowed = false;
+                        self.git_dirty = false;
                         self.git = "checking on field exit".into();
                     }
                 }
                 Field::Track => { text_edit(&mut self.track, key); }
                 Field::Changes if horizontal(key) => {
-                    let modes = if self.git_allowed { &[Changes::Snapshots, Changes::Git, Changes::Off][..] }
+                    let modes = if self.git_ok() { &[Changes::Snapshots, Changes::Git, Changes::Off][..] }
                         else { &[Changes::Snapshots, Changes::Off][..] };
                     self.changes = cycle(modes, &self.changes, key);
                 }
@@ -303,6 +314,7 @@ impl CrewNew {
             Field::Changes => {
                 let note = match self.changes {
                     Changes::Snapshots => "private snapshots and undo",
+                    Changes::Git if self.review_snapshots() => "dirty tree: review-only uses snapshots",
                     Changes::Git => "session branch and task commits",
                     Changes::Off => "edited paths only",
                 };

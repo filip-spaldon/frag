@@ -883,8 +883,19 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - `frag crew show` prints `runtime: {head_moved, head_rewritten}`.
 - Fix: a reset made during a HEAD pause left `head_rewritten` false, so the card offered adopt;
   a resume or HEAD choice now refreshes the flag first (regression test).
-- Open: git mode needs a clean tree, so `review-only` can review uncommitted changes only in
-  snapshots mode; the crew config is frozen at creation (`fresh_context_pct` edits apply to new
-  crews only); a review-only crew runs a memory pass when it stops at the proposals and again
-  after the fixes.
+- Open: the crew config is frozen at creation (`fresh_context_pct` edits apply to new crews
+  only). Fixed in batch L: a review-only crew in git mode on a dirty tree starts in snapshots
+  mode, and no memory pass runs while proposed tasks wait for the user's pick.
 - 574 workspace tests (twice), strict all-targets Clippy 0 warnings. No TUI change.
+
+### 2026-12-12 · crew phase 12 batch L: review-only on a dirty git tree, memory pass after picks
+- A `review-only` crew with a goal in git changes mode on a dirty tree starts in snapshots mode
+  for that crew (never touches the user's uncommitted files or branch). `frag crew start` prints
+  and the Chat shows `Dirty tree: review-only uses snapshots (...)`; the New crew dialog offers
+  git on a dirty repository root only for `review-only`, with the Changes row
+  `git · dirty tree: review-only uses snapshots`. Other presets keep the clean-tree rule.
+- The memory pass no longer runs while any task is `proposed`: it runs once the picked work is
+  done and no proposed task remains (unpicked proposals keep it from running).
+- 3 new tests (engine dirty-tree fallback and refusal, memory pass skip, dialog); 577 workspace
+  tests (twice), strict all-targets Clippy 0 warnings. tmux: New crew dialog at 160x8, 120x30,
+  60x16, 50x30.

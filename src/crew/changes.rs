@@ -61,6 +61,16 @@ pub struct DiffStat {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EndAction { Merge, Keep, Discard }
 
+/// The folder is in a git work tree with uncommitted or untracked changes.
+pub fn dirty_tree(folder: &Path) -> bool {
+    let mut git = Command::new("git");
+    for (key, _) in std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_")) {
+        git.env_remove(key);
+    }
+    git.current_dir(folder).args(["-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])
+        .output().is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+}
+
 impl Tracker {
     pub fn new(mode: Changes, cwd: &Path, data: &Path, sid: &str, extra: &[PathBuf],
                limits: (usize, u64)) -> Result<Self> {

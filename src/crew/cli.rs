@@ -295,8 +295,10 @@ pub fn run(command: CrewCmd) -> Result<()> {
                 None => DriverSource::Real(Box::new(RealFactory)),
             };
             let live = matches!(source, DriverSource::Real(_));
+            let requested = cfg.changes;
             let engine = Engine::create(store, paths, cfg, source, request)?;
             let id = engine.id().to_owned();
+            if engine.changes() != requested { eprintln!("{}", engine::REVIEW_SNAPSHOTS); }
             let status = if live {
                 println!("crew {id} started; Ctrl-C pauses it, `frag crew show {id}` shows it");
                 engine::foreground(engine, Command::Run)?

@@ -1117,7 +1117,13 @@ turn starts a fresh session seeded from frag's transcript`.
 review of the current changes instead of a Coordinator plan. frag adds task 1 `Review the current
 changes` whose details hold the scope: in a git repo `git status --short`, the branch against its
 base (`origin/HEAD`, else `main` or `master`: log and diff stat) and `git diff HEAD` (bounded);
-elsewhere the request names the files. The Tester (when on and `test = auto`) runs the tests,
+elsewhere the request names the files. In git changes mode on a dirty tree (uncommitted or
+untracked files) a `review-only` crew with a goal starts anyway in snapshots mode for that crew:
+it never touches the user's uncommitted files or branch. `frag crew start` prints and the Chat
+shows `Dirty tree: review-only uses snapshots (your uncommitted files and branch stay as they
+are)`; the New crew dialog offers git mode on a dirty repository root only for `review-only` and
+its Changes row reads `git · dirty tree: review-only uses snapshots`. Other presets keep the
+clean-tree rule. The Tester (when on and `test = auto`) runs the tests,
 then the Reviewer (when on and `review = auto`) reports findings; with both off the crew starts
 normally. The last report accepts task 1 and gives the Coordinator all findings: its next
 `crew_set_tasks` adds them as `proposed` tasks, which never run on their own, and the Chat shows

@@ -2785,3 +2785,63 @@ fn review_only_starts_with_a_review_and_runs_only_picked_findings() -> Result<()
     assert_eq!(wire["args"]["tasks"], json!([2, 3]));
     Ok(())
 }
+
+#[test]
+fn review_only_skips_the_memory_pass_while_findings_wait_for_a_pick() -> Result<()> {
+    let finding = |title: &str| json!({"title":title,"details_md":"Fix it","verify_md":"Check it"});
+    let script = Script([
+        (Role::Tester, vec![vec![call("crew_test", json!({"result":"fail","evidence":"1 failing","failures":["parse"]}))]]),
+        (Role::Reviewer, vec![vec![call("crew_review", json!({"verdict":"fail","findings":["off by one"]}))]]),
+        (Role::Coordinator, vec![
+            vec![call("crew_set_tasks", json!({"tasks":[finding("Fix off by one")]})), message("One finding.")],
+            vec![assign(Role::Executor)],
+            vec![message("Fixed.")],
+            vec![message("Saved nothing")],
+        ]),
+        (Role::Executor, vec![vec![done()]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let cfg = off();
+    assert_eq!(cfg.memory, Memory::Auto);
+    let roles = cfg.preset("review-only")?;
+    let mut engine = Engine::create_with_roles(fixture.store()?, fixture.paths.clone(), cfg, script, NewCrew {
+        title: "Review", goal: "Review my changes", folder: &fixture.folder, preset: "review-only", extra: &[], bypass_confirmation: None,
+    }, roles)?;
+    let sid = engine.id().to_owned();
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&fixture.store()?.conn, &sid)?.status, "done");
+    assert_eq!(memory_passes(&fixture, &sid)?, 0, "no pass while a proposed task waits");
+    engine.command(Command::RunTasks(vec![2]))?;
+    drive(&mut engine)?;
+    assert_eq!(memory_passes(&fixture, &sid)?, 1, "one pass once the picked work is done");
+    Ok(())
+}
+
+#[test]
+fn review_only_on_a_dirty_git_tree_uses_snapshots_and_other_presets_refuse() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let git = |args: &[&str]| -> Result<String> {
+        let out = std::process::Command::new("git").args(args).current_dir(&fixture.folder).output()?;
+        anyhow::ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    };
+    git(&["init", "-q", "-b", "main"])?;
+    fs::write(fixture.folder.join("a.txt"), "base")?;
+    git(&["add", "."])?;
+    git(&["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "-m", "Base"])?;
+    fs::write(fixture.folder.join("a.txt"), "user edit")?;
+    let cfg = CrewConfig { changes: Changes::Git, memory: Memory::Off, ..CrewConfig::default() };
+    let request = |preset| NewCrew { title: "Review", goal: "Review my changes", folder: &fixture.folder, preset,
+        extra: &[], bypass_confirmation: None };
+    let error = Engine::create_with_roles(fixture.store()?, fixture.paths.clone(), cfg.clone(), Script::default(),
+        request("default"), cfg.preset("default")?).err().ok_or_else(|| anyhow::anyhow!("default preset must refuse a dirty tree"))?;
+    assert!(format!("{error:#}").contains("clean working tree"), "{error:#}");
+    let engine = Engine::create_with_roles(fixture.store()?, fixture.paths.clone(), cfg.clone(), Script::default(),
+        request("review-only"), cfg.preset("review-only")?)?;
+    assert_eq!(engine.changes(), Changes::Snapshots);
+    assert_eq!(db::crew(&fixture.store()?.conn, engine.id())?.changes, "snapshots");
+        assert!(db::events(&fixture.store()?.conn, engine.id())?.iter().any(|e| e.text == super::engine::REVIEW_SNAPSHOTS));
+    assert_eq!(git(&["symbolic-ref", "--short", "HEAD"])?, "main");
+    assert_eq!(fs::read_to_string(fixture.folder.join("a.txt"))?, "user edit");
+    Ok(())
+}

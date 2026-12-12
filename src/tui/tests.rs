@@ -4346,3 +4346,28 @@ fn crew_bare_approvals_opens_a_picker_and_fix_numbers_pick_tasks() -> anyhow::Re
     assert!(matches!(send(&mut fx, "/fix the typo")?, Some(Action::Command(Command::Message(text))) if text == "Fix request: the typo"));
     Ok(())
 }
+
+#[test]
+fn crew_new_dialog_lets_review_only_start_on_a_dirty_git_tree_in_snapshots() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let folder = fx.dir.path().join("repo");
+    std::fs::create_dir_all(&folder)?;
+    let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&folder).output().map(|out| assert!(out.status.success()));
+    git(&["init", "-q", "-b", "main"])?;
+    git(&["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "Base"])?;
+    std::fs::write(folder.join("dirty"), "user edit")?;
+    fx.app.cwd = folder.display().to_string();
+    fx.app.ctx.cfg.crew.changes = crate::crew::model::Changes::Git;
+    fx.app.on_key(ch('n'));
+    let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
+    assert!(form.folder(&fx.app.ctx).is_err(), "default preset keeps the clean-tree rule");
+    form.preset = "review-only".into();
+    assert!(form.folder(&fx.app.ctx).is_ok());
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let out = render(&mut fx.app, w, h);
+        assert!(out.contains("New session"), "{out}");
+    }
+    let out = render(&mut fx.app, 160, 30);
+    assert!(out.contains("dirty tree: review-only uses snapshots"), "{out}");
+    Ok(())
+}

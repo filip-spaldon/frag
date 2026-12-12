@@ -2967,8 +2967,8 @@ fn crew_chat_composes_tool_results_and_attributes_answers() -> anyhow::Result<()
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("Read") && out.contains("Explore") && out.contains("Executor asks")
-        && out.contains("You answered Executor") && !out.contains("result payload"), "{out}");
+    assert!(out.contains("Read") && out.contains("Explore") && out.contains("? asks: Which option?")
+        && out.contains("You  answer for the Executor") && !out.contains("result payload"), "{out}");
     fx.app.on_key(code(KeyCode::Tab));
     fx.app.on_key(code(KeyCode::Up));
     fx.app.on_key(code(KeyCode::Up));
@@ -3014,12 +3014,16 @@ fn crew_chat_shows_whole_messages_and_scrolls_through_them() -> anyhow::Result<(
     }
     let out = render(&mut fx.app, 120, 30);
     assert!(out.contains("finalword"), "{out}");
-    // A tool call stays one line and a long paste is folded until enter.
+    // A tool call stays one line and a long paste scrolls through its last line.
     fx.app.on_key(code(KeyCode::Tab));
     fx.app.on_key(code(KeyCode::Home));
-    let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("pasted") && out.contains("more lines") && !out.contains("lastpasted"), "{out}");
-    assert!(out.contains("Bash  first line") && !out.contains("toolend"), "{out}");
+    let mut out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("pasted") && !out.contains("lastpasted"), "{out}");
+    for _ in 0..5 {
+        fx.app.on_key(code(KeyCode::PageDown));
+        out.push_str(&render(&mut fx.app, 120, 30));
+    }
+    assert!(out.contains("lastpasted") && out.contains("first line of a command") && !out.contains("toolend"), "{out}");
     Ok(())
 }
 
@@ -4014,7 +4018,7 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
     fx.app.on_key(code(KeyCode::Enter));
     settle_live(&mut fx.app, crate::model::now_ms());
     let out = render(&mut fx.app, 160, 40);
-    assert!(out.contains("▸ Executor · Explore · find the search SQL · 2 tools · 31k tok"), "{out}");
+    assert!(out.contains("▸ Explore  subagent find the search SQL") && out.contains("2 tools · 31k tok"), "{out}");
     assert!(out.contains("▸ Scout") && out.contains("5h Claude 42%") && out.contains("2 files +3 -1"), "{out}");
     fx.app.on_key(code(KeyCode::Tab));
     fx.app.on_key(ch('4'));
@@ -4034,7 +4038,7 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     console.refresh(&fx.app.ctx)?;
     let out = render(&mut fx.app, 160, 40);
-    assert!(!out.contains("▸ Scout") && out.contains("Executor · Scout"), "{out}");
+    assert_eq!(out.matches("▸ Scout").count(), 1, "{out}"); // Chat keeps the historical run.
     // A long folder path keeps one line of the Crew pane: the quota stays visible at 120x30.
     let long = format!("/tmp/{}", "deeply-nested-folder/".repeat(8));
     fx.app.ctx.store.conn.execute("UPDATE sessions SET cwd=?2 WHERE id=?1", rusqlite::params![sid, long])?;

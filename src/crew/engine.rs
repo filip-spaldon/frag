@@ -682,8 +682,10 @@ impl Engine {
             }
             Command::Approvals(mode, confirmation) => {
                 check_approvals(mode, confirmation.as_deref())?;
+                let previous = self.runtime.approvals;
                 self.runtime.approvals = mode;
-                self.log(&tx, "approvals", None, &format!("Approvals set to {mode} for new turns"), json!(mode))?;
+                self.log(&tx, "approvals", None, &format!("Approvals set to {mode} for new turns"),
+                    json!({"from":previous,"to":mode}))?;
             }
             Command::SetRole(role, spec) => {
                 if spec.is_none() {
@@ -697,7 +699,7 @@ impl Engine {
                 super::config::validate_roles(&next)?;
                 db::set_role(&tx, &self.sid, &self.tracker.cwd, role, spec.as_ref())?;
                 tx.execute("UPDATE crews SET roles_json=?2 WHERE session_id=?1", params![self.sid, db::encode(&next)?])?;
-                self.log(&tx, "role_changed", None, &format!("Updated {role}"), json!({"role":role}))?;
+                self.log(&tx, "role_changed", None, &format!("Updated {role}"), json!({"role":role,"config":spec}))?;
                 if spec.is_none() {
                     // Work queued for a role that is now off goes back to the Coordinator, who sees it as a turn and a decision.
                     let mut handed = 0;
@@ -1440,9 +1442,21 @@ impl Engine {
                     _ => unreachable!(),
                 };
                 ensure!(role != Role::Coordinator || !matches!(self.source, DriverSource::Mock(_)), "coordinator cannot run external tools or subagents");
+                let mut payload = json!({"id":id,"name":name});
+                if name == "fileChange" && let Ok(Value::Array(changes)) = serde_json::from_str(summary) {
+                    let mut remaining = 32_000usize;
+                    payload["files"] = Value::Array(changes.iter().filter_map(|change| {
+                        let path = change["path"].as_str()?;
+                        let diff = change["diff"].as_str().unwrap_or_default();
+                        let (added, removed) = super::driver::patch_counts(diff);
+                        let detail = if remaining < 3 { String::new() } else { prompts::short(diff, remaining.min(8_000)) };
+                        remaining -= detail.len();
+                        Some(json!({"path":path,"added":added,"removed":removed,"diff":detail}))
+                    }).collect());
+                }
                 let event_id = db::event(&tx, &self.sid, EventInput { kind, role: Some(role), task: turn.assignment.task,
                     parent: parent.and_then(|id| turn.tools.get(id).copied()).or(Some(turn.event_id)),
-                    text: &prompts::short(summary, 4_000), payload: json!({"id":id,"name":name}) })?;
+                    text: &prompts::short(summary, 4_000), payload })?;
                 turn.tools.insert(id.clone(), event_id);
                 self.open_tools.insert(id.clone());
             }
@@ -1455,13 +1469,30 @@ impl Engine {
                 ensure!(role != Role::Coordinator || !matches!(self.source, DriverSource::Mock(_)), "coordinator cannot run external tools or subagents");
                 self.open_tools.remove(id);
                 let mut payload = json!({"id":id});
+                let mut text = prompts::short(summary, 4_000);
+                if let DriverEvent::ToolEnd { ok, .. } = &event {
+                    payload["ok"] = json!(ok);
+                    if let Ok(item) = serde_json::from_str::<Value>(summary)
+                        && item["type"] == "commandExecution"
+                    {
+                        payload["exit_code"] = item["exitCode"].clone();
+                        if let Some(output) = item["aggregatedOutput"].as_str().filter(|output| !output.is_empty()) {
+                            text = output.to_owned();
+                            if output.len() > 8_000 {
+                                text = prompts::short(output, 6_000);
+                                payload["output_tail"] = json!(&output[output.ceil_char_boundary(output.len() - 2_000)..]);
+                            }
+                            payload["complete_output"] = json!(true);
+                        }
+                    }
+                }
                 if let DriverEvent::SubagentEnd { tokens, .. } = &event {
                     add_usage(&tx, &self.sid, &mut self.runtime, role, 0, *tokens)?;
                     payload["tokens"] = json!(tokens);
                 }
                 db::event(&tx, &self.sid, EventInput { kind: "tool_result", role: Some(role), task: turn.assignment.task,
                     parent: turn.tools.get(id).copied().or(Some(turn.event_id)),
-                    text: &prompts::short(summary, 4_000), payload })?;
+                    text: &text, payload })?;
             }
             DriverEvent::MockWrite { .. } | DriverEvent::SleepMs { .. } => unreachable!(),
         }
@@ -1678,9 +1709,16 @@ fn begin_turn(db: &Connection, sid: &str, state: &mut Runtime, assignment: Assig
     let role = assignment.role;
     let approvals = matches!(role.access(), Access::Tests | Access::Write).then_some(state.approvals);
     let key = uuid::Uuid::new_v4().to_string();
+    let (agent, model, effort): (Option<String>, Option<String>, Option<String>) = db.query_row(
+        "SELECT agent,model,effort FROM crew_roles WHERE session_id=?1 AND role=?2",
+        params![sid, role.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let task: Option<(i64, u32)> = assignment.task.map(|id| db.query_row(
+        "SELECT ord,tries FROM crew_tasks WHERE session_id=?1 AND id=?2",
+        params![sid, id], |row| Ok((row.get(0)?, row.get(1)?))).optional()).transpose()?.flatten();
     let event_id = db::event(db, sid, EventInput {
         kind: "turn", role: Some(role), task: assignment.task, parent: None,
-        text: &assignment.text, payload: json!({"access":role.access(), "approvals":approvals, "turn_key":key}),
+        text: &assignment.text, payload: json!({"access":role.access(),"approvals":approvals,"turn_key":key,
+            "agent":agent,"model":model,"effort":effort,"task_ord":task.map(|t| t.0),"try":task.map(|t| t.1)}),
     })?;
     db.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2", params![sid, role.to_string()])?;
     transcript::user(db, sid, role, &key, &assignment.text)?;
@@ -2077,6 +2115,9 @@ impl Workflow<'_> {
                 self.db.execute("UPDATE crew_tasks SET status='running',tries=tries+1,before_ref=?3,test_json=NULL,review_json=NULL
                     WHERE session_id=?1 AND id=?2",
                     params![self.sid, pending.id, self.tracker.tasks[&pending.id].before])?;
+                self.event("task_dispatched", &format!("Task {} to Executor", pending.ord),
+                    json!({"task_ord":pending.ord,"try":pending.tries + 1,
+                    "snapshot":self.tracker.mode == Changes::Snapshots && pending.tries == 0}))?;
                 self.queue(role, Some(pending.id), format!("{text}\nTask: {}\n{}\nVerify: {}",
                     pending.input.title, pending.input.details_md, pending.input.verify_md));
             }
@@ -2114,7 +2155,11 @@ impl Workflow<'_> {
     fn accept(&mut self, id: TaskId, evidence: &str) -> Result<()> {
         let stat = self.capture(id, true)?;
         db::status(self.db, self.sid, id, TaskStatus::Accepted)?;
-        self.event("accepted", &format!("Accepted task {id}"), json!(stat.files.len()))?;
+        let tasks = db::tasks(self.db, self.sid)?;
+        let task = tasks.iter().find(|task| task.id == id).context("task does not belong to this crew")?;
+        self.event("accepted", &format!("Accepted task {id}"), json!({"task_ord":task.ord,
+            "files":stat.files.len(),"stat":stat.stat.lines().last(),"snapshot":self.tracker.mode == Changes::Snapshots,
+            "all_done":tasks.iter().all(|task| matches!(task.status, TaskStatus::Accepted | TaskStatus::Skipped))}))?;
         self.coordinator(Some(id), &format!("Task accepted, {} changed files. {evidence}", stat.files.len()));
         Ok(())
     }

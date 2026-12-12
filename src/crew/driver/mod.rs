@@ -6,6 +6,7 @@ pub mod mock;
 pub mod process;
 mod rpc;
 
+pub(super) use codex::patch_counts;
 use super::config::RoleConfig;
 use super::model::{Access, Approvals, ContextUsage, Role};
 use crate::adapters::HeadlessRequest;

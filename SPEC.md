@@ -1243,7 +1243,11 @@ active gives way to the title and State.
   also (extra snapshot roots), Approvals, Questions, Preset and one row per role (agent, model,
   effort, 5h quota use from the usage cache). `tab` moves, `←→` pick, `^s` saves a preset (the
   previous `config.toml` is backed up and its comments kept), `enter` starts. `git` needs a clean
-  repository root on a branch with a commit. `bypass` needs the word typed. When the folder has
+  repository root on a branch with a commit: on a dirty root (any preset but `review-only`) the
+  Changes row says `git needs a clean tree: commit/stash or pick snapshots`, and `enter` shows that
+  reason instead of starting the crew (the folder's git state is read again on `enter`). When a
+  Folder or Changes note does not fit the dialog's width (60 and 50 columns), it goes on wrapped
+  lines under the row, below the value column; an error line wraps too. `bypass` needs the word typed. When the folder has
   more snapshot candidates than `snapshot_max_files` (default 20k, after the tracker's excludes),
   the Changes row says `big folder (>20k files): tracks edited files only`; a background thread
   lists the folder, so the dialog does not wait for it. At most one check runs; while the folder is

@@ -2858,6 +2858,10 @@ fn crew_new_dialog_says_when_a_big_folder_tracks_edited_files_only() -> anyhow::
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(out.contains("big folder (>2 files): tracks edited files only"), "{out}");
+    for (w, h) in [(60, 16), (50, 30), (160, 8)] {
+        let flat = render(&mut fx.app, w, h).replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("big folder (>2 files): tracks edited files only"), "{w}x{h}: {flat}");
+    }
     assert!(crate::crew::changes::too_many_files(&folder, 2, 1 << 20)?);
     // node_modules does not count.
     assert!(!crate::crew::changes::too_many_files(&folder, 3, 1 << 20)?);
@@ -4361,6 +4365,19 @@ fn crew_new_dialog_lets_review_only_start_on_a_dirty_git_tree_in_snapshots() -> 
     fx.app.on_key(ch('n'));
     let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
     assert!(form.folder(&fx.app.ctx).is_err(), "default preset keeps the clean-tree rule");
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("git needs a clean tree: commit/stash or pick snapshots"), "{out}");
+    // Enter does not start a crew that would fail: the dialog stays with the reason.
+    fx.app.on_key(KeyEvent::from(KeyCode::Enter));
+    assert!(matches!(&fx.app.dialog, Some(Dialog::CrewNew(form)) if form.error.as_deref()
+        == Some("git needs a clean tree: commit/stash or pick snapshots")));
+    // Narrow terminals wrap the notes under the row instead of cutting them.
+    for (w, h) in [(60, 16), (50, 30)] {
+        let flat = render(&mut fx.app, w, h).replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("git needs a clean tree: commit/stash or pick snapshots"), "{w}x{h}: {flat}");
+        assert!(flat.contains("git repo · main · dirty"), "{w}x{h}: {flat}");
+    }
+    let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
     form.preset = "review-only".into();
     assert!(form.folder(&fx.app.ctx).is_ok());
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
@@ -4369,5 +4386,7 @@ fn crew_new_dialog_lets_review_only_start_on_a_dirty_git_tree_in_snapshots() -> 
     }
     let out = render(&mut fx.app, 160, 30);
     assert!(out.contains("dirty tree: review-only uses snapshots"), "{out}");
+    let flat = render(&mut fx.app, 50, 30).replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("dirty tree: review-only uses snapshots"), "{flat}");
     Ok(())
 }

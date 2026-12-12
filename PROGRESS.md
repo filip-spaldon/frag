@@ -899,3 +899,15 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 3 new tests (engine dirty-tree fallback and refusal, memory pass skip, dialog); 577 workspace
   tests (twice), strict all-targets Clippy 0 warnings. tmux: New crew dialog at 160x8, 120x30,
   60x16, 50x30.
+
+### 2026-12-12 · crew phase 12 batch D: New crew dialog, dirty git tree and narrow notes
+- Changes `git` on a dirty repository root with a preset other than `review-only`: the Changes row
+  says `git needs a clean tree: commit/stash or pick snapshots`, and `enter` re-reads the folder's
+  git state and shows that reason in the dialog instead of starting a crew that would fail.
+- Folder and Changes notes (git status, big folder, dirty tree, review-only snapshots) that do not
+  fit the dialog width go on wrapped lines under the row (value column); error lines wrap too. The
+  dialog scrolls by lines so the selected row stays visible (160x8 checked).
+- Regression asserts added to the dirty-tree and big-folder dialog tests (60x16, 50x30, 160x8);
+  577 workspace tests (twice), strict all-targets Clippy 0 warnings. tmux: New crew dialog
+  (default clean, default dirty+git with enter, review-only dirty+git, big folder) at 160x8,
+  120x30, 60x16, 50x30.

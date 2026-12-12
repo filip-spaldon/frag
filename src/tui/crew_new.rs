@@ -193,6 +193,12 @@ impl CrewNew {
     /// (which then starts in snapshots).
     fn git_ok(&self) -> bool { self.git_allowed || (self.git_dirty && self.preset == "review-only") }
 
+    /// Why git mode cannot start in the current folder (shown on the Changes row and on enter).
+    fn git_blocked(&self) -> &'static str {
+        if self.git_dirty { "git needs a clean tree: commit/stash or pick snapshots" }
+        else { "git needs a clean repository root on a branch with a commit" }
+    }
+
     fn review_snapshots(&self) -> bool { self.changes == Changes::Git && !self.git_allowed && self.git_dirty && self.preset == "review-only" }
 
     pub fn extra(&self, ctx: &Ctx, folder: &Path) -> Vec<PathBuf> {
@@ -241,6 +247,8 @@ impl CrewNew {
         let field = fields[self.field.min(fields.len() - 1)];
         match key.code {
             KeyCode::Esc => return Ok(Action::Cancel),
+            KeyCode::Enter if self.changes == Changes::Git && { self.refresh_folder(ctx); !self.git_ok() } =>
+                anyhow::bail!("{}", self.git_blocked()),
             KeyCode::Enter if self.approvals == Approvals::Bypass => self.editing = Some((Edit::Bypass, String::new())),
             KeyCode::Enter => return Ok(Action::Start),
             KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -315,6 +323,7 @@ impl CrewNew {
                 let note = match self.changes {
                     Changes::Snapshots => "private snapshots and undo",
                     Changes::Git if self.review_snapshots() => "dirty tree: review-only uses snapshots",
+                    Changes::Git if !self.git_ok() && self.git != "checking on field exit" => self.git_blocked(),
                     Changes::Git => "session branch and task commits",
                     Changes::Off => "edited paths only",
                 };
@@ -368,22 +377,48 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew) {
     let area = frame.area();
     let fields = form.fields();
     let wide = area.width >= 70 && area.height >= 17;
-    let height = (fields.len() as u16 + if wide { 6 } else { 5 }).min(area.height);
     let width = area.width.min(92);
-    let rect = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
+    // A row whose note does not fit puts the note on wrapped lines under it, below the value column.
     let block = super::ui::pane(if form.continues.is_some() { "Continue as a crew" } else { "New session" }, true);
+    let room_w = usize::from(block.inner(Rect::new(0, 0, width, 3)).width);
+    let groups: Vec<Vec<String>> = fields.iter().map(|&field| {
+        let text = form.field_text(field);
+        let split = matches!(field, Field::Folder | Field::Changes).then(|| text.get(14..)
+            .and_then(|value| value.find(" · ")).map(|at| 14 + at)).flatten();
+        match split.filter(|_| text.chars().count() > room_w) {
+            Some(at) => std::iter::once(text[..at].to_owned()).chain(super::app::wrap_text(&text[at + " · ".len()..], room_w.saturating_sub(14))
+                .into_iter().map(|line| format!("{:14}{line}", ""))).collect(),
+            None => vec![text],
+        }
+    }).collect();
+    let total: usize = groups.iter().map(Vec::len).sum();
+    let error_extra = form.error.as_deref().map_or(0, |error| super::app::wrap_text(error, room_w).len().saturating_sub(1));
+    let height = (total as u16 + error_extra as u16 + if wide { 6 } else { 5 }).min(area.height);
+    let rect = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
-    let room = usize::from(inner.height.saturating_sub(2 + u16::from(wide)));
-    let first = form.field.saturating_add(1).saturating_sub(room);
+    // An error wraps (a narrow terminal would cut the reason); the prompt keeps one line.
+    let error = form.error.as_deref().map(|error| super::app::wrap_text(error, room_w)).unwrap_or_default();
+    let status = error.len().max(1) as u16;
+    let room = usize::from(inner.height.saturating_sub(1 + status + u16::from(wide)));
+    // The first field shown: as many fields before the selected one as fit with all of its lines.
+    let selected = form.field.min(fields.len() - 1);
+    let mut first = selected;
+    let mut used = groups[selected].len();
+    while first > 0 && used + groups[first - 1].len() <= room {
+        first -= 1;
+        used += groups[first].len();
+    }
     let mut lines = Vec::new();
-    for (i, &field) in fields.iter().enumerate().skip(first).take(room) {
+    for (i, &field) in fields.iter().enumerate().skip(first) {
         if wide && field == Field::Role(Role::Coordinator) {
             lines.push(Line::styled("Role          Agent       Model               Effort   5h used", theme::bold()));
         }
-        lines.push(Line::styled(form.field_text(field), if i == form.field { theme::selected() } else { theme::plain() }));
+        let style = if i == form.field { theme::selected() } else { theme::plain() };
+        lines.extend(groups[i].iter().map(|line| Line::styled(line.clone(), style)));
     }
+    lines.truncate(room + usize::from(wide));
     let prompt = form.editing.as_ref().map(|(edit, text)| {
         let label = match edit { Edit::Preset => "Preset name", Edit::Model(_) => "Model", Edit::Effort(_) => "Effort",
             Edit::Bypass => "Bypass skips write approvals. Type bypass to confirm" };
@@ -392,7 +427,10 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew) {
     let hint = if form.editing.is_some() { "enter Confirm · esc Back" }
         else if matches!(fields.get(form.field), Some(Field::Role(_))) { "enter Start · a Agent m Model e Effort o Off" }
         else { "enter Start · tab Field · ←→ Pick · ^s Save" };
-    lines.push(Line::styled(form.error.as_ref().or(prompt.as_ref()).cloned().unwrap_or_default(), theme::warn()));
+    if error.is_empty() {
+        lines.push(Line::styled(prompt.unwrap_or_default(), theme::warn()));
+    }
+    lines.extend(error.into_iter().map(|line| Line::styled(line, theme::warn())));
     lines.push(Line::styled(hint, theme::key()));
     frame.render_widget(Paragraph::new(lines), inner);
 }

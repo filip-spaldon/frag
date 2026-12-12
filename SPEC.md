@@ -742,12 +742,15 @@ Skills, Subagents, Plugins (what each plugin brings; parts the other agent canno
 unsupported), Memory (indexed curated notes and episodes, `MEMORY.md` first), Workspaces (configured
 remote team workspaces with URL, role, `auto_publish`, sync timestamp, cached note/session/skill
 counts, synced skill names, instructions preview, and `R` sync), MCP, Roles (crew: default role
-specs, role prompts and user presets, see 16.5 Crew) and Config (`config.toml`,
+specs, role prompt additions and user presets, see 16.5 Crew) and Config (`config.toml`,
 `mcp.toml`). `enter` opens the file in `$VISUAL` / `$EDITOR` (default `vi`); afterwards frag
 reloads the config and renders again. `1` / `2` / `3` give or take a skill, subagent or shared MCP
 server from Claude / Codex / Agy (`[skills.<n>]`, `[subagents.<n>]` in `config.toml`, `[servers.<n>]`
 in `mcp.toml`; `agents` missing = every agent, an empty list = none). Scope edits keep the
 files' comments.
+
+On the **Roles** tab, opening a missing role prompt creates an additions file with the built-in
+prompt quoted inside an HTML comment for reference. Write additions outside the comment.
 
 On the **Memory** tab, `f` cycles the view filter (`curated` -> `all (+episodes)` -> `team` ->
 `stale/archived`), `p` toggles `pinned` on a personal note, `P` promotes a local episode into
@@ -803,6 +806,8 @@ in to their frag homes. `frag login claude` starts Claude's login directly.
 frag shares a structured, searchable memory layer across all agents without relying on native
 agent hooks (N1):
 
+- A crew reaching its Coordinator summary can run a one-turn memory pass over its verified
+  work (§16.5). Role sessions remain excluded from automatic episode capture.
 - **Two-tier storage**:
   - *Curated wiki* (`~/.config/frag/memory/**/*.md`, git-tracked): durable facts, decisions,
     gotchas, procedures, rules, and `MEMORY.md` index; default `pinned: true`.
@@ -980,6 +985,14 @@ User presets live in `[crew.presets.<name>]`. A role a user preset leaves out, a
 the built-in preset has off stays off (editing its default in Settings keeps it off and shows
 `off (saved: ...)`); only a preset or the role's on/off toggle turns it on.
 
+**Role prompts.** Each role gets the current built-in prompt, optional additions from
+`roles/<role>.md` with complete HTML comments outside Markdown code spans and fences stripped,
+then the shared crew rules. Unclosed comment openers are preserved as text. Exact copies of
+current or earlier built-in defaults are ignored after stripping comments and trimming.
+Starting a role never creates the file. The console Roles detail shows `Prompt built-in` or
+`Prompt built-in + roles/<role>.md`, with the path on its own line at narrow widths. The
+console prompt editor uses the same additions template as Settings.
+
 **Flow.** The first console message is the goal. The Coordinator gets the current card (including
 the next runnable task) on each turn and routes by tool calls: plan, then tasks. After each task
 with changes the Tester runs, then the Reviewer. A failed check goes back to the Executor; after
@@ -992,6 +1005,21 @@ summary with work still runnable pauses the crew unless the turn hands off. Afte
 is accepted, the default Coordinator prompt directs it to report the outcome without tools.
 Each Executor turn gives the exact `crew_done` fields, `summary` and
 `verification`; the task ID is implicit. The crew resumes from SQLite after a crash.
+
+**Memory pass.** With `[crew] memory = "auto"`, a Coordinator summary that finishes the crew
+after new accepted work starts one extra Coordinator turn while the crew stays `done`.
+A streamed assistant summary counts even when the terminal event has empty text. The pass
+receives role session IDs and a bounded digest of accepted and failed tasks, with Executor
+summaries and Tester/Reviewer verdicts. The digest marks fully or partially undone results
+as historical. The Coordinator consults memory first, saves verified
+reusable lessons locally, gives feedback on disproved notes and reports what it saved in Chat.
+The engine checkpoints the historical accepted-task count before the turn. A legacy crew
+without a checkpoint starts from its existing accepted count. New accepted work can qualify
+a continued crew for another pass. Restart, driver failure, quota, budget, Pause, Stop, TUI exit,
+branch Finish and successful Undo can end the pass with a Chat event while keeping the crew done.
+Finish closes the pass before attempting the branch operation. An Undo invalidates the current
+digest. A user message ends an active pass and continues the crew, including when submitted
+as the pass completes. Pauses, stops and failed crew turns do not trigger a pass.
 
 **Changes modes** (`[crew] changes`, per crew in the New session dialog and `--changes`).
 - `snapshots` (default): a private bare repo `<data>/snapshots/<session>.git` with
@@ -1172,9 +1200,10 @@ active gives way to the title and State.
 **Settings Roles tab.** "<Role> default" rows edit `[crew.roles.<role>]` (`a` switches the agent
 to that agent's defaults, `m` and `e` type model and effort, `x` returns to the built-in). "<Role>
 prompt" rows open `roles/<role>.md` in `$VISUAL` / `$EDITOR` (a missing file starts from the
-built-in prompt). User presets list with `r` rename and `x` delete (asked twice). Every write goes
-through `config.toml` editing that keeps comments, checks that the file and `[crew]` still parse
-and first writes `config.toml.bak.<epoch>`.
+additions template with the built-in prompt quoted in an HTML comment). User presets list with
+`r` rename and `x` delete (asked twice). Role spec and preset changes go through `config.toml`
+editing that keeps comments, checks that the file and `[crew]` still parse and first writes
+`config.toml.bak.<epoch>`.
 
 **Team workspaces.** Press `p` on a personal crew to share a read-only snapshot (§16.4).
 The dialog previews Gate 1 and offers redaction and diffs. A snapshot that cannot be built shows
@@ -1200,16 +1229,22 @@ can interrupt post-handoff draining. The hidden `--driver mock --script <file>` 
 `frag crew mock` use a fixture.
 
 **MCP crew tools.** `frag mcp` crew tools need `FRAG_CREW` and `FRAG_ROLE` naming a crew and an
-enabled role. Real crews also require `FRAG_CREW_DRIVER` and the role's session ID. Every role
-lists `crew_status`, `history_*`, `memory_query`, `memory_read` and `memory_topic`, plus its own:
+enabled role. Real crews also require `FRAG_CREW_DRIVER` and the role's session ID. In ordinary
+turns, every role lists `crew_status`, `history_*`, `memory_query`, `memory_read` and
+`memory_topic`, plus its own:
 Coordinator `crew_run`, `crew_set_tasks`, `crew_task`, `crew_ask_user`, `crew_answer`; Planner
 `crew_submit_plan`, `crew_ask`; Executor `crew_done`, `crew_ask`; Tester `crew_diff`, `crew_test`,
 `crew_ask`; Reviewer `crew_diff`, `crew_review`, `crew_ask`. `memory_write` and `memory_feedback`
-are for the Executor only. Team workspace tools are off and a `workspace` argument other than
+are available to the Executor and to the Coordinator during its memory pass. The pass uses a
+fresh driver connection with history and memory tools. The grant requires the matching driver
+and a live pass owner. Memory writes and feedback are serialized with pass closure.
+Crew tool calls during the pass are rejected without a follow-up. Team workspace tools are
+off and a `workspace` argument other than
 `personal` is refused. Calls write rows of the role's own crew only. A driver-bound connection can
 list tools between turns; calls require an active turn for its role and the matching driver ID.
 
 **Config.** `[crew]`: `approvals`, `changes`, `test` (`auto`/`off`), `review` (`auto`/`off`),
+`memory` (`auto` by default, `off` to skip the pass),
 `questions`, `max_questions_per_task` (3), `max_tries` (3), `budget_tokens` (600000),
 `budget_minutes` (120), `notify` (false), `snapshot_max_files` (20000), `snapshot_max_file_mb`
 (5). `[crew.roles.<role>]` (`agent`, `model`, `effort`, `subagents`) and `[crew.presets.<name>]`

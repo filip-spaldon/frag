@@ -2,10 +2,18 @@ use super::{changes::Tracker, model::{Role, Task, TaskId, TaskStatus}};
 use anyhow::{Result, ensure};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
+use std::io::ErrorKind;
 use std::path::Path;
 
 const RULES: &str = "Work on ordinary local software development only. Use only your assigned role and tools. Keep all handoffs in the crew tools. Ask about unclear scope, deletion, outside files or public actions. Permission settings never widen role access. Never push. Commit only when explicitly requested or in crew git mode.";
+
+// Defaults written verbatim by earlier builds. Keep each replaced default here.
+const EARLIER_DEFAULTS: &[(Role, &str)] = &[
+    (Role::Coordinator, "Answer simple requests directly. Use crew_run for a clear task, or ask the Planner first when planning is needed. Read status and role digests. Route questions, verify that checks passed, and report outcomes and assumptions."),
+    (Role::Coordinator, "Answer simple requests directly. For a clear task, use crew_set_tasks to add one task with a verification step, then call crew_run for the Executor. Ask the Planner first when planning is needed. Read status and role digests when needed. After dispatching work, end the turn so frag can run the assigned role. Route questions, verify that checks passed, and report outcomes and assumptions."),
+    (Role::Coordinator, "The crew card already has the current status. Use it and role digests to route or answer immediately, without calling crew_status first. Answer explanation, advice, hypothetical and status-only requests directly without tools. Route concrete edits, repository lookups and test runs to the Executor with crew_run. Route explicit planning, cross-component changes and work with an unclear approach to the Planner first. If the card says there is no runnable task, use crew_set_tasks to add one with a verification step before dispatching the Executor. End your turn after dispatch. Route questions and report outcomes from role digests."),
+    (Role::Executor, "Work on the assigned task. Run its verification. End with crew_done and include the verification result."),
+];
 
 pub fn default_prompt(role: Role) -> &'static str {
     match role {
@@ -18,18 +26,108 @@ pub fn default_prompt(role: Role) -> &'static str {
 }
 
 pub fn load(config: &Path, role: Role) -> Result<String> {
+    let built_in = default_prompt(role);
+    Ok(match additions(config, role)? {
+        Some(additions) => format!("{built_in}\n\n{additions}\n\n{RULES}"),
+        None => format!("{built_in}\n\n{RULES}"),
+    })
+}
+
+pub fn additions(config: &Path, role: Role) -> Result<Option<String>> {
     let dir = config.join("roles");
-    fs::create_dir_all(&dir)?;
-    ensure!(fs::symlink_metadata(&dir)?.is_dir(), "role prompts directory must be a directory");
-    let file = dir.join(format!("{role}.md"));
-    match crate::adapters::create_private(&file) {
-        Ok(mut output) => writeln!(output, "{}", default_prompt(role))?,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) => ensure!(metadata.is_dir(), "role prompts directory must be a directory"),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
     }
-    ensure!(fs::symlink_metadata(&file)?.is_file(), "role prompt must be a regular file");
-    let text = fs::read_to_string(file)?;
-    Ok(format!("{}\n\n{}", text.trim(), RULES))
+    let file = dir.join(format!("{role}.md"));
+    match fs::symlink_metadata(&file) {
+        Ok(metadata) => ensure!(metadata.is_file(), "role prompt must be a regular file"),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let stripped = strip_comments(&fs::read_to_string(file)?);
+    let text = stripped.trim();
+    let seeded = text == default_prompt(role)
+        || EARLIER_DEFAULTS.iter().any(|&(old_role, prompt)| old_role == role && prompt == text);
+    Ok((!text.is_empty() && !seeded).then(|| text.to_owned()))
+}
+
+fn strip_comments(mut text: &str) -> String {
+    let mut stripped = String::new();
+    let mut line_start = true;
+    let mut fence = None;
+    while !text.is_empty() {
+        if line_start {
+            let line = text.split_inclusive('\n').next().unwrap();
+            if let Some((marker, width)) = fence {
+                if fence_marker(line).is_some_and(|(m, n, tail)| m == marker && n >= width && tail.trim().is_empty()) {
+                    fence = None;
+                }
+                stripped.push_str(line);
+                text = &text[line.len()..];
+                continue;
+            }
+            if let Some((marker, width, tail)) = fence_marker(line)
+                && (marker != '`' || !tail.contains('`'))
+            {
+                fence = Some((marker, width));
+                stripped.push_str(line);
+                text = &text[line.len()..];
+                continue;
+            }
+        }
+        if let Some(comment) = text.strip_prefix("<!--") {
+            let Some((_, rest)) = comment.split_once("-->") else { break };
+            text = rest;
+            line_start = false;
+            continue;
+        }
+        let ch = text.chars().next().unwrap();
+        let len = match ch {
+            '`' => {
+                let width = text.bytes().take_while(|&b| b == b'`').count();
+                width + code_span_tail(&text[width..], width).unwrap_or(0)
+            }
+            '\\' if text.as_bytes().get(1).is_some_and(u8::is_ascii_punctuation) => 2,
+            _ => ch.len_utf8(),
+        };
+        stripped.push_str(&text[..len]);
+        text = &text[len..];
+        line_start = ch == '\n';
+    }
+    stripped.push_str(text);
+    stripped
+}
+
+fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
+    let rest = line.trim_start_matches(' ');
+    if line.len() - rest.len() > 3 { return None; }
+    let marker = rest.chars().next()?;
+    let width = rest.bytes().take_while(|&b| b == marker as u8).count();
+    (matches!(marker, '`' | '~') && width >= 3).then(|| (marker, width, &rest[width..]))
+}
+
+fn code_span_tail(text: &str, width: usize) -> Option<usize> {
+    let mut offset = 0;
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        if index > 0 && (line.trim().is_empty() || fence_marker(line).is_some()) { break; }
+        let mut rest = line;
+        while let Some(start) = rest.find('`') {
+            let run = rest[start..].bytes().take_while(|&b| b == b'`').count();
+            rest = &rest[start + run..];
+            if run == width {
+                return Some(offset + line.len() - rest.len());
+            }
+        }
+        offset += line.len();
+    }
+    None
+}
+
+pub fn additions_template(role: Role) -> String {
+    format!("<!--\nThis file holds additions appended after the built-in prompt.\n\nBuilt-in prompt for reference:\n> {}\n-->\n",
+        default_prompt(role))
 }
 
 pub fn card(sid: &str, goal: &str, tasks: &[Task], current: Option<TaskId>,
@@ -71,6 +169,16 @@ pub fn executor_handoff(agent: crate::model::AgentKind) -> &'static str {
     }
 }
 
+pub fn memory_pass(sessions: &str, digest: &str) -> String {
+    format!("The crew is done. Review its work for shared memory in this one turn. Use memory_query first. \
+        Use history_show or history_search for evidence from the role sessions below. Save only verified, \
+        reusable lessons with memory_write, one fact per note, explaining why it matters and how to apply it. \
+        Treat checks on undone work as historical. Leave out task progress, logs and secrets. \
+        Use memory_feedback for notes this work proved wrong. \
+        Call no crew tool. End with one short line saying what you saved or that you saved nothing.\n\n\
+        Role sessions:\n{sessions}\nTask results:\n{digest}")
+}
+
 pub fn digest(role: Role, text: &str) -> String {
     format!("{role}: {}", short(text, 700))
 }
@@ -87,15 +195,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seeds_prompts_once_and_bounds_digest() -> Result<()> {
+    fn missing_prompts_load_without_creating_files() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let initial = load(temp.path(), Role::Planner)?;
-        assert!(initial.contains("Stay read-only"));
-        let path = temp.path().join("roles/planner.md");
-        fs::write(&path, "My prompt")?;
-        assert!(load(temp.path(), Role::Planner)?.starts_with("My prompt"));
-        assert_eq!(fs::read_to_string(path)?, "My prompt");
+        let expected = format!("{}\n\n{RULES}", default_prompt(Role::Planner));
+        assert_eq!(load(temp.path(), Role::Planner)?, expected);
+        assert!(!temp.path().join("roles").exists());
+        fs::create_dir(temp.path().join("roles"))?;
+        assert_eq!(load(temp.path(), Role::Planner)?, expected);
+        assert!(!temp.path().join("roles/planner.md").exists());
         assert!(digest(Role::Planner, &"é".repeat(900)).len() < 720);
+        Ok(())
+    }
+
+    #[test]
+    fn additions_follow_defaults_and_ignore_html_comments() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir(temp.path().join("roles"))?;
+        let path = temp.path().join("roles/planner.md");
+        let custom = "<!-- top\ncomment -->\n\nMy <!-- inline -->prompt.\n<!-- tail -->";
+        fs::write(&path, custom)?;
+        assert_eq!(load(temp.path(), Role::Planner)?,
+            format!("{}\n\nMy prompt.\n\n{RULES}", default_prompt(Role::Planner)));
+        assert_eq!(fs::read_to_string(path)?, custom);
+        Ok(())
+    }
+
+    #[test]
+    fn comment_markup_in_code_and_unclosed_comments_survive_loading() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir(temp.path().join("roles"))?;
+        let additions = concat!(
+            "Recognize a literal `<!--` opener and a `` `<!-- literal -->` `` span.\n",
+            "   ````html\n<!-- sample -->\n```\n<!-- still code -->\n   ````\n",
+            "~~~ html\n<!-- sample -->\n~~~\n",
+            "Keep these instructions. <!-- unmatched\nAnd keep this line."
+        );
+        fs::write(temp.path().join("roles/planner.md"), format!("<!-- discard -->\n{additions}"))?;
+        assert_eq!(super::additions(temp.path(), Role::Planner)?.as_deref(), Some(additions));
+        Ok(())
+    }
+
+    #[test]
+    fn old_and_current_seeded_defaults_are_ignored_by_role() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("roles");
+        fs::create_dir(&dir)?;
+        for (role, default) in Role::ALL.into_iter().map(|role| (role, default_prompt(role)))
+            .chain(EARLIER_DEFAULTS.iter().copied()) {
+            let file = dir.join(format!("{role}.md"));
+            let contents = format!("<!-- copied as a template -->\n{default}\n");
+            fs::write(&file, &contents)?;
+            assert_eq!(load(temp.path(), role)?, format!("{}\n\n{RULES}", default_prompt(role)));
+            assert_eq!(fs::read_to_string(&file)?, contents);
+        }
+        fs::write(dir.join("planner.md"), default_prompt(Role::Reviewer))?;
+        assert_eq!(additions(temp.path(), Role::Planner)?.as_deref(), Some(default_prompt(Role::Reviewer)));
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_directory_and_file_cannot_be_symlinks() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let dest = tempfile::tempdir()?;
+        let dir = temp.path().join("roles");
+        symlink(dest.path(), &dir)?;
+        assert!(load(temp.path(), Role::Planner).is_err());
+        fs::remove_file(&dir)?;
+        fs::create_dir(&dir)?;
+        symlink(dest.path().join("missing.md"), dir.join("planner.md"))?;
+        assert!(load(temp.path(), Role::Planner).is_err());
         Ok(())
     }
 }

@@ -116,6 +116,33 @@ impl ActiveSessionLock {
     }
 }
 
+/// Serializes command submission with worker startup and exit.
+pub(crate) fn lock_crew_inbox(paths: &Paths, sid: &str) -> Result<std::fs::File> {
+    lock_session_file(paths, sid, "inbox")
+}
+
+/// Serializes pass-scoped memory changes with pass closure.
+pub(crate) fn lock_memory_mutation(paths: &Paths, sid: &str) -> Result<std::fs::File> {
+    lock_session_file(paths, sid, "memory-mutation")
+}
+
+fn lock_session_file(paths: &Paths, sid: &str, extension: &str) -> Result<std::fs::File> {
+    let path = active_session_lock_path(paths, sid)?.with_extension(extension);
+    ensure_active_sessions_dir(paths)?;
+    let file = open_session_lock(&path, true)?;
+    file.lock()?;
+    Ok(file)
+}
+
+pub(crate) fn lock_memory_pass(paths: &Paths, sid: &str) -> Result<ActiveSessionLock> {
+    let path = active_session_lock_path(paths, sid)?.with_extension("memory");
+    ActiveSessionLock::acquire(paths, path)
+}
+
+pub(crate) fn is_memory_pass_live(paths: &Paths, sid: &str) -> bool {
+    active_session_lock_path(paths, sid).is_ok_and(|path| is_lock_held(&path.with_extension("memory")))
+}
+
 impl Drop for ActiveSessionLock {
     fn drop(&mut self) {
         // A fork can briefly inherit the open file before exec closes its copy.

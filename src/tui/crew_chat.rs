@@ -72,6 +72,7 @@ impl Chat {
                     format!("{role} · {name}")
                 }
                 "user" => "You".into(),
+                "memory_pass" | "memory_error" => "Crew".into(),
                 "message" => role.into(),
                 "question" | "permission" => {
                     if let Some((id, role)) = request.zip(event.role) { self.questions.insert(id, role); }

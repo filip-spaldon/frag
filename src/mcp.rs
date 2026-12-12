@@ -248,20 +248,25 @@ impl Server {
         })
     }
 
-    fn crew_allows(&self, name: &str) -> bool {
+    fn crew_allows(&self, name: &str, memory_pass: bool) -> bool {
         let Some(scope) = &self.crew else { return !name.starts_with("crew_") };
         // Crew data stays local, so team workspace tools are off. Every role keeps history and
-        // memory reads; only a role with write access may write memory.
+        // memory reads. The Coordinator can write memory during its dedicated pass.
         name.starts_with("history_") || matches!(name, "memory_query" | "memory_read" | "memory_topic")
             || (matches!(name, "memory_write" | "memory_feedback")
-                && scope.role.access() == crate::crew::model::Access::Write)
-            || crew_tools::names(scope.role).any(|tool| tool == name)
+                && (memory_pass || scope.role.access() == crate::crew::model::Access::Write))
+            || (!memory_pass && crew_tools::names(scope.role).any(|tool| tool == name))
+    }
+
+    fn crew_memory_pass(&self) -> bool {
+        self.crew.as_ref().is_some_and(|scope| scope.memory_pass(&self.store.conn, &self.paths))
     }
 
     fn tool_list(&self) -> Vec<Value> {
+        let memory_pass = self.crew_memory_pass();
         let mut list: Vec<_> = tools().as_array().unwrap().iter().filter(|tool|
-            self.crew_allows(tool["name"].as_str().unwrap_or_default())).cloned().collect();
-        if let Some(scope) = &self.crew {
+            self.crew_allows(tool["name"].as_str().unwrap_or_default(), memory_pass)).cloned().collect();
+        if !memory_pass && let Some(scope) = &self.crew {
             list.extend(crew_tools::definitions(scope.role));
         }
         list
@@ -271,21 +276,33 @@ impl Server {
         let name = p["name"].as_str().unwrap_or("");
         let empty = json!({});
         let args = p.get("arguments").unwrap_or(&empty);
-        let r = if !self.crew_allows(name) {
-            Err(anyhow!("tool {name} is unavailable in this scope"))
-        } else if let Some(scope) = self.crew.as_ref().filter(|_| name.starts_with("crew_")) {
-            self.store.immediate_tx().and_then(|tx| {
+        let r = self.call_tool(name, args);
+        match r {
+            Ok(text) => json!({"content": [{"type": "text", "text": cap(text, Self::max_chars(args))}]}),
+            Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true}),
+        }
+    }
+
+    fn call_tool(&self, name: &str, args: &Value) -> Result<String> {
+        // The memory handlers manage their own DB transactions. Use the same file lock
+        // as pass closure so the binding stays valid through the entire mutation.
+        let _transition = self.crew.as_ref().filter(|scope| scope.role == crate::crew::model::Role::Coordinator
+            && matches!(name, "memory_write" | "memory_feedback"))
+            .map(|scope| crate::launch::lock_memory_mutation(&self.paths, &scope.sid)).transpose()?;
+        if !self.crew_allows(name, self.crew_memory_pass()) {
+            bail!("tool {name} is unavailable in this scope");
+        }
+        if let Some(scope) = &self.crew {
+            if name.starts_with("crew_") {
+                let tx = self.store.immediate_tx()?;
                 let result = scope.call(&tx, name, args);
                 tx.commit()?;
-                result
-            })
-        } else {
-            (|| -> Result<String> {
-                if let Some(scope) = &self.crew {
-                    scope.check(&self.store.conn)?;
-                    ensure_local_crew_args(args)?;
-                }
-                match name {
+                return result;
+            }
+            scope.check(&self.store.conn, &self.paths)?;
+            ensure_local_crew_args(args)?;
+        }
+        match name {
             "history_sessions" => self.sessions(args),
             "history_search" => self.search(args),
             "history_show" => self.show(args),
@@ -297,13 +314,7 @@ impl Server {
             "memory_topic" => self.memory_topic(args),
             "workspace_sessions" => self.workspace_sessions(args),
             "workspace_session_read" => self.workspace_session_read(args),
-                    _ => Err(anyhow!("unknown tool {name}")),
-                }
-            })()
-        };
-        match r {
-            Ok(text) => json!({"content": [{"type": "text", "text": cap(text, Self::max_chars(args))}]}),
-            Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true}),
+            _ => Err(anyhow!("unknown tool {name}")),
         }
     }
 

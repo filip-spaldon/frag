@@ -139,7 +139,7 @@ fn act(id: &str, command: Command, request: Option<i64>) -> Result<()> {
     let (paths, store) = open()?;
     let id = store.resolve_session(id)?;
     db::crew(&store.conn, &id)?;
-    if !crate::launch::is_session_active(&paths, &id) {
+    let Some(item) = engine::enqueue_running_user(&store, &paths, &id, &command, request)? else {
         let engine = real_engine(store, paths, &id)?;
         let status = engine::apply_direct(engine, command, request)?;
         println!("{id}\t{status}");
@@ -147,8 +147,7 @@ fn act(id: &str, command: Command, request: Option<i64>) -> Result<()> {
             println!("no engine is running this crew; `frag crew run {id}` continues it");
         }
         return Ok(());
-    }
-    let item = engine::enqueue_user(&store, &id, command, request)?;
+    };
     // The engine reads its inbox between steps; give it a moment to answer.
     match await_item(&store, &id, item, 80, std::time::Duration::from_millis(250))? {
         Some(status) => println!("{id}\t{} by the running crew", status),

@@ -1,5 +1,5 @@
 use super::changes::{self, DiffStat, EndAction, Tracker};
-use super::config::{CrewConfig, RoleConfig, Roles};
+use super::config::{CrewConfig, Memory, RoleConfig, Roles};
 use crate::model::AgentKind;
 use super::db::{self, EventInput};
 use super::driver::{BuildContext, Answer, Driver, DriverEvent, DriverSource, TurnInput, mock::MockDriver};
@@ -9,7 +9,7 @@ use crate::config::Paths;
 use crate::model::now_ms;
 use crate::store::{Store, new_session_id};
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -45,6 +45,8 @@ struct Turn {
     granted_path: Option<PathBuf>,
     #[serde(default)]
     driver_id: Option<String>,
+    #[serde(default)]
+    memory_pass: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -98,6 +100,15 @@ struct Runtime {
     /// Consecutive rate-limit hits per role since its last finished turn (backoff, give-up).
     #[serde(default)]
     limit_hits: BTreeMap<Role, u32>,
+    #[serde(default)]
+    memory_accepted: Option<usize>,
+}
+
+impl Runtime {
+    fn budget_reached(&self) -> bool {
+        let elapsed = now_ms().saturating_sub(self.started_at).max(0) as u64;
+        self.tokens >= self.config.budget_tokens || elapsed >= self.config.budget_minutes.saturating_mul(60_000)
+    }
 }
 
 pub struct NewCrew<'a> {
@@ -116,6 +127,8 @@ pub struct Engine {
     roles: Roles,
     tracker: Tracker,
     runtime: Runtime,
+    owns_memory_pass: bool,
+    memory_lease: Option<crate::launch::ActiveSessionLock>,
     source: DriverSource,
     drivers: BTreeMap<Role, Live>,
     // Key of the turn already sent to its role's driver; a new key means send (and maybe spawn).
@@ -181,6 +194,7 @@ struct Draining {
     event_id: i64,
 }
 
+#[derive(Clone)]
 pub enum Command {
     Run,
     Message(String),
@@ -196,7 +210,7 @@ pub enum Command {
     Finish(EndAction, Option<String>),
     /// Continue a stopped crew: stop cleared its queue, so the coordinator picks the work up again.
     Restart,
-    /// Ends a hosted engine that only waits for a rate limit; the crew keeps its state.
+    /// Releases an engine waiting for a rate limit or running a memory pass.
     Release,
 }
 
@@ -291,9 +305,9 @@ impl Engine {
             cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
             decisions: Vec::new(), tokens: 0, role_context: BTreeMap::new(),
             started_at: now_ms(), fixture: source.fixture_id()?, pending_write: None,
-            limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(),
+            limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(), memory_accepted: Some(0),
         };
-        let engine = Self { store, paths, sid, tracker, runtime, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false };
+        let engine = Self { store, paths, sid, tracker, runtime, owns_memory_pass: false, memory_lease: None, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false };
         let tx = engine.store.immediate_tx()?;
         let cwd = engine.tracker.cwd.to_str().context("non-UTF-8 crew folder")?;
         tx.execute("INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind,named)
@@ -315,11 +329,11 @@ impl Engine {
         ensure!(store.session(sid)?.workspace == "personal", "team workspace crew is read-only");
         let source = source.into();
         let row = db::crew(&store.conn, sid)?;
-        let mut runtime: Runtime = serde_json::from_str(&row.runtime)?;
+        let mut runtime = load_runtime(&store.conn, sid, &row.runtime)?;
         if let Some(turn) = runtime.active.as_mut() { turn.driver_id = None; }
         ensure!(runtime.fixture == source.fixture_id()?, "driver source does not match the saved crew");
         let engine = Self {
-            store, paths, sid: sid.into(), roles: row.roles, runtime, source,
+            store, paths, sid: sid.into(), roles: row.roles, runtime, owns_memory_pass: false, memory_lease: None, source,
             tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false,
         };
         Ok(engine)
@@ -415,12 +429,23 @@ impl Engine {
         if matches!(command, Command::Run) {
             return Ok(());
         }
+        if self.runtime.status == Status::Done && matches!(command, Command::Pause | Command::Release | Command::Stop) {
+            if self.memory_active() {
+                self.end_memory_pass("Memory pass interrupted")?;
+            }
+            return Ok(());
+        }
         if matches!(command, Command::Release) {
             self.released = self.runtime.status == Status::Paused;
             return Ok(());
         }
+        if self.memory_active() && (!self.owns_memory_pass || matches!(command, Command::Message(_) | Command::Finish(..))) {
+            self.end_memory_pass("Memory pass interrupted")?;
+        }
         let status: String = self.store.conn.query_row("SELECT status FROM sessions WHERE id=?1", [&self.sid], |row| row.get(0))?;
         ensure!(status == "active", "crew session is not active");
+        let undo_pass = self.memory_active() && matches!(command, Command::Undo(..));
+        let transition = undo_pass.then(|| crate::launch::lock_memory_mutation(&self.paths, &self.sid)).transpose()?;
         let tx = self.store.immediate_tx()?;
         match command {
             Command::Run | Command::Release => unreachable!(),
@@ -624,7 +649,11 @@ impl Engine {
             Command::Undo(task, path, confirmation) => {
                 ensure!(matches!(self.runtime.status, Status::Done | Status::Stopped | Status::Idle), "crew is still working");
                 self.tracker.undo(task, path.as_deref(), &confirmation)?;
-                self.log(&tx, "undo", None, &format!("Undid task {task}"), json!(path))?;
+                db::event(&tx, &self.sid, EventInput { kind: "undo", role: None, task: Some(task), parent: None,
+                    text: &format!("Undid task {task}"), payload: json!(path) })?;
+                if undo_pass {
+                    interrupt_memory_pass(&tx, &self.sid, &mut self.runtime, &mut self.deltas, "Memory pass interrupted by undo")?;
+                }
             }
             Command::Finish(action, confirmation) => {
                 ensure!(matches!(self.runtime.status, Status::Done | Status::Stopped | Status::Idle), "crew is still working");
@@ -635,10 +664,17 @@ impl Engine {
         }
         self.checkpoint(&tx)?;
         tx.commit()?;
+        if undo_pass {
+            drop(transition);
+            self.release_memory_driver();
+        }
         Ok(())
     }
 
     pub fn step(&mut self) -> Result<bool> {
+        if self.memory_active() {
+            return self.step_memory_pass();
+        }
         if matches!(self.runtime.status, Status::Done | Status::Stopped | Status::Idle) {
             self.shutdown_all();
         }
@@ -689,8 +725,7 @@ impl Engine {
             self.checkpoint(&self.store.conn)?;
             return Ok(false);
         }
-        let elapsed = now_ms().saturating_sub(self.runtime.started_at).max(0) as u64;
-        if self.runtime.tokens >= self.runtime.config.budget_tokens || elapsed >= self.runtime.config.budget_minutes.saturating_mul(60_000) {
+        if self.runtime.budget_reached() {
             self.pause("Crew budget reached", Value::Null)?;
             return Ok(false);
         }
@@ -724,6 +759,44 @@ impl Engine {
         };
         self.process(event)?;
         Ok(true)
+    }
+
+    fn memory_active(&self) -> bool {
+        self.runtime.active.as_ref().is_some_and(|turn| turn.memory_pass)
+    }
+
+    fn step_memory_pass(&mut self) -> Result<bool> {
+        if !self.owns_memory_pass {
+            self.end_memory_pass("Memory pass interrupted by restart")?;
+            return Ok(false);
+        }
+        if self.runtime.budget_reached() {
+            self.end_memory_pass("Memory pass ended at the crew budget")?;
+            return Ok(false);
+        }
+        match self.poll() {
+            Ok(Some(event)) => self.process(event)?,
+            Ok(None) => thread::sleep(Duration::from_millis(250)),
+            Err(error) => self.end_memory_pass(&format!("Memory pass failed: {error:#}"))?,
+        }
+        Ok(self.memory_active())
+    }
+
+    fn end_memory_pass(&mut self, reason: &str) -> Result<()> {
+        let transition = crate::launch::lock_memory_mutation(&self.paths, &self.sid)?;
+        let tx = self.store.immediate_tx()?;
+        interrupt_memory_pass(&tx, &self.sid, &mut self.runtime, &mut self.deltas, reason)?;
+        self.checkpoint(&tx)?;
+        tx.commit()?;
+        drop(transition);
+        self.release_memory_driver();
+        Ok(())
+    }
+
+    fn release_memory_driver(&mut self) {
+        self.owns_memory_pass = false;
+        self.memory_lease = None;
+        self.shutdown_all();
     }
 
     pub(super) fn before_edits(&mut self) -> Result<()> {
@@ -770,19 +843,8 @@ impl Engine {
         }
         let at = self.runtime.queue.iter().position(|a| self.runnable(a)).context("no turn queued")?;
         let assignment = self.runtime.queue.remove(at).context("no turn queued")?;
-        let role = assignment.role;
         let tx = self.store.immediate_tx()?;
-        let approvals = matches!(role.access(), Access::Tests | Access::Write).then_some(self.runtime.approvals);
-        let key = uuid::Uuid::new_v4().to_string();
-        let event_id = db::event(&tx, &self.sid, EventInput {
-            kind: "turn", role: Some(role), task: assignment.task, parent: None,
-            text: &assignment.text, payload: json!({"access":role.access(), "approvals":approvals, "turn_key":key}),
-        })?;
-        tx.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2", params![self.sid, role.to_string()])?;
-        transcript::user(&tx, &self.sid, role, &key, &assignment.text)?;
-        self.runtime.active = Some(Turn { key, assignment, event_id,
-            consumed: 0, approvals, tools: BTreeMap::new(), granted_path: None,
-            driver_id: None });
+        begin_turn(&tx, &self.sid, &mut self.runtime, assignment, false)?;
         self.checkpoint(&tx)?;
         tx.commit()?;
         Ok(true)
@@ -828,7 +890,9 @@ impl Engine {
         let native_id = self.store.conn.query_row("SELECT native_id FROM crew_roles WHERE session_id=?1 AND role=?2",
             params![self.sid, role.to_string()], |r| r.get(0))?;
         let tasks = db::tasks(&self.store.conn, &self.sid)?;
-        let card = prompts::card(&self.sid, &self.runtime.goal, &tasks, active.assignment.task, &self.tracker, &self.runtime.decisions);
+        let card = if active.memory_pass { String::new() } else {
+            prompts::card(&self.sid, &self.runtime.goal, &tasks, active.assignment.task, &self.tracker, &self.runtime.decisions)
+        };
         let instructions = format!("{prompt}\n\n{card}");
         let fresh = live.is_none();
         // A mock may resume by skipping events whose effects were already checkpointed.
@@ -836,6 +900,9 @@ impl Engine {
             && self.runtime.role_context.remove(&role).is_some();
         let driver_id = live.as_ref().and_then(|live| live.id.clone())
             .or_else(|| (!mock).then(|| uuid::Uuid::new_v4().to_string()));
+        if active.memory_pass && self.memory_lease.is_none() {
+            self.memory_lease = Some(crate::launch::lock_memory_pass(&self.paths, &self.sid)?);
+        }
         if !mock {
             // Publish the launch binding before an agent can start or reuse its MCP connection.
             self.runtime.active.as_mut().unwrap().driver_id.clone_from(&driver_id);
@@ -866,7 +933,7 @@ impl Engine {
             },
         };
         // A new process starts a fresh native session: it gets frag's transcript as a seed.
-        let seed = if fresh {
+        let seed = if fresh && !active.memory_pass {
             transcript::seed(&self.store.conn, &self.sid, role, &active.key, &card, &self.runtime.decisions, transcript::SEED_BUDGET)?
         } else {
             None
@@ -878,7 +945,7 @@ impl Engine {
         };
         // A new Coordinator process also needs the history this crew continues (the card keeps only a short goal).
         let context = &self.runtime.context;
-        if fresh && role == Role::Coordinator && !context.is_empty() && !text.contains(context.as_str()) {
+        if fresh && !active.memory_pass && role == Role::Coordinator && !context.is_empty() && !text.contains(context.as_str()) {
             text = format!("Background from the earlier session this crew continues:\n{context}\n\n{text}");
         }
         if !mock && role == Role::Executor {
@@ -955,6 +1022,9 @@ impl Engine {
     fn shutdown_all(&mut self) { shutdown_drivers(&mut self.drivers); }
 
     fn pause(&mut self, reason: &str, payload: Value) -> Result<()> {
+        if self.memory_active() {
+            return self.end_memory_pass(&format!("Memory pass failed: {reason}"));
+        }
         let tx = self.store.immediate_tx()?;
         self.runtime.status = Status::Paused;
         self.runtime.limit_pause = false;
@@ -968,9 +1038,20 @@ impl Engine {
     fn process(&mut self, event: DriverEvent) -> Result<()> {
         let mut turn = self.runtime.active.clone().context("event without a turn")?;
         turn.consumed += 1;
+        if turn.memory_pass {
+            match &event {
+                DriverEvent::RateLimited { .. } => return self.end_memory_pass("Memory pass rate limited"),
+                DriverEvent::Exited { error, .. } => return self.end_memory_pass(&format!("Memory pass failed: {}",
+                    error.as_deref().unwrap_or("Coordinator exited"))),
+                DriverEvent::Question { .. } => return self.end_memory_pass("Memory pass ended on a native question"),
+                DriverEvent::MockWrite { .. } => return self.end_memory_pass("Memory pass attempted a file edit"),
+                _ => {}
+            }
+        }
         if let DriverEvent::MockWrite { path, text } = &event {
             return self.write_fixture(turn, path, text);
         }
+        let transition = turn.memory_pass.then(|| crate::launch::lock_memory_mutation(&self.paths, &self.sid)).transpose()?;
         let tx = self.store.immediate_tx()?;
         let role = turn.assignment.role;
         let closed = Draining { key: turn.key.clone(), task: turn.assignment.task, event_id: turn.event_id };
@@ -991,7 +1072,9 @@ impl Engine {
             DriverEvent::ContextUsage(usage) => update_context(&mut self.runtime.role_context, role, *usage),
             DriverEvent::Cost { usd } => { self.log(&tx, "cost", Some(&turn), "", json!({"usd":usd}))?; }
             DriverEvent::ToolCall { name, arguments } => {
-                match tools::call_active(&tx, &self.sid, role, &turn.key, name, arguments) {
+                let result = if turn.memory_pass { Err(anyhow::anyhow!("crew tools are unavailable during the memory pass")) }
+                    else { tools::call_active(&tx, &self.sid, role, &turn.key, name, arguments) };
+                match result {
                     Ok(_) => terminal = name == "crew_ask",
                     Err(error) => {
                         self.log(&tx, "tool_rejected", Some(&turn), &error.to_string(), json!(name))?;
@@ -1115,21 +1198,49 @@ impl Engine {
             }
         }
         let mut finished = false;
-        if self.runtime.status == Status::Paused || limited {
+        let mut start_memory = false;
+        let finish_memory = turn.memory_pass && terminal;
+        let text = if let DriverEvent::TurnDone { text, .. } = &event {
+            if text.trim().is_empty() { self.deltas.last_message() } else { text }
+        } else { "" }.to_owned();
+        if finish_memory {
+            flush_messages(&tx, &self.sid, Some(&turn), &mut self.deltas)?;
+            if text.trim().is_empty() {
+                self.log(&tx, "memory_error", None, "Memory pass ended without a summary", Value::Null)?;
+            }
+            discard_calls(&tx, &self.sid, &inbox)?;
+            close_turn(&tx, &self.sid, &mut self.runtime, &turn, "idle")?;
+        } else if self.runtime.status == Status::Paused || limited {
             flush_messages(&tx, &self.sid, Some(&turn), &mut self.deltas)?;
             discard_calls(&tx, &self.sid, &inbox)?;
             close_turn(&tx, &self.sid, &mut self.runtime, &turn, if limited { "rate limit" } else { "paused" })?;
         } else if terminal && self.runtime.status == Status::Running {
             flush_messages(&tx, &self.sid, Some(&turn), &mut self.deltas)?;
-            let text = if let DriverEvent::TurnDone { text, .. } = &event { text.as_str() } else { "" };
-            finish_turn(&tx, &self.sid, &mut self.runtime, &mut self.tracker, &self.roles, &turn, &inbox, text)?;
+            let summary = finish_turn(&tx, &self.sid, &mut self.runtime, &mut self.tracker, &self.roles, &turn, &inbox, &text)?;
             close_turn(&tx, &self.sid, &mut self.runtime, &turn, "idle")?;
             finished = true;
+            if summary && self.runtime.queue.is_empty() && self.runtime.status == Status::Running {
+                self.runtime.status = Status::Done;
+                if self.runtime.config.memory == Memory::Auto && !self.runtime.budget_reached() {
+                    start_memory = schedule_memory_pass(&tx, &self.sid, &mut self.runtime)?;
+                }
+            }
         } else {
             self.runtime.active = Some(turn);
         }
         self.checkpoint(&tx)?;
         tx.commit()?;
+        drop(transition);
+        if finish_memory {
+            self.release_memory_driver();
+            return Ok(());
+        }
+        if start_memory {
+            self.owns_memory_pass = true;
+            // Fresh MCP discovery for the pass.
+            self.shutdown_all();
+            return Ok(());
+        }
         // A turn closed before the driver said TurnDone leaves that driver draining.
         if self.runtime.active.is_none() && !exited && !matches!(event, DriverEvent::TurnDone { .. } | DriverEvent::RateLimited { .. })
             && let Some(live) = self.drivers.get_mut(&role) {
@@ -1274,12 +1385,99 @@ fn add_usage(db: &Connection, sid: &str, state: &mut Runtime, role: Role, input:
     Ok(())
 }
 
+fn begin_turn(db: &Connection, sid: &str, state: &mut Runtime, assignment: Assignment, memory_pass: bool) -> Result<()> {
+    let role = assignment.role;
+    let approvals = matches!(role.access(), Access::Tests | Access::Write).then_some(state.approvals);
+    let key = uuid::Uuid::new_v4().to_string();
+    let event_id = db::event(db, sid, EventInput {
+        kind: "turn", role: Some(role), task: assignment.task, parent: None,
+        text: &assignment.text, payload: json!({"access":role.access(), "approvals":approvals, "turn_key":key}),
+    })?;
+    db.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2", params![sid, role.to_string()])?;
+    transcript::user(db, sid, role, &key, &assignment.text)?;
+    state.active = Some(Turn { key, assignment, event_id,
+        consumed: 0, approvals, tools: BTreeMap::new(), granted_path: None, driver_id: None, memory_pass });
+    Ok(())
+}
+
+fn schedule_memory_pass(db: &Connection, sid: &str, state: &mut Runtime) -> Result<bool> {
+    let tasks = db::tasks(db, sid)?;
+    let accepted = tasks.iter().filter(|task| task.status == TaskStatus::Accepted).count();
+    if accepted <= state.memory_accepted.unwrap_or(accepted) {
+        return Ok(false);
+    }
+    let mut statement = db.prepare("SELECT role,role_session_id FROM crew_roles
+        WHERE session_id=?1 AND role_session_id IS NOT NULL ORDER BY role")?;
+    let sessions = statement.query_map([sid], |row| {
+        Ok(format!("{}: {}", row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?.join("\n");
+    let digest = memory_digest(db, sid, &tasks)?;
+    db::event(db, sid, EventInput { kind: "memory_pass", role: None, task: None, parent: None,
+        text: "Memory pass", payload: Value::Null })?;
+    begin_turn(db, sid, state, Assignment::new(Role::Coordinator, None, prompts::memory_pass(&sessions, &digest)), true)?;
+    // Reserve the pass before any transport or memory write. A restart can only close it.
+    state.memory_accepted = Some(accepted);
+    Ok(true)
+}
+
+fn load_runtime(db: &Connection, sid: &str, text: &str) -> Result<Runtime> {
+    let mut runtime: Runtime = serde_json::from_str(text)?;
+    if runtime.memory_accepted.is_none() {
+        runtime.memory_accepted = Some(db::tasks(db, sid)?.iter().filter(|task| task.status == TaskStatus::Accepted).count());
+    }
+    Ok(runtime)
+}
+
+pub(super) fn memory_digest(db: &Connection, sid: &str, tasks: &[Task]) -> Result<String> {
+    const LIMIT: usize = 6_000;
+    const OMITTED: &str = "Older task results omitted. See role history.\n";
+    let mut summary = db.prepare_cached("SELECT json_extract(i.payload_json,'$.summary')
+        FROM crew_events e JOIN crew_inbox i ON i.id=json_extract(e.payload_json,'$') AND i.session_id=e.session_id
+        WHERE e.session_id=?1 AND e.task_id=?2 AND e.kind='handoff' AND e.text='crew_done' AND i.status='handled'
+        ORDER BY e.id DESC LIMIT 1")?;
+    let mut undo = db.prepare_cached("SELECT max(CASE WHEN json_type(payload_json)='null' THEN 2 ELSE 1 END)
+        FROM crew_events WHERE session_id=?1 AND kind='undo'
+        AND (task_id=?2 OR (task_id IS NULL AND text='Undid task ' || ?2))")?;
+    let mut digest = String::new();
+    for task in tasks.iter().rev() {
+        let test = task.test.as_ref().and_then(|v| v["result"].as_str()).unwrap_or("none");
+        let review = task.review.as_ref().and_then(|v| v["verdict"].as_str()).unwrap_or("none");
+        if !matches!(task.status, TaskStatus::Accepted | TaskStatus::Blocked)
+            && !(task.status == TaskStatus::Skipped && (test == "fail" || review == "fail")) {
+            continue;
+        }
+        let result: Option<String> = summary.query_row(params![sid, task.id], |row| row.get(0)).optional()?;
+        let undo_status = match undo.query_row(params![sid, task.id], |row| row.get::<_, Option<i64>>(0))? {
+            Some(2) => "; fully undone",
+            Some(1) => "; partially undone",
+            _ => "",
+        };
+        let line = format!("#{} {} [{}{}; tries {}] Executor: {} | Tester: {} | Reviewer: {}\n",
+            task.id, prompts::short(&task.input.title, 140), task.status, undo_status, task.tries,
+            prompts::short(result.as_deref().unwrap_or("none"), 320), prompts::short(test, 24), prompts::short(review, 24));
+        if digest.len() + line.len() + OMITTED.len() > LIMIT {
+            digest.push_str(OMITTED);
+            break;
+        }
+        digest.push_str(&line);
+    }
+    Ok(digest)
+}
+
 fn close_turn(db: &Connection, sid: &str, state: &mut Runtime, turn: &Turn, status: &str) -> Result<()> {
     *state.cursors.entry(turn.assignment.role).or_default() += 1;
     state.active = None;
     db.execute("UPDATE crew_roles SET status=?3 WHERE session_id=?1 AND role=?2",
         params![sid, turn.assignment.role.to_string(), status])?;
     Ok(())
+}
+
+fn interrupt_memory_pass(db: &Connection, sid: &str, state: &mut Runtime, deltas: &mut transcript::Deltas, reason: &str) -> Result<()> {
+    let turn = state.active.clone().context("missing memory pass")?;
+    flush_messages(db, sid, Some(&turn), deltas)?;
+    db::event(db, sid, EventInput { kind: "memory_error", role: None, task: None, parent: None,
+        text: &prompts::short(reason, 16_000), payload: Value::Null })?;
+    close_turn(db, sid, state, &turn, "idle")
 }
 
 fn discard_calls(db: &Connection, sid: &str, items: &[InboxItem]) -> Result<()> {
@@ -1291,13 +1489,14 @@ fn discard_calls(db: &Connection, sid: &str, items: &[InboxItem]) -> Result<()> 
 
 #[allow(clippy::too_many_arguments)]
 fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tracker, roles: &Roles,
-               turn: &Turn, inbox: &[InboxItem], text: &str) -> Result<()> {
+               turn: &Turn, inbox: &[InboxItem], text: &str) -> Result<bool> {
     let mut workflow = Workflow { db, sid, state, tracker, roles, turn };
     if let Some(question) = inbox.iter().find(|item| item.kind == "crew_ask") {
         for item in inbox.iter().filter(|item| item.id != question.id) {
             db::resolve(db, sid, item.id, "rejected", &json!("role asked a question"), "engine")?;
         }
-        return workflow.ask(question);
+        workflow.ask(question)?;
+        return Ok(false);
     }
     let mut handed_off = false;
     let mut handled = false;
@@ -1328,21 +1527,21 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
     let role = turn.assignment.role;
     if role == Role::Coordinator {
         if handed_off {
-            return Ok(());
+            return Ok(false);
         }
         // A rejected action gets a follow-up with its error, even when nothing else is queued.
         if rejected.is_empty() && workflow.state.question.is_none()
             && (!turn.assignment.followup || !text.trim().is_empty())
             && !db::tasks(db, sid)?.iter().any(|t| matches!(t.status, TaskStatus::Pending | TaskStatus::Running)) {
-            return Ok(());
+            return Ok(!text.trim().is_empty());
         }
         if !turn.assignment.followup && rejected.is_empty() && !text.trim().is_empty()
             && turn.assignment.task.is_none() && !handled
             && workflow.state.question.is_none() {
-            return Ok(());
+            return Ok(false);
         }
     } else if handled {
-        return Ok(());
+        return Ok(false);
     }
 
     if turn.assignment.followup {
@@ -1366,7 +1565,7 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
         workflow.state.queue.push_front(retry);
         workflow.event("followup", "Role ended without its crew tool", Value::Null)?;
     }
-    Ok(())
+    Ok(false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1627,6 +1826,15 @@ pub fn enqueue_user(store: &Store, sid: &str, command: Command, request: Option<
     db::enqueue(&store.conn, sid, Role::Coordinator, USER_TURN, USER_KIND, &command.to_wire(request))
 }
 
+/// Returns None when the worker has released ownership and the caller should apply or host the command.
+pub fn enqueue_running_user(store: &Store, paths: &Paths, sid: &str, command: &Command, request: Option<i64>) -> Result<Option<i64>> {
+    let _transition = crate::launch::lock_crew_inbox(paths, sid)?;
+    if crate::launch::is_session_active(paths, sid) {
+        return enqueue_user(store, sid, command.clone(), request).map(Some);
+    }
+    Ok(None)
+}
+
 pub fn worker(engine: Engine, command: Command) -> Result<String> {
     drive(engine, command, false)
 }
@@ -1671,7 +1879,7 @@ impl Engine {
 
     fn reload(&mut self) -> Result<()> {
         let row = db::crew(&self.store.conn, &self.sid)?;
-        self.runtime = serde_json::from_str(&row.runtime)?;
+        self.runtime = load_runtime(&self.store.conn, &self.sid, &row.runtime)?;
         self.roles = row.roles;
         self.tracker = serde_json::from_str(&row.tracker)?;
         if let Some(active) = self.runtime.active.as_mut()
@@ -1725,32 +1933,32 @@ pub struct Hosted {
 
 pub fn host(mut engine: Engine, command: Command, changes: Arc<AtomicU64>,
     queued: Option<(Command, Option<i64>)>) -> Result<Hosted> {
-    let lock = crate::launch::ActiveSessionLock::try_acquire(&engine.paths, &engine.sid)?;
-    prepare(&mut engine)?;
-    let request = queued.map(|(command, request)| enqueue_user(&engine.store, &engine.sid, command, request)).transpose()?;
+    let (lock, request) = prepare(&mut engine, queued)?;
     let job = thread::Builder::new().name("frag-crew".into()).spawn(move || {
-        let _lock = lock;
-        run_loop(engine, command, RunMode::Hosted(changes))
+        run_loop(engine, command, RunMode::Hosted(changes), lock)
     })?;
     Ok(Hosted { job, request })
 }
 
-fn prepare(engine: &mut Engine) -> Result<()> {
+fn prepare(engine: &mut Engine, queued: Option<(Command, Option<i64>)>) -> Result<(crate::launch::ActiveSessionLock, Option<i64>)> {
+    let _transition = crate::launch::lock_crew_inbox(&engine.paths, &engine.sid)?;
+    let lock = crate::launch::ActiveSessionLock::try_acquire(&engine.paths, &engine.sid)?;
     engine.reload()?;
     // Commands left from an earlier engine would apply silently now (a stale stop, a discard).
     db::cancel_stale_user(&engine.store.conn, &engine.sid, "engine restarted before it was applied")?;
-    Ok(())
+    let request = queued.map(|(command, request)| enqueue_user(&engine.store, &engine.sid, command, request)).transpose()?;
+    Ok((lock, request))
 }
 
 fn drive(mut engine: Engine, command: Command, live: bool) -> Result<String> {
     thread::Builder::new().name("frag-crew".into()).spawn(move || {
-        let _lock = crate::launch::ActiveSessionLock::try_acquire(&engine.paths, &engine.sid)?;
-        prepare(&mut engine)?;
-        run_loop(engine, command, if live { RunMode::Foreground } else { RunMode::Worker })
+        let (lock, _) = prepare(&mut engine, None)?;
+        run_loop(engine, command, if live { RunMode::Foreground } else { RunMode::Worker }, lock)
     })?.join().map_err(|_| anyhow::anyhow!("crew worker panicked"))?
 }
 
-fn run_loop(mut engine: Engine, command: Command, mode: RunMode) -> Result<String> {
+fn run_loop(mut engine: Engine, command: Command, mode: RunMode, lock: crate::launch::ActiveSessionLock) -> Result<String> {
+    let mut lock = Some(lock);
     let live = !matches!(mode, RunMode::Worker);
     let foreground = matches!(mode, RunMode::Foreground);
     let mut last = if foreground { db::events(&engine.store.conn, &engine.sid)?.last().map_or(0, |e| e.id) } else { 0 };
@@ -1760,7 +1968,7 @@ fn run_loop(mut engine: Engine, command: Command, mode: RunMode) -> Result<Strin
     loop {
         let before = engine.store.conn.total_changes();
         if foreground && INTERRUPT.load(Ordering::Relaxed) {
-            if engine.runtime.status == Status::Running {
+            if engine.runtime.status == Status::Running || engine.memory_active() {
                 engine.pause("Interrupted by Ctrl-C", Value::Null)?;
             }
             engine.shutdown_all();
@@ -1805,6 +2013,15 @@ fn run_loop(mut engine: Engine, command: Command, mode: RunMode) -> Result<Strin
                     thread::sleep(Duration::from_millis(250));
                 }
             }
+            Ok(false) if live && engine.runtime.status == Status::Done => {
+                let _transition = crate::launch::lock_crew_inbox(&engine.paths, &engine.sid)?;
+                if !db::user_commands(&engine.store.conn, &engine.sid)?.is_empty() {
+                    continue;
+                }
+                // A sender either queued before this check or can take ownership itself.
+                drop(lock.take());
+                break;
+            }
             Ok(false) => break,
             Err(error) => {
                 // Recover the durable checkpoint before recording an error. Never persist an
@@ -1815,8 +2032,12 @@ fn run_loop(mut engine: Engine, command: Command, mode: RunMode) -> Result<Strin
             }
         }
     }
-    // A command that arrived as the engine ended will never be read.
-    let _ = db::cancel_stale_user(&engine.store.conn, &engine.sid, "engine ended before it was applied");
+    if lock.is_some() {
+        engine.release_memory_driver();
+        let _transition = crate::launch::lock_crew_inbox(&engine.paths, &engine.sid)?;
+        let _ = db::cancel_stale_user(&engine.store.conn, &engine.sid, "engine ended before it was applied");
+        drop(lock.take());
+    }
     if foreground {
         engine.print_new(&mut last)?;
     }
@@ -1824,7 +2045,7 @@ fn run_loop(mut engine: Engine, command: Command, mode: RunMode) -> Result<Strin
 }
 
 impl Drop for Engine {
-    fn drop(&mut self) { self.shutdown_all(); }
+    fn drop(&mut self) { self.release_memory_driver(); }
 }
 
 fn shutdown_drivers(drivers: &mut BTreeMap<Role, Live>) {

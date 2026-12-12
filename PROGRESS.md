@@ -676,8 +676,7 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   the Planner's plan reply no longer suggests an unavailable tool. Codex filters protocol
   bookkeeping from tool events. Three regression tests added. S7 passed 20/20 on Claude Haiku
   5.5 low in 20 jailed transport turns, with no misses. Offline build, 434 tests (twice) and
-  strict all-targets Clippy passed. Open: role prompts seeded into `roles/` keep an old default
-  after a built-in prompt changes.
+  strict all-targets Clippy passed.
 
 - 2026-12-12 Crew: a Codex role with no subagents allowed (Coordinator, `-`, or none enabled)
   starts with `features.multi_agent = false` and `multi_agent_v2 = false`. Live, a Codex
@@ -731,3 +730,28 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - 2026-12-12 Crew: a Codex write role in `auto` or `bypass` approves the shared MCP servers'
   tools too (`default_tools_approval_mode = "approve"`), as the user decided; `ask` and read-only
   roles keep Codex's default. 524 workspace tests.
+
+- 2026-12-12 Crew Phase 9 memory. After a Coordinator summary ends a crew with new accepted
+  work, `[crew] memory = "auto"` runs one Coordinator memory pass while the crew stays `done`.
+  The pass has a bounded outcome digest, role history IDs and local memory tools. Its checkpoint
+  prevents replay, and errors or quota end the pass. `memory = "off"` disables it. Six regression
+  tests added. Offline build, 530 workspace tests twice and strict all-targets Clippy passed.
+  The isolated Claude Haiku low crew finished in four transport turns. The pass read memory
+  and Executor history and reported that it saved nothing because the result was fixture-specific.
+  Review fixes covered all 11 findings. A pass-owned lease revokes the driver grant on owner
+  loss, and memory mutations serialize with pass closure. Finish, Pause, Stop, TUI exit and
+  successful Undo close an active pass while preserving `done`. Worker exit accounts for
+  concurrent messages. Legacy runtimes seed the accepted checkpoint, streamed summaries count,
+  and later digests mark undone results. The prompt loader preserves code and unmatched comment
+  openers, and Roles shows the complete prompt source at narrow widths. Ten regression tests
+  added. The grant tests use a stub real-driver factory and assert Executor history content.
+  Offline build, 544 workspace tests twice, strict all-targets Clippy and mock Roles captures
+  at 160x8, 120x30, 60x16, 50x30 and 36x30 passed.
+
+- 2026-12-12 Crew Phase 9 role prompts. Role files append to the current built-in prompt
+  before the shared rules. Role starts create no files. The loader strips HTML comments and
+  ignores exact seeded defaults, including the four older strings from git history. Settings
+  and Console create the same commented additions template. The Roles detail shows the prompt
+  source. Four regression tests added and the Settings template test updated. Offline build,
+  534 workspace tests twice and strict all-targets Clippy passed. Isolated tmux showed both
+  prompt states at 160x8, 120x30, 60x16 and 50x30, and the memory pass marker and reply in Chat.

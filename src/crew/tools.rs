@@ -131,7 +131,7 @@ impl Scope {
         let fixture: Option<String> = db.query_row(
             "SELECT json_extract(runtime_json,'$.fixture') FROM crews WHERE session_id=?1", [sid], |r| r.get(0))?;
         ensure!(fixture.is_some(), "FRAG_CREW_DRIVER is required for a real crew");
-        let (role_session, turn, driver) = active(db, sid, role)?;
+        let (role_session, turn, driver, _) = active(db, sid, role)?;
         ensure!(driver.is_none(), "FRAG_CREW_DRIVER is required for this turn");
         ensure!(session.is_none_or(|session| session == role_session), "crew role session mismatch");
         Ok(Self { sid: sid.into(), role, role_session, binding: Binding::FixtureTurn(turn) })
@@ -148,21 +148,35 @@ impl Scope {
         Ok(Self { sid: sid.into(), role, role_session, binding: Binding::Driver(driver_id.into()) })
     }
 
-    pub fn check(&self, db: &Connection) -> Result<()> { self.current_turn(db).map(|_| ()) }
+    pub fn check(&self, db: &Connection, paths: &crate::config::Paths) -> Result<()> {
+        let (_, memory_pass) = self.bound_turn(db)?;
+        ensure!(!memory_pass || crate::launch::is_memory_pass_live(paths, &self.sid), "memory pass owner has ended");
+        Ok(())
+    }
 
     pub(super) fn current_turn(&self, db: &Connection) -> Result<String> {
-        let (role_session, turn, active_driver) = active(db, &self.sid, self.role)?;
+        self.bound_turn(db).map(|(key, _)| key)
+    }
+
+    pub fn memory_pass(&self, db: &Connection, paths: &crate::config::Paths) -> bool {
+        self.role == Role::Coordinator && self.bound_turn(db).is_ok_and(|(_, memory_pass)| memory_pass)
+            && crate::launch::is_memory_pass_live(paths, &self.sid)
+    }
+
+    fn bound_turn(&self, db: &Connection) -> Result<(String, bool)> {
+        let (role_session, turn, active_driver, memory_pass) = active(db, &self.sid, self.role)?;
         let same_binding = match (&self.binding, active_driver.as_deref()) {
             (Binding::Driver(id), Some(active)) => id == active,
             (Binding::FixtureTurn(key), None) => *key == turn,
             _ => false,
         };
         ensure!(self.role_session == role_session && same_binding, "crew turn or driver has ended");
-        Ok(turn)
+        Ok((turn, memory_pass))
     }
 
     pub fn call(&self, db: &Connection, name: &str, args: &Value) -> Result<String> {
-        let turn = self.current_turn(db)?;
+        let (turn, memory_pass) = self.bound_turn(db)?;
+        ensure!(!memory_pass, "crew tools are unavailable during the memory pass");
         call_active(db, &self.sid, self.role, &turn, name, args)
     }
 }
@@ -209,12 +223,14 @@ pub(super) fn call_active(db: &Connection, sid: &str, role: Role, turn: &str, na
     }
 }
 
-fn active(db: &Connection, sid: &str, role: Role) -> Result<(String, String, Option<String>)> {
-    let active = db.query_row("SELECT r.role_session_id,json_extract(c.runtime_json,'$.active.key'),json_extract(c.runtime_json,'$.active.driver_id')
+fn active(db: &Connection, sid: &str, role: Role) -> Result<(String, String, Option<String>, bool)> {
+    let active = db.query_row("SELECT r.role_session_id,json_extract(c.runtime_json,'$.active.key'),json_extract(c.runtime_json,'$.active.driver_id'),
+        c.status='done'
         FROM crew_roles r JOIN crews c USING(session_id) JOIN sessions s ON s.id=c.session_id
-        WHERE r.session_id=?1 AND r.role=?2 AND r.enabled=1 AND c.status='running' AND s.status='active'
+        WHERE r.session_id=?1 AND r.role=?2 AND r.enabled=1 AND s.status='active'
+          AND (c.status='running' OR (c.status='done' AND r.role='coordinator' AND json_extract(c.runtime_json,'$.active.memory_pass')=1))
           AND json_extract(c.runtime_json,'$.active.role')=?2",
-        params![sid, role.to_string()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+        params![sid, role.to_string()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
     match active {
         Some(scope) => Ok(scope),
         None => bail!("no active crew turn for {role}"),

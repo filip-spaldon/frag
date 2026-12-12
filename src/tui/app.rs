@@ -1440,8 +1440,11 @@ impl App {
         if let Pending::CrewEdit { role } = p {
             let path = self.ctx.paths.config_dir.join("roles").join(format!("{role}.md"));
             let result = (|| -> Result<bool> {
-                crate::crew::prompts::load(&self.ctx.paths.config_dir, role)?;
-                crate::config::backup_text(&path, &std::fs::read_to_string(&path)?)?;
+                let existed = path.exists();
+                settings::ensure_file(&self.ctx.paths, &path)?;
+                if existed {
+                    crate::config::backup_text(&path, &std::fs::read_to_string(&path)?)?;
+                }
                 run_editor(&path)
             })();
             match result {

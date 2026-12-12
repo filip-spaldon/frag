@@ -3429,6 +3429,35 @@ fn crew_roles_render_context_and_unknown_at_four_sizes() -> anyhow::Result<()> {
 }
 
 #[test]
+fn crew_roles_display_the_prompt_source_at_narrow_and_wide_sizes() -> anyhow::Result<()> {
+    use super::console::Console;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Prompt fixture")?;
+    fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid, false)?));
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('4'));
+    let dir = fx.app.ctx.paths.config_dir.join("roles");
+    let file = dir.join("coordinator.md");
+    std::fs::create_dir_all(dir)?;
+    for (contents, expected) in [
+        ("<!-- reference only -->", "Prompt built-in"),
+        ("<!-- reference only -->\nExtra instructions", "Prompt built-in + roles/coordinator.md"),
+    ] {
+        std::fs::write(&file, contents)?;
+        for (width, height) in [(160, 8), (120, 30), (60, 16), (50, 30), (36, 30)] {
+            let out = render(&mut fx.app, width, height);
+            if width == 36 && expected.contains("roles/") {
+                assert!(out.lines().any(|line| line.trim_end().ends_with("Prompt built-in +")), "{out}");
+                assert!(out.lines().any(|line| line.trim_end().ends_with("roles/coordinator.md")), "{out}");
+                continue;
+            }
+            assert!(out.lines().any(|line| line.trim_end().ends_with(expected)), "{width}x{height}\n{out}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn crew_draft_survives_leaving_the_console() -> anyhow::Result<()> {
     let mut fx = fx();
     crew_fixture(&mut fx, "Draft fixture")?;
@@ -3741,7 +3770,7 @@ fn settings_roles_tab_edits_defaults_and_manages_presets() {
 }
 
 #[test]
-fn settings_roles_tab_prompt_opens_the_editor_on_a_file_with_the_built_in_text() {
+fn settings_roles_tab_prompt_opens_the_editor_on_an_additions_template() {
     let mut f = fx();
     open_roles_tab(&mut f.app);
     select_settings_entry(&mut f.app, "Reviewer prompt");
@@ -3750,7 +3779,13 @@ fn settings_roles_tab_prompt_opens_the_editor_on_a_file_with_the_built_in_text()
     assert!(matches!(&f.app.pending, Some(super::app::Pending::Edit { path: p, tab: crate::settings::Tab::Roles, .. }) if *p == path));
     crate::settings::ensure_file(&f.app.ctx.paths, &path).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(text.trim(), crate::crew::prompts::default_prompt(crate::crew::model::Role::Reviewer));
+    assert!(text.starts_with("<!--\nThis file holds additions appended after the built-in prompt."));
+    let role = crate::crew::model::Role::Reviewer;
+    assert!(text.contains(&format!("> {}\n-->\n", crate::crew::prompts::default_prompt(role))));
+    assert_eq!(crate::crew::prompts::additions(&f.app.ctx.paths.config_dir, role).unwrap(), None);
+    std::fs::write(&path, "Keep my additions").unwrap();
+    crate::settings::ensure_file(&f.app.ctx.paths, &path).unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "Keep my additions");
 }
 
 fn team_workspace(f: &mut Fx) {

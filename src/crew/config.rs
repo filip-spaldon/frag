@@ -3,6 +3,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn memory_mode_defaults_to_auto_and_rejects_unknown_values() -> anyhow::Result<()> {
+        assert_eq!(toml::from_str::<CrewConfig>("")?.memory, Memory::Auto);
+        assert_eq!(toml::from_str::<CrewConfig>("memory = 'auto'")?.memory, Memory::Auto);
+        assert_eq!(toml::from_str::<CrewConfig>("memory = 'off'")?.memory, Memory::Off);
+        assert!(toml::from_str::<CrewConfig>("memory = 'always'").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn presets_validate_and_defaults_include_tester() -> anyhow::Result<()> {
         let cfg = CrewConfig::default();
         assert_eq!(cfg.preset("default")?[&Role::Tester].as_ref().unwrap().model, "sonnet");
@@ -101,6 +110,7 @@ pub fn validate_roles(roles: &Roles) -> Result<()> {
 #[serde(default, deny_unknown_fields)]
 pub struct CrewConfig {
     pub approvals: Approvals,
+    pub memory: Memory,
     pub changes: Changes,
     pub test: Check,
     pub review: Check,
@@ -116,10 +126,18 @@ pub struct CrewConfig {
     pub presets: BTreeMap<String, BTreeMap<Role, String>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Memory {
+    #[default]
+    Auto,
+    Off,
+}
+
 impl Default for CrewConfig {
     fn default() -> Self {
         Self {
-            approvals: Approvals::Auto, changes: Changes::Snapshots, test: Check::Auto, review: Check::Auto,
+            approvals: Approvals::Auto, memory: Memory::Auto, changes: Changes::Snapshots, test: Check::Auto, review: Check::Auto,
             questions: Questions::Ask, max_questions_per_task: 3, max_tries: 3, budget_tokens: 600_000,
             budget_minutes: 120, notify: false, snapshot_max_files: 20_000, snapshot_max_file_mb: 5,
             roles: BTreeMap::new(), presets: BTreeMap::new(),

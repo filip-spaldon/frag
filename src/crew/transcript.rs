@@ -147,6 +147,8 @@ pub fn flush(db: &Connection, sid: &str, buffer: &mut Deltas) -> Result<Option<S
 }
 
 impl Deltas {
+    pub fn last_message(&self) -> &str { self.last_message.as_deref().unwrap_or_default() }
+
     /// Prefer complete text and omit a terminal summary that repeats the last message.
     pub fn event_text(&mut self, event: &DriverEvent, streamed: Option<String>) -> Option<String> {
         let text = match event {

@@ -214,7 +214,11 @@ fn roles_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
     }
     for role in Role::ALL {
         let file = paths.config_dir.join(format!("roles/{role}.md"));
-        let detail = if file.is_file() { describe(&file) } else { "built-in prompt, enter creates the file".into() };
+        let detail = match crate::crew::prompts::additions(&paths.config_dir, role) {
+            Ok(Some(_)) => "built-in prompt + additions".into(),
+            Ok(None) => "built-in prompt, enter edits additions".into(),
+            Err(error) => format!("invalid: {error:#}"),
+        };
         out.push(Entry::file(&format!("{} prompt", role_title(role)), &detail, file));
     }
     for name in cfg.crew.presets.keys() {
@@ -1045,19 +1049,29 @@ fn keep_out_of_git(paths: &Paths) -> Result<()> {
 /// Creates a missing settings file to edit: the MCP files from their templates (the local one
 /// private and out of git), anything else empty.
 pub fn ensure_file(paths: &Paths, path: &Path) -> Result<()> {
+    let roles = paths.config_dir.join("roles");
+    if path.parent() == Some(roles.as_path()) && path.extension().is_some_and(|ext| ext == "md")
+        && let Some(role) = path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.parse().ok())
+    {
+        use std::io::{ErrorKind, Write};
+        fs::create_dir_all(&roles)?;
+        anyhow::ensure!(fs::symlink_metadata(&roles)?.is_dir(), "role prompts directory must be a directory");
+        return match crate::adapters::create_private(path) {
+            Ok(mut file) => Ok(file.write_all(crate::crew::prompts::additions_template(role).as_bytes())?),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                anyhow::ensure!(fs::symlink_metadata(path)?.is_file(), "role prompt must be a regular file");
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        };
+    }
     if path.exists() {
         return Ok(());
     }
     if let Some(d) = path.parent() {
         fs::create_dir_all(d)?;
     }
-    let role_prompt = (path.parent() == Some(paths.config_dir.join("roles").as_path()))
-        .then(|| path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.parse::<crate::crew::model::Role>().ok()))
-        .flatten();
-    if let Some(role) = role_prompt {
-        // An empty role prompt would replace the built-in one: start the file from it.
-        write_file(path, &format!("{}\n", crate::crew::prompts::default_prompt(role)), false)
-    } else if path == local_mcp_file(paths) {
+    if path == local_mcp_file(paths) {
         keep_out_of_git(paths)?;
         write_file(path, LOCAL_TEMPLATE, true)
     } else if path == mcp_file(paths) {

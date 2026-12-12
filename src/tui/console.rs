@@ -6,6 +6,7 @@ use anyhow::Result;
 use ratatui::{Frame, layout::{Constraint, Layout, Rect}, text::{Line, Span}, widgets::{Paragraph, Wrap}};
 use serde::Deserialize;
 use rusqlite::OptionalExtension;
+use std::path::Path;
 
 pub struct Console {
     pub sid: String,
@@ -478,7 +479,7 @@ fn one(frame: &mut Frame, rect: Rect, text: impl Into<Line<'static>>) {
     frame.render_widget(Paragraph::new(text.into()), rect);
 }
 
-pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) {
+pub(super) fn draw(frame: &mut Frame, console: &Console, config: &Path, message: Option<&str>) {
     let area = frame.area();
     let data = &console.data;
     let compact = area.width < 94 || area.height < 17;
@@ -533,7 +534,7 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
     match console.tab {
         Tab::Chat => console.chat.draw(frame, content, console.panel),
         Tab::Plan => draw_plan(frame, content, data, console.plan_scroll, &console.plan_max),
-        Tab::Roles => draw_roles(frame, content, console),
+        Tab::Roles => draw_roles(frame, content, console, config),
         Tab::Diff => console.diff.draw(frame, content),
     }
     let window = super::crew_input::window(&input_rows, usize::from(input.height));
@@ -560,7 +561,7 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
     one(frame, footer, Line::styled(message.unwrap_or(&hint).to_owned(), theme::key()));
 }
 
-fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
+fn draw_roles(frame: &mut Frame, area: Rect, console: &Console, config: &Path) {
     let data = &console.data;
     let selected = Role::ALL[console.role_index];
     let mut lines = Vec::new();
@@ -601,10 +602,25 @@ fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
             Line::styled(format!("[{}] {name}", if on { "x" } else { " " }), if i == at { theme::selected() } else { theme::plain() })
         }));
     } else if let Some(role) = data.roles.iter().find(|role| role.role == selected) {
+        if usize::from(area.height) > lines.len() + 2 {
+            lines.push(Line::raw(""));
+        }
+        match crate::crew::prompts::additions(config, selected) {
+            Ok(Some(_)) => {
+                let path = format!("roles/{selected}.md");
+                let prompt = format!("Prompt built-in + {path}");
+                if prompt.len() > usize::from(area.width) {
+                    lines.push(Line::raw("Prompt built-in +"));
+                    lines.extend(super::ui::wrap_line(&Line::raw(path), usize::from(area.width)));
+                } else {
+                    lines.push(Line::raw(prompt));
+                }
+            }
+            Ok(None) => lines.push(Line::raw("Prompt built-in")),
+            Err(_) => lines.push(Line::raw("Prompt unavailable")),
+        }
         lines.extend([
-            Line::raw(""),
             Line::raw(format!("ctx {} · {} turns · Native ID {}", context(selected), role.turns, role.native.as_deref().unwrap_or("—"))),
-            Line::raw(format!("Prompt roles/{selected}.md")),
             Line::raw(format!("Last assignment · {}", role.assignment.as_deref().unwrap_or("—"))),
             Line::raw(format!("Last result · {}", role.result.as_deref().unwrap_or("—"))),
         ]);

@@ -1084,10 +1084,16 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   commit), one commit per accepted task with a `Frag-Session` trailer. Undo is a revert commit;
   history is never rewritten; a conflicted revert is aborted. Branch switches and merges use
   `--no-overwrite-ignore`, so an ignored local file stops the action instead of being
-  overwritten. End actions: merge (fast-forward), keep, discard (typed `discard`). Never pushes.
+  overwritten. The Session branch card shows the base, commit count and merge, keep and discard
+  options. Merge fast-forwards and discard requires typing `discard`. Untracked files stay in
+  the folder. The task Diff and the branch card name new protected untracked files excluded from
+  commits, without displaying their contents. Ignored files are excluded from these notices.
+  frag never pushes.
 - `off`: edited files only, listed from events; no undo.
-- Undo always needs typed confirmation (`undo`). The Diff tab shows tracked tasks and files.
-  While the local Executor runs, the open Diff tab refreshes the current patch in the background
+- Undo names the task, selected file or files, source snapshot or commit, and effect. It requires
+  typing `undo`. The Diff tab reads captured changes and selected patches in the background,
+  drops stale reads, and scrolls patches horizontally. New Session checks Git status in the
+  background for the selected folder. While the local Executor runs, the open Diff tab refreshes the current patch in the background
   about every two seconds. A read uses a temporary Git index and object directory, excludes ignored
   and protected untracked files, and leaves the repository and snapshot store untouched. Live and
   captured patch previews use the same size limit. The captured patch takes over when available.
@@ -1113,7 +1119,11 @@ context with `crew_answer` or forwards it with `crew_ask_user`. At most `max_que
 (3) per task; then the Coordinator decides or asks you. Sensitive questions (scope, deletion,
 outside files, public actions) always reach you. The question card shows "Executor asks · via
 Coordinator" with numbered options or a typed answer; the input prompt reads `Answer`. Replies
-carry the request ID, so a stale answer is rejected by the engine.
+carry the request ID, so a stale answer is rejected by the engine. Chat shows a Coordinator
+answer’s recorded reason and memory attribution, and each workflow rule can be selected on its own.
+Test summaries from clipped output are labeled partial. Plan shows recorded lookup context,
+subagents, and enabled checks when available. Roles count turns from the current driver launch.
+The session list counts crews awaiting the user and shows finished tasks for stopped crews.
 
 **No token or time limit.** Nothing pauses a crew for the tokens it used or the time it ran: you
 watch the quota. Tries per task, questions per task, stall detection and the agents' own rate

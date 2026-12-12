@@ -30,6 +30,8 @@ pub(super) struct Chat {
     pub(super) names: HashMap<(AgentKind, String), String>,
     task_numbers: HashMap<i64, i64>,
     attempts: HashMap<i64, i64>,
+    failed_checks: HashMap<i64, (Role, Option<i64>)>,
+    tracker: Option<crate::crew::changes::Tracker>,
     cwd: PathBuf,
     home: PathBuf,
     user_count: usize,
@@ -112,9 +114,10 @@ struct PatchFile {
 }
 
 impl Chat {
-    pub fn refresh(&mut self, ctx: &Ctx, sid: &str) -> Result<()> {
+    pub fn refresh(&mut self, ctx: &Ctx, sid: &str, tracker: &crate::crew::changes::Tracker) -> Result<()> {
         let conn = &ctx.store.conn;
         let events = db::events_after(conn, sid, self.cursor)?;
+        self.tracker = Some(tracker.clone());
         if events.is_empty() {
             return Ok(());
         }
@@ -161,6 +164,9 @@ impl Chat {
             _ => None,
         }).or_else(|| event.parent_id.filter(|id| self.turns.contains_key(id)));
         let task = event.task_id.or_else(|| turn.and_then(|id| self.turns.get(&id)).and_then(|turn| turn.task_id));
+        let task_order = event.payload["task_ord"].as_i64()
+            .or_else(|| turn.and_then(|id| self.turns.get(&id)).and_then(|turn| turn.payload["task_ord"].as_i64()))
+            .or_else(|| task.map(|task| self.task_number(task)));
         let mut speaker = event.role.map_or(Speaker::Crew, |role| Speaker::Role(role, turn, task));
         let request = event.payload["question_id"].as_i64().or_else(|| event.payload.as_i64());
         let asker = request.and_then(|id| self.questions.get(&id)).copied();
@@ -174,7 +180,6 @@ impl Chat {
                 {
                     event.payload["try"] = Value::from(attempt + 1);
                 }
-                event.text = String::new();
                 self.turns.insert(event.id, event);
                 return;
             }
@@ -189,7 +194,7 @@ impl Chat {
                 }
                 return;
             }
-            "cost" | "before_edit" | "snapshot_result" | "snapshot_diff" => return,
+            "cost" | "driver_start" | "before_edit" | "snapshot_result" | "snapshot_diff" => return,
             "file_change" => {
                 // Older patch events can end in the middle of JSON. Their file events retain paths.
                 if let Some(tool) = self.rows.iter_mut().rev().take_while(|row| row.speaker == speaker)
@@ -232,6 +237,11 @@ impl Chat {
                 }
             }
             "answer" if event.payload["answered_by"] == "coordinator" => {
+                let from_memory = event.payload["source"] == "memory"
+                    || turn.and_then(|id| self.turns.get(&id)).is_some_and(|turn| turn.text.to_lowercase().contains("from memory"));
+                let mut notes = vec![if from_memory { "answered without you, from memory" } else { "answered without you" }];
+                if let Some(reason) = event.payload["reason"].as_str() { notes.push(reason); }
+                note = notes.join(" · ");
                 speaker = asker.unwrap_or(speaker);
             }
             "answer" => {
@@ -245,6 +255,21 @@ impl Chat {
             "check_failed" => {
                 if let Some((task, attempt)) = event.task_id.zip(request) {
                     self.attempts.insert(task, attempt);
+                    if let Some((number, role)) = task_order.zip(event.role) {
+                        let attempt = turn.and_then(|id| self.turns.get(&id)).and_then(|turn| turn.payload["try"].as_i64());
+                        self.failed_checks.insert(number, (role, attempt));
+                    }
+                }
+            }
+            "task_dispatched" => {
+                if let Some((task, attempt)) = task_order.zip(event.payload["try"].as_i64())
+                    && attempt > 1
+                    && let Some((role, previous)) = self.failed_checks.remove(&task)
+                    && previous.is_none_or(|previous| previous == attempt - 1) {
+                    note = format!(" with the {}’s failure", role_name(role));
+                }
+                if let Some(instruction) = event.payload["reason"].as_str() {
+                    event.text = instruction.to_owned();
                 }
             }
             "handoff" => {
@@ -258,9 +283,18 @@ impl Chat {
                     }
                 }
                 match event.text.as_str() {
-                    "crew_test" | "crew_review" => {}
+                    "crew_test" | "crew_review" => {
+                        if (args["result"] == "fail" || args["verdict"] == "fail")
+                            && let Some((number, role)) = task_order.zip(event.role) {
+                            let attempt = turn.and_then(|id| self.turns.get(&id)).and_then(|turn| turn.payload["try"].as_i64());
+                            self.failed_checks.insert(number, (role, attempt));
+                        }
+                    }
                     "crew_run" if args["role"] == "executor" => {
-                        if self.rows.last().is_some_and(|row| row.event.kind == "task_dispatched") {
+                        if let Some(dispatch) = self.rows.last_mut().filter(|row| row.event.kind == "task_dispatched"
+                            && row.event.parent_id == event.parent_id)
+                        {
+                            dispatch.args = args;
                             return;
                         }
                         if let Some(task) = args["task"].as_i64().or(event.task_id)
@@ -304,11 +338,40 @@ impl Chat {
 
         if matches!(kind, "accepted" | "paused" | "resumed" | "stopped" | "approvals" | "role_changed" | "plan"
             | "snapshot" | "task" | "continued" | "handback" | "undo")
-            || kind == "task_dispatched" && event.payload["try"] == 1
+            || kind == "task_dispatched"
         {
             speaker = Speaker::Rule;
         }
         self.rows.push(ChatRow { event, speaker, depth, sub, run, tool, args, note, hidden: false });
+    }
+
+    pub(super) fn plan_context(&self, turn: i64, plan: i64) -> (Vec<(&'static str, &str)>, Vec<String>) {
+        let mut context = Vec::new();
+        let mut subagents = Vec::new();
+        for row in self.rows.iter().take_while(|row| row.event.id < plan)
+            .filter(|row| matches!(row.speaker, Speaker::Role(Role::Planner, Some(id), _) if id == turn))
+        {
+            let Some(tool) = &row.tool else { continue };
+            let source = match tool.name.as_str() {
+                "memory_query" => Some("memory"),
+                "history_search" | "history_show" => Some("history"),
+                _ => None,
+            };
+            if let Some(source) = source && tool.ok != Some(false) && !tool.result.trim().is_empty()
+                && !tool.argument.trim().is_empty() {
+                context.push((source, tool.argument.as_str()));
+            }
+            if row.run.is_some_and(|run| self.rows[run].event.id == row.event.id) {
+                let mut summary = tool.name.clone();
+                if !tool.argument.trim().is_empty() { summary.push_str(&format!(" · {}", tool.argument)); }
+                summary.push_str(&format!(" · {} tool{}", tool.calls, if tool.calls == 1 { "" } else { "s" }));
+                if let Some(tokens) = tool.tokens {
+                    summary.push_str(&format!(" · {} tok", crate::usage::fmt_tokens(tokens.min(i64::MAX as u64) as i64)));
+                }
+                subagents.push(summary);
+            }
+        }
+        (context, subagents)
     }
 
     fn hide_tool(&mut self, speaker: Speaker, name: &str) {
@@ -472,7 +535,7 @@ impl Chat {
                 params![sid, role.to_string(), prefix, visible], |r| r.get(0),
             ).optional()?.unwrap_or(detail);
         }
-        if event.kind == "handoff" && !row.args.is_null() {
+        if matches!(event.kind.as_str(), "handoff" | "task_dispatched") && !row.args.is_null() {
             detail.push_str(&format!("\n{}", readable(&row.args, false)));
         }
         Ok(detail)
@@ -482,46 +545,31 @@ impl Chat {
         let height = usize::from(area.height);
         let width = usize::from(area.width).max(1);
         let mut view = self.view.borrow_mut();
-        let mut rows: Vec<_> = self.visible().collect();
+        let rows: Vec<_> = self.visible().collect();
         view.rows.clear();
         if rows.is_empty() {
             let text = if self.filter == Filter::All { "Send a message to start." } else { "No messages for this filter." };
             frame.render_widget(Paragraph::new(text), area);
             return;
         }
-        // The workflow records acceptance before the handoff that reports the verdict.
-        for i in 1..rows.len() {
-            if rows[i - 1].event.kind == "accepted" && rows[i].event.kind == "handoff"
-                && matches!(rows[i].event.text.as_str(), "crew_test" | "crew_review")
-                && rows[i - 1].event.parent_id == rows[i].event.parent_id
-            {
-                rows.swap(i - 1, i);
-            }
-        }
+        let order = verdict_order(&rows);
 
         let mut lines = Vec::new();
         let mut previous = None;
-        let mut i = 0;
-        while let Some(row) = rows.get(i) {
+        for index in order {
+            let row = rows[index];
             let start = lines.len();
             let new_block = previous != Some(row.speaker) || row.speaker == Speaker::You;
             if new_block && previous.is_some() {
                 lines.push(Line::default());
             }
             if row.speaker == Speaker::Rule {
-                let from = i;
-                while rows.get(i).is_some_and(|row| row.speaker == Speaker::Rule) {
-                    i += 1;
-                }
-                let group = &rows[from..i];
-                let rule = group.iter().map(|row| self.rule_text(row)).collect::<Vec<_>>().join(" · ");
-                lines.push(rule_line(&rule, width));
+                lines.extend(rule_lines(&self.rule_text(row), width));
             } else {
                 if new_block {
                     lines.push(self.header(row, width));
                 }
                 lines.extend(self.body(row, width));
-                i += 1;
             }
             if let Some((id, detail)) = &self.expanded
                 && *id == row.event.id && (row.tool.is_some() || row.speaker == Speaker::Rule)
@@ -602,14 +650,12 @@ impl Chat {
         let kind = event.kind.as_str();
         match kind {
             "handoff" | "check_failed" => self.handoff(row, detail, width),
-            "task_dispatched" => marked("↩", theme::dim(), &format!("task {} back to the Executor (try {})",
-                event.payload["task_ord"], event.payload["try"]), "", width),
             "question" => marked("?", theme::warn(), &format!("asks: {}", event.text), "crew_ask", width),
             "ask_user" if !row.note.is_empty() =>
                 marked("↳ Coordinator:", self.coordinator_style(), "asking you", &row.note, width),
             "ask_user" => marked("?", theme::warn(), &format!("asks: {}", event.text), "crew_ask_user", width),
             "answer" if event.payload["answered_by"] == "coordinator" =>
-                marked("↳ Coordinator:", self.coordinator_style(), &event.text, "answered without you", width),
+                marked("↳ Coordinator:", self.coordinator_style(), &event.text, &row.note, width),
             "permission" => {
                 let description = event.text.split_once(" {").map_or_else(|| event.text.clone(), |(name, input)| {
                     format!("{} {}", short_name(name), readable_input(&format!("{{{input}"), false))
@@ -645,7 +691,8 @@ impl Chat {
             let old = parse_json(&event.text);
             let args = if row.args.is_null() { &old } else { &row.args };
             let tester = event.text == "crew_test" || event.role == Some(Role::Tester);
-            let passed = if tester { args["result"] == "pass" } else { args["verdict"] == "pass" };
+            let passed = if tester { args["result"] == "pass" }
+                else { args["verdict"] == "pass" || args["verdict"] == "accept" };
             let label = match (tester, passed) {
                 (true, true) => "pass", (true, false) => "fail",
                 (false, true) => "accept", (false, false) => "revise",
@@ -657,7 +704,10 @@ impl Chat {
             let (mark, style) = verdict_style(passed);
             return marked(mark, style, &body, "", width);
         }
-        let label = if !row.note.is_empty() {
+        let label = if row.args["role"] == "planner" && event.text == "crew_run" {
+            row.args["instruction"].as_str().filter(|text| !text.is_empty())
+                .map_or_else(|| "routed: plan first".into(), |text| format!("routed: plan first · {text}"))
+        } else if !row.note.is_empty() {
             row.note.clone()
         } else if let Some(role) = row.args["role"].as_str() {
             format!("{} {role}", event.text)
@@ -696,7 +746,14 @@ impl Chat {
             }
             "task_dispatched" if let Some(task) = task => {
                 let snapshot = if payload["snapshot"] == true { format!("snapshot t{task}-before · ") } else { String::new() };
-                format!("{snapshot}task {task} to Executor")
+                let mut label = if let Some(attempt) = payload["try"].as_i64().filter(|attempt| *attempt > 1) {
+                    format!("↩ task {task} back to the Executor (try {attempt}){}", row.note)
+                } else { format!("{snapshot}task {task} to Executor") };
+                if let Some(reason) = payload["reason"].as_str().or_else(|| row.args["instruction"].as_str())
+                    .filter(|text| !text.is_empty()) {
+                    label.push_str(&format!(" · {reason}"));
+                }
+                label
             }
             "plan" => row.note.clone(),
             "role_changed" if let Some(role) = payload["role"].as_str().and_then(|role| role.parse::<Role>().ok()) => {
@@ -732,7 +789,7 @@ impl Chat {
             return vec![right_aligned(spans, &stats, width)];
         }
         if !tool.files.is_empty() {
-            return tool.files.iter().map(|file| {
+            return tool.files.iter().flat_map(|file| {
                 let path = self.display_path(&file.path);
                 let mut counts = Vec::new();
                 if file.counted && (file.added > 0 || file.removed == 0) {
@@ -746,7 +803,29 @@ impl Chat {
                     if !counts.is_empty() { counts.push(Span::raw("  ")); }
                     counts.push(Span::styled("✗ failed", theme::err()));
                 }
-                tool_line(&indent, &tool.name, &path, counts, width)
+                let mut line = tool_line(&indent, &tool.name, &path, counts, width);
+                let absolute = if let Some(relative) = file.path.strip_prefix("~/") { self.home.join(relative) }
+                    else { self.cwd.join(&file.path) };
+                let tracked = row.event.task_id.or(match row.speaker {
+                    Speaker::Role(_, _, task) => task,
+                    _ => None,
+                }).is_some_and(|task| self.tracker.as_ref().is_some_and(|tracker| {
+                    tracker.mode == crate::crew::model::Changes::Snapshots && !absolute.starts_with(&tracker.cwd)
+                        && tracker.tasks.get(&task).is_some_and(|change| change.edited.contains(&absolute))
+                        && tracker.has_preimage(task, &absolute)
+                }));
+                if tracked {
+                    let note = "outside the repo · tracked by snapshots";
+                    let used = line.width();
+                    if used + display_width(note) + 3 <= width {
+                        line.spans.push(Span::styled(format!("   {note}"), theme::dim()));
+                    } else {
+                        let mut lines = vec![line];
+                        lines.extend(wrapped(note, &indent, width).into_iter().map(|line| line.style(theme::dim())));
+                        return lines;
+                    }
+                }
+                vec![line]
             }).collect();
         }
         let tail = tool.result_tail(width).into_iter().map(|(text, style)| Span::styled(text, style)).collect();
@@ -831,7 +910,7 @@ impl Tool {
             return;
         }
         self.tail = event.payload["output_tail"].as_str().unwrap_or_default().to_owned();
-        self.result_clipped = self.tail.is_empty() && event.text.len() >= 3_997 && event.text.ends_with('…');
+        self.result_clipped = !self.tail.is_empty() || event.text.len() >= 3_997 && event.text.ends_with('…');
         if event.payload["complete_output"] == true
             || value["aggregatedOutput"].as_str().is_some_and(|output| !output.is_empty())
         {
@@ -869,9 +948,10 @@ impl Tool {
             let (mark, style) = verdict_style(!failure);
             if failed > 0 || !failure {
                 let (count, label) = if failure { (failed, "failed") } else { (passed, "passed") };
-                if width < 55 {
-                    return Some((format!("{mark} {count}"), style));
+                if self.result_clipped || (self.result.is_empty() && !self.streamed.is_empty()) {
+                    return Some((format!("{mark} {count} {label} (partial)"), style));
                 }
+                if width < 55 { return Some((format!("{mark} {count}"), style)); }
                 return Some((format!("{mark} {count} {label}"), style));
             }
         }
@@ -985,6 +1065,16 @@ fn tool_argument(name: &str, input: &str, value: &Value) -> String {
     if let Some(argument) = keys.iter().find_map(|key| {
         value.get(key).map(|value| readable(value, true)).or_else(|| complete_field(input, key))
     }) {
+        if matches!(name, "Read" | "read" | "read_file" | "view_file") {
+            let start = value["offset"].as_u64().or_else(|| value["StartLine"].as_u64());
+            let end = value["EndLine"].as_u64().or_else(|| start.zip(value["limit"].as_u64())
+                .map(|(start, count)| start.saturating_add(count.saturating_sub(1))));
+            return match (start, end) {
+                (Some(start), Some(end)) => format!("{argument}:{start}–{end}"),
+                (Some(start), None) => format!("{argument}:{start}–"),
+                _ => argument,
+            };
+        }
         return if name == "exec_command" { shell_command(&argument) } else { argument };
     }
     readable_input(input, true)
@@ -1175,17 +1265,45 @@ fn marked(mark: &str, style: Style, body: &str, note: &str, width: usize) -> Vec
     lines
 }
 
-fn rule_line(rule: &str, width: usize) -> Line<'static> {
-    let mut spans = vec![Span::styled("── ", theme::line()), Span::styled("frag  ", theme::key())];
-    let room = width.saturating_sub(span_width(&spans) + 2);
-    spans.push(Span::raw(fit(&one_line(rule), room)));
-    spans.push(Span::styled(format!(" {}", "─".repeat(width.saturating_sub(span_width(&spans) + 1))), theme::line()));
-    Line::from(spans)
+/// Acceptance is saved as part of the decision, before its handoff event is written.
+fn verdict_order(rows: &[&ChatRow]) -> Vec<usize> {
+    let verdicts: HashMap<_, _> = rows.iter().enumerate().filter_map(|(index, row)| {
+        (row.event.kind == "handoff" && matches!(row.event.text.as_str(), "crew_test" | "crew_review"))
+            .then_some(row.event.parent_id).flatten().map(|turn| (turn, index))
+    }).collect();
+    let mut moved = std::collections::BTreeSet::new();
+    let mut order = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        if row.event.kind == "accepted"
+            && let Some(verdict) = row.event.parent_id.and_then(|turn| verdicts.get(&turn)).filter(|&&verdict| verdict > index)
+            && moved.insert(*verdict)
+        {
+            order.push(*verdict);
+        }
+        if !moved.contains(&index) { order.push(index); }
+    }
+    order
+}
+
+fn rule_lines(rule: &str, width: usize) -> Vec<Line<'static>> {
+    let prefix = if width > 10 { "── frag  " } else { "" };
+    let room = width.saturating_sub(display_width(prefix)).max(1);
+    ui::wrap_line(&Line::raw(one_line(rule)), room).into_iter().enumerate().map(|(index, line)| {
+        let spans = if index == 0 && !prefix.is_empty() {
+            vec![Span::styled("── ", theme::line()), Span::styled("frag  ", theme::key())]
+        } else { vec![Span::raw(" ".repeat(display_width(prefix)))] };
+        let mut line = Line::from(spans.into_iter().chain(line.spans).collect::<Vec<_>>());
+        let remaining = width.saturating_sub(line.width() + 1);
+        if index == 0 && remaining > 1 {
+            line.spans.push(Span::styled(format!(" {}", "─".repeat(remaining)), theme::line()));
+        }
+        line
+    }).collect()
 }
 
 fn tool_line(indent: &str, name: &str, argument: &str, mut tail: Vec<Span<'static>>, width: usize) -> Line<'static> {
     let mut spans = vec![Span::styled(format!("{indent}▸ "), theme::accent())];
-    let path = name == "apply_patch";
+    let path = matches!(name, "apply_patch" | "Read" | "read" | "read_file" | "view_file");
     let padded = width >= TOOL_PADDING_WIDTH;
     let name_width = if padded { TOOL_NAME_WIDTH } else { width.saturating_sub(span_width(&spans)) / 2 };
     let name = fit(name, name_width);

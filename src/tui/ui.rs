@@ -195,6 +195,7 @@ fn k(n: i64) -> String {
 fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
     let w = area.width as usize;
     let has_ws = !app.ctx.cfg.workspaces.remote.is_empty();
+    let needs_you = app.crew_states.values().filter(|state| state.rank == 0).count();
     let head = |full: bool, all_ws: bool, all_tabs: bool| {
         let mut v = vec![Span::styled(if full { "◆ frag" } else { "◆" }, theme::brand()), Span::raw(if full { "  " } else { " " })];
         if has_ws {
@@ -225,6 +226,9 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
             let label = format!(" {} {} ", view.title(), app.counts[i]);
             v.push(if view == app.view { Span::styled(label, theme::pill()) } else { Span::raw(label) });
             tab_count += 1;
+        }
+        if needs_you > 0 {
+            v.push(Span::styled(format!("  ! {needs_you} in bg needs you"), theme::warn()));
         }
         v
     };
@@ -480,9 +484,9 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
                     }
                     SortCol::State => {
                         let spans = if let Some(state) = app.crew_states.get(&s.id) {
-                            vec![Span::styled(state.label.clone(), if state.rank == 0 { theme::warn() } else { plain() })]
+                            vec![Span::styled(state.label.clone(), state.style())]
                         } else {
-                            let mut native = vec![Span::raw("native")];
+                            let mut native = vec![Span::styled("native", theme::dim())];
                             if let Some((badge, style)) = session_badge(app, &s.id) {
                                 native.push(Span::styled(badge, style));
                             }

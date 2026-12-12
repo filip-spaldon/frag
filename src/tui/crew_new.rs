@@ -7,7 +7,7 @@ use crate::store::SessionRow;
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}, widgets::{Clear, Paragraph}};
-use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, OnceLock}, time::{Duration, Instant}};
+use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, OnceLock, mpsc::{self, Receiver, TryRecvError}}, time::{Duration, Instant}};
 
 pub struct CrewNew {
     pub title: String,
@@ -31,6 +31,9 @@ pub struct CrewNew {
     git_allowed: bool,
     /// Git mode is blocked only by uncommitted changes: a review-only crew starts in snapshots then.
     git_dirty: bool,
+    git_wanted: Option<PathBuf>,
+    git_job: Option<(u64, Receiver<FolderGit>)>,
+    git_generation: u64,
     editing: Option<(Edit, String)>,
     picker: Option<(Role, Picker)>,
     scroll: i32,
@@ -60,13 +63,42 @@ enum Edit { Preset, Bypass }
 
 pub(super) enum Action { Keep, Cancel, Start, StartBypass, Save(String) }
 
-fn git_output(path: &Path, args: &[&str]) -> Option<String> {
+fn git_output(path: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut git = Command::new("git");
     for (key, _) in std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_")) {
         git.env_remove(key);
     }
     let output = git.current_dir(path).args(["-c", "core.fsmonitor=false"]).args(args).output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
+    output.status.success().then_some(output.stdout)
+}
+
+struct FolderGit {
+    note: String,
+    allowed: bool,
+    dirty: bool,
+}
+
+impl FolderGit {
+    fn read(path: &Path) -> Self {
+        let unavailable = |note: &str| Self { note: note.into(), allowed: false, dirty: false };
+        if !path.is_dir() { return unavailable("folder does not exist"); }
+        let Some(root) = git_output(path, &["rev-parse", "--show-toplevel"]) else {
+            return unavailable("not a git repo");
+        };
+        let branch = git_output(path, &["symbolic-ref", "--short", "HEAD"]);
+        let root = String::from_utf8_lossy(&root);
+        let root = Path::new(root.trim_end());
+        let Some(status) = git_output(path, &["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"]) else {
+            return unavailable("git status unavailable");
+        };
+        let clean = !crate::crew::changes::dirty_status(root, &status);
+        let root_selected = path.canonicalize().ok().as_deref() == Some(root);
+        let committed = git_output(path, &["rev-parse", "--verify", "HEAD"]).is_some();
+        let eligible = root_selected && branch.is_some() && committed;
+        Self { allowed: eligible && clean, dirty: eligible && !clean,
+            note: format!("git repo · {} · {}{}", branch.as_ref().map_or_else(|| "detached".into(), |branch| String::from_utf8_lossy(branch).trim_end().to_owned()),
+                if clean { "clean" } else { "dirty" }, if root_selected { "" } else { " · choose repo root for git mode" }) }
+    }
 }
 
 impl CrewNew {
@@ -79,7 +111,7 @@ impl CrewNew {
             questions: cfg.questions, preset: "default".into(), roles: cfg.preset("default")?,
             mock_script: std::env::var_os("FRAG_CREW_MOCK_SCRIPT").map(|path| crate::crew::cli::script(Path::new(&path))).transpose()?,
             error: None, continues: None, from: None, fallback: None, track: String::new(), presets, field: 0, git: String::new(),
-            git_allowed: false, git_dirty: false, editing: None, picker: None, scroll: 0, quotas: Vec::new(), overwrite: None, size: None,
+            git_allowed: false, git_dirty: false, git_wanted: None, git_job: None, git_generation: 0, editing: None, picker: None, scroll: 0, quotas: Vec::new(), overwrite: None, size: None,
             generation: 0, wanted: None, scans: 0,
         };
         form.refresh_folder(ctx);
@@ -97,7 +129,8 @@ impl CrewNew {
             .context("no crew defaults for the configured agent")?;
         if fallback.model.is_empty() { fallback.model.clone_from(&builtin.model); }
         if fallback.effort.is_empty() { fallback.effort.clone_from(&builtin.effort); }
-        let mut form = Self::new(ctx, &session.cwd)?;
+        let cwd = crate::cli::home_rel(&ctx.paths, &session.cwd);
+        let mut form = Self::new(ctx, &cwd)?;
         form.title = format!("Continue: {}", session.title);
         form.continues = Some(session.id.clone());
         let segments = ctx.store.session_segments(&session.id)?;
@@ -138,28 +171,41 @@ impl CrewNew {
         self.mock_script.as_ref().map_or_else(|| DriverSource::Real(Box::new(RealFactory)), |script| DriverSource::Mock(script.clone()))
     }
 
-    fn refresh_folder(&mut self, ctx: &Ctx) {
+    fn invalidate_git(&mut self, note: &str) {
+        self.git_generation += 1;
+        self.git_wanted = None;
         self.git_allowed = false;
         self.git_dirty = false;
+        self.git = note.into();
+    }
+
+    fn refresh_folder(&mut self, ctx: &Ctx) {
         self.want_size(ctx, Instant::now());
-        self.git = (|| {
-            let path = folder_path(&ctx.paths.home, &self.cwd)?;
-            if !path.is_dir() {
-                return Some("folder does not exist".into());
+        self.invalidate_git("reading…");
+        self.git_wanted = folder_path(&ctx.paths.home, &self.cwd);
+        if self.git_wanted.is_none() { self.git.clear(); }
+        self.poll_git();
+    }
+
+    fn poll_git(&mut self) {
+        if let Some((generation, receiver)) = &self.git_job {
+            match receiver.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Ok(result) if *generation == self.git_generation => {
+                    self.git = result.note;
+                    self.git_allowed = result.allowed;
+                    self.git_dirty = result.dirty;
+                }
+                Err(TryRecvError::Disconnected) if *generation == self.git_generation =>
+                    self.git = "git status unavailable".into(),
+                _ => {}
             }
-            let Some(root) = git_output(&path, &["rev-parse", "--show-toplevel"]) else {
-                return Some("not a git repo".into());
-            };
-            let branch = git_output(&path, &["symbolic-ref", "--short", "HEAD"]);
-            let clean = git_output(&path, &["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])
-                .is_some_and(|status| status.is_empty());
-            let root_selected = path.canonicalize().ok().as_deref() == Some(Path::new(&root));
-            let committed = git_output(&path, &["rev-parse", "--verify", "HEAD"]).is_some();
-            self.git_allowed = root_selected && branch.is_some() && clean && committed;
-            self.git_dirty = root_selected && branch.is_some() && !clean && committed;
-            Some(format!("git repo · {} · {}{}", branch.as_deref().unwrap_or("detached"),
-                if clean { "clean" } else { "dirty" }, if root_selected { "" } else { " · choose repo root for git mode" }))
-        })().unwrap_or_default();
+            self.git_job = None;
+        }
+        let Some(path) = self.git_wanted.take() else { return };
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || { let _ = sender.send(FolderGit::read(&path)); });
+        self.git_job = Some((self.git_generation, receiver));
     }
 
     /// Asks for a size check of the folder in the field, from `at` on. Listing a big folder takes a
@@ -175,6 +221,7 @@ impl CrewNew {
 
     /// Starts the wanted size check once it is due and no other check runs.
     pub fn poll_size(&mut self, ctx: &Ctx) {
+        self.poll_git();
         let running = self.size.as_ref().is_some_and(|check| check.big.get().is_none());
         if running || self.wanted.as_ref().is_none_or(|(_, at)| Instant::now() < *at) { return; }
         let Some((folder, _)) = self.wanted.take() else { return };
@@ -190,7 +237,7 @@ impl CrewNew {
 
     /// A size check is wanted or running: the dialog redraws until it ends.
     pub fn size_busy(&self) -> bool {
-        self.wanted.is_some() || self.size.as_ref().is_some_and(|check| check.big.get().is_none())
+        self.git_wanted.is_some() || self.git_job.is_some() || self.wanted.is_some() || self.size.as_ref().is_some_and(|check| check.big.get().is_none())
     }
 
     /// The snapshot file limit when the current folder is known to be over it.
@@ -202,7 +249,7 @@ impl CrewNew {
     pub(super) fn size_state(&self) -> (usize, Option<usize>) { (self.scans, self.big_folder()) }
 
     pub fn folder(&mut self, ctx: &Ctx) -> Result<PathBuf> {
-        self.refresh_folder(ctx);
+        self.poll_git();
         let folder = folder_path(&ctx.paths.home, &self.cwd).context("enter a folder")?;
         ensure!(folder.is_dir(), "folder does not exist");
         ensure!(self.changes != Changes::Git || self.git_ok(), "git mode requires a clean repository root on a branch with a commit");
@@ -215,7 +262,8 @@ impl CrewNew {
 
     /// Why git mode cannot start in the current folder (shown on the Changes row and on enter).
     fn git_blocked(&self) -> &'static str {
-        if self.git_dirty { "git needs a clean tree: commit/stash or pick snapshots" }
+        if self.git == "reading…" { "reading folder status…" }
+        else if self.git_dirty { "git needs a clean tree: commit/stash or pick snapshots" }
         else { "git needs a clean repository root on a branch with a commit" }
     }
 
@@ -235,6 +283,7 @@ impl CrewNew {
 
     pub(super) fn key(&mut self, ctx: &Ctx, live: &mut Live, key: KeyEvent) -> Result<Action> {
         self.error = None;
+        self.poll_git();
         if let Some((role, open)) = &mut self.picker {
             match open.key(key, picker::Data { catalog: live.models(open.agent()),
                 agents: &ctx.cfg.enabled_agents(), quotas: &self.quotas, hints: &[] }) {
@@ -281,7 +330,10 @@ impl CrewNew {
         let field = fields[self.field.min(fields.len() - 1)];
         match key.code {
             KeyCode::Esc => return Ok(Action::Cancel),
-            KeyCode::Enter if self.changes == Changes::Git && { self.refresh_folder(ctx); !self.git_ok() } =>
+            KeyCode::Enter if self.changes == Changes::Git && self.git == "checking on field exit" => {
+                self.refresh_folder(ctx);
+            }
+            KeyCode::Enter if self.changes == Changes::Git && !self.git_ok() =>
                 anyhow::bail!("{}", self.git_blocked()),
             KeyCode::Enter if self.approvals == Approvals::Bypass => self.editing = Some((Edit::Bypass, String::new())),
             KeyCode::Enter => return Ok(Action::Start),
@@ -300,9 +352,7 @@ impl CrewNew {
                 Field::Folder => {
                     if text_edit(&mut self.cwd, key) {
                         self.want_size(ctx, Instant::now() + SIZE_DEBOUNCE);
-                        self.git_allowed = false;
-                        self.git_dirty = false;
-                        self.git = "checking on field exit".into();
+                        self.invalidate_git("checking on field exit");
                     }
                 }
                 Field::Track => { text_edit(&mut self.track, key); }
@@ -670,5 +720,29 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
         frame.buffer_mut().set_style(rect, theme::dim());
         open.draw(frame, area, picker::Data { catalog: live.models(open.agent()),
             agents: &ctx.cfg.enabled_agents(), quotas: &form.quotas, hints: &[] });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::{Config, Paths}, store::Store};
+
+    #[test]
+    fn folder_probe_drops_a_completed_read_for_the_previous_folder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = Ctx { paths: Paths::with_home(dir.path()), store: Store::open_in_memory()?, cfg: Config::default() };
+        let mut form = CrewNew::new(&ctx, "")?;
+        form.cwd = "~".into();
+        let (sender, receiver) = mpsc::channel();
+        form.git_job = Some((form.git_generation, receiver));
+        form.refresh_folder(&ctx);
+        assert_eq!(form.git, "reading…");
+        assert!(!form.git_ok());
+        sender.send(FolderGit { note: "old repo".into(), allowed: true, dirty: false })?;
+        form.poll_git();
+        assert_eq!(form.git, "reading…");
+        assert!(!form.git_ok());
+        Ok(())
     }
 }

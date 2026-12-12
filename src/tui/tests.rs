@@ -2822,13 +2822,17 @@ fn crew_host_applies_inbox_commands_and_releases_the_session() -> anyhow::Result
 fn crew_list_keeps_state_at_four_sizes_and_hides_role_sessions() -> anyhow::Result<()> {
     let mut fx = fx();
     let db = &fx.app.ctx.store.conn;
-    for (id, title) in [("question", "Needs an answer"), ("running", "Crew working")] {
+    for (id, title) in [("question", "Needs an answer"), ("running", "Crew working"), ("stopped", "Stopped crew")] {
         db.execute("INSERT INTO sessions(id,title,cwd,created_at,updated_at,kind) VALUES(?1,?2,'/work',10,10,'crew')", [id, title])?;
         let runtime = if id == "question" { r#"{"waiting":{"Question":{"id":1}}}"# }
             else { r#"{"active":{"role":"tester"}}"# };
         db.execute("INSERT INTO crews VALUES(?1,?2,'default','{}','ask','off','{}',NULL,NULL,'{}',?3,10,10)",
-            [id, if id == "question" { "waiting" } else { "running" }, runtime])?;
+            [id, match id { "question" => "waiting", "stopped" => "stopped", _ => "running" }, runtime])?;
         crate::crew::db::init_roles(db, id, std::path::Path::new("/work"), &crate::crew::config::CrewConfig::default().preset("default")?)?;
+    }
+    for (ord, status) in [(1, "accepted"), (2, "skipped"), (3, "pending"), (4, "pending")] {
+        db.execute("INSERT INTO crew_tasks(session_id,ord,title,details_md,verify_md,status,tries)
+            VALUES('stopped',?1,'Task','','',?2,0)", rusqlite::params![ord, status])?;
     }
     fx.app.sort = Sort { col: SortCol::State, desc: false };
     fx.app.reload();
@@ -2838,6 +2842,9 @@ fn crew_list_keeps_state_at_four_sizes_and_hides_role_sessions() -> anyhow::Resu
         assert!(out.contains("State") && out.contains("! 0/0 question")
             && out.contains("◐ 0/0 Tester") && out.contains("native"), "{out}");
     }
+    let list = render_buffer(&mut fx.app, 120, 30);
+    assert!(styled_text(&list, "! 1 in bg needs you", super::theme::warn()));
+    assert!(styled_text(&list, "■ 2/4 stopped", super::theme::dim()));
     fx.app.sel = 0;
     fx.app.on_key(ch('v'));
     let out = render(&mut fx.app, 120, 30);
@@ -3152,6 +3159,21 @@ fn crew_plan_appears_and_sends_feedback_to_the_coordinator() -> anyhow::Result<(
     Ok(())
 }
 
+fn settle_diff(app: &mut App) {
+    wait_until("captured diff", || match &mut app.screen {
+        Screen::Console(console) => !console.poll_diff(),
+        _ => panic!("expected crew console"),
+    });
+}
+
+fn settle_folder(app: &mut App) {
+    wait_until("folder probes", || {
+        let Some(Dialog::CrewNew(form)) = &mut app.dialog else { panic!("expected crew dialog") };
+        form.poll_size(&app.ctx);
+        !form.size_busy()
+    });
+}
+
 #[test]
 fn crew_diff_shows_the_patch_and_requires_confirmation_for_file_undo() -> anyhow::Result<()> {
     use crate::crew::{changes::Tracker, config::CrewConfig, db, driver::mock::Script,
@@ -3183,7 +3205,9 @@ fn crew_diff_shows_the_patch_and_requires_confirmation_for_file_undo() -> anyhow
     fx.app.on_key(code(KeyCode::Enter));
     fx.app.on_key(code(KeyCode::Tab));
     fx.app.on_key(ch('3'));
+    settle_diff(&mut fx.app);
     fx.app.on_key(code(KeyCode::Down));
+    settle_diff(&mut fx.app);
     let out = render(&mut fx.app, 120, 30);
     assert!(out.contains("sample.txt") && out.contains("-before fixture") && out.contains("+after fixture"), "{out}");
     fx.app.on_key(ch('u'));
@@ -3625,7 +3649,7 @@ fn enter_on_a_native_session_continues_it_as_a_crew_seeded_from_its_history() ->
     }
     let out = render(&mut fx.app, 160, 40);
     for text in ["From", "Fix the pelican bug", "Claude · 2 prompts · native session a1",
-        "The crew starts with the history of this session from frag", "▌ Coordinator"] {
+        "The crew starts with the history of this session from frag", "▌ Coordinator", "Folder      ~"] {
         assert!(out.contains(text), "{text}:\n{out}");
     }
     fx.app.on_key(code(KeyCode::Esc));
@@ -4686,6 +4710,7 @@ fn crew_new_dialog_lets_review_only_start_on_a_dirty_git_tree_in_snapshots() -> 
     fx.app.cwd = folder.display().to_string();
     fx.app.ctx.cfg.crew.changes = crate::crew::model::Changes::Git;
     fx.app.on_key(ch('n'));
+    settle_folder(&mut fx.app);
     let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
     assert!(form.folder(&fx.app.ctx).is_err(), "default preset keeps the clean-tree rule");
     let out = render(&mut fx.app, 120, 30);
@@ -4707,6 +4732,7 @@ fn crew_new_dialog_lets_review_only_start_on_a_dirty_git_tree_in_snapshots() -> 
     form.preset = "default".into();
     fx.app.on_key(KeyEvent::from(KeyCode::Down));
     fx.app.on_key(KeyEvent::from(KeyCode::Down));
+    settle_folder(&mut fx.app);
     fx.app.on_key(KeyEvent::from(KeyCode::Left));
     let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
     assert_eq!(form.changes, crate::crew::model::Changes::Snapshots);
@@ -5094,6 +5120,7 @@ fn crew_new_dialog_matches_the_160_by_40_design() -> anyhow::Result<()> {
     type_str(&mut fx.app, "~/.config/zsh");
     for _ in 0..3 { fx.app.on_key(code(KeyCode::Down)); }
     settle_catalogs(&mut fx.app);
+    settle_folder(&mut fx.app);
     let out = crew_pane(&render(&mut fx.app, 160, 40), "New session");
     assert_eq!(out, r#"╭─ New session ──────────────────────────────────────────────────────────────────────────────────────╮
 │                                                                                                    │

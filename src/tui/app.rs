@@ -3631,6 +3631,7 @@ impl App {
         } else if due {
             self.list_stale = true;
         }
+        let mut diff_busy = false;
         if let Screen::Console(console) = &mut self.screen {
             console.external = !self.crew_host.contains(&console.sid) && launch::is_session_active(&self.ctx.paths, &console.sid);
             let mut problem = None;
@@ -3649,7 +3650,7 @@ impl App {
                     }
                 });
             }
-            if let Err(error) = console.poll_diff() { problem = Some(format!("{error:#}")); }
+            diff_busy = console.poll_diff();
             if let Some(error) = problem { self.error(error); }
         }
         for (sid, result) in completed {
@@ -3679,7 +3680,7 @@ impl App {
                 f.poll_size(&self.ctx);
                 f.size_busy() || self.crew_host.is_running()
             }
-            _ => self.crew_host.is_running(),
+            _ => diff_busy || self.crew_host.is_running(),
         }
     }
 

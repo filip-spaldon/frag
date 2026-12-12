@@ -40,15 +40,28 @@ pub(super) struct CrewState {
     pub rank: u8,
 }
 
+impl CrewState {
+    pub fn style(&self) -> ratatui::style::Style {
+        match self.rank {
+            0 | 2 => theme::warn(),
+            1 => theme::accent(),
+            3 if self.label.ends_with("merge?") => theme::warn(),
+            3 => theme::ok(),
+            _ => theme::dim(),
+        }
+    }
+}
+
 pub(super) fn load(db: &Connection) -> Result<HashMap<String, CrewState>> {
     let mut statement = db.prepare(
         "SELECT c.session_id,c.status,json_extract(c.runtime_json,'$.active.role'),
             json_type(c.runtime_json,'$.waiting.Permission'),
             (SELECT COUNT(*) FROM crew_tasks t WHERE t.session_id=c.session_id),
-            COALESCE(
+            CASE WHEN c.status='stopped' THEN (SELECT COUNT(*) FROM crew_tasks WHERE session_id=c.session_id AND status IN ('accepted','skipped'))
+            ELSE COALESCE(
                 (SELECT ord FROM crew_tasks WHERE id=json_extract(c.runtime_json,'$.active.task') AND session_id=c.session_id),
                 (SELECT MIN(ord) FROM crew_tasks WHERE session_id=c.session_id AND status NOT IN ('accepted','skipped')),
-                (SELECT MAX(ord) FROM crew_tasks WHERE session_id=c.session_id),0),
+                (SELECT MAX(ord) FROM crew_tasks WHERE session_id=c.session_id),0) END,
             COALESCE(json_extract(c.runtime_json,'$.limit_pause'),0),
             (SELECT MAX(value) FROM json_each(c.runtime_json,'$.limits')),
             (SELECT COUNT(*) FROM json_each(c.runtime_json,'$.limits') WHERE value IS NULL),

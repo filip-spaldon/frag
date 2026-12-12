@@ -68,8 +68,7 @@ fn tester_failure_and_second_try_at_108_and_50_columns() {
         &header("Tester  claude-sonnet-5-5 · medium · task 2", 108),
         "  ▸ Bash            cargo test --offline --quiet   ✗ 1 failed",
         "  ✗ fail: an empty store prints nothing", "",
-        &header("Coordinator  claude-haiku-5-5 · low", 108),
-        "  ↩ task 2 back to the Executor (try 2)", "",
+        &rule("↩ task 2 back to the Executor (try 2) with the Tester’s failure", 108), "",
         &header("Executor  gpt-6.2-sol · medium · task 2, try 2", 108),
         "  ▸ exec_command    cargo test --offline --quiet   ✓ 38 passed",
     ].join("\n"));
@@ -77,8 +76,8 @@ fn tester_failure_and_second_try_at_108_and_50_columns() {
         &header("Tester  task 2", 50),
         "  ▸ Bash  cargo test --offline --quiet  ✗ 1",
         "  ✗ fail: an empty store prints nothing", "",
-        &header("Coordinator", 50),
-        "  ↩ task 2 back to the Executor (try 2)", "",
+        &rule("↩ task 2 back to the Executor (try 2) ", 50),
+        "         with the Tester’s failure", "",
         &header("Executor  task 2, try 2", 50),
         "  ▸ exec_command  cargo test --offline --qu…  ✓ 38",
     ].join("\n"));
@@ -151,14 +150,20 @@ fn coordinator_answer_stays_with_question() {
     ].join("\n"));
 }
 
+fn rule(text: &str, width: usize) -> String {
+    let prefix = format!("── frag  {text} ");
+    format!("{prefix}{}", "─".repeat(width - display_width(&prefix)))
+}
+
 #[test]
-fn pause_resume_and_bookkeeping_share_a_rule() {
+fn pause_and_resume_are_separate_selectable_rules() {
     let mut fx = Fixture::new();
-    fx.add("paused", None, None, "Paused by user", Value::Null);
-    fx.add("resumed", None, None, "Resumed by user", Value::Null);
-    let prefix = "── frag  Paused by user · Resumed by user ";
-    assert_eq!(fx.render(108, 4), format!("{prefix}{}", "─".repeat(108 - display_width(prefix))));
-    assert_eq!(fx.render(50, 3), format!("{prefix}{}", "─".repeat(50 - display_width(prefix))));
+    let pause = fx.add("paused", None, None, "Paused by user", Value::Null);
+    let resume = fx.add("resumed", None, None, "Resumed by user", Value::Null);
+    for width in [108, 50] {
+        assert_eq!(fx.render(width, 4), [rule("Paused by user", width.into()), rule("Resumed by user", width.into())].join("\n"));
+        assert_eq!(fx.0.view.borrow().rows.iter().map(|row| row.0).collect::<Vec<_>>(), [pause, resume]);
+    }
 }
 
 #[test]
@@ -218,5 +223,51 @@ fn long_turn_survives_every_width() {
     for width in 20..=160 {
         let view = fx.render(width, 10);
         assert!(view.ends_with("Done"), "{width}: {view}");
+    }
+}
+
+#[test]
+fn verdict_precedes_its_acceptance_even_with_intervening_rules() {
+    let mut fx = Fixture::new();
+    let reviewer = fx.turn(Role::Reviewer, "agy", "gemini", "high", 1);
+    let accepted = fx.in_turn(reviewer, "accepted", "", json!({"task_ord":2}));
+    let dispatched = fx.add("task_dispatched", Some(Role::Executor), None, "",
+        json!({"task_ord":3,"try":1,"reason":"Check a clean checkout before publishing the report"}));
+    let approvals = fx.add("approvals", None, None, "", json!({"from":"auto","to":"ask"}));
+    fx.handoff(reviewer, "crew_review", json!({"verdict":"pass","findings":[]}));
+    let verdict = fx.0.cursor;
+    let out = fx.render(50, 25);
+    for text in ["✓ accept", "task 2 accepted", "task 3 to Executor", "publishing the report", "approvals auto → ask"] {
+        assert!(out.contains(text), "{text}\n{out}");
+    }
+    assert_eq!(fx.0.view.borrow().rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+        [verdict, accepted, dispatched, approvals]);
+}
+
+#[test]
+fn cargo_counts_from_a_clipped_result_are_labeled_partial() {
+    let mut fx = Fixture::new();
+    let executor = fx.turn(Role::Executor, "codex", "gpt", "medium", 1);
+    let run = fx.in_turn(executor, "tool_start", "cargo test", json!({"name":"commandExecution"}));
+    fx.add("tool_result", Some(Role::Executor), Some(run), "test result: ok. 38 passed; 0 failed\n…",
+        json!({"complete_output":true,"exit_code":0,"ok":true,"output_tail":"test result: ok. 2 passed; 0 failed"}));
+    for width in [50, 108] {
+        let out = fx.render(width, 10);
+        assert!(out.contains("2 passed (partial)"), "{out}");
+    }
+}
+
+#[test]
+fn read_ranges_and_recorded_memory_attribution_are_visible() {
+    let mut fx = Fixture::new();
+    let executor = fx.turn(Role::Executor, "codex", "gpt", "medium", 1);
+    fx.in_turn(executor, "tool_start", r#"{"file_path":"src/cli.rs","offset":200,"limit":60}"#, json!({"name":"Read"}));
+    fx.in_turn(executor, "question", "Include archived crews?", json!(5));
+    let coordinator = fx.turn(Role::Coordinator, "claude", "haiku", "low", 1);
+    fx.in_turn(coordinator, "answer", "Only with --all.",
+        json!({"question_id":5,"answered_by":"coordinator","source":"memory","reason":"Match the existing CLI."}));
+    let out = fx.render(108, 12);
+    for text in ["src/cli.rs:200–259", "answered without you, from memory", "Match the existing CLI."] {
+        assert!(out.contains(text), "{text}\n{out}");
     }
 }

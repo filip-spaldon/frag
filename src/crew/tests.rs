@@ -2951,3 +2951,149 @@ fn review_only_on_a_dirty_git_tree_uses_snapshots_and_other_presets_refuse() -> 
     assert_eq!(fs::read_to_string(fixture.folder.join("a.txt"))?, "user edit");
     Ok(())
 }
+
+// Phase 13 R4E: proposed tasks stay the user's, review capture follows the Tester, stale limits.
+
+fn review_crew(fixture: &Fixture, cfg: CrewConfig, roles: super::config::Roles) -> Result<Engine> {
+    Engine::create_with_roles(fixture.store()?, fixture.paths.clone(), cfg, fixture.script.clone(), NewCrew {
+        title: "Review", goal: "Review my changes", folder: &fixture.folder, preset: "review-only", extra: &[], bypass_confirmation: None,
+    }, roles)
+}
+
+fn finding(title: &str) -> Value { json!({"title":title,"details_md":"Fix it","verify_md":"Check it"}) }
+
+fn statuses(fixture: &Fixture, id: &str) -> Result<Vec<TaskStatus>> {
+    Ok(db::tasks(&fixture.store()?.conn, id)?.into_iter().map(|t| t.status).collect())
+}
+
+fn rejected(fixture: &Fixture, id: &str) -> Result<Vec<String>> { texts(fixture, id, "tool_rejected") }
+
+#[test]
+fn the_coordinator_cannot_skip_and_restore_a_proposed_task() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Tester, vec![vec![test("pass")]]),
+        (Role::Reviewer, vec![vec![call("crew_review", json!({"verdict":"fail","findings":["a"]}))]]),
+        (Role::Coordinator, vec![vec![
+            call("crew_set_tasks", json!({"tasks":[finding("Fix a")]})),
+            call("crew_task", json!({"id":2,"status":"skipped","note":"later"})),
+            call("crew_task", json!({"id":2,"status":"pending","note":"now"})),
+            message("One finding."),
+        ], vec![message("One finding.")]]),
+    ].into()))?;
+    let cfg = CrewConfig { memory: Memory::Off, changes: Changes::Snapshots, ..off() };
+    let mut engine = review_crew(&fixture, cfg.clone(), cfg.preset("review-only")?)?;
+    drive(&mut engine)?;
+    assert_eq!(statuses(&fixture, engine.id())?, [TaskStatus::Accepted, TaskStatus::Proposed]);
+    assert_eq!(rejected(&fixture, engine.id())?.iter().filter(|t| t.contains("the user picks")).count(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_review_report_turn_cannot_hand_findings_to_the_planner() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Tester, vec![vec![test("pass")]]),
+        (Role::Reviewer, vec![vec![call("crew_review", json!({"verdict":"fail","findings":["a"]}))]]),
+        (Role::Coordinator, vec![vec![assign(Role::Planner), message("Planning.")], vec![message("No plan.")]]),
+        (Role::Planner, vec![vec![call("crew_submit_plan", json!({"tasks":[finding("Fix a")]}))]]),
+    ].into()))?;
+    let cfg = CrewConfig { memory: Memory::Off, changes: Changes::Snapshots, ..off() };
+    let mut roles = cfg.preset("review-only")?;
+    roles.insert(Role::Planner, cfg.preset("default")?[&Role::Planner].clone());
+    let mut engine = review_crew(&fixture, cfg, roles)?;
+    drive(&mut engine)?;
+    assert_eq!(statuses(&fixture, engine.id())?, [TaskStatus::Accepted]);
+    assert!(rejected(&fixture, engine.id())?.iter().any(|t| t.contains("not a plan")));
+    Ok(())
+}
+
+#[test]
+fn a_restored_pre_upgrade_review_report_still_proposes() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Tester, vec![vec![test("pass")]]),
+        (Role::Reviewer, vec![vec![call("crew_review", json!({"verdict":"fail","findings":["a"]}))]]),
+        (Role::Coordinator, vec![
+            vec![call("crew_set_tasks", json!({"tasks":[finding("Fix a")]})), assign(Role::Executor), message("One finding.")],
+            vec![message("One finding.")],
+        ]),
+        (Role::Executor, vec![vec![done()]]),
+    ].into()))?;
+    let cfg = CrewConfig { memory: Memory::Off, changes: Changes::Snapshots, ..off() };
+    let mut engine = review_crew(&fixture, cfg.clone(), cfg.preset("review-only")?)?;
+    let sid = engine.id().to_owned();
+    for _ in 0..50 {
+        if runtime(&fixture, &sid)?["review"].is_null() && runtime(&fixture, &sid)?["active"].is_null() { break; }
+        engine.step()?;
+    }
+    drop(engine);
+    // A runtime saved before `Assignment::propose` existed has no such field.
+    let mut saved = runtime(&fixture, &sid)?;
+    assert_eq!((saved["propose"].clone(), saved["queue"][0]["role"].clone()), (json!(true), json!("coordinator")));
+    saved["queue"].as_array_mut().unwrap().iter_mut().for_each(|a| { a.as_object_mut().unwrap().remove("propose"); });
+    fixture.store()?.conn.execute("UPDATE crews SET runtime_json=?2 WHERE session_id=?1", rusqlite::params![sid, saved.to_string()])?;
+    let mut engine = fixture.restore(&sid)?;
+    drive(&mut engine)?;
+    assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted, TaskStatus::Proposed]);
+    assert!(rejected(&fixture, &sid)?.iter().any(|t| t.contains("the user picks")));
+    Ok(())
+}
+
+#[test]
+fn a_review_without_a_tester_records_no_changes() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Reviewer, vec![vec![call("crew_review", json!({"verdict":"pass","findings":[]}))]]),
+        (Role::Coordinator, vec![vec![message("No findings.")]]),
+    ].into()))?;
+    let cfg = CrewConfig { memory: Memory::Off, changes: Changes::Snapshots, test: super::model::Check::Off, ..off() };
+    let mut engine = review_crew(&fixture, cfg.clone(), cfg.preset("review-only")?)?;
+    fs::write(fixture.folder.join("user.txt"), "the user's edit")?;
+    drive(&mut engine)?;
+    let task = db::tasks(&fixture.store()?.conn, engine.id())?.remove(0);
+    assert_eq!(task.status, TaskStatus::Accepted);
+    assert!(task.before_ref.is_none() && task.after_ref.is_none(), "a read-only review has nothing to undo");
+    Ok(())
+}
+
+#[test]
+fn a_failed_review_capture_keeps_the_review_testing_until_it_succeeds() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Tester, vec![vec![test("pass")], vec![test("pass")], vec![test("pass")]]),
+        (Role::Reviewer, vec![vec![call("crew_review", json!({"verdict":"pass","findings":[]}))]]),
+        (Role::Coordinator, vec![vec![message("No findings.")]]),
+    ].into()))?;
+    let cfg = CrewConfig { memory: Memory::Off, changes: Changes::Snapshots, snapshot_max_files: 4, ..off() };
+    let mut engine = review_crew(&fixture, cfg.clone(), cfg.preset("review-only")?)?;
+    let sid = engine.id().to_owned();
+    // The Tester's run grows the folder past the snapshot limit.
+    for n in 0..6 { fs::write(fixture.folder.join(format!("out{n}.txt")), "x")?; }
+    drive(&mut engine)?;
+    assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Testing]);
+    assert!(!runtime(&fixture, &sid)?["review"].is_null());
+    assert!(db::tasks(&fixture.store()?.conn, &sid)?[0].after_ref.is_none());
+    assert!(rejected(&fixture, &sid)?.iter().any(|t| t.contains("snapshot limit")));
+    for n in 0..6 { fs::remove_file(fixture.folder.join(format!("out{n}.txt")))?; }
+    engine.command(Command::Resume)?;
+    drive(&mut engine)?;
+    let task = db::tasks(&fixture.store()?.conn, &sid)?.remove(0);
+    assert_eq!((task.status, task.after_ref.is_some()), (TaskStatus::Accepted, true));
+    Ok(())
+}
+
+#[test]
+fn a_late_rate_limit_from_a_switched_model_leaves_the_new_model_free() -> Result<()> {
+    let fixture = Fixture::new(Script([(Role::Coordinator, vec![
+        vec![DriverEvent::Message("Working".into()), DriverEvent::RateLimited { resets_at: Some(RESET_S) }],
+        vec![message("Finished")],
+    ])].into()))?;
+    let mut engine = fixture.create(off())?;
+    engine.set_now(0);
+    engine.step()?;
+    assert!(!runtime(&fixture, engine.id())?["active"].is_null());
+    let mut spec = coordinator_spec(&fixture, engine.id())?;
+    spec.model = "another-model".into();
+    engine.command(Command::SetRole(Role::Coordinator, Some(spec)))?;
+    drive(&mut engine)?;
+    let state = runtime(&fixture, engine.id())?;
+    assert!(state["limit_hits"].get("coordinator").is_none() && state["limits"].get("coordinator").is_none(), "{state}");
+    assert_eq!(db::crew(&fixture.store()?.conn, engine.id())?.status, "done");
+    Ok(())
+}

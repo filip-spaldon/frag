@@ -398,10 +398,11 @@ impl Engine {
         // A git-mode start switched to the crew branch: any failure before the commit goes back.
         match engine.publish(&request, has_goal, review_snapshots, review) {
             Ok(()) => Ok(engine),
-            Err(error) => {
-                let _ = engine.tracker.abort_start();
-                Err(error)
-            }
+            Err(error) => match engine.tracker.abort_start() {
+                Ok(()) => Err(error),
+                // The user must know where the folder is left: the cleanup error names the branch.
+                Err(cleanup) => Err(anyhow::anyhow!("{error:#}; cleanup failed: {cleanup:#}")),
+            },
         }
     }
 
@@ -410,7 +411,9 @@ impl Engine {
         let engine = self;
         // The review baseline (a full snapshot scan) is captured before the write lock: other
         // crews' edit hooks must not wait on it. It moves to the task id inside the transaction.
-        if review.is_some() { engine.tracker.begin_task(REVIEW_BASELINE, prompts::REVIEW_TITLE)?; }
+        // Only the Tester edits during a review: without it there is nothing to undo, so no baseline.
+        let tested = review.as_ref().is_some_and(|review| review.0 == Role::Tester);
+        if tested { engine.tracker.begin_task(REVIEW_BASELINE, prompts::REVIEW_TITLE)?; }
         let tx = engine.store.immediate_tx()?;
         let cwd = engine.tracker.cwd.to_str().context("non-UTF-8 crew folder")?;
         tx.execute("INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind,named)
@@ -432,9 +435,11 @@ impl Engine {
                 verify_md: "Findings reported".into() }])?;
             let id = db::tasks(&tx, &engine.sid)?.last().context("missing review task")?.id;
             // The Tester may edit dirty files while it runs the tests: the baseline makes them undoable.
-            engine.tracker.rekey_task(REVIEW_BASELINE, id);
-            tx.execute("UPDATE crew_tasks SET before_ref=?3 WHERE session_id=?1 AND id=?2",
-                params![engine.sid, id, engine.tracker.tasks[&id].before])?;
+            if tested {
+                engine.tracker.rekey_task(REVIEW_BASELINE, id);
+                tx.execute("UPDATE crew_tasks SET before_ref=?3 WHERE session_id=?1 AND id=?2",
+                    params![engine.sid, id, engine.tracker.tasks[&id].before])?;
+            }
             db::status(&tx, &engine.sid, id, status)?;
             engine.runtime.queue = [Assignment::new(role, Some(id), format!("{prompt}\n\n{scope}"))].into();
             engine.runtime.review = Some(id);
@@ -1363,6 +1368,14 @@ impl Engine {
                 db::enqueue(&tx, &self.sid, role, &turn.key, "crew_ask", &args)?;
                 terminal = true;
             }
+            // The role switched agent or model during this turn: the old process's limit is not the new one's.
+            DriverEvent::RateLimited { .. } if self.drivers.get(&role).is_some_and(|live| self.roles.get(&role)
+                .and_then(Option::as_ref).is_none_or(|spec| spec.agent != live.agent || spec.model != live.model)) => {
+                self.runtime.queue.push_front(turn.assignment.clone());
+                limited = true;
+                self.log(&tx, "rate_limit", Some(&turn), &format!("{role}'s previous agent hit its rate limit: the next turn uses the new one"),
+                    json!({"role":role,"resets_at":null}))?;
+            }
             DriverEvent::RateLimited { resets_at } => {
                 // Only this role waits: its assignment goes back first, other roles keep their work.
                 // A reset in the past (or inside the margin) still waits: backoff, then give up.
@@ -1707,6 +1720,19 @@ fn load_runtime(db: &Connection, sid: &str, text: &str) -> Result<Runtime> {
     if runtime.memory_accepted.is_none() {
         runtime.memory_accepted = Some(db::tasks(db, sid)?.iter().filter(|task| task.status == TaskStatus::Accepted).count());
     }
+    // A runtime saved before `Assignment::propose` existed: the review-report Coordinator turns
+    // (queued, active or waiting, retries and answers included) carry the findings prompt.
+    if runtime.propose && runtime.review.is_none() {
+        let report = |a: &mut Assignment| if a.role == Role::Coordinator && a.text.contains(prompts::REVIEW_FINDINGS) { a.propose = true; };
+        runtime.queue.iter_mut().for_each(report);
+        if let Some(turn) = runtime.active.as_mut() { report(&mut turn.assignment); }
+        if let Some(question) = runtime.question.as_mut() { report(&mut question.asking); }
+        match runtime.waiting.as_mut() {
+            Some(Waiting::Question(question)) => report(&mut question.asking),
+            Some(Waiting::User { continuation, .. }) => report(continuation),
+            _ => {}
+        }
+    }
     Ok(runtime)
 }
 
@@ -1919,13 +1945,12 @@ impl Workflow<'_> {
             "crew_task" => {
                 let task = self.task(args["id"].as_i64().unwrap())?;
                 let status = args["status"].as_str().unwrap().parse::<TaskStatus>()?;
-                ensure!(matches!((task.status, status),
-                    (TaskStatus::Pending, TaskStatus::Skipped) | (TaskStatus::Skipped, TaskStatus::Pending)
-                    | (TaskStatus::Proposed, TaskStatus::Pending | TaskStatus::Skipped)),
-                    "only pending, skipped or proposed tasks may be changed manually");
-                // Only the user's pick (RunTasks) makes a review finding pending.
-                ensure!(!(self.state.propose && task.status == TaskStatus::Proposed && status == TaskStatus::Pending),
+                // Proposed tasks belong to the user: only the user's pick (RunTasks) changes them.
+                ensure!(task.status != TaskStatus::Proposed,
                     "review findings are proposed: the user picks the tasks to fix (/fix <numbers>)");
+                ensure!(matches!((task.status, status),
+                    (TaskStatus::Pending, TaskStatus::Skipped) | (TaskStatus::Skipped, TaskStatus::Pending)),
+                    "only pending or skipped tasks may be changed manually");
                 db::status(self.db, self.sid, task.id, status)?;
                 self.event("task", args["note"].as_str().unwrap(), json!({"task":task.id,"status":status}))?;
                 Ok(Outcome::Handled)
@@ -2009,6 +2034,9 @@ impl Workflow<'_> {
         let task = self.task(self.state.review.context("no review running")?)?;
         let (status, column) = if name == "crew_test" { (TaskStatus::Testing, "test_json") } else { (TaskStatus::Reviewing, "review_json") };
         ensure!(task.status == status, "check does not match task state");
+        // Only the Tester may edit: its report closes the review's changes (the after ref makes
+        // them undoable). A capture error goes back to the Tester and leaves the task testing.
+        if name == "crew_test" { self.capture(task.id, true)?; }
         self.db.execute(&format!("UPDATE crew_tasks SET {column}=?3 WHERE session_id=?1 AND id=?2"),
             params![self.sid, task.id, args.to_string()])?;
         // Findings and failures go whole; only the free-text evidence is cut.
@@ -2023,8 +2051,6 @@ impl Workflow<'_> {
         let tests = task.test.as_ref().map(|test| format!("Tester: {}\n", review_handoff(test))).unwrap_or_default();
         self.state.review = None;
         self.state.propose = true;
-        // Accepted like any task: the after ref makes the Tester's edits undoable.
-        self.capture(task.id, true)?;
         self.event("accepted", "Review finished", Value::Null)?;
         self.queue(Role::Coordinator, None, format!("{}\n{tests}{}: {report}", prompts::REVIEW_FINDINGS, self.turn.assignment.role));
         self.state.queue[0].propose = true;
@@ -2061,6 +2087,8 @@ impl Workflow<'_> {
                     pending.input.title, pending.input.details_md, pending.input.verify_md));
             }
             Role::Planner => {
+                // A plan would add pending tasks: the review report proposes findings itself.
+                ensure!(!self.proposing(), "review findings are proposed: add them with crew_set_tasks, not a plan");
                 ensure!(id.is_none(), "planner assignments describe the crew goal");
                 self.queue(role, None, text);
             }

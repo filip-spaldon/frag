@@ -1144,17 +1144,29 @@ text after the numbers rides in the same command (`RunTasks(numbers, note)`, inb
 so the old form still reads) and reaches the Coordinator as `Fix request: …` only when every number
 validates; a failed pick drops it. Otherwise the
 whole text is a message (`/fix 2024 date regression` is `Fix request: 2024 date regression`). The
-Coordinator may skip a proposed task with `crew_task`, but only `RunTasks` (or a later user
-message, which ends proposing) makes one pending. Proposing applies to the Coordinator turn that
+Proposed tasks belong to the user: `crew_task` cannot change a proposed task at all (no skip, no
+pending), only `RunTasks` makes one pending, and the Executor takes only pending or running tasks. Proposing applies to the Coordinator turn that
 carries the review report (and its continuations) until the user picks (`RunTasks`) or writes a
-message: every `crew_set_tasks` batch of that turn is proposed, and `crew_run` for the Executor is
-refused in it. A user message queued while the review ran is a normal turn: its tasks are pending
-and may run. Accepting task 1 records its after ref like any accepted task, so Undo works. The
+message: every `crew_set_tasks` batch of that turn is proposed, and `crew_run` for the Executor or
+the Planner (a plan would add pending tasks) is refused in it. A runtime saved before
+`Assignment.propose` existed is migrated on restore: with `runtime.propose` set and no review
+running, every queued, active or waiting Coordinator assignment whose text carries the review-findings
+prompt is marked proposing. A user message queued while the review ran is a normal turn: its tasks are pending
+and may run. Only the Tester may edit during a review, so only it gets a baseline and a capture:
+its `crew_test` report captures task 1's after ref (git mode: commits like an accepted task, so
+user edits made while the Tester runs land in that commit), making the Tester's edits undoable.
+A failed capture (for example the folder grew past `snapshot_max_files`) rejects the Tester's
+tool call and leaves task 1 testing and the review running; the retry captures again. Without a
+Tester (testing off or disabled) task 1 has no before or after ref and no commit. The capture runs
+inside the event transaction, as for every task (pre-existing). The
 review baseline (a snapshot scan) is captured before the SQLite write lock, so other crews' edit
 hooks never wait on it; then the crew row, task 1 (with that baseline, so Tester edits to dirty
 files can be undone) and the first check commit in one transaction after the scope is collected.
 In git mode a start that fails after the switch to `frag/<id>` (for example a file edited during
-preparation) switches back to the original branch and deletes the new branch (`abort_start`).
+preparation) switches back to the original branch and deletes the new branch (`abort_start`) with
+`git update-ref -d refs/heads/frag/<id> <start-oid>`: a branch that moved or is checked out in a
+worktree is kept. When the switch back or the deletion fails, the start error carries `cleanup
+failed: …` with the branch the folder is still on.
 Scope git commands drop inherited `GIT_*` variables like the tracker. The Coordinator handoff
 keeps findings and failures whole; only free-text evidence is cut (1,500 bytes). Turning an idle
 role off ends open tool calls only when it owns the active turn. `adopt_head` resolves HEAD to one
@@ -1170,6 +1182,9 @@ waits at least 60 s from the hit; repeated hits of one role without a finished t
 wait (cap 15 min) and after 5 the reset counts as unknown (paused until you resume). While a
 task's check (Tester or Reviewer) waits on a limited role, assignments of later tasks are held;
 only Coordinator turns run. A role change resumes the crew when any queued assignment can run.
+A rate limit that the old process reports after the role's agent or model changed (the live
+driver's agent/model no longer match the role) requeues the assignment but sets no limit and no
+strike: the next turn runs on the new agent or model.
 Switching the limited role's agent or model (`/agent`, `/model`,
 Roles tab `a`, `m`) drops its limit and its hit count (a new model starts at hit 1) and resumes. A hosted engine and `frag crew run` wait in their
 loop for the timer; the TUI hosts paused rate-limited crews on start, and `frag crew run` waits

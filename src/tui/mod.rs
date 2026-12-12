@@ -16,7 +16,6 @@ pub mod ui;
 #[cfg(test)]
 mod tests;
 
-use crate::bg;
 use crate::cli::Ctx;
 use anyhow::Result;
 use app::App;
@@ -27,7 +26,6 @@ use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_ra
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{IsTerminal, Stdout, stdout};
-use std::sync::Arc;
 use std::time::Duration;
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
@@ -127,10 +125,6 @@ fn event_loop(
             }
             continue;
         }
-        if let Some(link) = app.take_attach() {
-            attach(term, app, link)?;
-            continue;
-        }
         if let Some(p) = app.pending.take() {
             match p {
                 app::Pending::Edit { .. } | app::Pending::CrewEdit { .. } => {
@@ -139,39 +133,13 @@ fn event_loop(
                     app.execute(p);
                     enter(Some(term))?;
                 }
-                app::Pending::Attach { sid } => match app.bg_link(&sid) {
-                    Some(link) => app.begin_attach(link),
-                    None => app.reload(),
-                },
             }
             continue;
         }
-        if event::poll(Duration::from_millis(if animating { 33 } else { 500 }))? {
-            match event::read()? {
-                Event::Key(k) => app.on_key(k),
-                Event::Resize(cols, rows) => bg::resize_all(&app.bg_links(), rows, cols),
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Puts a hosted agent on the terminal until it is detached or exits, then gives the terminal
-/// back to the TUI.
-fn attach(term: &mut Term, app: &mut App, link: Arc<bg::Link>) -> Result<()> {
-    let key = app.ctx.cfg.keys.detach_key();
-    let end = bg::attach(&link, key, &app.bg_links());
-    let _ = enable_raw_mode();
-    term.clear()?;
-    match end {
-        Ok(bg::AttachEnd::Detached) => app.detached(&link),
-        // The launch thread syncs the session; `tick` takes its outcome in.
-        Ok(bg::AttachEnd::Exited) => app.attach_exited(link),
-        // The agent keeps running; the TUI is back.
-        Err(e) => {
-            app.detached(&link);
-            app.apply_launch_outcome(Err(e.context("agent terminal")));
+        if event::poll(Duration::from_millis(if animating { 33 } else { 500 }))?
+            && let Event::Key(k) = event::read()?
+        {
+            app.on_key(k);
         }
     }
     Ok(())

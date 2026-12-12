@@ -716,9 +716,7 @@ pub(crate) fn write_scope(file: &Path, section: &str, name: &str, scope: [bool; 
 /// or is `None`) and updates `cfg.keys` in memory.
 pub fn set_keybind(paths: &Paths, cfg: &mut Config, action: KeyAction, spec: Option<&str>) -> Result<()> {
     let target = spec.unwrap_or_else(|| action.default_key()).trim();
-    if action == KeyAction::Detach {
-        crate::detach::DetachKey::parse(target)?;
-    } else if crate::config::parse_key_spec(target).is_none() {
+    if crate::config::parse_key_spec(target).is_none() {
         bail!("unsupported key '{target}'");
     }
     if let Some(other) = cfg.keys.conflict(action, target) {

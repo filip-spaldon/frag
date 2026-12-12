@@ -291,11 +291,8 @@ frag runs every agent in a home of its own, so a frag-launched agent never reads
 setup: `CLAUDE_CONFIG_DIR=~/.local/share/frag/env/claude` and
 `CODEX_HOME=~/.local/share/frag/env/codex` (also for LLM memory capture and consolidation). The homes hold the
 agents' login (one login per home: `frag login claude`, `frag login codex`), their sessions and
-what frag gives them, synced from the shared layer at every launch:
+what frag gives them, synced from the shared layer whenever a crew starts:
 
-- Claude: `[agents.claude] allow_bypass_permissions = true` adds
-  `--allow-dangerously-skip-permissions`: bypass permissions becomes one more stop in the
-  shift+tab cycle, never the starting mode.
 - Claude: `settings.json` = `claude/settings.json` of the shared layer plus
   `autoMemoryDirectory`; `skills/` = links to the shared skills given to Claude; `agents/` =
   copies of its subagents (Claude ignores linked agent files). Instructions come per launch
@@ -394,24 +391,10 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
   capture (local FTS5 sync only so exit never blocks on HTTP embeddings, plus detached background
   LLM extraction when `memory.llm_extract = "auto"` and `turns >= min_llm_turns`; §16.3), then a
   UI refresh.
-- **TUI alternate-screen PTY relay (`src/bg.rs`, `src/pty.rs`)**: when an interactive agent is
-  launched from the TUI, it runs on its own thread inside a background host (`src/bg.rs`): a PTY
-  (`openpty`), a `vt100` virtual screen that a reader thread keeps up to date, and `SIGWINCH`
-  forwarding on resize. Reattaching paints the saved virtual screen and restores the agent's
-  terminal modes. `src/pty.rs` keeps the alternate-screen sequence filter (`AltScreenFilter`, which
-  neutralizes `1049`/`1047`/`47` toggles) and its helpers; `pty::run` is gone.
-  Exiting an agent resets terminal modes and draws the frag TUI (`syncing session…`) before
-  post-exit ingest/refresh, so the underlying shell screen never flashes and no agent exit/resume
-  banners leak into the main terminal when quitting frag. Phase 5 task 9: nothing starts a hosted
-  agent any more (the list `o` and `n`, `frag new`, `frag resume` and the interactive launch path
-  are gone); the host code stays until task 10 removes it. `frag claude|codex|agy <args>` only
-  passes arguments through to the agent's own command in frag's home (`plugin install`,
-  `login status`); without arguments it refuses. `frag login` still runs the agent's own login.
-- **tmux window title**: during an interactive launch inside tmux (`$TMUX` + `$TMUX_PANE`), frag
-  renames that pane's window to `frag: <title>` (sanitized, truncated to 24 chars of title, or
-  `frag` while untitled), updates it on the 5 s poll if the title changes, and restores
-  `automatic-rename on` (or the previous manual name) when the agent exits. With background
-  agents the title follows the attached agent.
+- **No interactive agent launch**: frag does not host an agent on a PTY any more (Phase 5 task 10
+  removed `src/bg.rs`, `src/pty.rs`, `src/detach.rs`, the detach key, `[bg]` rows and the
+  `frag claude|codex|agy <args>` pass-through). Agents run only as crews (§16.5); `frag login` is
+  the one place that still starts an agent's own command, for its login.
 - **Optional `frag watch`**: a long-running watcher (e.g. a user systemd unit) that also indexes
   sessions started directly, syncs the memory index on changes, and runs zero-LLM episode
   capture (plus background LLM extraction if configured) after 5 minutes of session idle. Not
@@ -618,7 +601,7 @@ shows a hidden session for good.
 | Key | Action |
 |---|---|
 | `↑↓` / `jk` | move |
-| `enter` | crew row: open its console; native session: continue as a new crew seeded from its frag history (the old session stays unchanged); `[bg]` row: reattach |
+| `enter` | crew row: open its console; native session: continue as a new crew seeded from its frag history (the old session stays unchanged) |
 | `k` | crew row hosted here: stop the crew (confirmation); other rows: move up |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
 | `p` | share private session / recover secret-blocked session sync |
@@ -659,37 +642,15 @@ only `Personal`; `W` searches `W` local sessions plus unpulled `shared_sessions_
 
 **Open sessions.** A logical session can run in one frag window per local profile, across
 Personal and team workspaces. The session list marks it `[open]`. Continue refuses a second
-launch. A workspace snapshot also has a local reservation held from pull and
-server lease acquisition through agent exit or cancellation. Closing an idle frag window cannot
+open. A workspace snapshot also has a local reservation held from pull and
+server lease acquisition until the crew is seeded or the open is cancelled. Closing an idle frag window cannot
 release another window's lease. Read-only history and the native CLIs remain available.
 
-**Background agents.** A TUI launch runs the agent on its own thread, in a host with its own PTY,
-a `vt100` virtual screen and a reader (`src/bg.rs`). The detach key (`ctrl+]` by default, see
-Custom keybindings) puts the agent in the background: it keeps running and frag returns to the
-list, where the session shows `[bg]`. Several agents can run at once. `[bg !]` means the agent
-asked for attention while detached: it rang the bell, sent a desktop notification (OSC 9 except
-the 9;4 progress bar, OSC 777 `notify`, OSC 99), or went quiet for 5 s after working. On detach
-an agent with focus reporting gets focus-out (`CSI O`), on reattach focus-in (`CSI I`), so agents
-that notify only when unfocused (Codex) do so. The header counts background agents and names the
-other workspaces they run in (`3 bg (1 here, 2 Personal)`, short `3 bg`); UI text always says
-`bg`, never "background". The detach
-key is listed in Help, not in the footer. `enter` on a `[bg]` session reattaches: frag paints the saved
-virtual screen at once, restores the agent's terminal modes (mouse, bracketed paste, focus
-reporting, kitty keyboard flags) and sends `SIGWINCH` to the agent's process group. Resizing the
-terminal resizes every running agent's PTY and virtual screen. The tmux window title follows the
-attached agent. Delete, archive and pick are blocked on a `[bg]` session. An agent that
-ends in the background is collected on the next tick (`<title> (Claude) ended`); its exit sync
-(ingest, workspace flush, lease release, auto-capture) runs on its own thread. `q` or `ctrl+c`
-with background agents opens a dialog: `k` stops them all (`SIGTERM` to each process group,
-`SIGKILL` after 3 s), waits for their exit sync and then quits; `n` or `esc` cancels; a second
-`ctrl+c` while stopping quits at once. `k` (key action `stop`, rebindable) on a `[bg]` row or in its
-detail screen stops that one agent after a confirm (`y`/`enter`; `n`/`esc` cancels): `SIGTERM`, `SIGKILL`
-after 3 s, the row shows `[bg …]`, and a second `k` kills at once; the session syncs and is reported
-as ended. On any other row `k` keeps moving up (or scrolling). Interactive launches are gone (Phase 5 task 9), so
-no new `[bg]` agent appears.
-
-**Known conflicts.** `ctrl+b` was the first default; it collides with tmux prefix `C-b` and
-Claude Code's own `ctrl+b`, so the default is `ctrl+]`. Node agents do not repaint on `SIGWINCH` without a size change; the restored virtual screen covers that.
+**Running crews.** `q` or `ctrl+c` with crews running opens a dialog: `k` pauses them all (each
+keeps its state and resumes from the list), waits for them and quits; `n` or `esc` cancels; a
+second `ctrl+c` while pausing quits within 3 s, a third at once. `k` (key action `stop`,
+rebindable) on a crew row hosted in this window stops that crew after a confirm; on any other row
+it keeps moving up (or scrolling). The list marks crews in the State column.
 
 **Continue** (`enter`) continues the session as a new crew seeded from its history in frag's
 DB (§16.5); the old session and its native files are only read. Older segments stay available
@@ -745,14 +706,8 @@ all-time tokens, sessions, prompts, 7-day sparkline/bars, top models).
 list action can be rebound interactively (`enter` captures the next key, rejects duplicates, `x`
 resets to default) and takes effect immediately across dispatch, footer hints, and the Help modal.
 
-The detach key is `[keys] detach` (default `ctrl+]`, Settings -> `Keys`). Only `ctrl+<letter>`,
-`ctrl+]` and `ctrl+\` are accepted, and `c`, `h`, `i`, `j`, `m` are reserved. frag recognizes it as the legacy
-control byte, as a kitty keyboard sequence (`CSI cp;mods u`) and as an xterm modifyOtherKeys
-sequence (`CSI 27;mods;cp ~`); release events are swallowed.
-
-**Launch**: a launch from the TUI runs the agent in a background host (see Open sessions, Background
-agents): frag keeps its alternate screen, shows the agent full screen, ingests while it runs, and
-returns to the list when the agent exits or is detached. Direct CLI launches inherit the terminal.
+Old `[keys] detach` and `[agents.<agent>] allow_bypass_permissions` entries are ignored without
+error; `frag doctor` warns once that they can be removed.
 
 ## 15. CLI
 
@@ -859,9 +814,8 @@ local Ollama (`127.0.0.1:11434`) and LM Studio (`127.0.0.1:1234`) servers to off
 `memory::index::sync` when embeddings are enabled.
 Afterwards each agent needs one login in its frag home: `frag login` lists the agents frag runs
 with their login state and starts the chosen agent's own interactive login (`frag login claude`
-goes straight there). `frag claude` / `frag codex` start a new frag session in the current folder;
-with arguments they run the agent itself in frag's home (`frag claude plugin install x`,
-`frag codex login status`). `frag setup --agents claude,codex
+goes straight there). frag is the only way to use the agents: `frag claude|codex|agy` no longer
+exist. `frag setup --agents claude,codex
 --copy all --yes` runs it without questions.
 
 ### 16.3 Memory system
@@ -1244,7 +1198,8 @@ permission in that run, and the scoped approval fix passed protocol tests.
 - Real-agent reset times: Claude reports `resetsAt`; Codex and Agy give none.
 - Phase 5: tasks 8 and 9 are done (`o`, `n` without a crew, `frag new`, `frag resume`, the
   interactive launch path and `write_native` are gone; shared workspace sessions open as a
-  crew). Task 10 removes the PTY host.
+  crew). Task 10 removed the PTY host, the detach key, `[bg]` rows, `allow_bypass_permissions`
+  and the `frag claude|codex|agy` pass-through.
 
 ## 17. Initial content (seed)
 

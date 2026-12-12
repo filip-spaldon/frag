@@ -203,49 +203,13 @@ pub fn login_menu() -> Result<()> {
     Ok(())
 }
 
-/// `frag claude` / `frag codex` / `frag agy` with arguments: the agent's own command in frag's
-/// home (`frag claude plugin install x`, `frag codex login status`), its exit code passed on.
-/// Without arguments there is nothing to run: frag no longer starts an agent session itself.
-pub fn run_agent(agent: AgentKind, args: Vec<String>) -> Result<()> {
-    if args.is_empty() {
-        bail!("frag does not start {} sessions itself: run `frag` and press n to start a crew, or pass an agent command (`frag {} login status`)", agent.name(), agent.as_str());
+/// Program, arguments, home variable and home of the login of Claude or Codex.
+fn login_spec(paths: &Paths, agent: AgentKind) -> (&'static str, &'static [&'static str], &'static str, PathBuf) {
+    match agent {
+        AgentKind::Claude => ("claude", &["auth", "login"], "CLAUDE_CONFIG_DIR", paths.claude_root()),
+        AgentKind::Codex => ("codex", &["login"], "CODEX_HOME", paths.codex_root()),
+        AgentKind::Agy => unreachable!("Agy logs in through its own command"),
     }
-    let ctx = Ctx::open()?;
-    if !ctx.cfg.agent_enabled(agent) {
-        bail!("{} is not set up in frag (frag setup)", agent.name());
-    }
-    if !crate::render::render_if_stale(&ctx.paths, &ctx.cfg)? {
-        env::sync(&ctx.paths, &ctx.cfg)?;
-    }
-    let bin = &ctx.cfg.agent(agent).binary;
-    let mut cmd = match agent {
-        AgentKind::Claude => {
-            let mut cmd = Command::new(bin);
-            cmd.env("CLAUDE_CONFIG_DIR", ctx.paths.claude_root());
-            cmd
-        }
-        AgentKind::Codex => {
-            let mut cmd = Command::new(bin);
-            cmd.env("CODEX_HOME", ctx.paths.codex_root());
-            cmd
-        }
-        AgentKind::Agy => adapters::agy::command(bin, &ctx.paths.agy_home()),
-    };
-    cmd.args(&args).env_remove("FRAG_SESSION_ID");
-    if agent == AgentKind::Agy && args == ["models"] {
-        use std::io::Write;
-        let output = cmd.env("NO_COLOR", "1").output().with_context(|| format!("starting {bin}"))?;
-        if output.status.success()
-            && let Err(e) = adapters::agy::catalog::save(&ctx.paths.agy_root(), &String::from_utf8_lossy(&output.stdout))
-        {
-            eprintln!("frag: could not cache Agy models: {e:#}");
-        }
-        std::io::stdout().write_all(&output.stdout)?;
-        std::io::stderr().write_all(&output.stderr)?;
-        std::process::exit(output.status.code().unwrap_or(1));
-    }
-    let st = cmd.status().with_context(|| format!("starting {bin}"))?;
-    std::process::exit(st.code().unwrap_or(1));
 }
 
 /// Logs in to frag's home of an agent (its own login: the user's stays as it is).
@@ -268,11 +232,7 @@ pub fn login(paths: &Paths, agent: AgentKind) -> Result<()> {
         }
         return Ok(());
     }
-    let (bin, args, var, home): (&str, &[&str], &str, PathBuf) = match agent {
-        AgentKind::Claude => ("claude", &["auth", "login"], "CLAUDE_CONFIG_DIR", paths.claude_root()),
-        AgentKind::Codex => ("codex", &["login"], "CODEX_HOME", paths.codex_root()),
-        AgentKind::Agy => unreachable!(),
-    };
+    let (bin, args, var, home) = login_spec(paths, agent);
     let st = Command::new(bin).args(args).env(var, &home).status().with_context(|| format!("starting {bin}"))?;
     if !st.success() {
         bail!("{bin} login failed");
@@ -1073,5 +1033,17 @@ mod tests {
         assert!(mem_idx.is_file());
         let text = fs::read_to_string(&mem_idx).unwrap();
         assert!(text.contains("# Shared memory index"), "{text}");
+    }
+
+    #[test]
+    fn login_runs_the_agents_own_command_in_frags_home() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        let (bin, args, var, home) = login_spec(&paths, AgentKind::Claude);
+        assert_eq!((bin, args, var), ("claude", &["auth", "login"][..], "CLAUDE_CONFIG_DIR"));
+        assert_eq!(home, paths.claude_root());
+        let (bin, args, var, home) = login_spec(&paths, AgentKind::Codex);
+        assert_eq!((bin, args, var), ("codex", &["login"][..], "CODEX_HOME"));
+        assert_eq!(home, paths.codex_root());
     }
 }

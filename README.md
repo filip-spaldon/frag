@@ -49,7 +49,6 @@ frag          # open the TUI
 Other commands:
 
 ```sh
-frag claude <args> | frag codex <args> | frag agy <args>   # the agent's own command in frag's home
 frag login [agent]                     # log in to frag's home of an agent
 frag ls / frag search <text> / frag show <id>
 frag doctor                            # versions, formats, protected paths

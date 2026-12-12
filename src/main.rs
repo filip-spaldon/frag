@@ -1,12 +1,10 @@
 //! frag: session hub for AI coding agents (Claude Code, Codex, Antigravity). See SPEC.md.
 
 mod adapters;
-mod bg;
 mod cli;
 mod config;
 mod crew;
 mod curation;
-mod detach;
 mod doctor;
 mod env;
 mod ingest;
@@ -17,7 +15,6 @@ mod mcp;
 mod memory;
 mod model;
 mod noise;
-mod pty;
 mod render;
 mod settings;
 mod setup;
@@ -163,24 +160,6 @@ enum Cmd {
     /// Log in to frag's home of an agent (its own login; yours stays as it is); without an agent,
     /// choose from a list
     Login { agent: Option<String> },
-    /// Claude Code in frag's home: a new frag session here, or `frag claude <args>` passed through
-    #[command(disable_help_flag = true)]
-    Claude {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Google Antigravity CLI in frag's home, or `frag agy <args>` passed through
-    #[command(disable_help_flag = true)]
-    Agy {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Codex in frag's home: a new frag session here, or `frag codex <args>` passed through
-    #[command(disable_help_flag = true)]
-    Codex {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
 }
 
 #[derive(Subcommand)]
@@ -511,9 +490,6 @@ fn main() -> Result<()> {
             setup::login(&paths, model::AgentKind::parse(&agent).with_context(|| format!("unknown agent '{agent}'"))?)
         }
         Some(Cmd::Login { agent: None }) => setup::login_menu(),
-        Some(Cmd::Claude { args }) => setup::run_agent(model::AgentKind::Claude, args),
-        Some(Cmd::Agy { args }) => setup::run_agent(model::AgentKind::Agy, args),
-        Some(Cmd::Codex { args }) => setup::run_agent(model::AgentKind::Codex, args),
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
         None => tui::run(),
         Some(Cmd::Mcp { session, workspace }) => mcp::serve(session, workspace),

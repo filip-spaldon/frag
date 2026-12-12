@@ -224,29 +224,8 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
         other => other.label(),
     };
     // `? Keys` stays on every width: the key line at the bottom does not repeat it.
-    let running = app.bg.len();
-    // Where they run: "3 bg (1 here, 2 Personal)"; the short form drops the part in parentheses.
-    let (here, others) = app.bg_by_workspace();
-    let long_count = if others.is_empty() {
-        format!("{running} bg")
-    } else if here == 0 && others.len() == 1 {
-        format!("{running} bg ({})", others[0].0)
-    } else {
-        let mut parts = Vec::new();
-        if here > 0 {
-            parts.push(format!("{here} here"));
-        }
-        parts.extend(others.iter().map(|(n, c)| format!("{c} {n}")));
-        format!("{running} bg ({})", parts.join(", "))
-    };
-    // The bg count drops its workspace names (`2 bg`) before workspace pills or view tabs are dropped.
-    let right = |label: bool, filter: Option<&str>, gap: usize, long_bg: bool| {
+    let right = |label: bool, filter: Option<&str>, gap: usize| {
         let mut v = Vec::new();
-        if running > 0 {
-            let text = if long_bg { long_count.clone() } else { format!("{running} bg") };
-            v.push(Span::styled(text, accent()));
-            v.push(Span::raw(" ".repeat(gap.max(2))));
-        }
         if let Some(x) = filter {
             if label {
                 v.push(Span::raw("Filter: "));
@@ -259,25 +238,25 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
     };
     let tries = if has_ws {
         vec![
-            (head(true, true, true), right(true, Some(&filter), 4, true)),
-            (head(true, true, true), right(false, Some(&filter), 4, true)),
-            (head(true, true, true), right(false, Some(&filter), 2, false)),
-            (head(false, true, true), right(false, Some(&filter), 2, false)),
-            (head(false, true, false), right(false, Some(&filter), 2, false)),
-            (head(false, true, false), right(false, None, 0, false)),
-            (head(true, false, true), right(false, Some(&filter), 2, false)),
-            (head(false, false, true), right(false, Some(&filter), 2, false)),
-            (head(false, false, false), right(false, Some(&filter), 2, false)),
-            (head(false, false, false), right(false, None, 0, false)),
+            (head(true, true, true), right(true, Some(&filter), 4)),
+            (head(true, true, true), right(false, Some(&filter), 4)),
+            (head(true, true, true), right(false, Some(&filter), 2)),
+            (head(false, true, true), right(false, Some(&filter), 2)),
+            (head(false, true, false), right(false, Some(&filter), 2)),
+            (head(false, true, false), right(false, None, 0)),
+            (head(true, false, true), right(false, Some(&filter), 2)),
+            (head(false, false, true), right(false, Some(&filter), 2)),
+            (head(false, false, false), right(false, Some(&filter), 2)),
+            (head(false, false, false), right(false, None, 0)),
         ]
     } else {
         vec![
-            (head(true, true, true), right(true, Some(&filter), 4, true)),
-            (head(true, true, true), right(false, Some(&filter), 4, true)),
-            (head(true, true, true), right(false, Some(&filter), 2, false)),
-            (head(false, true, true), right(false, Some(&filter), 2, false)),
-            (head(false, false, false), right(false, Some(&filter), 2, false)),
-            (head(false, false, false), right(false, None, 0, false)),
+            (head(true, true, true), right(true, Some(&filter), 4)),
+            (head(true, true, true), right(false, Some(&filter), 4)),
+            (head(true, true, true), right(false, Some(&filter), 2)),
+            (head(false, true, true), right(false, Some(&filter), 2)),
+            (head(false, false, false), right(false, Some(&filter), 2)),
+            (head(false, false, false), right(false, None, 0)),
         ]
     };
     let fit = tries.iter().position(|(l, r)| width(l) + width(r) + 2 <= w).unwrap_or(tries.len() - 1);
@@ -383,7 +362,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             (k.get(KeyAction::Settings), "Settings", 4),
             (k.get(KeyAction::Quit), "Quit", 0),
         ]);
-        if app.selected().is_some_and(|s| app.bg_badge(&s.id).is_some()) {
+        if app.selected().is_some_and(|s| app.crew_states.contains_key(&s.id)) {
             items.insert(1, (k.get(KeyAction::Stop), "Stop", 1));
         }
         Line::from(fit_hints(&items, w))
@@ -393,16 +372,9 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
 
 // ---------- session list ----------
 
-/// `[bg]` for a session whose agent runs in this window (`[bg !]` after it rang the bell while
-/// detached), `[open]` for one open in another frag window.
+/// `[open]` for a session open in a frag window (crews show their state in the State column).
 fn session_badge(app: &App, sid: &str) -> Option<(&'static str, Style)> {
-    match app.bg_badge(sid) {
-        Some(_) if app.bg_stopping(sid) => Some((" [bg …]", theme::warn())),
-        Some(true) => Some((" [bg !]", theme::warn())),
-        Some(false) => Some((" [bg]", accent())),
-        None if app.active_sessions.contains(sid) => Some((" [open]", accent())),
-        None => None,
-    }
+    app.active_sessions.contains(sid).then_some((" [open]", accent()))
 }
 
 fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::widgets::TableState) {
@@ -1223,7 +1195,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("↑↓  j k".into(), "Move"),
                 ("g  G".into(), "Top / bottom"),
                 ("enter".into(), "Open a crew, or continue an old session as one"),
-                (k.get(KeyAction::Stop).into(), "On a [bg] session or a crew: stop it"),
+                (k.get(KeyAction::Stop).into(), "On a crew: stop it"),
                 (k.get(KeyAction::New).into(), "New crew"),
                 (k.get(KeyAction::Rename).into(), "Rename session"),
                 (k.get(KeyAction::Search).into(), "Search, live: enter continues, tab shows details"),
@@ -1405,10 +1377,9 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         }
         Dialog::QuitRunning => {
             let crews = app.crew_host.running();
-            let n = app.bg.len() + crews.len();
-            let mut v = vec![Line::styled(format!("{} still running in this window:", plural(n, "agent or crew is", "agents or crews are")), bold())];
-            let mut labels: Vec<String> = app.bg.iter().map(|a| a.label()).collect();
-            labels.extend(crews.iter().map(|sid| format!("crew {}", app.ctx.store.session(sid).map(|s| s.title).unwrap_or_else(|_| sid.clone()))));
+            let n = crews.len();
+            let mut v = vec![Line::styled(format!("{} still running in this window:", plural(n, "crew is", "crews are")), bold())];
+            let labels: Vec<String> = crews.iter().map(|sid| format!("crew {}", app.ctx.store.session(sid).map(|s| s.title).unwrap_or_else(|_| sid.clone()))).collect();
             for label in labels.iter().take(8) {
                 v.push(Line::raw(format!("  • {}", truncate(label, 60))));
             }
@@ -1416,9 +1387,6 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 v.push(Line::raw(format!("  … and {} more", n - 8)));
             }
             v.push(Line::raw(""));
-            if !app.bg.is_empty() {
-                v.push(Line::raw("Stopping ends each agent (SIGTERM, then SIGKILL after 3 s) and syncs its session."));
-            }
             if !crews.is_empty() {
                 v.push(Line::raw("A crew pauses, shuts its agents down and keeps its state; resume it from the list."));
             }
@@ -1426,15 +1394,6 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             v.push(hint_line(&[("k", "Stop all and quit"), ("esc n", "Cancel")]));
             let h = v.len() as u16 + 3;
             ("Quit", true, v, 90, h)
-        }
-        Dialog::StopAgent { sid } => {
-            let label = app.bg.iter().find(|a| a.link.is_sid(sid)).map(|a| a.label()).unwrap_or_default();
-            let mut v = vec![Line::styled(format!("Stop {}?", truncate(&label, 60)), bold())];
-            v.push(Line::raw("Its session syncs before it ends."));
-            v.push(Line::raw(""));
-            v.push(hint_line(&[("y enter", "Stop"), ("n esc", "Cancel")]));
-            let h = v.len() as u16 + 3;
-            ("Stop agent", true, v, 70, h)
         }
         Dialog::StopCrew { sid } => {
             let title = app.ctx.store.session(sid).map(|s| s.title).unwrap_or_default();

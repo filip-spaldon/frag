@@ -30,7 +30,7 @@ fn resolve_workspace_override(cli: Option<String>, env: Option<String>) -> Optio
 
 pub fn serve(session: Option<String>, workspace: Option<String>) -> Result<()> {
     let session = if std::env::var_os("FRAG_AGY_MCP").is_some() && session.is_none() {
-        // `frag agy <args>` runs Agy untracked: serve the history unscoped.
+        // Agy started without a frag session (its home config sets FRAG_AGY_MCP): serve the history unscoped.
         std::env::var("FRAG_SESSION_ID").ok().filter(|v| !v.is_empty())
     } else {
         session

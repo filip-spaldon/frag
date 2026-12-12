@@ -9,24 +9,10 @@ use crate::model::AgentKind;
 use crate::render;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 /// Title of a frag-origin session until its first segment provides one.
 pub const PLACEHOLDER_TITLE: &str = "new session";
-
-// Phase 5 task 10 removes this (the PTY host reports launch outcomes)
-#[allow(dead_code)]
-#[derive(Debug, Default)]
-pub struct LaunchOutcome {
-    pub native_id: Option<String>,
-    pub segment_id: Option<String>,
-    /// Captured stdout in print mode.
-    pub stdout: Option<String>,
-    pub success: bool,
-    /// Nothing was said, so the agent wrote no transcript and frag kept no session.
-    pub discarded: bool,
-}
 
 pub(crate) fn shared_injection(paths: &Paths, cfg: &crate::config::Config, agent: AgentKind, cwd: &Path) -> Result<Injection> {
     if !cfg.agent_enabled(agent) {
@@ -197,99 +183,6 @@ pub fn check_workspace_links(
     Ok(())
 }
 
-const MAX_TMUX_TITLE: usize = 24;
-
-fn format_tmux_title(title: &str) -> String {
-    let clean: String = title
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if clean.is_empty() || clean == PLACEHOLDER_TITLE {
-        return "frag".into();
-    }
-    if clean.chars().count() <= MAX_TMUX_TITLE {
-        format!("frag: {clean}")
-    } else {
-        let cut: String = clean.chars().take(MAX_TMUX_TITLE - 1).collect();
-        format!("frag: {}…", cut.trim_end())
-    }
-}
-
-enum TmuxRestore {
-    Auto,
-    Manual(String),
-}
-
-/// Renames the current tmux window to `frag: <session title>` while an interactive agent runs
-/// (or a hosted one is attached), and restores automatic-rename (or the user's previous manual
-/// title) when the agent exits (or is detached).
-pub(crate) struct TmuxWindow {
-    pane: String,
-    restore: TmuxRestore,
-    current: String,
-}
-
-impl TmuxWindow {
-    pub(crate) fn enter(title: &str) -> Option<Self> {
-        std::env::var_os("TMUX").filter(|v| !v.is_empty())?;
-        let pane = std::env::var("TMUX_PANE").ok().filter(|v| !v.is_empty())?;
-        let out = std::process::Command::new("tmux")
-            .args(["display-message", "-p", "-t", &pane, "#{automatic-rename}\t#{window_name}"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let line = String::from_utf8_lossy(&out.stdout);
-        let (auto, old_name) = line.trim_end_matches(['\r', '\n']).split_once('\t')?;
-        let restore = if auto == "1" {
-            TmuxRestore::Auto
-        } else {
-            TmuxRestore::Manual(old_name.to_string())
-        };
-        let mut tw = Self { pane, restore, current: String::new() };
-        tw.set_title(title);
-        Some(tw)
-    }
-
-    pub(crate) fn set_title(&mut self, title: &str) {
-        let formatted = format_tmux_title(title);
-        if formatted == self.current {
-            return;
-        }
-        let ok = std::process::Command::new("tmux")
-            .args(["rename-window", "-t", &self.pane, "--", &formatted])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if ok {
-            self.current = formatted;
-        }
-    }
-}
-
-impl Drop for TmuxWindow {
-    fn drop(&mut self) {
-        let mut cmd = std::process::Command::new("tmux");
-        match &self.restore {
-            TmuxRestore::Auto => {
-                cmd.args(["set-window-option", "-t", &self.pane, "automatic-rename", "on"]);
-            }
-            TmuxRestore::Manual(old) => {
-                cmd.args(["rename-window", "-t", &self.pane, "--", old]);
-            }
-        }
-        let _ = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    }
-}
-
 /// A `0600` `mcp-<uuid>.json` in `dir`, flock-ed while this guard lives and removed on drop.
 pub(crate) struct PrivateMcp {
     pub(crate) path: PathBuf,
@@ -399,19 +292,6 @@ mod tests {
         assert!(active.exists(), "locked active mcp config must not be removed");
         assert!(other.exists(), "unrelated files must not be removed");
         drop(lock_file);
-    }
-
-    #[test]
-    fn tmux_title_formats_sanitizes_and_truncates() {
-        assert_eq!(format_tmux_title(""), "frag");
-        assert_eq!(format_tmux_title(PLACEHOLDER_TITLE), "frag");
-        assert_eq!(format_tmux_title("frag"), "frag: frag");
-        assert_eq!(format_tmux_title("fix\n\tbug\x1b[31m"), "frag: fix bug [31m");
-        let long = "immich, oracle, storage box and very long session title";
-        let out = format_tmux_title(long);
-        assert!(out.starts_with("frag: "));
-        assert!(out.ends_with('…'));
-        assert!(out.chars().count() <= "frag: ".len() + MAX_TMUX_TITLE);
     }
 
     #[test]

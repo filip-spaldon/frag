@@ -153,6 +153,22 @@ fn obsolete_transfer_warning(paths: &Paths) -> Option<String> {
     ))
 }
 
+/// Config keys of the removed interactive launch; they are ignored, the warning names them once.
+fn obsolete_launch_keys(paths: &Paths) -> Option<String> {
+    let text = fs::read_to_string(paths.config_dir.join("config.toml")).ok()?;
+    let table = toml::from_str::<toml::Table>(&text).ok()?;
+    let mut found = Vec::new();
+    for agent in ["claude", "codex", "agy"] {
+        if table.get("agents").and_then(|a| a.get(agent)).and_then(|a| a.get("allow_bypass_permissions")).is_some() {
+            found.push(format!("[agents.{agent}] allow_bypass_permissions"));
+        }
+    }
+    if table.get("keys").and_then(|k| k.get("detach")).is_some() {
+        found.push("[keys] detach".to_string());
+    }
+    (!found.is_empty()).then(|| format!("{} in config.toml no longer do anything (frag has no interactive agent launch) and can be removed", found.join(", ")))
+}
+
 pub fn run(protected_only: bool) -> Result<()> {
     let ctx = Ctx::open()?;
     if protected_only {
@@ -227,6 +243,9 @@ pub fn run(protected_only: bool) -> Result<()> {
     if let Some(warning) = obsolete_transfer_warning(&ctx.paths) {
         println!("  warning: {warning}");
     }
+    if let Some(warning) = obsolete_launch_keys(&ctx.paths) {
+        println!("  warning: {warning}");
+    }
 
     println!("memory:");
     if let Err(e) = crate::memory::index::sync(&ctx.store, &ctx.paths, &ctx.cfg) {
@@ -279,6 +298,20 @@ mod tests {
         assert!(warning.contains("[transfer] summary_command to [memory] llm_command"), "{warning}");
         assert!(warning.contains("[transfer] fallback_summary_command to [memory] llm_fallback_command"), "{warning}");
         assert!(warning.contains("including empty arrays"), "{warning}");
+    }
+
+    #[test]
+    fn removed_launch_keys_load_and_warn_once() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let file = paths.config_dir.join("config.toml");
+        fs::write(&file, "[keys]\nquit = \"q\"\n").unwrap();
+        assert_eq!(obsolete_launch_keys(&paths), None);
+        fs::write(&file, "[agents.claude]\nallow_bypass_permissions = true\n[keys]\ndetach = \"ctrl+]\"\n").unwrap();
+        crate::config::Config::load(&paths).unwrap();
+        let warning = obsolete_launch_keys(&paths).unwrap();
+        assert!(warning.contains("[agents.claude] allow_bypass_permissions, [keys] detach"), "{warning}");
     }
 
     #[test]

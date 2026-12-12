@@ -1,6 +1,5 @@
 //! TUI state and key handling. No terminal access here, so it is testable with an in-memory store.
 
-use crate::bg;
 use crate::cli::{self, Ctx};
 use crate::ingest;
 use crate::launch;
@@ -17,7 +16,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -261,10 +260,8 @@ pub struct Msg {
     pub err: bool,
 }
 
-/// Delete, archive and attach refuse a session whose agent runs in this window.
 /// History of an old session put into the first Coordinator turn of the crew that continues it.
 const CONTINUE_BUDGET: usize = 16 * 1024;
-const BG_BLOCKED: &str = "session is running in bg — enter on it to return to its agent";
 
 /// Something that needs the real terminal; the main loop suspends the TUI to run it.
 #[derive(Clone, Debug)]
@@ -272,42 +269,9 @@ pub enum Pending {
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
     Edit { path: PathBuf, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter },
     CrewEdit { role: crate::crew::model::Role },
-    /// Brings back the agent of a session that runs in the background.
-    Attach { sid: String },
 }
 
-/// An agent launched from the TUI: its launch thread hosts it (`bg`) and sends the outcome
-/// once the agent has exited and the session is synced.
-pub struct BgAgent {
-    pub link: Arc<bg::Link>,
-    handle: Option<std::thread::JoinHandle<()>>,
-    rx: mpsc::Receiver<Result<launch::LaunchOutcome>>,
-    /// The list was reloaded once the agent started (a new session's row exists by then).
-    announced: bool,
-    /// Stop was requested (SIGTERM) at this time; SIGKILL follows after 3 s.
-    pub stopping: Option<Instant>,
-    /// SIGKILL was sent.
-    killed: bool,
-    /// Workspace of the agent's session, known once the agent started.
-    pub workspace: Option<String>,
-}
-
-/// The agent the screen belongs to while it is not on the terminal: still starting (the event
-/// loop attaches once it runs), or ended, its launch thread syncing the session.
-enum Fg {
-    Starting(Arc<bg::Link>),
-    Syncing(Arc<bg::Link>),
-}
-
-impl Fg {
-    fn link(&self) -> &Arc<bg::Link> {
-        match self {
-            Fg::Starting(l) | Fg::Syncing(l) => l,
-        }
-    }
-}
-
-/// Quit was confirmed with agents running.
+/// Quit was confirmed with crews running.
 #[derive(Clone, Copy)]
 struct Quitting {
     /// When they were asked to stop (SIGTERM).
@@ -316,18 +280,6 @@ struct Quitting {
     killed: bool,
     /// A second ctrl+c: quit at this time even if launch threads still sync.
     force_until: Option<Instant>,
-}
-
-impl BgAgent {
-    /// `title (Agent)` for messages and the quit dialog.
-    pub fn label(&self) -> String {
-        let title = self.link.title();
-        let title = if title.is_empty() { launch::PLACEHOLDER_TITLE.to_string() } else { title };
-        match self.link.agent() {
-            Some(a) => format!("{title} ({})", a.name()),
-            None => title,
-        }
-    }
 }
 
 // ---------- settings ----------
@@ -755,10 +707,8 @@ pub enum Dialog {
     Delete(DeleteForm),
     Pick(PickForm),
     Help,
-    /// `q` while agents run in the background: stop them all and quit, or cancel.
+    /// `q` while crews run in this window: pause them all and quit, or cancel.
     QuitRunning,
-    /// Stop key on a `[bg]` session: stop that agent (its session syncs), or cancel.
-    StopAgent { sid: String },
     /// Stop key on a crew row: stop that crew (it keeps its state), or cancel.
     StopCrew { sid: String },
 }
@@ -1143,10 +1093,7 @@ pub struct App {
     pub active_sessions: std::collections::HashSet<String>,
     active_sessions_checked: Instant,
     workspace_open: Option<WorkspaceOpen>,
-    /// Agents launched from this window that have not ended yet (attached or in the background).
-    pub bg: Vec<BgAgent>,
     quitting: Option<Quitting>,
-    fg: Option<Fg>,
     pub(super) crew_host: CrewHost,
     notifier: super::crew_notify::Notifier,
     pub(super) crew_mock: Option<crate::crew::driver::mock::Script>,
@@ -1198,9 +1145,7 @@ impl App {
             active_sessions: std::collections::HashSet::new(),
             active_sessions_checked: Instant::now(),
             workspace_open: None,
-            bg: Vec::new(),
             quitting: None,
-            fg: None,
             crew_host: CrewHost::default(),
             notifier: Default::default(),
             crew_mock: None,
@@ -1481,230 +1426,16 @@ impl App {
                 Err(error) => self.error(format!("{error:#}")),
             }
         }
-        // `Attach` is handled by the event loop.
     }
 
-    /// Shows the agent once it runs: until then the TUI draws "starting …" and `esc` leaves it
-    /// in the background. The event loop asks `take_attach` every turn.
-    pub fn begin_attach(&mut self, link: Arc<bg::Link>) {
-        self.fg = Some(Fg::Starting(link));
-        self.busy = self.fg_status();
-    }
-
-    /// The agent to put on the terminal now: the one being started, once it runs.
-    pub fn take_attach(&mut self) -> Option<Arc<bg::Link>> {
-        let Some(Fg::Starting(link)) = &self.fg else { return None };
-        let link = link.clone();
-        match link.state() {
-            bg::State::Starting => None,
-            bg::State::Running => {
-                self.fg = None;
-                self.busy = None;
-                Some(link)
-            }
-            bg::State::Exited => {
-                self.attach_exited(link);
-                None
-            }
-        }
-    }
-
-    /// The agent on the terminal exited: "syncing session…" until its launch thread is done.
-    pub fn attach_exited(&mut self, link: Arc<bg::Link>) {
-        self.fg = Some(Fg::Syncing(link));
-        self.busy = self.fg_status();
-    }
-
-    fn fg_status(&self) -> Option<String> {
-        Some(match self.fg.as_ref()? {
-            Fg::Starting(l) => {
-                let who = l.agent().map_or("the agent", |a| a.name());
-                format!("starting {who}…   esc leaves it in bg")
-            }
-            Fg::Syncing(_) => "syncing session…".to_string(),
-        })
-    }
-
-    /// Keys while an agent starts or its session syncs: `esc` stops waiting (the agent stays
-    /// in the background), everything else is dropped so nothing reaches the agent by surprise.
-    fn fg_key(&mut self, k: KeyEvent) {
-        if k.code != KeyCode::Esc {
-            return;
-        }
-        let Some(fg) = self.fg.take() else { return };
-        self.busy = None;
-        let label = self.bg.iter().find(|a| Arc::ptr_eq(&a.link, fg.link())).map(BgAgent::label).unwrap_or_default();
-        self.reload();
-        self.select_bg_row(fg.link());
-        match fg {
-            Fg::Starting(_) => self.info(format!("{label} is starting in bg — enter on [bg] to return")),
-            Fg::Syncing(_) => self.info(format!("{label} ended; its session syncs in bg")),
-        }
-    }
-
-    /// A registry entry without a launch thread; the sender plays the thread's outcome.
-    #[cfg(test)]
-    pub fn add_bg_for_test(&mut self, link: Arc<bg::Link>) -> mpsc::Sender<Result<launch::LaunchOutcome>> {
-        let (tx, rx) = mpsc::channel();
-        self.bg.push(BgAgent { link, handle: None, rx, announced: false, stopping: None, killed: false, workspace: None });
-        tx
-    }
-
-    /// Every hosted agent, for resizes.
-    pub fn bg_links(&self) -> Vec<Arc<bg::Link>> {
-        self.bg.iter().map(|a| a.link.clone()).collect()
-    }
-
-    /// The agent of `sid` when it runs in this window.
-    pub fn bg_link(&self, sid: &str) -> Option<Arc<bg::Link>> {
-        self.bg.iter().find(|a| a.link.is_sid(sid)).map(|a| a.link.clone())
-    }
-
-    /// `Some(attention)` when `sid` runs in this window: `[bg]`, or `[bg !]` after a bell.
-    pub fn bg_badge(&self, sid: &str) -> Option<bool> {
-        self.bg.iter().find(|a| a.link.is_sid(sid)).map(|a| a.link.attention())
-    }
-
-    /// Background agents in the current workspace, and per other workspace (display name, count).
-    pub fn bg_by_workspace(&self) -> (usize, Vec<(String, usize)>) {
-        let mut here = 0;
-        let mut others: Vec<(String, usize)> = Vec::new();
-        for a in &self.bg {
-            let ws = a.workspace.as_deref().map(str::trim).filter(|w| !w.is_empty()).unwrap_or("personal");
-            let ws = if ws.eq_ignore_ascii_case("personal") { "personal" } else { ws };
-            if a.workspace.is_none() || ws == self.workspace {
-                here += 1;
-                continue;
-            }
-            let name = if ws == "personal" { "Personal".to_string() } else { ws.to_string() };
-            match others.iter_mut().find(|(n, _)| *n == name) {
-                Some((_, c)) => *c += 1,
-                None => others.push((name, 1)),
-            }
-        }
-        (here, others)
-    }
-
-    fn is_bg(&self, sid: &str) -> bool {
-        self.bg.iter().any(|a| a.link.is_sid(sid))
-    }
-
-    /// True while the agent of `sid` was asked to stop and has not ended yet.
-    pub fn bg_stopping(&self, sid: &str) -> bool {
-        self.bg.iter().any(|a| a.link.is_sid(sid) && a.stopping.is_some())
-    }
-
-    /// The Stop key on a `[bg]` session: asks first; on one already stopping, kills at once.
-    fn request_stop(&mut self, sid: &str) {
-        let Some(a) = self.bg.iter_mut().find(|a| a.link.is_sid(sid)) else { return };
-        if a.stopping.is_none() {
-            self.dialog = Some(Dialog::StopAgent { sid: sid.to_string() });
-        } else if !a.killed {
-            a.killed = true;
-            bg::kill(&a.link);
-            let label = a.label();
-            self.info(format!("killing {label}…"));
-        }
-    }
-
-    /// Confirmed stop: SIGTERM now, SIGKILL from `tick` after 3 s. The launch thread then syncs
-    /// the session and `collect_bg` reports the end.
-    pub fn stop_agent(&mut self, sid: &str) {
-        let Some(a) = self.bg.iter_mut().find(|a| a.link.is_sid(sid)) else { return };
-        if a.stopping.is_none() {
-            a.stopping = Some(Instant::now());
-            bg::stop(&a.link);
-            let title = a.link.title();
-            let title = if title.is_empty() { launch::PLACEHOLDER_TITLE.to_string() } else { title };
-            self.info(format!("stopping {title}…"));
-        }
-    }
-
-    /// SIGKILL for agents that ignored a single stop for 3 s.
-    fn escalate_stops(&mut self) {
-        for a in &mut self.bg {
-            if !a.killed && a.stopping.is_some_and(|t| t.elapsed() >= Duration::from_secs(3)) {
-                a.killed = true;
-                bg::kill(&a.link);
-            }
-        }
-    }
-
-    /// The selected session when its agent runs in this window.
-    fn selected_bg_sid(&self) -> Option<String> {
-        self.selected().map(|s| s.id.clone()).filter(|id| self.is_bg(id))
-    }
-
-    /// After a detach: the list shows the session as `[bg]`, selected, so enter returns to it.
-    pub fn detached(&mut self, link: &bg::Link) {
-        let label = self.bg.iter().find(|a| std::ptr::eq(&*a.link, link)).map(BgAgent::label).unwrap_or_default();
-        self.reload();
-        self.select_bg_row(link);
-        self.info(format!("{label} is running in bg — enter on [bg] to return"));
-    }
-
-    /// Puts the selection on the row of a background agent's session.
-    fn select_bg_row(&mut self, link: &bg::Link) {
-        let row = if self.workspace == "personal" {
-            self.sessions.iter().position(|s| link.is_sid(&s.id))
-        } else {
-            self.list_rows.iter().position(|r| matches!(r, ListRow::Local { session, .. } if link.is_sid(&session.id)))
-        };
-        if let Some(i) = row {
-            self.sel = i;
-        }
-    }
-
-    /// Takes in agents that ended in the background. True when one did.
-    fn collect_bg(&mut self) -> bool {
-        let mut ended = false;
-        let mut i = 0;
-        while i < self.bg.len() {
-            let res = match self.bg[i].rx.try_recv() {
-                Ok(res) => res,
-                Err(mpsc::TryRecvError::Empty) => {
-                    i += 1;
-                    continue;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("the agent's launch thread ended unexpectedly")),
-            };
-            let mut a = self.bg.remove(i);
-            if let Some(h) = a.handle.take() {
-                let _ = h.join();
-            }
-            ended = true;
-            if self.quitting.is_some() {
-                continue;
-            }
-            if self.fg.as_ref().is_some_and(|fg| Arc::ptr_eq(fg.link(), &a.link)) {
-                // The agent the screen waited for: report it like a foreground launch.
-                self.fg = None;
-                self.busy = None;
-                self.outcome_message(res);
-                continue;
-            }
-            let label = a.label();
-            match res {
-                Ok(out) if out.discarded => self.info(format!("{label} ended; nothing was said, so no session was kept")),
-                Ok(out) if out.success => self.info(format!("{label} ended")),
-                Ok(_) => self.error(format!("{label} exited with an error")),
-                Err(e) => self.error(format!("{label}: {e:#}")),
-            }
-        }
-        ended
-    }
-
-    /// Asks every hosted agent to stop; `tick` quits once their launch threads are done.
+    /// Asks every running crew to pause; `tick` quits once they are done.
     fn stop_all_and_quit(&mut self) {
-        for a in &self.bg {
-            bg::stop(&a.link);
-        }
         self.crew_host.request_pause(&self.ctx.store);
         self.quitting = Some(Quitting { since: Instant::now(), killed: false, force_until: None });
         self.busy = Some(self.quit_status());
     }
 
-    /// A second ctrl+c while agents stop: SIGKILL now, quit within 3 s. A third quits at once.
+    /// A second ctrl+c while crews pause: quit within 3 s. A third quits at once.
     fn force_quit(&mut self) {
         let Some(q) = &mut self.quitting else { return };
         if q.force_until.is_some() {
@@ -1713,50 +1444,13 @@ impl App {
         }
         q.killed = true;
         q.force_until = Some(Instant::now() + Duration::from_secs(3));
-        for a in &self.bg {
-            bg::kill(&a.link);
-        }
         self.busy = Some(self.quit_status());
     }
 
     fn quit_status(&self) -> String {
         let hint = if self.quitting.is_some_and(|q| q.force_until.is_some()) { "ctrl+c quits now" } else { "ctrl+c forces" };
-        if let Some(a) = self.bg.iter().find(|a| a.link.state() == bg::State::Starting) {
-            return format!("waiting for {} to start…   {hint}", a.label());
-        }
-        let n = self.bg.len();
         let crews = self.crew_host.running().len();
-        if n == 0 {
-            return format!("pausing {crews} crew{}, saving their state…   {hint}", if crews == 1 { "" } else { "s" });
-        }
-        format!("stopping {n} agent{}, syncing their sessions…   {hint}", if n == 1 { "" } else { "s" })
-    }
-
-    /// Shows how a launch ended. A reservation the TUI still holds belonged to a launch that
-    /// never started (a hosted launch takes its reservation along); it is released here.
-    pub fn apply_launch_outcome(&mut self, res: Result<launch::LaunchOutcome>) {
-        self.release_workspace_open();
-        self.outcome_message(res);
-    }
-
-    fn outcome_message(&mut self, res: Result<launch::LaunchOutcome>) {
-        match res {
-            Ok(out) if out.discarded => self.info("nothing was said, so no session was kept"),
-            Ok(out) if out.success => self.info("back from the agent"),
-            Ok(_) => self.error("the agent exited with an error"),
-            Err(e) => self.error(format!("{e:#}")),
-        }
-    }
-
-    pub fn reopen_detail_if_open(&mut self) {
-        if let Screen::Detail(d) = &self.screen {
-            if d.remote_snap.is_some() {
-                return;
-            }
-            let id = d.session.id.clone();
-            let banner = d.read_only_banner.clone();
-            self.open_detail_with_banner(&id, None, banner);
-        }
+        format!("pausing {crews} crew{}, saving their state…   {hint}", if crews == 1 { "" } else { "s" })
     }
 
     // ---------- keys ----------
@@ -1769,19 +1463,12 @@ impl App {
             if self.quitting.is_some() {
                 self.force_quit();
             } else {
-                // Stop waiting for an agent to start or sync; the quit dialog lists it.
-                if self.fg.take().is_some() {
-                    self.busy = None;
-                }
                 self.request_quit();
             }
             return;
         }
         if self.quitting.is_some() {
             return;
-        }
-        if self.fg.is_some() {
-            return self.fg_key(k);
         }
         self.msg = None;
         if self.dialog.is_some() {
@@ -1802,7 +1489,7 @@ impl App {
 
     /// Quits, or first asks what to do with agents that still run.
     fn request_quit(&mut self) {
-        if self.bg.is_empty() && !self.crew_host.is_running() {
+        if !self.crew_host.is_running() {
             self.quit = true;
         } else {
             self.dialog = Some(Dialog::QuitRunning);
@@ -1818,13 +1505,6 @@ impl App {
         }
         if keys.matches(KeyAction::Help, k) {
             self.dialog = Some(Dialog::Help);
-            return;
-        }
-        if keys.matches(KeyAction::Stop, k)
-            && let Some(sid) = self.selected_bg_sid()
-        {
-            // Only on a [bg] row; elsewhere `k` still moves up.
-            self.request_stop(&sid);
             return;
         }
         if keys.matches(KeyAction::Stop, k)
@@ -2086,10 +1766,6 @@ impl App {
     }
 
     fn open_local_session(&mut self, s: &SessionRow) {
-        if self.is_bg(&s.id) {
-            self.pending = Some(Pending::Attach { sid: s.id.clone() });
-            return;
-        }
         if s.status == "trashed" {
             return self.error("session is in the trash; press r to restore it first");
         }
@@ -2164,12 +1840,6 @@ impl App {
     }
 
     fn open_remote_row(&mut self, snap: &SharedSessionCacheRow) {
-        if let Ok(Some(local)) = self.ctx.store.session_by_remote_snap(&self.workspace, &snap.id)
-            && self.is_bg(&local.id)
-        {
-            self.pending = Some(Pending::Attach { sid: local.id });
-            return;
-        }
         if launch::is_workspace_session_active(&self.ctx.paths, &self.workspace, &snap.id) {
             return self.error("session is already open in another frag window");
         }
@@ -2324,10 +1994,6 @@ impl App {
     /// session holds its server lease and snapshot reservation only while the crew is seeded:
     /// the crew is a separate local session, nothing of it is written back to the shared one.
     fn open_as_crew(&mut self, s: &SessionRow) {
-        if self.is_bg(&s.id) {
-            self.pending = Some(Pending::Attach { sid: s.id.clone() });
-            return;
-        }
         if s.status == "trashed" {
             return self.error("session is in the trash; press r to restore it first");
         }
@@ -2351,9 +2017,6 @@ impl App {
 
     fn open_delete(&mut self) {
         let Some(s) = self.selected() else { return };
-        if self.is_bg(&s.id) {
-            return self.error(BG_BLOCKED);
-        }
         if s.status == "trashed" {
             return self.error("already in the trash; r restores it, the trash purges itself later");
         }
@@ -2365,9 +2028,6 @@ impl App {
 
     fn open_pick(&mut self) {
         let Some(s) = self.selected() else { return };
-        if self.is_bg(&s.id) {
-            return self.error(BG_BLOCKED);
-        }
         let from = s.id.clone();
         let segs = self.ctx.store.session_segments(&from).unwrap_or_default();
         if segs.is_empty() {
@@ -2394,9 +2054,6 @@ impl App {
         let Some(s) = self.selected() else { return };
         if s.status == status {
             return;
-        }
-        if self.is_bg(&s.id) {
-            return self.error(BG_BLOCKED);
         }
         let id = s.id.clone();
         match self.ctx.store.set_status(&id, status) {
@@ -2560,14 +2217,6 @@ impl App {
 
     fn detail_key(&mut self, k: KeyEvent) {
         if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
-            return;
-        }
-        if let Screen::Detail(d) = &self.screen
-            && self.ctx.cfg.keys.matches(KeyAction::Stop, k)
-            && self.is_bg(&d.session.id)
-        {
-            let sid = d.session.id.clone();
-            self.request_stop(&sid);
             return;
         }
         let Screen::Detail(d) = &mut self.screen else { return };
@@ -2875,7 +2524,7 @@ impl App {
             Dialog::Rename(f) => rename_key(f, k),
             Dialog::Delete(f) => delete_key(f, k),
             Dialog::Pick(f) => pick_key(f, k),
-            Dialog::StopAgent { .. } | Dialog::StopCrew { .. } => match k.code {
+            Dialog::StopCrew { .. } => match k.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => Outcome::Done,
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Outcome::Close,
                 _ => Outcome::Keep,
@@ -3317,7 +2966,6 @@ impl App {
                 }
                 self.reload();
             }
-            Dialog::StopAgent { sid } => self.stop_agent(&sid),
             Dialog::StopCrew { sid } => match crate::crew::engine::enqueue_user(&self.ctx.store, &sid, crate::crew::engine::Command::Stop, None) {
                 Ok(_) => self.info("stopping the crew…"),
                 Err(error) => self.error(format!("{error:#}")),
@@ -3421,9 +3069,7 @@ impl App {
             if k.code == KeyCode::Esc {
                 f.capturing_key = None;
                 self.info("cancelled");
-            } else if action == KeyAction::Detach && detach_spec_from_event(k).is_none() {
-                self.error("detach key must be ctrl+<letter> (not c, h, i, j, m), ctrl+] or ctrl+\\");
-            } else if let Some(spec) = if action == KeyAction::Detach { detach_spec_from_event(k) } else { format_key_event(k) } {
+            } else if let Some(spec) = format_key_event(k) {
                 match settings::set_keybind(&self.ctx.paths, &mut self.ctx.cfg, action, Some(&spec)) {
                     Ok(()) => {
                         f.capturing_key = None;
@@ -3907,42 +3553,13 @@ impl App {
         if self.active_sessions_checked.elapsed() >= Duration::from_secs(2) {
             self.refresh_active_sessions();
         }
-        if self.collect_bg() && self.quitting.is_none() {
-            // The launch thread synced the session: show what it left.
-            if self.workspace == "personal" {
-                self.want_refresh = true;
-            } else {
-                self.reload();
-            }
-            self.reopen_detail_if_open();
-        }
-        self.escalate_stops();
         if let Some(q) = self.quitting {
-            if (self.bg.is_empty() && !self.crew_host.is_running()) || q.force_until.is_some_and(|t| Instant::now() >= t) {
+            if !self.crew_host.is_running() || q.force_until.is_some_and(|t| Instant::now() >= t) {
                 self.quit = true;
             } else if !q.killed && q.since.elapsed() >= Duration::from_secs(3) {
-                for a in &self.bg {
-                    bg::kill(&a.link);
-                }
                 self.quitting = Some(Quitting { killed: true, ..q });
             }
             self.busy = Some(self.quit_status());
-            return true;
-        }
-        // A new session's row exists once its agent started: show it (as [bg]).
-        let mut started = false;
-        for a in &mut self.bg {
-            if !a.announced && a.link.state() != bg::State::Starting {
-                a.announced = true;
-                started = true;
-                a.workspace = a.link.sid().and_then(|sid| self.ctx.store.session(&sid).ok()).map(|s| s.workspace);
-            }
-        }
-        if started {
-            self.reload();
-        }
-        if self.fg.is_some() {
-            self.busy = self.fg_status();
             return true;
         }
         match &mut self.dialog {
@@ -3954,34 +3571,10 @@ impl App {
         }
     }
 
-    /// Releases the workspace reservation and stops hosted agents before quitting.
+    /// Releases the workspace reservation and pauses running crews before quitting.
     pub fn shutdown(&mut self) {
         self.crew_host.shutdown(&self.ctx.store);
         self.release_workspace_open();
-        // Never leave an agent behind: stop each, SIGKILL after 3 s, and give the launch threads
-        // 2 s more for their exit sync. Bounded: this runs after a forced quit too.
-        if !self.bg.is_empty() {
-            for a in &self.bg {
-                bg::stop(&a.link);
-            }
-            let t = Instant::now();
-            while t.elapsed() < Duration::from_secs(3) && self.bg.iter().any(|a| a.link.state() != bg::State::Exited) {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            for a in &self.bg {
-                bg::kill(&a.link);
-            }
-            let t = Instant::now();
-            let running = |a: &BgAgent| a.handle.as_ref().is_some_and(|h| !h.is_finished());
-            while t.elapsed() < Duration::from_secs(2) && self.bg.iter().any(running) {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            for mut a in self.bg.drain(..) {
-                if let Some(h) = a.handle.take().filter(|h| h.is_finished()) {
-                    let _ = h.join();
-                }
-            }
-        }
     }
 
     fn finish_share_sync(&mut self, sid: &str, recovery: bool) {
@@ -4286,19 +3879,5 @@ fn pick_key(f: &mut PickForm, k: KeyEvent) -> Outcome {
             PickStage::Target => Outcome::Done,
         },
         _ => Outcome::Keep,
-    }
-}
-
-/// Detach key spec for a captured key event. Legacy ctrl+] / ctrl+\ arrive from crossterm as
-/// ctrl+5 / ctrl+4 (bytes 0x1d / 0x1c); the kitty protocol reports the symbols themselves.
-fn detach_spec_from_event(k: KeyEvent) -> Option<String> {
-    if k.modifiers != KeyModifiers::CONTROL {
-        return None;
-    }
-    match k.code {
-        KeyCode::Char('5' | ']') => Some("ctrl+]".into()),
-        KeyCode::Char('4' | '\\') => Some("ctrl+\\".into()),
-        KeyCode::Char(c) if c.is_ascii_alphabetic() => Some(format!("ctrl+{}", c.to_ascii_lowercase())),
-        _ => None,
     }
 }

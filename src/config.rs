@@ -186,9 +186,6 @@ pub struct AgentCfg {
     pub default_model: String,
     pub default_effort: String,
     pub chars_per_token: f64,
-    /// Claude: offer the bypass-permissions mode in the shift+tab cycle (not on by default):
-    /// `--allow-dangerously-skip-permissions`.
-    pub allow_bypass_permissions: bool,
     /// `default_model` / `default_effort` set in `config.toml`: no last-used override.
     #[serde(skip)]
     pub pinned_model: bool,
@@ -425,14 +422,12 @@ pub enum KeyAction {
     Quit,
     Workspace,
     Share,
-    /// Stops the selected background agent; only acts on a `[bg]` session.
+    /// Stops the selected crew; only acts on a crew row.
     Stop,
-    /// Raw-byte detach key inside a running agent; never matched by TUI dispatch.
-    Detach,
 }
 
 impl KeyAction {
-    pub const ALL: [KeyAction; 21] = [
+    pub const ALL: [KeyAction; 20] = [
         KeyAction::New,
         KeyAction::Rename,
         KeyAction::Search,
@@ -453,7 +448,6 @@ impl KeyAction {
         KeyAction::Workspace,
         KeyAction::Share,
         KeyAction::Stop,
-        KeyAction::Detach,
     ];
 
     pub fn toml_key(self) -> &'static str {
@@ -478,7 +472,6 @@ impl KeyAction {
             KeyAction::Workspace => "workspace",
             KeyAction::Share => "share",
             KeyAction::Stop => "stop",
-            KeyAction::Detach => "detach",
         }
     }
 
@@ -504,7 +497,6 @@ impl KeyAction {
             KeyAction::Workspace => "Switch workspace",
             KeyAction::Share => "Share / recovery",
             KeyAction::Stop => "Stop background agent",
-            KeyAction::Detach => "Detach agent (background)",
         }
     }
 
@@ -530,7 +522,6 @@ impl KeyAction {
             KeyAction::Workspace => "w",
             KeyAction::Share => "p",
             KeyAction::Stop => "k",
-            KeyAction::Detach => "ctrl+]",
         }
     }
 }
@@ -558,7 +549,6 @@ pub struct KeysCfg {
     pub workspace: String,
     pub share: String,
     pub stop: String,
-    pub detach: String,
 }
 
 impl Default for KeysCfg {
@@ -584,7 +574,6 @@ impl Default for KeysCfg {
             workspace: KeyAction::Workspace.default_key().into(),
             share: KeyAction::Share.default_key().into(),
             stop: KeyAction::Stop.default_key().into(),
-            detach: KeyAction::Detach.default_key().into(),
         }
     }
 }
@@ -612,7 +601,6 @@ impl KeysCfg {
             KeyAction::Workspace => &self.workspace,
             KeyAction::Share => &self.share,
             KeyAction::Stop => &self.stop,
-            KeyAction::Detach => &self.detach,
         }
     }
 
@@ -638,7 +626,6 @@ impl KeysCfg {
             KeyAction::Workspace => &mut self.workspace,
             KeyAction::Share => &mut self.share,
             KeyAction::Stop => &mut self.stop,
-            KeyAction::Detach => &mut self.detach,
         };
         *slot = spec;
     }
@@ -646,30 +633,18 @@ impl KeysCfg {
     /// Returns whether `k` triggers `action`. Falls back to the default key if a user-edited
     /// spec in `config.toml` cannot be parsed.
     pub fn matches(&self, action: KeyAction, k: crossterm::event::KeyEvent) -> bool {
-        if action == KeyAction::Detach {
-            return false;
-        }
         let spec = self.get(action);
         let parsed = parse_key_spec(spec).or_else(|| parse_key_spec(action.default_key()));
         let Some((code, mods)) = parsed else { return false };
         key_matches(code, mods, k)
     }
 
-    /// The raw-byte detach key; falls back to the default if the configured spec is invalid.
-    pub fn detach_key(&self) -> crate::detach::DetachKey {
-        crate::detach::DetachKey::parse(&self.detach).unwrap_or_default()
-    }
-
-    /// Returns another action already bound to the same key spec, if any. Detach lives in a
-    /// different context (raw bytes inside an agent), so it never conflicts.
+    /// Returns another action already bound to the same key spec, if any.
     pub fn conflict(&self, action: KeyAction, spec: &str) -> Option<KeyAction> {
-        if action == KeyAction::Detach {
-            return None;
-        }
         let target = parse_key_spec(spec)?;
         KeyAction::ALL
             .into_iter()
-            .filter(|&other| other != action && other != KeyAction::Detach)
+            .filter(|&other| other != action)
             .find(|&other| parse_key_spec(self.get(other)) == Some(target))
     }
 }
@@ -771,7 +746,6 @@ impl Default for AgentsCfg {
                 default_model: "opus".into(),
                 default_effort: "high".into(),
                 chars_per_token: 2.3,
-                allow_bypass_permissions: false,
                 pinned_model: false,
                 pinned_effort: false,
             },
@@ -780,7 +754,6 @@ impl Default for AgentsCfg {
                 default_model: String::new(),
                 default_effort: "low".into(),
                 chars_per_token: 3.5,
-                allow_bypass_permissions: false,
                 pinned_model: false,
                 pinned_effort: false,
             },
@@ -789,7 +762,6 @@ impl Default for AgentsCfg {
                 default_model: String::new(),
                 default_effort: String::new(),
                 chars_per_token: 3.0,
-                allow_bypass_permissions: false,
                 pinned_model: false,
                 pinned_effort: false,
             },

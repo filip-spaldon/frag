@@ -18,7 +18,7 @@ settings) and keeps one session history across agents.
   the shared layer puts in them.
 - `src/store.rs` (SQLite, migrations), `src/ingest.rs`, `src/curation.rs` (hidden sessions).
 - `src/llm.rs` (prompt runner for LLM memory capture and consolidation).
-- `src/launch.rs` (session and workspace locks, shared-layer injection; no interactive agent launch), `src/cli.rs`, `src/main.rs`, `src/setup.rs` (wizard, login, copies),
+- `src/launch.rs` (session and workspace locks, shared-layer injection; no interactive agent launch and no PTY host: agents run only as crews, `frag login` is the only command that starts one), `src/cli.rs`, `src/main.rs`, `src/setup.rs` (wizard, login, copies),
   `src/settings.rs` (Settings modal backend), `src/mcp.rs` (`frag mcp` history server),
   `src/doctor.rs`, `src/trash.rs`.
 - `src/tui/`: `app.rs` (state, keys), `ui.rs` (drawing), `theme.rs` (16 terminal colors only),

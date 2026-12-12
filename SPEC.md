@@ -1121,8 +1121,22 @@ tools are denied. Enforced, but LIVE-CHECK: the exact rule syntax against a real
 Agy: the home instructions list every subagent, so the role instructions end with a "Subagent
 scope" note (only the listed ones, the home list does not apply, the Coordinator uses none). This
 is instruction-level, not enforced, except that a Codex role with nothing allowed starts with
-`features.multi_agent` and `multi_agent_v2` off: Codex then has no `spawn_agent` (checked live). A subagent file named `-` is ignored (`-` is the none marker). The Chat nests subagent lines under their parent tool line; `f` cycles the filter
-through all, each role, then each subagent seen.
+`features.multi_agent` and `multi_agent_v2` off: Codex then has no `spawn_agent` (checked live).
+Phase 10 checked the generated Codex CLI 0.177.3 app-server schema and the
+[matching config schema](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/config.schema.json).
+`agents.<name>` adds or overrides roles. The
+[role resolver](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/src/agent/role.rs)
+still accepts built-ins, and the multi-agent feature settings can hide the native tools as a group.
+There is no named allowlist for `spawn_agent` in the checked version.
+Agy CLI 1.5.28 top-level and ACP help and the
+[settings schema](https://antigravity.google/schemas/v1/settings.json) expose no named spawn
+allowlist. The jailed ACP session advertised only `mode`, `model`, and `thought_level`.
+With `--agent`, `--include-default-customizations=false`, and a custom main agent whose
+frontmatter listed only `read_file`, the Hydrogen low probe read a fixture and reported no
+subagent tools. The [frontmatter tool list](https://antigravity.google/docs/cli/subagents/)
+limits whole tools and has no field for allowed names within `invoke_subagent`.
+A subagent file named `-` is ignored (`-` is the none marker). The Chat nests subagent lines
+under their parent tool line. `f` cycles the filter through all, each role, then each subagent seen.
 
 **Drivers.**
 - Claude roles use a fresh stream-json session with private prompt and MCP files and keep their
@@ -1281,8 +1295,11 @@ recovered it, but its own MCP approval policy blocked its `crew_done` in auto mo
 MCP tools without annotations as destructive and refuses them under approval policy `never`, so
 frag's own MCP server entry in a Codex role sets `default_tools_approval_mode = "approve"`. A
 Codex write role in `auto` or `bypass` sets it on the shared MCP servers too; in `ask` and in
-read-only roles they keep Codex's default (a card under `untrusted`, refused under `never`). A
-Codex-only crew in auto mode then finished a task in 4 turns.
+read-only roles they keep Codex's default. A Codex-only crew in auto mode then finished a task
+in 4 turns. Phase 10 confirmed a Codex Executor in `auto` called an unannotated shared MCP tool
+and completed its task. In `ask`, Codex sends the driver an `mcpServer/elicitation/request` form
+tagged `mcp_tool_call`. frag shows a permission card and answers for that call only. The jailed
+check confirmed the tool ran after `frag crew answer` and the crew finished.
 
 Codex returns Unix seconds in `account/rateLimits/read` and `account/rateLimits/updated`. On a
 terminal quota error, the driver uses the latest reset across exhausted windows, querying the

@@ -127,6 +127,18 @@ send(question['receive'])
 assert read(None) == answer['send']
 send(dict(id='approval', method='item/commandExecution/requestApproval', params=dict(threadId='<thread>', reason='Run test')))
 assert read(None) == dict(id='approval', result=dict(decision='accept'))
+for request_id, decision in [(51, {'action':'accept', 'content':{}}), (52, {'action':'decline'})]:
+    send(dict(id=request_id, method='mcpServer/elicitation/request', params={
+        'threadId':'<thread>', 'turnId':'<turn>', 'serverName':'phase10', 'mode':'form',
+        '_meta':{'codex_approval_kind':'mcp_tool_call', 'persist':['session','always'], 'tool_name':'marker'},
+        'message':'Allow phase10 to run marker?', 'requestedSchema':{'type':'object','properties':{}},
+    }))
+    assert read(None) == dict(id=request_id, result=decision)
+send(dict(id=53, method='mcpServer/elicitation/request', params={
+    'threadId':'<thread>', 'mode':'form', 'message':'Enter a value',
+}))
+unsupported = read(None)
+assert unsupported['id'] == 53 and unsupported['error']['code'] == -32601
 send(dict(id='cancelled', method='item/fileChange/requestApproval', params=dict(threadId='<thread>')))
 send(dict(method='serverRequest/resolved',params=dict(threadId='<thread>',requestId='cancelled')))
 msg = read('turn/steer')
@@ -153,6 +165,11 @@ with open(sys.argv[2]) as recorded:
     driver.answer("41".into(), Answer::Text("Spaces".into()))?;
     assert!(matches!(next(&mut driver)?, DriverEvent::Permission { path: None, .. }));
     driver.answer("approval".into(), Answer::Permission(true))?;
+    for (request_id, granted) in [("51", true), ("52", false)] {
+        assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, description, path: None }
+            if id == request_id && description == "Allow phase10 to run marker?"));
+        driver.answer(request_id.into(), Answer::Permission(granted))?;
+    }
     assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, .. } if id == "cancelled"));
     assert!(matches!(next(&mut driver)?, DriverEvent::PermissionCancelled { id } if id == "cancelled"));
     assert!(driver.steer("steer")?);

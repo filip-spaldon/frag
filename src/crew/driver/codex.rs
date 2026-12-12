@@ -245,6 +245,12 @@ impl CodexDriver {
                     path: params["grantRoot"].as_str().map(str::to_owned),
                 }
             }
+            "mcpServer/elicitation/request" if params["mode"] == "form"
+                && params["_meta"]["codex_approval_kind"] == "mcp_tool_call" =>
+            {
+                let description = params["message"].as_str().context("Codex MCP approval is missing its message")?;
+                DriverEvent::Permission { id: key.clone(), description: description.into(), path: None }
+            }
             _ => return self.rpc.reject(id, -32601, "Unsupported Codex server request"),
         };
         self.requests.insert(key, Pending { id: id.clone(), kind: method.into(), params: params.clone() });
@@ -339,6 +345,12 @@ impl Driver for CodexDriver {
             }
             ("item/commandExecution/requestApproval" | "item/fileChange/requestApproval", Answer::Permission(granted)) => {
                 json!({"decision":if granted { "accept" } else { "decline" }})
+            }
+            ("mcpServer/elicitation/request", Answer::Permission(true)) => {
+                json!({"action":"accept","content":{}})
+            }
+            ("mcpServer/elicitation/request", Answer::Permission(false)) => {
+                json!({"action":"decline"})
             }
             _ => bail!("answer does not match the Codex request"),
         };

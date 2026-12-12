@@ -764,3 +764,15 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   source. Four regression tests added and the Settings template test updated. Offline build,
   534 workspace tests twice and strict all-targets Clippy passed. Isolated tmux showed both
   prompt states at 160x8, 120x30, 60x16 and 50x30, and the memory pass marker and reply in Chat.
+
+- 2026-12-12 Crew Phase 10. A jailed Codex Luna low Executor in `auto` called a shared stdio MCP
+  marker once without an approval card and frag accepted the task. The transport cap stopped the
+  final Coordinator summary. In `ask`, Codex 0.177.3 emitted an MCP approval form that frag
+  rejected as unsupported. The driver now maps that form to a permission card and replies with
+  a one-call decision. The jailed rerun confirmed `frag crew answer` allowed the marker to run
+  once and the crew finished. Regression coverage exercises accept, decline and rejection of an
+  unrelated form. The Agy CLI 1.5.28 ACP probe used Hydrogen low with a custom main-agent tool
+  list. It read the fixture and reported no subagent tools. The Agy CLI and ACP interfaces and
+  Codex 0.177.3 schemas offer no named spawn allowlist, so partial subagent scope still relies
+  on instructions. Ten transport requests including the Agy constructor failure. Offline build,
+  546 workspace tests twice and strict all-targets Clippy passed.

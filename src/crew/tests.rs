@@ -354,8 +354,10 @@ fn mcp_lists_scoped_tools_and_rejects_stale_connections() -> Result<()> {
 }
 
 fn scoped(fixture: &Fixture, sid: &str, role: Role) -> Result<Server> {
-    let scope = tools::Scope { sid: sid.into(), role, role_session: format!("{sid}-{role}"), turn: "t".into(), driver_id: None };
-    Ok(Server { store: fixture.store()?, paths: fixture.paths.clone(), cfg: Config::default(),
+    let store = fixture.store()?;
+    let session = role_session(&store, sid, role)?;
+    let scope = tools::Scope::bind_driver(&store.conn, sid, role, &session, "driver")?;
+    Ok(Server { store, paths: fixture.paths.clone(), cfg: Config::default(),
         session: Some(scope.role_session.clone()), agent: None, cwd: Some(fixture.folder.clone()),
         workspace: Some("personal".into()), crew: Some(scope) })
 }
@@ -368,6 +370,9 @@ fn names(server: &Server) -> Vec<String> {
 #[test]
 fn mcp_each_role_sees_only_its_own_tools() -> Result<()> {
     let fixture = Fixture::new(Script(Default::default()))?;
+    let mut config = CrewConfig::default();
+    config.presets.entry("default".into()).or_default().insert(Role::Planner, "claude:haiku:low".into());
+    let engine = fixture.create(config)?;
     let own = [
         (Role::Coordinator, &["crew_run", "crew_set_tasks", "crew_task", "crew_ask_user", "crew_answer"][..]),
         (Role::Planner, &["crew_submit_plan", "crew_ask"]),
@@ -377,7 +382,7 @@ fn mcp_each_role_sees_only_its_own_tools() -> Result<()> {
     ];
     let every: Vec<&str> = own.iter().flat_map(|(_, tools)| tools.iter().copied()).collect();
     for (role, tools) in own {
-        let server = scoped(&fixture, "crew", role)?;
+        let server = scoped(&fixture, engine.id(), role)?;
         let list = names(&server);
         for common in ["crew_status", "history_search", "history_show", "memory_query", "memory_read"] {
             assert!(list.iter().any(|n| n == common), "{role} lacks {common}");
@@ -1296,11 +1301,11 @@ fn claude_hook_waits_for_durable_preimage_and_denies_protected_paths() -> Result
         assert!(engine.step()?);
         if let Ok(scope) = tools::Scope::bind(&store.conn, engine.id(), Role::Executor, None) { break scope; }
     };
-    let id = super::hook::enqueue(&store.conn, &scope, outside.to_str().unwrap())?;
-    let protected = super::hook::enqueue(&store.conn, &scope, fixture.paths.config_dir.join("config.toml").to_str().unwrap())?;
+    let (id, turn) = super::hook::enqueue(&store.conn, &scope, outside.to_str().unwrap())?;
+    let (protected, _) = super::hook::enqueue(&store.conn, &scope, fixture.paths.config_dir.join("config.toml").to_str().unwrap())?;
     assert_eq!(db::inbox_result(&store.conn, engine.id(), id)?.0, "pending");
     engine.before_edits()?;
-    super::hook::wait(&store.conn, &scope, id, std::time::Instant::now() + std::time::Duration::from_secs(1))?;
+    super::hook::wait(&store.conn, &scope, id, &turn, std::time::Instant::now() + std::time::Duration::from_secs(1))?;
     assert_eq!(db::inbox_result(&store.conn, engine.id(), protected)?.0, "rejected");
     fs::write(&outside, b"after")?;
     drive(&mut engine)?;
@@ -1310,24 +1315,85 @@ fn claude_hook_waits_for_durable_preimage_and_denies_protected_paths() -> Result
 }
 
 #[test]
-fn mcp_driver_binding_follows_live_turns_and_rejects_replaced_process() -> Result<()> {
-    let fixture = Fixture::new(Script([(Role::Coordinator, vec![vec![message("Reply")]])].into()))?;
-    let mut engine = fixture.create(off())?;
-    assert!(engine.step()?);
+fn mcp_without_driver_variable_cannot_bind_to_real_crew() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(), off(),
+        DriverSource::Real(Box::new(StubFactory)), NewCrew {
+            title: "Real crew", goal: "Reply", folder: &fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    engine.command(Command::Run)?;
+    let store = fixture.store()?;
+    let sid = engine.id();
+    let session = role_session(&store, sid, Role::Coordinator)?;
+    for driver in [None, Some("live-one")] {
+        store.conn.execute("UPDATE crews SET runtime_json=json_set(runtime_json,'$.active',?2->'$') WHERE session_id=?1",
+            rusqlite::params![sid, json!({"role":"coordinator","key":"now","driver_id":driver}).to_string()])?;
+        let err = crate::mcp::bind_crew(&store.conn, Some(sid.into()), Some("coordinator".into()), Some(&session)).unwrap_err();
+        assert!(err.to_string().contains("FRAG_CREW_DRIVER"));
+    }
+    Ok(())
+}
+
+#[test]
+fn mcp_process_started_between_turns_can_call_on_the_next_turn() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let engine = fixture.create(off())?;
     let store = fixture.store()?;
     let sid = engine.id();
     let role = Role::Coordinator;
-    let legacy = tools::Scope::bind(&store.conn, sid, role, None)?;
+    let session = role_session(&store, sid, role)?;
+    let live = tools::Scope::bind_driver(&store.conn, sid, role, &session, "live-one")?;
+    assert!(live.call(&store.conn, "crew_status", &json!({})).is_err());
     let set = |key: &str, driver: &str| store.conn.execute(
-        "UPDATE crews SET runtime_json=json_set(runtime_json,'$.active.key',?2,'$.active.driver_id',?3) WHERE session_id=?1",
-        rusqlite::params![sid, key, driver]);
-    set(&legacy.turn, "live-one")?;
-    let live = tools::Scope::bind_driver(&store.conn, sid, role, &legacy.role_session, "live-one")?;
+        "UPDATE crews SET status='running',runtime_json=json_set(runtime_json,'$.active',?2->'$') WHERE session_id=?1",
+        rusqlite::params![sid, json!({"role":"coordinator","key":key,"driver_id":driver}).to_string()]);
     set("next-turn", "live-one")?;
-    assert!(legacy.check(&store.conn).is_err());
     live.call(&store.conn, "crew_status", &json!({}))?;
     assert_eq!(live.current_turn(&store.conn)?, "next-turn");
     set("replacement-turn", "live-two")?;
     assert!(live.check(&store.conn).is_err());
+    Ok(())
+}
+
+#[test]
+fn native_permission_cancellation_clears_the_waiting_crew() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let script = Script([
+        (Role::Coordinator, vec![direct(), vec![message("Accepted.")]]),
+        (Role::Executor, vec![vec![
+            DriverEvent::Permission { id: "request".into(), description: "Edit".into(), path: None },
+            DriverEvent::Permission { id: "next".into(), description: "Second edit".into(), path: None },
+            DriverEvent::PermissionCancelled { id: "request".into() },
+            done(),
+        ]]),
+    ].into());
+    let (source, _) = spy(&script, BTreeMap::new());
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(),
+        CrewConfig { approvals: Approvals::Ask, ..off() }, source, NewCrew {
+            title: "Real crew", goal: "Update the sample", folder: &fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    engine.command(Command::Run)?;
+    let store = fixture.store()?;
+    let sid = engine.id().to_owned();
+    for _ in 0..10 {
+        if db::crew(&store.conn, &sid)?.status == "waiting" { break; }
+        assert!(engine.step()?);
+    }
+    assert_eq!(db::crew(&store.conn, &sid)?.status, "waiting");
+    assert!(!engine.step()?);
+    assert_eq!(db::crew(&store.conn, &sid)?.status, "waiting");
+    assert!(engine.step()?);
+    assert_eq!(db::crew(&store.conn, &sid)?.status, "running");
+    assert!(engine.command(Command::Permission(true)).is_err());
+    assert!(engine.step()?);
+    assert_eq!(db::crew(&store.conn, &sid)?.status, "waiting");
+    engine.command(Command::Permission(false))?;
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&store.conn, &sid)?.status, "done");
+    let statuses = store.conn.prepare("SELECT status FROM crew_inbox WHERE session_id=?1 AND kind='permission' ORDER BY id")?
+        .query_map([&sid], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(statuses, ["cancelled", "answered"]);
     Ok(())
 }

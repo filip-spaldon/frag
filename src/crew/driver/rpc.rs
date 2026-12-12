@@ -1,10 +1,10 @@
-use super::{START_TIMEOUT, child_event};
+use super::{START_TIMEOUT, child_event, control_read};
 use super::process::{Item, JsonChild};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) struct Rpc {
     pub child: JsonChild,
@@ -44,10 +44,14 @@ impl Rpc {
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.call_timeout(method, params, START_TIMEOUT)
+    }
+
+    pub fn call_timeout(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         let id = self.request(method, params)?;
-        let deadline = Instant::now() + START_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
-            let item = self.child.poll_timeout(deadline.saturating_duration_since(Instant::now()))
+            let item = control_read(&mut self.child, deadline)
                 .with_context(|| format!("{method} timed out"))?;
             match &item {
                 Item::Json(frame) if frame["id"] == id && frame.get("method").is_none() => {
@@ -60,7 +64,6 @@ impl Rpc {
                 }
                 _ => bail!("{method}: {:?}", child_event(item)),
             }
-            ensure!(Instant::now() < deadline, "{method} timed out");
         }
     }
 

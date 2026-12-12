@@ -25,10 +25,28 @@ for key, value in [('model','gemini-4-hydrogen'), ('thought_level','low'), ('mod
     reply(req, {'configOptions':config()})
 prompt = read('session/prompt')
 assert prompt['params']['prompt'][0]['text'] == 'role instructions\n\nseed and prompt'
+if sys.argv[3] == 'mcp':
+    options = [dict(optionId='allow-1',kind='allow_once'),dict(optionId='deny-1',kind='reject_once')]
+    for server, tool in [('frag', 'crew_done'), ('external', 'crew_done'), ('frag', 'crew_run')]:
+        call = dict(toolCallId=server+'/'+tool, title='MCP Tool '+tool, kind='execute',
+                    rawInput=dict(ServerName=server, ToolName=tool, Arguments={}))
+        send(dict(method='session/update',params=dict(sessionId='<session>',update=dict(sessionUpdate='tool_call', **call))))
+        send(dict(id=tool,method='session/request_permission',params=dict(sessionId='<session>',
+                  toolCall=dict(toolCallId=call['toolCallId']),options=options)))
+        expected = 'allow-1' if (server,tool) == ('frag','crew_done') else 'deny-1'
+        assert read(None)['result'] == {'outcome':{'outcome':'selected','optionId':expected}}
+    reply(prompt, dict(stopReason='end_turn'))
+    sys.exit()
 send(dict(id='perm',method='session/request_permission',params=dict(sessionId='<session>',
           toolCall=dict(toolCallId='t', title='Read file'),
           options=[dict(optionId='allow-1',kind='allow_once'),dict(optionId='deny-1',kind='reject_once')])))
-assert read(None)['result'] == {'outcome':{'outcome':'selected','optionId':'deny-1'}}
+if sys.argv[3] == 'cancel':
+    send(dict(id=23,method='session/request_permission',params=dict(sessionId='<session>',toolCall={})))
+    replies = [read(None), read(None)]
+    assert {msg['id'] for msg in replies} == {'perm',23}
+    assert all(msg['result'] == {'outcome':{'outcome':'cancelled'}} for msg in replies)
+else:
+    assert read(None)['result'] == {'outcome':{'outcome':'selected','optionId':'deny-1'}}
 assert read('session/cancel')['params']['sessionId'] == '<session>'
 def replay(prompt):
     with open(sys.argv[2]) as recorded:
@@ -46,12 +64,12 @@ assert prompt['params']['prompt'][0]['text'] == 'another turn'
 replay(prompt)
 "#;
 
-fn test_driver(parser: bool) -> Result<AgyDriver> {
+fn test_driver(mode: &str) -> Result<AgyDriver> {
     let mut cmd = Command::new("python3");
     cmd.args(["-u", "-c", ACP]).args(["agy-acp-init.jsonl", "agy-acp-live-turn.jsonl"]
         .map(|name| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crew").join(name)));
-    cmd.arg(if parser { "parser" } else { "driver" });
-    let options = if parser { vec![] } else { vec![
+    cmd.arg(mode);
+    let options = if mode == "parser" { vec![] } else { vec![
         ("model", "gemini-4-hydrogen".into()), ("thought_level", "low".into()), ("mode", "plan".into())
     ] };
     AgyDriver::spawn(&mut cmd, AcpSetup { cwd: "/fixture".into(), mcp_servers: json!([{"name":"frag"}]),
@@ -60,8 +78,8 @@ fn test_driver(parser: bool) -> Result<AgyDriver> {
 
 #[test]
 fn parses_recorded_acp_reply_and_usage() -> Result<()> {
-    let mut driver = test_driver(true)?;
-    driver.active = Some(90);
+    let mut driver = test_driver("parser")?;
+    driver.active = Some((90, Role::Executor));
     for line in fixture("agy-acp-live-turn.jsonl").lines() { driver.frame(serde_json::from_str(line)?)?; }
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Ready { .. })));
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::TextDelta(text)) if text == "READY"));
@@ -72,8 +90,8 @@ fn parses_recorded_acp_reply_and_usage() -> Result<()> {
 
 #[test]
 fn parses_recorded_acp_edit_location() -> Result<()> {
-    let mut driver = test_driver(true)?;
-    driver.active = Some(90);
+    let mut driver = test_driver("parser")?;
+    driver.active = Some((90, Role::Executor));
     driver.frame(serde_json::from_str(&fixture("agy-acp-edit-live.jsonl"))?)?;
     assert!(driver.events.iter().any(|event| matches!(event,
         DriverEvent::FileChange { path, patch: None, kind: None, .. } if path == "/fixture/README.md")));
@@ -82,7 +100,7 @@ fn parses_recorded_acp_edit_location() -> Result<()> {
 
 #[test]
 fn agy_child_checks_setup_controls_and_fresh_seed() -> Result<()> {
-    let mut driver = test_driver(false)?;
+    let mut driver = test_driver("driver")?;
     driver.send(turn("seed and prompt"))?;
     assert!(!driver.steer("wait")?);
     assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
@@ -96,6 +114,40 @@ fn agy_child_checks_setup_controls_and_fresh_seed() -> Result<()> {
     driver.send(turn("another turn"))?;
     assert!(matches!(next(&mut driver)?, DriverEvent::TextDelta(_)));
     assert!(matches!(next(&mut driver)?, DriverEvent::Usage { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::Exited { code: Some(0), .. }));
+    Box::new(driver).shutdown()
+}
+
+#[test]
+fn agy_interrupt_cancels_pending_permissions_before_cancelling_the_turn() -> Result<()> {
+    let mut driver = test_driver("cancel")?;
+    driver.send(turn("seed and prompt"))?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, .. } if id == "perm"));
+    assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, .. } if id == "23"));
+    driver.interrupt()?;
+    assert!(driver.permissions.is_empty());
+    assert!(matches!(next(&mut driver)?, DriverEvent::TextDelta(_)));
+    assert!(matches!(next(&mut driver)?, DriverEvent::Usage { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
+    Box::new(driver).shutdown()
+}
+
+#[test]
+fn agy_allows_only_the_current_roles_own_frag_mcp_tools() -> Result<()> {
+    let mut driver = test_driver("mcp")?;
+    let mut input = turn("seed and prompt");
+    input.role = Role::Executor;
+    driver.send(input)?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
+    for (tool, needs_host) in [("crew_done", false), ("crew_done", true), ("crew_run", true)] {
+        assert!(matches!(next(&mut driver)?, DriverEvent::ToolStart { name, .. } if name == format!("MCP Tool {tool}")));
+        if needs_host {
+            assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, .. } if id == tool));
+            driver.answer(tool.into(), Answer::Permission(false))?;
+        }
+    }
     assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
     assert!(matches!(next(&mut driver)?, DriverEvent::Exited { code: Some(0), .. }));
     Box::new(driver).shutdown()

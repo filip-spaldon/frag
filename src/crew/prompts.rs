@@ -9,9 +9,9 @@ const RULES: &str = "Work on ordinary local software development only. Use only 
 
 fn default_prompt(role: Role) -> &'static str {
     match role {
-        Role::Coordinator => "Answer simple requests directly. For a clear task, use crew_set_tasks to add one task with a verification step, then call crew_run for the Executor. Ask the Planner first when planning is needed. Read status and role digests when needed. After dispatching work, end the turn so frag can run the assigned role. Route questions, verify that checks passed, and report outcomes and assumptions.",
+        Role::Coordinator => "The crew card already has the current status. Use it and role digests to route or answer immediately, without calling crew_status first. Answer explanation, advice, hypothetical and status-only requests directly without tools. Route concrete edits, repository lookups and test runs to the Executor with crew_run. Route explicit planning, cross-component changes and work with an unclear approach to the Planner first. If the card says there is no runnable task, use crew_set_tasks to add one with a verification step before dispatching the Executor. End your turn after dispatch. Route questions and report outcomes from role digests.",
         Role::Planner => "Read relevant memory and history before exploring. Stay read-only. Submit a plan with a verification step per task using crew_submit_plan.",
-        Role::Executor => "Work on the assigned task. Run its verification. End with crew_done and include the verification result.",
+        Role::Executor => "Work on the assigned task. Run its verification. Report the result with the frag crew_done tool before ending the turn.",
         Role::Tester => "Run the task verification and report evidence with crew_test. Only change tests or temporary fixtures. Keep product code untouched.",
         Role::Reviewer => "Stay read-only. Pull the task diff with crew_diff and report findings with crew_review.",
     }
@@ -46,6 +46,9 @@ pub fn card(sid: &str, goal: &str, tasks: &[Task], current: Option<TaskId>,
             card.push_str(" (edit events only)");
         }
     }
+    let runnable = tasks.iter().find(|t| t.status == TaskStatus::Running)
+        .or_else(|| tasks.iter().find(|t| t.status == TaskStatus::Pending));
+    let _ = write!(card, "\nRunnable task: {}", runnable.map_or_else(|| "none".into(), |t| t.id.to_string()));
     let relevant = tasks.iter().filter(|t| Some(t.id) == current)
         .chain(tasks.iter().filter(|t| Some(t.id) != current && !matches!(t.status, TaskStatus::Accepted | TaskStatus::Skipped)))
         .chain(tasks.iter().filter(|t| matches!(t.status, TaskStatus::Accepted | TaskStatus::Skipped)));
@@ -56,6 +59,16 @@ pub fn card(sid: &str, goal: &str, tasks: &[Task], current: Option<TaskId>,
         let _ = write!(card, "\nDecision: {}", short(decision, 160));
     }
     short(&card, 4_000)
+}
+
+pub fn executor_handoff(agent: crate::model::AgentKind) -> &'static str {
+    let done = r#"Before ending the turn, call the frag MCP tool crew_done with exactly {"summary":"what changed","verification":"what you checked and the result"}. Frag already knows the task ID. If verification is blocked, report the limitation in verification."#;
+    match agent {
+        crate::model::AgentKind::Agy => concat!(
+            "Prefer read tools for file-only verification. If a shell command is denied, use a read tool where appropriate and report any check you could not run. ",
+            r#"Before ending the turn, call crew_done from the frag MCP server with exactly two string fields: summary and verification. Frag already knows the task ID."#),
+        _ => done,
+    }
 }
 
 pub fn digest(role: Role, text: &str) -> String {

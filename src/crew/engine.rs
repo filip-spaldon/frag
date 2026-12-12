@@ -121,6 +121,8 @@ struct Live {
     access: Access,
     // Key of a turn closed before the driver's TurnDone: its trailing events are still coming.
     draining: Option<Draining>,
+    // Keep serving cancellation frames while displaying one native permission at a time.
+    deferred_permissions: VecDeque<DriverEvent>,
 }
 
 struct Draining {
@@ -429,6 +431,28 @@ impl Engine {
         if matches!(self.runtime.status, Status::Done | Status::Stopped | Status::Idle) {
             self.shutdown_all();
         }
+        if self.runtime.status == Status::Waiting && matches!(self.runtime.waiting, Some(Waiting::Permission { .. }))
+            && !matches!(self.source, DriverSource::Mock(_))
+            && let Some(turn) = &self.runtime.active
+            && let Some(live) = self.drivers.get_mut(&turn.assignment.role)
+        {
+            if let Some(event) = live.driver.poll()? {
+                match &event {
+                    DriverEvent::Permission { .. } => {
+                        live.deferred_permissions.push_back(event);
+                        return Ok(false);
+                    }
+                    DriverEvent::PermissionCancelled { id } => live.deferred_permissions.retain(|pending|
+                        !matches!(pending, DriverEvent::Permission { id: pending_id, .. } if pending_id == id)),
+                    DriverEvent::TurnDone { .. } | DriverEvent::Exited { .. } | DriverEvent::RateLimited { .. } => {
+                        live.deferred_permissions.clear();
+                    }
+                    _ => {}
+                }
+                self.process(event)?;
+            }
+            return Ok(self.runtime.status == Status::Running);
+        }
         if self.runtime.status != Status::Running {
             return Ok(false);
         }
@@ -544,6 +568,7 @@ impl Engine {
         let active = self.runtime.active.as_ref().context("no active turn")?;
         let role = active.assignment.role;
         if self.sent.as_deref() == Some(active.key.as_str()) && let Some(live) = self.drivers.get_mut(&role) {
+            if let Some(permission) = live.deferred_permissions.pop_front() { return Ok(Some(permission)); }
             return live.driver.poll();
         }
         let cursor = self.runtime.cursors.get(&role).copied().unwrap_or(0);
@@ -574,6 +599,7 @@ impl Engine {
                 Err(_) => if let Some(old) = live.take() { let _ = old.driver.shutdown(); },
             }
         }
+        ensure!(mock || !INTERRUPT.load(Ordering::Relaxed), "interrupted before sending a role turn");
         let native_id = self.store.conn.query_row("SELECT native_id FROM crew_roles WHERE session_id=?1 AND role=?2",
             params![self.sid, role.to_string()], |r| r.get(0))?;
         let tasks = db::tasks(&self.store.conn, &self.sid)?;
@@ -606,6 +632,7 @@ impl Engine {
                 },
                 id: driver_id, agent: spec.agent, model: spec.model.clone(), effort: spec.effort.clone(),
                 approvals: self.runtime.approvals, access: role.access(), draining: None,
+                deferred_permissions: VecDeque::new(),
             },
         };
         // A new process starts a fresh native session: it gets frag's transcript as a seed.
@@ -614,8 +641,17 @@ impl Engine {
         } else {
             None
         };
+        let mut text = match seed {
+            Some(seed) => format!("{seed}{}", active.assignment.text),
+            None if !mock && !fresh && role == Role::Coordinator => format!("{card}\n\n{}", active.assignment.text),
+            None => active.assignment.text.clone(),
+        };
+        if !mock && role == Role::Executor {
+            text.push_str("\n\n");
+            text.push_str(prompts::executor_handoff(spec.agent));
+        }
         live.driver.send(TurnInput {
-            role, text: format!("{}{}", seed.unwrap_or_default(), active.assignment.text), output_schema: None,
+            role, text, output_schema: None,
             native_id,
         })?;
         // Only a script replays: a real agent keeps its own turn state.
@@ -635,6 +671,12 @@ impl Engine {
     /// shut down.
     fn drain(&mut self, role: Role, mut old: Live) -> Result<Option<Live>> {
         let closed = old.draining.take().context("missing closed turn")?;
+        for event in old.deferred_permissions.drain(..) {
+            if let DriverEvent::Permission { id, .. } = event {
+                // The native driver may already have cancelled this request.
+                let _ = old.driver.answer(id, Answer::Permission(false));
+            }
+        }
         let db = &self.store.conn;
         let sid = &self.sid;
         let paths = &self.paths;
@@ -707,7 +749,7 @@ impl Engine {
             DriverEvent::Usage { input, output } => add_usage(&tx, &self.sid, &mut self.runtime, role, *input, *output)?,
             DriverEvent::Cost { usd } => { self.log(&tx, "cost", Some(&turn), "", json!({"usd":usd}))?; }
             DriverEvent::ToolCall { name, arguments } => {
-                match tools::Scope::bind(&tx, &self.sid, role, None)?.call(&tx, name, arguments) {
+                match tools::call_active(&tx, &self.sid, role, &turn.key, name, arguments) {
                     Ok(_) => terminal = name == "crew_ask",
                     Err(error) => {
                         self.log(&tx, "tool_rejected", Some(&turn), &error.to_string(), json!(name))?;
@@ -750,6 +792,7 @@ impl Engine {
                     self.log(&tx, "permission_denied", Some(&turn), description, Value::Null)?;
                 }
             }
+            DriverEvent::PermissionCancelled { .. } => {}
             DriverEvent::TurnDone { .. } => terminal = true,
             DriverEvent::FileChange { path, patch, kind, .. } => {
                 if matches!(self.source, DriverSource::Mock(_)) {
@@ -798,6 +841,19 @@ impl Engine {
         // Reading the durable inbox here also picks up calls from the separate MCP process.
         let inbox = db::inbox(&tx, &self.sid, &turn.key)?;
         terminal |= inbox.iter().any(|item| item.kind == "crew_ask");
+        if let Some(Waiting::Permission { id, request, .. }) = &self.runtime.waiting
+            && (matches!(&event, DriverEvent::PermissionCancelled { id } if id == request)
+                || matches!(event, DriverEvent::TurnDone { .. } | DriverEvent::Exited { .. } | DriverEvent::RateLimited { .. }))
+        {
+            db::resolve(&tx, &self.sid, *id, "cancelled", &Value::Null, "engine")?;
+            self.log(&tx, "permission_cancelled", Some(&turn), "Native permission request ended", json!(id))?;
+            self.runtime.waiting = None;
+            if self.runtime.status == Status::Waiting {
+                self.runtime.status = Status::Running;
+                tx.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2",
+                    params![self.sid, role.to_string()])?;
+            }
+        }
         let mut finished = false;
         if self.runtime.status == Status::Paused {
             flush_messages(&tx, &self.sid, Some(&turn), &mut self.deltas)?;
@@ -916,13 +972,7 @@ fn track_edit(tracker: &mut Tracker, paths: &Paths, role: Role, task: TaskId,
             let destination = edit_path(tracker, paths, role, Path::new(destination))?;
             tracker.observe_edit(task, &destination)
         }
-        (Some(kind), Some(patch)) => match tracker.record_patch(task, &absolute, kind, patch) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                tracker.observe_edit(task, &absolute)?;
-                Err(error)
-            }
-        },
+        (Some(kind), Some(patch)) => tracker.record_patch(task, &absolute, kind, patch),
         _ => tracker.observe_edit(task, &absolute),
     }
 }
@@ -1086,7 +1136,7 @@ impl Workflow<'_> {
                 if name == "crew_submit_plan" {
                     let titles = inputs.iter().take(6).map(|t| t.title.as_str()).collect::<Vec<_>>().join(", ");
                     self.event("plan", "Planner submitted a plan", json!(inputs.len()))?;
-                    self.coordinator(task, &format!("Plan submitted: {titles}. Use crew_status for task IDs."));
+                    self.coordinator(task, &format!("Plan submitted: {titles}. The crew card has the task IDs."));
                     Ok(Outcome::Handoff)
                 } else {
                     Ok(Outcome::Handled)
@@ -1321,7 +1371,7 @@ pub fn apply_direct(mut engine: Engine, command: Command, request: Option<i64>) 
     Ok(engine.runtime.status.to_string())
 }
 
-static INTERRUPT: AtomicBool = AtomicBool::new(false);
+pub(super) static INTERRUPT: AtomicBool = AtomicBool::new(false);
 
 impl Engine {
     fn waiting_id(&self) -> Option<i64> {

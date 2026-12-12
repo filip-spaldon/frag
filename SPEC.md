@@ -985,6 +985,9 @@ The mock driver and recorded protocol frames cover the engine without real agent
   question to you, `crew_ask` via the Coordinator, approvals that apply from each role's next
   turn, budgets and rate limits that pause, one follow-up turn for a role that ends without its
   tool, and resume from SQLite after a crash.
+- The Coordinator gets the current card, including the next runnable task, on each turn.
+  The built-in prompt routes or answers from that card. Each Executor turn gives the exact
+  `crew_done` fields, `summary` and `verification`. The current task ID is implicit.
 - Claude roles use a fresh stream-json session with private prompt and MCP files. Each role
   keeps its process across turns. A rejected live model or permission-mode change starts a
   fresh process seeded from frag history. The native session ID is informational. Claude
@@ -996,6 +999,12 @@ The mock driver and recorded protocol frames cover the engine without real agent
   sandbox limits permissions for Planner, Reviewer, and Coordinator.
 - Antigravity roles open a fresh ACP session, verify model, effort and mode selectors, and
   keep the session across turns. The first prompt includes the role instructions and seed.
+  Interrupt answers pending ACP permissions with `cancelled` before cancelling the turn.
+  The driver may grant one-time approval to MCP calls addressed to the role's own frag
+  crew tools. The frag MCP server checks the driver identity, role, and arguments.
+- The engine polls native permission waits. A Claude cancellation or a Codex notification
+  resolving an outstanding request closes the matching permission card. Live control and
+  steering reads have a 500 ms deadline per request and observe Ctrl-C while waiting.
 - Changes:
   - `snapshots`: a private bare repo `<data>/snapshots/<session>.git` with `--work-tree=/`.
     Each tracked root is scanned as a worktree, so a Git repository used as a tracked root
@@ -1006,23 +1015,24 @@ The mock driver and recorded protocol frames cover the engine without real agent
     first, writes restored files to temporary siblings, then renames them. An existing file keeps
     its permissions; the snapshot restores only the executable bit. A deleted file comes back
     as 0600 (0700 when executable), never wider. A failed rename removes the staged files and
-    names the files already restored. The Claude hook waits up to five seconds for frag to
-    capture an edit baseline. For Codex, frag reverses eligible patches on a private copy and
-    records the first verified preimage. Observed edits without a preimage are listed as
-    untracked and cannot be undone. Shell edits outside the tracked roots require advance
-    coverage.
+    names the files already restored. The Claude hook acquires an immediate transaction for
+    binding and enqueue, then waits up to five seconds for frag to capture an edit baseline. For Codex, frag
+    reverses eligible patches on a private copy and checks that forward application reproduces
+    the observed bytes. Deletion undo requires a recorded baseline mode. Observed edits
+    without a preimage are listed as untracked and cannot be undone. Shell edits outside
+    the tracked roots require advance coverage.
   - `git`: branch `frag/<session>` from a clean base, one commit per accepted task with a
     `Frag-Session` trailer, revert, end actions merge (fast-forward) / keep / discard. Branch
     switches and merges use `--no-overwrite-ignore`, so an ignored local file stops the action
     instead of being overwritten. A conflicted revert is aborted.
   - `off`: edited files only.
-- `frag mcp` crew tools need both `FRAG_CREW` and `FRAG_ROLE` naming a running crew, an enabled
-  role and its active turn; one without the other is an error. Each role lists only its own crew
-  tools plus `crew_status`, `history_*`, `memory_query`, `memory_read` and `memory_topic`.
+- `frag mcp` crew tools need `FRAG_CREW` and `FRAG_ROLE` naming a crew and an enabled role.
+  Real crews also require `FRAG_CREW_DRIVER` and the role's session ID. Each role lists its
+  own crew tools plus `crew_status`, `history_*`, `memory_query`, `memory_read` and `memory_topic`.
   `memory_write` and `memory_feedback` are for the Executor only. Team workspace tools are off
   and a `workspace` argument other than `personal` is refused (crew data stays local). Calls
-  write rows of the role's own crew only. A connection bound to the current driver can follow
-  that role across turns. Replacing the driver invalidates the old connection.
+  write rows of the role's own crew only. A driver-bound connection can list tools between
+  turns. Calls require an active turn for its role and the matching driver ID.
 - CLI: `frag crew new` starts the configured role drivers and keeps the foreground engine
   running. `frag crew show <id>` and `frag crew log <id>` read saved progress. Agents stream
   text into one log row per message. Stop and pause commands can interrupt post-handoff
@@ -1036,14 +1046,19 @@ tracked roots. Sensitive role questions reached a second CLI process and the ans
 the Executor. Switching ask → bypass → ask gave the Executor fresh sessions and restored a
 host permission prompt.
 
-Codex GPT-6 Luna low produced an outside-root update patch and frag saved its original bytes.
-Its completion was not accepted in that run. Antigravity Gemini 4 Hydrogen low applied a
-tracked edit and reported the location in ACP. It did not complete the crew handoff. ACP
-MCP environment forwarding and tool discovery succeeded in separate handshake probes.
-Git acceptance and discard and a seeded restart passed in the isolated CLI with fixture
-drivers. Authenticated completion for those scenarios remains open. The Phase 0 routing
-scorer measured 4/20 on the original Coordinator prompt, below the 18/20 target. It treats
-auxiliary status calls as unexpected. A score for the updated Coordinator prompt is open.
+Round 2 used 36 additional model turns. Claude Git mode accepted a task after Tester and
+Reviewer, created one commit with the crew trailer and discarded the branch, restoring
+the original bytes. An authenticated stop at a pending Edit left the file unchanged.
+`frag crew run` started a fresh Executor, whose seed carried a marker from the old
+transcript. The Executor reused the marker, completed the edit after host approval, and
+snapshot undo restored the file. The unchanged routing scorer gave Haiku 5.5 low 19/20
+with the updated Coordinator prompt. The status-only case still called `crew_status`.
+
+Codex GPT-6 Luna low completed the handoff for an outside-root update, and undo restored
+the exact original bytes. Antigravity Gemini 4 Hydrogen low edited and reread the tracked
+file and requested `frag/crew_done` with valid arguments. frag denied the ACP permission in
+that run. The scoped approval fix passed protocol tests. An authenticated Agy handoff
+with that fix remains open.
 
 ## 17. Initial content (seed)
 

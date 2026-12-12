@@ -1,6 +1,7 @@
 use super::{db, tools::Scope};
 use crate::config::Paths;
 use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::Path;
@@ -48,27 +49,32 @@ pub(super) fn run() -> Result<()> {
     let until = Instant::now() + DEADLINE;
     let paths = Paths::from_env()?;
     // The parent engine created the store. A hook must never initialize or migrate it.
-    let conn = rusqlite::Connection::open_with_flags(&paths.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let conn = Connection::open_with_flags(&paths.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.busy_timeout(Duration::from_millis(100))?;
-    let tx = conn.unchecked_transaction()?;
+    let tx = edit_tx(&conn)?;
     let scope = Scope::bind_driver(&tx, crew.to_str().context("invalid crew ID")?,
         std::env::var("FRAG_ROLE")?.parse()?, &std::env::var("FRAG_SESSION_ID")?, &std::env::var("FRAG_CREW_DRIVER")?)?;
-    let id = enqueue(&tx, &scope, &path)?;
+    let (id, turn) = enqueue(&tx, &scope, &path)?;
     tx.commit()?;
-    wait(&conn, &scope, id, until)
+    wait(&conn, &scope, id, &turn, until)
 }
 
-pub(super) fn enqueue(conn: &rusqlite::Connection, scope: &Scope, path: &str) -> Result<i64> {
+fn edit_tx(conn: &Connection) -> Result<Transaction<'_>> {
+    Ok(Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?)
+}
+
+pub(super) fn enqueue(conn: &Connection, scope: &Scope, path: &str) -> Result<(i64, String)> {
     let turn = scope.current_turn(conn)?;
-    db::enqueue(conn, &scope.sid, scope.role, &turn, BEFORE_EDIT, &json!({"path":path}))
+    let id = db::enqueue(conn, &scope.sid, scope.role, &turn, BEFORE_EDIT, &json!({"path":path}))?;
+    Ok((id, turn))
 }
 
-pub(super) fn wait(conn: &rusqlite::Connection, scope: &Scope, id: i64, until: Instant) -> Result<()> {
+pub(super) fn wait(conn: &Connection, scope: &Scope, id: i64, turn: &str, until: Instant) -> Result<()> {
     while Instant::now() < until {
         let (status, answer) = db::inbox_result(conn, &scope.sid, id)?;
         match status.as_str() {
             "handled" => {
-                ensure!(scope.current_turn(conn)? == scope.turn, "crew edit turn has ended");
+                ensure!(scope.current_turn(conn)? == turn, "crew edit turn has ended");
                 return Ok(());
             }
             "pending" => std::thread::sleep(Duration::from_millis(50)),
@@ -80,4 +86,21 @@ pub(super) fn wait(conn: &rusqlite::Connection, scope: &Scope, id: i64, until: I
     }
     db::cancel_pending_user(conn, &scope.sid, id, "edit capture timed out")?;
     bail!("frag edit capture timed out");
+}
+
+#[cfg(test)]
+#[test]
+fn hook_takes_write_lock_before_reading_the_binding() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("hook.db");
+    let conn = Connection::open(&file)?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE test (id INTEGER);")?;
+    let other = Connection::open(&file)?;
+    other.busy_timeout(Duration::ZERO)?;
+    let tx = edit_tx(&conn)?;
+    let err = other.execute("INSERT INTO test VALUES (1)", []).unwrap_err();
+    assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+    tx.commit()?;
+    other.execute("INSERT INTO test VALUES (1)", [])?;
+    Ok(())
 }

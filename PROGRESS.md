@@ -534,3 +534,12 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   Fixed snapshots at Git roots, Claude MCP availability for read-only roles, Coordinator
   dispatch instructions, message delta folding, and stop/pause during handoff drain.
   Offline build, 417 tests, strict all-targets Clippy and diff checks pass.
+- 2026-12-12 Crew Phase 2b round 2. Hardened driver-bound MCP, snapshot patch
+  round trips and deletion modes, native permission cancellation, immediate hook
+  transactions, and interruptible live controls. Refreshed Coordinator cards and
+  clarified Executor handoffs. In 36 additional authenticated turns, S7 scored
+  19/20, Codex completed and undid an outside-root edit, S2 committed and discarded
+  the crew branch, and S4 stopped at Edit approval and resumed with the original
+  marker from the seed. Agy reached the correct MCP call and exposed an ACP approval
+  denial. Scoped approval passed a protocol fixture and awaits an authenticated
+  handoff. Offline build, 425 tests, strict all-targets Clippy and diff checks pass.

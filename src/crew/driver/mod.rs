@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub type RequestId = String;
 
@@ -87,6 +87,7 @@ pub enum DriverEvent {
     ToolCall { name: String, arguments: Value },
     MockWrite { path: String, text: String },
     Permission { id: RequestId, description: String, path: Option<String> },
+    PermissionCancelled { id: RequestId },
 }
 
 pub struct BuildContext<'a> {
@@ -99,7 +100,17 @@ pub struct BuildContext<'a> {
 }
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+
+fn control_read(child: &mut process::JsonChild, deadline: Instant) -> Option<process::Item> {
+    loop {
+        if super::engine::INTERRUPT.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return None; }
+        if let Some(item) = child.poll_timeout(left.min(Duration::from_millis(25))) { return Some(item); }
+    }
+}
 
 fn child_event(item: process::Item) -> DriverEvent {
     match item {

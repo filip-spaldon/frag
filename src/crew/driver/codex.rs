@@ -1,4 +1,4 @@
-use super::{Answer, Applied, Driver, DriverEvent, PatchKind, RequestId, TurnInput, SHUTDOWN_GRACE, child_event};
+use super::{Answer, Applied, Driver, DriverEvent, PatchKind, RequestId, TurnInput, CONTROL_TIMEOUT, SHUTDOWN_GRACE, child_event};
 use super::process::Item;
 use super::rpc::Rpc;
 use crate::adapters::{HeadlessRequest, codex::{CodexAdapter, CodexStart}};
@@ -110,7 +110,12 @@ impl CodexDriver {
                 self.usage = usage;
                 if input != 0 || output != 0 { self.events.push_back(DriverEvent::Usage { input, output }); }
             }
-            "serverRequest/resolved" => { self.requests.remove(&request_key(&params["requestId"])); }
+            "serverRequest/resolved" => {
+                let id = request_key(&params["requestId"]);
+                if self.requests.remove(&id).is_some_and(|request| request.kind != "item/tool/requestUserInput") {
+                    self.events.push_back(DriverEvent::PermissionCancelled { id });
+                }
+            }
             "turn/completed" => {
                 let turn = &params["turn"];
                 if self.turn.as_deref().is_some_and(|id| turn["id"] != id) { return Ok(()); }
@@ -268,7 +273,8 @@ impl Driver for CodexDriver {
 
     fn steer(&mut self, text: &str) -> Result<bool> {
         let Some(turn) = &self.turn else { return Ok(false); };
-        self.rpc.call("turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"input":input(text)}))?;
+        self.rpc.call_timeout("turn/steer",
+            json!({"threadId":self.thread,"expectedTurnId":turn,"input":input(text)}), CONTROL_TIMEOUT)?;
         Ok(true)
     }
 

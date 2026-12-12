@@ -59,13 +59,13 @@ pub fn schema(name: &str) -> Value {
 
 pub fn definitions(role: Role) -> impl Iterator<Item = Value> {
     names(role).map(|name| json!({"name":name, "inputSchema":schema(name), "description":match name {
-        "crew_run" => "Assign one role its next turn. For the Executor, queue crew_set_tasks first if there is no pending task, then end your turn after dispatch.",
+        "crew_run" => "Assign one role its next turn. If the card shows no runnable task, create a task before assigning the Executor. End your turn after dispatch.",
         "crew_set_tasks" => "Add verified tasks to the crew plan.",
         "crew_task" => "Skip a pending task or reopen a skipped task.",
         "crew_ask_user" => "Pause for the user's answer. Forward a role's question using its inbox ID in for.",
         "crew_answer" => "Answer the current role question from known context.",
         "crew_submit_plan" => "Submit tasks with verification steps.",
-        "crew_done" => "Finish the active executor task with summary and verification. The task ID is implicit.",
+        "crew_done" => "Finish the active Executor task. Send exactly two strings: summary and verification. The task ID is implicit.",
         "crew_test" => "Report test result and evidence.",
         "crew_review" => "Report review verdict and findings.",
         "crew_ask" => "Ask the Coordinator a question and end this turn. Mark scope, deletion, outside files and public actions sensitive.",
@@ -79,8 +79,10 @@ pub fn validate(role: Role, name: &str, args: &Value) -> Result<()> {
     ensure!(args.to_string().len() <= 64 * 1024, "crew tool arguments exceed 64 KiB");
     let object = args.as_object().context("crew tool arguments must be an object")?;
     let fields = fields(name);
-    ensure!(object.keys().all(|key| fields.iter().any(|(field, _, _)| field == key)),
-        "unknown crew tool argument");
+    if let Some(key) = object.keys().find(|key| !fields.iter().any(|(field, _, _)| field == *key)) {
+        let allowed = fields.iter().map(|(field, _, _)| *field).collect::<Vec<_>>().join(", ");
+        bail!("unknown crew tool argument {key:?} for {name}; allowed fields: {allowed}");
+    }
     for &(key, kind, required) in fields {
         let Some(value) = object.get(key) else {
             ensure!(!required, "missing {key}");
@@ -114,74 +116,92 @@ pub struct Scope {
     pub sid: String,
     pub role: Role,
     pub role_session: String,
-    pub turn: String,
-    pub(super) driver_id: Option<String>,
+    binding: Binding,
+}
+
+#[derive(Clone, Debug)]
+enum Binding {
+    FixtureTurn(String),
+    Driver(String),
 }
 
 impl Scope {
-    // Capture the active turn on initialization so an old connection cannot submit to a new one.
+    // Fixture connections are pinned to one turn. Real crews require a driver ID.
     pub fn bind(db: &Connection, sid: &str, role: Role, session: Option<&str>) -> Result<Self> {
-        let (role_session, turn, _) = active(db, sid, role)?;
+        let fixture: Option<String> = db.query_row(
+            "SELECT json_extract(runtime_json,'$.fixture') FROM crews WHERE session_id=?1", [sid], |r| r.get(0))?;
+        ensure!(fixture.is_some(), "FRAG_CREW_DRIVER is required for a real crew");
+        let (role_session, turn, driver) = active(db, sid, role)?;
+        ensure!(driver.is_none(), "FRAG_CREW_DRIVER is required for this turn");
         ensure!(session.is_none_or(|session| session == role_session), "crew role session mismatch");
-        Ok(Self { sid: sid.into(), role, role_session, turn, driver_id: None })
+        Ok(Self { sid: sid.into(), role, role_session, binding: Binding::FixtureTurn(turn) })
     }
 
     pub fn bind_driver(db: &Connection, sid: &str, role: Role, session: &str, driver_id: &str) -> Result<Self> {
-        let mut scope = Self::bind(db, sid, role, Some(session))?;
-        scope.driver_id = Some(driver_id.into());
-        scope.check(db)?;
-        Ok(scope)
+        ensure!(!driver_id.is_empty(), "missing crew driver ID");
+        let role_session: String = db.query_row("SELECT r.role_session_id
+            FROM crew_roles r JOIN sessions s ON s.id=r.session_id
+            WHERE r.session_id=?1 AND r.role=?2 AND r.enabled=1 AND s.status='active'",
+            params![sid, role.to_string()], |r| r.get(0)).optional()?.context("no enabled crew role")?;
+        ensure!(session == role_session, "crew role session mismatch");
+        // MCP discovery can happen between turns. Every tool call checks the active driver.
+        Ok(Self { sid: sid.into(), role, role_session, binding: Binding::Driver(driver_id.into()) })
     }
 
     pub fn check(&self, db: &Connection) -> Result<()> { self.current_turn(db).map(|_| ()) }
 
     pub(super) fn current_turn(&self, db: &Connection) -> Result<String> {
         let (role_session, turn, active_driver) = active(db, &self.sid, self.role)?;
-        let same_binding = match self.driver_id.as_deref() {
-            Some(id) => active_driver.as_deref() == Some(id),
-            None => self.turn == turn,
+        let same_binding = match (&self.binding, active_driver.as_deref()) {
+            (Binding::Driver(id), Some(active)) => id == active,
+            (Binding::FixtureTurn(key), None) => *key == turn,
+            _ => false,
         };
         ensure!(self.role_session == role_session && same_binding, "crew turn or driver has ended");
         Ok(turn)
     }
 
     pub fn call(&self, db: &Connection, name: &str, args: &Value) -> Result<String> {
-        validate(self.role, name, args)?;
         let turn = self.current_turn(db)?;
-        let id = db::enqueue(db, &self.sid, self.role, &turn, name, args)?;
-        match name {
-            "crew_status" => {
-                let crew = db::crew(db, &self.sid)?;
-                let tasks = db::tasks(db, &self.sid)?;
-                let tasks: Vec<_> = tasks.iter().map(|task| json!({
-                    "id":task.id, "title":task.input.title, "status":task.status,
-                    "tries":task.tries, "diff_stat":task.diff_stat,
-                })).collect();
-                db::resolve(db, &self.sid, id, "handled", &Value::Null, "engine")?;
-                Ok(json!({"session":self.sid,"status":crew.status,"approvals":crew.approvals,
-                    "changes":crew.changes,"tasks":tasks}).to_string())
-            }
-            "crew_diff" => {
-                let diff = (|| {
-                    let crew = db::crew(db, &self.sid)?;
-                    let tracker: Tracker = serde_json::from_str(&crew.tracker)?;
-                    let task = args["task"].as_i64().context("missing task")?;
-                    tracker.diff(task, args.get("path").and_then(Value::as_str).map(Path::new))
-                })();
-                match diff {
-                    Ok(text) => {
-                        db::resolve(db, &self.sid, id, "handled", &Value::Null, "engine")?;
-                        Ok(text)
-                    }
-                    Err(error) => {
-                        db::resolve(db, &self.sid, id, "rejected", &json!(error.to_string()), "engine")?;
-                        Err(error)
-                    }
+        call_active(db, &self.sid, self.role, &turn, name, args)
+    }
+}
+
+pub(super) fn call_active(db: &Connection, sid: &str, role: Role, turn: &str, name: &str, args: &Value) -> Result<String> {
+    validate(role, name, args)?;
+    let id = db::enqueue(db, sid, role, turn, name, args)?;
+    match name {
+        "crew_status" => {
+            let crew = db::crew(db, sid)?;
+            let tasks = db::tasks(db, sid)?;
+            let tasks: Vec<_> = tasks.iter().map(|task| json!({
+                "id":task.id, "title":task.input.title, "status":task.status,
+                "tries":task.tries, "diff_stat":task.diff_stat,
+            })).collect();
+            db::resolve(db, sid, id, "handled", &Value::Null, "engine")?;
+            Ok(json!({"session":sid,"status":crew.status,"approvals":crew.approvals,
+                "changes":crew.changes,"tasks":tasks}).to_string())
+        }
+        "crew_diff" => {
+            let diff = (|| {
+                let crew = db::crew(db, sid)?;
+                let tracker: Tracker = serde_json::from_str(&crew.tracker)?;
+                let task = args["task"].as_i64().context("missing task")?;
+                tracker.diff(task, args.get("path").and_then(Value::as_str).map(Path::new))
+            })();
+            match diff {
+                Ok(text) => {
+                    db::resolve(db, sid, id, "handled", &Value::Null, "engine")?;
+                    Ok(text)
+                }
+                Err(error) => {
+                    db::resolve(db, sid, id, "rejected", &json!(error.to_string()), "engine")?;
+                    Err(error)
                 }
             }
-            "crew_ask" => Ok(format!("Question {id} queued. End your turn now and wait for an answer.")),
-            _ => Ok(format!("Crew action {id} queued.")),
         }
+        "crew_ask" => Ok(format!("Question {id} queued. End your turn now and wait for an answer.")),
+        _ => Ok(format!("Crew action {id} queued.")),
     }
 }
 

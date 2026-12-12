@@ -1,4 +1,4 @@
-use super::{Answer, Applied, Driver, DriverEvent, RequestId, TurnInput, SHUTDOWN_GRACE, START_TIMEOUT, child_event};
+use super::{Answer, Applied, Driver, DriverEvent, RequestId, TurnInput, CONTROL_TIMEOUT, SHUTDOWN_GRACE, START_TIMEOUT, child_event, control_read};
 use super::process::{Item, JsonChild};
 use crate::adapters::{HeadlessRequest, claude::{ClaudeAdapter, headless_mcp_json, headless_system_prompt}};
 use crate::config::{AgentCfg, Paths};
@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) struct ClaudeDriver {
     child: JsonChild,
@@ -47,17 +47,17 @@ impl ClaudeDriver {
             pending: BTreeMap::new(), native_id: None, model: model.into(), effort: effort.into(),
             active: false, approvals: None, interrupted: false,
         };
-        driver.control(json!({"subtype":"initialize","hooks":{}}), true)?;
+        driver.control(json!({"subtype":"initialize","hooks":{}}), Some(START_TIMEOUT))?;
         Ok(driver)
     }
 
-    fn control(&mut self, request: Value, wait: bool) -> Result<()> {
+    fn control(&mut self, request: Value, timeout: Option<Duration>) -> Result<()> {
         let id = uuid::Uuid::new_v4().to_string();
         self.child.send(&json!({"type":"control_request","request_id":id,"request":request}))?;
-        if !wait { return Ok(()); }
-        let deadline = Instant::now() + START_TIMEOUT;
+        let Some(timeout) = timeout else { return Ok(()); };
+        let deadline = Instant::now() + timeout;
         loop {
-            let item = self.child.poll_timeout(deadline.saturating_duration_since(Instant::now()))
+            let item = control_read(&mut self.child, deadline)
                 .context("Claude control response timed out")?;
             match item {
                 Item::Json(frame) => {
@@ -70,7 +70,6 @@ impl ClaudeDriver {
                 }
                 other => bail!("Claude closed during {}: {:?}", request["subtype"], child_event(other)),
             }
-            ensure!(Instant::now() < deadline, "Claude control response timed out");
         }
     }
 
@@ -126,7 +125,11 @@ impl ClaudeDriver {
                 }
             }
             Some("control_cancel_request") => {
-                if let Some(id) = frame["request_id"].as_str() { self.pending.remove(id); }
+                if let Some(id) = frame["request_id"].as_str()
+                    && self.pending.remove(id).is_some_and(|request| request["tool_name"] != "AskUserQuestion")
+                {
+                    self.events.push_back(DriverEvent::PermissionCancelled { id: id.into() });
+                }
             }
             Some("rate_limit_event") if frame["rate_limit_info"]["status"] == "rejected" => {
                 // LIVE-CHECK: verify authenticated quota frames and reset timestamp units.
@@ -192,7 +195,7 @@ impl Driver for ClaudeDriver {
 
     fn interrupt(&mut self) -> Result<()> {
         if self.active && !self.interrupted {
-            self.control(json!({"subtype":"interrupt"}), false)?;
+            self.control(json!({"subtype":"interrupt"}), None)?;
             self.interrupted = true;
         }
         Ok(())
@@ -224,7 +227,7 @@ impl Driver for ClaudeDriver {
             "Claude needs a fresh process to change permission prompting");
         let mode = if approvals == Approvals::Bypass { "bypassPermissions" } else { "auto" };
         // LIVE-CHECK: Phase 0 acknowledged the control with plan mode. Verify auto/bypass transitions.
-        self.control(json!({"subtype":"set_permission_mode","mode":mode}), true)?;
+        self.control(json!({"subtype":"set_permission_mode","mode":mode}), Some(CONTROL_TIMEOUT))?;
         self.approvals = Some(approvals);
         Ok(())
     }
@@ -234,7 +237,7 @@ impl Driver for ClaudeDriver {
         ensure!(effort.is_none_or(|effort| self.effort == effort), "Claude effort requires a fresh process");
         if self.model != model {
             // LIVE-CHECK: Claude's SDK exposes this control. Phase 0 did not exercise it.
-            self.control(json!({"subtype":"set_model","model":model}), true)?;
+            self.control(json!({"subtype":"set_model","model":model}), Some(CONTROL_TIMEOUT))?;
             self.model = model.into();
         }
         Ok(Applied::Now)

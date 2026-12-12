@@ -191,7 +191,8 @@ impl Tracker {
         ensure!(self.explicit.contains(path) || self.explicit.len() < self.max_files, "explicit snapshot file limit reached");
         if let Some(bytes) = bytes {
             ensure!(bytes.len() as u64 <= self.max_bytes, "preimage exceeds snapshot size limit");
-            let mode = if file_metadata(path)?.is_some_and(|meta| meta.permissions().mode() & 0o111 != 0) { "100755" } else { "100644" };
+            let meta = file_metadata(path)?.context("deleted file has no recorded snapshot mode")?;
+            let mode = if meta.permissions().mode() & 0o111 != 0 { "100755" } else { "100644" };
             let baseline = self.tasks[&task].before.as_deref().context("missing task baseline")?;
             self.git(&["read-tree", baseline], &[], None)?;
             let hash = String::from_utf8(self.git(&["hash-object", "-w", "--stdin"], &[], Some(bytes))?)?;
@@ -210,8 +211,10 @@ impl Tracker {
         if self.mode != Changes::Snapshots || !self.needs_preimage(task, path)? {
             return self.observe_edit(task, path);
         }
-        let bytes = self.reverse_patch(path, kind, patch)?;
-        self.record_preimage(task, path, bytes.as_deref())
+        let captured = self.reverse_patch(path, kind, patch)
+            .and_then(|bytes| self.record_preimage(task, path, bytes.as_deref()));
+        if captured.is_err() { self.observe_edit(task, path)?; }
+        captured
     }
 
     fn reverse_patch(&self, path: &Path, kind: &PatchKind, patch: &str) -> Result<Option<Vec<u8>>> {
@@ -235,7 +238,7 @@ impl Tracker {
         ensure!(meta.is_some() != matches!(kind, PatchKind::Delete), "patch does not match the edited path");
         let scratch = tempfile::Builder::new().prefix("frag-patch-").tempdir_in(&self.repo)?;
         let file = scratch.path().join("preimage");
-        if let Some(meta) = meta {
+        let postimage = if let Some(meta) = meta {
             ensure!(meta.len() <= self.max_bytes, "postimage exceeds snapshot size limit");
             let input = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
             use std::io::Read;
@@ -243,28 +246,48 @@ impl Tracker {
             let mut bytes = Vec::new();
             input.take(self.max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
             ensure!(bytes.len() as u64 <= self.max_bytes, "postimage exceeds snapshot size limit");
-            fs::write(&file, bytes)?;
-        }
+            fs::write(&file, &bytes)?;
+            Some(bytes)
+        } else {
+            None
+        };
+        let patch = format!("--- {old}\n+++ {new}\n{patch}");
+        ensure!(self.apply_scratch_patch(scratch.path(), &patch, true)?,
+            "patch does not reverse against the current file");
+        let preimage = if matches!(kind, PatchKind::Add) {
+            ensure!(!file.exists(), "creation patch did not remove the scratch file");
+            None
+        } else {
+            ensure!(file_metadata(&file)?.is_some_and(|meta| meta.len() <= self.max_bytes), "recovered preimage exceeds snapshot size limit");
+            Some(fs::read(&file)?)
+        };
+        ensure!(self.apply_scratch_patch(scratch.path(), &patch, false)?,
+            "patch does not reapply to the recovered preimage");
+        let matches_postimage = match &postimage {
+            Some(bytes) => file_metadata(&file)?.is_some_and(|meta| meta.len() == bytes.len() as u64)
+                && fs::read(&file)? == *bytes,
+            None => !file.exists(),
+        };
+        ensure!(matches_postimage, "reapplied patch does not reproduce the current bytes");
+        Ok(preimage)
+    }
+
+    fn apply_scratch_patch(&self, scratch: &Path, patch: &str, reverse: bool) -> Result<bool> {
         let mut cmd = Command::new("git");
         cmd.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or("/usr/bin:/bin".into()))
             .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CEILING_DIRECTORIES", &self.repo)
-            .current_dir(scratch.path()).args(["apply", "--reverse", "--unidiff-zero", "-"])
+            .current_dir(scratch).args(["apply", "--unidiff-zero"]);
+        if reverse { cmd.arg("--reverse"); }
+        cmd.arg("-")
             .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
         let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().context("missing git apply stdin")?;
-        let written = write!(stdin, "--- {old}\n+++ {new}\n{patch}");
+        let written = stdin.write_all(patch.as_bytes());
         drop(stdin);
         let status = child.wait()?;
         written?;
-        ensure!(status.success(), "patch does not reverse against the current file");
-        if matches!(kind, PatchKind::Add) {
-            ensure!(!file.exists(), "creation patch did not remove the scratch file");
-            Ok(None)
-        } else {
-            ensure!(file_metadata(&file)?.is_some_and(|meta| meta.len() <= self.max_bytes), "recovered preimage exceeds snapshot size limit");
-            Ok(Some(fs::read(file)?))
-        }
+        Ok(status.success())
     }
 
     pub fn end_task(&mut self, task: TaskId, accepted: bool) -> Result<DiffStat> {

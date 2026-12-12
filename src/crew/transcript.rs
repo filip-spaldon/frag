@@ -223,6 +223,7 @@ pub fn record(db: &Connection, sid: &str, role: Role, key: &str, event: &DriverE
         DriverEvent::FileChange { path, added, removed, .. } => marker(db, &seg, key, &format!("file change {path} +{added} -{removed}"))?,
         DriverEvent::Question { text, options, .. } => marker(db, &seg, key, &format!("question: {text} [{}]", options.join(" | ")))?,
         DriverEvent::Permission { description, .. } => marker(db, &seg, key, &format!("permission request: {description}"))?,
+        DriverEvent::PermissionCancelled { id } => marker(db, &seg, key, &format!("permission cancelled: {id}"))?,
         DriverEvent::RateLimited { resets_at } => marker(db, &seg, key, &format!("rate limited{}", resets_at.map(|t| format!(" until {t}")).unwrap_or_default()))?,
         DriverEvent::Exited { code, error } => marker(db, &seg, key, &format!("agent exited code {code:?}: {}", error.as_deref().unwrap_or("")))?,
         DriverEvent::ToolCall { name, arguments } => {

@@ -46,6 +46,8 @@ send(question['receive'])
 assert read(None) == answer['send']
 send(dict(id='approval', method='item/commandExecution/requestApproval', params=dict(threadId='<thread>', reason='Run test')))
 assert read(None) == dict(id='approval', result=dict(decision='accept'))
+send(dict(id='cancelled', method='item/fileChange/requestApproval', params=dict(threadId='<thread>')))
+send(dict(method='serverRequest/resolved',params=dict(threadId='<thread>',requestId='cancelled')))
 msg = read('turn/steer')
 assert msg['params']['expectedTurnId'] == '<turn>'
 assert msg['params']['input'][0]['text'] == 'steer'
@@ -70,6 +72,8 @@ with open(sys.argv[2]) as recorded:
     driver.answer("41".into(), Answer::Text("Spaces".into()))?;
     assert!(matches!(next(&mut driver)?, DriverEvent::Permission { path: None, .. }));
     driver.answer("approval".into(), Answer::Permission(true))?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, .. } if id == "cancelled"));
+    assert!(matches!(next(&mut driver)?, DriverEvent::PermissionCancelled { id } if id == "cancelled"));
     assert!(driver.steer("steer")?);
     driver.interrupt()?;
     assert!(matches!(next(&mut driver)?, DriverEvent::Message(_)));

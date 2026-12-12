@@ -36,6 +36,8 @@ frame = read()
 assert frame['session_id'] == '' and frame['message']['content'] == 'seed and prompt'
 write(dict(type='control_request', request_id='p', request=dict(subtype='can_use_tool', tool_name='Bash', input={'command':'pwd'})))
 assert read()['response']['response']['behavior'] == 'deny'
+write(dict(type='control_request', request_id='cancelled', request=dict(subtype='can_use_tool', tool_name='Bash', input={'command':'pwd'})))
+write(dict(type='control_cancel_request', request_id='cancelled'))
 ack(check('interrupt'))
 with open(sys.argv[1]) as recorded:
     for line in recorded:
@@ -55,6 +57,8 @@ ack(check('set_model'), 'error')
     assert!(!driver.steer("wait")?);
     assert!(matches!(next(&mut driver)?, DriverEvent::Permission { path: None, .. }));
     driver.answer("p".into(), Answer::Permission(false))?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, .. } if id == "cancelled"));
+    assert!(matches!(next(&mut driver)?, DriverEvent::PermissionCancelled { id } if id == "cancelled"));
     driver.interrupt()?;
     assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
     assert!(matches!(next(&mut driver)?, DriverEvent::Cost { .. }));
@@ -64,5 +68,24 @@ ack(check('set_model'), 'error')
     let error = driver.set_model("sonnet", Some("low")).unwrap_err();
     assert!(error.to_string().contains("rejected"));
     assert!(matches!(next(&mut driver)?, DriverEvent::Exited { code: Some(0), .. }));
+    Box::new(driver).shutdown()
+}
+
+#[test]
+fn claude_control_stops_waiting_for_an_unresponsive_child() -> Result<()> {
+    let script = r#"
+import json, sys
+f = json.loads(input())
+print(json.dumps(dict(type='control_response', response=dict(subtype='success', request_id=f['request_id']))), flush=True)
+for _ in sys.stdin:
+    pass
+"#;
+    let mut cmd = Command::new("python3");
+    cmd.args(["-u", "-c", script]);
+    let mut driver = ClaudeDriver::spawn(&mut cmd, "haiku", "low", None)?;
+    let started = Instant::now();
+    let error = driver.set_model("sonnet", Some("low")).unwrap_err();
+    assert!(error.to_string().contains("timed out"));
+    assert!(started.elapsed() < Duration::from_secs(2));
     Box::new(driver).shutdown()
 }

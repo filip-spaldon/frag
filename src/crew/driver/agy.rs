@@ -1,17 +1,20 @@
-use super::{Answer, Applied, Driver, DriverEvent, RequestId, TurnInput, SHUTDOWN_GRACE, child_event};
+use super::{Answer, Applied, Driver, DriverEvent, RequestId, TurnInput, CONTROL_TIMEOUT, SHUTDOWN_GRACE, START_TIMEOUT, child_event};
 use super::process::Item;
 use super::rpc::Rpc;
+use super::super::{model::Role, tools};
 use crate::adapters::{HeadlessRequest, agy::{AcpSetup, AgyAdapter, acp_model_options}};
 use crate::config::{AgentCfg, Paths};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::process::Command;
+use std::time::Duration;
 
 #[derive(Default)]
 struct Tool {
     edits: bool,
     paths: BTreeSet<String>,
+    crew_name: Option<String>,
 }
 
 pub(super) struct AgyDriver {
@@ -20,7 +23,7 @@ pub(super) struct AgyDriver {
     effort: String,
     config: Value,
     preamble: Option<String>,
-    active: Option<u64>,
+    active: Option<(u64, Role)>,
     interrupted: bool,
     structured: bool,
     text: String,
@@ -51,19 +54,19 @@ impl AgyDriver {
             preamble: Some(setup.preamble), active: None, interrupted: false, structured: false,
             text: String::new(), events: VecDeque::new(), permissions: BTreeMap::new(), tools: BTreeMap::new(),
         };
-        driver.set_options(&setup.options)?;
+        driver.set_options(&setup.options, START_TIMEOUT)?;
         driver.events.push_back(DriverEvent::Ready {
             native_id: driver.session.clone(), model: current(&driver.config, "model").unwrap_or_default().into(),
         });
         Ok(driver)
     }
 
-    fn set_options(&mut self, options: &[(&str, String)]) -> Result<()> {
+    fn set_options(&mut self, options: &[(&str, String)], timeout: Duration) -> Result<()> {
         for (id, value) in options {
             if current(&self.config, id) == Some(value) { continue; }
-            let result = self.rpc.call("session/set_config_option", json!({
+            let result = self.rpc.call_timeout("session/set_config_option", json!({
                 "sessionId":self.session,"configId":id,"value":value,
-            }))?;
+            }), timeout)?;
             self.config = result["configOptions"].clone();
             ensure!(current(&self.config, id) == Some(value), "Antigravity did not apply {id}={value}");
         }
@@ -82,9 +85,24 @@ impl AgyDriver {
         match frame["method"].as_str() {
             Some("session/update") if self.active.is_some() => self.update(&params["update"]),
             Some("session/request_permission") if !frame["id"].is_null() => {
-                // LIVE-CHECK: the ACP permission response is standard. Phase 0 emitted no request.
-                let id = string(&frame["id"]);
+                if self.interrupted {
+                    return self.rpc.reply(&frame["id"], json!({"outcome":{"outcome":"cancelled"}}));
+                }
                 let call = &params["toolCall"];
+                let name = if call["rawInput"].is_object() {
+                    crew_mcp_name(call)
+                } else {
+                    call["toolCallId"].as_str().and_then(|id| self.tools.get(id))
+                        .and_then(|tool| tool.crew_name.as_deref())
+                };
+                if let Some((_, role)) = self.active
+                    && name.is_some_and(|name| tools::names(role).any(|allowed| allowed == name))
+                    && let Some(option) = permission_option(&params["options"], "allow_once")
+                {
+                    // This role's frag MCP endpoint still checks the driver and validates each call.
+                    return self.rpc.reply(&frame["id"], json!({"outcome":{"outcome":"selected","optionId":option}}));
+                }
+                let id = string(&frame["id"]);
                 self.permissions.insert(id.clone(), (frame["id"].clone(), params["options"].clone()));
                 self.events.push_back(DriverEvent::Permission {
                     id, description: call["title"].as_str().unwrap_or("Antigravity tool approval").into(),
@@ -94,7 +112,7 @@ impl AgyDriver {
             Some(_) if !frame["id"].is_null() => {
                 self.rpc.reject(&frame["id"], -32601, "Unsupported ACP client operation")?;
             }
-            None if self.active.is_some_and(|id| frame["id"] == id) => {
+            None if self.active.is_some_and(|(id, _)| frame["id"] == id) => {
                 self.active = None;
                 self.permissions.clear();
                 let result = &frame["result"];
@@ -151,6 +169,7 @@ impl AgyDriver {
             });
             Tool::default()
         });
+        if let Some(name) = crew_mcp_name(update) { tool.crew_name = Some(name.into()); }
         // LIVE-CHECK: Phase 0 hit quota before an ACP edit. Treat vendor paths as
         // observations with no preimage until authenticated diff events are verified.
         tool.edits |= matches!(update["kind"].as_str(), Some("edit" | "delete" | "move"));
@@ -182,6 +201,18 @@ impl AgyDriver {
     }
 }
 
+fn crew_mcp_name(call: &Value) -> Option<&str> {
+    let input = &call["rawInput"];
+    let name = input["ToolName"].as_str()?;
+    let is_mcp = call["name"] == "call_mcp_tool"
+        || call["title"].as_str().and_then(|title| title.strip_prefix("MCP Tool ")) == Some(name);
+    (is_mcp && input["ServerName"] == "frag").then_some(name)
+}
+
+fn permission_option<'a>(options: &'a Value, kind: &str) -> Option<&'a str> {
+    options.as_array()?.iter().find(|row| row["kind"] == kind)?["optionId"].as_str()
+}
+
 fn current<'a>(config: &'a Value, id: &str) -> Option<&'a str> {
     config.as_array()?.iter().find(|row| row["id"] == id)?["currentValue"].as_str()
 }
@@ -202,9 +233,10 @@ impl Driver for AgyDriver {
             Some(preamble) if !preamble.is_empty() => format!("{preamble}\n\n{}", turn.text),
             _ => turn.text,
         };
-        self.active = Some(self.rpc.request("session/prompt", json!({
+        let id = self.rpc.request("session/prompt", json!({
             "sessionId":self.session,"prompt":[{"type":"text","text":text}],
-        }))?);
+        }))?;
+        self.active = Some((id, turn.role));
         self.interrupted = false;
         self.structured = turn.output_schema.is_some();
         self.tools.clear();
@@ -215,6 +247,10 @@ impl Driver for AgyDriver {
 
     fn interrupt(&mut self) -> Result<()> {
         if self.active.is_some() && !self.interrupted {
+            for (id, _) in self.permissions.values() {
+                self.rpc.reply(id, json!({"outcome":{"outcome":"cancelled"}}))?;
+            }
+            self.permissions.clear();
             // LIVE-CHECK: verify cancel leads to a prompt response during inference.
             self.rpc.notify("session/cancel", json!({"sessionId":self.session}))?;
             self.interrupted = true;
@@ -226,9 +262,7 @@ impl Driver for AgyDriver {
         let (raw_id, options) = self.permissions.get(&id).context("unknown ACP permission request")?;
         let Answer::Permission(granted) = answer else { bail!("Antigravity needs a permission decision"); };
         let kind = if granted { "allow_once" } else { "reject_once" };
-        let option = options.as_array().into_iter().flatten()
-            .find(|o| o["kind"] == kind).and_then(|row| row["optionId"].as_str());
-        let outcome = match option {
+        let outcome = match permission_option(options, kind) {
             Some(id) => json!({"outcome":"selected","optionId":id}),
             None if granted => bail!("Antigravity did not offer a one-time approval"),
             None => json!({"outcome":"cancelled"}),
@@ -242,7 +276,7 @@ impl Driver for AgyDriver {
         ensure!(self.active.is_none(), "Antigravity configuration requires an idle session");
         crate::adapters::validate_model_effort(Some(model), effort)?;
         let effort = effort.unwrap_or(&self.effort).to_owned();
-        self.set_options(&acp_model_options(model, &effort))?;
+        self.set_options(&acp_model_options(model, &effort), CONTROL_TIMEOUT)?;
         self.effort = effort;
         Ok(Applied::Now)
     }

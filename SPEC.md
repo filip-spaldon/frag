@@ -1345,7 +1345,7 @@ active gives way to the title and State.
   tracking, approvals, totals, five-hour usage and any continued session. Short or narrow
   terminals use two summary rows, compact tabs and, at very low heights, borderless input and cards.
 - The body border carries `1 Chat`, `2 Plan`, `3 Diff` and `4 Roles`. A new plan opens its tab
-  and Plan stays dim until one exists. Question, approval, rate limit, picker and confirmation
+  and Plan shows an empty-state hint until one exists. Question, approval, rate limit, picker and confirmation
   cards sit above the Message pane. The pane shows the recipient and grows up to four text rows.
   `alt+enter` inserts a line, `↑` recalls history, and `tab` toggles panel focus or completes
   an `@role` prefix. Panel keys `1`–`4` change tabs, `p` pauses, `r`/`R` select the role in the
@@ -1364,13 +1364,17 @@ active gives way to the title and State.
   `enter` opens tool arguments, output and diffs, folded text, or a long message from the role
   transcript. `↑↓` go by row and by line through a row taller than the view, `pgup`/`pgdn`
   also scroll while the input has focus, and Chat follows new rows at the end. `f` filters by
-  role or subagent. Plan: tasks with details and
-  verification; text sent while it is open is a plan change for the Coordinator. Diff: tracked
+  role or subagent. Plan shows its version, the Planner's turn settings, time and task count.
+  Tasks show status or line changes, wrapped details, verification, attempts and recorded verdicts.
+  `↑↓` scrolls and `enter` folds or expands selected task details. Text sent while Plan is open is a
+  plan change for the Coordinator. Diff: tracked
   tasks and files, selected patch, `u` undo with typed confirmation (Git mode undoes committed
   tasks, snapshots undo files), merge/keep/discard through `frag crew finish`; snapshot diffs name
   files relative to the tracked root and a file outside it keeps its absolute path and is marked.
-  Roles: per role config, access, subagents (running ones marked `▸`), tokens, state, native ID, last assignment and result.
-  The `ctx` column and the selected role's session detail show context use.
+  Roles shows role, agent, model, effort, access, enabled subagent count, context, tokens and sidebar
+  state in a table that drops columns as space shrinks. The selected role shows its session, prompt
+  source, enabled subagents, last task and state with any pause reason. `pgup` and `pgdn` scroll details
+  when space is tight.
   `a m e o p ^s s` change agent, model, effort, on/off, prompt, preset, subagents. Saving a
   preset under an existing name asks for a second `enter`. The role a crew waits on you for shows
   `waiting`.

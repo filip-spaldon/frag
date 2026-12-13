@@ -2956,7 +2956,7 @@ fn crew_new_dialog_creates_an_idle_mock_crew_and_backs_up_presets() -> anyhow::R
 
 #[test]
 fn crew_start_is_pending_once_and_is_hosted_after_the_dialog_closes() -> anyhow::Result<()> {
-    use crate::crew::{driver::mock::Script, model::Changes};
+    use crate::crew::{driver::mock::Script, model::{Changes, Routing}};
     let mut fx = fx();
     fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
     let folder = fx.dir.path().join("repo");
@@ -2973,6 +2973,7 @@ fn crew_start_is_pending_once_and_is_hosted_after_the_dialog_closes() -> anyhow:
     fx.app.on_key(ch('n'));
     settle_folder(&mut fx.app);
     crew_dialog(&mut fx.app).mock_script = Some(Script::default());
+    crew_dialog(&mut fx.app).routing = Routing::Fixed;
     type_str(&mut fx.app, "Background crew");
     fx.app.on_key(code(KeyCode::Enter));
     assert!(matches!(fx.app.screen, Screen::List));
@@ -2991,8 +2992,12 @@ fn crew_start_is_pending_once_and_is_hosted_after_the_dialog_closes() -> anyhow:
     });
     assert!(matches!(fx.app.screen, Screen::List));
     assert_eq!(fx.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM crews", [], |row| row.get::<_, i64>(0))?, 1);
+    let sid = sid.unwrap();
+    let crew = crate::crew::db::crew(&fx.app.ctx.store.conn, &sid)?;
+    let runtime: serde_json::Value = serde_json::from_str(&crew.runtime)?;
+    assert_eq!(runtime["routing"], "fixed");
     let branch = std::process::Command::new("git").current_dir(&folder).args(["branch", "--show-current"]).output()?;
-    assert_eq!(String::from_utf8(branch.stdout)?.trim(), format!("frag/{}", sid.unwrap()));
+    assert_eq!(String::from_utf8(branch.stdout)?.trim(), format!("frag/{sid}"));
     fx.app.shutdown();
     Ok(())
 }
@@ -3004,6 +3009,8 @@ fn quit_cancels_a_hung_crew_start_and_ctrl_c_rolls_back_an_unclaimed_start() -> 
     use std::time::{Duration, Instant};
     for hung in [true, false] {
         let mut fx = fx();
+        // The application opens the on-disk database before launching a startup worker.
+        fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
         let folder = fx.dir.path().join("repo");
         fs::create_dir(&folder)?;
         let git = |args: &[&str]| -> anyhow::Result<String> {
@@ -3030,10 +3037,10 @@ fn quit_cancels_a_hung_crew_start_and_ctrl_c_rolls_back_an_unclaimed_start() -> 
         }
         fx.app.on_key(code(KeyCode::Enter));
         if hung {
-            wait_until("startup filter started", || helper.exists());
+            wait_until("startup filter wrote its PID", || fs::read_to_string(&helper)
+                .is_ok_and(|pid| pid.strip_suffix('\n').is_some_and(|pid| pid.parse::<u32>().is_ok())));
         } else {
-            let store = Store::open(&fx.app.ctx.paths.db)?;
-            wait_until("startup published without hosting", || store.conn.query_row(
+            wait_until("startup published without hosting", || fx.app.ctx.store.conn.query_row(
                 "SELECT COUNT(*) FROM crews", [], |row| row.get::<_, i64>(0)).ok() == Some(1));
             assert!(git(&["branch", "--show-current"])?.starts_with("frag/"));
         }
@@ -3471,7 +3478,12 @@ fn crew_input_slash_commands_become_engine_commands_and_unknown_ones_fail() -> a
     assert!(matches!(send("/steer use tabs")?, Some(Action::Command(Command::Steer(text))) if text == "use tabs"));
     assert!(matches!(send("/fix the typo")?, Some(Action::Command(Command::Message(text))) if text == "Fix request: the typo"));
     assert!(matches!(send("hello crew")?, Some(Action::Command(Command::Message(text))) if text == "hello crew"));
+    assert!(matches!(send("  Čo teraz?  ")?, Some(Action::Command(Command::Message(text))) if text == "  Čo teraz?  "));
     assert!(matches!(send("/approvals ask")?, Some(Action::Command(Command::Approvals(Approvals::Ask, None)))));
+    use crate::crew::model::Routing;
+    assert!(matches!(send("/routing fixed")?, Some(Action::Command(Command::Routing(Routing::Fixed)))));
+    assert!(matches!(send("/routing auto")?, Some(Action::Command(Command::Routing(Routing::Auto)))));
+    assert_eq!(send("/routing").err().unwrap().to_string(), "usage /routing auto|fixed (now auto)");
     assert!(matches!(send("/model @tester fixture-model")?,
         Some(Action::Command(Command::PickedRole(Role::Tester, spec, _))) if spec.model == "fixture-model"));
     assert!(send("/effort high")?.is_some());

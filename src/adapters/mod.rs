@@ -42,8 +42,8 @@ pub struct Injection {
     pub denied_subagents: Vec<String>,
 }
 
-/// One headless crew process: a fresh native session, no resume of any kind (frag owns the
-/// session, spec Review 4). Built from the same injection as an interactive launch.
+/// Launch parameters for a headless crew role. A native resume uses the same isolation and
+/// access settings as a fresh launch.
 #[derive(Clone, Debug)]
 pub struct HeadlessRequest {
     pub cwd: PathBuf,

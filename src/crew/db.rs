@@ -102,11 +102,16 @@ pub fn set_role(db: &Connection, sid: &str, cwd: &Path, role: Role, spec: Option
     Ok(())
 }
 
-pub fn add_tasks(db: &Connection, sid: &str, inputs: &[TaskInput]) -> Result<()> {
+pub(super) fn validate_tasks(inputs: &[TaskInput]) -> Result<()> {
     ensure!(!inputs.is_empty() && inputs.len() <= 100, "expected 1 to 100 tasks");
     ensure!(inputs.iter().all(|t| !t.title.trim().is_empty() && t.title.len() <= 250
         && !t.title.chars().any(char::is_control) && !t.verify_md.trim().is_empty()
         && t.details_md.len() <= 16_000 && t.verify_md.len() <= 4_000), "invalid task title, details, or verification");
+    Ok(())
+}
+
+pub fn add_tasks(db: &Connection, sid: &str, inputs: &[TaskInput]) -> Result<()> {
+    validate_tasks(inputs)?;
     let last: i64 = db.query_row("SELECT COALESCE(MAX(ord),0) FROM crew_tasks WHERE session_id=?1", [sid], |r| r.get(0))?;
     for (index, task) in inputs.iter().enumerate() {
         db.execute("INSERT INTO crew_tasks(session_id,ord,title,details_md,verify_md,status)
@@ -193,6 +198,18 @@ pub fn reports(db: &Connection, sid: &str) -> Result<Vec<Report>> {
             kind: row.get(3)?, body: serde_json::from_str(&row.get::<_, String>(4)?)? });
     }
     Ok(reports)
+}
+
+/// User text from a message event. Older continuations recorded their synthetic seed as a goal.
+pub(super) fn user_words<'a>(event: &'a Event, context: &str) -> Option<&'a str> {
+    if event.kind != "user" || !context.is_empty() && event.text.starts_with("Continue the earlier session ")
+        && event.text.ends_with(context) { return None; }
+    Some(event.text.strip_prefix("/steer ").filter(|_| event.payload.get("live").is_some()).unwrap_or(&event.text))
+}
+
+pub(super) fn has_turn_calls(db: &Connection, sid: &str, key: &str) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM crew_inbox WHERE session_id=?1 AND turn_id=?2)",
+        params![sid, key], |row| row.get(0))?)
 }
 
 pub fn events(db: &Connection, sid: &str) -> Result<Vec<Event>> {

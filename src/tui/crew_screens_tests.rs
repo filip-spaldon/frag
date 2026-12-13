@@ -22,9 +22,9 @@ const PROMPT: &str = "pridaj `frag crew ls` (zoznam crew sessions so stavom) a d
 const ALIAS_QUESTION: &str = "Where should alias fcl go? ~/.config/zsh has aliases.zsh and .zshrc.";
 const OPTIONS: [&str; 2] = ["aliases.zsh  (your other aliases are there)", ".zshrc"];
 const SIZES: [(u16, u16); 5] = [(160, 40), (120, 30), (60, 16), (50, 30), (160, 8)];
-const SCREENS: [&str; 20] = [
+const SCREENS: [&str; 22] = [
     "approvals", "approve", "clarify", "console", "continue", "diff", "done", "git", "list",
-    "model", "narrow", "new", "new-agent", "panes", "plan", "preset", "question", "rate", "roles", "route",
+    "levels", "model", "narrow", "new", "new-agent", "panes", "plan", "preset", "question", "rate", "roles", "route", "routing",
 ];
 
 fn role_config(role: Role) -> RoleConfig {
@@ -612,7 +612,7 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
     select(app, sid);
     match name {
         "list" => return Ok("! 3/3 question"),
-        "new" | "new-agent" | "preset" => {
+        "new" | "new-agent" | "preset" | "routing" => {
             select(app, &list.unwrap().0);
             app.cwd = "~/Projects/frag".into();
             app.on_key(ch('n'));
@@ -620,6 +620,10 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
             for _ in 0..3 { key(app, KeyCode::Down); }
             type_str(app, "~/.config/zsh");
             for _ in 0..3 { key(app, KeyCode::Down); }
+            if name == "routing" {
+                key(app, KeyCode::Right);
+                return Ok("fixed roles");
+            }
             if name == "preset" {
                 app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
                 type_str(app, "frag");
@@ -663,7 +667,7 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
             key(app, KeyCode::Down);
             "/approvals · now auto"
         }
-        "plan" => { sidebar_role(app, 2); panel(app, '2'); "Plan v1" }
+        "plan" | "levels" => { sidebar_role(app, 2); panel(app, '2'); "Plan v1" }
         "diff" | "git" => {
             sidebar_role(app, 2);
             panel(app, '3');
@@ -783,14 +787,26 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
         if name == "panes" { fake.set(AgentKind::Codex, Err("rate limited (429)")); }
         let folder = fx.dir.path().join("Projects/frag");
         // The new screens reuse the crew of another one.
-        let seed = match name { "panes" => "console", "new-agent" => "new", name => name };
+        let seed = match name { "panes" => "console", "new-agent" | "routing" => "new", "levels" => "plan", name => name };
         let sid = seed_crew(&fx, seed, &folder, &alias).with_context(|| format!("seed {name}"))?;
         if name == "panes" {
             let conn = &fx.app.ctx.store.conn;
             db::set_role(conn, &sid, &folder, Role::Tester, None)?;
             conn.execute("UPDATE crews SET changes_mode='off',roles_json=json_set(roles_json,'$.tester',json('null')) WHERE session_id=?1", [&sid])?;
         }
-        let list = matches!(name, "list" | "new" | "new-agent" | "preset" | "continue");
+        if name == "levels" {
+            let conn = &fx.app.ctx.store.conn;
+            let tasks = db::tasks(conn, &sid)?;
+            let levels: serde_json::Map<_, _> = tasks.iter().zip(["simple", "normal", "hard"])
+                .map(|(task, level)| (task.id.to_string(), json!(level))).collect();
+            conn.execute("UPDATE crews SET runtime_json=json_set(runtime_json,'$.levels',json(?2)) WHERE session_id=?1",
+                params![sid, db::encode(&levels)?])?;
+            let turn = db::event(conn, &sid, EventInput { kind: "turn", role: Some(Role::Executor), task: Some(tasks[0].id),
+                parent: None, text: "Look up the command", payload: json!({"agent":"claude","model":"","effort":"low","level":"simple"}) })?;
+            db::event(conn, &sid, EventInput { kind: "role_model", role: Some(Role::Executor), task: Some(tasks[0].id),
+                parent: Some(turn), text: "", payload: json!({"model":"claude-haiku-5-5"}) })?;
+        }
+        let list = matches!(name, "list" | "new" | "new-agent" | "preset" | "continue" | "routing");
         if name == "continue" {
             fx.app.ctx.cfg.crew.snapshot_max_files = 4;
             // Keep the mock home inside the worktree and prevent Git from treating
@@ -806,7 +822,7 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
         }
         let list = list.then(|| seed_list(&fx, &folder, &alias)).transpose()?;
         let marker = open_screen(&mut fx, name, &sid, list.as_ref())?;
-        if matches!(name, "new" | "preset" | "continue") {
+        if matches!(name, "new" | "preset" | "continue" | "routing") {
             settle_catalogs(&mut fx.app);
             settle_folder(&mut fx.app);
         }
@@ -864,6 +880,9 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                 ("plan", 160, 40) => &["used memory and history", "Context  memory:", "history: frag ls flags",
                     "Subagent  Explore", "Each task: Executor", "Add `crew ls`"],
                 ("route", 160, 40) => &["routed: plan first", "no task yet", "src/cli.rs:200–259"],
+                ("levels", 160, 40) => &["simple", "normal", "hard", "Claude", "low"],
+                ("routing", _, _) => &["Routing", "fixed roles"],
+                ("levels", _, _) => &["Plan", "simple"],
                 ("plan", _, _) => &["Plan"],
                 ("clarify", 160, 40) => &["from memory", "approvals auto → ask"],
                 ("panes", 160 | 120, 30 | 40) => &["Tester ─", "─ off", "Tracked   nothing is tracked", "CL 5h ", " 78%", " 4m ",

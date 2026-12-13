@@ -186,6 +186,19 @@ fn claude_rejects_bad_model_and_missing_frag() {
 }
 
 #[test]
+fn claude_resume_uses_the_same_permissions_tools_and_instructions() {
+    let adapter = ClaudeAdapter::new(PathBuf::from("/home/claude"));
+    let cfg = AgentCfg::default();
+    let mut request = claude_req(Role::Executor, Approvals::Ask);
+    let fresh = args(&adapter.headless_command(&request, &cfg).unwrap());
+    request.resume = Some("resume-id".into());
+    let mut resumed = args(&adapter.headless_command(&request, &cfg).unwrap());
+    let at = resumed.iter().position(|arg| arg == "--resume").unwrap();
+    assert_eq!(resumed.drain(at..at + 2).collect::<Vec<_>>(), ["--resume", "resume-id"]);
+    assert_eq!(fresh, resumed);
+}
+
+#[test]
 fn codex_headless_command_and_thread_start() {
     let adapter = CodexAdapter::new(PathBuf::from("/home/codex"));
     let cfg = AgentCfg::default();

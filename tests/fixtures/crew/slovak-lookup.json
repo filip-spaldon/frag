@@ -1,0 +1,42 @@
+{
+  "user": "Aký model počítača mám?\nKoľko voľného miesta je na disku?",
+  "script": {
+    "coordinator": [
+      [
+        {
+          "event": "tool_call",
+          "data": {
+            "name": "crew_run",
+            "arguments": {
+              "role": "executor",
+              "instruction": "Look up the hardware model and the available disk space in the fixture.",
+              "level": "simple"
+            }
+          }
+        }
+      ],
+      [
+        {
+          "event": "turn_done",
+          "data": {
+            "text": "Model počítača je SampleBook 14. Na disku je 42 GiB voľného miesta."
+          }
+        }
+      ]
+    ],
+    "executor": [
+      [
+        {
+          "event": "tool_call",
+          "data": {
+            "name": "crew_done",
+            "arguments": {
+              "summary": "SampleBook 14; 42 GiB available.",
+              "verification": "The fixture device inventory lists SampleBook 14 and its disk report shows 42 GiB available."
+            }
+          }
+        }
+      ]
+    ]
+  }
+}

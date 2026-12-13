@@ -60,7 +60,7 @@ impl Rpc {
                     ensure!(frame.get("error").is_none(), "{method} rejected: {}", frame["error"]["message"]);
                     return frame.get("result").cloned().with_context(|| format!("{method} returned no result"));
                 }
-                Item::Json(frame) if self.replaying && frame["method"] == "session/update" => {}
+                Item::Json(frame) if self.replaying && frame["method"] == "session/update" && frame.get("id").is_none() => {}
                 Item::Json(_) => {
                     ensure!(self.backlog.len() < 1024, "{method} returned too many interleaved frames");
                     self.backlog.push_back(item);

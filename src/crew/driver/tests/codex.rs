@@ -289,3 +289,37 @@ fn codex_command_approvals_show_extra_scope_and_validate_network_only_requests()
     }
     Ok(())
 }
+
+#[test]
+fn codex_resumes_with_current_access_and_does_not_count_historical_tokens() -> Result<()> {
+    let script = r#"
+import json
+def read(): return json.loads(input())
+def reply(req, result): print(json.dumps(dict(id=req['id'], result=result)))
+reply(read(), {})
+assert read()['method'] == 'initialized'
+resume = read()
+assert resume['method'] == 'thread/resume'
+assert resume['params'] == dict(threadId='saved', excludeTurns=True, cwd='/fixture',
+    developerInstructions='role', sandbox='workspace-write', approvalPolicy='never', config={}, model='model')
+reply(resume, {'thread':{'id':'saved'}, 'model':'model'})
+turn = read()
+assert turn['method'] == 'turn/start' and turn['params']['threadId'] == 'saved'
+reply(turn, {'turn':{'id':'new'}})
+print(json.dumps(dict(method='turn/started', params={'threadId':'saved','turn':{'id':'new'}})))
+print(json.dumps(dict(method='thread/tokenUsage/updated', params=dict(threadId='saved', turnId='new',
+    tokenUsage=dict(total=dict(inputTokens=1020, cachedInputTokens=815, outputTokens=103),
+        last=dict(inputTokens=20, cachedInputTokens=15, outputTokens=3))))))
+print(json.dumps(dict(method='turn/completed', params={'turn':{'id':'new','status':'completed','items':[]}})))
+"#;
+    let mut command = Command::new("python3");
+    command.args(["-u", "-c", script]);
+    let mut driver = CodexDriver::open(&mut command, test_start(), Some("saved"))?;
+    assert_eq!(driver.native_id(), Some("saved"));
+    driver.send(turn("seed and prompt"))?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::Usage { input: 5, output: 3 }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::ContextUsage(_)));
+    assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
+    Ok(())
+}

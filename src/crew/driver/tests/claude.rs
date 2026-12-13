@@ -132,3 +132,28 @@ fn claude_edit_approval_preserves_old_and_new_strings() -> Result<()> {
     assert_eq!(edit.tool, "Edit (all matches)");
     Ok(())
 }
+
+#[test]
+fn claude_cost_is_the_difference_and_resume_checks_the_native_id() -> Result<()> {
+    let mut cmd = Command::new("python3");
+    cmd.args(["-u", "-c", r#"import json; f=json.loads(input()); print(json.dumps(dict(type='control_response', response=dict(subtype='success', request_id=f['request_id']))))"#]);
+    let mut driver = ClaudeDriver::spawn(&mut cmd, "haiku", "low", None)?;
+    for (total, delta) in [(0.01, 0.01), (0.03, 0.02), (0.03, 0.0), (0.07, 0.04), (0.06, 0.0), (0.08, 0.01)] {
+        driver.events.clear();
+        driver.frame(&json!({"type":"result","subtype":"success","total_cost_usd":total}));
+        assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::Cost { usd } if (usd - delta).abs() < 1e-10)));
+    }
+    for (id, accepted) in [("requested", true), ("different", false)] {
+        driver.events.clear();
+        driver.native_id = None;
+        driver.expected_resume = Some("requested".into());
+        driver.frame(&json!({"type":"system","subtype":"init","session_id":id}));
+        if accepted {
+            assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Ready { native_id, .. }) if native_id == id));
+        } else {
+            assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Exited { .. })));
+        }
+        assert_eq!(driver.native_id(), accepted.then_some(id));
+    }
+    Ok(())
+}

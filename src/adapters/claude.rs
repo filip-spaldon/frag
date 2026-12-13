@@ -48,8 +48,8 @@ impl ClaudeAdapter {
 }
 
 impl ClaudeAdapter {
-    /// `claude -p` over stream-json for one crew role: frag's home, a fresh native session and no
-    /// resume arguments. Read-only roles have a restricted native tool list.
+    /// `claude -p` over stream-json for one crew role in frag's home. Read-only roles have a
+    /// restricted native tool list.
     pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<Command> {
         req.validate()?;
         req.frag_mcp()?;

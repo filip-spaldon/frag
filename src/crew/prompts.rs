@@ -77,10 +77,11 @@ pub fn additions_template(role: Role) -> String {
         default_prompt(role))
 }
 
-pub fn card(sid: &str, goal: &str, tasks: &[Task], current: Option<TaskId>,
-            tracker: &Tracker, decisions: &[String]) -> String {
-    let mut card = format!("Crew {sid}\nGoal: {}\nCurrent task: {}\nChanges: {}",
-        short(goal, 650), current.map_or_else(|| "none".into(), |id| id.to_string()), tracker.mode);
+pub fn card(sid: &str, goal: Option<&str>, tasks: &[Task], current: Option<TaskId>, tracker: &Tracker) -> String {
+    let mut card = format!("Crew {sid}");
+    if let Some(goal) = goal { let _ = write!(card, "\nGoal: {}", short(goal, 650)); }
+    let _ = write!(card, "\nCurrent task: {}\nChanges: {}",
+        current.map_or_else(|| "none".into(), |id| id.to_string()), tracker.mode);
     if let Some(branch) = &tracker.branch {
         let _ = write!(card, " branch {branch}");
     } else {
@@ -99,9 +100,6 @@ pub fn card(sid: &str, goal: &str, tasks: &[Task], current: Option<TaskId>,
         .chain(tasks.iter().filter(|t| matches!(t.status, TaskStatus::Accepted | TaskStatus::Skipped)));
     for task in relevant.take(20) {
         let _ = write!(card, "\n{} [{}] {}", task.id, task.status, short(&task.input.title, 80));
-    }
-    for decision in decisions.iter().rev().take(4).rev() {
-        let _ = write!(card, "\nDecision: {}", short(decision, 160));
     }
     short(&card, 4_000)
 }
@@ -206,44 +204,51 @@ impl Handoff<'_> {
     /// The text of a turn of `role`, at most `limit` characters.
     pub fn text(&self, role: Role, limit: usize) -> String {
         let task = self.task.and_then(|id| self.tasks.iter().find(|task| task.id == id));
-        let rest = |task: Option<TaskId>| task.map_or_else(|| "crew_status".to_owned(), |id| format!("crew_status with task {id}"));
+        let rest = |task: Option<TaskId>| self.tasks.iter().find(|row| Some(row.id) == task)
+            .map_or_else(|| "crew_status".to_owned(), |row| format!("crew_status with task {}", row.ord));
         let mut out = Sections { text: String::new(), left: limit };
         out.add(if self.from_user { "The user's message, word for word:" } else { "" }, self.assignment, &rest(self.task));
-        if !self.messages.is_empty() {
-            let words = self.messages.iter().map(|text| format!("<user_message>\n{text}\n</user_message>")).collect::<Vec<_>>().join("\n");
-            out.add("The user's own words for this goal, word for word:", &words, &rest(self.task));
-        }
+        let words = self.messages.iter().map(|text| format!("<user_message>\n{text}\n</user_message>")).collect::<Vec<_>>().join("\n");
+        out.add("The user's own words for this goal, word for word:", &words, &rest(self.task));
         out.add("Answers and decisions:", &self.answers.join("\n"), &rest(self.task));
-        if let Some(level) = self.level { out.add("", &format!("Level: {level}"), ""); }
-        if role == Role::Planner { out.add("Shared memory that matches the goal:", &self.memory.join("\n"), "memory_query"); }
+        if let Some(level) = self.level { out.add("", &format!("Level: {level}"), "crew_status"); }
+        if role == Role::Planner {
+            out.add("Shared memory that matches the goal:", &self.memory.join("\n"), "memory_query");
+        }
         if let Some(task) = task.filter(|_| self.new_task && role != Role::Coordinator) {
             let details = task.input.details_md.trim();
-            let details = if details.is_empty() || self.assignment.contains(details) { String::new() } else { format!("\n{details}") };
+            let details = if details.is_empty() || self.assignment == details { String::new() } else { format!("\n{details}") };
             out.add(&format!("Task {}: {}", task.id, task.input.title), &format!("Verify: {}{details}", task.input.verify_md), &rest(self.task));
         }
-        let mine = |report: &&&Report| self.task.is_some() && report.task == self.task;
-        let last = |kind: &str| self.reports.iter().rev().find(|report| report.kind == kind && mine(report)).copied();
-        let mut report = |report: &Report| out.add(&self.heading(report), &report_text(report), &rest(report.task));
-        // A check counts only for the work it looked at.
+
+        let mine = |report: &Report| self.task.is_some() && report.task == self.task;
+        let last = |kind: &str| self.reports.iter().rev().copied().find(|report| report.kind == kind && mine(report));
         let done = last("crew_done").map_or(0, |report| report.event);
-        let failed = self.reports.iter().rev().find(|report| mine(report) && matches!(report.kind.as_str(), "crew_test" | "crew_review"))
-            .filter(|report| report.event > done && is_failed(&report.body));
         match role {
             Role::Coordinator => {
-                self.reports.iter().for_each(|entry| report(entry));
-                if !self.reports.is_empty() { out.add("Still open:", &self.open(), ""); }
+                if !self.reports.is_empty() { out.add("Still open:", &self.open(), "crew_status"); }
+                for report in &self.reports { self.add_report(&mut out, report, &rest(report.task)); }
             }
             Role::Planner | Role::Executor => {
-                if role == Role::Executor && !self.new_task && let Some(plan) = last("crew_submit_plan") { report(plan); }
-                if let Some(failed) = failed { report(failed); }
-                let earlier = self.reports.iter().filter(|entry| entry.kind == "crew_done" && !mine(entry))
-                    .map(|entry| format!("{}\n{}", self.heading(entry), report_text(entry))).collect::<Vec<_>>().join("\n\n");
-                out.add("Results of earlier tasks:", &earlier, "crew_status with the task number");
+                if role == Role::Executor && let Some(plan) = last("crew_submit_plan") {
+                    self.add_report(&mut out, plan, &rest(plan.task));
+                }
+                for report in self.reports.iter().copied().filter(|report|
+                    (mine(report) && report.event > done && is_failed(&report.body))
+                        || (report.task.is_some() && !mine(report) && report.kind != "crew_submit_plan"))
+                {
+                    self.add_report(&mut out, report, &rest(report.task));
+                    if report.kind == "crew_done" && let Some(files) = self.changed(report.task) {
+                        out.add("Changed files:", &files, &rest(report.task));
+                    }
+                }
             }
             Role::Tester | Role::Reviewer => {
-                if let Some(done) = last("crew_done") { report(done); }
-                if role == Role::Reviewer && let Some(test) = last("crew_test").filter(|test| test.event > done) { report(test); }
-                if let Some(task) = task {
+                if let Some(done) = last("crew_done") { self.add_report(&mut out, done, &rest(done.task)); }
+                if role == Role::Reviewer && let Some(test) = last("crew_test").filter(|test| test.event > done) {
+                    self.add_report(&mut out, test, &rest(test.task));
+                }
+                if (self.new_task || done > 0) && let Some(task) = task {
                     out.add("Changed files:", &changed(task).unwrap_or_else(|| "none recorded".into()), &rest(self.task));
                 }
             }
@@ -251,11 +256,14 @@ impl Handoff<'_> {
         out.text
     }
 
-    fn heading(&self, report: &Report) -> String {
+    fn changed(&self, id: Option<TaskId>) -> Option<String> {
+        self.tasks.iter().find(|task| Some(task.id) == id).and_then(changed)
+    }
+
+    fn add_report(&self, out: &mut Sections, report: &Report, rest: &str) {
         let task = report.task.and_then(|id| self.tasks.iter().find(|task| task.id == id));
-        let files = task.filter(|_| report.kind == "crew_done").and_then(changed).map_or_else(String::new, |files| format!("\nChanged files:\n{files}"));
-        let task = task.map_or_else(String::new, |task| format!(" on task {} ({})", task.id, task.input.title));
-        format!("Report of the {}{task}:{files}", report.role)
+        let task = task.map_or_else(String::new, |task| format!(" on task {} ({})", task.id, short(&task.input.title, 160)));
+        out.add(&format!("Report of the {}{task}:", report.role), &report_text(report), rest);
     }
 
     /// What the Coordinator has to settle before it may answer.
@@ -269,35 +277,40 @@ impl Handoff<'_> {
 
 struct Sections { text: String, left: usize }
 
+const TURN_CUT: &str = "\n\n[Turn cut: call crew_status with the relevant task number for omitted details and reports.]";
+
 impl Sections {
-    /// Adds a section, cut in the middle when it is too long; `rest` names what returns all of it.
     fn add(&mut self, title: &str, body: &str, rest: &str) {
-        if body.trim().is_empty() { return; }
+        if body.trim().is_empty() || self.left == 0 { return; }
         let gap = if self.text.is_empty() { "" } else { "\n\n" };
         let title = if title.is_empty() { String::new() } else { format!("{title}\n") };
-        // Room for the cut note itself.
-        let room = self.left.saturating_sub(title.chars().count() + gap.len() + 160).min(SECTION_LIMIT);
-        let body = cut(body, room, rest);
-        let section = format!("{gap}{title}{body}");
-        self.left = self.left.saturating_sub(section.chars().count());
-        self.text.push_str(&section);
+        let room = self.left.saturating_sub(gap.len() + TURN_CUT.len())
+            .min(SECTION_LIMIT).saturating_sub(title.chars().count());
+        let Some(body) = cut(body, room, rest) else {
+            if self.left >= TURN_CUT.len() { self.text.push_str(TURN_CUT); }
+            self.left = 0;
+            return;
+        };
+        self.text.push_str(gap);
+        self.text.push_str(&title);
+        self.text.push_str(&body);
+        self.left -= gap.len() + title.chars().count() + body.chars().count();
     }
 }
 
-fn cut(text: &str, limit: usize, rest: &str) -> String {
+pub(super) fn cut(text: &str, limit: usize, rest: &str) -> Option<String> {
     let count = text.chars().count();
-    if count <= limit { return text.to_owned(); }
+    if count <= limit { return Some(text.to_owned()); }
+    let note = format!("\n[Section cut: call {rest} for the full text.]\n");
+    let keep = limit.checked_sub(note.chars().count() + 1)?;
     let at = |index: usize| text.char_indices().nth(index).map_or(text.len(), |(at, _)| at);
-    let tail = limit / 3;
-    format!("{}\n[cut here: {} of {count} characters left out; {rest} returns all of it]\n{}",
-        &text[..at(limit - tail)], count - limit, &text[at(count - tail)..])
+    let tail = keep / 3;
+    Some(format!("{}{note}{}", &text[..at(keep - tail)], &text[at(count - tail)..]))
 }
 
 fn changed(task: &Task) -> Option<String> {
     let stat: DiffStat = serde_json::from_str(task.diff_stat.as_deref()?).ok()?;
-    (!stat.files.is_empty()).then(|| if stat.stat.trim().is_empty() {
-        stat.files.iter().map(|file| file.display().to_string()).collect::<Vec<_>>().join("\n")
-    } else { stat.stat.trim_end().to_owned() })
+    (!stat.files.is_empty()).then(|| stat.files.iter().map(|file| file.display().to_string()).collect::<Vec<_>>().join("\n"))
 }
 
 pub fn is_failed(body: &Value) -> bool { body["result"] == "fail" || body["verdict"] == "fail" }
@@ -326,24 +339,16 @@ pub fn plan_steps(tasks: &Value) -> String {
 }
 
 /// The instruction of hard work on its way to the Planner.
-pub fn plan_first(instruction: &str, retry: Option<TaskId>, replaces: &[&Task]) -> String {
-    let mut text = format!("{instruction}\n\nThis work is hard: plan it before the Executor starts.");
-    if let Some(id) = retry {
-        let _ = write!(text, " It continues task {id}, which already ran: your steps are added to that task.");
-    } else if !replaces.is_empty() {
-        text.push_str(" Your plan replaces these pending tasks, so cover them:");
-        for task in replaces {
-            let _ = write!(text, "\n- {}: {}\n  Verify: {}", task.input.title, task.input.details_md, task.input.verify_md);
-        }
-    }
-    text
+pub fn plan_first(instruction: &str) -> String {
+    format!("{instruction}\n\nThis work is hard: plan it before the Executor starts.")
 }
 
 /// Title and verification of a task frag makes from the Coordinator's instruction.
 pub fn task_from(instruction: &str) -> super::model::TaskInput {
     let line = instruction.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("Task");
     let line: String = line.chars().filter(|c| !c.is_control()).collect();
-    super::model::TaskInput { title: short(&line, 100), details_md: instruction.into(),
+    let line = if line.trim().is_empty() { "Task" } else { line.as_str() };
+    super::model::TaskInput { title: short(line, 100), details_md: instruction.into(),
         verify_md: "Evidence that answers every part of the instruction: what was checked and what it showed.".into() }
 }
 
@@ -468,5 +473,79 @@ mod tests {
         assert!(scope.contains("M a.rs") && scope.contains("Branch topic against main") && scope.contains("branch work")
             && scope.contains("b.rs") && scope.contains("+changed"), "{scope}");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod handoffs {
+    use super::*;
+    use serde_json::json;
+
+    const COMMON: &str = "Assignment\n\nThe user's own words for this goal, word for word:\n<user_message>\nČo to je?\n</user_message>\n\nAnswers and decisions:\n- User: Answer\n\nLevel: normal";
+    const TASK: &str = "\n\nTask 7: Lookup\nVerify: Verify the sample\nPlan details";
+    const DONE: &str = "\n\nReport of the executor on task 7 (Lookup):\nFixed the sample\nVerification: Sample checked";
+    const TEST: &str = "\n\nReport of the tester on task 7 (Lookup):\nResult: fail\nEvidence: Full evidence\n- A failure";
+    const CHANGED: &str = "\n\nChanged files:\nsample.txt";
+    const EARLIER: &str = "\n\nReport of the reviewer on task 6 (Earlier):\nVerdict: pass\n- Earlier finding";
+    const PLAN: &str = "\n\nReport of the planner on task 7 (Lookup):\n1. Lookup (normal)\nPlan details\nVerify: Verify the sample";
+
+    fn task(id: i64, title: &str, status: TaskStatus) -> Task {
+        serde_json::from_value(json!({"id":id,"ord":id,"title":title,"details_md":"Plan details","verify_md":"Verify the sample",
+            "status":status,"tries":1,"diff_stat":r#"{"files":["sample.txt"],"stat":""}"#})).unwrap()
+    }
+
+    fn report(event: i64, task: i64, role: Role, kind: &str, body: Value) -> Report {
+        Report { event, role, task: Some(task), kind: kind.into(), body }
+    }
+
+    fn text(role: Role) -> String {
+        let tasks = [task(6, "Earlier", TaskStatus::Accepted), task(7, "Lookup", TaskStatus::Running)];
+        let reports = [
+            report(1, 6, Role::Reviewer, "crew_review", json!({"verdict":"pass","findings":["Earlier finding"]})),
+            report(2, 7, Role::Planner, "crew_submit_plan", json!({"tasks":[{"title":"Lookup","details_md":"Plan details","verify_md":"Verify the sample"}]})),
+            report(3, 7, Role::Executor, "crew_done", json!({"summary":"Fixed the sample","verification":"Sample checked"})),
+            report(4, 7, Role::Tester, "crew_test", json!({"result":"fail","evidence":"Full evidence","failures":["A failure"]})),
+        ];
+        Handoff { assignment: "Assignment", from_user: false, messages: vec!["Čo to je?".into()], answers: vec!["- User: Answer".into()],
+            level: Some(Level::Normal), memory: vec!["- A memory (m1): Its relevance".into()],
+            tasks: &tasks, task: Some(7), new_task: true, reports: reports.iter().collect() }.text(role, TURN_LIMIT)
+    }
+
+    #[test]
+    fn planner_receives_memory_and_earlier_findings() {
+        assert_eq!(text(Role::Planner), format!("{COMMON}\n\nShared memory that matches the goal:\n- A memory (m1): Its relevance{TASK}{EARLIER}{TEST}"));
+    }
+
+    #[test]
+    fn executor_receives_plan_previous_findings_and_retry_evidence() {
+        assert_eq!(text(Role::Executor), format!("{COMMON}{TASK}{PLAN}{EARLIER}{TEST}"));
+    }
+
+    #[test]
+    fn tester_receives_verification_and_changed_files() {
+        assert_eq!(text(Role::Tester), format!("{COMMON}{TASK}{DONE}{CHANGED}"));
+    }
+
+    #[test]
+    fn reviewer_receives_executor_and_test_evidence() {
+        assert_eq!(text(Role::Reviewer), format!("{COMMON}{TASK}{DONE}{TEST}{CHANGED}"));
+    }
+
+    #[test]
+    fn coordinator_receives_reports_and_open_work() {
+        assert_eq!(text(Role::Coordinator), format!("{COMMON}\n\nStill open:\ntask 7 (Lookup, running). Compare the user's words with the reports: every part without a result is still open and needs another crew_run.{EARLIER}{PLAN}{DONE}{TEST}"));
+    }
+
+    #[test]
+    fn handoff_bounds_include_headings_cut_notes_and_multibyte_text() {
+        let mut out = Sections { text: String::new(), left: TURN_LIMIT };
+        let report = format!("first {} last", "ľ".repeat(30_000));
+        out.add("Heading", &report, "crew_status with task 7");
+        assert!(out.text.chars().count() <= SECTION_LIMIT);
+        assert!(out.text.contains("first") && out.text.ends_with("last"));
+        assert!(out.text.contains("[Section cut: call crew_status with task 7 for the full text.]"));
+        for _ in 0..50 { out.add("Other heading", &report, "crew_status with task 8"); }
+        assert!(out.text.chars().count() <= TURN_LIMIT);
+        assert!(out.text.ends_with(TURN_CUT), "missing overall cut note");
     }
 }

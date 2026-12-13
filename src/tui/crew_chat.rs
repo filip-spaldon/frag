@@ -171,6 +171,13 @@ impl Chat {
         let request = event.payload["question_id"].as_i64().or_else(|| event.payload.as_i64());
         let asker = request.and_then(|id| self.questions.get(&id)).copied();
 
+        if kind == "role_model" {
+            if let Some(turn) = turn.and_then(|id| self.turns.get_mut(&id)) {
+                turn.payload["model"] = event.payload["model"].clone();
+            }
+            return;
+        }
+
         let mut note = String::new();
         // The result of the memory pass is one quiet line, not the Coordinator's answer.
         if kind == "message" && turn.and_then(|id| self.turns.get(&id)).is_some_and(|turn| turn.payload["memory_pass"] == true) {
@@ -300,7 +307,7 @@ impl Chat {
                         }
                     }
                     "crew_run" if args["role"] == "executor" => {
-                        if let Some(dispatch) = self.rows.last_mut().filter(|row| matches!(row.event.kind.as_str(), "task_dispatched" | "level")
+                        if let Some(dispatch) = self.rows.last_mut().filter(|row| matches!(row.event.kind.as_str(), "task_dispatched" | "planner_first")
                             && row.event.parent_id == event.parent_id)
                         {
                             dispatch.args = args;
@@ -346,7 +353,7 @@ impl Chat {
         }
 
         if matches!(kind, "accepted" | "paused" | "resumed" | "stopped" | "approvals" | "role_changed" | "plan"
-            | "snapshot" | "task" | "continued" | "handback" | "undo" | "post_review" | "level")
+            | "snapshot" | "task" | "continued" | "handback" | "undo" | "post_review" | "level" | "planner_first")
             || kind == "task_dispatched"
         {
             speaker = Speaker::Rule;
@@ -784,7 +791,7 @@ impl Chat {
                 }
                 label
             }
-            "level" => {
+            "level" | "planner_first" => {
                 let reason = row.args["instruction"].as_str().filter(|text| !text.is_empty());
                 format!("{}{}", event.text, reason.map_or_else(String::new, |reason| format!(" · {reason}")))
             }

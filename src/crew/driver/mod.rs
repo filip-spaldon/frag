@@ -155,7 +155,9 @@ pub trait DriverFactory: Send {
     fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, context: &BuildContext<'_>) -> Result<Box<dyn Driver>>;
 
     /// The models the agent offers now; `None` when it did not say.
-    fn models(&self, _: &Paths, _: AgentKind) -> Option<Vec<crate::live::ModelInfo>> { None }
+    fn models(&self, _: &Paths, _: AgentKind) -> std::sync::mpsc::Receiver<Vec<crate::live::ModelInfo>> {
+        std::sync::mpsc::channel().1
+    }
 }
 
 /// Test factory that fails when the engine first needs to launch a role.
@@ -173,8 +175,15 @@ impl DriverFactory for StubFactory {
 pub struct RealFactory;
 
 impl DriverFactory for RealFactory {
-    fn models(&self, paths: &Paths, agent: AgentKind) -> Option<Vec<crate::live::ModelInfo>> {
-        catalog::fetch(paths, &Config::load(paths).ok()?, agent).ok()
+    fn models(&self, paths: &Paths, agent: AgentKind) -> std::sync::mpsc::Receiver<Vec<crate::live::ModelInfo>> {
+        let paths = paths.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok(models) = Config::load(&paths).and_then(|cfg| catalog::fetch(&paths, &cfg, agent)) {
+                let _ = send.send(models);
+            }
+        });
+        receive
     }
 
     fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, context: &BuildContext<'_>) -> Result<Box<dyn Driver>> {

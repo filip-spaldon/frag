@@ -127,8 +127,9 @@ trait Adapter {
 The adapter only reads. frag starts no interactive agent and writes no native session: an
 agent process runs headless as a crew role. Each driver builds its own command from a
 `HeadlessRequest` (`src/adapters/mod.rs`: cwd, model, effort, role, approvals and the shared
-injection, §9) and the crew starts a fresh native session per role process, never a resume (§16.5).
-The native transcript that process writes is indexed like any other. The only agent command
+injection, §9). A role keeps its native session across turns and may resume it in a new process
+when compatible (§16.5). The agent owns the native transcript. frag records the same work
+through driver events in SQLite. The only agent command
 frag runs on its own is the agent's login (`frag login`, §14).
 
 Parsers must ignore unknown record types and count them (`frag doctor` reports them), and must
@@ -1018,10 +1019,13 @@ protocol frames (`tests/fixtures/crew/`, §8.4) cover the engine without real ag
 - frag's DB is the source of truth: the engine records every driver event as the transcript. It
   never ingests native role transcripts. Native session files the agents write in frag's homes
   are their own business.
-- No native resume. A role keeps one live agent process while the crew runs (one live driver per
-  role). A new process (frag restart, agent change, idle stop, crash) starts a fresh native
-  session seeded with a compact render of frag's transcript (task card, decisions, a summary and
-  the last turns); details stay reachable through `history_*`.
+- One live driver and one native session per role while compatible. SQLite records the native ID
+  and whether the last turn finished cleanly. The engine clears that flag before sending another
+  turn. A new process tries the agent's native resume when the saved agent, model, role access,
+  subagent allowance, prompt and write-role approval mode match. An interrupted or incompatible
+  session, or a rejected resume before work begins, starts a new session seeded with a compact render
+  of frag's transcript (task card, decisions, a summary and the last turns). Details stay reachable
+  through `history_*`. Each process gets a new MCP binding, including when it resumes a session.
 - Role sessions are hidden (`crew-role`). Archive and trash of a crew session take its role
   sessions along. Old sessions stay in the DB; continuing one starts a crew seeded from it.
 
@@ -1049,33 +1053,72 @@ the built-in preset has off stays off (editing its default in Settings keeps it 
 `roles/<role>.md` with complete HTML comments stripped everywhere, including Markdown code,
 then the shared crew rules. Unclosed comment openers are preserved as text. Exact copies of
 current or earlier built-in defaults are ignored after stripping comments and trimming.
-Starting a role never creates the file. The console Roles detail shows `Prompt` with
+Starting a role never creates the file. Instructions and the offered tool list stay stable across
+turns in a native session, including the Coordinator's memory pass. The changing crew card goes
+in the turn text. The console Roles detail shows `Prompt` with
 `built-in` or the path of the additions file, shortened to `roles/<role>.md` (or its end) in a
 narrow pane; in a short terminal `pgdn` reaches it. A team crew shows no local prompt source.
 The console prompt editor uses the same additions template as Settings.
 
 **Flow.** The first console message is the goal. The Coordinator gets the current card (including
-the next runnable task) on each turn and routes by tool calls: plan, then tasks. After each task
-with changes the Tester runs, then the Reviewer. A failed check goes back to the Executor; after
-`max_tries` (3) the Coordinator asks you. A role that ends a turn without its tool gets one
+the next runnable task) on each turn and routes by tool calls. It answers directly when it already
+has the facts, asks one question when an ambiguous term changes the work, and dispatches to look up
+facts it lacks. Before replying in the user's language it checks every part of the request against
+the reports and dispatches any missing work. The final reply leads with the result.
+
+`crew_run` for the Executor creates a task from the instruction when there is no runnable task.
+The title comes from the first line and the verification asks for evidence for every part of the
+instruction. `crew_run` and each task in `crew_set_tasks` and `crew_submit_plan` accept `level`
+(`simple`, `normal`, or `hard`). An omitted task level defaults to `normal`. A dispatch without
+a level uses the existing task's level if it has one.
+
+| Level | Route with Routing set to `auto` |
+|---|---|
+| answer | The Coordinator answers from context, including explanations and status. |
+| simple | The Executor uses the Coordinator's agent and model at the lowest offered effort. |
+| normal | The Executor uses its configured agent, model and effort. |
+| hard | An enabled Planner goes first when the goal has no plan. The Executor then runs the planned tasks. |
+
+A background lookup gets the offered efforts from the agent's live catalog. If the catalog is
+unavailable or the model cannot be identified, the Coordinator's effort is used. Routing never
+changes the Executor's access, approvals, hooks, tools or subagent allowance. Routing `fixed`
+uses configured roles at every level. The New session dialog defaults to
+`auto`. The `/routing auto|fixed` command changes the saved setting starting with the next task. A failed check
+or an ordinary Executor `crew_ask` with `harder: true` raises the task one level for the next try
+and records the escalation. Sensitive questions still go to the user. After each task
+with changes the enabled checks run as configured, Tester then Reviewer. A failed check goes back to the Executor.
+After `max_tries` (3) the Coordinator asks you. A role that ends a turn without its tool gets one
 follow-up turn. Crew tools queue actions that the engine applies when the turn ends; their replies
 omit action IDs, except for question IDs used to route answers. When the engine rejects a
 Coordinator action, the Coordinator gets the error in its follow-up turn. It fixes the action or,
 when no runnable task remains, ends with a summary and no crew tool. An empty follow-up or a
 summary with work still runnable pauses the crew unless the turn hands off. After the final task
-is accepted, the default Coordinator prompt directs it to report the outcome without tools.
-Each Executor turn gives the exact `crew_done` fields, `summary` and
+is accepted and the request is complete, the default Coordinator prompt directs it to report the
+outcome without tools. Each Executor turn gives the exact `crew_done` fields, `summary` and
 `verification`; the task ID is implicit. The crew resumes from SQLite after a crash.
 
+**Role handoffs.** Every role receives verbatim user messages for the goal, user answers and
+decisions, and the task's level. A message received during work is available to subsequent turns.
+The Planner receives shared memory hits and earlier findings. The Executor receives the task,
+verification, plan details and earlier results with changed files. Retries include the full
+failure or finding. The Tester receives the task, verification, Executor report and changed files.
+The Reviewer also receives the test result and reads the diff through `crew_diff`. The Coordinator
+receives the complete role reports and the open tasks, and checks for unanswered parts.
+Frag tracks what was sent to each native session so later turns receive new information.
+Handoff sections are capped at 12,000 characters, with at most 40,000 characters of turn text
+including the card and any seed. A cut points to `crew_status`
+with the task number for full details, reports and findings.
+
 **Memory pass.** With `[crew] memory = "auto"`, a Coordinator summary that finishes the crew
-after new accepted work starts one extra Coordinator turn while the crew stays `done`.
+after new accepted work starts one extra turn in the live Coordinator session while the crew stays
+`done`. It skips the pass when the crew has at most one task, no changed files and no failed checks.
 A streamed assistant summary counts even when the terminal event has empty text. The pass
 receives role session IDs and a bounded digest of accepted and failed tasks, with Executor
 summaries and Tester/Reviewer verdicts. The digest marks fully or partially undone results
 as historical. Snapshot undos record restored paths. Separate path undos count together,
 and undoing a snapshot undo reverses its effect on those paths. The Coordinator consults
 memory first, saves verified reusable lessons locally, gives feedback on disproved notes
-and reports what it saved in Chat.
+and reports what it saved as one dim line in Chat.
 The engine checkpoints the accepted-task count before the pass. New accepted work can qualify
 a continued crew for another pass. Restart, driver failure, quota, a stall, Pause, Stop, TUI exit,
 branch Finish and successful Undo can end the pass with a Chat event while keeping the crew done.
@@ -1151,7 +1194,8 @@ run. Bare `/approvals` opens auto, ask and bypass. Select with arrows or a digit
 `enter`. Page through descriptions with PgUp/PgDn. Bypass requires typed confirmation, and
 changes apply from each role's next turn. Approval cards start on Deny. Allow becomes available after the entire request has been shown. The selected action must be visible before Enter confirms it,
 including when the card has one body row. Codex cards list the files and their operations, with
-rename destinations, or every requested permission. Command approvals show additional permissions
+rename destinations, or every requested permission. Antigravity command cards show the command once, its working folder when supplied and any
+additional request fields. Unknown tools show their raw request. Command approvals show additional permissions
 and the host and protocol of a network approval, including network requests without a command.
 A standalone grant applies for the rest of the turn. If the agent does not say what it wants to
 change or supplies a field whose meaning for the scope is unknown, the card offers only Deny.
@@ -1185,7 +1229,8 @@ limits remain. Token counts are new input plus output over the whole crew. Cache
 out, because an agent sends its cached prompt again with every model call: Codex `inputTokens`
 minus `cachedInputTokens`, Claude `input_tokens` plus `cache_creation_input_tokens`, Antigravity
 `inputTokens` minus `cachedReadTokens` when `totalTokens` shows that the input includes them.
-Context use (below) includes the cache. The header's clock counts from your last message to an
+Context use (below) includes the cache. A Claude `cost` event stores the increase in that
+process's cumulative dollar cost for the turn. The header's clock counts from your last message to an
 idle or done crew, `/resume`, a restart, an answer or a rate limit that has reset, and stops when
 the crew does. The removed keys `budget_tokens` and `budget_minutes` are still accepted in
 `config.toml` and in saved crews; they do nothing and frag never writes them.
@@ -1372,16 +1417,18 @@ under their parent tool line. `f` cycles the filter through all, each role, then
 
 **Drivers.**
 - Claude roles use a fresh stream-json session with private prompt and MCP files and keep their
-  process across turns. A rejected live model or permission-mode change starts a fresh process
-  seeded from frag history. The native session ID is informational. The Coordinator exposes crew
+  process across turns. A new process can continue a compatible session with `--resume`.
+  A rejected live model or permission-mode change starts another process. The Coordinator exposes crew
   MCP without native tools. Planner and Reviewer can use Read, Glob and Grep. Both launch in
   manual mode so Claude allows external MCP calls.
-- Codex roles open a fresh app-server thread and keep it across turns. Model and effort apply on
+- Codex roles keep their app-server thread across turns and reopen a compatible thread with
+  `thread/resume`. Resumed token totals count only new usage. Model and effort apply on
   the next turn. Steering and interrupt use the ID from `turn/started`. The driver preserves
   streamed and completed tool output, including file-change patches. A read-only sandbox limits
   Planner, Reviewer and Coordinator.
-- Antigravity roles open a fresh ACP session, verify the model, effort and mode selectors, and
-  keep the session across turns. The first prompt includes the role instructions and seed.
+- Antigravity roles verify the model, effort and mode selectors and keep the ACP session across
+  turns. A new process uses `session/load` when the agent supports it and ignores replayed history.
+  The first prompt of a fresh session includes the role instructions and seed.
   Interrupt answers pending ACP permissions with `cancelled` before cancelling the turn. The
   driver may grant one-time approval to MCP calls addressed to the role's own frag crew tools;
   the frag MCP server checks the driver identity, role and arguments.
@@ -1395,7 +1442,7 @@ or `merge?` (a Git-mode crew with an open branch decision), `■ stopped`, `○ 
 State puts waiting crews first. Role sessions stay hidden and are not counted. At 50 columns Last
 active gives way to the title and State.
 - New session dialog (`n`, personal workspace): rounded pane over the dimmed session list.
-  Title and Folder (with Git status), radio choices for Changes, Approvals and Questions,
+  Title and Folder (with Git status), radio choices for Changes, Approvals, Questions and Routing,
   Track also (extra snapshot roots), a horizontal Preset selector, and a role table with agent,
   resolved model name, effort and live quota. `tab` or `↑↓` moves the focus, `←→` changes the
   focused choice, and `enter` starts. The content scrolls in short terminals and the keys stay
@@ -1448,7 +1495,8 @@ active gives way to the title and State.
   selected role has a highlighted name. The activity lines go first when the column is short, then the
   pane scrolls to the selected role. Running subagents come from unmatched
   starts in the current turn. Planner activity shows the plan version, task count and clock.
-  Tasks show completion, tries and line counts from the recorded diff. Crew shows folder,
+  Tasks show completion, level, tries and line counts from the recorded diff. Chat and Plan
+  identify the agent, model and effort that actually ran. Crew shows folder,
   tracking (`nothing is tracked` with changes off), approvals, totals, any continued session and
   the live quota table. Short or narrow
   terminals use two summary rows, compact tabs and, at very low heights, borderless input and cards.
@@ -1459,7 +1507,7 @@ active gives way to the title and State.
   an `@role` prefix. Panel keys `1`–`4` change tabs, `p` pauses, `r`/`R` select the role in the
   sidebar, and `a m e o` change it (in Diff, `m` merges when offered). The footer shows keys
   for the active pane. `esc` returns to the list while the crew runs. Unsent input stays with
-  the crew. Slash commands include `/pause /resume /steer /stop /fix /model /effort /agent /approvals`.
+  the crew. Slash commands include `/pause /resume /steer /stop /fix /model /effort /agent /approvals /routing`.
   F2 opens scrollable picker details. Refreshing a catalog requires renewed confirmation.
 - Chat projects events into role-turn blocks. A bold agent-colored role header shows the model,
   effort, task number, retry and local clock. Older turns fall back to the current role
@@ -1532,7 +1580,7 @@ task, approvals, changes mode, last activity; `--all` adds crews whose session i
 `frag ls`). `show <id>` and `log <id>` read saved progress; agents stream text into one log row per
 message. `log <id> --follow` (`-f`) polls the DB and prints new event rows until the crew is
 stopped or done; Ctrl-C ends the follow and leaves the crew as it is. `run <id>`
-continues a stopped or paused crew with fresh native sessions seeded from the role transcript (and
+continues a stopped or paused crew with compatible native sessions or seeded new sessions (and
 waits for a known rate-limit reset). On a done crew with an interrupted memory pass, `run` clears
 the stale pass, records the interruption and exits with status `done`. `message <id> <text>`
 (start with `@role` to address another role), `answer <id> <request> <text>`
@@ -1550,9 +1598,11 @@ turns, every role lists `crew_status`, `history_*`, `memory_query`, `memory_read
 Coordinator `crew_run`, `crew_set_tasks`, `crew_task`, `crew_ask_user`, `crew_answer`; Planner
 `crew_submit_plan`, `crew_ask`; Executor `crew_done`, `crew_ask`; Tester `crew_diff`, `crew_test`,
 `crew_ask`; Reviewer `crew_diff`, `crew_review`, `crew_ask`. `memory_write` and `memory_feedback`
-are available to the Executor and to the Coordinator during its memory pass. The pass uses a
-fresh driver connection with history and memory tools and dedicated instructions. Later
-Coordinator history seeds omit memory-pass turns. The grant requires the matching driver
+are available to the Executor and to the Coordinator during its memory pass. The Coordinator's
+stable discovery list includes both sets of tools, and each call checks the current turn's grant.
+`crew_status` accepts an optional task number and returns the details, full reports and findings,
+and user messages and decisions without the ordinary MCP output cap. Later Coordinator history
+seeds omit memory-pass turns. The grant requires the matching driver
 and a live pass owner. Memory writes and feedback hold the pass closure lock, then recheck
 the grant immediately before each Markdown rename or SQLite salience commit. A crash can
 still land between that final check and publication because the owner lock and the filesystem

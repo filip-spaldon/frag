@@ -113,6 +113,11 @@ pub fn validate(role: Role, name: &str, args: &Value) -> Result<()> {
     if let Some(level) = args.get("level") {
         ensure!(level.as_str().is_some_and(|level| LEVELS.contains(&level)), "expected level simple, normal or hard");
     }
+    for task in args["tasks"].as_array().into_iter().flatten() {
+        if let Some(level) = task.get("level") {
+            ensure!(level.as_str().is_some_and(|level| LEVELS.contains(&level)), "expected task level simple, normal or hard");
+        }
+    }
     for field in ["result", "verdict"] {
         if let Some(value) = args.get(field) {
             ensure!(matches!(value.as_str(), Some("pass" | "fail")), "expected pass or fail");
@@ -198,30 +203,38 @@ pub(super) fn call_active(db: &Connection, sid: &str, role: Role, turn: &str, na
         "crew_status" => {
             let crew = db::crew(db, sid)?;
             let tasks = db::tasks(db, sid)?;
-            let mut runtime: Value = serde_json::from_str(&crew.runtime)?;
-            let levels = runtime["levels"].take();
-            let context = runtime["context"].as_str().unwrap_or_default().to_owned();
-            let user: Vec<_> = db::events(db, sid)?.into_iter()
-                // The goal of a continued crew is an older session's history, not the user's words.
-                .filter(|event| event.kind == "user" && (context.is_empty() || !event.text.contains(&context))).map(|event| event.text).collect();
+            let runtime: Value = serde_json::from_str(&crew.runtime)?;
+            let level = |task: i64| runtime["levels"][task.to_string()].as_str().unwrap_or("normal");
+            let context = runtime["context"].as_str().unwrap_or_default();
+            let events = db::events(db, sid)?;
+            let user: Vec<_> = events.iter().filter_map(|event| db::user_words(event, context)).collect();
+            let decisions: Vec<_> = events.iter().filter(|event| matches!(event.kind.as_str(),
+                "answer" | "question" | "ask_user" | "assumption_requested" | "handback"))
+                .map(|event| json!({"kind":event.kind,"text":event.text,"details":event.payload})).collect();
             if let Some(number) = args["task"].as_i64() {
-                let Some(task) = tasks.iter().find(|task| task.id == number) else {
+                let Some(task) = tasks.iter().find(|task| task.ord == number) else {
                     let error = "task does not belong to this crew";
                     db::resolve(db, sid, id, "rejected", &json!(error), "engine")?;
                     bail!(error);
                 };
-                let reports: Vec<_> = db::reports(db, sid)?.into_iter().filter(|report| report.task == Some(number))
+                let reports: Vec<_> = db::reports(db, sid)?.into_iter().filter(|report| report.task == Some(task.id)
+                    || report.task.is_none() && report.kind == "crew_submit_plan")
                     .map(|report| json!({"role":report.role,"tool":report.kind,"report":report.body})).collect();
+                let instructions: Vec<_> = events.iter().filter(|event| event.kind == "task_dispatched" && event.payload["task"] == task.id)
+                    .filter_map(|event| event.payload["instruction"].as_str()).collect();
                 db::resolve(db, sid, id, "handled", &Value::Null, "engine")?;
-                return Ok(json!({"session":sid,"task":task,"level":levels[number.to_string()],"reports":reports,"user_messages":user}).to_string());
+                return Ok(json!({"session":sid,"task":task,"level":level(task.id),"reports":reports,
+                    "instructions":instructions,"user_messages":user,"decisions":decisions}).to_string());
             }
             let tasks: Vec<_> = tasks.iter().map(|task| json!({
-                "id":task.id, "title":task.input.title, "status":task.status,
-                "tries":task.tries, "diff_stat":task.diff_stat, "level":levels[task.id.to_string()],
+                "id":task.id, "number":task.ord, "title":task.input.title, "status":task.status,
+                "tries":task.tries, "diff_stat":task.diff_stat, "level":level(task.id),
             })).collect();
+            let plans: Vec<_> = db::reports(db, sid)?.into_iter().filter(|report| report.kind == "crew_submit_plan")
+                .map(|report| report.body).collect();
             db::resolve(db, sid, id, "handled", &Value::Null, "engine")?;
             Ok(json!({"session":sid,"status":crew.status,"approvals":crew.approvals,
-                "changes":crew.changes,"tasks":tasks,"user_messages":user}).to_string())
+                "changes":crew.changes,"tasks":tasks,"user_messages":user,"decisions":decisions,"plans":plans}).to_string())
         }
         "crew_diff" => {
             let diff = (|| {

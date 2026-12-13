@@ -899,8 +899,8 @@ impl Console {
 
     fn input_command(&mut self) -> Result<Option<Action>> {
         use anyhow::{Context, ensure};
-        let text = self.active_input().text().trim().to_owned();
-        let Some(command) = text.strip_prefix('/') else {
+        let text = self.active_input().text().to_owned();
+        let Some(command) = text.trim().strip_prefix('/') else {
             let text = if self.tab == Tab::Plan { format!("Plan change: {text}") } else { text };
             return Ok(Some(Action::Command(Command::Message(text))));
         };
@@ -1690,8 +1690,10 @@ fn draw_summary(frame: &mut Frame, area: Rect, data: &Overview) {
         let (icon, style) = task_icon(task.status);
         icons.push(Span::styled(format!("{icon}{} ", task.ord), style));
     }
-    let tries = data.active_task().filter(|task| task.tries > 1).map_or_else(String::new, |task| format!("try {} · ", task.tries));
-    let stats = vec![Span::styled(format!("{tries}{} · {}", data.tokens(), data.elapsed()), theme::dim())];
+    let active = data.active_task();
+    let level = active.and_then(|task| data.runtime.levels.get(&task.id)).map_or_else(String::new, |level| format!("{level} · "));
+    let tries = active.filter(|task| task.tries > 1).map_or_else(String::new, |task| format!("try {} · ", task.tries));
+    let stats = vec![Span::styled(format!("{level}{tries}{} · {}", data.tokens(), data.elapsed()), theme::dim())];
     one(frame, tasks, aligned(icons, stats, usize::from(tasks.width)));
 }
 

@@ -2699,16 +2699,12 @@ impl App {
                     database follows. Read it, then continue the work; ask the user when the next step is unclear.\n\n{history}"));
                 let engine_store = crate::store::Store::open(&paths.db)?;
                 engine_store.conn.busy_timeout(Duration::from_secs(1))?;
-                let mut engine = Engine::create_with_roles(engine_store,
+                let mut engine = Engine::create_with_routing(engine_store,
                     paths, cfg, source, NewCrew {
                         title: &title, goal: &goal, folder: &folder, preset: &preset, extra: &extra,
                         bypass_confirmation: bypass.then_some("bypass"),
-                    }, roles)?;
+                    }, roles, routing)?;
                 let sid = engine.id().to_owned();
-                if let Err(error) = engine.set_routing(routing) {
-                    engine.cancel_start()?;
-                    return Err(error);
-                }
                 if let Some((old, history, _)) = &seed {
                     let prepared = engine.set_context(history).and_then(|()| db::event(&store.conn, &sid, EventInput {
                         kind: "continued", role: None, task: None, parent: None,

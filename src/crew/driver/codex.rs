@@ -61,6 +61,7 @@ impl CodexDriver {
         let mut params = start.thread_start_params();
         let method = if let Some(id) = resume {
             params["threadId"] = json!(id);
+            params["excludeTurns"] = json!(true);
             "thread/resume"
         } else { "thread/start" };
         let result = rpc.call(method, params)?;
@@ -109,11 +110,12 @@ impl CodexDriver {
         if self.resumed && method == "thread/tokenUsage/updated" {
             let usage = &params["tokenUsage"];
             let count = |part: &str, key: &str| usage[part][key].as_u64().unwrap_or_default();
-            // Before the first turn this is the old total; later it already has the newest request.
-            let last = |key| if self.turn.is_some() { count("last", key) } else { 0 };
-            let before = |key| count("total", key).saturating_sub(last(key));
+            let current = self.turn.as_deref().is_some_and(|id| params["turnId"] == id);
+            if self.turn.is_some() && !current { return Ok(()); }
+            // The first current update includes the new request in its running total.
+            let before = |key| count("total", key).saturating_sub(if current { count("last", key) } else { 0 });
             self.usage = (before("inputTokens"), before("cachedInputTokens"), before("outputTokens"));
-            if self.turn.is_none() { return Ok(()); }
+            if !current { return Ok(()); }
             self.resumed = false;
         }
         if !self.active { return Ok(()); }

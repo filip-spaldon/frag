@@ -216,3 +216,49 @@ fn agy_allows_only_the_current_roles_own_frag_mcp_tools() -> Result<()> {
     assert!(matches!(next(&mut driver)?, DriverEvent::Exited { code: Some(0), .. }));
     Box::new(driver).shutdown()
 }
+
+#[test]
+fn agy_loads_the_native_session_without_replaying_messages() -> Result<()> {
+    let script = r#"
+import json
+def read(): return json.loads(input())
+def reply(req, result): print(json.dumps(dict(jsonrpc='2.0', id=req['id'], result=result)))
+init = read()
+reply(init, dict(protocolVersion=1, agentCapabilities=dict(loadSession=True)))
+load = read()
+assert load['method'] == 'session/load'
+assert load['params'] == dict(cwd='/fixture', mcpServers=[dict(name='frag')], sessionId='saved')
+print(json.dumps(dict(jsonrpc='2.0', method='session/update', params=dict(sessionId='saved',
+    update=dict(sessionUpdate='agent_message_chunk', content=dict(type='text', text='replayed'))))))
+reply(load, {})
+prompt = read()
+assert prompt['params'] == dict(sessionId='saved', prompt=[dict(type='text', text='seed and prompt')])
+reply(prompt, dict(stopReason='end_turn'))
+"#;
+    let mut command = Command::new("python3");
+    command.args(["-u", "-c", script]);
+    let mut driver = AgyDriver::open(&mut command, AcpSetup { cwd: "/fixture".into(), mcp_servers: json!([{"name":"frag"}]),
+        options: Vec::new(), preamble: "already in the session".into() }, "low".into(), Some("saved"))?;
+    assert_eq!(driver.native_id(), Some("saved"));
+    driver.send(turn("seed and prompt"))?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::ContextUsage(None)));
+    assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { text, .. } if text.is_empty()));
+    Ok(())
+}
+
+#[test]
+fn agy_approval_shows_the_command_once_and_keeps_scope() -> Result<()> {
+    let mut driver = test_driver("parser")?;
+    driver.events.clear();
+    driver.frame(json!({"method":"session/request_permission","id":"p","params":{
+        "sessionId":"<session>", "toolCall":{"title":"Run du -sh","kind":"execute",
+            "rawInput":{"CommandLine":"du -sh","Cwd":"/fixture","AdditionalScope":"read results"}}
+    }}))?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Permission { description, .. })
+        if description == "Run du -sh\nin /fixture\nAdditionalScope: read results"));
+    let mut unknown = "An external tool".to_owned();
+    describe_input(&mut unknown, &json!("other"), &json!({"command":"du -sh","cwd":"/fixture"}));
+    assert_eq!(unknown, "An external tool\n{\"command\":\"du -sh\",\"cwd\":\"/fixture\"}");
+    Ok(())
+}

@@ -130,7 +130,7 @@ impl AgyDriver {
                 self.permissions.insert(id.clone(), (frame["id"].clone(), params["options"].clone()));
                 let mut description = call["title"].as_str().unwrap_or("Antigravity tool approval").to_owned();
                 if let Some(input) = call.get("rawInput").filter(|input| !input.is_null()) {
-                    describe_input(&mut description, input);
+                    describe_input(&mut description, &call["kind"], input);
                 }
                 self.events.push_back(DriverEvent::Permission {
                     id, description,
@@ -239,20 +239,24 @@ impl AgyDriver {
 }
 
 /// Adds what the title leaves out: a command once and its folder; raw JSON only for other tools.
-fn describe_input(description: &mut String, input: &Value) {
-    let field = |names: &[&str]| names.iter().find_map(|name| input[name].as_str()).filter(|text| !text.is_empty());
-    let Some(command) = field(&["CommandLine", "commandLine", "command"]) else {
+fn describe_input(description: &mut String, kind: &Value, input: &Value) {
+    let field = |names: &[&'static str]| names.iter().find_map(|&name|
+        input[name].as_str().filter(|text| !text.is_empty()).map(|text| (name, text)));
+    let command = (kind == "execute").then(|| field(&["CommandLine", "commandLine", "command"])).flatten();
+    let Some((command_key, command)) = command else {
         description.push_str(&format!("\n{input}"));
         return;
     };
     if !description.contains(command) { description.push_str(&format!("\n{command}")); }
-    if let Some(folder) = field(&["Cwd", "cwd"]) { description.push_str(&format!("\nin {folder}")); }
-    // Anything else the call asks for stays visible: the user approves all of it.
-    const SHOWN: [&str; 8] = ["CommandLine", "commandLine", "command", "Cwd", "cwd", "WaitMsBeforeAsync", "toolAction", "toolSummary"];
-    let rest: serde_json::Map<_, _> = input.as_object().into_iter().flatten()
-        .filter(|(name, value)| !SHOWN.contains(&name.as_str()) && !value.is_null())
-        .map(|(name, value)| (name.clone(), value.clone())).collect();
-    if !rest.is_empty() { description.push_str(&format!("\n{}", Value::from(rest))); }
+    let folder = field(&["Cwd", "cwd"]);
+    if let Some((_, folder)) = folder { description.push_str(&format!("\nin {folder}")); }
+    for (name, value) in input.as_object().into_iter().flatten() {
+        if name == command_key || folder.is_some_and(|(key, _)| name == key) || value.is_null()
+            || matches!(name.as_str(), "toolSummary" | "toolAction") && value.as_str().is_some_and(|text| description.contains(text))
+        { continue; }
+        let value = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+        description.push_str(&format!("\n{name}: {value}"));
+    }
 }
 
 fn crew_mcp_name(call: &Value) -> Option<&str> {

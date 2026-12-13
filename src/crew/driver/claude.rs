@@ -17,6 +17,7 @@ pub(super) struct ClaudeDriver {
     events: VecDeque<DriverEvent>,
     pending: BTreeMap<String, Value>,
     native_id: Option<String>,
+    expected_resume: Option<String>,
     model: String,
     effort: String,
     active: bool,
@@ -41,13 +42,17 @@ impl ClaudeDriver {
         let mut driver = Self::spawn(&mut command, &req.model, &req.effort, Some((mcp, prompt)))?;
         driver._plugin = Some(plugin);
         driver.approvals = (req.grant() != crate::adapters::Grant::ReadOnly).then_some(req.approvals);
+        match (&req.resume, driver.native_id()) {
+            (Some(expected), Some(id)) => ensure!(id == expected, "Claude did not resume the requested session"),
+            _ => driver.expected_resume = req.resume,
+        }
         Ok(driver)
     }
 
     fn spawn(command: &mut Command, model: &str, effort: &str, files: Option<(PrivateMcp, PrivateMcp)>) -> Result<Self> {
         let mut driver = Self {
             child: JsonChild::spawn(command)?, _private_files: files, _plugin: None, events: VecDeque::new(),
-            pending: BTreeMap::new(), native_id: None, model: model.into(), effort: effort.into(),
+            pending: BTreeMap::new(), native_id: None, expected_resume: None, model: model.into(), effort: effort.into(),
             active: false, prompt_usage: None, approvals: None, interrupted: false, cost: 0.0,
         };
         driver.control(json!({"subtype":"initialize","hooks":{}}), Some(START_TIMEOUT))?;
@@ -80,6 +85,12 @@ impl ClaudeDriver {
         if frame["type"] == "rate_limit_event" { crate::live::push(crate::model::AgentKind::Claude, &frame["rate_limit_info"]); }
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "init" => {
+                if let Some(expected) = self.expected_resume.take()
+                    && frame["session_id"] != expected.as_str()
+                {
+                    self.events.push_back(DriverEvent::Exited { code: None, error: Some("Claude did not resume the requested session".into()) });
+                    return;
+                }
                 if let Some(id) = frame["session_id"].as_str().filter(|id| self.native_id.as_deref() != Some(*id)) {
                     self.native_id = Some(id.into());
                     self.events.push_back(DriverEvent::Ready {
@@ -180,9 +191,8 @@ impl ClaudeDriver {
                     self.events.push_back(DriverEvent::ContextUsage(context));
                 }
                 if let Some(usd) = frame["total_cost_usd"].as_f64() {
-                    // A total below the last one started again from zero.
-                    let turn = if usd < self.cost { usd } else { usd - self.cost };
-                    self.cost = usd;
+                    let turn = (usd - self.cost).max(0.0);
+                    self.cost = self.cost.max(usd);
                     self.events.push_back(DriverEvent::Cost { usd: turn });
                 }
                 let text = frame["result"].as_str().map(str::to_owned).unwrap_or_else(|| {

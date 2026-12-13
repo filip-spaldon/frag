@@ -695,14 +695,15 @@ pickers show the 5h quota unless a current general window is exhausted. They sho
 with a short label and the limit color, for example `AG 7d 100%`. Model-family windows do not
 override the agent’s 5h quota.
 
-Model catalogs load when needed and refresh every 60 s while viewed. A failed refresh leaves
-the catalog usable for up to two minutes from its last success, then shows the failure. Picker
-acceptance checks the current catalog for the selected model and effort. The probes use Claude's
+Model catalogs load when needed and refresh every 60 s while viewed. A failed refresh immediately
+makes the catalog unavailable, with the reason and `r` to retry. Picker acceptance checks the
+current catalog for the selected model and effort. The probes use Claude's
 `initialize` answer, Codex app-server `model/list` (hidden models skipped), and `agy models`
 (the default comes from Agy's settings). They run in frag's agent homes and an empty temporary
 folder without a model turn. Short agent and curl queries use a deadline and drain both output
-pipes while running. frag stops the process group it created before reaping the child. Curl
-ignores its default configuration and reads bearer headers from stdin. Agy's usage and catalog
+pipes while running. Total stdout is capped at 8 MiB, and only the last 64 KiB of stderr is
+retained. A stdout overflow stops the query. frag stops the process group it created before
+reaping the child. Curl ignores its default configuration and reads bearer headers from stdin. Agy's usage and catalog
 commands clear inherited Antigravity profile-directory overrides.
 
 **Custom keybindings** (`[keys]` in `config.toml`, editable in Settings -> `Keys` tab): every main
@@ -1074,10 +1075,13 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   tracked root includes its eligible files. Undo per task or file is a new task that can itself
   be undone. A file the snapshot could not hold (over `snapshot_max_file_mb`, past
   `snapshot_max_files`, or not a regular file) is listed as omitted; undo refuses it and never
-  deletes or overwrites it. Undo checks every file first, writes restored files to temporary
-  siblings, then renames them. An existing file keeps its permissions; the snapshot restores
-  only the executable bit. A deleted file comes back as 0600 (0700 when executable), never wider.
-  A failed rename removes the staged files and names the files already restored. The Claude hook
+  deletes or overwrites it. Undo checks every selected file's live bytes and executable bit
+  against the post-task snapshot before restoring any of them, including paths now ignored by
+  Git. A recreated file blocks undo and is named in the error. Undo prepares temporary siblings
+  before restoring files, using a no-overwrite operation when the snapshot expects absence.
+  An existing file keeps its permissions apart from the restored executable bit. A deleted file
+  comes back as 0600 (0700 when executable). A failed restore removes the staged files and names
+  the files already restored. The Claude hook
   acquires an immediate transaction for binding and enqueue, then waits up to five seconds for
   frag to capture an edit baseline. For Codex, frag reverses eligible patches on a private copy
   and checks that forward application reproduces the observed bytes. Deletion undo requires a
@@ -1088,18 +1092,23 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   history is never rewritten; a conflicted revert is aborted. Branch switches and merges use
   `--no-overwrite-ignore`, so an ignored local file stops the action instead of being
   overwritten. The Session branch card shows the base, commit count and merge, keep and discard
-  options. Merge fast-forwards and discard requires typing `discard`. Untracked files stay in
-  the folder. The task Diff and the branch card name new protected untracked files excluded from
-  commits, without displaying their contents. Ignored files are excluded from these notices.
-  frag never pushes.
+  options. Merge fast-forwards to the crew commit. On failure it reports the cause and returns
+  to the crew branch without leaving a merge in progress. Discard requires typing `discard` and
+  deletes the branch only at the confirmed commit when no worktree has it checked out. Task
+  capture stages in a private index. The task Diff and branch card name new protected additions
+  excluded from the commit, including staged files, without displaying their contents. Protected
+  files tracked at the baseline are captured as usual. Excluded files stay in the folder.
+  Artifact and protected names are relative to the repository or snapshot root. Actual agent,
+  SSH and frag directories are protected by absolute path. frag never pushes.
 - `off`: edited files only, listed from events; no undo.
 - Undo names the task, selected file or files, source snapshot or commit, and effect. It requires
-  typing `undo`. The Diff tab reads captured changes and selected patches in the background,
-  drops stale reads, and scrolls patches horizontally. New Session checks Git status in the
-  background for the selected folder. While the local Executor runs, the open Diff tab refreshes the current patch in the background
-  about every two seconds. A read uses a temporary Git index and object directory, excludes ignored
-  and protected untracked files, and leaves the repository and snapshot store untouched. Live and
-  captured patch previews use the same size limit. The captured patch takes over when available.
+  typing `undo`. The Diff tab reads captured changes and patches in the background with a
+  deadline and cancels outstanding reads when their console, tab or selection changes. Captured
+  Git reads keep lazy fetching disabled and report missing objects as unavailable. Patches scroll
+  horizontally. While the local Executor runs, the Diff tab refreshes about every two seconds
+  using a temporary Git index and object directory outside tracked roots, the Git common
+  directory and frag's data tree. Live reads omit protected additions and untracked ignored files.
+  Live and captured patch previews use the same size limit. The captured patch takes over when available.
 
 **Approvals and cards.** `[crew] approvals`: `auto` (default; write roles run with the agent's
 automatic mode), `ask` (every permission request becomes a card), `bypass` (needs the typed word
@@ -1362,9 +1371,11 @@ active gives way to the title and State.
   model is saved on the new crew as the live default's ID if the catalog is ready.
   `git` needs a clean repository root on a branch with a commit: on a dirty root (any preset but `review-only`) the
   Changes row says `git needs a clean tree: commit/stash or pick snapshots`, and `enter` shows that
-  reason instead of starting the crew (the folder's git state is read again on `enter`). When a
-  Folder or Changes note does not fit the dialog's width (60 and 50 columns), it wraps onto
-  additional lines. Errors wrap too. `bypass` needs the word typed. When the folder has
+  reason instead of starting the crew. Folder probes and crew creation, including the final Git
+  status check and branch switch, run in the background. After confirmation the dialog shows
+  `starting…` and accepts no second start. Closing it leaves the confirmed start running and
+  the crew appears in the session list when ready. When a Folder or Changes note exceeds the
+  dialog's width (60 and 50 columns), it wraps onto additional lines. Errors wrap too. `bypass` needs the word typed. When the folder has
   more snapshot candidates than `snapshot_max_files` (default 20k, after the tracker's excludes),
   the Changes row says `big folder (>20k files): tracks edited files only`; a background thread
   lists the folder, so the dialog does not wait for it. At most one check runs; while the folder is

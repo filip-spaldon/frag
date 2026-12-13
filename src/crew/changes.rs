@@ -5,11 +5,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+pub(crate) const DIFF_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[path = "live_diff.rs"]
 pub mod live_diff;
@@ -17,6 +21,9 @@ pub mod live_diff;
 /// Lists untracked files using the worktree and repository ignore rules.
 const LIST_FILES: &[&str] = &["ls-files", "--others", "--exclude-standard", "-z"];
 const GIT_STATUS: &[&str] = &["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"];
+// add -u can stage an intent-to-add path, so include those entries in the initial check.
+const INDEX_ADDITIONS: &[&str] = &["diff", "--cached", "--ita-visible-in-index", "--name-only",
+    "--diff-filter=A", "--no-renames", "-z"];
 const STAGE_SNAPSHOT: &[&str] = &["update-index", "--add", "--replace", "-z", "--stdin"];
 const EXCLUDES: &str = ".git\ntarget/\nnode_modules/\n.venv/\n";
 
@@ -101,7 +108,7 @@ impl Tracker {
                     tracker.roots.push(root.canonicalize()?);
                 }
                 for root in &tracker.roots {
-                    safe_path(root)?;
+                    safe_location(root)?;
                 }
                 let stores = data.join("snapshots");
                 fs::DirBuilder::new().recursive(true).mode(0o700).create(&stores)?;
@@ -146,7 +153,7 @@ impl Tracker {
             }
             Changes::Git => {
                 let status = self.clean_status()?;
-                protected_before.extend(untracked_status(&status).filter(|path| !candidate(&self.repo.join(path)))
+                protected_before.extend(untracked_status(&status).filter(|path| !candidate(&self.repo, path))
                     .map(Path::to_path_buf));
                 self.head.clone()
             }
@@ -171,11 +178,16 @@ impl Tracker {
             self.git(&["switch", "--no-overwrite-ignore", "--", &base], &[], None)
                 .with_context(|| format!("cannot switch back to {base}: the folder is still on {branch}"))?;
         }
-        let worktrees = self.git_text(&["worktree", "list", "--porcelain"])?;
-        ensure!(!worktrees.lines().any(|line| line == format!("branch refs/heads/{branch}")), "{branch} is checked out: kept");
-        let start = self.head.as_deref().context("missing start commit")?;
-        // Deleted only while it still points at the start commit: a branch that moved since is kept.
-        self.git(&["update-ref", "-d", &format!("refs/heads/{branch}"), start], &[], None)
+        self.delete_branch(&branch, self.head.as_deref().context("missing start commit")?)
+    }
+
+    fn delete_branch(&self, branch: &str, expected: &str) -> Result<()> {
+        let reference = format!("refs/heads/{branch}");
+        let worktrees = self.git(&["worktree", "list", "--porcelain", "-z"], &[], None)?;
+        let checked_out = format!("branch {reference}");
+        ensure!(!worktrees.split(|byte| *byte == 0).any(|field| field == checked_out.as_bytes()),
+            "{branch} is checked out: kept");
+        self.git(&["update-ref", "-d", &reference, expected], &[], None)
             .with_context(|| format!("{branch} moved or is in use: kept"))?;
         Ok(())
     }
@@ -368,20 +380,53 @@ impl Tracker {
                 Some(tree)
             }
             Changes::Git => {
-                let names = self.git(LIST_FILES, &[], None)?;
-                protected.extend(nul_paths(&names).filter(|path| !candidate(&self.repo.join(path))
+                let baseline = entry.before.as_deref().context("missing task baseline")?;
+                let index_path = self.git(&["rev-parse", "--path-format=absolute", "--git-path", "index"], &[], None)?;
+                let index_path = Path::new(OsStr::from_bytes(index_path.strip_suffix(b"\n").unwrap_or(&index_path)));
+                let mut index = IndexLock::new(index_path)?;
+                let private = tempfile::tempdir()?;
+                let private = private.path().join("index");
+                let git = |args: &[&str], input: Option<&[u8]>| {
+                    let mut cmd = self.command(None, false);
+                    cmd.env("GIT_INDEX_FILE", &private).args(["-c", "core.splitIndex=false"]);
+                    run_git(cmd, args, &[], input)
+                };
+                match fs::copy(index_path, &private) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        git(&["read-tree", baseline], None)?;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                let staged_protected = self.protected_index_additions(baseline, |args| git(args, None))?;
+                if !staged_protected.is_empty() {
+                    let paths = path_input(staged_protected.iter().map(PathBuf::as_path));
+                    git(&["update-index", "--force-remove", "-z", "--stdin"], Some(&paths))?;
+                    protected.extend(staged_protected);
+                }
+                let names = git(LIST_FILES, None)?;
+                protected.extend(nul_paths(&names).filter(|path| !candidate(&self.repo, path)
                     && !entry.protected_before.contains(*path)).map(Path::to_path_buf));
                 let paths: Vec<_> = git_candidates(&self.repo, &names).collect();
-                stage_git(&paths, |args, input| self.git(args, &[], input).map(|_| ()))?;
-                if accepted && !self.git(&["diff", "--cached", "--name-only", "-z"], &[], None)?.is_empty() {
-                    self.git(&["commit", "--no-gpg-sign", "-m", &entry.title,
-                        "-m", &format!("Frag-Session: {}\nFrag-Task: {task}", self.sid)], &[], None)?;
-                    self.head = Some(self.git_text(&["rev-parse", "HEAD"])?);
-                    self.head.clone()
-                } else if accepted {
+                stage_git(&paths, |args, input| git(args, input).map(|_| ()))?;
+                let tree = String::from_utf8(git(&["write-tree"], None)?)?.trim_end().to_owned();
+                if accepted {
+                    // Hold the real index lock while reviewing and committing the private index.
+                    // Publish the reviewed index only after the commit succeeds.
+                    std::io::copy(&mut fs::File::open(&private)?, &mut index.file)?;
+                    if let Ok(meta) = fs::metadata(index_path) { index.file.set_permissions(meta.permissions())?; }
+                    index.file.sync_all()?;
+                    self.check_head()?;
+                    if !git(&["diff", "--cached", "--name-only", "-z", baseline, "--"], None)?.is_empty() {
+                        git(&["commit", "--no-gpg-sign", "-m", &entry.title,
+                            "-m", &format!("Frag-Session: {}\nFrag-Task: {task}", self.sid)], None)?;
+                        self.head = Some(self.git_text(&["rev-parse", "HEAD"])?);
+                    }
+                    index.publish(index_path)?;
                     self.head.clone()
                 } else {
-                    Some(self.save_tree()?)
+                    self.keep_tree(&tree)?;
+                    Some(tree)
                 }
             }
             Changes::Off => None,
@@ -393,7 +438,19 @@ impl Tracker {
         self.stat(task)
     }
 
+    fn protected_index_additions(&self, baseline: &str, git: impl FnOnce(&[&str]) -> Result<Vec<u8>>)
+                                 -> Result<Vec<PathBuf>> {
+        let mut args = INDEX_ADDITIONS.to_vec();
+        args.extend([baseline, "--"]);
+        Ok(nul_paths(&git(&args)?).filter(|path| !candidate(&self.repo, path)).map(Path::to_path_buf).collect())
+    }
+
     pub fn diff(&self, task: TaskId, path: Option<&Path>) -> Result<String> {
+        self.diff_until(task, path, Instant::now() + DIFF_TIMEOUT, None)
+    }
+
+    pub(crate) fn diff_until(&self, task: TaskId, path: Option<&Path>, deadline: Instant,
+                            cancelled: Option<&AtomicBool>) -> Result<String> {
         let entry = self.tasks.get(&task).context("task has no changes")?;
         if self.mode == Changes::Off {
             return Ok(entry.edited.iter().filter(|p| path.is_none_or(|wanted| wanted == *p))
@@ -405,8 +462,8 @@ impl Tracker {
             return Ok(if entry.edited.contains(file) { format!("untracked edit (no undo) {}\n", file.display()) } else { String::new() });
         }
         let filter = path.map(|p| self.pathspec(p)).transpose()?;
-        let bytes = self.git(&["diff", "--no-ext-diff", "--no-textconv", "--no-renames", before, after, "--"],
-            &filter.iter().map(|p| p.as_os_str()).collect::<Vec<_>>(), None)?;
+        let bytes = self.read_git(&["diff", "--no-ext-diff", "--no-textconv", "--no-renames", before, after, "--"],
+            &filter.iter().map(|p| p.as_os_str()).collect::<Vec<_>>(), deadline, cancelled)?;
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
         if self.mode == Changes::Snapshots { text = self.relative_headers(&text); }
         if let Some(paths) = self.untracked_edits.get(&task) {
@@ -419,13 +476,17 @@ impl Tracker {
     }
 
     pub fn stat(&self, task: TaskId) -> Result<DiffStat> {
-        let entry = &self.tasks[&task];
+        self.stat_until(task, Instant::now() + DIFF_TIMEOUT, None)
+    }
+
+    pub(crate) fn stat_until(&self, task: TaskId, deadline: Instant, cancelled: Option<&AtomicBool>) -> Result<DiffStat> {
+        let entry = self.tasks.get(&task).context("task has no changes")?;
         let outside = entry.edited.iter().filter(|p| self.mode != Changes::Git || !p.starts_with(&self.repo)).cloned();
         if self.mode == Changes::Off {
             return Ok(DiffStat { files: outside.collect(), stat: String::new() });
         }
         let (before, after) = refs(entry)?;
-        let names = self.git(&["diff", "--name-only", "-z", "--no-renames", before, after, "--"], &[], None)?;
+        let names = self.read_git(&["diff", "--name-only", "-z", "--no-renames", before, after, "--"], &[], deadline, cancelled)?;
         let root = if self.mode == Changes::Snapshots { Path::new("/") } else { &self.repo };
         let mut files: BTreeSet<_> = nul_paths(&names).map(|p| root.join(p)).collect();
         if self.mode == Changes::Git {
@@ -434,7 +495,7 @@ impl Tracker {
         if let Some(untracked) = self.untracked_edits.get(&task) {
             files.extend(untracked.iter().cloned());
         }
-        let stat = self.git(&["diff", "--stat", "--no-ext-diff", "--no-textconv", before, after, "--"], &[], None)?;
+        let stat = self.read_git(&["diff", "--stat", "--no-ext-diff", "--no-textconv", before, after, "--"], &[], deadline, cancelled)?;
         Ok(DiffStat { files: files.into_iter().collect(), stat: String::from_utf8_lossy(&stat).into_owned() })
     }
 
@@ -500,7 +561,7 @@ impl Tracker {
                 // Check every file before touching any of them.
                 let mut restore = Vec::new();
                 for file in &files {
-                    safe_path(file)?;
+                    safe_location(file)?;
                     ensure!(!self.untracked_edits.get(&task).is_some_and(|paths| paths.contains(file)),
                         "no preimage for untracked edit: {}", file.display());
                     ensure!(!task_omitted.contains(file) && !current_omitted.contains(file),
@@ -509,11 +570,12 @@ impl Tracker {
                     let expected = self.snapshot_entry(&after, spec)?;
                     let actual = self.snapshot_entry(&current, spec)?;
                     ensure!(expected == actual, "file changed after task: {}", file.display());
+                    self.verify_postimage(file, expected.as_ref())?;
                     let original = self.snapshot_entry(&before, spec)?;
                     let blob = original.map(|(mode, hash)| {
                         self.git(&["cat-file", "blob", &hash], &[], None).map(|data| (mode, data))
                     }).transpose()?;
-                    restore.push((file.clone(), blob));
+                    restore.push((file.clone(), blob, expected));
                 }
                 // Undo is a task of its own: its before tree holds the state it replaces.
                 let id = self.tasks.keys().next().copied().unwrap_or(0).min(0) - 1;
@@ -521,7 +583,7 @@ impl Tracker {
                     title: format!("Undo task {task}"), before: Some(current), accepted: true, ..TaskChanges::default()
                 });
                 self.omitted.insert(id, current_omitted);
-                let applied = apply_restore(&restore);
+                let applied = apply_restore(&restore, |file, expected| self.verify_postimage(file, expected));
                 match self.capture() {
                     Ok((restored, restored_omitted)) => {
                         self.tasks.get_mut(&id).unwrap().after = Some(restored);
@@ -560,17 +622,30 @@ impl Tracker {
         }
         let base = self.base.as_deref().context("missing base branch")?;
         let branch = self.branch.as_deref().context("missing crew branch")?;
+        let expected = self.head.as_deref().context("missing crew commit")?;
         if action == EndAction::Merge {
-            self.git(&["merge-base", "--is-ancestor", &format!("refs/heads/{base}"), &format!("refs/heads/{branch}")], &[], None)?;
+            self.git(&["merge-base", "--is-ancestor", &format!("refs/heads/{base}"), expected], &[], None)
+                .context("cannot fast-forward the base branch to the crew commit")?;
         }
         // Never let a branch switch or merge overwrite an ignored local file.
         self.git(&["switch", "--no-overwrite-ignore", "--", base], &[], None)?;
+        self.finish_on_base(action, branch, expected)
+    }
+
+    fn finish_on_base(&self, action: EndAction, branch: &str, expected: &str) -> Result<()> {
         match action {
             EndAction::Merge => {
-                self.git(&["merge", "--ff-only", "--no-overwrite-ignore", &format!("refs/heads/{branch}")], &[], None)?;
+                if let Err(error) = self.git(&["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", expected], &[], None) {
+                    // A failed fast-forward leaves no merge to abort. Switch without clobbering
+                    // local files introduced while the operation was running.
+                    return match self.git(&["switch", "--no-overwrite-ignore", "--", branch], &[], None) {
+                        Ok(_) => Err(error.context(format!("merge failed; back on {branch}"))),
+                        Err(recovery) => Err(anyhow::anyhow!("merge failed: {error:#}; cannot switch back to {branch}: {recovery:#}")),
+                    };
+                }
             }
             EndAction::Discard => {
-                self.git(&["branch", "-D", "--", branch], &[], None)?;
+                self.delete_branch(branch, expected)?;
             }
             EndAction::Keep => {}
         }
@@ -649,7 +724,7 @@ impl Tracker {
         files.extend(self.explicit.iter().cloned());
         let mut included = Vec::new();
         for file in &files {
-            safe_path(file)?;
+            safe_location(file)?;
             if self.coverable(file)? {
                 included.push(file.clone());
             } else if fs::symlink_metadata(file).is_ok() {
@@ -684,7 +759,7 @@ impl Tracker {
             } else {
                 vec![root.clone()]
             };
-            for path in paths.into_iter().filter(|p| candidate(p)) {
+            for path in paths.into_iter().filter(|p| candidate(root, p.strip_prefix(root).unwrap_or(p))) {
                 match fs::symlink_metadata(&path) {
                     Ok(meta) if meta.is_file() && meta.len() <= self.max_bytes => {
                         files.insert(path);
@@ -710,11 +785,16 @@ impl Tracker {
 
     fn save_tree(&self) -> Result<String> {
         let tree = self.git_text(&["write-tree"])?;
-        self.git(&["update-ref", &format!("refs/frag/trees/{tree}"), &tree], &[], None)?;
+        self.keep_tree(&tree)?;
         Ok(tree)
     }
 
-    fn snapshot_entry(&self, tree: &str, path: &Path) -> Result<Option<(u32, String)>> {
+    fn keep_tree(&self, tree: &str) -> Result<()> {
+        self.git(&["update-ref", &format!("refs/frag/trees/{tree}"), tree], &[], None)?;
+        Ok(())
+    }
+
+    fn snapshot_entry(&self, tree: &str, path: &Path) -> Result<Option<SnapshotEntry>> {
         let bytes = self.git(&["ls-tree", "-z", tree, "--"], &[path.as_os_str()], None)?;
         if bytes.is_empty() {
             return Ok(None);
@@ -725,6 +805,23 @@ impl Tracker {
         ensure!(fields.next() == Some("blob"), "snapshot path is not a regular file");
         let mode = match mode { "100644" => 0o644, "100755" => 0o755, _ => bail!("unsupported snapshot file mode") };
         Ok(Some((mode, fields.next().context("missing blob id")?.into())))
+    }
+
+    fn verify_postimage(&self, file: &Path, expected: Option<&SnapshotEntry>) -> Result<()> {
+        let live = file_metadata(file)?;
+        let matches = match (expected, live) {
+            (None, None) => true,
+            (Some((mode, hash)), Some(meta)) if meta.len() <= self.max_bytes => {
+                let executable = meta.permissions().mode() & 0o100 != 0;
+                let data = self.git(&["cat-file", "blob", hash], &[], None)?;
+                let mut live = Vec::new();
+                fs::File::open(file)?.take(data.len() as u64 + 1).read_to_end(&mut live)?;
+                executable == (*mode == 0o755) && live == data
+            }
+            _ => false,
+        };
+        ensure!(matches, "file changed after task: {}", file.display());
+        Ok(())
     }
 
     /// Snapshot trees are rooted at `/`, so git names files `a/dev/shm/...`. Show them relative to
@@ -784,17 +881,16 @@ impl Tracker {
 
     fn git_with_worktree(&self, args: &[&str], paths: &[&OsStr], input: Option<&[u8]>,
                          worktree: Option<&Path>) -> Result<Vec<u8>> {
-        let mut cmd = self.command(worktree, args.first() == Some(&"init"));
-        if input.is_some() {
-            cmd.stdin(Stdio::piped());
-        } else {
-            cmd.stdin(Stdio::null());
-        }
-        let mut child = cmd.args(args).args(paths).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-        let input_result = input.map(|bytes| child.stdin.take().unwrap().write_all(bytes)).transpose();
-        let output = child.wait_with_output()?;
-        check_git(&output, args.first().copied().unwrap_or("git"))?;
-        input_result?;
+        run_git(self.command(worktree, args.first() == Some(&"init")), args, paths, input)
+    }
+
+    pub(crate) fn read_git(&self, args: &[&str], paths: &[&OsStr], deadline: Instant,
+                           cancelled: Option<&AtomicBool>) -> Result<Vec<u8>> {
+        let mut cmd = self.command(None, false);
+        read_only_git(&mut cmd);
+        let output = crate::query_child::QueryChild::output_cancellable(cmd.args(args).args(paths), &[], deadline, cancelled)
+            .with_context(|| format!("git {} read failed", args[0]))?;
+        check_git(&output, args[0])?;
         Ok(output.stdout)
     }
 
@@ -819,6 +915,50 @@ impl Tracker {
         }
         cmd
     }
+}
+
+fn read_only_git(cmd: &mut Command) {
+    // Older Git versions can ignore GIT_NO_LAZY_FETCH. Block transport there as well.
+    cmd.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "").env("GIT_TERMINAL_PROMPT", "0");
+}
+
+// Reserve the real Git index while building and committing a private copy.
+struct IndexLock {
+    path: Option<PathBuf>,
+    file: fs::File,
+}
+
+impl IndexLock {
+    fn new(index: &Path) -> Result<Self> {
+        let mut path = index.as_os_str().to_os_string();
+        path.push(".lock");
+        let path = PathBuf::from(path);
+        let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        Ok(Self { path: Some(path), file })
+    }
+
+    fn publish(&mut self, index: &Path) -> Result<()> {
+        fs::rename(self.path.as_ref().unwrap(), index)?;
+        self.path = None;
+        Ok(())
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path { let _ = fs::remove_file(path); }
+    }
+}
+
+fn run_git(mut cmd: Command, args: &[&str], paths: &[&OsStr], input: Option<&[u8]>) -> Result<Vec<u8>> {
+    cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut child = cmd.args(args).args(paths).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let input_result = input.map(|bytes| child.stdin.take().unwrap().write_all(bytes)).transpose();
+    let output = child.wait_with_output()?;
+    check_git(&output, args.first().copied().unwrap_or("git"))?;
+    input_result?;
+    Ok(output.stdout)
 }
 
 fn check_git(output: &Output, command: &str) -> Result<()> {
@@ -866,7 +1006,7 @@ pub fn too_many_files(root: &Path, max_files: usize, max_bytes: u64) -> Result<b
         let mut big = false;
         for name in BufReader::new(child.stdout.take().context("no git output")?).split(0) {
             let path = root.join(OsStr::from_bytes(&name?));
-            if candidate(&path) && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= max_bytes) {
+            if candidate(&root, path.strip_prefix(&root)?) && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= max_bytes) {
                 count += 1;
                 if count > max_files { big = true; break; }
             }
@@ -895,34 +1035,60 @@ fn untracked_status(status: &[u8]) -> impl Iterator<Item = &Path> {
 
 pub(crate) fn dirty_status(root: &Path, status: &[u8]) -> bool {
     nul_paths(status).any(|line| line.as_os_str().as_bytes().strip_prefix(b"?? ")
-        .is_none_or(|path| candidate(&root.join(OsStr::from_bytes(path)))))
+        .is_none_or(|path| candidate(root, Path::new(OsStr::from_bytes(path)))))
 }
 
 fn git_candidates<'a>(root: &'a Path, names: &'a [u8]) -> impl Iterator<Item = &'a Path> {
-    nul_paths(names).filter(|path| candidate(&root.join(path)))
+    nul_paths(names).filter(|path| candidate(root, path))
 }
 
 fn stage_git(paths: &[&Path], mut git: impl FnMut(&[&str], Option<&[u8]>) -> Result<()>) -> Result<()> {
     git(&["add", "-u"], None)?;
     if !paths.is_empty() {
-        let mut input = Vec::new();
-        for path in paths {
-            input.extend_from_slice(path.as_os_str().as_encoded_bytes());
-            input.push(0);
-        }
+        let input = path_input(paths.iter().copied());
         git(&["add", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(&input))?;
     }
     Ok(())
 }
 
-fn candidate(path: &Path) -> bool {
-    !path.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".ssh" | ".claude" | ".codex"
-        | ".agents" | ".gemini" | ".aws" | ".gnupg" | ".env" | ".claude.json" | "target" | "node_modules" | ".venv")))
-        && !path.ancestors().any(|p| [".config/frag", ".local/share/frag", ".local/state/frag"].iter().any(|suffix| p.ends_with(suffix)))
+fn path_input<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<u8> {
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        input.push(0);
+    }
+    input
+}
+
+fn protected_name(path: &Path) -> bool {
+    path.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".ssh" | ".claude" | ".codex"
+        | ".agents" | ".gemini" | ".aws" | ".gnupg" | ".env" | ".claude.json")))
+        || path.ancestors().any(|p| [".config/frag", ".local/share/frag", ".local/state/frag"].iter().any(|suffix| p.ends_with(suffix)))
+}
+
+fn protected_location(path: &Path) -> bool {
+    crate::config::Paths::from_env().is_ok_and(|paths| {
+        [".ssh", ".claude", ".codex", ".gemini", ".agents", ".aws", ".gnupg", ".claude.json"]
+            .iter().any(|name| path.starts_with(paths.home.join(name)))
+            || [&paths.config_dir, &paths.data_dir, &paths.state_dir].iter().any(|dir| path.starts_with(dir))
+    })
+}
+
+fn artifact_name(path: &Path) -> bool {
+    path.components().any(|c| matches!(c.as_os_str().to_str(), Some("target" | "node_modules" | ".venv")))
+}
+
+fn candidate(root: &Path, path: &Path) -> bool {
+    !protected_name(path) && !artifact_name(path) && !protected_location(&root.join(path))
 }
 
 pub fn safe_path(path: &Path) -> Result<()> {
-    ensure!(path.is_absolute() && candidate(path), "protected or relative path");
+    ensure!(!protected_name(path) && !artifact_name(path), "protected path {}", path.display());
+    safe_location(path)
+}
+
+fn safe_location(path: &Path) -> Result<()> {
+    ensure!(path.is_absolute() && !protected_location(path), "protected or relative path {}", path.display());
     let mut prefix = PathBuf::new();
     for component in path.components() {
         ensure!(matches!(component, Component::RootDir | Component::Normal(_)), "unsafe path component");
@@ -949,6 +1115,10 @@ fn file_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
 
 pub fn write_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     safe_path(path)?;
+    write_safe_file(path, bytes, mode)
+}
+
+fn write_safe_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     let parent = path.parent().context("file has no parent")?;
     ensure!(parent.is_dir(), "file parent must already exist");
     let existing = file_metadata(path)?;
@@ -980,21 +1150,22 @@ fn restore_exec(perms: u32, snapshot: u32) -> u32 {
 
 // Writes every restored file to a temporary sibling first, then renames them all and
 // deletes the files the task created. A failure before the renames changes nothing.
-type Restore = (PathBuf, Option<(u32, Vec<u8>)>);
+type SnapshotEntry = (u32, String);
+type Restore = (PathBuf, Option<(u32, Vec<u8>)>, Option<SnapshotEntry>);
 
-fn apply_restore(restore: &[Restore]) -> Result<()> {
+fn apply_restore(restore: &[Restore], verify: impl Fn(&Path, Option<&SnapshotEntry>) -> Result<()>) -> Result<()> {
     let mut staged = Vec::new();
     let prepared = (|| -> Result<()> {
-        for (file, blob) in restore {
+        for (file, blob, _) in restore {
             if let Some((mode, data)) = blob {
                 let parent = file.parent().context("file has no parent")?;
                 if !parent.exists() {
-                    safe_path(parent)?;
+                    safe_location(parent)?;
                     fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
                 }
                 let tmp = parent.join(format!(".frag-undo-{}", uuid::Uuid::new_v4()));
                 staged.push(tmp.clone());
-                write_file(&tmp, data, Some(*mode))?;
+                write_safe_file(&tmp, data, Some(*mode))?;
                 if let Some(meta) = file_metadata(file)? {
                     fs::set_permissions(&tmp, fs::Permissions::from_mode(restore_exec(meta.permissions().mode() & 0o777, *mode)))?;
                 }
@@ -1010,9 +1181,20 @@ fn apply_restore(restore: &[Restore]) -> Result<()> {
     }
     let mut staged = staged.into_iter();
     let mut done = Vec::new();
-    for (file, blob) in restore {
-        let step = safe_path(file).and_then(|()| match blob {
-            Some(_) => Ok(fs::rename(staged.next().context("missing staged undo file")?, file)?),
+    for (file, blob, expected) in restore {
+        let step = safe_location(file).and_then(|()| verify(file, expected.as_ref())).and_then(|()| match blob {
+            Some(_) => {
+                let tmp = staged.next().context("missing staged undo file")?;
+                if expected.is_none() {
+                    let result = fs::hard_link(&tmp, file);
+                    let _ = fs::remove_file(&tmp);
+                    result?;
+                } else if let Err(error) = fs::rename(&tmp, file) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(error.into());
+                }
+                Ok(())
+            }
             None => match fs::remove_file(file) {
                 Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
                 _ => Ok(()),
@@ -1184,6 +1366,184 @@ mod tests {
         t.undo(-1, None, "undo")?;
         assert_eq!(fs::read_to_string(cwd.join("created"))?, "created\n");
         Ok(())
+    }
+
+    #[test]
+    fn undo_refuses_a_recreated_ignored_file_before_restoring_any_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cwd = temp.path().join("repo");
+        fs::create_dir(&cwd)?;
+        fs::write(cwd.join("a"), "before")?;
+        let deleted = cwd.join("removed");
+        fs::write(&deleted, "old")?;
+        let mut tracker = Tracker::new(Changes::Snapshots, &cwd, &temp.path().join("data"), "ignored", &[], (50, 5))?;
+        tracker.begin_task(1, "Delete or change files")?;
+        fs::write(cwd.join("a"), "after")?;
+        fs::remove_file(&deleted)?;
+        tracker.end_task(1, true)?;
+        fs::write(&deleted, "user data")?;
+        fs::write(cwd.join(".gitignore"), "removed\n")?;
+        let error = tracker.undo(1, None, "undo").unwrap_err().to_string();
+        assert!(error.contains("file changed after task") && error.contains("removed"), "{error}");
+        assert_eq!(fs::read(&deleted)?, b"user data");
+        assert_eq!(fs::read(cwd.join("a"))?, b"after");
+        Ok(())
+    }
+
+    #[test]
+    fn private_git_capture_excludes_staged_protected_additions_but_keeps_baseline_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cwd = temp.path();
+        repo(cwd)?;
+        let mut tracker = Tracker::new(Changes::Git, cwd, cwd, "stage", &[], (50, 5))?;
+        fs::write(cwd.join(".claude.json"), "tracked baseline\n")?;
+        tracker.git(&["add", "--", ".claude.json"], &[], None)?;
+        tracker.git(&["commit", "-m", "Track existing file"], &[], None)?;
+        tracker.adopt_head()?;
+        tracker.begin_task(1, "Capture only reviewed files")?;
+        fs::write(cwd.join(".env"), "staged secret\n")?;
+        fs::create_dir(cwd.join("nested"))?;
+        fs::write(cwd.join("nested/.env"), "intent to add secret\n")?;
+        fs::write(cwd.join(".claude.json"), "tracked update\n")?;
+        fs::write(cwd.join("source"), "ordinary file\n")?;
+        fs::write(cwd.join(".git/info/exclude"), ".env\n")?;
+        tracker.git(&["add", "-f", "--", ".env"], &[], None)?;
+        tracker.git(&["add", "-f", "-N", "--", "nested/.env"], &[], None)?;
+        tracker.git(&["update-index", "--split-index"], &[], None)?;
+        let index = fs::read(cwd.join(".git/index"))?;
+        tracker.end_task(1, false)?;
+        assert_eq!(fs::read(cwd.join(".git/index"))?, index);
+        assert!(!tracker.diff(1, None)?.contains("staged secret"));
+        assert_eq!(tracker.tasks[&1].protected, [PathBuf::from(".env"), PathBuf::from("nested/.env")].into());
+        let captured = tracker.end_task(1, true)?;
+        assert_eq!(captured.files, [cwd.canonicalize()?.join(".claude.json"), cwd.canonicalize()?.join("source")]);
+        assert_eq!(tracker.git_text(&["show", "HEAD:.claude.json"])?, "tracked update");
+        assert!(tracker.git_text(&["show", "HEAD:.env"]).is_err());
+        assert_eq!(fs::read(cwd.join(".env"))?, b"staged secret\n");
+        assert_eq!(fs::read(cwd.join("nested/.env"))?, b"intent to add secret\n");
+        tracker.begin_task(2, "Clean index")?;
+        Ok(())
+    }
+
+    #[test]
+    fn discard_keeps_a_branch_advanced_after_the_switch_to_base() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        repo(temp.path())?;
+        let tracker = Tracker::new(Changes::Git, temp.path(), temp.path(), "discard-race", &[], (50, 5))?;
+        let confirmed = tracker.head.as_deref().unwrap();
+        let branch = tracker.branch.as_deref().unwrap();
+        tracker.git(&["switch", "base"], &[], None)?;
+        tracker.git(&["commit", "--allow-empty", "-m", "Concurrent commit"], &[], None)?;
+        let advanced = tracker.git_text(&["rev-parse", "HEAD"])?;
+        tracker.git(&["branch", "-f", branch, &advanced], &[], None)?;
+        let error = tracker.finish_on_base(EndAction::Discard, branch, confirmed).unwrap_err();
+        assert!(error.to_string().contains("moved"));
+        assert_eq!(tracker.git_text(&["rev-parse", branch])?, advanced);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_failure_returns_to_the_clean_crew_branch() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        repo(temp.path())?;
+        let mut tracker = Tracker::new(Changes::Git, temp.path(), temp.path(), "merge-failure", &[], (50, 5))?;
+        tracker.begin_task(1, "Add a file")?;
+        fs::write(temp.path().join("crew-file"), "crew work")?;
+        tracker.end_task(1, true)?;
+        // Signed tips are required by the base checkout, so its merge rejects the unsigned tip.
+        tracker.git(&["config", "merge.verifySignatures", "true"], &[], None)?;
+        let error = format!("{:#}", tracker.finish(EndAction::Merge, None).err().context("merge should fail")?);
+        assert!(error.contains("merge failed; back on frag/merge-failure") && error.contains("signature"), "{error}");
+        tracker.check_head()?;
+        tracker.clean()?;
+        assert!(!temp.path().join(".git/MERGE_HEAD").exists());
+        assert_eq!(fs::read(temp.path().join("crew-file"))?, b"crew work");
+        tracker.git(&["config", "merge.verifySignatures", "false"], &[], None)?;
+        tracker.finish(EndAction::Merge, None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_names_only_exclude_paths_inside_the_tracked_root() -> Result<()> {
+        for mode in [Changes::Git, Changes::Snapshots] {
+            let temp = tempfile::tempdir()?;
+            let cwd = temp.path().join("target/work");
+            fs::create_dir_all(cwd.join("target"))?;
+            fs::write(cwd.join("target/cache"), "artifact")?;
+            if mode == Changes::Git { repo(&cwd)?; }
+            let mut tracker = Tracker::new(mode, &cwd, &temp.path().join("data"), "relative", &[], (50, 5))?;
+            tracker.begin_task(1, "Write ordinary source")?;
+            fs::write(cwd.join("source"), "source")?;
+            let mut expected = cwd.canonicalize()?;
+            expected.push("source");
+            assert_eq!(tracker.end_task(1, true)?.files, [expected]);
+            assert!(too_many_files(&cwd, 0, 1024)?);
+        }
+        let paths = crate::config::Paths::from_env()?;
+        assert!(!candidate(&paths.home.join(".ssh"), Path::new("source")));
+        assert!(!candidate(&paths.data_dir, Path::new("source")));
+        Ok(())
+    }
+
+    #[test]
+    fn captured_reads_do_not_fetch_missing_promisor_blobs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let origin = temp.path().join("origin");
+        let cwd = temp.path().join("partial");
+        fs::create_dir(&origin)?;
+        repo(&origin)?;
+        let source = Tracker::new(Changes::Off, &origin, temp.path(), "source", &[], (50, 5))?;
+        source.git(&["config", "uploadpack.allowFilter", "true"], &[], None)?;
+        let before = source.git_text(&["rev-parse", "HEAD"])?;
+        fs::write(origin.join("blob"), "missing blob\n")?;
+        source.git(&["add", "blob"], &[], None)?;
+        source.git(&["commit", "-m", "Add blob"], &[], None)?;
+        let after = source.git_text(&["rev-parse", "HEAD"])?;
+        let url = format!("file://{}", origin.display());
+        check_git(&Command::new("git").args(["clone", "--no-checkout", "--filter=blob:none", &url])
+            .arg(&cwd).output()?, "clone")?;
+        let mut tracker = Tracker::new(Changes::Off, &cwd, temp.path(), "partial", &[], (50, 5))?;
+        tracker.mode = Changes::Git;
+        tracker.repo = tracker.cwd.clone();
+        tracker.tasks.insert(1, TaskChanges { before: Some(before), after: Some(after), ..TaskChanges::default() });
+        let packs = || -> Result<BTreeSet<_>> {
+            Ok(fs::read_dir(cwd.join(".git/objects/pack"))?.map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<std::io::Result<_>>()?)
+        };
+        let original = packs()?;
+        assert!(tracker.stat(1).is_err());
+        assert!(tracker.diff(1, None).is_err());
+        assert_eq!(packs()?, original);
+        assert_eq!(tracker.git_text(&["show", "HEAD:blob"])?, "missing blob");
+        assert_ne!(packs()?, original, "the fixture can fetch the missing blob");
+        Ok(())
+    }
+
+    #[test]
+    fn captured_git_reads_respect_deadlines_and_cancel_running_children() -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let temp = tempfile::tempdir()?;
+        repo(temp.path())?;
+        let tracker = Tracker::new(Changes::Off, temp.path(), temp.path(), "read", &[], (50, 5))?;
+        let args = ["-c", "alias.slow=!sleep 30 & echo $! > helper; wait", "slow"];
+        let error = tracker.read_git(&args, &[], Instant::now() + Duration::from_millis(350), None).unwrap_err();
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
+        let helper = temp.path().join("helper");
+        crate::query_child::tests::assert_process_stopped(fs::read_to_string(&helper)?.trim());
+        fs::remove_file(&helper)?;
+        let cancelled = AtomicBool::new(false);
+        std::thread::scope(|scope| -> Result<()> {
+            let read = scope.spawn(|| tracker.read_git(&args, &[], Instant::now() + Duration::from_secs(3), Some(&cancelled)));
+            let end = Instant::now() + Duration::from_secs(2);
+            while fs::metadata(&helper).is_err() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancelled.store(true, Ordering::Relaxed);
+            let error = read.join().unwrap().unwrap_err();
+            assert!(format!("{error:#}").contains("query cancelled"));
+            crate::query_child::tests::assert_process_stopped(fs::read_to_string(helper)?.trim());
+            Ok(())
+        })
     }
 
     #[test]

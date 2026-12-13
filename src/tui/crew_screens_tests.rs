@@ -728,7 +728,6 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
     let output = worktree.join("target/screens");
     fs::create_dir_all(&output)?;
     for name in SCREENS {
-        // The tracker excludes any path with a `target` component.
         let dir = tempfile::Builder::new().prefix(".crew-screen-").tempdir_in(worktree)?;
         let dir_path = dir.path();
         let paths = Paths::with_home(dir_path);
@@ -866,6 +865,16 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
             text.push('\n');
             fs::write(output.join(format!("{stem}.txt")), text)?;
             fs::write(output.join(format!("{stem}.styles.tsv")), capture_style_runs(&buffer))?;
+            if matches!(name, "new" | "continue") {
+                crew_dialog(&mut fx.app).starting = true;
+                let pending = render_buffer(&mut fx.app, width, height);
+                crew_dialog(&mut fx.app).starting = false;
+                let text = buffer_text(&pending);
+                assert!(text.contains("starting…") && text.contains("esc Close"), "{stem}\n{text}");
+                let text = text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+                fs::write(output.join(format!("{stem}-starting.txt")), format!("{text}\n"))?;
+                fs::write(output.join(format!("{stem}-starting.styles.tsv")), capture_style_runs(&pending))?;
+            }
         }
         for width in 0..=50 {
             for height in 0..=8 {

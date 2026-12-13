@@ -677,10 +677,10 @@ impl Console {
     }
 
     /// Keeps the running task's changes current while the Diff tab is open.
-    pub(super) fn poll_diff(&mut self) -> bool {
+    pub(super) fn poll_diff(&mut self, data: &std::path::Path) -> bool {
         if self.tab != Tab::Diff || self.data.snapshot.is_some() { return false; }
         if self.diff.set_running(self.running_tasks(&self.data), false) { self.diff.refresh(&self.sid, &self.data.tracker); }
-        self.diff.poll(&self.data.tracker, std::time::Instant::now());
+        self.diff.poll(&self.data.tracker, data, std::time::Instant::now());
         self.diff.reading()
     }
 

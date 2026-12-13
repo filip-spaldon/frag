@@ -5,7 +5,11 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+const MAX_STDOUT: usize = 8 * 1024 * 1024;
+const STDERR_TAIL: usize = 64 * 1024;
 
 pub struct QueryChild {
     child: Option<Child>,
@@ -14,6 +18,7 @@ pub struct QueryChild {
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
     output: Vec<u8>,
+    stdout_bytes: usize,
     errors: Vec<u8>,
 }
 
@@ -23,7 +28,7 @@ impl QueryChild {
         let mut child = command.process_group(0)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let query = Self { stdin: child.stdin.take(), stdout: child.stdout.take(), stderr: child.stderr.take(),
-            child: Some(child), end, output: Vec::new(), errors: Vec::new() };
+            child: Some(child), end, output: Vec::new(), stdout_bytes: 0, errors: Vec::new() };
         for fd in [fd(&query.stdin), fd(&query.stdout), fd(&query.stderr)] {
             // SAFETY: Each descriptor is still owned by query. These are local pipe endpoints.
             if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
@@ -34,15 +39,22 @@ impl QueryChild {
     }
 
     pub fn output(command: &mut Command, input: &[u8], end: Instant) -> io::Result<Output> {
+        Self::output_cancellable(command, input, end, None)
+    }
+
+    pub fn output_cancellable(command: &mut Command, mut input: &[u8], end: Instant,
+                              cancelled: Option<&AtomicBool>) -> io::Result<Output> {
+        check_cancelled(cancelled)?;
         let mut query = Self::spawn(command, end)?;
-        query.write(input)?;
+        while !input.is_empty() { query.pump(end, &mut input, cancelled)?; }
         query.stdin = None;
         while query.stdout.is_some() || query.stderr.is_some() {
-            query.pump(end, &mut &[][..])?;
+            query.pump(end, &mut &[][..], cancelled)?;
         }
         // Observe exit without reaping: the leader's PID must stay reserved until we signal.
         let pid = query.child.as_ref().unwrap().id();
         loop {
+            check_cancelled(cancelled)?;
             let left = remaining(end)?;
             match exited(pid as libc::pid_t) {
                 Ok(true) => break,
@@ -57,7 +69,7 @@ impl QueryChild {
     }
 
     fn write(&mut self, mut bytes: &[u8]) -> io::Result<()> {
-        while !bytes.is_empty() { self.pump(self.end, &mut bytes)?; }
+        while !bytes.is_empty() { self.pump(self.end, &mut bytes, None)?; }
         Ok(())
     }
 
@@ -69,38 +81,61 @@ impl QueryChild {
 
     pub fn reply(&mut self, end: Instant, matches: impl Fn(&Value) -> bool) -> io::Result<Value> {
         let end = end.min(self.end);
+        let mut checked = 0;
         loop {
             remaining(end)?;
-            let end_of_frame = self.output.iter().position(|&b| b == b'\n').or_else(|| {
+            let end_of_frame = self.output[checked..].iter().position(|&b| b == b'\n')
+                .map(|at| checked + at).or_else(|| {
                 if self.stdout.is_none() { self.output.len().checked_sub(1) } else { None }
             });
             if let Some(at) = end_of_frame {
                 let frame = serde_json::from_slice(&self.output[..=at]);
                 self.output.drain(..=at);
+                checked = 0;
                 if let Ok(frame) = frame && matches(&frame) { return Ok(frame); }
             } else if self.stdout.is_none() {
                 return Err(io::Error::new(ErrorKind::UnexpectedEof, "query closed its output"));
             } else {
-                self.pump(end, &mut &[][..])?;
+                checked = self.output.len();
+                self.pump(end, &mut &[][..], None)?;
             }
         }
     }
 
-    fn pump(&mut self, end: Instant, input: &mut &[u8]) -> io::Result<()> {
+    fn pump(&mut self, end: Instant, input: &mut &[u8], cancelled: Option<&AtomicBool>) -> io::Result<()> {
+        check_cancelled(cancelled)?;
         let left = remaining(end)?;
+        let poll_for = if cancelled.is_some() { left.min(Duration::from_millis(20)) } else { left };
         let mut pipes = [
             libc::pollfd { fd: fd(&self.stdout), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: fd(&self.stderr), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: if input.is_empty() { -1 } else { fd(&self.stdin) }, events: libc::POLLOUT, revents: 0 },
         ];
         // SAFETY: pipes contains valid poll descriptors or -1. poll only updates revents.
-        if unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as libc::nfds_t, left.as_millis().clamp(1, i32::MAX as u128) as i32) } == -1 {
+        if unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as libc::nfds_t, poll_for.as_millis().clamp(1, i32::MAX as u128) as i32) } == -1 {
             let error = io::Error::last_os_error();
             return if error.kind() == ErrorKind::Interrupted { Ok(()) } else { Err(error) };
         }
+        check_cancelled(cancelled)?;
         remaining(end)?;
-        if pipes[0].revents != 0 { drain(&mut self.stdout, &mut self.output)?; }
-        if pipes[1].revents != 0 { drain(&mut self.stderr, &mut self.errors)?; }
+        if pipes[0].revents != 0 {
+            drain(&mut self.stdout, |bytes| {
+                self.stdout_bytes += bytes.len();
+                if self.stdout_bytes > MAX_STDOUT {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "query stdout exceeds 8 MiB"));
+                }
+                self.output.extend_from_slice(bytes);
+                Ok(())
+            })?;
+        }
+        if pipes[1].revents != 0 {
+            drain(&mut self.stderr, |bytes| {
+                let excess = (self.errors.len() + bytes.len()).saturating_sub(STDERR_TAIL);
+                self.errors.drain(..excess);
+                self.errors.extend_from_slice(bytes);
+                Ok(())
+            })?;
+        }
         if pipes[2].revents != 0 {
             match self.stdin.as_mut().unwrap().write(input) {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
@@ -129,6 +164,13 @@ impl Drop for QueryChild {
 
 fn fd(pipe: &Option<impl AsRawFd>) -> libc::c_int { pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd) }
 
+fn check_cancelled(cancelled: Option<&AtomicBool>) -> io::Result<()> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(io::Error::new(ErrorKind::Interrupted, "query cancelled"));
+    }
+    Ok(())
+}
+
 fn remaining(end: Instant) -> io::Result<Duration> {
     end.checked_duration_since(Instant::now()).ok_or_else(|| ErrorKind::TimedOut.into())
 }
@@ -137,11 +179,11 @@ fn retry(error: &io::Error) -> bool {
     matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
 }
 
-fn drain(pipe: &mut Option<impl Read>, output: &mut Vec<u8>) -> io::Result<()> {
+fn drain(pipe: &mut Option<impl Read>, consume: impl FnOnce(&[u8]) -> io::Result<()>) -> io::Result<()> {
     let mut buffer = [0; 8192];
     match pipe.as_mut().unwrap().read(&mut buffer) {
         Ok(0) => *pipe = None,
-        Ok(n) => output.extend_from_slice(&buffer[..n]),
+        Ok(n) => consume(&buffer[..n])?,
         Err(error) if retry(&error) => {}
         Err(error) => return Err(error),
     }
@@ -175,6 +217,34 @@ pub(crate) mod tests {
             assert!(Instant::now() < end, "query helper {pid} is still running");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn oversized_stdout_frames_fail_and_stderr_keeps_only_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.current_dir(dir.path()).args(["-c", "sleep 30 & echo $! > helper; head -c 9000000 /dev/zero; wait"]);
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut child = QueryChild::spawn(&mut command, end).unwrap();
+        let error = child.reply(end, |_| true).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("stdout exceeds 8 MiB"));
+        drop(child);
+        assert_process_stopped(std::fs::read_to_string(dir.path().join("helper")).unwrap().trim());
+
+        let mut command = Command::new("python3");
+        command.args(["-c", "import sys; sys.stdout.buffer.write((b'x' * 131071 + bytes([10])) * 65)"]);
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut child = QueryChild::spawn(&mut command, end).unwrap();
+        assert_eq!(child.reply(end, |_| true).unwrap_err().kind(), ErrorKind::InvalidData);
+
+        let output = QueryChild::output(Command::new("sh").args(["-c",
+            "printf discarded >&2; head -c 65536 /dev/zero >&2; printf tail >&2; printf ok"]),
+            &[], Instant::now() + Duration::from_secs(3)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"ok");
+        assert_eq!(output.stderr.len(), STDERR_TAIL);
+        assert!(output.stderr.starts_with(&[0]) && output.stderr.ends_with(b"tail"));
     }
 
     #[test]

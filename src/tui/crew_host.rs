@@ -17,13 +17,20 @@ pub(super) struct CrewHost {
 }
 
 impl CrewHost {
+    #[cfg(test)]
     pub fn start(&mut self, engine: Engine, command: Command) -> Result<()> {
         self.poll_finished();
         let sid = engine.id().to_owned();
         ensure!(!self.contains(&sid), "crew {sid} is already running here");
         let hosted = engine::host(engine, command, Arc::clone(&self.changes), None)?;
-        self.jobs.insert(sid, hosted.job);
+        self.register(sid, hosted);
         Ok(())
+    }
+
+    pub fn changes(&self) -> Arc<AtomicU64> { Arc::clone(&self.changes) }
+
+    pub fn register(&mut self, sid: String, hosted: engine::Hosted) {
+        self.jobs.insert(sid, hosted.job);
     }
 
     pub fn submit(&mut self, ctx: &Ctx, sid: &str, source: DriverSource,

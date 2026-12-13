@@ -123,8 +123,6 @@ pub fn push(agent: AgentKind, frame: &Value) {
 
 struct Slot<T> {
     state: State<T>,
-    /// Why the last fetch failed.
-    error: Option<String>,
     /// Not fetched again before this time (epoch ms; the wall clock also runs during suspend).
     next: i64,
     failures: u32,
@@ -132,35 +130,32 @@ struct Slot<T> {
 }
 
 impl<T> Slot<T> {
-    fn new(state: State<T>) -> Self { Self { state, error: None, next: 0, failures: 0, running: false } }
+    fn new(state: State<T>) -> Self { Self { state, next: 0, failures: 0, running: false } }
 
     fn due(&self, now: i64) -> bool {
         // A clock set back must not stop the refresh.
         !self.running && (now >= self.next || self.next - now > MAX_BACKOFF_MS)
     }
 
-    /// `keep`: a failed renewal leaves the last value until it expires.
-    fn finish(&mut self, result: Result<T, String>, now: i64, keep: bool) {
+    fn finish(&mut self, result: Result<T, String>, now: i64) {
         self.running = false;
         match result {
             Ok(value) => {
                 self.state = State::Ready(value, now);
-                self.error = None;
                 self.failures = 0;
                 self.next = now + INTERVAL_MS;
             }
             Err(error) => {
                 self.next = now + (INTERVAL_MS << self.failures.min(8)).min(MAX_BACKOFF_MS);
                 self.failures += 1;
-                if !keep || !matches!(self.state, State::Ready(..)) { self.state = State::Unavailable(error.clone()); }
-                self.error = Some(error);
+                self.state = State::Unavailable(error);
             }
         }
     }
 
     fn expire(&mut self, now: i64) {
         if let State::Ready(_, at) = self.state && !(0..=EXPIRE_MS).contains(&(now - at)) {
-            self.state = self.error.clone().map_or(State::Loading, State::Unavailable);
+            self.state = State::Loading;
         }
     }
 }
@@ -187,7 +182,7 @@ impl QuotaSlot {
     }
 
     fn finish(&mut self, result: Result<LiveQuota, String>, now: i64) {
-        self.snapshot.finish(result, now, false);
+        self.snapshot.finish(result, now);
         self.window_at.clear();
         self.schedule_reset(now);
     }
@@ -212,7 +207,6 @@ impl QuotaSlot {
             }
         }
         (*at, quota.fetched_at_ms) = (now, now);
-        self.snapshot.error = None;
         self.schedule_reset(now);
     }
 
@@ -365,7 +359,7 @@ impl Live {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::Quota(agent, result) => self.quotas.get_mut(&agent).unwrap().finish(result, now),
-                Event::Models(agent, result) => self.models.get_mut(&agent).unwrap().finish(result, now, true),
+                Event::Models(agent, result) => self.models.get_mut(&agent).unwrap().finish(result, now),
                 Event::Pushed(agent, windows) => self.quotas.get_mut(&agent).unwrap().push(windows, now),
             }
         }
@@ -556,7 +550,7 @@ pub mod tests {
     }
 
     #[test]
-    fn viewed_catalogs_refresh_every_minute_and_expire_after_failure() {
+    fn viewed_catalogs_refresh_every_minute_and_hide_failures_immediately() {
         let mut fx = Fx::new();
         assert_eq!(*fx.live.models(C), State::Loading);
         fx.settle(&[], &[C], T0);
@@ -570,9 +564,11 @@ pub mod tests {
 
         *fx.fake.models.lock().unwrap() = Some("timed out".into());
         fx.settle(&[], &[C], T0 + 2 * INTERVAL_MS);
-        assert!(matches!(fx.live.models(C), State::Ready(..)));
-        fx.settle(&[], &[C], T0 + 3 * INTERVAL_MS + 1);
         assert_eq!(*fx.live.models(C), State::Unavailable("timed out".into()));
+        *fx.fake.models.lock().unwrap() = None;
+        fx.live.retry_models(C);
+        fx.settle(&[], &[C], T0 + 2 * INTERVAL_MS + 1);
+        assert!(matches!(fx.live.models(C), State::Ready(list, _) if list[0].id == "replacement"));
         assert_eq!(fx.fake.count("quota"), 0);
     }
 

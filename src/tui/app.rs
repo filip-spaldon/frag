@@ -17,6 +17,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1030,8 +1031,8 @@ struct WorkspaceOpen {
 }
 
 /// The end of an old session's history, as the seed of the crew that continues it.
-fn continue_history(ctx: &Ctx, old: &str) -> Result<String> {
-    crate::crew::transcript::history_seed(&ctx.store.conn, old, CONTINUE_BUDGET)?
+fn continue_history(store: &crate::store::Store, old: &str) -> Result<String> {
+    crate::crew::transcript::history_seed(&store.conn, old, CONTINUE_BUDGET)?
         .context("this session has no history to continue")
 }
 
@@ -1041,6 +1042,15 @@ fn release_open(ctx: &Ctx, open: WorkspaceOpen) {
         let _ = workspace::unlock_session(&ctx.store, &ctx.paths, &ctx.cfg, &open.workspace, &open.snap_id, false);
     }
     drop(open.reservation);
+}
+
+fn discard_crew(store: &crate::store::Store, sid: &str) {
+    let _ = store.conn.execute("DELETE FROM sessions WHERE id=?1 OR parent_id=?1", [sid]);
+}
+
+struct CrewStart {
+    result: Receiver<Result<(String, crate::crew::engine::Hosted)>>,
+    mock: Option<crate::crew::driver::mock::Script>,
 }
 
 pub struct App {
@@ -1076,6 +1086,7 @@ pub struct App {
     workspace_open: Option<WorkspaceOpen>,
     quitting: Option<Quitting>,
     pub(super) crew_host: CrewHost,
+    crew_start: Option<CrewStart>,
     /// Live quotas and model catalogs; off until `tui::run` starts it.
     pub live: Live,
     /// Agents of the crews hosted here, read every 2 s: their quota is kept current.
@@ -1128,6 +1139,7 @@ impl App {
             workspace_open: None,
             quitting: None,
             crew_host: CrewHost::default(),
+            crew_start: None,
             live: Live::off(),
             crew_agents: Vec::new(),
             notifier: Default::default(),
@@ -1490,7 +1502,9 @@ impl App {
 
     /// Quits, or first asks what to do with agents that still run.
     fn request_quit(&mut self) {
-        if !self.crew_host.is_running() {
+        if self.crew_start.is_some() {
+            self.info("Crew starting…");
+        } else if !self.crew_host.is_running() {
             self.quit = true;
         } else {
             self.dialog = Some(Dialog::QuitRunning);
@@ -2673,7 +2687,7 @@ impl App {
     /// before the user confirms it.
     pub(super) fn open_continue(&mut self, old: &str) -> Result<()> {
         let session = self.ctx.store.session(old)?;
-        continue_history(&self.ctx, old)?;
+        continue_history(&self.ctx.store, old)?;
         let mut form = CrewNew::continuing(&self.ctx, &session)?;
         if let Some(script) = &self.crew_mock { form.mock_script = Some(script.clone()); }
         self.dialog = Some(Dialog::CrewNew(Box::new(form)));
@@ -2691,48 +2705,82 @@ impl App {
         cfg.changes = form.changes;
         cfg.approvals = form.approvals;
         cfg.questions = form.questions;
-        let _source = form.continues.as_ref().map(|old| launch::ActiveSessionLock::try_acquire(&self.ctx.paths, old)).transpose()?;
-        let seed = form.continues.as_ref().map(|old| Ok::<_, anyhow::Error>((old, continue_history(&self.ctx, old)?))).transpose()?;
-        let goal = match &seed {
-            Some((old, history)) => format!("Continue the earlier session {old} (\"{}\") as a crew. It has no native resume: its history from frag's \
-                database follows. Read it, then continue the work; ask the user when the next step is unclear.\n\n{history}",
-                self.ctx.store.session(old)?.title),
-            None => String::new(),
+        let paths = self.ctx.paths.clone();
+        let old = form.continues.clone();
+        let title = form.title.trim().to_owned();
+        let preset = form.preset.clone();
+        let extra = form.extra(&self.ctx, &folder);
+        let source = form.source();
+        let changes = self.crew_host.changes();
+        let (send, result) = mpsc::channel();
+        std::thread::Builder::new().name("frag-crew-start".into()).spawn(move || {
+            let start = || -> Result<_> {
+                let _source = old.as_ref().map(|old| launch::ActiveSessionLock::try_acquire(&paths, old)).transpose()?;
+                let store = crate::store::Store::open(&paths.db)?;
+                let seed = old.as_ref().map(|old| -> Result<_> {
+                    Ok((old, continue_history(&store, old)?, store.session(old)?.title))
+                }).transpose()?;
+                let goal = seed.as_ref().map_or_else(String::new, |(old, history, title)| format!(
+                    "Continue the earlier session {old} (\"{title}\") as a crew. It has no native resume: its history from frag's \
+                    database follows. Read it, then continue the work; ask the user when the next step is unclear.\n\n{history}"));
+                let mut engine = Engine::create_with_roles(crate::store::Store::open(&paths.db)?,
+                    paths, cfg, source, NewCrew {
+                        title: &title, goal: &goal, folder: &folder, preset: &preset, extra: &extra,
+                        bypass_confirmation: bypass.then_some("bypass"),
+                    }, roles)?;
+                let sid = engine.id().to_owned();
+                if let Some((old, history, _)) = &seed {
+                    let prepared = engine.set_context(history).and_then(|()| db::event(&store.conn, &sid, EventInput {
+                        kind: "continued", role: None, task: None, parent: None,
+                        text: &format!("Continues session {old}"), payload: serde_json::json!({"session": old}) }).map(drop));
+                    if let Err(error) = prepared {
+                        drop(engine);
+                        discard_crew(&store, &sid);
+                        return Err(error);
+                    }
+                }
+                let hosted = crate::crew::engine::host(engine, crate::crew::engine::Command::Run, changes, None)
+                    .inspect_err(|_| discard_crew(&store, &sid))?;
+                Ok((sid, hosted))
+            };
+            let _ = send.send(start());
+        })?;
+        self.crew_start = Some(CrewStart { result, mock: form.mock_script.clone() });
+        form.starting = true;
+        Ok(())
+    }
+
+    fn poll_crew_start(&mut self) {
+        let Some(start) = self.crew_start.as_ref() else { return };
+        let result = match start.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("crew start worker stopped")),
         };
-        let mut engine = Engine::create_with_roles(crate::store::Store::open(&self.ctx.paths.db)?,
-            self.ctx.paths.clone(), cfg, form.source(), NewCrew {
-                title: form.title.trim(), goal: &goal, folder: &folder, preset: &form.preset,
-                extra: &form.extra(&self.ctx, &folder),
-                bypass_confirmation: bypass.then_some("bypass"),
-            }, roles)?;
-        let sid = engine.id().to_owned();
-        if let Some((old, history)) = &seed {
-            // The goal card keeps a short goal; a restarted Coordinator gets the history from the crew's context.
-            let prepared = engine.set_context(history).and_then(|()| db::event(&self.ctx.store.conn, &sid, EventInput {
-                kind: "continued", role: None, task: None, parent: None,
-                text: &format!("Continues session {old}"), payload: serde_json::json!({"session": old}) }).map(drop));
-            if let Err(error) = prepared {
-                drop(engine);
-                self.discard_crew(&sid);
-                return Err(error);
+        let start = self.crew_start.take().unwrap();
+        let attached = matches!(&self.dialog, Some(Dialog::CrewNew(form)) if form.starting);
+        let result = result.and_then(|(sid, hosted)| {
+            self.crew_host.register(sid.clone(), hosted);
+            self.crew_mock = start.mock;
+            self.reload();
+            if attached {
+                self.dialog = None;
+                self.select_session(&sid);
+                self.open_console(sid)?;
+            } else {
+                self.info(format!("Crew {} started", cli::short(&sid)));
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            let message = format!("{error:#}");
+            if let Some(Dialog::CrewNew(form)) = &mut self.dialog && form.starting {
+                form.starting = false;
+                form.error = Some(message);
+            } else {
+                self.error(message);
             }
         }
-        self.host_new_crew(engine)?;
-        self.crew_mock = form.mock_script.clone();
-        self.reload();
-        self.select_session(&sid);
-        self.open_console(sid)
-    }
-
-    /// Hosts a crew that was just created. One that cannot start would stay `running` with no engine,
-    /// so it is removed again.
-    fn host_new_crew(&mut self, engine: crate::crew::engine::Engine) -> Result<()> {
-        let sid = engine.id().to_owned();
-        self.crew_host.start(engine, crate::crew::engine::Command::Run).inspect_err(|_| self.discard_crew(&sid))
-    }
-
-    fn discard_crew(&self, sid: &str) {
-        let _ = self.ctx.store.conn.execute("DELETE FROM sessions WHERE id=?1 OR parent_id=?1", [sid]);
     }
 
     fn open_console(&mut self, sid: String) -> Result<()> {
@@ -2748,6 +2796,14 @@ impl App {
     }
 
     fn crew_new_key(&mut self, mut form: Box<CrewNew>, key: KeyEvent) {
+        if form.starting {
+            if key.code == KeyCode::Esc {
+                self.info("Crew starting…");
+            } else {
+                self.dialog = Some(Dialog::CrewNew(form));
+            }
+            return;
+        }
         let result = (|| -> Result<bool> {
             match form.key(&self.ctx, &mut self.live, key)? {
                 crew_new::Action::Cancel => return Ok(true),
@@ -2757,8 +2813,8 @@ impl App {
                     form.saved(name);
                 }
                 action @ (crew_new::Action::Start | crew_new::Action::StartBypass) => {
+                    anyhow::ensure!(self.crew_start.is_none(), "A crew is already starting");
                     self.start_crew(&mut form, matches!(action, crew_new::Action::StartBypass))?;
-                    return Ok(true);
                 }
             }
             Ok(false)
@@ -3613,12 +3669,16 @@ impl App {
     }
 
     fn refresh_active_sessions(&mut self) {
+        // Probing takes shared locks briefly. Let the start worker acquire its exclusive locks first.
+        if self.crew_start.is_some() { return; }
         self.active_sessions = launch::active_session_ids(&self.ctx.paths);
         self.active_sessions_checked = Instant::now();
     }
 
     /// Polls running agents and dialogs. Returns true while the screen animates.
     pub fn tick(&mut self) -> bool {
+        let starting = self.crew_start.is_some();
+        self.poll_crew_start();
         let (crew_changed, completed) = self.crew_host.poll();
         if crew_changed && let Err(error) = self.notifier.observe(&self.ctx.store.conn, self.ctx.cfg.crew.notify) {
             self.error(format!("notifications: {error:#}"));
@@ -3628,7 +3688,7 @@ impl App {
         let db_changed = version != self.crew_db_version;
         self.crew_db_version = version;
         self.crew_stale |= crew_changed || db_changed;
-        let due = self.crew_stale && self.crew_reloaded.elapsed() >= CREW_RELOAD;
+        let due = self.crew_start.is_none() && self.crew_stale && self.crew_reloaded.elapsed() >= CREW_RELOAD;
         if due { self.crew_stale = false; self.crew_reloaded = Instant::now(); }
         let in_console = matches!(self.screen, Screen::Console(_));
         // The list is only reloaded while it can be seen; it catches up when the console closes.
@@ -3657,7 +3717,7 @@ impl App {
                     }
                 });
             }
-            diff_busy = console.poll_diff();
+            diff_busy = console.poll_diff(&self.ctx.paths.data_dir);
             if let Some(error) = problem { self.error(error); }
         }
         for (sid, result) in completed {
@@ -3681,14 +3741,15 @@ impl App {
             self.busy = Some(self.quit_status());
             return true;
         }
-        match &mut self.dialog {
+        let animating = match &mut self.dialog {
             Some(Dialog::Usage(f)) => self.live.refreshing(&f.shown()),
             Some(Dialog::CrewNew(f)) => {
                 f.poll_size(&self.ctx);
                 f.size_busy() || self.crew_host.is_running()
             }
             _ => diff_busy || self.crew_host.is_running(),
-        }
+        };
+        starting || animating
     }
 
     /// Tells the live service what is shown and gives the open screen its current numbers.

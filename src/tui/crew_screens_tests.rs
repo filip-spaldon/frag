@@ -22,8 +22,8 @@ const PROMPT: &str = "pridaj `frag crew ls` (zoznam crew sessions so stavom) a d
 const ALIAS_QUESTION: &str = "Where should alias fcl go? ~/.config/zsh has aliases.zsh and .zshrc.";
 const OPTIONS: [&str; 2] = ["aliases.zsh  (your other aliases are there)", ".zshrc"];
 const SIZES: [(u16, u16); 5] = [(160, 40), (120, 30), (60, 16), (50, 30), (160, 8)];
-const SCREENS: [&str; 24] = [
-    "approvals", "approve", "clarify", "console", "continue", "diff", "done", "git", "list",
+const SCREENS: [&str; 26] = [
+    "approvals", "approve", "chat-strip", "chat-card", "clarify", "console", "continue", "diff", "done", "git", "list",
     "model", "narrow", "new", "new-agent", "panes", "plan", "preset", "question", "rate", "roles", "route",
     "folder", "track", "title", "message",
 ];
@@ -193,6 +193,37 @@ impl Events<'_> {
     fn tool(&self, turn: Turn, name: &str, input: &str, result: &str, ok: bool) -> anyhow::Result<()> {
         let tool = self.child(turn, "tool_start", input, json!({"name":name}))?;
         self.child(Turn { id: tool, ..turn }, "tool_result", result, json!({"ok":ok}))?;
+        Ok(())
+    }
+
+    fn chat_sample(&self) -> anyhow::Result<()> {
+        self.system(0, "user", "Check the display for 界 and 👩‍💻.", Value::Null)?;
+        let coordinator = self.turn(1, Role::Coordinator, 0, 1, "Look up the display requirements")?;
+        let memory = self.child(coordinator, "tool_start", r#"{"query":"display width"}"#,
+            json!({"name":"mcp__frag__memory_query"}))?;
+        let history = self.child(coordinator, "tool_start", r#"{"turns":"1-3"}"#,
+            json!({"name":"mcp__frag__history_show"}))?;
+        self.child(Turn { id: history, ..coordinator }, "tool_result", "t1 user: Width\nt2 agent: Rows\nt3 user: Colors",
+            json!({"ok":true}))?;
+        self.child(Turn { id: memory, ..coordinator }, "tool_result", "2 hits", json!({"ok":true}))?;
+        self.message(coordinator, "Check wrapping and colors at every terminal size.")?;
+        let planner = self.turn(2, Role::Planner, 0, 1, "Plan the screen check")?;
+        self.message(planner, "Check the reports, then compare both layouts.")?;
+        self.system(2, "plan", "", json!({"first":1,"last":3}))?;
+        let executor = self.turn(3, Role::Executor, 1, 1, "Check the terminal sample")?;
+        self.tool(executor, "Read", r#"{"file_path":"docs/終端.md"}"#, "Display width fixture", true)?;
+        self.tool(executor, "Bash", r#"{"command":"make screens"}"#, "Rendered sample: 界 and 👩‍💻", true)?;
+        self.child(executor, "tool_start", r#"{"command":"make contrast"}"#, json!({"name":"Bash"}))?;
+        self.child(executor, "question", "Should the answer include narrow terminals?", json!({"question_id":301}))?;
+        self.system(4, "answer", "Yes, include 50 columns.", json!({"question_id":301}))?;
+        let tester = self.turn(5, Role::Tester, 1, 1, "Check wide characters")?;
+        self.handoff(tester, "crew_test", json!({"result":"pass","evidence":"Wide characters wrap cleanly."}))?;
+        let reviewer = self.turn(6, Role::Reviewer, 1, 1, "Review the screen")?;
+        self.child(reviewer, "thinking", "Checking the rule and role colors.", Value::Null)?;
+        self.handoff(reviewer, "crew_review", json!({"verdict":"accept","evidence":"The two layouts preserve the same content."}))?;
+        self.system(6, "accepted", "", json!({"task_ord":1,"all_done":true}))?;
+        let coordinator = self.turn(7, Role::Coordinator, 0, 1, "Report the screen check")?;
+        self.message(coordinator, "Both layouts keep 界 and 👩‍💻 readable.")?;
         Ok(())
     }
 
@@ -391,7 +422,9 @@ fn seed_dialog_size(events: &Events<'_>, tokens: i64) -> anyhow::Result<()> {
 
 fn seed_crew(fx: &Fx, name: &str, folder: &Path, alias: &Path) -> anyhow::Result<String> {
     let narrow = name == "narrow" || name == "finished-search";
+    let chat_sample = name.starts_with("chat-");
     let changes = match name {
+        "chat-strip" | "chat-card" => Changes::Off,
         "git" => Changes::Git,
         "stopped-sync" => Changes::Off,
         _ => Changes::Snapshots,
@@ -429,6 +462,7 @@ fn seed_crew(fx: &Fx, name: &str, folder: &Path, alias: &Path) -> anyhow::Result
         "route" => ("running", Role::Planner, 0_usize, 2, 80, 0, [4, 76, 0, 0, 0]),
         "plan" | "approvals" => ("running", Role::Executor, 1, 3, 92, 0, [4, 88, 0, 0, 0]),
         "clarify" => ("running", Role::Executor, 1, 5, 116, 0, [5, 88, 23, 0, 0]),
+        "chat-strip" | "chat-card" => ("done", Role::Coordinator, 0, 7, 44, 3, [8, 8, 12, 8, 8]),
         "console" => ("running", Role::Reviewer, 2, 10, 220, 1, [8, 88, 97, 17, 10]),
         "rate" => ("paused", Role::Reviewer, 2, 12, 224, 1, [9, 88, 97, 17, 13]),
         "model" => ("paused", Role::Reviewer, 2, 14, 225, 1, [10, 88, 97, 17, 13]),
@@ -458,7 +492,7 @@ fn seed_crew(fx: &Fx, name: &str, folder: &Path, alias: &Path) -> anyhow::Result
         db::status(conn, &sid, task.id, state)?;
         let test = (passed || n == ord && current == Role::Reviewer).then(|| json!({"result":"pass"}).to_string());
         let review = passed.then(|| json!({"verdict":"accept"}).to_string());
-        if !narrow && !list_child && n <= ord.max(accepted)
+        if !narrow && !list_child && !chat_sample && n <= ord.max(accepted)
             && !matches!(name, "route" | "new" | "preset" | "continue" | "list")
         {
             track_task(&mut tracker, task, folder, alias, passed)?;
@@ -473,7 +507,10 @@ fn seed_crew(fx: &Fx, name: &str, folder: &Path, alias: &Path) -> anyhow::Result
         conn.execute("UPDATE crew_tasks SET tries=?2,test_json=?3,review_json=?4,diff_stat=?5 WHERE id=?1",
             params![task.id, tries, test, review, stat])?;
     }
-    let waiting = if list_child {
+    let waiting = if chat_sample {
+        events.chat_sample()?;
+        Value::Null
+    } else if list_child {
         let prompts = if narrow { 4 } else { 3 };
         for prompt in 0..prompts { events.system(2 + prompt, "user", title, Value::Null)?; }
         Value::Null
@@ -728,6 +765,12 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
             "Message"
         }
         "done" => { sidebar_role(app, 2); "✓ Done" }
+        "chat-strip" | "chat-card" => {
+            use crate::tui::crew_chat::ChatStyle;
+            let Screen::Console(console) = &mut app.screen else { unreachable!() };
+            console.set_chat_capture_style(if name == "chat-strip" { ChatStyle::Strip } else { ChatStyle::Card });
+            "Both layouts keep"
+        }
         _ => unreachable!(),
     };
     Ok(marker)
@@ -960,12 +1003,29 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                 form.size_state().1.is_some()
             });
         }
+        let chat = name.starts_with("chat-");
+        if chat {
+            render_buffer(&mut fx.app, 160, 40);
+            fx.app.on_key(code(KeyCode::Tab));
+            fx.app.on_key(code(KeyCode::Home));
+            // Header, memory, history, Planner, Executor, Read, Bash.
+            for _ in 0..6 { fx.app.on_key(code(KeyCode::Down)); }
+            fx.app.on_key(code(KeyCode::Enter));
+            fx.app.on_key(code(KeyCode::End));
+            fx.app.on_key(code(KeyCode::Tab));
+        }
         for (width, height) in SIZES {
             // Each approval starts unread at the captured size.
             if matches!(name, "approve" | "narrow") && let Screen::Console(console) = &mut fx.app.screen {
                 console.start_approval_capture();
             }
             let stem = format!("{name}-{width}x{height}");
+            if chat {
+                render_buffer(&mut fx.app, width, height);
+                fx.app.on_key(code(KeyCode::Tab));
+                fx.app.on_key(code(KeyCode::End));
+                fx.app.on_key(code(KeyCode::Tab));
+            }
             let mut terminal = render_terminal(&mut fx.app, width, height);
             let cursor = terminal.backend().cursor_visible().then(|| terminal.get_cursor_position().unwrap());
             let buffer = terminal.backend().buffer();
@@ -1018,6 +1078,10 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                 ("new-agent" | "roles", _, 16..) => &["Claude", "7d ", " · now"],
                 ("model", 60.., _) => &["5h 33%  7d 66% · now"],
                 ("model", ..) => &["7d 66% · now"],
+                ("chat-strip" | "chat-card", 160, 40) => &["Planner", "Executor",
+                    "Tester", "Reviewer", "thinking", "Yes, include 50 columns.", "▾ Bash", "make contrast", "docs/終"],
+                ("chat-strip", _, _) => &["▌  Both layouts keep"],
+                ("chat-card", _, _) => &["│  Both layouts keep"],
                 ("console", 160, 40) => &["the Tester’s failure", "task 2 ✓ passed"],
                 ("done", 160, 40) => &["outside the repo · tracked by snapshots", "all tasks done"],
                 ("list", 160, 40) => &["! 1 in bg needs you", "■ 2/4 stopped"],
@@ -1049,6 +1113,26 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                 fs::write(output.join(format!("{stem}.cursor.txt")), format!("{} {}\n", cursor.x, cursor.y))?;
             }
             fs::write(output.join(format!("{stem}.styles.tsv")), capture_style_runs(buffer))?;
+            if chat {
+                fx.app.on_key(code(KeyCode::Tab));
+                fx.app.on_key(code(KeyCode::Home));
+                fx.app.on_key(code(KeyCode::Tab));
+                let mut seen = String::new();
+                // Capture all pages at compact sizes, through the Message box's page keys.
+                for page in 1..=64 {
+                    let buffer = render_buffer(&mut fx.app, width, height);
+                    let text = buffer_text(&buffer);
+                    if seen.ends_with(&text) { break; }
+                    seen.push_str(&text);
+                    let page_stem = format!("{stem}-page-{page:02}");
+                    fs::write(output.join(format!("{page_stem}.txt")), &text)?;
+                    fs::write(output.join(format!("{page_stem}.styles.tsv")), capture_style_runs(&buffer))?;
+                    fx.app.on_key(code(KeyCode::PageDown));
+                }
+                for part in ["Check the display", "display width", "✓ 3 turns", "▾ Bash", "make contrast", "thinking", "and 👩‍💻"] {
+                    assert!(seen.contains(part), "{stem} missing {part:?} across its pages\n{seen}");
+                }
+            }
             if matches!(name, "new" | "continue") {
                 crew_dialog(&mut fx.app).starting = true;
                 let pending = render_buffer(&mut fx.app, width, height);

@@ -1502,19 +1502,35 @@ active gives way to the title and State.
   for the active pane. `esc` returns to the list while the crew runs. Unsent input stays with
   the crew. Slash commands include `/pause /resume /steer /stop /fix /model /effort /agent /approvals`.
   F2 opens scrollable picker details. Refreshing a catalog requires renewed confirmation.
-- Chat projects events into role-turn blocks. A bold agent-colored role header shows the model,
-  effort, task number, retry and local clock. Older turns fall back to the current role
-  configuration. At narrow widths the header drops model and effort and tools use less padding.
-  User blocks have numbered messages or an answer heading. Messages and questions wrap by
+- Chat projects events into role-turn blocks. A bar in the role's color runs down the turn, and
+  its full-width header gives the role, model, effort, task number, retry and local clock. A dim
+  rule and, where height permits, a blank line separate turns. The screen capture test also
+  renders the same sample with rounded role-colored cards and the header and clock in the top
+  border. Older turns fall back to the current role configuration. At narrow widths the header
+  drops model and effort and tools use less padding. User blocks use their own full-width
+  background and have numbered messages or an answer heading. Messages and questions wrap by
   grapheme and display width. Long engine reports fold after 12 lines.
-  Tool rows show a short name, a readable argument and the result when it is known. A Codex
+  Tool rows show a short name and a readable argument. Every finished tool has a result, even if
+  another tool finishes first. History lookup reports the number of turns returned. A Codex
   patch shows each file separately with its additions and removals. Subagents show nested
   tools and report their tool count and tokens. Test and review verdicts, handoffs, questions
-  and approvals have their own markers. Adjacent bookkeeping events share a `frag` rule.
-  `enter` opens tool arguments, output and diffs, folded text, or a long message from the role
-  transcript. `↑↓` go by row and by line through a row taller than the view, `pgup`/`pgdn`
-  also scroll while the input has focus, and Chat follows new rows at the end. `f` filters by
-  role or subagent. Plan shows its version, the Planner's turn settings, time and task count.
+  and approvals have their own markers. frag events use single dim rules. Setup role changes
+  produce no log entries before the first user message, and consecutive changes to the same
+  role appear as one line with the latest settings. A memory pass appears as one dim result
+  line that opens to show its report.
+  Antigravity's ACP thought chunks appear as a closed dim thinking row. An ordinary Antigravity
+  message immediately followed by a tool call within the same turn appears as a closed dim
+  progress note. The Executor's `crew_done` summary and verification appear in one expandable
+  report row. Its repeated closing message is shown once, and the Coordinator's answer remains
+  visible.
+  Only role headers and rows with details are selection stops. `enter` folds or unfolds a turn
+  at its header, showing a one-line summary when folded. On a detail row it opens or closes
+  tool arguments, output and diffs, or other folded details. Prose scrolls without a selection
+  stop, including long messages recovered from the role transcript. `↑↓` move to the next stop
+  if it is in view or just beyond the edge, or scroll one line. `pgup` and `pgdn` scroll a page
+  even while the Message box has focus. `home` and `end` go to the ends while Chat has focus.
+  Chat follows new rows at the end and keeps the view and selection in place while reading
+  earlier rows. `f` filters by role or subagent. Plan shows its version, the Planner's turn settings, time and task count.
   Tasks show status or line changes, wrapped details, verification, attempts and recorded verdicts.
   `↑↓` scrolls and `enter` folds or expands selected task details. Text sent while Plan is open is a
   plan change for the Coordinator.

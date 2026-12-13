@@ -28,6 +28,7 @@ pub(super) struct AgyDriver {
     interrupted: bool,
     structured: bool,
     text: String,
+    progress: String,
     events: VecDeque<DriverEvent>,
     permissions: BTreeMap<String, (Value, Value)>,
     tools: BTreeMap<String, Tool>,
@@ -53,7 +54,7 @@ impl AgyDriver {
         let mut driver = Self {
             rpc, session: session.into(), effort, config: result["configOptions"].clone(), context_window: None,
             preamble: Some(setup.preamble), active: None, interrupted: false, structured: false,
-            text: String::new(), events: VecDeque::new(), permissions: BTreeMap::new(), tools: BTreeMap::new(),
+            text: String::new(), progress: String::new(), events: VecDeque::new(), permissions: BTreeMap::new(), tools: BTreeMap::new(),
         };
         let mut options = setup.options;
         // A default model without a thought-level selector cannot accept an effort.
@@ -138,7 +139,8 @@ impl AgyDriver {
                     });
                 }
                 let error = frame["error"]["message"].as_str();
-                let text = std::mem::take(&mut self.text);
+                let (mut text, progress) = (std::mem::take(&mut self.text), std::mem::take(&mut self.progress));
+                if text.trim().is_empty() { text = progress; }
                 if limited(&text) || error.is_some_and(limited) {
                     let now = chrono::Utc::now().timestamp();
                     let resets_at = error.and_then(|error| quota_reset(error, now))
@@ -173,7 +175,7 @@ impl AgyDriver {
             }
             Some("agent_thought_chunk") => {
                 if let Some(text) = update["content"]["text"].as_str() {
-                    self.events.push_back(DriverEvent::Message(text.into()));
+                    self.events.push_back(DriverEvent::Thinking(text.into()));
                 }
             }
             Some("tool_call" | "tool_call_update") => self.tool(update),
@@ -184,6 +186,10 @@ impl AgyDriver {
     fn tool(&mut self, update: &Value) {
         let Some(id) = update["toolCallId"].as_str() else { return };
         let tool = self.tools.entry(id.into()).or_insert_with(|| {
+            // Previous message chunks were delivered before this call. They are the reply only
+            // when the turn ends without more text.
+            let text = std::mem::take(&mut self.text);
+            if !text.trim().is_empty() { self.progress = text; }
             let name = update["title"].as_str().or_else(|| update["kind"].as_str()).unwrap_or("ACP tool");
             self.events.push_back(DriverEvent::ToolStart {
                 id: id.into(), name: name.into(), parent: None,

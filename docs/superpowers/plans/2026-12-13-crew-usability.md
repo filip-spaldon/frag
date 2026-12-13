@@ -98,9 +98,9 @@ Built into frag, works like fzf, no external program: the list stays inside the 
   at most 3 turns and both parts answered.
 
 ## G. Slimmer agent homes
-The homes `~/.local/share/frag/env/<agent>` stay: they keep roles apart from the user's own agents, history and logins. They were made for
-interactive launches, which are gone, so a role now loads things it cannot use. The user agreed to drop what is left from the old version
-(2026-12-13). Transcripts, logins, shared skills, memory and MCP stay.
+The homes `~/.local/share/frag/env/<agent>` stay: they keep roles apart from the user's own agents, history and logins. A role now also loads what
+only an interactive agent needs. Because `frag <agent>` comes back (part H), **the homes keep every setting**; a role is trimmed when it starts, not
+in the home. Only real leftovers are deleted (table). Transcripts, logins, shared skills, memory and MCP stay.
 
 Found:
 | What | Size | State |
@@ -112,26 +112,56 @@ Found:
 | `claude/.caveman-sessions`, `claude/security/security_warnings_state_*` | small | one or more files per session, never cleaned |
 
 Code:
-1. `sync` writes the homes for headless roles only. Left out: desktop and herdr hooks, `statusLine`, `theme`, `tui`, `link_themes`. They stay in the user's
-   shared files, and their absence in the home is never synced back as a deletion.
+1. `sync` keeps writing the full homes, with hooks, `statusLine`, `theme`, `tui` and themes. A role start leaves the interactive parts out by its own
+   launch settings (Claude `--setting-sources` / `--settings`, Codex config overrides, Agy ACP options; check each on the installed CLI).
 2. Plugins: their skills stay available to roles that can use skills. The Coordinator runs without tools, yet gets about 3,600 characters of superpowers
    instructions at every start: it gets no plugins and no skills. Session-start hooks of plugins do not run in roles. frag's own PreToolUse hook (edit
-   tracking, `--plugin-dir`) and approvals must keep working, so `disableAllHooks` is not an option. The security-guidance plugin can call a model by
-   itself after edits: the user decides whether it stays on in crews.
+   tracking, `--plugin-dir`) and approvals must keep working, so `disableAllHooks` is not an option. The security-guidance plugin stays on only in the
+   Reviewer (user's decision, 2026-12-13); every other role runs without it, so nothing calls a model after the Executor's edits.
+   Its hooks fire on Edit/Write, on the diff of the own turn and on `git commit` in Bash. The Reviewer does none of these and frag commits by itself, so
+   the plugin alone would check nothing there. Therefore the security check becomes part of the Reviewer's built-in prompt, for every agent: injection,
+   XSS, SSRF, secrets in code, missing authorization, unsafe deserialization, path traversal, weak crypto, in the reviewed diff and the code it touches.
+   A finding is a normal `crew_review` finding.
 3. An Agy role gets `CARGO_HOME` and `RUSTUP_HOME` of the user when they exist, like the roles of Claude and Codex, so nothing is downloaded twice.
-4. Code and settings that only served interactive launches go, after a search shows no use; SPEC section 9.1 follows.
+4. Code that only served the old hosted launches (PTY, injection into a hosted window) goes, after a search shows no use and part H does not need it; SPEC section 9.1 follows.
 5. Measure the first request of each role before and after; the goal is a clearly smaller start than 12.4k tokens for the Coordinator.
 
 Cleanup of the live home, after the new version is installed and no crew runs: the rows of the table above, each checked again right before. Not
-part of it: database backups in `~/.local/share/frag` (about 1.8 GB); the user decides about them separately.
+part of it: database and program backups in `~/.local/share/frag` (about 1.8 GB); the user keeps them for now (2026-12-13).
 
-## Order and work
-Codex works, the planner merges, tests and checks. Two packages at a time:
-1. A + B (dialog, text field) · C (chat)
-2. E (panes, quotas) · F (engine, prompts)
-   then G (slimmer homes), after F because both change how roles start
-3. D (message box, images), needs A and B
-4. One review, fixes, captures at five sizes, the live question, install after the user's OK.
+## H. `frag <agent>`: the agents directly, as a fallback
+The user's request (2026-12-13): when the crew or the TUI does not work, each agent must still be usable through frag with all its settings.
+Version 0.8.0 had it (`setup::run_agent`, `launch::build_injection`); e9ba64c removed it.
+- `frag claude`, `frag codex`, `frag agy` without arguments open the agent's own interface in the current folder; with arguments everything is passed on
+  (`frag claude --resume`, `frag codex resume`, `frag claude plugin install x`). Exit code and signals are the agent's: frag replaces itself with the
+  agent (`exec`), no PTY host, no window around it.
+- The agent runs in frag's home with everything: login, settings, status line, theme, hooks, plugins, skills, subagents, MCP, shared instructions and
+  memory. Instructions and MCP that are not files of the home are passed as in 0.8.0, secrets only through private files.
+- **It must work when the rest is broken**: it opens no database, runs no migration and needs no running TUI. The shared layer is synced first when that
+  works; when config, sync or render fails, frag prints one warning line and starts the agent with the home as it is. Only a missing program or
+  home stops it, with the command that fixes it. `frag login <agent>` gets the same independence.
+- The help text and the TUI's fatal error screen name the fallback ("the agents still work: frag claude").
+- History: frag indexes these sessions like other native sessions on the next start of the TUI or `frag index`; a session of a crew role is marked, and
+  while its crew runs frag warns before the agent could open the same one, where the id is known from the arguments.
+- No crew, no approvals by frag and no edit tracking there: the agent's own rules apply. frag's crew hooks stay out.
+- Tests with stub programs only: arguments, environment, folder, exit code; broken config, locked and newer database, failing sync. The rule "no interactive
+  agent launch" in AGENTS.md and SPEC (sections 1, 8, 9, 14, 16) changes to "only as a crew role, or directly through `frag <agent>`".
+
+## Order and status (2026-12-13)
+Codex works; Opus 5.5 low subagents may take its packages when Claude's weekly limit allows. The planner merges, tests and checks.
+| Package | State (2026-12-13 evening, branch `use/engine`) |
+|---|---|
+| A, B, C, E, H | done and reviewed, merged in `feat/crew-live` |
+| Chat look | the user chose Card; own messages are only `❯` and the text (done). Open: a softer background for them |
+| Quota bars | the look of the Usage view; Agy shows one own window and up to two third-party ones (done) |
+| F crew behavior | done, NOT reviewed; resume of native sessions never tried on a real CLI |
+| D message box, images | written, builds, tests pass; NOT reviewed, Codex stopped at its limit before its report |
+| G slimmer homes | not started |
+| End | one review, fixes, captures at five sizes, live question and cost check with the user's OK, install after the user's OK |
+
+Found in F: the Coordinator got three native sessions because frag shut every agent down when the crew was done and again for the memory pass. Open: a
+flaky test of quitting during a crew start ("database is locked", 8 of 32 runs before F, 17 of 32 with it); it may be a real race.
+The user gave the remaining packages to Codex (2026-12-13 15:45), within its weekly limit.
 Weekly limit of the user: 75% (Claude checked before each step, Codex before each run).
 
 ## Cost check at the end

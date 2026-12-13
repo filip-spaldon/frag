@@ -7,7 +7,7 @@ use crossterm::event::KeyCode;
 use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}, widgets::Paragraph};
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
-use std::{cell::RefCell, collections::{BTreeMap, HashMap}, path::{Path, PathBuf}, sync::LazyLock};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, HashMap}, path::{Path, PathBuf}, sync::LazyLock};
 
 /// Lines shown before opening a long engine report.
 const FOLD: usize = 12;
@@ -18,7 +18,10 @@ const TOOL_NAME_WIDTH: usize = 15;
 #[derive(Default)]
 pub(super) struct Chat {
     cursor: i64,
-    selected: Option<i64>,
+    selected: Option<ChatKey>,
+    folded: BTreeSet<i64>,
+    memory_row: Option<usize>,
+    memory_turn: Option<i64>,
     expanded: Option<(i64, String)>,
     filter: Filter,
     rows: Vec<ChatRow>,
@@ -54,14 +57,27 @@ enum Speaker {
     Rule,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatKey {
+    Header(i64),
+    Row(i64),
+}
+
+struct ViewRow {
+    key: ChatKey,
+    start: usize,
+    end: usize,
+    stop: bool,
+}
+
 /// What the last draw put where, in lines: the keys scroll by it.
 #[derive(Default)]
 struct View {
-    /// Event ID, first line and line after the last one of each visible row.
-    rows: Vec<(i64, usize, usize)>,
+    rows: Vec<ViewRow>,
+    end: usize,
     height: usize,
     top: usize,
-    reveal: bool,
+    pinned: bool,
 }
 
 /// What `f` narrows the Chat to: one role, or one subagent (its line and what runs under it).
@@ -98,6 +114,7 @@ struct Tool {
     result: String,
     tail: String,
     result_clipped: bool,
+    finished: bool,
     ok: Option<bool>,
     exit: Option<i64>,
     calls: usize,
@@ -141,7 +158,23 @@ impl Chat {
         self.task_numbers = conn.prepare_cached("SELECT id,ord FROM crew_tasks WHERE session_id=?1")?
             .query_map([sid], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut inbox = conn.prepare_cached("SELECT payload_json FROM crew_inbox WHERE session_id=?1 AND id=?2")?;
-        for event in events {
+        for mut event in events {
+            if event.kind == "message" && event.text.len() >= 15_997
+                && let Some(key) = event.parent_id.and_then(|id| self.turns.get(&id))
+                    .and_then(|turn| turn.payload["turn_key"].as_str())
+                && let Some(role) = event.role
+            {
+                let prefix = format!("{key}:%");
+                let visible = event.text.strip_suffix('…').unwrap_or(&event.text);
+                if let Some(text) = conn.query_row(
+                    "SELECT i.text FROM crew_roles r JOIN segments g ON g.session_id=r.role_session_id
+                     JOIN items i ON i.segment_id=g.id WHERE r.session_id=?1 AND r.role=?2
+                     AND i.kind='assistant' AND i.source_ref LIKE ?3 AND substr(i.text,1,length(?4))=?4 ORDER BY i.ord LIMIT 1",
+                    params![sid, role.to_string(), prefix, visible], |r| r.get(0),
+                ).optional()? {
+                    event.text = text;
+                }
+            }
             let mut args = Value::Null;
             if event.kind == "handoff" && let Some(id) = event.payload.as_i64() {
                 let raw: Option<String> = inbox.query_row(params![sid, id], |row| row.get(0)).optional()?;
@@ -177,7 +210,35 @@ impl Chat {
             }
             return;
         }
+        if kind == "memory_pass" {
+            self.memory_row = Some(self.rows.len());
+            self.memory_turn = None;
+        } else if let Some(index) = self.memory_row {
+            if kind == "turn" && self.memory_turn.is_none() {
+                self.memory_turn = Some(event.id);
+            }
+            if kind == "memory_error" || (kind == "message" && turn.is_some() && turn == self.memory_turn) {
+                let row = &mut self.rows[index];
+                let text = event.text.trim();
+                if !text.is_empty() {
+                    row.event.text = one_line(text);
+                    append_detail(&mut row.note, text);
+                }
+                return;
+            }
+            if turn.is_some() && turn == self.memory_turn {
+                return;
+            }
+        }
 
+        if kind == "user" && let Some(images) = event.payload["images"].as_array() {
+            for (i, image) in images.iter().enumerate() {
+                if let (Some(width), Some(height)) = (image["width"].as_u64(), image["height"].as_u64()) {
+                    if !event.text.is_empty() { event.text.push(' '); }
+                    event.text.push_str(&format!("[image {} · {width}x{height}]", i + 1));
+                }
+            }
+        }
         let mut note = String::new();
         // The result of the memory pass is one quiet line, not the Coordinator's answer.
         if kind == "message" && turn.and_then(|id| self.turns.get(&id)).is_some_and(|turn| turn.payload["memory_pass"] == true) {
@@ -247,6 +308,33 @@ impl Chat {
                     note = "crew_ask_user".into();
                 } else if let Some(id) = request {
                     self.questions.insert(id, speaker);
+                }
+            }
+            "role_changed" => {
+                if self.user_count == 0 { return; }
+                if let Some(last) = self.rows.last_mut().filter(|row| row.event.kind == "role_changed"
+                    && row.event.payload["role"] == event.payload["role"])
+                {
+                    last.event.text = event.text;
+                    last.event.payload = event.payload;
+                    return;
+                }
+            }
+            "thinking" => {
+                if event.text.trim().is_empty() { return; }
+                if let Some(last) = self.rows.last_mut().filter(|row| row.event.kind == "thinking" && row.speaker == speaker) {
+                    last.event.text.push_str(&event.text);
+                    return;
+                }
+            }
+            "message" if event.role == Some(Role::Executor) => {
+                if let Some(report) = self.rows.iter_mut().rev().find(|row| row.speaker == speaker
+                    && row.event.kind == "handoff" && row.event.text == "crew_done")
+                {
+                    if !repeats_report(&report.args, &event.text) {
+                        append_detail(&mut report.note, event.text.trim());
+                    }
+                    return;
                 }
             }
             "answer" if event.payload["answered_by"] == "coordinator" => {
@@ -319,6 +407,16 @@ impl Chat {
                             note = format!("task {} back to the Executor (try {})", self.task_number(task), attempt + 1);
                         }
                     }
+                    "crew_done" if !args.is_null() => {
+                        let from = self.rows.iter().rposition(|row| row.speaker == speaker && !row.hidden
+                            && row.event.kind != "message").map_or(0, |index| index + 1);
+                        for row in self.rows[from..].iter_mut().filter(|row| row.speaker == speaker && !row.hidden) {
+                            row.hidden = true;
+                            if !repeats_report(&args, &row.event.text) {
+                                append_detail(&mut note, row.event.text.trim());
+                            }
+                        }
+                    }
                     "crew_done" | "crew_submit_plan" | "crew_answer" | "crew_ask_user" | "crew_task" | "crew_set_tasks" => return,
                     _ => {}
                 }
@@ -326,6 +424,11 @@ impl Chat {
             _ => {}
         }
 
+        if kind == "tool_start" && self.agent(speaker) == Some(AgentKind::Agy)
+            && let Some(previous) = self.rows.last_mut().filter(|row| row.speaker == speaker && row.event.kind == "message")
+        {
+            previous.event.kind = "progress".into();
+        }
         let parent_row = parent.map(|index| &self.rows[index]);
         let mut tool = match kind {
             "tool_start" | "snapshot_tool" | "subagent_start" => Some(Tool::new(&event)),
@@ -353,7 +456,8 @@ impl Chat {
         }
 
         if matches!(kind, "accepted" | "paused" | "resumed" | "stopped" | "approvals" | "role_changed" | "plan"
-            | "snapshot" | "task" | "continued" | "handback" | "undo" | "post_review" | "level" | "planner_first")
+            | "snapshot" | "task" | "continued" | "handback" | "undo" | "post_review" | "level" | "planner_first" | "branch_finished"
+            | "review_start" | "memory_pass" | "memory_error" | "settings")
             || kind == "task_dispatched"
         {
             speaker = Speaker::Rule;
@@ -458,61 +562,86 @@ impl Chat {
                 self.filter = self.next_filter();
                 self.selected = None;
                 self.expanded = None;
+                self.view.get_mut().pinned = false;
             }
             KeyCode::Up | KeyCode::PageUp | KeyCode::Down | KeyCode::PageDown | KeyCode::Home | KeyCode::End => self.scroll(key),
-            KeyCode::Enter => {
-                let id = self.selected.or_else(|| self.view.get_mut().rows.last().map(|row| row.0));
-                let row = id.and_then(|id| self.visible().find(|row| row.event.id == id)).or_else(|| self.visible().next_back());
-                self.expanded = match row {
-                    Some(row) if self.expanded.as_ref().is_none_or(|(id, _)| *id != row.event.id) => {
-                        let detail = self.full_text(ctx, sid, row)?;
-                        Some((row.event.id, detail))
-                    }
-                    _ => None,
-                };
-                if let Some((id, _)) = &self.expanded {
-                    self.selected = Some(*id);
-                    self.view.get_mut().reveal = true;
-                }
-            }
+            KeyCode::Enter => self.toggle(ctx, sid)?,
             _ => {}
         }
         Ok(())
     }
 
-    /// Up and down go from row to row, and line by line through a row taller than the view.
-    /// At the end the selection is dropped, so the Chat follows new rows again.
+    fn toggle(&mut self, ctx: &Ctx, sid: &str) -> Result<()> {
+        let view = self.view.get_mut();
+        let mut stops = view.rows.iter().filter(|row| row.stop && (view.top..view.top + view.height).contains(&row.start));
+        let key = self.selected.filter(|key| stops.clone().any(|row| row.key == *key))
+            .or_else(|| stops.next_back().map(|row| row.key));
+        let Some(key) = key else { return Ok(()) };
+        match key {
+            ChatKey::Header(id) => {
+                let turn = self.rows.iter().find(|row| row.event.id == id).map_or(id, ChatRow::turn_id);
+                if !self.folded.remove(&turn) { self.folded.insert(turn); }
+            }
+            ChatKey::Row(id) if self.expanded.as_ref().is_some_and(|(open, _)| *open == id) => self.expanded = None,
+            ChatKey::Row(id) => {
+                let Some(row) = self.rows.iter().find(|row| row.event.id == id) else { return Ok(()) };
+                self.expanded = Some((id, self.full_text(ctx, sid, row)?));
+            }
+        }
+        self.selected = Some(key);
+        self.view.get_mut().pinned = true;
+        Ok(())
+    }
+
+    /// Move to a stop only when reaching it requires at most one new line.
     fn scroll(&mut self, key: KeyCode) {
-        let View { rows, height, top, .. } = self.view.get_mut();
-        let Some(last) = rows.len().checked_sub(1) else { return };
-        let (height, end) = (*height, rows[last].2);
-        let bottom = end.saturating_sub(height);
-        let at = self.selected.and_then(|id| rows.iter().position(|row| row.0 == id)).unwrap_or(last);
-        let next = match key {
-            KeyCode::Up if rows[at].1 < *top => { *top -= 1; at }
-            KeyCode::Up => {
-                let next = at.saturating_sub(1);
-                if rows[next].1 < *top { *top = rows[next].1.max(rows[next].2.saturating_sub(height)); }
-                next
+        let view = self.view.get_mut();
+        if view.height == 0 || view.rows.is_empty() { return; }
+        let bottom = view.end.saturating_sub(view.height);
+        let stops = || view.rows.iter().filter(|row| row.stop);
+        let top = view.top;
+        let edge = top + view.height;
+        match key {
+            KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
+                view.top = match key {
+                    KeyCode::Home => 0,
+                    KeyCode::PageUp => top.saturating_sub(view.height),
+                    KeyCode::PageDown => (top + view.height).min(bottom),
+                    _ => bottom,
+                };
+                view.pinned = matches!(key, KeyCode::Home | KeyCode::PageUp) || view.top < bottom;
+                let visible = stops().filter(|row| (view.top..view.top + view.height).contains(&row.start));
+                self.selected = if !view.pinned { None }
+                    else if matches!(key, KeyCode::Home | KeyCode::PageUp) { visible.map(|row| row.key).next() }
+                    else { visible.map(|row| row.key).next_back() };
             }
-            KeyCode::Down if rows[at].2 > *top + height => { *top += 1; at }
-            KeyCode::Down => {
-                let next = (at + 1).min(last);
-                if rows[next].2 > *top + height { *top = rows[next].1.min(rows[next].2.saturating_sub(height)); }
-                next
+            KeyCode::Up | KeyCode::Down => {
+                let current = stops().find(|row| Some(row.key) == self.selected).map(|row| row.start);
+                let up = key == KeyCode::Up;
+                let next = if up {
+                    let before = current.filter(|line| (top..edge).contains(line)).unwrap_or(edge);
+                    stops().rfind(|row| row.start < before && row.start >= top.saturating_sub(1))
+                } else {
+                    let from = current.filter(|line| (top..edge).contains(line)).map_or(top, |line| line + 1);
+                    stops().find(|row| (from..=edge).contains(&row.start))
+                };
+                view.pinned = true;
+                if let Some(row) = next {
+                    self.selected = Some(row.key);
+                    if row.start < top { view.top = top - 1; }
+                    if row.start == edge { view.top = (top + 1).min(bottom); }
+                } else if up {
+                    view.top = top.saturating_sub(1);
+                } else {
+                    view.top = (top + 1).min(bottom);
+                    if view.top == bottom {
+                        view.pinned = false;
+                        self.selected = None;
+                    }
+                }
             }
-            KeyCode::PageUp => {
-                *top = top.saturating_sub(height.saturating_sub(1).max(1));
-                if *top == 0 { 0 } else { rows.iter().position(|row| row.2 > *top).unwrap_or(last) }
-            }
-            KeyCode::PageDown => {
-                *top = (*top + height.saturating_sub(1).max(1)).min(bottom);
-                rows.iter().rposition(|row| row.1 < *top + height).unwrap_or(last)
-            }
-            KeyCode::Home => { *top = 0; 0 }
-            _ => { *top = bottom; last }
-        };
-        self.selected = (next < last || *top < bottom).then(|| rows[next].0);
+            _ => {}
+        }
     }
 
     fn full_text(&self, ctx: &Ctx, sid: &str, row: &ChatRow) -> Result<String> {
@@ -546,21 +675,14 @@ impl Chat {
             }
             return Ok(tool.expanded());
         }
-        let mut detail = event.text.clone();
-        if event.kind == "message" && detail.len() >= 15_997
-            && let Some(key) = turn_key
-            && let Some(role) = event.role
-        {
-            // Long messages keep their complete bounded text in the role's transcript.
-            let prefix = format!("{key}:%");
-            let visible = detail.strip_suffix('…').unwrap_or(&detail);
-            detail = ctx.store.conn.query_row(
-                "SELECT i.text FROM crew_roles r JOIN segments g ON g.session_id=r.role_session_id
-                 JOIN items i ON i.segment_id=g.id WHERE r.session_id=?1 AND r.role=?2
-                 AND i.kind='assistant' AND i.source_ref LIKE ?3 AND substr(i.text,1,length(?4))=?4 ORDER BY i.ord LIMIT 1",
-                params![sid, role.to_string(), prefix, visible], |r| r.get(0),
-            ).optional()?.unwrap_or(detail);
+        if event.kind == "memory_pass" { return Ok(row.note.clone()); }
+        if event.kind == "handoff" && event.text == "crew_done" {
+            let mut detail = executor_report(&row.args);
+            append_detail(&mut detail, &row.note);
+            return Ok(detail);
         }
+        if row.speaker == Speaker::Rule { return Ok(self.rule_text(row)); }
+        let mut detail = event.text.clone();
         if matches!(event.kind.as_str(), "handoff" | "task_dispatched") && !row.args.is_null() {
             detail.push_str(&format!("\n{}", readable(&row.args, false)));
         }
@@ -572,68 +694,155 @@ impl Chat {
         let width = usize::from(area.width).max(1);
         let mut view = self.view.borrow_mut();
         let rows: Vec<_> = self.visible().collect();
-        view.rows.clear();
         if rows.is_empty() {
+            *view = View::default();
             let text = if self.filter == Filter::All { "Send a message to start." } else { "No messages for this filter." };
             frame.render_widget(Paragraph::new(text), area);
             return;
         }
-        let order = verdict_order(&rows);
-
+        let ordered = verdict_order(&rows).into_iter().map(|index| rows[index]).collect::<Vec<_>>();
+        let mut layout = Vec::new();
         let mut lines = Vec::new();
-        let mut previous = None;
-        for index in order {
-            let row = rows[index];
-            let start = lines.len();
-            let new_block = previous != Some(row.speaker) || row.speaker == Speaker::You;
-            if new_block && previous.is_some() {
-                lines.push(Line::default());
-            }
-            if row.speaker == Speaker::Rule {
-                let mut rule = rule_lines(&self.rule_text(row), width);
-                if row.event.kind == "memory_note" {
-                    // enter shows all of it.
-                    rule = vec![Line::styled(fit(&one_line(&self.rule_text(row)), width), theme::dim())];
+        let mut headers = BTreeSet::new();
+        for block in ordered.chunk_by(|a, b| a.speaker == b.speaker && a.speaker != Speaker::You) {
+            let first = block[0];
+            let speaker = first.speaker;
+            let role = matches!(speaker, Speaker::Role(..));
+            let card = role && width >= 4;
+            let color = self.agent(speaker).map_or_else(theme::line, theme::agent);
+            let inner = width - usize::from(card) * 2;
+            let turn = first.turn_id();
+            let folded = role && self.folded.contains(&turn);
+            let first_header = speaker != Speaker::Rule && headers.insert(turn);
+            if folded && !first_header { continue; }
+            if !matches!(speaker, Speaker::Rule | Speaker::You) {
+                let key = ChatKey::Header(if first_header { turn } else { first.event.id });
+                let summary = folded.then(|| {
+                    if matches!(speaker, Speaker::Role(_, Some(_), _)) {
+                        self.fold_summary(ordered.iter().copied().filter(|row| row.turn_id() == turn), inner)
+                    } else {
+                        self.fold_summary(block.iter().copied(), inner)
+                    }
+                });
+                let mut header = self.header(first, inner, summary);
+                if card {
+                    header.spans.insert(0, Span::styled("╭", color));
+                    header.spans.push(Span::styled("╮", color));
+                    // Fill the top border between title and clock.
+                    for span in &mut header.spans {
+                        if span.content.len() >= 2 && span.content.bytes().all(|byte| byte == b' ') {
+                            span.content = format!(" {} ", "─".repeat(span.content.len() - 2)).into();
+                            span.style = color;
+                        }
+                    }
                 }
-                lines.extend(rule);
-            } else {
-                if new_block {
-                    lines.push(self.header(row, width));
+                if role {
+                    header.spans.insert(usize::from(card), Span::raw(if folded { "▸ " } else { "▾ " }));
                 }
-                lines.extend(self.body(row, width));
+                layout.push(ViewRow { key, start: lines.len(), end: lines.len() + 1, stop: role });
+                lines.push(header);
             }
-            if let Some((id, detail)) = &self.expanded
-                && *id == row.event.id && (row.tool.is_some() || row.speaker == Speaker::Rule)
-            {
-                lines.extend(wrapped(detail, if row.tool.is_some() { "    " } else { "  " }, width));
+            if folded { continue; }
+            for row in block {
+                let start = lines.len();
+                let open = self.expanded.as_ref().filter(|(id, _)| *id == row.event.id).map(|(_, text)| {
+                    if row.event.kind == "memory_pass" { row.note.as_str() } else { text.as_str() }
+                });
+                let (mut body, stop) = if speaker == Speaker::Rule {
+                    let caption = self.rule_text(row);
+                    let memory = row.event.kind == "memory_pass";
+                    let stop = if memory { !row.note.is_empty() } else { display_width(&one_line(&caption)) > inner.saturating_sub(9) };
+                    let mut body = vec![rule_line(&caption, inner, stop, open.is_some())];
+                    if let Some(detail) = open { body.extend(wrapped(detail, "  ", inner)); }
+                    (body, stop)
+                } else {
+                    self.body(row, open, inner)
+                };
+                if speaker == Speaker::You && let Some(line) = body.first_mut() && line.spans[0].content.starts_with("  ") {
+                    let text = line.spans[0].content[2..].to_owned();
+                    line.spans[0].content = text.into();
+                    line.spans.insert(0, Span::styled("❯ ", theme::accent()));
+                }
+                for line in &mut body {
+                    if card {
+                        line.spans.insert(0, Span::styled("│", color));
+                        line.spans.push(Span::styled(format!("{}│", " ".repeat(inner.saturating_sub(line.width() - 1))), color));
+                    } else if speaker == Speaker::You {
+                        line.spans.push(Span::raw(" ".repeat(width.saturating_sub(line.width()))));
+                        line.style = theme::chat_user();
+                    }
+                }
+                lines.extend(body);
+                if lines.len() > start {
+                    layout.push(ViewRow { key: ChatKey::Row(row.event.id), start, end: lines.len(), stop });
+                }
             }
-            view.rows.push((row.event.id, start, lines.len()));
-            previous = Some(row.speaker);
+            if card && height > 3 {
+                lines.push(Line::styled(format!("╰{}╯", "─".repeat(inner)), color));
+            }
         }
 
-        let current = self.selected.and_then(|id| view.rows.iter().position(|row| row.0 == id)).unwrap_or(view.rows.len() - 1);
         let bottom = lines.len().saturating_sub(height);
-        let (_, start, end) = view.rows[current];
-        if panel {
-            let first = start + usize::from(lines[start].spans.is_empty());
-            if let Some(line) = lines.get_mut(first) {
-                line.style = theme::selected();
+        let top = view.top;
+        let after_top = view.rows.partition_point(|row| row.start <= top);
+        view.top = if !view.pinned {
+            bottom
+        } else {
+            let at_top = after_top.checked_sub(1).and_then(|i| view.rows.get(i));
+            let find = |old: &ViewRow| layout.iter().find(|row| row.key == old.key);
+            if let Some((old, new)) = at_top.and_then(|old| find(old).map(|new| (old, new))) {
+                let offset = top - old.start;
+                let limit = if top < old.end { new.end - new.start - 1 } else { offset };
+                (new.start + offset.min(limit)).min(bottom)
+            } else if let Some((old, new)) = view.rows[after_top..].iter().find_map(|old| find(old).map(|new| (old, new))) {
+                new.start.saturating_sub(old.start - top).min(bottom)
+            } else {
+                top.min(bottom)
             }
-        }
-        if self.selected.is_none() {
-            view.top = bottom;
-        } else if (view.reveal && end > view.top + height) || start >= view.top + height || end <= view.top {
-            view.top = start.min(end.saturating_sub(height));
-        }
-        view.top = view.top.min(bottom);
+        };
+        view.rows = layout;
+        view.end = lines.len();
         view.height = height;
-        view.reveal = false;
+        if panel && let Some(row) = view.rows.iter().find(|row| row.stop && Some(row.key) == self.selected) {
+            lines[row.start].style = lines[row.start].style.patch(theme::chat_focus());
+        }
         frame.render_widget(Paragraph::new(lines.into_iter().skip(view.top).take(height).collect::<Vec<_>>()), area);
     }
 
-    fn header(&self, row: &ChatRow, width: usize) -> Line<'static> {
-        let (name, style, note, ts) = match row.speaker {
-            Speaker::You => ("You", theme::you(), row.note.clone(), row.event.ts),
+    fn fold_summary<'a>(&self, block: impl Iterator<Item = &'a ChatRow>, width: usize) -> String {
+        let mut tools = 0;
+        let mut result = None;
+        let mut report = None;
+        let mut prose = None;
+        for row in block {
+            if let Some(tool) = &row.tool {
+                tools += 1;
+                if let Some((tail, _)) = tool.result_tail(width) { result = Some(tail); }
+            } else if row.event.kind == "handoff" && row.event.text == "crew_done" {
+                report = row.args["summary"].as_str().map(one_line);
+            } else if matches!(row.event.kind.as_str(), "handoff" | "check_failed") {
+                report = self.handoff(row, None, width).first().map(|line| {
+                    line.spans.iter().map(|span| span.content.as_ref()).collect::<String>().trim().to_owned()
+                });
+            } else if matches!(row.event.kind.as_str(), "message" | "answer") {
+                prose = Some(one_line(&row.event.text));
+            } else if matches!(row.event.kind.as_str(), "question" | "ask_user") {
+                prose = Some(format!("asked: {}", one_line(&row.event.text)));
+            } else if row.event.kind == "thinking" && prose.is_none() {
+                prose = Some("thinking".into());
+            }
+        }
+        let summary = report.or(prose).or(result).unwrap_or_default();
+        if tools == 0 { return summary; }
+        let count = format!("{tools} {}", if tools == 1 { "tool" } else { "tools" });
+        if summary.is_empty() { count } else { format!("{count} · {summary}") }
+    }
+
+    fn header(&self, row: &ChatRow, width: usize, folded: Option<String>) -> Line<'static> {
+        let role_header = matches!(row.speaker, Speaker::Role(..));
+        let width = width.saturating_sub(usize::from(role_header) * 2);
+        let (name, note, ts) = match row.speaker {
+            Speaker::You => ("You", row.note.clone(), row.event.ts),
             Speaker::Role(role, id, task) => {
                 let turn = id.and_then(|id| self.turns.get(&id));
                 let payload = turn.map_or(&Value::Null, |event| &event.payload);
@@ -658,13 +867,13 @@ impl Chat {
                 } else {
                     task.unwrap_or_default()
                 };
-                let style = self.agent(row.speaker).map_or_else(theme::bold, |agent| theme::agent(agent).patch(theme::bold()));
-                (role_name(role), style, metadata, turn.map_or(row.event.ts, |event| event.ts))
+                (role_name(role), metadata, turn.map_or(row.event.ts, |event| event.ts))
             }
-            _ => ("Crew", theme::bold(), String::new(), row.event.ts),
+            _ => ("Crew", String::new(), row.event.ts),
         };
+        let note = folded.unwrap_or(note);
         let clock = clock(ts);
-        let mut spans = vec![Span::styled(fit(name, width.saturating_sub(clock.len() + 1)), style)];
+        let mut spans = vec![Span::styled(fit(name, width.saturating_sub(clock.len() + 1)), theme::bold())];
         let available = width.saturating_sub(span_width(&spans) + clock.len() + 3);
         if !note.is_empty() && available > 0 {
             spans.push(Span::styled(format!("  {}", fit(&note, available)), theme::dim()));
@@ -672,15 +881,42 @@ impl Chat {
         right_aligned(spans, &clock, width)
     }
 
-    fn body(&self, row: &ChatRow, width: usize) -> Vec<Line<'static>> {
+    fn body(&self, row: &ChatRow, detail: Option<&str>, width: usize) -> (Vec<Line<'static>>, bool) {
         if let Some(tool) = &row.tool {
-            return self.tool_lines(row, tool, width);
+            let stop = tool.has_detail();
+            let mut lines = self.tool_lines(row, tool, width, stop, detail.is_some());
+            if let Some(detail) = detail {
+                lines.extend(wrapped(detail, "    ", width));
+            }
+            return (lines, stop);
         }
         let event = &row.event;
-        let detail = self.expanded.as_ref().filter(|(id, _)| *id == event.id).map(|(_, text)| text.as_str());
         let kind = event.kind.as_str();
-        match kind {
-            "handoff" | "check_failed" => self.handoff(row, detail, width),
+        let mut stop = false;
+        let lines = match kind {
+            "handoff" if event.text == "crew_done" => {
+                stop = true;
+                let marker = disclosure(true, detail.is_some());
+                let summary = one_line(row.args["summary"].as_str().unwrap_or_default());
+                let caption = if detail.is_some() { format!("  {marker} Report") }
+                    else { format!("  {marker} Report · {summary}") };
+                let mut lines = vec![Line::styled(fit(&caption, width), theme::dim())];
+                if let Some(detail) = detail { lines.extend(wrapped(detail, "    ", width)); }
+                lines
+            }
+            "thinking" | "progress" => {
+                let caption = format!("  {kind} · {}", one_line(event.text.trim()));
+                vec![Line::styled(fit(&caption, width), theme::dim())]
+            }
+            "handoff" | "check_failed" => {
+                stop = kind == "handoff" && !row.args.is_null()
+                    && !matches!(event.text.as_str(), "crew_test" | "crew_review");
+                let mut lines = self.handoff(row, detail, width);
+                if stop && let Some(line) = lines.first_mut() {
+                    line.spans[0] = Span::styled(format!("{} ", disclosure(true, detail.is_some())), theme::accent());
+                }
+                lines
+            }
             "question" => marked("?", theme::warn(), &format!("asks: {}", event.text), "crew_ask", width),
             "ask_user" if !row.note.is_empty() =>
                 marked("↳ Coordinator:", self.coordinator_style(),
@@ -704,15 +940,21 @@ impl Chat {
             }
             "rate_limit" => marked("⏸", theme::warn(), &format!("paused: {}", event.text), "", width),
             _ => {
+                let prose = matches!(kind, "message" | "user" | "answer");
                 let mut text = wrapped(detail.unwrap_or(&event.text), "  ", width);
-                if detail.is_none() && text.len() > FOLD + 1 && !matches!(kind, "message" | "user" | "answer") {
+                stop = !prose && (detail.is_some() || text.len() > FOLD + 1);
+                if stop && let Some(line) = text.first_mut() {
+                    line.spans[0] = Span::styled(format!("{} ", disclosure(true, detail.is_some())), theme::accent());
+                }
+                if stop && detail.is_none() {
                     let more = text.len() - FOLD;
                     text.truncate(FOLD);
-                    text.push(Line::styled(fit(&format!("  … {more} more lines · enter opens them"), width), theme::dim()));
+                    text.push(Line::styled(fit(&format!("  … {more} more lines"), width), theme::dim()));
                 }
                 text
             }
-        }
+        };
+        (lines, stop)
     }
 
     fn coordinator_style(&self) -> Style {
@@ -797,6 +1039,13 @@ impl Chat {
             }
             "memory_note" => format!("memory · {}", event.text),
             "plan" => row.note.clone(),
+            "memory_pass" => {
+                let summary = if row.note.is_empty() { "running" } else { row.event.text.as_str() };
+                let summary = summary.strip_prefix("memory:").unwrap_or(summary).trim();
+                let mut chars = summary.chars();
+                let first = chars.next().into_iter().flat_map(char::to_lowercase).collect::<String>();
+                format!("memory: {first}{}", chars.as_str())
+            }
             "role_changed" if let Some(role) = payload["role"].as_str().and_then(|role| role.parse::<Role>().ok()) => {
                 let config = &payload["config"];
                 if let Some(agent) = config["agent"].as_str().and_then(AgentKind::parse) {
@@ -815,22 +1064,27 @@ impl Chat {
         }
     }
 
-    fn tool_lines(&self, row: &ChatRow, tool: &Tool, width: usize) -> Vec<Line<'static>> {
+    fn tool_lines(&self, row: &ChatRow, tool: &Tool, width: usize, stop: bool, open: bool) -> Vec<Line<'static>> {
         let indent = "  ".repeat(row.depth.min(width.saturating_sub(12) / 2) + 1);
+        let marker = disclosure(stop, open);
         if row.run.is_some_and(|run| self.rows[run].event.id == row.event.id) {
             let mut stats = format!("{} tool{}", tool.calls, if tool.calls == 1 { "" } else { "s" });
             if let Some(tokens) = tool.tokens {
                 stats.push_str(&format!(" · {} tok", crate::usage::fmt_tokens(tokens.min(i64::MAX as u64) as i64)));
             }
+            if tool.finished {
+                let (mark, _) = verdict_style(tool.ok != Some(false));
+                stats = format!("{mark} {stats}");
+            }
             let left = width.saturating_sub(display_width(&stats) + 1);
-            let mut spans = vec![Span::styled(format!("{indent}▸ "), theme::accent()),
+            let mut spans = vec![Span::styled(format!("{indent}{marker} "), theme::accent()),
                 Span::styled(fit(&tool.name, left.saturating_sub(indent.len() + 2)), theme::brand())];
             let room = left.saturating_sub(span_width(&spans));
             spans.push(Span::styled(fit(&format!("  subagent {}", tool.argument), room), theme::dim()));
             return vec![right_aligned(spans, &stats, width)];
         }
         if !tool.files.is_empty() {
-            return tool.files.iter().flat_map(|file| {
+            return tool.files.iter().enumerate().flat_map(|(index, file)| {
                 let path = self.display_path(&file.path);
                 let mut counts = Vec::new();
                 if file.counted && (file.added > 0 || file.removed == 0) {
@@ -840,17 +1094,19 @@ impl Chat {
                     if !counts.is_empty() { counts.push(Span::raw(" ")); }
                     counts.push(Span::styled(format!("−{}", file.removed), theme::err()));
                 }
-                if tool.ok == Some(false) {
+                if tool.finished && index + 1 == tool.files.len() {
                     if !counts.is_empty() { counts.push(Span::raw("  ")); }
-                    counts.push(Span::styled("✗ failed", theme::err()));
+                    let (result, style) = tool.status();
+                    counts.push(Span::styled(result, style));
                 }
-                let mut line = tool_line(&indent, &tool.name, &path, counts, width);
+                let mut line = tool_line(&indent, marker, &tool.name, &path, counts, width);
                 let absolute = if let Some(relative) = file.path.strip_prefix("~/") { self.home.join(relative) }
                     else { self.cwd.join(&file.path) };
                 let tracked = row.event.task_id.or(match row.speaker {
                     Speaker::Role(_, _, task) => task,
                     _ => None,
                 }).is_some_and(|task| self.tracker.as_ref().is_some_and(|tracker| {
+                    let tracker = tracker.task_tracker(task);
                     tracker.mode == crate::crew::model::Changes::Snapshots && !absolute.starts_with(&tracker.cwd)
                         && tracker.tasks.get(&task).is_some_and(|change| change.edited.contains(&absolute))
                         && tracker.has_preimage(task, &absolute)
@@ -870,7 +1126,7 @@ impl Chat {
             }).collect();
         }
         let tail = tool.result_tail(width).into_iter().map(|(text, style)| Span::styled(text, style)).collect();
-        vec![tool_line(&indent, &tool.name, &tool.argument, tail, width)]
+        vec![tool_line(&indent, marker, &tool.name, &tool.argument, tail, width)]
     }
 
     fn display_path(&self, path: &str) -> String {
@@ -935,6 +1191,7 @@ impl Tool {
             }
             return;
         }
+        self.finished = true;
         let value = if event.payload["complete_output"] == true { Value::Null } else { parse_json(&event.text) };
         self.ok = event.payload["ok"].as_bool().or_else(|| {
             if value["isError"] == true || value["success"] == false || !value["error"].is_null()
@@ -979,6 +1236,19 @@ impl Tool {
         parts.into_iter().filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join("\n")
     }
 
+    fn has_detail(&self) -> bool {
+        !self.detail.trim().is_empty() || !self.streamed.trim().is_empty()
+            || !self.result.trim().is_empty() || !self.tail.trim().is_empty() || !self.files.is_empty()
+    }
+
+    fn status(&self) -> (String, Style) {
+        if self.ok == Some(false) || self.exit.is_some_and(|code| code != 0) {
+            ("✗ failed".into(), theme::err())
+        } else {
+            ("✓ done".into(), theme::ok())
+        }
+    }
+
     fn result_tail(&self, width: usize) -> Option<(String, Style)> {
         let output = if !self.tail.is_empty() { &self.tail }
             else if !self.result.trim().is_empty() { &self.result }
@@ -1005,20 +1275,25 @@ impl Tool {
             };
             return Some((format!("✗ {cause}"), theme::err()));
         }
-        if first.is_empty() || self.name == "Read" || self.name == "read_file" || first.starts_with('…') {
-            return None;
-        }
         if let Some(hits) = self.hits(output) {
             return Some((format!("✓ {hits} {}", if hits == 1 { "hit" } else { "hits" }), theme::ok()));
         }
-        if matches!(self.name.as_str(), "Bash" | "exec_command" | "run_shell_command") {
-            if display_width(first) > 30 {
-                return None;
+        if self.name == "history_show" {
+            let turns = history_turn_count(output);
+            if turns > 0 {
+                let label = if turns == 1 { "turn" } else { "turns" };
+                return Some((format!("✓ {turns} {label}"), theme::ok()));
             }
-            return Some(if self.ok == Some(true) || self.exit == Some(0) {
-                (format!("✓ {first}"), theme::ok())
+        }
+        if first.is_empty() || matches!(self.name.as_str(), "Read" | "read_file") || first.starts_with('…') {
+            return self.finished.then(|| self.status());
+        }
+        if self.finished || matches!(self.name.as_str(), "Bash" | "exec_command" | "run_shell_command") && display_width(first) <= 30 {
+            let summary = fit(first, 30);
+            return Some(if self.finished {
+                (format!("✓ {summary}"), theme::ok())
             } else {
-                (first.into(), theme::dim())
+                (summary, theme::dim())
             });
         }
         None
@@ -1211,6 +1486,14 @@ fn result_text(text: &str, value: &Value) -> String {
     readable_input(text, false)
 }
 
+fn history_turn_count(output: &str) -> usize {
+    static TURN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r"(?m)^(?:t([0-9]+) (?:user|agent|summary|btw (?:user|agent)):|\[t([0-9]+)#[0-9]+ )"
+    ).unwrap());
+    TURN.captures_iter(output).filter_map(|line| line.get(1).or_else(|| line.get(2)))
+        .map(|turn| turn.as_str()).collect::<BTreeSet<_>>().len()
+}
+
 fn subagent_tokens(text: &str) -> Option<u64> {
     static TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"total_tokens:\s*([0-9]+)").unwrap());
     TOKENS.captures(text)?.get(1)?.as_str().parse().ok()
@@ -1309,7 +1592,7 @@ fn marked(mark: &str, style: Style, body: &str, note: &str, width: usize) -> Vec
 /// Acceptance is saved as part of the decision, before its handoff event is written.
 fn verdict_order(rows: &[&ChatRow]) -> Vec<usize> {
     let verdicts: HashMap<_, _> = rows.iter().enumerate().filter_map(|(index, row)| {
-        (row.event.kind == "handoff" && matches!(row.event.text.as_str(), "crew_test" | "crew_review"))
+        (row.event.kind == "handoff" && matches!(row.event.text.as_str(), "crew_done" | "crew_test" | "crew_review"))
             .then_some(row.event.parent_id).flatten().map(|turn| (turn, index))
     }).collect();
     let mut moved = std::collections::BTreeSet::new();
@@ -1326,24 +1609,54 @@ fn verdict_order(rows: &[&ChatRow]) -> Vec<usize> {
     order
 }
 
-fn rule_lines(rule: &str, width: usize) -> Vec<Line<'static>> {
-    let prefix = if width > 10 { "── frag  " } else { "" };
-    let room = width.saturating_sub(display_width(prefix)).max(1);
-    ui::wrap_line(&Line::raw(one_line(rule)), room).into_iter().enumerate().map(|(index, line)| {
-        let spans = if index == 0 && !prefix.is_empty() {
-            vec![Span::styled("── ", theme::line()), Span::styled("frag  ", theme::key())]
-        } else { vec![Span::raw(" ".repeat(display_width(prefix)))] };
-        let mut line = Line::from(spans.into_iter().chain(line.spans).collect::<Vec<_>>());
-        let remaining = width.saturating_sub(line.width() + 1);
-        if index == 0 && remaining > 1 {
-            line.spans.push(Span::styled(format!(" {}", "─".repeat(remaining)), theme::line()));
-        }
-        line
-    }).collect()
+fn rule_line(rule: &str, width: usize, stop: bool, open: bool) -> Line<'static> {
+    let prefix = if width <= 10 { String::new() }
+        else if stop { format!("─{} frag  ", disclosure(true, open)) }
+        else { "── frag  ".into() };
+    let text = fit(&one_line(rule), width.saturating_sub(display_width(&prefix)));
+    let remaining = width.saturating_sub(display_width(&prefix) + display_width(&text) + 1);
+    let mut spans = vec![Span::styled(prefix, theme::line()), Span::styled(text, theme::dim())];
+    if remaining > 0 { spans.push(Span::styled(format!(" {}", "─".repeat(remaining)), theme::line())); }
+    Line::from(spans)
 }
 
-fn tool_line(indent: &str, name: &str, argument: &str, mut tail: Vec<Span<'static>>, width: usize) -> Line<'static> {
-    let mut spans = vec![Span::styled(format!("{indent}▸ "), theme::accent())];
+fn disclosure(stop: bool, open: bool) -> &'static str {
+    match (stop, open) {
+        (true, true) => "▾",
+        (true, false) => "▸",
+        _ => " ",
+    }
+}
+
+fn executor_report(args: &Value) -> String {
+    format!("{}\nVerification: {}", args["summary"].as_str().unwrap_or_default(),
+        args["verification"].as_str().unwrap_or_default())
+}
+
+fn repeats_report(args: &Value, text: &str) -> bool {
+    let report = executor_report(args);
+    let summary = args["summary"].as_str().unwrap_or_default();
+    let same = |other: &str| text.split_whitespace().eq(other.split_whitespace());
+    same(summary) || same(&report)
+}
+
+fn append_detail(detail: &mut String, text: &str) {
+    if text.is_empty() || detail.lines().any(|line| line == text) { return; }
+    if !detail.is_empty() { detail.push('\n'); }
+    detail.push_str(text);
+}
+
+impl ChatRow {
+    fn turn_id(&self) -> i64 {
+        match self.speaker {
+            Speaker::Role(_, Some(turn), _) => turn,
+            _ => self.event.id,
+        }
+    }
+}
+
+fn tool_line(indent: &str, marker: &str, name: &str, argument: &str, mut tail: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    let mut spans = vec![Span::styled(format!("{indent}{marker} "), theme::accent())];
     let path = matches!(name, "apply_patch" | "Read" | "read" | "read_file" | "view_file");
     let padded = width >= TOOL_PADDING_WIDTH;
     let name_width = if padded { TOOL_NAME_WIDTH } else { width.saturating_sub(span_width(&spans)) / 2 };

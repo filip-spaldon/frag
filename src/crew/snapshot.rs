@@ -121,10 +121,11 @@ pub(crate) fn build(store: &Store, sid: &str, include_tools: bool, include_diffs
 
     let mut tasks = Vec::new();
     for task in db::tasks(&tx, sid)? {
+        let tracker = tracker.task_tracker(task.id);
         let diff = if include_diffs && tracker.mode != Changes::Off
             && tracker.tasks.get(&task.id).is_some_and(|change| change.after.is_some())
         {
-            task_diff(&tracker, task.id)?
+            task_diff(tracker, task.id)?
         } else {
             None
         };

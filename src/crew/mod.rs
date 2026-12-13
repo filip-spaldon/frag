@@ -4,6 +4,7 @@ pub mod config;
 pub mod db;
 pub mod driver;
 pub mod engine;
+pub(crate) mod images;
 mod hook;
 pub mod model;
 pub mod prompts;

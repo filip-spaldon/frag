@@ -197,6 +197,8 @@ pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize
         if snapshots.exists() {
             fs::remove_dir_all(snapshots)?;
         }
+        let images = crate::crew::images::directory(paths, id);
+        if images.exists() { fs::remove_dir_all(images)?; }
         store.purge_session(id)?;
     }
     Ok(ids.len())

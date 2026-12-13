@@ -3909,3 +3909,155 @@ fn level_fields_and_harder_validate_on_the_shared_tool_path() -> Result<()> {
     tools::validate(Role::Executor, "crew_ask", &json!({"question":"Why?","harder":true}))?;
     Ok(())
 }
+
+#[test]
+fn role_changes_are_logged_only_after_the_first_user_message() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let cfg = off();
+    let roles = cfg.preset("default")?;
+    let mut engine = Engine::create_with_roles(fixture.store()?, fixture.paths.clone(), cfg, fixture.script.clone(), NewCrew {
+        title: "Configure roles", goal: "", folder: &fixture.folder, preset: "default",
+        extra: &[], bypass_confirmation: None,
+    }, roles)?;
+    engine.command(Command::SetRole(Role::Planner, None))?;
+    assert!(texts(&fixture, engine.id(), "role_changed")?.is_empty());
+    assert!(db::crew(&fixture.store()?.conn, engine.id())?.roles[&Role::Planner].is_none());
+    engine.command(Command::Message("Ready".into()))?;
+    engine.command(Command::SetRole(Role::Planner, None))?;
+    assert_eq!(texts(&fixture, engine.id(), "role_changed")?, ["Updated planner"]);
+    Ok(())
+}
+
+#[test]
+fn changes_switch_from_the_next_task_and_keep_snapshot_undo_after_reopen() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![message("First accepted")], direct(), vec![message("Second accepted")]]),
+        (Role::Executor, vec![vec![write("sample", "changed"), done()], vec![write("second", "new"), done()]]),
+    ].into()))?;
+    fs::write(fixture.folder.join("sample"), "original")?;
+    let mut engine = fixture.create(CrewConfig {
+        changes: Changes::Snapshots, memory: Memory::Off, test: Check::Off, review: Check::Off, ..off()
+    })?;
+    step_to_executor(&mut engine)?;
+    assert!(engine.command(Command::Changes(Changes::Off)).unwrap_err().to_string().contains("task is running"));
+    drive(&mut engine)?;
+    let sid = engine.id().to_owned();
+    let (change, _) = Command::from_wire(&Command::Changes(Changes::Off).to_wire(None))?;
+    engine.command(change)?;
+    assert_eq!(db::crew(&fixture.store()?.conn, &sid)?.changes, "off");
+    engine.command(Command::Message("Do another task".into()))?;
+    drive(&mut engine)?;
+    drop(engine);
+    let mut engine = fixture.restore(&sid)?;
+    let tasks = db::tasks(&fixture.store()?.conn, &sid)?;
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|task| task.status == TaskStatus::Accepted));
+    assert!(tasks[0].before_ref.is_some());
+    assert!(tasks[1].before_ref.is_none());
+    let tracker: super::changes::Tracker = serde_json::from_str(&db::crew(&fixture.store()?.conn, &sid)?.tracker)?;
+    assert!(tracker.diff(tasks[0].id, None)?.contains("+changed"));
+    assert!(engine.command(Command::Undo(tasks[1].id, None, "undo".into())).is_err());
+    engine.command(Command::Undo(tasks[0].id, None, "undo".into()))?;
+    assert_eq!(fs::read_to_string(fixture.folder.join("sample"))?, "original");
+    assert_eq!(fs::read_to_string(fixture.folder.join("second"))?, "new");
+    engine.command(Command::Changes(Changes::Snapshots))?;
+    let tracker: super::changes::Tracker = serde_json::from_str(&db::crew(&fixture.store()?.conn, &sid)?.tracker)?;
+    assert!(tracker.diff(tasks[0].id, None)?.contains("+changed"));
+    Ok(())
+}
+
+#[test]
+fn switches_to_git_only_on_a_clean_repo_and_retains_git_undo_in_off_mode() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![message("Accepted")]]),
+        (Role::Executor, vec![vec![write("sample", "changed\n"), done()]]),
+    ].into()))?;
+    let git = |args: &[&str]| -> Result<String> {
+        let out = std::process::Command::new("git").current_dir(&fixture.folder).args(args).output()?;
+        anyhow::ensure!(out.status.success(), "git: {}", String::from_utf8_lossy(&out.stderr));
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    };
+    git(&["init", "-q", "-b", "base"])?;
+    git(&["config", "user.name", "Fixture"])?;
+    git(&["config", "user.email", "fixture@example.test"])?;
+    let path = fixture.folder.join("sample");
+    fs::write(&path, "original\n")?;
+    git(&["add", "sample"])?;
+    git(&["commit", "-qm", "Base"])?;
+    let mut engine = fixture.create(CrewConfig { memory: Memory::Off, test: Check::Off, review: Check::Off, ..off() })?;
+    fs::write(&path, "dirty\n")?;
+    assert!(engine.command(Command::Changes(Changes::Git)).is_err());
+    assert_eq!(git(&["branch", "--show-current"])?, "base");
+    assert_eq!(engine.changes(), Changes::Off);
+    fs::write(&path, "original\n")?;
+    engine.command(Command::Changes(Changes::Git))?;
+    drive(&mut engine)?;
+    engine.command(Command::Changes(Changes::Off))?;
+    let task = db::tasks(&fixture.store()?.conn, engine.id())?.remove(0);
+    let tracker: super::changes::Tracker = serde_json::from_str(&db::crew(&fixture.store()?.conn, engine.id())?.tracker)?;
+    assert!(tracker.diff(task.id, None)?.contains("+changed"));
+    engine.command(Command::Undo(task.id, None, "undo".into()))?;
+    assert_eq!("original\n", fs::read_to_string(path)?);
+    engine.command(Command::Changes(Changes::Git))?;
+    assert_eq!(engine.changes(), Changes::Git);
+    Ok(())
+}
+
+#[test]
+fn image_message_is_private_forwarded_once_per_role_and_purged_with_session() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let script = Script([
+        (Role::Coordinator, vec![direct(), vec![message("Accepted")]]),
+        (Role::Executor, vec![vec![done()]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (source, seen) = spy(&script, BTreeMap::new());
+    let mut engine = Engine::create_with_roles(fixture.store()?, fixture.paths.clone(),
+        CrewConfig { memory: Memory::Off, ..off() }, source,
+        NewCrew { title: "Image fixture", goal: "", folder: &fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None }, off().preset("default")?)?;
+    let sid = engine.id().to_owned();
+    let draft = super::images::store(&fixture.paths, &sid, b"GIF89a\x01\0\x01\0")?;
+    let path = draft.image.path(&fixture.paths, &sid)?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    let command = Command::ImageMessage("@executor Check the image".into(), vec![draft.image.clone()]);
+    let (command, _) = Command::from_wire(&command.to_wire(None))?;
+    engine.command(command)?;
+    draft.keep();
+    drive(&mut engine)?;
+    assert_eq!(seen.lock().unwrap().iter().map(|turn| (turn.role, turn.images.as_slice())).collect::<Vec<_>>(),
+        [(Role::Coordinator, std::slice::from_ref(&path)), (Role::Executor, std::slice::from_ref(&path)), (Role::Coordinator, &[])]);
+    assert!(path.exists());
+    drop(engine);
+    let store = fixture.store()?;
+    store.set_status(&sid, "trashed")?;
+    store.conn.execute("UPDATE sessions SET trashed_at=0 WHERE id=?1", [&sid])?;
+    assert_eq!(crate::trash::purge_expired(&store, &fixture.paths, &crate::config::Config::default())?, 1);
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn message_settings_apply_through_the_wire_in_one_crew() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let mut engine = Engine::create_with_roles(fixture.store()?, fixture.paths.clone(), off(), fixture.script.clone(),
+        NewCrew { title: "Settings", goal: "", folder: &fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None }, off().preset("default")?)?;
+    let sid = engine.id().to_owned();
+    for cmd in [
+        Command::Questions(Questions::Assume),
+        Command::Preset("cheap".into(), off().preset("cheap")?),
+        Command::Rename("Renamed crew".into()),
+    ] {
+        let (cmd, request) = Command::from_wire(&cmd.to_wire(None))?;
+        engine.apply(cmd, request)?;
+    }
+    let store = fixture.store()?;
+    let row = db::crew(&store.conn, &sid)?;
+    assert_eq!(row.preset, "cheap");
+    assert_eq!(row.roles, off().preset("cheap")?);
+    assert_eq!(store.session(&sid)?.title, "Renamed crew");
+    assert_eq!(runtime(&fixture, &sid)?["config"]["questions"], "assume");
+    assert!(texts(&fixture, &sid, "role_changed")?.is_empty());
+    Ok(())
+}

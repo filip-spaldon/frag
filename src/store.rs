@@ -702,6 +702,27 @@ pub fn segment_id(agent: AgentKind, native_id: &str) -> String {
     format!("{}:{}", agent.as_str(), native_id)
 }
 
+pub(crate) fn rename_session(db: &Connection, session_id: &str, title: &str) -> Result<String> {
+    let clean = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.is_empty() {
+        bail!("title cannot be empty");
+    }
+    let n = db.execute(
+        "UPDATE sessions SET title=?2, named=1, updated_at=?3 WHERE id=?1",
+        params![session_id, clean, now_ms()],
+    )?;
+    if n == 0 {
+        bail!("session not found: {session_id}");
+    }
+    Ok(clean)
+}
+
 pub fn new_session_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
 }
@@ -1500,24 +1521,7 @@ impl Store {
 
     /// Sets a user-given title on `session_id` and marks it named so transcript sync keeps it.
     pub fn rename_session(&self, session_id: &str, title: &str) -> Result<String> {
-        let clean = title
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if clean.is_empty() {
-            bail!("title cannot be empty");
-        }
-        let n = self.conn.execute(
-            "UPDATE sessions SET title=?2, named=1, updated_at=?3 WHERE id=?1",
-            params![session_id, clean, now_ms()],
-        )?;
-        if n == 0 {
-            bail!("session not found: {session_id}");
-        }
-        Ok(clean)
+        rename_session(&self.conn, session_id, title)
     }
 
     /// Recomputes why the default views hide a session, from its own items (`curation::reason`).

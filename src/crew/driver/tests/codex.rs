@@ -323,3 +323,37 @@ print(json.dumps(dict(method='turn/completed', params={'turn':{'id':'new','statu
     assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
     Ok(())
 }
+
+#[test]
+fn codex_sends_a_local_image_item() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("pixel.gif");
+    std::fs::write(&image, b"GIF89a\x01\0\x01\0")?;
+    let script = r#"
+import json, sys
+def read(): return json.loads(input())
+def reply(req, result): print(json.dumps(dict(id=req['id'], result=result)))
+reply(read(), {})
+assert read()['method'] == 'initialized'
+thread = read()
+assert thread['method'] == 'thread/start'
+reply(thread, {'thread':{'id':'thread'}})
+turn = read()
+assert turn['method'] == 'turn/start'
+assert turn['params']['input'] == [
+    dict(type='text', text='Describe it', text_elements=[]),
+    dict(type='localImage', path=sys.argv[1])]
+assert open(sys.argv[1], 'rb').read().startswith(b'GIF89a')
+reply(turn, {'turn':{'id':'turn'}})
+print(json.dumps(dict(method='turn/completed', params={'turn':{'id':'turn','status':'completed','items':[]}})))
+"#;
+    let mut command = Command::new("python3");
+    command.args(["-u", "-c", script]).arg(&image);
+    let mut driver = CodexDriver::open(&mut command, test_start(), None)?;
+    let mut input = turn("Describe it");
+    input.images.push(image);
+    driver.send(input)?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
+    Box::new(driver).shutdown()
+}

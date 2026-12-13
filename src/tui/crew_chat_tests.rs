@@ -45,8 +45,23 @@ impl Fixture {
     }
 }
 
+/// The text inside the cards of a rendered Chat, after checking their frames.
+fn inside(view: &str, width: usize) -> String {
+    view.lines().filter_map(|line| {
+        let Some(first) = line.chars().next().filter(|c| "╭│╰".contains(*c)) else { return Some(line.to_owned()) };
+        assert_eq!(display_width(line), width, "{line}");
+        assert!(line.ends_with(match first { '╭' => '╮', '│' => '│', _ => '╯' }), "{line}");
+        let text = line[first.len_utf8()..line.len() - first.len_utf8()].to_owned();
+        match first {
+            '╭' => Some(text.replace('─', " ")),
+            '│' => Some(text.trim_end().to_owned()),
+            _ => None,
+        }
+    }).collect::<Vec<_>>().join("\n")
+}
+
 fn header(label: &str, width: usize) -> String {
-    format!("{label}{}14:12", " ".repeat(width - display_width(label) - 5))
+    format!("▾ {label}{}14:12", " ".repeat(width - display_width(label) - 9))
 }
 
 #[test]
@@ -63,23 +78,22 @@ fn tester_failure_and_second_try_at_108_and_50_columns() {
     let cmd = fx.in_turn(executor, "tool_start", r#"/usr/bin/bash -lc "cargo test --offline --quiet""#, json!({"name":"commandExecution"}));
     fx.add("tool_result", Some(Role::Executor), Some(cmd), "test result: ok. 38 passed; 0 failed", json!({"ok":true,"exit_code":0}));
 
-    let wide = fx.render(108, 12);
+    let wide = inside(&fx.render(108, 14), 108);
     assert_eq!(wide, [
         &header("Tester  claude-sonnet-5-5 · medium · task 2", 108),
         "  ▸ Bash            cargo test --offline --quiet   ✗ 1 failed",
-        "  ✗ fail: an empty store prints nothing", "",
-        &rule("↩ task 2 back to the Executor (try 2) with the Tester’s failure", 108), "",
+        "  ✗ fail: an empty store prints nothing",
+        &rule("↩ task 2 back to the Executor (try 2) with the Tester’s failure", 108),
         &header("Executor  gpt-6.2-sol · medium · task 2, try 2", 108),
         "  ▸ exec_command    cargo test --offline --quiet   ✓ 38 passed",
     ].join("\n"));
-    assert_eq!(fx.render(50, 12), [
+    assert_eq!(inside(&fx.render(50, 14), 50), [
         &header("Tester  task 2", 50),
         "  ▸ Bash  cargo test --offline --quiet  ✗ 1",
-        "  ✗ fail: an empty store prints nothing", "",
-        &rule("↩ task 2 back to the Executor (try 2) ", 50),
-        "         with the Tester’s failure", "",
+        "  ✗ fail: an empty store prints nothing",
+        "─▸ frag  ↩ task 2 back to the Executor (try 2) wi…",
         &header("Executor  task 2, try 2", 50),
-        "  ▸ exec_command  cargo test --offline --qu…  ✓ 38",
+        "  ▸ exec_command  cargo test --offline --…  ✓ 38",
     ].join("\n"));
 }
 
@@ -92,14 +106,14 @@ fn codex_patch_displays_each_file_and_expands_as_diff() {
         {"path":"/home/user/.config/zsh/aliases.zsh","diff":"+alias fcl='frag crew ls'"},
     ]);
     let tool = fx.in_turn(executor, "tool_start", &files.to_string(), json!({"name":"fileChange"}));
-    assert_eq!(fx.render(108, 6), [
+    assert_eq!(inside(&fx.render(108, 6), 108), [
         &header("Executor  gpt-6.2-sol · medium · task 2", 108),
         "  ▸ apply_patch     src/cli.rs   +2 −1",
         "  ▸ apply_patch     ~/.config/zsh/aliases.zsh   +1",
     ].join("\n"));
     let detail = fx.0.rows[0].tool.as_ref().unwrap().expanded();
     fx.0.expanded = Some((tool, detail));
-    assert!(fx.render(108, 15).contains("    @@ -1 +1,2 @@\n    -old\n    +new\n    +line"));
+    assert!(inside(&fx.render(108, 15), 108).contains("    @@ -1 +1,2 @@\n    -old\n    +new\n    +line"));
 }
 
 #[test]
@@ -109,7 +123,7 @@ fn mcp_call_uses_short_name_and_known_result() {
     let call = fx.in_turn(planner, "tool_start", r#"{"limit":5,"query":"crew cli"}"#,
         json!({"name":"mcp__frag__memory_query"}));
     fx.add("tool_result", Some(Role::Planner), Some(call), r#"[{"type":"text","text":"2 hits"}]"#, json!({"ok":true}));
-    assert_eq!(fx.render(108, 6), [
+    assert_eq!(inside(&fx.render(108, 6), 108), [
         &header("Planner  claude-opus-5-5 · high · task 2", 108),
         "  ▸ memory_query    crew cli   ✓ 2 hits",
     ].join("\n"));
@@ -124,9 +138,9 @@ fn subagent_nests_tools_and_aligns_usage() {
     fx.add("tool_start", Some(Role::Planner), Some(sub), r#"{"pattern":"Subcommand","path":"src/cli.rs"}"#, json!({"name":"Grep"}));
     fx.add("tool_result", Some(Role::Planner), Some(sub), "Finished", json!({"tokens":31_000}));
     let subhead = "  ▸ Explore  subagent find CLI subcommands";
-    let tail = "1 tool · 31k tok";
-    let subhead = format!("{subhead}{}{tail}", " ".repeat(108 - display_width(subhead) - display_width(tail)));
-    assert_eq!(fx.render(108, 6), [
+    let tail = "✓ 1 tool · 31k tok";
+    let subhead = format!("{subhead}{}{tail}", " ".repeat(108 - display_width(subhead) - display_width(tail) - 2));
+    assert_eq!(inside(&fx.render(108, 6), 108), [
         &header("Planner  claude-opus-5-5 · high · task 2", 108),
         &subhead,
         "    ▸ Grep            Subcommand",
@@ -141,9 +155,8 @@ fn coordinator_answer_stays_with_question() {
     fx.in_turn(executor, "question", "Should crew ls show archived sessions?", json!({"question_id":3}));
     let coordinator = fx.turn(Role::Coordinator, "claude", "claude-haiku-5-5", "low", 1);
     fx.in_turn(coordinator, "answer", "No, --all adds them.", json!({"question_id":3,"answered_by":"coordinator"}));
-    assert_eq!(fx.render(108, 8), [
-        &header("You  #1", 108),
-        "  Add crew ls", "",
+    assert_eq!(inside(&fx.render(108, 8), 108), [
+        "❯ Add crew ls", 
         &header("Executor  gpt-6.2-sol · medium · task 2", 108),
         "  ? asks: Should crew ls show archived sessions?  crew_ask",
         "  ↳ Coordinator: No, --all adds them.  answered without you",
@@ -156,13 +169,14 @@ fn rule(text: &str, width: usize) -> String {
 }
 
 #[test]
-fn pause_and_resume_are_separate_selectable_rules() {
+fn pause_and_resume_are_separate_rules_without_stops() {
     let mut fx = Fixture::new();
     let pause = fx.add("paused", None, None, "Paused by user", Value::Null);
     let resume = fx.add("resumed", None, None, "Resumed by user", Value::Null);
     for width in [108, 50] {
         assert_eq!(fx.render(width, 4), [rule("Paused by user", width.into()), rule("Resumed by user", width.into())].join("\n"));
-        assert_eq!(fx.0.view.borrow().rows.iter().map(|row| row.0).collect::<Vec<_>>(), [pause, resume]);
+        assert_eq!(fx.0.view.borrow().rows.iter().map(|row| (row.key, row.stop)).collect::<Vec<_>>(),
+            [(ChatKey::Row(pause), false), (ChatKey::Row(resume), false)]);
     }
 }
 
@@ -178,12 +192,12 @@ fn approval_and_review_completion() {
     }));
     fx.handoff(reviewer, "crew_review", json!({"verdict":"pass","findings":[]}));
     let rule = "── frag  task 2 accepted · snapshot t2-after · 2 files +60 −3 · all tasks done ";
-    assert_eq!(fx.render(108, 12), [
+    assert_eq!(inside(&fx.render(108, 12), 108), [
         &header("Executor  gpt-6.2-sol · medium · task 2", 108),
         "  ! approval: apply_patch ~/.config/zsh/aliases.zsh, outside the folder  approvals: ask",
-        "  ✓ allowed by you · 14:12", "",
+        "  ✓ allowed by you · 14:12",
         &header("Reviewer  gemini-4-hydrogen · high · task 2", 108),
-        "  ✓ accept", "",
+        "  ✓ accept",
         &format!("{rule}{}", "─".repeat(108 - display_width(rule))),
     ].join("\n"));
 }
@@ -198,10 +212,10 @@ fn pytest_gives_a_summary_and_an_arbitrary_exit_gives_its_code() {
     let run = fx.in_turn(executor, "tool_start", "make check", json!({"name":"commandExecution"}));
     fx.0.expanded = Some((run, "make check".into()));
     fx.add("tool_result", Some(Role::Executor), Some(run), "process ended", json!({"ok":false,"exit_code":1}));
-    assert_eq!(fx.render(108, 6), [
+    assert_eq!(inside(&fx.render(108, 6), 108), [
         &header("Executor  gpt-6.2-sol · medium · task 2", 108),
         "  ▸ exec_command    pytest   ✗ 1 failed",
-        "  ▸ exec_command    make check   ✗ exit 1",
+        "  ▾ exec_command    make check   ✗ exit 1",
         "    make check",
         "    process ended",
     ].join("\n"));
@@ -222,12 +236,12 @@ fn long_turn_survives_every_width() {
     fx.in_turn(executor, "message", &format!("{}\nDone", "界 #️ 👩‍💻 ".repeat(150)), Value::Null);
     for width in 20..=160 {
         let view = fx.render(width, 10);
-        assert!(view.ends_with("Done"), "{width}: {view}");
+        assert!(view.contains("Done"), "{width}: {view}");
     }
 }
 
 #[test]
-fn verdict_precedes_its_acceptance_even_with_intervening_rules() {
+fn verdict_precedes_its_acceptance_even_with_intervening_rules() -> Result<()> {
     let mut fx = Fixture::new();
     let reviewer = fx.turn(Role::Reviewer, "agy", "gemini", "high", 1);
     let accepted = fx.in_turn(reviewer, "accepted", "", json!({"task_ord":2}));
@@ -237,11 +251,16 @@ fn verdict_precedes_its_acceptance_even_with_intervening_rules() {
     fx.handoff(reviewer, "crew_review", json!({"verdict":"pass","findings":[]}));
     let verdict = fx.0.cursor;
     let out = fx.render(50, 25);
-    for text in ["✓ accept", "task 2 accepted", "task 3 to Executor", "publishing the report", "approvals auto → ask"] {
+    for text in ["✓ accept", "task 2 accepted", "task 3 to Executor", "Check a clean", "approvals auto → ask"] {
         assert!(out.contains(text), "{text}\n{out}");
     }
-    assert_eq!(fx.0.view.borrow().rows.iter().map(|row| row.0).collect::<Vec<_>>(),
-        [verdict, accepted, dispatched, approvals]);
+    assert_eq!(fx.0.view.borrow().rows.iter().map(|row| row.key).collect::<Vec<_>>(),
+        [ChatKey::Header(reviewer), ChatKey::Row(verdict), ChatKey::Row(accepted),
+         ChatKey::Row(dispatched), ChatKey::Row(approvals)]);
+    fx.0.selected = Some(ChatKey::Row(dispatched));
+    fx.0.key(&context(), "fixture", KeyCode::Enter)?;
+    assert!(fx.render(50, 25).contains("publishing the report"));
+    Ok(())
 }
 
 #[test]
@@ -270,4 +289,153 @@ fn read_ranges_and_recorded_memory_attribution_are_visible() {
     for text in ["src/cli.rs:200–259", "answered without you, from memory", "Match the existing CLI."] {
         assert!(out.contains(text), "{text}\n{out}");
     }
+}
+
+#[test]
+fn coordinator_tool_stops_with_batched_results() {
+    for reversed in [false, true] {
+        let mut fx = Fixture::new();
+        let turn = fx.turn(Role::Coordinator, "claude", "haiku", "low", 1);
+        let memory = fx.in_turn(turn, "tool_start", r#"{"query":"crew"}"#, json!({"name":"mcp__frag__memory_query"}));
+        let history = fx.in_turn(turn, "tool_start", r#"{"turns":"1-3"}"#, json!({"name":"mcp__frag__history_show"}));
+        let mut results = [(memory, "no matches"), (history, "t1 user: A\nt1 agent: B\n[t2#1 Read] src/lib.rs\nt3 user: C")];
+        if reversed { results.reverse(); }
+        for (id, result) in results {
+            fx.add("tool_result", Some(Role::Coordinator), Some(id), result, json!({"ok":true}));
+        }
+        fx.in_turn(turn, "message", "The requested result.", Value::Null);
+        let screen = fx.render(80, 8);
+        let memory_line = screen.lines().find(|line| line.contains("memory_query")).unwrap();
+        let history_line = screen.lines().find(|line| line.contains("history_show")).unwrap();
+        assert!(memory_line.contains("✓ 0 hits") && history_line.contains("✓ 3 turns"), "{screen}");
+        fx.0.scroll(KeyCode::Up);
+        assert_eq!(fx.0.selected, Some(ChatKey::Row(history)));
+        fx.0.scroll(KeyCode::Up);
+        assert_eq!(fx.0.selected, Some(ChatKey::Row(memory)));
+        fx.0.scroll(KeyCode::Up);
+        assert_eq!(fx.0.selected, Some(ChatKey::Header(turn)));
+        fx.0.scroll(KeyCode::Down);
+        assert_eq!(fx.0.selected, Some(ChatKey::Row(memory)));
+    }
+}
+
+fn context() -> Ctx {
+    Ctx { store: crate::store::Store::open_in_memory().unwrap(), paths: crate::config::Paths::with_home(Path::new("/fixture")),
+        cfg: crate::config::Config::default() }
+}
+
+#[test]
+fn scroll_visits_prose_line_by_line_and_pins_the_view() {
+    let mut fx = Fixture::new();
+    let turn = fx.turn(Role::Coordinator, "claude", "haiku", "low", 1);
+    let read = fx.in_turn(turn, "tool_start", r#"{"file_path":"notes.txt"}"#, json!({"name":"Read"}));
+    fx.in_turn(turn, "message", "one\ntwo\nthree\nfour\nfive\nsix", Value::Null);
+    let next = fx.in_turn(turn, "tool_start", "check status", json!({"name":"Bash"}));
+    fx.render(80, 3);
+    fx.0.scroll(KeyCode::Home);
+    fx.0.scroll(KeyCode::Down);
+    assert_eq!(fx.0.selected, Some(ChatKey::Row(read)));
+    for (top, seen) in [(1, "two"), (2, "three"), (3, "four"), (4, "five"), (5, "six")] {
+        fx.0.scroll(KeyCode::Down);
+        assert_eq!(fx.0.view.borrow().top, top);
+        assert_eq!(fx.0.selected, Some(ChatKey::Row(read)));
+        assert!(fx.render(80, 3).contains(seen));
+    }
+    fx.0.scroll(KeyCode::Down);
+    assert_eq!(fx.0.selected, Some(ChatKey::Row(next)));
+    let before = fx.render(80, 3);
+    fx.add("tool_result", Some(Role::Coordinator), Some(read), "", json!({"ok":true}));
+    fx.in_turn(turn, "message", "New rows arrive.", Value::Null);
+    assert_eq!(fx.render(80, 3), before);
+    assert_eq!(fx.0.selected, Some(ChatKey::Row(next)));
+
+    fx.0.scroll(KeyCode::PageUp);
+    assert_eq!(fx.0.view.borrow().top, 3);
+    fx.0.scroll(KeyCode::PageDown);
+    assert_eq!(fx.0.view.borrow().top, 6);
+    fx.0.scroll(KeyCode::End);
+    assert!(fx.render(80, 3).contains("New rows arrive."));
+    fx.in_turn(turn, "message", "Follow the tail.", Value::Null);
+    assert!(inside(&fx.render(80, 3), 80).ends_with("Follow the tail."));
+    assert!(fx.0.selected.is_none());
+}
+
+#[test]
+fn turn_folds_from_its_header_and_keeps_a_result() -> Result<()> {
+    let mut fx = Fixture::new();
+    let turn = fx.turn(Role::Tester, "claude", "sonnet", "medium", 1);
+    let tool = fx.in_turn(turn, "tool_start", "cargo test", json!({"name":"Bash"}));
+    fx.add("tool_result", Some(Role::Tester), Some(tool), "test result: ok. 8 passed; 0 failed", json!({"ok":true}));
+    let ctx = context();
+    fx.render(80, 8);
+    fx.0.key(&ctx, "fixture", KeyCode::Home)?;
+    fx.0.key(&ctx, "fixture", KeyCode::Enter)?;
+    let folded = fx.render(80, 8);
+    assert_eq!(folded.lines().count(), 1);
+    assert!(folded.contains("▸ Tester  1 tool · ✓ 8 passed"), "{folded}");
+    assert_eq!(fx.0.selected, Some(ChatKey::Header(turn)));
+    fx.0.key(&ctx, "fixture", KeyCode::Enter)?;
+    assert!(fx.render(80, 8).contains("cargo test"));
+
+    fx.add("approvals", None, None, "Approvals updated", Value::Null);
+    fx.in_turn(turn, "message", "The tests passed.", Value::Null);
+    fx.render(80, 8);
+    fx.0.key(&ctx, "fixture", KeyCode::Enter)?;
+    let folded = fx.render(80, 8);
+    assert_eq!(folded.matches("Tester").count(), 1);
+    assert!(folded.contains("1 tool · The tests passed.") && folded.contains("Approvals updated"), "{folded}");
+    Ok(())
+}
+
+#[test]
+fn agy_progress_executor_report_role_changes_and_memory_pass() -> Result<()> {
+    let mut fx = Fixture::new();
+    let planner = |model: &str| json!({"role":"planner","config":{"agent":"agy","model":model}});
+    fx.add("role_changed", None, None, "Update planner", planner("hidden model"));
+    fx.add("user", None, None, "Check the sample", Value::Null);
+    fx.add("role_changed", None, None, "Update planner", planner("intermediate model"));
+    fx.add("role_changed", None, None, "Update planner", planner("final model"));
+    let exec = fx.turn(Role::Executor, "agy", "gemini", "high", 1);
+    let thought = fx.in_turn(exec, "thinking", "Gather ", Value::Null);
+    fx.in_turn(exec, "thinking", "evidence", Value::Null);
+    let progress = fx.in_turn(exec, "message", "No special wording\n\n", Value::Null);
+    let tool = fx.in_turn(exec, "tool_start", "sample command", json!({"name":"run_shell_command"}));
+    fx.add("tool_result", Some(Role::Executor), Some(tool), "", json!({"ok":true}));
+    fx.in_turn(exec, "message", "Checked the sample", Value::Null);
+    fx.handoff(exec, "crew_done", json!({"summary":"Checked the sample","verification":"All checks passed"}));
+    let report = fx.0.cursor;
+    fx.in_turn(exec, "message", "Checked the sample", Value::Null);
+
+    let coordinator = fx.turn(Role::Coordinator, "claude", "haiku", "low", 1);
+    fx.in_turn(coordinator, "message", "The sample passed.", Value::Null);
+    let memory = fx.add("memory_pass", None, None, "Memory pass", Value::Null);
+    let pass = fx.turn(Role::Coordinator, "claude", "haiku", "low", 1);
+    fx.in_turn(pass, "tool_start", "Notes query", json!({"name":"memory_query"}));
+    fx.in_turn(pass, "message", "Saved nothing\nNothing was reusable.", Value::Null);
+
+    let collapsed = fx.render(108, 30);
+    assert!(!collapsed.contains("hidden model") && !collapsed.contains("intermediate model"), "{collapsed}");
+    assert!(collapsed.contains("final model") && collapsed.contains("thinking · Gather evidence")
+        && collapsed.contains("progress · No special wording") && collapsed.contains("memory: saved nothing"), "{collapsed}");
+    assert!(collapsed.contains("✓ done") && collapsed.contains("The sample passed."));
+    assert_eq!(collapsed.matches("Checked the sample").count(), 1);
+    assert_eq!(collapsed.matches("memory:").count(), 1);
+    assert!(!collapsed.contains("All checks passed") && !collapsed.contains("Notes query"));
+    let view = fx.0.view.borrow();
+    for (id, expected) in [(thought, false), (progress, false), (report, true), (memory, true)] {
+        assert_eq!(view.rows.iter().find(|row| row.key == ChatKey::Row(id)).unwrap().stop, expected);
+    }
+    drop(view);
+
+    let ctx = context();
+    fx.0.selected = Some(ChatKey::Row(report));
+    fx.0.key(&ctx, "fixture", KeyCode::Enter)?;
+    let open = fx.render(108, 30);
+    assert!(open.contains("Verification: All checks passed"), "{open}");
+    assert_eq!(open.matches("Checked the sample").count(), 1);
+    fx.0.key(&ctx, "fixture", KeyCode::Enter)?;
+    fx.0.selected = Some(ChatKey::Row(memory));
+    fx.0.key(&ctx, "fixture", KeyCode::Enter)?;
+    assert!(fx.render(108, 30).contains("Nothing was reusable."));
+    Ok(())
 }

@@ -262,3 +262,59 @@ fn agy_approval_shows_the_command_once_and_keeps_scope() -> Result<()> {
     assert_eq!(unknown, "An external tool\n{\"command\":\"du -sh\",\"cwd\":\"/fixture\"}");
     Ok(())
 }
+
+#[test]
+fn acp_keeps_thoughts_and_pre_tool_messages_out_of_the_final_reply() -> Result<()> {
+    let mut driver = test_driver("parser")?;
+    driver.events.clear();
+    driver.active = Some((90, Role::Executor));
+    for (update, text) in [("agent_thought_chunk", "A thought"), ("agent_message_chunk", "A progress note\n\n")] {
+        driver.update(&json!({"sessionUpdate":update,"content":{"type":"text","text":text}}));
+    }
+    driver.update(&json!({"sessionUpdate":"tool_call","toolCallId":"read","title":"Read","status":"pending"}));
+    driver.update(&json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"The answer."}}));
+    driver.frame(json!({"jsonrpc":"2.0","id":90,"result":{"stopReason":"end_turn"}}))?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Thinking(text)) if text == "A thought"));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::TextDelta(text)) if text == "A progress note\n\n"));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ToolStart { id, .. }) if id == "read"));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::TextDelta(text)) if text == "The answer."));
+    assert!(matches!(driver.events.pop_back(), Some(DriverEvent::TurnDone { text, .. }) if text == "The answer."));
+
+    driver.active = Some((91, Role::Executor));
+    driver.update(&json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"The only reply."}}));
+    driver.update(&json!({"sessionUpdate":"tool_call","toolCallId":"late","title":"Read","status":"completed"}));
+    driver.frame(json!({"jsonrpc":"2.0","id":91,"result":{"stopReason":"end_turn"}}))?;
+    assert!(matches!(driver.events.pop_back(), Some(DriverEvent::TurnDone { text, .. }) if text == "The only reply."));
+    Ok(())
+}
+
+#[test]
+fn agy_sends_an_acp_image_block() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("pixel.gif");
+    std::fs::write(&image, b"GIF89a\x01\0\x01\0")?;
+    let script = r#"
+import json
+def read(): return json.loads(input())
+def reply(req, result): print(json.dumps(dict(jsonrpc='2.0', id=req['id'], result=result)))
+reply(read(), dict(protocolVersion=1, agentCapabilities=dict(promptCapabilities=dict(image=True))))
+reply(read(), dict(sessionId='new'))
+prompt = read()
+assert prompt['method'] == 'session/prompt'
+assert prompt['params']['prompt'] == [
+    dict(type='text', text='Describe it'),
+    dict(type='image', mimeType='image/gif', data='R0lGODlhAQABAA==')]
+reply(prompt, dict(stopReason='end_turn'))
+"#;
+    let mut command = Command::new("python3");
+    command.args(["-u", "-c", script]);
+    let mut driver = AgyDriver::open(&mut command, AcpSetup { cwd: "/fixture".into(), mcp_servers: json!([]),
+        options: Vec::new(), preamble: String::new() }, "low".into(), None)?;
+    let mut input = turn("Describe it");
+    input.images.push(image);
+    driver.send(input)?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::ContextUsage(None)));
+    assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
+    Box::new(driver).shutdown()
+}

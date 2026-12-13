@@ -138,7 +138,7 @@ pub fn headless_system_prompt(req: &super::HeadlessRequest) -> Result<String> {
 /// the path in `Injection::mcp_config_file` (secrets stay out of argv).
 pub fn headless_mcp_json(req: &super::HeadlessRequest) -> Result<String> {
     req.frag_mcp()?;
-    let json = mcp_config_json(&req.injection, &req.frag_session, None).context("no MCP servers")?;
+    let json = mcp_config_json(&req.injection, Some(&req.frag_session), None).context("no MCP servers")?;
     let mut v: serde_json::Value = serde_json::from_str(&json)?;
     let env: serde_json::Map<String, serde_json::Value> =
         req.mcp_env(AgentKind::Claude).into_iter().map(|(k, val)| (k.to_string(), val.into())).collect();
@@ -146,7 +146,7 @@ pub fn headless_mcp_json(req: &super::HeadlessRequest) -> Result<String> {
     Ok(v.to_string())
 }
 
-pub fn mcp_config_json(inj: &super::Injection, frag_session: &str, workspace: Option<&str>) -> Option<String> {
+pub fn mcp_config_json(inj: &super::Injection, frag_session: Option<&str>, workspace: Option<&str>) -> Option<String> {
     let mut servers = serde_json::Map::new();
     for (name, m) in &inj.mcp {
         let v = if let Some(url) = &m.url {
@@ -161,7 +161,10 @@ pub fn mcp_config_json(inj: &super::Injection, frag_session: &str, workspace: Op
         servers.insert(name.clone(), v);
     }
     if let Some(bin) = &inj.frag_bin {
-        let mut args = vec!["mcp".to_string(), "--session".to_string(), frag_session.to_string()];
+        let mut args = vec!["mcp".to_string()];
+        if let Some(id) = frag_session {
+            args.extend(["--session".to_string(), id.to_string()]);
+        }
         if let Some(ws) = super::active_workspace(workspace) {
             args.push("--workspace".to_string());
             args.push(ws.to_string());

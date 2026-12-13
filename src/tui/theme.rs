@@ -103,6 +103,15 @@ pub fn selected() -> Style {
     }
 }
 
+/// The user's own messages in the Chat. Plan: a background only slightly off the terminal's
+/// (its `Black` often equals the background, so the 16 colors have nothing softer than this).
+pub fn chat_user() -> Style {
+    if colored() { Style::new().bg(Color::DarkGray).fg(Color::White) } else { Style::new().add_modifier(Modifier::BOLD) }
+}
+pub fn chat_focus() -> Style {
+    Style::new().add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
+}
+
 /// Secondary text.
 pub fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)

@@ -8,6 +8,7 @@ frag is a single-binary TUI/CLI that is the source of truth for AI coding-agent 
 It creates crews and lets you continue, search, archive and delete sessions from Claude Code,
 Codex and Antigravity.
 Every agent runs with one shared set of instructions, skills and memory.
+Agents run as headless crew roles or directly through `frag <agent>` as a fallback.
 
 ## 2. Goals
 
@@ -25,8 +26,8 @@ Every agent runs with one shared set of instructions, skills and memory.
 
 - Agents other than Claude Code, Codex and Antigravity (the adapter trait keeps the door open: OpenCode,
   Gemini CLI, ...).
-- Replacing agent UIs: frag runs the agents headless as crew roles and draws its own console;
-  `frag login` is the only place an agent's own interface runs.
+- Replacing agent UIs: frag runs the agents headless as crew roles and draws its own console.
+  `frag <agent>` runs the agent's own interface directly, and `frag login` runs its login flow.
 - Syncing full native transcripts between machines. Team workspaces exchange scanned session
   snapshots (§16.4).
 - Running several agents at the same time inside one crew: its roles take turns, one process
@@ -42,8 +43,8 @@ frag must not change how Claude Code or Codex behave, and must not change their 
   `~/.codex/config.toml`, `~/.codex/hooks.json`, `~/.codex/AGENTS.md`, `~/.codex/skills/`,
   `~/.agents/skills/`. No hooks are installed.
 - **N2** Launching `claude` or `codex` directly works exactly as it does without frag.
-- **N3** Everything frag adds is passed per launch (CLI flags, env vars) and dies with the
-  process (§9).
+- **N3** frag injects launch-specific settings through CLI flags, environment variables and the
+  agent protocol (§9). Shared settings in frag's private agent homes persist between launches.
 - **N4** Agent data is read-only for frag, with one exception: native session files may be
   deleted, only after the user's explicit interactive confirmation (§18). frag never modifies
   or writes an agent transcript, and never writes an agent database (e.g.
@@ -124,13 +125,14 @@ trait Adapter {
 }
 ```
 
-The adapter only reads. frag starts no interactive agent and writes no native session: an
-agent process runs headless as a crew role. Each driver builds its own command from a
+The adapter only reads, and frag writes no native session. An agent process runs headless
+as a crew role or directly through `frag <agent>`. Each crew driver builds its command from a
 `HeadlessRequest` (`src/adapters/mod.rs`: cwd, model, effort, role, approvals and the shared
 injection, §9). A role keeps its native session across turns and may resume it in a new process
 when compatible (§16.5). The agent owns the native transcript. frag records the same work
-through driver events in SQLite. The only agent command
-frag runs on its own is the agent's login (`frag login`, §14).
+through driver events in SQLite. The native transcripts from both launch paths are indexed like any other.
+`frag login` runs
+the agent's own login flow (§16.2).
 
 Parsers must ignore unknown record types and count them (`frag doctor` reports them), and must
 tolerate a partial last line (an agent may be writing it).
@@ -279,7 +281,7 @@ frag runs every agent in a home of its own, so a crew role never reads the user'
 setup: `CLAUDE_CONFIG_DIR=~/.local/share/frag/env/claude` and
 `CODEX_HOME=~/.local/share/frag/env/codex` (also for LLM memory capture and consolidation). The homes hold the
 agents' login (one login per home: `frag login claude`, `frag login codex`), their sessions and
-what frag gives them, synced from the shared layer whenever a crew process starts:
+what frag gives them, synced from the shared layer whenever a crew process or direct launch starts:
 
 - Claude: `settings.json` = `claude/settings.json` of the shared layer plus
   `autoMemoryDirectory`; `skills/` = links to the shared skills given to Claude; `agents/` =
@@ -287,7 +289,8 @@ what frag gives them, synced from the shared layer whenever a crew process start
   (`--append-system-prompt-file`), MCP servers too (`--mcp-config`: shared and `frag`).
 - Codex: `config.toml` = `codex/config.toml` plus `features.memories = false`; `AGENTS.md` =
   shared rules, the Codex overlay and the subagent catalog; `skills/` = links to its skills.
-  MCP servers per launch (`-c mcp_servers.…`).
+  The private home config includes shared MCP servers and unscoped frag history and memory
+  for direct launches. The crew supplies its own MCP configuration through `thread/start`.
 
 Plugins: frag's Claude has its own plugin store (`plugins/`, installed from the marketplace inside
 frag's Claude or copied by `frag setup`). Its skills and agents reach Codex: Codex links each
@@ -324,6 +327,23 @@ The frag session id reaches the MCP server as an argument (`frag mcp --session <
 tools default to the current frag session. Claude passes its environment to MCP servers, but Codex
 does not (S3), so the env var alone is not enough. All rows of this table were verified in S3–S5;
 the protected paths stayed unchanged.
+
+### 9.2 Direct fallback
+
+`frag claude`, `frag codex` and `frag agy` run the agent in frag's home from the caller's current
+folder. frag forwards all agent arguments in order and replaces itself with the agent, preserving
+exit codes and signals. Each agent keeps its own settings, approvals, hooks and plugins, with
+frag's shared instructions, skills, subagents, memory and history MCP. No crew hooks or crew
+MCP tools are attached. Agy reads its shared rules and MCP settings from its frag home.
+
+Direct launches and `frag login <agent>` skip database setup, migration and backup. Config,
+sync or render errors produce one warning and the agent starts with its existing home.
+Missing homes or programs require setup or installing/configuring the executable.
+For an explicit native resume ID, frag checks for a running crew role through a best-effort
+read-only query. An unavailable database never blocks the launch.
+
+Claude gets a private `0600` MCP config file. The next frag start can remove that file once
+the agent's PID is gone. Codex and Agy keep shared MCP credentials in private home config files.
 
 ## 10. Transcript classification
 
@@ -371,12 +391,12 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
 - **Startup rescan**: compare inode, size and mtime with `ingest_state`; parse only new bytes.
 - **Live**: an inotify watcher on the native roots runs whenever frag runs, including while a
   crew is working.
-- **Memory capture** no longer runs on agent exit (frag has no interactive agent). It runs from
+- **Memory capture** does not run on direct agent exit. It runs from
   `frag memory capture` and `frag watch` idle (§16.3).
-- **No interactive agent launch**: frag does not host an agent on a PTY any more (Phase 5 task 10
-  removed `src/bg.rs`, `src/pty.rs`, `src/detach.rs`, the detach key, `[bg]` rows and the
-  `frag claude|codex|agy <args>` pass-through). Agents run only as crews (§16.5); `frag login` is
-  the one place that still starts an agent's own command, for its login.
+- **Direct launch**: frag does not host an agent on a PTY (Phase 5 task 10 removed
+  `src/bg.rs`, `src/pty.rs`, `src/detach.rs`, the detach key and `[bg]` rows). Agents run as
+  crew roles (§16.5) or through `frag claude|codex|agy [args...]` (§9.2). The TUI and `frag index`
+  index the direct agent's native transcript, and history marks sessions that belong to a crew role.
 - **Optional `frag watch`**: a long-running watcher (e.g. a user systemd unit) that also indexes
   sessions started directly, syncs the memory index on changes, and runs zero-LLM episode
   capture (plus background LLM extraction if configured) after 5 minutes of session idle. Not
@@ -560,6 +580,8 @@ items wait for the next ingest, so those transfers keep no coverage record.
 
 ## 14. TUI
 
+Fatal TUI errors show the direct fallback commands (`frag claude`, `frag codex`, `frag agy`).
+
 **Look.** Rounded panes with the title on the border, key hints with the keys highlighted, the
 selected row on a colored bar, dialogs over a dimmed screen. Colors come only from the 16-color
 ANSI palette, so the terminal theme (Omarchy) decides how they look: blue for keys and focus,
@@ -567,6 +589,13 @@ bright yellow for Claude, bright cyan for Codex, yellow for hidden reasons, brig
 borders. Palette 0, 7 and 15 are never a text color on the default background (light themes may
 set them to the background color); palette 8 and 15 only appear together (the selection).
 `NO_COLOR` leaves bold, italic and reversed text only.
+
+**Text fields.** All text inputs share the terminal's block cursor. Left and Right move by
+grapheme; Ctrl+Left/Right and Alt+B/F move by word. Home and End go to the ends of the
+logical line. Ctrl+W and Alt+Backspace delete back one word, Ctrl+U deletes to the start,
+and Delete removes the next grapheme. Bracketed paste inserts at the cursor. Single-line
+fields scroll horizontally; Answer, Command and Message wrap at display-cell boundaries
+and scroll to keep the cursor visible. Screen actions take precedence over editing keys.
 
 **Session list** (start screen). Tabs with counts under the current filter: Active / Archived /
 Hidden / Trash (`A`/`tab` cycles). Columns: Session (title), Agent (the agents the session lives
@@ -705,10 +734,12 @@ always visible: `now`, `40s`, `4m`.
 
 The Crew pane shows the 5h and 7d windows of every agent an enabled role uses, the agent pickers and
 the New session role table those of every enabled agent, and the model picker those of its agent. If an
-agent reports more general windows, the two fullest are shown. A window an agent does not have is
-left out, and model-family windows appear only in Usage. A percentage is yellow from 75 and red
+agent reports more general windows, the two fullest are shown. Agy counts its own and the third-party
+(Claude/GPT) models apart: its fullest own window and up to two third-party ones (`3P 5h`, `3P 7d`) are
+shown. A window an agent does not have is left out, and other model-family windows appear only in Usage.
+The bars look like those of the Usage view. A percentage is yellow from 75 and red
 from 90. The Crew pane has a line per window when the column has room, else a line per agent:
-`CL 5h ▰▱▱▱  33% 2h10m  7d ▰▰▰▱  66% Wed  4m` (used, reset, age of the oldest value in the
+`CL 5h █░░░  33% 2h10m  7d ███░  66% Wed  4m` (used, reset, age of the oldest value in the
 line). A line that does not fit drops the bars, then the reset times, then the less used window,
 never a part of a value.
 
@@ -734,11 +765,12 @@ error; `frag doctor` warns once that they can be removed.
 
 ```
 frag                                   # TUI
-frag crew ...                          # crews (§16.5); frag no longer starts an interactive agent
+frag crew ...                          # crews (§16.5)
 frag crew ls [--all] [--json]          # crews, newest first; --all: also archived
 frag crew log <id> [--follow]          # event rows as JSON lines; --follow until the crew stops
 frag crew run-tasks <id> <n>...        # run proposed tasks by number (the console's /fix 2 3)
-frag login [agent]                     # the agent's own login flow in frag's home (the only agent process outside a crew)
+frag login [agent]                     # the agent's own login flow in frag's home
+frag claude|codex|agy [args...]         # the agent's own command in frag's home (§9.2)
 frag setup [--agents A,B] [--copy items] [--yes]  # choose agents, copy from your own agents
 frag watch                             # keep the index live, capture memory after idle
 frag ls [--agent A] [--cwd DIR] [--workspace WS|all] [--all] [--json]
@@ -1175,6 +1207,9 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   Artifact and protected names are relative to the repository or snapshot root. Actual agent,
   SSH and frag directories are protected by absolute path. frag never pushes.
 - `off`: edited files only, listed from events; no undo.
+- `/changes` chooses the tracking mode for the next task and is refused while a task is running.
+  Entering Git requires a clean repository root. Earlier tasks keep their original Diff and undo.
+  A crew branch stays available for finishing while another mode is active.
 - Undo names the task, selected file or files, source snapshot or commit, and effect. It requires
   typing `undo`. The Diff tab reads captured changes and patches in the background with a
   deadline and cancels outstanding reads when their console, tab or selection changes. Captured
@@ -1282,13 +1317,12 @@ review of the current changes instead of a Coordinator plan. frag adds task 1 `R
 changes` whose details hold the scope: in a git repo `git status --short`, the branch against its
 base (`origin/HEAD`, else `main` or `master`: log and diff stat) and `git diff HEAD` (bounded);
 elsewhere the request names the files. In git changes mode on a dirty tree (uncommitted or
-untracked files) a `review-only` crew starts anyway (also without a goal: a New crew from the
-dialog then opens idle) in snapshots mode for that crew:
+untracked files) a `review-only` crew started from the CLI falls back to snapshots for that crew:
 it never touches the user's uncommitted files or branch. `frag crew start` prints and the Chat
 shows `Dirty tree: review-only uses snapshots (your uncommitted files and branch stay as they
-are)`; the New crew dialog offers git mode on a dirty repository root only for `review-only` and
-its Changes row reads `git · dirty tree: review-only uses snapshots`. Other presets keep the
-clean-tree rule. The Tester (when on and `test = auto`) runs the tests,
+are)`. Other presets keep the clean-tree rule. The New session dialog selects snapshots on a
+dirty tree for every preset and shows the reason on the Changes row. A New crew with no goal
+opens idle. The Tester (when on and `test = auto`) runs the tests,
 then the Reviewer (when on and `review = auto`) reports findings; with both off the crew starts
 normally. The last report accepts task 1 and gives the Coordinator all findings: its next
 `crew_set_tasks` adds them as `proposed` tasks, which never run on their own, and the Chat shows
@@ -1456,8 +1490,21 @@ active gives way to the title and State.
   reason and `r` retries. When ready, a stored model missing from the catalog is marked
   `not offered` and blocks starting. When unavailable, the stored choice can be used. An empty
   model is saved on the new crew as the live default's ID if the catalog is ready.
-  Git mode needs a Git name and email; without them the crew does not start.
-  If Git mode is blocked, the Changes row explains why, and the arrow keys select snapshots. Folder probes and crew creation, including the final Git
+  Typing in Folder or Track also opens path suggestions below the field. Earlier session
+  folders come first, then children of the typed path, then fuzzy matches under home.
+  Paths support `~` and relative input. Track also completes the comma-separated entry at
+  the cursor, with relative paths based on the crew folder. Rows show Git repository and
+  branch information. Up and Down choose a row, Tab completes it (or the first suggestion),
+  Enter accepts the choice, and Esc closes the list. With no selection, Enter keeps the
+  typed path. Background walks are cancelled on edits or close and bounded by time, depth
+  and entries. The home walk skips hidden paths, `node_modules`, `target`, links and mounts.
+  The shared file search uses Git's tracked and non-ignored untracked files in a repository,
+  or a bounded walk outside one, and excludes protected paths.
+  The background Folder probe selects Git only for a clean repository root on a branch with
+  a commit and a Git name and email. Otherwise it selects snapshots and the Changes row
+  explains why. Changes selected by hand and an Off default from Settings take precedence
+  until the dialog closes. Home itself skips the Git status scan. Results for earlier folder
+  values are discarded. Folder probes and crew creation, including the final Git
   status check and branch switch, run in the background. After confirmation the dialog shows
   `starting…` and accepts no second start. Closing it leaves the confirmed start running and
   the crew appears in the session list when ready. When a Folder or Changes note exceeds the
@@ -1504,24 +1551,52 @@ active gives way to the title and State.
   and Plan shows an empty-state hint until one exists. Question, approval, rate limit, picker and confirmation
   cards sit above the Message pane. The pane shows the recipient and grows up to four text rows.
   `alt+enter` inserts a line, `↑` recalls history, and `tab` toggles panel focus or completes
-  an `@role` prefix. Panel keys `1`–`4` change tabs, `p` pauses, `r`/`R` select the role in the
+  a selected role or file from the `@` list. At the start of the message a role addresses it.
+  File choices insert a folder-relative path. The file list searches tracked and non-ignored
+  untracked files with the shared path finder and excludes protected files. Panel keys `1`–`4` change tabs, `p` pauses, `r`/`R` select the role in the
   sidebar, and `a m e o` change it (in Diff, `m` merges when offered). The footer shows keys
   for the active pane. `esc` returns to the list while the crew runs. Unsent input stays with
-  the crew. Slash commands include `/pause /resume /steer /stop /fix /model /effort /agent /approvals /routing`.
+  the crew. Typing `/` opens the command list with a description and current value for each row.
+  Typing filters the list, Up and Down choose a row, and Enter opens its choices or input.
+  Commands include `/changes /approvals /questions /routing /preset /agent /model /effort /role
+  /subagents /rename /pause /resume /steer /stop /fix /undo`. They use the crew engine's
+  command inbox. Role commands open a role list first, then the live agent, model, effort or
+  subagent list, or the on/off choices for optional roles. Undo requires typing `undo`.
+  `ctrl+v` reads an image using `wl-paste`, `xclip`, `pngpaste` or `osascript`. Pasting or
+  picking an image path also attaches it. The Message pane shows `[image 1 · 1101x141]`; Backspace
+  at the start of the field removes the last attachment. A message can attach up to ten PNG,
+  JPEG, WebP or GIF files of at most 5 MiB each. Protected files and symbolic links are rejected.
+  The session keeps private copies (0600) until purge. Claude receives image content blocks,
+  Codex receives `localImage` items, and Agy receives ACP image blocks. When the Coordinator
+  delegates, roles receive the goal's images along with the user's message.
   F2 opens scrollable picker details. Refreshing a catalog requires renewed confirmation.
-- Chat projects events into role-turn blocks. A bold agent-colored role header shows the model,
-  effort, task number, retry and local clock. Older turns fall back to the current role
-  configuration. At narrow widths the header drops model and effort and tools use less padding.
-  User blocks have numbered messages or an answer heading. Messages and questions wrap by
+- Chat projects events into role-turn blocks. Each turn is a rounded card in its agent's color. The
+  top border gives the role, model, effort, task number, retry and local clock. Older turns fall back
+  to the current role configuration. At narrow widths the header drops model and effort and tools use
+  less padding. The user's own messages and answers have no header: `❯` and the text on their own
+  full-width background. Messages and questions wrap by
   grapheme and display width. Long engine reports fold after 12 lines.
-  Tool rows show a short name, a readable argument and the result when it is known. A Codex
+  Tool rows show a short name and a readable argument. Every finished tool has a result, even if
+  another tool finishes first. History lookup reports the number of turns returned. A Codex
   patch shows each file separately with its additions and removals. Subagents show nested
   tools and report their tool count and tokens. Test and review verdicts, handoffs, questions
-  and approvals have their own markers. Adjacent bookkeeping events share a `frag` rule.
-  `enter` opens tool arguments, output and diffs, folded text, or a long message from the role
-  transcript. `↑↓` go by row and by line through a row taller than the view, `pgup`/`pgdn`
-  also scroll while the input has focus, and Chat follows new rows at the end. `f` filters by
-  role or subagent. Plan shows its version, the Planner's turn settings, time and task count.
+  and approvals have their own markers. frag events use single dim rules. Setup role changes
+  produce no log entries before the first user message, and consecutive changes to the same
+  role appear as one line with the latest settings. A memory pass appears as one dim result
+  line that opens to show its report.
+  Antigravity's ACP thought chunks appear as a closed dim thinking row. An ordinary Antigravity
+  message immediately followed by a tool call within the same turn appears as a closed dim
+  progress note. The Executor's `crew_done` summary and verification appear in one expandable
+  report row. Its repeated closing message is shown once, and the Coordinator's answer remains
+  visible.
+  Only role headers and rows with details are selection stops. `enter` folds or unfolds a turn
+  at its header, showing a one-line summary when folded. On a detail row it opens or closes
+  tool arguments, output and diffs, or other folded details. Prose scrolls without a selection
+  stop, including long messages recovered from the role transcript. `↑↓` move to the next stop
+  if it is in view or just beyond the edge, or scroll one line. `pgup` and `pgdn` scroll a page
+  even while the Message box has focus. `home` and `end` go to the ends while Chat has focus.
+  Chat follows new rows at the end and keeps the view and selection in place while reading
+  earlier rows. `f` filters by role or subagent. Plan shows its version, the Planner's turn settings, time and task count.
   Tasks show status or line changes, wrapped details, verification, attempts and recorded verdicts.
   `↑↓` scrolls and `enter` folds or expands selected task details. Text sent while Plan is open is a
   plan change for the Coordinator.
@@ -1662,10 +1737,10 @@ message includes one. Without a usable reset, the role stays paused. No live che
 - Codex and Agy follow subagent scope instructions when some subagents are allowed. Claude
   enforces scope through deny rules; Codex with none allowed has no agent tools.
 - Live pause and resume at a naturally occurring quota reset.
-- Phase 5 is done (tasks 8 to 12): frag runs agents only headless as crew roles. `o`, `n`
+- Phase 5 is done (tasks 8 to 12): crew processes are headless. `o`, `n`
   without a crew, `frag new`, `frag resume`, the interactive launch path, `write_native`, the PTY
-  host, the detach key, `[bg]` rows, `allow_bypass_permissions` and the `frag claude|codex|agy`
-  pass-through are gone. `frag login` is the only interactive agent process.
+  host, the detach key, `[bg]` rows and `allow_bypass_permissions` are gone. Direct
+  `frag claude|codex|agy` pass-through runs outside the crew and TUI (§9.2).
 
 ## 17. Initial content (seed)
 

@@ -47,6 +47,14 @@ pub struct CodexAdapter {
     workspace_envs: Option<PathBuf>,
 }
 
+pub(crate) fn mcp_server(m: &crate::settings::McpServer) -> Option<Value> {
+    if let Some(url) = &m.url {
+        Some(serde_json::json!({"url": url, "http_headers": m.headers, "env_http_headers": m.env_headers}))
+    } else {
+        m.command.as_ref().map(|command| serde_json::json!({"command": command, "args": m.args, "env": m.env}))
+    }
+}
+
 impl CodexAdapter {
     /// `codex app-server` in frag's Codex home, plus the `thread/start` settings of one crew
     /// role. The driver sends the same settings with `thread/resume` when the request names a thread.
@@ -57,17 +65,17 @@ impl CodexAdapter {
         // without asking: under approval policy `never` Codex refuses unannotated MCP tools.
         let approve_shared = matches!(req.grant(), super::Grant::Write { ask: false } | super::Grant::Bypass);
         let mut servers = serde_json::Map::new();
+        // Home entries supplied for the direct CLI must still obey the role's MCP selection.
+        for name in crate::env::codex_manages_mcp(&req.frag_paths)?.into_iter().map(|(name, _)| name) {
+            if crate::settings::valid_name(&name) {
+                servers.insert(name, serde_json::json!({"enabled": false}));
+            }
+        }
         for (name, m) in &inj.mcp {
             if !crate::settings::valid_name(name) {
                 continue;
             }
-            let mut v = if let Some(url) = &m.url {
-                serde_json::json!({"url": url, "http_headers": m.headers, "env_http_headers": m.env_headers})
-            } else if let Some(command) = &m.command {
-                serde_json::json!({"command": command, "args": m.args, "env": m.env})
-            } else {
-                continue;
-            };
+            let Some(mut v) = mcp_server(m) else { continue };
             if approve_shared {
                 v["default_tools_approval_mode"] = "approve".into();
             }

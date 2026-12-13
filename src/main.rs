@@ -31,7 +31,8 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "frag", version, about = "Session hub for AI coding agents")]
+#[command(name = "frag", version, about = "Session hub for AI coding agents",
+    after_help = "Direct fallback: frag claude | frag codex | frag agy [agent arguments]")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -405,6 +406,14 @@ enum ServerCmd {
 }
 
 fn main() -> Result<()> {
+    if let Ok(paths) = config::Paths::from_env() {
+        launch::sweep_direct_mcp(&paths);
+    }
+    // Let the agent parse its own arguments, including help, and preserve non-UTF-8 values.
+    let mut args = std::env::args_os().skip(1);
+    if let Some(agent) = args.next().as_deref().and_then(std::ffi::OsStr::to_str).and_then(model::AgentKind::parse) {
+        return launch::run_agent(agent, args.collect());
+    }
     // `frag ls | head` closes stdout early: exit quietly instead of panicking.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -495,7 +504,7 @@ fn main() -> Result<()> {
         }
         Some(Cmd::Login { agent: None }) => setup::login_menu(),
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
-        None => tui::run(),
+        None => tui::run().context("the agents still work: frag claude, frag codex, or frag agy"),
         Some(Cmd::Mcp { session, workspace }) => mcp::serve(session, workspace),
     }
 }

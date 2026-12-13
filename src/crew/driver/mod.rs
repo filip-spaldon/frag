@@ -52,6 +52,7 @@ pub struct TextEdit {
 pub struct TurnInput {
     pub role: Role,
     pub text: String,
+    pub images: Vec<std::path::PathBuf>,
     pub output_schema: Option<Value>,
     pub native_id: Option<String>,
 }
@@ -91,6 +92,7 @@ pub enum DriverEvent {
     Ready { native_id: String, model: String },
     TextDelta(String),
     Message(String),
+    Thinking(String),
     ToolStart { id: String, parent: Option<String>, name: String, summary: String },
     ToolEnd { id: String, ok: bool, summary: String },
     ToolOutputDelta { id: String, text: String },
@@ -292,7 +294,7 @@ mod test_support {
     }
 
     pub fn turn(text: &str) -> TurnInput {
-        TurnInput { role: Role::Executor, text: text.into(), output_schema: None, native_id: Some("old-native-id".into()) }
+        TurnInput { role: Role::Executor, text: text.into(), images: Vec::new(), output_schema: None, native_id: Some("old-native-id".into()) }
     }
 
     pub fn next(driver: &mut dyn Driver) -> Result<DriverEvent> {

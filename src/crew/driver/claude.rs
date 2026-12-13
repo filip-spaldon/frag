@@ -235,7 +235,17 @@ fn sum_tokens(usage: &Value, keys: &[&str]) -> Option<u64> {
 impl Driver for ClaudeDriver {
     fn send(&mut self, turn: TurnInput) -> Result<()> {
         ensure!(!self.active, "Claude turn is already active");
-        self.child.send(&json!({"type":"user","message":{"role":"user","content":turn.text},
+        let content = if turn.images.is_empty() {
+            json!(turn.text)
+        } else {
+            let mut blocks = vec![json!({"type":"text","text":turn.text})];
+            for path in &turn.images {
+                let (mime, data) = crate::crew::images::data(path)?;
+                blocks.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}));
+            }
+            json!(blocks)
+        };
+        self.child.send(&json!({"type":"user","message":{"role":"user","content":content},
             "session_id":"","parent_tool_use_id":null}))?;
         self.active = true;
         self.prompt_usage = None;

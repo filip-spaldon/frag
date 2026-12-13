@@ -4,7 +4,7 @@ use crate::model::AgentKind;
 use super::db::{self, EventInput};
 use super::driver::{BuildContext, Answer, Driver, DriverEvent, DriverSource, PatchKind, TurnInput, mock::MockDriver};
 use super::model::{Access, Approvals, Changes, Check, ContextUsage, InboxItem, Level, Questions, Role, Routing, Status, Task, TaskId, TaskInput, TaskStatus};
-use super::{prompts, tools, transcript};
+use super::{images::{self, Image}, prompts, tools, transcript};
 use crate::config::Paths;
 use crate::model::now_ms;
 use crate::store::{Store, new_session_id};
@@ -312,9 +312,14 @@ struct Draining {
 pub enum Command {
     Run,
     Message(String),
+    ImageMessage(String, Vec<Image>),
     Steer(String),
     Approvals(Approvals, Option<String>),
     Routing(Routing),
+    Changes(Changes),
+    Questions(Questions),
+    Preset(String, Roles),
+    Rename(String),
     SetRole(Role, Option<RoleConfig>),
     PickedRole(Role, RoleConfig, Option<RoleConfig>),
     Answer(String),
@@ -366,6 +371,11 @@ impl Command {
         let (name, args) = match self {
             Command::Run => ("run", json!({})),
             Command::Message(text) => ("message", json!({"text":text})),
+            Command::ImageMessage(text, images) => ("message", json!({"text":text,"images":images})),
+            Command::Changes(mode) => ("changes", json!({"mode":mode})),
+            Command::Questions(mode) => ("questions", json!({"mode":mode})),
+            Command::Preset(name, roles) => ("preset", json!({"name":name,"roles":roles})),
+            Command::Rename(title) => ("rename", json!({"title":title})),
             Command::Steer(text) => ("steer", json!({"text":text})),
             Command::Approvals(mode, confirm) => ("approvals", json!({"mode":mode,"confirm":confirm})),
             Command::Routing(routing) => ("routing", json!({"mode":routing})),
@@ -399,6 +409,12 @@ impl Command {
         let text = |key: &str| args[key].as_str().map(str::to_owned);
         let command = match wire["cmd"].as_str().context("inbox command has no name")? {
             "run" => Command::Run,
+            "message" if args.get("images").is_some() => Command::ImageMessage(
+                text("text").context("message needs text")?, serde_json::from_value(args["images"].clone())?),
+            "changes" => Command::Changes(text("mode").context("changes needs a mode")?.parse()?),
+            "questions" => Command::Questions(text("mode").context("questions needs a mode")?.parse()?),
+            "preset" => Command::Preset(text("name").context("preset needs a name")?, serde_json::from_value(args["roles"].clone())?),
+            "rename" => Command::Rename(text("title").context("rename needs a title")?),
             "message" => Command::Message(text("text").context("message needs text")?),
             "steer" => Command::Steer(text("text").context("steer needs text")?),
             "approvals" => Command::Approvals(text("mode").context("approvals needs a mode")?.parse()?, text("confirm")),
@@ -671,9 +687,11 @@ impl Engine {
     }
 
     fn checkpoint(&self, db: &Connection) -> Result<()> {
-        db.execute("UPDATE crews SET status=?2,approvals=?3,tracked_json=?4,runtime_json=?5,updated_at=?6 WHERE session_id=?1",
+        db.execute("UPDATE crews SET status=?2,approvals=?3,tracked_json=?4,runtime_json=?5,updated_at=?6,changes_mode=?7,git_branch=?8,base_ref=?9 WHERE session_id=?1",
             params![self.sid, self.runtime.status.to_string(), self.runtime.approvals.to_string(),
-            self.tracker_json()?, db::encode(&self.runtime)?, now_ms()])?;
+            self.tracker_json()?, db::encode(&self.runtime)?, now_ms(), self.tracker.mode.to_string(),
+            self.tracker.git_tracker().and_then(|git| git.branch.as_deref()),
+            self.tracker.git_tracker().and_then(|git| git.base.as_deref())])?;
         db.execute("UPDATE sessions SET updated_at=?2 WHERE id=?1", params![self.sid, now_ms()])?;
         Ok(())
     }
@@ -730,7 +748,7 @@ impl Engine {
             self.released = self.runtime.status == Status::Paused;
             return Ok(());
         }
-        if self.memory_active() && (!self.owns_memory_pass || matches!(command, Command::Message(_) | Command::Finish(..))) {
+        if self.memory_active() && (!self.owns_memory_pass || matches!(command, Command::Message(_) | Command::ImageMessage(..) | Command::Finish(..))) {
             self.end_memory_pass("Memory pass interrupted")?;
         }
         let status: String = self.store.conn.query_row("SELECT status FROM sessions WHERE id=?1", [&self.sid], |row| row.get(0))?;
@@ -761,8 +779,15 @@ impl Engine {
                 self.runtime.limit_pause = false;
                 self.log(&tx, "resumed", None, "Restarted by user", Value::Null)?;
             }
-            Command::Message(text) => {
-                ensure!(!text.trim().is_empty(), "empty crew message");
+            command @ (Command::Message(_) | Command::ImageMessage(..)) => {
+                let (text, images) = match command {
+                    Command::Message(text) => (text, Vec::new()),
+                    Command::ImageMessage(text, images) => (text, images),
+                    _ => unreachable!(),
+                };
+                ensure!(!text.trim().is_empty() || !images.is_empty(), "empty crew message");
+                ensure!(images.len() <= images::MAX_IMAGES, "attach at most 10 images");
+                for image in &images { image.path(&self.paths, &self.sid)?; }
                 ensure!(matches!(self.runtime.status, Status::Idle | Status::Running | Status::Done), "crew needs a response or resume");
                 let (role, instruction) = text.split_once(' ').and_then(|(first, rest)| {
                     first.strip_prefix('@')?.parse::<Role>().ok().map(|role| (role, rest))
@@ -778,7 +803,8 @@ impl Engine {
                     self.runtime.goal = text.clone();
                 }
                 self.runtime.propose = false;
-                let event = self.log(&tx, "user", None, &text, Value::Null)?;
+                let payload = if images.is_empty() { Value::Null } else { json!({"images":images}) };
+                let event = self.log(&tx, "user", None, &text, payload)?;
                 if self.runtime.status != Status::Running {
                     self.runtime.goal.clone_from(&text);
                     self.runtime.goal_event = event;
@@ -838,70 +864,123 @@ impl Engine {
                         json!({"from":previous,"to":routing}))?;
                 }
             }
-            Command::SetRole(role, spec) => {
-                if spec.is_none() {
-                    ensure!(!role.required(), "{role} is required");
-                    ensure!(!self.runtime.active.as_ref().is_some_and(|turn| turn.assignment.role == role)
-                        && !matches!(&self.runtime.waiting, Some(Waiting::Question(question)) if question.asking.role == role),
-                        "{role} is working on an assignment now");
+            Command::Questions(mode) => {
+                self.runtime.config.questions = mode;
+                self.log(&tx, "settings", None, &format!("Questions set to {mode}"), Value::Null)?;
+            }
+            Command::Rename(title) => {
+                crate::store::rename_session(&tx, &self.sid, &title)?;
+            }
+            Command::Changes(mode) => {
+                if self.tracker.mode == mode { return Ok(()); }
+                ensure!(self.runtime.review.is_none() && !db::tasks(&tx, &self.sid)?.iter().any(|task|
+                    matches!(task.status, TaskStatus::Running | TaskStatus::Testing | TaskStatus::Reviewing)),
+                    "cannot change tracking while a task is running");
+                let previous = self.tracker.clone();
+                let created = self.tracker.switch_mode(mode, &self.paths.data_dir)?;
+                let saved = (|| {
+                    self.log(&tx, "settings", None, &format!("Changes set to {mode} from the next task"), Value::Null)?;
+                    self.checkpoint(&tx)?;
+                    tx.commit()?;
+                    Ok(())
+                })();
+                if let Err(error) = saved {
+                    let switched = std::mem::replace(&mut self.tracker, previous);
+                    if created { switched.abort_mode_switch().context(format!("saving changes failed: {error:#}"))?; }
+                    return Err(error);
                 }
-                let mut next = self.roles.clone();
-                let previous = next.insert(role, spec.clone()).flatten();
+                return Ok(());
+            }
+            command @ (Command::SetRole(..) | Command::Preset(..)) => {
+                let (next, edits, preset) = match command {
+                    Command::SetRole(role, spec) => {
+                        let mut next = self.roles.clone();
+                        next.insert(role, spec.clone());
+                        (next, vec![(role, spec)], None)
+                    }
+                    Command::Preset(name, mut next) => {
+                        for role in Role::ALL { next.entry(role).or_insert(None); }
+                        let edits = next.iter().filter(|(role, spec)| self.roles.get(role) != Some(*spec))
+                            .map(|(role, spec)| (*role, spec.clone())).collect();
+                        (next, edits, Some(name))
+                    }
+                    _ => unreachable!(),
+                };
                 super::config::validate_roles(&next)?;
-                db::set_role(&tx, &self.sid, &self.tracker.cwd, role, spec.as_ref())?;
-                tx.execute("UPDATE crews SET roles_json=?2 WHERE session_id=?1", params![self.sid, db::encode(&next)?])?;
-                self.log(&tx, "role_changed", None, &format!("Updated {role}"), json!({"role":role,"config":spec}))?;
-                if spec.is_none() {
-                    // Work queued for a role that is now off goes back to the Coordinator, who sees it as a turn and a decision.
-                    let mut handed = 0;
-                    let tasks = db::tasks(&tx, &self.sid)?;
-                    for assignment in self.runtime.queue.iter_mut().filter(|assignment| assignment.role == role) {
-                        // A check gate is cancelled explicitly: the task goes back to running, so the
-                        // Coordinator re-plans it (assigns the Executor) instead of leaving it stuck in
-                        // testing or reviewing, or passing it unchecked.
-                        let gate = assignment.task.filter(|_| matches!(role, Role::Tester | Role::Reviewer))
-                            .and_then(|id| tasks.iter().find(|task| task.id == id))
-                            .filter(|task| matches!(task.status, TaskStatus::Testing | TaskStatus::Reviewing));
-                        let note = if let Some(task) = gate {
-                            db::status(&tx, &self.sid, task.id, TaskStatus::Running)?;
-                            format!("The {role} check of task {} is cancelled and the task is running again: re-plan it (for example assign the Executor to finish it).", task.id)
-                        } else {
-                            "Do it another way or skip it.".to_owned()
-                        };
-                        // The full assignment text goes along: the Coordinator needs all of it.
-                        *assignment = Assignment::new(Role::Coordinator, assignment.task, format!(
-                            "The user turned {role} off. Its assignment is handed back to you. {note}\nAssignment:\n{}", assignment.text));
-                        handed += 1;
-                    }
-                    if handed > 0 {
-                        let note = format!("{role} was turned off by the user; {handed} queued assignment(s) handed back to the Coordinator");
-                        self.runtime.decisions.push(prompts::short(&note, 180));
-                        self.log(&tx, "handback", None, &note, json!({"role":role,"count":handed}))?;
-                    }
-                    self.runtime.limits.remove(&role);
-                    self.runtime.limit_hits.remove(&role);
-                    self.runtime.role_context.remove(&role);
-                } else if spec.as_ref().is_some_and(|new| previous.as_ref().is_none_or(|old| old.agent != new.agent || old.model != new.model)) {
-                    // Another agent or model has its own quota: the old role's limit and strikes do not apply to it.
-                    self.runtime.limits.remove(&role);
-                    self.runtime.limit_hits.remove(&role);
-                    // Simple work runs on the Coordinator's agent and waits for its limit.
-                    if role == Role::Coordinator && self.runtime.queue.iter().any(|a| a.light) {
-                        self.runtime.limits.remove(&Role::Executor);
-                        self.runtime.limit_hits.remove(&Role::Executor);
+                for (role, spec) in &edits {
+                    if spec.is_none() {
+                        ensure!(!self.runtime.active.as_ref().is_some_and(|turn| turn.assignment.role == *role)
+                            && !matches!(&self.runtime.waiting, Some(Waiting::Question(question)) if question.asking.role == *role),
+                            "{role} is working on an assignment now");
                     }
                 }
+                let started: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND kind='user')",
+                    [&self.sid], |row| row.get(0))?;
+                for (role, spec) in edits.iter().cloned() {
+                    let previous = self.roles.get(&role).and_then(Option::as_ref);
+                    db::set_role(&tx, &self.sid, &self.tracker.cwd, role, spec.as_ref())?;
+                    if started {
+                        self.log(&tx, "role_changed", None, &format!("Updated {role}"), json!({"role":role,"config":spec}))?;
+                    }
+                    if spec.is_none() {
+                        // Work queued for a role that is now off goes back to the Coordinator, who sees it as a turn and a decision.
+                        let mut handed = 0;
+                        let tasks = db::tasks(&tx, &self.sid)?;
+                        for assignment in self.runtime.queue.iter_mut().filter(|assignment| assignment.role == role) {
+                            // A check gate is cancelled explicitly: the task goes back to running, so the
+                            // Coordinator re-plans it (assigns the Executor) instead of leaving it stuck in
+                            // testing or reviewing, or passing it unchecked.
+                            let gate = assignment.task.filter(|_| matches!(role, Role::Tester | Role::Reviewer))
+                                .and_then(|id| tasks.iter().find(|task| task.id == id))
+                                .filter(|task| matches!(task.status, TaskStatus::Testing | TaskStatus::Reviewing));
+                            let note = if let Some(task) = gate {
+                                db::status(&tx, &self.sid, task.id, TaskStatus::Running)?;
+                                format!("The {role} check of task {} is cancelled and the task is running again: re-plan it (for example assign the Executor to finish it).", task.id)
+                            } else {
+                                "Do it another way or skip it.".to_owned()
+                            };
+                            // The full assignment text goes along: the Coordinator needs all of it.
+                            *assignment = Assignment::new(Role::Coordinator, assignment.task, format!(
+                                "The user turned {role} off. Its assignment is handed back to you. {note}\nAssignment:\n{}", assignment.text));
+                            handed += 1;
+                        }
+                        if handed > 0 {
+                            let note = format!("{role} was turned off by the user; {handed} queued assignment(s) handed back to the Coordinator");
+                            self.runtime.decisions.push(prompts::short(&note, 180));
+                            self.log(&tx, "handback", None, &note, json!({"role":role,"count":handed}))?;
+                        }
+                        self.runtime.limits.remove(&role);
+                        self.runtime.limit_hits.remove(&role);
+                        self.runtime.role_context.remove(&role);
+                    } else if spec.as_ref().is_some_and(|new| previous.is_none_or(|old| old.agent != new.agent || old.model != new.model)) {
+                        // Another agent or model has its own quota: the old role's limit and strikes do not apply to it.
+                        self.runtime.limits.remove(&role);
+                        self.runtime.limit_hits.remove(&role);
+                        // Simple work runs on the Coordinator's agent and waits for its limit.
+                        if role == Role::Coordinator && self.runtime.queue.iter().any(|a| a.light) {
+                            self.runtime.limits.remove(&Role::Executor);
+                            self.runtime.limit_hits.remove(&Role::Executor);
+                        }
+                    }
+                }
+                tx.execute("UPDATE crews SET roles_json=?2,preset=COALESCE(?3,preset) WHERE session_id=?1",
+                    params![self.sid, db::encode(&next)?, preset])?;
                 if self.runtime.status == Status::Paused && self.runtime.limit_pause
                     && (self.runtime.limits.is_empty() || self.runtime.queue.iter().any(|a| self.runnable(a))) {
                     self.runtime.status = Status::Running;
                     self.runtime.limit_pause = false;
                     self.runtime.restart_clock();
-                    self.log(&tx, "resumed", None, &format!("{role} changed, resuming"), Value::Null)?;
+                    let label = preset.map_or_else(|| edits.first().map_or_else(|| "Role".into(),
+                        |(role, _)| role.to_string()), |name| format!("Preset {name}"));
+                    self.log(&tx, "resumed", None, &format!("{label} changed, resuming"), Value::Null)?;
                 }
                 self.checkpoint(&tx)?;
                 tx.commit()?;
                 self.roles = next;
-                if spec.is_none() { self.drop_driver(role); }
+                for (role, spec) in edits {
+                    if spec.is_none() { self.drop_driver(role); }
+                }
                 return Ok(());
             }
             Command::Pause => {
@@ -1427,6 +1506,20 @@ impl Engine {
         let newest: i64 = self.store.conn.query_row("SELECT COALESCE(MAX(id),0) FROM crew_events WHERE session_id=?1",
             [&self.sid], |r| r.get(0))?;
         let text = self.turn_text(active, blank)?;
+        let images = if active.memory_pass { Vec::new() } else {
+            let since = self.runtime.seen.get(&role).map_or(0, |seen| seen.event);
+            let mut query = self.store.conn.prepare_cached("SELECT json_extract(payload_json,'$.images')
+                FROM crew_events WHERE session_id=?1 AND kind='user' AND id>=?2 AND id>?3
+                AND json_type(payload_json,'$.images')='array' ORDER BY id")?;
+            let records = query.query_map(params![self.sid, self.runtime.goal_event, since], |row| row.get::<_, String>(0))?;
+            let mut paths = Vec::new();
+            for record in records {
+                for image in serde_json::from_str::<Vec<Image>>(&record?)? {
+                    paths.push(image.path(&self.paths, &self.sid)?);
+                }
+            }
+            paths
+        };
         let approvals = active.approvals.unwrap_or(self.runtime.approvals);
         let mut live = match live {
             Some(live) => live,
@@ -1449,7 +1542,7 @@ impl Engine {
                 deferred_permissions: VecDeque::new(), resuming: resume.is_some(),
             },
         };
-        if let Err(error) = live.driver.send(TurnInput { role, text, output_schema: None, native_id }) {
+        if let Err(error) = live.driver.send(TurnInput { role, text, images, output_schema: None, native_id }) {
             let _ = live.driver.shutdown();
             return Err(error);
         }
@@ -1877,6 +1970,9 @@ impl Engine {
                 self.log(&tx, "file_change", Some(&turn), path, Value::Null)?;
             }
             DriverEvent::TextDelta(_) | DriverEvent::Message(_) => {}
+            DriverEvent::Thinking(text) => {
+                self.log(&tx, "thinking", Some(&turn), &prompts::short(text, 4_000), Value::Null)?;
+            }
             DriverEvent::ToolStart { id, name, .. } | DriverEvent::SubagentStart { id, parent: _, name, model: _ } => {
                 let (parent, summary, kind) = match &event {
                     DriverEvent::ToolStart { parent, summary, .. } => (parent.as_deref(), summary.as_str(), "tool_start"),
@@ -2276,7 +2372,8 @@ pub(super) fn memory_digest(db: &Connection, sid: &str, tasks: &[Task], tracker:
     let mut git_undo = db.prepare_cached("SELECT EXISTS(SELECT 1
         FROM crew_events WHERE session_id=?1 AND kind='undo'
         AND (task_id=?2 OR (task_id IS NULL AND text='Undid task ' || ?2)))")?;
-    let snapshot_undo = if tracker.mode == Changes::Snapshots { tracker.snapshot_undo_statuses() } else { Ok(BTreeMap::new()) };
+    let snapshot_undo = tracker.modes().find(|mode| mode.mode == Changes::Snapshots)
+        .map_or_else(|| Ok(BTreeMap::new()), Tracker::snapshot_undo_statuses);
     let mut digest = String::new();
     for task in tasks.iter().rev() {
         let test = task.test.as_ref().and_then(|v| v["result"].as_str()).unwrap_or("none");
@@ -2286,7 +2383,7 @@ pub(super) fn memory_digest(db: &Connection, sid: &str, tasks: &[Task], tracker:
             continue;
         }
         let result: Option<String> = summary.query_row(params![sid, task.id], |row| row.get(0)).optional()?;
-        let undo_status = match tracker.mode {
+        let undo_status = match tracker.task_tracker(task.id).mode {
             Changes::Snapshots => snapshot_undo.as_ref().map_or("; undo status unavailable",
                 |statuses| statuses.get(&task.id).copied().unwrap_or("")),
             Changes::Git if git_undo.query_row(params![sid, task.id], |row| row.get::<_, bool>(0))? => "; fully undone",

@@ -142,6 +142,9 @@ pub struct Tracker {
     untracked_edits: BTreeMap<TaskId, BTreeSet<PathBuf>>,
     #[serde(default)]
     carry_git_changes: bool,
+    /// Inactive tracking modes retain their task baselines and storage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<Tracker>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -174,7 +177,7 @@ impl Tracker {
             branch: None, base: None, head: None, tasks: BTreeMap::new(),
             max_files: limits.0, max_bytes: limits.1.saturating_mul(1024 * 1024),
             explicit: BTreeSet::new(), edits_only: false, omitted: BTreeMap::new(), untracked_edits: BTreeMap::new(),
-            carry_git_changes: false,
+            carry_git_changes: false, earlier: Vec::new(),
         };
         match mode {
             Changes::Snapshots => {
@@ -216,6 +219,49 @@ impl Tracker {
             Changes::Off => ensure!(extra.is_empty(), "off mode cannot track extra roots"),
         }
         Ok(tracker)
+    }
+
+    pub fn modes(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.earlier)
+    }
+
+    pub fn task_tracker(&self, task: TaskId) -> &Self {
+        self.modes().find(|tracker| tracker.tasks.contains_key(&task)).unwrap_or(self)
+    }
+
+    fn task_tracker_mut(&mut self, task: TaskId) -> &mut Self {
+        if self.tasks.contains_key(&task) { return self; }
+        let at = self.earlier.iter().position(|tracker| tracker.tasks.contains_key(&task));
+        if let Some(at) = at { &mut self.earlier[at] } else { self }
+    }
+
+    pub fn git_tracker(&self) -> Option<&Self> {
+        self.modes().find(|tracker| tracker.mode == Changes::Git)
+    }
+
+    pub(super) fn switch_mode(&mut self, mode: Changes, data: &Path) -> Result<bool> {
+        let _deadline = BoundedGit::enter();
+        let at = self.earlier.iter().position(|tracker| tracker.mode == mode);
+        let mut next = if let Some(at) = at {
+            let mut next = self.earlier[at].clone();
+            if mode == Changes::Git {
+                next.clean()?;
+                next.adopt_head()?;
+            }
+            next
+        } else {
+            Self::new(mode, &self.cwd, data, &self.sid, &[], (self.max_files, self.max_bytes / (1024 * 1024)))?
+        };
+        next.earlier = std::mem::take(&mut self.earlier);
+        if let Some(at) = at { next.earlier.remove(at); }
+        let old = std::mem::replace(self, next);
+        self.earlier.push(old);
+        Ok(at.is_none())
+    }
+
+    pub(super) fn abort_mode_switch(&self) -> Result<()> {
+        if self.mode == Changes::Snapshots { fs::remove_dir_all(&self.repo)?; }
+        self.abort_start()
     }
 
     pub fn begin_task(&mut self, task: TaskId, title: &str) -> Result<()> {
@@ -679,6 +725,8 @@ impl Tracker {
 
     pub(crate) fn diff_until(&self, task: TaskId, path: Option<&Path>, deadline: Instant,
                             cancelled: Option<&AtomicBool>) -> Result<String> {
+        let tracker = self.task_tracker(task);
+        if !std::ptr::eq(tracker, self) { return tracker.diff_until(task, path, deadline, cancelled); }
         let entry = self.tasks.get(&task).context("task has no changes")?;
         if self.mode == Changes::Off {
             return Ok(entry.edited.iter().filter(|p| path.is_none_or(|wanted| wanted == *p))
@@ -710,6 +758,8 @@ impl Tracker {
     }
 
     pub(crate) fn stat_until(&self, task: TaskId, deadline: Instant, cancelled: Option<&AtomicBool>) -> Result<DiffStat> {
+        let tracker = self.task_tracker(task);
+        if !std::ptr::eq(tracker, self) { return tracker.stat_until(task, deadline, cancelled); }
         let entry = self.tasks.get(&task).context("task has no changes")?;
         self.stat_entry(task, entry, deadline, cancelled)
     }
@@ -780,6 +830,11 @@ impl Tracker {
     }
 
     pub fn undo(&mut self, task: TaskId, path: Option<&Path>, confirmation: &str) -> Result<()> {
+        let tracker = self.task_tracker_mut(task);
+        tracker.undo_local(task, path, confirmation)
+    }
+
+    fn undo_local(&mut self, task: TaskId, path: Option<&Path>, confirmation: &str) -> Result<()> {
         ensure!(confirmation == "undo", "type undo to confirm");
         self.check_head()?;
         let entry = self.tasks.get(&task).context("task has no changes")?;
@@ -849,6 +904,13 @@ impl Tracker {
     }
 
     pub fn finish(&mut self, action: EndAction, confirmation: Option<&str>) -> Result<()> {
+        let tracker = if self.mode == Changes::Git { self } else {
+            self.earlier.iter_mut().find(|tracker| tracker.mode == Changes::Git).context("no crew branch")?
+        };
+        tracker.finish_git(action, confirmation)
+    }
+
+    fn finish_git(&mut self, action: EndAction, confirmation: Option<&str>) -> Result<()> {
         ensure!(self.mode == Changes::Git, "no crew branch");
         self.check_head()?;
         self.clean()?;

@@ -1,4 +1,4 @@
-use super::theme;
+use super::{crew_input::{Cursor, Input}, theme};
 use crate::cli::plain;
 use crate::crew::{changes::{EndAction, TaskChanges, Tracker, DIFF_TIMEOUT, live_diff::{LiveFile, LiveScan}}, engine::Command, model::{Changes, TaskId}};
 use anyhow::{Result, ensure};
@@ -86,7 +86,7 @@ pub(super) struct Diff {
     patch_job: Option<ReadJob<Vec<Line<'static>>>>,
     read_error: Option<String>,
     source: Option<(String, PathBuf)>,
-    confirm: Option<(ChangeAction, String)>,
+    confirm: Option<(ChangeAction, Input)>,
     live: Live,
 }
 
@@ -170,7 +170,10 @@ impl Diff {
         let saved = (tracker.mode == Changes::Snapshots).then(|| serde_json::to_value(tracker).ok()).flatten();
         let store = saved.as_ref().and_then(|saved| saved.get("repo")?.as_str()).map(Path::new);
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        for (&task, change) in &tracker.tasks {
+        let mut tasks = tracker.modes().flat_map(|mode| mode.tasks.iter().map(move |(&id, change)| (id, change, mode)))
+            .collect::<Vec<_>>();
+        tasks.sort_unstable_by_key(|(id, ..)| *id);
+        for (task, change, tracker) in tasks {
             ensure!(!cancelled.load(Ordering::Relaxed), "Diff read cancelled");
             ensure!(Instant::now() < deadline, "Diff read timed out");
             if self.is_live(tracker, task) {
@@ -245,7 +248,11 @@ impl Diff {
                 });
             }
         }
-        Ok((rows, facts(tracker, store, home.as_deref(), deadline, cancelled)))
+        let mut summaries = facts(tracker, store, home.as_deref(), deadline, cancelled);
+        if tracker.mode != Changes::Git && let Some(git) = tracker.git_tracker() {
+            summaries.extend(facts(git, None, home.as_deref(), deadline, cancelled));
+        }
+        Ok((rows, summaries))
     }
 
     fn selection(&self) -> Option<(TaskId, Option<PathBuf>)> {
@@ -408,6 +415,7 @@ impl Diff {
         self.patch.clear();
         let Some(row) = self.rows.get(self.selected) else { return };
         if self.rows_job.is_some() { return; }
+        let tracker = tracker.task_tracker(row.task);
         if let Some(patch) = &row.snapshot {
             self.patch = render_patch(row, patch);
         } else if self.is_live(tracker, row.task) {
@@ -445,14 +453,14 @@ impl Diff {
     pub fn key(&mut self, tracker: &Tracker, key: KeyEvent, writable: bool, finish: bool) -> Result<Option<Command>> {
         if let Some((action, text)) = &mut self.confirm {
             if key.code != KeyCode::Enter {
-                super::app::text_edit(text, key);
+                text.key_line(key);
                 return Ok(None);
             }
             ensure!(writable, "crew is read-only");
-            ensure!(text == action.token(), "type {} to confirm", action.token());
+            ensure!(text.text() == action.token(), "type {} to confirm", action.token());
             return Ok(self.confirm.take().map(|(action, text)| match action {
-                ChangeAction::Undo(task, path) => Command::Undo(task, path, text),
-                ChangeAction::Discard => Command::Finish(EndAction::Discard, Some(text)),
+                ChangeAction::Undo(task, path) => Command::Undo(task, path, text.into_text()),
+                ChangeAction::Discard => Command::Finish(EndAction::Discard, Some(text.into_text())),
             }));
         }
         let previous = self.selected;
@@ -466,15 +474,15 @@ impl Diff {
             KeyCode::Char('u') if writable => {
                 if let Some(row) = self.rows.get(self.selected) {
                     ensure!(self.rows_job.is_none() && row.undo, "undo is unavailable for this selection");
-                    self.confirm = Some((ChangeAction::Undo(row.task, row.file.clone()), String::new()));
+                    self.confirm = Some((ChangeAction::Undo(row.task, row.file.clone()), Input::default()));
                 }
             }
             KeyCode::Char('[') if finish => self.branch_scroll = self.branch_scroll.saturating_sub(1),
             KeyCode::Char(']') if finish => self.branch_scroll = self.branch_scroll.saturating_add(1).min(
-                tracker.tasks.values().flat_map(|task| &task.protected).collect::<BTreeSet<_>>().len()),
+                tracker.git_tracker().map_or(0, |git| git.tasks.values().flat_map(|task| &task.protected).collect::<BTreeSet<_>>().len())),
             KeyCode::Char('m') if writable && finish => return Ok(Some(Command::Finish(EndAction::Merge, None))),
             KeyCode::Char('k') if writable && finish => return Ok(Some(Command::Finish(EndAction::Keep, None))),
-            KeyCode::Char('d') if writable && finish => self.confirm = Some((ChangeAction::Discard, String::new())),
+            KeyCode::Char('d') if writable && finish => self.confirm = Some((ChangeAction::Discard, Input::default())),
             _ => {}
         }
         if previous != self.selected {
@@ -485,11 +493,15 @@ impl Diff {
         Ok(None)
     }
 
-    pub fn confirmation(&self, tracker: &Tracker, width: usize, cap: usize) -> Option<(String, Vec<Line<'static>>)> {
+    pub(super) fn paste(&mut self, text: &str) {
+        if let Some((_, input)) = &mut self.confirm { input.paste(text, false); }
+    }
+
+    pub fn confirmation(&self, tracker: &Tracker, width: usize, cap: usize) -> Option<(String, Vec<Line<'static>>, Cursor)> {
         let (action, text) = self.confirm.as_ref()?;
-        let input = format!("Type {} and enter › {text}▏", action.token());
         match action {
             ChangeAction::Undo(task, path) => {
+                let tracker = tracker.task_tracker(*task);
                 let number = self.number(*task);
                 let prefix = format!("Confirm changes · Undo task {number}");
                 let source = if tracker.mode == Changes::Git {
@@ -511,17 +523,28 @@ impl Diff {
                 let target = label.map_or_else(String::new, |label| format!(" · {}", fit_path(label,
                     width.saturating_sub(prefix.width() + suffix.width() + 7))));
                 let title = format!("{prefix}{target} · {suffix}");
-                let prompt = format!("type {} › {text}▏", action.token());
-                let mut rows = vec![Line::raw(if cap == 1 { format!("{effect} · {prompt}") } else { effect.into() })];
-                if cap > 1 { rows.push(Line::raw(prompt)); }
-                Some((title, rows))
+                let prompt = format!("type {} › ", action.token());
+                let (prefix, mut rows) = if cap == 1 {
+                    let prefix = format!("{effect} · {prompt}");
+                    let prefix = if prefix.width() + 1 < width { prefix } else { prompt };
+                    (prefix, Vec::new())
+                } else { (prompt, vec![Line::raw(effect)]) };
+                let (line, cursor) = text.line(Line::raw(prefix), width, theme::plain(), true);
+                let cursor = cursor.map(|column| (column, rows.len()));
+                rows.push(line);
+                Some((title, rows, cursor))
             }
-            ChangeAction::Discard => Some(("Discard session branch".into(), vec![Line::raw(input)])),
+            ChangeAction::Discard => {
+                let (line, cursor) = text.line(Line::raw(format!("Type {} and enter › ", action.token())), width, theme::plain(), true);
+                Some(("Discard session branch".into(), vec![line], cursor.map(|column| (column, 0))))
+            }
+
         }
     }
 
     pub fn branch_summary(&self) -> Option<&str> {
-        self.facts.first().and_then(|fact| fact.split_once(" · ").map(|(_, summary)| summary))
+        self.facts.iter().find(|fact| fact.starts_with("branch "))
+            .and_then(|fact| fact.split_once(" · ").map(|(_, summary)| summary))
     }
 
     pub fn draw(&self, frame: &mut Frame, area: Rect) {

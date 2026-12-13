@@ -48,6 +48,17 @@ impl Crew {
 
     fn out(&mut self) -> String { render(&mut self.fx.app, 160, 40) }
 
+    fn assert_filter(&mut self, value: &str) {
+        let mut frame = render_terminal(&mut self.fx.app, 160, 40);
+        assert!(frame.backend().cursor_visible());
+        let cursor = frame.get_cursor_position().unwrap();
+        let label = format!("Filter › {value}");
+        let start = usize::from(cursor.x).checked_sub(label.chars().count()).unwrap();
+        let actual: String = (start as u16..cursor.x)
+            .map(|column| frame.backend().buffer()[(column, cursor.y)].symbol()).collect();
+        assert_eq!(actual, label);
+    }
+
     fn message(&self) -> String { self.fx.app.msg.as_ref().map(|msg| msg.text.clone()).unwrap_or_default() }
 
     /// The specs sent to the engine, oldest first.
@@ -109,7 +120,7 @@ fn keys_choose_agent_model_and_effort_from_the_live_lists() -> anyhow::Result<()
     assert!(out.contains("─ Model for Planner · Claude ") && out.contains("effort follows the model"), "{out}");
     assert!(out.contains("claude-sonnet-5-5 · medium   default") && out.contains("a good reviewer") && out.contains("▌ claude-opus-5-5 · high"), "{out}");
     type_str(&mut crew.fx.app, "haiku");
-    assert!(crew.out().contains("Filter › haiku▏"));
+    crew.assert_filter("haiku");
     crew.key(code(KeyCode::Enter));
     assert!(crew.out().contains("Effort for Planner · Claude"));
     assert!(crew.sent().is_empty());
@@ -177,7 +188,8 @@ fn slash_commands_filter_the_live_picker_for_models_and_efforts() -> anyhow::Res
         crew.command(command);
         let out = crew.out();
         let value = command.rsplit(' ').next().unwrap();
-        assert!(out.contains(title) && out.contains(notice) && out.contains(&format!("Filter › {value}▏")) && out.contains("No matches"), "{out}");
+        assert!(out.contains(title) && out.contains(notice) && out.contains("No matches"), "{out}");
+        crew.assert_filter(value);
         let Screen::Console(console) = &crew.fx.app.screen else { panic!("console") };
         assert!(console.draft().is_empty());
         crew.key(code(KeyCode::Esc));
@@ -275,7 +287,8 @@ fn without_a_catalog_the_role_stays_unchanged_and_the_picker_retries() -> anyhow
     crew.key(code(KeyCode::Esc));
     crew.command("/model @planner my-model");
     crew.key(code(KeyCode::Enter));
-    assert!(crew.out().contains("Filter › my-model▏") && crew.sent().is_empty());
+    crew.assert_filter("my-model");
+    assert!(crew.sent().is_empty());
     crew.key(code(KeyCode::Esc));
     // A saved label is not a model name.
     crew.fx.app.ctx.cfg.agents.agy.default_model = "Agy Model (High)".into();

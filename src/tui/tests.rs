@@ -66,10 +66,14 @@ fn fx() -> Fx {
     Fx { app, dir, claude_sid: sa, mixed_sid: sb }
 }
 
-fn render_buffer(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
+fn render_terminal(app: &mut App, w: u16, h: u16) -> Terminal<TestBackend> {
     let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
     t.draw(|f| ui::draw(f, app)).unwrap();
-    t.backend().buffer().clone()
+    t
+}
+
+fn render_buffer(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
+    render_terminal(app, w, h).backend().buffer().clone()
 }
 
 fn buffer_text(b: &ratatui::buffer::Buffer) -> String {
@@ -265,7 +269,7 @@ fn search_enter_routes_input_to_the_new_crew_and_esc_restores_search() {
     f.app.on_key(code(KeyCode::Enter));
     assert!(render(&mut f.app, 120, 30).contains("Continue as crew"));
     f.app.on_key(code(KeyCode::Esc));
-    assert_eq!(f.app.search.as_ref().map(|s| s.query.as_str()), Some("pelican"));
+    assert_eq!(f.app.search.as_ref().map(|s| s.query.text()), Some("pelican"));
     f.app.on_key(code(KeyCode::Enter));
     confirm_continue(&mut f);
     let sid = continuing_crew(&f, &f.claude_sid).expect("a crew continues the search hit");
@@ -273,7 +277,7 @@ fn search_enter_routes_input_to_the_new_crew_and_esc_restores_search() {
     type_str(&mut f.app, "crew input");
     assert!(matches!(&f.app.screen, Screen::Console(c) if c.sid == sid && c.draft() == "crew input"));
     f.app.on_key(code(KeyCode::Esc));
-    assert_eq!(f.app.search.as_ref().map(|s| s.query.as_str()), Some("pelican"));
+    assert_eq!(f.app.search.as_ref().map(|s| s.query.text()), Some("pelican"));
     f.app.shutdown();
 }
 
@@ -482,7 +486,7 @@ fn search_opens_detail_at_turn() {
     // esc goes back to the search, query and selection kept.
     f.app.on_key(code(KeyCode::Esc));
     assert!(matches!(f.app.screen, Screen::List));
-    assert_eq!(f.app.search.as_ref().map(|s| s.query.as_str()), Some("docs"));
+    assert_eq!(f.app.search.as_ref().map(|s| s.query.text()), Some("docs"));
     f.app.shutdown();
 }
 
@@ -1676,7 +1680,7 @@ fn enter_on_unpulled_rw_remote_session_opens_pull_picker() {
     assert_eq!(p.snap.id, "snap-rw-open");
     assert!(p.acquire_rw_lock);
     assert!(!p.share_as_private);
-    assert_eq!(p.cwd, "/work/alpha");
+    assert_eq!(p.cwd.text(), "/work/alpha");
     let out = render(&mut f.app, 100, 24);
     assert!(out.contains("Pull shared session") && out.contains("Agent") && out.contains("Folder"), "{out}");
 }
@@ -2276,7 +2280,7 @@ fn search_enter_remote_ro_transitions_to_detail_stashes_search_and_esc_returns()
     // `Esc` from Detail returns cleanly to Search with query preserved.
     f.app.on_key(code(KeyCode::Esc));
     assert!(matches!(f.app.screen, Screen::List));
-    assert!(f.app.search.as_ref().is_some_and(|s| s.query == "remote"));
+    assert!(f.app.search.as_ref().is_some_and(|s| s.query.text() == "remote"));
     assert!(f.app.search_back.is_none());
 }
 
@@ -2967,6 +2971,8 @@ fn crew_start_is_pending_once_and_is_hosted_after_the_dialog_closes() -> anyhow:
         Ok(())
     };
     git(&["init", "-q", "-b", "base"])?;
+    git(&["config", "user.name", "F"])?;
+    git(&["config", "user.email", "f@example.invalid"])?;
     git(&["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "Base"])?;
     fx.app.ctx.cfg.crew.changes = Changes::Git;
     fx.app.cwd = folder.display().to_string();
@@ -3019,6 +3025,8 @@ fn quit_cancels_a_hung_crew_start_and_ctrl_c_rolls_back_an_unclaimed_start() -> 
             Ok(String::from_utf8(output.stdout)?.trim().to_owned())
         };
         git(&["init", "-q", "-b", "base"])?;
+        git(&["config", "user.name", "F"])?;
+        git(&["config", "user.email", "f@example.invalid"])?;
         fs::write(folder.join(".gitattributes"), "source filter=slow\n")?;
         fs::write(folder.join("source"), "base\n")?;
         git(&["add", "."])?;
@@ -3036,6 +3044,8 @@ fn quit_cancels_a_hung_crew_start_and_ctrl_c_rolls_back_an_unclaimed_start() -> 
             git(&["config", "filter.slow.clean", "sleep 30 & echo $! > ../helper; wait"])?;
         }
         fx.app.on_key(code(KeyCode::Enter));
+        let form = crew_dialog(&mut fx.app);
+        assert!(form.starting, "start was not queued: {:?}", form.error);
         if hung {
             wait_until("startup filter wrote its PID", || fs::read_to_string(&helper)
                 .is_ok_and(|pid| pid.strip_suffix('\n').is_some_and(|pid| pid.parse::<u32>().is_ok())));
@@ -3113,10 +3123,9 @@ fn crew_chat_composes_tool_results_and_attributes_answers() -> anyhow::Result<()
     fx.app.on_key(code(KeyCode::Enter));
     let out = render(&mut fx.app, 120, 30);
     assert!(out.contains("Read") && out.contains("Explore") && out.contains("? asks: Which option?")
-        && out.contains("You  answer for the Executor") && !out.contains("result payload"), "{out}");
+        && out.contains("❯ The first") && !out.contains("result payload"), "{out}");
     fx.app.on_key(code(KeyCode::Tab));
-    fx.app.on_key(code(KeyCode::Up));
-    fx.app.on_key(code(KeyCode::Up));
+    fx.app.on_key(code(KeyCode::Up)); // Stop on Explore, past the answer and question.
     fx.app.on_key(code(KeyCode::Enter));
     let out = render(&mut fx.app, 120, 30);
     assert!(out.contains("result payload"), "{out}");
@@ -3461,6 +3470,16 @@ fn crew_input_slash_commands_become_engine_commands_and_unknown_ones_fail() -> a
         console.key(&fx.app.ctx, KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))?;
         for c in text.chars() { console.key(&fx.app.ctx, ch(c))?; }
         let mut action = console.key(&fx.app.ctx, code(KeyCode::Enter))?;
+        if matches!(text, "/pause" | "/resume" | "/stop" | "/routing") {
+            assert!(action.is_none());
+            action = console.key(&fx.app.ctx, code(KeyCode::Enter))?;
+        }
+        if text == "/steer" {
+            assert!(action.is_none());
+            assert!(console.key(&fx.app.ctx, code(KeyCode::Enter))?.is_none());
+            for c in "use tabs".chars() { console.key(&fx.app.ctx, ch(c))?; }
+            action = console.key(&fx.app.ctx, code(KeyCode::Enter))?;
+        }
         if text.starts_with("/model") || text.starts_with("/effort") {
             assert!(action.is_none());
             action = console.key(&fx.app.ctx, code(KeyCode::Enter))?;
@@ -3475,6 +3494,7 @@ fn crew_input_slash_commands_become_engine_commands_and_unknown_ones_fail() -> a
     assert!(matches!(send("/pause")?, Some(Action::Command(Command::Pause))));
     assert!(matches!(send("/resume")?, Some(Action::Command(Command::Resume))));
     assert!(matches!(send("/stop")?, Some(Action::Command(Command::Stop))));
+    assert!(matches!(send("/steer")?, Some(Action::Command(Command::Steer(text))) if text == "use tabs"));
     assert!(matches!(send("/steer use tabs")?, Some(Action::Command(Command::Steer(text))) if text == "use tabs"));
     assert!(matches!(send("/fix the typo")?, Some(Action::Command(Command::Message(text))) if text == "Fix request: the typo"));
     assert!(matches!(send("hello crew")?, Some(Action::Command(Command::Message(text))) if text == "hello crew"));
@@ -3483,11 +3503,10 @@ fn crew_input_slash_commands_become_engine_commands_and_unknown_ones_fail() -> a
     use crate::crew::model::Routing;
     assert!(matches!(send("/routing fixed")?, Some(Action::Command(Command::Routing(Routing::Fixed)))));
     assert!(matches!(send("/routing auto")?, Some(Action::Command(Command::Routing(Routing::Auto)))));
-    assert_eq!(send("/routing").err().unwrap().to_string(), "usage /routing auto|fixed (now auto)");
+    assert!(matches!(send("/routing")?, Some(Action::Command(Command::Routing(Routing::Auto)))));
     assert!(matches!(send("/model @tester fixture-model")?,
         Some(Action::Command(Command::PickedRole(Role::Tester, spec, _))) if spec.model == "fixture-model"));
     assert!(send("/effort high")?.is_some());
-    assert_eq!(send("/steer").err().unwrap().to_string(), "usage /steer <text>");
     let error = send("/bogus").err().unwrap().to_string();
     assert_eq!(error, "unknown command /bogus");
     Ok(())
@@ -3619,6 +3638,7 @@ fn crew_question_keeps_a_message_draft_and_submits_a_literal_slash_answer() -> a
         Some(Action::Reply(Command::Answer(answer), request)) if answer == "/usr/local/bin" && request == id));
     console.key(&fx.app.ctx, code(KeyCode::F(4)))?;
     for c in "/pause".chars() { console.key(&fx.app.ctx, ch(c))?; }
+    assert!(console.key(&fx.app.ctx, code(KeyCode::Enter))?.is_none());
     assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?, Some(Action::Command(Command::Pause))));
     console.submitted(1);
     let next = crew_wait(&fx, &sid, waiting(), ("ask_user", "New question", json!(null)))?;
@@ -4466,7 +4486,7 @@ fn live_quota_changes_in_an_open_console_and_dialogs() -> anyhow::Result<()> {
         assert!(out.contains("CL …"), "{out}");
     }
     settle_live(&mut fx.app, t0);
-    assert!(render(&mut fx.app, 160, 40).contains("▰▰▰▱▱▱▱▱  33%"));
+    assert!(render(&mut fx.app, 160, 40).contains("5h ████████  33%"));
     assert!(!render(&mut fx.app, 160, 40).contains('…'), "every quota of the crew loads");
     quotas.set(AgentKind::Claude, Ok(0.57));
     settle_live(&mut fx.app, t0 + 240_000);
@@ -4570,7 +4590,8 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     console.refresh(&fx.app.ctx)?;
     let out = render(&mut fx.app, 160, 40);
-    assert_eq!(out.matches("▸ Scout").count(), 1, "{out}"); // Chat keeps the historical run.
+    assert_eq!(out.lines().filter(|line| line.contains("Scout") && line.contains("0 tools")).count(), 1, "{out}");
+    assert!(!out.contains("▸ Scout"), "{out}"); // The empty historical run has no expandable detail.
     // A long folder path keeps one line of the Crew pane: the quota stays visible at 120x30.
     let long = format!("/tmp/{}", "deeply-nested-folder/".repeat(8));
     fx.app.ctx.store.conn.execute("UPDATE sessions SET cwd=?2 WHERE id=?1", rusqlite::params![sid, long])?;
@@ -5096,7 +5117,8 @@ fn crew_bare_approvals_opens_a_picker_and_fix_numbers_pick_tasks() -> anyhow::Re
 }
 
 #[test]
-fn crew_new_dialog_lets_review_only_start_on_a_dirty_git_tree_in_snapshots() -> anyhow::Result<()> {
+fn crew_new_dialog_uses_snapshots_on_a_dirty_git_tree_for_every_preset() -> anyhow::Result<()> {
+    use crate::crew::model::Changes;
     let mut fx = fx();
     let folder = fx.dir.path().join("repo");
     std::fs::create_dir_all(&folder)?;
@@ -5105,45 +5127,30 @@ fn crew_new_dialog_lets_review_only_start_on_a_dirty_git_tree_in_snapshots() -> 
     git(&["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "Base"])?;
     std::fs::write(folder.join("dirty"), "user edit")?;
     fx.app.cwd = folder.display().to_string();
-    fx.app.ctx.cfg.crew.changes = crate::crew::model::Changes::Git;
+    fx.app.ctx.cfg.crew.changes = Changes::Git;
     fx.app.on_key(ch('n'));
     settle_folder(&mut fx.app);
-    let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
-    assert!(form.folder(&fx.app.ctx).is_err(), "default preset keeps the clean-tree rule");
-    let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("git needs a clean tree: commit/stash or pick snapshots"), "{out}");
-    // Enter does not start a crew that would fail: the dialog stays with the reason.
-    fx.app.on_key(KeyEvent::from(KeyCode::Enter));
-    assert!(matches!(&fx.app.dialog, Some(Dialog::CrewNew(form)) if form.error.as_deref()
-        == Some("git needs a clean tree: commit/stash or pick snapshots")));
-    // Narrow terminals wrap the notes under the row instead of cutting them.
-    for (w, h) in [(60, 16), (50, 30)] {
-        let flat = render(&mut fx.app, w, h).replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("git needs a clean tree: commit/stash or pick snapshots"), "{w}x{h}: {flat}");
-        assert!(flat.contains("git repo · main · dirty"), "{w}x{h}: {flat}");
-    }
-    let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
-    form.preset = "review-only".into();
-    assert!(form.folder(&fx.app.ctx).is_ok());
-    // Left from a blocked git (default preset) moves to snapshots, the next mode, not to off.
-    form.preset = "default".into();
-    fx.app.on_key(KeyEvent::from(KeyCode::Down));
-    fx.app.on_key(KeyEvent::from(KeyCode::Down));
-    settle_folder(&mut fx.app);
-    fx.app.on_key(KeyEvent::from(KeyCode::Left));
-    let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
-    assert_eq!(form.changes, crate::crew::model::Changes::Snapshots);
-    form.changes = crate::crew::model::Changes::Git;
-    form.preset = "review-only".into();
-    assert!(form.folder(&fx.app.ctx).is_ok());
+    let form = crew_dialog(&mut fx.app);
+    assert_eq!(form.changes, Changes::Snapshots);
+    assert_eq!(form.preset, "default");
+    fx.app.on_key(code(KeyCode::Down));
+    fx.app.on_key(code(KeyCode::Down));
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
-        let out = render(&mut fx.app, w, h);
-        assert!(out.contains("New session"), "{out}");
+        let flat = render(&mut fx.app, w, h).replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        for text in ["New session", "(•) snapshots", "uncommitted changes · git needs a clean tree", "git repo · main · dirty"] {
+            assert!(flat.contains(text), "{w}x{h}: {text}: {flat}");
+        }
     }
-    let out = render(&mut fx.app, 160, 30);
-    assert!(out.contains("dirty tree: review-only uses snapshots"), "{out}");
-    let flat = render(&mut fx.app, 50, 30).replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(flat.contains("dirty tree: review-only uses snapshots"), "{flat}");
+    let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
+    form.preset = "review-only".into();
+    form.changes = Changes::Git;
+    assert!(form.folder(&fx.app.ctx).is_err());
+    fx.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(&fx.app.dialog, Some(Dialog::CrewNew(form)) if form.error.as_deref()
+        == Some("uncommitted changes · git needs a clean tree")));
+    // The disabled Git choice leads to snapshots even with review-only selected.
+    fx.app.on_key(code(KeyCode::Left));
+    assert_eq!(crew_dialog(&mut fx.app).changes, Changes::Snapshots);
     Ok(())
 }
 
@@ -5473,7 +5480,7 @@ fn crew_and_narrow_agent_pickers_show_the_exhausted_general_quota() -> anyhow::R
         let buffer = render_buffer(app, width, height);
         let out = buffer_text(&buffer);
         assert!(out.lines().any(|line| line.rsplit_once("100%")
-            .is_some_and(|(head, _)| head.trim_end_matches([' ', '▰']).ends_with("7d"))), "{width}x{height}\n{out}");
+            .is_some_and(|(head, _)| head.trim_end_matches([' ', '█']).ends_with("7d"))), "{width}x{height}\n{out}");
         assert!(styled_text(&buffer, " 100%", super::theme::err()), "{width}x{height}\n{out}");
     };
     for (width, height) in [(160, 40), (120, 30)] {
@@ -5551,14 +5558,21 @@ fn crew_new_dialog_matches_the_160_by_40_design() -> anyhow::Result<()> {
     let folder = fx.dir.path().join("repo");
     std::fs::create_dir(&folder)?;
     for args in [&["init", "-q", "-b", "feat/crew"][..],
-        &["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "Base"]] {
+        &["config", "user.name", "F"], &["config", "user.email", "f@example.invalid"],
+        &["commit", "-q", "--allow-empty", "-m", "Base"]] {
         assert!(std::process::Command::new("git").current_dir(&folder).args(args).status()?.success());
     }
     fx.app.cwd = "~/repo".into();
     fx.app.on_key(ch('n'));
     type_str(&mut fx.app, "frag crew ls a alias fcl");
-    for _ in 0..3 { fx.app.on_key(code(KeyCode::Down)); }
+    settle_folder(&mut fx.app);
+    assert_eq!(crew_dialog(&mut fx.app).changes, crate::crew::model::Changes::Git);
+    for _ in 0..2 { fx.app.on_key(code(KeyCode::Down)); }
+    // The design shows snapshots chosen by hand in a clean repository.
+    fx.app.on_key(code(KeyCode::Left));
+    fx.app.on_key(code(KeyCode::Down));
     type_str(&mut fx.app, "~/.config/zsh");
+    fx.app.on_key(code(KeyCode::Esc));
     for _ in 0..4 { fx.app.on_key(code(KeyCode::Down)); }
     settle_catalogs(&mut fx.app);
     settle_folder(&mut fx.app);
@@ -5591,7 +5605,7 @@ fn crew_new_dialog_matches_the_160_by_40_design() -> anyhow::Result<()> {
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────╯"#, "\n{out}");
     fx.app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     type_str(&mut fx.app, "frag");
-    assert!(render(&mut fx.app, 160, 40).contains("Save roles as preset › frag▏   enter Save"));
+    assert!(render(&mut fx.app, 160, 40).contains("Save roles as preset › frag   enter Save"));
     fx.app.on_key(code(KeyCode::Esc));
     assert_eq!(crew_pane(&render(&mut fx.app, 160, 40), "New session"), out);
     Ok(())
@@ -5769,3 +5783,48 @@ mod crew_role_tests;
 
 #[path = "crew_screens_tests.rs"]
 mod crew_screens_tests;
+
+#[test]
+fn message_lists_filter_insert_and_attach_without_using_the_clipboard() -> anyhow::Result<()> {
+    use crate::crew::engine::Command;
+    use super::console::{Action, Console};
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Message lists")?;
+    let root = fx.dir.path();
+    let file = root.join("notes here.txt");
+    let image = root.join("preview.gif");
+    let protected = root.join(".env.preview.gif");
+    std::fs::write(&file, "")?;
+    std::fs::write(&image, b"GIF89a\x02\0\x03\0")?;
+    std::fs::write(&protected, b"GIF89a\x02\0\x03\0")?;
+    let ctx = &fx.app.ctx;
+    let mut console = Console::open(ctx, sid, false)?;
+    let enter = code(KeyCode::Enter);
+
+    console.paste(ctx, "/quest")?;
+    assert!(console.key(ctx, enter)?.is_none());
+    console.key(ctx, code(KeyCode::Down))?;
+    assert!(matches!(console.key(ctx, enter)?, Some(Action::Command(Command::Questions(crate::crew::model::Questions::Assume)))));
+    console.submitted(1);
+
+    console.paste(ctx, "@exe")?;
+    console.key(ctx, code(KeyCode::Tab))?;
+    assert_eq!(console.draft(), "@executor ");
+    console.paste(ctx, "Read @notes")?;
+    wait_for(|| Ok(!console.poll_message(ctx)?))?;
+    console.key(ctx, enter)?;
+    assert_eq!(console.draft(), "@executor Read \"./notes here.txt\" ");
+    assert!(console.paste(ctx, protected.to_str().unwrap()).unwrap_err().to_string().contains("protected"));
+
+    console.paste(ctx, "@preview")?;
+    wait_for(|| Ok(!console.poll_message(ctx)?))?;
+    console.key(ctx, enter)?;
+    assert_eq!(console.image_labels(), " [image 1 · 2x3]");
+    console.key(ctx, code(KeyCode::Home))?;
+    console.key(ctx, code(KeyCode::Backspace))?;
+    assert!(console.image_labels().is_empty());
+    console.paste(ctx, image.to_str().unwrap())?;
+    assert!(matches!(console.key(ctx, enter)?, Some(Action::Command(Command::ImageMessage(text, images)))
+        if text == "@executor Read \"./notes here.txt\" " && images.len() == 1));
+    Ok(())
+}

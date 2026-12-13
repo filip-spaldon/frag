@@ -26,17 +26,18 @@ const AGE: usize = 3;
 fn width(spans: &[Span]) -> usize { spans.iter().map(Span::width).sum() }
 
 fn bar(used: f64, cells: usize) -> [Span<'static>; 2] {
-    // Only an untouched window is empty, and only an exhausted one is full.
+    // The look of the Usage view. Only an untouched window is empty, and only an exhausted one is full.
     let filled = if used <= 0.0 { 0 } else if used >= 1.0 { cells }
         else { ((used * cells as f64).round() as usize).clamp(1.min(cells), cells.saturating_sub(1)) };
-    [Span::styled("▰".repeat(filled), theme::quota(used)), Span::styled("▱".repeat(cells - filled), theme::track())]
+    let empty = if theme::colored() { "█" } else { "░" };
+    [Span::styled("█".repeat(filled), theme::quota(used)), Span::styled(empty.repeat(cells - filled), theme::track())]
 }
 
 fn used_style(used: f64) -> Style { if used < 0.75 { theme::plain() } else { theme::quota(used) } }
 
 fn percent(used: f64, digits: usize) -> Span<'static> { Span::styled(format!(" {:>digits$.0}%", used * 100.0), used_style(used)) }
 
-/// `5h ▰▰▰▱▱▱▱▱  37% 2h10m  7d ▰▰▰▰▰▱▱▱  66% Tue  4m`. The age is that of the oldest value shown.
+/// `5h ███░░░░░  37% 2h10m  7d █████░░░  66% Tue  4m`. The age is that of the oldest value shown.
 fn windows_line(windows: &[Window], parts: Parts, resets: [usize; 2]) -> Vec<Span<'static>> {
     let fullest = (0..windows.len()).max_by(|&a, &b| {
         let used = |i: usize| *windows[i].used.as_ref().unwrap_or(&-1.0);
@@ -81,15 +82,17 @@ pub(super) fn short(agent: AgentKind, quotas: &Quotas, room: usize) -> Vec<Span<
 /// Everything known about the quota of one agent, for the details of a picker.
 pub(super) fn details(agent: AgentKind, quotas: &Quotas) -> Vec<Line<'static>> {
     match quotas.iter().find(|(kind, _)| *kind == agent).map(|(_, state)| state) {
-        Some(State::Ready(windows, _)) => windows.iter().map(|window| tall_line(window, usize::MAX)).collect(),
+        Some(State::Ready(windows, _)) => windows.iter().map(|window| tall_line(window, usize::MAX, label_width(windows))).collect(),
         Some(State::Unavailable(reason)) => vec![Line::styled(format!("quota unavailable · {reason}"), theme::dim())],
         _ => Vec::new(),
     }
 }
 
-/// `5h ▰▰▰▱▱▱▱▱  37%  resets 2h10m      4m`, the age at the end of `room`.
-fn tall_line(window: &Window, room: usize) -> Line<'static> {
-    let mut spans = vec![Span::raw(format!("{} ", window.label))];
+fn label_width(windows: &[Window]) -> usize { windows.iter().map(|window| window.label.len()).max().unwrap_or(0) }
+
+/// `5h ███░░░░░  37%  resets 2h10m      4m`, the age at the end of `room`.
+fn tall_line(window: &Window, room: usize, label: usize) -> Line<'static> {
+    let mut spans = vec![Span::raw(format!("{:<label$} ", window.label))];
     let used = match &window.used {
         Ok(used) => *used,
         Err(reason) => {
@@ -112,13 +115,15 @@ pub(super) fn table(agents: &[AgentKind], quotas: &Quotas, room: usize, height: 
     let rows = quotas.iter().filter(|(agent, _)| agents.contains(agent)).collect::<Vec<_>>();
     let inner = room.saturating_sub(3);
     let lead = |agent: &AgentKind| theme::agent_codes(&[*agent]).into_iter().chain([Span::raw(" ")]).collect::<Vec<_>>();
+    let labels = rows.iter().filter_map(|(_, state)| if let State::Ready(windows, _) = state { Some(label_width(windows)) } else { None })
+        .max().unwrap_or(0);
     let mut tall = Vec::new();
     for (agent, state) in &rows {
         let lines = match state {
             State::Loading => vec![Line::styled("…", theme::dim())],
             State::Unavailable(reason) => vec![Line::styled(format!("unavailable · {reason}"), theme::dim())],
             State::Ready(windows, _) if windows.is_empty() => vec![Line::styled("no limits", theme::dim())],
-            State::Ready(windows, _) => windows.iter().map(|window| tall_line(window, inner)).collect(),
+            State::Ready(windows, _) => windows.iter().map(|window| tall_line(window, inner, labels)).collect(),
         };
         for (i, line) in lines.iter().flat_map(|line| ui::wrap_line(line, inner)).enumerate() {
             let mut spans = if i == 0 { lead(agent) } else { vec![Span::raw("   ")] };
@@ -169,10 +174,10 @@ pub(super) mod tests {
         let agents = [AgentKind::Claude, AgentKind::Codex];
         let first = |room, height| text(&table(&agents, &quotas, room, height).0)[0].clone();
         assert_eq!(text(&table(&agents, &quotas, 43, 4).0), [
-            "CL 5h ▰▰▰▱▱▱▱▱  37%  resets 2h10m       now", "   7d ▰▰▰▰▰▱▱▱  66%  resets Tue          4m",
-            "CX 5h ▰▰▰▰▰▰▱▱  80%  resets 2h10m       now", "   7d ▰▱▱▱▱▱▱▱  12%  resets Tue         now"]);
-        assert_eq!(first(60, 2), "CL 5h ▰▰▰▱▱▱▱▱  37% 2h10m  7d ▰▰▰▰▰▱▱▱  66% Tue  4m");
-        assert_eq!(first(43, 2), "CL 5h ▰▱▱▱  37% 2h10m  7d ▰▰▰▱  66% Tue  4m");
+            "CL 5h ████████  37%  resets 2h10m       now", "   7d ████████  66%  resets Tue          4m",
+            "CX 5h ████████  80%  resets 2h10m       now", "   7d ████████  12%  resets Tue         now"]);
+        assert_eq!(first(60, 2), "CL 5h ████████  37% 2h10m  7d ████████  66% Tue  4m");
+        assert_eq!(first(43, 2), "CL 5h ████  37% 2h10m  7d ████  66% Tue  4m");
         assert_eq!(first(42, 2), "CL 5h  37% 2h10m  7d  66% Tue  4m");
         assert_eq!(first(30, 2), "CL 5h 37%  7d 66% · 4m");
         assert_eq!(first(20, 2), "CL 7d 66% · 4m");
@@ -188,7 +193,7 @@ pub(super) mod tests {
         let quotas = vec![(AgentKind::Claude, State::Unavailable("rate limited (429)".into())),
             (AgentKind::Codex, weekly(Ok(0.2))), (AgentKind::Agy, weekly(Err("agy /usage timeout".into())))];
         let show = |height| text(&table(&AgentKind::ALL, &quotas, 43, height).0);
-        assert_eq!(show(3), ["CL unavailable · rate limited (429)", "CX 7d ▰▰▱▱▱▱▱▱  20%                     now",
+        assert_eq!(show(3), ["CL unavailable · rate limited (429)", "CX 7d ████████  20%                     now",
             "AG 7d unavailable · agy /usage timeout"]);
         assert_eq!(show(2)[2], "AG 7d unavailable");
         assert_eq!(text(&table(&[AgentKind::Agy], &quotas, 43, 3).0).len(), 1, "only the agents of the crew");

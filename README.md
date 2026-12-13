@@ -3,8 +3,8 @@
 A terminal session hub for AI coding agents. frag runs **Claude Code**, **Codex** and
 **Google Antigravity (`agy`)** in its own agent homes, gives them one shared layer of
 instructions, skills, subagents, memory, MCP servers and settings, and keeps a single session
-history across all of them. frag runs the agents only headless, as the roles of a crew;
-any session, including an old one, continues as a crew.
+history across all of them. frag runs agents as headless crew roles or directly through
+`frag <agent>`. The TUI continues any session, including an old one, as a crew.
 
 ## Features
 
@@ -52,12 +52,18 @@ frag          # open the TUI
 Other commands:
 
 ```sh
-frag login [agent]                     # log in to frag's home of an agent (the only agent process outside a crew)
+frag login [agent]                     # log in to frag's home of an agent
+frag claude                           # open Claude directly (also frag codex, frag agy)
 frag ls / frag search <text> / frag show <id>
 frag doctor                            # versions, formats, protected paths
 ```
 
 In the TUI press `?` for all keys, `,` for settings, or `n` for a new crew. `enter` on an old session continues it as a crew after you choose its roles.
+
+Use the direct commands if the TUI or a crew is unavailable. Each forwards agent arguments
+as given, for example `frag claude --resume` or `frag codex --help`. Direct launches use
+the agent's own interface and approvals with frag's shared settings, history and memory.
+If the shared layer fails to sync, frag warns and starts the agent with its existing home.
 
 ## Crew
 

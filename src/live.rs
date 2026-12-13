@@ -372,7 +372,7 @@ impl Live {
     pub fn refreshing(&self, agents: &[AgentKind]) -> bool { agents.iter().any(|agent| self.quotas[agent].running) }
 
     /// The general windows of each enabled agent, at most the two fullest. Model-family windows
-    /// do not describe the agent as a whole. Empty when the service is off.
+    /// do not describe the agent as a whole, except Agy's third-party (Claude/GPT) ones. Empty when the service is off.
     pub fn quotas(&self, cfg: &Config) -> Vec<(AgentKind, State<Vec<Window>>)> {
         if self.fetch.is_none() { return Vec::new(); }
         cfg.enabled_agents().into_iter().map(|agent| (agent, self.windows(agent))).collect()
@@ -386,20 +386,22 @@ impl Live {
         };
         let slot = &self.quotas[&agent];
         let reason = slot.reason(self.now).unwrap_or_else(|| "asking again".into());
-        let mut windows = slot.quota.iter().flat_map(|quota| &quota.limits).filter_map(|window| {
+        let mut windows: Vec<Window> = slot.quota.iter().flat_map(|quota| &quota.limits).filter_map(|window| {
             let live = slot.current(window, self.now);
             Some(Window {
-                label: general_window_label(&window.label)?.into(),
+                label: general_window_label(&window.label).map(str::to_owned)
+                    .or_else(|| (agent == AgentKind::Agy).then(|| third_party_label(&window.label)).flatten())?,
                 used: if live { Ok(window.percent) } else { Err(reason.clone()) },
                 reset: if live { usage::format_reset(window.resets_at_ms, self.now, true) } else { String::new() },
                 age_ms: self.now - slot.received(window),
             })
-        }).collect::<Vec<_>>();
-        while windows.len() > 2 {
-            let used = |window: &Window| *window.used.as_ref().unwrap_or(&-1.0);
-            let least = (0..windows.len()).min_by(|&a, &b| used(&windows[a]).total_cmp(&used(&windows[b]))).unwrap_or(0);
-            windows.remove(least);
-        }
+        }).collect();
+        // Agy bills its own models and the third-party ones apart: the fullest own window and
+        // both third-party ones. Every other agent: its two fullest windows.
+        let (mut windows, mut third) = windows.drain(..).partition::<Vec<_>, _>(|window| !window.label.starts_with(THIRD_PARTY));
+        keep_fullest(&mut windows, if agent == AgentKind::Agy && !third.is_empty() { 1 } else { 2 });
+        keep_fullest(&mut third, 2);
+        windows.append(&mut third);
         State::Ready(windows, at)
     }
 
@@ -466,6 +468,22 @@ fn spawn(fetch: &Arc<dyn Fetch>, tx: &Sender<Event>, paths: &Paths, cfg: &Config
 
 // usage.rs prefixes family-specific windows. Only its unprefixed labels can
 // describe a limit for the agent as a whole.
+/// Agy's windows for the models that are not its own, as the crew screens name them (`3P 7d`).
+const THIRD_PARTY: &str = "3P ";
+
+fn third_party_label(label: &str) -> Option<String> {
+    let span = label.rsplit(' ').next().filter(|span| matches!(*span, "5h" | "7d"))?;
+    Some(format!("{THIRD_PARTY}{span}"))
+}
+
+fn keep_fullest(windows: &mut Vec<Window>, count: usize) {
+    while windows.len() > count {
+        let used = |window: &Window| *window.used.as_ref().unwrap_or(&-1.0);
+        let least = (0..windows.len()).min_by(|&a, &b| used(&windows[a]).total_cmp(&used(&windows[b]))).unwrap_or(0);
+        windows.remove(least);
+    }
+}
+
 fn general_window_label(label: &str) -> Option<&str> {
     match label {
         "Session (5h)" => Some("5h"),
@@ -697,25 +715,37 @@ pub mod tests {
     #[test]
     fn quotas_show_the_two_fullest_general_windows() {
         let mut fx = Fx::new();
-        let agy = AgentKind::Agy;
-        fx.cfg.frag.agents.push("agy".into());
+        let codex = AgentKind::Codex;
         let five = window("Session (5h)", 0.0);
         let family = window("Claude/GPT 7d", 1.0);
         let family_codex = window("GPT Weekly (7d)", 1.0);
         let weekly = usage::QuotaWindow { resets_at_ms: Some(T0 + 100), ..window("Weekly (7d)", 1.0) };
         let other = usage::QuotaWindow { resets_at_ms: Some(T0 + 50), ..window("12h window", 0.9) };
-        fx.live.tx.send(Event::Quota(agy, Ok(LiveQuota {
+        fx.live.tx.send(Event::Quota(codex, Ok(LiveQuota {
             limits: vec![five, family, family_codex, weekly, other], ..LiveQuota::default()
         }))).unwrap();
-        let labels = |fx: &Fx| match fx.live.windows(agy) {
+        let labels = |fx: &Fx| match fx.live.windows(codex) {
             State::Ready(windows, _) => windows.into_iter().map(|window| window.label).collect::<Vec<_>>(),
             state => panic!("{state:?}"),
         };
         fx.tick(&[], &[], T0);
-        assert_eq!((labels(&fx), fx.text(agy).as_str()), (vec!["7d".to_owned(), "12h".into()], "100%/90% now"));
+        assert_eq!((labels(&fx), fx.text(codex).as_str()), (vec!["7d".to_owned(), "12h".into()], "100%/90% now"));
         // A window without a value gives way to one that has it.
         fx.tick(&[], &[], T0 + 50);
         assert_eq!(labels(&fx), ["5h", "7d"]);
+    }
+
+    #[test]
+    fn agy_shows_its_fullest_own_window_and_both_third_party_ones() {
+        let mut fx = Fx::new();
+        fx.cfg.frag.agents.push("agy".into());
+        fx.live.tx.send(Event::Quota(AgentKind::Agy, Ok(LiveQuota {
+            limits: vec![window("Session (5h)", 0.0), window("Weekly (7d)", 1.0),
+                window("Claude/GPT 5h", 0.1), window("Claude/GPT 7d", 0.52)], ..LiveQuota::default()
+        }))).unwrap();
+        fx.tick(&[], &[], T0);
+        let State::Ready(windows, _) = fx.live.windows(AgentKind::Agy) else { panic!() };
+        assert_eq!(windows.iter().map(|window| window.label.as_str()).collect::<Vec<_>>(), ["7d", "3P 5h", "3P 7d"]);
     }
 
     #[test]

@@ -157,3 +157,29 @@ fn claude_cost_is_the_difference_and_resume_checks_the_native_id() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn claude_sends_a_base64_image_block() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("pixel.gif");
+    std::fs::write(&image, b"GIF89a\x01\0\x01\0")?;
+    let script = r#"
+import json
+init = json.loads(input())
+print(json.dumps(dict(type='control_response', response=dict(subtype='success', request_id=init['request_id']))))
+frame = json.loads(input())
+assert frame['message']['content'] == [
+    dict(type='text', text='Describe it'),
+    dict(type='image', source=dict(type='base64', media_type='image/gif', data='R0lGODlhAQABAA=='))]
+print(json.dumps(dict(type='result', subtype='success')))
+"#;
+    let mut command = Command::new("python3");
+    command.args(["-u", "-c", script]);
+    let mut driver = ClaudeDriver::spawn(&mut command, "haiku", "low", None)?;
+    let mut input = turn("Describe it");
+    input.images.push(image);
+    driver.send(input)?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::ContextUsage(None)));
+    assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
+    Box::new(driver).shutdown()
+}

@@ -22,9 +22,12 @@ const PROMPT: &str = "pridaj `frag crew ls` (zoznam crew sessions so stavom) a d
 const ALIAS_QUESTION: &str = "Where should alias fcl go? ~/.config/zsh has aliases.zsh and .zshrc.";
 const OPTIONS: [&str; 2] = ["aliases.zsh  (your other aliases are there)", ".zshrc"];
 const SIZES: [(u16, u16); 5] = [(160, 40), (120, 30), (60, 16), (50, 30), (160, 8)];
-const SCREENS: [&str; 22] = [
-    "approvals", "approve", "clarify", "console", "continue", "diff", "done", "git", "list",
-    "levels", "model", "narrow", "new", "new-agent", "panes", "plan", "preset", "question", "rate", "roles", "route", "routing",
+const SCREENS: [&str; 39] = [
+    "approvals", "approve", "chat", "clarify", "console", "continue", "diff", "done", "git", "list",
+    "model", "narrow", "new", "new-agent", "panes", "plan", "preset", "question", "rate", "roles", "route",
+    "levels", "routing", "folder", "track", "title", "message",
+    "message-commands", "message-changes", "message-questions", "message-routing", "message-preset",
+    "message-role", "message-agent", "message-undo", "message-fix", "message-subagents", "message-mentions", "message-image",
 ];
 
 fn role_config(role: Role) -> RoleConfig {
@@ -192,6 +195,37 @@ impl Events<'_> {
     fn tool(&self, turn: Turn, name: &str, input: &str, result: &str, ok: bool) -> anyhow::Result<()> {
         let tool = self.child(turn, "tool_start", input, json!({"name":name}))?;
         self.child(Turn { id: tool, ..turn }, "tool_result", result, json!({"ok":ok}))?;
+        Ok(())
+    }
+
+    fn chat_sample(&self) -> anyhow::Result<()> {
+        self.system(0, "user", "Check the display for 界 and 👩‍💻.", Value::Null)?;
+        let coordinator = self.turn(1, Role::Coordinator, 0, 1, "Look up the display requirements")?;
+        let memory = self.child(coordinator, "tool_start", r#"{"query":"display width"}"#,
+            json!({"name":"mcp__frag__memory_query"}))?;
+        let history = self.child(coordinator, "tool_start", r#"{"turns":"1-3"}"#,
+            json!({"name":"mcp__frag__history_show"}))?;
+        self.child(Turn { id: history, ..coordinator }, "tool_result", "t1 user: Width\nt2 agent: Rows\nt3 user: Colors",
+            json!({"ok":true}))?;
+        self.child(Turn { id: memory, ..coordinator }, "tool_result", "2 hits", json!({"ok":true}))?;
+        self.message(coordinator, "Check wrapping and colors at every terminal size.")?;
+        let planner = self.turn(2, Role::Planner, 0, 1, "Plan the screen check")?;
+        self.message(planner, "Check the reports, then compare both layouts.")?;
+        self.system(2, "plan", "", json!({"first":1,"last":3}))?;
+        let executor = self.turn(3, Role::Executor, 1, 1, "Check the terminal sample")?;
+        self.tool(executor, "Read", r#"{"file_path":"docs/終端.md"}"#, "Display width fixture", true)?;
+        self.tool(executor, "Bash", r#"{"command":"make screens"}"#, "Rendered sample: 界 and 👩‍💻", true)?;
+        self.child(executor, "tool_start", r#"{"command":"make contrast"}"#, json!({"name":"Bash"}))?;
+        self.child(executor, "question", "Should the answer include narrow terminals?", json!({"question_id":301}))?;
+        self.system(4, "answer", "Yes, include 50 columns.", json!({"question_id":301}))?;
+        let tester = self.turn(5, Role::Tester, 1, 1, "Check wide characters")?;
+        self.handoff(tester, "crew_test", json!({"result":"pass","evidence":"Wide characters wrap cleanly."}))?;
+        let reviewer = self.turn(6, Role::Reviewer, 1, 1, "Review the screen")?;
+        self.child(reviewer, "thinking", "Checking the rule and role colors.", Value::Null)?;
+        self.handoff(reviewer, "crew_review", json!({"verdict":"accept","evidence":"The two layouts preserve the same content."}))?;
+        self.system(6, "accepted", "", json!({"task_ord":1,"all_done":true}))?;
+        let coordinator = self.turn(7, Role::Coordinator, 0, 1, "Report the screen check")?;
+        self.message(coordinator, "Both layouts keep 界 and 👩‍💻 readable.")?;
         Ok(())
     }
 
@@ -390,7 +424,9 @@ fn seed_dialog_size(events: &Events<'_>, tokens: i64) -> anyhow::Result<()> {
 
 fn seed_crew(fx: &Fx, name: &str, folder: &Path, alias: &Path) -> anyhow::Result<String> {
     let narrow = name == "narrow" || name == "finished-search";
+    let chat_sample = name == "chat";
     let changes = match name {
+        "chat" => Changes::Off,
         "git" => Changes::Git,
         "stopped-sync" => Changes::Off,
         _ => Changes::Snapshots,
@@ -428,6 +464,7 @@ fn seed_crew(fx: &Fx, name: &str, folder: &Path, alias: &Path) -> anyhow::Result
         "route" => ("running", Role::Planner, 0_usize, 2, 80, 0, [4, 76, 0, 0, 0]),
         "plan" | "approvals" => ("running", Role::Executor, 1, 3, 92, 0, [4, 88, 0, 0, 0]),
         "clarify" => ("running", Role::Executor, 1, 5, 116, 0, [5, 88, 23, 0, 0]),
+        "chat" => ("done", Role::Coordinator, 0, 7, 44, 3, [8, 8, 12, 8, 8]),
         "console" => ("running", Role::Reviewer, 2, 10, 220, 1, [8, 88, 97, 17, 10]),
         "rate" => ("paused", Role::Reviewer, 2, 12, 224, 1, [9, 88, 97, 17, 13]),
         "model" => ("paused", Role::Reviewer, 2, 14, 225, 1, [10, 88, 97, 17, 13]),
@@ -457,7 +494,7 @@ fn seed_crew(fx: &Fx, name: &str, folder: &Path, alias: &Path) -> anyhow::Result
         db::status(conn, &sid, task.id, state)?;
         let test = (passed || n == ord && current == Role::Reviewer).then(|| json!({"result":"pass"}).to_string());
         let review = passed.then(|| json!({"verdict":"accept"}).to_string());
-        if !narrow && !list_child && n <= ord.max(accepted)
+        if !narrow && !list_child && !chat_sample && n <= ord.max(accepted)
             && !matches!(name, "route" | "new" | "preset" | "continue" | "list")
         {
             track_task(&mut tracker, task, folder, alias, passed)?;
@@ -472,7 +509,10 @@ fn seed_crew(fx: &Fx, name: &str, folder: &Path, alias: &Path) -> anyhow::Result
         conn.execute("UPDATE crew_tasks SET tries=?2,test_json=?3,review_json=?4,diff_stat=?5 WHERE id=?1",
             params![task.id, tries, test, review, stat])?;
     }
-    let waiting = if list_child {
+    let waiting = if chat_sample {
+        events.chat_sample()?;
+        Value::Null
+    } else if list_child {
         let prompts = if narrow { 4 } else { 3 };
         for prompt in 0..prompts { events.system(2 + prompt, "user", title, Value::Null)?; }
         Value::Null
@@ -612,13 +652,34 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
     select(app, sid);
     match name {
         "list" => return Ok("! 3/3 question"),
-        "new" | "new-agent" | "preset" | "routing" => {
+        "new" | "new-agent" | "preset" | "routing" | "folder" | "track" | "title" => {
             select(app, &list.unwrap().0);
-            app.cwd = "~/Projects/frag".into();
+            app.cwd = if name == "folder" { "~" } else { "~/Projects/frag" }.into();
             app.on_key(ch('n'));
             type_str(app, TITLE);
-            for _ in 0..3 { key(app, KeyCode::Down); }
+            if name == "title" {
+                app.on_paste(&format!(" {}界e\u{301}", "long title ".repeat(18)));
+                return Ok("界");
+            }
+            if name == "folder" {
+                key(app, KeyCode::Down);
+                app.on_paste("/Projects/fr");
+                settle_folder(app);
+                key(app, KeyCode::Down);
+                return Ok("Complete");
+            }
+            settle_folder(app);
+            for _ in 0..2 { key(app, KeyCode::Down); }
+            key(app, KeyCode::Left); // The design shows snapshots picked manually.
+            key(app, KeyCode::Down);
+            if name == "track" {
+                app.on_paste("~/.config/z");
+                settle_folder(app);
+                key(app, KeyCode::Down);
+                return Ok("~/.config/zsh");
+            }
             type_str(app, "~/.config/zsh");
+            key(app, KeyCode::Esc);
             for _ in 0..3 { key(app, KeyCode::Down); }
             if name == "routing" {
                 key(app, KeyCode::Right);
@@ -639,9 +700,10 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
         "continue" => {
             select(app, &list.unwrap().1);
             key(app, KeyCode::Enter);
-            for _ in 0..4 { key(app, KeyCode::Up); }
+            for _ in 0..5 { key(app, KeyCode::Up); }
             type_str(app, "~/.config/browser");
-            for _ in 0..3 { key(app, KeyCode::Down); }
+            key(app, KeyCode::Esc);
+            for _ in 0..4 { key(app, KeyCode::Down); }
             return Ok("Continue as crew");
         }
         _ => key(app, KeyCode::Enter),
@@ -704,10 +766,161 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
             app.tick_live(crate::model::now_ms() + 4 * 60_000);
             "nothing is tracked"
         }
+        "message" => {
+            app.on_paste(&format!("First line\n{}界e\u{301}", "wrapped text ".repeat(24)));
+            "Message"
+        }
+        "message-commands" => {
+            type_str(app, "/");
+            "Commands"
+        }
+        "message-mentions" => {
+            let folder = fx.dir.path().join("Projects/frag");
+            fs::write(folder.join("planner-notes.md"), "")?;
+            fs::write(folder.join(".env.planner"), "protected")?;
+            type_str(app, "@plan");
+            wait_until("message files", || {
+                let Screen::Console(console) = &mut app.screen else { return false; };
+                !console.poll_message(&app.ctx).unwrap()
+            });
+            "Roles and files"
+        }
+        "message-image" => {
+            let image = fx.dir.path().join("Projects/frag/preview.gif");
+            fs::write(&image, b"GIF89a\x4d\x04\x8d\0")?;
+            app.on_paste(image.to_str().unwrap());
+            "[image 1 · 1101x141]"
+        }
+        name if name.starts_with("message-") => {
+            let cmd = name.strip_prefix("message-").unwrap();
+            type_str(app, &format!("/{cmd}"));
+            key(app, KeyCode::Enter);
+            if cmd == "subagents" {
+                key(app, KeyCode::Enter);
+                return Ok("Subagents for Planner");
+            }
+            match cmd {
+                "changes" => "/changes", "questions" => "/questions", "routing" => "/routing", "preset" => "/preset",
+                "role" => "/role", "agent" => "/agent", "undo" => "/undo", "fix" => "/fix",
+                _ => unreachable!(),
+            }
+        }
         "done" => { sidebar_role(app, 2); "✓ Done" }
+        "chat" => "Both layouts keep",
         _ => unreachable!(),
     };
     Ok(marker)
+}
+
+#[test]
+fn every_text_input_places_a_terminal_cursor_and_accepts_paste() -> anyhow::Result<()> {
+    let cases = [
+        "title", "folder", "track", "preset", "new bypass", "new picker",
+        "search", "rename", "delete", "pull folder", "publish topics", "settings preset",
+        "settings picker", "message", "answer", "command", "console preset", "console picker",
+        "console bypass", "undo", "discard",
+    ];
+    let down = |app: &mut App, count| { for _ in 0..count { app.on_key(code(KeyCode::Down)); } };
+    let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    for name in cases {
+        let mut fixture = fx();
+        let app = &mut fixture.app;
+        app.cwd = "~".into();
+        match name {
+            "title" | "folder" | "track" | "preset" | "new bypass" | "new picker" => {
+                app.on_key(ch('n'));
+                match name {
+                    "folder" => down(app, 1),
+                    "track" => down(app, 3),
+                    "preset" => app.on_key(ctrl_s),
+                    "new bypass" => {
+                        crew_dialog(app).approvals = Approvals::Bypass;
+                        app.on_key(code(KeyCode::Enter));
+                    }
+                    "new picker" => { down(app, 8); app.on_key(ch('a')); }
+                    _ => {}
+                }
+            }
+            "search" => app.on_key(ch('/')),
+            "rename" => app.on_key(ch('e')),
+            "delete" => { app.on_key(ch('d')); app.on_key(code(KeyCode::Tab)); }
+            "pull folder" => {
+                app.cwd = "/work/alpha".into();
+                add_remote_ws(app, "fixture", "https://hub.example.com", "rw");
+                seed_remote_session_cache(&app.ctx.store, "fixture", "remote", "Shared", "rw", "alice", None, None, Vec::new());
+                app.on_key(ch('w'));
+                app.on_key(code(KeyCode::Enter));
+                app.on_key(code(KeyCode::Tab));
+            }
+            "publish topics" => {
+                seed_memory_notes(&fixture);
+                let app = &mut fixture.app;
+                add_remote_ws(app, "fixture", "https://hub.example.com", "rw");
+                open_memory_tab(app);
+                select_settings_entry(app, "gotchas/clippy.md");
+                app.on_key(ch('S'));
+                app.on_key(code(KeyCode::Tab));
+            }
+            "settings preset" | "settings picker" => {
+                app.ctx.cfg.crew.presets.insert("mine".into(), Default::default());
+                open_roles_tab(app);
+                if name == "settings preset" {
+                    select_settings_entry(app, "mine");
+                    app.on_key(ch('r'));
+                } else {
+                    select_settings_entry(app, "Planner default");
+                    app.on_key(ch('a'));
+                }
+            }
+            "undo" | "discard" => {
+                let folder = fixture.dir.path().join("repo");
+                let alias = fixture.dir.path().join(".config/zsh/aliases.zsh");
+                seed_repo(&folder, &alias)?;
+                fixture.app.ctx.store = Store::open(&fixture.app.ctx.paths.db)?;
+                let screen = if name == "undo" { "diff" } else { "git" };
+                let sid = seed_crew(&fixture, screen, &folder, &alias)?;
+                open_screen(&mut fixture, screen, &sid, None)?;
+                if name == "discard" { fixture.app.on_key(ch('d')); }
+            }
+            _ => {
+                let (sid, _) = crew_fixture(&mut fixture, "Cursor fixture")?;
+                if matches!(name, "answer" | "command") {
+                    crew_wait(&fixture, &sid, json!({"User":{"id":0,"continuation":{"role":"coordinator","task":null,"text":"Go","followup":false}}}),
+                        ("ask_user", "Confirm scope?", json!({"options":null})))?;
+                }
+                let app = &mut fixture.app;
+                select(app, &sid);
+                app.on_key(code(KeyCode::Enter));
+                match name {
+                    "command" => app.on_key(code(KeyCode::F(4))),
+                    "console preset" | "console picker" => {
+                        app.on_key(code(KeyCode::Tab));
+                        app.on_key(ch('4'));
+                        app.on_key(if name == "console preset" { ctrl_s } else { ch('a') });
+                    }
+                    "console bypass" => {
+                        app.on_paste("/approvals bypass");
+                        app.on_key(code(KeyCode::Enter));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let app = &mut fixture.app;
+        for (w, h) in SIZES {
+            let frame = render_terminal(app, w, h);
+            assert!(frame.backend().cursor_visible(), "{name} at {w}x{h}\n{}", buffer_text(frame.backend().buffer()));
+        }
+        app.on_paste("界e\u{301}");
+        for (w, h) in SIZES {
+            let mut frame = render_terminal(app, w, h);
+            assert!(frame.backend().cursor_visible(), "{name} after paste at {w}x{h}\n{}", buffer_text(frame.backend().buffer()));
+            let cursor = frame.get_cursor_position()?;
+            assert_eq!(frame.backend().buffer()[(cursor.x.saturating_sub(1), cursor.y)].symbol(), "e\u{301}",
+                "{name} at {w}x{h}, cursor at {cursor:?}\n{}", buffer_text(frame.backend().buffer()));
+        }
+    }
+    Ok(())
 }
 
 fn assert_protected_branch_notice(app: &mut App, width: u16, height: u16) {
@@ -786,8 +999,15 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
         fake.weekly.lock().unwrap().extend([(AgentKind::Claude, 0.66), (AgentKind::Codex, 0.41)]);
         if name == "panes" { fake.set(AgentKind::Codex, Err("rate limited (429)")); }
         let folder = fx.dir.path().join("Projects/frag");
-        // The new screens reuse the crew of another one.
-        let seed = match name { "panes" => "console", "new-agent" | "routing" => "new", "levels" => "plan", name => name };
+        // Some screens reuse the crew of another one.
+        let seed = match name {
+            "panes" | "message" => "console",
+            "message-undo" => "done",
+            name if name.starts_with("message-") => "console",
+            "new-agent" | "routing" | "folder" | "track" | "title" => "new",
+            "levels" => "plan",
+            name => name,
+        };
         let sid = seed_crew(&fx, seed, &folder, &alias).with_context(|| format!("seed {name}"))?;
         if name == "panes" {
             let conn = &fx.app.ctx.store.conn;
@@ -806,7 +1026,7 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
             db::event(conn, &sid, EventInput { kind: "role_model", role: Some(Role::Executor), task: Some(tasks[0].id),
                 parent: Some(turn), text: "", payload: json!({"model":"claude-haiku-5-5"}) })?;
         }
-        let list = matches!(name, "list" | "new" | "new-agent" | "preset" | "continue" | "routing");
+        let list = matches!(name, "list" | "new" | "new-agent" | "preset" | "continue" | "routing" | "folder" | "track" | "title");
         if name == "continue" {
             fx.app.ctx.cfg.crew.snapshot_max_files = 4;
             // Keep the mock home inside the worktree and prevent Git from treating
@@ -822,7 +1042,7 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
         }
         let list = list.then(|| seed_list(&fx, &folder, &alias)).transpose()?;
         let marker = open_screen(&mut fx, name, &sid, list.as_ref())?;
-        if matches!(name, "new" | "preset" | "continue" | "routing") {
+        if matches!(name, "new" | "preset" | "continue" | "routing" | "folder" | "track" | "title") {
             settle_catalogs(&mut fx.app);
             settle_folder(&mut fx.app);
         }
@@ -834,14 +1054,36 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                 form.size_state().1.is_some()
             });
         }
+        let chat = name == "chat";
+        if chat {
+            render_buffer(&mut fx.app, 160, 40);
+            fx.app.on_key(code(KeyCode::Tab));
+            fx.app.on_key(code(KeyCode::Home));
+            // Header, memory, history, Planner, Executor, Read, Bash.
+            for _ in 0..6 { fx.app.on_key(code(KeyCode::Down)); }
+            fx.app.on_key(code(KeyCode::Enter));
+            fx.app.on_key(code(KeyCode::End));
+            fx.app.on_key(code(KeyCode::Tab));
+        }
         for (width, height) in SIZES {
             // Each approval starts unread at the captured size.
             if matches!(name, "approve" | "narrow") && let Screen::Console(console) = &mut fx.app.screen {
                 console.start_approval_capture();
             }
             let stem = format!("{name}-{width}x{height}");
-            let buffer = render_buffer(&mut fx.app, width, height);
-            let screen = buffer_text(&buffer);
+            if chat {
+                render_buffer(&mut fx.app, width, height);
+                fx.app.on_key(code(KeyCode::Tab));
+                fx.app.on_key(code(KeyCode::End));
+                fx.app.on_key(code(KeyCode::Tab));
+            }
+            let mut terminal = render_terminal(&mut fx.app, width, height);
+            let cursor = terminal.backend().cursor_visible().then(|| terminal.get_cursor_position().unwrap());
+            let buffer = terminal.backend().buffer();
+            let screen = buffer_text(buffer);
+            if matches!(name, "folder" | "track" | "title" | "message" | "preset" | "question" | "model" | "diff") {
+                assert!(cursor.is_some(), "{stem} missing input cursor\n{screen}");
+            }
             if matches!(name, "approve" | "question" | "rate" | "approvals" | "model" | "narrow") {
                 let footer = screen.lines().last().unwrap_or_default();
                 assert!(footer.contains("esc") && footer.contains("? Keys"), "{stem}: {footer}");
@@ -874,6 +1116,10 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                     _ => {}
                 }
             }
+            if name.starts_with("message-") {
+                assert!(screen.contains(marker), "{stem} missing {marker:?}\n{screen}");
+                assert!(cursor.is_some(), "{stem} missing message cursor\n{screen}");
+            }
             let expected: &[&str] = match (name, width, height) {
                 ("diff", _, _) => &["Undo task 3", "aliases.zsh", "t3-before", "Restore the file", "type undo"],
                 ("git", _, _) => &["Session branch", "2 commits on feat/crew", "m Merge", "k Keep", "d Discard"],
@@ -890,10 +1136,25 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                 ("new-agent" | "roles", _, 16..) => &["Claude", "7d ", " · now"],
                 ("model", 60.., _) => &["5h 33%  7d 66% · now"],
                 ("model", ..) => &["7d 66% · now"],
+                ("chat", 160, 40) => &["Planner", "Executor",
+                    "Tester", "Reviewer", "thinking", "Yes, include 50 columns.", "▾ Bash", "make contrast", "docs/終"],
+                ("chat", _, _) => &["│  Both layouts keep"],
                 ("console", 160, 40) => &["the Tester’s failure", "task 2 ✓ passed"],
                 ("done", 160, 40) => &["outside the repo · tracked by snapshots", "all tasks done"],
                 ("list", 160, 40) => &["! 1 in bg needs you", "■ 2/4 stopped"],
                 ("continue", 160, 40) => &["Folder      ~"],
+                ("folder", _, _) => &["~/Projects/frag", "feat/crew", "Complete"],
+                ("track", _, _) => &["~/.config/zsh", "Complete"],
+                ("title" | "message", _, _) => &["界"],
+                ("message-commands", _, _) => &["/changes", "Track changes"],
+                ("message-changes", _, _) => &["snapshots", "current"],
+                ("message-questions", _, _) => &["ask", "current"],
+                ("message-routing", _, _) => &["auto", "current"],
+                ("message-preset", _, _) => &["default", "current"],
+                ("message-role", _, _) => &["Planner"],
+                ("message-agent", _, _) => &["Coordinator", "Claude"],
+                ("message-subagents", _, _) => &["Explore"],
+                ("message-mentions", 160, 40) => &["@planner", "planner-notes.md"],
                 _ => &[],
             };
             for part in expected { assert!(screen.contains(part), "{stem} missing {part:?}\n{screen}"); }
@@ -909,12 +1170,35 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
             }
             if name == "plan" && (width, height) == (160, 40) {
                 assert!(screen.contains("task 1 is next"));
-                assert!(styled_text(&buffer, "frag crew ls in cli.rs", crate::tui::theme::bold()));
+                assert!(styled_text(buffer, "frag crew ls in cli.rs", crate::tui::theme::bold()));
             }
             let mut text = screen.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
             text.push('\n');
             fs::write(output.join(format!("{stem}.txt")), text)?;
-            fs::write(output.join(format!("{stem}.styles.tsv")), capture_style_runs(&buffer))?;
+            if let Some(cursor) = cursor {
+                fs::write(output.join(format!("{stem}.cursor.txt")), format!("{} {}\n", cursor.x, cursor.y))?;
+            }
+            fs::write(output.join(format!("{stem}.styles.tsv")), capture_style_runs(buffer))?;
+            if chat {
+                fx.app.on_key(code(KeyCode::Tab));
+                fx.app.on_key(code(KeyCode::Home));
+                fx.app.on_key(code(KeyCode::Tab));
+                let mut seen = String::new();
+                // Capture all pages at compact sizes, through the Message box's page keys.
+                for page in 1..=64 {
+                    let buffer = render_buffer(&mut fx.app, width, height);
+                    let text = buffer_text(&buffer);
+                    if seen.ends_with(&text) { break; }
+                    seen.push_str(&text);
+                    let page_stem = format!("{stem}-page-{page:02}");
+                    fs::write(output.join(format!("{page_stem}.txt")), &text)?;
+                    fs::write(output.join(format!("{page_stem}.styles.tsv")), capture_style_runs(&buffer))?;
+                    fx.app.on_key(code(KeyCode::PageDown));
+                }
+                for part in ["Check the display", "display width", "✓ 3 turns", "▾ Bash", "make contrast", "thinking", "and 👩‍💻"] {
+                    assert!(seen.contains(part), "{stem} missing {part:?} across its pages\n{seen}");
+                }
+            }
             if matches!(name, "new" | "continue") {
                 crew_dialog(&mut fx.app).starting = true;
                 let pending = render_buffer(&mut fx.app, width, height);

@@ -97,10 +97,39 @@ Built into frag, works like fzf, no external program: the list stays inside the 
 - Replay of the recorded session as a regression fixture (without private data). Then the same question live, with the user's OK: expected
   at most 3 turns and both parts answered.
 
+## G. Slimmer agent homes
+The homes `~/.local/share/frag/env/<agent>` stay: they keep roles apart from the user's own agents, history and logins. They were made for
+interactive launches, which are gone, so a role now loads things it cannot use. The user agreed to drop what is left from the old version
+(2026-12-13). Transcripts, logins, shared skills, memory and MCP stay.
+
+Found:
+| What | Size | State |
+|---|---|---|
+| `claude/security/agent-sdk-venv` | 442 MB | old place; the plugin now uses `plugins/data/.../agent-sdk-venv` |
+| `agy/.rustup`, `agy/.cargo` | 1.0 GB | own Rust toolchain, downloaded because a role runs with `HOME` in frag's home |
+| `codex/plugins/.plugin-appserver` | 313 MB | Codex 0.153.4 from September; installed is 0.177.4, whose binary does not name this folder |
+| `claude/plugins/cache`: 11 old versions of security-guidance, superpowers 7.0.2 | about 30 MB | not in `installed_plugins.json`, no skill link points there |
+| `claude/.caveman-sessions`, `claude/security/security_warnings_state_*` | small | one or more files per session, never cleaned |
+
+Code:
+1. `sync` writes the homes for headless roles only. Left out: desktop and herdr hooks, `statusLine`, `theme`, `tui`, `link_themes`. They stay in the user's
+   shared files, and their absence in the home is never synced back as a deletion.
+2. Plugins: their skills stay available to roles that can use skills. The Coordinator runs without tools, yet gets about 3,600 characters of superpowers
+   instructions at every start: it gets no plugins and no skills. Session-start hooks of plugins do not run in roles. frag's own PreToolUse hook (edit
+   tracking, `--plugin-dir`) and approvals must keep working, so `disableAllHooks` is not an option. The security-guidance plugin can call a model by
+   itself after edits: the user decides whether it stays on in crews.
+3. An Agy role gets `CARGO_HOME` and `RUSTUP_HOME` of the user when they exist, like the roles of Claude and Codex, so nothing is downloaded twice.
+4. Code and settings that only served interactive launches go, after a search shows no use; SPEC section 9.1 follows.
+5. Measure the first request of each role before and after; the goal is a clearly smaller start than 12.4k tokens for the Coordinator.
+
+Cleanup of the live home, after the new version is installed and no crew runs: the rows of the table above, each checked again right before. Not
+part of it: database backups in `~/.local/share/frag` (about 1.8 GB); the user decides about them separately.
+
 ## Order and work
 Codex works, the planner merges, tests and checks. Two packages at a time:
 1. A + B (dialog, text field) · C (chat)
 2. E (panes, quotas) · F (engine, prompts)
+   then G (slimmer homes), after F because both change how roles start
 3. D (message box, images), needs A and B
 4. One review, fixes, captures at five sizes, the live question, install after the user's OK.
 Weekly limit of the user: 75% (Claude checked before each step, Codex before each run).

@@ -1,6 +1,7 @@
 //! Terminal UI (SPEC §14). `app` holds state and key handling, `ui` draws, `theme` has the styles.
 
 pub mod app;
+mod background;
 mod console;
 mod crew_card;
 mod crew_chat;
@@ -29,7 +30,7 @@ use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_ra
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{IsTerminal, Stdout, stdout};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
@@ -38,13 +39,14 @@ fn leave() {
     let _ = execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen, SetCursorStyle::DefaultUserShape, Show);
 }
 
-fn enter(term: Option<&mut Term>) -> Result<()> {
+fn enter(term: Option<&mut Term>) -> Result<background::Startup> {
     enable_raw_mode()?;
+    let startup = if term.is_none() { background::probe() } else { background::Startup::default() };
     execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste, SetCursorStyle::SteadyBlock)?;
     if let Some(t) = term {
         t.clear()?;
     }
-    Ok(())
+    Ok(startup)
 }
 
 fn draw(term: &mut Term, app: &mut App) -> Result<()> {
@@ -74,14 +76,14 @@ pub fn run() -> Result<()> {
         leave();
         prev(info);
     }));
-    enter(None)?;
+    let startup = enter(None)?;
     let res = (|| -> Result<()> {
         let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
         let mut app = App::new(ctx);
         app.live = crate::live::Live::start(&app.ctx.paths);
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
         app.resume_rate_limited();
-        let res = event_loop(&mut term, &mut app);
+        let res = event_loop(&mut term, &mut app, startup);
         app.shutdown();
         res
     })();
@@ -97,7 +99,10 @@ fn refresh_with_status(term: &mut Term, app: &mut App, text: &str) -> Result<()>
     Ok(())
 }
 
-fn event_loop(term: &mut Term, app: &mut App) -> Result<()> {
+fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup) -> Result<()> {
+    let background::Startup { mut keys, mut late } = startup;
+    // Start the window after indexing, since replies may already be queued on stdin.
+    let expires = Instant::now() + Duration::from_secs(2);
     while !app.quit {
         // Poll faster while the UI shows live activity.
         let animating = app.tick();
@@ -125,12 +130,30 @@ fn event_loop(term: &mut Term, app: &mut App) -> Result<()> {
             }
             continue;
         }
-        if event::poll(Duration::from_millis(if animating { 33 } else { 500 }))? {
-            match event::read()? {
-                Event::Key(key) => app.on_key(key),
-                Event::Paste(text) => app.on_paste(&text),
-                _ => {}
+        if late.is_some() && Instant::now() >= expires && let Some(filter) = late.take() {
+            filter.expire(&mut keys);
+        }
+        let wait = Duration::from_millis(if animating { 33 } else { 500 });
+        if keys.is_empty() && event::poll(wait)? {
+            // Drain a queued reply without redrawing the screen for each hex digit.
+            loop {
+                match event::read()? {
+                    Event::Key(key) => {
+                        if let Some(filter) = &mut late {
+                            if filter.feed(key, &mut keys) { late = None; }
+                        } else {
+                            keys.push(key);
+                        }
+                    }
+                    Event::Paste(text) => app.on_paste(&text),
+                    _ => {}
+                }
+                if late.is_none() || !keys.is_empty() || !event::poll(Duration::ZERO)? { break; }
             }
+        }
+        for key in keys.drain(..) {
+            app.on_key(key);
+            if app.quit { break; }
         }
     }
     Ok(())

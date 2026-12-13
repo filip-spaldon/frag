@@ -583,11 +583,12 @@ items wait for the next ingest, so those transfers keep no coverage record.
 Fatal TUI errors show the direct fallback commands (`frag claude`, `frag codex`, `frag agy`).
 
 **Look.** Rounded panes with the title on the border, key hints with the keys highlighted, the
-selected row on a colored bar, dialogs over a dimmed screen. Colors come only from the 16-color
-ANSI palette, so the terminal theme (Omarchy) decides how they look: blue for keys and focus,
+selected row on a colored bar, dialogs over a dimmed screen. The soft OSC 11 RGB background in `theme::chat_user()`
+is the only exception to the 16-color ANSI palette. The terminal theme (Omarchy) sets the colors.
+The TUI uses blue for keys and focus,
 bright yellow for Claude, bright cyan for Codex, yellow for hidden reasons, bright black for
 borders. Palette 0, 7 and 15 are never a text color on the default background (light themes may
-set them to the background color); palette 8 and 15 only appear together (the selection).
+set them to the background color); palette 8 and 15 only appear together (selection and chat fallback).
 `NO_COLOR` leaves bold, italic and reversed text only.
 
 **Text fields.** All text inputs share the terminal's block cursor. Left and Right move by
@@ -1579,8 +1580,12 @@ active gives way to the title and State.
   top border gives the role, model, effort, task number, retry and local clock. Older turns fall back
   to the current role configuration. At narrow widths the header drops model and effort and tools use
   less padding. The user's own messages and answers have no header: `❯` and the text on their own
-  full-width background. Messages and questions wrap by
-  grapheme and display width. Long engine reports fold after 12 lines.
+  full-width background. This is the only RGB style. On true-color terminals with color enabled,
+  frag queries the background once at startup (OSC 11 followed by DA1, up to 100 ms). It keeps the
+  default foreground and mixes the background 6% toward white on dark themes or black on light
+  themes. Without a usable reply or true color, the text is white on dark gray. `NO_COLOR` uses
+  bold alone. If DA1 is missing, the input loop filters late replies for up to two seconds.
+  Messages and questions wrap by grapheme and display width. Long engine reports fold after 12 lines.
   Tool rows show a short name and a readable argument. Every finished tool has a result, even if
   another tool finishes first. History lookup reports the number of turns returned. A Codex
   patch shows each file separately with its additions and removals. Subagents show nested

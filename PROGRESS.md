@@ -1062,3 +1062,16 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   strict all-targets Clippy 0 warnings, and `capture_crew` passed (`plan-120x30.txt` checked).
 - Open: step 3 (softer user message background via OSC 11), step 4 (part G slimmer roles), step 5
   (flaky `memory::index` test), step 6 (final tmux check and `REPORT.md`), and real-CLI resume check.
+
+### 2026-12-13 · crew phase 14, step 3 · softer user messages
+- On true-color terminals, query OSC 11 once at startup with a DA1 end marker and a 100 ms
+  deadline (`src/tui/background.rs`). Mix 6% toward white or black and retain the terminal
+  foreground (`theme::chat_user`). Keep the `DarkGray` + `White` and `NO_COLOR` fallbacks.
+  Carry partial/late replies into a two-second `LateReplyFilter` in `event_loop`. Documented as
+  the only allowed color outside the 16-color ANSI palette in `AGENTS.md` and `SPEC.md`.
+- Verified: `cargo build --offline`, 835 workspace tests (0 failed, 2 ignored; +8 new tests),
+  strict all-targets Clippy 0 warnings, `capture_crew` passed, and an isolated mock crew in tmux
+  verified both the OSC 11 RGB background (`bg=#1a1b26` -> `rgb(40,41,51)`) and the `DarkGray`
+  fallback with zero leaked escape bytes.
+- Open: step 4 (part G slimmer roles, code only), step 5 (flaky `memory::index` test), step 6
+  (final tmux check and `REPORT.md`).

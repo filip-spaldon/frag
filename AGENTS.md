@@ -28,7 +28,8 @@ settings) and keeps one session history across agents.
   `src/memory/` (shared memory index, capture), `src/workspace.rs` (team workspaces).
 - Agents run as headless crew roles or directly through `frag <agent>` in frag's agent homes,
   with no PTY host. `frag login <agent>` starts the agent's own login flow in the same home.
-- `src/tui/`: `app.rs` (state, keys), `ui.rs` (drawing), `theme.rs` (16 terminal colors only),
+- `src/tui/`: `app.rs` (state, keys), `ui.rs` (drawing), `theme.rs` (16 ANSI colors,
+  with only the soft OSC 11 RGB background in `theme::chat_user()` allowed outside the palette),
   `crew_*.rs` and `console.rs` (crew list, dialog, console, chat, diff), `tests.rs`.
 
 ## Hard rules

@@ -1,7 +1,7 @@
 # Crew usability: inputs, chat, message box, quotas, crew behavior
 
 Source: the user's first real session with the new version (2026-12-13) and its event log.
-Rules that stay: 16 terminal colors through `theme.rs`; live data only, no cache files; agent, model and effort are
+Rules that stay: 16 terminal colors through `theme.rs` except the OSC 11 chat background; live data only, no cache files; agent, model and effort are
 chosen from a list; no token or time limits; usable at 160x40, 120x30, 60x16, 50x30, 160x8.
 
 ## What the first real session showed
@@ -152,7 +152,7 @@ Codex works; Opus 5.5 low subagents may take its packages when Claude's weekly l
 | Package | State (2026-12-13 evening, branch `use/engine`) |
 |---|---|
 | A, B, C, E, H | done and reviewed, merged in `feat/crew-live` |
-| Chat look | the user chose Card; own messages are only `❯` and the text (done). Open: a softer background for them |
+| Chat look | Card with `❯` and text for user messages, including a soft OSC 11 background on true-color terminals (done) |
 | Quota bars | the look of the Usage view; Agy shows one own window and up to two third-party ones (done) |
 | F crew behavior | done and reviewed; resume of native sessions never tried on a real CLI |
 | D message box, images | done and reviewed; real-CLI driver image checks still open |

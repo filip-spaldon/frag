@@ -1,9 +1,9 @@
 //! Styles and text formats of the TUI.
 //!
-//! Colors come only from the 16-color ANSI palette, so the terminal theme decides how they look,
+//! Only the OSC 11 background in chat_user may use RGB. The terminal sets the 16 ANSI colors,
 //! light or dark. Palette 0, 7 and 15 are never a text color on the default background, because
 //! light themes may set them to the background color; palette 8 and 15 only appear together
-//! (the selection), a pair every theme keeps apart. With `NO_COLOR` set, only bold, italic and
+//! (selection and chat fallback), a pair every theme keeps apart. With `NO_COLOR` set, only bold, italic and
 //! reversed text remain.
 
 use crate::model::AgentKind;
@@ -103,11 +103,29 @@ pub fn selected() -> Style {
     }
 }
 
-/// The user's own messages in the Chat. Plan: a background only slightly off the terminal's
-/// (its `Black` often equals the background, so the 16 colors have nothing softer than this).
-pub fn chat_user() -> Style {
-    if colored() { Style::new().bg(Color::DarkGray).fg(Color::White) } else { Style::new().add_modifier(Modifier::BOLD) }
+static CHAT_BG: OnceLock<Color> = OnceLock::new();
+
+pub(super) fn set_chat_background(rgb: [u8; 3]) {
+    let _ = CHAT_BG.set(soft_background(rgb));
 }
+
+fn soft_background([r, g, b]: [u8; 3]) -> Color {
+    let luminance = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    let target = if luminance < 127.5 { 255.0 } else { 0.0 };
+    let mix = |v: u8| (0.94 * v as f32 + 0.06 * target).round() as u8;
+    Color::Rgb(mix(r), mix(g), mix(b))
+}
+
+pub fn chat_user() -> Style {
+    chat_style(colored(), CHAT_BG.get().copied())
+}
+
+fn chat_style(color: bool, bg: Option<Color>) -> Style {
+    if !color { bold() }
+    else if let Some(bg) = bg { Style::new().bg(bg) }
+    else { Style::new().bg(Color::DarkGray).fg(Color::White) }
+}
+
 pub fn chat_focus() -> Style {
     Style::new().add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
 }
@@ -227,6 +245,17 @@ pub fn date_time(ms: i64) -> String {
 mod tests {
     use super::*;
     use chrono::{Duration, TimeZone};
+
+    #[test]
+    fn chat_background_tracks_the_terminal() {
+        let dark = soft_background([0; 3]);
+        assert_eq!(dark, Color::Rgb(15, 15, 15));
+        assert_eq!(soft_background([255; 3]), Color::Rgb(240, 240, 240));
+        assert_eq!(soft_background([0, 255, 0]), Color::Rgb(0, 240, 0));
+        assert_eq!(chat_style(true, Some(dark)), Style::new().bg(dark));
+        assert_eq!(chat_style(true, None), Style::new().bg(Color::DarkGray).fg(Color::White));
+        assert_eq!(chat_style(false, Some(dark)), bold());
+    }
 
     #[test]
     fn last_active_reads_naturally() {

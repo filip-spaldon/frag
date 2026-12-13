@@ -216,3 +216,28 @@ fn agy_allows_only_the_current_roles_own_frag_mcp_tools() -> Result<()> {
     assert!(matches!(next(&mut driver)?, DriverEvent::Exited { code: Some(0), .. }));
     Box::new(driver).shutdown()
 }
+
+#[test]
+fn acp_keeps_thoughts_and_pre_tool_messages_out_of_the_final_reply() -> Result<()> {
+    let mut driver = test_driver("parser")?;
+    driver.events.clear();
+    driver.active = Some((90, Role::Executor));
+    for (update, text) in [("agent_thought_chunk", "A thought"), ("agent_message_chunk", "A progress note\n\n")] {
+        driver.update(&json!({"sessionUpdate":update,"content":{"type":"text","text":text}}));
+    }
+    driver.update(&json!({"sessionUpdate":"tool_call","toolCallId":"read","title":"Read","status":"pending"}));
+    driver.update(&json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"The answer."}}));
+    driver.frame(json!({"jsonrpc":"2.0","id":90,"result":{"stopReason":"end_turn"}}))?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Thinking(text)) if text == "A thought"));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::TextDelta(text)) if text == "A progress note\n\n"));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ToolStart { id, .. }) if id == "read"));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::TextDelta(text)) if text == "The answer."));
+    assert!(matches!(driver.events.pop_back(), Some(DriverEvent::TurnDone { text, .. }) if text == "The answer."));
+
+    driver.active = Some((91, Role::Executor));
+    driver.update(&json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"The only reply."}}));
+    driver.update(&json!({"sessionUpdate":"tool_call","toolCallId":"late","title":"Read","status":"completed"}));
+    driver.frame(json!({"jsonrpc":"2.0","id":91,"result":{"stopReason":"end_turn"}}))?;
+    assert!(matches!(driver.events.pop_back(), Some(DriverEvent::TurnDone { text, .. }) if text == "The only reply."));
+    Ok(())
+}

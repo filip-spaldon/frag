@@ -91,6 +91,7 @@ pub enum DriverEvent {
     Ready { native_id: String, model: String },
     TextDelta(String),
     Message(String),
+    Thinking(String),
     ToolStart { id: String, parent: Option<String>, name: String, summary: String },
     ToolEnd { id: String, ok: bool, summary: String },
     ToolOutputDelta { id: String, text: String },

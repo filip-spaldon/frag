@@ -103,6 +103,21 @@ pub fn selected() -> Style {
     }
 }
 
+/// Chat headers invert the terminal's default foreground and background as a pair.
+pub fn chat_header() -> Style {
+    Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+}
+/// The bar uses the same fill as the header but keeps the role's own foreground.
+pub fn chat_header_bar(role: Style) -> Style {
+    Style { bg: role.fg, ..chat_header() }
+}
+pub fn chat_user() -> Style {
+    if colored() { Style::new().bg(Color::DarkGray).fg(Color::White) } else { chat_header() }
+}
+pub fn chat_focus() -> Style {
+    Style::new().add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
+}
+
 /// Secondary text.
 pub fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)

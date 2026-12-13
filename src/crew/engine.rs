@@ -762,7 +762,12 @@ impl Engine {
                 super::config::validate_roles(&next)?;
                 db::set_role(&tx, &self.sid, &self.tracker.cwd, role, spec.as_ref())?;
                 tx.execute("UPDATE crews SET roles_json=?2 WHERE session_id=?1", params![self.sid, db::encode(&next)?])?;
-                self.log(&tx, "role_changed", None, &format!("Updated {role}"), json!({"role":role,"config":spec}))?;
+                let started: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND kind='user')",
+                    [&self.sid], |row| row.get(0))?;
+                if started {
+                    self.log(&tx, "role_changed", None, &format!("Updated {role}"), json!({"role":role,"config":spec}))?;
+                }
                 if spec.is_none() {
                     // Work queued for a role that is now off goes back to the Coordinator, who sees it as a turn and a decision.
                     let mut handed = 0;
@@ -1589,6 +1594,9 @@ impl Engine {
                 self.log(&tx, "file_change", Some(&turn), path, Value::Null)?;
             }
             DriverEvent::TextDelta(_) | DriverEvent::Message(_) => {}
+            DriverEvent::Thinking(text) => {
+                self.log(&tx, "thinking", Some(&turn), &prompts::short(text, 4_000), Value::Null)?;
+            }
             DriverEvent::ToolStart { id, name, .. } | DriverEvent::SubagentStart { id, parent: _, name, model: _ } => {
                 let (parent, summary, kind) = match &event {
                     DriverEvent::ToolStart { parent, summary, .. } => (parent.as_deref(), summary.as_str(), "tool_start"),

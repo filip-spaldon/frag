@@ -3561,3 +3561,21 @@ fn same_agent_restart_records_a_new_native_driver_boundary() -> Result<()> {
     assert_eq!(starts, turns);
     Ok(())
 }
+
+#[test]
+fn role_changes_are_logged_only_after_the_first_user_message() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let cfg = off();
+    let roles = cfg.preset("default")?;
+    let mut engine = Engine::create_with_roles(fixture.store()?, fixture.paths.clone(), cfg, fixture.script.clone(), NewCrew {
+        title: "Configure roles", goal: "", folder: &fixture.folder, preset: "default",
+        extra: &[], bypass_confirmation: None,
+    }, roles)?;
+    engine.command(Command::SetRole(Role::Planner, None))?;
+    assert!(texts(&fixture, engine.id(), "role_changed")?.is_empty());
+    assert!(db::crew(&fixture.store()?.conn, engine.id())?.roles[&Role::Planner].is_none());
+    engine.command(Command::Message("Ready".into()))?;
+    engine.command(Command::SetRole(Role::Planner, None))?;
+    assert_eq!(texts(&fixture, engine.id(), "role_changed")?, ["Updated planner"]);
+    Ok(())
+}

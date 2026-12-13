@@ -587,6 +587,11 @@ impl Console {
         self.reset_card_view();
     }
 
+    #[cfg(test)]
+    pub(super) fn set_chat_capture_style(&mut self, style: super::crew_chat::ChatStyle) {
+        self.chat.set_style(style);
+    }
+
     fn active_input(&self) -> &Input {
         self.question_command.as_ref().or_else(|| self.answer.as_ref().map(|(_, answer)| answer)).unwrap_or(&self.input)
     }
@@ -1447,7 +1452,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
             Tab::Roles if !console.read_only() => vec![("↑↓", "Role", 0), ("a m e o", "Change", 1),
                 ("s", "Subagents", 2), ("p", "Prompt", 2), ("ctrl+s", "Preset", 2)],
             Tab::Roles => vec![("↑↓", "Role", 1)],
-            Tab::Chat => vec![("↑↓", "Scroll", 1), ("enter", "Expand", 2), ("f", "Filter", 1), ("r", "Role", 2)],
+            Tab::Chat => vec![("↑↓", "Scroll", 1), ("enter", "Fold/expand", 2), ("f", "Filter", 1), ("r", "Role", 2)],
             Tab::Diff => Vec::new(),
         };
         if console.tab == Tab::Roles && console.roles_view.can_scroll() { keys.push(("pgup/pgdn", "Details", 2)); }

@@ -3108,8 +3108,7 @@ fn crew_chat_composes_tool_results_and_attributes_answers() -> anyhow::Result<()
     assert!(out.contains("Read") && out.contains("Explore") && out.contains("? asks: Which option?")
         && out.contains("You  answer for the Executor") && !out.contains("result payload"), "{out}");
     fx.app.on_key(code(KeyCode::Tab));
-    fx.app.on_key(code(KeyCode::Up));
-    fx.app.on_key(code(KeyCode::Up));
+    fx.app.on_key(code(KeyCode::Up)); // Stop on Explore, past the answer and question.
     fx.app.on_key(code(KeyCode::Enter));
     let out = render(&mut fx.app, 120, 30);
     assert!(out.contains("result payload"), "{out}");
@@ -4529,7 +4528,8 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     console.refresh(&fx.app.ctx)?;
     let out = render(&mut fx.app, 160, 40);
-    assert_eq!(out.matches("▸ Scout").count(), 1, "{out}"); // Chat keeps the historical run.
+    assert_eq!(out.lines().filter(|line| line.contains("Scout") && line.contains("0 tools")).count(), 1, "{out}");
+    assert!(!out.contains("▸ Scout"), "{out}"); // The empty historical run has no expandable detail.
     // A long folder path keeps one line of the Crew pane: the quota stays visible at 120x30.
     let long = format!("/tmp/{}", "deeply-nested-folder/".repeat(8));
     fx.app.ctx.store.conn.execute("UPDATE sessions SET cwd=?2 WHERE id=?1", rusqlite::params![sid, long])?;

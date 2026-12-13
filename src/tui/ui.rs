@@ -1943,7 +1943,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     if let Some((_, picker)) = &st.picker {
         f.buffer_mut().set_style(inner, theme::dim());
         picker.draw(f, area, super::crew_picker::Data { catalog: app.live.models(picker.agent()),
-            agents: &app.ctx.cfg.enabled_agents(), quotas: &app.live.short_quotas(&app.ctx.cfg), hints: &[] });
+            agents: &app.ctx.cfg.enabled_agents(), quotas: &app.live.quotas(&app.ctx.cfg), hints: &[] });
     }
 }
 
@@ -2078,6 +2078,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
     let body_budget = ih.saturating_sub(if ih > 8 { 4 } else { 2 });
     let mut body: Vec<Line<'static>> = Vec::new();
 
+    let age = |agent, window: &crate::usage::QuotaWindow| Span::styled(format!(" · {}", app.live.window_age(agent, window)), theme::dim());
     match u.tab {
         UsageTab::Overview => {
             let narrow = w < 72;
@@ -2119,43 +2120,35 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                     let msg = a.live.status.as_deref().unwrap_or("no live limits");
                     body.push(Line::styled(format!("  {msg}"), theme::dim()));
                 } else if narrow {
-                    let mut row: Vec<Span<'static>> = Vec::new();
-                    for (wi, win) in a.live.limits.iter().take(2).enumerate() {
-                        if wi > 0 {
-                            row.push(Span::raw("  "));
+                    // The two general windows share a line when both fit with reset time and age.
+                    let pair = if w >= 54 { 2 } else { 1 };
+                    let (first, rest) = a.live.limits.split_at(pair.min(a.live.limits.len()));
+                    for windows in std::iter::once(first).chain(rest.chunks(1)) {
+                        let mut row: Vec<Span<'static>> = Vec::new();
+                        for win in windows {
+                            if !row.is_empty() { row.push(Span::raw("  ")); }
+                            row.push(Span::raw(format!("{} ", short_window_label(&win.label))));
+                            row.extend(quota_bar(win.percent, 6));
+                            let pct = (win.percent * 100.0).round() as u32;
+                            row.push(Span::styled(format!(" {pct:>3}%"), theme::quota(win.percent)));
+                            let rst = crate::usage::format_reset(win.resets_at_ms, now, true);
+                            if !rst.is_empty() {
+                                row.push(Span::styled(format!(" {rst}"), theme::dim()));
+                            }
+                            row.push(age(a.agent, win));
                         }
-                        let short = short_window_label(&win.label);
-                        row.push(Span::raw(format!("{short} ")));
-                        row.extend(quota_bar(win.percent, 8));
-                        let pct = (win.percent * 100.0).round() as u32;
-                        row.push(Span::styled(format!(" {pct:>3}%"), quota_style(win.percent)));
-                        let rst = crate::usage::format_reset(win.resets_at_ms, now, true);
-                        if !rst.is_empty() {
-                            row.push(Span::styled(format!(" {rst}"), theme::dim()));
-                        }
-                    }
-                    body.push(Line::from(row));
-                    for extra in a.live.limits.iter().skip(2) {
-                        let short = short_window_label(&extra.label);
-                        let mut erow = vec![Span::raw(format!("{short} "))];
-                        erow.extend(quota_bar(extra.percent, 8));
-                        let pct = (extra.percent * 100.0).round() as u32;
-                        erow.push(Span::styled(format!(" {pct:>3}%"), quota_style(extra.percent)));
-                        let rst = crate::usage::format_reset(extra.resets_at_ms, now, true);
-                        if !rst.is_empty() {
-                            erow.push(Span::styled(format!(" {rst}"), theme::dim()));
-                        }
-                        body.push(Line::from(erow));
+                        body.push(Line::from(row));
                     }
                 } else {
                     for win in &a.live.limits {
                         let mut row: Vec<Span<'static>> = vec![Span::raw(format!("{:<15}", truncate(&win.label, 14)))];
                         row.extend(quota_bar(win.percent, 20));
                         let pct = (win.percent * 100.0).round() as u32;
-                        row.push(Span::styled(format!(" {:>3}%  ", pct), quota_style(win.percent)));
+                        row.push(Span::styled(format!(" {:>3}%  ", pct), theme::quota(win.percent)));
                         let rst = crate::usage::format_reset(win.resets_at_ms, now, false);
-                        let rst_style = if win.percent >= 0.95 { theme::err() } else { theme::dim() };
+                        let rst_style = if win.percent >= 0.9 { theme::err() } else { theme::dim() };
                         row.push(Span::styled(rst, rst_style));
+                        row.push(age(a.agent, win));
                         body.push(Line::from(row));
                     }
                 }
@@ -2198,9 +2191,10 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                         let mut row: Vec<Span<'static>> = vec![Span::raw(format!("{:<15}", truncate(&win.label, 14)))];
                         row.extend(quota_bar(win.percent, 20));
                         let pct = (win.percent * 100.0).round() as u32;
-                        row.push(Span::styled(format!(" {:>3}%  ", pct), quota_style(win.percent)));
+                        row.push(Span::styled(format!(" {:>3}%  ", pct), theme::quota(win.percent)));
                         let rst = crate::usage::format_reset(win.resets_at_ms, now, false);
-                        row.push(Span::styled(rst, if win.percent >= 0.95 { theme::err() } else { theme::dim() }));
+                        row.push(Span::styled(rst, if win.percent >= 0.9 { theme::err() } else { theme::dim() }));
+                        row.push(age(a.agent, win));
                         body.push(Line::from(row));
                     }
                     if let Some(st) = &a.live.status {
@@ -2260,23 +2254,13 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(v), inner);
 }
 
-fn quota_style(percent: f64) -> Style {
-    if percent >= 0.95 {
-        theme::err()
-    } else if percent >= 0.75 {
-        theme::warn()
-    } else {
-        theme::ok()
-    }
-}
-
 fn quota_bar(percent: f64, width: usize) -> Vec<Span<'static>> {
     let filled = ((percent.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
     let empty = width.saturating_sub(filled);
     let fill_glyph = "█";
     let empty_glyph = if theme::colored() { "█" } else { "░" };
     vec![
-        Span::styled(fill_glyph.repeat(filled), quota_style(percent)),
+        Span::styled(fill_glyph.repeat(filled), theme::quota(percent)),
         Span::styled(empty_glyph.repeat(empty), theme::track()),
     ]
 }

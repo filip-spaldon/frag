@@ -1077,7 +1077,6 @@ pub struct App {
     /// Live quotas and model catalogs; off until `tui::run` starts it.
     pub live: Live,
     /// Agents of the crews hosted here, read every 2 s: their quota is kept current.
-    crew_agents: Vec<AgentKind>,
     notifier: super::crew_notify::Notifier,
     pub(super) crew_mock: Option<crate::crew::driver::mock::Script>,
     crew_db_version: i64,
@@ -1128,7 +1127,6 @@ impl App {
             crew_host: CrewHost::default(),
             crew_start: None,
             live: Live::off(),
-            crew_agents: Vec::new(),
             notifier: Default::default(),
             crew_mock: None,
             crew_db_version: -1,
@@ -3138,8 +3136,8 @@ impl App {
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 f.load_local(&self.ctx);
-                self.live.force_quota(&f.shown());
-                self.info("refreshing live quotas…");
+                if self.live.hurry_quota(&f.shown()) { self.info("refreshing live quotas…"); }
+                else { self.info("quotas are asked at most every 5 minutes"); }
             }
             _ => {}
         }
@@ -3191,7 +3189,7 @@ impl App {
         use crew_picker::{Action, Choice, Data};
         let agent = picker.agent();
         let action = picker.key(k, Data { catalog: self.live.models(agent), agents: &self.ctx.cfg.enabled_agents(),
-            quotas: &self.live.short_quotas(&self.ctx.cfg), hints: &[] });
+            quotas: &self.live.quotas(&self.ctx.cfg), hints: &[] });
         let choice = match action {
             Action::Cancel => return,
             Action::Apply(Choice::Agent(new)) if new == agent => return,
@@ -3720,9 +3718,6 @@ impl App {
         }
         if self.active_sessions_checked.elapsed() >= Duration::from_secs(2) {
             self.refresh_active_sessions();
-            self.crew_agents = self.crew_host.running().iter()
-                .filter_map(|sid| crate::crew::db::crew(&self.ctx.store.conn, sid).ok())
-                .flat_map(|crew| crew.roles.into_values().flatten().map(|spec| spec.agent)).collect();
         }
         self.tick_live(now_ms());
         if let Some(since) = self.quitting {
@@ -3746,9 +3741,9 @@ impl App {
     /// Tells the live service what is shown and gives the open screen its current numbers.
     pub(super) fn tick_live(&mut self, now: i64) {
         let enabled = self.ctx.cfg.enabled_agents();
-        let mut need = Need { quota: self.crew_agents.clone(), models: Vec::new() };
+        let mut need = Need::default();
         if let Screen::Console(console) = &self.screen {
-            need.quota.extend(&enabled); // The Crew pane lists them all: a role can move to any of them.
+            need.quota.extend(console.quota_agents(&enabled));
             if console.shows_models() { need.models.clone_from(&enabled); }
         }
         match &self.dialog {
@@ -3757,7 +3752,7 @@ impl App {
                 need.models.clone_from(&enabled);
             }
             Some(Dialog::Settings(f)) if f.tab == Tab::Roles => {
-                need.quota.extend(&enabled);
+                if f.picker.is_some() { need.quota.extend(&enabled); }
                 need.models.clone_from(&enabled);
             }
             Some(Dialog::Usage(f)) => need.quota.extend(f.shown()),
@@ -3777,7 +3772,7 @@ impl App {
             self.ctx.cfg.resolve_agy_label(models);
             if let Some(Dialog::CrewNew(form)) = &mut self.dialog { form.resolve_agy_label(models); }
         }
-        let quotas = self.live.short_quotas(&self.ctx.cfg);
+        let quotas = self.live.quotas(&self.ctx.cfg);
         if let Some(Dialog::CrewNew(form)) = &mut self.dialog { form.quotas = quotas; }
         if let Screen::Console(console) = &mut self.screen {
             console.set_live(&self.ctx, &self.live);

@@ -36,7 +36,8 @@ settings) and keeps one session history across agents.
   frag only reads them (setup copies). `frag doctor` lists the protected paths.
 - frag never modifies or writes an agent transcript or an agent database.
 - Live data only: quotas, models, efforts and agent state come from the agent while frag runs.
-  No cache file and no built-in list for them; a failed fetch shows `unavailable`, not an old value.
+  No cache file and no built-in list for them; a failed catalog fetch shows `unavailable`.
+  Only a quota may outlive a failed request, in memory, always with its age, until its window resets.
 - Deleting native files needs interactive confirmation. No `--yes`, no MCP tool for it.
 - Live tests of real agents run in an isolated home: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
   `HOME` (Agy), or a temporary `XDG_DATA_HOME` / `XDG_CONFIG_HOME` for frag itself.

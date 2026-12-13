@@ -22,9 +22,9 @@ const PROMPT: &str = "pridaj `frag crew ls` (zoznam crew sessions so stavom) a d
 const ALIAS_QUESTION: &str = "Where should alias fcl go? ~/.config/zsh has aliases.zsh and .zshrc.";
 const OPTIONS: [&str; 2] = ["aliases.zsh  (your other aliases are there)", ".zshrc"];
 const SIZES: [(u16, u16); 5] = [(160, 40), (120, 30), (60, 16), (50, 30), (160, 8)];
-const SCREENS: [&str; 18] = [
+const SCREENS: [&str; 20] = [
     "approvals", "approve", "clarify", "console", "continue", "diff", "done", "git", "list",
-    "model", "narrow", "new", "plan", "preset", "question", "rate", "roles", "route",
+    "model", "narrow", "new", "new-agent", "panes", "plan", "preset", "question", "rate", "roles", "route",
 ];
 
 fn role_config(role: Role) -> RoleConfig {
@@ -612,7 +612,7 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
     select(app, sid);
     match name {
         "list" => return Ok("! 3/3 question"),
-        "new" | "preset" => {
+        "new" | "new-agent" | "preset" => {
             select(app, &list.unwrap().0);
             app.cwd = "~/Projects/frag".into();
             app.on_key(ch('n'));
@@ -623,6 +623,12 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
             if name == "preset" {
                 app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
                 type_str(app, "frag");
+            }
+            if name == "new-agent" {
+                for _ in 0..2 { key(app, KeyCode::Down); }
+                settle_catalogs(app);
+                app.on_key(ch('a'));
+                return Ok("Agent for");
             }
             return Ok(if name == "preset" { "Save roles as preset" } else { "New session" });
         }
@@ -689,6 +695,11 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
         "route" => { sidebar_role(app, 2); "Planning" }
         "clarify" => { sidebar_role(app, 2); "Executing 1/3" }
         "console" => { sidebar_role(app, 2); "Reviewing 2/3" }
+        "panes" => {
+            sidebar_role(app, 2);
+            app.tick_live(crate::model::now_ms() + 4 * 60_000);
+            "nothing is tracked"
+        }
         "done" => { sidebar_role(app, 2); "✓ Done" }
         _ => unreachable!(),
     };
@@ -759,15 +770,27 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
         let (claude, codex, agy) = match name {
             "clarify" | "route" | "plan" | "approvals" | "new" | "continue" | "preset" => (0.31, 0.64, 0.12),
             "console" => (0.33, 0.66, 0.12),
+            "panes" => (0.78, 0.0, 0.93),
             "rate" | "roles" | "model" => (0.33, 0.66, 1.0),
             _ => (0.37, 0.66, 1.0),
         };
         for (agent, quota) in [(AgentKind::Claude, claude), (AgentKind::Codex, codex), (AgentKind::Agy, agy)] {
             fake.set(agent, Ok(quota));
         }
+        let now = crate::model::now_ms();
+        *fake.resets_at_ms.lock().unwrap() = [Some(now + 135 * 60_000), Some(now + 3 * 86_400_000)];
+        fake.weekly.lock().unwrap().extend([(AgentKind::Claude, 0.66), (AgentKind::Codex, 0.41)]);
+        if name == "panes" { fake.set(AgentKind::Codex, Err("rate limited (429)")); }
         let folder = fx.dir.path().join("Projects/frag");
-        let sid = seed_crew(&fx, name, &folder, &alias).with_context(|| format!("seed {name}"))?;
-        let list = matches!(name, "list" | "new" | "preset" | "continue");
+        // The new screens reuse the crew of another one.
+        let seed = match name { "panes" => "console", "new-agent" => "new", name => name };
+        let sid = seed_crew(&fx, seed, &folder, &alias).with_context(|| format!("seed {name}"))?;
+        if name == "panes" {
+            let conn = &fx.app.ctx.store.conn;
+            db::set_role(conn, &sid, &folder, Role::Tester, None)?;
+            conn.execute("UPDATE crews SET changes_mode='off',roles_json=json_set(roles_json,'$.tester',json('null')) WHERE session_id=?1", [&sid])?;
+        }
+        let list = matches!(name, "list" | "new" | "new-agent" | "preset" | "continue");
         if name == "continue" {
             fx.app.ctx.cfg.crew.snapshot_max_files = 4;
             // Keep the mock home inside the worktree and prevent Git from treating
@@ -843,6 +866,11 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                 ("route", 160, 40) => &["routed: plan first", "no task yet", "src/cli.rs:200–259"],
                 ("plan", _, _) => &["Plan"],
                 ("clarify", 160, 40) => &["from memory", "approvals auto → ask"],
+                ("panes", 160 | 120, 30 | 40) => &["Tester ─", "─ off", "Tracked   nothing is tracked", "CL 5h ", " 78%", " 4m ",
+                    "CX unavailable · rate limited (429)"],
+                ("new-agent" | "roles", _, 16..) => &["Claude", "7d ", " · now"],
+                ("model", 60.., _) => &["5h 33%  7d 66% · now"],
+                ("model", ..) => &["7d 66% · now"],
                 ("console", 160, 40) => &["the Tester’s failure", "task 2 ✓ passed"],
                 ("done", 160, 40) => &["outside the repo · tracked by snapshots", "all tasks done"],
                 ("list", 160, 40) => &["! 1 in bg needs you", "■ 2/4 stopped"],
@@ -850,6 +878,9 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                 _ => &[],
             };
             for part in expected { assert!(screen.contains(part), "{stem} missing {part:?}\n{screen}"); }
+            if name == "console" && width >= 100 && height >= 24 {
+                for role in Role::ALL { assert!(screen.contains(&format!("▌ {} ─", crate::tui::crew_state::role_name(role))), "{stem}: five roles fit\n{screen}"); }
+            }
             if name == "git" {
                 assert!(!screen.contains("fixture protected file") && !screen.trim_end().ends_with("esc B"), "{stem}\n{screen}");
                 assert_protected_branch_notice(&mut fx.app, width, height);

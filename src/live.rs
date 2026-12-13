@@ -17,12 +17,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-/// How old a value may get before it is fetched again, while something needs it.
+/// How old a catalog may get before it is fetched again, while something needs it.
 const INTERVAL_MS: i64 = 60_000;
 /// Longest wait after repeated failures.
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
-/// Time before a value expires without a renewal.
+/// Time before a catalog expires without a renewal.
 const EXPIRE_MS: i64 = 2 * INTERVAL_MS;
+/// An agent is asked for its quota at most once in this time.
+const QUOTA_INTERVAL_MS: i64 = 5 * 60_000;
+/// Longest wait a `Retry-After` can ask for, and the life of a window without a reset time.
+const QUOTA_MAX_MS: i64 = 30 * 60_000;
 
 /// One model an agent offers now.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -49,9 +53,36 @@ pub enum State<T> {
     Unavailable(String),
 }
 
+/// One general quota window of an agent, ready to show.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Window {
+    /// `5h`, `7d`.
+    pub label: String,
+    /// The fraction used, or why there is no value.
+    pub used: Result<f64, String>,
+    /// `2h10m`, `Tue`; empty when unknown.
+    pub reset: String,
+    pub age_ms: i64,
+}
+
+/// A failed quota request.
+#[derive(Debug, Default)]
+pub struct QuotaError {
+    pub reason: String,
+    pub retry_after_secs: Option<i64>,
+}
+
+impl From<String> for QuotaError {
+    fn from(reason: String) -> Self { Self { reason, retry_after_secs: None } }
+}
+
+impl From<&str> for QuotaError {
+    fn from(reason: &str) -> Self { reason.to_owned().into() }
+}
+
 /// Where the values come from. Called on background threads only.
 pub trait Fetch: Send + Sync {
-    fn quota(&self, paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<LiveQuota, String>;
+    fn quota(&self, paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<LiveQuota, QuotaError>;
     fn models(&self, paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<Vec<ModelInfo>, String>;
 }
 
@@ -59,9 +90,12 @@ pub trait Fetch: Send + Sync {
 struct AgentFetch;
 
 impl Fetch for AgentFetch {
-    fn quota(&self, paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<LiveQuota, String> {
+    fn quota(&self, paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<LiveQuota, QuotaError> {
         let quota = usage::fetch_live(paths, cfg, agent);
-        quota.status.clone().map_or(Ok(quota), Err)
+        match quota.status {
+            Some(reason) => Err(QuotaError { reason, retry_after_secs: quota.retry_after_secs }),
+            None => Ok(quota),
+        }
     }
 
     fn models(&self, paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<Vec<ModelInfo>, String> {
@@ -72,19 +106,22 @@ impl Fetch for AgentFetch {
 
 /// MOCK values for UI checks (`FRAG_CREW_MOCK_SCRIPT`); no agent or network is used. The optional
 /// JSON file in `FRAG_LIVE_MOCK` is read on every fetch: `{"claude": 41, "codex": "reason"}` gives
-/// a 5h percentage or a failure per agent.
+/// a 5h percentage or a failure per agent; the 7d window is always 66 %.
 struct MockFetch;
 
 impl Fetch for MockFetch {
-    fn quota(&self, _: &Paths, _: &Config, agent: AgentKind) -> Result<LiveQuota, String> {
+    fn quota(&self, _: &Paths, _: &Config, agent: AgentKind) -> Result<LiveQuota, QuotaError> {
         let file = std::env::var_os("FRAG_LIVE_MOCK").and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).unwrap_or_default();
         let value = &file[agent.as_str()];
         if let Some(reason) = value.as_str() { return Err(reason.into()); }
         let percent = value.as_f64().unwrap_or([33.0, 12.0, 5.0][agent.index()]) / 100.0;
+        let window = |label: &str, percent, minutes: i64| usage::QuotaWindow {
+            label: label.into(), percent, resets_at_ms: Some(now_ms() + minutes * 60_000),
+        };
         Ok(LiveQuota {
             source: "mock".into(), fetched_at_ms: now_ms(),
-            limits: vec![usage::QuotaWindow { label: "Session (5h)".into(), percent, resets_at_ms: None }],
+            limits: vec![window("Session (5h)", percent, 130), window("Weekly (7d)", 0.66, 3 * 24 * 60)],
             ..LiveQuota::default()
         })
     }
@@ -103,7 +140,7 @@ impl Fetch for MockFetch {
 }
 
 enum Event {
-    Quota(AgentKind, Result<LiveQuota, String>),
+    Quota(AgentKind, Result<LiveQuota, QuotaError>),
     Models(AgentKind, Result<Vec<ModelInfo>, String>),
     /// Windows a running role reported.
     Pushed(AgentKind, Vec<usage::QuotaWindow>),
@@ -161,61 +198,75 @@ impl<T> Slot<T> {
 }
 
 struct QuotaSlot {
-    snapshot: Slot<LiveQuota>,
-    /// Full polls and individual pushes can renew different windows.
-    window_at: BTreeMap<String, i64>,
-    reset: Option<i64>,
+    /// The last live value; its windows end at their own reset times.
+    quota: Option<LiveQuota>,
+    /// When each window was received: polls and pushes renew different windows.
+    at: BTreeMap<String, i64>,
+    /// Why the last request failed.
+    error: Option<String>,
+    /// When the last request ended.
+    asked: i64,
+    next: i64,
+    /// The end of the agent's own `Retry-After`.
+    hold: i64,
+    failures: u32,
+    running: bool,
 }
 
 impl QuotaSlot {
-    fn schedule_reset(&mut self, now: i64) {
-        self.reset = match &self.snapshot.state {
-            State::Ready(quota, _) => quota.limits.iter().filter_map(|window| window.resets_at_ms)
-                .filter(|&reset| reset > now).min(),
-            _ => None,
-        };
+    fn new() -> Self {
+        Self { quota: None, at: BTreeMap::new(), error: None, asked: 0, next: 0, hold: 0, failures: 0, running: false }
     }
 
-    fn current(&self, window: &usage::QuotaWindow, polled_at: i64, now: i64) -> bool {
-        let at = self.window_at.get(&window.label).copied().unwrap_or(polled_at);
-        (0..=EXPIRE_MS).contains(&(now - at)) && window.resets_at_ms.is_none_or(|reset| reset > now)
+    fn due(&self, now: i64) -> bool {
+        // A clock set back must not stop the refresh.
+        !self.running && (now >= self.next || self.next - now > QUOTA_MAX_MS)
     }
 
-    fn finish(&mut self, result: Result<LiveQuota, String>, now: i64) {
-        self.snapshot.finish(result, now);
-        self.window_at.clear();
-        self.schedule_reset(now);
+    fn received(&self, window: &usage::QuotaWindow) -> i64 { self.at.get(&window.label).copied().unwrap_or(self.asked) }
+
+    fn current(&self, window: &usage::QuotaWindow, now: i64) -> bool {
+        now < window.resets_at_ms.unwrap_or(self.received(window) + QUOTA_MAX_MS)
+    }
+
+    /// Why a window has no value, or `None` while the agent is about to be asked.
+    fn reason(&self, now: i64) -> Option<String> {
+        self.error.clone().or_else(|| (now < self.next).then(|| "the window was reset".into()))
+    }
+
+    fn finish(&mut self, result: Result<LiveQuota, QuotaError>, now: i64) {
+        self.running = false;
+        (self.asked, self.hold) = (now, 0);
+        match result {
+            Ok(quota) => {
+                self.at = quota.limits.iter().map(|window| (window.label.clone(), now)).collect();
+                self.quota = Some(quota);
+                self.error = None;
+                self.failures = 0;
+                self.next = now + QUOTA_INTERVAL_MS;
+            }
+            Err(error) => {
+                self.failures += 1;
+                self.next = now + match error.retry_after_secs {
+                    Some(seconds) => seconds.saturating_mul(1000).clamp(QUOTA_INTERVAL_MS, QUOTA_MAX_MS),
+                    None => QUOTA_INTERVAL_MS * i64::from(self.failures.min(3)),
+                };
+                if error.retry_after_secs.is_some() { self.hold = self.next; }
+                self.error = Some(error.reason);
+            }
+        }
     }
 
     fn push(&mut self, windows: Vec<usage::QuotaWindow>, now: i64) {
-        let (quota, at) = match &mut self.snapshot.state {
-            State::Ready(quota, at) => (quota, at),
-            _ => {
-                self.window_at.clear();
-                self.snapshot.state = State::Ready(LiveQuota { source: "running role".into(), ..LiveQuota::default() }, now);
-                let State::Ready(quota, at) = &mut self.snapshot.state else { unreachable!() };
-                (quota, at)
-            }
-        };
-        // Preserve the full poll timestamp for windows the push omitted.
-        for old in &quota.limits { self.window_at.entry(old.label.clone()).or_insert(*at); }
+        let quota = self.quota.get_or_insert_with(|| LiveQuota { source: "running role".into(), ..LiveQuota::default() });
         for window in windows {
-            self.window_at.insert(window.label.clone(), now);
+            self.at.insert(window.label.clone(), now);
             match quota.limits.iter_mut().find(|old| old.label == window.label) {
                 Some(old) => *old = window,
                 None => quota.limits.push(window),
             }
         }
-        (*at, quota.fetched_at_ms) = (now, now);
-        self.schedule_reset(now);
-    }
-
-    fn tick(&mut self, now: i64) {
-        self.snapshot.expire(now);
-        if self.reset.is_some_and(|reset| reset <= now) {
-            self.snapshot.next = 0;
-            self.schedule_reset(now);
-        }
+        quota.fetched_at_ms = now;
     }
 }
 
@@ -254,6 +305,8 @@ pub struct Live {
     fetch: Option<Arc<dyn Fetch>>,
     quotas: BTreeMap<AgentKind, QuotaSlot>,
     models: BTreeMap<AgentKind, Slot<Vec<ModelInfo>>>,
+    /// The next tick asks every enabled agent for its quota once.
+    starting: bool,
     now: i64,
     tx: Sender<Event>,
     rx: Receiver<Event>,
@@ -267,9 +320,8 @@ impl Live {
         }
         let (tx, rx) = mpsc::channel();
         let off = fetch.is_none();
-        let quotas = slots(off).into_iter().map(|(agent, snapshot)| (agent,
-            QuotaSlot { snapshot, window_at: BTreeMap::new(), reset: None })).collect();
-        Self { fetch, quotas, models: slots(off), now: 0, tx, rx }
+        let quotas = AgentKind::ALL.into_iter().map(|agent| (agent, QuotaSlot::new())).collect();
+        Self { fetch, quotas, models: slots(off), starting: false, now: 0, tx, rx }
     }
 
     /// Fetches nothing. The default of an `App`, so a test never starts an agent.
@@ -280,66 +332,87 @@ impl Live {
 
     /// The service of a running TUI: mock values in mock fixture mode, else the real agents.
     pub fn start(paths: &Paths) -> Self {
-        if std::env::var_os("FRAG_CREW_MOCK_SCRIPT").is_some() { return Self::build(Some(Arc::new(MockFetch))); }
+        if std::env::var_os("FRAG_CREW_MOCK_SCRIPT").is_some() {
+            return Self { starting: true, ..Self::build(Some(Arc::new(MockFetch))) };
+        }
         // frag's own files of earlier versions; nothing reads them now.
         let _ = remove_old_cache(&paths.data_dir, c"usage-cache.json");
         let _ = remove_old_cache(&paths.agy_root().join("antigravity-cli/cache"), c"frag-models.tsv");
-        let live = Self::build(Some(Arc::new(AgentFetch)));
+        let live = Self { starting: true, ..Self::build(Some(Arc::new(AgentFetch))) };
         *PUSH.lock().unwrap_or_else(|e| e.into_inner()) = Some(live.tx.clone());
         live
     }
 
+    /// The windows that still hold, with the reason for a missing or old one in `status`.
     pub fn quota(&self, agent: AgentKind) -> State<LiveQuota> {
+        if self.fetch.is_none() { return State::Unavailable("live data is off".into()); }
         let slot = &self.quotas[&agent];
-        let State::Ready(quota, at) = &slot.snapshot.state else { return slot.snapshot.state.clone() };
+        let reason = slot.reason(self.now);
+        let Some(quota) = &slot.quota else { return slot.error.clone().map_or(State::Loading, State::Unavailable) };
         let mut current = quota.clone();
-        current.limits.retain(|window| slot.current(window, *at, self.now));
+        current.limits.retain(|window| slot.current(window, self.now));
         if current.limits.len() < quota.limits.len() {
-            if current.limits.is_empty() { return State::Unavailable("quota windows expired".into()); }
-            current.status = Some("some quota windows unavailable".into());
+            if current.limits.is_empty() { return reason.map_or(State::Loading, State::Unavailable); }
+            current.status = reason;
+        } else {
+            current.status = slot.error.clone();
         }
-        State::Ready(current, *at)
+        State::Ready(current, quota.fetched_at_ms)
+    }
+
+    /// How old the value of a window is: `now`, `40s`, `4m`.
+    pub fn window_age(&self, agent: AgentKind, window: &usage::QuotaWindow) -> String {
+        usage::format_age(self.now - self.quotas[&agent].received(window))
     }
 
     /// The models `agent` offers now. Fetched while a dialog or tab that shows models is open.
     pub fn models(&self, agent: AgentKind) -> &State<Vec<ModelInfo>> { &self.models[&agent].state }
 
     /// A quota fetch of one of `agents` is running.
-    pub fn refreshing(&self, agents: &[AgentKind]) -> bool { agents.iter().any(|agent| self.quotas[agent].snapshot.running) }
+    pub fn refreshing(&self, agents: &[AgentKind]) -> bool { agents.iter().any(|agent| self.quotas[agent].running) }
 
-    /// Short quota text for each enabled agent. A current, exhausted general window
-    /// takes precedence over the 5h percentage. Empty when the service is off.
-    pub fn short_quotas(&self, cfg: &Config) -> Vec<(AgentKind, String)> {
+    /// The general windows of each enabled agent, at most the two fullest. Model-family windows
+    /// do not describe the agent as a whole. Empty when the service is off.
+    pub fn quotas(&self, cfg: &Config) -> Vec<(AgentKind, State<Vec<Window>>)> {
         if self.fetch.is_none() { return Vec::new(); }
-        cfg.enabled_agents().into_iter().map(|agent| {
-            let slot = &self.quotas[&agent];
-            let text = match &slot.snapshot.state {
-                State::Loading => "…".into(),
-                State::Unavailable(_) => "unavailable".into(),
-                State::Ready(quota, at) => {
-                    let current = |window: &usage::QuotaWindow| slot.current(window, *at, self.now);
-                    let blocker = quota.limits.iter().filter(|window| window.percent >= 1.0 && current(window))
-                        .filter_map(|window| general_window_label(&window.label).map(|label| (label, window.resets_at_ms)))
-                        .max_by_key(|(_, reset)| *reset);
-                    if let Some((label, _)) = blocker {
-                        format!("{label} 100%")
-                    } else {
-                        match quota.limits.iter().find(|limit| matches!(limit.label.as_str(), "Session (5h)" | "5h window"))
-                        {
-                            Some(limit) if current(limit) => format!("{:.0}%", limit.percent * 100.0),
-                            Some(_) => "unavailable".into(),
-                            None => "—".into(),
-                        }
-                    }
-                }
-            };
-            (agent, text)
-        }).collect()
+        cfg.enabled_agents().into_iter().map(|agent| (agent, self.windows(agent))).collect()
     }
 
-    /// Asks again at the next tick, also during a back-off.
-    pub fn force_quota(&mut self, agents: &[AgentKind]) {
-        for agent in agents { self.quotas.get_mut(agent).unwrap().snapshot.next = 0; }
+    fn windows(&self, agent: AgentKind) -> State<Vec<Window>> {
+        let at = match self.quota(agent) {
+            State::Ready(_, at) => at,
+            State::Loading => return State::Loading,
+            State::Unavailable(reason) => return State::Unavailable(reason),
+        };
+        let slot = &self.quotas[&agent];
+        let reason = slot.reason(self.now).unwrap_or_else(|| "asking again".into());
+        let mut windows = slot.quota.iter().flat_map(|quota| &quota.limits).filter_map(|window| {
+            let live = slot.current(window, self.now);
+            Some(Window {
+                label: general_window_label(&window.label)?.into(),
+                used: if live { Ok(window.percent) } else { Err(reason.clone()) },
+                reset: if live { usage::format_reset(window.resets_at_ms, self.now, true) } else { String::new() },
+                age_ms: self.now - slot.received(window),
+            })
+        }).collect::<Vec<_>>();
+        while windows.len() > 2 {
+            let used = |window: &Window| *window.used.as_ref().unwrap_or(&-1.0);
+            let least = (0..windows.len()).min_by(|&a, &b| used(&windows[a]).total_cmp(&used(&windows[b]))).unwrap_or(0);
+            windows.remove(least);
+        }
+        State::Ready(windows, at)
+    }
+
+    /// Ends frag's own back-off, never the 5 minutes between requests or the agent's
+    /// `Retry-After`. Returns whether one of `agents` is asked at the next tick.
+    pub fn hurry_quota(&mut self, agents: &[AgentKind]) -> bool {
+        let mut due = false;
+        for agent in agents {
+            let slot = self.quotas.get_mut(agent).unwrap();
+            slot.next = slot.next.min((slot.asked + QUOTA_INTERVAL_MS).max(slot.hold));
+            due |= slot.due(self.now);
+        }
+        due
     }
 
     /// Retries a catalog on the next tick, skipping the failure backoff.
@@ -363,10 +436,10 @@ impl Live {
                 Event::Pushed(agent, windows) => self.quotas.get_mut(&agent).unwrap().push(windows, now),
             }
         }
-        for slot in self.quotas.values_mut() { slot.tick(now); }
         for slot in self.models.values_mut() { slot.expire(now); }
-        for &agent in &need.quota {
-            let slot = &mut self.quotas.get_mut(&agent).unwrap().snapshot;
+        let first = if std::mem::take(&mut self.starting) { cfg.enabled_agents() } else { Vec::new() };
+        for &agent in first.iter().chain(&need.quota) {
+            let slot = self.quotas.get_mut(&agent).unwrap();
             if !slot.due(now) { continue; }
             slot.running = true;
             spawn(&fetch, &self.tx, paths, cfg, move |fetch, paths, cfg| Event::Quota(agent, guard(|| fetch.quota(paths, cfg, agent))));
@@ -381,7 +454,7 @@ impl Live {
 }
 
 /// A panic in a fetch is a failed fetch: the slot must not stay busy for ever.
-fn guard<T>(fetch: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+fn guard<T, E: From<&'static str>>(fetch: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     catch_unwind(AssertUnwindSafe(fetch)).unwrap_or_else(|_| Err("fetch failed".into()))
 }
 
@@ -392,12 +465,12 @@ fn spawn(fetch: &Arc<dyn Fetch>, tx: &Sender<Event>, paths: &Paths, cfg: &Config
 }
 
 // usage.rs prefixes family-specific windows. Only its unprefixed labels can
-// describe a limit for the agent as a whole. The 5h window is the usual fallback.
+// describe a limit for the agent as a whole.
 fn general_window_label(label: &str) -> Option<&str> {
     match label {
+        "Session (5h)" => Some("5h"),
         "Weekly (7d)" => Some("7d"),
         "Limit" => Some("limit"),
-        "5h window" => None,
         _ => {
             let duration = label.strip_suffix(" window")?;
             let digits = duration.strip_suffix(['h', 'm'])?;
@@ -415,6 +488,9 @@ pub mod tests {
     #[derive(Default)]
     pub struct Fake {
         pub quota: Mutex<BTreeMap<AgentKind, Result<f64, String>>>,
+        pub retry_after_secs: Mutex<Option<i64>>,
+        /// The reset times of the 5h and the 7d window.
+        pub resets_at_ms: Mutex<[Option<i64>; 2]>,
         pub weekly: Mutex<BTreeMap<AgentKind, f64>>,
         pub models: Mutex<Option<String>>,
         pub catalogs: Mutex<BTreeMap<AgentKind, Vec<ModelInfo>>>,
@@ -431,12 +507,17 @@ pub mod tests {
     }
 
     impl Fetch for Fake {
-        fn quota(&self, _: &Paths, _: &Config, agent: AgentKind) -> Result<LiveQuota, String> {
+        fn quota(&self, _: &Paths, _: &Config, agent: AgentKind) -> Result<LiveQuota, QuotaError> {
             self.calls.lock().unwrap().push(("quota", agent));
             drop(self.gate.lock().unwrap());
-            let percent = self.quota.lock().unwrap().get(&agent).cloned().unwrap_or(Ok(0.5))?;
+            let percent = self.quota.lock().unwrap().get(&agent).cloned().unwrap_or(Ok(0.5))
+                .map_err(|reason| QuotaError { reason, retry_after_secs: *self.retry_after_secs.lock().unwrap() })?;
             let weekly = self.weekly.lock().unwrap().get(&agent).copied().unwrap_or(0.1);
-            Ok(LiveQuota { limits: vec![window("Session (5h)", percent), window("Weekly (7d)", weekly)], ..Default::default() })
+            let [five, seven] = *self.resets_at_ms.lock().unwrap();
+            Ok(LiveQuota { limits: vec![
+                usage::QuotaWindow { resets_at_ms: five, ..window("Session (5h)", percent) },
+                usage::QuotaWindow { resets_at_ms: seven, ..window("Weekly (7d)", weekly) },
+            ], ..Default::default() })
         }
         fn models(&self, _: &Paths, _: &Config, agent: AgentKind) -> Result<Vec<ModelInfo>, String> {
             self.calls.lock().unwrap().push(("models", agent));
@@ -469,38 +550,64 @@ pub mod tests {
         fn settle(&mut self, quota: &[AgentKind], models: &[AgentKind], now: i64) {
             self.tick(quota, models, now);
             let end = Instant::now() + Duration::from_secs(5);
-            while self.live.quotas.values().any(|s| s.snapshot.running) || self.live.models.values().any(|s| s.running) {
+            while self.live.quotas.values().any(|s| s.running) || self.live.models.values().any(|s| s.running) {
                 assert!(Instant::now() < end, "a fetch did not end");
                 std::thread::sleep(Duration::from_millis(1));
                 self.tick(&[], models, now);
             }
         }
+        /// `50%/10% now`: the windows with the age of the first, or why there is none.
         fn text(&self, agent: AgentKind) -> String {
-            self.live.short_quotas(&self.cfg).into_iter().find(|(a, _)| *a == agent).unwrap().1
+            match self.live.quotas(&self.cfg).into_iter().find(|(a, _)| *a == agent).unwrap().1 {
+                State::Loading => "…".into(),
+                State::Unavailable(reason) => format!("unavailable: {reason}"),
+                State::Ready(windows, _) => {
+                    let used = windows.iter().map(|window| match &window.used {
+                        Ok(used) => format!("{:.0}%", used * 100.0),
+                        Err(reason) => reason.clone(),
+                    }).collect::<Vec<_>>().join("/");
+                    format!("{used} {}", usage::format_age(windows[0].age_ms))
+                }
+            }
         }
     }
 
     const C: AgentKind = AgentKind::Claude;
     const T0: i64 = 1_800_000_000_000;
 
+    const FIVE: i64 = QUOTA_INTERVAL_MS;
+
     #[test]
     fn only_viewed_agents_are_polled_and_only_when_due() {
         let mut fx = Fx::new();
-        for i in 0..5 { fx.settle(&[], &[], T0 + i * INTERVAL_MS); }
+        for i in 0..5 { fx.settle(&[], &[], T0 + i * FIVE); }
         assert_eq!(fx.fake.count("quota"), 0);
         assert_eq!(fx.text(C), "…");
         fx.settle(&[C], &[], T0);
         assert_eq!(*fx.fake.calls.lock().unwrap(), [("quota", C)]);
-        assert_eq!((fx.text(C).as_str(), fx.text(AgentKind::Codex).as_str()), ("50%", "…"));
-        fx.settle(&[C], &[], T0 + INTERVAL_MS - 1);
-        assert_eq!(fx.fake.count("quota"), 1);
+        assert_eq!((fx.text(C).as_str(), fx.text(AgentKind::Codex).as_str()), ("50%/10% now", "…"));
+        // The age is always there, and a closed and opened screen does not ask earlier.
+        for (after, age) in [(40_000, "40s"), (FIVE - 1, "4m")] {
+            fx.settle(&[], &[], T0 + after);
+            fx.settle(&[C], &[], T0 + after);
+            assert_eq!((fx.fake.count("quota"), fx.text(C)), (1, format!("50%/10% {age}")));
+        }
         fx.fake.set(C, Ok(0.61));
-        fx.settle(&[C], &[], T0 + INTERVAL_MS);
-        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (2, "61%"));
-        // Nobody looked for hours: the old number is gone before the new one is there.
-        fx.tick(&[], &[], T0 + 100 * INTERVAL_MS);
+        fx.settle(&[C], &[], T0 + FIVE);
+        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (2, "61%/10% now"));
+        // Nobody looked for hours and the reset times are unknown: the old number is gone.
+        fx.tick(&[], &[], T0 + 100 * FIVE);
         assert_eq!(fx.text(C), "…");
         assert_eq!(std::fs::read_dir(fx.dir.path()).unwrap().count(), 0, "nothing is written");
+    }
+
+    #[test]
+    fn the_start_asks_every_enabled_agent_once() {
+        let mut fx = Fx::new();
+        fx.live.starting = true;
+        for i in 0..5 { fx.settle(&[], &[], T0 + i * FIVE); }
+        let asked = fx.fake.calls.lock().unwrap().iter().map(|(_, agent)| *agent).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!((fx.fake.count("quota"), asked.into_iter().collect::<Vec<_>>()), (fx.cfg.enabled_agents().len(), fx.cfg.enabled_agents()));
     }
 
     #[test]
@@ -509,44 +616,59 @@ pub mod tests {
         let fake = fx.fake.clone();
         let gate = fake.gate.lock().unwrap();
         for i in 0..5 {
-            fx.live.force_quota(&[C]);
-            fx.tick(&[C], &[], T0 + i * INTERVAL_MS);
+            fx.live.hurry_quota(&[C]);
+            fx.tick(&[C], &[], T0 + i * FIVE);
         }
         assert!(fx.live.refreshing(&[C]) && !fx.live.refreshing(&[AgentKind::Codex]));
         drop(gate);
-        fx.settle(&[], &[], T0 + 5 * INTERVAL_MS);
+        fx.settle(&[], &[], T0 + 5 * FIVE);
         assert_eq!(fake.count("quota"), 1);
     }
 
     #[test]
-    fn quota_failures_hide_previous_values_and_back_off() {
+    fn quota_failures_keep_the_value_until_its_reset_and_back_off() {
         let mut fx = Fx::new();
+        *fx.fake.resets_at_ms.lock().unwrap() = [Some(T0 + 4 * FIVE), Some(T0 + 1000 * FIVE)];
         fx.settle(&[C], &[], T0);
         fx.fake.set(C, Err("rate limited (429)"));
-        fx.settle(&[C], &[], T0 + INTERVAL_MS);
-        assert_eq!(fx.text(C), "unavailable");
-        assert_eq!(fx.live.quota(C), State::Unavailable("rate limited (429)".into()));
-        // One more try after a minute, then the wait doubles.
-        fx.settle(&[C], &[], T0 + 2 * INTERVAL_MS);
-        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (3, "unavailable"));
-        fx.settle(&[C], &[], T0 + EXPIRE_MS + 1);
-        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (3, "unavailable"));
-        fx.settle(&[C], &[], T0 + 4 * INTERVAL_MS - 1);
-        assert_eq!(fx.fake.count("quota"), 3);
-        fx.settle(&[C], &[], T0 + 4 * INTERVAL_MS);
-        assert_eq!(fx.fake.count("quota"), 4);
-        assert_eq!(fx.live.quota(C), State::Unavailable("rate limited (429)".into()));
-        // `r` does not wait for the back-off; a clock set back does not stop the refresh either.
-        fx.live.force_quota(&[C]);
+        // Without `Retry-After`: 5, then 10, then 15 minutes.
+        for (at, calls, text) in [(1, 2, "50%/10% 5m"), (2, 3, "50%/10% 10m"), (3, 3, "50%/10% 15m"),
+            (4, 4, "rate limited (429)/10% 20m"), (6, 4, "rate limited (429)/10% 30m"), (7, 5, "rate limited (429)/10% 35m")] {
+            fx.settle(&[C], &[], T0 + at * FIVE);
+            assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (calls, text), "{at}");
+        }
+        assert!(matches!(fx.live.quota(C), State::Ready(quota, _) if quota.limits.len() == 1
+            && quota.status.as_deref() == Some("rate limited (429)")));
+        // `r` ends the back-off, but not the 5 minutes between two requests.
+        fx.settle(&[C], &[], T0 + 8 * FIVE - 1);
+        assert!(!fx.live.hurry_quota(&[C]));
+        fx.tick(&[], &[], T0 + 8 * FIVE);
+        assert!(fx.live.hurry_quota(&[C]));
+        *fx.fake.resets_at_ms.lock().unwrap() = [None; 2];
         fx.fake.set(C, Ok(0.2));
-        fx.settle(&[C], &[], T0 + 4 * INTERVAL_MS + 1);
-        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (5, "20%"));
-        fx.settle(&[C], &[], T0 - 100 * INTERVAL_MS);
-        assert_eq!(fx.fake.count("quota"), 6);
+        fx.settle(&[C], &[], T0 + 8 * FIVE);
+        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (6, "20%/10% now"));
+        // A clock set back does not stop the refresh.
+        fx.settle(&[C], &[], T0 - 100 * FIVE);
+        assert_eq!(fx.fake.count("quota"), 7);
         // A first fetch that fails has nothing to keep.
         fx.fake.set(AgentKind::Codex, Err("not signed in"));
         fx.settle(&[AgentKind::Codex], &[], T0);
-        assert_eq!(fx.text(AgentKind::Codex), "unavailable");
+        assert_eq!(fx.text(AgentKind::Codex), "unavailable: not signed in");
+    }
+
+    #[test]
+    fn retry_after_is_honored_up_to_thirty_minutes() {
+        for (seconds, wait) in [(1, FIVE), (12 * 60, 12 * 60_000), (100_000, 30 * 60_000), (i64::MAX, 30 * 60_000)] {
+            let mut fx = Fx::new();
+            fx.fake.set(C, Err("rate limited (429)"));
+            *fx.fake.retry_after_secs.lock().unwrap() = Some(seconds);
+            fx.settle(&[C], &[], T0);
+            fx.settle(&[C], &[], T0 + wait - 1);
+            assert_eq!((fx.live.hurry_quota(&[C]), fx.fake.count("quota")), (false, 1), "{seconds}");
+            fx.settle(&[C], &[], T0 + wait);
+            assert_eq!(fx.fake.count("quota"), 2, "{seconds}");
+        }
     }
 
     #[test]
@@ -573,7 +695,7 @@ pub mod tests {
     }
 
     #[test]
-    fn short_quota_shows_the_current_general_window_that_blocks() {
+    fn quotas_show_the_two_fullest_general_windows() {
         let mut fx = Fx::new();
         let agy = AgentKind::Agy;
         fx.cfg.frag.agents.push("agy".into());
@@ -581,68 +703,54 @@ pub mod tests {
         let family = window("Claude/GPT 7d", 1.0);
         let family_codex = window("GPT Weekly (7d)", 1.0);
         let weekly = usage::QuotaWindow { resets_at_ms: Some(T0 + 100), ..window("Weekly (7d)", 1.0) };
-        let other = usage::QuotaWindow { resets_at_ms: Some(T0 + 50), ..window("12h window", 1.0) };
+        let other = usage::QuotaWindow { resets_at_ms: Some(T0 + 50), ..window("12h window", 0.9) };
         fx.live.tx.send(Event::Quota(agy, Ok(LiveQuota {
             limits: vec![five, family, family_codex, weekly, other], ..LiveQuota::default()
         }))).unwrap();
+        let labels = |fx: &Fx| match fx.live.windows(agy) {
+            State::Ready(windows, _) => windows.into_iter().map(|window| window.label).collect::<Vec<_>>(),
+            state => panic!("{state:?}"),
+        };
         fx.tick(&[], &[], T0);
-        assert_eq!(fx.text(agy), "7d 100%");
-        fx.tick(&[], &[], T0 + 100);
-        assert_eq!(fx.text(agy), "0%");
-
-        fx.live.tx.send(Event::Pushed(agy, vec![window("12h window", 1.0)])).unwrap();
-        fx.tick(&[], &[], T0 + 100);
-        assert_eq!(fx.text(agy), "12h 100%");
-        fx.live.tx.send(Event::Quota(agy, Err("offline".into()))).unwrap();
-        fx.tick(&[], &[], T0 + 100);
-        assert_eq!(fx.text(agy), "unavailable");
+        assert_eq!((labels(&fx), fx.text(agy).as_str()), (vec!["7d".to_owned(), "12h".into()], "100%/90% now"));
+        // A window without a value gives way to one that has it.
+        fx.tick(&[], &[], T0 + 50);
+        assert_eq!(labels(&fx), ["5h", "7d"]);
     }
 
     #[test]
-    fn quota_reset_hides_only_the_ended_window_and_polls_early() {
+    fn a_reset_hides_only_the_ended_window_and_does_not_poll_early() {
         let mut fx = Fx::new();
-        let mut short = window("Session (5h)", 0.8);
-        short.resets_at_ms = Some(T0 + 10_000);
-        let weekly = window("Weekly (7d)", 0.2);
-        fx.live.tx.send(Event::Quota(C, Ok(LiveQuota {
-            limits: vec![short, weekly.clone()], ..LiveQuota::default()
-        }))).unwrap();
+        *fx.fake.resets_at_ms.lock().unwrap() = [Some(T0 + 10_000), None];
+        fx.settle(&[C], &[], T0);
         fx.tick(&[C], &[], T0 + 9_999);
-        assert_eq!(fx.text(C), "80%");
-        assert!(!fx.live.refreshing(&[C]));
+        assert_eq!(fx.text(C), "50%/10% now");
         fx.tick(&[C], &[], T0 + 10_000);
-        assert_eq!(fx.text(C), "unavailable");
-        assert!(matches!(fx.live.quota(C), State::Ready(quota, _) if quota.limits == [weekly]));
-        assert!(fx.live.refreshing(&[C]));
-        fx.settle(&[], &[], T0 + 10_000);
-        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (1, "50%"));
-    }
-
-    #[test]
-    fn repeated_partial_pushes_do_not_delay_the_first_poll() {
-        let mut fx = Fx::new();
-        for now in [T0, T0 + 10_000] {
-            fx.live.tx.send(Event::Pushed(C, vec![window("Session (5h)", 0.3)])).unwrap();
-            fx.tick(&[], &[], now);
-            assert_eq!(fx.text(C), "30%");
-        }
-        fx.settle(&[C], &[], T0 + 10_000);
-        assert_eq!(fx.fake.count("quota"), 1);
-        assert!(matches!(fx.live.quota(C), State::Ready(quota, _) if quota.limits.len() == 2));
+        assert_eq!(fx.text(C), "the window was reset/10% 10s");
+        assert!(matches!(fx.live.quota(C), State::Ready(quota, _) if quota.limits == [window("Weekly (7d)", 0.1)]));
+        assert!(!fx.live.refreshing(&[C]));
+        *fx.fake.resets_at_ms.lock().unwrap() = [None; 2];
+        fx.settle(&[C], &[], T0 + FIVE);
+        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (2, "50%/10% now"));
     }
 
     #[test]
     fn pushes_renew_only_the_reported_window_and_keep_the_poll_deadline() {
         let mut fx = Fx::new();
-        fx.settle(&[C], &[], T0);
-        for now in [T0 + 30_000, T0 + EXPIRE_MS + 1] {
-            fx.live.tx.send(Event::Pushed(C, vec![window("Session (5h)", 0.7)])).unwrap();
+        let push = |fx: &mut Fx, percent, now| {
+            fx.live.tx.send(Event::Pushed(C, vec![window("Session (5h)", percent)])).unwrap();
             fx.tick(&[], &[], now);
-        }
-        assert_eq!(fx.text(C), "70%");
-        assert!(matches!(fx.live.quota(C), State::Ready(quota, _) if quota.limits.len() == 1));
-        fx.settle(&[C], &[], T0 + EXPIRE_MS + 1);
-        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (2, "50%"));
+        };
+        push(&mut fx, 0.3, T0);
+        assert_eq!(fx.text(C), "30% now");
+        fx.settle(&[C], &[], T0 + 10_000);
+        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (1, "50%/10% now"), "a push does not delay the first poll");
+        push(&mut fx, 0.7, T0 + FIVE);
+        let State::Ready(windows, _) = fx.live.windows(C) else { panic!("no windows") };
+        assert_eq!(windows.iter().map(|window| (window.used.clone(), window.age_ms)).collect::<Vec<_>>(),
+            [(Ok(0.7), 0), (Ok(0.1), FIVE - 10_000)]);
+        fx.settle(&[C], &[], T0 + 10_000 + FIVE);
+        assert_eq!((fx.fake.count("quota"), fx.text(C).as_str()), (2, "50%/10% now"));
     }
 
     #[test]
@@ -673,7 +781,7 @@ pub mod tests {
         let mut fx = Fx::new();
         fx.live = Live::off();
         fx.settle(&[C], &[C], T0);
-        assert!(fx.live.short_quotas(&fx.cfg).is_empty() && !fx.live.refreshing(&AgentKind::ALL));
+        assert!(fx.live.quotas(&fx.cfg).is_empty() && !fx.live.refreshing(&AgentKind::ALL));
         assert!(matches!(fx.live.quota(C), State::Unavailable(_)));
     }
 }

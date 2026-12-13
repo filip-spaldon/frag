@@ -1,6 +1,6 @@
 //! Shared live picker for role changes in crew dialogs and the console.
 
-use super::{app::text_edit, theme, ui};
+use super::{app::text_edit, crew_quota::{self, Quotas}, theme, ui};
 use crate::{live::{ModelInfo, State}, model::AgentKind};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}, widgets::{Clear, Paragraph}};
@@ -19,7 +19,7 @@ pub(super) enum Action { Keep, Cancel, Retry(AgentKind), Apply(Choice) }
 pub(super) struct Data<'a> {
     pub catalog: &'a State<Vec<ModelInfo>>,
     pub agents: &'a [AgentKind],
-    pub quotas: &'a [(AgentKind, String)],
+    pub quotas: &'a Quotas,
     /// What the console knows about the agents; empty in the dialogs.
     pub hints: &'a [AgentHint],
 }
@@ -98,24 +98,6 @@ pub(super) fn shown_model(catalog: &State<Vec<ModelInfo>>, model: &str, effort: 
 }
 
 pub(super) fn asking(agent: AgentKind) -> String { format!("asking {}…", agent.name()) }
-
-pub(super) fn quota_spans(agent: AgentKind, quotas: &[(AgentKind, String)]) -> Vec<Span<'static>> {
-    let value = quotas.iter().find(|(kind, _)| *kind == agent).map_or("unavailable", |(_, value)| value);
-    let mut spans = theme::agent_codes(&[agent]);
-    let used = value.split_whitespace().last().and_then(|percent| percent.strip_suffix('%'))
-        .and_then(|percent| percent.parse::<f64>().ok());
-    let style = match used {
-        Some(used) if used >= 90.0 => theme::err(),
-        Some(_) => theme::plain(),
-        None => theme::dim(),
-    };
-    spans.push(Span::styled(format!(" {value}"), style));
-    spans
-}
-
-pub(super) fn shows_blocking_window(quotas: &[(AgentKind, String)]) -> bool {
-    quotas.iter().any(|(_, quota)| quota.ends_with(" 100%"))
-}
 
 pub(super) fn keys(pairs: &[(&str, &str)]) -> Line<'static> {
     key_line(pairs, "   ")
@@ -290,14 +272,17 @@ impl Picker {
         lines
     }
 
-    /// What the list holds, for the edge of its pane.
-    fn note(&self, data: &Data<'_>) -> String {
+    /// What the list holds, for the edge of its pane with `room` cells.
+    fn note(&self, data: &Data<'_>, room: usize) -> String {
         match (self.kind(), data.catalog) {
             (Kind::Agent, _) if data.hints.iter().any(|hint| hint.same_vendor) => "a different vendor than the Executor".into(),
-            (Kind::Agent, _) => if shows_blocking_window(data.quotas) {
-                "enabled agents · live quota"
-            } else { "enabled agents · 5h quota" }.into(),
-            (Kind::Model, State::Ready(..)) => "effort follows the model · type to narrow".into(),
+            (Kind::Agent, _) => "enabled agents · live quota".into(),
+            (Kind::Model, State::Ready(..)) => {
+                let hint = "effort follows the model · type to narrow";
+                let quota = crew_quota::short(self.agent, data.quotas, room).iter().map(|span| span.content.as_ref()).collect::<String>();
+                let full = format!("{quota} · {hint}");
+                if quota.is_empty() { hint.into() } else if Line::raw(&full).width() <= room { full } else { quota }
+            }
             (Kind::Effort, State::Ready(models, _)) => find_model(models, self.pending.as_deref().unwrap_or(&self.model))
                 .map_or_else(|| "model not offered".into(), |model| if model.efforts.is_empty() {
                     format!("{} · no effort setting", model_name(model))
@@ -320,6 +305,7 @@ impl Picker {
         match selected.and_then(|i| rows.get(i)) {
             Some(Row::Agent(agent)) => {
                 lines.push(Line::styled(agent.name(), theme::agent(*agent)));
+                lines.extend(crew_quota::details(*agent, data.quotas));
                 if let Some(hint) = data.hints.iter().find(|hint| hint.agent == *agent) {
                     if hint.same_vendor {
                         lines.push(Line::raw("Same vendor as the Executor. A different vendor gives an independent check."));
@@ -333,7 +319,7 @@ impl Picker {
                 lines.push(Line::raw(model.description.clone()));
             }
             Some(Row::Effort(_, effort)) => lines.push(Line::raw((*effort).to_owned())),
-            None if lines.is_empty() => lines.push(Line::raw(self.note(data))),
+            None if lines.is_empty() => lines.push(Line::raw(self.note(data, width))),
             None => {}
         }
         let lines: Vec<_> = lines.iter().flat_map(|line| ui::wrap_line(line, width)).collect();
@@ -364,12 +350,14 @@ impl Picker {
                     let hint = data.hints.iter().find(|hint| hint.agent == *agent);
                     if let Some(limit) = hint.and_then(|hint| hint.limit.as_ref()) {
                         spans.push(Span::styled(limit.clone(), theme::dim()));
+                        let quota = crew_quota::short(*agent, data.quotas, width.saturating_sub(15 + Line::raw(limit).width()));
+                        if !quota.is_empty() { spans.push(Span::raw("   ")); spans.extend(quota); }
                     } else {
-                        let quota = quota_spans(*agent, data.quotas);
+                        let same_vendor = hint.is_some_and(|hint| hint.same_vendor);
+                        let short = if same_vendor { "  Executor’s vendor" } else { "" };
+                        let quota = crew_quota::short(*agent, data.quotas, width.saturating_sub(12 + Line::raw(short).width()));
                         let room = width.saturating_sub(spans.iter().chain(&quota).map(Span::width).sum());
-                        let suffix = if hint.is_some_and(|hint| hint.same_vendor) {
-                            if room >= 30 { "   same vendor as the Executor" } else { "   Executor’s vendor" }
-                        } else { "" };
+                        let suffix = if same_vendor && room >= 30 { "   same vendor as the Executor" } else { short };
                         // Keep the quota and vendor hint intact before allocating room for the profile.
                         if let Some(hint) = hint.filter(|_| profile > 0 && room >= profile + 3 + Line::raw(suffix).width()) {
                             let pad = profile + 3 - Line::raw(&hint.profile).width();
@@ -425,7 +413,7 @@ impl Picker {
         let (rows, selected) = self.rows(data);
         self.hold_selection(&rows, selected);
         let status = self.status(data);
-        let mut note = self.note(data);
+        let mut note = self.note(data, width.saturating_sub(Line::raw(self.title()).width() + 4));
         let mut lines = Vec::new();
         if cap > 1 {
             lines = status.iter().flat_map(|line| ui::wrap_line(line, width.max(1))).take(cap - 1).collect();
@@ -470,7 +458,7 @@ impl Picker {
         let mut note = match (self.kind(), data.catalog) {
             (Kind::Model | Kind::Effort, State::Loading) => asking(self.agent),
             (Kind::Model | Kind::Effort, State::Unavailable(reason)) => format!("unavailable · {reason}"),
-            _ => self.note(&data),
+            _ => self.note(&data, usize::from(width.saturating_sub(4))),
         };
         if !self.filter.is_empty() { note = format!("Filter › {}▏   {note}", self.filter); }
         let width_inside = usize::from(width.saturating_sub(4));
@@ -511,7 +499,7 @@ mod tests {
         let original = State::Ready(vec![model("first", &[]), model("second", &["low", "high"])], 1);
         let mut picker = Picker::new(Kind::Model, "Executor", AgentKind::Agy, "first", "");
         let key = |picker: &mut Picker, code, catalog| picker.key(KeyEvent::new(code, KeyModifiers::NONE),
-            Data { catalog, agents: &[], quotas: &[], hints: &[] });
+            Data { catalog, agents: &[], quotas: &Vec::new(), hints: &[] });
         key(&mut picker, KeyCode::Down, &original);
         let removed = State::Ready(vec![model("first", &[]), model("replacement", &[])], 2);
         assert!(matches!(key(&mut picker, KeyCode::Enter, &removed), Action::Keep));

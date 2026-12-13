@@ -1,4 +1,5 @@
-use super::{changes::Tracker, model::{Role, Task, TaskId, TaskStatus}};
+use super::{changes::{DiffStat, Tracker}, db::Report, model::{Level, Role, Task, TaskId, TaskStatus}};
+use serde_json::Value;
 use anyhow::{Result, ensure};
 use std::fmt::Write as _;
 use std::fs;
@@ -12,12 +13,19 @@ const EARLIER_DEFAULTS: &[(Role, &str)] = &[
     (Role::Coordinator, "Answer simple requests directly. Use crew_run for a clear task, or ask the Planner first when planning is needed. Read status and role digests. Route questions, verify that checks passed, and report outcomes and assumptions."),
     (Role::Coordinator, "Answer simple requests directly. For a clear task, use crew_set_tasks to add one task with a verification step, then call crew_run for the Executor. Ask the Planner first when planning is needed. Read status and role digests when needed. After dispatching work, end the turn so frag can run the assigned role. Route questions, verify that checks passed, and report outcomes and assumptions."),
     (Role::Coordinator, "The crew card already has the current status. Use it and role digests to route or answer immediately, without calling crew_status first. Answer explanation, advice, hypothetical and status-only requests directly without tools. Route concrete edits, repository lookups and test runs to the Executor with crew_run. Route explicit planning, cross-component changes and work with an unclear approach to the Planner first. If the card says there is no runnable task, use crew_set_tasks to add one with a verification step before dispatching the Executor. End your turn after dispatch. Route questions and report outcomes from role digests."),
+    (Role::Coordinator, "The crew card already has the current status. Use it and role digests to route or answer immediately, without calling crew_status first. Answer explanation, advice, hypothetical and status-only requests directly without tools. Route concrete edits, repository lookups and test runs to the Executor with crew_run. Route explicit planning, cross-component changes and work with an unclear approach to the Planner first. If the card says there is no runnable task, use crew_set_tasks to add one with a verification step before dispatching the Executor. End your turn after dispatch. Route questions and report outcomes from role digests. The crew runs the Tester and Reviewer itself: after an accepted task with no runnable task left, report the outcome to the user without tools."),
     (Role::Executor, "Work on the assigned task. Run its verification. End with crew_done and include the verification result."),
 ];
 
 pub fn default_prompt(role: Role) -> &'static str {
     match role {
-        Role::Coordinator => "The crew card already has the current status. Use it and role digests to route or answer immediately, without calling crew_status first. Answer explanation, advice, hypothetical and status-only requests directly without tools. Route concrete edits, repository lookups and test runs to the Executor with crew_run. Route explicit planning, cross-component changes and work with an unclear approach to the Planner first. If the card says there is no runnable task, use crew_set_tasks to add one with a verification step before dispatching the Executor. End your turn after dispatch. Route questions and report outcomes from role digests. The crew runs the Tester and Reviewer itself: after an accepted task with no runnable task left, report the outcome to the user without tools.",
+        Role::Coordinator => "You talk with the user and route the work. The crew card has the current status; do not call crew_status for it.\n\
+            Judge every request. Answer explanations, advice, status and anything you already know yourself, without tools. Never invent facts about the machine, the files or the project: what you do not know needs a role. \
+            When a word of the request has two plausible meanings that change the work, ask one question with crew_ask_user first. \
+            Otherwise call crew_run for the Executor with a level: simple (one clear step, a lookup, a small edit), normal (clear work in a few files) or hard (several parts, unclear approach, risky). \
+            frag creates the task from your instruction, sends hard work to the Planner first, gives every role the user's own words, and runs the Tester and Reviewer. Use crew_set_tasks only for several separate tasks. End your turn after dispatch.\n\
+            Before the final answer compare the results with every part of the user's request. A missing part is another crew_run, not a summary. \
+            Answer in the user's language, the result first, with any open limits or assumptions. Do not talk about roles, tasks or other crew internals.",
         Role::Planner => "Read relevant memory and history before exploring. Stay read-only. Submit a plan with a verification step per task using crew_submit_plan.",
         Role::Executor => "Work on the assigned task. Run its verification. Report the result with the frag crew_done tool before ending the turn.",
         Role::Tester => "Run the task verification and report evidence with crew_test. Only change tests or temporary fixtures. Keep product code untouched.",
@@ -171,8 +179,172 @@ pub fn review_scope(cwd: &Path, goal: &str) -> String {
     short(&text, 11_500)
 }
 
-pub fn digest(role: Role, text: &str) -> String {
-    format!("{role}: {}", short(text, 700))
+/// Longest section of a handoff, in characters.
+const SECTION_LIMIT: usize = 12_000;
+/// Longest turn text, in characters, with the card and the seed of a new session.
+pub const TURN_LIMIT: usize = 40_000;
+
+/// What the engine knows for one turn. `text` picks what the role gets; everything here is new to
+/// the role's session (a new session gets all of it).
+#[derive(Default)]
+pub struct Handoff<'a> {
+    /// The turn's own text: an instruction, or the user's message when `from_user`.
+    pub assignment: &'a str,
+    pub from_user: bool,
+    pub messages: Vec<String>,
+    pub answers: Vec<String>,
+    pub level: Option<Level>,
+    pub memory: Vec<String>,
+    pub tasks: &'a [Task],
+    pub task: Option<TaskId>,
+    /// The role's session does not have the task text yet.
+    pub new_task: bool,
+    pub reports: Vec<&'a Report>,
+}
+
+impl Handoff<'_> {
+    /// The text of a turn of `role`, at most `limit` characters.
+    pub fn text(&self, role: Role, limit: usize) -> String {
+        let task = self.task.and_then(|id| self.tasks.iter().find(|task| task.id == id));
+        let rest = |task: Option<TaskId>| task.map_or_else(|| "crew_status".to_owned(), |id| format!("crew_status with task {id}"));
+        let mut out = Sections { text: String::new(), left: limit };
+        out.add(if self.from_user { "The user's message, word for word:" } else { "" }, self.assignment, &rest(self.task));
+        if !self.messages.is_empty() {
+            let words = self.messages.iter().map(|text| format!("<user_message>\n{text}\n</user_message>")).collect::<Vec<_>>().join("\n");
+            out.add("The user's own words for this goal, word for word:", &words, &rest(self.task));
+        }
+        out.add("Answers and decisions:", &self.answers.join("\n"), &rest(self.task));
+        if let Some(level) = self.level { out.add("", &format!("Level: {level}"), ""); }
+        if role == Role::Planner { out.add("Shared memory that matches the goal:", &self.memory.join("\n"), "memory_query"); }
+        if let Some(task) = task.filter(|_| self.new_task && role != Role::Coordinator) {
+            let details = task.input.details_md.trim();
+            let details = if details.is_empty() || self.assignment.contains(details) { String::new() } else { format!("\n{details}") };
+            out.add(&format!("Task {}: {}", task.id, task.input.title), &format!("Verify: {}{details}", task.input.verify_md), &rest(self.task));
+        }
+        let mine = |report: &&&Report| self.task.is_some() && report.task == self.task;
+        let last = |kind: &str| self.reports.iter().rev().find(|report| report.kind == kind && mine(report)).copied();
+        let mut report = |report: &Report| out.add(&self.heading(report), &report_text(report), &rest(report.task));
+        // A check counts only for the work it looked at.
+        let done = last("crew_done").map_or(0, |report| report.event);
+        let failed = self.reports.iter().rev().find(|report| mine(report) && matches!(report.kind.as_str(), "crew_test" | "crew_review"))
+            .filter(|report| report.event > done && is_failed(&report.body));
+        match role {
+            Role::Coordinator => {
+                self.reports.iter().for_each(|entry| report(entry));
+                if !self.reports.is_empty() { out.add("Still open:", &self.open(), ""); }
+            }
+            Role::Planner | Role::Executor => {
+                if role == Role::Executor && !self.new_task && let Some(plan) = last("crew_submit_plan") { report(plan); }
+                if let Some(failed) = failed { report(failed); }
+                let earlier = self.reports.iter().filter(|entry| entry.kind == "crew_done" && !mine(entry))
+                    .map(|entry| format!("{}\n{}", self.heading(entry), report_text(entry))).collect::<Vec<_>>().join("\n\n");
+                out.add("Results of earlier tasks:", &earlier, "crew_status with the task number");
+            }
+            Role::Tester | Role::Reviewer => {
+                if let Some(done) = last("crew_done") { report(done); }
+                if role == Role::Reviewer && let Some(test) = last("crew_test").filter(|test| test.event > done) { report(test); }
+                if let Some(task) = task {
+                    out.add("Changed files:", &changed(task).unwrap_or_else(|| "none recorded".into()), &rest(self.task));
+                }
+            }
+        }
+        out.text
+    }
+
+    fn heading(&self, report: &Report) -> String {
+        let task = report.task.and_then(|id| self.tasks.iter().find(|task| task.id == id));
+        let files = task.filter(|_| report.kind == "crew_done").and_then(changed).map_or_else(String::new, |files| format!("\nChanged files:\n{files}"));
+        let task = task.map_or_else(String::new, |task| format!(" on task {} ({})", task.id, task.input.title));
+        format!("Report of the {}{task}:{files}", report.role)
+    }
+
+    /// What the Coordinator has to settle before it may answer.
+    fn open(&self) -> String {
+        let open = self.tasks.iter().filter(|task| !matches!(task.status, TaskStatus::Accepted | TaskStatus::Skipped | TaskStatus::Proposed))
+            .map(|task| format!("task {} ({}, {})", task.id, task.input.title, task.status)).collect::<Vec<_>>();
+        format!("{}. Compare the user's words with the reports: every part without a result is still open and needs another crew_run.",
+            if open.is_empty() { "no task".into() } else { open.join(", ") })
+    }
+}
+
+struct Sections { text: String, left: usize }
+
+impl Sections {
+    /// Adds a section, cut in the middle when it is too long; `rest` names what returns all of it.
+    fn add(&mut self, title: &str, body: &str, rest: &str) {
+        if body.trim().is_empty() { return; }
+        let gap = if self.text.is_empty() { "" } else { "\n\n" };
+        let title = if title.is_empty() { String::new() } else { format!("{title}\n") };
+        // Room for the cut note itself.
+        let room = self.left.saturating_sub(title.chars().count() + gap.len() + 160).min(SECTION_LIMIT);
+        let body = cut(body, room, rest);
+        let section = format!("{gap}{title}{body}");
+        self.left = self.left.saturating_sub(section.chars().count());
+        self.text.push_str(&section);
+    }
+}
+
+fn cut(text: &str, limit: usize, rest: &str) -> String {
+    let count = text.chars().count();
+    if count <= limit { return text.to_owned(); }
+    let at = |index: usize| text.char_indices().nth(index).map_or(text.len(), |(at, _)| at);
+    let tail = limit / 3;
+    format!("{}\n[cut here: {} of {count} characters left out; {rest} returns all of it]\n{}",
+        &text[..at(limit - tail)], count - limit, &text[at(count - tail)..])
+}
+
+fn changed(task: &Task) -> Option<String> {
+    let stat: DiffStat = serde_json::from_str(task.diff_stat.as_deref()?).ok()?;
+    (!stat.files.is_empty()).then(|| if stat.stat.trim().is_empty() {
+        stat.files.iter().map(|file| file.display().to_string()).collect::<Vec<_>>().join("\n")
+    } else { stat.stat.trim_end().to_owned() })
+}
+
+pub fn is_failed(body: &Value) -> bool { body["result"] == "fail" || body["verdict"] == "fail" }
+
+/// A report in words, whole.
+fn report_text(report: &Report) -> String {
+    let body = &report.body;
+    let text = |key: &str| body[key].as_str().unwrap_or_default();
+    let list = |key: &str| body[key].as_array().into_iter().flatten()
+        .map(|item| format!("\n- {}", item.as_str().map_or_else(|| item.to_string(), str::to_owned))).collect::<String>();
+    match report.kind.as_str() {
+        "crew_done" => format!("{}\nVerification: {}", text("summary"), text("verification")),
+        "crew_test" => format!("Result: {}\nEvidence: {}{}", text("result"), text("evidence"), list("failures")),
+        "crew_review" => format!("Verdict: {}{}", text("verdict"), list("findings")),
+        _ => plan_steps(&body["tasks"]),
+    }
+}
+
+/// The steps of a submitted plan as text.
+pub fn plan_steps(tasks: &Value) -> String {
+    tasks.as_array().into_iter().flatten().enumerate().map(|(index, task)| {
+        let text = |key: &str| task[key].as_str().unwrap_or_default();
+        format!("{}. {} ({})\n{}\nVerify: {}", index + 1, text("title"), task["level"].as_str().unwrap_or("normal"),
+            text("details_md"), text("verify_md"))
+    }).collect::<Vec<_>>().join("\n")
+}
+
+/// The instruction of hard work on its way to the Planner.
+pub fn plan_first(instruction: &str, retry: Option<TaskId>, replaces: &[&Task]) -> String {
+    let mut text = format!("{instruction}\n\nThis work is hard: plan it before the Executor starts.");
+    if let Some(id) = retry {
+        let _ = write!(text, " It continues task {id}, which already ran: your steps are added to that task.");
+    } else if !replaces.is_empty() {
+        text.push_str(" Your plan replaces these pending tasks, so cover them:");
+        for task in replaces {
+            let _ = write!(text, "\n- {}: {}\n  Verify: {}", task.input.title, task.input.details_md, task.input.verify_md);
+        }
+    }
+    text
+}
+
+/// Title and verification of a task frag makes from the Coordinator's instruction.
+pub fn task_from(instruction: &str) -> super::model::TaskInput {
+    let line = instruction.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("Task");
+    let line: String = line.chars().filter(|c| !c.is_control()).collect();
+    super::model::TaskInput { title: short(&line, 100), details_md: instruction.into(),
+        verify_md: "Evidence that answers every part of the instruction: what was checked and what it showed.".into() }
 }
 
 pub fn short(text: &str, bytes: usize) -> String {
@@ -195,7 +367,6 @@ mod tests {
         fs::create_dir(temp.path().join("roles"))?;
         assert_eq!(load(temp.path(), Role::Planner)?, expected);
         assert!(!temp.path().join("roles/planner.md").exists());
-        assert!(digest(Role::Planner, &"é".repeat(900)).len() < 720);
         Ok(())
     }
 

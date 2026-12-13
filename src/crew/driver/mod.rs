@@ -122,6 +122,8 @@ pub struct BuildContext<'a> {
     pub frag_session: &'a str,
     pub driver_id: &'a str,
     pub instructions: &'a str,
+    /// The role's native session to continue; a driver that cannot do it fails and the engine seeds a new one.
+    pub resume: Option<&'a str>,
 }
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -151,6 +153,9 @@ fn child_event(item: process::Item) -> DriverEvent {
 /// Builds the driver of one role from its spec and the crew's launch context.
 pub trait DriverFactory: Send {
     fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, context: &BuildContext<'_>) -> Result<Box<dyn Driver>>;
+
+    /// The models the agent offers now; `None` when it did not say.
+    fn models(&self, _: &Paths, _: AgentKind) -> Option<Vec<crate::live::ModelInfo>> { None }
 }
 
 /// Test factory that fails when the engine first needs to launch a role.
@@ -168,6 +173,10 @@ impl DriverFactory for StubFactory {
 pub struct RealFactory;
 
 impl DriverFactory for RealFactory {
+    fn models(&self, paths: &Paths, agent: AgentKind) -> Option<Vec<crate::live::ModelInfo>> {
+        catalog::fetch(paths, &Config::load(paths).ok()?, agent).ok()
+    }
+
     fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, context: &BuildContext<'_>) -> Result<Box<dyn Driver>> {
         let cfg = Config::load(context.paths)?;
         let mut injection = crate::launch::shared_injection(context.paths, &cfg, spec.agent, context.cwd)?;
@@ -193,7 +202,7 @@ impl DriverFactory for RealFactory {
         let req = HeadlessRequest {
             cwd: context.cwd.to_owned(), model: spec.model.clone(), effort: spec.effort.clone(),
             crew: context.crew.to_owned(), role, frag_session: context.frag_session.to_owned(),
-            driver_id: context.driver_id.to_owned(), frag_paths: context.paths.clone(),
+            driver_id: context.driver_id.to_owned(), resume: context.resume.map(str::to_owned), frag_paths: context.paths.clone(),
             role_prompt: context.instructions.to_owned(), access: role.access(), approvals, injection,
         };
         match spec.agent {

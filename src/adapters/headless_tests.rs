@@ -29,7 +29,7 @@ fn req(role: Role, approvals: Approvals) -> HeadlessRequest {
     let instructions = instructions();
     let shared = McpServer { command: Some("shared-mcp".into()), args: vec!["serve".into()], env: [("API_TOKEN".to_string(), TOKEN.to_string())].into(), ..Default::default() };
     HeadlessRequest {
-        driver_id: "driver1".into(),
+        driver_id: "driver1".into(), resume: None,
         frag_paths: crate::config::Paths::with_home(std::path::Path::new("/frag-home")),
         cwd: "/work/proj".into(), model: "m1".into(), effort: "low".into(), crew: "crew1".into(), role,
         frag_session: "role-sid".into(), role_prompt: "ROLE".into(), access: role.access(), approvals,

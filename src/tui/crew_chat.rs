@@ -172,6 +172,12 @@ impl Chat {
         let asker = request.and_then(|id| self.questions.get(&id)).copied();
 
         let mut note = String::new();
+        // The result of the memory pass is one quiet line, not the Coordinator's answer.
+        if kind == "message" && turn.and_then(|id| self.turns.get(&id)).is_some_and(|turn| turn.payload["memory_pass"] == true) {
+            event.kind = "memory_note".into();
+            self.rows.push(ChatRow { event, speaker: Speaker::Rule, depth: 0, sub: None, run: None, tool: None, args, note, hidden: false });
+            return;
+        }
         match kind {
             "turn" => {
                 if let Some(task) = event.task_id
@@ -294,7 +300,7 @@ impl Chat {
                         }
                     }
                     "crew_run" if args["role"] == "executor" => {
-                        if let Some(dispatch) = self.rows.last_mut().filter(|row| row.event.kind == "task_dispatched"
+                        if let Some(dispatch) = self.rows.last_mut().filter(|row| matches!(row.event.kind.as_str(), "task_dispatched" | "level")
                             && row.event.parent_id == event.parent_id)
                         {
                             dispatch.args = args;
@@ -340,7 +346,7 @@ impl Chat {
         }
 
         if matches!(kind, "accepted" | "paused" | "resumed" | "stopped" | "approvals" | "role_changed" | "plan"
-            | "snapshot" | "task" | "continued" | "handback" | "undo" | "post_review")
+            | "snapshot" | "task" | "continued" | "handback" | "undo" | "post_review" | "level")
             || kind == "task_dispatched"
         {
             speaker = Speaker::Rule;
@@ -375,6 +381,16 @@ impl Chat {
             }
         }
         (context, subagents)
+    }
+
+    /// The agent, model and effort of the Executor's last turn on a task.
+    pub(super) fn ran_on(&self, task: i64) -> Option<String> {
+        let turn = self.turns.values().filter(|turn| turn.role == Some(Role::Executor) && turn.task_id == Some(task)).max_by_key(|turn| turn.id)?;
+        let agent = turn.payload["agent"].as_str().and_then(AgentKind::parse)?;
+        let model = turn.payload["model"].as_str().unwrap_or_default();
+        let model = self.names.get(&(agent, model.to_owned())).map_or(model, String::as_str);
+        Some([agent.name(), model, turn.payload["effort"].as_str().unwrap_or_default()].into_iter()
+            .filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" "))
     }
 
     fn hide_tool(&mut self, speaker: Speaker, name: &str) {
@@ -567,7 +583,12 @@ impl Chat {
                 lines.push(Line::default());
             }
             if row.speaker == Speaker::Rule {
-                lines.extend(rule_lines(&self.rule_text(row), width));
+                let mut rule = rule_lines(&self.rule_text(row), width);
+                if row.event.kind == "memory_note" {
+                    // enter shows all of it.
+                    rule = vec![Line::styled(fit(&one_line(&self.rule_text(row)), width), theme::dim())];
+                }
+                lines.extend(rule);
             } else {
                 if new_block {
                     lines.push(self.header(row, width));
@@ -756,12 +777,18 @@ impl Chat {
                 let mut label = if let Some(attempt) = payload["try"].as_i64().filter(|attempt| *attempt > 1) {
                     format!("↩ task {task} back to the Executor (try {attempt}){}", row.note)
                 } else { format!("{snapshot}task {task} to Executor") };
+                if let Some(level) = payload["level"].as_str() { label.push_str(&format!(" · {level}")); }
                 if let Some(reason) = payload["reason"].as_str().or_else(|| row.args["instruction"].as_str())
                     .filter(|text| !text.is_empty()) {
                     label.push_str(&format!(" · {reason}"));
                 }
                 label
             }
+            "level" => {
+                let reason = row.args["instruction"].as_str().filter(|text| !text.is_empty());
+                format!("{}{}", event.text, reason.map_or_else(String::new, |reason| format!(" · {reason}")))
+            }
+            "memory_note" => format!("memory · {}", event.text),
             "plan" => row.note.clone(),
             "role_changed" if let Some(role) = payload["role"].as_str().and_then(|role| role.parse::<Role>().ok()) => {
                 let config = &payload["config"];

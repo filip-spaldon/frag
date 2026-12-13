@@ -263,10 +263,12 @@ impl Server {
     }
 
     fn tool_list(&self) -> Vec<Value> {
-        let memory_pass = self.crew_memory_pass();
+        // One list for the life of a role's session: the memory pass reuses the Coordinator's session
+        // and its prompt cache. `call_tool` refuses what the current turn may not use.
+        let coordinator = self.crew.as_ref().is_some_and(|scope| scope.role == crate::crew::model::Role::Coordinator);
         let mut list: Vec<_> = tools().as_array().unwrap().iter().filter(|tool|
-            self.crew_allows(tool["name"].as_str().unwrap_or_default(), memory_pass)).cloned().collect();
-        if !memory_pass && let Some(scope) = &self.crew {
+            self.crew_allows(tool["name"].as_str().unwrap_or_default(), coordinator)).cloned().collect();
+        if let Some(scope) = &self.crew {
             list.extend(crew_tools::definitions(scope.role));
         }
         list
@@ -277,8 +279,10 @@ impl Server {
         let empty = json!({});
         let args = p.get("arguments").unwrap_or(&empty);
         let r = self.call_tool(name, args);
+        // A cut handoff names crew_status for the rest, so its answer is never cut here.
+        let max = if name == "crew_status" { usize::MAX } else { Self::max_chars(args) };
         match r {
-            Ok(text) => json!({"content": [{"type": "text", "text": cap(text, Self::max_chars(args))}]}),
+            Ok(text) => json!({"content": [{"type": "text", "text": cap(text, max)}]}),
             Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true}),
         }
     }

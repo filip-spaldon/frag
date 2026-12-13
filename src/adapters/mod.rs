@@ -56,6 +56,8 @@ pub struct HeadlessRequest {
     pub frag_session: String,
     /// ID of this live driver, for the role MCP connection.
     pub driver_id: String,
+    /// Native session to continue with the agent's own resume; `None` starts a new one.
+    pub resume: Option<String>,
     pub frag_paths: Paths,
     /// Role prompt appended to the shared instructions.
     pub role_prompt: String,

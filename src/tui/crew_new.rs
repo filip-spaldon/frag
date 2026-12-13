@@ -1,6 +1,6 @@
 use super::{app::{folder_path, nav, text_edit}, crew_picker::{self as picker, Picker}, crew_state::role_name, theme, ui};
 use crate::cli::Ctx;
-use crate::crew::{config::{CrewConfig, RoleConfig, Roles}, driver::{DriverSource, RealFactory, mock::Script}, model::{Approvals, Changes, Questions, Role}};
+use crate::crew::{config::{CrewConfig, RoleConfig, Roles}, driver::{DriverSource, RealFactory, mock::Script}, model::{Approvals, Changes, Questions, Role, Routing}};
 use crate::{live::{Live, State}, model::AgentKind};
 use crate::settings::stored_model;
 use crate::store::SessionRow;
@@ -15,6 +15,7 @@ pub struct CrewNew {
     pub changes: Changes,
     pub approvals: Approvals,
     pub questions: Questions,
+    pub routing: Routing,
     pub preset: String,
     pub roles: Roles,
     pub mock_script: Option<Script>,
@@ -109,7 +110,7 @@ impl CrewNew {
         presets.extend(cfg.presets.keys().filter(|name| !matches!(name.as_str(), "default" | "cheap" | "review-only")).cloned());
         let mut form = Self {
             title: String::new(), cwd: cwd.into(), changes: cfg.changes, approvals: cfg.approvals,
-            questions: cfg.questions, preset: "default".into(), roles: cfg.preset("default")?,
+            questions: cfg.questions, routing: Routing::default(), preset: "default".into(), roles: cfg.preset("default")?,
             mock_script: std::env::var_os("FRAG_CREW_MOCK_SCRIPT").map(|path| crate::crew::cli::script(Path::new(&path))).transpose()?,
             error: None, starting: false, continues: None, from: None, fallback: None, track: String::new(), presets, field: 0, git: String::new(),
             git_allowed: false, git_dirty: false, git_wanted: None, git_job: None, git_generation: 0, editing: None, picker: None, scroll: 0, quotas: Vec::new(), overwrite: None, size: None,
@@ -366,6 +367,8 @@ impl CrewNew {
                     self.approvals = cycle(&[Approvals::Auto, Approvals::Bypass, Approvals::Ask], &self.approvals, key),
                 Field::Questions if horizontal(key) =>
                     self.questions = cycle(&[Questions::Ask, Questions::Assume], &self.questions, key),
+                Field::Routing if horizontal(key) =>
+                    self.routing = cycle(&[Routing::Auto, Routing::Fixed], &self.routing, key),
                 Field::Preset if horizontal(key) => {
                     self.preset = cycle(&self.presets, &self.preset, key);
                     self.roles = self.preset_roles(ctx, &self.preset)?;
@@ -406,7 +409,7 @@ impl CrewNew {
         if self.from.is_none() { fields.push(Field::Title); }
         fields.extend([Field::Folder, Field::Changes]);
         if self.changes == Changes::Snapshots { fields.push(Field::Track); }
-        fields.extend([Field::Approvals, Field::Questions, Field::Preset]);
+        fields.extend([Field::Approvals, Field::Questions, Field::Routing, Field::Preset]);
         fields.extend(Role::ALL.map(Field::Role));
         fields
     }
@@ -433,7 +436,7 @@ impl CrewNew {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Field { Title, Folder, Changes, Track, Approvals, Questions, Preset, Role(Role) }
+enum Field { Title, Folder, Changes, Track, Approvals, Questions, Routing, Preset, Role(Role) }
 
 pub(super) fn agent_defaults(ctx: &Ctx, agent: AgentKind) -> RoleConfig {
     let config = ctx.cfg.agent(agent);
@@ -612,10 +615,12 @@ fn field_rows(form: &CrewNew, field: Field, focused: bool, live: &Live, width: u
             if note.is_empty() || line.width() + 2 + Line::raw(note).width() > width { vec![line] }
             else { note_rows(line, note, theme::dim(), width) }
         }
-        Field::Approvals | Field::Questions => {
+        Field::Approvals | Field::Questions | Field::Routing => {
             let (label, choices): (_, Vec<(&str, bool)>) = if field == Field::Approvals {
                 ("Approvals", vec![("auto", form.approvals == Approvals::Auto),
                     ("bypass", form.approvals == Approvals::Bypass), ("ask", form.approvals == Approvals::Ask)])
+            } else if field == Field::Routing {
+                ("Routing", vec![("auto by difficulty", form.routing == Routing::Auto), ("fixed roles", form.routing == Routing::Fixed)])
             } else {
                 ("Questions", vec![("ask when unclear", form.questions == Questions::Ask),
                     ("assume and list the assumptions", form.questions == Questions::Assume)])
@@ -627,7 +632,11 @@ fn field_rows(form: &CrewNew, field: Field, focused: bool, live: &Live, width: u
             }
             let line = field_line(label, spans);
             if line.width() > width { return ui::wrap_line(&line, width); }
-            vec![if field == Field::Approvals { right_hint(line, Line::styled("/approvals changes it later", theme::dim()), width) } else { line }]
+            vec![match field {
+                Field::Approvals => right_hint(line, Line::styled("/approvals changes it later", theme::dim()), width),
+                Field::Routing => right_hint(line, Line::styled("/routing changes it later", theme::dim()), width),
+                _ => line,
+            }]
         }
         Field::Preset => vec![preset_line(form, focused, width)],
         Field::Role(role) => role_rows(form, role, focused, live, width),
@@ -664,7 +673,7 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
     let mut lines = Vec::new();
     let mut focused = 0..1;
     if wide { lines.push(Line::default()); }
-    for field in [Field::Title, Field::Folder, Field::Changes, Field::Track, Field::Approvals, Field::Questions, Field::Preset]
+    for field in [Field::Title, Field::Folder, Field::Changes, Field::Track, Field::Approvals, Field::Questions, Field::Routing, Field::Preset]
         .into_iter().chain(Role::ALL.map(Field::Role)) {
         if wide && matches!(field, Field::Changes | Field::Role(Role::Coordinator)) { lines.push(Line::default()); }
         if field == Field::Role(Role::Coordinator) {

@@ -49,7 +49,7 @@ pub struct CodexAdapter {
 
 impl CodexAdapter {
     /// `codex app-server` in frag's Codex home, plus the `thread/start` settings of one crew
-    /// role. Always a new thread: the driver never sends `thread/resume`.
+    /// role. The driver sends the same settings with `thread/resume` when the request names a thread.
     pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<(Command, CodexStart)> {
         req.validate()?;
         let inj = &req.injection;

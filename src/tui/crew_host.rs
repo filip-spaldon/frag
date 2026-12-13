@@ -149,7 +149,8 @@ mod tests {
         let script: Script = serde_json::from_value(serde_json::json!({
             "coordinator": [
                 [
-                    {"event":"tool_call","data":{"name":"crew_set_tasks","arguments":{"tasks":[{"title":"Fixture","verify_md":"Check fixture"}]}}},
+                    {"event":"tool_call","data":{"name":"crew_set_tasks","arguments":{"tasks":[{"title":"Fixture","verify_md":"Check fixture"},{"title":"Optional","verify_md":"None"}]}}},
+                    {"event":"tool_call","data":{"name":"crew_task","arguments":{"id":2,"status":"skipped","note":"not needed"}}},
                     {"event":"tool_call","data":{"name":"crew_run","arguments":{"role":"executor","instruction":"Check fixture"}}}
                 ],
                 [{"event":"turn_done","data":{"text":"Finished fixture."}}],

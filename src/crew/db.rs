@@ -106,7 +106,7 @@ pub fn add_tasks(db: &Connection, sid: &str, inputs: &[TaskInput]) -> Result<()>
     ensure!(!inputs.is_empty() && inputs.len() <= 100, "expected 1 to 100 tasks");
     ensure!(inputs.iter().all(|t| !t.title.trim().is_empty() && t.title.len() <= 250
         && !t.title.chars().any(char::is_control) && !t.verify_md.trim().is_empty()
-        && t.details_md.len() <= 12_000 && t.verify_md.len() <= 4_000), "invalid task title, details, or verification");
+        && t.details_md.len() <= 16_000 && t.verify_md.len() <= 4_000), "invalid task title, details, or verification");
     let last: i64 = db.query_row("SELECT COALESCE(MAX(ord),0) FROM crew_tasks WHERE session_id=?1", [sid], |r| r.get(0))?;
     for (index, task) in inputs.iter().enumerate() {
         db.execute("INSERT INTO crew_tasks(session_id,ord,title,details_md,verify_md,status)
@@ -168,6 +168,31 @@ pub fn current_pause(db: &Connection, sid: &str) -> Result<Option<PauseEvent>> {
          ORDER BY id DESC LIMIT 1",
         [sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     Ok(row.map(|(id, role, reason)| PauseEvent { id, role: role.and_then(|role| role.parse().ok()), reason }))
+}
+
+/// A role's finished report (`crew_done`, `crew_test`, `crew_review`, `crew_submit_plan`), whole.
+pub struct Report {
+    /// Its `handoff` event.
+    pub event: i64,
+    pub role: Role,
+    pub task: Option<TaskId>,
+    pub kind: String,
+    pub body: Value,
+}
+
+/// The accepted reports of a crew, oldest first.
+pub fn reports(db: &Connection, sid: &str) -> Result<Vec<Report>> {
+    let mut statement = db.prepare_cached("SELECT e.id,e.role,e.task_id,e.text,i.payload_json
+        FROM crew_events e JOIN crew_inbox i ON i.id=json_extract(e.payload_json,'$') AND i.session_id=e.session_id
+        WHERE e.session_id=?1 AND e.kind='handoff' AND i.status='handled'
+          AND e.text IN ('crew_done','crew_test','crew_review','crew_submit_plan') ORDER BY e.id")?;
+    let mut rows = statement.query([sid])?;
+    let mut reports = Vec::new();
+    while let Some(row) = rows.next()? {
+        reports.push(Report { event: row.get(0)?, role: row.get::<_, String>(1)?.parse()?, task: row.get(2)?,
+            kind: row.get(3)?, body: serde_json::from_str(&row.get::<_, String>(4)?)? });
+    }
+    Ok(reports)
 }
 
 pub fn events(db: &Connection, sid: &str) -> Result<Vec<Event>> {

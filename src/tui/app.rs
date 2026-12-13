@@ -2679,6 +2679,7 @@ impl App {
         cfg.changes = form.changes;
         cfg.approvals = form.approvals;
         cfg.questions = form.questions;
+        let routing = form.routing;
         let paths = self.ctx.paths.clone();
         let old = form.continues.clone();
         let title = form.title.trim().to_owned();
@@ -2706,6 +2707,10 @@ impl App {
                         bypass_confirmation: bypass.then_some("bypass"),
                     }, roles)?;
                 let sid = engine.id().to_owned();
+                if let Err(error) = engine.set_routing(routing) {
+                    engine.cancel_start()?;
+                    return Err(error);
+                }
                 if let Some((old, history, _)) = &seed {
                     let prepared = engine.set_context(history).and_then(|()| db::event(&store.conn, &sid, EventInput {
                         kind: "continued", role: None, task: None, parent: None,

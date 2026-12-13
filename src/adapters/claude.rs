@@ -56,6 +56,7 @@ impl ClaudeAdapter {
         let inj = &req.injection;
         let mut c = Command::new(&cfg.binary);
         c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
+        if let Some(id) = &req.resume { c.args(["--resume", id]); }
         if !req.model.is_empty() { c.args(["--model", &req.model]); }
         if !req.effort.is_empty() { c.args(["--effort", &req.effort]); }
         c.arg("--strict-mcp-config");

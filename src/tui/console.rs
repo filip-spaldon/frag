@@ -147,6 +147,11 @@ struct Progress {
     limit_pause: bool,
     #[serde(default)]
     goal: String,
+    #[serde(default)]
+    routing: crate::crew::model::Routing,
+    /// How hard each task is.
+    #[serde(default)]
+    levels: std::collections::BTreeMap<i64, crate::crew::model::Level>,
     active: Option<Assignment>,
     #[serde(default)]
     queue: Vec<Assignment>,
@@ -942,6 +947,8 @@ impl Console {
                 }
                 Command::Approvals(approvals, None)
             }
+            "routing" => Command::Routing(args.parse().ok()
+                .with_context(|| format!("usage /routing auto|fixed (now {})", self.data.runtime.routing))?),
             "model" | "effort" | "agent" => {
                 let (first, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
                 let target = first.trim_start_matches('@').parse::<Role>().ok();
@@ -1765,7 +1772,9 @@ fn draw_tasks(frame: &mut Frame, area: Rect, console: &Console) {
             .and_then(|s| serde_json::from_str::<DiffStat>(s).ok()).and_then(|s| line_stat(&s.stat))) {
             suffix.extend([Span::styled(format!("+{added}"), theme::ok()), Span::raw(" "), Span::styled(format!("−{removed}"), theme::err())]);
         }
-        let tries = if task.tries > 1 { format!("  try {}", task.tries) } else { String::new() };
+        let mut tries = if task.tries > 1 { format!("  try {}", task.tries) } else { String::new() };
+        // The level gives way to the title in a narrow pane.
+        if width >= 30 && let Some(level) = data.runtime.levels.get(&task.id) { tries.push_str(&format!("  {level}")); }
         let indent = Span::raw(&prefix).width();
         let available = width.saturating_sub(indent + tries.len() + suffix.iter().map(Span::width).sum::<usize>() + 1);
         let extra = height.saturating_sub(rows.len() + data.tasks.len().saturating_sub(index));

@@ -32,6 +32,8 @@ pub(super) struct CodexDriver {
     text: String,
     /// Last reported thread totals: input (with cached input), cached input, output.
     usage: (u64, u64, u64),
+    /// A resumed thread reports totals that include its earlier turns: they only set the baseline.
+    resumed: bool,
     rate_limits: Value,
     events: VecDeque<DriverEvent>,
     requests: BTreeMap<String, Pending>,
@@ -43,24 +45,33 @@ pub(super) struct CodexDriver {
 impl CodexDriver {
     pub fn launch(req: HeadlessRequest, cfg: &AgentCfg, paths: &Paths) -> Result<Self> {
         let (mut command, start) = CodexAdapter::new(paths.codex_root()).headless_command(&req, cfg)?;
-        Self::spawn(&mut command, start)
+        Self::open(&mut command, start, req.resume.as_deref())
     }
 
-    fn spawn(command: &mut Command, start: CodexStart) -> Result<Self> {
+    #[cfg(test)]
+    fn spawn(command: &mut Command, start: CodexStart) -> Result<Self> { Self::open(command, start, None) }
+
+    fn open(command: &mut Command, start: CodexStart, resume: Option<&str>) -> Result<Self> {
         let mut rpc = Rpc::spawn(command, false)?;
         rpc.call("initialize", json!({
             "clientInfo":{"name":"frag","version":env!("CARGO_PKG_VERSION")},
             "capabilities":{"experimentalApi":true},
         }))?;
         rpc.notify("initialized", Value::Null)?;
-        let result = rpc.call("thread/start", start.thread_start_params())?;
-        let thread = result["thread"]["id"].as_str().context("Codex thread/start omitted the thread id")?;
+        let mut params = start.thread_start_params();
+        let method = if let Some(id) = resume {
+            params["threadId"] = json!(id);
+            "thread/resume"
+        } else { "thread/start" };
+        let result = rpc.call(method, params)?;
+        let thread = result["thread"]["id"].as_str().with_context(|| format!("Codex {method} omitted the thread id"))?;
+        ensure!(resume.is_none_or(|id| id == thread), "Codex resumed another thread");
         let model = result["model"].as_str().unwrap_or(&start.model).to_owned();
         let events = VecDeque::from([DriverEvent::Ready { native_id: thread.into(), model: model.clone() }]);
         Ok(Self {
             rpc, thread: thread.into(), model, effort: start.effort, start_request: None, turn: None,
             active: false, interrupt_pending: false, interrupted: false, structured: false,
-            text: String::new(), usage: (0, 0, 0), rate_limits: Value::Null, events, requests: BTreeMap::new(),
+            text: String::new(), usage: (0, 0, 0), resumed: resume.is_some(), rate_limits: Value::Null, events, requests: BTreeMap::new(),
             pending_edits: BTreeMap::new(), started_items: BTreeSet::new(), completed_items: BTreeSet::new(),
         })
     }
@@ -94,6 +105,16 @@ impl CodexDriver {
             self.rate_limits = params["rateLimits"].clone();
             crate::live::push(crate::model::AgentKind::Codex, &self.rate_limits);
             return Ok(());
+        }
+        if self.resumed && method == "thread/tokenUsage/updated" {
+            let usage = &params["tokenUsage"];
+            let count = |part: &str, key: &str| usage[part][key].as_u64().unwrap_or_default();
+            // Before the first turn this is the old total; later it already has the newest request.
+            let last = |key| if self.turn.is_some() { count("last", key) } else { 0 };
+            let before = |key| count("total", key).saturating_sub(last(key));
+            self.usage = (before("inputTokens"), before("cachedInputTokens"), before("outputTokens"));
+            if self.turn.is_none() { return Ok(()); }
+            self.resumed = false;
         }
         if !self.active { return Ok(()); }
         match method {

@@ -23,6 +23,8 @@ pub(super) struct ClaudeDriver {
     prompt_usage: Option<(String, u64)>,
     approvals: Option<Approvals>,
     interrupted: bool,
+    /// `total_cost_usd` of the last result: a running total of this process.
+    cost: f64,
 }
 
 impl ClaudeDriver {
@@ -46,7 +48,7 @@ impl ClaudeDriver {
         let mut driver = Self {
             child: JsonChild::spawn(command)?, _private_files: files, _plugin: None, events: VecDeque::new(),
             pending: BTreeMap::new(), native_id: None, model: model.into(), effort: effort.into(),
-            active: false, prompt_usage: None, approvals: None, interrupted: false,
+            active: false, prompt_usage: None, approvals: None, interrupted: false, cost: 0.0,
         };
         driver.control(json!({"subtype":"initialize","hooks":{}}), Some(START_TIMEOUT))?;
         Ok(driver)
@@ -178,7 +180,10 @@ impl ClaudeDriver {
                     self.events.push_back(DriverEvent::ContextUsage(context));
                 }
                 if let Some(usd) = frame["total_cost_usd"].as_f64() {
-                    self.events.push_back(DriverEvent::Cost { usd });
+                    // A total below the last one started again from zero.
+                    let turn = if usd < self.cost { usd } else { usd - self.cost };
+                    self.cost = usd;
+                    self.events.push_back(DriverEvent::Cost { usd: turn });
                 }
                 let text = frame["result"].as_str().map(str::to_owned).unwrap_or_else(|| {
                     frame["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")

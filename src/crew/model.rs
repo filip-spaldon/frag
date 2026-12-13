@@ -53,6 +53,8 @@ names!(Access { ToolsOnly => "tools-only", ReadOnly => "read-only", Write => "wr
 names!(Changes { Snapshots => "snapshots", Git => "git", Off => "off" });
 names!(Approvals { Auto => "auto", Ask => "ask", Bypass => "bypass" });
 names!(Questions { Ask => "ask", Assume => "assume" });
+names!(Routing { Auto => "auto", Fixed => "fixed" });
+names!(Level { Simple => "simple", Normal => "normal", Hard => "hard" });
 names!(Check { Auto => "auto", Off => "off" });
 names!(Status {
     Idle => "idle", Running => "running", Paused => "paused", Waiting => "waiting",
@@ -62,6 +64,21 @@ names!(TaskStatus {
     Pending => "pending", Running => "running", Testing => "testing", Reviewing => "reviewing",
     Accepted => "accepted", Blocked => "blocked", Skipped => "skipped", Proposed => "proposed",
 });
+
+#[allow(clippy::derivable_impls)] // `names!` writes the variants.
+impl Default for Routing {
+    fn default() -> Self { Self::Auto }
+}
+
+impl Level {
+    pub fn next(self) -> Option<Self> {
+        match self {
+            Self::Simple => Some(Self::Normal),
+            Self::Normal => Some(Self::Hard),
+            Self::Hard => None,
+        }
+    }
+}
 
 impl Role {
     pub const ALL: [Self; 5] = [Self::Coordinator, Self::Planner, Self::Executor, Self::Tester, Self::Reviewer];

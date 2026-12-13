@@ -4,7 +4,7 @@ use super::driver::mock::MockDriver;
 use super::driver::{Answer, Applied, Driver, DriverEvent, DriverFactory, DriverSource, RequestId, StubFactory, TurnInput, mock::Script};
 use super::config::RoleConfig;
 use super::engine::{Command, Engine, NewCrew};
-use super::model::{Approvals, Changes, Check, ContextUsage, Questions, Role, TaskStatus};
+use super::model::{Approvals, Changes, Check, ContextUsage, Questions, Role, Routing, TaskStatus};
 use super::{tools, transcript};
 use crate::config::{Config, Paths};
 use crate::mcp::Server;
@@ -99,9 +99,13 @@ fn off() -> CrewConfig {
     CrewConfig { changes: Changes::Off, ..CrewConfig::default() }
 }
 
+/// A crew whose work is worth a memory pass: a second task, skipped, beside the one that runs.
 fn memory_fixture(final_turn: Vec<DriverEvent>, pass: Vec<DriverEvent>) -> Result<Fixture> {
+    let mut first = direct();
+    first.splice(1..1, [call("crew_set_tasks", json!({"tasks":[{"title":"Optional","verify_md":"None"}]})),
+        call("crew_task", json!({"id":2,"status":"skipped","note":"not needed"}))]);
     Fixture::new(Script([
-        (Role::Coordinator, vec![direct(), final_turn, pass,
+        (Role::Coordinator, vec![first, final_turn, pass,
             vec![message("Status only")], direct(), vec![message("Second summary")], vec![message("Saved nothing again")]]),
         (Role::Executor, vec![vec![done()], vec![done()]]),
     ].into()))
@@ -249,8 +253,11 @@ fn memory_pass_prompt_and_history_stay_separate_from_normal_work() -> Result<()>
     let instructions: Vec<_> = stats.builds.iter().zip(&stats.instructions)
         .filter_map(|((role, _), prompt)| (*role == Role::Coordinator).then_some(prompt)).collect();
     assert!(instructions.first().unwrap().contains("Use this local role addition."));
-    let pass = instructions.iter().find(|prompt| prompt.contains("Review its work for shared memory")).unwrap();
-    assert!(!pass.contains("Use this local role addition.") && !pass.contains("crew_run"), "{pass}");
+    // The pass is a turn of the same session, so it never brings its own instructions.
+    assert!(instructions.iter().all(|prompt| prompt == &instructions[0]), "{instructions:?}");
+    assert!(sent[2].text.starts_with("The crew is done. Review its work for shared memory"), "{}", sent[2].text);
+    // One process up to and with the pass, then one for each message to the finished crew.
+    assert_eq!(instructions.len(), 3);
     Ok(())
 }
 
@@ -448,6 +455,7 @@ fn reviewer_rejection_counts_toward_try_limit() -> Result<()> {
         (Role::Reviewer, (0..3).map(|_| vec![review("fail")]).collect()),
     ].into()))?;
     let mut engine = fixture.create(off())?;
+    engine.set_routing(Routing::Fixed)?; // The Planner stays out of the retries.
     drive(&mut engine)?;
     let store = fixture.store()?;
     assert_eq!(db::crew(&store.conn, engine.id())?.status, "waiting");
@@ -527,6 +535,7 @@ fn approvals_apply_next_turn_and_pin_one_fixture_write() -> Result<()> {
         (Role::Tester, vec![vec![test("fail")]]),
     ].into()))?;
     let mut engine = fixture.create(off())?;
+    engine.set_routing(Routing::Fixed)?; // The Planner stays out of the retry.
     let store = fixture.store()?;
     while db::events(&store.conn, engine.id())?.iter().filter(|e| e.kind == "turn").count() < 2 {
         assert!(engine.step()?);
@@ -693,14 +702,14 @@ fn missing_handoff_gets_one_followup_and_read_only_role_cannot_edit() -> Result<
 #[test]
 fn rejected_coordinator_action_gets_a_followup_with_its_error() -> Result<()> {
     let fixture = Fixture::new(Script([
-        (Role::Coordinator, vec![vec![assign(Role::Executor)], vec![message("Dispatched")]]),
+        (Role::Coordinator, vec![vec![assign(Role::Reviewer)], vec![message("Dispatched")]]),
     ].into()))?;
     let mut engine = fixture.create(off())?;
     drive(&mut engine)?;
     let store = fixture.store()?;
     let events = db::events(&store.conn, engine.id())?;
     assert_eq!(events.iter().filter(|e| e.kind == "followup").count(), 1);
-    assert!(events.iter().any(|e| e.kind == "turn" && e.text.contains("crew_run rejected: create a pending task")
+    assert!(events.iter().any(|e| e.kind == "turn" && e.text.contains("crew_run rejected: checks start from the task workflow")
         && e.text.contains("no crew tool")));
     // A summary without a crew tool after the follow-up ends the crew.
     assert_eq!(db::crew(&store.conn, engine.id())?.status, "done");
@@ -710,7 +719,7 @@ fn rejected_coordinator_action_gets_a_followup_with_its_error() -> Result<()> {
 #[test]
 fn rejected_coordinator_followup_requires_a_summary_or_handoff() -> Result<()> {
     for (first, retry) in [
-        (vec![assign(Role::Executor)], ""),
+        (vec![assign(Role::Reviewer)], ""),
         (vec![call("crew_set_tasks", task()), assign(Role::Reviewer)], "Updated the sample"),
     ] {
         let fixture = Fixture::new(Script([
@@ -804,7 +813,7 @@ fn mcp_memory_pass_tools_are_bound_to_the_pass_turn() -> Result<()> {
     assert!(engine.step()?);
     let coordinator = server(Role::Coordinator)?;
     for action in [&write, &feedback] {
-        assert!(!names(&coordinator).iter().any(|name| name == action["name"].as_str().unwrap()));
+        assert!(names(&coordinator).iter().any(|name| name == action["name"].as_str().unwrap()));
         assert_eq!(coordinator.call(action)["isError"], true);
     }
     let executor = loop {
@@ -817,11 +826,10 @@ fn mcp_memory_pass_tools_are_bound_to_the_pass_turn() -> Result<()> {
     assert_ne!(updated["isError"], true, "{updated}");
     while memory_passes(&fixture, &sid)? == 0 { assert!(engine.step()?); }
     assert!(engine.step()?);
+    // The pass runs in the Coordinator's live session: same connection, same tool list, other rights.
     let pass = server(Role::Coordinator)?;
-    assert!(!names(&pass).iter().any(|name| name.starts_with("crew_")));
+    assert_eq!(names(&pass), names(&coordinator));
     for action in [&write, &feedback] {
-        assert!(names(&pass).iter().any(|name| name == action["name"].as_str().unwrap()));
-        assert_eq!(coordinator.call(action)["isError"], true);
         let response = pass.call(action);
         assert_ne!(response["isError"], true, "{response}");
     }
@@ -906,7 +914,6 @@ fn a_published_memory_grant_dies_with_its_engine_and_never_replays() -> Result<(
     assert!(binding.is_string());
     drop(engine);
     assert_eq!(runtime(&fixture, &sid)?["active"]["driver_id"], binding);
-    assert!(!names(&pass).iter().any(|name| name == "memory_write"));
     let response = pass.call(&json!({"name":"memory_write","arguments":{"title":"Stale lesson","body":"This must be rejected."}}));
     assert_eq!(response["isError"], true);
     assert_eq!(pass.call(&json!({"name":"memory_query","arguments":{"query":"fixture"}}))["isError"], true);
@@ -1054,7 +1061,8 @@ fn pausing_a_live_memory_pass_revokes_the_driver_and_keeps_done() -> Result<()> 
     engine.command(Command::Pause)?;
     assert!(runtime(&fixture, engine.id())?["active"].is_null());
     assert_eq!(db::crew(&pass.store.conn, engine.id())?.status, "done");
-    assert!(!names(&pass).iter().any(|name| name == "memory_write"));
+    // The list stays the same for the prompt cache; the call is refused.
+    assert_eq!(pass.call(&json!({"name":"memory_write","arguments":{"title":"Late note","body":"Too late."}}))["isError"], true);
     Ok(())
 }
 
@@ -1079,7 +1087,9 @@ fn mcp_each_role_sees_only_its_own_tools() -> Result<()> {
             assert!(list.iter().any(|n| n == common), "{role} lacks {common}");
         }
         for name in &every {
-            assert_eq!(list.iter().any(|n| n == name), tools.contains(name), "{role} and {name}");
+            // The Coordinator's list also has the tools of its memory pass; outside it they are refused below.
+            let pass = role == Role::Coordinator && name.starts_with("memory_");
+            assert_eq!(list.iter().any(|n| n == name), tools.contains(name) || pass, "{role} and {name}");
         }
         assert!(!list.iter().any(|n| n.starts_with("workspace_")), "{role} sees team tools");
         for name in every.iter().filter(|n| !tools.contains(n)) {
@@ -1211,7 +1221,8 @@ impl Driver for Spy {
 }
 
 impl DriverFactory for SpyFactory {
-    fn build(&self, role: Role, _: &RoleConfig, _: Approvals, _: &super::driver::BuildContext<'_>) -> Result<Box<dyn Driver>> {
+    fn build(&self, role: Role, _: &RoleConfig, _: Approvals, context: &super::driver::BuildContext<'_>) -> Result<Box<dyn Driver>> {
+        anyhow::ensure!(context.resume.is_none(), "this agent cannot resume");
         let mut skip = self.skip.lock().unwrap();
         let cursor = skip.entry(role).or_default();
         let driver = MockDriver::from_script(&self.script, role, *cursor);
@@ -1406,6 +1417,9 @@ struct Stats {
     shutdowns: usize,
     approvals: Vec<Approvals>,
     models: Vec<(String, Option<String>)>,
+    /// Native sessions the engine asked to resume; refused unless `can_resume`.
+    resumes: Vec<(Role, String)>,
+    can_resume: bool,
     pass_shutdown: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
 }
 
@@ -1449,6 +1463,8 @@ impl Driver for Counting {
 impl DriverFactory for CountingFactory {
     fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, context: &super::driver::BuildContext<'_>) -> Result<Box<dyn Driver>> {
         let mut stats = self.stats.lock().unwrap();
+        stats.resumes.extend(context.resume.map(|id| (role, id.to_owned())));
+        anyhow::ensure!(context.resume.is_none() || stats.can_resume, "this agent cannot resume");
         stats.approvals.push(approvals);
         stats.bindings.insert(role, (context.frag_session.into(), context.driver_id.into()));
         // A new process continues the script where the earlier ones stopped.

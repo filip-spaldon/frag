@@ -11,11 +11,13 @@ pub(super) struct Rpc {
     next_id: u64,
     jsonrpc: bool,
     backlog: VecDeque<Item>,
+    /// Drops `session/update` frames: a loaded session replays its whole history.
+    pub replaying: bool,
 }
 
 impl Rpc {
     pub fn spawn(command: &mut Command, jsonrpc: bool) -> Result<Self> {
-        Ok(Self { child: JsonChild::spawn(command)?, next_id: 0, jsonrpc, backlog: VecDeque::new() })
+        Ok(Self { child: JsonChild::spawn(command)?, next_id: 0, jsonrpc, backlog: VecDeque::new(), replaying: false })
     }
 
     fn send(&mut self, mut value: Value) -> Result<()> {
@@ -58,6 +60,7 @@ impl Rpc {
                     ensure!(frame.get("error").is_none(), "{method} rejected: {}", frame["error"]["message"]);
                     return frame.get("result").cloned().with_context(|| format!("{method} returned no result"));
                 }
+                Item::Json(frame) if self.replaying && frame["method"] == "session/update" => {}
                 Item::Json(_) => {
                     ensure!(self.backlog.len() < 1024, "{method} returned too many interleaved frames");
                     self.backlog.push_back(item);

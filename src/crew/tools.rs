@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 const COORDINATOR: &[&str] = &["crew_run", "crew_set_tasks", "crew_task", "crew_ask_user", "crew_answer"];
+const LEVELS: [&str; 3] = ["simple", "normal", "hard"];
 const COMMON: &[&str] = &["crew_status"];
 
 pub fn names(role: Role) -> impl Iterator<Item = &'static str> {
@@ -20,16 +21,18 @@ pub fn names(role: Role) -> impl Iterator<Item = &'static str> {
 
 fn fields(name: &str) -> &'static [(&'static str, &'static str, bool)] {
     match name {
-        "crew_run" => &[("role", "string", true), ("instruction", "string", true), ("task", "integer", false)],
+        "crew_run" => &[("role", "string", true), ("instruction", "string", true), ("task", "integer", false), ("level", "string", false)],
         "crew_set_tasks" | "crew_submit_plan" => &[("tasks", "array", true)],
         "crew_task" => &[("id", "integer", true), ("status", "string", true), ("note", "string", true)],
-        "crew_ask" => &[("question", "string", true), ("options", "array", false), ("scope", "string", false)],
+        "crew_ask" => &[("question", "string", true), ("options", "array", false), ("scope", "string", false),
+            ("harder", "boolean", false)],
         "crew_ask_user" => &[("question", "string", true), ("options", "array", false), ("for", "integer", false), ("reason", "string", false)],
         "crew_answer" => &[("question_id", "integer", true), ("text", "string", true),
             ("source", "string", false), ("reason", "string", false)],
         "crew_done" => &[("summary", "string", true), ("verification", "string", true)],
         "crew_test" => &[("result", "string", true), ("evidence", "string", true), ("failures", "array", false)],
         "crew_review" => &[("verdict", "string", true), ("findings", "array", true)],
+        "crew_status" => &[("task", "integer", false)],
         "crew_diff" => &[("task", "integer", true), ("path", "string", false)],
         _ => &[],
     }
@@ -40,12 +43,14 @@ pub fn schema(name: &str) -> Value {
         let mut property = json!({"type":kind});
         if *field == "tasks" {
             property["items"] = json!({"type":"object","required":["title","verify_md"],"additionalProperties":false,
-                "properties":{"title":{"type":"string"},"details_md":{"type":"string"},"verify_md":{"type":"string"}}});
+                "properties":{"title":{"type":"string"},"details_md":{"type":"string"},"verify_md":{"type":"string"},
+                    "level":{"type":"string","enum":LEVELS}}});
         }
         let choices: &[&str] = match (*field, name) {
             ("role", _) => &["planner", "executor", "tester", "reviewer"],
             ("status", _) => &["pending", "skipped"],
             ("scope", _) => &["ordinary", "sensitive"],
+            ("level", _) => &LEVELS,
             ("result" | "verdict", _) => &["pass", "fail"],
             _ => &[],
         };
@@ -60,18 +65,18 @@ pub fn schema(name: &str) -> Value {
 
 pub fn definitions(role: Role) -> impl Iterator<Item = Value> {
     names(role).map(|name| json!({"name":name, "inputSchema":schema(name), "description":match name {
-        "crew_run" => "Assign one role its next turn. If the card shows no runnable task, create a task before assigning the Executor. End your turn after dispatch.",
-        "crew_set_tasks" => "Add verified tasks to the crew plan.",
+        "crew_run" => "Assign one role its next turn. For the Executor it runs the next task, or creates one from the instruction when none is runnable. level: simple is one clear step, normal (default) is clear work in a few files, hard has several parts, an unclear approach or risk. End your turn after dispatch.",
+        "crew_set_tasks" => "Add tasks to the crew plan, each with a verification step and a level.",
         "crew_task" => "Skip a pending task or reopen a skipped task.",
         "crew_ask_user" => "Pause for the user's answer. Forward a role's question using its inbox ID in for and say why in reason.",
         "crew_answer" => "Answer the current role question from known context. Give the reason if useful and set source to memory if the answer came from memory.",
-        "crew_submit_plan" => "Submit tasks with verification steps.",
+        "crew_submit_plan" => "Submit tasks, each with a verification step and a level.",
         "crew_done" => "Finish the active Executor task. Send exactly two strings: summary and verification. The task ID is implicit.",
         "crew_test" => "Report test result and evidence.",
         "crew_review" => "Report review verdict and findings.",
-        "crew_ask" => "Ask the Coordinator a question and end this turn. Mark scope, deletion, outside files and public actions sensitive.",
+        "crew_ask" => "Ask the Coordinator a question and end this turn. Mark scope, deletion, outside files and public actions sensitive. The Executor sets harder to true when the task is harder than its level: it runs again one level up.",
         "crew_diff" => "Read a crew task's recorded diff.",
-        _ => "Read crew status, tasks and diff statistics.",
+        _ => "Read crew status, tasks and diff statistics. With a task number: its details, full reports and findings, and the user's messages.",
     }}))
 }
 
@@ -92,6 +97,7 @@ pub fn validate(role: Role, name: &str, args: &Value) -> Result<()> {
         let valid = match kind {
             "string" => value.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 16_000 && !s.contains('\0')),
             "integer" => value.as_i64().is_some_and(|i| i > 0),
+            "boolean" => value.is_boolean(),
             "array" => value.as_array().is_some_and(|values| values.len() <= 100),
             _ => false,
         };
@@ -103,6 +109,9 @@ pub fn validate(role: Role, name: &str, args: &Value) -> Result<()> {
     }
     if let Some(scope) = args.get("scope") {
         ensure!(matches!(scope.as_str(), Some("ordinary" | "sensitive")), "invalid question scope");
+    }
+    if let Some(level) = args.get("level") {
+        ensure!(level.as_str().is_some_and(|level| LEVELS.contains(&level)), "expected level simple, normal or hard");
     }
     for field in ["result", "verdict"] {
         if let Some(value) = args.get(field) {
@@ -189,13 +198,30 @@ pub(super) fn call_active(db: &Connection, sid: &str, role: Role, turn: &str, na
         "crew_status" => {
             let crew = db::crew(db, sid)?;
             let tasks = db::tasks(db, sid)?;
+            let mut runtime: Value = serde_json::from_str(&crew.runtime)?;
+            let levels = runtime["levels"].take();
+            let context = runtime["context"].as_str().unwrap_or_default().to_owned();
+            let user: Vec<_> = db::events(db, sid)?.into_iter()
+                // The goal of a continued crew is an older session's history, not the user's words.
+                .filter(|event| event.kind == "user" && (context.is_empty() || !event.text.contains(&context))).map(|event| event.text).collect();
+            if let Some(number) = args["task"].as_i64() {
+                let Some(task) = tasks.iter().find(|task| task.id == number) else {
+                    let error = "task does not belong to this crew";
+                    db::resolve(db, sid, id, "rejected", &json!(error), "engine")?;
+                    bail!(error);
+                };
+                let reports: Vec<_> = db::reports(db, sid)?.into_iter().filter(|report| report.task == Some(number))
+                    .map(|report| json!({"role":report.role,"tool":report.kind,"report":report.body})).collect();
+                db::resolve(db, sid, id, "handled", &Value::Null, "engine")?;
+                return Ok(json!({"session":sid,"task":task,"level":levels[number.to_string()],"reports":reports,"user_messages":user}).to_string());
+            }
             let tasks: Vec<_> = tasks.iter().map(|task| json!({
                 "id":task.id, "title":task.input.title, "status":task.status,
-                "tries":task.tries, "diff_stat":task.diff_stat,
+                "tries":task.tries, "diff_stat":task.diff_stat, "level":levels[task.id.to_string()],
             })).collect();
             db::resolve(db, sid, id, "handled", &Value::Null, "engine")?;
             Ok(json!({"session":sid,"status":crew.status,"approvals":crew.approvals,
-                "changes":crew.changes,"tasks":tasks}).to_string())
+                "changes":crew.changes,"tasks":tasks,"user_messages":user}).to_string())
         }
         "crew_diff" => {
             let diff = (|| {

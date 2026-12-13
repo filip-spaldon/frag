@@ -99,6 +99,8 @@ impl PlanView {
                 lines.extend(wrap_line(&verify, width));
             }
             let checks = [
+                data.runtime.levels.get(&task.id).map(ToString::to_string),
+                chat.ran_on(task.id),
                 (task.tries > 0).then(|| format!("{} {}", task.tries, plural(task.tries as usize, "try", "tries"))),
                 verdict("Test", task.test.as_ref(), "result"),
                 verdict("Review", task.review.as_ref(), "verdict"),

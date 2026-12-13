@@ -36,10 +36,13 @@ pub(super) struct AgyDriver {
 impl AgyDriver {
     pub fn launch(req: HeadlessRequest, cfg: &AgentCfg, paths: &Paths) -> Result<Self> {
         let (mut command, setup) = AgyAdapter::new(paths.agy_root()).headless_command(&req, cfg)?;
-        Self::spawn(&mut command, setup, req.effort)
+        Self::open(&mut command, setup, req.effort, req.resume.as_deref())
     }
 
-    fn spawn(command: &mut Command, setup: AcpSetup, effort: String) -> Result<Self> {
+    #[cfg(test)]
+    fn spawn(command: &mut Command, setup: AcpSetup, effort: String) -> Result<Self> { Self::open(command, setup, effort, None) }
+
+    fn open(command: &mut Command, setup: AcpSetup, effort: String, resume: Option<&str>) -> Result<Self> {
         let mut rpc = Rpc::spawn(command, true)?;
         let init = rpc.call("initialize", json!({
             "protocolVersion":1,"clientCapabilities":{},
@@ -48,11 +51,23 @@ impl AgyDriver {
         ensure!(init["protocolVersion"] == 1, "unsupported Antigravity ACP version");
         // LIVE-CHECK: a disposable ACP session worked without MCP. Verify the stdio frag
         // server and its env in an authenticated session before choosing a fallback.
-        let result = rpc.call("session/new", json!({"cwd":setup.cwd,"mcpServers":setup.mcp_servers}))?;
-        let session = result["sessionId"].as_str().context("Antigravity omitted the session id")?;
+        let mut params = json!({"cwd":setup.cwd,"mcpServers":setup.mcp_servers});
+        let (result, session) = if let Some(id) = resume {
+            ensure!(init["agentCapabilities"]["loadSession"] == true, "Antigravity cannot load a session");
+            params["sessionId"] = json!(id);
+            rpc.replaying = true;
+            let result = rpc.call("session/load", params)?;
+            rpc.replaying = false;
+            (result, id.to_owned())
+        } else {
+            let result = rpc.call("session/new", params)?;
+            let session = result["sessionId"].as_str().context("Antigravity omitted the session id")?.to_owned();
+            (result, session)
+        };
         let mut driver = Self {
-            rpc, session: session.into(), effort, config: result["configOptions"].clone(), context_window: None,
-            preamble: Some(setup.preamble), active: None, interrupted: false, structured: false,
+            rpc, session, effort, config: result["configOptions"].clone(), context_window: None,
+            // A loaded session already has its instructions.
+            preamble: resume.is_none().then_some(setup.preamble), active: None, interrupted: false, structured: false,
             text: String::new(), events: VecDeque::new(), permissions: BTreeMap::new(), tools: BTreeMap::new(),
         };
         let mut options = setup.options;
@@ -115,7 +130,7 @@ impl AgyDriver {
                 self.permissions.insert(id.clone(), (frame["id"].clone(), params["options"].clone()));
                 let mut description = call["title"].as_str().unwrap_or("Antigravity tool approval").to_owned();
                 if let Some(input) = call.get("rawInput").filter(|input| !input.is_null()) {
-                    description.push_str(&format!("\n{input}"));
+                    describe_input(&mut description, input);
                 }
                 self.events.push_back(DriverEvent::Permission {
                     id, description,
@@ -221,6 +236,23 @@ impl AgyDriver {
             }
         }
     }
+}
+
+/// Adds what the title leaves out: a command once and its folder; raw JSON only for other tools.
+fn describe_input(description: &mut String, input: &Value) {
+    let field = |names: &[&str]| names.iter().find_map(|name| input[name].as_str()).filter(|text| !text.is_empty());
+    let Some(command) = field(&["CommandLine", "commandLine", "command"]) else {
+        description.push_str(&format!("\n{input}"));
+        return;
+    };
+    if !description.contains(command) { description.push_str(&format!("\n{command}")); }
+    if let Some(folder) = field(&["Cwd", "cwd"]) { description.push_str(&format!("\nin {folder}")); }
+    // Anything else the call asks for stays visible: the user approves all of it.
+    const SHOWN: [&str; 8] = ["CommandLine", "commandLine", "command", "Cwd", "cwd", "WaitMsBeforeAsync", "toolAction", "toolSummary"];
+    let rest: serde_json::Map<_, _> = input.as_object().into_iter().flatten()
+        .filter(|(name, value)| !SHOWN.contains(&name.as_str()) && !value.is_null())
+        .map(|(name, value)| (name.clone(), value.clone())).collect();
+    if !rest.is_empty() { description.push_str(&format!("\n{}", Value::from(rest))); }
 }
 
 fn crew_mcp_name(call: &Value) -> Option<&str> {

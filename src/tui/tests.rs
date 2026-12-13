@@ -5515,7 +5515,7 @@ fn crew_new_dialog_matches_the_160_by_40_design() -> anyhow::Result<()> {
     type_str(&mut fx.app, "frag crew ls a alias fcl");
     for _ in 0..3 { fx.app.on_key(code(KeyCode::Down)); }
     type_str(&mut fx.app, "~/.config/zsh");
-    for _ in 0..3 { fx.app.on_key(code(KeyCode::Down)); }
+    for _ in 0..4 { fx.app.on_key(code(KeyCode::Down)); }
     settle_catalogs(&mut fx.app);
     settle_folder(&mut fx.app);
     let out = crew_pane(&render(&mut fx.app, 160, 40), "New session");
@@ -5530,6 +5530,7 @@ fn crew_new_dialog_matches_the_160_by_40_design() -> anyhow::Result<()> {
 │ Track also  ~/.config/zsh  outside the repo; files agents edit elsewhere are added too             │
 │ Approvals   (•) auto   ( ) bypass   ( ) ask                            /approvals changes it later │
 │ Questions   (•) ask when unclear   ( ) assume and list the assumptions                             │
+│ Routing     (•) auto by difficulty   ( ) fixed roles                     /routing changes it later │
 │ Preset       default   cheap   review-only                                   ctrl+s Save as preset │
 │                                                                                                    │
 │   Role          Agent    Model               Effort   5h quota                                     │
@@ -5540,7 +5541,6 @@ fn crew_new_dialog_matches_the_160_by_40_design() -> anyhow::Result<()> {
 │   Tester        Claude   claude-sonnet-5-5   medium   CL 31%                                       │
 │   Reviewer      Agy      gemini-fixture      high     AG 12%                                       │
 │   Coordinator and Executor are required; Planner, Tester and Reviewer can be off.                  │
-│                                                                                                    │
 │                                                                                                    │
 │                                                                                                    │
 │ enter Start   tab Next field   ←→ Change   ctrl+s Save preset   esc Cancel                         │
@@ -5698,7 +5698,7 @@ fn crew_dialog_and_picker_scroll_at_short_and_narrow_sizes() -> anyhow::Result<(
         fx.app.ctx.cfg.crew.presets.insert(format!("preset-{i:02}-long-name"), Default::default());
     }
     fx.app.on_key(ch('n'));
-    for _ in 0..6 { fx.app.on_key(code(KeyCode::Down)); }
+    for _ in 0..7 { fx.app.on_key(code(KeyCode::Down)); }
     fx.app.on_key(code(KeyCode::Left)); // Last preset is scrolled into the same row.
     for (w, h) in [(160, 8), (60, 16), (50, 30)] {
         let out = render(&mut fx.app, w, h);

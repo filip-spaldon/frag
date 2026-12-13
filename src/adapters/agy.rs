@@ -209,6 +209,16 @@ impl AgyAdapter {
         }.into()));
         let mut c = command(&cfg.binary, home);
         c.args(["acp", "--disable-telemetry"]);
+        if req.access == super::Access::ToolsOnly {
+            c.arg("--include-default-customizations=false");
+        }
+        // HOME isolates Agy's profile. Keep the caller's existing Rust toolchain.
+        for (key, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+            let path = req.frag_paths.home.join(dir);
+            if std::env::var_os(key).is_none() && path.is_dir() {
+                c.env(key, path);
+            }
+        }
         if grant == super::Grant::Bypass {
             c.arg("--dangerously-skip-permissions");
         }

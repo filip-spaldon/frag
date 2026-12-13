@@ -35,6 +35,20 @@ pub(super) fn plugin(generated: &Path, agents: &[(String, std::path::PathBuf)]) 
     Ok(dir)
 }
 
+/// Preserve the plugin namespace (including references between skills) without
+/// loading its manifest, commands, hooks or servers. Only the skill folders are linked.
+pub(super) fn skill_plugin(root: &Path, index: usize, name: &str, skills: &[std::path::PathBuf]) -> Result<std::path::PathBuf> {
+    let dir = root.join(format!("plugin-{index}"));
+    std::fs::create_dir_all(dir.join(".claude-plugin"))?;
+    std::fs::write(dir.join(".claude-plugin/plugin.json"), json!({"name":name}).to_string())?;
+    std::fs::create_dir(dir.join("skills"))?;
+    for skill in skills {
+        let leaf = skill.file_name().context("missing plugin skill name")?;
+        std::os::unix::fs::symlink(skill, dir.join("skills").join(leaf))?;
+    }
+    Ok(dir)
+}
+
 pub(super) fn edit_path(input: impl Read) -> Result<Option<String>> {
     const MAX_HOOK_BYTES: u64 = 4 << 20;
     let mut bytes = Vec::new();

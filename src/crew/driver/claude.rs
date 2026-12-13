@@ -2,8 +2,8 @@ use super::{Answer, Applied, Driver, DriverEvent, RequestId, TurnInput, CONTROL_
 use super::process::{Item, JsonChild};
 use crate::adapters::{HeadlessRequest, claude::{ClaudeAdapter, headless_mcp_json, headless_system_prompt}};
 use crate::config::{AgentCfg, Paths};
-use super::super::model::{Approvals, ContextUsage};
-use crate::launch::{PrivateMcp, write_private_mcp, write_private_prompt};
+use super::super::{hook, model::{Access, Approvals, ContextUsage, Role}};
+use crate::launch::{PrivateMcp, write_private_mcp, write_private_prompt, write_private_settings};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 
 pub(super) struct ClaudeDriver {
     child: JsonChild,
-    _private_files: Option<(PrivateMcp, PrivateMcp)>,
-    _plugin: Option<tempfile::TempDir>,
+    _files: Option<LaunchFiles>,
     events: VecDeque<DriverEvent>,
     pending: BTreeMap<String, Value>,
     native_id: Option<String>,
@@ -28,19 +27,63 @@ pub(super) struct ClaudeDriver {
     cost: f64,
 }
 
+struct LaunchFiles {
+    _private: [PrivateMcp; 3],
+    _plugin: Option<tempfile::TempDir>,
+}
+
+impl LaunchFiles {
+    fn prepare(req: &mut HeadlessRequest, paths: &Paths) -> Result<Self> {
+        let dir = paths.generated.join("claude");
+        let mcp = write_private_mcp(&dir, &headless_mcp_json(req)?)?;
+        let prompt = write_private_prompt(&dir, &headless_system_prompt(req)?)?;
+        let home = paths.claude_root();
+        // Keep auth, memory, environment, sandbox and permission rules. A settings
+        // overlay alone cannot subtract hooks from the interactive settings.
+        let mut settings: serde_json::Map<String, Value> =
+            serde_json::from_slice(&std::fs::read(home.join("settings.json"))?)?;
+        for key in ["hooks", "disableAllHooks", "statusLine", "theme", "enabledPlugins", "extraKnownMarketplaces"] {
+            settings.remove(key);
+        }
+        let mut enabled = serde_json::Map::new();
+        let inj = &mut req.injection;
+        inj.plugin_dirs.clear();
+        let plugin = if req.access == Access::ToolsOnly {
+            None
+        } else {
+            let crew = hook::plugin(&dir, &inj.subagents)?;
+            inj.plugin_dirs.push(crew.path().to_owned());
+            // With the user settings source off, explicitly expose the synced skills.
+            if home.join("skills").is_dir() {
+                std::os::unix::fs::symlink(home.join("skills"), crew.path().join("skills"))?;
+            }
+            for installed in crate::env::claude_plugins(paths) {
+                let name = installed.id.split('@').next().unwrap_or_default();
+                if name == "security-guidance" {
+                    if req.role == Role::Reviewer && installed.install_path.is_dir() {
+                        enabled.insert(installed.id, true.into());
+                    }
+                } else if !installed.skills.is_empty() {
+                    inj.plugin_dirs.push(hook::skill_plugin(crew.path(), inj.plugin_dirs.len(), name, &installed.skills)?);
+                }
+            }
+            Some(crew)
+        };
+        settings.insert("enabledPlugins".into(), Value::Object(enabled));
+        let settings = write_private_settings(&dir, &serde_json::to_string(&settings)?)?;
+        inj.settings_file = Some(settings.path.clone());
+        inj.mcp_config_file = Some(mcp.path.clone());
+        inj.system_prompt_file = Some(prompt.path.clone());
+        Ok(Self { _private: [mcp, prompt, settings], _plugin: plugin })
+    }
+}
+
 impl ClaudeDriver {
     pub fn launch(mut req: HeadlessRequest, cfg: &AgentCfg, paths: &Paths) -> Result<Self> {
-        let dir = paths.generated.join("claude");
-        let mcp = write_private_mcp(&dir, &headless_mcp_json(&req)?)?;
-        let prompt = write_private_prompt(&dir, &headless_system_prompt(&req)?)?;
-        req.injection.mcp_config_file = Some(mcp.path.clone());
-        req.injection.system_prompt_file = Some(prompt.path.clone());
-        let plugin = super::super::hook::plugin(&dir, &req.injection.subagents)?;
-        req.injection.plugin_dir = Some(plugin.path().to_owned());
+        let files = LaunchFiles::prepare(&mut req, paths)?;
         let mut command = ClaudeAdapter::new(paths.claude_root()).headless_command(&req, cfg)?;
         command.env("FRAG_CREW_EXECUTABLE", req.injection.frag_bin.as_ref().context("missing frag executable")?);
-        let mut driver = Self::spawn(&mut command, &req.model, &req.effort, Some((mcp, prompt)))?;
-        driver._plugin = Some(plugin);
+        let mut driver = Self::spawn(&mut command, &req.model, &req.effort, Some(files))?;
         driver.approvals = (req.grant() != crate::adapters::Grant::ReadOnly).then_some(req.approvals);
         match (&req.resume, driver.native_id()) {
             (Some(expected), Some(id)) => ensure!(id == expected, "Claude did not resume the requested session"),
@@ -49,9 +92,9 @@ impl ClaudeDriver {
         Ok(driver)
     }
 
-    fn spawn(command: &mut Command, model: &str, effort: &str, files: Option<(PrivateMcp, PrivateMcp)>) -> Result<Self> {
+    fn spawn(command: &mut Command, model: &str, effort: &str, files: Option<LaunchFiles>) -> Result<Self> {
         let mut driver = Self {
-            child: JsonChild::spawn(command)?, _private_files: files, _plugin: None, events: VecDeque::new(),
+            child: JsonChild::spawn(command)?, _files: files, events: VecDeque::new(),
             pending: BTreeMap::new(), native_id: None, expected_resume: None, model: model.into(), effort: effort.into(),
             active: false, prompt_usage: None, approvals: None, interrupted: false, cost: 0.0,
         };

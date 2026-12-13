@@ -39,6 +39,7 @@ pub fn codex_hooks(paths: &Paths) -> PathBuf {
 #[derive(Clone, Debug, Default)]
 pub struct Plugin {
     pub id: String,
+    pub install_path: PathBuf,
     pub skills: Vec<PathBuf>,
     pub agents: Vec<PathBuf>,
     pub commands: usize,
@@ -77,6 +78,7 @@ pub fn claude_plugins(paths: &Paths) -> Vec<Plugin> {
         }
         out.push(Plugin {
             id: id.clone(),
+            install_path: path.clone(),
             skills: entries("skills", &|p: &Path| p.join("SKILL.md").is_file()),
             agents: entries("agents", &|p: &Path| p.extension().is_some_and(|x| x == "md")),
             commands: entries("commands", &|p: &Path| p.is_file()).len(),
@@ -569,6 +571,39 @@ mod tests {
     }
 
     #[test]
+    fn sync_preserves_interactive_settings_and_assets_for_direct_launches() -> Result<()> {
+        let (_d, paths) = fx();
+        write(&paths.config_dir.join("config.toml"), r#"[frag]
+agents = ["claude", "codex", "agy"]"#)?;
+        let cfg = Config::load(&paths)?;
+        let full = serde_json::json!({"theme":"custom", "statusLine":{"type":"command","command":"status"},
+            "hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"start"}]}]}, "enabledPlugins":{"tools@test":true}});
+        write(&claude_settings(&paths), &full.to_string())?;
+        write(&paths.config_dir.join("claude/themes/custom.json"), "{}")?;
+        write(&codex_config(&paths), "[tui]\ntheme = 'custom'\n[features]\nhooks = true\nplugins = true\n")?;
+        write(&codex_hooks(&paths), r#"{"hooks":{"SessionStart":[]}}"#)?;
+        write(&agy_settings(&paths), r#"{"theme":"custom"}"#)?;
+        sync(&paths, &cfg)?;
+        sync(&paths, &cfg)?;
+
+        let (cl, cx, agy) = (paths.claude_root(), paths.codex_root(), paths.agy_root());
+        let synced = read_json(&cl.join("settings.json"))?;
+        for (key, value) in full.as_object().unwrap() { assert_eq!(synced[key], *value); }
+        assert!(cl.join("themes/custom.json").is_file() && cl.join("agents/rev.md").is_file());
+        let doc: toml::Table = toml::from_str(&fs::read_to_string(cx.join("config.toml"))?)?;
+        assert_eq!(doc["tui"]["theme"].as_str(), Some("custom"));
+        for feature in ["hooks", "plugins"] { assert_eq!(doc["features"][feature].as_bool(), Some(true)); }
+        assert!(doc["mcp_servers"]["frag"].is_table());
+        assert_eq!(fs::read(cx.join("hooks.json"))?, fs::read(codex_hooks(&paths))?);
+        assert!(fs::read_to_string(cx.join("AGENTS.md"))?.contains("- rev:"));
+        assert_eq!(read_json(&agy.join("antigravity-cli/settings.json"))?["theme"], "custom");
+        assert!(read_json(&agy.join("config/mcp_config.json"))?["mcpServers"]["frag"].is_object());
+        assert!(agy.join("config/agents/rev.md").is_file());
+        for root in [cl, cx, agy.join("config")] { assert!(root.join("skills/alpha/SKILL.md").is_file()); }
+        Ok(())
+    }
+
+    #[test]
     fn agy_model_change_survives_the_next_launch_and_becomes_the_default() {
         let (_d, paths) = fx();
         write(&agy_settings(&paths), "{\n  \"model\": \"Gemini X (Low)\"\n}\n").unwrap();
@@ -635,11 +670,14 @@ mod tests {
         )
         .unwrap();
         write(&claude_settings(&paths), r#"{"enabledPlugins":{"p@m":true}}"#).unwrap();
+        write(&paths.config_dir.join("config.toml"), r#"[frag]
+agents = ["claude", "codex", "agy"]"#).unwrap();
         let cfg = Config::load(&paths).unwrap();
         sync(&paths, &cfg).unwrap();
         let (cl, cx) = (paths.claude_root(), paths.codex_root());
         assert!(fs::symlink_metadata(cl.join("skills/alpha")).is_err(), "Claude has alpha from its plugin");
         assert_eq!(fs::read_link(cx.join("skills/gamma")).unwrap(), plug.join("skills/gamma"));
+        assert_eq!(fs::read_link(paths.agy_root().join("config/skills/gamma")).unwrap(), plug.join("skills/gamma"));
         assert_eq!(fs::read_link(cx.join("skills/alpha")).unwrap(), plug.join("skills/alpha"), "Codex gets the live plugin skill");
         assert!(fs::read_to_string(cx.join("AGENTS.md")).unwrap().contains("- helper: Helps."));
         // A skill installed by Codex in its frag home becomes shared, so Claude gets it too.

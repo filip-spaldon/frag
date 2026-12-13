@@ -190,38 +190,46 @@ impl DriverFactory for RealFactory {
 
     fn build(&self, role: Role, spec: &RoleConfig, approvals: Approvals, context: &BuildContext<'_>) -> Result<Box<dyn Driver>> {
         let cfg = Config::load(context.paths)?;
-        let mut injection = crate::launch::shared_injection(context.paths, &cfg, spec.agent, context.cwd)?;
-        if role.access() == Access::ToolsOnly {
-            injection.mcp.clear();
-            // LIVE-CHECK: Codex read-only sandbox and Agy plan mode still expose some
-            // vendor tools. Verify a supported way to remove them from the Coordinator.
-        }
-        let subagents = role_subagents(context.paths, &cfg, role, spec);
-        injection.subagents = subagents.iter().map(|(name, _, file)| (name.clone(), file.clone())).collect();
-        let allowed: Vec<String> = subagents.iter().map(|(name, _, _)| name.clone()).collect();
-        // Claude: enforced with deny rules. Codex: no agent tools when none is allowed, otherwise
-        // the role instructions say so, as for Agy.
-        injection.denied_subagents = denied_subagents(context.paths, &allowed);
-        let scope = crate::render::subagent_scope_note(&allowed);
-        injection.instructions_text = match spec.agent {
-            AgentKind::Claude => None,
-            AgentKind::Codex => Some(format!("{}{scope}", crate::render::codex_instructions_for(context.paths, &cfg,
-                &|name| role.access() != Access::ToolsOnly && spec.allows_subagent(name)))),
-            AgentKind::Agy => Some(format!("{}{}{scope}", crate::render::agy_instructions(context.paths),
-                crate::render::subagents_section(&subagents, "follow it yourself, or give its instructions and the task to a separate process"))),
-        };
-        let req = HeadlessRequest {
-            cwd: context.cwd.to_owned(), model: spec.model.clone(), effort: spec.effort.clone(),
-            crew: context.crew.to_owned(), role, frag_session: context.frag_session.to_owned(),
-            driver_id: context.driver_id.to_owned(), resume: context.resume.map(str::to_owned), frag_paths: context.paths.clone(),
-            role_prompt: context.instructions.to_owned(), access: role.access(), approvals, injection,
-        };
+        let req = role_request(role, spec, approvals, context, &cfg)?;
         match spec.agent {
             AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(req, cfg.agent(spec.agent), context.paths)?)),
             AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(req, cfg.agent(spec.agent), context.paths)?)),
             AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(req, cfg.agent(spec.agent), context.paths)?)),
         }
     }
+}
+
+fn role_request(role: Role, spec: &RoleConfig, approvals: Approvals, context: &BuildContext<'_>, cfg: &Config) -> Result<HeadlessRequest> {
+    let mut injection = crate::launch::shared_injection(context.paths, cfg, spec.agent, context.cwd)?;
+    if role.access() == Access::ToolsOnly {
+        injection.mcp.clear();
+        // LIVE-CHECK: Codex read-only sandbox and Agy plan mode still expose some
+        // vendor tools. Verify a supported way to remove them from the Coordinator.
+    }
+    let subagents = role_subagents(context.paths, cfg, role, spec);
+    injection.subagents = subagents.iter().map(|(name, _, file)| (name.clone(), file.clone())).collect();
+    let allowed: Vec<String> = subagents.iter().map(|(name, _, _)| name.clone()).collect();
+    // Claude: enforced with deny rules. Codex: no agent tools when none is allowed, otherwise
+    // the role instructions say so, as for Agy.
+    injection.denied_subagents = denied_subagents(context.paths, &allowed);
+    let scope = if role.access() == Access::ToolsOnly {
+        String::new()
+    } else {
+        crate::render::subagent_scope_note(&allowed)
+    };
+    injection.instructions_text = match spec.agent {
+        AgentKind::Claude => None,
+        AgentKind::Codex => Some(format!("{}{scope}", crate::render::codex_instructions_for(context.paths, cfg,
+            &|name| role.access() != Access::ToolsOnly && spec.allows_subagent(name)))),
+        AgentKind::Agy => Some(format!("{}{}{scope}", crate::render::agy_instructions(context.paths),
+            crate::render::subagents_section(&subagents, "follow it yourself, or give its instructions and the task to a separate process"))),
+    };
+    Ok(HeadlessRequest {
+        cwd: context.cwd.to_owned(), model: spec.model.clone(), effort: spec.effort.clone(),
+        crew: context.crew.to_owned(), role, frag_session: context.frag_session.to_owned(),
+        driver_id: context.driver_id.to_owned(), resume: context.resume.map(str::to_owned), frag_paths: context.paths.clone(),
+        role_prompt: context.instructions.to_owned(), access: role.access(), approvals, injection,
+    })
 }
 
 /// The shared subagents a role may use: those enabled for its agent and in its own list. The
@@ -305,4 +313,45 @@ mod test_support {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn role_startup_instructions() -> Result<()> {
+    use crate::{adapters::{agy, claude, codex}, crew::prompts};
+    use std::fs;
+
+    let dir = tempfile::tempdir()?;
+    let paths = Paths::with_home(dir.path());
+    fs::create_dir_all(paths.config_dir.join("agents"))?;
+    fs::write(paths.config_dir.join("config.toml"), r#"[frag]
+agents = ["claude", "codex", "agy"]"#)?;
+    fs::write(paths.config_dir.join("AGENTS.md"), "Shared instructions.")?;
+    fs::write(paths.config_dir.join("agents/lint.md"), "---\nname: lint\ndescription: Check style.\n---\n")?;
+    let cfg = Config::load(&paths)?;
+    for role in Role::ALL {
+        for agent in AgentKind::ALL {
+            let spec = RoleConfig { agent, model: String::new(), effort: String::new(), subagents: Vec::new() };
+            let mut instructions = prompts::load(&paths.config_dir, role)?;
+            if role == Role::Executor {
+                instructions.push_str("\n\n");
+                instructions.push_str(prompts::executor_handoff(agent));
+            }
+            let context = BuildContext { paths: &paths, cwd: dir.path(), crew: "crew", frag_session: "session",
+                driver_id: "driver", instructions: &instructions, resume: None };
+            let req = role_request(role, &spec, Approvals::Ask, &context, &cfg)?;
+            let text = match agent {
+                AgentKind::Claude => claude::headless_system_prompt(&req)?,
+                AgentKind::Codex => codex::CodexAdapter::new(paths.codex_root()).headless_command(&req, cfg.agent(agent))?.1.developer_instructions,
+                AgentKind::Agy => agy::AgyAdapter::new(paths.agy_root()).headless_command(&req, cfg.agent(agent))?.1.preamble,
+            };
+            println!("{role} {agent} {} bytes", text.len());
+            assert!(text.starts_with("Shared instructions.") && text.ends_with(&instructions));
+            let catalog = agent != AgentKind::Claude && role != Role::Coordinator;
+            assert_eq!(text.contains("- lint: Check style."), catalog);
+            assert_eq!(text.contains("## Subagent scope"), catalog);
+            assert_eq!(req.injection.subagents.is_empty(), role == Role::Coordinator);
+        }
+    }
+    Ok(())
 }

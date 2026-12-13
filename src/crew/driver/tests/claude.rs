@@ -183,3 +183,85 @@ print(json.dumps(dict(type='result', subtype='success')))
     assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
     Box::new(driver).shutdown()
 }
+
+#[test]
+fn role_files_keep_skills_and_capture_without_interactive_plugins() -> Result<()> {
+    use crate::{config::Config, crew::driver::{BuildContext, RoleConfig, role_request}, env, model::AgentKind};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir()?;
+    let paths = Paths::with_home(dir.path());
+    let home = paths.claude_root();
+    fs::create_dir_all(paths.config_dir.join("claude"))?;
+    fs::create_dir_all(paths.skills_dir().join("shared"))?;
+    fs::write(paths.skills_dir().join("shared/SKILL.md"), "Shared skill")?;
+    let plugins = home.join("plugins");
+    for name in ["tools", "security-guidance", "off"] {
+        let root = plugins.join(name);
+        fs::create_dir_all(root.join("skills/check"))?;
+        fs::write(root.join("skills/check/SKILL.md"), name)?;
+        fs::create_dir_all(root.join("hooks"))?;
+        let event = if name == "security-guidance" { "PreToolUse" } else { "SessionStart" };
+        fs::write(root.join("hooks/hooks.json"), json!({"hooks":{(event):[{"hooks":[{"type":"command","command":"example"}]}]}}).to_string())?;
+    }
+    fs::write(plugins.join("installed_plugins.json"), json!({"plugins":{
+        "tools@test":[{"installPath":plugins.join("tools")}],
+        "security-guidance@test":[{"installPath":plugins.join("security-guidance")}],
+        "security-guidance@missing":[{"installPath":plugins.join("missing")}],
+        "security-guidance@disabled":[{"installPath":plugins.join("off")}],
+        "off@test":[{"installPath":plugins.join("off")}]
+    }}).to_string())?;
+    let full = json!({
+        "hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"user"}]}]},
+        "theme":"dark", "statusLine":{"type":"command","command":"status"}, "disableAllHooks":false,
+        "env":{"API_TOKEN":"fixture-secret"}, "permissions":{"deny":["Read(.env)"]},
+        "enabledPlugins":{"tools@test":true, "security-guidance@test":true,
+            "security-guidance@missing":true, "security-guidance@disabled":false, "off@test":false}
+    });
+    fs::write(env::claude_settings(&paths), full.to_string())?;
+    let cfg = Config::load(&paths)?;
+    let spec = RoleConfig { agent: AgentKind::Claude, model: String::new(), effort: String::new(), subagents: vec![] };
+    let context = BuildContext { paths: &paths, cwd: dir.path(), crew: "crew", frag_session: "session",
+        driver_id: "driver", instructions: "role", resume: None };
+    for role in Role::ALL {
+        let mut req = role_request(role, &spec, Approvals::Ask, &context, &cfg)?;
+        let files = LaunchFiles::prepare(&mut req, &paths)?;
+        let cmd = ClaudeAdapter::new(home.clone()).headless_command(&req, cfg.agent(spec.agent))?;
+        let args = cmd.get_args().collect::<Vec<_>>();
+        assert!(!args.iter().any(|arg| arg.to_string_lossy().contains("fixture-secret")));
+        let file = req.injection.settings_file.as_ref().unwrap();
+        assert!(args.windows(2).any(|pair| pair[0] == "--settings" && pair[1] == file));
+        assert_eq!(fs::metadata(file)?.permissions().mode() & 0o777, 0o600);
+        let settings: Value = serde_json::from_slice(&fs::read(file)?)?;
+        let synced: Value = serde_json::from_slice(&fs::read(home.join("settings.json"))?)?;
+        println!("{role} Claude settings (compact JSON) {} -> {} bytes", synced.to_string().len(), settings.to_string().len());
+        for key in ["hooks", "theme", "statusLine", "disableAllHooks"] {
+            assert!(settings.get(key).is_none());
+        }
+        assert_eq!(settings["permissions"], full["permissions"]);
+        assert_eq!(settings["env"], full["env"]);
+        assert_eq!(settings["autoMemoryDirectory"], json!(paths.memory_dir()));
+        let enabled = if role == Role::Reviewer { json!({"security-guidance@test":true}) } else { json!({}) };
+        assert_eq!(settings["enabledPlugins"], enabled);
+        let dirs: Vec<_> = args.windows(2).filter(|pair| pair[0] == "--plugin-dir")
+            .map(|pair| std::path::Path::new(pair[1])).collect();
+        if role == Role::Coordinator {
+            assert!(dirs.is_empty() && files._plugin.is_none());
+        } else {
+            assert_eq!(dirs.len(), 2);
+            let hooks: Value = serde_json::from_slice(&fs::read(dirs[0].join("hooks/hooks.json"))?)?;
+            assert!(hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().contains("crew hook pre-tool"));
+            assert!(hooks["hooks"].get("SessionStart").is_none());
+            assert_eq!(fs::read_to_string(dirs[0].join("skills/shared/SKILL.md"))?, "Shared skill");
+            assert_eq!(fs::read_to_string(dirs[1].join("skills/check/SKILL.md"))?, "tools");
+            assert!(!dirs[1].join("hooks").exists());
+            assert_eq!(fs::read_to_string(dirs[1].join(".claude-plugin/plugin.json"))?, r#"{"name":"tools"}"#);
+        }
+        drop(files);
+        assert!(!file.exists() && dirs.iter().all(|d| !d.exists()));
+        let unchanged: Value = serde_json::from_slice(&fs::read(home.join("settings.json"))?)?;
+        assert_eq!(synced, unchanged);
+        for (key, value) in full.as_object().unwrap() { assert_eq!(synced[key], *value); }
+    }
+    Ok(())
+}

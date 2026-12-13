@@ -14,6 +14,7 @@ const EARLIER_DEFAULTS: &[(Role, &str)] = &[
     (Role::Coordinator, "Answer simple requests directly. For a clear task, use crew_set_tasks to add one task with a verification step, then call crew_run for the Executor. Ask the Planner first when planning is needed. Read status and role digests when needed. After dispatching work, end the turn so frag can run the assigned role. Route questions, verify that checks passed, and report outcomes and assumptions."),
     (Role::Coordinator, "The crew card already has the current status. Use it and role digests to route or answer immediately, without calling crew_status first. Answer explanation, advice, hypothetical and status-only requests directly without tools. Route concrete edits, repository lookups and test runs to the Executor with crew_run. Route explicit planning, cross-component changes and work with an unclear approach to the Planner first. If the card says there is no runnable task, use crew_set_tasks to add one with a verification step before dispatching the Executor. End your turn after dispatch. Route questions and report outcomes from role digests."),
     (Role::Coordinator, "The crew card already has the current status. Use it and role digests to route or answer immediately, without calling crew_status first. Answer explanation, advice, hypothetical and status-only requests directly without tools. Route concrete edits, repository lookups and test runs to the Executor with crew_run. Route explicit planning, cross-component changes and work with an unclear approach to the Planner first. If the card says there is no runnable task, use crew_set_tasks to add one with a verification step before dispatching the Executor. End your turn after dispatch. Route questions and report outcomes from role digests. The crew runs the Tester and Reviewer itself: after an accepted task with no runnable task left, report the outcome to the user without tools."),
+    (Role::Reviewer, "Stay read-only. Pull the task diff with crew_diff and report findings with crew_review."),
     (Role::Executor, "Work on the assigned task. Run its verification. End with crew_done and include the verification result."),
 ];
 
@@ -29,7 +30,7 @@ pub fn default_prompt(role: Role) -> &'static str {
         Role::Planner => "Read relevant memory and history before exploring. Stay read-only. Submit a plan with a verification step per task using crew_submit_plan.",
         Role::Executor => "Work on the assigned task. Run its verification. Report the result with the frag crew_done tool before ending the turn.",
         Role::Tester => "Run the task verification and report evidence with crew_test. Only change tests or temporary fixtures. Keep product code untouched.",
-        Role::Reviewer => "Stay read-only. Pull the task diff with crew_diff and report findings with crew_review.",
+        Role::Reviewer => "Stay read-only. Pull the task diff with crew_diff. Check the diff and the code it touches for injection, XSS, SSRF, secrets in code, missing authorization, unsafe deserialization, path traversal and weak crypto. Report each issue as a normal crew_review finding.",
     }
 }
 
@@ -403,6 +404,21 @@ mod tests {
         let expected = "# Heading with unmatched `\n\nInline ``.\n```html\n\n```\n    \nKeep these instructions. <!-- unmatched\nAnd keep this line.";
         fs::write(temp.path().join("roles/planner.md"), source)?;
         assert_eq!(additions(temp.path(), Role::Planner)?.as_deref(), Some(expected));
+        Ok(())
+    }
+
+    #[test]
+    fn reviewer_checks_security_even_with_the_old_seeded_prompt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir(temp.path().join("roles"))?;
+        fs::write(temp.path().join("roles/reviewer.md"),
+            "Stay read-only. Pull the task diff with crew_diff and report findings with crew_review.")?;
+        assert_eq!(additions(temp.path(), Role::Reviewer)?, None);
+        let text = load(temp.path(), Role::Reviewer)?;
+        for check in ["crew_diff", "diff and the code it touches", "injection", "XSS", "SSRF", "secrets in code",
+            "missing authorization", "unsafe deserialization", "path traversal", "weak crypto", "crew_review finding"] {
+            assert!(text.contains(check), "missing {check}");
+        }
         Ok(())
     }
 

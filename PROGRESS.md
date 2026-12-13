@@ -1075,3 +1075,34 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   fallback with zero leaked escape bytes.
 - Open: step 4 (part G slimmer roles, code only), step 5 (flaky `memory::index` test), step 6
   (final tmux check and `REPORT.md`).
+
+### 2026-12-13 · crew phase 14, step 4 · slimmer role launches (G, code only)
+- Kept full homes for direct launches. Claude roles use private filtered settings and temporary
+  plugins for shared skills, namespaced plugin skills, allowed agents and the edit hook. The
+  Coordinator skips plugins and skills. Only the Reviewer enables installed, enabled
+  `security-guidance`. Planner and Reviewer can invoke Skill alongside Read, Glob and Grep.
+  Every agent's Reviewer checks the diff and touched code for the eight security issues in §16.5.
+- Codex threads disable hooks, plugins, apps and workspace UI. The Coordinator skips host skill
+  discovery on Codex and default customizations on Agy. Both omit the Coordinator's subagent
+  scope note. Agy reuses existing Rust homes. Removed the unused hosted workspace argument
+  from Claude MCP launch config. Remaining hosted jobs belong to the crew engine.
+- Checked installed Claude and Agy help, Codex feature overrides and app-server schemas offline.
+  Verified: `cargo build --offline`, 841 workspace tests (0 failed, 2 ignored; +6 new tests),
+  strict workspace all-targets Clippy 0 warnings, and `capture_crew` passed.
+
+Offline measurements in bytes, before → after. `role_startup_instructions` uses one shared
+instruction and one lint subagent, including the Executor handoff. The Claude settings column
+compares compact JSON from the full and filtered settings in `role_files_keep_skills_and_capture_without_interactive_plugins`.
+Absolute fixture paths affect sizes. The two measurements used equal-length temporary paths.
+
+| Role | Claude appended prompt | Codex developer instructions | Agy preamble | Claude settings |
+|---|---:|---:|---:|---:|
+| Coordinator | 2002 → 2002 | 2150 → 2002 | 2150 → 2002 | 513 → 216 |
+| Planner | 995 → 995 | 1484 → 1484 | 1458 → 1458 | 513 → 216 |
+| Executor | 1223 → 1223 | 1712 → 1712 | 1744 → 1744 | 513 → 216 |
+| Tester | 988 → 988 | 1477 → 1477 | 1451 → 1451 | 513 → 216 |
+| Reviewer | 944 → 1119 | 1433 → 1608 | 1407 → 1582 | 513 → 245 |
+
+The Claude fixture went from two configured SessionStart hooks (user and plugin) to zero.
+These measurements exclude provider prompts, generated hook output, tool schemas and turn text.
+Live first-request token counts remain unverified. Live home cleanup awaits user approval.

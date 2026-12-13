@@ -103,10 +103,9 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 `generated/` holds per-process artifacts, regenerated when sources change (mtime check when a crew process starts):
 
 - `claude/instructions.md`: `AGENTS.md` + `overlays/claude.md` + the frag tools block
-- `claude/plugin/`: `.claude-plugin/plugin.json`, `skills/` (symlinks to config skills scoped to Claude), `agents/`
-- `claude/mcp.json`: the frag MCP server definition
+- `claude/` also holds private launch files and temporary crew plugins (§9.1)
 - `codex/developer_instructions.md`: `AGENTS.md` + `overlays/codex.md` + the frag tools block +
-  skills catalog (§16)
+  subagent catalog (§16)
 
 The frag tools block (`render::FRAG_TOOLS`, ~90 tokens) is built in and goes to every agent: when
 the user refers to earlier work, `history_search` with `all_sessions=true` and `history_show`
@@ -167,9 +166,9 @@ thread again updates the answer.
   `claude:<session id>@<ms>`; frag shows "answer not saved by Claude Code".
 - **Thinking blocks** are signed. frag stores the plain thinking text when present.
 - **Crew process**: `claude -p --input-format stream-json --output-format stream-json --verbose`
-  with `--model`, `--effort`, `--strict-mcp-config`, `--mcp-config` and
-  `--append-system-prompt-file` (both `0600` files, so secrets and prompts stay out of argv),
-  `--plugin-dir`, `--permission-mode`, `--allowedTools mcp__frag` and, per role, `--tools` and
+  with `--model`, `--effort`, `--strict-mcp-config`, `--setting-sources ""`, private files for
+  `--mcp-config`, `--settings` and `--append-system-prompt-file` (§9.1),
+  `--permission-mode`, `--allowedTools mcp__frag` and, per role, `--plugin-dir`, `--tools` and
   `--disallowedTools` (§16.5). The native session id arrives in the `system/init` frame.
 
 ### 8.2 Codex
@@ -192,8 +191,8 @@ thread again updates the answer.
   effort and instructions go in with `thread/start`, MCP servers as overrides (§9).
   The driver emits tool events for tool items. Function results and subagent lifecycle items
   do not start separate tool events.
-- **Argument size**: `developer_instructions` is passed inline, so it must stay under 100 KiB
-  (Linux `MAX_ARG_STRLEN` is 128 KiB). `frag doctor` warns.
+- **Instruction size**. The renderer limits the generated Codex instructions to 100 KiB.
+  Role instructions travel over app-server stdio.
 - **Native write (S2, verified once, no longer used)**: frag wrote a native rollout (top-level
   `ordinal`, `history_mode` `"paginated"`, `item_completed` events) to open a shared workspace
   session in Codex. Phase 5 task 8 removed that path; a shared session now opens as a crew.
@@ -277,56 +276,46 @@ turn. Claude Coordinator routing requires at least 18 correct classifications on
 
 ### 9.1 frag's agent homes
 
-frag runs every agent in a home of its own, so a crew role never reads the user's own
-setup: `CLAUDE_CONFIG_DIR=~/.local/share/frag/env/claude` and
-`CODEX_HOME=~/.local/share/frag/env/codex` (also for LLM memory capture and consolidation). The homes hold the
-agents' login (one login per home: `frag login claude`, `frag login codex`), their sessions and
-what frag gives them, synced from the shared layer whenever a crew process or direct launch starts:
+Each agent keeps its login and sessions in a private frag home. Both crew and direct launches
+sync the full shared layer. `env::sync` keeps interactive settings and assets available to
+`frag <agent>` (§9.2), including hooks, status lines, themes, TUI settings, enabled plugins,
+skills, subagents and MCP. Crew drivers trim each role at launch, including on native resume.
 
-- Claude: `settings.json` = `claude/settings.json` of the shared layer plus
-  `autoMemoryDirectory`; `skills/` = links to the shared skills given to Claude; `agents/` =
-  copies of its subagents (Claude ignores linked agent files). Instructions come per process
-  (`--append-system-prompt-file`), MCP servers too (`--mcp-config`: shared and `frag`).
-- Codex: `config.toml` = `codex/config.toml` plus `features.memories = false`; `AGENTS.md` =
-  shared rules, the Codex overlay and the subagent catalog; `skills/` = links to its skills.
-  The private home config includes shared MCP servers and unscoped frag history and memory
-  for direct launches. The crew supplies its own MCP configuration through `thread/start`.
-
-Plugins: frag's Claude has its own plugin store (`plugins/`, installed from the marketplace inside
-frag's Claude or copied by `frag setup`). Its skills and agents reach Codex: Codex links each
-enabled plugin's skills live from the store, and its agents join Codex's subagent catalog;
-Claude gets no shared copy of a skill or agent a plugin already brings. Commands, hooks, LSP and
-MCP of a plugin stay Claude's, and Codex's plugins stay Codex's; the Settings' Plugins tab marks
-them unsupported for the other agent. A skill an agent installs itself into its frag home (a
-folder in `skills/`) moves into the shared layer and is linked back, so every agent gets it.
-Codex's `hooks.json` comes from `codex/hooks.json`.
-
-What an agent changes in its copy (a plugin installed in frag's Claude, a folder Codex trusts)
-goes back to the shared file key by key before frag writes the copy again; frag's own keys stay
-frag's. A skill or agent file the agent installed itself in its frag home keeps its place.
-`~/.claude` and `~/.codex` are read only by `frag setup` and the Settings' copy actions.
-
-The table below lists the injection mechanisms verified in spikes S3–S5; crew processes use them
-(exact command lines: `src/adapters/`, `src/crew/driver/`, §8.4). All injection happens through
-flags, protocol messages and env vars of the process (N3).
-
-| Need | Claude Code | Codex |
+| Agent | Home | Crew instructions and MCP |
 |---|---|---|
-| Shared instructions | `--append-system-prompt-file generated/claude/instructions.md` | `-c developer_instructions=<rendered text>` |
-| Skills | `--plugin-dir generated/claude/plugin` | skills catalog inside `developer_instructions` (§16) |
-| Memory | `--settings '{"autoMemoryDirectory":"~/.config/frag/memory"}'` | `-c features.memories=false` + memory section in instructions |
-| History MCP | `--mcp-config generated/claude/mcp-<uuid>.json` (`0600` temp file, removed when the process ends; stale unlocked files swept on render) | `-c mcp_servers.frag.command="frag" -c 'mcp_servers.frag.args=["mcp","--session","<id>"]'` |
-| Model / effort | `--model`, `--effort` | `-m`, `-c model_reasoning_effort=` (crew: `thread/start`) |
-| frag session | env `FRAG_SESSION_ID` | env `FRAG_SESSION_ID` |
+| Claude | `CLAUDE_CONFIG_DIR=~/.local/share/frag/env/claude` | `--append-system-prompt-file`, `--strict-mcp-config`, `--mcp-config` |
+| Codex | `CODEX_HOME=~/.local/share/frag/env/codex` | `developerInstructions` and `config.mcp_servers` on `thread/start` or `thread/resume` |
+| Agy | `HOME=~/.local/share/frag/env/agy` | First prompt preamble and ACP `mcpServers` on `session/new` or `session/load` |
 
-Claude crew processes also pass `--allowedTools mcp__frag`, so the agent does not ask for
-permission to use frag's MCP tools. Variadic flags (`--mcp-config`, `--allowedTools`, ...) would
-swallow a positional prompt, so the crew sends prompts over stdin, never as an argument.
+Claude's home contains shared settings plus `autoMemoryDirectory`, linked skills and themes,
+and copies of the shared subagents. Its plugin store contains installs made in frag's home or
+copied by setup. Codex and Agy link enabled Claude plugin skills alongside their shared skills.
+Codex's home `AGENTS.md` includes the shared rules, overlay and subagent catalog, including
+plugin agents. Its config disables native memories. Its hooks come from `codex/hooks.json`.
+Agy reads its profile under `.gemini` (§8.3). Sync carries the agent's own changes to shared
+settings back key by key, preserves frag-owned keys and adopts locally installed skills.
 
-The frag session id reaches the MCP server as an argument (`frag mcp --session <id>`), so history
-tools default to the current frag session. Claude passes its environment to MCP servers, but Codex
-does not (S3), so the env var alone is not enough. All rows of this table were verified in S3–S5;
-the protected paths stayed unchanged.
+**Crew startup**
+
+- Claude uses `--setting-sources ""` and a private `--settings` file. It keeps login, environment,
+  permissions and memory settings while omitting the status line, theme and user hooks.
+  Only the Reviewer enables the installed, enabled `security-guidance` plugin. Other enabled
+  plugins contribute only their skills through temporary `--plugin-dir` directories with their
+  original namespaces. Their `SessionStart` hooks stay out. The crew plugin exposes shared skills,
+  allowed subagents and frag's `PreToolUse` edit hook. The Coordinator has `--tools ""`,
+  `--disable-slash-commands`, no plugins and no plugin directories. All roles retain
+  `--allowedTools mcp__frag` and host permission handling. Prompts go over stdin. Settings,
+  system prompt and MCP files are private (`0600`) and removed when the driver drops.
+- Codex threads turn off `features.hooks`, `plugins`, `apps` and `tui_workspace`. The Coordinator
+  also sets `features.skip_host_skill_discovery` and disables both multi-agent features.
+- Agy runs `acp --disable-telemetry`. Only the Coordinator adds
+  `--include-default-customizations=false`. When the caller has no explicit `CARGO_HOME` or
+  `RUSTUP_HOME`, the role uses the corresponding existing `.cargo` or `.rustup` directory in
+  the caller's home. Each variable is independent. The Agy profile remains isolated.
+
+The crew binds `frag mcp --session <id>` to the role session and passes the crew identity
+and frag paths to that MCP child. The Coordinator gets only frag among the shared servers.
+Direct launches use the full home and unscoped MCP configuration.
 
 ### 9.2 Direct fallback
 
@@ -814,9 +803,8 @@ largest.
   `skills/`, `agents/claude/`, `memory/`.
 - **Skill scope**: `[skills.<name>] agents = ["claude", "codex"]`. Example: the `caveman*` skills
   are Codex-only, because Claude already gets them from the caveman plugin.
-- **Codex skills**: Codex has no per-launch skill directory, so frag appends a catalog to
-  `developer_instructions`: one line per skill with name, description and the absolute
-  `SKILL.md` path; the agent reads `SKILL.md` when the skill applies (spike S5).
+- **Role skills**. Codex and Agy use the skills linked into their homes. Claude roles get
+  shared and plugin skills through temporary plugins (§9.1). The Coordinator skips skills.
 - **Claude memory**: Claude's native auto-memory is pointed at `~/.config/frag/memory` per launch
   via `autoMemoryDirectory` (spike S4). **Codex memory**: native memories are off per launch; the
   memory section in `AGENTS.md` tells it to read the `MEMORY.md` index.
@@ -853,13 +841,12 @@ outgoing `[[wikilinks]]` and backlinks) and scrubbed body without recording an a
 `memory_access_log`. Remote notes (`team` filter) show `[ws:<workspace>]` (plus `[RULE]` and
 `★` badges) and are read-only locally (`path: None`).
 
-- **Subagents** are `agents/*.md` and `agents/claude/*.md`. Claude gets them in its plugin;
-  Codex has no subagent files, so its instructions list them like skills (name, description,
-  file) with a note to run one as a separate `codex exec` or follow it directly.
+- **Subagents** live in `agents/*.md` and `agents/claude/*.md`. Claude and Agy receive copies
+  in their homes. Codex instructions list the name, description and file. See §16.5 for role scope.
 - **MCP**: the shared servers in `~/.config/frag/mcp.toml` (`command`/`args`/`env` or
   `url`/`transport`/`headers`/`env_headers`, optional `agents`) are added to every launch:
-  Claude through `--mcp-config`, Codex through `-c mcp_servers.<n>.…` (Codex gets no SSE
-  server). `mcp.local.toml` holds values for this machine only (same `[servers.<n>]` tables,
+  Claude through `--mcp-config`, Codex through the home config or thread overrides
+  (Codex gets no SSE server). `mcp.local.toml` holds values for this machine only (same `[servers.<n>]` tables,
   merged in by name; mode 0600, listed in the shared layer's `.gitignore`). An agent's own server
   of the same name wins, also when it is turned off there, and the row says so. The tab also
   lists each agent's own servers (Claude: user servers and the folder's servers from
@@ -952,16 +939,10 @@ the non-invasive model:
   `tsvector` FTS hybrid search) under `ro`, `rw`, or `admin` bearer-token roles. Bearer tokens live
   in `workspaces.local.toml` (mode `0600`), sync cursors and workspace regexes in
   `workspaces-state.json` (`0600`), and shared session leases in `session-locks.json` (`0600`).
-- **Hybrid per-process isolation & workspace assets**: Workspace instructions and skills live in
+- **Workspace assets**. Workspace instructions and skills live in
   `workspaces/<ws>/{instructions.md,skills/,assets.json}` (synced via `/v1/workspaces/{ws}/assets`,
-  `/instructions`, `/skills/{name}` and editable from the `Assets` tab in the Admin Web UI). When
-  an agent process runs inside a remote workspace `W`, frag passes `FRAG_WORKSPACE=W` and `--workspace W` on the
-  MCP server command while isolating assets per launch without leaking across concurrent terminals:
-  Claude keeps canonical `CLAUDE_CONFIG_DIR` (for macOS Keychain compatibility) and loads workspace
-  instructions + `--plugin-dir generated/ws/<ws>/claude-plugin`; Codex and Agy use per-workspace
-  `CODEX_HOME` / `HOME` overlays under `env-ws/<ws>/{codex,agy}/` with merged `AGENTS.md` and
-  `skills/`. Crew role processes run in Personal and have `FRAG_WORKSPACE` removed from their
-  environment.
+  `/instructions`, `/skills/{name}` and editable from the Admin Web UI). Crew and direct launches
+  use Personal homes and remove `FRAG_WORKSPACE` from the process environment.
 - **Dual-gate privacy firewall & `0600` quarantine (`crates/frag-privacy`)**:
   - *Gate 1 (client pre-flight)*: `scan_note_gate1` / `scan_session_gate1` runs before any HTTP
     request. In `Strict` mode (default), any detected provider key, credentialed URL, PEM block,
@@ -1086,6 +1067,12 @@ the built-in preset has off stays off (editing its default in Settings keeps it 
 `roles/<role>.md` with complete HTML comments stripped everywhere, including Markdown code,
 then the shared crew rules. Unclosed comment openers are preserved as text. Exact copies of
 current or earlier built-in defaults are ignored after stripping comments and trimming.
+Every agent's built-in Reviewer prompt asks for the diff via `crew_diff` and checks it and
+the code it touches for injection, XSS, SSRF, secrets in code, missing authorization, unsafe
+deserialization, path traversal and weak crypto. Each issue is a normal `crew_review` finding.
+Claude's `security-guidance` hooks run only in the Reviewer when enabled (§9.1). The prompt
+covers read-only reviews where edit and commit hooks never fire.
+
 Starting a role never creates the file. Instructions and the offered tool list stay stable across
 turns in a native session, including the Coordinator's memory pass. The changing crew card goes
 in the turn text. The console Roles detail shows `Prompt` with
@@ -1224,7 +1211,7 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
 
 **Approvals and cards.** `[crew] approvals`: `auto` (default; write roles run with the agent's
 automatic mode), `ask` (permission cards and remembered file edits), `bypass` (needs the typed word
-`bypass`). Read-only roles always use read-only modes (Claude plan or Read/Glob/Grep, Codex
+`bypass`). Read-only roles always use read-only modes (Claude manual with restricted tools, Codex
 read-only sandbox, Agy plan). Codex write roles run in the `workspace-write` sandbox with approval
 policy `never` (auto) or `untrusted` (ask). In ask mode, edits and commands outside
 Codex's safe list can prompt for approval. `/approvals` and `frag crew approvals` change the mode during the
@@ -1432,9 +1419,9 @@ none. Claude: frag's Claude home holds every shared subagent, so the role also g
 subagent it may not use and for the built-ins (Explore, general-purpose, Plan, statusline-setup,
 claude-code-guide); with nothing allowed (the Coordinator, or `-`) the whole `Task` and `Agent`
 tools are denied. Enforced, but LIVE-CHECK: the exact rule syntax against a real role. Codex and
-Agy: the home instructions list every subagent, so the role instructions end with a "Subagent
-scope" note (only the listed ones, the home list does not apply, the Coordinator uses none). This
-is instruction-level, not enforced, except that a Codex role with nothing allowed starts with
+Agy role instructions end with a "Subagent scope" note limiting the role to the listed agents.
+The Coordinator omits both the catalog and this note from its developer instructions or preamble.
+The scope relies on instructions except that a Codex role with nothing allowed starts with
 `features.multi_agent` and `multi_agent_v2` off: Codex then has no `spawn_agent` (checked live).
 Phase 10 checked the generated Codex CLI 0.177.3 app-server schema and the
 [matching config schema](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/config.schema.json).
@@ -1456,7 +1443,7 @@ under their parent tool line. `f` cycles the filter through all, each role, then
 - Claude roles use a fresh stream-json session with private prompt and MCP files and keep their
   process across turns. A new process can continue a compatible session with `--resume`.
   A rejected live model or permission-mode change starts another process. The Coordinator exposes crew
-  MCP without native tools. Planner and Reviewer can use Read, Glob and Grep. Both launch in
+  MCP without native tools. Planner and Reviewer can use Read, Glob, Grep and Skill. Both launch in
   manual mode so Claude allows external MCP calls.
 - Codex roles keep their app-server thread across turns and reopen a compatible thread with
   `thread/resume`. Resumed token totals count only new usage. Model and effort apply on

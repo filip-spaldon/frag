@@ -81,7 +81,7 @@ pub(crate) fn direct_command(paths: &Paths, agent: AgentKind, login: bool) -> Re
             return Ok(None);
         }
         let injection = shared_injection(paths, cfg, agent, &std::env::current_dir()?)?;
-        let json = adapters::claude::mcp_config_json(&injection, None, None).context("missing frag MCP configuration")?;
+        let json = adapters::claude::mcp_config_json(&injection, None).context("missing frag MCP configuration")?;
         let name = format!("direct-mcp-{}-{}.json", std::process::id(), uuid::Uuid::new_v4());
         let mcp = write_private_file(&paths.generated.join("claude"), &name, &json)?;
         // A flag must follow the variadic --mcp-config so it consumes only the file path.
@@ -327,7 +327,7 @@ pub fn active_session_ids(paths: &Paths) -> std::collections::HashSet<String> {
     out
 }
 
-/// A live launch can publish its snapshot after taking its local session lock.
+/// A session can publish its snapshot after taking its local session lock.
 pub fn check_workspace_links(
     store: &store::Store,
     paths: &Paths,
@@ -345,7 +345,7 @@ pub fn check_workspace_links(
     Ok(())
 }
 
-/// A `0600` `mcp-<uuid>.json` in `dir`, flock-ed while this guard lives and removed on drop.
+/// A private launch file (0600), locked while this guard lives and removed on drop.
 pub(crate) struct PrivateMcp {
     pub(crate) path: PathBuf,
     _lock: std::fs::File,
@@ -359,6 +359,11 @@ pub(crate) fn write_private_mcp(dir: &Path, json: &str) -> Result<PrivateMcp> {
 /// Writes a crew role's system prompt (`prompt-<uuid>.md`, `0600`, same lifetime and sweeper as the MCP file).
 pub(crate) fn write_private_prompt(dir: &Path, text: &str) -> Result<PrivateMcp> {
     write_private_file(dir, &format!("prompt-{}.md", uuid::Uuid::new_v4()), text)
+}
+
+/// Claude settings can include credentials. Keep them private just like MCP config.
+pub(crate) fn write_private_settings(dir: &Path, json: &str) -> Result<PrivateMcp> {
+    write_private_file(dir, &format!("settings-{}.json", uuid::Uuid::new_v4()), json)
 }
 
 fn write_private_file(dir: &Path, name: &str, content: &str) -> Result<PrivateMcp> {
@@ -383,7 +388,7 @@ impl Drop for PrivateMcp {
 
 const MCP_SWEEP_AGE: Duration = Duration::from_secs(24 * 3600);
 
-/// Removes stale per-launch `mcp-*.json` files left behind when a previous frag process was killed.
+/// Removes stale MCP, settings and prompt files left behind when a previous frag process was killed.
 /// Skips symlinks, files younger than 1 day, and files locked by a live frag process.
 pub(crate) fn sweep_stale_mcp_configs(dir: &Path) {
     sweep_stale_mcp_configs_older_than(dir, MCP_SWEEP_AGE);
@@ -395,7 +400,9 @@ fn sweep_stale_mcp_configs_older_than(dir: &Path, max_age: Duration) {
     for entry in rd.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let ours = (name.starts_with("mcp-") && name.ends_with(".json")) || (name.starts_with("prompt-") && name.ends_with(".md"));
+        let ours = (name.starts_with("mcp-") && name.ends_with(".json"))
+            || (name.starts_with("prompt-") && name.ends_with(".md"))
+            || name.strip_prefix("settings-").and_then(|s| s.strip_suffix(".json")).is_some_and(adapters::valid_native_id);
         if !ours {
             continue;
         }
@@ -437,6 +444,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let stale = d.path().join("mcp-stale.json");
         let active = d.path().join("mcp-active.json");
+        let settings = write_private_settings(d.path(), "{}").unwrap();
+        let stale_settings = d.path().join(format!("settings-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&stale_settings, "{}").unwrap();
         let other = d.path().join("instructions.md");
         std::fs::write(&stale, "{}").unwrap();
         std::fs::write(&other, "hi").unwrap();
@@ -452,6 +462,7 @@ mod tests {
         // With a zero threshold, only the unlocked stale mcp-*.json is swept; locked & non-mcp files stay.
         sweep_stale_mcp_configs_older_than(d.path(), Duration::ZERO);
         assert!(!stale.exists(), "stale unlocked mcp config should be removed");
+        assert!(!stale_settings.exists() && settings.path.is_file());
         assert!(active.exists(), "locked active mcp config must not be removed");
         assert!(other.exists(), "unrelated files must not be removed");
         drop(lock_file);

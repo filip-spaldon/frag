@@ -103,11 +103,20 @@ impl CodexAdapter {
             cwd: req.cwd.clone(), model: req.model.clone(), effort: req.effort.clone(),
             developer_instructions: text,
             config: {
-                let mut config = serde_json::json!({"mcp_servers": servers});
+                // Shared and plugin skills already have links in the home. A thread needs
+                // neither plugin startup hooks nor the interactive app and workspace UI.
+                let mut config = serde_json::json!({"mcp_servers": servers, "features": {
+                    "hooks": false, "plugins": false, "apps": false, "tui_workspace": false
+                }});
                 if !req.effort.is_empty() { config["model_reasoning_effort"] = serde_json::json!(req.effort); }
                 // A role without subagents gets no agent tools at all, not only an instruction.
-                if inj.denied_subagents.iter().any(|name| name == "*") {
-                    config["features"] = serde_json::json!({"multi_agent": false, "multi_agent_v2": false});
+                let coordinator = req.access == super::Access::ToolsOnly;
+                if coordinator || inj.denied_subagents.iter().any(|name| name == "*") {
+                    config["features"]["multi_agent"] = false.into();
+                    config["features"]["multi_agent_v2"] = false.into();
+                }
+                if coordinator {
+                    config["features"]["skip_host_skill_discovery"] = true.into();
                 }
                 config
             },

@@ -35,7 +35,7 @@ fn req(role: Role, approvals: Approvals) -> HeadlessRequest {
         frag_session: "role-sid".into(), role_prompt: "ROLE".into(), access: role.access(), approvals,
         injection: Injection {
             instructions_file: Some(instructions), instructions_text: Some("SHARED".into()),
-            plugin_dir: Some("/plug".into()), frag_bin: Some("/bin/frag".into()),
+            plugin_dirs: vec!["/plug".into()], frag_bin: Some("/bin/frag".into()),
             mcp: vec![("shared".into(), shared)], ..Default::default()
         },
     }
@@ -44,6 +44,7 @@ fn req(role: Role, approvals: Approvals) -> HeadlessRequest {
 /// A Claude request with the private files a caller must supply.
 fn claude_req(role: Role, approvals: Approvals) -> HeadlessRequest {
     let mut r = req(role, approvals);
+    r.injection.settings_file = Some("/gen/claude/settings-1.json".into());
     r.injection.mcp_config_file = Some("/gen/claude/mcp-1.json".into());
     r.injection.system_prompt_file = Some("/gen/claude/prompt-1.md".into());
     r
@@ -146,6 +147,9 @@ fn claude_needs_private_mcp_and_prompt_files() {
     r.injection.mcp_config_file = None;
     assert!(adapter.headless_command(&r, &AgentCfg::default()).is_err());
     let mut r = claude_req(Role::Executor, Approvals::Auto);
+    r.injection.settings_file = None;
+    assert!(adapter.headless_command(&r, &AgentCfg::default()).is_err());
+    let mut r = claude_req(Role::Executor, Approvals::Auto);
     r.injection.system_prompt_file = None;
     assert!(adapter.headless_command(&r, &AgentCfg::default()).is_err());
 }
@@ -165,7 +169,7 @@ fn claude_permission_modes() {
         for role in [Role::Planner, Role::Reviewer, Role::Coordinator] {
             let ro = a(role, approvals);
             assert_eq!(value(&ro, "--permission-mode"), "manual");
-            assert_eq!(value(&ro, "--tools"), if role == Role::Coordinator { "" } else { "Read,Glob,Grep" });
+            assert_eq!(value(&ro, "--tools"), if role == Role::Coordinator { "" } else { "Read,Glob,Grep,Skill" });
             assert!(!ro.contains(&"--allow-dangerously-skip-permissions".to_string()));
             assert!(!ro.iter().any(|x| x.contains("bypass")));
         }
@@ -236,13 +240,16 @@ fn codex_headless_command_and_thread_start() {
     assert_eq!((coordinator.sandbox, coordinator.approval_policy), ("read-only", "never"));
     assert_eq!(coordinator.thread_start_params()["config"]["mcp_servers"]["frag"]["default_tools_approval_mode"],
         "approve");
-    assert!(params["config"].get("features").is_none());
+    assert!(params["config"]["features"].get("multi_agent").is_none());
     // No subagents allowed: Codex starts without its agent tools.
     let mut none = req(Role::Executor, Approvals::Auto);
     none.injection.denied_subagents = vec!["*".into()];
     let (_, start) = adapter.headless_command(&none, &cfg).unwrap();
-    assert_eq!(start.thread_start_params()["config"]["features"],
-        serde_json::json!({"multi_agent": false, "multi_agent_v2": false}));
+    let features = &start.config["features"];
+    assert_eq!(features["multi_agent"], false);
+    assert_eq!(features["multi_agent_v2"], false);
+    assert_eq!(features["hooks"], false);
+    assert!(features.get("skip_host_skill_discovery").is_none());
     assert!(params.get("threadId").is_none());
     no_resume(&args(&c));
 }
@@ -343,4 +350,78 @@ fn validate_rejects_bad_resume_id_and_accepts_normal_id() {
     assert!(r.validate().is_err());
     r.resume = Some("550e8400-e29b-41d4-a716-446655440000".into());
     assert!(r.validate().is_ok());
+}
+
+#[test]
+fn interactive_features_and_skills_follow_role_access() -> anyhow::Result<()> {
+    let cfg = AgentCfg::default();
+    for role in Role::ALL {
+        let coordinator = role == Role::Coordinator;
+        let r = claude_req(role, Approvals::Ask);
+        let claude = args(&ClaudeAdapter::new("/claude".into()).headless_command(&r, &cfg)?);
+        assert_eq!(value(&claude, "--setting-sources"), "");
+        assert_eq!(value(&claude, "--settings"), "/gen/claude/settings-1.json");
+        assert!(!claude.iter().any(|a| a == "--bare" || a == "--safe-mode"));
+        assert_eq!(claude.iter().any(|a| a == "--disable-slash-commands"), coordinator);
+        assert_eq!(claude.iter().any(|a| a == "--plugin-dir"), !coordinator);
+        assert_eq!(value(&claude, "--allowedTools"), "mcp__frag");
+        assert_eq!(value(&claude, "--permission-prompts"), "host");
+
+        let (_, start) = CodexAdapter::new("/codex".into()).headless_command(&r, &cfg)?;
+        let features = &start.thread_start_params()["config"]["features"];
+        for key in ["hooks", "apps", "tui_workspace", "plugins"] {
+            assert_eq!(features[key], false, "{role} {key}");
+        }
+        if coordinator {
+            assert_eq!(features["skip_host_skill_discovery"], true);
+            assert_eq!(features["multi_agent"], false);
+            assert_eq!(features["multi_agent_v2"], false);
+        } else {
+            for key in ["skip_host_skill_discovery", "multi_agent", "multi_agent_v2"] {
+                assert!(features.get(key).is_none());
+            }
+        }
+
+        let (agy, setup) = AgyAdapter::new("/agy/.gemini".into()).headless_command(&r, &cfg)?;
+        assert_eq!(args(&agy).iter().any(|a| a == "--include-default-customizations=false"), coordinator);
+        assert_eq!(setup.mcp_servers[1]["name"], "frag");
+    }
+    Ok(())
+}
+
+#[test]
+fn agy_role_inherits_or_discovers_rust_homes() -> anyhow::Result<()> {
+    // Change the environment only in a child test process, never under parallel tests.
+    const CHILD: &str = "FRAG_TEST_AGY_RUST_HOMES";
+    if std::env::var_os(CHILD).is_none() {
+        for inherited in [None, Some("CARGO_HOME"), Some("RUSTUP_HOME")] {
+            let mut child = Command::new(std::env::current_exe()?);
+            child.args(["--exact", "adapters::headless_tests::agy_role_inherits_or_discovers_rust_homes"])
+                .env(CHILD, "1").env_remove("CARGO_HOME").env_remove("RUSTUP_HOME");
+            if let Some(key) = inherited { child.env(key, "/custom"); }
+            let out = child.output()?;
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        }
+        return Ok(());
+    }
+
+    let dir = tempfile::tempdir()?;
+    let mut r = req(Role::Executor, Approvals::Auto);
+    r.frag_paths = crate::config::Paths::with_home(dir.path());
+    let adapter = AgyAdapter::new(r.frag_paths.agy_root());
+    let command = || adapter.headless_command(&r, &AgentCfg::default()).map(|pair| pair.0);
+    let absent = command()?;
+    for (key, folder) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+        assert!(!absent.get_envs().any(|(k, _)| k == key));
+        let path = dir.path().join(folder);
+        std::fs::create_dir(&path)?;
+        let cmd = command()?;
+        if std::env::var_os(key).is_some() {
+            assert!(!cmd.get_envs().any(|(k, _)| k == key), "inherit {key} unchanged");
+        } else {
+            assert_eq!(env(&cmd, key).as_deref(), path.to_str());
+        }
+        assert_eq!(env(&cmd, "HOME").as_deref(), r.frag_paths.agy_home().to_str());
+    }
+    Ok(())
 }

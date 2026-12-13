@@ -156,7 +156,7 @@ Codex works; Opus 5.5 low subagents may take its packages when Claude's weekly l
 | Quota bars | the look of the Usage view; Agy shows one own window and up to two third-party ones (done) |
 | F crew behavior | done and reviewed; resume of native sessions never tried on a real CLI |
 | D message box, images | done and reviewed; real-CLI driver image checks still open |
-| G slimmer homes | not started |
+| G slimmer homes | code done (points 1–5, offline startup measurements). Live home cleanup awaits user OK |
 | End | one review, fixes, captures at five sizes, live question and cost check with the user's OK, install after the user's OK |
 
 Found in F: the Coordinator got three native sessions because frag shut every agent down when the crew was done and again for the memory pass. Open: a

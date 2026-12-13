@@ -21,10 +21,11 @@ use std::process::Command;
 pub struct Injection {
     /// Rendered shared instructions file (Claude: `--append-system-prompt-file`).
     pub instructions_file: Option<PathBuf>,
-    /// Rendered shared instructions text (Codex: `-c developer_instructions=...`).
+    /// Codex developer instructions or Agy preamble.
     pub instructions_text: Option<String>,
-    /// Claude plugin directory with shared skills and subagents (`--plugin-dir`).
-    pub plugin_dir: Option<PathBuf>,
+    /// Private role settings and session-only plugins for headless Claude.
+    pub settings_file: Option<PathBuf>,
+    pub plugin_dirs: Vec<PathBuf>,
     /// frag executable used as the MCP server: `<frag_bin> mcp --session <id>`.
     pub frag_bin: Option<PathBuf>,
     /// Shared MCP servers for this agent (`mcp.toml`), already filtered.
@@ -134,11 +135,6 @@ impl HeadlessRequest {
             cmd.current_dir(&self.cwd);
         }
     }
-}
-
-pub(crate) fn active_workspace(ws: Option<&str>) -> Option<&str> {
-    ws.map(str::trim)
-        .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("personal"))
 }
 
 pub trait Adapter: Send + Sync {

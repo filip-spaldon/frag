@@ -902,6 +902,11 @@ agent hooks (N1):
   `memory_links`, `memory_access_log`, `memory_capture`, and `memory_fts` (`porter unicode61`
   with ASCII/diacritic folding so Slovak/unaccented queries match accented notes and vice versa).
   Always derived from disk and rebuildable via `frag memory reindex`.
+  Both `sync` and `sync_local` read each local note and compare its full-file FNV-1a 128-bit
+  hash (including frontmatter), byte size and millisecond mtime before skipping parsing.
+  The derived `memory_file_hashes` table fills on the first sync of existing notes. Edits
+  preserve salience and access history. Embedding reuse still depends on the separate
+  semantic `content_hash`.
 - **Hybrid scoring & decay**: `memory::index::query` combines FTS5 BM25 with optional cosine
   similarity from a local OpenAI-compatible `/v1/embeddings` client (`src/memory/embed.rs` over
   `std::net::TcpStream`, loopback-only unless `[memory.embeddings] allow_remote = true`, silent

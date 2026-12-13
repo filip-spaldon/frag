@@ -171,6 +171,10 @@ CREATE TABLE IF NOT EXISTS memory_pages (
 );
 CREATE INDEX IF NOT EXISTS memory_pages_id ON memory_pages(id);
 CREATE INDEX IF NOT EXISTS memory_pages_scope ON memory_pages(scope, status);
+CREATE TABLE IF NOT EXISTS memory_file_hashes (
+  page_path TEXT PRIMARY KEY REFERENCES memory_pages(path) ON DELETE CASCADE,
+  file_hash TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS memory_tags (
   page_path TEXT NOT NULL REFERENCES memory_pages(path) ON DELETE CASCADE,
   tag       TEXT NOT NULL,
@@ -799,10 +803,11 @@ impl Store {
                 upgrade(&conn, path, version)?;
             } else {
                 consolidate_v7(&conn, path, version)?;
-                conn.execute_batch(MEMORY_SCHEMA)?;
                 conn.execute_batch(WORKSPACE_SCHEMA)?;
                 conn.execute_batch(SIDE_SCHEMA)?;
             }
+            // Also install additive memory tables on the first open after an upgrade.
+            conn.execute_batch(MEMORY_SCHEMA)?;
         }
         Ok(Store { conn })
     }

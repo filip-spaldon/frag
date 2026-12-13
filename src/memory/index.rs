@@ -166,6 +166,7 @@ struct ParsedPage {
     expires_at: Option<i64>,
     mtime: i64,
     size: i64,
+    file_hash: String,
     content_hash: String,
     origin_session: Option<String>,
     tags: Vec<String>,
@@ -297,21 +298,22 @@ fn sync_inner(
 
     for file in discovered {
         seen_paths.insert(file.rel_path.clone());
-        let unchanged = !mode.force_all
+        let Ok(raw) = fs::read_to_string(&file.abs_path) else {
+            continue;
+        };
+        // Same-size edits can share a millisecond mtime. Include all frontmatter,
+        // even fields deliberately excluded from the semantic embedding hash.
+        let file_hash = fnv1a_128_hex(raw.as_bytes());
+        if !mode.force_all
             && !mode.force_paths.contains(&file.rel_path)
-            && existing
-                .get(&file.rel_path)
-                .is_some_and(|&(mt, sz)| mt == file.mtime_ms && sz == file.size);
-        if unchanged {
+            && existing.get(&file.rel_path).is_some_and(|meta| {
+                meta.mtime == file.mtime_ms && meta.size == file.size
+                    && meta.file_hash.as_ref() == Some(&file_hash)
+            })
+        {
             continue;
         }
-        let Ok(bytes) = fs::read(&file.abs_path) else {
-            continue;
-        };
-        let Ok(raw) = String::from_utf8(bytes) else {
-            continue;
-        };
-        to_upsert.push(parse_page(&file, &raw));
+        to_upsert.push(parse_page(&file, &raw, file_hash));
     }
 
     let to_remove: Vec<String> = existing
@@ -351,15 +353,27 @@ fn sync_inner(
     Ok(report)
 }
 
-fn load_existing_meta(conn: &Connection) -> Result<HashMap<String, (i64, i64)>> {
-    let mut st = conn.prepare("SELECT path, mtime, size FROM memory_pages WHERE workspace = 'personal'")?;
-    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?;
-    let mut map = HashMap::new();
-    for row in rows {
-        let (p, ms) = row?;
-        map.insert(p, ms);
-    }
-    Ok(map)
+struct IndexedFile {
+    mtime: i64,
+    size: i64,
+    file_hash: Option<String>,
+}
+
+fn load_existing_meta(conn: &Connection) -> Result<HashMap<String, IndexedFile>> {
+    // Older indexes have no file hash until their first sync.
+    let mut st = conn.prepare(
+        "SELECT p.path, p.mtime, p.size, h.file_hash FROM memory_pages p
+         LEFT JOIN memory_file_hashes h ON h.page_path = p.path
+         WHERE p.workspace = 'personal'",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok((r.get(0)?, IndexedFile {
+            mtime: r.get(1)?,
+            size: r.get(2)?,
+            file_hash: r.get(3)?,
+        }))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn walk_markdown_root(
@@ -497,7 +511,7 @@ fn walk_dir_rec(
     }
 }
 
-fn parse_page(file: &DiscoveredFile, raw: &str) -> ParsedPage {
+fn parse_page(file: &DiscoveredFile, raw: &str, file_hash: String) -> ParsedPage {
     let doc = frontmatter::parse(raw);
     let meta = &doc.meta;
     let rel_path = file.rel_path.clone();
@@ -662,6 +676,7 @@ fn parse_page(file: &DiscoveredFile, raw: &str) -> ParsedPage {
         expires_at,
         mtime: file.mtime_ms,
         size: file.size,
+        file_hash,
         content_hash,
         origin_session: meta.origin_session.clone(),
         tags,
@@ -817,6 +832,11 @@ fn upsert_page(conn: &Connection, p: &ParsedPage) -> Result<()> {
             i64::from(p.confirmations),
             p.verified_at,
         ],
+    )?;
+    conn.execute(
+        "INSERT INTO memory_file_hashes (page_path, file_hash) VALUES (?1, ?2)
+         ON CONFLICT(page_path) DO UPDATE SET file_hash = excluded.file_hash",
+        params![p.rel_path, p.file_hash],
     )?;
 
     conn.execute("DELETE FROM memory_tags WHERE page_path = ?1", [&p.rel_path])?;
@@ -2625,6 +2645,35 @@ mod tests {
         let cfg = Config::default();
         let store = Store::open(&paths.db).unwrap();
         (dir, paths, cfg, store)
+    }
+
+    #[test]
+    fn sync_detects_edits_with_identical_mtime_and_preserves_salience() {
+        let (_dir, paths, cfg, store) = test_env();
+        let path = paths.memory_dir().join("fixed.md");
+        let mtime = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write = |text: &str| {
+            fs::write(&path, text).unwrap();
+            fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        };
+        write("alpha");
+        assert_eq!(sync(&store, &paths, &cfg).unwrap().indexed, 1);
+        apply_feedback(&store, &paths, &cfg, "fixed.md", "helpful").unwrap();
+
+        // First replace five bytes with five bytes, then change the size too.
+        for body in ["bravo", "longer note"] {
+            write(body);
+            assert_eq!(sync(&store, &paths, &cfg).unwrap().indexed, 1);
+            let (indexed, salience): (String, f64) = store.conn.query_row(
+                "SELECT body, salience FROM memory_pages WHERE path = 'fixed.md'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(indexed, body);
+            assert!((salience - 1.25).abs() < 1e-6);
+            assert_eq!(sync(&store, &paths, &cfg).unwrap().indexed, 0);
+        }
     }
 
     #[test]

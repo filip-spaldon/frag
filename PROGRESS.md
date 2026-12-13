@@ -1106,3 +1106,17 @@ Absolute fixture paths affect sizes. The two measurements used equal-length temp
 The Claude fixture went from two configured SessionStart hooks (user and plugin) to zero.
 These measurements exclude provider prompts, generated hook output, tool schemas and turn text.
 Live first-request token counts remain unverified. Live home cleanup awaits user approval.
+
+### 2026-12-13 — Phase 14 step 5, memory sync with identical timestamps
+
+- Both versions of the SQLite tip were 81 bytes. Matching millisecond mtimes let sync skip
+  the edit before reading the note. A fixed-mtime regression reproduced zero indexed pages
+  before the fix and now checks same-size and different-size edits, stored text, unchanged
+  syncs and retained salience. The original test is unchanged.
+- Sync and local sync now check a full-file hash alongside size and mtime. The additive
+  `memory_file_hashes` table is updated in the page transaction. Existing notes are indexed
+  once to populate it. Semantic hashes and embedding reuse are unchanged.
+- Verified: `cargo build --offline`, strict workspace all-targets Clippy 0 warnings,
+  `sync_backward_compat_inference_and_preserves_salience_on_edit` 25/25 runs passed,
+  13/13 `memory::index::tests` passed, and 842 workspace tests passed (0 failed, 2 ignored;
+  +1 new deterministic regression test).

@@ -125,13 +125,21 @@ Code:
 Cleanup of the live home, after the new version is installed and no crew runs: the rows of the table above, each checked again right before. Not
 part of it: database backups in `~/.local/share/frag` (about 1.8 GB); the user decides about them separately.
 
-## Order and work
-Codex works, the planner merges, tests and checks. Two packages at a time:
-1. A + B (dialog, text field) · C (chat)
-2. E (panes, quotas) · F (engine, prompts)
-   then G (slimmer homes), after F because both change how roles start
-3. D (message box, images), needs A and B
-4. One review, fixes, captures at five sizes, the live question, install after the user's OK.
+## Order and status (2026-12-13)
+Codex works; Opus 5.5 low subagents may take its packages when Claude's weekly limit allows. The planner merges, tests and checks.
+| Package | State |
+|---|---|
+| E panes, quotas | merged (224e234): 756 tests, clippy clean |
+| A + B inputs, folder search | half done on `use/dialog`; Codex goes on after its 5-hour limit |
+| C chat, two variants | half done on `use/chat`; Codex goes on after its 5-hour limit; the user picks the variant |
+| F crew behavior | code written on `use/engine`, builds, NOT proved: tests, Slovak fixture, SPEC, review missing; resume never tried on a real CLI |
+| G slimmer homes | after F, both change how roles start |
+| D message box, images | after A and B |
+| End | one review, fixes, captures at five sizes, live question and cost check with the user's OK, install after the user's OK |
+
+Found in F: the Coordinator got three native sessions because frag shut every agent down when the crew was done and again for the memory pass. Open: a
+flaky test of quitting during a crew start ("database is locked", 8 of 32 runs before F, 17 of 32 with it); it may be a real race.
+After the two running packages nothing starts by itself: the user first sees how much limit is left.
 Weekly limit of the user: 75% (Claude checked before each step, Codex before each run).
 
 ## Cost check at the end

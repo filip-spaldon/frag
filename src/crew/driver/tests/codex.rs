@@ -256,3 +256,36 @@ fn codex_approval_reports_all_files_and_permission_fields_and_blocks_unknown_sco
     }
     Ok(())
 }
+
+#[test]
+fn codex_command_approvals_show_extra_scope_and_validate_network_only_requests() -> Result<()> {
+    let mut driver = CodexDriver::test_driver()?;
+    let command = "item/commandExecution/requestApproval";
+    let permissions = "item/permissions/requestApproval";
+    let network = json!({"host":"example.test:443","protocol":"https"});
+    let additional = json!({"fileSystem":{"read":["/a"],"write":["/b"]},"network":{"enabled":true}});
+    for (method, params, shown) in [
+        (command, json!({"command":"check","additionalPermissions":additional}), vec!["/a", "/b", "network"]),
+        (command, json!({"networkApprovalContext":network}), vec!["example.test:443", "https"]),
+        (permissions, json!({"permissions":additional}), vec!["for the rest of this turn"]),
+    ] {
+        driver.server_request(method, &json!("request"), &params)?;
+        let Some(DriverEvent::Permission { description, scope_unknown: false, .. }) = driver.events.pop_back()
+            else { panic!("expected scoped approval"); };
+        for field in shown { assert!(description.contains(field), "{description}"); }
+    }
+    for (method, params) in [
+        (command, json!({"command":"check","additionalPermissions":{"network":{"enabled":true,"extra":null}}})),
+        (command, json!({"command":"check","unknownScope":null})),
+        (command, json!({"command":"check","networkApprovalContext":{"host":"example.test","protocol":"other"}})),
+        (command, json!({"networkApprovalContext":{"host":"example.test","protocol":"https","extra":true}})),
+        (command, json!({"networkApprovalContext":{"protocol":"https"}})),
+        (permissions, json!({"permissions":{"fileSystem":{"read":["/a"],"other":["/b"]}}})),
+        ("item/fileChange/requestApproval", json!({"changes":[{"path":"file","kind":{"type":"update","extra":true}}]})),
+    ] {
+        driver.server_request(method, &json!("unknown"), &params)?;
+        assert!(matches!(driver.events.pop_back(), Some(DriverEvent::Permission { scope_unknown: true, .. })));
+        assert!(driver.answer("unknown".into(), Answer::Permission(true)).unwrap_err().to_string().contains("did not say"));
+    }
+    Ok(())
+}

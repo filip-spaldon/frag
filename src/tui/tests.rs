@@ -2998,6 +2998,61 @@ fn crew_start_is_pending_once_and_is_hosted_after_the_dialog_closes() -> anyhow:
 }
 
 #[test]
+fn quit_cancels_a_hung_crew_start_and_ctrl_c_rolls_back_an_unclaimed_start() -> anyhow::Result<()> {
+    use crate::crew::{driver::mock::Script, model::Changes};
+    use std::fs;
+    use std::time::{Duration, Instant};
+    for hung in [true, false] {
+        let mut fx = fx();
+        let folder = fx.dir.path().join("repo");
+        fs::create_dir(&folder)?;
+        let git = |args: &[&str]| -> anyhow::Result<String> {
+            let output = std::process::Command::new("git").current_dir(&folder).args(args).output()?;
+            anyhow::ensure!(output.status.success(), "git: {}", String::from_utf8_lossy(&output.stderr));
+            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+        };
+        git(&["init", "-q", "-b", "base"])?;
+        fs::write(folder.join(".gitattributes"), "source filter=slow\n")?;
+        fs::write(folder.join("source"), "base\n")?;
+        git(&["add", "."])?;
+        git(&["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-qm", "Base"])?;
+        fx.app.ctx.cfg.crew.changes = Changes::Git;
+        fx.app.cwd = folder.display().to_string();
+        fx.app.on_key(ch('n'));
+        settle_folder(&mut fx.app);
+        crew_dialog(&mut fx.app).mock_script = Some(Script::default());
+        type_str(&mut fx.app, "Cancelled crew");
+        let helper = fx.dir.path().join("helper");
+        if hung {
+            git(&["read-tree", "--empty"])?;
+            git(&["read-tree", "HEAD"])?;
+            git(&["config", "filter.slow.clean", "sleep 30 & echo $! > ../helper; wait"])?;
+        }
+        fx.app.on_key(code(KeyCode::Enter));
+        if hung {
+            wait_until("startup filter started", || helper.exists());
+        } else {
+            let store = Store::open(&fx.app.ctx.paths.db)?;
+            wait_until("startup published without hosting", || store.conn.query_row(
+                "SELECT COUNT(*) FROM crews", [], |row| row.get::<_, i64>(0)).ok() == Some(1));
+            assert!(git(&["branch", "--show-current"])?.starts_with("frag/"));
+        }
+        let time = Instant::now();
+        fx.app.on_key(if hung { ch('q') } else { KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL) });
+        assert!(fx.app.quit);
+        fx.app.shutdown();
+        assert!(time.elapsed() < Duration::from_secs(3));
+        if hung { crate::query_child::tests::assert_process_stopped(fs::read_to_string(helper)?.trim()); }
+        assert!(!folder.join(".git/index.lock").exists());
+        assert_eq!(git(&["branch", "--show-current"])?, "base");
+        assert!(git(&["branch", "--list", "frag/*"])?.is_empty());
+        assert_eq!(Store::open(&fx.app.ctx.paths.db)?.conn.query_row(
+            "SELECT COUNT(*) FROM crews", [], |row| row.get::<_, i64>(0))?, 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn crew_console_keeps_input_and_shows_external_ownership_at_four_sizes() -> anyhow::Result<()> {
     use crate::crew::{config::CrewConfig, driver::mock::Script, engine::{Engine, NewCrew}, model::Changes};
     let mut fx = fx();

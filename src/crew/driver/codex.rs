@@ -256,21 +256,55 @@ impl CodexDriver {
                         } else { None };
                         if let Some(edits) = edits {
                             details.extend(edits.iter().map(FileEdit::description));
+                            if let Some(root) = params["grantRoot"].as_str() {
+                                details.push(format!("Requested grant root: {}", root.escape_debug()));
+                            }
                             if let [file] = edits.as_slice() {
                                 path = Some(file.path.clone());
                                 edit = Some(super::PermissionEdit { tool: "apply_patch".into(), patch: file.patch.clone(),
                                     kind: Some(file.kind.clone()), text_edit: None });
                             }
-                            false
+                            !known_fields(params, &["threadId", "turnId", "itemId", "startedAtMs",
+                                "reason", "grantRoot", "changes"])
+                                || (!params["grantRoot"].is_null() && !params["grantRoot"].as_str()
+                                    .is_some_and(|root| std::path::Path::new(root).is_absolute()))
                         } else { true }
                     }
                     "item/permissions/requestApproval" => {
                         if let Some(permissions) = params["permissions"].as_object().filter(|fields| !fields.is_empty()) {
                             details.extend(permissions.iter().map(|(name, value)| format!("{name}: {value}")));
-                            false
+                            details.push("Grant for the rest of this turn".into());
+                            !known_fields(params, &["threadId", "turnId", "itemId", "startedAtMs",
+                                "cwd", "reason", "permissions"])
+                                || !known_permissions(&params["permissions"])
                         } else { true }
                     }
-                    _ => !params["command"].as_str().is_some_and(|command| !command.trim().is_empty()),
+                    _ => {
+                        let context = &params["networkApprovalContext"];
+                        let network = nonempty_string(&context["host"]) && matches!(context["protocol"].as_str(),
+                            Some("http" | "https" | "https_connect" | "http-connect" | "socks5Tcp" | "socks5Udp"
+                                | "socks5_tcp" | "socks5_udp"))
+                            && known_fields(context, &["host", "protocol"]);
+                        if !context.is_null() {
+                            details.push(format!("Network access: {} ({})", string(&context["host"]), string(&context["protocol"])));
+                        }
+                        let permissions = &params["additionalPermissions"];
+                        if !permissions.is_null() {
+                            details.push(format!("Additional permissions: {permissions}"));
+                        }
+                        !known_fields(params, &["threadId", "turnId", "itemId", "startedAtMs", "approvalId",
+                            "environmentId", "kind", "command", "cwd", "reason", "commandActions",
+                            "networkApprovalContext", "additionalPermissions", "proposedExecpolicyAmendment",
+                            "proposedNetworkPolicyAmendments", "availableDecisions"])
+                            || (!params["kind"].is_null()
+                                && !matches!(params["kind"].as_str(), Some("command" | "humanCommand")))
+                            || (!nonempty_string(&params["command"]) && !network)
+                            || (!params["command"].is_null() && !nonempty_string(&params["command"]))
+                            || (!context.is_null() && !network)
+                            || (!permissions.is_null() && !known_permissions(permissions))
+                            || (!params["availableDecisions"].is_null()
+                                && !params["availableDecisions"].as_array().is_some_and(|choices| choices.contains(&json!("accept"))))
+                    }
                 };
                 DriverEvent::Permission { id: key.clone(), description: details.join("\n"), path, edit, scope_unknown }
             }
@@ -287,6 +321,26 @@ impl CodexDriver {
         self.events.push_back(event);
         Ok(())
     }
+}
+
+fn known_fields(value: &Value, fields: &[&str]) -> bool {
+    value.as_object().is_some_and(|object| object.keys().all(|key| fields.contains(&key.as_str())))
+}
+
+fn nonempty_string(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| !text.trim().is_empty())
+}
+
+fn known_permissions(value: &Value) -> bool {
+    known_fields(value, &["network", "fileSystem"])
+        && (value["network"].is_null() || (known_fields(&value["network"], &["enabled"])
+            && value["network"]["enabled"].is_boolean()))
+        && (value["fileSystem"].is_null() || (known_fields(&value["fileSystem"], &["read", "write"])
+            && ["read", "write"].iter().all(|field| {
+                let paths = &value["fileSystem"][field];
+                paths.is_null() || paths.as_array().is_some_and(|paths|
+                    paths.iter().all(|path| path.as_str().is_some_and(|path| std::path::Path::new(path).is_absolute())))
+            })))
 }
 
 #[derive(Clone)]
@@ -310,6 +364,12 @@ impl FileEdit {
 
 fn file_edits(changes: &Value) -> Option<Vec<FileEdit>> {
     changes.as_array().filter(|changes| !changes.is_empty())?.iter().map(|change| {
+        if !known_fields(change, &["path", "kind", "diff"])
+            || !known_fields(&change["kind"], &["type", "movePath", "move_path"])
+            || (!change["kind"]["movePath"].is_null() && !change["kind"]["move_path"].is_null())
+        {
+            return None;
+        }
         let path = change["path"].as_str().filter(|path| !path.trim().is_empty())?.into();
         let kind = file_edit_kind(&change["kind"])?;
         let patch = change["diff"].as_str().filter(|patch| !patch.is_empty()).map(str::to_owned);

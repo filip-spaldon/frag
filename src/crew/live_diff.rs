@@ -40,23 +40,9 @@ impl<'a> LiveScan<'a> {
 
     fn new_in(tracker: &Tracker, data: &Path, cancelled: &'a AtomicBool, deadline: Instant,
               preferred: &Path) -> Result<Self> {
-        let common = if tracker.mode == Changes::Git {
-            let path = tracker.read_git(&["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                &[], deadline, Some(cancelled))?;
-            Some(git_path(&path).canonicalize()?)
-        } else {
-            None
-        };
-        let store = (tracker.mode == Changes::Snapshots).then(|| tracker.repo.parent().and_then(Path::parent)).flatten();
-        let data = data.canonicalize().unwrap_or_else(|_| data.to_path_buf());
-        let forbidden = tracker.roots.iter().map(PathBuf::as_path)
-            .chain([Some(data.as_path()), store, common.as_deref()].into_iter().flatten()).collect::<Vec<_>>();
-        let location = [preferred, Path::new("/tmp")].into_iter()
-            .filter_map(|path| path.canonicalize().ok())
-            .find(|path| forbidden.iter().all(|root| !path.starts_with(root)))
-            .context("no temporary directory outside the tracked folder and Git or frag stores")?;
         Ok(Self {
-            dir: tempfile::Builder::new().prefix("frag-live-").tempdir_in(location)?,
+            dir: scratch_dir(tracker, Some(data), preferred, "frag-live-", |args|
+                tracker.read_git(args, &[], deadline, Some(cancelled)))?,
             alternates: Default::default(), cancelled,
         })
     }
@@ -119,7 +105,7 @@ impl<'a> LiveScan<'a> {
         }
         let out = git(&["diff", "--cached", "--numstat", "--patch", "-z", "--no-ext-diff",
             "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--no-renames",
-            "--ignore-submodules=dirty", "--submodule=short", before, "--"], None, None)?;
+            "--ignore-submodules=dirty", "--submodule=short", entry.live_before.as_deref().unwrap_or(before), "--"], None, None)?;
         let root = if tracker.mode == Changes::Snapshots { Path::new("/") } else { &tracker.repo };
         let mut files = parse(&out, root)?;
         if tracker.mode == Changes::Snapshots {
@@ -252,6 +238,29 @@ impl<'a> LiveScan<'a> {
         ensure!(status.success(), "git: {}", fs::read_to_string(&stderr).unwrap_or_default().lines().next().unwrap_or("failed"));
         Ok(fs::read(&stdout)?)
     }
+}
+
+pub(super) fn scratch_dir(tracker: &Tracker, data: Option<&Path>, preferred: &Path, prefix: &str,
+                          git: impl Fn(&[&str]) -> Result<Vec<u8>>) -> Result<tempfile::TempDir> {
+    let mut forbidden = tracker.roots.clone();
+    forbidden.push(tracker.repo.clone());
+    if let Some(data) = data { forbidden.push(data.canonicalize().unwrap_or_else(|_| data.to_path_buf())); }
+    if tracker.mode == Changes::Git {
+        for flag in ["--git-dir", "--git-common-dir"] {
+            forbidden.push(git_path(&git(&["rev-parse", "--path-format=absolute", flag])?).canonicalize()?);
+        }
+    } else if let Some(store) = tracker.repo.parent().and_then(Path::parent) {
+        forbidden.push(store.to_path_buf());
+    }
+    scratch_outside(preferred, prefix, &forbidden)
+}
+
+pub(super) fn scratch_outside(preferred: &Path, prefix: &str, forbidden: &[PathBuf]) -> Result<tempfile::TempDir> {
+    let location = [preferred, Path::new("/tmp")].into_iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .find(|path| forbidden.iter().all(|root| !path.starts_with(root)))
+        .context("no temporary directory outside the tracked folder and Git or frag stores")?;
+    Ok(tempfile::Builder::new().prefix(prefix).tempdir_in(location)?)
 }
 
 fn git_path(output: &[u8]) -> PathBuf {
@@ -404,7 +413,7 @@ mod tests {
             assert_eq!(shown, tracker.diff(1, None).unwrap(), "{mode:?}");
             if mode == Changes::Git {
                 tracker.end_task(1, true).unwrap();
-                assert!(!super::super::dirty_tree(&cwd));
+                assert!(!super::super::dirty_tree_result(&cwd).unwrap());
                 tracker.begin_task(2, "Next task").unwrap();
             }
         }

@@ -340,7 +340,7 @@ impl Chat {
         }
 
         if matches!(kind, "accepted" | "paused" | "resumed" | "stopped" | "approvals" | "role_changed" | "plan"
-            | "snapshot" | "task" | "continued" | "handback" | "undo")
+            | "snapshot" | "task" | "continued" | "handback" | "undo" | "post_review")
             || kind == "task_dispatched"
         {
             speaker = Speaker::Rule;

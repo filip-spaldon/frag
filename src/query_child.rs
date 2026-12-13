@@ -19,6 +19,7 @@ pub struct QueryChild {
     stderr: Option<ChildStderr>,
     output: Vec<u8>,
     stdout_bytes: usize,
+    stdout_limit: Option<usize>,
     errors: Vec<u8>,
 }
 
@@ -28,7 +29,7 @@ impl QueryChild {
         let mut child = command.process_group(0)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let query = Self { stdin: child.stdin.take(), stdout: child.stdout.take(), stderr: child.stderr.take(),
-            child: Some(child), end, output: Vec::new(), stdout_bytes: 0, errors: Vec::new() };
+            child: Some(child), end, output: Vec::new(), stdout_bytes: 0, stdout_limit: Some(MAX_STDOUT), errors: Vec::new() };
         for fd in [fd(&query.stdin), fd(&query.stdout), fd(&query.stderr)] {
             // SAFETY: Each descriptor is still owned by query. These are local pipe endpoints.
             if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
@@ -42,10 +43,16 @@ impl QueryChild {
         Self::output_cancellable(command, input, end, None)
     }
 
-    pub fn output_cancellable(command: &mut Command, mut input: &[u8], end: Instant,
+    pub fn output_cancellable(command: &mut Command, input: &[u8], end: Instant,
                               cancelled: Option<&AtomicBool>) -> io::Result<Output> {
+        Self::output_with_limit(command, input, end, cancelled, Some(MAX_STDOUT))
+    }
+
+    pub(crate) fn output_with_limit(command: &mut Command, mut input: &[u8], end: Instant,
+                                   cancelled: Option<&AtomicBool>, stdout_limit: Option<usize>) -> io::Result<Output> {
         check_cancelled(cancelled)?;
         let mut query = Self::spawn(command, end)?;
+        query.stdout_limit = stdout_limit;
         while !input.is_empty() { query.pump(end, &mut input, cancelled)?; }
         query.stdin = None;
         while query.stdout.is_some() || query.stderr.is_some() {
@@ -121,7 +128,7 @@ impl QueryChild {
         if pipes[0].revents != 0 {
             drain(&mut self.stdout, |bytes| {
                 self.stdout_bytes += bytes.len();
-                if self.stdout_bytes > MAX_STDOUT {
+                if self.stdout_limit.is_some_and(|limit| self.stdout_bytes > limit) {
                     return Err(io::Error::new(ErrorKind::InvalidData, "query stdout exceeds 8 MiB"));
                 }
                 self.output.extend_from_slice(bytes);

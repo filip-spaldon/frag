@@ -54,7 +54,7 @@ pub struct Console {
     sub_names: Vec<String>,
     /// A preset name the user was warned about; enter on the same name overwrites it.
     overwrite: Option<String>,
-    /// 5h quota used per agent, set by `App::tick` from the live service.
+    /// Short quotas for each agent, set by `App::tick` from the live service.
     pub(super) quotas: Vec<(AgentKind, String)>,
     rate_quota: Option<(Role, String)>,
     /// The `/approvals` picker card is open.
@@ -121,6 +121,8 @@ struct Plan {
     agent: Option<AgentKind>,
     model: Option<String>,
     effort: Option<String>,
+    turn: Option<i64>,
+    checks: Option<(bool, bool)>,
 }
 
 struct SnapshotDetails {
@@ -210,7 +212,8 @@ impl Overview {
                 COALESCE(json_extract(p.payload_json,'$.last'),9223372036854775807),p.ts,
                 (SELECT COUNT(*) FROM crew_events WHERE session_id=?1 AND kind='plan'),
                 json_extract(t.payload_json,'$.agent'),json_extract(t.payload_json,'$.model'),
-                json_extract(t.payload_json,'$.effort')
+                json_extract(t.payload_json,'$.effort'),t.id,
+                json_extract(p.payload_json,'$.test'),json_extract(p.payload_json,'$.review')
              FROM crew_events p LEFT JOIN crew_events t ON t.id=COALESCE(p.parent_id,
                 (SELECT id FROM crew_events WHERE session_id=?1 AND kind='turn' AND role='planner'
                  AND id<p.id ORDER BY id DESC LIMIT 1))
@@ -218,7 +221,8 @@ impl Overview {
              WHERE p.session_id=?1 AND p.kind='plan' ORDER BY p.id DESC LIMIT 1", [sid],
             |r| Ok(Plan { id: r.get(0)?, first: r.get(1)?, last: r.get(2)?, ts: r.get(3)?, version: r.get(4)?,
                 agent: r.get::<_, Option<String>>(5)?.as_deref().and_then(AgentKind::parse),
-                model: r.get(6)?, effort: r.get(7)? }),
+                model: r.get(6)?, effort: r.get(7)?, turn: r.get(8)?,
+                checks: r.get::<_, Option<bool>>(9)?.zip(r.get::<_, Option<bool>>(10)?) }),
         ).optional()?;
         let snapshot = if row.preset == "snapshot" && row.approvals == "read-only" {
             let mut details = SnapshotDetails { plan: String::new(), results: Vec::new(), patches: Vec::new() };
@@ -249,15 +253,18 @@ impl Overview {
             "SELECT r.role,r.status,r.tokens_in+r.tokens_out,
                 r.native_id,
                 (SELECT COUNT(*) FROM crew_events WHERE session_id=r.session_id AND role=r.role AND kind='turn'
-                    AND id>=COALESCE((SELECT parent_id FROM crew_events WHERE session_id=r.session_id
-                        AND role=r.role AND kind='fresh_session' ORDER BY id DESC LIMIT 1),0)
+                    AND id>=COALESCE((SELECT MAX(parent_id) FROM crew_events WHERE session_id=r.session_id
+                        AND role=r.role AND kind IN ('fresh_session','driver_start')),0)
                     AND id>COALESCE((SELECT id FROM crew_events WHERE session_id=r.session_id AND role=r.role
                         AND kind='turn' AND json_extract(payload_json,'$.agent')<>r.agent ORDER BY id DESC LIMIT 1),0)),
                 (SELECT text FROM crew_events WHERE session_id=r.session_id AND role=r.role AND kind='turn' ORDER BY id DESC LIMIT 1),
                 (SELECT CASE WHEN e.kind='handoff' AND e.text='crew_done' AND t.ord IS NOT NULL
                         THEN 'task ' || t.ord || CASE WHEN t.tries > 1 THEN ' try ' || t.tries ELSE '' END || ' done'
+                        WHEN e.kind='handoff' AND e.text='crew_run' AND json_extract(i.payload_json,'$.role')='planner'
+                        THEN 'routed: plan first' || COALESCE(' · ' || json_extract(i.payload_json,'$.instruction'),'')
                         WHEN e.kind='handoff' THEN char(31) || e.text ELSE e.text END
                  FROM crew_events e LEFT JOIN crew_tasks t ON t.id=e.task_id AND t.session_id=e.session_id
+                 LEFT JOIN crew_inbox i ON e.kind='handoff' AND i.id=json_extract(e.payload_json,'$') AND i.session_id=e.session_id
                  WHERE e.session_id=r.session_id AND e.role=r.role
                     AND e.kind IN ('message','accepted','check_failed','handoff','snapshot_result') ORDER BY e.id DESC LIMIT 1),
                 CASE WHEN r.status IN ('running','waiting') THEN
@@ -340,9 +347,9 @@ impl Overview {
 impl Console {
     pub(super) fn open(ctx: &Ctx, sid: String, external: bool) -> Result<Self> {
         let mut chat = Chat::default();
-        chat.refresh(ctx, &sid)?;
         let team = ctx.store.session(&sid)?.workspace != "personal";
         let mut data = Overview::load(ctx, &sid)?;
+        chat.refresh(ctx, &sid, &data.tracker)?;
         if team { data.card = None; }
         let folder_branch = if team || data.tracker.branch.is_some() { None } else { folder_branch(&data.row.cwd) };
         let mut console = Self { picker: false, approval_index: 0, dismissed: None, folder_branch,
@@ -359,7 +366,7 @@ impl Console {
 
     /// Takes what the live service knows now.
     pub(super) fn set_live(&mut self, ctx: &Ctx, live: &Live) {
-        self.quotas = live.five_hour(&ctx.cfg);
+        self.quotas = live.short_quotas(&ctx.cfg);
         self.rate_quota = self.data.card.as_ref().filter(|card| card.is_rate()).and_then(|card| {
             let agent = self.data.row.roles.get(&card.role)?.as_ref()?.agent;
             let State::Ready(quota, _) = live.quota(agent) else { return None };
@@ -526,16 +533,15 @@ impl Console {
             self.diff.close_live();
             self.plan_view = Default::default();
         }
-        // An error here must not stop the rest of the refresh: report it after the data is stored.
-        let diff = if self.tab == Tab::Diff {
+        if self.tab == Tab::Diff && data.snapshot.is_none() {
             let turn_changed = data.runtime.active.as_ref().and_then(|turn| turn.key.as_ref())
                 != self.data.runtime.active.as_ref().and_then(|turn| turn.key.as_ref());
             let tasks_changed = self.diff.set_running(self.running_tasks(&data), turn_changed);
-            if tasks_changed || turn_changed || data.row.tracker != self.data.row.tracker {
+            if tasks_changed || turn_changed || data.row.tracker != self.data.row.tracker || data.row.cwd != self.data.row.cwd {
                 self.diff.numbers = data.task_numbers();
-                self.diff.refresh(&data.tracker)
-            } else { Ok(()) }
-        } else { Ok(()) };
+                self.diff.refresh(&self.sid, &data.tracker);
+            }
+        }
         if data.card.as_ref().is_some_and(|card| self.data.card.as_ref().is_none_or(|old| old.id != card.id)) {
             self.reset_card_view();
             if self.input.text().is_empty() || data.card.as_ref().is_some_and(Card::takes_answer) { self.panel = false; }
@@ -546,8 +552,7 @@ impl Console {
         self.data = data;
         self.local_card();
         if self.tab == Tab::Roles { self.roles_view.load(ctx, &self.sid, self.team)?; }
-        let chat = self.chat.refresh(ctx, &self.sid);
-        diff.and(chat)
+        self.chat.refresh(ctx, &self.sid, &self.data.tracker)
     }
 
     /// Cards the console keeps itself: a dismissed rate-limit card stays hidden, the approvals picker stays open.
@@ -672,11 +677,11 @@ impl Console {
     }
 
     /// Keeps the running task's changes current while the Diff tab is open.
-    pub(super) fn poll_diff(&mut self) -> Result<()> {
-        if self.tab != Tab::Diff || self.data.snapshot.is_some() { return Ok(()); }
-        if self.diff.set_running(self.running_tasks(&self.data), false) { self.diff.refresh(&self.data.tracker)?; }
+    pub(super) fn poll_diff(&mut self) -> bool {
+        if self.tab != Tab::Diff || self.data.snapshot.is_some() { return false; }
+        if self.diff.set_running(self.running_tasks(&self.data), false) { self.diff.refresh(&self.sid, &self.data.tracker); }
         self.diff.poll(&self.data.tracker, std::time::Instant::now());
-        Ok(())
+        self.diff.reading()
     }
 
     fn card_choice(&mut self, choice: Choice) -> Result<Option<Action>> {
@@ -850,7 +855,7 @@ impl Console {
                     self.diff.refresh_snapshot(&self.data.tracker, &snapshot.patches);
                 } else {
                     self.diff.set_running(self.running_tasks(&self.data), self.tab != Tab::Diff);
-                    self.diff.refresh(&self.data.tracker)?;
+                    self.diff.refresh(&self.sid, &self.data.tracker);
                 }
                 self.tab = Tab::Diff;
             }
@@ -1161,7 +1166,7 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
         if empty { placeholder.into() } else { input.display(focused) }), usize::from(width));
     let border = if bare { 0 } else { 2 };
     let has_card = !console.team && (data.card.is_some() || console.role_edit.is_some() || console.choosing()
-        || console.tab == Tab::Diff && console.panel && console.diff.confirming());
+        || console.tab == Tab::Diff && ((console.panel && console.diff.confirming()) || data.can_finish()));
     let card_gap = gap * u16::from(has_card);
     let reserve = gap + 1 + u16::from(has_card) * (card_gap + border.max(1) + 1);
     let input_max = area.height.saturating_sub(reserve + border).clamp(1, if bare { 2 } else { 4 });
@@ -1225,7 +1230,7 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
     if !content.is_empty() {
         match console.tab {
             Tab::Chat => console.chat.draw(frame, content, console.panel),
-            Tab::Plan => console.plan_view.draw(frame, content, data, |agent, model| console.resolved(agent, model)),
+            Tab::Plan => console.plan_view.draw(frame, content, data, &console.chat, |agent, model| console.resolved(agent, model)),
             Tab::Roles => crew_tabs::draw_roles(frame, content, console),
             Tab::Diff => console.diff.draw(frame, content),
         }
@@ -1298,9 +1303,31 @@ fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option
         return Some((label, String::new(), theme::accent(), rows));
     }
     if console.tab == Tab::Diff && console.panel && console.diff.confirming() {
-        let hint = console.diff.hint(true, console.data.can_finish());
-        return Some(("Confirm changes".into(), String::new(), theme::err(),
-            super::ui::wrap_line(&Line::raw(hint), usize::from(width)).into_iter().take(cap).collect()));
+        let (heading, rows) = console.diff.confirmation(&console.data.tracker, usize::from(width), cap)?;
+        return Some((heading, String::new(), theme::err(), rows));
+    }
+    if console.tab == Tab::Diff && console.data.can_finish() {
+        let tracker = &console.data.tracker;
+        let branch = tracker.branch.as_deref().unwrap_or("—");
+        let summary = console.diff.branch_summary().map_or_else(
+            || tracker.base.as_ref().map_or_else(|| "reading…".into(), |base| format!("base {base} · reading…")),
+            str::to_owned);
+        let paths = tracker.tasks.values().flat_map(|task| &task.protected).collect::<std::collections::BTreeSet<_>>();
+        let width = usize::from(width);
+        let wrap = |text| super::ui::wrap_line(&Line::raw(text), width);
+        let mut rows = if console.diff.branch_scroll == 0 {
+            let mut rows = wrap(format!("{summary} · untracked files stay"));
+            for path in &paths { rows.extend(wrap(super::crew_diff::protected_notice(path))); }
+            if tracker.tasks.values().any(|task| task.edited.iter().any(|path| !path.starts_with(&tracker.cwd))) {
+                rows.extend(wrap("Edits outside the repo stay in place.".to_owned()));
+            }
+            rows
+        } else {
+            paths.into_iter().nth(console.diff.branch_scroll - 1).map_or_else(Vec::new,
+                |path| wrap(super::crew_diff::protected_notice(path)))
+        };
+        rows.truncate(cap);
+        return Some((format!("Session branch · {branch}"), String::new(), theme::accent(), rows));
     }
     let card = console.data.card.as_ref()?;
     let mut rate = None;
@@ -1340,7 +1367,6 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
         one(frame, area, aligned(vec![text], tail.spans, width));
         return;
     }
-    let diff_hint;
     let keys = if let Some((role, picker, _)) = &console.choose {
         console.with_picker(*role, picker.agent(), |data| picker.hints(&data)).into_iter().map(|(key, label)| {
             let label = if width < 64 { match key { "↑↓" if label == "Choose" => "Pick", "enter" => "OK", _ => label } }
@@ -1379,10 +1405,18 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
                 ("esc", "Back (keeps running)", 0)]
         }
     } else if console.tab == Tab::Diff {
-        diff_hint = console.diff.hint(!console.read_only(), console.data.can_finish());
-        let mut keys = diff_hint.split(" · ").filter_map(|part| part.split_once(' '))
-            .map(|(key, label)| (key, label, 2)).collect::<Vec<_>>();
-        keys.extend([("1-4", "Tabs", 1), ("tab", "Input", 0), ("esc", "Back", 0)]);
+        let mut keys = vec![("↑↓", "Select", 2), ("PgUp/PgDn", "Patch", 2), ("←→", "Scroll", 2)];
+        if !console.read_only() {
+            if console.data.can_finish() {
+                keys.splice(..0, [("m", "Merge", 0), ("k", "Keep", 0), ("d", "Discard", 0)]);
+                if console.data.tracker.tasks.values().any(|task| !task.protected.is_empty()) {
+                    keys.push(("[]", "Protected", 0));
+                }
+            }
+            keys.push(("u", "Undo", 2));
+        }
+        let back_rank = u8::from(console.data.can_finish());
+        keys.extend([("1-4", "Tabs", 1), ("tab", "Input", 1), ("esc", "Back", back_rank)]);
         keys
     } else if console.tab == Tab::Roles && console.subs.is_some() {
         vec![("↑↓", "Subagent", 0), ("space", "Toggle", 0), ("esc", "Close", 0)]
@@ -1498,8 +1532,9 @@ impl Overview {
         if role.role == Role::Planner && let Some(plan) = &self.plan {
             return (format!("✓ plan v{}", plan.version), theme::ok());
         }
-        let waiting = role.status == "waiting" || role.status == "paused"
-            || matches!(self.row.status.as_str(), "running" | "waiting" | "paused") && role.role != Role::Coordinator;
+        let waiting = (self.tasks.is_empty() || self.tasks_done() < self.tasks.len())
+            && (matches!(role.status.as_str(), "waiting" | "paused")
+                || matches!(self.row.status.as_str(), "running" | "waiting" | "paused") && role.role != Role::Coordinator);
         (if waiting { "waiting" } else { "idle" }.into(), theme::plain())
     }
 
@@ -1536,12 +1571,21 @@ impl Overview {
             }) {
             let result = match (role.role, verdict) {
                 (Role::Tester, "pass") => "✓ passed",
-                (Role::Reviewer, "accept") => "✓ accepted",
+                (Role::Reviewer, "accept" | "pass") => "✓ accepted",
                 (_, "fail") => "✗ failed",
                 (_, "revise") => "↩ revise",
                 _ => verdict,
             };
             return format!("task {task} {result}");
+        }
+        if role.role == Role::Executor && role.status != "running" {
+            if !self.tasks.is_empty() && self.tasks_done() == self.tasks.len() { return "all tasks done".into(); }
+            if self.runtime.active.as_ref().is_none_or(|assignment| assignment.task.is_none()) {
+                if let Some(task) = self.tasks.iter().find(|task| task.status == TaskStatus::Pending) {
+                    return format!("task {} is next", task.ord);
+                }
+                if self.tasks.is_empty() { return "no task yet".into(); }
+            }
         }
         let text = if role.status == "running" { role.activity.as_ref().or(role.assignment.as_ref()) }
             else { role.result.as_ref().or(role.activity.as_ref()) };
@@ -1704,7 +1748,8 @@ fn draw_tasks(frame: &mut Frame, area: Rect, console: &Console) {
         let indent = Span::raw(&prefix).width();
         let available = width.saturating_sub(indent + tries.len() + suffix.iter().map(Span::width).sum::<usize>() + 1);
         let extra = height.saturating_sub(rows.len() + data.tasks.len().saturating_sub(index));
-        let title_style = if matches!(task.status, TaskStatus::Running | TaskStatus::Testing | TaskStatus::Reviewing) {
+        let title_style = if data.active_task().is_some_and(|active| active.id == task.id)
+            || matches!(task.status, TaskStatus::Running | TaskStatus::Testing | TaskStatus::Reviewing) {
             theme::bold()
         } else { theme::plain() };
         let mut wrapped = if extra > 0 {
@@ -1755,14 +1800,12 @@ fn home_path(path: &Path) -> String {
 /// Cells of the label column in the Crew pane.
 const FIELD: usize = 10;
 
-/// The 5h quota of the enabled agents, on as many lines as `width` needs.
+/// Short quotas of the enabled agents, on as many lines as `width` needs.
 fn quota_rows(console: &Console, width: usize) -> Vec<Vec<Span<'static>>> {
     let mut rows: Vec<Vec<Span>> = vec![Vec::new()];
     let mut used = 0;
-    for (agent, quota) in &console.quotas {
-        let high = quota.strip_suffix('%').and_then(|percent| percent.parse::<f64>().ok()).is_some_and(|percent| percent >= 90.);
-        let mut spans = theme::agent_codes(&[*agent]);
-        spans.push(Span::styled(format!(" {quota}"), if high { theme::err() } else { theme::plain() }));
+    for (agent, _) in &console.quotas {
+        let spans = live_picker::quota_spans(*agent, &console.quotas);
         let cells = spans.iter().map(Span::width).sum::<usize>();
         if used > 0 && used + 2 + cells > width {
             rows.push(Vec::new());
@@ -1805,7 +1848,8 @@ fn draw_crew(frame: &mut Frame, area: Rect, console: &Console, quotas: Vec<Vec<S
         field("Tokens", vec![Span::raw(data.tokens()), Span::styled("  without cache reads", theme::dim())]),
         field("Time", vec![Span::raw(data.elapsed())]),
     ];
-    rows.extend(quotas.into_iter().enumerate().map(|(i, quota)| field(if i == 0 { "Quota 5h" } else { "" }, quota)));
+    let heading = if live_picker::shows_blocking_window(&console.quotas) { "Quota" } else { "Quota 5h" };
+    rows.extend(quotas.into_iter().enumerate().map(|(i, quota)| field(if i == 0 { heading } else { "" }, quota)));
     if let Some(old) = &data.continued {
         rows.push(field("Continues", vec![Span::raw(old.chars().take(12).collect::<String>())]));
     }

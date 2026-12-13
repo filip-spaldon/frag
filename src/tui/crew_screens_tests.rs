@@ -127,7 +127,11 @@ fn crew_ls_says_so_when_empty() {
             fs::write(folder.join("src/crew/tests.rs"), tests)?;
         }
         3 => {
-            if tracker.mode == Changes::Git { tracker.observe_edit(task.id, alias)?; }
+            if tracker.mode == Changes::Git {
+                tracker.observe_edit(task.id, alias)?;
+                fs::write(folder.join(".env"), "fixture protected file
+")?;
+            }
             else { tracker.before_edit(task.id, alias)?; }
             fs::write(alias, fs::read_to_string(alias)? + "alias fcl='frag crew ls'\n")?;
         }
@@ -234,7 +238,7 @@ impl Events<'_> {
         self.tool(planner, "history_search", r#"{"query":"frag ls flags"}"#, "3 hits", true)?;
         if planned {
             self.add(4, EventInput { kind: "plan", role: Some(Role::Planner), task: None,
-                parent: Some(planner.id), text: "Plan submitted", payload: json!({"first":1,"last":3}) })?;
+                parent: Some(planner.id), text: "Plan submitted", payload: json!({"first":1,"last":3,"test":true,"review":true}) })?;
             let first = &self.tasks[0];
             self.add(4, EventInput { kind: "task_dispatched", role: Some(Role::Executor), task: Some(first.id),
                 parent: None, text: "Dispatched task 1", payload: json!({"task_ord":1,"try":1,"snapshot":true}) })?;
@@ -657,7 +661,9 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
         "diff" | "git" => {
             sidebar_role(app, 2);
             panel(app, '3');
+            settle_diff(app);
             for _ in 0..if name == "diff" { 7 } else { 3 } { key(app, KeyCode::Down); }
+            settle_diff(app);
             if name == "diff" { app.on_key(ch('u')); "Confirm changes" } else { "m Merge" }
         }
         "rate" => {
@@ -687,6 +693,13 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
         _ => unreachable!(),
     };
     Ok(marker)
+}
+
+fn assert_protected_branch_notice(app: &mut App, width: u16, height: u16) {
+    app.on_key(ch(']'));
+    let details = render(app, width, height);
+    assert!(details.contains("not committed: .env (protected)"), "{width}x{height}\n{details}");
+    app.on_key(ch('['));
 }
 
 fn capture_style_runs(buffer: &ratatui::buffer::Buffer) -> String {
@@ -773,6 +786,7 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
         let marker = open_screen(&mut fx, name, &sid, list.as_ref())?;
         if matches!(name, "new" | "preset" | "continue") {
             settle_catalogs(&mut fx.app);
+            settle_folder(&mut fx.app);
         }
         if name == "continue" {
             wait_until("browser folder size", || {
@@ -822,10 +836,41 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                     _ => {}
                 }
             }
+            let expected: &[&str] = match (name, width, height) {
+                ("diff", _, _) => &["Undo task 3", "aliases.zsh", "t3-before", "Restore the file", "type undo"],
+                ("git", _, _) => &["Session branch", "2 commits on feat/crew", "m Merge", "k Keep", "d Discard"],
+                ("plan", 160, 40) => &["used memory and history", "Context  memory:", "history: frag ls flags",
+                    "Subagent  Explore", "Each task: Executor", "Add `crew ls`"],
+                ("route", 160, 40) => &["routed: plan first", "no task yet", "src/cli.rs:200–259"],
+                ("plan", _, _) => &["Plan"],
+                ("clarify", 160, 40) => &["from memory", "approvals auto → ask"],
+                ("console", 160, 40) => &["the Tester’s failure", "task 2 ✓ passed"],
+                ("done", 160, 40) => &["outside the repo · tracked by snapshots", "all tasks done"],
+                ("list", 160, 40) => &["! 1 in bg needs you", "■ 2/4 stopped"],
+                ("continue", 160, 40) => &["Folder      ~"],
+                _ => &[],
+            };
+            for part in expected { assert!(screen.contains(part), "{stem} missing {part:?}\n{screen}"); }
+            if name == "git" {
+                assert!(!screen.contains("fixture protected file") && !screen.trim_end().ends_with("esc B"), "{stem}\n{screen}");
+                assert_protected_branch_notice(&mut fx.app, width, height);
+            }
+            if name == "diff" {
+                assert!(!screen.contains("waiting"), "{stem}\n{screen}");
+            }
+            if name == "plan" && (width, height) == (160, 40) {
+                assert!(screen.contains("task 1 is next"));
+                assert!(styled_text(&buffer, "frag crew ls in cli.rs", crate::tui::theme::bold()));
+            }
             let mut text = screen.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
             text.push('\n');
             fs::write(output.join(format!("{stem}.txt")), text)?;
             fs::write(output.join(format!("{stem}.styles.tsv")), capture_style_runs(&buffer))?;
+        }
+        for width in 0..=50 {
+            for height in 0..=8 {
+                render_buffer(&mut fx.app, width, height);
+            }
         }
     }
     Ok(())

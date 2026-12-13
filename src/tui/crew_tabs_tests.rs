@@ -120,7 +120,7 @@ fn plan_at_160x40() -> anyhow::Result<()> {
 Goal  Complete the fixture
 
 ▌ ✓ 1  Add crew list{}+60 −3
-   Show crew ls and the session state.
+   Show `crew ls` and the session state.
    Verify cargo build --offline
    1 try · Test ✓ passed · Review ✓ accepted
 
@@ -223,5 +223,48 @@ fn both_tabs_fit_supported_sizes() -> anyhow::Result<()> {
             fx.render(width, height);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn role_turns_start_at_the_latest_same_agent_driver_boundary() -> anyhow::Result<()> {
+    let mut fx = Fixture::new()?;
+    let sid = &fx.console.sid;
+    let conn = &fx.ctx.store.conn;
+    let next = db::event(conn, sid, EventInput { kind: "turn", role: Some(Role::Reviewer), task: None,
+        parent: None, text: "Resume with same agent", payload: json!({"agent":"agy"}) })?;
+    db::event(conn, sid, EventInput { kind: "driver_start", role: Some(Role::Reviewer), task: None,
+        parent: Some(next), text: "", payload: Value::Null })?;
+    conn.execute("UPDATE crew_roles SET native_id='new-native-id' WHERE session_id=?1 AND role='reviewer'", [sid])?;
+    fx.console.refresh(&fx.ctx)?;
+    let role = fx.console.data.roles.iter().find(|role| role.role == Role::Reviewer).unwrap();
+    assert_eq!((role.native.as_deref(), role.turns), (Some("new-native-id"), 1));
+    Ok(())
+}
+
+#[test]
+fn plan_uses_only_recorded_context_subagents_and_checks() -> anyhow::Result<()> {
+    let mut fx = Fixture::new()?;
+    let sid = &fx.console.sid;
+    let add = |kind, parent, text, payload| db::event(&fx.ctx.store.conn, sid,
+        EventInput { kind, role: Some(Role::Planner), task: None, parent, text, payload });
+    let parent = add("turn", None, "Update the plan", json!({"agent":"claude"}))?;
+    let memory = add("tool_start", Some(parent), r#"{"query":"crew CLI"}"#, json!({"name":"memory_query"}))?;
+    add("tool_result", Some(memory), "1 hit", json!({"ok":true}))?;
+    let history = add("tool_start", Some(parent), r#"{"query":"session abc"}"#, json!({"name":"history_search"}))?;
+    add("tool_result", Some(history), "1 hit", json!({"ok":true}))?;
+    let explore = add("subagent_start", Some(parent), "Find CLI tests", json!({"name":"Explore"}))?;
+    add("tool_start", Some(explore), "Cargo.toml", json!({"name":"Read"}))?;
+    add("tool_result", Some(explore), "Finished", json!({"tokens":31000}))?;
+    add("plan", Some(parent), "Plan submitted", json!({"first":1,"last":3,"test":true,"review":false}))?;
+    add("tool_start", Some(parent), r#"{"query":"lookup after submission"}"#, json!({"name":"history_search"}))?;
+    fx.console.refresh(&fx.ctx)?;
+    let out = full(&fx.render(160, 40));
+    for text in ["used memory and history", "Context  memory: crew CLI", "history: session abc",
+        "Subagent  Explore · Find CLI tests · 1 tool · 31k tok",
+        "Each task: Executor, then Tester (verification) when the task changes files", "`crew ls`"] {
+        assert!(out.contains(text), "{text}\n{out}");
+    }
+    assert!(!out.contains("lookup after submission") && !out.contains("then Reviewer (diff)"), "{out}");
     Ok(())
 }

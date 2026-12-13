@@ -690,7 +690,10 @@ one per agent at a time. Repeated failures double the wait up to 15 min and `r` 
 A failed quota refresh makes the old values unavailable. At a window reset its percentage
 disappears and a new fetch is due. Windows expire after two minutes without renewal. Running
 roles can renew individual windows through Codex `account/rateLimits/updated` and Claude
-`rate_limit_event` pushes. Pushes leave the full-poll schedule intact.
+`rate_limit_event` pushes. Pushes leave the full-poll schedule intact. The Crew pane and agent
+pickers show the 5h quota unless a current general window is exhausted. They show that window
+with a short label and the limit color, for example `AG 7d 100%`. Model-family windows do not
+override the agent’s 5h quota.
 
 Model catalogs load when needed and refresh every 60 s while viewed. A failed refresh leaves
 the catalog usable for up to two minutes from its last success, then shows the failure. Picker
@@ -1084,10 +1087,16 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   commit), one commit per accepted task with a `Frag-Session` trailer. Undo is a revert commit;
   history is never rewritten; a conflicted revert is aborted. Branch switches and merges use
   `--no-overwrite-ignore`, so an ignored local file stops the action instead of being
-  overwritten. End actions: merge (fast-forward), keep, discard (typed `discard`). Never pushes.
+  overwritten. The Session branch card shows the base, commit count and merge, keep and discard
+  options. Merge fast-forwards and discard requires typing `discard`. Untracked files stay in
+  the folder. The task Diff and the branch card name new protected untracked files excluded from
+  commits, without displaying their contents. Ignored files are excluded from these notices.
+  frag never pushes.
 - `off`: edited files only, listed from events; no undo.
-- Undo always needs typed confirmation (`undo`). The Diff tab shows tracked tasks and files.
-  While the local Executor runs, the open Diff tab refreshes the current patch in the background
+- Undo names the task, selected file or files, source snapshot or commit, and effect. It requires
+  typing `undo`. The Diff tab reads captured changes and selected patches in the background,
+  drops stale reads, and scrolls patches horizontally. New Session checks Git status in the
+  background for the selected folder. While the local Executor runs, the open Diff tab refreshes the current patch in the background
   about every two seconds. A read uses a temporary Git index and object directory, excludes ignored
   and protected untracked files, and leaves the repository and snapshot store untouched. Live and
   captured patch previews use the same size limit. The captured patch takes over when available.
@@ -1117,7 +1126,11 @@ Coordinator" and the Coordinator's reason when supplied. Options scroll into vie
 option uses `0`. The Answer
 buffer belongs to the request and accepts literal slash-prefixed text. F4 switches between
 answer and slash-command input. The message draft returns after the question. Replies carry the
-request ID, and the engine rejects stale replies.
+request ID, and the engine rejects stale replies. Chat shows a Coordinator
+answer’s recorded reason and memory attribution, and each workflow rule can be selected on its own.
+Test summaries from clipped output are labeled partial. Plan shows recorded lookup context,
+subagents, and enabled checks when available. Roles count turns from the current driver launch.
+The session list counts crews awaiting the user and shows finished tasks for stopped crews.
 
 **No token or time limit.** Nothing pauses a crew for the tokens it used or the time it ran: you
 watch the quota. Tries per task, questions per task, stall detection and the agents' own rate
@@ -1158,7 +1171,7 @@ starts a fresh native session. Missing prompt counts or a missing or zero window
 commands, and the rate-limit card open the shared picker above the Message pane. While a local
 console is open, frag asks each enabled agent for its models. Another agent brings its own default
 model and effort. `/model` and `/effort` take an optional `@role` and filter text. Enter selects
-an offered row. An unavailable catalog offers a retry. Agent rows show the available 5h quota,
+an offered row. An unavailable catalog offers a retry. Agent rows show the short live quota,
 the model when it fits, and a same-vendor hint for the Tester and Reviewer. The hint is shortened
 in narrow panes. A rate-limited agent shows its reset time. `o` turns a role on with the crew preset's
 spec, or the agent's live default when the preset's model is not offered. Roles, sidebar, Plan and
@@ -1335,7 +1348,7 @@ active gives way to the title and State.
 - New session dialog (`n`, personal workspace): rounded pane over the dimmed session list.
   Title and Folder (with Git status), radio choices for Changes, Approvals and Questions,
   Track also (extra snapshot roots), a horizontal Preset selector, and a role table with agent,
-  resolved model name, effort and live 5h quota. `tab` or `↑↓` moves the focus, `←→` changes the
+  resolved model name, effort and short live quota. `tab` or `↑↓` moves the focus, `←→` changes the
   focused choice, and `enter` starts. The content scrolls in short terminals and the keys stay
   visible. `ctrl+s` opens the inline Save roles as preset prompt (the previous `config.toml` is
   backed up and its comments kept).

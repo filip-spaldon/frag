@@ -54,8 +54,23 @@ fn text(terminal: &Terminal<TestBackend>) -> String {
         .collect::<String>()).collect::<Vec<_>>().join("\n")
 }
 
+fn settle_captured(diff: &mut Diff, tracker: &Tracker) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while diff.reading() {
+        assert!(Instant::now() < end, "the captured read did not end");
+        diff.poll_captured(tracker);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn refresh(diff: &mut Diff, tracker: &Tracker) {
+    diff.refresh("x", tracker);
+    settle_captured(diff, tracker);
+}
+
 fn moved(diff: &mut Diff, tracker: &Tracker, code: KeyCode) -> Result<()> {
     diff.key(tracker, KeyEvent::new(code, KeyModifiers::NONE), true, false)?;
+    settle_captured(diff, tracker);
     Ok(())
 }
 
@@ -82,7 +97,7 @@ fn check_wide(actual: &str, expected: &str) {
 fn snapshots_at_108_columns_show_outside_patch_and_store() -> Result<()> {
     let (dir, tracker, outside) = fixture(Changes::Snapshots)?;
     let mut diff = Diff::default();
-    diff.refresh(&tracker)?;
+    refresh(&mut diff, &tracker);
     for _ in 0..7 { moved(&mut diff, &tracker, KeyCode::Down)?; }
     let outside = outside.display().to_string();
     let store = dir.path().join("data/snapshots/x.git").display().to_string();
@@ -127,7 +142,7 @@ fn snapshots_at_108_columns_show_outside_patch_and_store() -> Result<()> {
 fn git_at_108_columns_shows_commit_and_untracked_file() -> Result<()> {
     let (_dir, tracker, outside) = fixture(Changes::Git)?;
     let mut diff = Diff::default();
-    diff.refresh(&tracker)?;
+    refresh(&mut diff, &tracker);
     for _ in 0..3 { moved(&mut diff, &tracker, KeyCode::Down)?; }
     let first = &tracker.tasks[&1].after.as_deref().unwrap()[..7];
     let second = &tracker.tasks[&2].after.as_deref().unwrap()[..7];
@@ -145,7 +160,7 @@ fn git_at_108_columns_shows_commit_and_untracked_file() -> Result<()> {
         &column(&format!("     {outside}"), "untracked"),
         "",
         "branch frag/x · 2 commits on feat/crew",
-        "nothing is pushed",
+        "no remotes configured",
     ], &[
         &format!("{second}  Tests for crew ls · task 2"),
         "2 files · +3 −1 · on frag/x",
@@ -169,7 +184,7 @@ fn git_at_108_columns_shows_commit_and_untracked_file() -> Result<()> {
 fn narrow_list_and_patch_stay_reachable() -> Result<()> {
     let (_dir, tracker, _) = fixture(Changes::Snapshots)?;
     let mut diff = Diff::default();
-    diff.refresh(&tracker)?;
+    refresh(&mut diff, &tracker);
     for _ in 0..7 { moved(&mut diff, &tracker, KeyCode::Down)?; }
     for (width, height) in [(60, 16), (50, 30)] {
         let actual = text(&terminal(&diff, width, height));
@@ -217,7 +232,7 @@ fn empty_state_is_one_dim_line() {
 fn diff_fits_every_requested_terminal_size() -> Result<()> {
     let (_dir, tracker, _) = fixture(Changes::Snapshots)?;
     let mut diff = Diff::default();
-    diff.refresh(&tracker)?;
+    refresh(&mut diff, &tracker);
     for _ in 0..7 { moved(&mut diff, &tracker, KeyCode::Down)?; }
     for width in 10..=200 {
         for height in 1..=60 { terminal(&diff, width, height); }
@@ -229,7 +244,7 @@ fn diff_fits_every_requested_terminal_size() -> Result<()> {
 fn tasks_have_the_number_of_their_crew() -> Result<()> {
     let (_dir, tracker, _) = fixture(Changes::Snapshots)?;
     let mut diff = Diff { numbers: [(1, 41), (2, 42), (3, 43)].into(), ..Diff::default() };
-    diff.refresh(&tracker)?;
+    refresh(&mut diff, &tracker);
     let out = text(&terminal(&diff, 108, 30));
     for part in ["✓ 41  ", "✓ 43  ", "task 41", "t41-before → t41-after"] { assert!(out.contains(part), "{part}\n{out}"); }
     Ok(())
@@ -245,7 +260,7 @@ fn live_fixture(mode: Changes) -> Result<(tempfile::TempDir, Tracker, Diff)> {
     fs::remove_file(cwd.join("src/crew/mod.rs"))?;
     let mut diff = Diff::default();
     diff.set_running([4].into(), true);
-    diff.refresh(&tracker)?;
+    refresh(&mut diff, &tracker);
     Ok((dir, tracker, diff))
 }
 
@@ -297,7 +312,7 @@ fn a_running_task_shows_its_changes_live_and_keeps_selection_and_scroll() -> Res
         tracker.tasks.get_mut(&4).unwrap().before = before;
         // The capture takes over.
         tracker.end_task(4, true)?;
-        diff.refresh(&tracker)?;
+        refresh(&mut diff, &tracker);
         let out = text(&terminal(&diff, 108, 30));
         assert!(!out.contains("running · live") && diff.rows[diff.selected].label == "src/cli.rs", "{out}");
         diff.poll(&tracker, now + 9 * LIVE_PAUSE);
@@ -310,7 +325,7 @@ fn a_running_task_shows_its_changes_live_and_keeps_selection_and_scroll() -> Res
 fn a_task_that_does_not_run_is_not_read() -> Result<()> {
     let (_dir, tracker, mut diff) = live_fixture(Changes::Git)?;
     assert!(diff.set_running(BTreeSet::new(), false));
-    diff.refresh(&tracker)?;
+    refresh(&mut diff, &tracker);
     diff.poll(&tracker, Instant::now());
     assert!(diff.live.job.is_none() && diff.live_stat(4).is_none());
     while diff.rows[diff.selected].task != 4 { moved(&mut diff, &tracker, KeyCode::Down)?; }
@@ -323,23 +338,23 @@ fn closing_the_diff_or_changing_tasks_invalidates_pending_reads() -> Result<()> 
     let (_dir, mut tracker, mut diff) = live_fixture(Changes::Snapshots)?;
     let (tx, receiver) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
-    diff.live.job = Some(LiveJob { receiver, cancelled: cancelled.clone() });
+    diff.live.job = Some(ReadJob { receiver, cancelled: cancelled.clone() });
     diff.close_live();
     assert!(cancelled.load(Ordering::Relaxed) && tx.send(Vec::new()).is_err());
     assert!(diff.live.found.is_empty() && diff.live.tasks.is_empty());
 
     diff.set_running([4].into(), true);
-    diff.refresh(&tracker)?;
+    refresh(&mut diff, &tracker);
     let (tx, receiver) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
-    diff.live.job = Some(LiveJob { receiver, cancelled: cancelled.clone() });
+    diff.live.job = Some(ReadJob { receiver, cancelled: cancelled.clone() });
     assert!(diff.set_running([5].into(), false));
     assert!(cancelled.load(Ordering::Relaxed) && tx.send(Vec::new()).is_err());
     assert!(diff.live.found.is_empty());
 
     diff.set_running([4].into(), true);
     let (tx, receiver) = mpsc::channel();
-    diff.live.job = Some(LiveJob { receiver, cancelled: Arc::new(AtomicBool::new(false)) });
+    diff.live.job = Some(ReadJob { receiver, cancelled: Arc::new(AtomicBool::new(false)) });
     let old = tracker.tasks[&4].before.clone();
     tracker.tasks.get_mut(&4).unwrap().before = Some("new baseline".into());
     tx.send(vec![(4, old, Ok(Vec::new()))]).unwrap();
@@ -358,7 +373,7 @@ fn live_and_captured_patch_previews_share_the_same_limit() -> Result<()> {
     read_live(&mut diff, &tracker, Instant::now());
     assert!(diff.patch.iter().any(|line| line.to_string() == "Patch truncated."));
     tracker.end_task(4, true)?;
-    diff.refresh(&tracker)?;
+    refresh(&mut diff, &tracker);
     assert!(diff.patch.iter().any(|line| line.to_string() == "Patch truncated."));
     Ok(())
 }
@@ -372,8 +387,96 @@ fn an_executor_retry_updates_an_earlier_capture_until_the_next_capture() -> Resu
     read_live(&mut diff, &tracker, Instant::now());
     assert!(diff.patch.iter().any(|line| line.to_string() == "+fresh retry"));
     diff.set_running(BTreeSet::new(), false);
-    diff.refresh(&tracker)?;
+    refresh(&mut diff, &tracker);
     assert!(!diff.patch.iter().any(|line| line.to_string() == "+fresh retry"));
     assert!(diff.patch.iter().any(|line| line.to_string() == "+fresh"));
+    Ok(())
+}
+
+#[test]
+fn pending_captured_reads_are_invalidated_by_source_or_selection() -> Result<()> {
+    let (_dir, tracker, _) = fixture(Changes::Snapshots)?;
+    let mut diff = Diff::default();
+    diff.refresh("first", &tracker);
+    assert!(text(&terminal(&diff, 60, 16)).contains("reading…"));
+    let (tx, receiver) = mpsc::channel();
+    diff.rows_job = Some(ReadJob { receiver, cancelled: Arc::new(AtomicBool::new(false)) });
+    let mut other = tracker.clone();
+    other.cwd = other.cwd.join("moved");
+    diff.refresh("second", &other);
+    assert!(tx.send(Ok((Vec::new(), vec!["old folder".into()]))).is_err());
+    refresh(&mut diff, &tracker);
+    let (tx, receiver) = mpsc::channel();
+    diff.patch_job = Some(ReadJob { receiver, cancelled: Arc::new(AtomicBool::new(false)) });
+    moved(&mut diff, &tracker, KeyCode::Down)?;
+    assert!(tx.send(vec![Line::raw("old selection")]).is_err());
+    assert!(text(&terminal(&diff, 108, 30)).contains("+more"));
+    Ok(())
+}
+
+#[test]
+fn diff_keeps_the_selected_basename_and_scrolls_to_the_end_of_long_lines() -> Result<()> {
+    let (_dir, mut tracker, _) = fixture(Changes::Snapshots)?;
+    tracker.begin_task(4, "Long line")?;
+    let path = tracker.cwd.join("a-very-long-directory-name/another-long-directory/keep-this-basename.txt");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(&path, format!("{} END_OF_PATCH\n", "x".repeat(220)))?;
+    tracker.end_task(4, true)?;
+    let mut diff = Diff::default();
+    refresh(&mut diff, &tracker);
+    while diff.rows[diff.selected].file.as_ref() != Some(&path) {
+        assert!(diff.selected + 1 < diff.rows.len());
+        moved(&mut diff, &tracker, KeyCode::Down)?;
+    }
+    let out = text(&terminal(&diff, 108, 30));
+    assert!(out.lines().find(|line| line.starts_with('▌')).unwrap().contains("keep-this-basename.txt"), "{out}");
+    assert!(!out.contains("END_OF_PATCH"), "{out}");
+    for _ in 0..24 { moved(&mut diff, &tracker, KeyCode::Right)?; }
+    assert!(text(&terminal(&diff, 108, 30)).contains("END_OF_PATCH"));
+    Ok(())
+}
+
+#[test]
+fn git_diff_names_new_protected_files_without_reading_them_as_patches() -> Result<()> {
+    let (_dir, mut tracker, _) = fixture(Changes::Git)?;
+    let cwd = tracker.cwd.clone();
+    // Simulate a remote that existed when the branch was published.
+    git(&cwd, &["remote", "add", "old", "."])?;
+    git(&cwd, &["remote", "remove", "old"])?;
+    fs::write(cwd.join(".git/info/exclude"), ".ssh/\n")?;
+    tracker.begin_task(4, "Protected files")?;
+    fs::write(cwd.join(".env"), "SECRET_FIXTURE")?;
+    fs::create_dir(cwd.join(".ssh"))?;
+    fs::write(cwd.join(".ssh/ignored"), "IGNORED_FIXTURE")?;
+    tracker.end_task(4, true)?;
+    assert_eq!(tracker.tasks[&4].protected, [PathBuf::from(".env")].into());
+    tracker.begin_task(5, "Later task")?;
+    tracker.end_task(5, true)?;
+    assert!(tracker.tasks[&5].protected.is_empty());
+    let tracker = serde_json::from_str(&serde_json::to_string(&tracker)?)?;
+    let mut diff = Diff::default();
+    refresh(&mut diff, &tracker);
+    while diff.rows[diff.selected].task != 4 { moved(&mut diff, &tracker, KeyCode::Down)?; }
+    let out = text(&terminal(&diff, 108, 30));
+    assert!(out.contains("not committed: .env (protected)") && out.contains("no remotes configured"), "{out}");
+    for hidden in ["SECRET_FIXTURE", "IGNORED_FIXTURE", ".ssh", "nothing is pushed"] {
+        assert!(!out.contains(hidden), "{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn discard_requires_the_typed_second_step() -> Result<()> {
+    let (_dir, tracker, _) = fixture(Changes::Git)?;
+    let mut diff = Diff::default();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert!(diff.key(&tracker, key(KeyCode::Char('d')), true, true)?.is_none());
+    assert!(diff.key(&tracker, key(KeyCode::Enter), true, true).is_err());
+    assert!(diff.confirming());
+    for c in "discard".chars() {
+        assert!(diff.key(&tracker, key(KeyCode::Char(c)), true, true)?.is_none());
+    }
+    assert!(matches!(diff.key(&tracker, key(KeyCode::Enter), true, true)?,
+        Some(Command::Finish(EndAction::Discard, Some(text))) if text == "discard"));
     Ok(())
 }

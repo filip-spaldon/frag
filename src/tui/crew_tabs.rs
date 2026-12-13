@@ -2,7 +2,7 @@ use super::{Console, Overview, RoleState, aligned, handoff_text, home_path, line
 use crate::cli::Ctx;
 use crate::crew::{changes::DiffStat, engine::clock_text, model::{Access, Role, Task}};
 use crate::model::AgentKind;
-use crate::tui::{crew_state::{role_name, task_icon}, theme, ui::{head_fit, tail_fit, wrap_line}};
+use crate::tui::{crew_chat::Chat, crew_state::{role_name, task_icon}, theme, ui::{head_fit, tail_fit, wrap_line}};
 use crossterm::event::KeyCode;
 use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}, widgets::Paragraph};
 use serde_json::Value;
@@ -35,7 +35,7 @@ impl PlanView {
     }
 
     /// `resolve` names a stored model as its agent does now.
-    pub(super) fn draw(&self, frame: &mut Frame, area: Rect, data: &Overview, resolve: impl Fn(AgentKind, &str) -> String) {
+    pub(super) fn draw(&self, frame: &mut Frame, area: Rect, data: &Overview, chat: &Chat, resolve: impl Fn(AgentKind, &str) -> String) {
         let width = usize::from(area.width);
         let dim = theme::dim();
         let Some(plan) = &data.plan else {
@@ -56,6 +56,15 @@ impl PlanView {
         metadata.extend([plan_time(plan.ts), format!("{} {}", tasks.len(), plural(tasks.len(), "task", "tasks"))]);
         if let Some(agent) = agent && (model.is_none_or(str::is_empty) || Some(agent) != current.and_then(|state| state.agent)) {
             metadata.push(agent.name().into());
+        }
+        let (context, subagents) = plan.turn.map_or_else(Default::default, |turn| chat.plan_context(turn, plan.id));
+        let memory = context.iter().any(|(source, _)| *source == "memory");
+        let history = context.iter().any(|(source, _)| *source == "history");
+        match (memory, history) {
+            (true, true) => metadata.push("used memory and history".into()),
+            (true, false) => metadata.push("used memory".into()),
+            (false, true) => metadata.push("used history".into()),
+            _ => {}
         }
         let mut lines = wrap_line(&Line::from(vec![
             Span::styled(format!("Plan v{}", plan.version), theme::bold()),
@@ -105,6 +114,23 @@ impl PlanView {
                 }
             }
         }
+        if !context.is_empty() || !subagents.is_empty() || plan.checks.is_some() {
+            lines.push(Line::default());
+        }
+        for (index, (source, query)) in context.into_iter().enumerate() {
+            append_text(&mut lines, &format!("{source}: {query}"), if index == 0 { "Context  " } else { "         " }, width, dim);
+        }
+        for subagent in subagents {
+            append_text(&mut lines, &subagent, "Subagent  ", width, dim);
+        }
+        if let Some((test, review)) = plan.checks {
+            let mut workflow = "Each task: Executor".to_owned();
+            if test { workflow.push_str(", then Tester (verification)"); }
+            if review { workflow.push_str(", then Reviewer (diff)"); }
+            if test || review { workflow.push_str(" when the task changes files"); }
+            workflow.push('.');
+            append_text(&mut lines, &workflow, "", width, dim);
+        }
         // Every task heading can reach the top, even when the last task is short.
         let max = lines.len().saturating_sub(usize::from(area.height))
             .max(headings.last().filter(|_| headings.len() > 1).map_or(0, |entry| entry.1));
@@ -144,7 +170,7 @@ fn plain_markdown(text: &str) -> String {
     text.lines().map(|line| {
         let line = line.trim();
         line.strip_prefix("- ").map_or_else(|| line.to_owned(), |item| format!("• {item}"))
-            .replace("**", "").replace('`', "")
+            .replace("**", "")
     }).collect::<Vec<_>>().join(" ")
 }
 

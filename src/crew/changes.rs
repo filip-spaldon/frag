@@ -27,6 +27,10 @@ pub struct TaskChanges {
     pub after: Option<String>,
     pub edited: BTreeSet<PathBuf>,
     pub accepted: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub protected: BTreeSet<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    protected_before: BTreeSet<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undo: Option<SnapshotUndo>,
 }
@@ -133,6 +137,7 @@ impl Tracker {
         if self.tasks.contains_key(&task) {
             return Ok(());
         }
+        let mut protected_before = BTreeSet::new();
         let before = match self.mode {
             Changes::Snapshots => {
                 let (tree, omitted) = self.capture()?;
@@ -140,12 +145,14 @@ impl Tracker {
                 Some(tree)
             }
             Changes::Git => {
-                self.clean()?;
+                let status = self.clean_status()?;
+                protected_before.extend(untracked_status(&status).filter(|path| !candidate(&self.repo.join(path)))
+                    .map(Path::to_path_buf));
                 self.head.clone()
             }
             Changes::Off => None,
         };
-        self.tasks.insert(task, TaskChanges { title: title.into(), before, ..TaskChanges::default() });
+        self.tasks.insert(task, TaskChanges { title: title.into(), before, protected_before, ..TaskChanges::default() });
         Ok(())
     }
 
@@ -353,6 +360,7 @@ impl Tracker {
         if entry.accepted {
             return self.stat(task);
         }
+        let mut protected = BTreeSet::new();
         let after = match self.mode {
             Changes::Snapshots => {
                 let (tree, omitted) = self.capture()?;
@@ -361,6 +369,8 @@ impl Tracker {
             }
             Changes::Git => {
                 let names = self.git(LIST_FILES, &[], None)?;
+                protected.extend(nul_paths(&names).filter(|path| !candidate(&self.repo.join(path))
+                    && !entry.protected_before.contains(*path)).map(Path::to_path_buf));
                 let paths: Vec<_> = git_candidates(&self.repo, &names).collect();
                 stage_git(&paths, |args, input| self.git(args, &[], input).map(|_| ()))?;
                 if accepted && !self.git(&["diff", "--cached", "--name-only", "-z"], &[], None)?.is_empty() {
@@ -379,6 +389,7 @@ impl Tracker {
         let entry = self.tasks.get_mut(&task).unwrap();
         entry.after = after;
         entry.accepted = accepted;
+        entry.protected = protected;
         self.stat(task)
     }
 
@@ -615,10 +626,12 @@ impl Tracker {
         Ok(())
     }
 
-    fn clean(&self) -> Result<()> {
+    fn clean(&self) -> Result<()> { self.clean_status().map(|_| ()) }
+
+    fn clean_status(&self) -> Result<Vec<u8>> {
         let status = self.git(GIT_STATUS, &[], None)?;
         ensure!(!dirty_status(&self.repo, &status), "git mode requires a clean working tree");
-        Ok(())
+        Ok(status)
     }
 
     fn capture(&mut self) -> Result<(String, BTreeSet<PathBuf>)> {
@@ -875,7 +888,12 @@ fn snapshot_paths<'a>(files: impl IntoIterator<Item = &'a Path>) -> Result<Vec<u
     Ok(input)
 }
 
-fn dirty_status(root: &Path, status: &[u8]) -> bool {
+fn untracked_status(status: &[u8]) -> impl Iterator<Item = &Path> {
+    nul_paths(status).filter_map(|line| line.as_os_str().as_bytes().strip_prefix(b"?? ")
+        .map(|path| Path::new(OsStr::from_bytes(path))))
+}
+
+pub(crate) fn dirty_status(root: &Path, status: &[u8]) -> bool {
     nul_paths(status).any(|line| line.as_os_str().as_bytes().strip_prefix(b"?? ")
         .is_none_or(|path| candidate(&root.join(OsStr::from_bytes(path)))))
 }

@@ -313,20 +313,31 @@ impl Live {
     /// A quota fetch of one of `agents` is running.
     pub fn refreshing(&self, agents: &[AgentKind]) -> bool { agents.iter().any(|agent| self.quotas[agent].snapshot.running) }
 
-    /// The 5h window per enabled agent: `33%`, `…` while loading, `unavailable`, or `—` when the
-    /// agent reports no such window. Empty when the service is off.
-    pub fn five_hour(&self, cfg: &Config) -> Vec<(AgentKind, String)> {
+    /// Short quota text for each enabled agent. A current, exhausted general window
+    /// takes precedence over the 5h percentage. Empty when the service is off.
+    pub fn short_quotas(&self, cfg: &Config) -> Vec<(AgentKind, String)> {
         if self.fetch.is_none() { return Vec::new(); }
         cfg.enabled_agents().into_iter().map(|agent| {
             let slot = &self.quotas[&agent];
             let text = match &slot.snapshot.state {
                 State::Loading => "…".into(),
                 State::Unavailable(_) => "unavailable".into(),
-                State::Ready(quota, at) => match quota.limits.iter().find(|limit| limit.label.to_lowercase().contains("5h")) {
-                    Some(limit) if slot.current(limit, *at, self.now) => format!("{:.0}%", limit.percent * 100.0),
-                    Some(_) => "unavailable".into(),
-                    None => "—".into(),
-                },
+                State::Ready(quota, at) => {
+                    let current = |window: &usage::QuotaWindow| slot.current(window, *at, self.now);
+                    let blocker = quota.limits.iter().filter(|window| window.percent >= 1.0 && current(window))
+                        .filter_map(|window| general_window_label(&window.label).map(|label| (label, window.resets_at_ms)))
+                        .max_by_key(|(_, reset)| *reset);
+                    if let Some((label, _)) = blocker {
+                        format!("{label} 100%")
+                    } else {
+                        match quota.limits.iter().find(|limit| matches!(limit.label.as_str(), "Session (5h)" | "5h window"))
+                        {
+                            Some(limit) if current(limit) => format!("{:.0}%", limit.percent * 100.0),
+                            Some(_) => "unavailable".into(),
+                            None => "—".into(),
+                        }
+                    }
+                }
             };
             (agent, text)
         }).collect()
@@ -386,6 +397,21 @@ fn spawn(fetch: &Arc<dyn Fetch>, tx: &Sender<Event>, paths: &Paths, cfg: &Config
     std::thread::spawn(move || { let _ = tx.send(run(fetch.as_ref(), &paths, &cfg)); });
 }
 
+// usage.rs prefixes family-specific windows. Only its unprefixed labels can
+// describe a limit for the agent as a whole. The 5h window is the usual fallback.
+fn general_window_label(label: &str) -> Option<&str> {
+    match label {
+        "Weekly (7d)" => Some("7d"),
+        "Limit" => Some("limit"),
+        "5h window" => None,
+        _ => {
+            let duration = label.strip_suffix(" window")?;
+            let digits = duration.strip_suffix(['h', 'm'])?;
+            digits.parse::<u64>().ok().filter(|&value| value > 0).map(|_| duration)
+        }
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -395,6 +421,7 @@ pub mod tests {
     #[derive(Default)]
     pub struct Fake {
         pub quota: Mutex<BTreeMap<AgentKind, Result<f64, String>>>,
+        pub weekly: Mutex<BTreeMap<AgentKind, f64>>,
         pub models: Mutex<Option<String>>,
         pub catalogs: Mutex<BTreeMap<AgentKind, Vec<ModelInfo>>>,
         pub calls: Mutex<Vec<(&'static str, AgentKind)>>,
@@ -414,7 +441,8 @@ pub mod tests {
             self.calls.lock().unwrap().push(("quota", agent));
             drop(self.gate.lock().unwrap());
             let percent = self.quota.lock().unwrap().get(&agent).cloned().unwrap_or(Ok(0.5))?;
-            Ok(LiveQuota { limits: vec![window("Session (5h)", percent), window("Weekly (7d)", 0.1)], ..Default::default() })
+            let weekly = self.weekly.lock().unwrap().get(&agent).copied().unwrap_or(0.1);
+            Ok(LiveQuota { limits: vec![window("Session (5h)", percent), window("Weekly (7d)", weekly)], ..Default::default() })
         }
         fn models(&self, _: &Paths, _: &Config, agent: AgentKind) -> Result<Vec<ModelInfo>, String> {
             self.calls.lock().unwrap().push(("models", agent));
@@ -454,7 +482,7 @@ pub mod tests {
             }
         }
         fn text(&self, agent: AgentKind) -> String {
-            self.live.five_hour(&self.cfg).into_iter().find(|(a, _)| *a == agent).unwrap().1
+            self.live.short_quotas(&self.cfg).into_iter().find(|(a, _)| *a == agent).unwrap().1
         }
     }
 
@@ -549,6 +577,32 @@ pub mod tests {
     }
 
     #[test]
+    fn short_quota_shows_the_current_general_window_that_blocks() {
+        let mut fx = Fx::new();
+        let agy = AgentKind::Agy;
+        fx.cfg.frag.agents.push("agy".into());
+        let five = window("Session (5h)", 0.0);
+        let family = window("Claude/GPT 7d", 1.0);
+        let family_codex = window("GPT Weekly (7d)", 1.0);
+        let weekly = usage::QuotaWindow { resets_at_ms: Some(T0 + 100), ..window("Weekly (7d)", 1.0) };
+        let other = usage::QuotaWindow { resets_at_ms: Some(T0 + 50), ..window("12h window", 1.0) };
+        fx.live.tx.send(Event::Quota(agy, Ok(LiveQuota {
+            limits: vec![five, family, family_codex, weekly, other], ..LiveQuota::default()
+        }))).unwrap();
+        fx.tick(&[], &[], T0);
+        assert_eq!(fx.text(agy), "7d 100%");
+        fx.tick(&[], &[], T0 + 100);
+        assert_eq!(fx.text(agy), "0%");
+
+        fx.live.tx.send(Event::Pushed(agy, vec![window("12h window", 1.0)])).unwrap();
+        fx.tick(&[], &[], T0 + 100);
+        assert_eq!(fx.text(agy), "12h 100%");
+        fx.live.tx.send(Event::Quota(agy, Err("offline".into()))).unwrap();
+        fx.tick(&[], &[], T0 + 100);
+        assert_eq!(fx.text(agy), "unavailable");
+    }
+
+    #[test]
     fn quota_reset_hides_only_the_ended_window_and_polls_early() {
         let mut fx = Fx::new();
         let mut short = window("Session (5h)", 0.8);
@@ -623,7 +677,7 @@ pub mod tests {
         let mut fx = Fx::new();
         fx.live = Live::off();
         fx.settle(&[C], &[C], T0);
-        assert!(fx.live.five_hour(&fx.cfg).is_empty() && !fx.live.refreshing(&AgentKind::ALL));
+        assert!(fx.live.short_quotas(&fx.cfg).is_empty() && !fx.live.refreshing(&AgentKind::ALL));
         assert!(matches!(fx.live.quota(C), State::Unavailable(_)));
     }
 }

@@ -3297,3 +3297,25 @@ fn a_late_rate_limit_from_a_switched_model_leaves_the_new_model_free() -> Result
     assert_eq!(db::crew(&fixture.store()?.conn, engine.id())?.status, "done");
     Ok(())
 }
+
+#[test]
+fn same_agent_restart_records_a_new_native_driver_boundary() -> Result<()> {
+    let fixture = Fixture::new(Script([(Role::Coordinator, vec![
+        vec![message("First turn")], vec![message("Second turn")],
+    ])].into()))?;
+    let mut engine = fixture.create(off())?;
+    drive(&mut engine)?;
+    let sid = engine.id().to_owned();
+    drop(engine);
+    let mut engine = fixture.restore(&sid)?;
+    engine.command(Command::Message("Resume the crew".into()))?;
+    drive(&mut engine)?;
+    let events = db::events(&fixture.store()?.conn, &sid)?;
+    let turns = events.iter().filter(|event| event.kind == "turn" && event.role == Some(Role::Coordinator))
+        .map(|event| Some(event.id)).collect::<Vec<_>>();
+    let starts = events.iter().filter(|event| event.kind == "driver_start" && event.role == Some(Role::Coordinator))
+        .map(|event| event.parent_id).collect::<Vec<_>>();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts, turns);
+    Ok(())
+}

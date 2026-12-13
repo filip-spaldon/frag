@@ -1284,6 +1284,13 @@ impl Engine {
             role, text, output_schema: None,
             native_id,
         })?;
+        if fresh && (!mock || active.consumed == 0) {
+            let tx = self.store.conn.unchecked_transaction()?;
+            self.log(&tx, "driver_start", Some(active), "", Value::Null)?;
+            tx.execute("UPDATE crew_roles SET native_id=NULL WHERE session_id=?1 AND role=?2",
+                params![self.sid, role.to_string()])?;
+            tx.commit()?;
+        }
         // Only a script replays: a real agent keeps its own turn state.
         if mock {
             for _ in 0..active.consumed {
@@ -2057,7 +2064,9 @@ impl Workflow<'_> {
                 if name == "crew_submit_plan" {
                     let titles = inputs.iter().take(6).map(|t| t.title.as_str()).collect::<Vec<_>>().join(", ");
                     let last: i64 = self.db.query_row("SELECT MAX(ord) FROM crew_tasks WHERE session_id=?1", [self.sid], |row| row.get(0))?;
-                    self.event("plan", "Planner submitted a plan", json!({"first":last - inputs.len() as i64 + 1,"last":last}))?;
+                    self.event("plan", "Planner submitted a plan", json!({"first":last - inputs.len() as i64 + 1,"last":last,
+                        "test": self.state.config.test == Check::Auto && self.enabled(Role::Tester),
+                        "review": self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)}))?;
                     self.coordinator(task, &format!("Plan submitted: {titles}. The crew card has the task IDs."));
                     Ok(Outcome::Handoff)
                 } else {
@@ -2083,7 +2092,7 @@ impl Workflow<'_> {
                 ensure!(!question.sensitive && !question.at_limit, "the user must answer this question");
                 let text = args["text"].as_str().unwrap();
                 db::resolve(self.db, self.sid, question.id, "answered", &json!(text), "coordinator")?;
-                self.event("answer", text, json!({"question_id":question.id,"answered_by":"coordinator"}))?;
+                self.event("answer", text, json!({"question_id":question.id,"answered_by":"coordinator","source":args["source"],"reason":args["reason"]}))?;
                 let question = self.state.question.take().unwrap();
                 let mut next = question.asking;
                 next.text = format!("Coordinator answer: {text}\nContinue your assignment: {}", next.text);

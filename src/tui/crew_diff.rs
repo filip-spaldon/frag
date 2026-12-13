@@ -14,16 +14,38 @@ const LIVE_PAUSE: Duration = Duration::from_secs(2);
 const LIVE_LIMIT: Duration = Duration::from_secs(10);
 
 type LiveResult = (TaskId, Option<String>, Result<Vec<LiveFile>, String>);
+type CapturedRows = (Vec<Change>, Vec<String>);
 
 static LIVE_WORKER: Mutex<()> = Mutex::new(());
 
-struct LiveJob {
-    receiver: Receiver<Vec<LiveResult>>,
+struct ReadJob<T> {
+    receiver: Receiver<T>,
     cancelled: Arc<AtomicBool>,
 }
 
-impl Drop for LiveJob {
+impl<T> Drop for ReadJob<T> {
     fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
+}
+
+// Captured and live reads share the same worker gate. Dropping a receiver invalidates its result.
+fn read_in_background<T: Send + 'static>(read: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> ReadJob<T> {
+    let (tx, receiver) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
+    std::thread::spawn(move || {
+        let Ok(_worker) = LIVE_WORKER.lock() else { return };
+        if !worker_cancelled.load(Ordering::Relaxed) {
+            let _ = tx.send(read(&worker_cancelled));
+        }
+    });
+    ReadJob { receiver, cancelled }
+}
+
+fn completed<T>(job: &mut Option<ReadJob<T>>) -> Option<T> {
+    match job.as_ref()?.receiver.try_recv() {
+        Err(TryRecvError::Empty) => None,
+        result => { *job = None; result.ok() }
+    }
 }
 
 /// The uncaptured changes of running tasks, read in the background.
@@ -33,7 +55,7 @@ struct Live {
     tasks: BTreeSet<TaskId>,
     /// What the last read found. `note` says why there is no newer value.
     found: BTreeMap<TaskId, (Vec<LiveFile>, Option<String>)>,
-    job: Option<LiveJob>,
+    job: Option<ReadJob<Vec<LiveResult>>>,
     next: Option<Instant>,
 }
 
@@ -47,10 +69,18 @@ pub(super) struct Diff {
     patch: Vec<Line<'static>>,
     offset: usize,
     page: Cell<usize>,
+    horizontal: usize,
+    pub branch_scroll: usize,
+    max_horizontal: Cell<usize>,
+    rows_job: Option<ReadJob<Result<CapturedRows>>>,
+    patch_job: Option<ReadJob<Vec<Line<'static>>>>,
+    read_error: Option<String>,
+    source: Option<(String, PathBuf)>,
     confirm: Option<(ChangeAction, String)>,
     live: Live,
 }
 
+#[derive(Clone)]
 struct Change {
     task: TaskId,
     file: Option<PathBuf>,
@@ -63,6 +93,7 @@ struct Change {
     undo: bool,
     hint: &'static str,
     untracked: bool,
+    notices: Vec<String>,
     snapshot: Option<String>,
 }
 
@@ -96,14 +127,36 @@ impl ChangeAction {
 }
 
 impl Diff {
-    pub fn refresh(&mut self, tracker: &Tracker) -> Result<()> {
-        let selection = self.selection();
+    pub fn refresh(&mut self, sid: &str, tracker: &Tracker) {
+        let source = (sid.to_owned(), tracker.cwd.clone());
+        if self.source.as_ref() != Some(&source) {
+            self.live.found.clear();
+            self.live.next = None;
+            self.rows.clear();
+            self.facts.clear();
+            self.selected = 0;
+            self.offset = 0;
+            self.horizontal = 0;
+            self.branch_scroll = 0;
+            self.source = Some(source);
+        }
+        self.confirm = None;
+        self.patch_job = None;
+        self.live.job = None;
+        self.read_error = None;
+        let tracker = tracker.clone();
+        let view = Self { numbers: self.numbers.clone(), live: Live { tasks: self.live.tasks.clone(), ..Live::default() }, ..Self::default() };
+        self.rows_job = Some(read_in_background(move |cancelled| view.read_rows(&tracker, cancelled)));
+    }
+
+    fn read_rows(&self, tracker: &Tracker, cancelled: &AtomicBool) -> Result<CapturedRows> {
         let mut rows = Vec::new();
         // The serialized tracker is also what a reopened crew uses to locate its private store.
         let saved = (tracker.mode == Changes::Snapshots).then(|| serde_json::to_value(tracker).ok()).flatten();
         let store = saved.as_ref().and_then(|saved| saved.get("repo")?.as_str()).map(Path::new);
         let home = std::env::var_os("HOME").map(PathBuf::from);
         for (&task, change) in &tracker.tasks {
+            ensure!(!cancelled.load(Ordering::Relaxed), "Diff read cancelled");
             if self.is_live(tracker, task) {
                 rows.extend(self.live_rows(tracker, task, change, home.as_deref()));
                 continue;
@@ -155,7 +208,8 @@ impl Diff {
                 detail: task_detail.clone(), summary: summary.clone(), undo: task_undo,
                 hint: if !task_undo { "" } else if committed { "u revert task · type undo to confirm" }
                     else { "u undo task · type undo to confirm" },
-                untracked: false, snapshot: None,
+                untracked: false, notices: change.protected.iter().map(|path| protected_notice(path)).collect(),
+                snapshot: None,
             });
             for file in files {
                 let covered = tracker.has_preimage(task, &file);
@@ -169,17 +223,13 @@ impl Diff {
                     task, file: Some(file), label, marker: None, commit: None, counts,
                     detail: if outside { format!("{task_detail} · outside the repo") } else { task_detail.clone() },
                     summary: if untracked { "untracked · no undo".into() } else { summary.clone() },
-                    undo, untracked, snapshot: None,
+                    undo, untracked, notices: Vec::new(), snapshot: None,
                     hint: if undo { "u undo file · type undo to confirm" }
                         else if committed && !outside { "Select task to revert with u" } else { "" },
                 });
             }
         }
-        self.rows = rows;
-        self.select(selection);
-        self.facts = facts(tracker, store, home.as_deref());
-        self.read_patch(tracker);
-        Ok(())
+        Ok((rows, facts(tracker, store, home.as_deref(), cancelled)))
     }
 
     fn selection(&self) -> Option<(TaskId, Option<PathBuf>)> {
@@ -209,7 +259,7 @@ impl Diff {
         if let Some(note) = found.and_then(|(_, note)| note.as_ref()) { summary.push_str(&format!(" · not updated: {note}")); }
         let row = |file: Option<PathBuf>, label, counts| Change {
             task, file, label, marker: None, commit: None, counts, detail: detail.clone(), summary: summary.clone(),
-            undo: false, hint: "", untracked: false, snapshot: None,
+            undo: false, hint: "", untracked: false, notices: Vec::new(), snapshot: None,
         };
         let mut rows = vec![Change {
             marker: Some(("◐", theme::accent())), commit: (tracker.mode == Changes::Git).then(|| "no commit".to_owned()),
@@ -251,17 +301,38 @@ impl Diff {
 
     pub fn close_live(&mut self) {
         self.live = Live::default();
+        self.rows_job = None;
+        self.patch_job = None;
+        self.confirm = None;
     }
 
-    /// Takes in a finished read and starts the next one when it is due. Never waits.
+    fn poll_captured(&mut self, tracker: &Tracker) {
+        if let Some(result) = completed(&mut self.rows_job) {
+            match result {
+                Ok((rows, facts)) => {
+                    let selection = self.selection();
+                    self.rows = rows;
+                    self.facts = facts;
+                    self.select(selection);
+                    if !self.show_live(tracker) { self.request_patch(tracker); }
+                }
+                Err(error) => {
+                    self.rows.clear();
+                    self.read_error = Some(format!("{error:#}"));
+                }
+            }
+        }
+        if let Some(patch) = completed(&mut self.patch_job) {
+            self.patch = patch;
+            self.offset = self.offset.min(self.last_offset());
+        }
+    }
+
+    /// Takes in finished reads and starts the next live read when due.
     pub fn poll(&mut self, tracker: &Tracker, now: Instant) {
-        if let Some(job) = &self.live.job {
-            let results = match job.receiver.try_recv() {
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => { self.live.job = None; return; }
-                Ok(results) => results,
-            };
-            self.live.job = None;
+        self.poll_captured(tracker);
+        if self.rows_job.is_some() { return; }
+        if let Some(results) = completed(&mut self.live.job) {
             self.live.next = Some(now + LIVE_PAUSE);
             for (task, before, result) in results {
                 if !self.is_live(tracker, task) || tracker.tasks[&task].before != before { continue; }
@@ -271,31 +342,23 @@ impl Diff {
                 }
             }
             self.show_live(tracker);
-            return;
         }
+        if self.live.job.is_some() || self.live.next.is_some_and(|next| now < next) { return; }
         let tasks: Vec<TaskId> = self.live.tasks.iter().copied().filter(|task| self.is_live(tracker, *task)).collect();
-        if tasks.is_empty() || self.live.next.is_some_and(|next| now < next) { return; }
-        let (tx, receiver) = mpsc::channel();
+        if tasks.is_empty() { return; }
         let tracker = tracker.clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = cancelled.clone();
-        self.live.job = Some(LiveJob { receiver, cancelled });
-        std::thread::spawn(move || {
-            // A closed console may still be unwinding its cancelled read.
-            let Ok(worker) = LIVE_WORKER.lock() else { return };
+        self.live.job = Some(read_in_background(move |cancelled| {
             let deadline = Instant::now() + LIVE_LIMIT;
-            let results = tasks.into_iter().map(|task| {
-                let result = LiveScan::new(&tracker, &worker_cancelled).and_then(|scan| scan.run(&tracker, task, deadline))
+            tasks.into_iter().map(|task| {
+                let result = LiveScan::new(&tracker, cancelled).and_then(|scan| scan.run(&tracker, task, deadline))
                     .map_err(|error| format!("{error:#}"));
                 (task, tracker.tasks[&task].before.clone(), result)
-            }).collect();
-            drop(worker);
-            let _ = tx.send(results);
-        });
+            }).collect()
+        }));
     }
 
     /// Replaces the rows of the running tasks only: the others need no Git.
-    fn show_live(&mut self, tracker: &Tracker) {
+    fn show_live(&mut self, tracker: &Tracker) -> bool {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let selection = self.selection();
         for (&task, change) in &tracker.tasks {
@@ -307,50 +370,49 @@ impl Diff {
         }
         let live = selection.as_ref().is_some_and(|(task, _)| self.is_live(tracker, *task));
         self.select(selection);
-        if live { self.read_patch(tracker); }
+        if live { self.request_patch(tracker); }
+        live
     }
 
     pub fn refresh_snapshot(&mut self, tracker: &Tracker, patches: &[(TaskId, String, String)]) {
         self.rows = patches.iter().map(|(task, label, patch)| Change {
             task: *task, file: None, label: label.clone(), marker: None, commit: None, counts: None,
-            detail: String::new(), summary: String::new(), undo: false, hint: "", untracked: false,
+            detail: String::new(), summary: String::new(), undo: false, hint: "", untracked: false, notices: Vec::new(),
             snapshot: Some(patch.clone()),
         }).collect();
         self.facts.clear();
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
-        self.read_patch(tracker);
+        self.request_patch(tracker);
     }
 
-    fn read_patch(&mut self, tracker: &Tracker) {
+    fn request_patch(&mut self, tracker: &Tracker) {
+        self.patch_job = None;
         self.patch.clear();
         let Some(row) = self.rows.get(self.selected) else { return };
-        let raw = if let Some(patch) = &row.snapshot {
-            std::borrow::Cow::Borrowed(patch.as_str())
-        } else {
-            let result = match tracker.tasks.get(&row.task) {
-                _ if self.is_live(tracker, row.task) => Ok(match self.live.found.get(&row.task) {
-                    None => "Reading the changes…".into(),
-                    Some((files, _)) if files.is_empty() => "No changes yet.".into(),
-                    Some((files, _)) => files.iter().filter(|file| row.file.as_ref().is_none_or(|path| *path == file.path))
-                        .map(|file| file.patch.as_str()).collect(),
-                }),
-                Some(change) if change.after.is_some() || tracker.mode == Changes::Off =>
-                    tracker.diff(row.task, row.file.as_deref()),
-                _ => Ok("Patch available after capture".into()),
+        if self.rows_job.is_some() { return; }
+        if let Some(patch) = &row.snapshot {
+            self.patch = render_patch(row, patch);
+        } else if self.is_live(tracker, row.task) {
+            let raw: String = match self.live.found.get(&row.task) {
+                None => "Reading the changes…".into(),
+                Some((files, _)) if files.is_empty() => "No changes yet.".into(),
+                Some((files, _)) => files.iter().filter(|file| row.file.as_ref().is_none_or(|path| *path == file.path))
+                    .map(|file| file.patch.as_str()).collect(),
             };
-            std::borrow::Cow::Owned(result.unwrap_or_else(|error| format!("{error:#}")))
-        };
-        let preview = crate::crew::snapshot::clip_diff(&raw, crate::crew::snapshot::DIFF_LIMIT);
-        let multiple = row.file.is_none() && preview.lines().filter(|line| line.starts_with("diff --git ")).take(2).count() > 1;
-        self.patch = patch_lines(preview, multiple);
-        if preview.len() < raw.len() { self.patch.push(Line::styled("Patch truncated.", theme::dim())); }
-        if self.patch.is_empty() { self.patch.push(Line::styled("No patch recorded.", theme::dim())); }
-        if !row.hint.is_empty() {
-            self.patch.push(Line::default());
-            self.patch.push(Line::styled(row.hint, theme::dim()));
+            self.patch = render_patch(row, &raw);
+        } else if tracker.tasks.get(&row.task).is_some_and(|change| change.after.is_some() || tracker.mode == Changes::Off) {
+            let row = row.clone();
+            let tracker = tracker.clone();
+            self.patch_job = Some(read_in_background(move |_| {
+                let raw = tracker.diff(row.task, row.file.as_deref()).unwrap_or_else(|error| format!("{error:#}"));
+                render_patch(&row, &raw)
+            }));
+        } else {
+            self.patch = render_patch(row, "Patch available after capture");
         }
-        self.offset = self.offset.min(self.patch.len().saturating_sub(1));
     }
+
+    pub(super) fn reading(&self) -> bool { self.rows_job.is_some() || self.patch_job.is_some() }
 
     fn last_offset(&self) -> usize { self.patch.len().saturating_sub(self.page.get().max(1)) }
 
@@ -377,14 +439,19 @@ impl Diff {
         match key.code {
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1)),
+            KeyCode::Left => self.horizontal = self.horizontal.min(self.max_horizontal.get()).saturating_sub(12),
+            KeyCode::Right => self.horizontal = self.horizontal.saturating_add(12).min(self.max_horizontal.get()),
             KeyCode::PageUp => self.offset = self.offset.min(self.last_offset()).saturating_sub(self.page.get().clamp(1, 8)),
             KeyCode::PageDown => self.offset = (self.offset + self.page.get().clamp(1, 8)).min(self.last_offset()),
             KeyCode::Char('u') if writable => {
                 if let Some(row) = self.rows.get(self.selected) {
-                    ensure!(row.undo, "undo is unavailable for this selection");
+                    ensure!(self.rows_job.is_none() && row.undo, "undo is unavailable for this selection");
                     self.confirm = Some((ChangeAction::Undo(row.task, row.file.clone()), String::new()));
                 }
             }
+            KeyCode::Char('[') if finish => self.branch_scroll = self.branch_scroll.saturating_sub(1),
+            KeyCode::Char(']') if finish => self.branch_scroll = self.branch_scroll.saturating_add(1).min(
+                tracker.tasks.values().flat_map(|task| &task.protected).collect::<BTreeSet<_>>().len()),
             KeyCode::Char('m') if writable && finish => return Ok(Some(Command::Finish(EndAction::Merge, None))),
             KeyCode::Char('k') if writable && finish => return Ok(Some(Command::Finish(EndAction::Keep, None))),
             KeyCode::Char('d') if writable && finish => self.confirm = Some((ChangeAction::Discard, String::new())),
@@ -392,27 +459,57 @@ impl Diff {
         }
         if previous != self.selected {
             self.offset = 0;
-            self.read_patch(tracker);
+            self.horizontal = 0;
+            self.request_patch(tracker);
         }
         Ok(None)
     }
 
-    pub fn hint(&self, writable: bool, finish: bool) -> String {
-        if let Some((action, text)) = &self.confirm {
-            format!("Confirm changes · type {} › {text}▏", action.token())
-        } else if !writable {
-            "↑↓ Select · PgUp/PgDn Patch".into()
-        } else if finish {
-            "↑↓ Select · PgUp/PgDn Patch · u Undo · m Merge · k Keep · d Discard".into()
-        } else {
-            "↑↓ Select · PgUp/PgDn Patch · u Undo".into()
+    pub fn confirmation(&self, tracker: &Tracker, width: usize, cap: usize) -> Option<(String, Vec<Line<'static>>)> {
+        let (action, text) = self.confirm.as_ref()?;
+        let input = format!("Type {} and enter › {text}▏", action.token());
+        match action {
+            ChangeAction::Undo(task, path) => {
+                let number = self.number(*task);
+                let prefix = format!("Confirm changes · Undo task {number}");
+                let source = if tracker.mode == Changes::Git {
+                    tracker.tasks.get(task).and_then(|task| task.after.as_deref())
+                        .map_or_else(|| "task commit".into(), |id| format!("commit {}", id.chars().take(7).collect::<String>()))
+                } else { format!("t{number}-before") };
+                let effect = if tracker.mode == Changes::Git { "Revert the task in a new commit" }
+                    else if path.is_some() { "Restore the file to its pre-task state" }
+                    else { "Restore task files to their pre-task state" };
+                let label = path.as_ref().and_then(|_| self.rows.get(self.selected)).map(|row| row.label.as_str());
+                let suffix = if tracker.mode == Changes::Git { format!("from {source}") }
+                    else { format!("from snapshot {source}") };
+                let name = label.map_or(0, |label| label.rsplit('/').next().unwrap_or(label).width() + 3);
+                let (prefix, suffix) = if prefix.width() + suffix.width() + name + 7 <= width {
+                    (prefix, suffix)
+                } else if prefix.width() + source.width() + name + 7 <= width {
+                    (prefix, source)
+                } else { (format!("Undo task {number}"), source) };
+                let target = label.map_or_else(String::new, |label| format!(" · {}", fit_path(label,
+                    width.saturating_sub(prefix.width() + suffix.width() + 7))));
+                let title = format!("{prefix}{target} · {suffix}");
+                let prompt = format!("type {} › {text}▏", action.token());
+                let mut rows = vec![Line::raw(if cap == 1 { format!("{effect} · {prompt}") } else { effect.into() })];
+                if cap > 1 { rows.push(Line::raw(prompt)); }
+                Some((title, rows))
+            }
+            ChangeAction::Discard => Some(("Discard session branch".into(), vec![Line::raw(input)])),
         }
+    }
+
+    pub fn branch_summary(&self) -> Option<&str> {
+        self.facts.first().and_then(|fact| fact.split_once(" · ").map(|(_, summary)| summary))
     }
 
     pub fn draw(&self, frame: &mut Frame, area: Rect) {
         if area.is_empty() { return; }
-        if self.rows.is_empty() {
-            frame.buffer_mut().set_stringn(area.x, area.y, "No changes recorded.", area.width.into(), theme::dim());
+        if self.rows_job.is_some() || self.rows.is_empty() {
+            let status = if self.rows_job.is_some() { "reading…" }
+                else { self.read_error.as_deref().unwrap_or("No changes recorded.") };
+            frame.buffer_mut().set_stringn(area.x, area.y, status, area.width.into(), theme::dim());
             return;
         }
 
@@ -470,12 +567,21 @@ impl Diff {
             if let Some(commit) = &row.commit {
                 label.push(Span::styled(format!("{commit}  "), theme::dim()));
             }
-            label.push(Span::raw(row.label.as_str()));
-
             let changes = Line::from(if row.untracked { vec![Span::styled("untracked", theme::dim())] }
                 else { row.counts.map_or_else(Vec::new, Counts::spans) });
             let right_width = changes.width();
-            if right_width > 0 && right_width + 7 <= width {
+            let prefix = label.iter().map(Span::width).sum::<usize>();
+            let basename = row.label.rsplit('/').next().unwrap_or(&row.label);
+            let show_changes = right_width > 0 && right_width + 7 <= width
+                && (!selected || row.file.is_none() || prefix + basename.width() + right_width < width);
+            if selected && row.file.is_some() && prefix + basename.width() > width {
+                label.truncate(usize::from(basename.width() < width));
+            }
+            let prefix = label.iter().map(Span::width).sum::<usize>();
+            let available = width.saturating_sub(prefix + if show_changes { right_width + 1 } else { 0 });
+            label.push(Span::raw(if selected && row.file.is_some() { fit_path(&row.label, available) }
+                else { row.label.clone() }));
+            if show_changes {
                 let x = area.right() - right_width as u16;
                 buf.set_line(area.x, y, &Line::from(label), x - area.x - 1);
                 buf.set_line(x, y, &changes, right_width as u16);
@@ -507,8 +613,10 @@ impl Diff {
             let label = commit.unwrap_or(&row.label);
             let detail_below = row.file.is_some() && area.height >= 6 && label.width() + 2 + detail.width() > width;
             let (label, label_width) = if row.file.is_some() {
-                let room = if detail_below { width } else { width.saturating_sub(detail.width() + 2).max(width / 3).max(1) };
-                (std::borrow::Cow::Owned(super::ui::tail_fit(label, room)), room)
+                let basename = label.rsplit('/').next().unwrap_or(label);
+                let room = if detail_below { width } else { width.saturating_sub(detail.width() + 2)
+                    .max(basename.width()).min(width) };
+                (std::borrow::Cow::Owned(fit_path(label, room)), room)
             } else {
                 (std::borrow::Cow::Borrowed(label), width)
             };
@@ -529,12 +637,65 @@ impl Diff {
 
         let room = usize::from(area.bottom() - y);
         self.page.set(room);
+        if room == 0 { return y - area.y; }
+        if self.patch_job.is_some() {
+            buf.set_stringn(area.x, y, "reading…", width, theme::dim());
+            return y - area.y + 1;
+        }
+        let max = self.patch.iter().map(Line::width).max().unwrap_or(0).saturating_sub(width);
+        self.max_horizontal.set(max);
+        let horizontal = self.horizontal.min(max);
         for line in self.patch.iter().skip(self.offset.min(self.last_offset())).take(room) {
-            buf.set_line(area.x, y, line, area.width);
+            if horizontal == 0 { buf.set_line(area.x, y, line, area.width); }
+            else {
+                draw_scrolled_line(buf, area.x, y, line, area.width, horizontal);
+            }
             y += 1;
         }
         y - area.y
     }
+}
+
+pub(super) fn fit_path(path: &str, width: usize) -> String {
+    if path.width() <= width { return path.to_owned(); }
+    let Some((parent, name)) = path.rsplit_once('/') else { return super::ui::head_fit(path, width); };
+    if name.width() + 2 > width { return super::ui::head_fit(name, width); }
+    let room = width - name.width() - 1;
+    format!("{}/{name}", super::ui::head_fit(parent, room))
+}
+
+pub(super) fn protected_notice(path: &Path) -> String {
+    format!("not committed: {} (protected)", path.to_string_lossy().escape_debug())
+}
+
+fn draw_scrolled_line(buf: &mut ratatui::buffer::Buffer, x: u16, y: u16, line: &Line<'_>, width: u16, offset: usize) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut skipped = 0;
+    let spans = line.spans.iter().filter_map(|span| {
+        let start = span.content.grapheme_indices(true).find_map(|(index, grapheme)| {
+            if skipped >= offset { return Some(index); }
+            skipped += grapheme.width();
+            None
+        })?;
+        Some(Span::styled(&span.content[start..], span.style))
+    }).collect::<Vec<_>>();
+    buf.set_line(x, y, &Line::from(spans).style(line.style), width);
+}
+
+fn render_patch(row: &Change, raw: &str) -> Vec<Line<'static>> {
+    let preview = crate::crew::snapshot::clip_diff(raw, crate::crew::snapshot::DIFF_LIMIT);
+    let multiple = row.file.is_none() && preview.lines().filter(|line| line.starts_with("diff --git ")).take(2).count() > 1;
+    let mut patch = patch_lines(preview, multiple);
+    if preview.len() < raw.len() { patch.push(Line::styled("Patch truncated.", theme::dim())); }
+    if patch.is_empty() { patch.push(Line::styled("No patch recorded.", theme::dim())); }
+    for notice in row.notices.iter().rev() {
+        patch.insert(0, Line::styled(notice.clone(), theme::warn()));
+    }
+    if !row.hint.is_empty() {
+        patch.push(Line::default());
+        patch.push(Line::styled(row.hint, theme::dim()));
+    }
+    patch
 }
 
 fn patch_lines(raw: &str, multiple: bool) -> Vec<Line<'static>> {
@@ -627,19 +788,20 @@ fn numstat(tracker: &Tracker, store: Option<&Path>, before: &str, after: &str)
     }).collect())
 }
 
-fn store_bytes(path: &Path) -> std::io::Result<u64> {
+fn store_bytes(path: &Path, cancelled: &AtomicBool) -> std::io::Result<u64> {
+    if cancelled.load(Ordering::Relaxed) { return Err(std::io::ErrorKind::Interrupted.into()); }
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() { return Ok(metadata.len()); }
-    fs::read_dir(path)?.try_fold(0, |total, entry| Ok(total + store_bytes(&entry?.path())?))
+    fs::read_dir(path)?.try_fold(0, |total, entry| Ok(total + store_bytes(&entry?.path(), cancelled)?))
 }
 
-fn facts(tracker: &Tracker, store: Option<&Path>, home: Option<&Path>) -> Vec<String> {
+fn facts(tracker: &Tracker, store: Option<&Path>, home: Option<&Path>, cancelled: &AtomicBool) -> Vec<String> {
     match tracker.mode {
         Changes::Snapshots => {
             let captures: usize = tracker.tasks.values()
                 .map(|task| usize::from(task.before.is_some()) + usize::from(task.after.is_some())).sum();
             let mut summary = format!("{captures} snapshot{}", if captures == 1 { "" } else { "s" });
-            if let Some(bytes) = store.and_then(|path| store_bytes(path).ok()) {
+            if let Some(bytes) = store.and_then(|path| store_bytes(path, cancelled).ok()) {
                 summary.push_str(&format!(" · store {:.1} MB", bytes as f64 / 1_000_000.0));
             }
             let mut facts = vec![summary];
@@ -661,7 +823,7 @@ fn facts(tracker: &Tracker, store: Option<&Path>, home: Option<&Path>) -> Vec<St
             }
             let mut facts = vec![summary];
             if branch_found && read_git(tracker, None, &["remote"]).is_some_and(|out| out.is_empty()) {
-                facts.push("nothing is pushed".into());
+                facts.push("no remotes configured".into());
             }
             facts
         }

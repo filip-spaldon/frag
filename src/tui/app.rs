@@ -3142,7 +3142,7 @@ impl App {
         use crew_picker::{Action, Choice, Data};
         let agent = picker.agent();
         let action = picker.key(k, Data { catalog: self.live.models(agent), agents: &self.ctx.cfg.enabled_agents(),
-            quotas: &self.live.five_hour(&self.ctx.cfg), hints: &[] });
+            quotas: &self.live.short_quotas(&self.ctx.cfg), hints: &[] });
         let choice = match action {
             Action::Cancel => return,
             Action::Apply(Choice::Agent(new)) if new == agent => return,
@@ -3638,6 +3638,7 @@ impl App {
         } else if due {
             self.list_stale = true;
         }
+        let mut diff_busy = false;
         if let Screen::Console(console) = &mut self.screen {
             console.external = !self.crew_host.contains(&console.sid) && launch::is_session_active(&self.ctx.paths, &console.sid);
             let mut problem = None;
@@ -3656,7 +3657,7 @@ impl App {
                     }
                 });
             }
-            if let Err(error) = console.poll_diff() { problem = Some(format!("{error:#}")); }
+            diff_busy = console.poll_diff();
             if let Some(error) = problem { self.error(error); }
         }
         for (sid, result) in completed {
@@ -3686,7 +3687,7 @@ impl App {
                 f.poll_size(&self.ctx);
                 f.size_busy() || self.crew_host.is_running()
             }
-            _ => self.crew_host.is_running(),
+            _ => diff_busy || self.crew_host.is_running(),
         }
     }
 
@@ -3724,7 +3725,7 @@ impl App {
             self.ctx.cfg.resolve_agy_label(models);
             if let Some(Dialog::CrewNew(form)) = &mut self.dialog { form.resolve_agy_label(models); }
         }
-        let quotas = self.live.five_hour(&self.ctx.cfg);
+        let quotas = self.live.short_quotas(&self.ctx.cfg);
         if let Some(Dialog::CrewNew(form)) = &mut self.dialog { form.quotas = quotas; }
         if let Screen::Console(console) = &mut self.screen {
             console.set_live(&self.ctx, &self.live);

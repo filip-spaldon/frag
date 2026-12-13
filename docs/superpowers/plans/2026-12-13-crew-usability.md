@@ -154,15 +154,15 @@ Codex works; Opus 5.5 low subagents may take its packages when Claude's weekly l
 | E panes, quotas | merged (224e234): 756 tests, clippy clean |
 | A + B inputs, folder search | half done on `use/dialog`; Codex goes on after its 5-hour limit |
 | C chat, two variants | half done on `use/chat`; Codex goes on after its 5-hour limit; the user picks the variant |
-| F crew behavior | code written on `use/engine`, builds, NOT proved: tests, Slovak fixture, SPEC, review missing; resume never tried on a real CLI |
-| H `frag <agent>` fallback | small and independent: next free worker, before G |
+| F crew behavior | code written on `use/engine`; Codex finishes it (tests, Slovak fixture, SPEC, flaky test) since 15:56 |
+| H `frag <agent>` fallback | merged: 765 tests, clippy clean; real agents through it not tried yet |
 | G slimmer homes | after F and H, they change how agents start |
 | D message box, images | after A and B |
 | End | one review, fixes, captures at five sizes, live question and cost check with the user's OK, install after the user's OK |
 
 Found in F: the Coordinator got three native sessions because frag shut every agent down when the crew was done and again for the memory pass. Open: a
 flaky test of quitting during a crew start ("database is locked", 8 of 32 runs before F, 17 of 32 with it); it may be a real race.
-After the two running packages nothing starts by itself: the user first sees how much limit is left.
+The user gave the remaining packages to Codex (2026-12-13 15:45), within its weekly limit.
 Weekly limit of the user: 75% (Claude checked before each step, Codex before each run).
 
 ## Cost check at the end

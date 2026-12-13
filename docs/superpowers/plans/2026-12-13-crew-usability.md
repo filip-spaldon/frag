@@ -1,0 +1,85 @@
+# Crew usability: inputs, chat, message box, quotas, crew behavior
+
+Source: the user's first real session with the new version (2026-12-13) and its event log.
+Rules that stay: 16 terminal colors through `theme.rs`; live data only, no cache files; agent, model and effort are
+chosen from a list; no token or time limits; usable at 160x40, 120x30, 60x16, 50x30, 160x8.
+
+## What the first real session showed
+One question ("which computer model do I have, how much free disk space") took 6 turns and 64k tokens, and half of it
+was never answered.
+| # | Finding | Cause |
+|---|---|---|
+| S1 | "Computer model" became "AI model"; the user never got the answer | the Executor sees only the Coordinator's paraphrase; nobody compares the result with the user's words |
+| S2 | A wasted Coordinator turn | `crew_run` without a task is rejected (`create a pending task before assigning the executor`) |
+| S3 | A memory pass after a trivial read-only question, with its report in the Chat | runs after every finished crew |
+| S4 | The approval card shows the command twice, the second time as raw JSON | Agy `rawInput` is appended to the title |
+| S5 | Agy's reasoning summaries look like answers | shown as messages |
+| S6 | The same result three times: `crew_done`, Executor message, Coordinator message | no folding |
+| S7 | Eight `Updated planner` lines before the first message | every toggle is an event |
+| S8 | `Tracked folder` although changes are `off` | label ignores the mode |
+| S9 | Claude quota `unavailable` | the usage endpoint answers 429 to frequent polls; one failure hides the value and the wait doubles up to 15 min |
+
+## A. One text field everywhere
+A shared widget for every input: Title, Folder, Track also, preset name, list search and rename, picker filter, typed
+confirmations, Answer, Message. Visible block cursor (the terminal's own cursor, placed by the widget), left/right, word
+jumps, Home/End, delete word, paste, horizontal scroll of long values. No field without a cursor: a test walks all inputs.
+
+## B. Path search (New session Folder, Track also; files in Message)
+Built into frag, works like fzf, no external program: the list stays inside the dialog and works without fzf.
+- Folder: suggestions open under the field while typing. Sources in this order: folders of earlier sessions, children of
+  the typed path, fuzzy search under the home folder (background, bounded, skips hidden, `node_modules`, `target`,
+  mounts). `tab` completes, `↑↓` choose, `enter` accepts, `esc` closes the list. `~` and relative paths work.
+- Each row shows whether it is a Git repository and its branch.
+- A Git repository selects Changes `git`, another folder `snapshots`, until the user changes Changes by hand. A dirty
+  repository cannot use `git`: it selects `snapshots` and says why.
+- Files: `git ls-files` plus untracked files in a repository, else a bounded walk; never offers protected files.
+
+## C. Chat
+1. Each turn is a block: a bar in the role's color down its whole left side, a header strip with a background (role,
+   model, effort, task, time), an empty line and a thin rule between blocks. The user's messages get their own background.
+   frag's own lines stay single dim rules. Two variants are rendered first; the user picks one.
+2. The cursor stops only on role headers and on rows that open or close. Text is never selected, it only scrolls. `↑↓` go to
+   the next such row, or scroll by line when none is near; `PgUp/PgDn` scroll by page, also while the Message box has the focus; `Home/End`.
+   `enter` on a header folds the whole turn. Rows that cannot open get no marker and no stop. The reported case (Up from
+   `history_show` jumps over `memory_query`) becomes a test built from the recorded events.
+3. Every finished tool shows a result (`history_show` had none).
+4. S5: reasoning is a closed dim `thinking` row. S6: the Executor's report is one row that opens; the Coordinator's answer
+   is the visible one. S7: changes before the first message are not logged, later ones in a row become one line.
+
+## D. Message box
+- `/` opens a list of commands with a short description and the current value, filtered while typing.
+- New or extended: `/changes`, `/approvals`, `/questions`, `/preset`, `/agent`, `/model`, `/effort`, `/role` (on, off),
+  `/subagents`, `/rename`, besides `/pause /resume /stop /fix /undo`. Each opens its list; nothing is typed by heart.
+- `/changes` counts from the next task. It is refused while a task runs, and `git` needs a clean repository. Earlier tasks keep their undo.
+- `@` lists the roles and the files of the folder (part B). At the start of the message a role addresses it; a file is inserted as a path.
+- Images: paste from the clipboard (`ctrl+v`: `wl-paste`, `xclip`, macOS `pngpaste`/`osascript`), a pasted or `@`-chosen image path. The box
+  shows `[image 1 · 1101x141]`; backspace removes it. frag keeps the file with the session (0600) and deletes it with the
+  session. Claude gets an image block, Codex `localImage`, Agy an ACP image block. The Coordinator can pass it on to a role.
+  Formats PNG, JPEG, WebP, GIF, at most 10 images of 5 MB. Each driver is checked against the real CLI once.
+
+## E. Side panes
+- Roles: one block per role with its color bar, a thin rule between them, state on the right; an off role is one dim line.
+- Crew: facts first, then a quota table with bars and the reset time: `CL  5h ▰▰▰▱▱▱▱▱ 37%   7d ▰▰▰▰▰▱▱▱ 66%`. Narrow panes drop the
+  bars, then the 5h column when 7d is the blocking one. Yellow from 75%, red from 90%. The agent pickers show both windows.
+- S8: with changes `off` the pane says `nothing is tracked`.
+- S9: Claude's endpoint is asked at most every 5 minutes; between that the running Claude role pushes its windows. After a 429
+  frag honors `Retry-After`. The last live value stays visible with its age (`37% · 4m`) until its window resets or 15 minutes
+  pass; memory only, never from a file. `unavailable` always says why.
+
+## F. Crew behavior
+- S1: every task carries the user's message word for word beside the Coordinator's instruction. The Coordinator's
+  prompt: answer in the user's language, ask when a word has two meanings, and before the final answer check every part of
+  the request; a missing part is a new turn, not a summary.
+- S2: `crew_run` for the Executor without a pending task creates the task from the instruction. Saves one turn.
+- S3: no memory pass when no file changed and the crew had one task; otherwise its result is one dim line.
+- S4: the card shows the command once, readable, and the folder; raw JSON only for unknown tools.
+- Replay of the recorded session as a regression fixture (without private data). Then the same question live, with the user's OK: expected
+  at most 3 turns and both parts answered.
+
+## Order and work
+Codex works, the planner merges, tests and checks. Two packages at a time:
+1. A + B (dialog, text field) · C (chat)
+2. E (panes, quotas) · F (engine, prompts)
+3. D (message box, images), needs A and B
+4. One review, fixes, captures at five sizes, the live question, install after the user's OK.
+Weekly limit of the user: 75% (Claude checked before each step, Codex before each run).

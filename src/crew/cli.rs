@@ -296,7 +296,14 @@ pub fn run(command: CrewCmd) -> Result<()> {
             };
             let live = matches!(source, DriverSource::Real(_));
             let requested = cfg.changes;
-            let engine = Engine::create(store, paths, cfg, source, request)?;
+            let engine = engine::interruptible(|| {
+                let engine = Engine::create(store, paths, cfg, source, request)?;
+                if let Err(error) = super::changes::check_git_cancelled() {
+                    engine.cancel_start()?;
+                    return Err(error);
+                }
+                Ok(engine)
+            })?;
             let id = engine.id().to_owned();
             if engine.changes() != requested { eprintln!("{}", engine::REVIEW_SNAPSHOTS); }
             let status = if live {

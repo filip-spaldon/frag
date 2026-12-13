@@ -140,8 +140,8 @@ pub fn review_scope(cwd: &Path, goal: &str) -> String {
     let git = |args: &[&str]| -> Option<String> {
         let mut cmd = std::process::Command::new("git");
         super::changes::clear_git_env(&mut cmd);
-        let out = cmd.current_dir(cwd).args(args)
-            .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+        cmd.current_dir(cwd).env("GIT_OPTIONAL_LOCKS", "0").args(["-c", "core.fsmonitor=false"]);
+        let out = super::changes::git_output(&mut cmd, args, &[], None).ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
     };
     let mut text = format!("User request: {}\n", short(goal, 1_000));

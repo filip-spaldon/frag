@@ -386,6 +386,60 @@ fn planner_executor_tester_reviewer_and_retry_order() -> Result<()> {
 }
 
 #[test]
+fn git_acceptance_retries_review_after_an_index_conflict_and_names_late_edits() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![message("Accepted.")]]),
+        (Role::Executor, vec![vec![write("sample", "reviewed"), done()]]),
+        (Role::Reviewer, vec![vec![review("pass")], vec![review("pass")]]),
+    ].into()))?;
+    let git = |args: &[&str]| -> Result<String> {
+        let out = std::process::Command::new("git").current_dir(&fixture.folder).args(args).output()?;
+        anyhow::ensure!(out.status.success(), "git: {}", String::from_utf8_lossy(&out.stderr));
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    };
+    git(&["init", "-q", "-b", "base"])?;
+    git(&["config", "user.name", "Fixture"])?;
+    git(&["config", "user.email", "fixture@example.test"])?;
+    fs::write(fixture.folder.join("sample"), "base")?;
+    git(&["add", "sample"])?;
+    git(&["commit", "-qm", "Base"])?;
+    let base = git(&["rev-parse", "HEAD"])?;
+    let mut engine = fixture.create(CrewConfig { changes: Changes::Git, test: Check::Off,
+        memory: Memory::Off, ..CrewConfig::default() })?;
+    let store = fixture.store()?;
+    let sid = engine.id().to_owned();
+    for _ in 0..50 {
+        if db::tasks(&store.conn, &sid)?.first().is_some_and(|task| task.status == TaskStatus::Reviewing) { break; }
+        assert!(engine.step()?);
+    }
+    let reviewed = db::tasks(&store.conn, &sid)?[0].after_ref.clone().unwrap();
+    let blob = git(&["rev-parse", "HEAD:sample"])?;
+    let mut index = std::process::Command::new("git").current_dir(&fixture.folder).args(["update-index", "--index-info"])
+        .stdin(std::process::Stdio::piped()).spawn()?;
+    use std::io::Write;
+    write!(index.stdin.take().unwrap(), "0 {}\tsample\n100644 {blob} 1\tsample\n100644 {blob} 2\tsample\n", "0".repeat(blob.len()))?;
+    assert!(index.wait()?.success());
+    for _ in 0..50 {
+        if db::events(&store.conn, &sid)?.iter().any(|event| event.kind == "tool_rejected" && event.role == Some(Role::Reviewer)) { break; }
+        assert!(engine.step()?);
+    }
+    let task = &db::tasks(&store.conn, &sid)?[0];
+    assert_eq!(task.status, TaskStatus::Reviewing);
+    assert!(task.review.is_none());
+    assert_eq!(git(&["rev-parse", "HEAD"])?, base);
+    assert!(!git(&["ls-files", "-u"])?.is_empty());
+    git(&["read-tree", "HEAD"])?;
+    fs::write(fixture.folder.join("sample"), "late save")?;
+    drive(&mut engine)?;
+    assert_eq!(db::tasks(&store.conn, &sid)?[0].status, TaskStatus::Accepted);
+    assert_eq!(git(&["rev-parse", "HEAD^{tree}"])?, reviewed);
+    assert_eq!(fs::read_to_string(fixture.folder.join("sample"))?, "late save");
+    assert!(db::events(&store.conn, &sid)?.iter().any(|event|
+        event.kind == "post_review" && event.text.contains("sample") && event.text.contains("left uncommitted")));
+    Ok(())
+}
+
+#[test]
 fn reviewer_rejection_counts_toward_try_limit() -> Result<()> {
     let fixture = Fixture::new(Script([
         (Role::Coordinator, vec![direct(), vec![assign(Role::Executor)], vec![assign(Role::Executor)]]),

@@ -399,7 +399,7 @@ impl Engine {
         // A review-only crew reviews uncommitted work too: on a dirty tree git mode cannot start, so
         // this crew uses private snapshots and never touches the user's files or branch.
         let review_snapshots = request.preset == "review-only" && cfg.changes == Changes::Git
-            && super::changes::dirty_tree(request.folder);
+            && super::changes::dirty_tree_result(request.folder)?;
         if review_snapshots { cfg.changes = Changes::Snapshots; }
         let fixture = source.fixture_id()?;
         let tracker = Tracker::new(cfg.changes, request.folder, &paths.data_dir, &sid, request.extra,
@@ -427,6 +427,14 @@ impl Engine {
                 Err(cleanup) => Err(anyhow::anyhow!("{error:#}; cleanup failed: {cleanup:#}")),
             },
         }
+    }
+
+    pub(crate) fn cancel_start(self) -> Result<()> {
+        let branch = self.tracker.abort_start();
+        let rows = self.store.conn.execute("DELETE FROM sessions WHERE id=?1 OR parent_id=?1", [&self.sid]);
+        branch?;
+        rows?;
+        Ok(())
     }
 
     fn publish(&mut self, request: &NewCrew<'_>, has_goal: bool, review_snapshots: bool,
@@ -468,6 +476,7 @@ impl Engine {
             engine.log(&tx, "review_start", None, "Review of the current changes: findings become proposed tasks, /fix <numbers> runs the ones you pick", Value::Null)?;
             engine.checkpoint(&tx)?;
         }
+        super::changes::check_git_cancelled()?;
         tx.commit()?;
         Ok(())
     }
@@ -2214,17 +2223,25 @@ impl Workflow<'_> {
                     (TaskStatus::Reviewing, "review_json", "verdict")
                 };
                 ensure!(task.status == status, "check does not match task state");
-                self.db.execute(&format!("UPDATE crew_tasks SET {column}=?3 WHERE session_id=?1 AND id=?2"),
-                    params![self.sid, task.id, args.to_string()])?;
                 let evidence = prompts::short(&args.to_string(), 700);
+                if args[result] != "fail" && self.tracker.captured_on_old_head(task.id) {
+                    let stat = self.capture(task.id, false)?;
+                    self.event("review_start", "Git HEAD changed after capture. Checking the new tree.", Value::Null)?;
+                    self.queue(self.turn.assignment.role, Some(task.id), format!("{}\nGit HEAD changed after capture. Check the new tree.\n{}",
+                        self.turn.assignment.text, prompts::short(&stat.stat, 600)));
+                    return Ok(Outcome::Handoff);
+                }
                 if args[result] == "fail" {
                     self.check_failed(&task, &evidence)?;
-                } else if name == "crew_test" {
+                } else if name == "crew_test" && (self.tracker.mode != Changes::Git
+                    || self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)) {
                     let stat = self.capture(task.id, false)?;
                     self.review_or_accept(&task, &stat, &evidence)?;
                 } else {
                     self.accept(task.id, &evidence)?;
                 }
+                self.db.execute(&format!("UPDATE crew_tasks SET {column}=?3 WHERE session_id=?1 AND id=?2"),
+                    params![self.sid, task.id, args.to_string()])?;
                 Ok(Outcome::Handoff)
             }
             _ => bail!("unknown queued action {name}"),
@@ -2307,8 +2324,13 @@ impl Workflow<'_> {
     fn capture(&mut self, id: TaskId, accepted: bool) -> Result<DiffStat> {
         let stat = self.tracker.end_task(id, accepted)?;
         let entry = &self.tracker.tasks[&id];
+        let (stat, encoded) = match db::encode(&stat) {
+            Ok(encoded) => (stat, Some(encoded)),
+            Err(_) if accepted => (DiffStat::default(), None),
+            Err(error) => return Err(error),
+        };
         self.db.execute("UPDATE crew_tasks SET before_ref=?3,after_ref=?4,diff_stat=?5 WHERE session_id=?1 AND id=?2",
-            params![self.sid, id, entry.before, entry.after, db::encode(&stat)?])?;
+            params![self.sid, id, entry.before, entry.after, encoded])?;
         Ok(stat)
     }
 
@@ -2325,13 +2347,20 @@ impl Workflow<'_> {
 
     fn accept(&mut self, id: TaskId, evidence: &str) -> Result<()> {
         let stat = self.capture(id, true)?;
+        let changed = &self.tracker.tasks[&id].post_review;
+        if !changed.is_empty() {
+            let names = changed.iter().map(|path| path.display().to_string()).collect::<Vec<_>>();
+            self.event("post_review", &format!("Changed after the captured review and left uncommitted: {}", names.join(", ")), json!(names))?;
+        }
         db::status(self.db, self.sid, id, TaskStatus::Accepted)?;
         let tasks = db::tasks(self.db, self.sid)?;
         let task = tasks.iter().find(|task| task.id == id).context("task does not belong to this crew")?;
         self.event("accepted", &format!("Accepted task {id}"), json!({"task_ord":task.ord,
             "files":stat.files.len(),"stat":stat.stat.lines().last(),"snapshot":self.tracker.mode == Changes::Snapshots,
             "all_done":tasks.iter().all(|task| matches!(task.status, TaskStatus::Accepted | TaskStatus::Skipped))}))?;
-        self.coordinator(Some(id), &format!("Task accepted, {} changed files. {evidence}", stat.files.len()));
+        let summary = if stat.files.is_empty() { "Task accepted.".into() }
+            else { format!("Task accepted, {} changed files.", stat.files.len()) };
+        self.coordinator(Some(id), &format!("{summary} {evidence}"));
         Ok(())
     }
 
@@ -2410,6 +2439,10 @@ pub fn worker(engine: Engine, command: Command) -> Result<String> {
 /// Runs a crew in the terminal: prints one line per event, takes commands other terminals leave
 /// in the DB inbox, and pauses cleanly on Ctrl-C.
 pub fn foreground(engine: Engine, command: Command) -> Result<String> {
+    interruptible(|| drive(engine, command, true))
+}
+
+pub(super) fn interruptible<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     extern "C" fn on_signal(_: libc::c_int) {
         INTERRUPT.store(true, Ordering::Relaxed);
     }
@@ -2417,7 +2450,7 @@ pub fn foreground(engine: Engine, command: Command) -> Result<String> {
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
     // SAFETY: the handler only stores to an atomic flag.
     let previous = unsafe { (libc::signal(libc::SIGINT, handler), libc::signal(libc::SIGTERM, handler)) };
-    let result = drive(engine, command, true);
+    let result = work();
     INTERRUPT.store(false, Ordering::Relaxed);
     // SAFETY: restores the handlers saved above.
     unsafe {
@@ -2519,15 +2552,34 @@ enum RunMode {
 pub struct Hosted {
     pub job: JoinHandle<Result<String>>,
     pub request: Option<i64>,
+    pub(crate) git: Arc<super::changes::GitCancellation>,
 }
 
 pub fn host(mut engine: Engine, command: Command, changes: Arc<AtomicU64>,
     queued: Option<(Command, Option<i64>)>) -> Result<Hosted> {
     let (lock, request) = prepare(&mut engine, queued)?;
+    spawn_host(engine, command, changes, lock, request)
+}
+
+pub(crate) fn host_new(mut engine: Engine, changes: Arc<AtomicU64>) -> Result<Hosted> {
+    let (lock, request) = match prepare(&mut engine, None) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            engine.cancel_start()?;
+            return Err(error);
+        }
+    };
+    spawn_host(engine, Command::Run, changes, lock, request)
+}
+
+fn spawn_host(engine: Engine, command: Command, changes: Arc<AtomicU64>,
+    lock: crate::launch::ActiveSessionLock, request: Option<i64>) -> Result<Hosted> {
+    let git = Arc::new(super::changes::GitCancellation::default());
+    let cancel = Arc::clone(&git);
     let job = thread::Builder::new().name("frag-crew".into()).spawn(move || {
-        run_loop(engine, command, RunMode::Hosted(changes), lock)
+        super::changes::with_git_cancellation(cancel, || run_loop(engine, command, RunMode::Hosted(changes), lock))
     })?;
-    Ok(Hosted { job, request })
+    Ok(Hosted { job, request, git })
 }
 
 fn prepare(engine: &mut Engine, queued: Option<(Command, Option<i64>)>) -> Result<(crate::launch::ActiveSessionLock, Option<i64>)> {

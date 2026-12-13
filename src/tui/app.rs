@@ -280,17 +280,6 @@ pub enum Pending {
     CrewEdit { role: crate::crew::model::Role },
 }
 
-/// Quit was confirmed with crews running.
-#[derive(Clone, Copy)]
-struct Quitting {
-    /// When they were asked to stop (SIGTERM).
-    since: Instant,
-    /// The stragglers got SIGKILL.
-    killed: bool,
-    /// A second ctrl+c: quit at this time even if launch threads still sync.
-    force_until: Option<Instant>,
-}
-
 // ---------- settings ----------
 
 /// `,`: the shared layer and every agent's MCP servers.
@@ -1044,12 +1033,10 @@ fn release_open(ctx: &Ctx, open: WorkspaceOpen) {
     drop(open.reservation);
 }
 
-fn discard_crew(store: &crate::store::Store, sid: &str) {
-    let _ = store.conn.execute("DELETE FROM sessions WHERE id=?1 OR parent_id=?1", [sid]);
-}
-
 struct CrewStart {
-    result: Receiver<Result<(String, crate::crew::engine::Hosted)>>,
+    result: Receiver<Result<crate::crew::engine::Engine>>,
+    worker: std::thread::JoinHandle<()>,
+    cancel: std::sync::Arc<crate::crew::changes::GitCancellation>,
     mock: Option<crate::crew::driver::mock::Script>,
 }
 
@@ -1084,7 +1071,7 @@ pub struct App {
     pub active_sessions: std::collections::HashSet<String>,
     active_sessions_checked: Instant,
     workspace_open: Option<WorkspaceOpen>,
-    quitting: Option<Quitting>,
+    quitting: Option<Instant>,
     pub(super) crew_host: CrewHost,
     crew_start: Option<CrewStart>,
     /// Live quotas and model catalogs; off until `tui::run` starts it.
@@ -1443,27 +1430,15 @@ impl App {
 
     /// Asks every running crew to pause; `tick` quits once they are done.
     fn stop_all_and_quit(&mut self) {
+        if let Some(start) = &self.crew_start { start.cancel.cancel(); }
         self.crew_host.request_pause(&self.ctx.store);
-        self.quitting = Some(Quitting { since: Instant::now(), killed: false, force_until: None });
-        self.busy = Some(self.quit_status());
-    }
-
-    /// A second ctrl+c while crews pause: quit within 3 s. A third quits at once.
-    fn force_quit(&mut self) {
-        let Some(q) = &mut self.quitting else { return };
-        if q.force_until.is_some() {
-            self.quit = true;
-            return;
-        }
-        q.killed = true;
-        q.force_until = Some(Instant::now() + Duration::from_secs(3));
+        self.quitting = Some(Instant::now());
         self.busy = Some(self.quit_status());
     }
 
     fn quit_status(&self) -> String {
-        let hint = if self.quitting.is_some_and(|q| q.force_until.is_some()) { "ctrl+c quits now" } else { "ctrl+c forces" };
         let crews = self.crew_host.running().len();
-        format!("pausing {crews} crew{}, saving their state…   {hint}", if crews == 1 { "" } else { "s" })
+        format!("pausing {crews} crew{}, saving their state…   ctrl+c quits now", if crews == 1 { "" } else { "s" })
     }
 
     // ---------- keys ----------
@@ -1474,7 +1449,7 @@ impl App {
         }
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             if self.quitting.is_some() {
-                self.force_quit();
+                self.quit = true;
             } else {
                 self.request_quit();
             }
@@ -1502,9 +1477,8 @@ impl App {
 
     /// Quits, or first asks what to do with agents that still run.
     fn request_quit(&mut self) {
-        if self.crew_start.is_some() {
-            self.info("Crew starting…");
-        } else if !self.crew_host.is_running() {
+        if !self.crew_host.is_running() {
+            if let Some(start) = &self.crew_start { start.cancel.cancel(); }
             self.quit = true;
         } else {
             self.dialog = Some(Dialog::QuitRunning);
@@ -2711,9 +2685,10 @@ impl App {
         let preset = form.preset.clone();
         let extra = form.extra(&self.ctx, &folder);
         let source = form.source();
-        let changes = self.crew_host.changes();
+        let cancel = std::sync::Arc::new(crate::crew::changes::GitCancellation::default());
+        let worker_cancel = cancel.clone();
         let (send, result) = mpsc::channel();
-        std::thread::Builder::new().name("frag-crew-start".into()).spawn(move || {
+        let worker = std::thread::Builder::new().name("frag-crew-start".into()).spawn(move || {
             let start = || -> Result<_> {
                 let _source = old.as_ref().map(|old| launch::ActiveSessionLock::try_acquire(&paths, old)).transpose()?;
                 let store = crate::store::Store::open(&paths.db)?;
@@ -2723,7 +2698,9 @@ impl App {
                 let goal = seed.as_ref().map_or_else(String::new, |(old, history, title)| format!(
                     "Continue the earlier session {old} (\"{title}\") as a crew. It has no native resume: its history from frag's \
                     database follows. Read it, then continue the work; ask the user when the next step is unclear.\n\n{history}"));
-                let mut engine = Engine::create_with_roles(crate::store::Store::open(&paths.db)?,
+                let engine_store = crate::store::Store::open(&paths.db)?;
+                engine_store.conn.busy_timeout(Duration::from_secs(1))?;
+                let mut engine = Engine::create_with_roles(engine_store,
                     paths, cfg, source, NewCrew {
                         title: &title, goal: &goal, folder: &folder, preset: &preset, extra: &extra,
                         bypass_confirmation: bypass.then_some("bypass"),
@@ -2734,23 +2711,21 @@ impl App {
                         kind: "continued", role: None, task: None, parent: None,
                         text: &format!("Continues session {old}"), payload: serde_json::json!({"session": old}) }).map(drop));
                     if let Err(error) = prepared {
-                        drop(engine);
-                        discard_crew(&store, &sid);
+                        engine.cancel_start()?;
                         return Err(error);
                     }
                 }
-                let hosted = crate::crew::engine::host(engine, crate::crew::engine::Command::Run, changes, None)
-                    .inspect_err(|_| discard_crew(&store, &sid))?;
-                Ok((sid, hosted))
+                Ok(engine)
             };
-            let _ = send.send(start());
+            let _ = send.send(crate::crew::changes::with_git_cancellation(worker_cancel, start));
         })?;
-        self.crew_start = Some(CrewStart { result, mock: form.mock_script.clone() });
+        self.crew_start = Some(CrewStart { result, worker, cancel, mock: form.mock_script.clone() });
         form.starting = true;
         Ok(())
     }
 
     fn poll_crew_start(&mut self) {
+        if self.quit || self.quitting.is_some() { return; }
         let Some(start) = self.crew_start.as_ref() else { return };
         let result = match start.result.try_recv() {
             Ok(result) => result,
@@ -2758,8 +2733,11 @@ impl App {
             Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("crew start worker stopped")),
         };
         let start = self.crew_start.take().unwrap();
+        let _ = start.worker.join();
         let attached = matches!(&self.dialog, Some(Dialog::CrewNew(form)) if form.starting);
-        let result = result.and_then(|(sid, hosted)| {
+        let result = result.and_then(|engine| {
+            let sid = engine.id().to_owned();
+            let hosted = crate::crew::engine::host_new(engine, self.crew_host.changes())?;
             self.crew_host.register(sid.clone(), hosted);
             self.crew_mock = start.mock;
             self.reload();
@@ -2805,7 +2783,9 @@ impl App {
 
     fn crew_new_key(&mut self, mut form: Box<CrewNew>, key: KeyEvent) {
         if form.starting {
-            if key.code == KeyCode::Esc {
+            if self.ctx.cfg.keys.matches(KeyAction::Quit, key) {
+                self.request_quit();
+            } else if key.code == KeyCode::Esc {
                 self.info("Crew starting…");
             } else {
                 self.dialog = Some(Dialog::CrewNew(form));
@@ -3740,11 +3720,9 @@ impl App {
                 .flat_map(|crew| crew.roles.into_values().flatten().map(|spec| spec.agent)).collect();
         }
         self.tick_live(now_ms());
-        if let Some(q) = self.quitting {
-            if !self.crew_host.is_running() || q.force_until.is_some_and(|t| Instant::now() >= t) {
+        if let Some(since) = self.quitting {
+            if !self.crew_host.is_running() || since.elapsed() >= Duration::from_secs(3) {
                 self.quit = true;
-            } else if !q.killed && q.since.elapsed() >= Duration::from_secs(3) {
-                self.quitting = Some(Quitting { killed: true, ..q });
             }
             self.busy = Some(self.quit_status());
             return true;
@@ -3805,7 +3783,19 @@ impl App {
 
     /// Releases the workspace reservation and pauses running crews before quitting.
     pub fn shutdown(&mut self) {
-        self.crew_host.shutdown(&self.ctx.store);
+        if let Some(start) = self.crew_start.take() {
+            start.cancel.cancel();
+            let _ = start.worker.join();
+            match start.result.try_recv() {
+                Ok(Ok(engine)) => {
+                    if let Err(error) = engine.cancel_start() { eprintln!("Crew start cleanup failed: {error:#}"); }
+                }
+                Ok(Err(error)) if !format!("{error:#}").contains("cancelled")
+                    || format!("{error:#}").contains("cleanup failed") => eprintln!("Crew start: {error:#}"),
+                _ => {}
+            }
+        }
+        self.crew_host.shutdown(&self.ctx.store, self.quitting.is_some());
         self.release_workspace_open();
     }
 

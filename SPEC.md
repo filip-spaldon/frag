@@ -1082,6 +1082,9 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   against the post-task snapshot before restoring any of them, including paths now ignored by
   Git. A recreated file blocks undo and is named in the error. Undo prepares temporary siblings
   before restoring files, using a no-overwrite operation when the snapshot expects absence.
+  Undo moves an existing entry aside and verifies the displaced bytes before installing a
+  replacement or completing a deletion. On conflict it puts the displaced entry back. If a
+  concurrent save occupies the original name, Undo reports where it kept the displaced entry.
   An existing file keeps its permissions apart from the restored executable bit. A deleted file
   comes back as 0600 (0700 when executable). A failed restore removes the staged files and names
   the files already restored. The Claude hook
@@ -1095,13 +1098,26 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   history is never rewritten; a conflicted revert is aborted. Branch switches and merges use
   `--no-overwrite-ignore`, so an ignored local file stops the action instead of being
   overwritten. A failed start attempts to return to the base branch and delete the new branch
-  at its original tip. The Session branch card shows the base, commit count and merge, keep and discard
-  options. Merge fast-forwards to the crew commit. On failure it reports the cause and returns
+  at its original tip. Git calls during crew start and capture have a 60-second deadline. Quit
+  and Ctrl-C cancel those calls, reap their children and release frag's index lock before exit.
+  Cancelling a pending start removes its crew record and rolls back an unchanged start branch. The Session branch card
+  shows the base, commit count and merge, keep and discard options. Merge fast-forwards to the crew
+  commit. On failure it reports the cause and returns
   to the crew branch without leaving a merge in progress. Discard requires typing `discard` and
   deletes the branch only at the confirmed commit when no worktree has it checked out. Task
-  capture stages in a private index. The task Diff and branch card name new protected additions
-  excluded from the commit, including staged files, without displaying their contents. Protected
-  files tracked at the baseline are captured as usual. Excluded files stay in the folder.
+  capture stages in a private index outside the tracked folder, repository and Git directories.
+  The task Diff and branch card name new protected additions excluded from the commit, including
+  staged files, without displaying their contents. Protected staged additions stay in the user's
+  index and are excluded from live and captured patches. If frag cannot exclude a protected
+  staged addition safely, capture stops and names the file. Protected files tracked at the
+  baseline are captured as usual. Excluded files stay in the folder if present there.
+  Acceptance of a regular task commits the captured tree. After a Tester report, a new capture can go to the
+  Reviewer. With the Tester as the final check, acceptance uses the tree captured before testing.
+  Late working-tree and staged changes stay uncommitted. Chat names the paths that changed after
+  capture, and the next task takes those edits as part of its baseline. If frag cannot safely
+  commit the captured tree, the task stays open for review. Adopting a different HEAD after
+  capture requires a fresh check. Diff statistics are prepared before publication, and
+  unavailable statistics can be left blank.
   Artifact and protected names are relative to the repository or snapshot root. Actual agent,
   SSH and frag directories are protected by absolute path. frag never pushes.
 - `off`: edited files only, listed from events; no undo.
@@ -1124,8 +1140,11 @@ run. Bare `/approvals` opens auto, ask and bypass. Select with arrows or a digit
 `enter`. Page through descriptions with PgUp/PgDn. Bypass requires typed confirmation, and
 changes apply from each role's next turn. Approval cards start on Deny. Allow becomes available after the entire request has been shown. The selected action must be visible before Enter confirms it,
 including when the card has one body row. Codex cards list the files and their operations, with
-rename destinations, or every requested permission. If the agent does not say what it wants to
-change, the card offers only Deny. A supplied single-file patch shows a preview and line counts.
+rename destinations, or every requested permission. Command approvals show additional permissions
+and the host and protocol of a network approval, including network requests without a command.
+A standalone grant applies for the rest of the turn. If the agent does not say what it wants to
+change or supplies a field whose meaning for the scope is unknown, the card offers only Deny.
+A supplied single-file patch shows a preview and line counts.
 A structured edit of an existing or new file can be remembered in memory for the same role and
 agent. Deletes and renames always ask, and a reported deletion drops the remembered path. Before
 each automatic reply, frag checks the resolved path, the parent directory's device and inode, and

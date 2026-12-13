@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(super) struct CrewHost {
     jobs: BTreeMap<String, JoinHandle<Result<String>>>,
+    git: BTreeMap<String, Arc<crate::crew::changes::GitCancellation>>,
     changes: Arc<AtomicU64>,
     seen: u64,
     /// Results of threads that ended while `start` or `submit` ran; the next `poll` reports them.
@@ -30,6 +31,7 @@ impl CrewHost {
     pub fn changes(&self) -> Arc<AtomicU64> { Arc::clone(&self.changes) }
 
     pub fn register(&mut self, sid: String, hosted: engine::Hosted) {
+        self.git.insert(sid.clone(), hosted.git);
         self.jobs.insert(sid, hosted.job);
     }
 
@@ -44,8 +46,9 @@ impl CrewHost {
         self.poll_finished();
         let engine = Engine::restore(Store::open(&ctx.paths.db)?, ctx.paths.clone(), sid, source)?;
         let hosted = engine::host(engine, Command::Run, Arc::clone(&self.changes), Some((command, request)))?;
-        self.jobs.insert(sid.to_owned(), hosted.job);
-        Ok(hosted.request.expect("hosted command has an inbox ID"))
+        let request = hosted.request.expect("hosted command has an inbox ID");
+        self.register(sid.to_owned(), hosted);
+        Ok(request)
     }
 
     /// Hosts a crew nobody runs so its engine can wait for a rate limit and resume it.
@@ -54,7 +57,7 @@ impl CrewHost {
         ensure!(!self.contains(sid), "crew {sid} is already running here");
         let engine = Engine::restore(Store::open(&ctx.paths.db)?, ctx.paths.clone(), sid, source)?;
         let hosted = engine::host(engine, Command::Run, Arc::clone(&self.changes), None)?;
-        self.jobs.insert(sid.to_owned(), hosted.job);
+        self.register(sid.to_owned(), hosted);
         Ok(())
     }
 
@@ -70,6 +73,7 @@ impl CrewHost {
     /// Asks every hosted crew to pause (a crew that cannot pause, such as one waiting for you,
     /// stops) and returns at once. The engines save their state and shut their drivers down.
     pub fn request_pause(&self, store: &Store) {
+        for git in self.git.values() { git.cancel(); }
         for sid in self.running() {
             let status: String = store.conn.query_row("SELECT status FROM crews WHERE session_id=?1", [&sid], |r| r.get(0))
                 .unwrap_or_default();
@@ -83,6 +87,7 @@ impl CrewHost {
         let finished: Vec<_> = self.jobs.iter().filter(|(_, job)| job.is_finished())
             .map(|(sid, _)| sid.clone()).collect();
         for sid in finished {
+            self.git.remove(&sid);
             let result = self.jobs.remove(&sid).unwrap().join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("crew worker panicked")));
             self.ended.push((sid, result));
@@ -98,11 +103,15 @@ impl CrewHost {
         (changed, completed)
     }
 
-    pub fn shutdown(&mut self, store: &Store) {
-        self.shutdown_within(store, Duration::from_secs(3), Duration::from_secs(2));
+    pub fn shutdown(&mut self, store: &Store, pausing: bool) {
+        let pause = if pausing { Duration::ZERO } else { Duration::from_secs(3) };
+        let join = if pausing { Duration::from_secs(1) } else { Duration::from_secs(2) };
+        self.shutdown_within(store, pause, join);
     }
 
     fn shutdown_within(&mut self, store: &Store, pause: Duration, join: Duration) {
+        for git in self.git.values() { git.cancel(); }
+        for git in self.git.values() { git.wait_for_git(); }
         self.request_pause(store);
         let deadline = Instant::now() + pause;
         while Instant::now() < deadline && self.jobs.values().any(|job| !job.is_finished()) {
@@ -164,6 +173,60 @@ mod tests {
         host.shutdown_within(&store, Duration::from_secs(1), Duration::from_secs(1));
         assert!(!host.is_running());
         assert_eq!(status()?, ("done".into(), None));
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_cancels_git_capture_reaps_the_filter_and_releases_the_index_lock() -> Result<()> {
+        use crate::config::Paths;
+        use crate::crew::{config::CrewConfig, driver::mock::Script, engine::NewCrew, model::{Changes, Check}};
+        use std::{fs, process::Command as Process};
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::with_home(&dir.path().join("home"));
+        paths.ensure()?;
+        let work = dir.path().join("work");
+        fs::create_dir(&work)?;
+        let git = |args: &[&str]| -> Result<Vec<u8>> {
+            let result = Process::new("git").current_dir(&work).args(args).output()?;
+            ensure!(result.status.success(), "git: {}", String::from_utf8_lossy(&result.stderr));
+            Ok(result.stdout)
+        };
+        git(&["init", "-qb", "base"])?;
+        fs::write(work.join(".gitattributes"), "source filter=slow\n")?;
+        git(&["add", ".gitattributes"])?;
+        git(&["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-qm", "Base"])?;
+        git(&["config", "filter.slow.clean", "sleep 30 & echo $! > ../helper; wait"])?;
+        let base = git(&["rev-parse", "HEAD"])?;
+        let index = fs::read(work.join(".git/index"))?;
+        let script: Script = serde_json::from_value(serde_json::json!({
+            "coordinator": [[
+                {"event":"tool_call","data":{"name":"crew_set_tasks","arguments":{"tasks":[{"title":"Fixture","verify_md":"Check fixture"}]}}},
+                {"event":"tool_call","data":{"name":"crew_run","arguments":{"role":"executor","instruction":"Check fixture"}}}
+            ]],
+            "executor": [[
+                {"event":"mock_write","data":{"path":"source","text":"fixture"}},
+                {"event":"tool_call","data":{"name":"crew_done","arguments":{"summary":"Checked fixture","verification":"Passed"}}}
+            ]]
+        }))?;
+        let store = Store::open(&paths.db)?;
+        let cfg = CrewConfig { changes: Changes::Git, test: Check::Off, review: Check::Off, ..CrewConfig::default() };
+        let engine = Engine::create(Store::open(&paths.db)?, paths, cfg, script,
+            NewCrew { title: "Test", goal: "Check fixture", folder: &work, preset: "default", extra: &[], bypass_confirmation: None })?;
+        let mut host = CrewHost::default();
+        host.start(engine, Command::Run)?;
+        let helper = dir.path().join("helper");
+        let end = Instant::now() + Duration::from_secs(5);
+        while !helper.exists() && Instant::now() < end { std::thread::sleep(Duration::from_millis(10)); }
+        let lock = work.join(".git/index.lock");
+        let locked = lock.exists();
+        let start = Instant::now();
+        host.shutdown_within(&store, Duration::from_secs(1), Duration::from_secs(1));
+        assert!(locked, "capture never took the lock");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(!host.is_running() && !lock.exists());
+        assert_eq!(fs::read(work.join(".git/index"))?, index);
+        assert_eq!(git(&["rev-parse", "HEAD"])?, base);
+        crate::query_child::tests::assert_process_stopped(fs::read_to_string(helper)?.trim());
         Ok(())
     }
 

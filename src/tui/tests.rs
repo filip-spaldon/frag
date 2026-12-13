@@ -3337,7 +3337,7 @@ fn crew_input_slash_commands_become_engine_commands_and_unknown_ones_fail() -> a
     assert!(matches!(send("hello crew")?, Some(Action::Command(Command::Message(text))) if text == "hello crew"));
     assert!(matches!(send("/approvals ask")?, Some(Action::Command(Command::Approvals(Approvals::Ask, None)))));
     assert!(matches!(send("/model @tester fixture-model")?,
-        Some(Action::Command(Command::SetRole(Role::Tester, Some(spec)))) if spec.model == "fixture-model"));
+        Some(Action::Command(Command::PickedRole(Role::Tester, spec, _))) if spec.model == "fixture-model"));
     assert!(send("/effort high")?.is_some());
     assert_eq!(send("/steer").err().unwrap().to_string(), "usage /steer <text>");
     let error = send("/bogus").err().unwrap().to_string();
@@ -3413,6 +3413,100 @@ fn crew_question_card_takes_typed_answers_only_with_text_in_the_input() -> anyho
     for c in "yes".chars() { console.key(&fx.app.ctx, ch(c))?; }
     assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
         Some(Action::Reply(Command::Answer(text), reply)) if text == "1yes" && reply == id));
+    Ok(())
+}
+
+#[test]
+fn crew_permission_requires_contiguous_review_and_deny_remains_available() -> anyhow::Result<()> {
+    use super::console::{Action, Console};
+    use crate::crew::engine::Command;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Long approval")?;
+    let request = (0..20).map(|i| format!("argument {i} {}", "x".repeat(12))).collect::<Vec<_>>().join("\n");
+    let id = crew_wait(&fx, &sid, json!({"Permission":{"id":0,"request":"long","description":request}}),
+        ("permission", &request, json!(null)))?;
+    fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid, false)?));
+    let frame = render(&mut fx.app, 50, 8);
+    assert!(frame.contains("argument 0") && !frame.contains("argument 19"), "{frame}");
+    let key = |fx: &mut Fx, key| {
+        let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+        console.key(&fx.app.ctx, code(key))
+    };
+    assert!(key(&mut fx, KeyCode::Right).is_err());
+    assert!(matches!(key(&mut fx, KeyCode::Enter)?, Some(Action::Reply(Command::Permission(false), reply)) if reply == id));
+    // Key repeat before redraw must not count the skipped rows.
+    for _ in 0..25 { key(&mut fx, KeyCode::PageDown)?; }
+    render(&mut fx.app, 50, 8);
+    assert!(key(&mut fx, KeyCode::Right).is_err());
+    for _ in 0..20 { key(&mut fx, KeyCode::PageUp)?; }
+    render(&mut fx.app, 50, 8);
+    for _ in 0..19 {
+        key(&mut fx, KeyCode::PageDown)?;
+        render(&mut fx.app, 50, 8);
+    }
+    assert!(render(&mut fx.app, 50, 8).contains("argument 19"));
+    assert!(key(&mut fx, KeyCode::Right)?.is_none());
+    assert!(matches!(key(&mut fx, KeyCode::Enter)?, Some(Action::Reply(Command::Permission(true), reply)) if reply == id));
+    Ok(())
+}
+
+#[test]
+fn crew_question_keeps_a_message_draft_and_submits_a_literal_slash_answer() -> anyhow::Result<()> {
+    use super::console::{Action, Console};
+    use crate::crew::engine::Command;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Answer draft")?;
+    let mut console = Console::open(&fx.app.ctx, sid.clone(), false)?;
+    console.restore_draft("Draft for the Coordinator");
+    let waiting = || json!({"Question":{"id":0,"asking":{"role":"executor"},"text":"Which path?","options":[]}});
+    let id = crew_wait(&fx, &sid, waiting(), ("ask_user", "Which path?", json!(null)))?;
+    console.refresh(&fx.app.ctx)?;
+    assert!(console.key(&fx.app.ctx, code(KeyCode::Enter))?.is_none());
+    for c in "/usr/local/bin".chars() { console.key(&fx.app.ctx, ch(c))?; }
+    assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
+        Some(Action::Reply(Command::Answer(answer), request)) if answer == "/usr/local/bin" && request == id));
+    console.key(&fx.app.ctx, code(KeyCode::F(4)))?;
+    for c in "/pause".chars() { console.key(&fx.app.ctx, ch(c))?; }
+    assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?, Some(Action::Command(Command::Pause))));
+    console.submitted(1);
+    let next = crew_wait(&fx, &sid, waiting(), ("ask_user", "New question", json!(null)))?;
+    assert_ne!(id, next);
+    console.refresh(&fx.app.ctx)?;
+    assert!(console.key(&fx.app.ctx, code(KeyCode::Enter))?.is_none());
+    fx.app.ctx.store.conn.execute("UPDATE crews SET status='running' WHERE session_id=?1", [&sid])?;
+    console.refresh(&fx.app.ctx)?;
+    assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
+        Some(Action::Command(Command::Message(text))) if text == "Draft for the Coordinator"));
+    Ok(())
+}
+
+#[test]
+fn crew_question_options_scroll_and_hidden_digits_do_not_submit() -> anyhow::Result<()> {
+    use super::console::{Action, Console};
+    use crate::crew::engine::Command;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Options")?;
+    let options = (1..=10).map(|i| format!("Option {i} with a long label to force separate rows")).collect::<Vec<_>>();
+    let id = crew_wait(&fx, &sid, json!({"Question":{"id":0,"asking":{"role":"executor"},"text":"Choose an option","options":options}}),
+        ("ask_user", "Choose an option", json!(null)))?;
+    fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid, false)?));
+    let first = render(&mut fx.app, 50, 8);
+    assert!(!first.contains("0 Option 10"), "{first}");
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+    assert!(console.key(&fx.app.ctx, ch('0'))?.is_none());
+    for _ in 0..22 {
+        let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+        console.key(&fx.app.ctx, code(KeyCode::Down))?;
+        render(&mut fx.app, 50, 8);
+    }
+    let frame = render(&mut fx.app, 50, 8);
+    assert!(frame.contains("0 Option 10") && frame.contains("? Keys") && frame.contains("esc Back"), "{frame}");
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+    assert!(matches!(console.key(&fx.app.ctx, ch('0'))?,
+        Some(Action::Reply(Command::Answer(text), reply)) if text == options[9] && reply == id));
     Ok(())
 }
 
@@ -3687,6 +3781,7 @@ fn crew_allow_choice_never_carries_over_to_another_approval_card() -> anyhow::Re
     let first = crew_wait(&fx, &sid, json!({"Permission":{"id":0,"request":"r1","path":"a.rs"}}), ("permission", "Write a", json!(1)))?;
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
+    render(&mut fx.app, 50, 8);
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     console.key(&fx.app.ctx, code(KeyCode::Right))?;
     for c in "typing".chars() { console.key(&fx.app.ctx, ch(c))?; }
@@ -3694,6 +3789,8 @@ fn crew_allow_choice_never_carries_over_to_another_approval_card() -> anyhow::Re
     assert_ne!(first, second);
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     console.refresh(&fx.app.ctx)?;
+    render(&mut fx.app, 50, 8);
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
     for _ in 0..6 { console.key(&fx.app.ctx, code(KeyCode::Backspace))?; }
     assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
         Some(Action::Reply(Command::Permission(false), id)) if id == second));
@@ -3882,6 +3979,7 @@ fn crew_rate_limit_shows_in_the_list_the_header_and_the_hint() -> anyhow::Result
     use crate::crew::{engine::{Command, clock_text}, model::Role};
     let mut fx = fx();
     let (sid, _) = crew_fixture(&mut fx, "Limit fixture")?;
+    crew_catalog_fixture(&mut fx);
     let reset = crate::model::now_ms() + 3 * 3_600_000;
     let set_limits = |fx: &Fx, limits: serde_json::Value| fx.app.ctx.store.conn.execute(
         "UPDATE crews SET status='paused',runtime_json=json_set(runtime_json,'$.status','paused','$.limit_pause',json('true'),'$.limits',json(?2))
@@ -3894,6 +3992,7 @@ fn crew_rate_limit_shows_in_the_list_the_header_and_the_hint() -> anyhow::Result
         assert!(out.contains(&format!("rate limit {time}")), "{w}x{h}\n{out}");
     }
     fx.app.on_key(code(KeyCode::Enter));
+    settle_catalogs(&mut fx.app);
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let out = render(&mut fx.app, w, h);
         assert!(out.contains("rate limit"), "{w}x{h}\n{out}");
@@ -3903,10 +4002,11 @@ fn crew_rate_limit_shows_in_the_list_the_header_and_the_hint() -> anyhow::Result
     assert!(out.contains(&format!("resets at {time}")), "{out}");
     {
         let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
-        for c in "/agent codex".chars() { console.key(&fx.app.ctx, ch(c))?; }
+        for c in "/agent claude".chars() { console.key(&fx.app.ctx, ch(c))?; }
         // The limited role is the default target of /agent.
+        assert!(console.key(&fx.app.ctx, code(KeyCode::Enter))?.is_none());
         let action = console.key(&fx.app.ctx, code(KeyCode::Enter))?;
-        assert!(matches!(action, Some(Action::Command(Command::SetRole(Role::Executor, Some(spec)))) if spec.agent == crate::model::AgentKind::Codex));
+        assert!(matches!(action, Some(Action::Command(Command::PickedRole(Role::Executor, spec, _))) if spec.agent == crate::model::AgentKind::Claude));
     }
     // No reset time from the agent: the list and the console say so and nothing is scheduled.
     set_limits(&fx, serde_json::json!({"executor": null}))?;
@@ -3968,7 +4068,7 @@ fn crew_roles_tab_and_slash_commands_switch_agent_effort_and_optional_roles() ->
         fx.app.on_key(code(KeyCode::Enter));
     },
         |fx| Ok(db::crew(&fx.app.ctx.store.conn, &sid)?.roles[&Role::Reviewer].as_ref().unwrap().effort == "high"))?;
-    settle(&mut fx, |fx| { type_str(&mut fx.app, "/agent @tester codex"); fx.app.on_key(code(KeyCode::Enter)); },
+    settle(&mut fx, |fx| { type_str(&mut fx.app, "/agent @tester codex"); fx.app.on_key(code(KeyCode::Enter)); fx.app.on_key(code(KeyCode::Enter)); },
         |fx| Ok(db::crew(&fx.app.ctx.store.conn, &sid)?.roles[&Role::Tester].as_ref().unwrap().agent == crate::model::AgentKind::Codex))?;
     fx.app.shutdown();
     Ok(())
@@ -4194,7 +4294,7 @@ fn crew_console_sidebar_keeps_effort_hangs_task_lines_and_names_changes() -> any
     fx.app.on_key(code(KeyCode::Tab));
     fx.app.on_key(ch('2'));
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("↑↓ Scroll") && out.contains("1-4 Tabs") && out.contains("tab Input   esc Back"), "{out}");
+    assert!(out.contains("↑↓ Scroll") && out.contains("1-4 Tabs") && out.contains("tab Input") && out.contains("esc Back") && out.contains("? Keys"), "{out}");
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] { render(&mut fx.app, w, h); }
     Ok(())
 }
@@ -4209,7 +4309,7 @@ fn crew_diff_counts_files_in_the_singular() {
 fn crew_card_text_wraps_on_words() {
     let card = super::crew_card::Card::approvals("ask");
     for width in [40u16, 50, 60] {
-        let lines = card.lines(width, 10, false, 1).iter().map(ToString::to_string).collect::<Vec<_>>();
+        let lines = card.lines(width, 10, 0, 1, false).0.iter().map(ToString::to_string).collect::<Vec<_>>();
         for word in ["Bypass", "approvals.", "confirm."] {
             assert!(lines.iter().any(|line| line.split(' ').any(|part| part == word)), "{word} at {width}: {lines:?}");
         }
@@ -4602,13 +4702,13 @@ fn crew_head_moved_card_adopts_switches_back_or_stops() -> anyhow::Result<()> {
         assert!(out.contains("Git HEAD moved outside frag") && out.contains("1 adopt"), "{w}x{h}\n{out}");
     }
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
-    assert!(matches!(console.key(&fx.app.ctx, ch('1'))?, Some(Action::Command(Command::Head(HeadChoice::Adopt)))));
+    assert!(matches!(console.key(&fx.app.ctx, ch('1'))?, Some(Action::Command(Command::Head(HeadChoice::Adopt, _)))));
     // Switch back and stop need the same digit twice; another key in between disarms.
     assert!(console.key(&fx.app.ctx, ch('3')).err().unwrap().to_string().contains("press 3 again to stop"));
     assert!(console.key(&fx.app.ctx, ch('2')).is_err());
-    assert!(matches!(console.key(&fx.app.ctx, ch('2'))?, Some(Action::Command(Command::Head(HeadChoice::SwitchBack)))));
+    assert!(matches!(console.key(&fx.app.ctx, ch('2'))?, Some(Action::Command(Command::Head(HeadChoice::SwitchBack, _)))));
     assert!(console.key(&fx.app.ctx, ch('3')).is_err());
-    assert!(matches!(console.key(&fx.app.ctx, ch('3'))?, Some(Action::Command(Command::Stop))));
+    assert!(matches!(console.key(&fx.app.ctx, ch('3'))?, Some(Action::Command(Command::Head(HeadChoice::Stop, _)))));
     // A reset or rebase on the crew branch: no adopt, 1 switches back.
     fx.app.ctx.store.conn.execute("UPDATE crews SET runtime_json=json_set(runtime_json,'$.head_rewritten',json('true'))
         WHERE session_id=?1", [&sid])?;
@@ -4625,7 +4725,7 @@ fn crew_head_moved_card_adopts_switches_back_or_stops() -> anyhow::Result<()> {
     }
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     assert!(console.key(&fx.app.ctx, ch('1')).is_err());
-    assert!(matches!(console.key(&fx.app.ctx, ch('1'))?, Some(Action::Command(Command::Head(HeadChoice::SwitchBack)))));
+    assert!(matches!(console.key(&fx.app.ctx, ch('1'))?, Some(Action::Command(Command::Head(HeadChoice::SwitchBack, _)))));
     Ok(())
 }
 
@@ -4652,11 +4752,15 @@ fn crew_bare_approvals_opens_a_picker_and_fix_numbers_pick_tasks() -> anyhow::Re
         let out = render(&mut fx.app, w, h);
         assert!(out.contains("/approvals · now") && out.contains("1 auto") && !out.contains("› /approvals"), "{w}x{h}\n{out}");
     }
+    fx.app.on_key(ch('2'));
+    assert!(render(&mut fx.app, 50, 8).contains("▌ 2 ask"));
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
-    assert!(matches!(console.key(&fx.app.ctx, ch('2'))?, Some(Action::Command(Command::Approvals(Approvals::Ask, None)))));
+    assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?, Some(Action::Command(Command::Approvals(Approvals::Ask, None)))));
     assert!(!render(&mut fx.app, 120, 30).contains("1 auto"));
     send(&mut fx, "/approvals")?;
     fx.app.on_key(ch('3'));
+    assert!(render(&mut fx.app, 50, 8).contains("▌ 3 bypass"));
+    fx.app.on_key(code(KeyCode::Enter));
     assert!(render(&mut fx.app, 120, 30).contains("Type bypass to confirm"));
     fx.app.on_key(code(KeyCode::Esc));
     send(&mut fx, "/approvals")?;

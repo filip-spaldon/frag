@@ -107,7 +107,7 @@ fn keys_choose_agent_model_and_effort_from_the_live_lists() -> anyhow::Result<()
     let out = crew.out();
     println!("MODEL\n{out}");
     assert!(out.contains("─ Model for Planner · Claude ") && out.contains("effort follows the model"), "{out}");
-    assert!(out.contains("claude-sonnet-5-5 · medium   default   a good reviewer") && out.contains("▌ claude-opus-5-5 · high"), "{out}");
+    assert!(out.contains("claude-sonnet-5-5 · medium   default") && out.contains("a good reviewer") && out.contains("▌ claude-opus-5-5 · high"), "{out}");
     type_str(&mut crew.fx.app, "haiku");
     assert!(crew.out().contains("Filter › haiku▏"));
     crew.key(code(KeyCode::Enter));
@@ -156,14 +156,14 @@ fn slash_commands_filter_the_live_picker_for_models_and_efforts() -> anyhow::Res
     ] {
         let mut crew = Crew::ready()?;
         crew.command(command);
-        if command.starts_with("/model") || command.starts_with("/effort") {
-            assert!(crew.sent().is_empty(), "{command}");
-            assert!(crew.out().contains(if command.starts_with("/model") { "Model for Planner" } else { "Effort for Planner" }));
+        assert!(crew.sent().is_empty(), "{command}");
+        let title = if command.starts_with("/agent") { "Agent for Reviewer" }
+            else if command.starts_with("/model") { "Model for Planner" } else { "Effort for Planner" };
+        assert!(crew.out().contains(title));
+        crew.key(code(KeyCode::Enter));
+        if command.starts_with("/model") {
+            assert!(crew.out().contains("Effort for Planner") && crew.sent().is_empty());
             crew.key(code(KeyCode::Enter));
-            if command.starts_with("/model") {
-                assert!(crew.out().contains("Effort for Planner") && crew.sent().is_empty());
-                crew.key(code(KeyCode::Enter));
-            }
         }
         assert_eq!(crew.last(), want, "{command}");
         crew.fx.app.shutdown();
@@ -207,6 +207,8 @@ fn a_change_waits_for_the_catalog_and_applies_or_is_cancelled() -> anyhow::Resul
     let mut crew = crew.open();
     crew.tick();
     crew.command("/agent @planner codex");
+    assert!(crew.sent().is_empty());
+    crew.key(code(KeyCode::Enter));
     for (w, h) in [(160, 40), (160, 8), (60, 16), (50, 30)] {
         let out = render(&mut crew.fx.app, w, h);
         assert!(out.contains("asking Codex…") && out.contains("esc Cancel"), "{w}x{h}\n{out}");
@@ -214,6 +216,8 @@ fn a_change_waits_for_the_catalog_and_applies_or_is_cancelled() -> anyhow::Resul
     crew.key(code(KeyCode::Esc));
     assert!(!crew.out().contains("asking Codex…"));
     crew.command("/agent @reviewer codex");
+    assert!(crew.sent().is_empty());
+    crew.key(code(KeyCode::Enter));
     crew.tick();
     assert!(crew.sent().is_empty());
     drop(gate);
@@ -247,7 +251,7 @@ fn a_catalog_that_arrives_fills_the_open_picker() -> anyhow::Result<()> {
 }
 
 #[test]
-fn without_a_catalog_valid_names_are_accepted_and_the_picker_retries() -> anyhow::Result<()> {
+fn without_a_catalog_the_role_stays_unchanged_and_the_picker_retries() -> anyhow::Result<()> {
     let crew = Crew::new()?;
     *crew.fake.models.lock().unwrap() = Some("login expired".into());
     let mut crew = crew.open();
@@ -277,7 +281,12 @@ fn without_a_catalog_valid_names_are_accepted_and_the_picker_retries() -> anyhow
     crew.fx.app.ctx.cfg.agents.agy.default_model = "Agy Model (High)".into();
     crew.tick();
     crew.command("/agent @tester agy");
-    assert_eq!(crew.last().2, "");
+    assert!(crew.sent().is_empty());
+    crew.key(code(KeyCode::Enter));
+    let out = crew.out();
+    assert!(out.contains("Model for Tester · Agy") && out.contains("unavailable · login expired") && out.contains("r Retry"), "{out}");
+    crew.key(code(KeyCode::Enter));
+    assert!(crew.sent().is_empty());
     crew.fx.app.shutdown();
     Ok(())
 }
@@ -386,6 +395,35 @@ fn read_only_consoles_open_no_picker() -> anyhow::Result<()> {
         }
         assert!(crew.sent().is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn narrow_picker_details_reveal_vendor_advice_and_long_model_descriptions() -> anyhow::Result<()> {
+    let crew = Crew::new()?;
+    crew.fake.catalogs.lock().unwrap().get_mut(&AgentKind::Claude).unwrap()[0].description =
+        format!("{}now visible at the end", "long model description ".repeat(20));
+    let mut crew = crew.open();
+    settle_catalogs(&mut crew.fx.app);
+    crew.command("/agent @tester codex");
+    let out = render(&mut crew.fx.app, 50, 8);
+    assert!(out.contains("F2 Details"));
+    crew.key(code(KeyCode::F(2)));
+    for _ in 0..5 {
+        render(&mut crew.fx.app, 50, 8);
+        crew.key(code(KeyCode::Down));
+    }
+    assert!(render(&mut crew.fx.app, 50, 8).contains("independent check"));
+    crew.key(code(KeyCode::Esc));
+    crew.command("/model @tester sonnet");
+    assert!(!render(&mut crew.fx.app, 50, 8).contains("now visible at the end"));
+    crew.key(code(KeyCode::F(2)));
+    for _ in 0..20 {
+        render(&mut crew.fx.app, 50, 8);
+        crew.key(code(KeyCode::Down));
+    }
+    assert!(render(&mut crew.fx.app, 50, 8).contains("now visible at the end"));
+    assert!(crew.sent().is_empty());
     Ok(())
 }
 

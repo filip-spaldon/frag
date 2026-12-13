@@ -27,7 +27,7 @@ fn compact(area: Rect) -> bool {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     if let Screen::Console(console) = &app.screen {
-        super::console::draw(f, console, app.msg.as_ref().map(|msg| msg.text.as_str()));
+        super::console::draw(f, console, app.msg.as_ref().map(|msg| msg.text.as_str()), app.dialog.is_none());
         if let Some(dialog) = &app.dialog { draw_dialog(f, dialog, app); }
         return;
     }
@@ -1195,6 +1195,21 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::Settings(st) => return draw_settings(f, st, app, area),
         Dialog::Publish(p) => return draw_publish(f, p, area),
         Dialog::Usage(u) => return draw_usage(f, u, app, area),
+        Dialog::Help if matches!(app.screen, Screen::Console(_)) => {
+            let keys = [
+                ("Esc", "Close card or go back"), ("Tab", "Switch input and panel"),
+                ("↑↓ / PgUp / PgDn", "Read the card or scroll the panel"),
+                ("←→ then Enter", "Choose and confirm an approval"),
+                ("F2", "Read picker details or return to its list"),
+                ("r", "Retry an unavailable catalog"),
+                ("F4", "Switch between answer and command input"),
+                ("Alt+?", "Type a literal question mark"),
+            ];
+            let lines = keys.iter().map(|(key_name, label)| Line::from(vec![
+                Span::styled(format!("{key_name:<19}"), key()), Span::raw(*label),
+            ])).collect();
+            ("Crew keys", false, lines, 74, 11)
+        }
         Dialog::Help => {
             let k = &app.ctx.cfg.keys;
             let sort_pair = format!("{}  {}", k.get(KeyAction::Sort), k.get(KeyAction::SortDir));

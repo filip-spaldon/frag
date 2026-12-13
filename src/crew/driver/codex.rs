@@ -34,6 +34,7 @@ pub(super) struct CodexDriver {
     rate_limits: Value,
     events: VecDeque<DriverEvent>,
     requests: BTreeMap<String, Pending>,
+    pending_edits: BTreeMap<String, (String, super::PermissionEdit)>,
     started_items: BTreeSet<String>,
     completed_items: BTreeSet<String>,
 }
@@ -59,7 +60,7 @@ impl CodexDriver {
             rpc, thread: thread.into(), model, effort: start.effort, start_request: None, turn: None,
             active: false, interrupt_pending: false, interrupted: false, structured: false,
             text: String::new(), usage: (0, 0, 0), rate_limits: Value::Null, events, requests: BTreeMap::new(),
-            started_items: BTreeSet::new(), completed_items: BTreeSet::new(),
+            pending_edits: BTreeMap::new(), started_items: BTreeSet::new(), completed_items: BTreeSet::new(),
         })
     }
 
@@ -200,6 +201,18 @@ impl CodexDriver {
                         .find_map(|k| item.get(k)).map_or_else(|| item.to_string(), string);
                     self.events.push_back(DriverEvent::ToolStart { id: id.into(), parent: None, name, summary });
                 }
+                if kind == "fileChange" {
+                    self.pending_edits.remove(id);
+                    if !completed && let Some([change]) = item["changes"].as_array().map(Vec::as_slice)
+                        && matches!(change["kind"]["type"].as_str(), Some("add" | "delete" | "update"))
+                        && change["kind"]["move_path"].is_null() && change["kind"]["movePath"].is_null()
+                        && let Some(path) = change["path"].as_str().filter(|path| !path.is_empty())
+                        && let Some(patch) = change["diff"].as_str().filter(|patch| !patch.is_empty())
+                    {
+                        self.pending_edits.insert(id.into(), (path.into(),
+                            super::PermissionEdit { tool: "apply_patch".into(), patch: Some(patch.into()) }));
+                    }
+                }
                 if completed {
                     let ok = !matches!(item["status"].as_str(), Some("failed" | "declined"))
                         && item["success"] != false && item["error"].is_null()
@@ -243,17 +256,23 @@ impl CodexDriver {
                 DriverEvent::Question { id: key.clone(), text, options }
             }
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/permissions/requestApproval" => {
-                let description = params["reason"].as_str().or_else(|| params["command"].as_str()).unwrap_or(method);
-                DriverEvent::Permission {
-                    id: key.clone(), description: description.into(),
-                    path: params["grantRoot"].as_str().map(str::to_owned),
-                }
+                let mut details = ["command", "cwd", "reason"].into_iter().filter_map(|field| params.get(field))
+                    .filter(|value| !value.is_null()).map(string).collect::<Vec<_>>();
+                if details.is_empty() { details.push(method.into()); }
+                let description = details.join("\n");
+                let proposed = (method == "item/fileChange/requestApproval" && self.active)
+                    .then(|| params["itemId"].as_str().and_then(|id| self.pending_edits.remove(id))).flatten();
+                let (path, edit) = match proposed {
+                    Some((path, edit)) => (Some(path), Some(edit)),
+                    None => (params["grantRoot"].as_str().map(str::to_owned), None),
+                };
+                DriverEvent::Permission { id: key.clone(), description, path, edit }
             }
             "mcpServer/elicitation/request" if params["mode"] == "form"
                 && params["_meta"]["codex_approval_kind"] == "mcp_tool_call" =>
             {
                 let description = params["message"].as_str().context("Codex MCP approval is missing its message")?;
-                DriverEvent::Permission { id: key.clone(), description: description.into(), path: None }
+                DriverEvent::Permission { id: key.clone(), description: description.into(), path: None, edit: None }
             }
             _ => return self.rpc.reject(id, -32601, "Unsupported Codex server request"),
         };
@@ -314,6 +333,7 @@ impl Driver for CodexDriver {
         self.interrupt_pending = false;
         self.interrupted = false;
         self.started_items.clear();
+        self.pending_edits.clear();
         self.completed_items.clear();
         Ok(())
     }

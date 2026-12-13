@@ -327,7 +327,10 @@ impl Events<'_> {
         let permission = "apply_patch ~/.config/zsh/aliases.zsh, outside the folder";
         let id = self.request(executor, "permission", json!({"path":alias}), if stage == "approve" { "waiting" } else { "answered" })?;
         self.child(executor, "permission", permission, json!(id))?;
-        if stage == "approve" { return Ok(json!({"Permission":{"id":id,"path":alias}})); }
+        if stage == "approve" {
+            return Ok(json!({"Permission":{"id":id,"path":alias,"description":"apply_patch",
+                "edit":{"tool":"apply_patch","patch":"+alias fcl='frag crew ls'"},"tracked":true,"remember_path":true}}));
+        }
         self.add(20, EventInput { kind: "permission_answer", role: Some(Role::Executor), task: executor.task,
             parent: Some(executor.id), text: "Allowed", payload: json!(id) })?;
         self.child(executor, "tool_start", &json!([{"path":alias,"diff":"+alias fcl='frag crew ls'"}]).to_string(),
@@ -508,7 +511,7 @@ fn seed_crew(fx: &Fx, name: &str, folder: &Path, alias: &Path) -> anyhow::Result
     };
     let mut runtime: Value = serde_json::from_str(&row.runtime)?;
     let assignment = json!({"role":current,"task":position,"text":GOAL,"followup":false});
-    runtime["queue"] = if status == "running" || status == "waiting" { json!([assignment]) } else { json!([]) };
+    runtime["queue"] = if status == "running" || status == "waiting" || name == "rate" { json!([assignment]) } else { json!([]) };
     runtime["status"] = json!(status);
     runtime["goal"] = json!(if narrow { NARROW_TITLE } else { GOAL });
     runtime["started_at"] = json!(elapsed_to - minutes * 60_000);
@@ -780,11 +783,44 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
             });
         }
         for (width, height) in SIZES {
+            // Each approval starts unread at the captured size.
+            if matches!(name, "approve" | "narrow") && let Screen::Console(console) = &mut fx.app.screen {
+                console.start_approval_capture();
+            }
             let stem = format!("{name}-{width}x{height}");
             let buffer = render_buffer(&mut fx.app, width, height);
             let screen = buffer_text(&buffer);
+            if matches!(name, "approve" | "question" | "rate" | "approvals" | "model" | "narrow") {
+                let footer = screen.lines().last().unwrap_or_default();
+                assert!(footer.contains("esc") && footer.contains("? Keys"), "{stem}: {footer}");
+            }
+            if name == "approvals" {
+                assert!(screen.contains("▌ 2 ask"), "{stem}");
+            }
+            if name == "approve" && height == 8 {
+                assert!(screen.contains("enter Deny") && !screen.contains("+alias fcl='frag crew ls'"), "{stem}");
+            }
             if (width, height) == (160, 40) {
                 assert!(screen.contains(marker), "{stem} missing {marker:?}\n{screen}");
+                match name {
+                    "approve" => {
+                        for text in ["apply_patch ~/.config/zsh/aliases.zsh  +1", "tracked by snapshots",
+                            "+alias fcl='frag crew ls'", "Always for this path"] {
+                            assert!(screen.contains(text), "{stem} missing {text:?}");
+                        }
+                    }
+                    "question" => {
+                        assert!(screen.contains("! asks you") && screen.contains("not in your messages or the plan; asking you"), "{stem}");
+                    }
+                    "rate" => assert!(screen.contains("Agy · 5h 100% · task 2, try 2"), "{stem}"),
+                    "model" => {
+                        let description_column = |description: &str| screen.lines().find_map(|line| line.find(description)
+                            .map(|column| unicode_width::UnicodeWidthStr::width(&line[..column])));
+                        assert_eq!(description_column("a good reviewer"), description_column("strongest, uses more quota"), "{stem}");
+                        assert!(description_column("a good reviewer").is_some(), "{stem}");
+                    }
+                    _ => {}
+                }
             }
             let mut text = screen.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
             text.push('\n');

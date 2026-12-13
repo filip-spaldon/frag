@@ -66,7 +66,12 @@ struct Question {
 enum Waiting {
     Question(Question),
     User { id: i64, continuation: Assignment },
-    Permission { id: i64, request: String, path: Option<PathBuf> },
+    Permission { id: i64, request: String, path: Option<PathBuf>,
+        #[serde(default)] description: Option<String>,
+        #[serde(default)] edit: Option<super::driver::PermissionEdit>,
+        #[serde(default)] tracked: bool,
+        #[serde(default)] remember_path: bool,
+    },
     Retry { id: i64, task: TaskId },
 }
 
@@ -147,6 +152,7 @@ pub struct Engine {
     memory_lease: Option<crate::launch::ActiveSessionLock>,
     source: DriverSource,
     drivers: BTreeMap<Role, Live>,
+    allowed_paths: BTreeSet<PathBuf>,
     // Key of the turn already sent to its role's driver; a new key means send (and maybe spawn).
     sent: Option<String>,
     // Text deltas of the open turn, written to its transcript in one piece.
@@ -227,8 +233,10 @@ pub enum Command {
     Steer(String),
     Approvals(Approvals, Option<String>),
     SetRole(Role, Option<RoleConfig>),
+    PickedRole(Role, RoleConfig, Option<(AgentKind, String)>),
     Answer(String),
     Permission(bool),
+    AlwaysPermission,
     Pause,
     Resume,
     Stop,
@@ -239,7 +247,7 @@ pub enum Command {
     /// Releases an engine waiting for a rate limit or running a memory pass.
     Release,
     /// Answers a pause on a git HEAD moved outside frag, then resumes.
-    Head(HeadChoice),
+    Head(HeadChoice, i64),
     /// Runs proposed tasks by their number (`ord`, as the console shows them): `/fix 2 3`. The
     /// optional note (`/fix 2 keep the API`) reaches the Coordinator only when the numbers validate.
     RunTasks(Vec<i64>, Option<String>),
@@ -252,6 +260,7 @@ pub enum HeadChoice {
     Adopt,
     /// Switch back to the crew branch (the user switched away; only with a clean tree).
     SwitchBack,
+    Stop,
 }
 
 const DRAIN_LIMIT: Duration = Duration::from_secs(60);
@@ -268,8 +277,10 @@ impl Command {
             Command::Steer(text) => ("steer", json!({"text":text})),
             Command::Approvals(mode, confirm) => ("approvals", json!({"mode":mode,"confirm":confirm})),
             Command::SetRole(role, spec) => ("set_role", json!({"role":role,"spec":spec})),
+            Command::PickedRole(role, spec, previous) => ("pick_role", json!({"role":role,"spec":spec,"previous":previous})),
             Command::Answer(text) => ("answer", json!({"text":text})),
             Command::Permission(allowed) => ("permission", json!({"allowed":allowed})),
+            Command::AlwaysPermission => ("permission", json!({"always":true})),
             Command::Pause => ("pause", json!({})),
             Command::Resume => ("resume", json!({})),
             Command::Stop => ("stop", json!({})),
@@ -278,7 +289,9 @@ impl Command {
                 EndAction::Merge => "merge", EndAction::Keep => "keep", EndAction::Discard => "discard",
             },"confirm":confirm})),
             Command::Restart => ("restart", json!({})),
-            Command::Head(choice) => ("head", json!({"choice":match choice { HeadChoice::Adopt => "adopt", HeadChoice::SwitchBack => "switch_back" }})),
+            Command::Head(choice, pause) => ("head", json!({"pause":pause,"choice":match choice {
+                HeadChoice::Adopt => "adopt", HeadChoice::SwitchBack => "switch_back", HeadChoice::Stop => "stop",
+            }})),
             Command::Release => ("release", json!({})),
             Command::RunTasks(numbers, note) => ("run_tasks", match note {
                 Some(note) => json!({"tasks":numbers,"note":note}),
@@ -297,7 +310,11 @@ impl Command {
             "steer" => Command::Steer(text("text").context("steer needs text")?),
             "approvals" => Command::Approvals(text("mode").context("approvals needs a mode")?.parse()?, text("confirm")),
             "answer" => Command::Answer(text("text").context("answer needs text")?),
+            "permission" if args["always"] == true => Command::AlwaysPermission,
             "permission" => Command::Permission(args["allowed"].as_bool().context("permission needs a decision")?),
+            "pick_role" => Command::PickedRole(text("role").context("role change needs a role")?.parse()?,
+                serde_json::from_value(args["spec"].clone())?,
+                serde_json::from_value(args.get("previous").context("role change needs its original model")?.clone())?),
             "set_role" => Command::SetRole(text("role").context("role change needs a role")?.parse()?,
                 serde_json::from_value(args.get("spec").context("role change needs a spec")?.clone())?),
             "pause" => Command::Pause,
@@ -316,8 +333,9 @@ impl Command {
             "head" => Command::Head(match text("choice").as_deref() {
                 Some("adopt") => HeadChoice::Adopt,
                 Some("switch_back") => HeadChoice::SwitchBack,
+                Some("stop") => HeadChoice::Stop,
                 other => bail!("unknown head choice {other:?}"),
-            }),
+            }, args["pause"].as_i64().filter(|id| *id > 0).context("HEAD action needs a pause event")?),
             "run_tasks" => Command::RunTasks(serde_json::from_value(args["tasks"].clone()).context("run tasks needs task numbers")?,
                 text("note")),
             other => bail!("unknown crew command {other}"),
@@ -383,7 +401,7 @@ impl Engine {
         };
         let review = (has_goal && request.preset == "review-only")
             .then(|| Self::review_start(&roles, &runtime.config, &tracker.cwd, request.goal)).flatten();
-        let mut engine = Self { store, paths, sid, tracker, runtime, owns_memory_pass: false, memory_lease: None, roles, source, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None };
+        let mut engine = Self { store, paths, sid, tracker, runtime, owns_memory_pass: false, memory_lease: None, roles, source, drivers: BTreeMap::new(), allowed_paths: BTreeSet::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None };
         // A git-mode start switched to the crew branch: any failure before the commit goes back.
         match engine.publish(&request, has_goal, review_snapshots, review) {
             Ok(()) => Ok(engine),
@@ -459,7 +477,7 @@ impl Engine {
         ensure!(runtime.fixture == source.fixture_id()?, "driver source does not match the saved crew");
         let engine = Self {
             store, paths, sid: sid.into(), roles: row.roles, runtime, owns_memory_pass: false, memory_lease: None, source,
-            tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None,
+            tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), allowed_paths: BTreeSet::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None,
         };
         Ok(engine)
     }
@@ -567,7 +585,8 @@ impl Engine {
 
     /// Applies a user command; `request` names the inbox item an answer is meant for.
     pub fn apply(&mut self, command: Command, request: Option<i64>) -> Result<()> {
-        if let Some(request) = request && matches!(command, Command::Answer(_) | Command::Permission(_)) {
+        if matches!(command, Command::AlwaysPermission) { ensure!(request.is_some(), "remembering a path needs a request id"); }
+        if let Some(request) = request && matches!(command, Command::Answer(_) | Command::Permission(_) | Command::AlwaysPermission) {
             ensure!(self.waiting_id() == Some(request), "crew is not waiting for request {request}");
         }
         // A permission request is answered with allow or deny through the same `answer` command.
@@ -580,6 +599,20 @@ impl Engine {
     }
 
     pub fn command(&mut self, command: Command) -> Result<()> {
+        let command = match command {
+            Command::PickedRole(role, spec, previous) => {
+                let current = self.roles.get(&role).and_then(Option::as_ref).map(|spec| (spec.agent, spec.model.as_str()));
+                ensure!(current == previous.as_ref().map(|(agent, model)| (*agent, model.as_str())),
+                    "{role} changed while choosing; reopen the picker");
+                Command::SetRole(role, Some(spec))
+            }
+            command => command,
+        };
+        if let Command::Head(_, pause) = &command {
+            ensure!(self.runtime.status == Status::Paused && self.runtime.head_moved
+                && db::current_pause(&self.store.conn, &self.sid)?.is_some_and(|event| event.id == *pause),
+                "HEAD pause {pause} is no longer active");
+        }
         if matches!(command, Command::Run) {
             return Ok(());
         }
@@ -600,7 +633,7 @@ impl Engine {
         ensure!(status == "active", "crew session is not active");
         // HEAD can move again during a HEAD pause (a reset after a commit): keep the flag current,
         // even when the resume below fails, so the card offers only what can work.
-        if self.runtime.status == Status::Paused && self.runtime.head_moved && matches!(command, Command::Resume | Command::Head(_)) {
+        if self.runtime.status == Status::Paused && self.runtime.head_moved && matches!(command, Command::Resume | Command::Head(HeadChoice::Adopt | HeadChoice::SwitchBack, _)) {
             let rewritten = self.tracker.head_rewritten();
             if rewritten != self.runtime.head_rewritten {
                 self.runtime.head_rewritten = rewritten;
@@ -611,7 +644,7 @@ impl Engine {
         let transition = undo_pass.then(|| crate::launch::lock_memory_mutation(&self.paths, &self.sid)).transpose()?;
         let tx = self.store.immediate_tx()?;
         match command {
-            Command::Run | Command::Release => unreachable!(),
+            Command::Run | Command::Release | Command::PickedRole(..) => unreachable!(),
             Command::Restart => {
                 ensure!(self.runtime.status == Status::Stopped, "crew is not stopped");
                 ensure!(self.runtime.pending_write.is_none(), "interrupted fixture write requires inspection");
@@ -767,22 +800,23 @@ impl Engine {
                 self.runtime.head_rewritten = false;
                 self.log(&tx, "resumed", None, "Resumed by user", Value::Null)?;
             }
-            Command::Head(choice) => {
-                ensure!(self.runtime.status == Status::Paused && self.runtime.head_moved, "git HEAD did not move");
+            Command::Head(choice @ (HeadChoice::Adopt | HeadChoice::SwitchBack), _) => {
                 ensure!(self.runtime.pending_write.is_none(), "interrupted fixture write requires inspection");
                 match choice {
                     HeadChoice::Adopt => self.tracker.adopt_head()?,
                     HeadChoice::SwitchBack => self.tracker.switch_back()?,
+                    HeadChoice::Stop => unreachable!(),
                 }
                 self.tracker.check_head()?;
                 self.runtime.restart_clock();
                 self.runtime.status = Status::Running;
                 self.runtime.head_moved = false;
                 self.runtime.head_rewritten = false;
-                let text = match choice { HeadChoice::Adopt => "Adopted the new git HEAD", HeadChoice::SwitchBack => "Switched back to the crew branch" };
+                let text = match choice { HeadChoice::Adopt => "Adopted the new git HEAD", HeadChoice::SwitchBack => "Switched back to the crew branch", HeadChoice::Stop => unreachable!() };
                 self.log(&tx, "resumed", None, text, Value::Null)?;
             }
-            Command::Stop => {
+            Command::Stop | Command::Head(HeadChoice::Stop, _) => {
+                self.allowed_paths.clear();
                 shutdown_drivers(&mut self.drivers);
                 flush_messages(&tx, &self.sid, self.runtime.active.as_ref(), &mut self.deltas)?;
                 self.runtime.queue.clear();
@@ -841,24 +875,41 @@ impl Engine {
                 self.runtime.status = Status::Running;
                 self.log(&tx, "answer", None, &text, json!({"question_id":id,"answered_by":"you"}))?;
             }
-            Command::Permission(allowed) => {
-                let Some(Waiting::Permission { id, request, path }) = self.runtime.waiting.clone() else {
+            Command::Permission(_) | Command::AlwaysPermission => {
+                let allowed = !matches!(command, Command::Permission(false));
+                let Some(Waiting::Permission { id, request, path, edit, remember_path, .. }) = self.runtime.waiting.clone() else {
                     bail!("crew is not waiting for a permission decision");
                 };
                 let active = self.runtime.active.as_mut().context("permission has no active turn")?;
-                if let Some(live) = self.drivers.get_mut(&active.assignment.role) {
-                    live.driver.answer(request, Answer::Permission(allowed))?;
+                let role = active.assignment.role;
+                let remember = if matches!(command, Command::AlwaysPermission) {
+                    let path = path.as_deref().filter(|_| remember_path).context("no exact file edit to remember")?;
+                    Some(permission_path(&self.tracker, &self.paths, role, path)?)
+                } else { None };
+                if allowed && edit.is_some() && self.tracker.mode == Changes::Snapshots
+                    && let Some(task) = active.assignment.task
+                    && let Some(path) = path.as_deref().and_then(|path| permission_path(&self.tracker, &self.paths, role, path).ok())
+                {
+                    let _ = self.tracker.before_edit(task, &path);
                 }
-                if allowed {
-                    active.granted_path = path;
-                }
+                let live = self.drivers.get_mut(&role);
+                // A restored engine has no pending native request to grant.
+                let can_remember = live.is_some();
+                if let Some(live) = live { live.driver.answer(request, Answer::Permission(allowed))?; }
+                if allowed { active.granted_path = path; }
                 self.runtime.waiting = None;
                 db::resolve(&tx, &self.sid, id, "answered", &json!(allowed), "you")?;
                 tx.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2",
-                    params![self.sid, active.assignment.role.to_string()])?;
+                    params![self.sid, role.to_string()])?;
                 self.runtime.status = Status::Running;
                 self.runtime.restart_clock();
                 self.log(&tx, "permission_answer", None, if allowed { "Allowed" } else { "Denied" }, json!(id))?;
+                if let Some(path) = remember.filter(|_| can_remember) {
+                    self.checkpoint(&tx)?;
+                    tx.commit()?;
+                    self.allowed_paths.insert(path);
+                    return Ok(());
+                }
             }
             Command::Undo(task, path, confirmation) => {
                 ensure!(matches!(self.runtime.status, Status::Done | Status::Stopped | Status::Idle), "crew is still working");
@@ -1402,19 +1453,37 @@ impl Engine {
                 self.runtime.queue.push_front(turn.assignment.clone());
                 self.log(&tx, "driver_exit", Some(&turn), error.as_deref().unwrap_or("Role exited"), json!(code))?;
             }
-            DriverEvent::Permission { id, description, path } => {
+            DriverEvent::Permission { id, description, path, edit } => {
                 if turn.approvals == Some(Approvals::Ask) {
-                    let path = if matches!(self.source, DriverSource::Mock(_)) {
-                        Some(write_path(&self.tracker, &self.paths, &turn, path.as_deref().context("permission needs a fixture path")?)?)
+                    let exact = path.as_deref().filter(|_| edit.is_some())
+                        .and_then(|path| permission_path(&self.tracker, &self.paths, role, Path::new(path)).ok());
+                    let tracked = exact.as_ref().zip(turn.assignment.task)
+                        .is_some_and(|(path, task)| self.tracker.has_snapshot_baseline(task, path));
+                    if let Some(path) = exact.as_ref().filter(|path| self.allowed_paths.contains(*path))
+                        && let Some(live) = self.drivers.get_mut(&role)
+                    {
+                        if self.tracker.mode == Changes::Snapshots && let Some(task) = turn.assignment.task {
+                            let _ = self.tracker.before_edit(task, path);
+                        }
+                        live.driver.answer(id.clone(), Answer::Permission(true))?;
+                        turn.granted_path = Some(path.clone());
+                        self.log(&tx, "permission_remembered", Some(&turn),
+                            &format!("Allowed by remembered path · {}", path.display()), json!(path))?;
                     } else {
-                        path.as_ref().map(PathBuf::from)
-                    };
-                    let key = db::enqueue(&tx, &self.sid, role, &turn.key, "permission", &json!({"description":description,"path":path}))?;
-                    self.runtime.waiting = Some(Waiting::Permission { id: key, request: id.clone(), path });
-                    self.runtime.status = Status::Waiting;
-                    tx.execute("UPDATE crew_roles SET status='waiting' WHERE session_id=?1 AND role=?2",
-                        params![self.sid, role.to_string()])?;
-                    self.log(&tx, "permission", Some(&turn), description, json!(key))?;
+                        let remember_path = exact.is_some();
+                        let path = if matches!(self.source, DriverSource::Mock(_)) && edit.is_none() && path.is_some() {
+                            Some(write_path(&self.tracker, &self.paths, &turn, path.as_deref().unwrap_or_default())?)
+                        } else {
+                            exact.or_else(|| path.as_ref().map(PathBuf::from))
+                        };
+                        let key = db::enqueue(&tx, &self.sid, role, &turn.key, "permission", &json!({"description":description,"path":path}))?;
+                        self.runtime.waiting = Some(Waiting::Permission { id: key, request: id.clone(), path,
+                            description: Some(description.clone()), edit: edit.clone(), tracked, remember_path });
+                        self.runtime.status = Status::Waiting;
+                        tx.execute("UPDATE crew_roles SET status='waiting' WHERE session_id=?1 AND role=?2",
+                            params![self.sid, role.to_string()])?;
+                        self.log(&tx, "permission", Some(&turn), description, json!(key))?;
+                    }
                 } else {
                     if let Some(live) = self.drivers.get_mut(&role) {
                         live.driver.answer(id.clone(), Answer::Permission(false))?;
@@ -1681,6 +1750,20 @@ fn track_edit(tracker: &mut Tracker, paths: &Paths, role: Role, task: TaskId,
         (Some(kind), Some(patch)) => tracker.record_patch(task, &absolute, kind, patch),
         _ => tracker.observe_edit(task, &absolute),
     }
+}
+
+fn permission_path(tracker: &Tracker, paths: &Paths, role: Role, path: &Path) -> Result<PathBuf> {
+    ensure!(path.file_name().is_some() && !path.as_os_str().as_encoded_bytes().iter().any(|b| b"*?[]{}~".contains(b))
+        && !path.as_os_str().as_encoded_bytes().ends_with(b"/"), "an exact file path is required");
+    let path = edit_path(tracker, paths, role, path)?;
+    let parent = path.parent().context("file path needs a parent")?;
+    ensure!(parent.canonicalize()? == parent, "file parent is not resolved");
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => ensure!(meta.is_file(), "not a regular file"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(path)
 }
 
 fn edit_path(tracker: &Tracker, paths: &Paths, role: Role, path: &Path) -> Result<PathBuf> {
@@ -2014,7 +2097,8 @@ impl Workflow<'_> {
                         self.state.question = Some(question);
                         bail!("forward the matching question id");
                     }
-                    self.event("ask_user", &question.text, json!({"question_id":question.id,"options":question.options}))?;
+                    let reason = args["reason"].as_str().unwrap_or(text);
+                    self.event("ask_user", &question.text, json!({"question_id":question.id,"options":question.options,"reason":reason}))?;
                     self.state.waiting = Some(Waiting::Question(question));
                     self.state.status = Status::Waiting;
                     Ok(Outcome::Handoff)
@@ -2218,7 +2302,7 @@ impl Workflow<'_> {
             options, sensitive, at_limit };
         db::resolve(self.db, self.sid, item.id, "waiting", &Value::Null, "engine")?;
         self.event("question", text, json!({"question_id":item.id,"sensitive":sensitive,"at_limit":at_limit}))?;
-        let direction = if sensitive || at_limit { "Forward to the user using crew_ask_user." } else { "Answer from known context or forward to the user." };
+        let direction = if sensitive || at_limit { "Forward to the user using crew_ask_user and give the reason." } else { "Answer from known context or forward to the user with a reason." };
         self.coordinator(task, &format!("Question {}: {}\n{direction}", item.id, prompts::short(text, 450)));
         self.state.question = Some(question);
         Ok(())

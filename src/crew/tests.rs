@@ -411,7 +411,7 @@ fn asks_coordinator_then_user_and_resumes_the_asking_role() -> Result<()> {
             vec![call("crew_answer", json!({"question_id":3,"text":"Use local fixture."}))],
             vec![
                 call("crew_answer", json!({"question_id":5,"text":"Invalid guess"})),
-                call("crew_ask_user", json!({"for":5,"question":"Confirm scope?"})),
+                call("crew_ask_user", json!({"for":5,"question":"Confirm scope?","reason":"The requested scope requires your decision."})),
             ],
             vec![message("Accepted.")],
         ]),
@@ -432,6 +432,8 @@ fn asks_coordinator_then_user_and_resumes_the_asking_role() -> Result<()> {
     engine.command(Command::Answer("Use sample only".into()))?;
     drive(&mut engine)?;
     let events = db::events(&store.conn, &id)?;
+    assert!(events.iter().any(|e| e.kind == "ask_user" && e.text == "Confirm scope?"
+        && e.payload["reason"] == "The requested scope requires your decision."));
     assert!(events.iter().any(|e| e.kind == "tool_rejected" && e.text.contains("user must answer")));
     assert!(events.iter().any(|e| e.kind == "turn" && e.role == Some(Role::Executor) && e.text.contains("Coordinator answer")));
     assert!(events.iter().any(|e| e.kind == "turn" && e.role == Some(Role::Executor) && e.text.contains("User answer: Use sample only")));
@@ -464,7 +466,7 @@ fn approvals_apply_next_turn_and_pin_one_fixture_write() -> Result<()> {
     let fixture = Fixture::new(Script([
         (Role::Coordinator, vec![direct(), vec![assign(Role::Executor)]]),
         (Role::Executor, vec![vec![write("sample", "first"), done()], vec![
-            DriverEvent::Permission { id: "p".into(), description: "Change sample".into(), path: Some("sample".into()) },
+            DriverEvent::Permission { id: "p".into(), description: "Change sample".into(), path: Some("sample".into()), edit: None },
             write("sample", "allowed"), write("other", "blocked"), done(),
         ]]),
         (Role::Tester, vec![vec![test("fail")]]),
@@ -1844,7 +1846,7 @@ fn drain_denies_permissions_interrupts_questions_and_honors_ctrl_c() -> Result<(
     transcript::user(&store.conn, &sid, Role::Executor, "k1", "Work")?;
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut driver = Idle { log: log.clone(), events: [
-        DriverEvent::Permission { id: "p1".into(), description: "write x".into(), path: Some("x".into()) },
+        DriverEvent::Permission { id: "p1".into(), description: "write x".into(), path: Some("x".into()), edit: None },
         DriverEvent::Question { id: "q1".into(), text: "which?".into(), options: vec![] },
     ].into() };
     let clean = super::engine::drain_driver(&store.conn, &sid, Role::Executor, &mut driver, "k1", &|| Ok(false), &mut |_| Ok(()))?;
@@ -2097,8 +2099,8 @@ fn native_permission_cancellation_clears_the_waiting_crew() -> Result<()> {
     let script = Script([
         (Role::Coordinator, vec![direct(), vec![message("Accepted.")]]),
         (Role::Executor, vec![vec![
-            DriverEvent::Permission { id: "request".into(), description: "Edit".into(), path: None },
-            DriverEvent::Permission { id: "next".into(), description: "Second edit".into(), path: None },
+            DriverEvent::Permission { id: "request".into(), description: "Edit".into(), path: None, edit: None },
+            DriverEvent::Permission { id: "next".into(), description: "Second edit".into(), path: None, edit: None },
             DriverEvent::PermissionCancelled { id: "request".into() },
             done(),
         ]]),
@@ -2130,6 +2132,103 @@ fn native_permission_cancellation_clears_the_waiting_crew() -> Result<()> {
     let statuses = store.conn.prepare("SELECT status FROM crew_inbox WHERE session_id=?1 AND kind='permission' ORDER BY id")?
         .query_map([&sid], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     assert_eq!(statuses, ["cancelled", "answered"]);
+    Ok(())
+}
+
+#[test]
+fn remembered_permission_is_exact_revalidates_symlinks_and_stays_out_of_runtime() -> Result<()> {
+    use super::driver::PermissionEdit;
+    let edit = || Some(PermissionEdit { tool: "Edit".into(), patch: Some("+line".into()) });
+    let permission = |id: &str, path: &str, edit| DriverEvent::Permission {
+        id: id.into(), description: "Edit".into(), path: Some(path.into()), edit,
+    };
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct()]),
+        (Role::Executor, vec![vec![
+            permission("first", "sample", edit()),
+            permission("repeat", "sample", edit()),
+            permission("shell", "sample", None),
+            permission("glob", "sam*", edit()),
+            permission("directory", "dir", edit()),
+            permission("symlink", "sample", edit()),
+            done(),
+        ]]),
+    ].into()))?;
+    fs::create_dir(fixture.folder.join("dir"))?;
+    fs::write(fixture.folder.join("sample"), "original")?;
+    let mut engine = fixture.create(CrewConfig { approvals: Approvals::Ask, ..off() })?;
+    let sid = engine.id().to_owned();
+    let wait = |engine: &mut Engine| -> Result<i64> {
+        drive(engine)?;
+        Ok(runtime(&fixture, &sid)?["waiting"]["Permission"]["id"].as_i64().unwrap())
+    };
+    let first = wait(&mut engine)?;
+    assert!(engine.apply(Command::AlwaysPermission, None).is_err());
+    assert!(engine.apply(Command::AlwaysPermission, Some(first - 1)).is_err());
+    let command = Command::AlwaysPermission.to_wire(Some(first));
+    let (command, request) = Command::from_wire(&command)?;
+    engine.apply(command, request)?;
+    let shell = wait(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["waiting"]["Permission"]["request"], "shell");
+    let events = db::events(&fixture.store()?.conn, &sid)?;
+    assert_eq!(events.iter().filter(|event| event.kind == "permission_remembered").count(), 1);
+    assert!(engine.apply(Command::AlwaysPermission, Some(shell)).is_err());
+    engine.apply(Command::Permission(false), Some(shell))?;
+    for request in ["glob", "directory"] {
+        let id = wait(&mut engine)?;
+        assert_eq!(runtime(&fixture, &sid)?["waiting"]["Permission"]["request"], request);
+        assert!(engine.apply(Command::AlwaysPermission, Some(id)).is_err());
+        engine.apply(Command::Permission(false), Some(id))?;
+    }
+    fs::rename(fixture.folder.join("sample"), fixture.folder.join("target"))?;
+    std::os::unix::fs::symlink("target", fixture.folder.join("sample"))?;
+    let symlink = wait(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["waiting"]["Permission"]["request"], "symlink");
+    assert!(engine.apply(Command::AlwaysPermission, Some(symlink)).is_err());
+    let persisted = runtime(&fixture, &sid)?;
+    assert!(persisted.get("allowed_paths").is_none());
+    engine.apply(Command::Permission(false), Some(symlink))?;
+    drive(&mut engine)?;
+    Ok(())
+}
+
+#[test]
+fn denying_a_file_permission_does_not_add_it_to_snapshots() -> Result<()> {
+    use super::driver::PermissionEdit;
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct()]),
+        (Role::Executor, vec![vec![DriverEvent::Permission {
+            id: "denied".into(), description: "Edit".into(), path: Some("new-file".into()),
+            edit: Some(PermissionEdit { tool: "Edit".into(), patch: Some("+line".into()) }),
+        }, done()]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig { changes: Changes::Snapshots, approvals: Approvals::Ask, ..off() })?;
+    drive(&mut engine)?;
+    let sid = engine.id().to_owned();
+    assert_eq!(runtime(&fixture, &sid)?["waiting"]["Permission"]["remember_path"], true);
+    engine.command(Command::Permission(false))?;
+    drive(&mut engine)?;
+    let tracker = db::crew(&fixture.store()?.conn, &sid)?.tracker;
+    let tracker: serde_json::Value = serde_json::from_str(&tracker)?;
+    assert_eq!(tracker["explicit"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn picked_role_rejects_an_effort_after_a_queued_same_agent_model_change() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let mut engine = fixture.create(off())?;
+    let sid = engine.id().to_owned();
+    let original = db::crew(&fixture.store()?.conn, &sid)?.roles[&Role::Executor].clone().unwrap();
+    let mut replacement = original.clone();
+    replacement.model = "replacement".into();
+    engine.command(Command::SetRole(Role::Executor, Some(replacement)))?;
+    let mut picked = original.clone();
+    picked.effort = "high".into();
+    let wire = Command::PickedRole(Role::Executor, picked, Some((original.agent, original.model))).to_wire(None);
+    let (command, request) = Command::from_wire(&wire)?;
+    assert!(engine.apply(command, request).is_err());
+    assert_eq!(db::crew(&fixture.store()?.conn, &sid)?.roles[&Role::Executor].as_ref().unwrap().model, "replacement");
     Ok(())
 }
 
@@ -2666,10 +2765,17 @@ fn moved_head_pauses_and_adopting_it_resumes_the_crew() -> Result<()> {
     assert!(!engine.step()?);
     assert_eq!(runtime(&fixture, &sid)?["head_moved"], true);
     assert!(engine.command(Command::Resume).is_err());
-    assert!(engine.command(Command::Head(HeadChoice::SwitchBack)).is_err());
-    let wire = Command::Head(HeadChoice::Adopt).to_wire(None);
+    let pause = db::current_pause(&fixture.store()?.conn, &sid)?.unwrap().id;
+    assert!(engine.command(Command::Head(HeadChoice::SwitchBack, pause)).is_err());
+    assert!(engine.command(Command::Head(HeadChoice::Stop, pause - 1)).is_err());
+    let wire = Command::Head(HeadChoice::Adopt, pause).to_wire(None);
     assert_eq!(wire["args"]["choice"], "adopt");
-    engine.command(Command::Head(HeadChoice::Adopt))?;
+    assert_eq!(wire["args"]["pause"], pause);
+    let (command, request) = Command::from_wire(&wire)?;
+    engine.apply(command, request)?;
+    for choice in [HeadChoice::Adopt, HeadChoice::SwitchBack, HeadChoice::Stop] {
+        assert!(engine.command(Command::Head(choice, pause)).is_err());
+    }
     assert_eq!(runtime(&fixture, &sid)?["head_moved"], false);
     drive(&mut engine)?;
     assert_eq!(db::crew(&fixture.store()?.conn, &sid)?.status, "done");

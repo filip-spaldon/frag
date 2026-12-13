@@ -113,9 +113,13 @@ impl AgyDriver {
                 }
                 let id = string(&frame["id"]);
                 self.permissions.insert(id.clone(), (frame["id"].clone(), params["options"].clone()));
+                let mut description = call["title"].as_str().unwrap_or("Antigravity tool approval").to_owned();
+                if let Some(input) = call.get("rawInput").filter(|input| !input.is_null()) {
+                    description.push_str(&format!("\n{input}"));
+                }
                 self.events.push_back(DriverEvent::Permission {
-                    id, description: call["title"].as_str().unwrap_or("Antigravity tool approval").into(),
-                    path: call["locations"][0]["path"].as_str().map(str::to_owned),
+                    id, description,
+                    path: call["locations"][0]["path"].as_str().map(str::to_owned), edit: None,
                 });
             }
             Some(_) if !frame["id"].is_null() => {

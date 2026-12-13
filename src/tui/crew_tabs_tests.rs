@@ -92,7 +92,7 @@ impl Fixture {
 
     fn render(&self, width: u16, height: u16) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| super::super::draw(frame, &self.console, None)).unwrap();
+        terminal.draw(|frame| super::super::draw(frame, &self.console, None, true)).unwrap();
         terminal.backend().buffer().clone()
     }
 }

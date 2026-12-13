@@ -86,5 +86,7 @@ Weekly limit of the user: 75% (Claude checked before each step, Codex before eac
 
 ## Cost check at the end
 The same question runs once in the crew and once in plain Claude Code (Haiku 5.5 and Opus 5.5), with the user's OK. Compare API-price cost, all tokens
-including cache, time, number of calls and whether both parts were answered. Cause found so far: the Coordinator used three native Claude sessions for
-one short talk, and each new one wrote the ~12.4k-token prefix to the cache again (about 60% of its cost). Keep one native session, also for the memory pass.
+including cache, time, number of calls and whether both parts were answered. Found so far (API prices): the crew cost at most $0.11: Executor (Gemini 4 Neon)
+$0.10, Coordinator $0.009. The Coordinator used three native Claude sessions for one short talk; two of them wrote the ~12.4k-token prefix to the
+cache from zero, 56% of its cost. Keep one native session, also for the memory pass. The `cost` events hold a running total per Claude process, so
+adding them up counts some turns twice: store the difference.

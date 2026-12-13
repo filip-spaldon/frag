@@ -83,3 +83,8 @@ Codex works, the planner merges, tests and checks. Two packages at a time:
 3. D (message box, images), needs A and B
 4. One review, fixes, captures at five sizes, the live question, install after the user's OK.
 Weekly limit of the user: 75% (Claude checked before each step, Codex before each run).
+
+## Cost check at the end
+The same question runs once in the crew and once in plain Claude Code (Haiku 5.5 and Opus 5.5), with the user's OK. Compare API-price cost, all tokens
+including cache, time, number of calls and whether both parts were answered. Cause found so far: the Coordinator used three native Claude sessions for
+one short talk, and each new one wrote the ~12.4k-token prefix to the cache again (about 60% of its cost). Keep one native session, also for the memory pass.

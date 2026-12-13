@@ -62,15 +62,36 @@ Built into frag, works like fzf, no external program: the list stays inside the 
 - Crew: facts first, then a quota table with bars and the reset time: `CL  5h ▰▰▰▱▱▱▱▱ 37%   7d ▰▰▰▰▰▱▱▱ 66%`. Narrow panes drop the
   bars, then the 5h column when 7d is the blocking one. Yellow from 75%, red from 90%. The agent pickers show both windows.
 - S8: with changes `off` the pane says `nothing is tracked`.
-- S9: Claude's endpoint is asked at most every 5 minutes; between that the running Claude role pushes its windows. After a 429
-  frag honors `Retry-After`. The last live value stays visible with its age (`37% · 4m`) until its window resets or 15 minutes
-  pass; memory only, never from a file. `unavailable` always says why.
+- S9, every agent: the quota is asked at most every 5 minutes per agent; a running role that reports its own windows updates them at once. The age of
+  the value is always visible (`37% · 4m`). After a 429 frag honors `Retry-After` and keeps the last live value with its age until its window
+  resets; then it says `unavailable` and why. Memory only, never from a file.
 
 ## F. Crew behavior
 - S1: every task carries the user's message word for word beside the Coordinator's instruction. The Coordinator's
   prompt: answer in the user's language, ask when a word has two meanings, and before the final answer check every part of
   the request; a missing part is a new turn, not a summary.
 - S2: `crew_run` for the Executor without a pending task creates the task from the instruction. Saves one turn.
+- **Automatic level.** The Coordinator judges every request and passes `level` with the work; the engine enforces what follows.
+  | Level | Meaning | Route |
+  |---|---|---|
+  | answer | known from context, explanation, status | the Coordinator answers, no other role |
+  | simple | one clear step, a lookup, a small edit | Executor on the Coordinator's agent and model at its lowest effort; no Planner |
+  | normal | clear work in a few files | Executor as configured |
+  | hard | several parts, unclear approach, risky | Planner first, then one task after another as configured |
+  A simple task that fails its check, or whose role says it is harder, goes up one level by itself. Tester and Reviewer follow what really changed,
+  not the level: a task with changed files is always checked as the user set it. New setting Routing `auto` (default) or `fixed` (always the
+  roles as configured), in New session and `/routing`. The Chat and the task list show the level and the model that really ran.
+- **What each role receives.** The engine builds it, not the Coordinator's paraphrase:
+  | Role | Always gets |
+  |---|---|
+  | all | the user's messages for this goal word for word, the user's answers and decisions, the level |
+  | Planner | memory hits for the goal, what earlier tasks found |
+  | Executor | task, verification, the Planner's details, results and changed files of earlier tasks; on a retry the whole failure or finding |
+  | Tester | task, verification, the Executor's summary and verification, the changed files |
+  | Reviewer | the same plus the test result; the diff through `crew_diff` |
+  | Coordinator | the whole final report of each role and the parts of the request that are still open |
+  Today a report is cut to 700 characters. New: whole up to a generous bound; above it the text says it is cut and `crew_status` with
+  a task number returns all of it. Nothing is sent twice to a role whose session already has it.
 - S3: no memory pass when no file changed and the crew had one task; otherwise its result is one dim line.
 - S4: the card shows the command once, readable, and the folder; raw JSON only for unknown tools.
 - Replay of the recorded session as a regression fixture (without private data). Then the same question live, with the user's OK: expected

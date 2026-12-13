@@ -154,7 +154,7 @@ Codex works; Opus 5.5 low subagents may take its packages when Claude's weekly l
 | A, B, C, E, H | done and reviewed, merged in `feat/crew-live` |
 | Chat look | the user chose Card; own messages are only `❯` and the text (done). Open: a softer background for them |
 | Quota bars | the look of the Usage view; Agy shows one own window and up to two third-party ones (done) |
-| F crew behavior | done, NOT reviewed; resume of native sessions never tried on a real CLI |
+| F crew behavior | done and reviewed; resume of native sessions never tried on a real CLI |
 | D message box, images | done and reviewed; real-CLI driver image checks still open |
 | G slimmer homes | not started |
 | End | one review, fixes, captures at five sizes, live question and cost check with the user's OK, install after the user's OK |

@@ -5895,3 +5895,36 @@ fn message_menu_edge_cases_and_relative_image_pastes() -> anyhow::Result<()> {
         Some(Action::Reply(Command::Answer(answer), reply)) if answer == "yes" && reply == id));
     Ok(())
 }
+
+#[test]
+fn crew_plan_header_prefers_role_model_over_turn_default() -> anyhow::Result<()> {
+    use crate::crew::{db::{self, EventInput}, model::{Role, TaskInput}};
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Plan model fixture")?;
+    let db = &fx.app.ctx.store.conn;
+    db::add_tasks(db, &sid, &[TaskInput {
+        title: "Plan task".into(), details_md: "Check model".into(), verify_md: "Verify model".into(),
+    }])?;
+    let turn = db::event(db, &sid, EventInput {
+        kind: "turn", role: Some(Role::Planner), task: None, parent: None,
+        text: "Plan the work", payload: json!({"agent": "claude", "model": "default", "effort": "high"}),
+    })?;
+    db::event(db, &sid, EventInput {
+        kind: "role_model", role: Some(Role::Planner), task: None, parent: Some(turn),
+        text: "", payload: json!({"model": "claude-opus-5-5"}),
+    })?;
+    db::event(db, &sid, EventInput {
+        kind: "plan", role: Some(Role::Planner), task: None, parent: Some(turn),
+        text: "Planner submitted a plan", payload: json!({"first": 1, "last": 1}),
+    })?;
+    fx.app.reload();
+    fx.app.sel = fx.app.sessions.iter().position(|row| row.id == sid).unwrap();
+    fx.app.on_key(code(KeyCode::Enter));
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('2'));
+    let out = render(&mut fx.app, 120, 30);
+    let header = out.lines().find(|line| line.contains("Plan v1")).unwrap_or_else(|| panic!("{out}"));
+    assert!(header.contains("claude-opus-5-5") && !header.contains("default"), "{header}\n{out}");
+    Ok(())
+}

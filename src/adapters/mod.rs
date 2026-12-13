@@ -118,7 +118,11 @@ impl HeadlessRequest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        validate_model_effort(Some(&self.model), Some(&self.effort))
+        validate_model_effort(Some(&self.model), Some(&self.effort))?;
+        if let Some(id) = &self.resume {
+            anyhow::ensure!(!id.is_empty() && !id.starts_with('-') && !id.chars().any(|c| c.is_control() || c.is_whitespace()), "invalid resume session id");
+        }
+        Ok(())
     }
 
     fn apply_env(&self, cmd: &mut Command, agent: AgentKind) {

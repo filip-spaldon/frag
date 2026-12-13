@@ -212,7 +212,8 @@ pub(super) fn call_active(db: &Connection, sid: &str, role: Role, turn: &str, na
                 "answer" | "question" | "ask_user" | "assumption_requested" | "handback"))
                 .map(|event| json!({"kind":event.kind,"text":event.text,"details":event.payload})).collect();
             if let Some(number) = args["task"].as_i64() {
-                let Some(task) = tasks.iter().find(|task| task.ord == number) else {
+                let Some(task) = tasks.iter().find(|task| task.ord == number)
+                    .or_else(|| tasks.iter().find(|task| task.id == number)) else {
                     let error = "task does not belong to this crew";
                     db::resolve(db, sid, id, "rejected", &json!(error), "engine")?;
                     bail!(error);

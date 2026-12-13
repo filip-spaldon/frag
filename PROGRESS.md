@@ -1043,3 +1043,22 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   strict all-targets Clippy 0 warnings, and `capture_crew` passed.
 - Open: step 2 (review part F), softer user message background, part G (slimmer roles), flaky
   `memory::index` test, and final tmux check/report.
+
+### 2026-12-13 · crew phase 14: part F review fixes (resume effort, handoffs, escalation, plan model)
+- Native session resume & drivers: `Native` records `effort` (with `#[serde(default)]` for saved
+  runtimes) and `Engine::poll` requires `native.effort == spec.effort` before resuming a native
+  session, preventing Agy/Claude/Codex from resuming with a stale effort; `CodexDriver::set_model`
+  rejects clearing a non-empty model or effort back to `""` so a fresh process starts instead;
+  `HeadlessRequest::validate` rejects invalid/leading-dash `resume` session IDs.
+- Handoffs & workflow: `Engine::turn_text` no longer replaces a repeated identical user message
+  (`assignment.message.is_some()`) with `"Continue with the assignment already in this session."`;
+  `Workflow::ask` escalates `crew_ask(harder: true)` under `Questions::Assume` whenever
+  `scope != Some("sensitive")`; `Workflow::run` rejects an explicit non-runnable `task` ID when no
+  task is runnable instead of silently creating a new task; `crew_status` resolves `task` by `ord`
+  with fallback to `id` within the crew.
+- TUI Plan view: `Overview::load` prefers child `role_model` events over the turn's configured
+  model alias/default in the Plan header.
+- Verified: `cargo build --offline`, 827 workspace tests (0 failed, 2 ignored; +8 new tests),
+  strict all-targets Clippy 0 warnings, and `capture_crew` passed (`plan-120x30.txt` checked).
+- Open: step 3 (softer user message background via OSC 11), step 4 (part G slimmer roles), step 5
+  (flaky `memory::index` test), step 6 (final tmux check and `REPORT.md`), and real-CLI resume check.

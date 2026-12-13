@@ -329,3 +329,18 @@ fn claude_role_args_deny_subagents() {
         .headless_command(&r, &crate::config::Config::default().agents.claude).unwrap();
     assert!(!args(&cmd).iter().any(|x| x == "--disallowedTools"));
 }
+
+#[test]
+fn validate_rejects_bad_resume_id_and_accepts_normal_id() {
+    let mut r = req(Role::Executor, Approvals::Auto);
+    r.resume = Some("--dangerously-skip-permissions".into());
+    assert!(r.validate().is_err());
+    r.resume = Some(String::new());
+    assert!(r.validate().is_err());
+    r.resume = Some("bad id".into());
+    assert!(r.validate().is_err());
+    r.resume = Some("bad\nid".into());
+    assert!(r.validate().is_err());
+    r.resume = Some("550e8400-e29b-41d4-a716-446655440000".into());
+    assert!(r.validate().is_ok());
+}

@@ -4121,3 +4121,131 @@ fn changes_switch_is_refused_while_turn_is_active_or_task_is_blocked() -> Result
     assert!(engine.command(Command::Changes(Changes::Snapshots)).unwrap_err().to_string().contains("task is running"));
     Ok(())
 }
+
+#[test]
+fn native_resume_rejects_a_changed_effort() -> Result<()> {
+    for next_effort in ["", "low"] {
+        let script = Script([
+            (Role::Coordinator, vec![vec![message("First answer.")], vec![message("Second answer.")]]),
+        ].into());
+        let fixture = Fixture::new(script.clone())?;
+        let (mut engine, stats) = counting_crew(&fixture, &script)?;
+        stats.lock().unwrap().can_resume = true;
+        let mut spec = coordinator_spec(&fixture, engine.id())?;
+        spec.effort = "high".into();
+        engine.command(Command::SetRole(Role::Coordinator, Some(spec.clone())))?;
+        drive(&mut engine)?;
+        let sid = engine.id().to_owned();
+        drop(engine);
+        let source = DriverSource::Real(Box::new(CountingFactory { script, stats: stats.clone() }));
+        let mut engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &sid, source)?;
+        spec.effort = next_effort.into();
+        engine.command(Command::SetRole(Role::Coordinator, Some(spec)))?;
+        engine.command(Command::Message("A new question".into()))?;
+        drive(&mut engine)?;
+        let stats = stats.lock().unwrap();
+        assert!(stats.resumes.is_empty(), "{:?}", stats.resumes);
+        assert!(seeded(&stats.sends[1]));
+        assert!(stats.sends[1].text.contains("First answer."));
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_identical_user_message_is_delivered_verbatim() -> Result<()> {
+    let script = Script([
+        (Role::Coordinator, vec![vec![message("Initial.")], vec![message("First reply.")], vec![message("Second reply.")]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    drive(&mut engine)?;
+    for _ in 0..2 {
+        engine.command(Command::Message("Repeat this exact message".into()))?;
+        drive(&mut engine)?;
+    }
+    let sends = coordinator_sends(&stats);
+    assert_eq!(sends.len(), 3);
+    assert!(sends[2].text.contains("Repeat this exact message"), "{}", sends[2].text);
+    assert!(!sends[2].text.contains("Continue with the assignment already in this session."), "{}", sends[2].text);
+    Ok(())
+}
+
+#[test]
+fn crew_ask_harder_without_scope_escalates_under_assume_but_sensitive_does_not() -> Result<()> {
+    let escalate_script = Script([
+        (Role::Coordinator, vec![vec![run_at(Some("simple"), "Lookup")], vec![message("Done.")]]),
+        (Role::Executor, vec![
+            vec![call("crew_ask", json!({"question":"Needs more work","harder":true}))],
+            vec![done()],
+        ]),
+    ].into());
+    let fixture = Fixture::new(escalate_script)?;
+    let cfg = CrewConfig { questions: Questions::Assume, memory: Memory::Off, ..off() };
+    let mut engine = fixture.create(cfg.clone())?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    assert_eq!(db::crew(&store.conn, engine.id())?.status, "done");
+    let task = db::tasks(&store.conn, engine.id())?.pop().unwrap();
+    assert_eq!(task.status, TaskStatus::Accepted);
+    assert_eq!(runtime(&fixture, engine.id())?["levels"][task.id.to_string()], "normal");
+    let raised: Vec<_> = db::events(&store.conn, engine.id())?.into_iter()
+        .filter(|event| event.kind == "level" && event.task_id == Some(task.id))
+        .map(|event| (event.payload["from"].clone(), event.payload["to"].clone())).collect();
+    assert_eq!(raised, [(json!("simple"), json!("normal"))]);
+
+    let sensitive_script = Script([
+        (Role::Coordinator, vec![vec![run_at(Some("simple"), "Lookup")], vec![call("crew_ask_user", json!({"question":"May I change the scope?","for":2}))]]),
+        (Role::Executor, vec![vec![call("crew_ask", json!({"question":"May I change the scope?","scope":"sensitive","harder":true}))]]),
+    ].into());
+    let fixture = Fixture::new(sensitive_script)?;
+    let mut engine = fixture.create(cfg)?;
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&fixture.store()?.conn, engine.id())?.status, "waiting");
+    assert!(texts(&fixture, engine.id(), "level")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn crew_run_with_explicit_task_is_rejected_when_no_task_is_runnable() -> Result<()> {
+    let script = Script([
+        (Role::Coordinator, vec![
+            vec![call("crew_run", json!({"role":"executor","task":1,"instruction":"Run missing task"})), message("No task.")],
+            vec![message("Nothing to run.")],
+        ]),
+    ].into());
+    let fixture = Fixture::new(script)?;
+    let mut engine = fixture.create(off())?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    assert!(db::tasks(&store.conn, engine.id())?.is_empty());
+    assert_eq!(rejected(&fixture, engine.id())?, ["only the next task can be executed"]);
+    assert_eq!(db::crew(&store.conn, engine.id())?.status, "done");
+    Ok(())
+}
+
+#[test]
+fn crew_status_resolves_by_task_id_when_id_differs_from_number() -> Result<()> {
+    let script = Script([
+        (Role::Coordinator, vec![vec![run_at(None, "Look up current value")], vec![message("Value verified.")]]),
+        (Role::Executor, vec![vec![call("crew_done", json!({"summary":"Found the value","verification":"Verified value"}))]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let other = fixture.create(off())?;
+    db::add_tasks(&fixture.store()?.conn, other.id(), &[prompts::task_from("Another crew's task")])?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    let sid = engine.id().to_owned();
+    for _ in 0..15 {
+        assert!(engine.step()?);
+        if coordinator_sends(&stats).len() == 2 { break; }
+    }
+    let store = fixture.store()?;
+    let task = db::tasks(&store.conn, &sid)?.pop().unwrap();
+    assert_ne!(task.id, task.ord);
+    let server = driver_server(&fixture, &sid, Role::Coordinator, &stats)?;
+    let response = server.call(&json!({"name":"crew_status","arguments":{"task":task.id}}));
+    let details: Value = serde_json::from_str(response["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(details["task"]["id"], task.id);
+    assert_eq!(details["task"]["details_md"], "Look up current value");
+    assert_eq!(details["reports"][0]["report"]["verification"], "Verified value");
+    Ok(())
+}

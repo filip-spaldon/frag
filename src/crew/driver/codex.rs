@@ -527,6 +527,7 @@ impl Driver for CodexDriver {
 
     fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<Applied> {
         crate::adapters::validate_model_effort(Some(model), effort)?;
+        ensure!(!(model.is_empty() && !self.model.is_empty()) && !(effort == Some("") && !self.effort.is_empty()), "clearing Codex model or effort requires a fresh process");
         // LIVE-CHECK: model and effort are accepted on turn/start; confirm a different
         // model is actually used on a second turn of the same thread.
         self.model = model.into();

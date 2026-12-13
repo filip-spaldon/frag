@@ -223,7 +223,12 @@ impl Overview {
             "SELECT p.id,COALESCE(json_extract(p.payload_json,'$.first'),1),
                 COALESCE(json_extract(p.payload_json,'$.last'),9223372036854775807),p.ts,
                 (SELECT COUNT(*) FROM crew_events WHERE session_id=?1 AND kind='plan'),
-                json_extract(t.payload_json,'$.agent'),json_extract(t.payload_json,'$.model'),
+                json_extract(t.payload_json,'$.agent'),
+                COALESCE(
+                    (SELECT json_extract(m.payload_json,'$.model') FROM crew_events m
+                     WHERE m.session_id=p.session_id AND m.parent_id=t.id AND m.kind='role_model'
+                     ORDER BY m.id DESC LIMIT 1),
+                    json_extract(t.payload_json,'$.model')),
                 json_extract(t.payload_json,'$.effort'),t.id,
                 json_extract(p.payload_json,'$.test'),json_extract(p.payload_json,'$.review')
              FROM crew_events p LEFT JOIN crew_events t ON t.id=COALESCE(p.parent_id,

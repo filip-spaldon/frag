@@ -1053,7 +1053,7 @@ protocol frames (`tests/fixtures/crew/`, §8.4) cover the engine without real ag
   are their own business.
 - One live driver and one native session per role while compatible. SQLite records the native ID
   and whether the last turn finished cleanly. The engine clears that flag before sending another
-  turn. A new process tries the agent's native resume when the saved agent, model, role access,
+  turn. A new process tries the agent's native resume when the saved agent, model, effort, role access,
   subagent allowance, prompt and write-role approval mode match. An interrupted or incompatible
   session, or a rejected resume before work begins, starts a new session seeded with a compact render
   of frag's transcript (task card, decisions, a summary and the last turns). Details stay reachable
@@ -1098,7 +1098,8 @@ has the facts, asks one question when an ambiguous term changes the work, and di
 facts it lacks. Before replying in the user's language it checks every part of the request against
 the reports and dispatches any missing work. The final reply leads with the result.
 
-`crew_run` for the Executor creates a task from the instruction when there is no runnable task.
+`crew_run` for the Executor creates a task from the instruction when `task` is omitted and there is no runnable task
+(passing an explicit non-runnable task ID is rejected).
 The title comes from the first line and the verification asks for evidence for every part of the
 instruction. `crew_run` and each task in `crew_set_tasks` and `crew_submit_plan` accept `level`
 (`simple`, `normal`, or `hard`). An omitted task level defaults to `normal`. A dispatch without

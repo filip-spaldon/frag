@@ -85,6 +85,8 @@ struct Native {
     id: String,
     agent: AgentKind,
     model: String,
+    #[serde(default)]
+    effort: String,
     /// Write roles only: another mode needs a new session.
     approvals: Option<Approvals>,
     prompt: String,
@@ -1456,7 +1458,7 @@ impl Engine {
         }
         let fresh = live.is_none();
         let mut resume = self.runtime.native.get(&role).filter(|native| !mock && fresh && native.clean && native.agent == spec.agent
-            && native.model == spec.model && native.prompt == hash(&prompt)
+            && native.model == spec.model && native.effort == spec.effort && native.prompt == hash(&prompt)
             && native.access == Some(role.access()) && native.subagents == spec.subagents
             && native.approvals == writes.then_some(approvals)).map(|native| native.id.clone());
         // From here the session has an open turn: a crash must not resume it.
@@ -1585,7 +1587,7 @@ impl Engine {
         let instruction = match &assignment.again {
             Some(again) if !blank => again,
             _ if known => "Continue with the user's queued message already in this session.",
-            _ if seen.instruction.as_ref().is_some_and(|(task, text)|
+            _ if assignment.message.is_none() && seen.instruction.as_ref().is_some_and(|(task, text)|
                 *task == assignment.task && *text == hash(&assignment.text)) =>
                 "Continue with the assignment already in this session.",
             _ if blank && !context.is_empty() && assignment.text.starts_with("Continue the earlier session ")
@@ -2164,8 +2166,8 @@ fn keep_native(state: &mut Runtime, role: Role, live: &Live, clean: bool) {
     let Some(id) = live.driver.native_id() else { return };
     let writes = matches!(role.access(), Access::Tests | Access::Write);
     state.native.insert(role, Native { id: id.into(), agent: live.agent, model: live.model.clone(),
-        approvals: writes.then_some(live.approvals), prompt: hash(&live.prompt), access: Some(live.access),
-        subagents: live.subagents.clone(), clean });
+        effort: live.effort.clone(), approvals: writes.then_some(live.approvals), prompt: hash(&live.prompt),
+        access: Some(live.access), subagents: live.subagents.clone(), clean });
 }
 
 fn flush_messages(db: &Connection, sid: &str, turn: Option<&Turn>, buffer: &mut transcript::Deltas) -> Result<()> {
@@ -2745,7 +2747,7 @@ impl Workflow<'_> {
                 let tasks = db::tasks(self.db, self.sid)?;
                 let next = tasks.iter().find(|t| t.status == TaskStatus::Running)
                     .or_else(|| tasks.iter().find(|t| t.status == TaskStatus::Pending));
-                ensure!(next.is_none() || id.is_none_or(|id| next.is_some_and(|next| next.id == id)), "only the next task can be executed");
+                ensure!(id.is_none_or(|id| next.is_some_and(|next| next.id == id)), "only the next task can be executed");
                 self.dispatch(next, text, level)?;
             }
             Role::Planner => {
@@ -2893,7 +2895,7 @@ impl Workflow<'_> {
         let task = self.turn.assignment.task;
         let scope = item.payload["scope"].as_str();
         let sensitive = scope == Some("sensitive") || self.state.config.questions == Questions::Assume && scope != Some("ordinary");
-        if !sensitive && item.payload["harder"] == true && self.turn.assignment.role == Role::Executor && let Some(id) = task {
+        if scope != Some("sensitive") && item.payload["harder"] == true && self.turn.assignment.role == Role::Executor && let Some(id) = task {
             let task = self.task(id)?;
             if task.tries < self.state.config.max_tries && self.escalate(&task, "the Executor found it harder")? {
                 db::resolve(self.db, self.sid, item.id, "answered", &json!("The task runs again one level up."), "engine")?;

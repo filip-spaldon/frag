@@ -386,3 +386,12 @@ assert sys.stdin.read() == ''
     assert!(matches!(next(&mut driver)?, DriverEvent::Exited { code: Some(0), .. }));
     Box::new(driver).shutdown()
 }
+
+#[test]
+fn codex_set_model_rejects_clearing_model_or_effort() -> Result<()> {
+    let mut driver = CodexDriver::test_driver()?;
+    assert!(driver.set_model("", Some("low")).is_err());
+    assert!(driver.set_model("model", Some("")).is_err());
+    assert_eq!(driver.set_model("other", Some("high"))?, Applied::NextTurn);
+    Ok(())
+}

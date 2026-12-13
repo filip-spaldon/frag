@@ -119,7 +119,7 @@ impl AgyDriver {
                 }
                 self.events.push_back(DriverEvent::Permission {
                     id, description,
-                    path: call["locations"][0]["path"].as_str().map(str::to_owned), edit: None,
+                    path: call["locations"][0]["path"].as_str().map(str::to_owned), edit: None, scope_unknown: false,
                 });
             }
             Some(_) if !frame["id"].is_null() => {
@@ -333,6 +333,7 @@ impl Driver for AgyDriver {
             None if granted => bail!("Antigravity did not offer a one-time approval"),
             None => json!({"outcome":"cancelled"}),
         };
+        self.rpc.child.ensure_running()?;
         self.rpc.reply(raw_id, json!({"outcome":outcome}))?;
         self.permissions.remove(&id);
         Ok(())

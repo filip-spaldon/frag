@@ -36,6 +36,16 @@ pub enum PatchKind {
 pub struct PermissionEdit {
     pub tool: String,
     pub patch: Option<String>,
+    #[serde(default)]
+    pub kind: Option<PatchKind>,
+    #[serde(default)]
+    pub text_edit: Option<TextEdit>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TextEdit {
+    pub old: String,
+    pub new: String,
 }
 
 #[derive(Clone, Debug)]
@@ -100,7 +110,8 @@ pub enum DriverEvent {
     ToolCall { name: String, arguments: Value },
     MockWrite { path: String, text: String },
     SleepMs { ms: u64 },
-    Permission { id: RequestId, description: String, path: Option<String>, #[serde(default)] edit: Option<PermissionEdit> },
+    Permission { id: RequestId, description: String, path: Option<String>, #[serde(default)] edit: Option<PermissionEdit>,
+        #[serde(default)] scope_unknown: bool },
     PermissionCancelled { id: RequestId },
 }
 

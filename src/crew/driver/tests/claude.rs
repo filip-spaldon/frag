@@ -115,3 +115,20 @@ for _ in sys.stdin:
     assert!(started.elapsed() < Duration::from_secs(2));
     Box::new(driver).shutdown()
 }
+
+#[test]
+fn claude_edit_approval_preserves_old_and_new_strings() -> Result<()> {
+    let mut cmd = Command::new("python3");
+    cmd.args(["-u", "-c", r#"import json; f=json.loads(input()); print(json.dumps(dict(type='control_response', response=dict(subtype='success', request_id=f['request_id']))))"#]);
+    let mut driver = ClaudeDriver::spawn(&mut cmd, "haiku", "low", None)?;
+    driver.frame(&json!({"type":"control_request","request_id":"edit","request":{
+        "subtype":"can_use_tool","tool_name":"Edit",
+        "input":{"file_path":"sample","old_string":"-- old text","new_string":"++ new text","replace_all":true}
+    }}));
+    let Some(DriverEvent::Permission { edit: Some(edit), .. }) = driver.events.pop_back()
+        else { panic!("expected a structured edit"); };
+    let text = edit.text_edit.expect("expected separate old and new strings");
+    assert_eq!((text.old.as_str(), text.new.as_str()), ("-- old text", "++ new text"));
+    assert_eq!(edit.tool, "Edit (all matches)");
+    Ok(())
+}

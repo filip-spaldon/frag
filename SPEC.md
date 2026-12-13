@@ -1102,7 +1102,7 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   captured patch previews use the same size limit. The captured patch takes over when available.
 
 **Approvals and cards.** `[crew] approvals`: `auto` (default; write roles run with the agent's
-automatic mode), `ask` (every permission request becomes a card), `bypass` (needs the typed word
+automatic mode), `ask` (permission cards and remembered file edits), `bypass` (needs the typed word
 `bypass`). Read-only roles always use read-only modes (Claude plan or Read/Glob/Grep, Codex
 read-only sandbox, Agy plan). Codex write roles run in the `workspace-write` sandbox with approval
 policy `never` (auto) or `untrusted` (ask). `on-request` never asked for edits inside the
@@ -1111,10 +1111,18 @@ Codex's own safe list, including reads run through `bash -lc`. `/approvals` and 
 run. Bare `/approvals` opens auto, ask and bypass. Select with arrows or a digit, then press
 `enter`. Page through descriptions with PgUp/PgDn. Bypass requires typed confirmation, and
 changes apply from each role's next turn. Approval cards start on Deny. Read or scroll through
-the request before choosing Allow. Confirm with `enter`. When the provider supplies a patch,
-the card shows a preview and line counts. A structured single-file edit with an exact,
-symlink-free path can be remembered in memory for the crew run. Chat records each later
-approval granted by that path. Native cancellation or resolution closes the matching card. The Diff tab says `1 file` or `N files`. In the New
+the request before choosing Allow. The selected action must be visible before Enter confirms it,
+including when the card has one body row. Codex cards list the files and their operations, with
+rename destinations, or every requested permission. If the agent does not say what it wants to
+change, the card offers only Deny. A supplied single-file patch shows a preview and line counts.
+A structured edit of an existing or new file can be remembered in memory for the same role and
+agent. Deletes and renames always ask, and a reported deletion drops the remembered path. Before
+each automatic reply, frag checks the resolved path, the parent directory's device and inode, and
+whether the target is a regular file or is absent. Chat records each automatic approval. The
+agent opens the path separately after either kind of Allow, so frag cannot bind the approval to
+the file the agent ultimately opens. Native cancellation or resolution closes the matching card.
+If the process has ended, frag cancels the request and Chat says the turn starts again when you
+resume. Opening the crew leaves it paused. The Diff tab says `1 file` or `N files`. In the New
 crew dialog, `←→` on a git mode the folder cannot use moves to snapshots.
 
 **Questions.** `[crew] questions`: `ask` (default; roles may ask) or `assume` (they note
@@ -1123,7 +1131,7 @@ context with `crew_answer` or forwards it with `crew_ask_user`. At most `max_que
 (3) per task; then the Coordinator decides or asks you. Sensitive questions (scope, deletion,
 outside files, public actions) always reach you. The question card shows "Executor asks · via
 Coordinator" and the Coordinator's reason when supplied. Options scroll into view and the tenth
-option uses `0`. The Answer
+option uses `0`. A digit submits an option after the full text has been displayed. The Answer
 buffer belongs to the request and accepts literal slash-prefixed text. F4 switches between
 answer and slash-command input. The message draft returns after the question. Replies carry the
 request ID, and the engine rejects stale replies. Chat shows a Coordinator
@@ -1171,7 +1179,8 @@ starts a fresh native session. Missing prompt counts or a missing or zero window
 commands, and the rate-limit card open the shared picker above the Message pane. While a local
 console is open, frag asks each enabled agent for its models. Another agent brings its own default
 model and effort. `/model` and `/effort` take an optional `@role` and filter text. Enter selects
-an offered row. An unavailable catalog offers a retry. Agent rows show the short live quota,
+an offered row. A picker rejects the selection if the role configuration changed while it was open
+or before the engine applies it. An unavailable catalog offers a retry. Agent rows show the short live quota,
 the model when it fits, and a same-vendor hint for the Tester and Reviewer. The hint is shortened
 in narrow panes. A rate-limited agent shows its reset time. `o` turns a role on with the crew preset's
 spec, or the agent's live default when the preset's model is not offered. Roles, sidebar, Plan and

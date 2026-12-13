@@ -15,6 +15,7 @@ struct Pending {
     id: Value,
     kind: String,
     params: Value,
+    scope_unknown: bool,
 }
 
 pub(super) struct CodexDriver {
@@ -34,7 +35,7 @@ pub(super) struct CodexDriver {
     rate_limits: Value,
     events: VecDeque<DriverEvent>,
     requests: BTreeMap<String, Pending>,
-    pending_edits: BTreeMap<String, (String, super::PermissionEdit)>,
+    pending_edits: BTreeMap<String, Vec<FileEdit>>,
     started_items: BTreeSet<String>,
     completed_items: BTreeSet<String>,
 }
@@ -203,14 +204,8 @@ impl CodexDriver {
                 }
                 if kind == "fileChange" {
                     self.pending_edits.remove(id);
-                    if !completed && let Some([change]) = item["changes"].as_array().map(Vec::as_slice)
-                        && matches!(change["kind"]["type"].as_str(), Some("add" | "delete" | "update"))
-                        && change["kind"]["move_path"].is_null() && change["kind"]["movePath"].is_null()
-                        && let Some(path) = change["path"].as_str().filter(|path| !path.is_empty())
-                        && let Some(patch) = change["diff"].as_str().filter(|patch| !patch.is_empty())
-                    {
-                        self.pending_edits.insert(id.into(), (path.into(),
-                            super::PermissionEdit { tool: "apply_patch".into(), patch: Some(patch.into()) }));
+                    if !completed && let Some(edits) = file_edits(&item["changes"]) {
+                        self.pending_edits.insert(id.into(), edits);
                     }
                 }
                 if completed {
@@ -223,15 +218,7 @@ impl CodexDriver {
                             if let Some(path) = change["path"].as_str() {
                                 let patch = change["diff"].as_str();
                                 let (added, removed) = patch.map_or((0, 0), patch_counts);
-                                let kind = match change["kind"]["type"].as_str() {
-                                    Some("add") => Some(PatchKind::Add),
-                                    Some("delete") => Some(PatchKind::Delete),
-                                    Some("update") => {
-                                        let destination = change["kind"]["move_path"].as_str().or_else(|| change["kind"]["movePath"].as_str());
-                                        Some(destination.map_or(PatchKind::Update, |path| PatchKind::Move { destination: path.into() }))
-                                    }
-                                    _ => None,
-                                };
+                                let kind = file_edit_kind(&change["kind"]);
                                 self.events.push_back(DriverEvent::FileChange {
                                     path: path.into(), added, removed, patch: patch.map(str::to_owned), kind,
                                 });
@@ -258,27 +245,89 @@ impl CodexDriver {
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/permissions/requestApproval" => {
                 let mut details = ["command", "cwd", "reason"].into_iter().filter_map(|field| params.get(field))
                     .filter(|value| !value.is_null()).map(string).collect::<Vec<_>>();
-                if details.is_empty() { details.push(method.into()); }
-                let description = details.join("\n");
-                let proposed = (method == "item/fileChange/requestApproval" && self.active)
-                    .then(|| params["itemId"].as_str().and_then(|id| self.pending_edits.remove(id))).flatten();
-                let (path, edit) = match proposed {
-                    Some((path, edit)) => (Some(path), Some(edit)),
-                    None => (params["grantRoot"].as_str().map(str::to_owned), None),
+                let mut path = None;
+                let mut edit = None;
+                let scope_unknown = match method {
+                    "item/fileChange/requestApproval" => {
+                        let edits = if let Some(changes) = params.get("changes") {
+                            file_edits(changes)
+                        } else if self.active {
+                            params["itemId"].as_str().and_then(|id| self.pending_edits.get(id)).cloned()
+                        } else { None };
+                        if let Some(edits) = edits {
+                            details.extend(edits.iter().map(FileEdit::description));
+                            if let [file] = edits.as_slice() {
+                                path = Some(file.path.clone());
+                                edit = Some(super::PermissionEdit { tool: "apply_patch".into(), patch: file.patch.clone(),
+                                    kind: Some(file.kind.clone()), text_edit: None });
+                            }
+                            false
+                        } else { true }
+                    }
+                    "item/permissions/requestApproval" => {
+                        if let Some(permissions) = params["permissions"].as_object().filter(|fields| !fields.is_empty()) {
+                            details.extend(permissions.iter().map(|(name, value)| format!("{name}: {value}")));
+                            false
+                        } else { true }
+                    }
+                    _ => !params["command"].as_str().is_some_and(|command| !command.trim().is_empty()),
                 };
-                DriverEvent::Permission { id: key.clone(), description, path, edit }
+                DriverEvent::Permission { id: key.clone(), description: details.join("\n"), path, edit, scope_unknown }
             }
             "mcpServer/elicitation/request" if params["mode"] == "form"
                 && params["_meta"]["codex_approval_kind"] == "mcp_tool_call" =>
             {
                 let description = params["message"].as_str().context("Codex MCP approval is missing its message")?;
-                DriverEvent::Permission { id: key.clone(), description: description.into(), path: None, edit: None }
+                DriverEvent::Permission { id: key.clone(), description: description.into(), path: None, edit: None, scope_unknown: false }
             }
             _ => return self.rpc.reject(id, -32601, "Unsupported Codex server request"),
         };
-        self.requests.insert(key, Pending { id: id.clone(), kind: method.into(), params: params.clone() });
+        let scope_unknown = matches!(&event, DriverEvent::Permission { scope_unknown: true, .. });
+        self.requests.insert(key, Pending { id: id.clone(), kind: method.into(), params: params.clone(), scope_unknown });
         self.events.push_back(event);
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct FileEdit {
+    path: String,
+    kind: PatchKind,
+    patch: Option<String>,
+}
+
+impl FileEdit {
+    fn description(&self) -> String {
+        let path = self.path.escape_debug();
+        match &self.kind {
+            PatchKind::Add => format!("Add {path}"),
+            PatchKind::Delete => format!("Delete {path}"),
+            PatchKind::Update => format!("Edit {path}"),
+            PatchKind::Move { destination } => format!("Rename {path} to {}", destination.escape_debug()),
+        }
+    }
+}
+
+fn file_edits(changes: &Value) -> Option<Vec<FileEdit>> {
+    changes.as_array().filter(|changes| !changes.is_empty())?.iter().map(|change| {
+        let path = change["path"].as_str().filter(|path| !path.trim().is_empty())?.into();
+        let kind = file_edit_kind(&change["kind"])?;
+        let patch = change["diff"].as_str().filter(|patch| !patch.is_empty()).map(str::to_owned);
+        Some(FileEdit { path, kind, patch })
+    }).collect()
+}
+
+fn file_edit_kind(kind: &Value) -> Option<PatchKind> {
+    let move_path = kind.get("movePath").filter(|value| !value.is_null())
+        .or_else(|| kind.get("move_path").filter(|value| !value.is_null()));
+    match (kind["type"].as_str()?, move_path) {
+        ("add", None) => Some(PatchKind::Add),
+        ("delete", None) => Some(PatchKind::Delete),
+        ("update", None) => Some(PatchKind::Update),
+        ("update", Some(path)) => Some(PatchKind::Move {
+            destination: path.as_str().filter(|path| !path.trim().is_empty())?.into(),
+        }),
+        _ => None,
     }
 }
 
@@ -359,6 +408,7 @@ impl Driver for CodexDriver {
 
     fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()> {
         let request = self.requests.get(&id).context("unknown Codex server request")?;
+        ensure!(!request.scope_unknown || answer != Answer::Permission(true), "Codex did not say what it wants to change");
         let result = match (request.kind.as_str(), answer) {
             ("item/tool/requestUserInput", Answer::Text(text)) => {
                 let answers: serde_json::Map<String, Value> = request.params["questions"].as_array().into_iter().flatten()
@@ -380,6 +430,7 @@ impl Driver for CodexDriver {
             }
             _ => bail!("answer does not match the Codex request"),
         };
+        self.rpc.child.ensure_running()?;
         self.rpc.reply(&request.id, result)?;
         self.requests.remove(&id);
         Ok(())

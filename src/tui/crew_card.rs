@@ -21,6 +21,7 @@ pub(super) struct Card {
     options: Vec<String>,
     pub forward_reason: Option<String>,
     remember_path: bool,
+    scope_unknown: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,8 @@ pub(super) struct View {
     pub visible_end: usize,
     pub readable: bool,
     pub options: u16,
+    pub option_rows: [Option<(usize, usize)>; 10],
+    pub permission_choice: Option<usize>,
 }
 
 impl Card {
@@ -74,7 +77,7 @@ impl Card {
         let role = |value: &Value| value.as_str().and_then(|name| name.parse::<Role>().ok());
         let task_note = |tool: &str, task: Option<i64>| task.map_or_else(|| tool.into(), |n| format!("{tool} · task {n}"));
         let answer = |role, title, note, text, options| Self { id, role, kind: Kind::Answer, title, note, text, options,
-            forward_reason: None, remember_path: false };
+            forward_reason: None, remember_path: false, scope_unknown: false };
         Ok(Some(match kind.as_str() {
             "Question" => {
                 let asker = role(&waiting["asking"]["role"]).unwrap_or(Role::Executor);
@@ -105,26 +108,28 @@ impl Card {
                 };
                 let description = waiting["description"].as_str().unwrap_or(&text);
                 let edit = &waiting["edit"];
-                let patch = edit["patch"].as_str();
+                let patch = edit["patch"].as_str().map(unified_preview).or_else(||
+                    edit["text_edit"]["old"].as_str().zip(edit["text_edit"]["new"].as_str()).map(|(old, new)| {
+                        [('-', old), ('+', new)].into_iter().flat_map(|(mark, text)|
+                            text.split_terminator('\n').map(move |line| format!("{mark}{line}"))).collect()
+                    }));
+                let scope_unknown = waiting["scope_unknown"] == true;
                 let tracked = waiting["tracked"].as_bool() == Some(true);
                 let mut text = if let Some(raw) = path {
                     let label = Path::new(raw).strip_prefix(home).map_or_else(|_| raw.to_owned(),
                         |relative| format!("~/{}", relative.display()));
-                    if let Some(patch) = patch {
+                    if let Some(patch) = &patch {
                         let tool = edit["tool"].as_str().unwrap_or("Edit");
                         let mut counts = String::new();
-                        let added = patch.lines().filter(|line| line.starts_with('+') && !line.starts_with("+++ ")).count();
-                        let removed = patch.lines().filter(|line| line.starts_with('-') && !line.starts_with("--- ")).count();
+                        let added = patch.iter().filter(|line| line.starts_with('+')).count();
+                        let removed = patch.iter().filter(|line| line.starts_with('-')).count();
                         if added > 0 { counts.push_str(&format!("  +{added}")); }
                         if removed > 0 { counts.push_str(&format!("  −{removed}")); }
-                        let patch = patch.lines().filter(|line| !line.starts_with("+++ ") && !line.starts_with("--- "))
-                            .collect::<Vec<_>>().join("\n");
                         let mut text = format!("{tool} {label}{counts}{}", if tracked { " · tracked by snapshots" } else { "" });
                         if !matches!(description, "" | "Edit" | "item/fileChange/requestApproval") && description != tool {
-                            let reason = description.replace(raw, "").replace(&label, "");
-                            if !reason.trim().is_empty() { text.push_str(&format!("\n{}", reason.trim())); }
+                            text.push_str(&format!("\n{description}"));
                         }
-                        text.push_str(&format!("\n{patch}"));
+                        text.push_str(&format!("\n{}", patch.join("\n")));
                         text
                     } else if description.contains(raw) || description.contains(&label) {
                         description.replace(raw, &label)
@@ -132,12 +137,16 @@ impl Card {
                         format!("{description} · {label}")
                     }
                 } else { description.into() };
+                if scope_unknown {
+                    text = if text.is_empty() { "the agent did not say what it wants to change".into() }
+                        else { format!("the agent did not say what it wants to change\n{text}") };
+                }
                 if patch.is_none() && tracked { text.push_str("\ntracked by snapshots"); }
                 let role = event_role.and_then(|name| name.parse().ok()).or_else(|| role(&runtime["active"]["role"]))
                     .or_else(|| role(&runtime["active"]["assignment"]["role"])).unwrap_or(Role::Executor);
                 let approvals = runtime["approvals"].as_str().unwrap_or("ask");
                 Self { id, role, kind: Kind::Permission, title: format!("Approval · {} · approvals: {approvals}", role_name(role)),
-                    note, text, options: Vec::new(), forward_reason: None, remember_path: waiting["remember_path"].as_bool() == Some(true) }
+                    note, text, options: Vec::new(), forward_reason: None, remember_path: waiting["remember_path"].as_bool() == Some(true), scope_unknown }
             }
             "Retry" => {
                 let (text, _, task, _) = event("ask_user")?;
@@ -157,13 +166,13 @@ impl Card {
             return Some(Self { id: head_id, role: Role::Coordinator, kind: Kind::Head, title: "Git HEAD moved outside frag".into(), note: String::new(),
                 text: "The crew branch no longer contains the crew's last commit (reset or rebase), so adopting it \
                     would lose crew work. Switch back to the crew branch (clean tree only) or stop the crew.".into(),
-                options: ["switch back", "stop"].map(String::from).into(), forward_reason: None, remember_path: false });
+                options: ["switch back", "stop"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false });
         }
         if runtime["head_moved"].as_bool() == Some(true) {
             return Some(Self { id: head_id, role: Role::Coordinator, kind: Kind::Head, title: "Git HEAD moved outside frag".into(), note: String::new(),
                 text: "You committed or switched branches. Adopt the new HEAD of the crew branch and continue, \
                     switch back to the crew branch (clean tree only), or stop the crew.".into(),
-                options: ["adopt", "switch back", "stop"].map(String::from).into(), forward_reason: None, remember_path: false });
+                options: ["adopt", "switch back", "stop"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false });
         }
         let limits = runtime["limits"].as_object().filter(|limits| runtime["limit_pause"].as_bool() == Some(true) && !limits.is_empty())?;
         let role = limits.keys().find_map(|name| name.parse::<Role>().ok())?;
@@ -176,14 +185,14 @@ impl Card {
         };
         Some(Self { id: RATE_ID, role, kind: Kind::Rate, title: format!("{} paused · rate limit", role_name(role)),
             note: reset.map_or_else(String::new, |at| format!("resets {}", crate::crew::engine::clock_text(at))), text,
-            options: ["Wait for the reset", "Another model", "Another agent"].map(String::from).into(), forward_reason: None, remember_path: false })
+            options: ["Wait for the reset", "Another model", "Another agent"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false })
     }
 
     /// The `/approvals` picker.
     pub fn approvals(current: &str) -> Self {
         Self { id: APPROVALS_ID, role: Role::Coordinator, kind: Kind::Approvals, title: format!("/approvals · now {current}"),
             note: "applies from each role’s next turn".into(), text: String::new(),
-            options: ["auto", "ask", "bypass"].map(String::from).into(), forward_reason: None, remember_path: false }
+            options: ["auto", "ask", "bypass"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false }
     }
 
     pub fn description(&self) -> &str { &self.text }
@@ -193,7 +202,10 @@ impl Card {
     /// The card waits for an answer to an inbox request: typed text answers it.
     pub fn takes_answer(&self) -> bool { self.kind == Kind::Answer }
 
-    pub fn can_remember(&self) -> bool { self.remember_path }
+    pub fn permission_choices(&self) -> &[&'static str] {
+        let choices = &["Deny", "Allow", "Always for this path"];
+        &choices[..if self.scope_unknown { 1 } else if self.remember_path { 3 } else { 2 }]
+    }
 
     pub fn is_rate(&self) -> bool { self.kind == Kind::Rate }
 
@@ -290,9 +302,7 @@ impl Card {
         let width = usize::from(width).max(1);
         let wrap = |line: Line<'static>| super::ui::wrap_line(&line, width);
         let request = |text: &str| text.split('\n').filter(|_| !text.is_empty()).flat_map(|line| {
-            let line: String = line.chars().flat_map(|c| if c.is_control() {
-                c.escape_default().collect::<Vec<_>>()
-            } else { vec![c] }).collect();
+            let line = escape_controls(line);
             let style = if self.is_permission() && line.starts_with('+') { theme::ok() }
                 else if self.is_permission() && line.starts_with('-') { theme::err() } else { theme::plain() };
             wrap(Line::styled(line, style))
@@ -300,7 +310,7 @@ impl Card {
         let mut view = View { id: self.id, width, ..View::default() };
         if self.is_permission() {
             let rows = request(&self.text);
-            // Keep a dedicated row for the choices. At a single body row, the footer carries Deny.
+            // Keep a dedicated row for the choices when there is room.
             let room = if cap >= 2 { cap - 1 } else { cap };
             view.end = rows.len().saturating_sub(room.max(1));
             view.offset = offset.min(view.end);
@@ -309,9 +319,8 @@ impl Card {
             let mut shown = rows.into_iter().skip(view.offset).take(room).collect::<Vec<_>>();
             if cap >= 2 {
                 let allowed = reviewed || view.readable && view.offset == 0 && view.end == 0;
-                let choices = [" Deny ", " Allow ", " Always for this path "];
-                let count = if self.remember_path { 3 } else { 2 };
-                let labels = choices[..count].iter().enumerate().map(|(i, label)| Span::styled(*label,
+                let choices = self.permission_choices();
+                let labels = choices.iter().enumerate().map(|(i, label)| Span::styled(format!(" {label} "),
                     if i == choice { theme::selected() } else if i > 0 && !allowed { theme::dim() } else { theme::plain() })).collect::<Vec<_>>();
                 let line = Line::from(labels);
                 shown.push(if line.width() <= width { line } else {
@@ -329,20 +338,20 @@ impl Card {
                 "Bypass skips write approvals. Type bypass to confirm.",
             ];
             for (i, (name, description)) in self.options.iter().zip(descriptions).enumerate() {
-                options.push((i, rows.len()));
+                let start = rows.len();
                 let style = if i == choice { theme::selected() } else { theme::plain() };
                 rows.extend(wrap(Line::styled(format!("{} {} {name:<7}  {description}", if i == choice { "▌" } else { " " }, i + 1), style))
                     .into_iter().map(|mut line| {
                         line.spans.push(Span::styled(" ".repeat(width.saturating_sub(line.width())), style));
                         line
                     }));
+                options.push((i, start, rows.len()));
             }
-            let start = options[choice].1;
-            let next = options.get(choice + 1).map_or(rows.len(), |(_, row)| *row);
+            let (_, start, next) = options[choice];
             view.end = next - start - 1;
             view.offset = if offset == 0 {
                 let first_full_row = rows.len().saturating_sub(cap.max(1));
-                options.iter().map(|(_, row)| *row).find(|row| *row >= first_full_row).unwrap_or(start).min(start)
+                options.iter().map(|(_, row, _)| *row).find(|row| *row >= first_full_row).unwrap_or(start).min(start)
             } else {
                 start + offset.min(view.end)
             };
@@ -353,7 +362,7 @@ impl Card {
                 if i > 0 { compact.push(Span::raw("   ")); }
                 compact.push(Span::styled(format!("{} ", digit(i)), theme::key()));
                 let label = if self.kind == Kind::Rate && i == 0 && width < 62 { "Wait" } else { option };
-                compact.push(Span::raw(label.to_owned()));
+                compact.push(Span::raw(escape_controls(label)));
             }
             let compact = Line::from(compact);
             let text = request(&self.text);
@@ -371,13 +380,14 @@ impl Card {
                 rows.extend(text);
             }
             if !self.options.is_empty() && self.options.len() <= 10 && compact.width() <= width {
-                options.extend((0..self.options.len()).map(|i| (i, rows.len())));
+                options.extend((0..self.options.len()).map(|i| (i, rows.len(), rows.len() + 1)));
                 rows.push(compact);
             } else {
                 for (i, option) in self.options.iter().enumerate() {
                     if i < 10 {
-                        options.push((i, rows.len()));
-                        rows.extend(wrap(Line::raw(format!("{} {option}", digit(i)))));
+                        let start = rows.len();
+                        rows.extend(wrap(Line::raw(format!("{} {}", digit(i), escape_controls(option)))));
+                        options.push((i, start, rows.len()));
                     } else {
                         rows.extend(wrap(Line::raw(format!("  {option}"))));
                     }
@@ -390,8 +400,14 @@ impl Card {
             view.offset = offset.min(view.end);
         }
         view.visible_end = (view.offset + cap).min(rows.len());
-        for (index, row) in options {
-            if (view.offset..view.visible_end).contains(&row) { view.options |= 1 << index; }
+        for (index, start, end) in options {
+            if self.takes_answer() {
+                if start < view.visible_end && view.offset < end && rows[start..end].iter().all(|row| row.width() <= width) {
+                    view.option_rows[index] = Some((start, end));
+                }
+            } else if (view.offset..view.visible_end).contains(&start) {
+                view.options |= 1 << index;
+            }
         }
         let mut shown = rows.into_iter().skip(view.offset).take(cap).collect::<Vec<_>>();
         if self.takes_answer() && shown.len() < cap {
@@ -400,6 +416,29 @@ impl Card {
         (shown, view)
     }
 
+}
+
+fn escape_controls(text: &str) -> String {
+    text.chars().flat_map(|c| if c.is_control() { c.escape_default().collect::<Vec<_>>() } else { vec![c] }).collect()
+}
+
+fn unified_preview(patch: &str) -> Vec<String> {
+    let (mut old, mut new) = (0usize, 0usize);
+    let count = |range: &str| range.split_once(',').map_or(1, |(_, count)| count.parse().unwrap_or(0));
+    patch.split_terminator('\n').filter_map(|line| {
+        if let Some(header) = line.strip_prefix("@@ -")
+            && let Some((old_range, after)) = header.split_once(" +")
+            && let Some((new_range, _)) = after.split_once(" @@")
+        {
+            (old, new) = (count(old_range), count(new_range));
+        } else if old > 0 || new > 0 {
+            if line.starts_with(['-', ' ']) { old = old.saturating_sub(1); }
+            if line.starts_with(['+', ' ']) { new = new.saturating_sub(1); }
+        } else if line.starts_with("--- ") || line.starts_with("+++ ") {
+            return None;
+        }
+        Some(line.to_owned())
+    }).collect()
 }
 
 #[cfg(test)]
@@ -411,7 +450,7 @@ mod tests {
     fn card_rows_keep_grapheme_clusters_and_fit_display_cells() {
         let text = format!("{} 👩\u{200d}💻 日本語 {}", "#\u{fe0f}".repeat(9), "#\u{fe0f}".repeat(30));
         let card = Card { id: 1, role: Role::Coordinator, kind: Kind::Answer, title: "Title 👩\u{200d}💻 #\u{fe0f}".into(),
-            note: String::new(), text, options: Vec::new(), forward_reason: None, remember_path: false };
+            note: String::new(), text, options: Vec::new(), forward_reason: None, remember_path: false, scope_unknown: false };
         for width in [8u16, 13, 20] {
             for line in card.lines(width, 6, 0, 0, false).0 {
                 let row = line.to_string();

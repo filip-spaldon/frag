@@ -154,7 +154,7 @@ with open(sys.argv[1]) as recorded:
     question, answer = [json.loads(line) for line in recorded]
 send(question['receive'])
 assert read(None) == answer['send']
-send(dict(id='approval', method='item/commandExecution/requestApproval', params=dict(threadId='<thread>', reason='Run test')))
+send(dict(id='approval', method='item/commandExecution/requestApproval', params=dict(threadId='<thread>', command='cargo test', reason='Run test')))
 assert read(None) == dict(id='approval', result=dict(decision='accept'))
 for request_id, decision in [(51, {'action':'accept', 'content':{}}), (52, {'action':'decline'})]:
     send(dict(id=request_id, method='mcpServer/elicitation/request', params={
@@ -200,7 +200,7 @@ with open(sys.argv[2]) as recorded:
     assert!(matches!(next(&mut driver)?, DriverEvent::Permission { path: None, .. }));
     driver.answer("approval".into(), Answer::Permission(true))?;
     for (request_id, granted) in [("51", true), ("52", false)] {
-        assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, description, path: None, edit: None }
+        assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, description, path: None, edit: None, .. }
             if id == request_id && description == "Allow phase10 to run marker?"));
         driver.answer(request_id.into(), Answer::Permission(granted))?;
     }
@@ -216,4 +216,43 @@ with open(sys.argv[2]) as recorded:
     assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { structured: Some(_), .. }));
     assert!(matches!(next(&mut driver)?, DriverEvent::Exited { code: Some(0), .. }));
     Box::new(driver).shutdown()
+}
+
+#[test]
+fn codex_approval_reports_all_files_and_permission_fields_and_blocks_unknown_scope() -> Result<()> {
+    let mut driver = CodexDriver::test_driver()?;
+    driver.active = true;
+    driver.item(&json!({"id":"batch","type":"fileChange","changes":[
+        {"path":"new.rs","kind":{"type":"add"}},
+        {"path":"old.rs","kind":{"type":"delete"}},
+        {"path":"before.rs","kind":{"type":"update","movePath":"after.rs"}},
+        {"path":"edit.rs","kind":{"type":"update"}}
+    ]}), false);
+    driver.server_request("item/fileChange/requestApproval", &json!("files"),
+        &json!({"itemId":"batch","reason":"Update sources"}))?;
+    let Some(DriverEvent::Permission { description, edit: None, scope_unknown: false, .. }) = driver.events.pop_back()
+        else { panic!("expected scoped file batch"); };
+    for line in ["Add new.rs", "Delete old.rs", "Rename before.rs to after.rs", "Edit edit.rs"] {
+        assert!(description.lines().any(|row| row == line), "{description}");
+    }
+    let permissions = json!({"fileSystem":{"read":["/a","/b"],"write":["/c"]},"network":{"enabled":true}});
+    driver.server_request("item/permissions/requestApproval", &json!("permissions"),
+        &json!({"reason":"Read and write","permissions":permissions}))?;
+    let Some(DriverEvent::Permission { description, scope_unknown: false, .. }) = driver.events.pop_back()
+        else { panic!("expected scoped permission request"); };
+    for (name, value) in permissions.as_object().unwrap() {
+        assert!(description.lines().any(|row| row == format!("{name}: {value}")), "{description}");
+    }
+    for (method, params) in [
+        ("item/fileChange/requestApproval", json!({"reason":"Update sources","grantRoot":"/work"})),
+        ("item/fileChange/requestApproval", json!({"changes":[{"path":"file","kind":{"type":"update","movePath":true}}]})),
+        ("item/permissions/requestApproval", json!({"reason":"Need access"})),
+        ("item/commandExecution/requestApproval", json!({"reason":"Run a check","cwd":"/work"})),
+    ] {
+        driver.server_request(method, &json!("unknown"), &params)?;
+        assert!(matches!(driver.events.pop_back(), Some(DriverEvent::Permission { scope_unknown: true, .. })));
+        assert!(driver.answer("unknown".into(), Answer::Permission(true)).unwrap_err()
+            .to_string().contains("did not say"));
+    }
+    Ok(())
 }

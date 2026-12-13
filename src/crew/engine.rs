@@ -2,7 +2,7 @@ use super::changes::{self, DiffStat, EndAction, Tracker};
 use super::config::{CrewConfig, Memory, RoleConfig, Roles};
 use crate::model::AgentKind;
 use super::db::{self, EventInput};
-use super::driver::{BuildContext, Answer, Driver, DriverEvent, DriverSource, TurnInput, mock::MockDriver};
+use super::driver::{BuildContext, Answer, Driver, DriverEvent, DriverSource, PatchKind, TurnInput, mock::MockDriver};
 use super::model::{Access, Approvals, Changes, Check, ContextUsage, InboxItem, Questions, Role, Status, Task, TaskId, TaskInput, TaskStatus};
 use super::{prompts, tools, transcript};
 use crate::config::Paths;
@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -71,6 +72,7 @@ enum Waiting {
         #[serde(default)] edit: Option<super::driver::PermissionEdit>,
         #[serde(default)] tracked: bool,
         #[serde(default)] remember_path: bool,
+        #[serde(default)] scope_unknown: bool,
     },
     Retry { id: i64, task: TaskId },
 }
@@ -152,7 +154,7 @@ pub struct Engine {
     memory_lease: Option<crate::launch::ActiveSessionLock>,
     source: DriverSource,
     drivers: BTreeMap<Role, Live>,
-    allowed_paths: BTreeSet<PathBuf>,
+    allowed_paths: BTreeMap<(Role, AgentKind, PathBuf), FileTarget>,
     // Key of the turn already sent to its role's driver; a new key means send (and maybe spawn).
     sent: Option<String>,
     // Text deltas of the open turn, written to its transcript in one piece.
@@ -220,6 +222,20 @@ struct Live {
     deferred_permissions: VecDeque<DriverEvent>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileTarget {
+    parent_device: u64,
+    parent_inode: u64,
+    exists: bool,
+}
+
+impl FileTarget {
+    fn still_matches(self, current: Self) -> bool {
+        self.parent_device == current.parent_device && self.parent_inode == current.parent_inode
+            && (!self.exists || current.exists)
+    }
+}
+
 struct Draining {
     key: String,
     task: Option<TaskId>,
@@ -233,7 +249,7 @@ pub enum Command {
     Steer(String),
     Approvals(Approvals, Option<String>),
     SetRole(Role, Option<RoleConfig>),
-    PickedRole(Role, RoleConfig, Option<(AgentKind, String)>),
+    PickedRole(Role, RoleConfig, Option<RoleConfig>),
     Answer(String),
     Permission(bool),
     AlwaysPermission,
@@ -314,7 +330,7 @@ impl Command {
             "permission" => Command::Permission(args["allowed"].as_bool().context("permission needs a decision")?),
             "pick_role" => Command::PickedRole(text("role").context("role change needs a role")?.parse()?,
                 serde_json::from_value(args["spec"].clone())?,
-                serde_json::from_value(args.get("previous").context("role change needs its original model")?.clone())?),
+                serde_json::from_value(args.get("previous").context("role change needs its original spec")?.clone())?),
             "set_role" => Command::SetRole(text("role").context("role change needs a role")?.parse()?,
                 serde_json::from_value(args.get("spec").context("role change needs a spec")?.clone())?),
             "pause" => Command::Pause,
@@ -401,7 +417,7 @@ impl Engine {
         };
         let review = (has_goal && request.preset == "review-only")
             .then(|| Self::review_start(&roles, &runtime.config, &tracker.cwd, request.goal)).flatten();
-        let mut engine = Self { store, paths, sid, tracker, runtime, owns_memory_pass: false, memory_lease: None, roles, source, drivers: BTreeMap::new(), allowed_paths: BTreeSet::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None };
+        let mut engine = Self { store, paths, sid, tracker, runtime, owns_memory_pass: false, memory_lease: None, roles, source, drivers: BTreeMap::new(), allowed_paths: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None };
         // A git-mode start switched to the crew branch: any failure before the commit goes back.
         match engine.publish(&request, has_goal, review_snapshots, review) {
             Ok(()) => Ok(engine),
@@ -475,10 +491,15 @@ impl Engine {
         let mut runtime = load_runtime(&store.conn, sid, &row.runtime)?;
         if let Some(turn) = runtime.active.as_mut() { turn.driver_id = None; }
         ensure!(runtime.fixture == source.fixture_id()?, "driver source does not match the saved crew");
-        let engine = Self {
+        let mut engine = Self {
             store, paths, sid: sid.into(), roles: row.roles, runtime, owns_memory_pass: false, memory_lease: None, source,
-            tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), allowed_paths: BTreeSet::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None,
+            tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), allowed_paths: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None,
         };
+        if engine.has_orphaned_permission()
+            && let Ok(_lock) = crate::launch::ActiveSessionLock::try_acquire(&engine.paths, sid)
+        {
+            engine.reload()?;
+        }
         Ok(engine)
     }
 
@@ -601,8 +622,8 @@ impl Engine {
     pub fn command(&mut self, command: Command) -> Result<()> {
         let command = match command {
             Command::PickedRole(role, spec, previous) => {
-                let current = self.roles.get(&role).and_then(Option::as_ref).map(|spec| (spec.agent, spec.model.as_str()));
-                ensure!(current == previous.as_ref().map(|(agent, model)| (*agent, model.as_str())),
+                let current = self.roles.get(&role).and_then(Option::as_ref);
+                ensure!(current == previous.as_ref(),
                     "{role} changed while choosing; reopen the picker");
                 Command::SetRole(role, Some(spec))
             }
@@ -877,9 +898,10 @@ impl Engine {
             }
             Command::Permission(_) | Command::AlwaysPermission => {
                 let allowed = !matches!(command, Command::Permission(false));
-                let Some(Waiting::Permission { id, request, path, edit, remember_path, .. }) = self.runtime.waiting.clone() else {
+                let Some(Waiting::Permission { id, request, path, edit, remember_path, scope_unknown, .. }) = self.runtime.waiting.clone() else {
                     bail!("crew is not waiting for a permission decision");
                 };
+                ensure!(!allowed || !scope_unknown, "the agent did not say what it wants to change");
                 let active = self.runtime.active.as_mut().context("permission has no active turn")?;
                 let role = active.assignment.role;
                 let remember = if matches!(command, Command::AlwaysPermission) {
@@ -890,13 +912,16 @@ impl Engine {
                     && let Some(task) = active.assignment.task
                     && let Some(path) = path.as_deref().and_then(|path| permission_path(&self.tracker, &self.paths, role, path).ok())
                 {
-                    let _ = self.tracker.before_edit(task, &path);
+                    let _ = self.tracker.before_edit(task, &path.0);
                 }
-                let live = self.drivers.get_mut(&role);
-                // A restored engine has no pending native request to grant.
-                let can_remember = live.is_some();
-                if let Some(live) = live { live.driver.answer(request, Answer::Permission(allowed))?; }
-                if allowed { active.granted_path = path; }
+                let agent = if let Some(live) = self.drivers.get_mut(&role) {
+                    live.driver.answer(request, Answer::Permission(allowed))?;
+                    Some(live.agent)
+                } else {
+                    ensure!(matches!(self.source, DriverSource::Mock(_)), "permission request has no live agent");
+                    None
+                };
+                if allowed { active.granted_path = path.map(|path| self.tracker.cwd.join(path)); }
                 self.runtime.waiting = None;
                 db::resolve(&tx, &self.sid, id, "answered", &json!(allowed), "you")?;
                 tx.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2",
@@ -904,10 +929,10 @@ impl Engine {
                 self.runtime.status = Status::Running;
                 self.runtime.restart_clock();
                 self.log(&tx, "permission_answer", None, if allowed { "Allowed" } else { "Denied" }, json!(id))?;
-                if let Some(path) = remember.filter(|_| can_remember) {
+                if let Some(((path, parent), agent)) = remember.zip(agent) {
                     self.checkpoint(&tx)?;
                     tx.commit()?;
-                    self.allowed_paths.insert(path);
+                    self.allowed_paths.insert((role, agent, path), parent);
                     return Ok(());
                 }
             }
@@ -950,7 +975,10 @@ impl Engine {
         {
             // Waiting for the user is not a stall: the clock starts again after the answer.
             self.last_activity = None;
-            if let Some(event) = live.driver.poll()? {
+            let event = live.driver.poll().unwrap_or_else(|error| Some(DriverEvent::Exited {
+                code: None, error: Some(format!("{error:#}")),
+            }));
+            if let Some(event) = event {
                 match &event {
                     DriverEvent::Permission { .. } => {
                         live.deferred_permissions.push_back(event);
@@ -1460,32 +1488,48 @@ impl Engine {
                 self.runtime.queue.push_front(turn.assignment.clone());
                 self.log(&tx, "driver_exit", Some(&turn), error.as_deref().unwrap_or("Role exited"), json!(code))?;
             }
-            DriverEvent::Permission { id, description, path, edit } => {
+            DriverEvent::Permission { id, description, path, edit, scope_unknown } => {
                 if turn.approvals == Some(Approvals::Ask) {
                     let exact = path.as_deref().filter(|_| edit.is_some())
                         .and_then(|path| permission_path(&self.tracker, &self.paths, role, Path::new(path)).ok());
+                    let remember_path = !scope_unknown && exact.is_some() && edit.as_ref()
+                        .is_some_and(|edit| matches!(edit.kind, Some(PatchKind::Add | PatchKind::Update)));
                     let tracked = exact.as_ref().zip(turn.assignment.task)
-                        .is_some_and(|(path, task)| self.tracker.has_snapshot_baseline(task, path));
-                    if let Some(path) = exact.as_ref().filter(|path| self.allowed_paths.contains(*path))
-                        && let Some(live) = self.drivers.get_mut(&role)
+                        .is_some_and(|((path, _), task)| self.tracker.has_snapshot_baseline(task, path));
+                    let mut granted = false;
+                    if remember_path && let Some(live) = self.drivers.get_mut(&role)
+                        && let Some((resolved, target)) = &exact && let Some(requested) = path.as_deref()
                     {
-                        if self.tracker.mode == Changes::Snapshots && let Some(task) = turn.assignment.task {
-                            let _ = self.tracker.before_edit(task, path);
+                        let key = (role, live.agent, resolved.clone());
+                        if self.allowed_paths.get(&key).is_some_and(|grant| grant.still_matches(*target)) {
+                            if self.tracker.mode == Changes::Snapshots && let Some(task) = turn.assignment.task {
+                                let _ = self.tracker.before_edit(task, resolved);
+                            }
+                            if permission_path(&self.tracker, &self.paths, role, Path::new(requested))
+                                .is_ok_and(|(path, current)| path == *resolved && current == *target)
+                            {
+                                live.driver.answer(id.clone(), Answer::Permission(true))?;
+                                turn.granted_path = Some(resolved.clone());
+                                self.allowed_paths.insert(key, *target);
+                                self.log(&tx, "permission_remembered", Some(&turn),
+                                    &format!("Allowed by remembered path · {}", resolved.display()), json!(resolved))?;
+                                granted = true;
+                            } else {
+                                self.allowed_paths.remove(&key);
+                            }
+                        } else {
+                            self.allowed_paths.remove(&key);
                         }
-                        live.driver.answer(id.clone(), Answer::Permission(true))?;
-                        turn.granted_path = Some(path.clone());
-                        self.log(&tx, "permission_remembered", Some(&turn),
-                            &format!("Allowed by remembered path · {}", path.display()), json!(path))?;
-                    } else {
-                        let remember_path = exact.is_some();
+                    }
+                    if !granted {
                         let path = if matches!(self.source, DriverSource::Mock(_)) && edit.is_none() && path.is_some() {
                             Some(write_path(&self.tracker, &self.paths, &turn, path.as_deref().unwrap_or_default())?)
                         } else {
-                            exact.or_else(|| path.as_ref().map(PathBuf::from))
+                            path.as_ref().map(PathBuf::from)
                         };
                         let key = db::enqueue(&tx, &self.sid, role, &turn.key, "permission", &json!({"description":description,"path":path}))?;
                         self.runtime.waiting = Some(Waiting::Permission { id: key, request: id.clone(), path,
-                            description: Some(description.clone()), edit: edit.clone(), tracked, remember_path });
+                            description: Some(description.clone()), edit: edit.clone(), tracked, remember_path, scope_unknown: *scope_unknown });
                         self.runtime.status = Status::Waiting;
                         tx.execute("UPDATE crew_roles SET status='waiting' WHERE session_id=?1 AND role=?2",
                             params![self.sid, role.to_string()])?;
@@ -1504,6 +1548,24 @@ impl Engine {
                 terminal = true;
             }
             DriverEvent::FileChange { path, patch, kind, .. } => {
+                let changed = self.tracker.cwd.join(path);
+                match kind {
+                    Some(PatchKind::Delete) => self.allowed_paths.retain(|(_, _, granted), _| *granted != changed),
+                    Some(PatchKind::Move { destination }) => {
+                        let destination = self.tracker.cwd.join(destination);
+                        self.allowed_paths.retain(|(_, _, granted), _| *granted != changed && *granted != destination);
+                    }
+                    Some(PatchKind::Add | PatchKind::Update) => {
+                        if let Some(live) = self.drivers.get(&role)
+                            && let Ok((path, current)) = permission_path(&self.tracker, &self.paths, role, &changed)
+                            && let Some(target) = self.allowed_paths.get_mut(&(role, live.agent, path))
+                            && target.still_matches(current)
+                        {
+                            *target = current;
+                        }
+                    }
+                    None => {}
+                }
                 if matches!(self.source, DriverSource::Mock(_)) {
                     // A fixture cannot claim a write that was never authorized or seen.
                     let task = turn.assignment.task.context("edit has no task")?;
@@ -1588,7 +1650,9 @@ impl Engine {
                 || matches!(event, DriverEvent::TurnDone { .. } | DriverEvent::Exited { .. } | DriverEvent::RateLimited { .. }))
         {
             db::resolve(&tx, &self.sid, *id, "cancelled", &Value::Null, "engine")?;
-            self.log(&tx, "permission_cancelled", Some(&turn), "Native permission request ended", json!(id))?;
+            let message = if matches!(event, DriverEvent::Exited { .. }) { PERMISSION_RESTART }
+                else { "Native permission request ended" };
+            self.log(&tx, "permission_cancelled", Some(&turn), message, json!(id))?;
             self.runtime.waiting = None;
             if self.runtime.status == Status::Waiting {
                 self.runtime.status = Status::Running;
@@ -1759,18 +1823,25 @@ fn track_edit(tracker: &mut Tracker, paths: &Paths, role: Role, task: TaskId,
     }
 }
 
-fn permission_path(tracker: &Tracker, paths: &Paths, role: Role, path: &Path) -> Result<PathBuf> {
+fn permission_path(tracker: &Tracker, paths: &Paths, role: Role, path: &Path) -> Result<(PathBuf, FileTarget)> {
     ensure!(path.file_name().is_some() && !path.as_os_str().as_encoded_bytes().iter().any(|b| b"*?[]{}~".contains(b))
         && !path.as_os_str().as_encoded_bytes().ends_with(b"/"), "an exact file path is required");
     let path = edit_path(tracker, paths, role, path)?;
     let parent = path.parent().context("file path needs a parent")?;
-    ensure!(parent.canonicalize()? == parent, "file parent is not resolved");
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) => ensure!(meta.is_file(), "not a regular file"),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+    let resolved = parent.canonicalize()?;
+    ensure!(resolved == parent, "file parent is not resolved");
+    let metadata = std::fs::symlink_metadata(&resolved)?;
+    ensure!(metadata.is_dir(), "file parent is not a directory");
+    let exists = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "not a regular file");
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => return Err(err.into()),
-    }
-    Ok(path)
+    };
+    Ok((resolved.join(path.file_name().context("missing file name")?),
+        FileTarget { parent_device: metadata.dev(), parent_inode: metadata.ino(), exists }))
 }
 
 fn edit_path(tracker: &Tracker, paths: &Paths, role: Role, path: &Path) -> Result<PathBuf> {
@@ -2364,6 +2435,8 @@ pub fn apply_direct(mut engine: Engine, command: Command, request: Option<i64>) 
     Ok(engine.runtime.status.to_string())
 }
 
+const PERMISSION_RESTART: &str = "Agent process ended while waiting for permission. The turn starts again when you resume.";
+
 pub(super) static INTERRUPT: AtomicBool = AtomicBool::new(false);
 
 impl Engine {
@@ -2374,11 +2447,31 @@ impl Engine {
         })
     }
 
+    fn has_orphaned_permission(&self) -> bool {
+        !matches!(self.source, DriverSource::Mock(_))
+            && matches!(self.runtime.waiting, Some(Waiting::Permission { .. }))
+            && self.runtime.active.as_ref().is_some_and(|turn| !self.drivers.contains_key(&turn.assignment.role))
+    }
+
     fn reload(&mut self) -> Result<()> {
         let row = db::crew(&self.store.conn, &self.sid)?;
         self.runtime = load_runtime(&self.store.conn, &self.sid, &row.runtime)?;
         self.roles = row.roles;
         self.tracker = serde_json::from_str(&row.tracker)?;
+        if self.has_orphaned_permission() {
+            let tx = self.store.immediate_tx()?;
+            let Some(Waiting::Permission { id, .. }) = self.runtime.waiting.take() else { unreachable!() };
+            let turn = self.runtime.active.clone().context("permission has no active turn")?;
+            self.runtime.status = Status::Paused;
+            self.runtime.limit_pause = false;
+            self.runtime.queue.push_front(turn.assignment.clone());
+            db::resolve(&tx, &self.sid, id, "cancelled", &Value::Null, "engine")?;
+            discard_calls(&tx, &self.sid, &db::inbox(&tx, &self.sid, &turn.key)?)?;
+            close_turn(&tx, &self.sid, &mut self.runtime, &turn, "paused")?;
+            self.log(&tx, "permission_cancelled", Some(&turn), PERMISSION_RESTART, json!(id))?;
+            self.checkpoint(&tx)?;
+            tx.commit()?;
+        }
         if let Some(active) = self.runtime.active.as_mut()
             && !self.drivers.contains_key(&active.assignment.role)
             && active.driver_id.take().is_some()

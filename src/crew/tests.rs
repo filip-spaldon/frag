@@ -4,10 +4,11 @@ use super::driver::mock::MockDriver;
 use super::driver::{Answer, Applied, Driver, DriverEvent, DriverFactory, DriverSource, RequestId, StubFactory, TurnInput, mock::Script};
 use super::config::RoleConfig;
 use super::engine::{Command, Engine, NewCrew};
-use super::model::{Approvals, Changes, ContextUsage, Questions, Role, TaskStatus};
+use super::model::{Approvals, Changes, Check, ContextUsage, Questions, Role, TaskStatus};
 use super::{tools, transcript};
 use crate::config::{Config, Paths};
 use crate::mcp::Server;
+use crate::model::AgentKind;
 use crate::store::Store;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -466,7 +467,7 @@ fn approvals_apply_next_turn_and_pin_one_fixture_write() -> Result<()> {
     let fixture = Fixture::new(Script([
         (Role::Coordinator, vec![direct(), vec![assign(Role::Executor)]]),
         (Role::Executor, vec![vec![write("sample", "first"), done()], vec![
-            DriverEvent::Permission { id: "p".into(), description: "Change sample".into(), path: Some("sample".into()), edit: None },
+            DriverEvent::Permission { id: "p".into(), description: "Change sample".into(), path: Some("sample".into()), edit: None, scope_unknown: false },
             write("sample", "allowed"), write("other", "blocked"), done(),
         ]]),
         (Role::Tester, vec![vec![test("fail")]]),
@@ -1846,7 +1847,7 @@ fn drain_denies_permissions_interrupts_questions_and_honors_ctrl_c() -> Result<(
     transcript::user(&store.conn, &sid, Role::Executor, "k1", "Work")?;
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut driver = Idle { log: log.clone(), events: [
-        DriverEvent::Permission { id: "p1".into(), description: "write x".into(), path: Some("x".into()), edit: None },
+        DriverEvent::Permission { id: "p1".into(), description: "write x".into(), path: Some("x".into()), edit: None, scope_unknown: false },
         DriverEvent::Question { id: "q1".into(), text: "which?".into(), options: vec![] },
     ].into() };
     let clean = super::engine::drain_driver(&store.conn, &sid, Role::Executor, &mut driver, "k1", &|| Ok(false), &mut |_| Ok(()))?;
@@ -2099,8 +2100,8 @@ fn native_permission_cancellation_clears_the_waiting_crew() -> Result<()> {
     let script = Script([
         (Role::Coordinator, vec![direct(), vec![message("Accepted.")]]),
         (Role::Executor, vec![vec![
-            DriverEvent::Permission { id: "request".into(), description: "Edit".into(), path: None, edit: None },
-            DriverEvent::Permission { id: "next".into(), description: "Second edit".into(), path: None, edit: None },
+            DriverEvent::Permission { id: "request".into(), description: "Edit".into(), path: None, edit: None, scope_unknown: false },
+            DriverEvent::Permission { id: "next".into(), description: "Second edit".into(), path: None, edit: None, scope_unknown: false },
             DriverEvent::PermissionCancelled { id: "request".into() },
             done(),
         ]]),
@@ -2138,9 +2139,9 @@ fn native_permission_cancellation_clears_the_waiting_crew() -> Result<()> {
 #[test]
 fn remembered_permission_is_exact_revalidates_symlinks_and_stays_out_of_runtime() -> Result<()> {
     use super::driver::PermissionEdit;
-    let edit = || Some(PermissionEdit { tool: "Edit".into(), patch: Some("+line".into()) });
+    let edit = || Some(PermissionEdit { tool: "Edit".into(), patch: Some("+line".into()), kind: Some(super::driver::PatchKind::Update), text_edit: None });
     let permission = |id: &str, path: &str, edit| DriverEvent::Permission {
-        id: id.into(), description: "Edit".into(), path: Some(path.into()), edit,
+        id: id.into(), description: "Edit".into(), path: Some(path.into()), edit, scope_unknown: false,
     };
     let fixture = Fixture::new(Script([
         (Role::Coordinator, vec![direct()]),
@@ -2192,6 +2193,174 @@ fn remembered_permission_is_exact_revalidates_symlinks_and_stays_out_of_runtime(
     Ok(())
 }
 
+fn file_permission(id: &str, path: &str, kind: super::driver::PatchKind) -> DriverEvent {
+    DriverEvent::Permission { id: id.into(), description: "File change".into(), path: Some(path.into()),
+        edit: Some(super::driver::PermissionEdit { tool: "apply_patch".into(), patch: Some("+line".into()),
+            kind: Some(kind), text_edit: None }), scope_unknown: false }
+}
+
+fn wait_for_permission(fixture: &Fixture, engine: &mut Engine, request: &str) -> Result<i64> {
+    let sid = engine.id().to_owned();
+    for _ in 0..50 {
+        let saved = runtime(fixture, &sid)?;
+        if let Some(id) = saved["waiting"]["Permission"]["id"].as_i64() {
+            assert_eq!(saved["waiting"]["Permission"]["request"], request);
+            return Ok(id);
+        }
+        assert!(engine.step()?, "crew stopped before request {request}");
+    }
+    anyhow::bail!("missing permission request {request}")
+}
+
+#[test]
+fn remembered_permission_cannot_grant_delete_rename_or_another_role() -> Result<()> {
+    use super::driver::PatchKind;
+    let path = "tests/sample";
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct()]),
+        (Role::Executor, vec![vec![
+            file_permission("remember", path, PatchKind::Add),
+            write(path, "new test"),
+            file_permission("delete", path, PatchKind::Delete),
+            file_permission("rename", path, PatchKind::Move { destination: "tests/other".into() }),
+            done(),
+        ]]),
+        (Role::Tester, vec![vec![file_permission("tester", path, PatchKind::Update)]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig { changes: Changes::Snapshots, approvals: Approvals::Ask, test: Check::Auto, ..off() })?;
+    let executor = db::crew(&fixture.store()?.conn, engine.id())?.roles[&Role::Executor].clone();
+    engine.command(Command::SetRole(Role::Tester, executor))?;
+    let id = wait_for_permission(&fixture, &mut engine, "remember")?;
+    engine.apply(Command::AlwaysPermission, Some(id))?;
+    for request in ["delete", "rename"] {
+        let id = wait_for_permission(&fixture, &mut engine, request)?;
+        assert!(engine.apply(Command::AlwaysPermission, Some(id)).is_err());
+        engine.apply(Command::Permission(false), Some(id))?;
+    }
+    wait_for_permission(&fixture, &mut engine, "tester")?;
+    assert_eq!(engine.active_role_key().unwrap().0, Role::Tester);
+    Ok(())
+}
+
+#[test]
+fn remembered_permission_cannot_grant_an_edit_for_a_replacement_agent() -> Result<()> {
+    use super::driver::PatchKind;
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct()]),
+        (Role::Executor, vec![vec![
+            file_permission("remember", "sample", PatchKind::Add),
+            DriverEvent::Exited { code: Some(1), error: None },
+        ], vec![file_permission("new-agent", "sample", PatchKind::Update)]]),
+    ].into()))?;
+    let (source, _) = spy(&fixture.script, BTreeMap::new());
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(),
+        CrewConfig { approvals: Approvals::Ask, ..off() }, source, NewCrew {
+            title: "Agent changed", goal: "Update sample", folder: &fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    let id = wait_for_permission(&fixture, &mut engine, "remember")?;
+    engine.apply(Command::AlwaysPermission, Some(id))?;
+    drive(&mut engine)?;
+    let mut spec = db::crew(&fixture.store()?.conn, engine.id())?.roles[&Role::Executor].clone().unwrap();
+    spec.agent = if spec.agent == AgentKind::Codex { AgentKind::Claude } else { AgentKind::Codex };
+    engine.command(Command::SetRole(Role::Executor, Some(spec)))?;
+    engine.command(Command::Resume)?;
+    wait_for_permission(&fixture, &mut engine, "new-agent")?;
+    Ok(())
+}
+
+#[test]
+fn remembered_permission_rechecks_parent_identity_and_forgets_deleted_paths() -> Result<()> {
+    use super::driver::PatchKind;
+    let path = "tests/sample";
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct()]),
+        (Role::Executor, vec![vec![
+            file_permission("remember", path, PatchKind::Update),
+            file_permission("parent-replaced", path, PatchKind::Update),
+            file_permission("delete", path, PatchKind::Delete),
+            DriverEvent::FileChange { path: path.into(), added: 0, removed: 1, patch: None, kind: Some(PatchKind::Delete) },
+            file_permission("after-delete", path, PatchKind::Add),
+        ]]),
+    ].into()))?;
+    fs::write(fixture.folder.join(path), "original")?;
+    let (source, _) = spy(&fixture.script, BTreeMap::new());
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(),
+        CrewConfig { approvals: Approvals::Ask, ..off() }, source, NewCrew {
+            title: "Parent changed", goal: "Update sample", folder: &fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    let id = wait_for_permission(&fixture, &mut engine, "remember")?;
+    engine.apply(Command::AlwaysPermission, Some(id))?;
+    fs::rename(fixture.folder.join("tests"), fixture.folder.join("old-tests"))?;
+    fs::create_dir(fixture.folder.join("tests"))?;
+    fs::write(fixture.folder.join(path), "replacement")?;
+    let id = wait_for_permission(&fixture, &mut engine, "parent-replaced")?;
+    engine.apply(Command::AlwaysPermission, Some(id))?;
+    let id = wait_for_permission(&fixture, &mut engine, "delete")?;
+    engine.apply(Command::Permission(true), Some(id))?;
+    // The path can be recreated before the provider reports completion.
+    fs::remove_file(fixture.folder.join(path))?;
+    fs::write(fixture.folder.join(path), "recreated")?;
+    wait_for_permission(&fixture, &mut engine, "after-delete")?;
+    Ok(())
+}
+
+#[test]
+fn unknown_permission_scope_cannot_be_approved_through_engine_commands() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct()]),
+        (Role::Executor, vec![vec![DriverEvent::Permission { id: "unknown".into(), description: "Edit".into(),
+            path: None, edit: None, scope_unknown: true }]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig { approvals: Approvals::Ask, ..off() })?;
+    let id = wait_for_permission(&fixture, &mut engine, "unknown")?;
+    assert!(engine.apply(Command::Permission(true), Some(id)).is_err());
+    assert!(engine.apply(Command::Answer("allow".into()), Some(id)).is_err());
+    assert!(engine.apply(Command::AlwaysPermission, Some(id)).is_err());
+    engine.apply(Command::Permission(false), Some(id))?;
+    Ok(())
+}
+
+#[test]
+fn restoring_an_orphaned_native_permission_restarts_only_after_resume() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct()]),
+        (Role::Executor, vec![vec![file_permission("fresh", "sample", super::driver::PatchKind::Add)]]),
+    ].into()))?;
+    let (source, _) = spy(&fixture.script, BTreeMap::new());
+    let mut original = Engine::create(fixture.store()?, fixture.paths.clone(),
+        CrewConfig { approvals: Approvals::Ask, ..off() }, source, NewCrew {
+            title: "Lost process", goal: "Update sample", folder: &fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    let id = wait_for_permission(&fixture, &mut original, "fresh")?;
+    let sid = original.id().to_owned();
+    let (source, seen) = spy(&fixture.script, BTreeMap::new());
+    let lock = crate::launch::ActiveSessionLock::try_acquire(&fixture.paths, &sid)?;
+    let store = fixture.store()?;
+    drop(Engine::restore(fixture.store()?, fixture.paths.clone(), &sid, source)?);
+    assert_eq!(db::crew(&store.conn, &sid)?.status, "waiting");
+    drop(original);
+    drop(lock);
+
+    let (source, seen_after) = spy(&fixture.script, BTreeMap::new());
+    let mut engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &sid, source)?;
+    assert_eq!(db::crew(&store.conn, &sid)?.status, "paused");
+    assert_eq!(db::inbox_result(&store.conn, &sid, id)?.0, "cancelled");
+    assert!(engine.apply(Command::Permission(true), Some(id)).is_err());
+    assert!(!engine.step()?);
+    assert!(seen.lock().unwrap().is_empty() && seen_after.lock().unwrap().is_empty());
+    let events = db::events(&store.conn, &sid)?;
+    assert!(events.iter().any(|event| event.kind == "permission_cancelled" && event.text.contains("turn starts again")));
+    assert!(!events.iter().any(|event| event.kind == "permission_answer"));
+    engine.command(Command::Resume)?;
+    let next = wait_for_permission(&fixture, &mut engine, "fresh")?;
+    assert_ne!(id, next);
+    assert_eq!(seen_after.lock().unwrap().len(), 1);
+    Ok(())
+}
+
 #[test]
 fn denying_a_file_permission_does_not_add_it_to_snapshots() -> Result<()> {
     use super::driver::PermissionEdit;
@@ -2199,7 +2368,8 @@ fn denying_a_file_permission_does_not_add_it_to_snapshots() -> Result<()> {
         (Role::Coordinator, vec![direct()]),
         (Role::Executor, vec![vec![DriverEvent::Permission {
             id: "denied".into(), description: "Edit".into(), path: Some("new-file".into()),
-            edit: Some(PermissionEdit { tool: "Edit".into(), patch: Some("+line".into()) }),
+            scope_unknown: false,
+            edit: Some(PermissionEdit { tool: "Edit".into(), patch: Some("+line".into()), kind: Some(super::driver::PatchKind::Update), text_edit: None }),
         }, done()]]),
     ].into()))?;
     let mut engine = fixture.create(CrewConfig { changes: Changes::Snapshots, approvals: Approvals::Ask, ..off() })?;
@@ -2225,10 +2395,28 @@ fn picked_role_rejects_an_effort_after_a_queued_same_agent_model_change() -> Res
     engine.command(Command::SetRole(Role::Executor, Some(replacement)))?;
     let mut picked = original.clone();
     picked.effort = "high".into();
-    let wire = Command::PickedRole(Role::Executor, picked, Some((original.agent, original.model))).to_wire(None);
+    let wire = Command::PickedRole(Role::Executor, picked, Some(original)).to_wire(None);
     let (command, request) = Command::from_wire(&wire)?;
     assert!(engine.apply(command, request).is_err());
     assert_eq!(db::crew(&fixture.store()?.conn, &sid)?.roles[&Role::Executor].as_ref().unwrap().model, "replacement");
+    Ok(())
+}
+
+#[test]
+fn effort_pick_rejects_an_intervening_subagent_change() -> Result<()> {
+    let fixture = Fixture::new(Script::default())?;
+    let mut engine = fixture.create(off())?;
+    let sid = engine.id().to_owned();
+    let original = db::crew(&fixture.store()?.conn, &sid)?.roles[&Role::Executor].clone().unwrap();
+    let mut picked = original.clone();
+    picked.effort = "high".into();
+    let wire = Command::PickedRole(Role::Executor, picked, Some(original.clone())).to_wire(None);
+    let mut replacement = original;
+    replacement.subagents = vec!["-".into()];
+    engine.command(Command::SetRole(Role::Executor, Some(replacement.clone())))?;
+    let (command, request) = Command::from_wire(&wire)?;
+    assert!(engine.apply(command, request).is_err());
+    assert_eq!(db::crew(&fixture.store()?.conn, &sid)?.roles[&Role::Executor], Some(replacement));
     Ok(())
 }
 

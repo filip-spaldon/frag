@@ -122,6 +122,11 @@ impl JsonChild {
     #[cfg(test)]
     pub fn pid(&self) -> u32 { self.child.id() }
 
+    pub fn ensure_running(&mut self) -> Result<()> {
+        anyhow::ensure!(self.child.try_wait()?.is_none(), "agent process ended before the reply");
+        Ok(())
+    }
+
     /// Writes one JSON value and a newline to the child.
     pub fn send(&mut self, value: &Value) -> Result<()> {
         let stdin = self.stdin.as_mut().context("child stdin is closed")?;

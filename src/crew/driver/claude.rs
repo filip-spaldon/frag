@@ -127,15 +127,15 @@ impl ClaudeDriver {
                         let input = &request["input"];
                         let edit = match tool {
                             "Edit" => input["old_string"].as_str().zip(input["new_string"].as_str()).map(|(old, new)| {
-                                let patch = [('-', old), ('+', new)].into_iter().flat_map(|(mark, text)|
-                                    text.lines().map(move |line| format!("{mark}{line}"))).collect::<Vec<_>>().join("\n");
                                 let tool = if input["replace_all"] == true { "Edit (all matches)" } else { tool };
-                                super::PermissionEdit { tool: tool.into(), patch: Some(patch) }
+                                super::PermissionEdit { tool: tool.into(), patch: None, kind: Some(super::PatchKind::Update),
+                                    text_edit: Some(super::TextEdit { old: old.into(), new: new.into() }) }
                             }),
-                            "Write" => Some(super::PermissionEdit { tool: tool.into(), patch: None }),
+                            "Write" => Some(super::PermissionEdit { tool: tool.into(), patch: None,
+                                kind: Some(super::PatchKind::Update), text_edit: None }),
                             _ => None,
                         };
-                        let description = if edit.as_ref().is_some_and(|edit| edit.patch.is_some()) {
+                        let description = if edit.as_ref().is_some_and(|edit| edit.text_edit.is_some()) {
                             tool.to_owned()
                         } else {
                             let mut details = input.clone();
@@ -145,7 +145,7 @@ impl ClaudeDriver {
                         self.events.push_back(DriverEvent::Permission {
                             id: id.into(), description,
                             path: input["file_path"].as_str().map(str::to_owned),
-                            edit,
+                            edit, scope_unknown: false,
                         });
                     }
                 }
@@ -256,6 +256,7 @@ impl Driver for ClaudeDriver {
                 json!({"behavior":"allow","updatedInput":input})
             }
         };
+        self.child.ensure_running()?;
         self.child.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}}))?;
         self.pending.remove(&id);
         Ok(())

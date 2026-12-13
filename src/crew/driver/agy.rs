@@ -340,7 +340,7 @@ impl Driver for AgyDriver {
         ensure!(turn.images.is_empty() || self.image_prompts, "Antigravity did not advertise image prompts");
         // LIVE-CHECK: Phase 0 used prompt text. Agy advertised a vendor-specific
         // _meta systemPrompt extension but its request shape and behavior are unverified.
-        let text = match self.preamble.take() {
+        let text = match self.preamble.as_deref() {
             Some(preamble) if !preamble.is_empty() => format!("{preamble}\n\n{}", turn.text),
             _ => turn.text,
         };
@@ -352,6 +352,7 @@ impl Driver for AgyDriver {
         let id = self.rpc.request("session/prompt", json!({
             "sessionId":self.session,"prompt":prompt,
         }))?;
+        self.preamble = None;
         self.active = Some((id, turn.role));
         self.interrupted = false;
         self.structured = turn.output_schema.is_some();

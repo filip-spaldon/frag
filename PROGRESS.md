@@ -1023,3 +1023,23 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   the live-to-captured Diff transition. An isolated Claude startup probe wrote no transcript.
 - Open: verify Claude login renewal with a signed-in account, run a real crew with this version,
   and check the real TUI in tmux at 160x8, 120x30, 60x16 and 50x30.
+
+### 2026-12-13 · crew phase 14: part D review fixes (message box, images, `/changes`)
+- Images & drivers: `images::outside_frag_data` checks canonicalized `config_dir`/`data_dir`/`state_dir`
+  to prevent symlinked XDG bypasses; `images::store` and `Image::path` validate session IDs;
+  `images::dimensions` handles standalone JPEG markers (`0x01`, `0xd0..=0xd8`) and rejects `0x00`;
+  `images::data`/`verify` check magic bytes and Codex verifies `localImage` files before sending;
+  `AgyDriver::send` keeps `preamble` until `session/prompt` succeeds; `Engine::send_turn` caps
+  accumulated images across multiple user messages in one goal at the latest 10.
+- `/changes`: `Command::Changes` also rejects switching while any role turn is active, while
+  waiting on permission/retry, or while a task is `Blocked`.
+- Message box & clipboard: `clipboard` shares one 2 s deadline across tools, stops immediately on
+  timeout / >5 MiB / cancellation instead of falling through, can be cancelled with `esc`, and
+  discards late results if the console became read-only or switched to an answer/command prompt;
+  `paste_image_path` supports `./` relative paths while still rejecting `..` and protected paths;
+  empty `@` mention menus let `enter`/`tab` pass through; `tab`/`backtab` and `F4` close open
+  message menus cleanly.
+- Verified: `cargo build --offline`, 819 workspace tests (0 failed, 2 ignored; +8 new tests),
+  strict all-targets Clippy 0 warnings, and `capture_crew` passed.
+- Open: step 2 (review part F), softer user message background, part G (slimmer roles), flaky
+  `memory::index` test, and final tmux check/report.

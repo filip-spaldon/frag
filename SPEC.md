@@ -1207,7 +1207,8 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   Artifact and protected names are relative to the repository or snapshot root. Actual agent,
   SSH and frag directories are protected by absolute path. frag never pushes.
 - `off`: edited files only, listed from events; no undo.
-- `/changes` chooses the tracking mode for the next task and is refused while a task is running.
+- `/changes` chooses the tracking mode for the next task and is refused while a task is running or
+  blocked, a review is in progress, a role turn is active, or the crew is waiting on permission/retry.
   Entering Git requires a clean repository root. Earlier tasks keep their original Diff and undo.
   A crew branch stays available for finishing while another mode is active.
 - Undo names the task, selected file or files, source snapshot or commit, and effect. It requires
@@ -1562,12 +1563,15 @@ active gives way to the title and State.
   /subagents /rename /pause /resume /steer /stop /fix /undo`. They use the crew engine's
   command inbox. Role commands open a role list first, then the live agent, model, effort or
   subagent list, or the on/off choices for optional roles. Undo requires typing `undo`.
-  `ctrl+v` reads an image using `wl-paste`, `xclip`, `pngpaste` or `osascript`. Pasting or
-  picking an image path also attaches it. The Message pane shows `[image 1 · 1101x141]`; Backspace
-  at the start of the field removes the last attachment. A message can attach up to ten PNG,
-  JPEG, WebP or GIF files of at most 5 MiB each. Protected files and symbolic links are rejected.
+  `ctrl+v` reads an image using `wl-paste`, `xclip`, `pngpaste` or `osascript` under a shared
+  deadline (`esc` cancels an in-flight read; timeouts and >5 MiB responses fail immediately). Pasting
+  or picking an image path (including `./` relative paths) also attaches it. The Message pane shows
+  `[image 1 · 1101x141]`; Backspace at the start of the field removes the last attachment. A message
+  can attach up to ten PNG, JPEG, WebP or GIF files of at most 5 MiB each, and each turn forwards at
+  most the ten most recent goal images. Protected files (including through symlinked frag data roots)
+  and symbolic links are rejected.
   The session keeps private copies (0600) until purge. Claude receives image content blocks,
-  Codex receives `localImage` items, and Agy receives ACP image blocks. When the Coordinator
+  Codex receives verified `localImage` items, and Agy receives ACP image blocks. When the Coordinator
   delegates, roles receive the goal's images along with the user's message.
   F2 opens scrollable picker details. Refreshing a catalog requires renewed confirmation.
 - Chat projects events into role-turn blocks. Each turn is a rounded card in its agent's color. The

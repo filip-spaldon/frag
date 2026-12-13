@@ -4061,3 +4061,63 @@ fn message_settings_apply_through_the_wire_in_one_crew() -> Result<()> {
     assert!(texts(&fixture, &sid, "role_changed")?.is_empty());
     Ok(())
 }
+
+#[test]
+fn image_forwarding_caps_accumulated_images_at_the_latest_ten() -> Result<()> {
+    let script = Script([
+        (Role::Coordinator, vec![direct(), vec![message("Accepted")], vec![message("Noted")]]),
+        (Role::Executor, vec![vec![done()]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (source, seen) = spy(&script, BTreeMap::new());
+    let mut engine = Engine::create_with_roles(fixture.store()?, fixture.paths.clone(),
+        CrewConfig { memory: Memory::Off, ..off() }, source,
+        NewCrew { title: "Image cap", goal: "", folder: &fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None }, off().preset("default")?)?;
+    let sid = engine.id().to_owned();
+    let mut images = Vec::new();
+    let mut paths = Vec::new();
+    for _ in 0..12 {
+        let draft = super::images::store(&fixture.paths, &sid, b"GIF89a\x01\0\x01\0")?;
+        paths.push(draft.image.path(&fixture.paths, &sid)?);
+        images.push(draft.image.clone());
+        draft.keep();
+    }
+    engine.command(Command::ImageMessage("First six".into(), images[..6].to_vec()))?;
+    assert!(engine.step()?);
+    engine.command(Command::ImageMessage("Next six".into(), images[6..].to_vec()))?;
+    drive(&mut engine)?;
+    let sends = seen.lock().unwrap();
+    let executor: Vec<_> = sends.iter().filter(|turn| turn.role == Role::Executor).collect();
+    assert_eq!(executor.len(), 1);
+    assert_eq!(executor[0].images, paths[2..]);
+    Ok(())
+}
+
+#[test]
+fn changes_switch_is_refused_while_turn_is_active_or_task_is_blocked() -> Result<()> {
+    let fixture = Fixture::new(Script([(Role::Coordinator, vec![vec![message("Done")]])].into()))?;
+    let mut engine = fixture.create(off())?;
+    assert!(engine.step()?);
+    assert!(!runtime(&fixture, engine.id())?["active"].is_null());
+    assert!(db::tasks(&fixture.store()?.conn, engine.id())?.is_empty());
+    assert!(engine.command(Command::Changes(Changes::Snapshots)).unwrap_err().to_string().contains("task is running"));
+    drop(engine);
+
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![assign(Role::Executor)], vec![assign(Role::Executor)]]),
+        (Role::Executor, (0..3).map(|_| vec![write("sample", "new"), done()]).collect()),
+        (Role::Tester, (0..3).map(|_| vec![test("pass")]).collect()),
+        (Role::Reviewer, (0..3).map(|_| vec![review("fail")]).collect()),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    engine.command(Command::Routing(Routing::Fixed))?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    assert_eq!(db::crew(&store.conn, engine.id())?.status, "waiting");
+    assert_eq!(db::tasks(&store.conn, engine.id())?[0].status, TaskStatus::Blocked);
+    assert!(!runtime(&fixture, engine.id())?["waiting"]["Retry"].is_null());
+    assert!(runtime(&fixture, engine.id())?["active"].is_null());
+    assert!(engine.command(Command::Changes(Changes::Snapshots)).unwrap_err().to_string().contains("task is running"));
+    Ok(())
+}

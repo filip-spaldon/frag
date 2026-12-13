@@ -784,6 +784,7 @@ impl Console {
         if handled { return Ok(action); }
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
             if key.code == KeyCode::Tab && !self.panel && !self.read_only() && self.answer.is_none() && self.input.complete() { return Ok(None); }
+            self.cancel_message_menu();
             self.panel = !self.panel;
             return Ok(None);
         }
@@ -795,6 +796,7 @@ impl Console {
             if self.read_only() { return Ok(None); }
             if self.answer.is_some() && key.code == KeyCode::F(4) {
                 self.question_command = self.question_command.is_none().then(Input::default);
+                self.cancel_message_menu();
                 return Ok(None);
             }
             if let Some(command) = &mut self.question_command {
@@ -1107,7 +1109,7 @@ impl Console {
         Ok(())
     }
 
-    pub(super) fn cancel(&mut self) -> bool { self.cancel_message_menu() || self.choose.take().is_some() || self.asking.take().is_some() || self.role_edit.take().is_some() || self.close_picker() || self.subs.take().is_some() || self.diff.cancel() }
+    pub(super) fn cancel(&mut self) -> bool { self.cancel_message_menu() || self.cancel_clipboard() || self.choose.take().is_some() || self.asking.take().is_some() || self.role_edit.take().is_some() || self.close_picker() || self.subs.take().is_some() || self.diff.cancel() }
 
     pub(super) fn submitted(&mut self, request: i64) {
         self.pending.push(request);

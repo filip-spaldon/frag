@@ -357,3 +357,32 @@ print(json.dumps(dict(method='turn/completed', params={'turn':{'id':'turn','stat
     assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
     Box::new(driver).shutdown()
 }
+
+#[test]
+fn codex_rejects_an_invalid_local_image_without_starting_a_turn() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("bad.gif");
+    std::fs::write(&image, b"not a gif")?;
+    let script = r#"
+import json, sys
+def read(): return json.loads(input())
+def reply(req, result): print(json.dumps(dict(id=req['id'], result=result)), flush=True)
+reply(read(), {})
+assert read()['method'] == 'initialized'
+thread = read()
+assert thread['method'] == 'thread/start'
+reply(thread, {'thread':{'id':'thread'}})
+assert sys.stdin.read() == ''
+"#;
+    let mut command = Command::new("python3");
+    command.args(["-u", "-c", script]);
+    let mut driver = CodexDriver::open(&mut command, test_start(), None)?;
+    let mut input = turn("Describe it");
+    input.images.push(image);
+    assert!(driver.send(input).is_err());
+    assert!(!driver.active);
+    driver.rpc.child.close_stdin();
+    assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::Exited { code: Some(0), .. }));
+    Box::new(driver).shutdown()
+}

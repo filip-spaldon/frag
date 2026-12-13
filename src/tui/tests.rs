@@ -5828,3 +5828,70 @@ fn message_lists_filter_insert_and_attach_without_using_the_clipboard() -> anyho
         if text == "@executor Read \"./notes here.txt\" " && images.len() == 1));
     Ok(())
 }
+
+#[test]
+fn message_menu_edge_cases_and_relative_image_pastes() -> anyhow::Result<()> {
+    use crate::crew::{config::CrewConfig, driver::mock::Script, engine::{Command, Engine, NewCrew}, model::Changes};
+    use super::console::{Action, Console};
+    let mut fx = fx();
+    fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    let root = fx.dir.path();
+    let work = root.join("work");
+    std::fs::create_dir_all(&work)?;
+    std::fs::write(root.join("preview.gif"), b"GIF89a\x02\0\x03\0")?;
+    std::fs::write(work.join("preview.gif"), b"GIF89a\x02\0\x03\0")?;
+    std::fs::write(work.join(".env.preview.gif"), b"GIF89a\x02\0\x03\0")?;
+    let paths = fx.app.ctx.paths.clone();
+    let script = Script::default();
+    let engine = Engine::create(Store::open(&paths.db)?, paths,
+        CrewConfig { changes: Changes::Off, ..CrewConfig::default() }, script.clone(), NewCrew {
+            title: "Menu edge cases", goal: "Keep it visible", folder: &work, preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    let sid = engine.id().to_owned();
+    fx.app.crew_mock = Some(script);
+    let enter = code(KeyCode::Enter);
+
+    // a) Relative ./preview.gif attaches; ../preview.gif and .env.preview.gif are rejected.
+    let mut console = Console::open(&fx.app.ctx, sid.clone(), false)?;
+    console.paste(&fx.app.ctx, "./preview.gif")?;
+    assert_eq!(console.image_labels(), " [image 1 · 2x3]");
+    assert!(console.paste(&fx.app.ctx, "../preview.gif").is_err());
+    assert!(console.paste(&fx.app.ctx, ".env.preview.gif").unwrap_err().to_string().contains("protected"));
+    console.key(&fx.app.ctx, code(KeyCode::Backspace))?;
+    assert!(console.image_labels().is_empty());
+
+    // b) Empty @ mention list still lets Enter send Command::Message.
+    for c in "ping @nobody".chars() { console.key(&fx.app.ctx, ch(c))?; }
+    wait_for(|| Ok(!console.poll_message(&fx.app.ctx)?))?;
+    assert!(matches!(console.key(&fx.app.ctx, enter)?,
+        Some(Action::Command(Command::Message(text))) if text == "ping @nobody"));
+    console.submitted(1);
+
+    // c) Typing /pause and pressing BackTab closes the slash menu and focuses the panel.
+    fx.app.screen = Screen::Console(Box::new(console));
+    for c in "/pause".chars() {
+        let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+        console.key(&fx.app.ctx, ch(c))?;
+    }
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("Pause crew"), "{out}");
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+    assert!(console.key(&fx.app.ctx, code(KeyCode::BackTab))?.is_none());
+    let out = render(&mut fx.app, 120, 30);
+    assert!(out.contains("tab Input") && !out.contains("Pause crew"), "{out}");
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+    assert!(console.key(&fx.app.ctx, enter)?.is_none());
+
+    // d) Toggling F4 off while a slash menu is open closes it so Enter submits Command::Answer.
+    let id = crew_wait(&fx, &sid, serde_json::json!({"Question":{"id":0,"asking":{"role":"executor"},"text":"Confirm?","options":[]}}),
+        ("ask_user", "Confirm?", serde_json::json!(null)))?;
+    let mut console = Console::open(&fx.app.ctx, sid, false)?;
+    console.key(&fx.app.ctx, code(KeyCode::F(4)))?;
+    for c in "/pa".chars() { console.key(&fx.app.ctx, ch(c))?; }
+    console.key(&fx.app.ctx, code(KeyCode::F(4)))?;
+    for c in "yes".chars() { console.key(&fx.app.ctx, ch(c))?; }
+    assert!(matches!(console.key(&fx.app.ctx, enter)?,
+        Some(Action::Reply(Command::Answer(answer), reply)) if answer == "yes" && reply == id));
+    Ok(())
+}

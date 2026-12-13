@@ -318,3 +318,34 @@ reply(prompt, dict(stopReason='end_turn'))
     assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
     Box::new(driver).shutdown()
 }
+
+#[test]
+fn agy_preserves_preamble_when_sending_an_invalid_image() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let bad = dir.path().join("missing.png");
+    let script = r#"
+import json
+def read(): return json.loads(input())
+def reply(req, result): print(json.dumps(dict(jsonrpc='2.0', id=req['id'], result=result)))
+reply(read(), dict(protocolVersion=1, agentCapabilities=dict(promptCapabilities=dict(image=True))))
+reply(read(), dict(sessionId='new'))
+prompt = read()
+assert prompt['method'] == 'session/prompt'
+assert prompt['params']['prompt'] == [dict(type='text', text='role instructions\n\nRecovered turn')]
+reply(prompt, dict(stopReason='end_turn'))
+"#;
+    let mut command = Command::new("python3");
+    command.args(["-u", "-c", script]);
+    let mut driver = AgyDriver::open(&mut command, AcpSetup { cwd: "/fixture".into(), mcp_servers: json!([]),
+        options: Vec::new(), preamble: "role instructions".into() }, "low".into(), None)?;
+    let mut input = turn("Failed turn");
+    input.images.push(bad);
+    assert!(driver.send(input).is_err());
+    assert_eq!(driver.preamble.as_deref(), Some("role instructions"));
+    driver.send(turn("Recovered turn"))?;
+    assert_eq!(driver.preamble, None);
+    assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::ContextUsage(None)));
+    assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
+    Box::new(driver).shutdown()
+}

@@ -55,6 +55,8 @@ impl Row {
 impl Console {
     pub(super) fn cancel_message_menu(&mut self) -> bool { self.message.menu.take().is_some() }
 
+    pub(super) fn cancel_clipboard(&mut self) -> bool { self.message.clipboard.take().is_some() }
+
     pub(super) fn message_menu_open(&self) -> bool { self.message.menu.is_some() }
 
     fn composer(&mut self) -> &mut Input { self.question_command.as_mut().unwrap_or(&mut self.input) }
@@ -109,11 +111,11 @@ impl Console {
                     let pick = row.pick.clone();
                     return self.pick_message(ctx, menu, pick).map(|action| (true, action));
                 }
-                if matches!(menu.kind, Kind::Slash) {
-                    if key.code == KeyCode::Enter && self.active_input().trim() != "/" {
-                        anyhow::bail!("unknown command {}", self.active_input().trim());
-                    }
-                    if key.code == KeyCode::Tab { return Ok((false, None)); }
+                if matches!(menu.kind, Kind::Mention { .. }) {
+                    return Ok((false, None));
+                }
+                if matches!(menu.kind, Kind::Slash) && key.code == KeyCode::Enter && self.active_input().trim() != "/" {
+                    anyhow::bail!("unknown command {}", self.active_input().trim());
                 }
             }
             KeyCode::PageUp | KeyCode::PageDown => {
@@ -300,10 +302,12 @@ impl Console {
         {
             return Ok(false);
         }
-        let path = value.strip_prefix("~/").map_or_else(|| self.data.tracker.cwd.join(value), |path| ctx.paths.home.join(path));
+        let explicit = value.starts_with('/') || value.starts_with("~/");
+        let joined = value.strip_prefix("~/").map_or_else(|| self.data.tracker.cwd.join(value), |path| ctx.paths.home.join(path));
+        let path: std::path::PathBuf = joined.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect();
         ensure!(images::outside_frag_data(&ctx.paths, &path), "protected path {}", path.display());
         images::safe_source(&path)?;
-        if !value.starts_with(['/', '~']) && !std::fs::exists(&path)? { return Ok(false); }
+        if !explicit && !std::fs::exists(&path)? { return Ok(false); }
         self.add_image_path(ctx, &path)?;
         self.message.menu = None;
         Ok(true)
@@ -323,6 +327,9 @@ impl Console {
                 Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("clipboard reader stopped")),
             };
             self.message.clipboard = None;
+            if self.read_only() || self.answer.is_some() || self.question_command.is_some() {
+                return Ok(busy);
+            }
             self.image_room()?;
             self.message.images.push(images::store(&ctx.paths, &self.sid, &bytes?)?);
             self.message.menu = None;
@@ -417,31 +424,109 @@ impl Menu {
 }
 
 fn clipboard(cancelled: &AtomicBool) -> Result<Vec<u8>> {
-    use crate::query_child::QueryChild;
-    let run = |program: &str, args: &[&str], max| {
-        let mut command = process::Command::new(program);
-        let result = QueryChild::output_with_limit(command.args(args), &[], Instant::now() + Duration::from_secs(2),
-            Some(cancelled), Some(max)).ok()?;
-        result.status.success().then_some(result.stdout)
-    };
+    clipboard_with("wl-paste", "xclip", Instant::now() + Duration::from_secs(2), cancelled)
+}
+
+fn clipboard_output(program: &str, args: &[&str], max: usize, deadline: Instant, cancelled: &AtomicBool) -> Result<Option<Vec<u8>>> {
+    let mut command = process::Command::new(program);
+    match crate::query_child::QueryChild::output_with_limit(command.args(args), &[], deadline, Some(cancelled), Some(max)) {
+        Ok(result) => Ok(result.status.success().then_some(result.stdout)),
+        Err(error) => match error.kind() {
+            std::io::ErrorKind::TimedOut => anyhow::bail!("clipboard reader timed out"),
+            std::io::ErrorKind::InvalidData => anyhow::bail!("image exceeds 5 MB"),
+            std::io::ErrorKind::Interrupted => anyhow::bail!("clipboard paste cancelled"),
+            _ => Ok(None),
+        },
+    }
+}
+
+fn clipboard_with(wl_paste: &str, xclip: &str, deadline: Instant, cancelled: &AtomicBool) -> Result<Vec<u8>> {
     let types = ["image/png", "image/jpeg", "image/webp", "image/gif"];
-    for (program, list) in [("wl-paste", &["--list-types"][..]), ("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"][..])] {
-        if let Some(offered) = run(program, list, 16_384)
+    for (program, list, is_wl) in [
+        (wl_paste, &["--list-types"][..], true),
+        (xclip, &["-selection", "clipboard", "-t", "TARGETS", "-o"][..], false),
+    ] {
+        if let Some(offered) = clipboard_output(program, list, 16_384, deadline, cancelled)?
             && let Some(mime) = types.iter().find(|mime| String::from_utf8_lossy(&offered).lines().any(|line| line.trim() == **mime))
         {
-            let args = if program == "wl-paste" { vec!["--no-newline", "--type", mime] }
+            let args = if is_wl { vec!["--no-newline", "--type", mime] }
                 else { vec!["-selection", "clipboard", "-t", mime, "-o"] };
-            if let Some(bytes) = run(program, &args, images::MAX_BYTES + 1) { return Ok(bytes); }
+            if let Some(bytes) = clipboard_output(program, &args, images::MAX_BYTES + 1, deadline, cancelled)? {
+                return Ok(bytes);
+            }
         }
     }
     if cfg!(target_os = "macos") {
-        if let Some(bytes) = run("pngpaste", &["-"], images::MAX_BYTES + 1) { return Ok(bytes); }
+        if let Some(bytes) = clipboard_output("pngpaste", &["-"], images::MAX_BYTES + 1, deadline, cancelled)? {
+            return Ok(bytes);
+        }
         let script = "ObjC.import('AppKit'); const p = $.NSPasteboard.generalPasteboard; for (const t of ['public.png','public.jpeg','public.webp','com.compuserve.gif']) { const d = p.dataForType(t); if (!d.isNil()) { $.NSFileHandle.fileHandleWithStandardOutput.writeData(d); break; } }";
-        if let Some(bytes) = run("osascript", &["-l", "JavaScript", "-e", script], images::MAX_BYTES + 1)
+        if let Some(bytes) = clipboard_output("osascript", &["-l", "JavaScript", "-e", script], images::MAX_BYTES + 1, deadline, cancelled)?
             && !bytes.is_empty()
         {
             return Ok(bytes);
         }
     }
     anyhow::bail!("no supported clipboard image (PNG, JPEG, WebP or GIF, up to 5 MB)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_script(path: &Path, body: &str) -> Result<()> {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n"))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_timeout_stops_before_fallback_and_reaps_helper() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let helper = dir.path().join("helper");
+        let second_called = dir.path().join("second");
+        let first = dir.path().join("wl-paste");
+        let second = dir.path().join("xclip");
+        write_script(&first, &format!("sleep 30 & echo $! > '{}'; wait", helper.display()))?;
+        write_script(&second, &format!("touch '{}'; exit 1", second_called.display()))?;
+
+        let cancelled = AtomicBool::new(false);
+        let start = Instant::now();
+        let error = clipboard_with(
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+            start + Duration::from_millis(350),
+            &cancelled,
+        ).unwrap_err();
+
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(!second_called.exists());
+        let pid = std::fs::read_to_string(&helper)?;
+        crate::query_child::tests::assert_process_stopped(pid.trim());
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_oversized_image_stops_immediately_without_fallback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let second_called = dir.path().join("second");
+        let first = dir.path().join("wl-paste");
+        let second = dir.path().join("xclip");
+        write_script(&first, "if [ \"$1\" = \"--list-types\" ]; then printf 'image/png\\n'; exit 0; fi\nhead -c 5300000 /dev/zero")?;
+        write_script(&second, &format!("touch '{}'; exit 1", second_called.display()))?;
+
+        let cancelled = AtomicBool::new(false);
+        let error = clipboard_with(
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+            Instant::now() + Duration::from_secs(3),
+            &cancelled,
+        ).unwrap_err();
+
+        assert!(error.to_string().contains("exceeds 5 MB"), "{error:#}");
+        assert!(!second_called.exists());
+        Ok(())
+    }
 }

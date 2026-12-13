@@ -873,8 +873,11 @@ impl Engine {
             }
             Command::Changes(mode) => {
                 if self.tracker.mode == mode { return Ok(()); }
-                ensure!(self.runtime.review.is_none() && !db::tasks(&tx, &self.sid)?.iter().any(|task|
-                    matches!(task.status, TaskStatus::Running | TaskStatus::Testing | TaskStatus::Reviewing)),
+                ensure!(self.runtime.review.is_none()
+                    && self.runtime.active.is_none()
+                    && !matches!(self.runtime.waiting, Some(Waiting::Permission { .. } | Waiting::Retry { .. }))
+                    && !db::tasks(&tx, &self.sid)?.iter().any(|task|
+                        matches!(task.status, TaskStatus::Running | TaskStatus::Testing | TaskStatus::Reviewing | TaskStatus::Blocked)),
                     "cannot change tracking while a task is running");
                 let previous = self.tracker.clone();
                 let created = self.tracker.switch_mode(mode, &self.paths.data_dir)?;
@@ -1518,6 +1521,7 @@ impl Engine {
                     paths.push(image.path(&self.paths, &self.sid)?);
                 }
             }
+            if paths.len() > images::MAX_IMAGES { paths.drain(..paths.len() - images::MAX_IMAGES); }
             paths
         };
         let approvals = active.approvals.unwrap_or(self.runtime.approvals);

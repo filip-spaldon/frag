@@ -52,7 +52,13 @@ pub(crate) fn safe_source(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn outside_frag_data(paths: &Paths, path: &Path) -> bool {
-    [&paths.config_dir, &paths.data_dir, &paths.state_dir].iter().all(|root| !path.starts_with(root))
+    [&paths.config_dir, &paths.data_dir, &paths.state_dir].iter().all(|root|
+        !path.starts_with(root) && !fs::canonicalize(root).is_ok_and(|canon| path.starts_with(canon)))
+}
+
+fn safe_sid(sid: &str) -> Result<()> {
+    ensure!(!sid.is_empty() && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "invalid crew id");
+    Ok(())
 }
 
 pub(crate) fn from_path(paths: &Paths, sid: &str, path: &Path) -> Result<Draft> {
@@ -92,6 +98,7 @@ fn read_regular(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn store(paths: &Paths, sid: &str, bytes: &[u8]) -> Result<Draft> {
+    safe_sid(sid)?;
     ensure!(bytes.len() <= MAX_BYTES, "image exceeds 5 MB");
     let (ext, width, height) = dimensions(bytes).filter(|(_, w, h)| *w > 0 && *h > 0)
         .context("expected a PNG, JPEG, WebP or GIF image")?;
@@ -108,6 +115,7 @@ pub(crate) fn store(paths: &Paths, sid: &str, bytes: &[u8]) -> Result<Draft> {
 
 impl Image {
     pub fn path(&self, paths: &Paths, sid: &str) -> Result<PathBuf> {
+        safe_sid(sid)?;
         let name = Path::new(&self.name);
         ensure!(name.file_name() == Some(name.as_os_str()) && mime(name).is_some(), "invalid stored image name");
         let path = directory(paths, sid).join(name);
@@ -119,9 +127,21 @@ impl Image {
     }
 }
 
-pub(super) fn data(path: &Path) -> Result<(&'static str, String)> {
+fn read_verified(path: &Path) -> Result<(&'static str, Vec<u8>)> {
     let mime = mime(path).context("invalid stored image format")?;
     let bytes = read_regular(path)?;
+    dimensions(&bytes).filter(|(_, w, h)| *w > 0 && *h > 0)
+        .context("expected a PNG, JPEG, WebP or GIF image")?;
+    Ok((mime, bytes))
+}
+
+pub(super) fn verify(path: &Path) -> Result<()> {
+    read_verified(path)?;
+    Ok(())
+}
+
+pub(super) fn data(path: &Path) -> Result<(&'static str, String)> {
+    let (mime, bytes) = read_verified(path)?;
     Ok((mime, base64(&bytes)))
 }
 
@@ -153,6 +173,8 @@ fn dimensions(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
             while *bytes.get(at)? == 0xff { at += 1; }
             let marker = bytes[at];
             if matches!(marker, 0xd9 | 0xda) { break; }
+            if matches!(marker, 0x01 | 0xd0..=0xd8) { at += 1; continue; }
+            if marker == 0x00 { return None; }
             let length = u16::from_be_bytes(bytes.get(at + 1..at + 3)?.try_into().ok()?) as usize;
             if length < 2 { return None; }
             if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) && length >= 8 {
@@ -210,6 +232,35 @@ mod tests {
         assert_eq!(read_regular(&path)?, gif);
         drop(draft);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn symlinked_data_root_standalone_jpeg_markers_and_invalid_inputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let real_data = root.join("real-data");
+        fs::create_dir_all(&real_data)?;
+        let link_data = root.join("link-data");
+        std::os::unix::fs::symlink(&real_data, &link_data)?;
+        let mut paths = Paths::with_home(&root);
+        paths.data_dir = link_data;
+        let stored = real_data.join("secret.gif");
+        fs::write(&stored, b"GIF89a\x01\0\x01\0")?;
+        assert!(!outside_frag_data(&paths, &stored));
+        assert!(from_path(&paths, "fixture", &stored).is_err());
+
+        let jpeg = b"\xff\xd8\xff\x01\xff\xd0\xff\xc0\0\x08\x08\0\x03\0\x02\x01";
+        assert_eq!(dimensions(jpeg), Some(("jpg", 2, 3)));
+
+        let fake_png = root.join("fake.png");
+        fs::write(&fake_png, b"not a png")?;
+        assert!(verify(&fake_png).is_err());
+        assert!(data(&fake_png).is_err());
+
+        assert!(store(&paths, "../x", b"GIF89a\x01\0\x01\0").is_err());
+        let bad = Image { name: "x.gif".into(), width: 1, height: 1 };
+        assert!(bad.path(&paths, "../x").is_err());
         Ok(())
     }
 }

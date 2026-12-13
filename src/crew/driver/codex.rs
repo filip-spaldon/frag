@@ -455,8 +455,11 @@ impl Driver for CodexDriver {
     fn send(&mut self, turn: TurnInput) -> Result<()> {
         ensure!(!self.active, "Codex turn is already active");
         let mut items = input(&turn.text);
-        items.as_array_mut().expect("text input is an array").extend(turn.images.iter()
-            .map(|path| json!({"type":"localImage","path":path})));
+        let array = items.as_array_mut().expect("text input is an array");
+        for path in &turn.images {
+            crate::crew::images::verify(path)?;
+            array.push(json!({"type":"localImage","path":path}));
+        }
         let mut params = json!({"threadId":self.thread,"input":items});
         if !self.model.is_empty() { params["model"] = json!(self.model); }
         if !self.effort.is_empty() { params["effort"] = json!(self.effort); }

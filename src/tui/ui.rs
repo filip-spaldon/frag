@@ -1,5 +1,6 @@
 //! Rendering. Styles and text formats come from `theme` (ANSI palette only, `NO_COLOR` aware).
 
+use super::crew_input::{self, Input};
 use super::app::*;
 use super::theme::{self, accent, bold, key, line, plain};
 use crate::cli::{self, home_rel, truncate};
@@ -760,8 +761,15 @@ fn draw_search(f: &mut Frame, area: Rect, app: &App, scroll: &mut usize) {
         (false, n) if n >= SEARCH_LIMIT => format!("newest {n} matches in {}", plural(counts.len(), "session", "sessions")),
         (false, n) => format!("{} in {}", plural(n, "match", "matches"), plural(counts.len(), "session", "sessions")),
     };
-    let query = vec![Span::styled("/ ", key()), Span::raw(s.query.clone()), Span::raw("▏")];
-    f.render_widget(Paragraph::new(spread(query, vec![Span::raw(status)], inner.width as usize)), inner);
+    let status_width = Line::raw(&status).width();
+    let input_width = usize::from(inner.width);
+    let room = if input_width >= status_width + 12 { input_width - status_width - 2 } else { input_width };
+    let (query, cursor) = s.query.line(Line::styled("/ ", key()), room, plain(), app.dialog.is_none());
+    f.render_widget(Paragraph::new(query), inner);
+    if room < input_width && inner.height > 0 {
+        f.buffer_mut().set_string(inner.right() - status_width as u16, inner.y, status, plain());
+    }
+    crew_input::place_cursor(f, inner, cursor, 0);
 
     let block = pane("Matches by session", false);
     let block = if tight { block.borders(ratatui::widgets::Borders::TOP) } else { block };
@@ -1160,33 +1168,29 @@ fn field_head(label: &str, active: bool) -> Vec<Span<'static>> {
     ]
 }
 
-/// A form field: choices as `‹ value ›`, text with a cursor when focused.
-fn field(label: &str, value: String, active: bool, text: bool) -> Line<'static> {
-    let v = match (text, active) {
-        (true, true) => format!(" {value}▏ "),
-        (true, false) => format!(" {value} "),
-        _ => format!(" ‹ {value} › "),
-    };
+/// A form choice.
+fn field(label: &str, value: String, active: bool) -> Line<'static> {
     let mut spans = field_head(label, active);
-    spans.push(Span::styled(v, if active { theme::selected() } else { plain() }));
+    spans.push(Span::styled(format!(" ‹ {value} › "), if active { theme::selected() } else { plain() }));
     Line::from(spans)
 }
 
-/// The folder of a new session: green when it exists, red when it does not.
-fn folder_field(value: &str, state: FolderState, active: bool) -> Line<'static> {
-    let mut l = field("Folder", value.to_string(), active, true);
+fn input_field(label: &str, value: &Input, active: bool, width: usize, style: Style) -> (Line<'static>, Option<usize>) {
+    let mut prefix = field_head(label, active);
+    prefix.push(Span::raw(" "));
+    value.line(Line::from(prefix), width, if active { theme::selected().patch(style) } else { style }, active)
+}
+
+fn folder_field(value: &Input, state: FolderState, active: bool, width: usize) -> (Line<'static>, Option<usize>) {
     let (color, note) = match state {
         FolderState::Exists => (theme::ok(), "✓"),
         FolderState::Missing => (theme::err(), "✗ does not exist"),
         FolderState::NotDir => (theme::err(), "✗ not a folder"),
         FolderState::Empty => (theme::err(), "✗ enter a folder"),
     };
-    if let Some(v) = l.spans.last_mut() {
-        v.style = v.style.patch(color);
-    }
-    // The value already ends with a space.
-    l.spans.push(Span::styled(note, color));
-    l
+    let (mut line, cursor) = input_field("Folder", value, active, width.saturating_sub(Line::raw(note).width() + 1), color);
+    line.spans.push(Span::styled(format!(" {note}"), color));
+    (line, cursor)
 }
 
 fn hint_line(pairs: &[(&str, &str)]) -> Line<'static> {
@@ -1195,6 +1199,7 @@ fn hint_line(pairs: &[(&str, &str)]) -> Line<'static> {
 
 fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
     let area = f.area();
+    let mut cursor = None;
     let (title, danger, lines, w, h): (&str, bool, Vec<Line>, u16, u16) = match d {
         Dialog::Settings(st) => return draw_settings(f, st, app, area),
         Dialog::Publish(p) => return draw_publish(f, p, area),
@@ -1254,6 +1259,8 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::PullRemote(p) => {
             let state = folder_state(&app.ctx.paths.home, &p.cwd);
             let iw = (76u16.min(area.width) as usize).saturating_sub(6);
+            let (field_line, column) = folder_field(&p.cwd, state, p.field == 1 && !p.create, iw);
+            cursor = column.map(|column| (3, column));
             let author = if p.snap.shared_by.trim().is_empty() { "member" } else { p.snap.shared_by.trim() };
             let mut v = vec![
                 Line::from(vec![
@@ -1261,8 +1268,8 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                     Span::styled(format!("  @{author} · v{} · {}", p.snap.version, p.snap.access_mode), theme::dim()),
                 ]),
                 Line::raw(""),
-                field("Agent", p.agent.name().to_string(), p.field == 0, false),
-                folder_field(&p.cwd, state, p.field == 1),
+                field("Agent", p.agent.name().to_string(), p.field == 0),
+                field_line,
                 Line::raw(""),
             ];
             let action_lbl = if p.share_as_private { "Fork & Open" } else { "Pull & Open" };
@@ -1377,9 +1384,9 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                             Span::styled("  Session   ", theme::dim()),
                             Span::styled(truncate(&s.title, iw.saturating_sub(12)), bold()),
                         ]),
-                        field("Workspace", ws_val, *active_field == 0, false),
-                        field("Mode", mode_label.to_string(), *active_field == 1, false),
-                        field("Redact", if *redact { "ON" } else { "OFF" }.to_string(), *active_field == 2, false),
+                        field("Workspace", ws_val, *active_field == 0),
+                        field("Mode", mode_label.to_string(), *active_field == 1),
+                        field("Redact", if *redact { "ON" } else { "OFF" }.to_string(), *active_field == 2),
                         gate_line,
                         Line::raw(""),
                         Line::from(fit_hints(
@@ -1392,7 +1399,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                         v.push(Line::styled(truncate(e, iw), theme::err()));
                     }
                     if let Some(diffs) = crew_diffs {
-                        v.insert(4, field("Diffs", if *diffs { "ON" } else { "OFF" }.to_owned(), *active_field == 3, false));
+                        v.insert(4, field("Diffs", if *diffs { "ON" } else { "OFF" }.to_owned(), *active_field == 3));
                     }
                     let h = v.len() as u16 + 3;
                     ("Share session to workspace", danger, v, 78, h)
@@ -1401,8 +1408,10 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         }
         Dialog::Rename(r) => {
             let iw = (76u16.min(area.width) as usize).saturating_sub(6);
+            let (line, column) = input_field("Title", &r.title, true, iw, plain());
+            cursor = column.map(|column| (0, column));
             let mut v = vec![
-                field("Title", r.title.clone(), true, true),
+                line,
                 Line::raw(""),
                 Line::from(fit_hints(&[("enter", "Save", 0), ("ctrl+u", "Clear", 1), ("esc", "Cancel", 0)], iw)),
             ];
@@ -1448,7 +1457,10 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 v.push(Line::styled(format!("Also move the {}", plural(x.files.len(), "native transcript file", "native transcript files")), theme::err()));
                 v.extend(x.warning.iter().map(|l| Line::raw(l.clone())));
                 v.push(Line::raw(""));
-                v.push(Line::from(vec![Span::raw("Type yes to confirm: "), Span::styled(format!(" {}▏ ", x.typed), theme::selected())]));
+                let iw = usize::from(area.width.min(100)).saturating_sub(6);
+                let (line, column) = x.typed.line(Line::raw("Type yes to confirm: "), iw, theme::selected(), true);
+                cursor = column.map(|column| (v.len(), column));
+                v.push(line);
                 v.push(Line::raw(""));
                 v.push(hint_line(&[("enter", "Confirm (after typing yes)"), ("tab", "frag record only"), ("esc", "Cancel")]));
             } else {
@@ -1493,32 +1505,43 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         }
     };
     let _ = h;
-    fit_dialog(f, area, title, danger, lines, w);
+    fit_dialog(f, area, title, danger, lines, w, cursor);
 }
 
 /// Renders a dialog that fits any terminal: long lines wrap (never cut), and when the dialog is
 /// taller than the screen its blank lines go first, then the top padding, then lines from the
 /// end of the body, so the last line (the keys) always shows.
-fn fit_dialog(f: &mut Frame, area: Rect, title: &str, danger: bool, lines: Vec<Line<'static>>, w: u16) {
+fn fit_dialog(f: &mut Frame, area: Rect, title: &str, danger: bool, mut lines: Vec<Line<'static>>, w: u16, cursor: Option<(usize, usize)>) {
     let w = w.min(area.width);
     let iw = (w as usize).saturating_sub(6).max(1);
-    let mut lines = lines;
-    // The keys line stays whole at the end (wrapped onto more rows when narrow).
-    let tail: Vec<Line<'static>> = lines.pop().map(|l| wrap_line(&l, iw)).unwrap_or_default();
-    let mut v: Vec<Line<'static>> = lines.iter().flat_map(|l| wrap_line(l, iw)).collect();
+    // Keep an active input on a single row, including when a short screen drops body rows.
+    let tail = lines.pop().map(|line| wrap_line(&line, iw)).unwrap_or_default();
+    let mut body = Vec::new();
+    for (row, line) in lines.into_iter().enumerate() {
+        if let Some((_, column)) = cursor.filter(|(at, _)| *at == row) {
+            body.push((line, Some(column)));
+        } else {
+            body.extend(wrap_line(&line, iw).into_iter().map(|line| (line, None)));
+        }
+    }
     let mut pad = 1u16;
     let room = |pad: u16| (area.height as usize).saturating_sub(2 + pad as usize + tail.len());
-    if v.len() > room(pad) {
-        v.retain(|l| width(&l.spans) > 0);
+    if body.len() > room(pad) { body.retain(|(line, cursor)| cursor.is_some() || width(&line.spans) > 0); }
+    if body.len() > room(pad) { pad = 0; }
+    let cap = room(pad);
+    if cap > 0 && let Some(at) = body.iter().position(|(_, column)| column.is_some()).filter(|&at| at >= cap) {
+        let input = body.remove(at);
+        body[cap - 1] = input;
     }
-    if v.len() > room(pad) {
-        pad = 0;
-    }
-    v.truncate(room(pad));
-    v.extend(tail);
-    let r = centered(area, w, v.len() as u16 + 2 + pad);
+    body.truncate(cap);
+    let cursor = body.iter().enumerate().find_map(|(row, (_, column))| column.map(|column| (row, column)));
+    let lines: Vec<_> = body.into_iter().map(|(line, _)| line).chain(tail).collect();
+    let r = centered(area, w, lines.len() as u16 + 2 + pad);
+    let block = frame(title, danger).padding(Padding::new(2, 2, pad, 0));
+    let inner = block.inner(r);
     f.render_widget(Clear, r);
-    f.render_widget(Paragraph::new(v).block(frame(title, danger).padding(Padding::new(2, 2, pad, 0))), r);
+    f.render_widget(Paragraph::new(lines).block(block), r);
+    if let Some((row, column)) = cursor { crew_input::place_cursor(f, inner, Some(column), row); }
 }
 
 /// The grapheme clusters of `text` with their byte offsets and display widths, measured as
@@ -1852,8 +1875,13 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             v.push(Line::styled(truncate(&l.replace('\t', "    "), w), theme::dim()));
         }
     }
+    let mut cursor = None;
     if let Some((edit, text)) = &st.editing {
-        v.push(Line::styled(truncate(&format!("New name for {edit} › {text}▏  (enter saves, esc cancels)"), w), theme::warn().add_modifier(Modifier::BOLD)));
+        let style = theme::warn().add_modifier(Modifier::BOLD);
+        let label = format!("New name for {} › ", head_fit(edit, w.saturating_sub(25)));
+        let (line, column) = text.line(Line::styled(label, style), w, style, st.picker.is_none());
+        cursor = column.map(|column| (v.len(), column));
+        v.push(line);
     } else if let Some(e) = sel.filter(|_| st.confirm.is_some()) {
         v.push(Line::styled(truncate(&format!("x again deletes preset {} from config.toml (a backup is written first)", e.name), w), theme::warn()));
     } else     if let Some(action) = st.capturing_key {
@@ -1940,6 +1968,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         v.push(Line::from(fit_hints(&keys, w)));
     }
     f.render_widget(Paragraph::new(v), inner);
+    if let Some((row, column)) = cursor { crew_input::place_cursor(f, inner, Some(column), row); }
     if let Some((_, picker)) = &st.picker {
         f.buffer_mut().set_style(inner, theme::dim());
         picker.draw(f, area, super::crew_picker::Data { catalog: app.live.models(picker.agent()),
@@ -1964,8 +1993,7 @@ fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {
     }
     let note_label = format!("[{}] {}", p.kind, p.title);
     let ws_val = p.selected_workspace().to_string();
-    let topic_max = w.saturating_sub(16);
-    let topics_val = truncate(&p.topics_input, topic_max);
+    let (topics, cursor) = input_field("Topics", &p.topics_input, p.field == 1, w, plain());
 
     let gate_line = if p.scan.clean {
         let msg = if p.scan.stripped_count > 0 {
@@ -1998,8 +2026,8 @@ fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {
             Span::styled("  Note      ", theme::dim()),
             Span::styled(truncate(&note_label, w.saturating_sub(12)), bold()),
         ]),
-        field("Workspace", ws_val, p.field == 0, false),
-        field("Topics", topics_val, p.field == 1, true),
+        field("Workspace", ws_val, p.field == 0),
+        topics,
         gate_line,
     ];
     if let Some(err) = &p.error {
@@ -2020,6 +2048,7 @@ fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {
         w,
     )));
     f.render_widget(Paragraph::new(v), inner);
+    crew_input::place_cursor(f, inner, cursor, 2);
 }
 
 /// The quota as the Usage dialog shows it.

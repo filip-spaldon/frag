@@ -7,6 +7,7 @@ mod crew_chat;
 mod crew_diff;
 mod crew_host;
 mod crew_input;
+pub mod path_search;
 mod crew_new;
 mod crew_picker;
 mod crew_notify;
@@ -20,8 +21,8 @@ mod tests;
 use crate::cli::Ctx;
 use anyhow::Result;
 use app::App;
-use crossterm::cursor::Show;
-use crossterm::event::{self, Event};
+use crossterm::cursor::{SetCursorStyle, Show};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::Terminal;
@@ -33,12 +34,12 @@ type Term = Terminal<CrosstermBackend<Stdout>>;
 
 fn leave() {
     let _ = disable_raw_mode();
-    let _ = execute!(stdout(), LeaveAlternateScreen, Show);
+    let _ = execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen, SetCursorStyle::DefaultUserShape, Show);
 }
 
 fn enter(term: Option<&mut Term>) -> Result<()> {
     enable_raw_mode()?;
-    execute!(stdout(), EnterAlternateScreen)?;
+    execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste, SetCursorStyle::SteadyBlock)?;
     if let Some(t) = term {
         t.clear()?;
     }
@@ -123,10 +124,12 @@ fn event_loop(term: &mut Term, app: &mut App) -> Result<()> {
             }
             continue;
         }
-        if event::poll(Duration::from_millis(if animating { 33 } else { 500 }))?
-            && let Event::Key(k) = event::read()?
-        {
-            app.on_key(k);
+        if event::poll(Duration::from_millis(if animating { 33 } else { 500 }))? {
+            match event::read()? {
+                Event::Key(key) => app.on_key(key),
+                Event::Paste(text) => app.on_paste(&text),
+                _ => {}
+            }
         }
     }
     Ok(())

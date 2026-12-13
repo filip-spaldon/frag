@@ -22,9 +22,10 @@ const PROMPT: &str = "pridaj `frag crew ls` (zoznam crew sessions so stavom) a d
 const ALIAS_QUESTION: &str = "Where should alias fcl go? ~/.config/zsh has aliases.zsh and .zshrc.";
 const OPTIONS: [&str; 2] = ["aliases.zsh  (your other aliases are there)", ".zshrc"];
 const SIZES: [(u16, u16); 5] = [(160, 40), (120, 30), (60, 16), (50, 30), (160, 8)];
-const SCREENS: [&str; 18] = [
+const SCREENS: [&str; 22] = [
     "approvals", "approve", "clarify", "console", "continue", "diff", "done", "git", "list",
     "model", "narrow", "new", "plan", "preset", "question", "rate", "roles", "route",
+    "folder", "track", "title", "message",
 ];
 
 fn role_config(role: Role) -> RoleConfig {
@@ -612,13 +613,34 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
     select(app, sid);
     match name {
         "list" => return Ok("! 3/3 question"),
-        "new" | "preset" => {
+        "new" | "preset" | "folder" | "track" | "title" => {
             select(app, &list.unwrap().0);
-            app.cwd = "~/Projects/frag".into();
+            app.cwd = if name == "folder" { "~" } else { "~/Projects/frag" }.into();
             app.on_key(ch('n'));
             type_str(app, TITLE);
-            for _ in 0..3 { key(app, KeyCode::Down); }
+            if name == "title" {
+                app.on_paste(&format!(" {}界e\u{301}", "long title ".repeat(18)));
+                return Ok("界");
+            }
+            if name == "folder" {
+                key(app, KeyCode::Down);
+                app.on_paste("/Projects/fr");
+                settle_folder(app);
+                key(app, KeyCode::Down);
+                return Ok("Complete");
+            }
+            settle_folder(app);
+            for _ in 0..2 { key(app, KeyCode::Down); }
+            key(app, KeyCode::Left); // The design shows snapshots picked manually.
+            key(app, KeyCode::Down);
+            if name == "track" {
+                app.on_paste("~/.config/z");
+                settle_folder(app);
+                key(app, KeyCode::Down);
+                return Ok("~/.config/zsh");
+            }
             type_str(app, "~/.config/zsh");
+            key(app, KeyCode::Esc);
             for _ in 0..3 { key(app, KeyCode::Down); }
             if name == "preset" {
                 app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
@@ -631,6 +653,7 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
             key(app, KeyCode::Enter);
             for _ in 0..4 { key(app, KeyCode::Up); }
             type_str(app, "~/.config/browser");
+            key(app, KeyCode::Esc);
             for _ in 0..3 { key(app, KeyCode::Down); }
             return Ok("Continue as crew");
         }
@@ -689,10 +712,125 @@ fn open_screen(fx: &mut Fx, name: &str, sid: &str, list: Option<&(String, String
         "route" => { sidebar_role(app, 2); "Planning" }
         "clarify" => { sidebar_role(app, 2); "Executing 1/3" }
         "console" => { sidebar_role(app, 2); "Reviewing 2/3" }
+        "message" => {
+            app.on_paste(&format!("First line\n{}界e\u{301}", "wrapped text ".repeat(24)));
+            "Message"
+        }
         "done" => { sidebar_role(app, 2); "✓ Done" }
         _ => unreachable!(),
     };
     Ok(marker)
+}
+
+#[test]
+fn every_text_input_places_a_terminal_cursor_and_accepts_paste() -> anyhow::Result<()> {
+    let cases = [
+        "title", "folder", "track", "preset", "new bypass", "new picker",
+        "search", "rename", "delete", "pull folder", "publish topics", "settings preset",
+        "settings picker", "message", "answer", "command", "console preset", "console picker",
+        "console bypass", "undo", "discard",
+    ];
+    let down = |app: &mut App, count| { for _ in 0..count { app.on_key(code(KeyCode::Down)); } };
+    let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    for name in cases {
+        let mut fixture = fx();
+        let app = &mut fixture.app;
+        app.cwd = "~".into();
+        match name {
+            "title" | "folder" | "track" | "preset" | "new bypass" | "new picker" => {
+                app.on_key(ch('n'));
+                match name {
+                    "folder" => down(app, 1),
+                    "track" => down(app, 3),
+                    "preset" => app.on_key(ctrl_s),
+                    "new bypass" => {
+                        crew_dialog(app).approvals = Approvals::Bypass;
+                        app.on_key(code(KeyCode::Enter));
+                    }
+                    "new picker" => { down(app, 7); app.on_key(ch('a')); }
+                    _ => {}
+                }
+            }
+            "search" => app.on_key(ch('/')),
+            "rename" => app.on_key(ch('e')),
+            "delete" => { app.on_key(ch('d')); app.on_key(code(KeyCode::Tab)); }
+            "pull folder" => {
+                app.cwd = "/work/alpha".into();
+                add_remote_ws(app, "fixture", "https://hub.example.com", "rw");
+                seed_remote_session_cache(&app.ctx.store, "fixture", "remote", "Shared", "rw", "alice", None, None, Vec::new());
+                app.on_key(ch('w'));
+                app.on_key(code(KeyCode::Enter));
+                app.on_key(code(KeyCode::Tab));
+            }
+            "publish topics" => {
+                seed_memory_notes(&fixture);
+                let app = &mut fixture.app;
+                add_remote_ws(app, "fixture", "https://hub.example.com", "rw");
+                open_memory_tab(app);
+                select_settings_entry(app, "gotchas/clippy.md");
+                app.on_key(ch('S'));
+                app.on_key(code(KeyCode::Tab));
+            }
+            "settings preset" | "settings picker" => {
+                app.ctx.cfg.crew.presets.insert("mine".into(), Default::default());
+                open_roles_tab(app);
+                if name == "settings preset" {
+                    select_settings_entry(app, "mine");
+                    app.on_key(ch('r'));
+                } else {
+                    select_settings_entry(app, "Planner default");
+                    app.on_key(ch('a'));
+                }
+            }
+            "undo" | "discard" => {
+                let folder = fixture.dir.path().join("repo");
+                let alias = fixture.dir.path().join(".config/zsh/aliases.zsh");
+                seed_repo(&folder, &alias)?;
+                fixture.app.ctx.store = Store::open(&fixture.app.ctx.paths.db)?;
+                let screen = if name == "undo" { "diff" } else { "git" };
+                let sid = seed_crew(&fixture, screen, &folder, &alias)?;
+                open_screen(&mut fixture, screen, &sid, None)?;
+                if name == "discard" { fixture.app.on_key(ch('d')); }
+            }
+            _ => {
+                let (sid, _) = crew_fixture(&mut fixture, "Cursor fixture")?;
+                if matches!(name, "answer" | "command") {
+                    crew_wait(&fixture, &sid, json!({"User":{"id":0,"continuation":{"role":"coordinator","task":null,"text":"Go","followup":false}}}),
+                        ("ask_user", "Confirm scope?", json!({"options":null})))?;
+                }
+                let app = &mut fixture.app;
+                select(app, &sid);
+                app.on_key(code(KeyCode::Enter));
+                match name {
+                    "command" => app.on_key(code(KeyCode::F(4))),
+                    "console preset" | "console picker" => {
+                        app.on_key(code(KeyCode::Tab));
+                        app.on_key(ch('4'));
+                        app.on_key(if name == "console preset" { ctrl_s } else { ch('a') });
+                    }
+                    "console bypass" => {
+                        app.on_paste("/approvals bypass");
+                        app.on_key(code(KeyCode::Enter));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let app = &mut fixture.app;
+        for (w, h) in SIZES {
+            let frame = render_terminal(app, w, h);
+            assert!(frame.backend().cursor_visible(), "{name} at {w}x{h}\n{}", buffer_text(frame.backend().buffer()));
+        }
+        app.on_paste("界e\u{301}");
+        for (w, h) in SIZES {
+            let mut frame = render_terminal(app, w, h);
+            assert!(frame.backend().cursor_visible(), "{name} after paste at {w}x{h}\n{}", buffer_text(frame.backend().buffer()));
+            let cursor = frame.get_cursor_position()?;
+            assert_eq!(frame.backend().buffer()[(cursor.x.saturating_sub(1), cursor.y)].symbol(), "e\u{301}",
+                "{name} at {w}x{h}, cursor at {cursor:?}\n{}", buffer_text(frame.backend().buffer()));
+        }
+    }
+    Ok(())
 }
 
 fn assert_protected_branch_notice(app: &mut App, width: u16, height: u16) {
@@ -766,8 +904,9 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
             fake.set(agent, Ok(quota));
         }
         let folder = fx.dir.path().join("Projects/frag");
-        let sid = seed_crew(&fx, name, &folder, &alias).with_context(|| format!("seed {name}"))?;
-        let list = matches!(name, "list" | "new" | "preset" | "continue");
+        let seed = match name { "folder" | "track" | "title" => "new", "message" => "console", other => other };
+        let sid = seed_crew(&fx, seed, &folder, &alias).with_context(|| format!("seed {name}"))?;
+        let list = matches!(name, "list" | "new" | "preset" | "continue" | "folder" | "track" | "title");
         if name == "continue" {
             fx.app.ctx.cfg.crew.snapshot_max_files = 4;
             // Keep the mock home inside the worktree and prevent Git from treating
@@ -783,7 +922,7 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
         }
         let list = list.then(|| seed_list(&fx, &folder, &alias)).transpose()?;
         let marker = open_screen(&mut fx, name, &sid, list.as_ref())?;
-        if matches!(name, "new" | "preset" | "continue") {
+        if matches!(name, "new" | "preset" | "continue" | "folder" | "track" | "title") {
             settle_catalogs(&mut fx.app);
             settle_folder(&mut fx.app);
         }
@@ -801,8 +940,13 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                 console.start_approval_capture();
             }
             let stem = format!("{name}-{width}x{height}");
-            let buffer = render_buffer(&mut fx.app, width, height);
-            let screen = buffer_text(&buffer);
+            let mut terminal = render_terminal(&mut fx.app, width, height);
+            let cursor = terminal.backend().cursor_visible().then(|| terminal.get_cursor_position().unwrap());
+            let buffer = terminal.backend().buffer();
+            let screen = buffer_text(buffer);
+            if matches!(name, "folder" | "track" | "title" | "message" | "preset" | "question" | "model" | "diff") {
+                assert!(cursor.is_some(), "{stem} missing input cursor\n{screen}");
+            }
             if matches!(name, "approve" | "question" | "rate" | "approvals" | "model" | "narrow") {
                 let footer = screen.lines().last().unwrap_or_default();
                 assert!(footer.contains("esc") && footer.contains("? Keys"), "{stem}: {footer}");
@@ -847,6 +991,9 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                 ("done", 160, 40) => &["outside the repo · tracked by snapshots", "all tasks done"],
                 ("list", 160, 40) => &["! 1 in bg needs you", "■ 2/4 stopped"],
                 ("continue", 160, 40) => &["Folder      ~"],
+                ("folder", _, _) => &["~/Projects/frag", "feat/crew", "Complete"],
+                ("track", _, _) => &["~/.config/zsh", "Complete"],
+                ("title" | "message", _, _) => &["界"],
                 _ => &[],
             };
             for part in expected { assert!(screen.contains(part), "{stem} missing {part:?}\n{screen}"); }
@@ -859,12 +1006,15 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
             }
             if name == "plan" && (width, height) == (160, 40) {
                 assert!(screen.contains("task 1 is next"));
-                assert!(styled_text(&buffer, "frag crew ls in cli.rs", crate::tui::theme::bold()));
+                assert!(styled_text(buffer, "frag crew ls in cli.rs", crate::tui::theme::bold()));
             }
             let mut text = screen.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
             text.push('\n');
             fs::write(output.join(format!("{stem}.txt")), text)?;
-            fs::write(output.join(format!("{stem}.styles.tsv")), capture_style_runs(&buffer))?;
+            if let Some(cursor) = cursor {
+                fs::write(output.join(format!("{stem}.cursor.txt")), format!("{} {}\n", cursor.x, cursor.y))?;
+            }
+            fs::write(output.join(format!("{stem}.styles.tsv")), capture_style_runs(buffer))?;
             if matches!(name, "new" | "continue") {
                 crew_dialog(&mut fx.app).starting = true;
                 let pending = render_buffer(&mut fx.app, width, height);

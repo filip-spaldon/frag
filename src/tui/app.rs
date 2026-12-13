@@ -3,7 +3,7 @@
 use crate::cli::{self, Ctx};
 use crate::ingest;
 use crate::launch;
-use super::{console::Console, crew_new::{self, CrewNew}, crew_picker::{self, Picker}, crew_host::CrewHost, crew_state::{self, CrewState}, theme};
+use super::{console::Console, crew_input::Input, crew_new::{self, CrewNew}, crew_picker::{self, Picker}, crew_host::CrewHost, crew_state::{self, CrewState}, theme};
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
 use crate::trash;
@@ -293,7 +293,7 @@ pub struct SettingsForm {
     /// When `Some`, the next key press replaces this action's keybinding.
     pub capturing_key: Option<KeyAction>,
     /// Roles tab: the preset being renamed and its new name.
-    pub editing: Option<(String, String)>,
+    pub editing: Option<(String, Input)>,
     /// Roles tab: the open agent, model or effort picker of a role default.
     pub(super) picker: Option<(crate::crew::model::Role, Picker)>,
     /// Roles tab: the preset row waiting for a second `x` to be deleted.
@@ -321,7 +321,7 @@ pub struct PublishForm {
     pub projects: Vec<String>,
     pub workspaces: Vec<String>,
     pub ws_sel: usize,
-    pub topics_input: String,
+    pub topics_input: Input,
     pub redact: bool,
     /// `0` = Workspace selector (`←→`), `1` = Topics text input.
     pub field: usize,
@@ -517,7 +517,7 @@ pub struct PullRemoteForm {
     pub ws_name: String,
     pub snap: SharedSessionCacheRow,
     pub agent: AgentKind,
-    pub cwd: String,
+    pub cwd: Input,
     pub field: usize,
     pub acquire_rw_lock: bool,
     pub share_as_private: bool,
@@ -532,7 +532,7 @@ impl PullRemoteForm {
             ws_name: ws_name.to_string(),
             snap,
             agent,
-            cwd: cwd.to_string(),
+            cwd: cwd.into(),
             field: 0,
             acquire_rw_lock,
             share_as_private,
@@ -633,7 +633,7 @@ impl ShareSessionForm {
 
 pub struct RenameForm {
     pub sid: String,
-    pub title: String,
+    pub title: Input,
     pub error: Option<String>,
 }
 
@@ -643,7 +643,7 @@ pub struct DeleteForm {
     pub files: Vec<(AgentKind, PathBuf)>,
     pub warning: Vec<String>,
     pub native: bool,
-    pub typed: String,
+    pub typed: Input,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -958,7 +958,7 @@ impl Detail {
 }
 
 pub struct Search {
-    pub query: String,
+    pub query: Input,
     /// Grouped by session (`group_hits`), in display order.
     pub hits: Vec<SearchHit>,
     /// The sessions of the hits, for the group headers.
@@ -973,7 +973,7 @@ pub struct Search {
 impl Search {
     fn new() -> Self {
         Search {
-            query: String::new(),
+            query: Input::default(),
             hits: Vec::new(),
             sessions: HashMap::new(),
             remote_snaps: HashMap::new(),
@@ -1472,6 +1472,39 @@ impl App {
         }
         if self.dialog.is_none() && self.pending.is_none() {
             self.release_workspace_open();
+        }
+    }
+
+    pub(super) fn on_paste(&mut self, text: &str) {
+        if self.quitting.is_some() { return; }
+        match &mut self.dialog {
+            Some(Dialog::CrewNew(form)) => form.paste(&self.ctx, text),
+            Some(Dialog::Settings(form)) => {
+                if let Some((_, picker)) = &mut form.picker { picker.paste(text); }
+                else if let Some((_, input)) = &mut form.editing { input.paste(text, false); }
+            }
+            Some(Dialog::Publish(form)) if form.field == 1 => {
+                if form.topics_input.paste(text, false) {
+                    form.error = None;
+                    form.recompute_scan(&self.ctx);
+                }
+            }
+            Some(Dialog::PullRemote(form)) if form.field == 1 && !form.create => {
+                if form.cwd.paste(text, false) { form.error = None; }
+            }
+            Some(Dialog::Rename(form)) => {
+                if form.title.paste(text, false) { form.error = None; }
+            }
+            Some(Dialog::Delete(form)) if form.native => { form.typed.paste(text, false); }
+            None => {
+                self.msg = None;
+                if let Some(search) = &mut self.search {
+                    if search.query.paste(text, false) { self.run_search(); }
+                } else if let Screen::Console(console) = &mut self.screen {
+                    console.paste(text);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2037,7 +2070,7 @@ impl App {
         let Some(s) = self.selected() else { return };
         self.dialog = Some(Dialog::Rename(RenameForm {
             sid: s.id.clone(),
-            title: s.title.clone(),
+            title: s.title.as_str().into(),
             error: None,
         }));
     }
@@ -2050,7 +2083,7 @@ impl App {
         let (id, title) = (s.id.clone(), s.title.clone());
         let files = trash::native_files(&self.ctx.store, &id).unwrap_or_default();
         let warning = trash::native_warning(&self.ctx.paths, &self.ctx.cfg, &id, &files);
-        self.dialog = Some(Dialog::Delete(DeleteForm { sid: id, title, files, warning, native: false, typed: String::new() }));
+        self.dialog = Some(Dialog::Delete(DeleteForm { sid: id, title, files, warning, native: false, typed: Input::default() }));
     }
 
     fn open_pick(&mut self) {
@@ -2348,11 +2381,11 @@ impl App {
 
     fn run_search(&mut self) {
         let Some(s) = &self.search else { return };
-        let q = s.query.clone();
+        let q = s.query.text();
         match self
             .ctx
             .store
-            .search_newest_in_workspace(&q, Some(&self.workspace), SEARCH_LIMIT, self.view == View::Hidden)
+            .search_newest_in_workspace(q, Some(&self.workspace), SEARCH_LIMIT, self.view == View::Hidden)
         {
             Ok(mut hits) => {
                 let mut sessions: HashMap<String, SessionRow> = HashMap::new();
@@ -2476,14 +2509,6 @@ impl App {
             KeyCode::Up => s.sel = s.sel.saturating_sub(1),
             KeyCode::PageDown => s.sel = (s.sel + 10).min(n.saturating_sub(1)),
             KeyCode::PageUp => s.sel = s.sel.saturating_sub(10),
-            KeyCode::Backspace => {
-                s.query.pop();
-                self.run_search();
-            }
-            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                s.query.push(c);
-                self.run_search();
-            }
             // Continue the match's session; the search stays behind a dialog that is cancelled.
             KeyCode::Enter => {
                 let Some(h) = s.hits.get(s.sel).cloned() else { return };
@@ -2508,7 +2533,7 @@ impl App {
                     self.open_detail(&h.session_id, Some(h.turn));
                 }
             }
-            _ => {}
+            _ => { if s.query.key_line(k) { self.run_search(); } }
         }
     }
 
@@ -3164,7 +3189,7 @@ impl App {
     }
 
     /// The name of a preset is typed; enter saves it.
-    fn settings_edit_key(&mut self, f: &mut SettingsForm, old: String, mut text: String, k: KeyEvent) {
+    fn settings_edit_key(&mut self, f: &mut SettingsForm, old: String, mut text: Input, k: KeyEvent) {
         match k.code {
             KeyCode::Esc => {}
             KeyCode::Enter if !text.trim().is_empty() => {
@@ -3176,7 +3201,7 @@ impl App {
                 f.editing = Some((old, text));
             }
             _ => {
-                text_edit(&mut text, k);
+                text.key_line(k);
                 f.editing = Some((old, text));
             }
         }
@@ -3308,7 +3333,7 @@ impl App {
                             Ok(format!("{role} default back to the built-in one"))
                         });
                     }
-                    (settings::Kind::CrewPreset(name), KeyCode::Char('r') | KeyCode::Enter) => f.editing = Some((name.clone(), name)),
+                    (settings::Kind::CrewPreset(name), KeyCode::Char('r') | KeyCode::Enter) => f.editing = Some((name.clone(), name.into())),
                     (settings::Kind::CrewPreset(name), KeyCode::Char('x')) if f.confirm == Some(f.sel) => {
                         self.roles_tab_apply(&mut f, |app| {
                             crate::config::delete_crew_preset(&app.ctx.paths, &name)?;
@@ -3447,7 +3472,7 @@ impl App {
                                     {
                                         projects.push(p.to_string());
                                     }
-                                    let topics_input = detail.topics.join(", ");
+                                    let topics_input = detail.topics.join(", ").into();
                                     let mut pub_form = PublishForm {
                                         title,
                                         description: detail.hit.description,
@@ -3585,20 +3610,6 @@ impl App {
                 f.error = None;
                 f.recompute_scan(&self.ctx);
             }
-            KeyCode::Backspace if f.field == 1 => {
-                f.topics_input.pop();
-                f.error = None;
-                f.recompute_scan(&self.ctx);
-            }
-            KeyCode::Char(c)
-                if f.field == 1
-                    && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && !c.is_control() =>
-            {
-                f.topics_input.push(c);
-                f.error = None;
-                f.recompute_scan(&self.ctx);
-            }
             KeyCode::Enter => {
                 let ws_name = f.selected_workspace().to_string();
                 let input = f.to_input(f.redact);
@@ -3630,7 +3641,12 @@ impl App {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if f.field == 1 && f.topics_input.key_line(k) {
+                    f.error = None;
+                    f.recompute_scan(&self.ctx);
+                }
+            }
         }
         self.dialog = Some(Dialog::Publish(f));
     }
@@ -3852,20 +3868,6 @@ fn run_editor(path: &Path) -> Result<bool> {
     Ok(st.success())
 }
 
-pub(super) fn text_edit(s: &mut String, k: KeyEvent) -> bool {
-    match k.code {
-        KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-            s.push(c);
-            true
-        }
-        KeyCode::Backspace => {
-            s.pop();
-            true
-        }
-        _ => false,
-    }
-}
-
 pub(super) fn nav(field: &mut usize, n: usize, k: KeyEvent) -> bool {
     match k.code {
         KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % n,
@@ -3959,7 +3961,7 @@ fn pull_remote_key(f: &mut PullRemoteForm, k: KeyEvent, ctx: &Ctx) -> Outcome {
             f.agent = cycle_agent(ctx, f.agent, step);
         }
         1 => {
-            text_edit(&mut f.cwd, k);
+            f.cwd.key_line(k);
         }
         _ => {}
     }
@@ -4048,7 +4050,7 @@ fn rename_key(f: &mut RenameForm, k: KeyEvent) -> Outcome {
             Outcome::Keep
         }
         _ => {
-            if text_edit(&mut f.title, k) {
+            if f.title.key_line(k) {
                 f.error = None;
             }
             Outcome::Keep
@@ -4065,7 +4067,7 @@ fn delete_key(f: &mut DeleteForm, k: KeyEvent) -> Outcome {
             Outcome::Keep
         }
         KeyCode::Enter => {
-            if !f.native || f.typed == "yes" {
+            if !f.native || f.typed.text() == "yes" {
                 Outcome::Done
             } else {
                 Outcome::Keep
@@ -4073,7 +4075,7 @@ fn delete_key(f: &mut DeleteForm, k: KeyEvent) -> Outcome {
         }
         _ => {
             if f.native {
-                text_edit(&mut f.typed, k);
+                f.typed.key_line(k);
             } else if k.code == KeyCode::Char('y') {
                 return Outcome::Done;
             } else if k.code == KeyCode::Char('n') || k.code == KeyCode::Char('q') {

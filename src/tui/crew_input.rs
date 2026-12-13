@@ -1,11 +1,12 @@
 use crate::crew::model::Role;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}, widgets::Paragraph};
 use std::collections::VecDeque;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-#[derive(Default)]
-pub(super) struct Input {
+#[derive(Clone, Debug, Default)]
+pub struct Input {
     text: String,
     cursor: usize,
     history: VecDeque<String>,
@@ -13,21 +14,29 @@ pub(super) struct Input {
     draft: String,
 }
 
+impl From<&str> for Input {
+    fn from(text: &str) -> Self { text.to_owned().into() }
+}
+
+impl From<String> for Input {
+    fn from(text: String) -> Self { Self { cursor: text.len(), text, ..Self::default() } }
+}
+
+impl std::ops::Deref for Input {
+    type Target = str;
+
+    fn deref(&self) -> &str { self.text() }
+}
+
 impl Input {
     pub fn text(&self) -> &str { &self.text }
+
+    pub fn into_text(self) -> String { self.text }
 
     pub fn set(&mut self, text: &str) {
         self.clear();
         self.text = text.into();
         self.cursor = self.text.len();
-    }
-
-    pub fn display(&self, focused: bool) -> String {
-        if focused {
-            format!("{}▏{}", &self.text[..self.cursor], &self.text[self.cursor..])
-        } else {
-            self.text.clone()
-        }
     }
 
     pub fn remember(&mut self) {
@@ -38,104 +47,251 @@ impl Input {
         self.clear();
     }
 
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
         self.draft.clear();
         self.history_at = None;
     }
 
+    pub fn before_cursor(&self) -> &str { &self.text[..self.cursor] }
+
     pub fn complete(&mut self) -> bool {
-        let Some(prefix) = self.text.get(..self.cursor).and_then(|text| text.strip_prefix('@')) else { return false };
-        if !self.text[self.cursor..].is_empty() || prefix.chars().any(char::is_whitespace) { return false; }
+        let Some(prefix) = self.before_cursor().strip_prefix('@') else { return false };
+        if self.cursor != self.text.len() || prefix.chars().any(char::is_whitespace) { return false; }
         let role = Role::ALL.iter().map(ToString::to_string).find(|role| role.starts_with(prefix));
         let Some(role) = role else { return false };
-        self.text = format!("@{role} ");
-        self.cursor = self.text.len();
+        self.set(&format!("@{role} "));
         true
     }
 
-    fn insert(&mut self, text: &str) {
-        let room = 16_000usize.saturating_sub(self.text.len());
-        let text = &text[..text.floor_char_boundary(room.min(text.len()))];
-        self.text.insert_str(self.cursor, text);
-        self.cursor += text.len();
+    /// The edit can join clusters across either edge (e.g. inserting a ZWJ).
+    pub fn replace(&mut self, range: std::ops::Range<usize>, text: &str) -> bool {
+        let room = 16_000usize.saturating_sub(self.text.len() - range.len());
+        let end = text.grapheme_indices(true).map(|(i, g)| i + g.len())
+            .take_while(|&end| end <= room).last().unwrap_or(0);
+        let text = &text[..end];
+        let changed = self.text[range.clone()] != *text;
+        self.cursor = range.start + end;
+        self.text.replace_range(range, text);
+        self.cursor = self.text.grapheme_indices(true).map(|(i, _)| i)
+            .find(|&i| i >= self.cursor).unwrap_or(self.text.len());
+        changed
     }
 
-    pub fn key(&mut self, key: KeyEvent) {
-        let previous = || self.text[..self.cursor].char_indices().next_back().map_or(0, |(index, _)| index);
+    pub fn paste(&mut self, text: &str, multiline: bool) -> bool {
+        let text = text.replace("\r\n", "\n");
+        let text: String = text.chars().filter_map(|c| match c {
+            '\n' if multiline => Some(c),
+            '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        }).collect();
+        self.replace(self.cursor..self.cursor, &text)
+    }
+
+    pub fn key_line(&mut self, key: KeyEvent) -> bool { self.edit(key, false) }
+
+    pub fn key(&mut self, key: KeyEvent) { self.edit(key, true); }
+
+    fn edit(&mut self, key: KeyEvent, multiline: bool) -> bool {
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let previous = || self.before_cursor().grapheme_indices(true).next_back().map_or(0, |(i, _)| i);
+        let next = || self.cursor + self.text[self.cursor..].graphemes(true).next().map_or(0, str::len);
+        let word_left = || self.text.unicode_word_indices().take_while(|(i, _)| *i < self.cursor).last().map_or(0, |(i, _)| i);
+        let word_right = || self.text.unicode_word_indices().map(|(i, word)| i + word.len())
+            .find(|&end| end > self.cursor).unwrap_or(self.text.len());
+        let home = || self.before_cursor().rfind('\n').map_or(0, |i| i + 1);
         match key.code {
-            KeyCode::Enter if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) => self.insert("\n"),
-            KeyCode::Char('?') if key.modifiers.contains(KeyModifiers::ALT) => self.insert("?"),
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => self.clear(),
-            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => self.insert(c.encode_utf8(&mut [0; 4])),
-            KeyCode::Backspace => {
-                let left = previous();
-                self.text.replace_range(left..self.cursor, "");
-                self.cursor = left;
-            }
+            KeyCode::Enter if multiline && (alt || key.modifiers.contains(KeyModifiers::SHIFT)) =>
+                return self.replace(self.cursor..self.cursor, "\n"),
+            KeyCode::Char('?') if multiline && alt => return self.replace(self.cursor..self.cursor, "?"),
+            KeyCode::Char('u') if ctrl => return self.replace(home()..self.cursor, ""),
+            KeyCode::Char('w') if ctrl => return self.replace(word_left()..self.cursor, ""),
+            KeyCode::Backspace if alt => return self.replace(word_left()..self.cursor, ""),
+            KeyCode::Backspace => return self.replace(previous()..self.cursor, ""),
+            KeyCode::Delete => return self.replace(self.cursor..next(), ""),
+            KeyCode::Left if ctrl => self.cursor = word_left(),
+            KeyCode::Right if ctrl => self.cursor = word_right(),
+            KeyCode::Char('b') if alt => self.cursor = word_left(),
+            KeyCode::Char('f') if alt => self.cursor = word_right(),
             KeyCode::Left => self.cursor = previous(),
-            KeyCode::Right => self.cursor += self.text[self.cursor..].chars().next().map_or(0, char::len_utf8),
-            KeyCode::Home => self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |index| index + 1),
-            KeyCode::End => self.cursor = self.text[self.cursor..].find('\n').map_or(self.text.len(), |index| self.cursor + index),
-            KeyCode::Up if !self.history.is_empty() => {
+            KeyCode::Right => self.cursor = next(),
+            KeyCode::Home => self.cursor = home(),
+            KeyCode::End => self.cursor = self.text[self.cursor..].find('\n').map_or(self.text.len(), |i| self.cursor + i),
+            KeyCode::Char(c) if !alt && !ctrl && !c.is_control() =>
+                return self.replace(self.cursor..self.cursor, c.encode_utf8(&mut [0; 4])),
+            KeyCode::Up if multiline && !self.history.is_empty() => {
                 if self.history_at.is_none() { self.draft.clone_from(&self.text); }
                 let index = self.history_at.unwrap_or(self.history.len()).saturating_sub(1);
                 self.history_at = Some(index);
                 self.text.clone_from(&self.history[index]);
                 self.cursor = self.text.len();
             }
-            KeyCode::Down if self.history_at.is_some() => {
-                self.history_at = self.history_at.map(|index| index + 1).filter(|index| *index < self.history.len());
-                self.text.clone_from(self.history_at.map_or(&self.draft, |index| &self.history[index]));
+            KeyCode::Down if multiline && self.history_at.is_some() => {
+                self.history_at = self.history_at.map(|i| i + 1).filter(|i| *i < self.history.len());
+                self.text.clone_from(self.history_at.map_or(&self.draft, |i| &self.history[i]));
                 self.cursor = self.text.len();
             }
             _ => {}
         }
+        false
     }
-}
 
-/// Hard-wrap input by display cells while keeping its logical line breaks.
-pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut rows = Vec::new();
-    for line in text.split('\n') {
-        let mut row = String::new();
-        let mut cells = 0;
-        for grapheme in line.graphemes(true) {
-            let grapheme = if grapheme.chars().any(char::is_control) { " " } else { grapheme };
-            let size = grapheme.width();
-            if cells > 0 && cells + size > width {
-                rows.push(std::mem::take(&mut row));
-                cells = 0;
-            }
-            row.push_str(if size > width { "…" } else { grapheme });
-            cells += size.min(width);
+    /// Build a horizontal viewport, reserving a cell for the cursor at the end of the value.
+    pub(super) fn line(&self, mut prefix: Line<'static>, width: usize, style: Style, focused: bool) -> (Line<'static>, Option<usize>) {
+        if width == 0 { return (Line::default(), None); }
+        if prefix.width() >= width {
+            prefix = super::ui::wrap_line(&prefix, width.saturating_sub(1).max(1)).into_iter().next().unwrap_or_default();
+            if prefix.width() >= width { prefix = Line::default(); }
         }
-        rows.push(row);
+        let left = prefix.width();
+        let room = width - left;
+        let cells = super::ui::grapheme_cells(&self.text);
+        let split = cells.partition_point(|(i, _)| *i < self.cursor);
+        let mut column = cells[..split].iter().map(|(_, w)| w).sum::<usize>();
+        let reserved = if focused { cells.get(split).map_or(1, |(_, w)| *w).clamp(1, room) } else { 0 };
+        let mut first = 0;
+        while column + reserved > room && first < split {
+            column -= cells[first].1;
+            first += 1;
+        }
+        let start = cells.get(first).map_or(self.text.len(), |(i, _)| *i);
+        let mut value = String::new();
+        let mut used = 0;
+        for g in self.text[start..].graphemes(true) {
+            let g = printable(g);
+            let size = g.width();
+            if used + size > room { break; }
+            value.push_str(g);
+            used += size;
+        }
+        prefix.spans.push(Span::styled(value, style));
+        (prefix, focused.then_some(left + column))
     }
-    rows
 }
 
-/// The rows to show in `height` rows: the window that holds the cursor (`▏`), else the last rows.
-pub(super) fn window(rows: &[String], height: usize) -> String {
-    let height = height.max(1);
-    let cursor = rows.iter().position(|row| row.contains('▏')).unwrap_or(rows.len().saturating_sub(1));
-    let start = (cursor + 1).saturating_sub(height);
-    rows.iter().skip(start).take(height).cloned().collect::<Vec<_>>().join("\n")
+fn printable(grapheme: &str) -> &str {
+    if grapheme.chars().any(char::is_control) { " " } else { grapheme }
+}
+
+/// Column and row relative to the input's content area.
+pub(super) type Cursor = Option<(usize, usize)>;
+
+pub(super) fn place_cursor(frame: &mut Frame, area: Rect, column: Option<usize>, row: usize) {
+    if let Some(column) = column
+        && column < usize::from(area.width) && row < usize::from(area.height)
+    {
+        frame.set_cursor_position((area.x + column as u16, area.y + row as u16));
+    }
+}
+
+pub(super) struct Wrapped {
+    rows: Vec<Line<'static>>,
+    cursor: Option<(usize, usize)>,
+}
+
+impl Wrapped {
+    pub(super) fn new(input: &Input, prefix: &str, placeholder: &str, width: usize, style: Style, focused: bool) -> Self {
+        let width = width.max(1);
+        let mut rows = vec![Line::default()];
+        let mut column = 0;
+        let mut cursor = None;
+        let empty = input.is_empty();
+        let value = if empty { placeholder } else { input.text() };
+        let prefix_graphemes = prefix.graphemes(true).map(|g| (g, super::theme::key(), false));
+        let value_graphemes = value.grapheme_indices(true).map(|(i, g)| (g, style, i == input.cursor));
+        for (g, style, at_cursor) in prefix_graphemes.chain(value_graphemes) {
+            if g == "\n" {
+                if focused && at_cursor {
+                    cursor = Some(if column == width { (0, rows.len()) } else { (column, rows.len() - 1) });
+                }
+                rows.push(Line::default());
+                column = 0;
+                continue;
+            }
+            let g = printable(g);
+            let (g, size) = if g.width() > width { ("…", 1) } else { (g, g.width()) };
+            if column + size > width {
+                rows.push(Line::default());
+                column = 0;
+            }
+            if focused && at_cursor {
+                cursor = Some(if column == width { (0, rows.len()) } else { (column, rows.len() - 1) });
+            }
+            rows.last_mut().unwrap().spans.push(Span::styled(g.to_owned(), style));
+            column += size;
+        }
+        if focused && cursor.is_none() {
+            if column == width { rows.push(Line::default()); column = 0; }
+            cursor = Some((column, rows.len() - 1));
+        }
+        if cursor.is_some_and(|(_, row)| row == rows.len()) { rows.push(Line::default()); }
+        Self { rows, cursor }
+    }
+
+    pub(super) fn len(&self) -> usize { self.rows.len() }
+
+    pub(super) fn draw(self, frame: &mut Frame, area: Rect) {
+        if area.is_empty() { return; }
+        let height = usize::from(area.height);
+        let start = (self.cursor.map_or(self.rows.len(), |(_, row)| row + 1)).saturating_sub(height);
+        let lines = self.rows.into_iter().skip(start).take(height).collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(lines), area);
+        if let Some((column, row)) = self.cursor { place_cursor(frame, area, Some(column), row - start); }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::{Terminal, backend::TestBackend, layout::Position};
 
     #[test]
-    fn long_text_wraps_and_the_window_follows_the_cursor() {
-        let rows = wrap(&format!("Message › {}▏", "word ".repeat(40)), 20);
-        assert!(rows.len() > 4 && rows.iter().all(|row| row.chars().count() <= 20));
-        let shown = window(&rows, 2);
-        assert!(shown.contains('▏') && shown.lines().count() == 2, "{shown}");
-        let mid = wrap("first line▏\nsecond\nthird\nfourth", 20);
-        assert!(window(&mid, 2).starts_with("first line▏"));
+    fn editing_moves_and_deletes_by_grapheme_and_word() {
+        let mut input: Input = "a\u{301} 界 👩\u{200d}💻 tail".into();
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        input.key(key(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(input.before_cursor(), "a\u{301} 界 👩\u{200d}💻 ");
+        input.key(key(KeyCode::Backspace, KeyModifiers::ALT));
+        assert_eq!(input.text(), "a\u{301} tail");
+        input.key(key(KeyCode::Home, KeyModifiers::NONE));
+        input.key(key(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(input.before_cursor(), "a\u{301}");
+        input.key(key(KeyCode::Delete, KeyModifiers::NONE));
+        input.key(key(KeyCode::Char('f'), KeyModifiers::ALT));
+        assert_eq!(input.before_cursor(), "a\u{301}tail");
+        input.key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(input.is_empty());
+        input.paste("👩\u{200d}💻\r\n界", false);
+        input.key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(input.text(), "👩\u{200d}💻 ");
+        input.key(key(KeyCode::Left, KeyModifiers::NONE));
+        input.key(key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(input.text(), " ");
+    }
+
+    #[test]
+    fn cursor_uses_cells_and_follows_wrapped_and_scrolled_text() -> anyhow::Result<()> {
+        let mut terminal = Terminal::new(TestBackend::new(8, 2))?;
+        let mut input: Input = "23456789界e\u{301}".into();
+        terminal.draw(|frame| {
+            let area = frame.area();
+            let (line, x) = input.line(Line::raw("> "), 8, Style::default(), true);
+            assert!(line.to_string().ends_with("界e\u{301}"));
+            frame.render_widget(Paragraph::new(line), area);
+            place_cursor(frame, area, x, 0);
+        })?;
+        assert_eq!(terminal.get_cursor_position()?, Position::new(7, 0));
+        input.set("12345界e\u{301}\n界a\u{301}");
+        let wrapped = Wrapped::new(&input, "> ", "", 8, Style::default(), true);
+        assert!(wrapped.len() > 2);
+        terminal.draw(|frame| wrapped.draw(frame, frame.area()))?;
+        assert_eq!(terminal.get_cursor_position()?, Position::new(3, 1));
+        input.set("123456");
+        terminal.draw(|frame| Wrapped::new(&input, "> ", "", 8, Style::default(), true).draw(frame, frame.area()))?;
+        assert_eq!(terminal.get_cursor_position()?, Position::new(0, 1));
+        Ok(())
     }
 }

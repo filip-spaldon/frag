@@ -1,17 +1,17 @@
-use super::{app::{folder_path, nav, text_edit}, crew_picker::{self as picker, Picker}, crew_state::role_name, theme, ui};
+use super::{app::{folder_path, nav}, crew_input::{self, Input}, path_search::{self, Job, Search, Source}, crew_picker::{self as picker, Picker}, crew_state::role_name, theme, ui};
 use crate::cli::Ctx;
 use crate::crew::{config::{CrewConfig, RoleConfig, Roles}, driver::{DriverSource, RealFactory, mock::Script}, model::{Approvals, Changes, Questions, Role}};
 use crate::{live::{Live, State}, model::AgentKind};
 use crate::settings::stored_model;
-use crate::store::SessionRow;
+use crate::store::{SessionFilter, SessionRow};
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}, widgets::{Clear, Paragraph}};
-use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, OnceLock, mpsc::{self, Receiver, TryRecvError}}, time::{Duration, Instant}};
+use std::{path::{Path, PathBuf}, sync::{Arc, OnceLock, atomic::AtomicBool, mpsc::TryRecvError}, time::{Duration, Instant}};
 
 pub struct CrewNew {
-    pub title: String,
-    pub cwd: String,
+    pub title: Input,
+    pub cwd: Input,
     pub changes: Changes,
     pub approvals: Approvals,
     pub questions: Questions,
@@ -25,17 +25,18 @@ pub struct CrewNew {
     from: Option<(String, Option<AgentKind>, String)>,
     /// Replaces disabled agents in the preset of a continued session.
     fallback: Option<RoleConfig>,
-    track: String,
+    track: Input,
     presets: Vec<String>,
     field: usize,
     git: String,
-    git_allowed: bool,
-    /// Git mode is blocked only by uncommitted changes: a review-only crew starts in snapshots then.
-    git_dirty: bool,
-    git_wanted: Option<PathBuf>,
-    git_job: Option<(u64, Receiver<FolderGit>)>,
-    git_generation: u64,
-    editing: Option<(Edit, String)>,
+    git_reason: &'static str,
+    changes_manual: bool,
+    git_wanted: Option<(PathBuf, Instant)>,
+    git_job: Option<Job<FolderGit>>,
+    editing: Option<(Edit, Input)>,
+    recent: Option<Vec<PathBuf>>,
+    paths: Option<Search>,
+    path_choice: Option<usize>,
     picker: Option<(Role, Picker)>,
     scroll: i32,
     /// Short quotas for each agent, set by `App::tick` from the live service.
@@ -64,41 +65,49 @@ enum Edit { Preset, Bypass }
 
 pub(super) enum Action { Keep, Cancel, Start, StartBypass, Save(String) }
 
-fn git_output(path: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let mut git = Command::new("git");
-    for (key, _) in std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_")) {
-        git.env_remove(key);
-    }
-    let output = git.current_dir(path).args(["-c", "core.fsmonitor=false"]).args(args).output().ok()?;
-    output.status.success().then_some(output.stdout)
-}
-
 struct FolderGit {
     note: String,
-    allowed: bool,
-    dirty: bool,
+    reason: &'static str,
 }
 
 impl FolderGit {
-    fn read(path: &Path) -> Self {
-        let unavailable = |note: &str| Self { note: note.into(), allowed: false, dirty: false };
+    fn read(path: &Path, home: &Path, cancelled: &AtomicBool) -> Self {
+        let unavailable = |reason: &'static str| Self { note: reason.into(), reason };
+        let Ok(path) = path.canonicalize() else { return unavailable("folder does not exist") };
         if !path.is_dir() { return unavailable("folder does not exist"); }
-        let Some(root) = git_output(path, &["rev-parse", "--show-toplevel"]) else {
-            return unavailable("not a git repo");
+        if path == home || home.canonicalize().is_ok_and(|home| path == home) {
+            return unavailable("home folder · git status skipped");
+        }
+        let until = Instant::now() + Duration::from_secs(3);
+        let output = |args: &[&str]| path_search::git_output(&path, args, until, cancelled);
+        let git = |args: &[&str]| {
+            let out = output(args).ok()?;
+            out.status.success().then_some(out.stdout)
         };
-        let branch = git_output(path, &["symbolic-ref", "--short", "HEAD"]);
+        let root = match output(&["rev-parse", "--show-toplevel"]) {
+            Ok(out) if out.status.success() => out.stdout,
+            Ok(_) => return unavailable("not a git repo"),
+            Err(_) => return unavailable("git status unavailable"),
+        };
+        let branch = git(&["symbolic-ref", "--short", "HEAD"]);
         let root = String::from_utf8_lossy(&root);
         let root = Path::new(root.trim_end());
-        let Some(status) = git_output(path, &["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"]) else {
-            return unavailable("git status unavailable");
+        let branch_name = branch.as_ref().map_or_else(|| "detached".into(), |branch| String::from_utf8_lossy(branch).trim_end().to_owned());
+        let result = |detail: &str, reason| Self { note: format!("git repo · {branch_name} · {detail}"), reason };
+        if path != root { return result("choose repo root for git mode", "git needs the repository root"); }
+        if branch.is_none() { return result("needs a branch", "detached HEAD · git needs a branch"); }
+        if git(&["rev-parse", "--verify", "HEAD"]).is_none() {
+            return result("no commit", "git needs a commit");
+        }
+        let Some(status) = git(&["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"]) else {
+            return result("status unavailable", "git status unavailable");
         };
-        let clean = !crate::crew::changes::dirty_status(root, &status);
-        let root_selected = path.canonicalize().ok().as_deref() == Some(root);
-        let committed = git_output(path, &["rev-parse", "--verify", "HEAD"]).is_some();
-        let eligible = root_selected && branch.is_some() && committed;
-        Self { allowed: eligible && clean, dirty: eligible && !clean,
-            note: format!("git repo · {} · {}{}", branch.as_ref().map_or_else(|| "detached".into(), |branch| String::from_utf8_lossy(branch).trim_end().to_owned()),
-                if clean { "clean" } else { "dirty" }, if root_selected { "" } else { " · choose repo root for git mode" }) }
+        if crate::crew::changes::dirty_status(root, &status) {
+            return result("dirty", "uncommitted changes · git needs a clean tree");
+        }
+        let identity = ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"].iter().all(|id| git(&["var", id]).is_some());
+        if !identity { return result("clean · missing Git identity", "git needs a name and email"); }
+        result("clean", "")
     }
 }
 
@@ -108,11 +117,12 @@ impl CrewNew {
         let mut presets: Vec<String> = ["default", "cheap", "review-only"].map(str::to_owned).into();
         presets.extend(cfg.presets.keys().filter(|name| !matches!(name.as_str(), "default" | "cheap" | "review-only")).cloned());
         let mut form = Self {
-            title: String::new(), cwd: cwd.into(), changes: cfg.changes, approvals: cfg.approvals,
+            title: Input::default(), cwd: cwd.into(), changes: if cfg.changes == Changes::Off { Changes::Off } else { Changes::Snapshots }, approvals: cfg.approvals,
             questions: cfg.questions, preset: "default".into(), roles: cfg.preset("default")?,
             mock_script: std::env::var_os("FRAG_CREW_MOCK_SCRIPT").map(|path| crate::crew::cli::script(Path::new(&path))).transpose()?,
-            error: None, starting: false, continues: None, from: None, fallback: None, track: String::new(), presets, field: 0, git: String::new(),
-            git_allowed: false, git_dirty: false, git_wanted: None, git_job: None, git_generation: 0, editing: None, picker: None, scroll: 0, quotas: Vec::new(), overwrite: None, size: None,
+            error: None, starting: false, continues: None, from: None, fallback: None, track: Input::default(), presets, field: 0, git: String::new(),
+            git_reason: "enter a folder", changes_manual: cfg.changes == Changes::Off,
+            git_wanted: None, git_job: None, editing: None, recent: None, paths: None, path_choice: None, picker: None, scroll: 0, quotas: Vec::new(), overwrite: None, size: None,
             generation: 0, wanted: None, scans: 0,
         };
         form.refresh_folder(ctx);
@@ -132,7 +142,7 @@ impl CrewNew {
         if fallback.effort.is_empty() { fallback.effort.clone_from(&builtin.effort); }
         let cwd = crate::cli::home_rel(&ctx.paths, &session.cwd);
         let mut form = Self::new(ctx, &cwd)?;
-        form.title = format!("Continue: {}", session.title);
+        form.title = format!("Continue: {}", session.title).into();
         form.continues = Some(session.id.clone());
         let segments = ctx.store.session_segments(&session.id)?;
         let prompts = session.turns;
@@ -172,47 +182,61 @@ impl CrewNew {
         self.mock_script.as_ref().map_or_else(|| DriverSource::Real(Box::new(RealFactory)), |script| DriverSource::Mock(script.clone()))
     }
 
-    fn invalidate_git(&mut self, note: &str) {
-        self.git_generation += 1;
-        self.git_wanted = None;
-        self.git_allowed = false;
-        self.git_dirty = false;
-        self.git = note.into();
+    fn git_allowed(&self) -> bool { self.git_reason.is_empty() }
+
+    fn set_changes(&mut self, mode: Changes) {
+        let fields = self.fields();
+        let focus = fields[self.field.min(fields.len() - 1)];
+        self.changes = mode;
+        if focus == Field::Track && mode != Changes::Snapshots { self.paths = None; }
+        self.field = self.fields().iter().position(|field| *field == focus)
+            .or_else(|| self.fields().iter().position(|field| *field == Field::Changes)).unwrap_or(0);
     }
 
     fn refresh_folder(&mut self, ctx: &Ctx) {
-        self.want_size(ctx, Instant::now());
-        self.invalidate_git("reading…");
-        self.git_wanted = folder_path(&ctx.paths.home, &self.cwd);
-        if self.git_wanted.is_none() { self.git.clear(); }
-        self.poll_git();
+        self.folder_changed(ctx, Instant::now());
     }
 
-    fn poll_git(&mut self) {
-        if let Some((generation, receiver)) = &self.git_job {
-            match receiver.try_recv() {
+    fn folder_changed(&mut self, ctx: &Ctx, at: Instant) {
+        self.git_job = None;
+        let folder = folder_path(&ctx.paths.home, &self.cwd);
+        let is_home = folder.as_deref() == Some(ctx.paths.home.as_path());
+        self.git_wanted = folder.filter(|_| !is_home).map(|path| (path, at));
+        (self.git, self.git_reason) = if is_home {
+            ("home folder · git status skipped".into(), "home folder · git status skipped")
+        } else if self.git_wanted.is_some() {
+            ("reading…".into(), "reading folder status…")
+        } else { (String::new(), "enter a folder") };
+        if !self.changes_manual { self.set_changes(Changes::Snapshots); }
+        self.want_size(ctx, at);
+    }
+
+    fn poll_git(&mut self, ctx: &Ctx) {
+        if let Some(job) = &self.git_job {
+            match job.poll() {
                 Err(TryRecvError::Empty) => return,
-                Ok(result) if *generation == self.git_generation => {
+                Ok(result) => {
                     self.git = result.note;
-                    self.git_allowed = result.allowed;
-                    self.git_dirty = result.dirty;
+                    self.git_reason = result.reason;
+                    if self.git_allowed() && !self.changes_manual { self.set_changes(Changes::Git); }
                 }
-                Err(TryRecvError::Disconnected) if *generation == self.git_generation =>
-                    self.git = "git status unavailable".into(),
-                _ => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.git = "git status unavailable".into();
+                    self.git_reason = "git status unavailable";
+                }
             }
             self.git_job = None;
         }
-        let Some(path) = self.git_wanted.take() else { return };
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || { let _ = sender.send(FolderGit::read(&path)); });
-        self.git_job = Some((self.git_generation, receiver));
+        if self.git_wanted.as_ref().is_none_or(|(_, at)| Instant::now() < *at) { return; }
+        let Some((path, _)) = self.git_wanted.take() else { return };
+        let home = ctx.paths.home.clone();
+        self.git_job = Some(Job::spawn(move |cancelled| FolderGit::read(&path, &home, cancelled)));
     }
 
     /// Asks for a size check of the folder in the field, from `at` on. Listing a big folder takes a
     /// while: the dialog stays usable and says it when it is known.
     fn want_size(&mut self, ctx: &Ctx, at: Instant) {
-        let path = folder_path(&ctx.paths.home, &self.cwd).filter(|path| path.is_dir());
+        let path = folder_path(&ctx.paths.home, &self.cwd);
         let current = self.size.as_ref().filter(|check| check.generation == self.generation);
         if path.is_some() && current.is_some_and(|check| Some(&check.folder) == path.as_ref()) && self.wanted.is_none() { return; }
         self.generation += 1;
@@ -222,7 +246,8 @@ impl CrewNew {
 
     /// Starts the wanted size check once it is due and no other check runs.
     pub fn poll_size(&mut self, ctx: &Ctx) {
-        self.poll_git();
+        self.poll_git(ctx);
+        if let Some(paths) = &mut self.paths { paths.poll(); }
         let running = self.size.as_ref().is_some_and(|check| check.big.get().is_none());
         if running || self.wanted.as_ref().is_none_or(|(_, at)| Instant::now() < *at) { return; }
         let Some((folder, _)) = self.wanted.take() else { return };
@@ -238,7 +263,7 @@ impl CrewNew {
 
     /// A size check is wanted or running: the dialog redraws until it ends.
     pub fn size_busy(&self) -> bool {
-        self.git_wanted.is_some() || self.git_job.is_some() || self.wanted.is_some() || self.size.as_ref().is_some_and(|check| check.big.get().is_none())
+        self.paths.as_ref().is_some_and(Search::busy) || self.git_wanted.is_some() || self.git_job.is_some() || self.wanted.is_some() || self.size.as_ref().is_some_and(|check| check.big.get().is_none())
     }
 
     /// The snapshot file limit when the current folder is known to be over it.
@@ -250,25 +275,12 @@ impl CrewNew {
     pub(super) fn size_state(&self) -> (usize, Option<usize>) { (self.scans, self.big_folder()) }
 
     pub fn folder(&mut self, ctx: &Ctx) -> Result<PathBuf> {
-        self.poll_git();
+        self.poll_git(ctx);
         let folder = folder_path(&ctx.paths.home, &self.cwd).context("enter a folder")?;
         ensure!(folder.is_dir(), "folder does not exist");
-        ensure!(self.changes != Changes::Git || self.git_ok(), "git mode requires a clean repository root on a branch with a commit");
+        ensure!(self.changes != Changes::Git || self.git_allowed(), "{}", self.git_reason);
         Ok(folder)
     }
-
-    /// Git mode can be chosen: a clean repository root, or a dirty one for a review-only crew
-    /// (which then starts in snapshots).
-    fn git_ok(&self) -> bool { self.git_allowed || (self.git_dirty && self.preset == "review-only") }
-
-    /// Why git mode cannot start in the current folder (shown on the Changes row and on enter).
-    fn git_blocked(&self) -> &'static str {
-        if self.git == "reading…" { "reading folder status…" }
-        else if self.git_dirty { "git needs a clean tree: commit/stash or pick snapshots" }
-        else { "git needs a clean repository root on a branch with a commit" }
-    }
-
-    fn review_snapshots(&self) -> bool { !self.git_allowed && self.git_dirty && self.preset == "review-only" }
 
     pub fn extra(&self, ctx: &Ctx, folder: &Path) -> Vec<PathBuf> {
         if self.changes != Changes::Snapshots { return Vec::new(); }
@@ -284,7 +296,7 @@ impl CrewNew {
 
     pub(super) fn key(&mut self, ctx: &Ctx, live: &mut Live, key: KeyEvent) -> Result<Action> {
         self.error = None;
-        self.poll_git();
+        self.poll_git(ctx);
         if let Some((role, open)) = &mut self.picker {
             match open.key(key, picker::Data { catalog: live.models(open.agent()),
                 agents: &ctx.cfg.enabled_agents(), quotas: &self.quotas, hints: &[] }) {
@@ -307,13 +319,13 @@ impl CrewNew {
             match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter => match edit {
-                    Edit::Preset if ctx.cfg.crew.presets.contains_key(&value) && self.overwrite.as_deref() != Some(&value) => {
-                        self.overwrite = Some(value.clone());
-                        self.editing = Some((edit, value.clone()));
-                        anyhow::bail!("preset {value} exists: press enter again to overwrite it");
+                    Edit::Preset if ctx.cfg.crew.presets.contains_key(value.text()) && self.overwrite.as_deref() != Some(value.text()) => {
+                        self.overwrite = Some(value.text().to_owned());
+                        self.editing = Some((edit, value));
+                        anyhow::bail!("preset {} exists: press enter again to overwrite it", self.overwrite.as_deref().unwrap());
                     }
-                    Edit::Preset => return Ok(Action::Save(value)),
-                    Edit::Bypass if value == "bypass" => return Ok(Action::StartBypass),
+                    Edit::Preset => return Ok(Action::Save(value.into_text())),
+                    Edit::Bypass if value.text() == "bypass" => return Ok(Action::StartBypass),
                     Edit::Bypass => {
                         self.editing = Some((edit, value));
                         anyhow::bail!("type bypass to confirm");
@@ -321,7 +333,7 @@ impl CrewNew {
 
                 },
                 _ => {
-                    text_edit(&mut value, key);
+                    value.key_line(key);
                     self.editing = Some((edit, value));
                 }
             }
@@ -329,38 +341,46 @@ impl CrewNew {
         }
         let fields = self.fields();
         let field = fields[self.field.min(fields.len() - 1)];
+        if self.path_key(ctx, field, key) { return Ok(Action::Keep); }
         match key.code {
             KeyCode::Esc => return Ok(Action::Cancel),
-            KeyCode::Enter if self.changes == Changes::Git && self.git == "checking on field exit" => {
-                self.refresh_folder(ctx);
+            KeyCode::Enter if (self.git_wanted.is_some() || self.git_job.is_some())
+                && (!self.changes_manual || self.changes == Changes::Git) =>
+            {
+                self.expedite_git(ctx);
+                anyhow::bail!("reading folder status…");
             }
-            KeyCode::Enter if self.changes == Changes::Git && !self.git_ok() =>
-                anyhow::bail!("{}", self.git_blocked()),
-            KeyCode::Enter if self.approvals == Approvals::Bypass => self.editing = Some((Edit::Bypass, String::new())),
+            KeyCode::Enter if self.changes == Changes::Git && !self.git_allowed() =>
+                anyhow::bail!("{}", self.git_reason),
+            KeyCode::Enter if self.approvals == Approvals::Bypass => self.editing = Some((Edit::Bypass, Input::default())),
             KeyCode::Enter => return Ok(Action::Start),
             KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.paths = None;
                 self.overwrite = None;
-                self.editing = Some((Edit::Preset, String::new()));
+                self.editing = Some((Edit::Preset, Input::default()));
             }
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(3),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_add(3),
             _ if nav(&mut self.field, fields.len(), key) => {
                 self.scroll = 0;
-                if field == Field::Folder { self.refresh_folder(ctx); }
+                self.paths = None;
+                if field == Field::Folder { self.expedite_git(ctx); }
             }
             _ => match field {
-                Field::Title => { text_edit(&mut self.title, key); }
-                Field::Folder => {
-                    if text_edit(&mut self.cwd, key) {
-                        self.want_size(ctx, Instant::now() + SIZE_DEBOUNCE);
-                        self.invalidate_git("checking on field exit");
+                Field::Title => { self.title.key_line(key); }
+                Field::Folder | Field::Track => {
+                    let edit = if field == Field::Folder { &mut self.cwd } else { &mut self.track };
+                    let old_start = (field == Field::Track && self.paths.is_some()).then(|| track_range(edit).start);
+                    let changed = edit.key_line(key);
+                    if changed || old_start.is_some_and(|start| start != track_range(edit).start) {
+                        self.path_edited(ctx, field, changed);
                     }
                 }
-                Field::Track => { text_edit(&mut self.track, key); }
                 Field::Changes if horizontal(key) => {
-                    let modes = if self.git_ok() { &[Changes::Snapshots, Changes::Git, Changes::Off][..] }
+                    let modes = if self.git_allowed() { &[Changes::Snapshots, Changes::Git, Changes::Off][..] }
                         else { &[Changes::Snapshots, Changes::Off][..] };
-                    self.changes = cycle(modes, &self.changes, key);
+                    self.changes_manual = true;
+                    self.set_changes(cycle(modes, &self.changes, key));
                 }
                 Field::Approvals if horizontal(key) =>
                     self.approvals = cycle(&[Approvals::Auto, Approvals::Bypass, Approvals::Ask], &self.approvals, key),
@@ -375,6 +395,79 @@ impl CrewNew {
             }
         }
         Ok(Action::Keep)
+    }
+
+    fn expedite_git(&mut self, ctx: &Ctx) {
+        if let Some((_, at)) = &mut self.git_wanted { *at = Instant::now(); }
+        if let Some((_, at)) = &mut self.wanted { *at = Instant::now(); }
+        self.poll_size(ctx);
+    }
+
+    fn path_edited(&mut self, ctx: &Ctx, field: Field, changed: bool) {
+        self.paths = None;
+        self.path_choice = None;
+        let home = &ctx.paths.home;
+        let base = std::env::current_dir().unwrap_or_else(|_| home.clone());
+        let recent = self.recent.get_or_insert_with(|| {
+            ctx.store.list_sessions(&SessionFilter { statuses: vec!["active".into(), "archived".into()],
+                limit: Some(128), ..Default::default() }).unwrap_or_default()
+                .into_iter().filter_map(|row| folder_path(home, &row.cwd)).collect()
+        }).clone();
+        let (base, query, source) = if field == Field::Folder {
+            if changed { self.folder_changed(ctx, Instant::now() + SIZE_DEBOUNCE); }
+            (base, self.cwd.text(), Source::Folders { home: home.clone(), recent })
+        } else {
+            let folder = folder_path(home, &self.cwd).unwrap_or(base);
+            (folder, &self.track[track_range(&self.track)], Source::Track { home: home.clone(), recent })
+        };
+        self.paths = Some(Search::start(base, query.to_owned(), source));
+    }
+
+    fn path_key(&mut self, ctx: &Ctx, field: Field, key: KeyEvent) -> bool {
+        let Some(paths) = &mut self.paths else { return false };
+        if !matches!(field, Field::Folder | Field::Track) { return false; }
+        paths.poll();
+        let len = paths.matches.len();
+        match key.code {
+            KeyCode::Esc => self.paths = None,
+            KeyCode::Down if len > 0 => self.path_choice = Some(self.path_choice.map_or(0, |i| (i + 1) % len)),
+            KeyCode::Up if len > 0 => self.path_choice = Some(self.path_choice.map_or(len - 1, |i| (i + len - 1) % len)),
+            KeyCode::Up | KeyCode::Down => {}
+            KeyCode::Tab | KeyCode::Enter => {
+                let choice = self.path_choice.or_else(|| (key.code == KeyCode::Tab).then_some(0));
+                if let Some(found) = choice.and_then(|i| paths.matches.get(i)) {
+                    if field == Field::Folder {
+                        self.cwd.set(&found.value);
+                        self.refresh_folder(ctx);
+                    } else {
+                        self.track.replace(track_range(&self.track), &found.value);
+                    }
+                } else if key.code == KeyCode::Tab {
+                    return paths.busy();
+                } else if field == Field::Folder {
+                    self.expedite_git(ctx);
+                }
+                self.paths = None;
+            }
+            _ => return false,
+        }
+        self.scroll = 0;
+        true
+    }
+
+    pub(super) fn paste(&mut self, ctx: &Ctx, text: &str) {
+        if self.starting { return; }
+        if let Some((_, picker)) = &mut self.picker { picker.paste(text); return; }
+        if let Some((_, input)) = &mut self.editing { input.paste(text, false); return; }
+        let field = self.fields()[self.field];
+        match field {
+            Field::Title => { self.title.paste(text, false); }
+            Field::Folder | Field::Track => {
+                let input = if field == Field::Folder { &mut self.cwd } else { &mut self.track };
+                if input.paste(text, false) { self.path_edited(ctx, field, true); }
+            }
+            _ => {}
+        }
     }
 
     fn role_key(&mut self, ctx: &Ctx, role: Role, key: KeyEvent) -> Result<()> {
@@ -440,6 +533,15 @@ pub(super) fn agent_defaults(ctx: &Ctx, agent: AgentKind) -> RoleConfig {
     RoleConfig { agent, model: config.default_model.clone(), effort: config.default_effort.clone(), subagents: Vec::new() }
 }
 
+fn track_range(input: &Input) -> std::ops::Range<usize> {
+    let cursor = input.before_cursor().len();
+    let start = input.before_cursor().rfind(',').map_or(0, |i| i + 1);
+    let end = input[cursor..].find(',').map_or(input.len(), |i| cursor + i);
+    let value = &input[start..end];
+    let left = start + value.len() - value.trim_start().len();
+    left..(start + value.trim_end().len()).max(left)
+}
+
 fn horizontal(key: KeyEvent) -> bool { matches!(key.code, KeyCode::Left | KeyCode::Right) }
 
 fn cycle<T: Clone + PartialEq>(choices: &[T], value: &T, key: KeyEvent) -> T {
@@ -481,20 +583,6 @@ fn right_hint(mut line: Line<'static>, hint: Line<'static>, width: usize) -> Lin
         line.spans.extend(hint.spans);
     }
     line
-}
-
-fn note_rows(line: Line<'static>, note: &str, style: Style, width: usize) -> Vec<Line<'static>> {
-    if line.width() + 2 + Line::raw(note).width() <= width {
-        let mut line = line;
-        line.spans.push(Span::styled(format!("  {note}"), style));
-        return vec![line];
-    }
-    let indent = 12.min(width / 3);
-    std::iter::once(line).chain(ui::wrap_line(&Line::styled(note.to_owned(), style), width - indent)
-        .into_iter().map(|mut line| {
-            line.spans.insert(0, Span::raw(" ".repeat(indent)));
-            line
-        })).collect()
 }
 
 fn preset_line(form: &CrewNew, focused: bool, width: usize) -> Line<'static> {
@@ -573,27 +661,15 @@ fn field_rows(form: &CrewNew, field: Field, focused: bool, live: &Live, width: u
             source.push(Span::raw(info.clone()));
             vec![field_line("From", text(title)), labeled("", false, source)]
         }
-        Field::Title => vec![field_line("Title", text(&ui::tail_fit(&form.title, width.saturating_sub(12))))],
-        Field::Folder => {
-            let mut note = if form.git_allowed { format!("✓ {}", form.git) } else { form.git.clone() };
-            if let Some(max) = form.big_folder() { note.push_str(&format!(" · >{} files", file_count(max))); }
-            let style = if form.git_allowed { theme::ok() } else { theme::warn() };
-            let room = width.saturating_sub(12);
-            let folder = if Line::raw(&note).width() + 9 < room {
-                ui::tail_fit(&form.cwd, room - Line::raw(&note).width() - 2)
-            } else { ui::tail_fit(&form.cwd, room) };
-            note_rows(field_line("Folder", text(&folder)), &note, style, width)
-        }
+        Field::Title | Field::Folder | Field::Track => unreachable!("text fields use the input widget"),
         Field::Changes => {
             let snapshot_note = form.big_folder().map_or_else(
                 || "private snapshots of folder + extra paths; undo per task and file".into(),
                 |max| format!("big folder (>{} files): tracks edited files only", file_count(max)));
-            let git_note = if form.review_snapshots() { "dirty tree: review-only uses snapshots" }
-                else if form.git == "not a git repo" { "not a git repo" }
-                else if !form.git_ok() { form.git_blocked() }
-                else { "branch frag/<slug> from HEAD, one commit per accepted task" };
+            let git_note = if form.git_allowed() { "branch frag/<slug> from HEAD, one commit per accepted task" }
+                else { form.git_reason };
             [(Changes::Snapshots, snapshot_note.as_str(), true),
-                (Changes::Git, git_note, form.git_ok()),
+                (Changes::Git, git_note, form.git_allowed()),
                 (Changes::Off, "no tracking; the Diff tab lists edited files", true)]
                 .into_iter().flat_map(|(mode, note, available)| {
                     let mut spans = radio(&mode.to_string(), form.changes == mode, available);
@@ -601,16 +677,6 @@ fn field_rows(form: &CrewNew, field: Field, focused: bool, live: &Live, width: u
                     spans.push(Span::styled(format!("  {note}"), theme::dim()));
                     ui::wrap_line(&field_line(if mode == Changes::Snapshots { "Changes" } else { "" }, spans), width)
                 }).collect()
-        }
-        Field::Track => {
-            let available = form.changes == Changes::Snapshots;
-            let path = ui::tail_fit(&form.track, width.saturating_sub(12));
-            let value = if available { text(&path) } else { vec![Span::styled(path, theme::dim())] };
-            let line = field_line("Track also", value);
-            let note = if !available { "available with snapshots" }
-                else if form.from.is_none() { "outside the repo; files agents edit elsewhere are added too" } else { "" };
-            if note.is_empty() || line.width() + 2 + Line::raw(note).width() > width { vec![line] }
-            else { note_rows(line, note, theme::dim(), width) }
         }
         Field::Approvals | Field::Questions => {
             let (label, choices): (_, Vec<(&str, bool)>) = if field == Field::Approvals {
@@ -632,6 +698,68 @@ fn field_rows(form: &CrewNew, field: Field, focused: bool, live: &Live, width: u
         Field::Preset => vec![preset_line(form, focused, width)],
         Field::Role(role) => role_rows(form, role, focused, live, width),
     }
+}
+
+fn text_rows(form: &CrewNew, field: Field, focused: bool, width: usize) -> Option<(Vec<Line<'static>>, Option<usize>)> {
+    let (label, input, note, style) = match field {
+        Field::Title if form.from.is_none() => ("Title", &form.title, String::new(), theme::dim()),
+        Field::Folder => {
+            let mut note = if form.git_allowed() { format!("✓ {}", form.git) } else { form.git.clone() };
+            if let Some(max) = form.big_folder() { note.push_str(&format!(" · >{} files", file_count(max))); }
+            ("Folder", &form.cwd, note, if form.git_allowed() { theme::ok() } else { theme::warn() })
+        }
+        Field::Track => {
+            let note = if form.changes != Changes::Snapshots { "available with snapshots" }
+                else if form.from.is_none() { "outside the repo; files agents edit elsewhere are added too" } else { "" };
+            ("Track also", &form.track, note.into(), theme::dim())
+        }
+        _ => return None,
+    };
+    let prefix = labeled(label, focused, Vec::new());
+    let note_width = Line::raw(&note).width() + 2;
+    let usable = width.saturating_sub(prefix.width());
+    let value_width = Line::raw(input.text()).width() + usize::from(focused);
+    let show_inline = !note.is_empty() && note_width + value_width.max(7) <= usable;
+    let width_for_input = if show_inline { width - note_width - usize::from(focused) } else { width };
+    let active = field != Field::Track || form.changes == Changes::Snapshots;
+    let (mut line, column) = input.line(prefix, width_for_input, if active { theme::plain() } else { theme::dim() }, focused);
+    if show_inline {
+        // Leave the cursor on a blank cell when it is at the end of the value.
+        line.spans.push(Span::styled(format!("  {note}"), style));
+        Some((vec![line], column))
+    } else if field == Field::Folder && !note.is_empty() {
+        let indent = 12.min(width / 3);
+        let mut lines = vec![line];
+        lines.extend(ui::wrap_line(&Line::styled(note, style), width - indent).into_iter().map(|mut line| {
+            line.spans.insert(0, Span::raw(" ".repeat(indent)));
+            line
+        }));
+        Some((lines, column))
+    } else {
+        Some((vec![line], column))
+    }
+}
+
+fn suggestion_rows(form: &CrewNew, width: usize, cap: usize) -> Vec<Line<'static>> {
+    let Some(paths) = &form.paths else { return Vec::new() };
+    let indent = 12.min(width / 3);
+    let room = width.saturating_sub(indent + 2);
+    if paths.matches.is_empty() {
+        let note = if paths.busy() { "Looking for paths…" } else { "No matches" };
+        return vec![Line::styled(format!("{}{}", " ".repeat(indent), ui::head_fit(note, room)), theme::dim())];
+    }
+    let from = form.path_choice.unwrap_or(0).saturating_sub(cap.saturating_sub(1));
+    paths.matches.iter().enumerate().skip(from).take(cap).map(|(i, found)| {
+        let selected = Some(i) == form.path_choice;
+        let note = if Line::raw(found.value.as_str()).width() + Line::raw(found.git.as_str()).width() + 2 > room {
+            found.git.strip_prefix("git repo · ").map_or_else(|| found.git.clone(), |branch| format!("git · {branch}"))
+        } else { found.git.clone() };
+        let note = ui::head_fit(&note, room.saturating_sub(5));
+        let path = ui::tail_fit(&found.value, room.saturating_sub(Line::raw(&note).width() + 2));
+        Line::from(vec![Span::raw(" ".repeat(indent)),
+            Span::styled(format!("{} {path}", if selected { "▸" } else { " " }), if selected { theme::selected() } else { theme::plain() }),
+            Span::styled(format!("  {note}"), theme::dim())])
+    }).collect()
 }
 
 fn file_count(count: usize) -> String {
@@ -663,6 +791,7 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
     let focus = fields[form.field.min(fields.len() - 1)];
     let mut lines = Vec::new();
     let mut focused = 0..1;
+    let mut field_cursor = None;
     if wide { lines.push(Line::default()); }
     for field in [Field::Title, Field::Folder, Field::Changes, Field::Track, Field::Approvals, Field::Questions, Field::Preset]
         .into_iter().chain(Role::ALL.map(Field::Role)) {
@@ -677,28 +806,56 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
             lines.push(Line::styled(format!("   {}", "─".repeat(width.saturating_sub(3))), theme::line()));
         }
         let start = lines.len();
-        lines.extend(field_rows(form, field, focus == field && fields.contains(&field), live, width));
-        if field == focus { focused = start..lines.len(); }
+        let active = focus == field && fields.contains(&field);
+        if let Some((mut rows, cursor)) = text_rows(form, field, active, width) {
+            if active {
+                field_cursor = Some((start, cursor));
+                if matches!(field, Field::Folder | Field::Track) {
+                    let cap = usize::from(inner.height.saturating_sub(4)).clamp(1, 4);
+                    let suggestions = suggestion_rows(form, width, cap);
+                    let end = start + 1 + suggestions.len();
+                    rows.splice(1..1, suggestions);
+                    focused = start..end;
+                }
+            }
+            lines.extend(rows);
+        } else {
+            lines.extend(field_rows(form, field, active, live, width));
+        }
+        if field == focus && focused.start != start { focused = start..lines.len(); }
     }
     let note = if form.from.is_some() {
         "The crew starts with the history of this session from frag; the native session stays as it is."
     } else { "Coordinator and Executor are required; Planner, Tester and Reviewer can be off." };
     lines.extend(ui::wrap_line(&Line::styled(format!("  {note}"), theme::dim()), width));
     let mut status = Vec::new();
+    let mut status_cursor = None;
     if let Some((edit, value)) = &form.editing {
         let (label, apply) = match edit {
             Edit::Preset => ("Save roles as preset", "Save"),
             Edit::Bypass => ("Bypass skips write approvals. Type bypass to confirm", "Confirm"),
         };
-        let mut spans = vec![Span::styled(label, theme::warn().patch(theme::bold())),
-            Span::raw(format!(" › {value}▏   "))];
-        spans.extend(picker::keys(&[("enter", apply), ("esc", "Cancel")]).spans);
-        status.extend(ui::wrap_line(&Line::from(spans), width));
+        let keys = picker::keys(&[("enter", apply), ("esc", "Cancel")]);
+        let label = format!("{label} › ");
+        let mut prefix = Line::styled(label, theme::warn().patch(theme::bold()));
+        if prefix.width() + keys.width() + 10 > width {
+            status.extend(ui::wrap_line(&prefix, width));
+            prefix = Line::default();
+        }
+        let room = width.saturating_sub(keys.width() + 3).max(1);
+        let (mut line, cursor) = value.line(prefix, room, theme::plain(), true);
+        let row = status.len();
+        line.spans.push(Span::raw("   "));
+        line.spans.extend(keys.spans);
+        status.push(line);
+        status_cursor = Some((row, cursor));
     }
     if let Some(error) = &form.error { status.extend(ui::wrap_line(&Line::styled(error.clone(), theme::warn()), width)); }
     let start = if form.from.is_some() { "Continue" } else { "Start" };
     let mut keys = vec![("enter", start)];
-    if let Field::Role(role) = focus {
+    if form.paths.is_some() && matches!(focus, Field::Folder | Field::Track) {
+        keys = vec![("tab", "Complete"), ("↑↓", "Choose"), ("enter", "Accept"), ("esc", "Close")];
+    } else if let Field::Role(role) = focus {
         if form.roles.get(&role).is_some_and(Option::is_some) { keys.extend([("a", "Agent"), ("m", "Model"), ("e", "Effort")]); }
         if !role.required() { keys.push(("o", "On/off")); }
         if width >= 80 { keys.extend([("tab", "Next"), ("ctrl+s", "Save preset")]); }
@@ -713,6 +870,7 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
     footer.truncate(usize::from(inner.height.saturating_sub(1).max(1)));
     let footer_rows = footer.len() as u16;
     let status_rows = status.len().min(usize::from(inner.height.saturating_sub(footer_rows + 1)));
+    let status_start = status_cursor.map_or(0, |(row, _)| (row + 1).saturating_sub(status_rows));
     let body_rows = usize::from(inner.height - footer_rows) - status_rows;
     if lines.len() > body_rows && footer.len() == 1 {
         footer[0] = right_hint(footer[0].clone(), picker::keys(&[("Pg↑↓", "Scroll")]), width);
@@ -722,10 +880,17 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
     frame.render_widget(Paragraph::new(lines.into_iter().skip(first).take(body_rows).collect::<Vec<_>>()),
         Rect { height: body_rows as u16, ..inner });
     let y = inner.bottom() - footer_rows;
-    frame.render_widget(Paragraph::new(status.into_iter().take(status_rows).collect::<Vec<_>>()),
+    frame.render_widget(Paragraph::new(status.into_iter().skip(status_start).take(status_rows).collect::<Vec<_>>()),
         Rect { y: y - status_rows as u16, height: status_rows as u16, ..inner });
     frame.render_widget(Paragraph::new(footer), Rect { y, height: footer_rows, ..inner });
 
+    if form.picker.is_none() {
+        if let Some((row, cursor)) = status_cursor.filter(|(row, _)| *row >= status_start) {
+            crew_input::place_cursor(frame, Rect { y: y - status_rows as u16, height: status_rows as u16, ..inner }, cursor, row - status_start);
+        } else if let Some((row, cursor)) = field_cursor.filter(|(row, _)| *row >= first) {
+            crew_input::place_cursor(frame, Rect { height: body_rows as u16, ..inner }, cursor, row - first);
+        }
+    }
     if let Some((_, open)) = &form.picker {
         frame.buffer_mut().set_style(rect, theme::dim());
         open.draw(frame, area, picker::Data { catalog: live.models(open.agent()),
@@ -743,16 +908,138 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let ctx = Ctx { paths: Paths::with_home(dir.path()), store: Store::open_in_memory()?, cfg: Config::default() };
         let mut form = CrewNew::new(&ctx, "")?;
-        form.cwd = "~".into();
-        let (sender, receiver) = mpsc::channel();
-        form.git_job = Some((form.git_generation, receiver));
+        std::fs::create_dir(dir.path().join("other"))?;
+        form.cwd = "~/other".into();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        form.git_job = Some(Job::spawn(move |cancelled| {
+            stalled.recv_timeout(Duration::from_secs(4)).unwrap();
+            finished.send(cancelled.load(std::sync::atomic::Ordering::Relaxed)).unwrap();
+            FolderGit { note: "old repo".into(), reason: "" }
+        }));
         form.refresh_folder(&ctx);
-        assert_eq!(form.git, "reading…");
-        assert!(!form.git_ok());
-        sender.send(FolderGit { note: "old repo".into(), allowed: true, dirty: false })?;
-        form.poll_git();
-        assert_eq!(form.git, "reading…");
-        assert!(!form.git_ok());
+        wait(&mut form, &ctx);
+        assert_eq!(form.git, "not a git repo");
+        release.send(())?;
+        assert!(done.recv_timeout(Duration::from_secs(1))?);
+        form.poll_git(&ctx);
+        assert_eq!(form.git, "not a git repo");
+        assert!(!form.git_allowed());
         Ok(())
     }
+
+    fn wait(form: &mut CrewNew, ctx: &Ctx) {
+        let until = Instant::now() + Duration::from_secs(4);
+        while form.size_busy() {
+            form.poll_size(ctx);
+            assert!(Instant::now() < until, "folder or path search timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn key(form: &mut CrewNew, ctx: &Ctx, code: KeyCode) -> Result<Action> {
+        form.key(ctx, &mut Live::off(), KeyEvent::from(code))
+    }
+
+    #[test]
+    fn path_keys_keep_typed_folders_and_replace_the_current_track_entry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for path in ["project/child", "project-extra", "other"] {
+            std::fs::create_dir_all(dir.path().join(path))?;
+        }
+        let ctx = Ctx { paths: Paths::with_home(dir.path()), store: Store::open_in_memory()?, cfg: Config::default() };
+        let mut form = CrewNew::new(&ctx, "")?;
+        key(&mut form, &ctx, KeyCode::Tab)?;
+        form.paste(&ctx, "~/pro");
+        wait(&mut form, &ctx);
+        key(&mut form, &ctx, KeyCode::Tab)?;
+        assert_eq!(form.cwd.text(), "~/project");
+        assert!(form.paths.is_none());
+
+        form.cwd.clear();
+        form.paste(&ctx, "~/project");
+        wait(&mut form, &ctx);
+        assert!(form.paths.as_ref().unwrap().matches.iter().any(|m| m.value == "~/project/child"));
+        assert!(matches!(key(&mut form, &ctx, KeyCode::Enter)?, Action::Keep));
+        assert_eq!(form.cwd.text(), "~/project");
+
+        form.cwd.clear();
+        form.paste(&ctx, "~/pro");
+        wait(&mut form, &ctx);
+        key(&mut form, &ctx, KeyCode::Up)?;
+        assert!(form.path_choice.is_some());
+        key(&mut form, &ctx, KeyCode::Down)?;
+        assert_eq!(form.path_choice, Some(0));
+        key(&mut form, &ctx, KeyCode::Enter)?;
+        assert_eq!(form.cwd.text(), "~/project");
+
+        key(&mut form, &ctx, KeyCode::Tab)?;
+        key(&mut form, &ctx, KeyCode::Tab)?;
+        std::fs::write(dir.path().join("project/notes.txt"), "")?;
+        form.paste(&ctx, "~/other, no, later");
+        for _ in 0..7 { key(&mut form, &ctx, KeyCode::Left)?; }
+        wait(&mut form, &ctx);
+        key(&mut form, &ctx, KeyCode::Tab)?;
+        assert_eq!(form.track.text(), "~/other, notes.txt, later");
+
+        form.cwd.clear();
+        form.field = 1;
+        form.paste(&ctx, "~/pro");
+        form.cwd.clear();
+        form.paste(&ctx, "~/othe");
+        wait(&mut form, &ctx);
+        let matches = &form.paths.as_ref().unwrap().matches;
+        assert_eq!(matches.iter().map(|m| m.value.as_str()).collect::<Vec<_>>(), ["~/other"]);
+        assert!(matches!(key(&mut form, &ctx, KeyCode::Esc)?, Action::Keep));
+        assert!(form.paths.is_none());
+        assert!(matches!(key(&mut form, &ctx, KeyCode::Esc)?, Action::Cancel));
+        Ok(())
+    }
+
+    #[test]
+    fn folder_probe_selects_git_and_respects_manual_tracking_and_off_default() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root)?;
+        let git = |path, args: &[&str]| -> Result<()> {
+            let output = path_search::git_command(path).args(args).output()?;
+            ensure!(output.status.success(), "git: {}", String::from_utf8_lossy(&output.stderr));
+            Ok(())
+        };
+        let init = |path| -> Result<()> {
+            git(path, &["init", "-q", "-b", "base"])?;
+            git(path, &["config", "user.name", "Fixture"])?;
+            git(path, &["config", "user.email", "fixture@example.test"])?;
+            git(path, &["-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "Base"])
+        };
+        init(&root)?;
+        let mut ctx = Ctx { paths: Paths::with_home(dir.path()), store: Store::open_in_memory()?, cfg: Config::default() };
+        let mut form = CrewNew::new(&ctx, "~/repo")?;
+        wait(&mut form, &ctx);
+        assert_eq!(form.changes, Changes::Git);
+        assert!(form.git.contains("git repo · base · clean"));
+        key(&mut form, &ctx, KeyCode::Down)?;
+        key(&mut form, &ctx, KeyCode::Down)?;
+        key(&mut form, &ctx, KeyCode::Left)?;
+        assert_eq!(form.changes, Changes::Snapshots);
+        form.cwd.set("~/repo/");
+        form.refresh_folder(&ctx);
+        wait(&mut form, &ctx);
+        assert_eq!(form.changes, Changes::Snapshots, "a manual choice beats a later probe");
+
+        ctx.cfg.crew.changes = Changes::Off;
+        let mut off = CrewNew::new(&ctx, "~/repo")?;
+        wait(&mut off, &ctx);
+        assert_eq!(off.changes, Changes::Off);
+
+        git(&root, &["config", "user.name", ""])?;
+        git(&root, &["config", "user.email", ""])?;
+        assert_eq!(FolderGit::read(&root, dir.path(), &AtomicBool::new(false)).reason, "git needs a name and email");
+        init(dir.path())?;
+        let home = CrewNew::new(&ctx, "~")?;
+        assert!(home.git_wanted.is_none() && home.git_job.is_none());
+        assert_eq!(home.git_reason, "home folder · git status skipped");
+        Ok(())
+    }
+
 }

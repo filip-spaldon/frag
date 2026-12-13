@@ -1,6 +1,6 @@
 //! Shared live picker for role changes in crew dialogs and the console.
 
-use super::{app::text_edit, theme, ui};
+use super::{crew_input::{self, Input}, theme, ui};
 use crate::{live::{ModelInfo, State}, model::AgentKind};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}, widgets::{Clear, Paragraph}};
@@ -42,7 +42,7 @@ pub(super) struct Picker {
     kind: Kind,
     /// Choosing a model with efforts opens a second step before applying either value.
     pending: Option<String>,
-    filter: String,
+    filter: Input,
     selected: std::cell::RefCell<Option<(String, String)>>,
     /// Why the list opened by itself: the typed value is not offered.
     notice: Option<String>,
@@ -143,7 +143,7 @@ impl Picker {
     pub(super) fn new(kind: Kind, label: &str, agent: AgentKind, model: &str, effort: &str) -> Self {
         Self {
             label: label.into(), agent, model: model.into(), effort: effort.into(), kind,
-            pending: None, filter: String::new(), selected: Default::default(), notice: None, generation: Default::default(), details: None, detail_end: Default::default(),
+            pending: None, filter: Input::default(), selected: Default::default(), notice: None, generation: Default::default(), details: None, detail_end: Default::default(),
         }
     }
 
@@ -261,9 +261,20 @@ impl Picker {
                 }),
                 None => {}
             },
-            _ => if text_edit(&mut self.filter, key) { *self.selected.get_mut() = None; self.notice = None; },
+            _ => if self.filter.key_line(key) { *self.selected.get_mut() = None; self.notice = None; },
         }
         Action::Keep
+    }
+
+    pub(super) fn paste(&mut self, text: &str) {
+        if self.details.is_none() && self.filter.paste(text, false) {
+            *self.selected.get_mut() = None;
+            self.notice = None;
+        }
+    }
+
+    fn filter_line(&self, width: usize) -> (Line<'static>, Option<usize>) {
+        self.filter.line(Line::styled("Filter › ", theme::key()), width, theme::plain(), true)
     }
 
     fn preview_effort<'a>(&'a self, model: &'a ModelInfo, catalog: &State<Vec<ModelInfo>>) -> &'a str {
@@ -278,7 +289,6 @@ impl Picker {
     fn status(&self, data: &Data<'_>) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         if let Some(notice) = &self.notice { lines.push(Line::styled(notice.clone(), theme::warn())); }
-        if !self.filter.is_empty() { lines.push(Line::raw(format!("Filter › {}▏", self.filter))); }
         if !matches!(self.kind(), Kind::Agent) {
             match data.catalog {
                 State::Loading => lines.push(Line::styled(asking(self.agent), theme::dim())),
@@ -418,25 +428,25 @@ impl Picker {
         }
     }
 
-    pub(super) fn card(&self, data: &Data<'_>, width: usize, cap: usize) -> (String, String, Vec<Line<'static>>) {
+    pub(super) fn card(&self, data: &Data<'_>, width: usize, cap: usize)
+        -> (String, String, Vec<Line<'static>>, Option<usize>)
+    {
         if let Some(at) = self.details {
-            return (self.title(), "Details".into(), self.detail_rows(data, width, cap, at));
+            return (self.title(), "Details".into(), self.detail_rows(data, width, cap, at), None);
         }
         let (rows, selected) = self.rows(data);
         self.hold_selection(&rows, selected);
         let status = self.status(data);
         let mut note = self.note(data);
-        let mut lines = Vec::new();
-        if cap > 1 {
-            lines = status.iter().flat_map(|line| ui::wrap_line(line, width.max(1))).take(cap - 1).collect();
-        } else if !status.is_empty() && rows.is_empty() {
-            lines = status.iter().rev().flat_map(|line| ui::wrap_line(line, width)).take(cap).collect();
+        let (filter, cursor) = self.filter_line(width);
+        let mut lines = vec![filter];
+        if cap > 2 {
+            lines.extend(status.iter().flat_map(|line| ui::wrap_line(line, width.max(1))).take(cap - 2));
         } else if !status.is_empty() {
             note = status.iter().map(Line::to_string).collect::<Vec<_>>().join(" · ");
         }
         lines.extend(self.choices(data, &rows, selected, width, cap.saturating_sub(lines.len())));
-        if lines.is_empty() { lines.push(status.into_iter().next().unwrap_or_else(|| Line::styled(note.clone(), theme::dim()))); }
-        (self.title(), note, lines)
+        (self.title(), note, lines, cursor)
     }
 
     pub(super) fn hints(&self, data: &Data<'_>) -> Vec<(&'static str, &'static str)> {
@@ -467,33 +477,38 @@ impl Picker {
         let (rows, selected) = self.rows(&data);
         self.hold_selection(&rows, selected);
         let width = area.width.min(102);
-        let mut note = match (self.kind(), data.catalog) {
+        let note = match (self.kind(), data.catalog) {
             (Kind::Model | Kind::Effort, State::Loading) => asking(self.agent),
             (Kind::Model | Kind::Effort, State::Unavailable(reason)) => format!("unavailable · {reason}"),
             _ => self.note(&data),
         };
-        if !self.filter.is_empty() { note = format!("Filter › {}▏   {note}", self.filter); }
         let width_inside = usize::from(width.saturating_sub(4));
         let note = ui::wrap_line(&Line::styled(note, theme::dim()), width_inside.max(1));
-        let shown_note = note.len().min(usize::from(area.height.saturating_sub(4)));
+        let shown_note = note.len().min(usize::from(area.height.saturating_sub(5)));
         let height = if self.details.is_some() { area.height.min(16) }
-            else { area.height.min((3 + shown_note + rows.len().clamp(1, 12)) as u16) };
+            else { area.height.min((4 + shown_note + rows.len().clamp(1, 12)) as u16) };
         let rect = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
         let block = ui::pane(&self.title(), true);
         let inner = block.inner(rect);
         frame.render_widget(Clear, rect);
         frame.render_widget(block, rect);
         let body = usize::from(inner.height.saturating_sub(1));
+        let mut cursor = None;
         let lines = if let Some(at) = self.details {
             self.detail_rows(&data, width_inside, body, at)
         } else {
-            let mut lines: Vec<_> = note.into_iter().take(shown_note).collect();
+            let (filter, column) = self.filter_line(width_inside);
+            cursor = column;
+            let mut lines = vec![filter];
+            lines.extend(note.into_iter().take(shown_note));
             let room = body.saturating_sub(lines.len());
             lines.extend(self.choices(&data, &rows, selected, width_inside, room));
             lines
         };
         if inner.height == 0 { return; }
-        frame.render_widget(Paragraph::new(lines), Rect { height: inner.height - 1, ..inner });
+        let body = Rect { height: inner.height - 1, ..inner };
+        frame.render_widget(Paragraph::new(lines), body);
+        crew_input::place_cursor(frame, body, cursor, 0);
         frame.render_widget(Paragraph::new(keys(&self.hints(&data))), Rect { y: inner.bottom() - 1, height: 1, ..inner });
     }
 }

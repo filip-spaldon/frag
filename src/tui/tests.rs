@@ -3471,6 +3471,8 @@ fn crew_permission_requires_contiguous_review_and_deny_remains_available() -> an
     }
     assert!(render(&mut fx.app, 50, 8).contains("argument 19"));
     assert!(key(&mut fx, KeyCode::Right)?.is_none());
+    assert!(key(&mut fx, KeyCode::Enter)?.is_none());
+    render(&mut fx.app, 50, 8);
     assert!(matches!(key(&mut fx, KeyCode::Enter)?, Some(Action::Reply(Command::Permission(true), reply)) if reply == id));
     Ok(())
 }
@@ -3535,6 +3537,136 @@ fn crew_question_options_scroll_and_hidden_digits_do_not_submit() -> anyhow::Res
 }
 
 #[test]
+fn crew_wrapped_question_option_requires_every_row_before_submission() -> anyhow::Result<()> {
+    use super::console::{Action, Console};
+    use crate::crew::engine::Command;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Wrapped option")?;
+    let option = format!("Use this option {}only after the user checks the result", "with additional details ".repeat(4));
+    let id = crew_wait(&fx, &sid, json!({"Question":{"id":0,"asking":{"role":"executor"},"text":"Choose","options":[option]}}),
+        ("ask_user", "Choose", json!(null)))?;
+    fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid, false)?));
+    let press = |fx: &mut Fx, key| {
+        let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+        console.key(&fx.app.ctx, code(key))
+    };
+    let mut screen = render(&mut fx.app, 50, 8);
+    for _ in 0..10 {
+        if screen.contains("1 Use this option") { break; }
+        press(&mut fx, KeyCode::Down)?;
+        screen = render(&mut fx.app, 50, 8);
+    }
+    assert!(screen.contains("1 Use this option") && !screen.contains("the result"), "{screen}");
+    assert!(press(&mut fx, KeyCode::Char('1'))?.is_none());
+    for _ in 0..10 {
+        if screen.contains("the result") { break; }
+        press(&mut fx, KeyCode::Down)?;
+        screen = render(&mut fx.app, 50, 8);
+    }
+    assert!(screen.contains("the result"), "{screen}");
+    assert!(matches!(press(&mut fx, KeyCode::Char('1'))?,
+        Some(Action::Reply(Command::Answer(text), reply)) if reply == id && text == option));
+    Ok(())
+}
+
+#[test]
+fn crew_one_row_approval_names_the_selected_action_before_confirming() -> anyhow::Result<()> {
+    use super::console::{Action, Console};
+    use crate::crew::engine::Command;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "One row approval")?;
+    let id = crew_wait(&fx, &sid, json!({"Permission":{"id":0,"request":"file","description":"Edit sample","remember_path":true}}),
+        ("permission", "Edit sample", json!(null)))?;
+    fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid, false)?));
+    let press = |fx: &mut Fx, key| {
+        let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+        console.key(&fx.app.ctx, code(key))
+    };
+    let initial = render(&mut fx.app, 50, 5);
+    assert!(initial.contains("Deny · Approval") && initial.contains("Edit sample"), "{initial}");
+    press(&mut fx, KeyCode::Right)?;
+    assert!(press(&mut fx, KeyCode::Enter)?.is_none());
+    let allow = render(&mut fx.app, 50, 5);
+    assert!(allow.contains("Allow · Approval"), "{allow}");
+    press(&mut fx, KeyCode::Right)?;
+    assert!(press(&mut fx, KeyCode::Enter)?.is_none());
+    let always = render(&mut fx.app, 50, 5);
+    assert!(always.contains("Always for this path · Approval"), "{always}");
+    assert!(matches!(press(&mut fx, KeyCode::Enter)?,
+        Some(Action::Reply(Command::AlwaysPermission, reply)) if reply == id));
+    Ok(())
+}
+
+#[test]
+fn crew_approval_with_unknown_scope_only_offers_deny() -> anyhow::Result<()> {
+    use super::console::{Action, Console};
+    use crate::crew::engine::Command;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Unknown permission")?;
+    let id = crew_wait(&fx, &sid, json!({"Permission":{"id":0,"request":"unknown","scope_unknown":true,"description":"Edit"}}),
+        ("permission", "Edit", json!(null)))?;
+    fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid, false)?));
+    let screen = render(&mut fx.app, 120, 30);
+    assert!(screen.contains("the agent did not say what it wants to change") && !screen.contains("Allow"), "{screen}");
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+    assert!(console.key(&fx.app.ctx, code(KeyCode::Right))?.is_none());
+    assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
+        Some(Action::Reply(Command::Permission(false), reply)) if reply == id));
+    Ok(())
+}
+
+#[test]
+fn opening_a_crew_cancels_the_orphaned_approval_and_shows_the_restart_in_chat() -> anyhow::Result<()> {
+    use crate::crew::db;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Orphaned approval")?;
+    crew_catalog_fixture(&mut fx);
+    fx.app.crew_mock = None;
+    let id = crew_wait(&fx, &sid, json!({"Permission":{"id":0,"request":"old","description":"Edit sample"}}),
+        ("permission", "Edit sample", json!(null)))?;
+    let turn = json!({"role":"executor","key":"t1","text":"Edit sample","followup":false,
+        "event_id":1,"consumed":1,"approvals":"ask","tools":{},"driver_id":"old-process"});
+    fx.app.ctx.store.conn.execute(
+        "UPDATE crews SET runtime_json=json_set(runtime_json,'$.fixture',NULL,'$.active',json(?2)) WHERE session_id=?1",
+        rusqlite::params![sid, turn.to_string()])?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let screen = render(&mut fx.app, 120, 30);
+    assert!(matches!(fx.app.screen, Screen::Console(_)), "{screen}");
+    assert!(screen.contains("starts again when you resume") && !screen.contains("Approval · Executor"), "{screen}");
+    assert!(!fx.app.crew_host.contains(&sid));
+    assert_eq!(db::inbox_result(&fx.app.ctx.store.conn, &sid, id)?.0, "cancelled");
+    assert!(!db::events(&fx.app.ctx.store.conn, &sid)?.iter().any(|event| event.kind == "permission_answer"));
+    Ok(())
+}
+
+#[test]
+fn crew_edit_preview_keeps_header_like_content_and_counts_it() -> anyhow::Result<()> {
+    use super::console::Console;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Edit preview")?;
+    for (edit, tool) in [
+        (json!({"tool":"Edit","text_edit":{"old":"-- old text","new":"++ new text"}}), "Edit"),
+        (json!({"tool":"apply_patch","patch":"--- a/sample\n+++ b/sample\n@@ -1 +1 @@\n--- old text\n+++ new text"}), "apply_patch"),
+    ] {
+        crew_wait(&fx, &sid, json!({"Permission":{"id":0,"request":"edit","path":"sample","edit":edit,"description":tool}}),
+            ("permission", "Edit sample", json!(null)))?;
+        fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid.clone(), false)?));
+        let screen = render(&mut fx.app, 120, 30);
+        for expected in [format!("{tool} sample  +1  −1"), "--- old text".into(), "+++ new text".into()] {
+            assert!(screen.contains(&expected), "{expected}: {screen}");
+        }
+        assert!(!screen.contains("--- a/sample") && !screen.contains("+++ b/sample"), "{screen}");
+    }
+    Ok(())
+}
+
+#[test]
 fn crew_approval_card_defaults_to_deny_and_never_takes_letters() -> anyhow::Result<()> {
     use super::console::Action;
     use crate::crew::engine::Command;
@@ -3570,6 +3702,9 @@ fn crew_approval_card_defaults_to_deny_and_never_takes_letters() -> anyhow::Resu
     assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
         Some(Action::Reply(Command::Permission(true), reply)) if reply == id));
     console.key(&fx.app.ctx, code(KeyCode::Left))?;
+    assert!(console.key(&fx.app.ctx, code(KeyCode::Enter))?.is_none());
+    render(&mut fx.app, 50, 30);
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
     assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?, Some(Action::Reply(Command::Permission(false), _))));
     Ok(())
 }
@@ -3819,6 +3954,9 @@ fn crew_allow_choice_never_carries_over_to_another_approval_card() -> anyhow::Re
     assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
         Some(Action::Reply(Command::Permission(false), id)) if id == second));
     console.key(&fx.app.ctx, code(KeyCode::Right))?;
+    assert!(console.key(&fx.app.ctx, code(KeyCode::Enter))?.is_none());
+    render(&mut fx.app, 50, 8);
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
     assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
         Some(Action::Reply(Command::Permission(true), id)) if id == second));
     Ok(())

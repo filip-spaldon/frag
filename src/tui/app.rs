@@ -2737,6 +2737,14 @@ impl App {
 
     fn open_console(&mut self, sid: String) -> Result<()> {
         let external = !self.crew_host.contains(&sid) && launch::is_session_active(&self.ctx.paths, &sid);
+        if !external && !self.crew_host.contains(&sid) && self.ctx.store.conn.query_row(
+            "SELECT status='waiting' AND json_type(runtime_json,'$.waiting.Permission')='object'
+                AND json_type(runtime_json,'$.active')='object' AND json_extract(runtime_json,'$.fixture') IS NULL
+             FROM crews WHERE session_id=?1", [&sid], |row| row.get::<_, Option<bool>>(0),
+        )? == Some(true) {
+            crate::crew::engine::Engine::restore(crate::store::Store::open(&self.ctx.paths.db)?,
+                self.ctx.paths.clone(), &sid, self.crew_source()?)?;
+        }
         let mut console = Console::open(&self.ctx, sid.clone(), external)?;
         console.set_live(&self.ctx, &self.live);
         if let Some(draft) = self.drafts.remove(&sid) { console.restore_draft(&draft); }

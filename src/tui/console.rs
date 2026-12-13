@@ -32,6 +32,7 @@ pub struct Console {
     card_view: Cell<CardViewState>,
     /// Request, wrap width, contiguous rows reviewed, and whether review is complete.
     reviewed: Cell<(i64, usize, usize, bool)>,
+    option_review: Cell<(i64, usize, [usize; 10])>,
     permission_choice: usize,
     /// A destructive card option pressed once (card id, key, option): the same key again confirms it,
     /// only while it still names the same option (a refreshed HEAD card maps `2` to another action).
@@ -354,7 +355,7 @@ impl Console {
         let folder_branch = if team || data.tracker.branch.is_some() { None } else { folder_branch(&data.row.cwd) };
         let mut console = Self { picker: false, approval_index: 0, dismissed: None, folder_branch,
             data, sid, external, team, panel: false, tab: Tab::Chat, chat,
-            input: Input::default(), answer: None, question_command: None, permission_selected: false, card_offset: 0, card_view: Default::default(), reviewed: Default::default(), permission_choice: 0, armed: None, plan_view: Default::default(), roles_view: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, choose: None, asking: None, catalogs: Default::default(), defaults: Default::default(), sub_names: Vec::new(), overwrite: None,
+            input: Input::default(), answer: None, question_command: None, permission_selected: false, card_offset: 0, card_view: Default::default(), reviewed: Default::default(), option_review: Default::default(), permission_choice: 0, armed: None, plan_view: Default::default(), roles_view: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, choose: None, asking: None, catalogs: Default::default(), defaults: Default::default(), sub_names: Vec::new(), overwrite: None,
             quotas: Vec::new(), rate_quota: None,
         };
         console.local_card();
@@ -472,7 +473,7 @@ impl Console {
             }
             live_picker::Action::Apply(choice) => {
                 let current = self.role_spec(role).ok();
-                anyhow::ensure!(role_identity(current.as_ref()) == role_identity(original.as_ref()),
+                anyhow::ensure!(current == original,
                     "{} changed while choosing; reopen the picker", role_name(role));
                 let mut spec = current.filter(|spec| spec.agent == agent).or_else(|| self.defaults.get(&agent).cloned())
                     .ok_or_else(|| anyhow::anyhow!("{} is disabled", agent.name()))?;
@@ -576,6 +577,7 @@ impl Console {
         self.card_offset = 0;
         self.card_view.set(CardViewState::default());
         self.reviewed.set(Default::default());
+        self.option_review.set(Default::default());
         self.permission_choice = 0;
         self.permission_selected = false;
     }
@@ -809,16 +811,18 @@ impl Console {
                     let reviewed = self.approval_reviewed(card.id);
                     match key.code {
                         KeyCode::Left => { self.permission_choice = self.permission_choice.saturating_sub(1); self.permission_selected = true; return Ok(None); }
+                        KeyCode::Right if card.permission_choices().len() == 1 => return Ok(None),
                         KeyCode::Right if reviewed => {
-                            self.permission_choice = (self.permission_choice + 1).min(if card.can_remember() { 2 } else { 1 });
+                            self.permission_choice = (self.permission_choice + 1).min(card.permission_choices().len() - 1);
                             return Ok(None);
                         }
                         KeyCode::Right => anyhow::bail!("Read the whole request before allowing"),
                         KeyCode::Enter if self.input.text().is_empty() || self.permission_selected || self.permission_choice > 0 => {
+                            if view.id != card.id || view.permission_choice != Some(self.permission_choice) { return Ok(None); }
                             let command = match self.permission_choice {
                                 0 => Command::Permission(false),
-                                1 if reviewed => Command::Permission(true),
-                                2 if reviewed && card.can_remember() => Command::AlwaysPermission,
+                                1 if reviewed && card.permission_choices().len() >= 2 => Command::Permission(true),
+                                2 if reviewed && card.permission_choices().len() == 3 => Command::AlwaysPermission,
                                 _ => anyhow::bail!("Read the whole request before allowing"),
                             };
                             return Ok(Some(Action::Reply(command, card.id)));
@@ -1050,12 +1054,8 @@ impl Console {
 
 }
 
-fn role_identity(spec: Option<&RoleConfig>) -> Option<(AgentKind, &str)> {
-    spec.map(|spec| (spec.agent, spec.model.as_str()))
-}
-
 fn picked_role(role: Role, spec: RoleConfig, original: Option<&RoleConfig>) -> Action {
-    Action::Command(Command::PickedRole(role, spec, role_identity(original).map(|(agent, model)| (agent, model.into()))))
+    Action::Command(Command::PickedRole(role, spec, original.cloned()))
 }
 
 fn ensure_args_empty(args: &str) -> Result<()> {
@@ -1241,8 +1241,8 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
         if actual < rows.len() && let Some(view) = console_card(console, width, bare, actual) {
             (heading, detail, style, rows) = view;
         }
-        let view = console.card_view.get();
-        if visible && view.readable && data.card.as_ref().is_some_and(|card| card.is_permission() && card.id == view.id) {
+        let mut view = console.card_view.get();
+        if visible && view.readable && data.card.as_ref().is_some_and(|card| card.id == view.id && card.is_permission()) {
             let (id, width, end, done) = console.reviewed.get();
             let end = if id == view.id && width == view.width { end } else { 0 };
             if view.offset <= end {
@@ -1250,6 +1250,20 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
                     (id == view.id && done) || view.offset >= view.end));
             }
         }
+        if visible && data.card.as_ref().is_some_and(|card| card.takes_answer() && card.id == view.id) {
+            let (id, width, reviewed) = console.option_review.get();
+            let mut reviewed = if id == view.id && width == view.width { reviewed } else { [0; 10] };
+            for (index, (start, end)) in view.option_rows.into_iter().enumerate()
+                .filter_map(|(index, range)| range.map(|range| (index, range)))
+            {
+                let read = &mut reviewed[index];
+                if view.offset <= (*read).max(start) { *read = (*read).max(view.visible_end.min(end)); }
+                if *read == end { view.options |= 1 << index; }
+            }
+            console.option_review.set((view.id, view.width, reviewed));
+        }
+        if !visible || card_area.height < border.max(1) { view.permission_choice = None; }
+        console.card_view.set(view);
         if bare {
             let [head, content] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(card_area);
             one(frame, head, Line::styled(heading, style.patch(theme::bold())));
@@ -1344,9 +1358,16 @@ fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option
         && title(&card.title, card.style()).width() + note(&card.note).width() + 2 > usize::from(width);
     let concise_rate = narrow_rate.then(|| card.with_rate_summary_in_body());
     let card = concise_rate.as_ref().unwrap_or(card);
-    let (rows, view) = card.lines(width, cap, console.card_offset, index, console.approval_reviewed(card.id));
-    console.card_view.set(view);
+    let (rows, mut view) = card.lines(width, cap, console.card_offset, index, console.approval_reviewed(card.id));
     let mut heading = card.title.clone();
+    if card.is_permission() {
+        let action = card.permission_choices()[index];
+        if cap < 2 { heading = format!("{action} · {heading}"); }
+        if action.len() + usize::from(!bare && cap < 2) * 2 <= usize::from(width) {
+            view.permission_choice = Some(index);
+        }
+    }
+    console.card_view.set(view);
     let mut note = card.note.clone();
     if view.end > 0 && !card.is_approvals() {
         let progress = format!("{} · ↑↓ Read", if view.offset < view.end { "more" } else { "end" });
@@ -1393,7 +1414,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
                     if *key == "pgup/dn" { *key = "Pg↑↓"; }
                 }
             }
-            if card.is_permission() && !console.approval_reviewed(card.id) {
+            if card.is_permission() && (!console.approval_reviewed(card.id) || card.permission_choices().len() == 1) {
                 keys.retain(|(key, ..)| *key != "←→");
                 if let Some((_, label, _)) = keys.iter_mut().find(|(key, ..)| *key == "enter") { *label = "Deny"; }
             }

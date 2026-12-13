@@ -19,6 +19,7 @@ pub struct CrewNew {
     pub roles: Roles,
     pub mock_script: Option<Script>,
     pub error: Option<String>,
+    pub starting: bool,
     /// The older session this crew continues; its history is read when the crew starts.
     pub continues: Option<String>,
     from: Option<(String, Option<AgentKind>, String)>,
@@ -110,7 +111,7 @@ impl CrewNew {
             title: String::new(), cwd: cwd.into(), changes: cfg.changes, approvals: cfg.approvals,
             questions: cfg.questions, preset: "default".into(), roles: cfg.preset("default")?,
             mock_script: std::env::var_os("FRAG_CREW_MOCK_SCRIPT").map(|path| crate::crew::cli::script(Path::new(&path))).transpose()?,
-            error: None, continues: None, from: None, fallback: None, track: String::new(), presets, field: 0, git: String::new(),
+            error: None, starting: false, continues: None, from: None, fallback: None, track: String::new(), presets, field: 0, git: String::new(),
             git_allowed: false, git_dirty: false, git_wanted: None, git_job: None, git_generation: 0, editing: None, picker: None, scroll: 0, quotas: Vec::new(), overwrite: None, size: None,
             generation: 0, wanted: None, scans: 0,
         };
@@ -649,6 +650,14 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
     if inner.is_empty() { return; }
+    if form.starting {
+        let buf = frame.buffer_mut();
+        buf.set_stringn(inner.x, inner.y, "starting…", inner.width.into(), theme::accent());
+        if inner.height > 1 {
+            buf.set_line(inner.x, inner.bottom() - 1, &picker::keys(&[("esc", "Close")]), inner.width);
+        }
+        return;
+    }
     let width = usize::from(inner.width);
     let fields = form.fields();
     let focus = fields[form.field.min(fields.len() - 1)];

@@ -34,11 +34,27 @@ pub struct LiveScan<'a> {
 }
 
 impl<'a> LiveScan<'a> {
-    pub fn new(tracker: &Tracker, cancelled: &'a AtomicBool) -> Result<Self> {
-        let safe = |path: &Path| !tracker.roots.iter().any(|root| path.starts_with(root)) && !path.starts_with(&tracker.repo);
-        let location = [std::env::temp_dir(), PathBuf::from("/tmp")].into_iter()
-            .filter_map(|path| path.canonicalize().ok()).find(|path| safe(path))
-            .context("no temporary directory outside the tracked folder")?;
+    pub fn new(tracker: &Tracker, data: &Path, cancelled: &'a AtomicBool, deadline: Instant) -> Result<Self> {
+        Self::new_in(tracker, data, cancelled, deadline, &std::env::temp_dir())
+    }
+
+    fn new_in(tracker: &Tracker, data: &Path, cancelled: &'a AtomicBool, deadline: Instant,
+              preferred: &Path) -> Result<Self> {
+        let common = if tracker.mode == Changes::Git {
+            let path = tracker.read_git(&["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                &[], deadline, Some(cancelled))?;
+            Some(git_path(&path).canonicalize()?)
+        } else {
+            None
+        };
+        let store = (tracker.mode == Changes::Snapshots).then(|| tracker.repo.parent().and_then(Path::parent)).flatten();
+        let data = data.canonicalize().unwrap_or_else(|_| data.to_path_buf());
+        let forbidden = tracker.roots.iter().map(PathBuf::as_path)
+            .chain([Some(data.as_path()), store, common.as_deref()].into_iter().flatten()).collect::<Vec<_>>();
+        let location = [preferred, Path::new("/tmp")].into_iter()
+            .filter_map(|path| path.canonicalize().ok())
+            .find(|path| forbidden.iter().all(|root| !path.starts_with(root)))
+            .context("no temporary directory outside the tracked folder and Git or frag stores")?;
         Ok(Self {
             dir: tempfile::Builder::new().prefix("frag-live-").tempdir_in(location)?,
             alternates: Default::default(), cancelled,
@@ -60,6 +76,11 @@ impl<'a> LiveScan<'a> {
         let mut large = Vec::new();
         if tracker.mode == Changes::Git {
             self.copy_index(tracker, before, deadline)?;
+            let protected = tracker.protected_index_additions(before, |args| git(args, None, None))?;
+            let protected = super::path_input(protected.iter().map(PathBuf::as_path));
+            if !protected.is_empty() {
+                git(&["update-index", "--force-remove", "-z", "--stdin"], Some(&protected), None)?;
+            }
             let names = git(LIST_FILES, None, None)?;
             let mut small = Vec::new();
             for path in git_candidates(&tracker.repo, &names) {
@@ -181,8 +202,8 @@ impl<'a> LiveScan<'a> {
         cmd.env("GIT_INDEX_FILE", dir.join(if root.is_some() { "scan-index" } else { "index" }))
             .env("GIT_OBJECT_DIRECTORY", dir.join("objects"))
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.alternates)
-            .env("GIT_OPTIONAL_LOCKS", "0").env("GIT_NO_LAZY_FETCH", "1").env("GIT_TERMINAL_PROMPT", "0")
             .args(["-c", "core.splitIndex=false", "-c", "core.untrackedCache=false"]);
+        super::read_only_git(&mut cmd);
         cmd
     }
 
@@ -357,7 +378,7 @@ mod tests {
             ];
             let state = git_state();
             let before = (bytes(&cwd), bytes(&store));
-            let scan = || LiveScan::new(&tracker, &RUN).unwrap();
+            let scan = || LiveScan::new(&tracker, &data, &RUN, soon()).unwrap();
             let files = scan().run(&tracker, 1, soon()).unwrap();
             assert_eq!(summary(&files, &cwd), [("copy.txt".into(), Some((1, 0))), ("empty".into(), Some((0, 0))),
                 ("gone.txt".into(), Some((0, 1))), ("src/a.rs".into(), Some((2, 1))),
@@ -390,6 +411,22 @@ mod tests {
     }
 
     #[test]
+    fn scratch_location_excludes_the_data_root_and_the_external_git_common_dir() {
+        let (dir, tracker, cwd) = fixture(Changes::Snapshots, (100, 1));
+        let data = dir.path().join("data");
+        let snapshots = data.join("snapshots");
+        let scan = LiveScan::new_in(&tracker, &data, &RUN, soon(), &snapshots).unwrap();
+        assert!(!scan.dir.path().starts_with(data.canonicalize().unwrap()));
+
+        let checkout = dir.path().join("linked");
+        git(&cwd, &["worktree", "add", "-b", "linked", checkout.to_str().unwrap()]);
+        let linked = Tracker::new(Changes::Git, &checkout, &data, "linked", &[], (100, 1)).unwrap();
+        let common = cwd.join(".git");
+        let scan = LiveScan::new_in(&linked, &data, &RUN, soon(), &common).unwrap();
+        assert!(!scan.dir.path().starts_with(common.canonicalize().unwrap()));
+    }
+
+    #[test]
     fn live_diff_skips_git_programs_and_removes_scratch_on_success_and_error() {
         let (_dir, mut tracker, cwd) = fixture(Changes::Git, (100, 1));
         let touched = cwd.join("external-ran");
@@ -404,12 +441,12 @@ mod tests {
         fs::write(&hook, format!("#!/bin/sh\n{probe}\n")).unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(hook, fs::Permissions::from_mode(0o700)).unwrap();
-        let scan = LiveScan::new(&tracker, &RUN).unwrap();
+        let scan = LiveScan::new(&tracker, Path::new("/nonexistent-frag-data"), &RUN, soon()).unwrap();
         let scratch = scan.dir.path().to_owned();
         assert!(scan.run(&tracker, 1, soon()).unwrap().iter().any(|file| file.patch.contains("+new")));
         assert!(!scratch.exists() && !touched.exists());
         tracker.tasks.get_mut(&1).unwrap().before = Some("invalid-ref".into());
-        let scan = LiveScan::new(&tracker, &RUN).unwrap();
+        let scan = LiveScan::new(&tracker, Path::new("/nonexistent-frag-data"), &RUN, soon()).unwrap();
         let scratch = scan.dir.path().to_owned();
         assert!(scan.run(&tracker, 1, soon()).is_err());
         assert!(!scratch.exists() && !touched.exists());
@@ -422,7 +459,7 @@ mod tests {
         tracker.before_edit(1, &cwd.join("src/a.rs")).unwrap();
         tracker.before_edit(1, &cwd.join("gone.txt")).unwrap();
         change(&cwd);
-        let files = LiveScan::new(&tracker, &RUN).unwrap().run(&tracker, 1, soon()).unwrap();
+        let files = LiveScan::new(&tracker, Path::new("/nonexistent-frag-data"), &RUN, soon()).unwrap().run(&tracker, 1, soon()).unwrap();
         assert_eq!(summary(&files, &cwd), [("gone.txt".into(), Some((0, 1))), ("src/a.rs".into(), Some((2, 1)))]);
     }
 
@@ -430,7 +467,7 @@ mod tests {
     fn limits_hold_for_size_count_and_time() {
         let (_dir, tracker, cwd) = fixture(Changes::Git, (2, 1));
         fs::write(cwd.join("big.bin"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
-        let scan = || LiveScan::new(&tracker, &RUN).unwrap();
+        let scan = || LiveScan::new(&tracker, Path::new("/nonexistent-frag-data"), &RUN, soon()).unwrap();
         let files = scan().run(&tracker, 1, soon()).unwrap();
         assert!(files.len() == 1 && files[0].counts.is_none() && files[0].patch.contains("new file over 1 MB"));
         for n in 0..3 { fs::write(cwd.join(format!("n{n}")), "x").unwrap(); }

@@ -1,3 +1,5 @@
+use crate::crew::changes::clear_git_env;
+use std::process;
 use super::*;
 use crossterm::event::KeyModifiers;
 use ratatui::{Terminal, backend::TestBackend};
@@ -266,12 +268,12 @@ fn live_fixture(mode: Changes) -> Result<(tempfile::TempDir, Tracker, Diff)> {
 
 /// Polls at `now` until the read that runs or is due has ended.
 fn read_live(diff: &mut Diff, tracker: &Tracker, now: Instant) {
-    diff.poll(tracker, now);
+    diff.poll(tracker, Path::new("/nonexistent-frag-data"), now);
     let end = Instant::now() + Duration::from_secs(20);
     while diff.live.job.is_some() {
         assert!(Instant::now() < end, "the live read did not end");
         std::thread::sleep(Duration::from_millis(1));
-        diff.poll(tracker, now);
+        diff.poll(tracker, Path::new("/nonexistent-frag-data"), now);
     }
 }
 
@@ -298,7 +300,7 @@ fn a_running_task_shows_its_changes_live_and_keeps_selection_and_scroll() -> Res
         let offset = diff.offset;
         assert!(offset > 0);
         fs::write(cwd.join("a-first.rs"), "first\n")?;
-        diff.poll(&tracker, now + Duration::from_secs(1));
+        diff.poll(&tracker, Path::new("/nonexistent-frag-data"), now + Duration::from_secs(1));
         assert!(diff.live.job.is_none(), "the next read waits for the pause");
         read_live(&mut diff, &tracker, now + LIVE_PAUSE);
         assert!(diff.rows.iter().any(|row| row.label == "a-first.rs"));
@@ -315,7 +317,7 @@ fn a_running_task_shows_its_changes_live_and_keeps_selection_and_scroll() -> Res
         refresh(&mut diff, &tracker);
         let out = text(&terminal(&diff, 108, 30));
         assert!(!out.contains("running · live") && diff.rows[diff.selected].label == "src/cli.rs", "{out}");
-        diff.poll(&tracker, now + 9 * LIVE_PAUSE);
+        diff.poll(&tracker, Path::new("/nonexistent-frag-data"), now + 9 * LIVE_PAUSE);
         assert!(diff.live.job.is_none());
     }
     Ok(())
@@ -326,7 +328,7 @@ fn a_task_that_does_not_run_is_not_read() -> Result<()> {
     let (_dir, tracker, mut diff) = live_fixture(Changes::Git)?;
     assert!(diff.set_running(BTreeSet::new(), false));
     refresh(&mut diff, &tracker);
-    diff.poll(&tracker, Instant::now());
+    diff.poll(&tracker, Path::new("/nonexistent-frag-data"), Instant::now());
     assert!(diff.live.job.is_none() && diff.live_stat(4).is_none());
     while diff.rows[diff.selected].task != 4 { moved(&mut diff, &tracker, KeyCode::Down)?; }
     assert!(text(&terminal(&diff, 108, 30)).contains("Patch available after capture"));
@@ -358,7 +360,7 @@ fn closing_the_diff_or_changing_tasks_invalidates_pending_reads() -> Result<()> 
     let old = tracker.tasks[&4].before.clone();
     tracker.tasks.get_mut(&4).unwrap().before = Some("new baseline".into());
     tx.send(vec![(4, old, Ok(Vec::new()))]).unwrap();
-    diff.poll(&tracker, Instant::now());
+    diff.poll(&tracker, Path::new("/nonexistent-frag-data"), Instant::now());
     assert!(diff.live.found.is_empty());
     Ok(())
 }
@@ -391,6 +393,27 @@ fn an_executor_retry_updates_an_earlier_capture_until_the_next_capture() -> Resu
     assert!(!diff.patch.iter().any(|line| line.to_string() == "+fresh retry"));
     assert!(diff.patch.iter().any(|line| line.to_string() == "+fresh"));
     Ok(())
+}
+
+#[test]
+fn a_running_diff_job_does_not_hold_up_the_next_read_and_closing_cancels_it() {
+    let (started, running) = mpsc::channel();
+    let mut diff = Diff::default();
+    let (stopped, cancelled) = mpsc::channel();
+    diff.rows_job = read_in_background(move |cancelled| {
+        started.send(()).unwrap();
+        let deadline = Instant::now() + DIFF_TIMEOUT;
+        while !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stopped.send(cancelled.load(Ordering::Relaxed)).unwrap();
+        Ok((Vec::new(), Vec::new()))
+    });
+    running.recv_timeout(Duration::from_secs(5)).unwrap();
+    let second = read_in_background(|_| true).unwrap();
+    assert!(second.receiver.recv_timeout(Duration::from_secs(5)).unwrap());
+    diff.close_live();
+    assert!(cancelled.recv_timeout(Duration::from_secs(5)).unwrap());
 }
 
 #[test]

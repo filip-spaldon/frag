@@ -191,6 +191,19 @@ fn confirm_continue(f: &mut Fx) {
     let old = form.continues.clone().expect("a continued session");
     assert!(continuing_crew(f, &old).is_none(), "nothing starts before the user confirms");
     f.app.on_key(code(KeyCode::Enter));
+    settle_crew_start(&mut f.app);
+    assert!(matches!(f.app.screen, Screen::Console(_)), "continuing {old} failed: {:?}",
+        match &f.app.dialog {
+            Some(Dialog::CrewNew(form)) => form.error.as_deref(),
+            _ => f.app.msg.as_ref().map(|message| message.text.as_str()),
+        });
+}
+
+fn settle_crew_start(app: &mut App) {
+    wait_until("crew start", || {
+        app.tick();
+        !matches!(&app.dialog, Some(Dialog::CrewNew(form)) if form.starting)
+    });
 }
 
 #[test]
@@ -2932,10 +2945,54 @@ fn crew_new_dialog_creates_an_idle_mock_crew_and_backs_up_presets() -> anyhow::R
     assert!(std::fs::read_dir(path.parent().unwrap())?.filter_map(Result::ok)
         .any(|entry| entry.file_name().to_string_lossy().starts_with("config.toml.bak.")));
     fx.app.on_key(code(KeyCode::Enter));
+    settle_crew_start(&mut fx.app);
     let Screen::Console(console) = &fx.app.screen else { panic!("expected crew console") };
     let store = Store::open(&fx.app.ctx.paths.db)?;
     assert_eq!(store.session(&console.sid)?.title, "Fixture crew");
     assert_eq!(crate::crew::db::crew(&store.conn, &console.sid)?.status, "idle");
+    fx.app.shutdown();
+    Ok(())
+}
+
+#[test]
+fn crew_start_is_pending_once_and_is_hosted_after_the_dialog_closes() -> anyhow::Result<()> {
+    use crate::crew::{driver::mock::Script, model::Changes};
+    let mut fx = fx();
+    fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
+    let folder = fx.dir.path().join("repo");
+    std::fs::create_dir(&folder)?;
+    let git = |args: &[&str]| -> anyhow::Result<()> {
+        let output = std::process::Command::new("git").current_dir(&folder).args(args).output()?;
+        anyhow::ensure!(output.status.success(), "git: {}", String::from_utf8_lossy(&output.stderr));
+        Ok(())
+    };
+    git(&["init", "-q", "-b", "base"])?;
+    git(&["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "Base"])?;
+    fx.app.ctx.cfg.crew.changes = Changes::Git;
+    fx.app.cwd = folder.display().to_string();
+    fx.app.on_key(ch('n'));
+    settle_folder(&mut fx.app);
+    crew_dialog(&mut fx.app).mock_script = Some(Script::default());
+    type_str(&mut fx.app, "Background crew");
+    fx.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(fx.app.screen, Screen::List));
+    for (width, height) in [(160, 40), (120, 30), (60, 16), (50, 30), (160, 8)] {
+        let out = render(&mut fx.app, width, height);
+        assert!(out.contains("starting…") && out.contains("esc Close"), "{width}x{height}\n{out}");
+    }
+    fx.app.on_key(code(KeyCode::Enter));
+    fx.app.on_key(code(KeyCode::Esc));
+    assert!(fx.app.dialog.is_none());
+    let mut sid = None;
+    wait_until("crew started after dialog close", || {
+        fx.app.tick();
+        sid = fx.app.sessions.iter().find(|session| session.title == "Background crew").map(|session| session.id.clone());
+        sid.is_some() && fx.app.msg.as_ref().is_some_and(|message| message.text.ends_with(" started"))
+    });
+    assert!(matches!(fx.app.screen, Screen::List));
+    assert_eq!(fx.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM crews", [], |row| row.get::<_, i64>(0))?, 1);
+    let branch = std::process::Command::new("git").current_dir(&folder).args(["branch", "--show-current"]).output()?;
+    assert_eq!(String::from_utf8(branch.stdout)?.trim(), format!("frag/{}", sid.unwrap()));
     fx.app.shutdown();
     Ok(())
 }
@@ -3161,7 +3218,7 @@ fn crew_plan_appears_and_sends_feedback_to_the_coordinator() -> anyhow::Result<(
 
 fn settle_diff(app: &mut App) {
     wait_until("captured diff", || match &mut app.screen {
-        Screen::Console(console) => !console.poll_diff(),
+        Screen::Console(console) => !console.poll_diff(&app.ctx.paths.data_dir),
         _ => panic!("expected crew console"),
     });
 }
@@ -3896,6 +3953,7 @@ fn enter_on_a_native_session_continues_it_as_a_crew_seeded_from_its_history() ->
     fx.app.on_key(code(KeyCode::Enter));
     assert_eq!(crews(&fx)?, 0);
     fx.app.on_key(code(KeyCode::Enter));
+    settle_crew_start(&mut fx.app);
     let Screen::Console(console) = &fx.app.screen else { panic!("expected the crew console") };
     let sid = console.sid.clone();
     assert!(fx.app.pending.is_none() && fx.app.dialog.is_none());
@@ -4126,6 +4184,7 @@ fn a_crew_that_cannot_start_leaves_no_ghost_row() -> anyhow::Result<()> {
     fx.app.crew_mock = Some(crate::crew::driver::mock::Script::default());
     fx.app.open_continue(&old)?;
     fx.app.on_key(code(KeyCode::Enter));
+    settle_crew_start(&mut fx.app);
     std::fs::set_permissions(&locks, std::fs::Permissions::from_mode(0o700))?;
     assert!(matches!(&fx.app.dialog, Some(Dialog::CrewNew(form)) if form.error.is_some()));
     let crews: i64 = fx.app.ctx.store.conn.query_row("SELECT COUNT(*) FROM sessions WHERE kind='crew'", [], |r| r.get(0))?;
@@ -5515,6 +5574,7 @@ fn crew_picker_changes_agent_and_create_resolves_empty_model_presets() -> anyhow
     let out = render(&mut fx.app, 160, 40);
     assert!(out.contains("▌ Tester        Codex    gpt-fixture") && out.contains("CX 64%"), "{out}");
     fx.app.on_key(code(KeyCode::Enter));
+    settle_crew_start(&mut fx.app);
     let Screen::Console(console) = &fx.app.screen else { panic!("crew creation failed: {:?}", crew_dialog(&mut fx.app).error) };
     let roles = crate::crew::db::crew(&fx.app.ctx.store.conn, &console.sid)?.roles;
     for (role, model, effort) in [(Role::Executor, "gpt-fixture", "medium"), (Role::Tester, "gpt-fixture", "medium"),
@@ -5559,6 +5619,7 @@ fn crew_start_names_a_missing_role_model_but_allows_an_unavailable_catalog() -> 
     let out = render(&mut fx.app, 160, 40);
     assert!(out.contains("removed-model") && !out.contains("not offered"), "{out}");
     fx.app.on_key(code(KeyCode::Enter));
+    settle_crew_start(&mut fx.app);
     let Screen::Console(console) = &fx.app.screen else { panic!("crew creation failed: {:?}", crew_dialog(&mut fx.app).error) };
     let roles = crate::crew::db::crew(&fx.app.ctx.store.conn, &console.sid)?.roles;
     assert_eq!(roles[&Role::Reviewer].as_ref().unwrap().model, "removed-model");

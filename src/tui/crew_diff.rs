@@ -1,22 +1,33 @@
 use super::theme;
 use crate::cli::plain;
-use crate::crew::{changes::{EndAction, TaskChanges, Tracker, clear_git_env, live_diff::{LiveFile, LiveScan}}, engine::Command, model::{Changes, TaskId}};
+use crate::crew::{changes::{EndAction, TaskChanges, Tracker, DIFF_TIMEOUT, live_diff::{LiveFile, LiveScan}}, engine::Command, model::{Changes, TaskId}};
 use anyhow::{Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}};
 use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, ffi::OsStr, fs, os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf}, process, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}, time::{Duration, Instant}};
+    path::{Path, PathBuf}, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}}, time::{Duration, Instant}};
 use unicode_width::UnicodeWidthStr;
 
 /// Pause between two reads of a running task's changes.
 const LIVE_PAUSE: Duration = Duration::from_secs(2);
-/// Longest time one read may take.
-const LIVE_LIMIT: Duration = Duration::from_secs(10);
-
 type LiveResult = (TaskId, Option<String>, Result<Vec<LiveFile>, String>);
 type CapturedRows = (Vec<Change>, Vec<String>);
 
-static LIVE_WORKER: Mutex<()> = Mutex::new(());
+type ReadWork = Box<dyn FnOnce() + Send>;
+
+static READ_WORKERS: LazyLock<mpsc::SyncSender<ReadWork>> = LazyLock::new(|| {
+    let (send, receive) = mpsc::sync_channel::<ReadWork>(32);
+    let receive = Arc::new(Mutex::new(receive));
+    for _ in 0..2 {
+        let receive = receive.clone();
+        std::thread::spawn(move || loop {
+            let job = receive.lock().unwrap().recv();
+            let Ok(job) = job else { break };
+            job();
+        });
+    }
+    send
+});
 
 struct ReadJob<T> {
     receiver: Receiver<T>,
@@ -27,18 +38,17 @@ impl<T> Drop for ReadJob<T> {
     fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
 }
 
-// Captured and live reads share the same worker gate. Dropping a receiver invalidates its result.
-fn read_in_background<T: Send + 'static>(read: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> ReadJob<T> {
+// Dropping a job cancels in-flight Git and skips queued work.
+fn read_in_background<T: Send + 'static>(read: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> Option<ReadJob<T>> {
     let (tx, receiver) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = cancelled.clone();
-    std::thread::spawn(move || {
-        let Ok(_worker) = LIVE_WORKER.lock() else { return };
+    READ_WORKERS.try_send(Box::new(move || {
         if !worker_cancelled.load(Ordering::Relaxed) {
             let _ = tx.send(read(&worker_cancelled));
         }
-    });
-    ReadJob { receiver, cancelled }
+    })).ok()?;
+    Some(ReadJob { receiver, cancelled })
 }
 
 fn completed<T>(job: &mut Option<ReadJob<T>>) -> Option<T> {
@@ -146,17 +156,23 @@ impl Diff {
         self.read_error = None;
         let tracker = tracker.clone();
         let view = Self { numbers: self.numbers.clone(), live: Live { tasks: self.live.tasks.clone(), ..Live::default() }, ..Self::default() };
-        self.rows_job = Some(read_in_background(move |cancelled| view.read_rows(&tracker, cancelled)));
+        self.rows_job = read_in_background(move |cancelled| view.read_rows(&tracker, cancelled));
+        if self.rows_job.is_none() {
+            self.rows.clear();
+            self.read_error = Some("Diff unavailable: background reads are busy".into());
+        }
     }
 
     fn read_rows(&self, tracker: &Tracker, cancelled: &AtomicBool) -> Result<CapturedRows> {
         let mut rows = Vec::new();
+        let deadline = Instant::now() + DIFF_TIMEOUT;
         // The serialized tracker is also what a reopened crew uses to locate its private store.
         let saved = (tracker.mode == Changes::Snapshots).then(|| serde_json::to_value(tracker).ok()).flatten();
         let store = saved.as_ref().and_then(|saved| saved.get("repo")?.as_str()).map(Path::new);
         let home = std::env::var_os("HOME").map(PathBuf::from);
         for (&task, change) in &tracker.tasks {
             ensure!(!cancelled.load(Ordering::Relaxed), "Diff read cancelled");
+            ensure!(Instant::now() < deadline, "Diff read timed out");
             if self.is_live(tracker, task) {
                 rows.extend(self.live_rows(tracker, task, change, home.as_deref()));
                 continue;
@@ -164,12 +180,12 @@ impl Diff {
             let committed = tracker.mode == Changes::Git && change.accepted && change.before != change.after
                 && change.after.is_some();
             let files = if change.after.is_some() || tracker.mode == Changes::Off {
-                tracker.stat(task)?.files
+                tracker.stat_until(task, deadline, Some(cancelled))?.files
             } else {
                 change.edited.iter().cloned().collect()
             };
             let stats = change.before.as_deref().zip(change.after.as_deref())
-                .and_then(|(before, after)| numstat(tracker, store, before, after));
+                .and_then(|(before, after)| numstat(tracker, before, after, deadline, cancelled));
             let counts = stats.as_ref().and_then(|stats| {
                 stats.values().filter_map(|count| *count).reduce(|total, count| Counts {
                     added: total.added + count.added,
@@ -229,7 +245,7 @@ impl Diff {
                 });
             }
         }
-        Ok((rows, facts(tracker, store, home.as_deref(), cancelled)))
+        Ok((rows, facts(tracker, store, home.as_deref(), deadline, cancelled)))
     }
 
     fn selection(&self) -> Option<(TaskId, Option<PathBuf>)> {
@@ -318,7 +334,7 @@ impl Diff {
                 }
                 Err(error) => {
                     self.rows.clear();
-                    self.read_error = Some(format!("{error:#}"));
+                    self.read_error = Some(format!("Diff unavailable: {error:#}"));
                 }
             }
         }
@@ -329,7 +345,7 @@ impl Diff {
     }
 
     /// Takes in finished reads and starts the next live read when due.
-    pub fn poll(&mut self, tracker: &Tracker, now: Instant) {
+    pub fn poll(&mut self, tracker: &Tracker, data: &Path, now: Instant) {
         self.poll_captured(tracker);
         if self.rows_job.is_some() { return; }
         if let Some(results) = completed(&mut self.live.job) {
@@ -347,14 +363,16 @@ impl Diff {
         let tasks: Vec<TaskId> = self.live.tasks.iter().copied().filter(|task| self.is_live(tracker, *task)).collect();
         if tasks.is_empty() { return; }
         let tracker = tracker.clone();
-        self.live.job = Some(read_in_background(move |cancelled| {
-            let deadline = Instant::now() + LIVE_LIMIT;
+        let data = data.to_path_buf();
+        self.live.job = read_in_background(move |cancelled| {
+            let deadline = Instant::now() + DIFF_TIMEOUT;
             tasks.into_iter().map(|task| {
-                let result = LiveScan::new(&tracker, cancelled).and_then(|scan| scan.run(&tracker, task, deadline))
+                let result = LiveScan::new(&tracker, &data, cancelled, deadline).and_then(|scan| scan.run(&tracker, task, deadline))
                     .map_err(|error| format!("{error:#}"));
                 (task, tracker.tasks[&task].before.clone(), result)
             }).collect()
-        }));
+        });
+        if self.live.job.is_none() { self.live.next = Some(now + LIVE_PAUSE); }
     }
 
     /// Replaces the rows of the running tasks only: the others need no Git.
@@ -403,10 +421,12 @@ impl Diff {
         } else if tracker.tasks.get(&row.task).is_some_and(|change| change.after.is_some() || tracker.mode == Changes::Off) {
             let row = row.clone();
             let tracker = tracker.clone();
-            self.patch_job = Some(read_in_background(move |_| {
-                let raw = tracker.diff(row.task, row.file.as_deref()).unwrap_or_else(|error| format!("{error:#}"));
+            self.patch_job = read_in_background(move |cancelled| {
+                let raw = tracker.diff_until(row.task, row.file.as_deref(), Instant::now() + DIFF_TIMEOUT, Some(cancelled))
+                    .unwrap_or_else(|error| format!("Patch unavailable: {error:#}"));
                 render_patch(&row, &raw)
-            }));
+            });
+            if self.patch_job.is_none() { self.patch = render_patch(&self.rows[self.selected], "Patch unavailable: background reads are busy"); }
         } else {
             self.patch = render_patch(row, "Patch available after capture");
         }
@@ -754,29 +774,15 @@ fn home_path(path: &Path, home: Option<&Path>) -> String {
     plain(&shown).replace(['\n', '\t'], " ")
 }
 
-fn read_git(tracker: &Tracker, store: Option<&Path>, args: &[&str]) -> Option<Vec<u8>> {
-    let mut git = process::Command::new("git");
-    clear_git_env(&mut git);
-    git.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_NO_LAZY_FETCH", "1")
-        .args(["-c", "core.fsmonitor=false"]).current_dir(&tracker.cwd);
-    if let Some(store) = store {
-        git.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_ATTR_NOSYSTEM", "1").arg("--git-dir").arg(store).arg("--work-tree=/").current_dir("/");
-    }
-    let output = git.args(args).output().ok()?;
-    output.status.success().then_some(output.stdout)
-}
-
-fn numstat(tracker: &Tracker, store: Option<&Path>, before: &str, after: &str)
+fn numstat(tracker: &Tracker, before: &str, after: &str, deadline: Instant, cancelled: &AtomicBool)
     -> Option<BTreeMap<PathBuf, Option<Counts>>>
 {
-    if tracker.mode == Changes::Snapshots && store.is_none() { return None; }
     if ![before, after].iter().all(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())) {
         return None;
     }
-    let output = read_git(tracker, store, &["diff", "--numstat", "-z", "--no-ext-diff",
-        "--no-textconv", "--no-renames", before, after, "--"])?;
-    let root = if store.is_some() { Path::new("/") } else { &tracker.cwd };
+    let output = tracker.read_git(&["diff", "--numstat", "-z", "--no-ext-diff",
+        "--no-textconv", "--no-renames", before, after, "--"], &[], deadline, Some(cancelled)).ok()?;
+    let root = if tracker.mode == Changes::Snapshots { Path::new("/") } else { &tracker.cwd };
     Some(output.split(|byte| *byte == 0).filter(|record| !record.is_empty()).filter_map(|record| {
         let mut fields = record.splitn(3, |byte| *byte == b'\t');
         let added = fields.next()?;
@@ -788,20 +794,21 @@ fn numstat(tracker: &Tracker, store: Option<&Path>, before: &str, after: &str)
     }).collect())
 }
 
-fn store_bytes(path: &Path, cancelled: &AtomicBool) -> std::io::Result<u64> {
+fn store_bytes(path: &Path, deadline: Instant, cancelled: &AtomicBool) -> std::io::Result<u64> {
     if cancelled.load(Ordering::Relaxed) { return Err(std::io::ErrorKind::Interrupted.into()); }
+    if Instant::now() >= deadline { return Err(std::io::ErrorKind::TimedOut.into()); }
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() { return Ok(metadata.len()); }
-    fs::read_dir(path)?.try_fold(0, |total, entry| Ok(total + store_bytes(&entry?.path(), cancelled)?))
+    fs::read_dir(path)?.try_fold(0, |total, entry| Ok(total + store_bytes(&entry?.path(), deadline, cancelled)?))
 }
 
-fn facts(tracker: &Tracker, store: Option<&Path>, home: Option<&Path>, cancelled: &AtomicBool) -> Vec<String> {
+fn facts(tracker: &Tracker, store: Option<&Path>, home: Option<&Path>, deadline: Instant, cancelled: &AtomicBool) -> Vec<String> {
     match tracker.mode {
         Changes::Snapshots => {
             let captures: usize = tracker.tasks.values()
                 .map(|task| usize::from(task.before.is_some()) + usize::from(task.after.is_some())).sum();
             let mut summary = format!("{captures} snapshot{}", if captures == 1 { "" } else { "s" });
-            if let Some(bytes) = store.and_then(|path| store_bytes(path, cancelled).ok()) {
+            if let Some(bytes) = store.and_then(|path| store_bytes(path, deadline, cancelled).ok()) {
                 summary.push_str(&format!(" · store {:.1} MB", bytes as f64 / 1_000_000.0));
             }
             let mut facts = vec![summary];
@@ -814,7 +821,7 @@ fn facts(tracker: &Tracker, store: Option<&Path>, home: Option<&Path>, cancelled
             let mut branch_found = false;
             if let Some(base) = &tracker.base {
                 let range = format!("refs/heads/{base}..refs/heads/{branch}");
-                if let Some(count) = read_git(tracker, None, &["rev-list", "--count", &range])
+                if let Some(count) = tracker.read_git(&["rev-list", "--count", &range], &[], deadline, Some(cancelled)).ok()
                     .and_then(|bytes| std::str::from_utf8(&bytes).ok()?.trim().parse::<usize>().ok())
                 {
                     branch_found = true;
@@ -822,7 +829,7 @@ fn facts(tracker: &Tracker, store: Option<&Path>, home: Option<&Path>, cancelled
                 }
             }
             let mut facts = vec![summary];
-            if branch_found && read_git(tracker, None, &["remote"]).is_some_and(|out| out.is_empty()) {
+            if branch_found && tracker.read_git(&["remote"], &[], deadline, Some(cancelled)).is_ok_and(|out| out.is_empty()) {
                 facts.push("no remotes configured".into());
             }
             facts

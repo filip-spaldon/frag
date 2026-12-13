@@ -116,14 +116,18 @@ Code:
    shared files, and their absence in the home is never synced back as a deletion.
 2. Plugins: their skills stay available to roles that can use skills. The Coordinator runs without tools, yet gets about 3,600 characters of superpowers
    instructions at every start: it gets no plugins and no skills. Session-start hooks of plugins do not run in roles. frag's own PreToolUse hook (edit
-   tracking, `--plugin-dir`) and approvals must keep working, so `disableAllHooks` is not an option. The security-guidance plugin can call a model by
-   itself after edits: the user decides whether it stays on in crews.
+   tracking, `--plugin-dir`) and approvals must keep working, so `disableAllHooks` is not an option. The security-guidance plugin stays on only in the
+   Reviewer (user's decision, 2026-12-13); every other role runs without it, so nothing calls a model after the Executor's edits.
+   Its hooks fire on Edit/Write, on the diff of the own turn and on `git commit` in Bash. The Reviewer does none of these and frag commits by itself, so
+   the plugin alone would check nothing there. Therefore the security check becomes part of the Reviewer's built-in prompt, for every agent: injection,
+   XSS, SSRF, secrets in code, missing authorization, unsafe deserialization, path traversal, weak crypto, in the reviewed diff and the code it touches.
+   A finding is a normal `crew_review` finding.
 3. An Agy role gets `CARGO_HOME` and `RUSTUP_HOME` of the user when they exist, like the roles of Claude and Codex, so nothing is downloaded twice.
 4. Code and settings that only served interactive launches go, after a search shows no use; SPEC section 9.1 follows.
 5. Measure the first request of each role before and after; the goal is a clearly smaller start than 12.4k tokens for the Coordinator.
 
 Cleanup of the live home, after the new version is installed and no crew runs: the rows of the table above, each checked again right before. Not
-part of it: database backups in `~/.local/share/frag` (about 1.8 GB); the user decides about them separately.
+part of it: database and program backups in `~/.local/share/frag` (about 1.8 GB); the user keeps them for now (2026-12-13).
 
 ## Order and status (2026-12-13)
 Codex works; Opus 5.5 low subagents may take its packages when Claude's weekly limit allows. The planner merges, tests and checks.

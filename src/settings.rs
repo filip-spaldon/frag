@@ -1001,7 +1001,11 @@ pub fn native_mcp(paths: &Paths, agent: AgentKind, cwd: &Path) -> BTreeMap<Strin
 
 /// The MCP servers frag's own agent home defines itself (added inside a frag-launched agent).
 pub fn frag_home_mcp(paths: &Paths, agent: AgentKind, cwd: &Path) -> BTreeMap<String, McpServer> {
-    home_mcp(&paths.claude_root().join(".claude.json"), &paths.codex_root(), &paths.generated.join("agy/native"), agent, cwd)
+    let mut servers = home_mcp(&paths.claude_root().join(".claude.json"), &paths.codex_root(), &paths.generated.join("agy/native"), agent, cwd);
+    if agent == AgentKind::Codex && let Ok(managed) = crate::env::codex_manages_mcp(paths) {
+        servers.retain(|name, _| !managed.contains_key(name));
+    }
+    servers
 }
 
 /// The shared servers `agent` gets at launch: given to it, with a valid name, one it can speak

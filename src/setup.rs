@@ -3,7 +3,7 @@
 //! `~/.codex` stay as they are, and frag-launched agents never read them afterwards.
 
 use crate::cli::Ctx;
-use crate::config::Paths;
+use crate::config::{Config, Paths};
 use crate::model::AgentKind;
 use crate::settings::{self, AGENTS};
 use crate::{adapters, env};
@@ -162,14 +162,15 @@ pub fn login_status(paths: &Paths, agent: AgentKind) -> Option<bool> {
 
 /// `frag login` without an agent: the agents frag runs, their login state, and a choice.
 pub fn login_menu() -> Result<()> {
-    let ctx = Ctx::open()?;
-    let agents: Vec<AgentKind> = AGENTS.into_iter().filter(|a| ctx.cfg.agent_enabled(*a)).collect();
+    let paths = Paths::from_env()?;
+    let cfg = Config::load(&paths).context("choose an agent directly with `frag login <agent>`")?;
+    let agents: Vec<AgentKind> = AGENTS.into_iter().filter(|a| cfg.agent_enabled(*a)).collect();
     if agents.is_empty() {
         bail!("frag runs no agent yet: frag setup");
     }
     println!("Log in to frag's agents (their own logins; yours stay as they are):");
     for (i, a) in agents.iter().enumerate() {
-        let state = match login_status(&ctx.paths, *a) {
+        let state = match login_status(&paths, *a) {
             Some(true) => "logged in",
             Some(false) => "not logged in",
             None => "unknown",
@@ -193,41 +194,22 @@ pub fn login_menu() -> Result<()> {
     };
     for a in pick {
         println!("— {} —", a.name());
-        login(&ctx.paths, a)?;
+        login(&paths, a)?;
     }
     Ok(())
 }
 
-/// Arguments and environment for the login of Claude or Codex.
-fn login_spec(paths: &Paths, agent: AgentKind) -> (&'static [&'static str], &'static str, PathBuf) {
-    match agent {
-        AgentKind::Claude => (&["auth", "login"], "CLAUDE_CONFIG_DIR", paths.claude_root()),
-        AgentKind::Codex => (&["login"], "CODEX_HOME", paths.codex_root()),
-        AgentKind::Agy => unreachable!("Agy logs in through its own command"),
-    }
-}
-
 /// Logs in to frag's home of an agent (its own login: the user's stays as it is).
 pub fn login(paths: &Paths, agent: AgentKind) -> Result<()> {
-    paths.ensure()?;
-    let cfg = crate::config::Config::load(paths)?;
-    let bin = &cfg.agent(agent).binary;
-    if agent == AgentKind::Agy {
-        if !cfg.agent_enabled(agent) {
-            bail!("Agy is not set up in frag (frag setup)");
-        }
-        fs::create_dir_all(paths.agy_root())?;
-        let status = adapters::agy::command(bin, &paths.agy_home())
-            .args(["acp", "--login"]).status().with_context(|| format!("starting {bin}"))?;
-        if !status.success() {
-            bail!("Agy login failed");
-        }
-        return Ok(());
-    }
-    let (args, var, home) = login_spec(paths, agent);
-    let st = Command::new(bin).args(args).env(var, &home).status().with_context(|| format!("starting {bin}"))?;
-    if !st.success() {
-        bail!("{bin} login failed");
+    let args: &[&str] = match agent {
+        AgentKind::Claude => &["auth", "login"],
+        AgentKind::Codex => &["login"],
+        AgentKind::Agy => &["acp", "--login"],
+    };
+    let (mut cmd, _mcp) = crate::launch::direct_command(paths, agent, true)?;
+    let status = cmd.args(args).status().with_context(|| crate::launch::agent_start_context(agent, &cmd))?;
+    if !status.success() {
+        bail!("{} login failed ({status})", agent.name());
     }
     Ok(())
 }

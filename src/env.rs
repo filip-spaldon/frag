@@ -162,15 +162,36 @@ fn sync_claude(paths: &Paths, cfg: &Config) -> Result<()> {
 }
 
 fn sync_codex(paths: &Paths, cfg: &Config) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let managed_path = codex_managed_mcp(paths);
+    let generated = &paths.generated.join("codex");
+    fs::create_dir_all(generated)?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600)
+        .open(generated.join("mcp.lock"))?;
+    lock.lock()?;
+    let managed = read_json(&managed_path)?;
     let home = paths.codex_root();
     let (shared_p, env_p, last_p) = (codex_config(paths), home.join("config.toml"), paths.generated.join("codex/config.last.toml"));
     let mut doc: toml_edit::DocumentMut =
         fs::read_to_string(&shared_p).unwrap_or_default().parse().with_context(|| format!("parsing {}", shared_p.display()))?;
     if env_p.exists() && last_p.exists() {
         let env_text = fs::read_to_string(&env_p)?;
-        let env_doc: toml_edit::DocumentMut = env_text.parse().with_context(|| format!("parsing {}", env_p.display()))?;
-        let env_v: toml::Table = toml::from_str(&env_text)?;
-        let last_v: toml::Table = toml::from_str(&fs::read_to_string(&last_p)?)?;
+        let mut env_doc: toml_edit::DocumentMut = env_text.parse().with_context(|| format!("parsing {}", env_p.display()))?;
+        let last_text = fs::read_to_string(&last_p)?;
+        let last_doc: toml_edit::DocumentMut = last_text.parse()?;
+        let last_servers = last_doc.get("mcp_servers").and_then(toml_edit::Item::as_table_like);
+        if let Some(servers) = env_doc.get_mut("mcp_servers").and_then(toml_edit::Item::as_table_like_mut) {
+            for name in managed.keys() {
+                if let Some(native) = last_servers.and_then(|table| table.get(name)) {
+                    servers.insert(name, native.clone());
+                } else {
+                    servers.remove(name);
+                }
+            }
+            if servers.is_empty() { env_doc.remove("mcp_servers"); }
+        }
+        let env_v: toml::Table = toml::from_str(&env_doc.to_string())?;
+        let last_v: toml::Table = toml::from_str(&last_text)?;
         let keys: BTreeSet<&String> = env_v.keys().chain(last_v.keys()).collect();
         let mut changed = false;
         for k in keys {
@@ -200,14 +221,55 @@ fn sync_codex(paths: &Paths, cfg: &Config) -> Result<()> {
         }
         None => bail!("{}: `features` is not a table", shared_p.display()),
     }
-    let text = out.to_string();
-    write(&env_p, &text)?;
-    write(&last_p, &text)?;
+    let native = out.to_string();
+    let installed = add_codex_mcp(paths, &mut out)?;
+    // Record ownership before writing secrets to the home. A failed sync can retry safely.
+    let mut pending = managed;
+    pending.extend(installed.clone());
+    write_private_json(&managed_path, &Value::Object(pending))?;
+    write_private(&env_p, &out.to_string())?;
+    write_private(&last_p, &native)?;
+    write_private_json(&managed_path, &Value::Object(installed))?;
     write(&home.join("AGENTS.md"), &render::codex_instructions(paths, cfg))?;
     if let Ok(h) = fs::read_to_string(codex_hooks(paths)) {
         write(&home.join("hooks.json"), &h)?;
     }
     link_skills(paths, cfg, AgentKind::Codex, &home.join("skills"))
+}
+
+fn codex_managed_mcp(paths: &Paths) -> PathBuf {
+    paths.generated.join("codex/mcp.managed.json")
+}
+
+pub(crate) fn codex_manages_mcp(paths: &Paths) -> Result<Map<String, Value>> {
+    read_json(&codex_managed_mcp(paths))
+}
+
+fn add_codex_mcp(paths: &Paths, doc: &mut toml_edit::DocumentMut) -> Result<Map<String, Value>> {
+    let servers = doc.entry("mcp_servers").or_insert(toml_edit::table()).as_table_like_mut()
+        .context("Codex mcp_servers is not a table")?;
+    let mut generated = Map::new();
+    for (name, server) in settings::shared_mcp(paths)? {
+        if !settings::valid_name(&name) || !server.enabled_for(AgentKind::Codex)
+            || server.is_sse() || servers.contains_key(&name) {
+            continue;
+        }
+        if let Some(value) = crate::adapters::codex::mcp_server(&server) {
+            generated.insert(name, value);
+        }
+    }
+    generated.insert("frag".into(), serde_json::json!({
+        "command": crate::launch::frag_exe()?,
+        "args": ["mcp"],
+        "env": {
+            "XDG_CONFIG_HOME": paths.config_dir.parent(),
+            "XDG_DATA_HOME": paths.data_dir.parent(),
+            "XDG_STATE_HOME": paths.state_dir.parent(),
+        }
+    }));
+    let table: toml_edit::DocumentMut = toml::to_string(&generated)?.parse()?;
+    for (name, value) in table.iter() { servers.insert(name, value.clone()); }
+    Ok(generated.into_iter().map(|(name, _)| (name, Value::Bool(true))).collect())
 }
 
 /// Keys in `agy/settings.json` safe to share across machines and track in git.
@@ -334,9 +396,16 @@ fn sync_agy_mcp(paths: &Paths, target: &Path) -> Result<()> {
 }
 
 fn write_private_json(file: &Path, value: &Value) -> Result<()> {
+    write_private(file, &serde_json::to_string_pretty(value)?)
+}
+
+fn write_private(file: &Path, text: &str) -> Result<()> {
     use std::io::Write;
-    let text = serde_json::to_string_pretty(value)?;
-    if fs::read_to_string(file).is_ok_and(|current| current == text) { return Ok(()) }
+    use std::os::unix::fs::PermissionsExt;
+    if fs::read_to_string(file).is_ok_and(|current| current == text)
+        && fs::symlink_metadata(file).is_ok_and(|md| md.is_file() && md.permissions().mode() & 0o777 == 0o600) {
+        return Ok(());
+    }
     if let Some(dir) = file.parent() { fs::create_dir_all(dir)? }
     let tmp = file.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let mut out = crate::adapters::create_private(&tmp)?;

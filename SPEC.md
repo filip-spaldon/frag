@@ -8,6 +8,7 @@ frag is a single-binary TUI/CLI that is the source of truth for AI coding-agent 
 It creates crews and lets you continue, search, archive and delete sessions from Claude Code,
 Codex and Antigravity.
 Every agent runs with one shared set of instructions, skills and memory.
+Agents run as headless crew roles or directly through `frag <agent>` as a fallback.
 
 ## 2. Goals
 
@@ -25,8 +26,8 @@ Every agent runs with one shared set of instructions, skills and memory.
 
 - Agents other than Claude Code, Codex and Antigravity (the adapter trait keeps the door open: OpenCode,
   Gemini CLI, ...).
-- Replacing agent UIs: frag runs the agents headless as crew roles and draws its own console;
-  `frag login` is the only place an agent's own interface runs.
+- Replacing agent UIs: frag runs the agents headless as crew roles and draws its own console.
+  `frag <agent>` runs the agent's own interface directly, and `frag login` runs its login flow.
 - Syncing full native transcripts between machines. Team workspaces exchange scanned session
   snapshots (§16.4).
 - Running several agents at the same time inside one crew: its roles take turns, one process
@@ -42,8 +43,8 @@ frag must not change how Claude Code or Codex behave, and must not change their 
   `~/.codex/config.toml`, `~/.codex/hooks.json`, `~/.codex/AGENTS.md`, `~/.codex/skills/`,
   `~/.agents/skills/`. No hooks are installed.
 - **N2** Launching `claude` or `codex` directly works exactly as it does without frag.
-- **N3** Everything frag adds is passed per launch (CLI flags, env vars) and dies with the
-  process (§9).
+- **N3** frag injects launch-specific settings through CLI flags, environment variables and the
+  agent protocol (§9). Shared settings in frag's private agent homes persist between launches.
 - **N4** Agent data is read-only for frag, with one exception: native session files may be
   deleted, only after the user's explicit interactive confirmation (§18). frag never modifies
   or writes an agent transcript, and never writes an agent database (e.g.
@@ -124,12 +125,12 @@ trait Adapter {
 }
 ```
 
-The adapter only reads. frag starts no interactive agent and writes no native session: an
-agent process runs headless as a crew role. Each driver builds its own command from a
+The adapter only reads, and frag writes no native session. An agent process runs headless
+as a crew role or directly through `frag <agent>`. Each crew driver builds its command from a
 `HeadlessRequest` (`src/adapters/mod.rs`: cwd, model, effort, role, approvals and the shared
 injection, §9) and the crew starts a fresh native session per role process, never a resume (§16.5).
-The native transcript that process writes is indexed like any other. The only agent command
-frag runs on its own is the agent's login (`frag login`, §14).
+The native transcripts from both launch paths are indexed like any other. `frag login` runs
+the agent's own login flow (§16.2).
 
 Parsers must ignore unknown record types and count them (`frag doctor` reports them), and must
 tolerate a partial last line (an agent may be writing it).
@@ -278,7 +279,7 @@ frag runs every agent in a home of its own, so a crew role never reads the user'
 setup: `CLAUDE_CONFIG_DIR=~/.local/share/frag/env/claude` and
 `CODEX_HOME=~/.local/share/frag/env/codex` (also for LLM memory capture and consolidation). The homes hold the
 agents' login (one login per home: `frag login claude`, `frag login codex`), their sessions and
-what frag gives them, synced from the shared layer whenever a crew process starts:
+what frag gives them, synced from the shared layer whenever a crew process or direct launch starts:
 
 - Claude: `settings.json` = `claude/settings.json` of the shared layer plus
   `autoMemoryDirectory`; `skills/` = links to the shared skills given to Claude; `agents/` =
@@ -286,7 +287,8 @@ what frag gives them, synced from the shared layer whenever a crew process start
   (`--append-system-prompt-file`), MCP servers too (`--mcp-config`: shared and `frag`).
 - Codex: `config.toml` = `codex/config.toml` plus `features.memories = false`; `AGENTS.md` =
   shared rules, the Codex overlay and the subagent catalog; `skills/` = links to its skills.
-  MCP servers per launch (`-c mcp_servers.…`).
+  The private home config includes shared MCP servers and unscoped frag history and memory
+  for direct launches. The crew supplies its own MCP configuration through `thread/start`.
 
 Plugins: frag's Claude has its own plugin store (`plugins/`, installed from the marketplace inside
 frag's Claude or copied by `frag setup`). Its skills and agents reach Codex: Codex links each
@@ -323,6 +325,23 @@ The frag session id reaches the MCP server as an argument (`frag mcp --session <
 tools default to the current frag session. Claude passes its environment to MCP servers, but Codex
 does not (S3), so the env var alone is not enough. All rows of this table were verified in S3–S5;
 the protected paths stayed unchanged.
+
+### 9.2 Direct fallback
+
+`frag claude`, `frag codex` and `frag agy` run the agent in frag's home from the caller's current
+folder. frag forwards all agent arguments in order and replaces itself with the agent, preserving
+exit codes and signals. Each agent keeps its own settings, approvals, hooks and plugins, with
+frag's shared instructions, skills, subagents, memory and history MCP. No crew hooks or crew
+MCP tools are attached. Agy reads its shared rules and MCP settings from its frag home.
+
+Direct launches and `frag login <agent>` skip database setup, migration and backup. Config,
+sync or render errors produce one warning and the agent starts with its existing home.
+Missing homes or programs require setup or installing/configuring the executable.
+For an explicit native resume ID, frag checks for a running crew role through a best-effort
+read-only query. An unavailable database never blocks the launch.
+
+Claude gets a private `0600` MCP config file. The next frag start can remove that file once
+the agent's PID is gone. Codex and Agy keep shared MCP credentials in private home config files.
 
 ## 10. Transcript classification
 
@@ -370,12 +389,12 @@ omitted, scrub secrets before writing or indexing, and enforce the same `max_tok
 - **Startup rescan**: compare inode, size and mtime with `ingest_state`; parse only new bytes.
 - **Live**: an inotify watcher on the native roots runs whenever frag runs, including while a
   crew is working.
-- **Memory capture** no longer runs on agent exit (frag has no interactive agent). It runs from
+- **Memory capture** does not run on direct agent exit. It runs from
   `frag memory capture` and `frag watch` idle (§16.3).
-- **No interactive agent launch**: frag does not host an agent on a PTY any more (Phase 5 task 10
-  removed `src/bg.rs`, `src/pty.rs`, `src/detach.rs`, the detach key, `[bg]` rows and the
-  `frag claude|codex|agy <args>` pass-through). Agents run only as crews (§16.5); `frag login` is
-  the one place that still starts an agent's own command, for its login.
+- **Direct launch**: frag does not host an agent on a PTY (Phase 5 task 10 removed
+  `src/bg.rs`, `src/pty.rs`, `src/detach.rs`, the detach key and `[bg]` rows). Agents run as
+  crew roles (§16.5) or through `frag claude|codex|agy [args...]` (§9.2). The TUI and `frag index`
+  index the direct agent's native transcript, and history marks sessions that belong to a crew role.
 - **Optional `frag watch`**: a long-running watcher (e.g. a user systemd unit) that also indexes
   sessions started directly, syncs the memory index on changes, and runs zero-LLM episode
   capture (plus background LLM extraction if configured) after 5 minutes of session idle. Not
@@ -559,6 +578,8 @@ items wait for the next ingest, so those transfers keep no coverage record.
 
 ## 14. TUI
 
+Fatal TUI errors show the direct fallback commands (`frag claude`, `frag codex`, `frag agy`).
+
 **Look.** Rounded panes with the title on the border, key hints with the keys highlighted, the
 selected row on a colored bar, dialogs over a dimmed screen. Colors come only from the 16-color
 ANSI palette, so the terminal theme (Omarchy) decides how they look: blue for keys and focus,
@@ -733,11 +754,12 @@ error; `frag doctor` warns once that they can be removed.
 
 ```
 frag                                   # TUI
-frag crew ...                          # crews (§16.5); frag no longer starts an interactive agent
+frag crew ...                          # crews (§16.5)
 frag crew ls [--all] [--json]          # crews, newest first; --all: also archived
 frag crew log <id> [--follow]          # event rows as JSON lines; --follow until the crew stops
 frag crew run-tasks <id> <n>...        # run proposed tasks by number (the console's /fix 2 3)
-frag login [agent]                     # the agent's own login flow in frag's home (the only agent process outside a crew)
+frag login [agent]                     # the agent's own login flow in frag's home
+frag claude|codex|agy [args...]         # the agent's own command in frag's home (§9.2)
 frag setup [--agents A,B] [--copy items] [--yes]  # choose agents, copy from your own agents
 frag watch                             # keep the index live, capture memory after idle
 frag ls [--agent A] [--cwd DIR] [--workspace WS|all] [--all] [--json]
@@ -1612,10 +1634,10 @@ message includes one. Without a usable reset, the role stays paused. No live che
 - Codex and Agy follow subagent scope instructions when some subagents are allowed. Claude
   enforces scope through deny rules; Codex with none allowed has no agent tools.
 - Live pause and resume at a naturally occurring quota reset.
-- Phase 5 is done (tasks 8 to 12): frag runs agents only headless as crew roles. `o`, `n`
+- Phase 5 is done (tasks 8 to 12): crew processes are headless. `o`, `n`
   without a crew, `frag new`, `frag resume`, the interactive launch path, `write_native`, the PTY
-  host, the detach key, `[bg]` rows, `allow_bypass_permissions` and the `frag claude|codex|agy`
-  pass-through are gone. `frag login` is the only interactive agent process.
+  host, the detach key, `[bg]` rows and `allow_bypass_permissions` are gone. Direct
+  `frag claude|codex|agy` pass-through runs outside the crew and TUI (§9.2).
 
 ## 17. Initial content (seed)
 

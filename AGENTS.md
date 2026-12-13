@@ -26,8 +26,8 @@ settings) and keeps one session history across agents.
   `src/doctor.rs`, `src/trash.rs`, `src/usage.rs` (quotas).
 - `src/crew/` (engine, drivers per agent, roles, changes tracking, `frag crew` CLI, SQLite schema),
   `src/memory/` (shared memory index, capture), `src/workspace.rs` (team workspaces).
-- No interactive agent launch and no PTY host: agents run only as crew roles (headless);
-  `frag login` is the only command that starts an agent's own interface.
+- Agents run as headless crew roles or directly through `frag <agent>` in frag's agent homes,
+  with no PTY host. `frag login <agent>` starts the agent's own login flow in the same home.
 - `src/tui/`: `app.rs` (state, keys), `ui.rs` (drawing), `theme.rs` (16 terminal colors only),
   `crew_*.rs` and `console.rs` (crew list, dialog, console, chat, diff), `tests.rs`.
 
@@ -61,7 +61,7 @@ cargo install --offline --locked --path .   # install after a finished change (l
 - Do not run `cargo fmt` on the crate: the code is not rustfmt-formatted and it rewrites ~28
   files. Format only lines you change, by hand, in the surrounding style.
 - TUI changes: also check in tmux on the real data at several sizes (e.g. 160x8, 120x30, 60x16,
-  50x30). frag has no interactive agent launch; never start a real agent in a test (use a mock crew script).
+  50x30). Never start a real agent in a test (use a mock crew script or stub program).
 - A running frag TUI keeps the old binary. Tell the user to restart it (`q`, then `frag`).
 
 ## Workflow

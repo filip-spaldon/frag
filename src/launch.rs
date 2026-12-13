@@ -1,20 +1,31 @@
-//! Shared plumbing for frag sessions: session and workspace locks, the shared-layer injection
-//! and private config files. frag no longer launches an interactive agent (Phase 5): sessions
-//! continue as crews.
+//! Shared-layer injection, direct agent launches, and locks and private files for frag sessions.
 
 use crate::adapters::{self, Injection};
 use crate::store;
-use crate::config::Paths;
+use crate::config::{Config, Paths};
 use crate::model::AgentKind;
 use crate::render;
 use anyhow::{Context, Result, bail};
+use std::ffi::OsString;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 /// Title of a frag-origin session until its first segment provides one.
 pub const PLACEHOLDER_TITLE: &str = "new session";
 
 pub(crate) fn shared_injection(paths: &Paths, cfg: &crate::config::Config, agent: AgentKind, cwd: &Path) -> Result<Injection> {
+    sync_home(paths, cfg, agent)?;
+    Ok(Injection {
+        mcp: crate::settings::launch_mcp(paths, agent, cwd)?,
+        frag_bin: Some(frag_exe()?),
+        instructions_file: (agent == AgentKind::Claude).then(|| paths.generated.join("claude/instructions.md")),
+        ..Default::default()
+    })
+}
+
+fn sync_home(paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<()> {
     if !cfg.agent_enabled(agent) {
         bail!("{} is not set up in frag (frag setup)", agent.name());
     }
@@ -23,18 +34,142 @@ pub(crate) fn shared_injection(paths: &Paths, cfg: &crate::config::Config, agent
     if !render::render_if_stale(paths, cfg)? {
         crate::env::sync(paths, cfg)?;
     }
-    let g = &paths.generated;
-    let mut inj = Injection {
-        mcp: crate::settings::launch_mcp(paths, agent, cwd)?,
-        frag_bin: Some(frag_exe()?),
-        ..Default::default()
-    };
-    // Claude: instructions per launch; memory, skills and subagents come from its home. Codex
-    // reads everything from its home (AGENTS.md, config.toml, skills).
-    if agent == AgentKind::Claude {
-        inj.instructions_file = Some(g.join("claude/instructions.md"));
+    Ok(())
+}
+
+pub(crate) fn run_agent(agent: AgentKind, args: Vec<OsString>) -> Result<()> {
+    let paths = Paths::from_env()?;
+    if let Some(id) = requested_native_id(agent, &args)
+        && running_crew_role(&paths, agent, id).unwrap_or(false)
+    {
+        eprintln!("frag: warning: native session {id} belongs to a running crew");
     }
-    Ok(inj)
+    let (mut cmd, _mcp) = direct_command(&paths, agent, false)?;
+    let error = cmd.args(args).exec();
+    Err(error).with_context(|| agent_start_context(agent, &cmd))
+}
+
+pub(crate) fn direct_command(paths: &Paths, agent: AgentKind, login: bool) -> Result<(Command, Option<PrivateMcp>)> {
+    let home = match agent {
+        AgentKind::Claude => paths.claude_root(),
+        AgentKind::Codex => paths.codex_root(),
+        AgentKind::Agy => paths.agy_home(),
+    };
+    if !home.is_dir() {
+        bail!("missing {} home at {}; run `frag setup` and select {}", agent.name(), home.display(), agent);
+    }
+
+    let cfg = Config::load(paths);
+    let bin = cfg.as_ref().map_or_else(|_| agent.as_str(), |cfg| cfg.agent(agent).binary.as_str());
+    let mut cmd = match agent {
+        AgentKind::Claude | AgentKind::Codex => {
+            let mut cmd = Command::new(bin);
+            let var = if agent == AgentKind::Claude { "CLAUDE_CONFIG_DIR" } else { "CODEX_HOME" };
+            cmd.env(var, &home);
+            cmd
+        }
+        AgentKind::Agy => adapters::agy::command(bin, &home),
+    };
+    for key in ["FRAG_CREW", "FRAG_CREW_DRIVER", "FRAG_CREW_EXECUTABLE", "FRAG_ROLE",
+        "FRAG_SESSION_ID", "FRAG_AGENT", "FRAG_CWD", "FRAG_WORKSPACE"] {
+        cmd.env_remove(key);
+    }
+
+    let injection = cfg.as_ref().map_err(|error| anyhow::anyhow!("{error}")).and_then(|cfg| {
+        if login || agent != AgentKind::Claude {
+            sync_home(paths, cfg, agent)?;
+            return Ok(None);
+        }
+        let injection = shared_injection(paths, cfg, agent, &std::env::current_dir()?)?;
+        let json = adapters::claude::mcp_config_json(&injection, None, None).context("missing frag MCP configuration")?;
+        let name = format!("direct-mcp-{}-{}.json", std::process::id(), uuid::Uuid::new_v4());
+        let mcp = write_private_file(&paths.generated.join("claude"), &name, &json)?;
+        // A flag must follow the variadic --mcp-config so it consumes only the file path.
+        cmd.arg("--mcp-config").arg(&mcp.path);
+        if let Some(file) = injection.instructions_file {
+            cmd.arg("--append-system-prompt-file").arg(file);
+        }
+        Ok(Some(mcp))
+    });
+    match injection {
+        Ok(mcp) => Ok((cmd, mcp)),
+        Err(error) => {
+            // A TOML error can contain both newlines and the source line (including credentials).
+            let message = error.to_string();
+            eprintln!("frag: warning: {}; using the existing {} home",
+                message.lines().next().unwrap_or("shared layer unavailable"), agent.name());
+            Ok((cmd, None))
+        }
+    }
+}
+
+pub(crate) fn agent_start_context(agent: AgentKind, cmd: &Command) -> String {
+    format!("starting {} ({:?}); install `{}` or set [agents.{}].binary in frag's config.toml",
+        agent.name(), cmd.get_program(), agent, agent)
+}
+
+fn requested_native_id(agent: AgentKind, args: &[OsString]) -> Option<&str> {
+    let flag = match agent {
+        AgentKind::Claude => "--resume",
+        AgentKind::Agy => "--conversation",
+        AgentKind::Codex => {
+            let args = args.strip_prefix(&[OsString::from("exec")]).unwrap_or(args);
+            let [subcommand, id, ..] = args else { return None };
+            return (subcommand == "resume").then(|| id.to_str()).flatten()
+                .filter(|id| adapters::valid_native_id(id));
+        }
+    };
+    for (i, arg) in args.iter().enumerate() {
+        if arg == "--" { break; }
+        let Some(arg) = arg.to_str() else { continue };
+        let id = if arg == flag || (agent == AgentKind::Claude && arg == "-r") {
+            args.get(i + 1).and_then(|arg| arg.to_str())
+        } else {
+            arg.split_once('=').filter(|(key, _)| *key == flag).map(|(_, id)| id)
+        };
+        if id.is_some_and(adapters::valid_native_id) { return id; }
+    }
+    None
+}
+
+fn running_crew_role(paths: &Paths, agent: AgentKind, native_id: &str) -> Result<bool> {
+    use rusqlite::{Connection, OpenFlags, params};
+    use std::io::Read;
+    let mut header = [0; 20];
+    std::fs::File::open(&paths.db)?.read_exact(&mut header)?;
+    if header[18..20] == [2, 2] {
+        // SQLite can create sidecars even for a read-only WAL connection. The crew's
+        // connection already holds both open when it is running.
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = paths.db.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            if !Path::new(&sidecar).is_file() { return Ok(false); }
+        }
+    }
+    let conn = Connection::open_with_flags(&paths.db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::ZERO)?;
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM crew_roles r JOIN crews c USING (session_id)
+                       WHERE r.agent=?1 AND r.native_id=?2 AND c.status='running')",
+        params![agent.as_str(), native_id], |r| r.get(0),
+    )?)
+}
+
+/// exec keeps the PID but bypasses Drop. Sweep only files belonging to a process that is gone.
+pub(crate) fn sweep_direct_mcp(paths: &Paths) {
+    let Ok(entries) = std::fs::read_dir(paths.generated.join("claude")) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((pid, uuid)) = name.to_str().and_then(|name| name.strip_prefix("direct-mcp-"))
+            .and_then(|name| name.strip_suffix(".json")).and_then(|name| name.split_once('-')) else { continue };
+        let Ok(pid) = pid.parse::<libc::pid_t>() else { continue };
+        if pid <= 0 || uuid::Uuid::parse_str(uuid).is_err() || !entry.file_type().is_ok_and(|ty| ty.is_file()) {
+            continue;
+        }
+        if unsafe { libc::kill(pid, 0) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Path of the frag executable. After `cargo install` replaces the binary under a running frag,
@@ -230,13 +365,14 @@ fn write_private_file(dir: &Path, name: &str, content: &str) -> Result<PrivateMc
     sweep_stale_mcp_configs(dir);
     std::fs::create_dir_all(dir)?;
     let path = dir.join(name);
-    let mut f = adapters::create_private(&path)?;
+    let f = adapters::create_private(&path)?;
     {
         use std::os::fd::AsRawFd;
         let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     }
-    std::io::Write::write_all(&mut f, content.as_bytes())?;
-    Ok(PrivateMcp { path, _lock: f })
+    let mut file = PrivateMcp { path, _lock: f };
+    std::io::Write::write_all(&mut file._lock, content.as_bytes())?;
+    Ok(file)
 }
 
 impl Drop for PrivateMcp {

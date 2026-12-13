@@ -38,8 +38,8 @@ pub struct CrewNew {
     editing: Option<(Edit, String)>,
     picker: Option<(Role, Picker)>,
     scroll: i32,
-    /// Short quotas for each agent, set by `App::tick` from the live service.
-    pub(super) quotas: Vec<(AgentKind, String)>,
+    /// The quota of each agent, set by `App::tick` from the live service.
+    pub(super) quotas: super::crew_quota::Quotas,
     /// A preset name the user was warned about; enter on the same name overwrites it.
     overwrite: Option<String>,
     /// The size check of the current folder: its generation, folder, snapshot file limit, and
@@ -527,6 +527,9 @@ fn role_model(spec: &RoleConfig, live: &Live) -> (String, String, Style) {
 }
 
 /// Cells of the Model column: the longest name of all roles, so the columns stay aligned.
+/// Cells of both quota windows with their age.
+const QUOTA: usize = 21;
+
 fn model_column(form: &CrewNew, live: &Live) -> usize {
     form.roles.values().flatten().map(|spec| Line::raw(role_model(spec, live).0).width() + 1).fold(20, usize::max)
 }
@@ -541,11 +544,10 @@ fn role_rows(form: &CrewNew, role: Role, focused: bool, live: &Live, width: usiz
     let (model, effort, style) = role_model(spec, live);
     let effort = effort.as_str();
     spans.push(Span::styled(columns(spec.agent.name(), 9), theme::agent(spec.agent).patch(theme::bold())));
-    let quota = picker::quota_spans(spec.agent, &form.quotas);
+    let quota = super::crew_quota::short(spec.agent, &form.quotas, width.saturating_sub(25));
     let model_width = model_column(form, live);
     let effort_width = 9;
-    let quota_width = quota.iter().map(Span::width).sum::<usize>().max(14);
-    if width >= 70.max(25 + model_width + effort_width + quota_width) {
+    if width >= 70.max(25 + model_width + effort_width + QUOTA) {
         spans.push(Span::styled(columns(&model, model_width), style));
         spans.push(Span::styled(columns(effort, effort_width), theme::effort(effort)));
         spans.extend(quota);
@@ -669,10 +671,9 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
         if wide && matches!(field, Field::Changes | Field::Role(Role::Coordinator)) { lines.push(Line::default()); }
         if field == Field::Role(Role::Coordinator) {
             let model = model_column(form, live);
-            let quota = if picker::shows_blocking_window(&form.quotas) { "Live quota" } else { "5h quota" };
-            let header = if width >= 70.max(25 + model + 9 + 14) {
-                format!("  Role          Agent    {}Effort   {quota}", columns("Model", model))
-            } else { format!("  Role          Agent    {quota}") };
+            let header = if width >= 70.max(25 + model + 9 + QUOTA) {
+                format!("  Role          Agent    {}Effort   Live quota", columns("Model", model))
+            } else { "  Role          Agent    Live quota".to_owned() };
             lines.push(Line::styled(header, theme::bold()));
             lines.push(Line::styled(format!("   {}", "─".repeat(width.saturating_sub(3))), theme::line()));
         }

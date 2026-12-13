@@ -55,8 +55,8 @@ pub struct Console {
     sub_names: Vec<String>,
     /// A preset name the user was warned about; enter on the same name overwrites it.
     overwrite: Option<String>,
-    /// Short quotas for each agent, set by `App::tick` from the live service.
-    pub(super) quotas: Vec<(AgentKind, String)>,
+    /// The quota of each enabled agent, set by `App::tick` from the live service.
+    pub(super) quotas: super::crew_quota::Quotas,
     rate_quota: Option<(Role, String)>,
     /// The `/approvals` picker card is open.
     picker: bool,
@@ -365,9 +365,14 @@ impl Console {
     /// Whether the console resolves its model names. A team crew keeps the names its owner stored.
     pub(super) fn shows_models(&self) -> bool { !self.team }
 
+    /// The agents whose quota is on the screen: those of the roles, and every one while a picker is open.
+    pub(super) fn quota_agents(&self, enabled: &[AgentKind]) -> Vec<AgentKind> {
+        if self.choose.is_some() { enabled.to_vec() } else { self.data.agents() }
+    }
+
     /// Takes what the live service knows now.
     pub(super) fn set_live(&mut self, ctx: &Ctx, live: &Live) {
-        self.quotas = live.short_quotas(&ctx.cfg);
+        self.quotas = live.quotas(&ctx.cfg);
         self.rate_quota = self.data.card.as_ref().filter(|card| card.is_rate()).and_then(|card| {
             let agent = self.data.row.roles.get(&card.role)?.as_ref()?.agent;
             let State::Ready(quota, _) = live.quota(agent) else { return None };
@@ -1484,6 +1489,11 @@ impl Overview {
         crate::usage::fmt_tokens(self.runtime.tokens.min(i64::MAX as u64) as i64)
     }
 
+    /// The agents of the enabled roles, each once.
+    fn agents(&self) -> Vec<AgentKind> {
+        AgentKind::ALL.into_iter().filter(|agent| self.roles.iter().any(|role| role.agent == Some(*agent))).collect()
+    }
+
     fn tasks_done(&self) -> usize {
         self.tasks.iter().filter(|task| matches!(task.status, TaskStatus::Accepted | TaskStatus::Skipped)).count()
     }
@@ -1688,56 +1698,65 @@ fn line_stat(stat: &str) -> Option<(u64, u64)> {
 
 fn draw_sidebar(frame: &mut Frame, area: Rect, console: &Console, gap: u16) {
     let data = &console.data;
-    let quota_rows = quota_rows(console, usize::from(area.width).saturating_sub(4 + FIELD));
-    let crew_height = 8 + quota_rows.len() as u16 + u16::from(data.continued.is_some());
-    let role_count = data.roles.len() as u16;
-    let role_room = area.height.saturating_sub(crew_height + 2 * gap + 5);
-    let role_height = (2 + 3 * role_count).min(role_room);
+    let width = usize::from(area.width.saturating_sub(4));
+    let agents = data.agents();
+    let shown = console.quotas.iter().filter(|(agent, _)| agents.contains(agent)).count();
+    let facts = 8 + u16::from(data.continued.is_some());
+    let on = data.roles.iter().filter(|role| role.agent.is_some()).count();
+    let off = data.roles.len() - on;
+    // What the roles can take beside a quota line per agent and three tasks.
+    let room = area.height.saturating_sub(facts + shown as u16 + 2 * gap + 5);
+    // The last activity of each role is the first thing to go.
+    let activity = usize::from(room) >= 2 + 3 * on + off;
+    let role_height = ((2 + on * if activity { 3 } else { 2 } + off) as u16).min(room);
+    let (quotas, legend) = super::crew_quota::table(&agents, &console.quotas, width, shown + usize::from(room - role_height));
     let [roles, _, tasks, _, crew] = Layout::vertical([
         Constraint::Length(role_height), Constraint::Length(gap), Constraint::Min(0),
-        Constraint::Length(gap), Constraint::Length(crew_height),
+        Constraint::Length(gap), Constraint::Length(facts + quotas.len() as u16),
     ]).areas(area);
-    let role_title = title("Roles", theme::plain());
-    let mut pane = super::ui::crew_pane(role_title, theme::line());
+    let mut pane = super::ui::crew_pane(title("Roles", theme::plain()), theme::line());
     let changes = if console.read_only() { vec![] } else { vec![Span::styled("a m e o", theme::key()), Span::raw(" change · ")] };
     let hint = changes.into_iter().chain([Span::styled("4", theme::key()), Span::raw(" Roles")]).collect();
     pane = pane.title_bottom(super::ui::edge_spans(hint));
-    let inner = pane.inner(roles);
-    let width = usize::from(inner.width);
-    let rows = usize::from(inner.height);
-    let per_role = (rows / data.roles.len().max(1)).clamp(1, 3);
-    let selected = Role::ALL[console.role_index];
-    let last = data.roles.iter().position(|r| r.role == selected).unwrap_or(0) + 1;
-    let start = last.saturating_sub(rows / per_role);
-    let role_lines = data.roles.iter().skip(start).flat_map(|role| {
-        let mark = if role.role == selected { "▌ " } else { "  " };
-        let (state, style) = data.role_state(role);
-        let mut lines = vec![aligned(
-            vec![Span::styled(mark, theme::key()), Span::styled(role_name(role.role), theme::bold())],
-            vec![Span::styled(state, style)], width,
-        )];
-        if per_role >= 2 {
-            let tokens = if role.tokens == 0 { "—".into() } else { format!("{} tok", crate::usage::fmt_tokens(role.tokens)) };
-            let mut profile = vec![Span::raw("  ")];
-            if let Some(agent) = role.agent {
-                profile.extend(theme::agent_codes(&[agent]));
-                let (model, effort, style) = console.role_model(role);
-                let room = width.saturating_sub(9 + Span::raw(&tokens).width() + Span::raw(&effort).width());
-                profile.extend([Span::raw(" "), Span::styled(super::ui::head_fit(&model, room), style)]);
-                if !effort.is_empty() {
-                    profile.extend([Span::raw(" · "), Span::styled(effort.clone(), theme::effort(&effort))]);
-                }
-            }
-            lines.push(aligned(profile, vec![Span::raw(tokens)], width));
-        }
-        if per_role >= 3 {
-            lines.push(Line::styled(super::ui::head_fit(&format!("  {}", data.role_activity(role)), width), theme::dim()));
-        }
-        lines
-    }).collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(role_lines).block(pane), roles);
+    let rows = usize::from(pane.inner(roles).height);
+    let selected = data.roles.iter().position(|role| role.role == Role::ALL[console.role_index]).unwrap_or(0);
+    let mut blocks = data.roles.iter().enumerate().map(|(i, role)| role_block(console, role, i == selected, activity, width)).collect::<Vec<_>>();
+    // Keep the whole block of the selected role in view.
+    let start = (0..selected).find(|&start| blocks[start..=selected].iter().map(Vec::len).sum::<usize>() <= rows).unwrap_or(selected);
+    let lines = blocks.drain(start..).flatten().collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines).block(pane), roles);
     draw_tasks(frame, tasks, console);
-    draw_crew(frame, crew, console, quota_rows);
+    draw_crew(frame, crew, console, quotas, legend);
+}
+
+/// A role in the Roles pane: a bar in its agent's color, the name with its state at the end of a
+/// thin rule, the profile and, with `activity`, what it did last. An off role is one dim line.
+fn role_block(console: &Console, role: &RoleState, selected: bool, activity: bool, width: usize) -> Vec<Line<'static>> {
+    let data = &console.data;
+    let (state, state_style) = data.role_state(role);
+    let name = role_name(role.role);
+    let rule = width.saturating_sub(4 + Span::raw(name).width() + Span::raw(&state).width());
+    let name_style = if selected { theme::selected() } else if role.agent.is_some() { theme::bold() } else { theme::dim() };
+    let head = |bar: Span<'static>| Line::from(vec![bar, Span::raw(" "), Span::styled(name, name_style),
+        Span::styled(format!(" {} ", "─".repeat(rule)), theme::line()), Span::styled(state.clone(), state_style)]);
+    let Some(agent) = role.agent else { return vec![head(Span::raw(" "))] };
+    let bar = Span::styled("▌", theme::agent(agent));
+    let mut lines = vec![head(bar.clone())];
+    let tokens = if role.tokens == 0 { "—".into() } else { format!("{} tok", crate::usage::fmt_tokens(role.tokens)) };
+    let (model, effort, style) = console.role_model(role);
+    let room = width.saturating_sub(9 + Span::raw(&tokens).width() + Span::raw(&effort).width());
+    let mut profile = vec![bar.clone(), Span::raw(" ")];
+    profile.extend(theme::agent_codes(&[agent]));
+    profile.extend([Span::raw(" "), Span::styled(super::ui::head_fit(&model, room), style)]);
+    if !effort.is_empty() {
+        profile.extend([Span::raw(" · "), Span::styled(effort.clone(), theme::effort(&effort))]);
+    }
+    lines.push(aligned(profile, vec![Span::raw(tokens)], width));
+    if activity {
+        let text = super::ui::head_fit(&data.role_activity(role), width.saturating_sub(2));
+        lines.push(Line::from(vec![bar, Span::raw(" "), Span::styled(text, theme::dim())]));
+    }
+    lines
 }
 
 fn draw_tasks(frame: &mut Frame, area: Rect, console: &Console) {
@@ -1821,28 +1840,10 @@ fn home_path(path: &Path) -> String {
 /// Cells of the label column in the Crew pane.
 const FIELD: usize = 10;
 
-/// Short quotas of the enabled agents, on as many lines as `width` needs.
-fn quota_rows(console: &Console, width: usize) -> Vec<Vec<Span<'static>>> {
-    let mut rows: Vec<Vec<Span>> = vec![Vec::new()];
-    let mut used = 0;
-    for (agent, _) in &console.quotas {
-        let spans = live_picker::quota_spans(*agent, &console.quotas);
-        let cells = spans.iter().map(Span::width).sum::<usize>();
-        if used > 0 && used + 2 + cells > width {
-            rows.push(Vec::new());
-            used = 0;
-        }
-        let row = rows.last_mut().unwrap();
-        if used > 0 { row.push(Span::raw("  ")); used += 2; }
-        row.extend(spans);
-        used += cells;
-    }
-    rows
-}
-
-fn draw_crew(frame: &mut Frame, area: Rect, console: &Console, quotas: Vec<Vec<Span<'static>>>) {
+fn draw_crew(frame: &mut Frame, area: Rect, console: &Console, quotas: Vec<Line<'static>>, legend: &'static str) {
     let data = &console.data;
     let pane = super::ui::crew_pane(title("Crew", theme::plain()), theme::line());
+    let pane = if legend.is_empty() { pane } else { pane.title_bottom(note(legend)) };
     let width = usize::from(pane.inner(area).width);
     let branch = data.tracker.branch.as_deref().or(console.folder_branch.as_deref());
     let branch_note = branch.map_or_else(String::new, |b| format!(" · {b}"));
@@ -1855,7 +1856,7 @@ fn draw_crew(frame: &mut Frame, area: Rect, console: &Console, quotas: Vec<Vec<S
         }
         _ => "off".into(),
     };
-    let tracked = if data.tracker.roots.is_empty() { "—".into() } else {
+    let tracked = if data.row.changes == "off" { "nothing is tracked".into() } else if data.tracker.roots.is_empty() { "—".into() } else {
         data.tracker.roots.iter().filter(|path| **path != data.tracker.cwd)
             .fold("folder".to_owned(), |text, path| format!("{text} + {}", home_path(path)))
     };
@@ -1869,11 +1870,10 @@ fn draw_crew(frame: &mut Frame, area: Rect, console: &Console, quotas: Vec<Vec<S
         field("Tokens", vec![Span::raw(data.tokens()), Span::styled("  without cache reads", theme::dim())]),
         field("Time", vec![Span::raw(data.elapsed())]),
     ];
-    let heading = if live_picker::shows_blocking_window(&console.quotas) { "Quota" } else { "Quota 5h" };
-    rows.extend(quotas.into_iter().enumerate().map(|(i, quota)| field(if i == 0 { heading } else { "" }, quota)));
     if let Some(old) = &data.continued {
         rows.push(field("Continues", vec![Span::raw(old.chars().take(12).collect::<String>())]));
     }
+    rows.extend(quotas);
     frame.render_widget(Paragraph::new(rows).block(pane), area);
 }
 

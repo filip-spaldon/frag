@@ -111,6 +111,10 @@ pub fn dim() -> Style {
 pub fn track() -> Style {
     fg(Color::DarkGray)
 }
+/// How much of a quota is used, from 0 to 1: yellow from 75 %, red from 90 %.
+pub fn quota(used: f64) -> Style {
+    if used >= 0.9 { err() } else if used >= 0.75 { warn() } else { ok() }
+}
 /// The agents a session lives in, each once, in chain order: `Claude, Codex`.
 pub fn agents(chain: &[AgentKind]) -> Vec<Span<'static>> {
     agent_labels(chain, ", ", AgentKind::name)

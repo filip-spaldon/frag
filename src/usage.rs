@@ -69,6 +69,9 @@ pub struct LiveQuota {
     pub fetched_at_ms: i64,
     pub status: Option<String>,
     pub reset_credits: Option<i64>,
+    /// When the service said to ask again, after a 429.
+    #[serde(skip)]
+    pub retry_after_secs: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -190,6 +193,8 @@ impl ClaudeLogin {
 
 enum ClaudeUsageError {
     Expired,
+    /// A 429 and its `Retry-After` in seconds.
+    Limited(Option<i64>),
     Unavailable(String),
 }
 
@@ -226,6 +231,10 @@ fn fetch_claude_live(paths: &Paths, cfg: &Config, usage: &mut Command, renewal_l
             out.fetched_at_ms = now_ms();
         }
         Err(ClaudeUsageError::Expired) => out.status = Some("auth expired (run `frag login claude`)".into()),
+        Err(ClaudeUsageError::Limited(retry_after)) => {
+            out.status = Some("rate limited (429)".into());
+            out.retry_after_secs = retry_after;
+        }
         Err(ClaudeUsageError::Unavailable(message)) => out.status = Some(message),
     }
     out
@@ -267,7 +276,7 @@ fn retry_claude_limits(
 }
 
 fn fetch_claude_limits(usage: &mut Command, login: &ClaudeLogin) -> Result<Vec<QuotaWindow>, ClaudeUsageError> {
-    use ClaudeUsageError::{Expired, Unavailable};
+    use ClaudeUsageError::{Expired, Limited, Unavailable};
     if login.expired() {
         return Err(Expired);
     }
@@ -281,10 +290,12 @@ fn fetch_claude_limits(usage: &mut Command, login: &ClaudeLogin) -> Result<Vec<Q
     }
 
     let raw = String::from_utf8_lossy(&output.stdout);
-    let (body, code_str) = raw.rsplit_once('\n').unwrap_or((&raw, ""));
-    let code: u16 = code_str.trim().parse().unwrap_or(0);
+    let (body, tail) = raw.rsplit_once('\n').unwrap_or((&raw, ""));
+    // Three digits, then the `Retry-After` header if there is one.
+    let (code, retry_after) = tail.split_at_checked(3).unwrap_or((tail, ""));
+    let code: u16 = code.parse().unwrap_or(0);
     if code == 429 {
-        return Err(Unavailable("rate limited (429)".into()));
+        return Err(Limited(parse_retry_after(retry_after, now_ms())));
     }
     if code == 401 {
         return Err(Expired);
@@ -296,10 +307,18 @@ fn fetch_claude_limits(usage: &mut Command, login: &ClaudeLogin) -> Result<Vec<Q
     parse_claude_usage(body).map_err(Unavailable)
 }
 
+/// `Retry-After` in seconds: a number, or a date. A curl before 7.84 gives neither.
+fn parse_retry_after(value: &str, now: i64) -> Option<i64> {
+    let value = value.trim();
+    value.parse::<i64>().ok()
+        .or_else(|| DateTime::parse_from_rfc2822(value).ok().map(|date| (date.timestamp_millis() - now) / 1000))
+        .filter(|seconds| *seconds >= 0)
+}
+
 /// The request without its login: every process of the machine can read a command line.
 fn claude_usage_command(url: &str) -> Command {
     let mut command = Command::new("curl");
-    command.args(["--disable", "-sS", "--max-time", "10", "-w", "\n%{http_code}", "-H", "@-", "-H", "anthropic-beta: oauth-2025-04-20",
+    command.args(["--disable", "-sS", "--max-time", "10", "-w", "\n%{http_code}%header{retry-after}", "-H", "@-", "-H", "anthropic-beta: oauth-2025-04-20",
         "-H", "Accept: application/json", url]);
     command
 }
@@ -815,6 +834,16 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// How old a live value is: `now`, `40s`, `4m`, `2h`.
+pub fn format_age(ms: i64) -> String {
+    match ms / 1000 {
+        ..10 => "now".into(),
+        seconds @ 10..60 => format!("{seconds}s"),
+        seconds @ 60..3600 => format!("{}m", seconds / 60),
+        seconds => format!("{}h", seconds / 3600),
+    }
+}
+
 /// Human-friendly reset countdown: `resets in 3h 32m (01:40)` or `resets Fri 17:59`.
 pub fn format_reset(resets_at_ms: Option<i64>, now: i64, compact: bool) -> String {
     let Some(ms) = resets_at_ms else { return String::new() };
@@ -975,6 +1004,32 @@ printf '%s\n' '{"claudeAiOauth":{"accessToken":"mock-new","expiresAt":9223372036
         assert_eq!(quota.limits[0].percent, 0.24);
         assert_eq!(fixture.attempts().len(), 1);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn claude_usage_reads_retry_after() {
+        let fixture = ClaudeRenewalFixture::new(false, "exit 1");
+        let socket = fixture._dir.path().join("usage.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            BufReader::new(&connection).lines().map(Result::unwrap).take_while(|line| !line.is_empty()).for_each(drop);
+            write!(connection, "HTTP/1.1 429 limited\r\nRetry-After: 420\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+        });
+        let mut usage = claude_usage_command("http://localhost/usage");
+        usage.args(["--noproxy", "*", "--unix-socket"]).arg(socket);
+        let quota = fixture.fetch(&mut usage, Duration::from_secs(3));
+        assert_eq!((quota.status.as_deref(), quota.retry_after_secs), (Some("rate limited (429)"), Some(420)));
+        server.join().unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-13T10:00:00Z").unwrap().timestamp_millis();
+        assert_eq!(parse_retry_after("Sun, 13 Dec 2026 10:02:00 GMT", now), Some(120));
+        for old in ["", "%header{retry-after}", "-5", "Sun, 13 Dec 2026 09:00:00 GMT"] { assert_eq!(parse_retry_after(old, now), None); }
+    }
+
+    #[test]
+    fn an_age_reads_from_now_to_hours() {
+        assert_eq!([-5, 9_999, 40_000, 4 * 60_000 + 59_000, 2 * 3_600_000].map(format_age), ["now", "now", "40s", "4m", "2h"]);
     }
 
     #[test]

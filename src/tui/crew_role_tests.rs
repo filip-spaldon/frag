@@ -90,8 +90,8 @@ fn keys_choose_agent_model_and_effort_from_the_live_lists() -> anyhow::Result<()
     crew.key(ch('a'));
     let out = crew.out();
     println!("AGENT\n{out}");
-    for text in ["─ Agent for Tester ", "a different vendor than the Executor", "claude-sonnet-5-5 · medium   CL 31%",
-        "gpt-fixture · medium         CX 64%   same vendor as the Executor", "gemini-fixture · high        AG 12%",
+    for text in ["─ Agent for Tester ", "a different vendor than the Executor", "claude-sonnet-5-5 · medium   5h 31%  7d 10% · now",
+        "gpt-fixture · medium         5h 64%  7d 10% · now   same vendor as the Executor", "gemini-fixture · high        5h 12%  7d 10% · now",
         "↑↓ Choose", "enter Apply", "esc Cancel"] {
         assert!(out.contains(text), "{text}\n{out}");
     }
@@ -304,8 +304,13 @@ fn rate_limit_card_moves_the_role_to_another_agent_through_the_engine() -> anyho
         let out = render(&mut crew.fx.app, w, h);
         // The limited agent is not the first choice.
         assert!(out.contains("Agent for Reviewer") && out.contains("▌ Claude") && out.contains(&limit), "{w}x{h}\n{out}");
-        assert!(out.contains("CL 31%") && out.contains("CX 64%"), "{w}x{h}\n{out}");
-        assert!(out.contains(if w == 50 { "CX 64%   Executor’s vendor " } else { "same vendor as the Executor " }), "{w}x{h}\n{out}");
+        // Both windows and their age come before the long form of the vendor hint.
+        assert!(out.contains("5h 31%  7d 10% · now"), "{w}x{h}\n{out}");
+        assert!(out.contains(match w {
+            50 => "Codex     5h 64% · now  Executor’s vendor ",
+            60 => "Codex     5h 64%  7d 10% · now  Executor’s vendor ",
+            _ => "5h 64%  7d 10% · now   same vendor as the Executor ",
+        }), "{w}x{h}\n{out}");
     }
     let out = render(&mut crew.fx.app, 160, 8);
     assert!(out.contains("Agent for Reviewer") && out.contains("▌ Claude"), "{out}");

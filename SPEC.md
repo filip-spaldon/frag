@@ -689,16 +689,27 @@ request once if the token is usable. If auth is still expired, it shows `frag lo
 **Live data** (`src/live.rs`): one service in the TUI process owns the quotas and the model catalogs
 of the enabled agents, in memory only. Nothing is cached in a file (`usage-cache.json` and
 Agy's `frag-models.tsv` from earlier versions are removed at start without following symlinks).
-The TUI's tick tells it which agents are needed by open consoles, hosted crews, the New session
-dialog and the open Usage tab. Full quota polls run in the background every 60 s while needed,
-one per agent at a time. Repeated failures double the wait up to 15 min and `r` asks at once.
-A failed quota refresh makes the old values unavailable. At a window reset its percentage
-disappears and a new fetch is due. Windows expire after two minutes without renewal. Running
-roles can renew individual windows through Codex `account/rateLimits/updated` and Claude
-`rate_limit_event` pushes. Pushes leave the full-poll schedule intact. The Crew pane and agent
-pickers show the 5h quota unless a current general window is exhausted. They show that window
-with a short label and the limit color, for example `AG 7d 100%`. Model-family windows do not
-override the agent’s 5h quota.
+The TUI's tick tells it which agents are needed by the open console (the agents of its roles, or
+every agent while its picker is open), the New session dialog, a role picker in Settings and the
+open Usage tab. Every enabled agent is asked for its quota once at the start. After that it is asked only while
+one of these screens needs it, and at most once in 5 minutes for the whole TUI process, one request per
+agent at a time. Opening a screen or a picker asks no earlier, and neither does a window reset.
+After a failure the wait is 5, then 10, then 15 minutes. `r` ends this back-off, but not the 5 minutes
+between two requests. A `Retry-After` of the Claude endpoint's 429 is honored, between 5 and 30
+minutes, also after `r`. A failed request keeps the last live windows with their age until their own
+reset times (30 minutes for a window without one); then the window is `unavailable` with the
+reason. Running roles renew individual windows at once through Codex `account/rateLimits/updated`
+and Claude `rate_limit_event` pushes, which leave the poll schedule intact. The age of a value is
+always visible: `now`, `40s`, `4m`.
+
+The Crew pane shows the 5h and 7d windows of every agent an enabled role uses, the agent pickers and
+the New session role table those of every enabled agent, and the model picker those of its agent. If an
+agent reports more general windows, the two fullest are shown. A window an agent does not have is
+left out, and model-family windows appear only in Usage. A percentage is yellow from 75 and red
+from 90. The Crew pane has a line per window when the column has room, else a line per agent:
+`CL 5h ▰▱▱▱  33% 2h10m  7d ▰▰▰▱  66% Wed  4m` (used, reset, age of the oldest value in the
+line). A line that does not fit drops the bars, then the reset times, then the less used window,
+never a part of a value.
 
 Model catalogs load when needed and refresh every 60 s while viewed. A failed refresh immediately
 makes the catalog unavailable, with the reason and `r` to retry. Picker acceptance checks the
@@ -1208,7 +1219,7 @@ commands, and the rate-limit card open the shared picker above the Message pane.
 console is open, frag asks each enabled agent for its models. Another agent brings its own default
 model and effort. `/agent`, `/model` and `/effort` take an optional `@role` and filter
 text. Enter confirms a row. A picker rejects the selection if the role configuration changed while it was open
-or before the engine applies it. An unavailable catalog offers a retry. Agent rows show the short live quota,
+or before the engine applies it. An unavailable catalog offers a retry. Agent rows show the live quota windows with their age,
 the model when it fits, and a same-vendor hint for the Tester and Reviewer. The hint is shortened
 in narrow panes. A rate-limited agent shows its reset time. `o` turns a role on with the crew preset's
 spec, or the agent's live default when the preset's model is not offered. Roles, sidebar, Plan and
@@ -1386,7 +1397,7 @@ active gives way to the title and State.
 - New session dialog (`n`, personal workspace): rounded pane over the dimmed session list.
   Title and Folder (with Git status), radio choices for Changes, Approvals and Questions,
   Track also (extra snapshot roots), a horizontal Preset selector, and a role table with agent,
-  resolved model name, effort and short live quota. `tab` or `↑↓` moves the focus, `←→` changes the
+  resolved model name, effort and live quota. `tab` or `↑↓` moves the focus, `←→` changes the
   focused choice, and `enter` starts. The content scrolls in short terminals and the keys stay
   visible. `ctrl+s` opens the inline Save roles as preset prompt (the previous `config.toml` is
   backed up and its comments kept).
@@ -1432,10 +1443,14 @@ active gives way to the title and State.
   task execution, testing, review, wrap-up, waits, pauses and completion. The title shortens
   first.
 - The left column has rounded Roles, Tasks and Crew panes. Roles show the current state, agent
-  badge, model, effort, token total and recent activity. Running subagents come from unmatched
+  badge, model, effort, token total and recent activity. Each role is a block with a bar in its agent's
+  color; its first line holds the name, a thin dim rule and the state. An off role is one dim line. The
+  selected role has a highlighted name. The activity lines go first when the column is short, then the
+  pane scrolls to the selected role. Running subagents come from unmatched
   starts in the current turn. Planner activity shows the plan version, task count and clock.
   Tasks show completion, tries and line counts from the recorded diff. Crew shows folder,
-  tracking, approvals, totals, live quotas and any continued session. Short or narrow
+  tracking (`nothing is tracked` with changes off), approvals, totals, any continued session and
+  the live quota table. Short or narrow
   terminals use two summary rows, compact tabs and, at very low heights, borderless input and cards.
 - The body border carries `1 Chat`, `2 Plan`, `3 Diff` and `4 Roles`. A new plan opens its tab
   and Plan shows an empty-state hint until one exists. Question, approval, rate limit, picker and confirmation

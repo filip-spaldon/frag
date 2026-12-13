@@ -4454,33 +4454,62 @@ fn live_quota_changes_in_an_open_console_and_dialogs() -> anyhow::Result<()> {
         assert!(out.contains("CL …"), "{out}");
     }
     settle_live(&mut fx.app, t0);
-    assert!(render(&mut fx.app, 160, 40).contains("CL 33%"));
-    assert!(!render(&mut fx.app, 160, 40).contains('…'), "the quota of an unused agent loads too");
+    assert!(render(&mut fx.app, 160, 40).contains("▰▰▰▱▱▱▱▱  33%"));
+    assert!(!render(&mut fx.app, 160, 40).contains('…'), "every quota of the crew loads");
     quotas.set(AgentKind::Claude, Ok(0.57));
-    settle_live(&mut fx.app, t0 + 61_000);
-    assert!(render(&mut fx.app, 160, 40).contains("CL 57%"), "the open console follows");
+    settle_live(&mut fx.app, t0 + 240_000);
+    let out = render(&mut fx.app, 160, 40);
+    assert!(out.contains(" 33%") && out.contains(" 4m "), "asked at most every 5 minutes, with the age: {out}");
+    settle_live(&mut fx.app, t0 + 300_000);
+    assert!(render(&mut fx.app, 160, 40).contains(" 57%"), "the open console follows");
     quotas.set(AgentKind::Claude, Err("rate limited (429)"));
-    for minute in [3, 5, 8] { settle_live(&mut fx.app, t0 + minute * 60_000); }
+    settle_live(&mut fx.app, t0 + 10 * 60_000);
+    assert!(render(&mut fx.app, 160, 40).contains(" 57%"), "a failure keeps the last live value");
     for agent in AgentKind::ALL { quotas.set(agent, Err("rate limited (429)")); }
-    settle_live(&mut fx.app, t0 + 20 * 60_000);
-    settle_live(&mut fx.app, t0 + 30 * 60_000);
+    for minute in [15, 20, 25, 30, 35, 40] { settle_live(&mut fx.app, t0 + minute * 60_000); }
     let all = render(&mut fx.app, 160, 40);
     assert_eq!(all.matches(" unavailable").count(), fx.app.ctx.cfg.enabled_agents().len(), "every quota fits the pane: {all}");
     let out = render(&mut fx.app, 160, 40);
     assert!(out.contains("CL unavailable") && !out.contains("57%") && !out.contains("cached"), "{out}");
-    // The Usage dialog says why; `r` asks at once.
+    // The Usage dialog says why.
     fx.app.on_key(code(KeyCode::Esc));
     fx.app.on_key(ch('u'));
-    settle_live(&mut fx.app, t0 + 30 * 60_000);
+    settle_live(&mut fx.app, t0 + 41 * 60_000);
     let out = render(&mut fx.app, 120, 30);
     assert!(out.contains("unavailable: rate limited (429)"), "{out}");
     for agent in AgentKind::ALL { quotas.set(agent, Ok(0.05)); }
+    // `r` ends a back-off, but nobody is asked twice in 5 minutes.
+    let asked = || quotas.calls.lock().unwrap().iter().filter(|(kind, _)| *kind == "quota").count();
+    settle_live(&mut fx.app, t0 + 46 * 60_000);
     fx.app.on_key(ch('r'));
-    settle_live(&mut fx.app, t0 + 30 * 60_000);
+    settle_live(&mut fx.app, t0 + 46 * 60_000);
+    let before_r = asked();
+    settle_live(&mut fx.app, t0 + 47 * 60_000);
+    fx.app.on_key(ch('r'));
+    settle_live(&mut fx.app, t0 + 47 * 60_000);
+    assert_eq!(asked(), before_r);
     let out = render(&mut fx.app, 120, 30);
     assert!(out.contains("  5%") && !out.contains("429"), "{out}");
     assert_eq!(files(&fx), before, "no file is written");
     Ok(())
+}
+
+#[test]
+fn usage_shows_the_age_of_every_window() {
+    let mut fx = fx();
+    let quotas = live_fixture(&mut fx);
+    let now = crate::model::now_ms();
+    *quotas.resets_at_ms.lock().unwrap() = [Some(now + 135 * 60_000), Some(now + 3 * 86_400_000)];
+    quotas.set(AgentKind::Claude, Ok(0.91));
+    fx.app.on_key(ch('u'));
+    settle_live(&mut fx.app, now);
+    fx.app.tick_live(now + 4 * 60_000);
+    for (w, h) in [(160, 40), (120, 30), (60, 16), (50, 30), (160, 8)] {
+        let buffer = render_buffer(&mut fx.app, w, h);
+        let out = buffer_text(&buffer);
+        assert!(out.matches(" · 4m").count() >= 2, "{w}x{h}\n{out}");
+        assert!(styled_text(&buffer, " 91%", super::theme::err()), "{w}x{h}\n{out}");
+    }
 }
 
 #[test]
@@ -4508,7 +4537,7 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
     settle_live(&mut fx.app, crate::model::now_ms());
     let out = render(&mut fx.app, 160, 40);
     assert!(out.contains("▸ Explore  subagent find the search SQL") && out.contains("2 tools · 31k tok"), "{out}");
-    assert!(out.contains("▸ Scout") && out.contains("CL 42%") && out.contains("+3 −1"), "{out}");
+    assert!(out.contains("▸ Scout") && out.contains("  42%") && out.contains("+3 −1"), "{out}");
     fx.app.on_key(code(KeyCode::Tab));
     fx.app.on_key(ch('4'));
     assert!(render(&mut fx.app, 160, 40).contains("▸ Scout"));
@@ -4536,7 +4565,7 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
     console.refresh(&fx.app.ctx)?;
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("CL 42%") && out.contains("…"), "{out}");
+    assert!(out.contains("  42%") && out.contains("…"), "{out}");
     Ok(())
 }
 
@@ -4560,7 +4589,7 @@ fn crew_console_sidebar_keeps_effort_hangs_task_lines_and_names_changes() -> any
     // A wrapped task line hangs under its title, not at the pane edge.
     let wrapped = out.lines().skip_while(|line| !line.contains("✓ 1  Update the sample")).nth(1).unwrap_or_default();
     assert!(wrapped.starts_with("  │      "), "{wrapped}\n{out}");
-    assert!(out.contains("Changes   off"), "{out}");
+    assert!(out.contains("Changes   off") && out.contains("Tracked   nothing is tracked"), "{out}");
     // The Plan panel names its scroll keys.
     crate::crew::db::event(&fx.app.ctx.store.conn, &sid, crate::crew::db::EventInput { kind: "plan", role: None, task: None,
         parent: None, text: "Planner submitted a plan", payload: json!({}) })?;
@@ -5211,12 +5240,12 @@ fn crew_pane_long_root_keeps_the_quota_line() -> anyhow::Result<()> {
     let mut fx = fx();
     let (sid, _) = crew_fixture(&mut fx, "Root fixture")?;
     let root = format!("/tmp/{}", "日本語/very-long-extra-root".repeat(6));
-    fx.app.ctx.store.conn.execute("UPDATE crews SET tracked_json=json_set(tracked_json,'$.roots',json_array(?2))
+    fx.app.ctx.store.conn.execute("UPDATE crews SET changes_mode='snapshots',tracked_json=json_set(tracked_json,'$.roots',json_array(?2))
         WHERE session_id=?1", rusqlite::params![sid, root])?;
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
     let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
-    console.quotas = vec![(crate::model::AgentKind::Claude, "42%".into())];
+    console.quotas = vec![(crate::model::AgentKind::Claude, super::crew_quota::tests::ready(0.42, 0.1))];
     for (w, h) in [(160, 30), (120, 30)] {
         let out = render(&mut fx.app, w, h);
         assert!(out.contains("5h") && out.contains("…"), "{w}x{h}\n{out}");
@@ -5319,8 +5348,10 @@ fn crew_console_running_frame_at_five_sizes() -> anyhow::Result<()> {
     db::event(conn, &sid, EventInput { kind: "tool_start", role: Some(Role::Reviewer), task: Some(tasks[1].id), parent: None,
         text: "src/crew/tests.rs", payload: json!({"name":"Read"}) })?;
     let mut console = Console::open(&fx.app.ctx, sid, false)?;
-    console.quotas = vec![(crate::model::AgentKind::Claude, "33%".into()),
-        (crate::model::AgentKind::Codex, "66%".into()), (crate::model::AgentKind::Agy, "92%".into())];
+    console.quotas = {
+        use super::crew_quota::tests::ready;
+        vec![(AgentKind::Claude, ready(0.33, 0.8)), (AgentKind::Codex, ready(0.66, 0.2)), (AgentKind::Agy, ready(0.92, 0.3))]
+    };
     fx.app.screen = Screen::Console(Box::new(console));
 
     for (w, h) in [(160, 40), (120, 30), (60, 16), (50, 30), (160, 8)] {
@@ -5331,10 +5362,10 @@ fn crew_console_running_frame_at_five_sizes() -> anyhow::Result<()> {
         }
         if w >= 100 && h >= 24 {
             for text in ["Crew", "1 of 3", "+60 −3", "+52 −2", "try 2", "97k tok", "Changes   snapshots · 3 taken",
-                "CL 33%", "CX 66%", "AG 92%", "a m e o change · 4 Roles", "all roles · f Filter", "↑ History"] {
+                "CL 5h ", "  33%", "CX 5h ", "  66%", "AG 5h ", "  92% 2h10m", " now │", "used · resets · age", "a m e o change · 4 Roles", "all roles · f Filter", "↑ History"] {
                 assert!(out.contains(text), "{text} at {w}x{h}\n{out}");
             }
-            assert!(styled_text(&buffer, " 92%", theme::err()), "{out}");
+            assert!(styled_text(&buffer, "  92%", theme::err()) && styled_text(&buffer, "  80%", theme::warn()), "{out}");
         } else {
             assert!(out.contains("✓1") && out.contains("◐2") && out.contains("○3"), "{w}x{h}\n{out}");
         }
@@ -5429,8 +5460,9 @@ fn crew_and_narrow_agent_pickers_show_the_exhausted_general_quota() -> anyhow::R
     let assert_blocker = |app: &mut App, width, height| {
         let buffer = render_buffer(app, width, height);
         let out = buffer_text(&buffer);
-        assert!(out.contains("AG 7d 100%") && !out.contains("AG 0%"), "{width}x{height}\n{out}");
-        assert!(styled_text(&buffer, "7d 100%", super::theme::err()), "{width}x{height}\n{out}");
+        assert!(out.lines().any(|line| line.rsplit_once("100%")
+            .is_some_and(|(head, _)| head.trim_end_matches([' ', '▰']).ends_with("7d"))), "{width}x{height}\n{out}");
+        assert!(styled_text(&buffer, " 100%", super::theme::err()), "{width}x{height}\n{out}");
     };
     for (width, height) in [(160, 40), (120, 30)] {
         assert_blocker(&mut fx.app, width, height);
@@ -5532,13 +5564,13 @@ fn crew_new_dialog_matches_the_160_by_40_design() -> anyhow::Result<()> {
 │ Questions   (•) ask when unclear   ( ) assume and list the assumptions                             │
 │ Preset       default   cheap   review-only                                   ctrl+s Save as preset │
 │                                                                                                    │
-│   Role          Agent    Model               Effort   5h quota                                     │
+│   Role          Agent    Model               Effort   Live quota                                   │
 │    ─────────────────────────────────────────────────────────────────────────────────────────────── │
-│   Coordinator   Claude   claude-haiku-5-5    low      CL 31%                                       │
-│   Planner       Claude   claude-opus-5-5     high     CL 31%                                       │
-│   Executor      Codex    gpt-fixture         medium   CX 64%                                       │
-│   Tester        Claude   claude-sonnet-5-5   medium   CL 31%                                       │
-│   Reviewer      Agy      gemini-fixture      high     AG 12%                                       │
+│   Coordinator   Claude   claude-haiku-5-5    low      5h 31%  7d 10% · now                         │
+│   Planner       Claude   claude-opus-5-5     high     5h 31%  7d 10% · now                         │
+│   Executor      Codex    gpt-fixture         medium   5h 64%  7d 10% · now                         │
+│   Tester        Claude   claude-sonnet-5-5   medium   5h 31%  7d 10% · now                         │
+│   Reviewer      Agy      gemini-fixture      high     5h 12%  7d 10% · now                         │
 │   Coordinator and Executor are required; Planner, Tester and Reviewer can be off.                  │
 │                                                                                                    │
 │                                                                                                    │
@@ -5627,7 +5659,7 @@ fn crew_picker_changes_agent_and_create_resolves_empty_model_presets() -> anyhow
     assert!(render(&mut fx.app, 160, 40).contains("▌ Tester        Codex    default"));
     settle_catalogs(&mut fx.app);
     let out = render(&mut fx.app, 160, 40);
-    assert!(out.contains("▌ Tester        Codex    gpt-fixture") && out.contains("CX 64%"), "{out}");
+    assert!(out.contains("▌ Tester        Codex    gpt-fixture") && out.contains("5h 64%"), "{out}");
     fx.app.on_key(code(KeyCode::Enter));
     settle_crew_start(&mut fx.app);
     let Screen::Console(console) = &fx.app.screen else { panic!("crew creation failed: {:?}", crew_dialog(&mut fx.app).error) };

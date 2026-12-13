@@ -168,6 +168,11 @@ send(dict(id=53, method='mcpServer/elicitation/request', params={
 }))
 unsupported = read(None)
 assert unsupported['id'] == 53 and unsupported['error']['code'] == -32601
+send(dict(method='item/started', params=dict(threadId='<thread>', item=dict(
+    id='edit', type='fileChange', changes=[dict(path='sample.rs', diff='@@ -1 +1 @@\n-old\n+new', kind=dict(type='update'))]))))
+send(dict(id='edit-approval', method='item/fileChange/requestApproval',
+    params=dict(threadId='<thread>', itemId='edit', grantRoot='/tmp', reason='Edit one file')))
+assert read(None) == dict(id='edit-approval', result=dict(decision='decline'))
 send(dict(id='cancelled', method='item/fileChange/requestApproval', params=dict(threadId='<thread>')))
 send(dict(method='serverRequest/resolved',params=dict(threadId='<thread>',requestId='cancelled')))
 msg = read('turn/steer')
@@ -199,6 +204,10 @@ with open(sys.argv[2]) as recorded:
             if id == request_id && description == "Allow phase10 to run marker?"));
         driver.answer(request_id.into(), Answer::Permission(granted))?;
     }
+    assert!(matches!(next(&mut driver)?, DriverEvent::ToolStart { id, .. } if id == "edit"));
+    assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, path: Some(path), edit: Some(edit), .. }
+        if id == "edit-approval" && path == "sample.rs" && edit.patch.as_deref().is_some_and(|patch| patch.contains("+new"))));
+    driver.answer("edit-approval".into(), Answer::Permission(false))?;
     assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, .. } if id == "cancelled"));
     assert!(matches!(next(&mut driver)?, DriverEvent::PermissionCancelled { id } if id == "cancelled"));
     assert!(driver.steer("steer")?);

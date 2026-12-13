@@ -399,6 +399,35 @@ fn read_only_consoles_open_no_picker() -> anyhow::Result<()> {
 }
 
 #[test]
+fn narrow_picker_details_reveal_vendor_advice_and_long_model_descriptions() -> anyhow::Result<()> {
+    let crew = Crew::new()?;
+    crew.fake.catalogs.lock().unwrap().get_mut(&AgentKind::Claude).unwrap()[0].description =
+        format!("{}now visible at the end", "long model description ".repeat(20));
+    let mut crew = crew.open();
+    settle_catalogs(&mut crew.fx.app);
+    crew.command("/agent @tester codex");
+    let out = render(&mut crew.fx.app, 50, 8);
+    assert!(out.contains("F2 Details"));
+    crew.key(code(KeyCode::F(2)));
+    for _ in 0..5 {
+        render(&mut crew.fx.app, 50, 8);
+        crew.key(code(KeyCode::Down));
+    }
+    assert!(render(&mut crew.fx.app, 50, 8).contains("independent check"));
+    crew.key(code(KeyCode::Esc));
+    crew.command("/model @tester sonnet");
+    assert!(!render(&mut crew.fx.app, 50, 8).contains("now visible at the end"));
+    crew.key(code(KeyCode::F(2)));
+    for _ in 0..20 {
+        render(&mut crew.fx.app, 50, 8);
+        crew.key(code(KeyCode::Down));
+    }
+    assert!(render(&mut crew.fx.app, 50, 8).contains("now visible at the end"));
+    assert!(crew.sent().is_empty());
+    Ok(())
+}
+
+#[test]
 fn pickers_fit_every_size() -> anyhow::Result<()> {
     let mut crew = Crew::ready()?;
     for command in ["/agent @tester", "/model @tester", "/model @tester nothing-like-this", "/effort @tester"] {

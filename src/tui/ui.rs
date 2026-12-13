@@ -27,7 +27,7 @@ fn compact(area: Rect) -> bool {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     if let Screen::Console(console) = &app.screen {
-        super::console::draw(f, console, app.msg.as_ref().map(|msg| msg.text.as_str()));
+        super::console::draw(f, console, app.msg.as_ref().map(|msg| msg.text.as_str()), app.dialog.is_none());
         if let Some(dialog) = &app.dialog { draw_dialog(f, dialog, app); }
         return;
     }

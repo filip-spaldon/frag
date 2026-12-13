@@ -575,6 +575,11 @@ impl Console {
         self.permission_selected = false;
     }
 
+    #[cfg(test)]
+    pub(super) fn start_approval_capture(&mut self) {
+        self.reset_card_view();
+    }
+
     fn active_input(&self) -> &Input {
         self.question_command.as_ref().or_else(|| self.answer.as_ref().map(|(_, answer)| answer)).unwrap_or(&self.input)
     }
@@ -592,11 +597,15 @@ impl Console {
         let step = if matches!(key, KeyCode::PageUp | KeyCode::PageDown) {
             view.visible_end.saturating_sub(view.offset).max(1)
         } else { 1 };
-        self.card_offset = if matches!(key, KeyCode::Up | KeyCode::PageUp) {
+        let offset = if matches!(key, KeyCode::Up | KeyCode::PageUp) {
             self.card_offset.saturating_sub(step)
         } else {
             self.card_offset.saturating_add(step).min(view.end)
         };
+        if offset != self.card_offset {
+            self.card_offset = offset;
+            self.card_view.set(CardViewState { options: 0, ..view });
+        }
     }
 
     fn close_picker(&mut self) -> bool {
@@ -1053,7 +1062,7 @@ fn one(frame: &mut Frame, rect: Rect, text: impl Into<Line<'static>>) {
     frame.render_widget(Paragraph::new(text.into()), rect);
 }
 
-pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) {
+pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>, visible: bool) {
     let area = frame.area();
     console.card_view.set(CardViewState::default());
     if area.is_empty() { return; }
@@ -1078,7 +1087,7 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>) 
         draw_sidebar(frame, left, console, gap);
         right
     };
-    draw_right(frame, right, console, narrow, bare, gap);
+    draw_right(frame, right, console, narrow, bare, gap, visible);
     draw_footer(frame, footer, console, message);
 }
 
@@ -1129,7 +1138,7 @@ fn chat_filter(console: &Console) -> String {
     label.strip_prefix("1 Chat (").and_then(|label| label.strip_suffix(')')).unwrap_or("all roles").into()
 }
 
-fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, bare: bool, gap: u16) {
+fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, bare: bool, gap: u16, visible: bool) {
     let data = &console.data;
     let width = area.width.saturating_sub(if bare { 0 } else { 4 });
     let focused = !console.panel && !console.read_only();
@@ -1228,7 +1237,7 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
             (heading, detail, style, rows) = view;
         }
         let view = console.card_view.get();
-        if data.card.as_ref().is_some_and(|card| card.is_permission() && card.id == view.id) && view.readable {
+        if visible && view.readable && data.card.as_ref().is_some_and(|card| card.is_permission() && card.id == view.id) {
             let (id, width, end, done) = console.reviewed.get();
             let end = if id == view.id && width == view.width { end } else { 0 };
             if view.offset <= end {
@@ -1399,7 +1408,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
     let esc = esc.split_whitespace().next().unwrap_or("Back");
     let keys = keys.into_iter().filter(|(key, ..)| *key != "esc").map(|(key, label, rank)| (key, label, rank + 1)).collect::<Vec<_>>();
     let tail = footer_end(width, esc);
-    let hints = super::ui::fit_hints(&keys, width.saturating_sub(tail.width() + 2));
+    let hints = super::ui::fit_hints(&keys, width.saturating_sub(tail.width() + 1));
     one(frame, area, aligned(hints, tail.spans, width));
 }
 

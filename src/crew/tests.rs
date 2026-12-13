@@ -411,7 +411,7 @@ fn asks_coordinator_then_user_and_resumes_the_asking_role() -> Result<()> {
             vec![call("crew_answer", json!({"question_id":3,"text":"Use local fixture."}))],
             vec![
                 call("crew_answer", json!({"question_id":5,"text":"Invalid guess"})),
-                call("crew_ask_user", json!({"for":5,"question":"Confirm scope?"})),
+                call("crew_ask_user", json!({"for":5,"question":"Confirm scope?","reason":"The requested scope requires your decision."})),
             ],
             vec![message("Accepted.")],
         ]),
@@ -432,6 +432,8 @@ fn asks_coordinator_then_user_and_resumes_the_asking_role() -> Result<()> {
     engine.command(Command::Answer("Use sample only".into()))?;
     drive(&mut engine)?;
     let events = db::events(&store.conn, &id)?;
+    assert!(events.iter().any(|e| e.kind == "ask_user" && e.text == "Confirm scope?"
+        && e.payload["reason"] == "The requested scope requires your decision."));
     assert!(events.iter().any(|e| e.kind == "tool_rejected" && e.text.contains("user must answer")));
     assert!(events.iter().any(|e| e.kind == "turn" && e.role == Some(Role::Executor) && e.text.contains("Coordinator answer")));
     assert!(events.iter().any(|e| e.kind == "turn" && e.role == Some(Role::Executor) && e.text.contains("User answer: Use sample only")));
@@ -2187,6 +2189,28 @@ fn remembered_permission_is_exact_revalidates_symlinks_and_stays_out_of_runtime(
     assert!(persisted.get("allowed_paths").is_none());
     engine.apply(Command::Permission(false), Some(symlink))?;
     drive(&mut engine)?;
+    Ok(())
+}
+
+#[test]
+fn denying_a_file_permission_does_not_add_it_to_snapshots() -> Result<()> {
+    use super::driver::PermissionEdit;
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct()]),
+        (Role::Executor, vec![vec![DriverEvent::Permission {
+            id: "denied".into(), description: "Edit".into(), path: Some("new-file".into()),
+            edit: Some(PermissionEdit { tool: "Edit".into(), patch: Some("+line".into()) }),
+        }, done()]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig { changes: Changes::Snapshots, approvals: Approvals::Ask, ..off() })?;
+    drive(&mut engine)?;
+    let sid = engine.id().to_owned();
+    assert_eq!(runtime(&fixture, &sid)?["waiting"]["Permission"]["remember_path"], true);
+    engine.command(Command::Permission(false))?;
+    drive(&mut engine)?;
+    let tracker = db::crew(&fixture.store()?.conn, &sid)?.tracker;
+    let tracker: serde_json::Value = serde_json::from_str(&tracker)?;
+    assert_eq!(tracker["explicit"], json!([]));
     Ok(())
 }
 

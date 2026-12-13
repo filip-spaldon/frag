@@ -877,7 +877,7 @@ impl Engine {
             }
             Command::Permission(_) | Command::AlwaysPermission => {
                 let allowed = !matches!(command, Command::Permission(false));
-                let Some(Waiting::Permission { id, request, path, remember_path, .. }) = self.runtime.waiting.clone() else {
+                let Some(Waiting::Permission { id, request, path, edit, remember_path, .. }) = self.runtime.waiting.clone() else {
                     bail!("crew is not waiting for a permission decision");
                 };
                 let active = self.runtime.active.as_mut().context("permission has no active turn")?;
@@ -886,6 +886,12 @@ impl Engine {
                     let path = path.as_deref().filter(|_| remember_path).context("no exact file edit to remember")?;
                     Some(permission_path(&self.tracker, &self.paths, role, path)?)
                 } else { None };
+                if allowed && edit.is_some() && self.tracker.mode == Changes::Snapshots
+                    && let Some(task) = active.assignment.task
+                    && let Some(path) = path.as_deref().and_then(|path| permission_path(&self.tracker, &self.paths, role, path).ok())
+                {
+                    let _ = self.tracker.before_edit(task, &path);
+                }
                 let live = self.drivers.get_mut(&role);
                 // A restored engine has no pending native request to grant.
                 let can_remember = live.is_some();
@@ -1451,12 +1457,14 @@ impl Engine {
                 if turn.approvals == Some(Approvals::Ask) {
                     let exact = path.as_deref().filter(|_| edit.is_some())
                         .and_then(|path| permission_path(&self.tracker, &self.paths, role, Path::new(path)).ok());
-                    let tracked = exact.as_ref().zip(turn.assignment.task).is_some_and(|(path, task)|
-                        self.tracker.mode == Changes::Snapshots && self.tracker.before_edit(task, path).is_ok()
-                        && self.tracker.has_preimage(task, path));
+                    let tracked = exact.as_ref().zip(turn.assignment.task)
+                        .is_some_and(|(path, task)| self.tracker.has_snapshot_baseline(task, path));
                     if let Some(path) = exact.as_ref().filter(|path| self.allowed_paths.contains(*path))
                         && let Some(live) = self.drivers.get_mut(&role)
                     {
+                        if self.tracker.mode == Changes::Snapshots && let Some(task) = turn.assignment.task {
+                            let _ = self.tracker.before_edit(task, path);
+                        }
                         live.driver.answer(id.clone(), Answer::Permission(true))?;
                         turn.granted_path = Some(path.clone());
                         self.log(&tx, "permission_remembered", Some(&turn),
@@ -2089,7 +2097,8 @@ impl Workflow<'_> {
                         self.state.question = Some(question);
                         bail!("forward the matching question id");
                     }
-                    self.event("ask_user", &question.text, json!({"question_id":question.id,"options":question.options,"reason":text}))?;
+                    let reason = args["reason"].as_str().unwrap_or(text);
+                    self.event("ask_user", &question.text, json!({"question_id":question.id,"options":question.options,"reason":reason}))?;
                     self.state.waiting = Some(Waiting::Question(question));
                     self.state.status = Status::Waiting;
                     Ok(Outcome::Handoff)
@@ -2293,7 +2302,7 @@ impl Workflow<'_> {
             options, sensitive, at_limit };
         db::resolve(self.db, self.sid, item.id, "waiting", &Value::Null, "engine")?;
         self.event("question", text, json!({"question_id":item.id,"sensitive":sensitive,"at_limit":at_limit}))?;
-        let direction = if sensitive || at_limit { "Forward to the user using crew_ask_user." } else { "Answer from known context or forward to the user." };
+        let direction = if sensitive || at_limit { "Forward to the user using crew_ask_user and give the reason." } else { "Answer from known context or forward to the user with a reason." };
         self.coordinator(task, &format!("Question {}: {}\n{direction}", item.id, prompts::short(text, 450)));
         self.state.question = Some(question);
         Ok(())

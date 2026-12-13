@@ -271,7 +271,7 @@ impl Card {
     fn pick(&self, key: KeyEvent) -> Option<usize> {
         if self.is_permission() || key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) { return None; }
         let KeyCode::Char(c) = key.code else { return None };
-        let index = c.to_digit(10)?.checked_sub(1)? as usize;
+        let index = (c.to_digit(10)? + 9) as usize % 10;
         (index < self.options.len()).then_some(index)
     }
 
@@ -279,9 +279,9 @@ impl Card {
         match self.kind {
             Kind::Permission => vec![("↑↓", "Read", 0), ("←→", "Choose", 0), ("enter", "Confirm", 0), ("tab", "Input", 2)],
             Kind::Rate => vec![("1", "Wait", 0), ("2", "Model", 0), ("3", "Agent", 0), ("tab", "Input", 1), ("esc", "Back", 0)],
-            Kind::Approvals => vec![("↑↓", "Choose", 0), ("enter", "Apply", 0), ("pgup/dn", "Read", 0)],
+            Kind::Approvals => vec![("↑↓", "Choose", 0), ("enter", "Apply", 0), ("pgup/dn", "Read", 0), ("esc", "Close", 0)],
             Kind::Answer => vec![("pgup/dn", "Read", 0), ("enter", "Send answer", 0), ("F4", "Command", 0),
-                ("1-9", "Option", 2), ("tab", "Panel", 2)],
+                ("1-0", "Option", 2), ("tab", "Panel", 2)],
             Kind::Head => vec![("1-3", "Choose", 0), ("pgup/dn", "Read", 1)],
         }
     }
@@ -340,13 +340,18 @@ impl Card {
             let start = options[choice].1;
             let next = options.get(choice + 1).map_or(rows.len(), |(_, row)| *row);
             view.end = next - start - 1;
-            view.offset = if offset == 0 { start.min(rows.len().saturating_sub(cap.max(1))) }
-                else { (start + offset.min(view.end)).min(rows.len().saturating_sub(1)) };
+            view.offset = if offset == 0 {
+                let first_full_row = rows.len().saturating_sub(cap.max(1));
+                options.iter().map(|(_, row)| *row).find(|row| *row >= first_full_row).unwrap_or(start).min(start)
+            } else {
+                start + offset.min(view.end)
+            };
         } else {
             let mut compact = Vec::new();
-            for (i, option) in self.options.iter().take(9).enumerate() {
+            let digit = |i| (i + 1) % 10;
+            for (i, option) in self.options.iter().take(10).enumerate() {
                 if i > 0 { compact.push(Span::raw("   ")); }
-                compact.push(Span::styled(format!("{} ", i + 1), theme::key()));
+                compact.push(Span::styled(format!("{} ", digit(i)), theme::key()));
                 let label = if self.kind == Kind::Rate && i == 0 && width < 62 { "Wait" } else { option };
                 compact.push(Span::raw(label.to_owned()));
             }
@@ -354,7 +359,6 @@ impl Card {
             let text = request(&self.text);
             if self.takes_answer() {
                 rows.extend(text);
-
             } else if compact.width() <= width && !self.options.is_empty() && cap > 0 {
                 let room = cap - 1;
                 view.end = text.len().saturating_sub(room.max(1));
@@ -366,13 +370,17 @@ impl Card {
             } else {
                 rows.extend(text);
             }
-            if !self.options.is_empty() && compact.width() <= width {
-                options.extend((0..self.options.len().min(9)).map(|i| (i, rows.len())));
+            if !self.options.is_empty() && self.options.len() <= 10 && compact.width() <= width {
+                options.extend((0..self.options.len()).map(|i| (i, rows.len())));
                 rows.push(compact);
             } else {
-                for (i, option) in self.options.iter().take(9).enumerate() {
-                    options.push((i, rows.len()));
-                    rows.extend(wrap(Line::raw(format!("{} {option}", i + 1))));
+                for (i, option) in self.options.iter().enumerate() {
+                    if i < 10 {
+                        options.push((i, rows.len()));
+                        rows.extend(wrap(Line::raw(format!("{} {option}", digit(i)))));
+                    } else {
+                        rows.extend(wrap(Line::raw(format!("  {option}"))));
+                    }
                 }
             }
             if let Some(reason) = self.forward_reason.as_ref().filter(|reason| !reason.is_empty()) {

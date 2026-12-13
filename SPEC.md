@@ -1113,7 +1113,8 @@ assumptions). A role asks with `crew_ask` and ends its turn; the Coordinator ans
 context with `crew_answer` or forwards it with `crew_ask_user`. At most `max_questions_per_task`
 (3) per task; then the Coordinator decides or asks you. Sensitive questions (scope, deletion,
 outside files, public actions) always reach you. The question card shows "Executor asks · via
-Coordinator" and the Coordinator's reason when supplied. Options scroll into view. The Answer
+Coordinator" and the Coordinator's reason when supplied. Options scroll into view and the tenth
+option uses `0`. The Answer
 buffer belongs to the request and accepts literal slash-prefixed text. F4 switches between
 answer and slash-command input. The message draft returns after the question. Replies carry the
 request ID, and the engine rejects stale replies.
@@ -1242,7 +1243,8 @@ Roles tab `a`, `m`) drops its limit and its hit count (a new model starts at hit
 loop for the timer; the TUI hosts paused rate-limited crews on start, and `frag crew run` waits
 for a known future reset instead of resuming at once. The console header shows
 `⏸ rate limit 14:05` and the footer names the role, the time and `/agent`. The Chat shows a card
-`<Role> hit a rate limit` with the reset: `1 wait` hides the card (the crew resumes by itself),
+with the affected agent, reset, task and live quota window when known. `1 wait` hides the card
+(the crew resumes by itself),
 `2 another model` and `3 another agent` open the role's model or agent prompt (a `SetRole`, which
 resumes the crew).
 

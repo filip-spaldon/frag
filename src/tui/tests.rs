@@ -3489,24 +3489,24 @@ fn crew_question_options_scroll_and_hidden_digits_do_not_submit() -> anyhow::Res
     use serde_json::json;
     let mut fx = fx();
     let (sid, _) = crew_fixture(&mut fx, "Options")?;
-    let options = (1..=6).map(|i| format!("Option {i} with a long label to force separate rows")).collect::<Vec<_>>();
+    let options = (1..=10).map(|i| format!("Option {i} with a long label to force separate rows")).collect::<Vec<_>>();
     let id = crew_wait(&fx, &sid, json!({"Question":{"id":0,"asking":{"role":"executor"},"text":"Choose an option","options":options}}),
         ("ask_user", "Choose an option", json!(null)))?;
     fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid, false)?));
     let first = render(&mut fx.app, 50, 8);
-    assert!(!first.contains("6 Option"), "{first}");
+    assert!(!first.contains("0 Option 10"), "{first}");
     let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
-    assert!(console.key(&fx.app.ctx, ch('6'))?.is_none());
-    for _ in 0..12 {
+    assert!(console.key(&fx.app.ctx, ch('0'))?.is_none());
+    for _ in 0..22 {
         let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
         console.key(&fx.app.ctx, code(KeyCode::Down))?;
         render(&mut fx.app, 50, 8);
     }
     let frame = render(&mut fx.app, 50, 8);
-    assert!(frame.contains("6 Option 6") && frame.contains("? Keys") && frame.contains("esc Back"), "{frame}");
+    assert!(frame.contains("0 Option 10") && frame.contains("? Keys") && frame.contains("esc Back"), "{frame}");
     let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
-    assert!(matches!(console.key(&fx.app.ctx, ch('6'))?,
-        Some(Action::Reply(Command::Answer(text), reply)) if text == options[5] && reply == id));
+    assert!(matches!(console.key(&fx.app.ctx, ch('0'))?,
+        Some(Action::Reply(Command::Answer(text), reply)) if text == options[9] && reply == id));
     Ok(())
 }
 

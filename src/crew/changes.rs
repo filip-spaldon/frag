@@ -220,6 +220,13 @@ impl Tracker {
         Ok(())
     }
 
+    pub(super) fn has_snapshot_baseline(&self, task: TaskId, path: &Path) -> bool {
+        self.mode == Changes::Snapshots
+            && self.tasks.get(&task).is_some_and(|entry| entry.before.is_some())
+            && self.has_preimage(task, path)
+            && self.needs_preimage(task, path).is_ok_and(|needs| !needs)
+    }
+
     fn needs_preimage(&self, task: TaskId, path: &Path) -> Result<bool> {
         if self.tasks[&task].edited.contains(path) {
             return Ok(self.untracked_edits.get(&task).is_some_and(|paths| paths.contains(path)));

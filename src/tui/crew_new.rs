@@ -37,7 +37,7 @@ pub struct CrewNew {
     editing: Option<(Edit, String)>,
     picker: Option<(Role, Picker)>,
     scroll: i32,
-    /// 5h quota used per agent, set by `App::tick` from the live service.
+    /// Short quotas for each agent, set by `App::tick` from the live service.
     pub(super) quotas: Vec<(AgentKind, String)>,
     /// A preset name the user was warned about; enter on the same name overwrites it.
     overwrite: Option<String>,
@@ -543,8 +543,8 @@ fn role_rows(form: &CrewNew, role: Role, focused: bool, live: &Live, width: usiz
     let quota = picker::quota_spans(spec.agent, &form.quotas);
     let model_width = model_column(form, live);
     let effort_width = 9;
-    // Room for the longest quota text (`CL unavailable`).
-    if width >= 70.max(25 + model_width + effort_width + 14) {
+    let quota_width = quota.iter().map(Span::width).sum::<usize>().max(14);
+    if width >= 70.max(25 + model_width + effort_width + quota_width) {
         spans.push(Span::styled(columns(&model, model_width), style));
         spans.push(Span::styled(columns(effort, effort_width), theme::effort(effort)));
         spans.extend(quota);
@@ -660,9 +660,10 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
         if wide && matches!(field, Field::Changes | Field::Role(Role::Coordinator)) { lines.push(Line::default()); }
         if field == Field::Role(Role::Coordinator) {
             let model = model_column(form, live);
+            let quota = if picker::shows_blocking_window(&form.quotas) { "Live quota" } else { "5h quota" };
             let header = if width >= 70.max(25 + model + 9 + 14) {
-                format!("  Role          Agent    {}Effort   5h quota", columns("Model", model))
-            } else { "  Role          Agent    5h quota".into() };
+                format!("  Role          Agent    {}Effort   {quota}", columns("Model", model))
+            } else { format!("  Role          Agent    {quota}") };
             lines.push(Line::styled(header, theme::bold()));
             lines.push(Line::styled(format!("   {}", "─".repeat(width.saturating_sub(3))), theme::line()));
         }

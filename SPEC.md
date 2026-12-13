@@ -690,7 +690,10 @@ one per agent at a time. Repeated failures double the wait up to 15 min and `r` 
 A failed quota refresh makes the old values unavailable. At a window reset its percentage
 disappears and a new fetch is due. Windows expire after two minutes without renewal. Running
 roles can renew individual windows through Codex `account/rateLimits/updated` and Claude
-`rate_limit_event` pushes. Pushes leave the full-poll schedule intact.
+`rate_limit_event` pushes. Pushes leave the full-poll schedule intact. The Crew pane and agent
+pickers show the 5h quota unless a current general window is exhausted. They show that window
+with a short label and the limit color, for example `AG 7d 100%`. Model-family windows do not
+override the agent’s 5h quota.
 
 Model catalogs load when needed and refresh every 60 s while viewed. A failed refresh leaves
 the catalog usable for up to two minutes from its last success, then shows the failure. Picker
@@ -1164,7 +1167,7 @@ starts a fresh native session. Missing prompt counts or a missing or zero window
 commands, and the rate-limit card open the shared picker above the Message pane. While a local
 console is open, frag asks each enabled agent for its models. Another agent brings its own default
 model and effort. `/model` and `/effort` take an optional `@role` and filter text. Enter selects
-an offered row. An unavailable catalog offers a retry. Agent rows show the available 5h quota,
+an offered row. An unavailable catalog offers a retry. Agent rows show the short live quota,
 the model when it fits, and a same-vendor hint for the Tester and Reviewer. The hint is shortened
 in narrow panes. A rate-limited agent shows its reset time. `o` turns a role on with the crew preset's
 spec, or the agent's live default when the preset's model is not offered. Roles, sidebar, Plan and
@@ -1340,7 +1343,7 @@ active gives way to the title and State.
 - New session dialog (`n`, personal workspace): rounded pane over the dimmed session list.
   Title and Folder (with Git status), radio choices for Changes, Approvals and Questions,
   Track also (extra snapshot roots), a horizontal Preset selector, and a role table with agent,
-  resolved model name, effort and live 5h quota. `tab` or `↑↓` moves the focus, `←→` changes the
+  resolved model name, effort and short live quota. `tab` or `↑↓` moves the focus, `←→` changes the
   focused choice, and `enter` starts. The content scrolls in short terminals and the keys stay
   visible. `ctrl+s` opens the inline Save roles as preset prompt (the previous `config.toml` is
   backed up and its comments kept).

@@ -5058,6 +5058,47 @@ fn crew_catalog_fixture(fx: &mut Fx) -> std::sync::Arc<crate::live::tests::Fake>
     fake
 }
 
+#[test]
+fn crew_and_narrow_agent_pickers_show_the_exhausted_general_quota() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Weekly quota fixture")?;
+    let fake = crew_catalog_fixture(&mut fx);
+    fake.set(AgentKind::Agy, Ok(0.0));
+    fake.weekly.lock().unwrap().insert(AgentKind::Agy, 1.0);
+    fx.app.reload();
+    fx.app.sel = fx.app.sessions.iter().position(|row| row.id == sid).unwrap();
+    fx.app.on_key(code(KeyCode::Enter));
+    settle_catalogs(&mut fx.app);
+
+    let assert_blocker = |app: &mut App, width, height| {
+        let buffer = render_buffer(app, width, height);
+        let out = buffer_text(&buffer);
+        assert!(out.contains("AG 7d 100%") && !out.contains("AG 0%"), "{width}x{height}\n{out}");
+        assert!(styled_text(&buffer, "7d 100%", super::theme::err()), "{width}x{height}\n{out}");
+    };
+    for (width, height) in [(160, 40), (120, 30)] {
+        assert_blocker(&mut fx.app, width, height);
+    }
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('a'));
+    for _ in 0..2 { fx.app.on_key(code(KeyCode::Down)); }
+    for (width, height) in [(160, 40), (60, 16), (50, 30), (160, 8)] {
+        assert_blocker(&mut fx.app, width, height);
+    }
+    fx.app.on_key(code(KeyCode::Esc));
+    fx.app.on_key(code(KeyCode::Esc));
+    fx.app.on_key(ch('n'));
+    fx.app.on_key(code(KeyCode::Up));
+    fx.app.on_key(code(KeyCode::Up));
+    settle_catalogs(&mut fx.app);
+    fx.app.on_key(ch('a'));
+    for _ in 0..2 { fx.app.on_key(code(KeyCode::Down)); }
+    for (width, height) in [(60, 16), (50, 30)] {
+        assert_blocker(&mut fx.app, width, height);
+    }
+    Ok(())
+}
+
 fn offer_fixture_role_options(fake: &crate::live::tests::Fake) {
     let mut catalogs = fake.catalogs.lock().unwrap();
     for agent in [AgentKind::Claude, AgentKind::Codex] {

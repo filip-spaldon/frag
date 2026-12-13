@@ -48,7 +48,7 @@ pub struct Console {
     sub_names: Vec<String>,
     /// A preset name the user was warned about; enter on the same name overwrites it.
     overwrite: Option<String>,
-    /// 5h quota used per agent, set by `App::tick` from the live service.
+    /// Short quotas for each agent, set by `App::tick` from the live service.
     pub(super) quotas: Vec<(AgentKind, String)>,
     /// The `/approvals` picker card is open.
     picker: bool,
@@ -357,7 +357,7 @@ impl Console {
 
     /// Takes what the live service knows now.
     pub(super) fn set_live(&mut self, ctx: &Ctx, live: &Live) {
-        self.quotas = live.five_hour(&ctx.cfg);
+        self.quotas = live.short_quotas(&ctx.cfg);
         if self.read_only() { (self.choose, self.asking) = (None, None); }
         if self.team { return; }
         let enabled = ctx.cfg.enabled_agents();
@@ -1230,12 +1230,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
             if console.data.can_finish() {
                 keys.splice(..0, [("m", "Merge", 0), ("k", "Keep", 0), ("d", "Discard", 0)]);
                 if console.data.tracker.tasks.values().any(|task| !task.protected.is_empty()) {
-                    keys.push(("[ ]", "Protected", 0));
+                    keys.push(("[]", "Protected", 0));
                 }
             }
             keys.push(("u", "Undo", 2));
         }
-        keys.extend([("1-4", "Tabs", 1), ("tab", "Input", 1), ("esc", "Back", 0)]);
+        let back_rank = u8::from(console.data.can_finish());
+        keys.extend([("1-4", "Tabs", 1), ("tab", "Input", 1), ("esc", "Back", back_rank)]);
         keys
     } else if console.tab == Tab::Roles && console.subs.is_some() {
         vec![("↑↓", "Subagent", 0), ("space", "Toggle", 0), ("esc", "Close", 0)]
@@ -1595,14 +1596,12 @@ fn home_path(path: &Path) -> String {
 /// Cells of the label column in the Crew pane.
 const FIELD: usize = 10;
 
-/// The 5h quota of the enabled agents, on as many lines as `width` needs.
+/// Short quotas of the enabled agents, on as many lines as `width` needs.
 fn quota_rows(console: &Console, width: usize) -> Vec<Vec<Span<'static>>> {
     let mut rows: Vec<Vec<Span>> = vec![Vec::new()];
     let mut used = 0;
-    for (agent, quota) in &console.quotas {
-        let high = quota.strip_suffix('%').and_then(|percent| percent.parse::<f64>().ok()).is_some_and(|percent| percent >= 90.);
-        let mut spans = theme::agent_codes(&[*agent]);
-        spans.push(Span::styled(format!(" {quota}"), if high { theme::err() } else { theme::plain() }));
+    for (agent, _) in &console.quotas {
+        let spans = live_picker::quota_spans(*agent, &console.quotas);
         let cells = spans.iter().map(Span::width).sum::<usize>();
         if used > 0 && used + 2 + cells > width {
             rows.push(Vec::new());
@@ -1645,7 +1644,8 @@ fn draw_crew(frame: &mut Frame, area: Rect, console: &Console, quotas: Vec<Vec<S
         field("Tokens", vec![Span::raw(data.tokens()), Span::styled("  without cache reads", theme::dim())]),
         field("Time", vec![Span::raw(data.elapsed())]),
     ];
-    rows.extend(quotas.into_iter().enumerate().map(|(i, quota)| field(if i == 0 { "Quota 5h" } else { "" }, quota)));
+    let heading = if live_picker::shows_blocking_window(&console.quotas) { "Quota" } else { "Quota 5h" };
+    rows.extend(quotas.into_iter().enumerate().map(|(i, quota)| field(if i == 0 { heading } else { "" }, quota)));
     if let Some(old) = &data.continued {
         rows.push(field("Continues", vec![Span::raw(old.chars().take(12).collect::<String>())]));
     }

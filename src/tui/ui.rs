@@ -1928,7 +1928,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     if let Some((_, picker)) = &st.picker {
         f.buffer_mut().set_style(inner, theme::dim());
         picker.draw(f, area, super::crew_picker::Data { catalog: app.live.models(picker.agent()),
-            agents: &app.ctx.cfg.enabled_agents(), quotas: &app.live.five_hour(&app.ctx.cfg), hints: &[] });
+            agents: &app.ctx.cfg.enabled_agents(), quotas: &app.live.short_quotas(&app.ctx.cfg), hints: &[] });
     }
 }
 

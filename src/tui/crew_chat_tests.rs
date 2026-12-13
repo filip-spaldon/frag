@@ -253,7 +253,7 @@ fn cargo_counts_from_a_clipped_result_are_labeled_partial() {
         json!({"complete_output":true,"exit_code":0,"ok":true,"output_tail":"test result: ok. 2 passed; 0 failed"}));
     for width in [50, 108] {
         let out = fx.render(width, 10);
-        assert!(out.contains("2 passed (partial)"), "{out}");
+        assert!(out.contains("partial · ✓ 2 passed"), "{out}");
     }
 }
 

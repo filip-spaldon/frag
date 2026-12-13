@@ -575,7 +575,7 @@ impl Diff {
             let show_changes = right_width > 0 && right_width + 7 <= width
                 && (!selected || row.file.is_none() || prefix + basename.width() + right_width < width);
             if selected && row.file.is_some() && prefix + basename.width() > width {
-                label.truncate(1);
+                label.truncate(usize::from(basename.width() < width));
             }
             let prefix = label.iter().map(Span::width).sum::<usize>();
             let available = width.saturating_sub(prefix + if show_changes { right_width + 1 } else { 0 });

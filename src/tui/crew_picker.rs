@@ -99,8 +99,19 @@ pub(super) fn asking(agent: AgentKind) -> String { format!("asking {}…", agent
 pub(super) fn quota_spans(agent: AgentKind, quotas: &[(AgentKind, String)]) -> Vec<Span<'static>> {
     let value = quotas.iter().find(|(kind, _)| *kind == agent).map_or("unavailable", |(_, value)| value);
     let mut spans = theme::agent_codes(&[agent]);
-    spans.push(Span::styled(format!(" {value}"), if value.ends_with('%') { theme::plain() } else { theme::dim() }));
+    let used = value.split_whitespace().last().and_then(|percent| percent.strip_suffix('%'))
+        .and_then(|percent| percent.parse::<f64>().ok());
+    let style = match used {
+        Some(used) if used >= 90.0 => theme::err(),
+        Some(_) => theme::plain(),
+        None => theme::dim(),
+    };
+    spans.push(Span::styled(format!(" {value}"), style));
     spans
+}
+
+pub(super) fn shows_blocking_window(quotas: &[(AgentKind, String)]) -> bool {
+    quotas.iter().any(|(_, quota)| quota.ends_with(" 100%"))
 }
 
 pub(super) fn keys(pairs: &[(&str, &str)]) -> Line<'static> {
@@ -253,7 +264,9 @@ impl Picker {
     fn note(&self, data: &Data<'_>) -> String {
         match (self.kind(), data.catalog) {
             (Kind::Agent, _) if data.hints.iter().any(|hint| hint.same_vendor) => "a different vendor than the Executor".into(),
-            (Kind::Agent, _) => "enabled agents · 5h quota".into(),
+            (Kind::Agent, _) => if shows_blocking_window(data.quotas) {
+                "enabled agents · live quota"
+            } else { "enabled agents · 5h quota" }.into(),
             (Kind::Model, State::Ready(..)) => "effort follows the model · type to narrow".into(),
             (Kind::Effort, State::Ready(models, _)) => find_model(models, self.pending.as_deref().unwrap_or(&self.model))
                 .map_or_else(|| "model not offered".into(), |model| if model.efforts.is_empty() {

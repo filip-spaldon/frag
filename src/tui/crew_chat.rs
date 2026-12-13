@@ -237,8 +237,11 @@ impl Chat {
                 }
             }
             "answer" if event.payload["answered_by"] == "coordinator" => {
-                let from_memory = event.payload["source"] == "memory"
-                    || turn.and_then(|id| self.turns.get(&id)).is_some_and(|turn| turn.text.to_lowercase().contains("from memory"));
+                let from_memory = event.payload["source"].as_str().map_or_else(
+                    || turn.and_then(|id| self.turns.get(&id)).is_some_and(|turn| {
+                        turn.text.to_ascii_lowercase().starts_with("answer the executor from memory")
+                    }),
+                    |source| source.eq_ignore_ascii_case("memory"));
                 let mut notes = vec![if from_memory { "answered without you, from memory" } else { "answered without you" }];
                 if let Some(reason) = event.payload["reason"].as_str() { notes.push(reason); }
                 note = notes.join(" · ");
@@ -949,7 +952,7 @@ impl Tool {
             if failed > 0 || !failure {
                 let (count, label) = if failure { (failed, "failed") } else { (passed, "passed") };
                 if self.result_clipped || (self.result.is_empty() && !self.streamed.is_empty()) {
-                    return Some((format!("{mark} {count} {label} (partial)"), style));
+                    return Some((format!("partial · {mark} {count} {label}"), style));
                 }
                 if width < 55 { return Some((format!("{mark} {count}"), style)); }
                 return Some((format!("{mark} {count} {label}"), style));

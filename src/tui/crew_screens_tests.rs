@@ -816,13 +816,25 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
             };
             for part in expected { assert!(screen.contains(part), "{stem} missing {part:?}\n{screen}"); }
             if name == "git" {
-                assert!(!screen.contains("fixture protected file"), "{stem}\n{screen}");
+                assert!(!screen.contains("fixture protected file") && !screen.trim_end().ends_with("esc B"), "{stem}\n{screen}");
                 assert_protected_branch_notice(&mut fx.app, width, height);
+            }
+            if name == "diff" {
+                assert!(!screen.contains("waiting"), "{stem}\n{screen}");
+            }
+            if name == "plan" && (width, height) == (160, 40) {
+                assert!(screen.contains("task 1 is next"));
+                assert!(styled_text(&buffer, "frag crew ls in cli.rs", crate::tui::theme::bold()));
             }
             let mut text = screen.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
             text.push('\n');
             fs::write(output.join(format!("{stem}.txt")), text)?;
             fs::write(output.join(format!("{stem}.styles.tsv")), capture_style_runs(&buffer))?;
+        }
+        for width in 0..=50 {
+            for height in 0..=8 {
+                render_buffer(&mut fx.app, width, height);
+            }
         }
     }
     Ok(())

@@ -3135,7 +3135,7 @@ impl App {
         use crew_picker::{Action, Choice, Data};
         let agent = picker.agent();
         let action = picker.key(k, Data { catalog: self.live.models(agent), agents: &self.ctx.cfg.enabled_agents(),
-            quotas: &self.live.five_hour(&self.ctx.cfg), hints: &[] });
+            quotas: &self.live.short_quotas(&self.ctx.cfg), hints: &[] });
         let choice = match action {
             Action::Cancel => return,
             Action::Apply(Choice::Agent(new)) if new == agent => return,
@@ -3718,7 +3718,7 @@ impl App {
             self.ctx.cfg.resolve_agy_label(models);
             if let Some(Dialog::CrewNew(form)) = &mut self.dialog { form.resolve_agy_label(models); }
         }
-        let quotas = self.live.five_hour(&self.ctx.cfg);
+        let quotas = self.live.short_quotas(&self.ctx.cfg);
         if let Some(Dialog::CrewNew(form)) = &mut self.dialog { form.quotas = quotas; }
         if let Screen::Console(console) = &mut self.screen {
             console.set_live(&self.ctx, &self.live);

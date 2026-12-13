@@ -995,13 +995,12 @@ the non-invasive model:
 
 ### 16.5 Crew
 
-Crew is frag's own way to run the agents. The design is
-`docs/superpowers/specs/2026-12-11-crew-orchestrator-design.md`. The mock driver and recorded
+Crew is frag's own way to run the agents. The console follows the screens in `docs/design/crew/`. The mock driver and recorded
 protocol frames (`tests/fixtures/crew/`, §8.4) cover the engine without real agents. Schema v9
 (additive): `sessions.kind/parent_id/role`, tables `crews`, `crew_roles`, `crew_tasks`,
 `crew_events`, `crew_inbox`.
 
-**Ownership (Review 4).**
+**Ownership.**
 - frag is the only way to use the agents. Agents only execute. frag owns the session, the
   transcript, memory, skills, MCP tools and instructions; all of it is passed per launch. The
   user's own agent homes are never read for a crew run.
@@ -1066,8 +1065,7 @@ as historical. Snapshot undos record restored paths. Separate path undos count t
 and undoing a snapshot undo reverses its effect on those paths. The Coordinator consults
 memory first, saves verified reusable lessons locally, gives feedback on disproved notes
 and reports what it saved in Chat.
-The engine checkpoints the historical accepted-task count before the turn. A legacy crew
-without a checkpoint starts from its existing accepted count. New accepted work can qualify
+The engine checkpoints the accepted-task count before the pass. New accepted work can qualify
 a continued crew for another pass. Restart, driver failure, quota, a stall, Pause, Stop, TUI exit,
 branch Finish and successful Undo can end the pass with a Chat event while keeping the crew done.
 Finish closes the pass before attempting the branch operation. An Undo invalidates the current
@@ -1096,7 +1094,8 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   commit), one commit per accepted task with a `Frag-Session` trailer. Undo is a revert commit;
   history is never rewritten; a conflicted revert is aborted. Branch switches and merges use
   `--no-overwrite-ignore`, so an ignored local file stops the action instead of being
-  overwritten. The Session branch card shows the base, commit count and merge, keep and discard
+  overwritten. A failed start attempts to return to the base branch and delete the new branch
+  at its original tip. The Session branch card shows the base, commit count and merge, keep and discard
   options. Merge fast-forwards to the crew commit. On failure it reports the cause and returns
   to the crew branch without leaving a merge in progress. Discard requires typing `discard` and
   deletes the branch only at the confirmed commit when no worktree has it checked out. Task
@@ -1119,13 +1118,11 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
 automatic mode), `ask` (permission cards and remembered file edits), `bypass` (needs the typed word
 `bypass`). Read-only roles always use read-only modes (Claude plan or Read/Glob/Grep, Codex
 read-only sandbox, Agy plan). Codex write roles run in the `workspace-write` sandbox with approval
-policy `never` (auto) or `untrusted` (ask). `on-request` never asked for edits inside the
-workspace, so `ask` gave no cards; `untrusted` asks for edits and for every command outside
-Codex's own safe list, including reads run through `bash -lc`. `/approvals` and `frag crew approvals` change the mode during the
+policy `never` (auto) or `untrusted` (ask). In ask mode, edits and commands outside
+Codex's safe list can prompt for approval. `/approvals` and `frag crew approvals` change the mode during the
 run. Bare `/approvals` opens auto, ask and bypass. Select with arrows or a digit, then press
 `enter`. Page through descriptions with PgUp/PgDn. Bypass requires typed confirmation, and
-changes apply from each role's next turn. Approval cards start on Deny. Read or scroll through
-the request before choosing Allow. The selected action must be visible before Enter confirms it,
+changes apply from each role's next turn. Approval cards start on Deny. Allow becomes available after the entire request has been shown. The selected action must be visible before Enter confirms it,
 including when the card has one body row. Codex cards list the files and their operations, with
 rename destinations, or every requested permission. If the agent does not say what it wants to
 change, the card offers only Deny. A supplied single-file patch shows a preview and line counts.
@@ -1136,15 +1133,13 @@ whether the target is a regular file or is absent. Chat records each automatic a
 agent opens the path separately after either kind of Allow, so frag cannot bind the approval to
 the file the agent ultimately opens. Native cancellation or resolution closes the matching card.
 If the process has ended, frag cancels the request and Chat says the turn starts again when you
-resume. Opening the crew leaves it paused. The Diff tab says `1 file` or `N files`. In the New
-crew dialog, `←→` on a git mode the folder cannot use moves to snapshots.
+resume. Opening the crew leaves it paused.
 
 **Questions.** `[crew] questions`: `ask` (default; roles may ask) or `assume` (they note
 assumptions). A role asks with `crew_ask` and ends its turn; the Coordinator answers from known
 context with `crew_answer` or forwards it with `crew_ask_user`. At most `max_questions_per_task`
 (3) per task; then the Coordinator decides or asks you. Sensitive questions (scope, deletion,
-outside files, public actions) always reach you. The question card shows "Executor asks · via
-Coordinator" and the Coordinator's reason when supplied. Options scroll into view and the tenth
+outside files, public actions) always reach you. The question card names the asking role and shows the Coordinator's reason when supplied. Options scroll into view and the tenth
 option uses `0`. A digit submits an option after the full text has been displayed. The Answer
 buffer belongs to the request and accepts literal slash-prefixed text. F4 switches between
 answer and slash-command input. The message draft returns after the question. Replies carry the
@@ -1192,8 +1187,8 @@ starts a fresh native session. Missing prompt counts or a missing or zero window
 **Changing a role.** `a`, `m` and `e` (Roles tab and the sidebar's selected role), slash
 commands, and the rate-limit card open the shared picker above the Message pane. While a local
 console is open, frag asks each enabled agent for its models. Another agent brings its own default
-model and effort. `/model` and `/effort` take an optional `@role` and filter text. Enter selects
-an offered row. A picker rejects the selection if the role configuration changed while it was open
+model and effort. `/agent`, `/model` and `/effort` take an optional `@role` and filter
+text. Enter confirms a row. A picker rejects the selection if the role configuration changed while it was open
 or before the engine applies it. An unavailable catalog offers a retry. Agent rows show the short live quota,
 the model when it fits, and a same-vendor hint for the Tester and Reviewer. The hint is shortened
 in narrow panes. A rate-limited agent shows its reset time. `o` turns a role on with the crew preset's
@@ -1264,7 +1259,8 @@ OID, checks ancestry on it and records it.
 **Rate limits.** A `RateLimited` event stops only that role: its assignment goes back to the
 front of the queue, other roles' queued work keeps running, and the crew pauses only when every
 queued assignment belongs to a limited role (`runtime.limits`, `limit_pause`; the role shows
-`rate limit`). Agents report the reset as Unix seconds. The crew resumes by itself at the reset
+`rate limit`). Codex reports Unix seconds and uses the latest reset across exhausted windows.
+Agy can report a relative reset. The crew resumes by itself at the reset
 plus 30 s, unless the user paused, stopped, resumed or restarted it since. With no reset time it
 stays paused and says so (`reset time unknown`). A reset in the past or inside the margin still
 waits at least 60 s from the hit; repeated hits of one role without a finished turn double the
@@ -1383,9 +1379,7 @@ active gives way to the title and State.
   reason and `r` retries. When ready, a stored model missing from the catalog is marked
   `not offered` and blocks starting. When unavailable, the stored choice can be used. An empty
   model is saved on the new crew as the live default's ID if the catalog is ready.
-  `git` needs a clean repository root on a branch with a commit: on a dirty root (any preset but `review-only`) the
-  Changes row says `git needs a clean tree: commit/stash or pick snapshots`, and `enter` shows that
-  reason instead of starting the crew. Folder probes and crew creation, including the final Git
+  If Git mode is blocked, the Changes row explains why, and the arrow keys select snapshots. Folder probes and crew creation, including the final Git
   status check and branch switch, run in the background. After confirmation the dialog shows
   `starting…` and accepts no second start. Closing it leaves the confirmed start running and
   the crew appears in the session list when ready. When a Folder or Changes note exceeds the
@@ -1404,8 +1398,8 @@ active gives way to the title and State.
   `continued` event links the two (not `parent_id`, which cascades deletes). The old session is
   only read. When a role's agent in the chosen preset is disabled, continuation uses the source session's
   last enabled agent or the first enabled agent. The same continuation is available from search
-  and Detail. `o` on the list does nothing (Phase 5 task 9).
-- Shared workspace sessions (Phase 5 task 8): `enter` on a team-workspace session, or on an
+  and Detail.
+- Shared workspace sessions: `enter` on a team-workspace session, or on an
   unpulled `[remote]` row (PullRemote dialog), pulls the snapshot as before (privacy gates, the
   `rw` server lease, the snapshot and session reservations), then continues the local session as
   a crew, exactly like a personal one. The lease and reservations are held only for the pull and
@@ -1416,13 +1410,12 @@ active gives way to the title and State.
 - The console header shows the frag mark, title and a right-aligned filled state pill, followed
   by elapsed work, tokens, approvals and `esc Back`. The pill identifies routing, planning,
   task execution, testing, review, wrap-up, waits, pauses and completion. The title shortens
-  first. Work time stops at the event that starts the current wait and resumes after the answer
-  or resume. Time and tokens (input without cache reads, plus output) are plain totals.
+  first.
 - The left column has rounded Roles, Tasks and Crew panes. Roles show the current state, agent
   badge, model, effort, token total and recent activity. Running subagents come from unmatched
   starts in the current turn. Planner activity shows the plan version, task count and clock.
   Tasks show completion, tries and line counts from the recorded diff. Crew shows folder,
-  tracking, approvals, totals, five-hour usage and any continued session. Short or narrow
+  tracking, approvals, totals, live quotas and any continued session. Short or narrow
   terminals use two summary rows, compact tabs and, at very low heights, borderless input and cards.
 - The body border carries `1 Chat`, `2 Plan`, `3 Diff` and `4 Roles`. A new plan opens its tab
   and Plan shows an empty-state hint until one exists. Question, approval, rate limit, picker and confirmation
@@ -1432,10 +1425,7 @@ active gives way to the title and State.
   sidebar, and `a m e o` change it (in Diff, `m` merges when offered). The footer shows keys
   for the active pane. `esc` returns to the list while the crew runs. Unsent input stays with
   the crew. Slash commands include `/pause /resume /steer /stop /fix /model /effort /agent /approvals`.
-  Values in agent, model and effort commands filter their live pickers. Confirm a row to apply
-  it. An unavailable catalog leaves the role as it is and offers Retry. F2 opens scrollable
-  details. A refreshed catalog requires renewed confirmation and a pending choice is rejected
-  if its role's agent or model changed. The footer keeps Esc and Keys visible when they fit.
+  F2 opens scrollable picker details. Refreshing a catalog requires renewed confirmation.
 - Chat projects events into role-turn blocks. A bold agent-colored role header shows the model,
   effort, task number, retry and local clock. Older turns fall back to the current role
   configuration. At narrow widths the header drops model and effort and tools use less padding.
@@ -1452,8 +1442,7 @@ active gives way to the title and State.
   Tasks show status or line changes, wrapped details, verification, attempts and recorded verdicts.
   `↑↓` scrolls and `enter` folds or expands selected task details. Text sent while Plan is open is a
   plan change for the Coordinator.
-  Diff lists
-  tasks and indented files with line counts and shows snapshot store or Git branch facts.
+  Diff lists tasks and their files with line counts, plus snapshot or Git branch details.
   The selected patch sits beside the list, or below it in a narrow pane. It marks files outside
   the crew folder and scrolls with PgUp/PgDn. `u` requires typed confirmation for snapshot file
   or task undo and Git task revert. Git merge, keep and discard use `frag crew finish`.
@@ -1480,8 +1469,9 @@ active gives way to the title and State.
   read on every fetch). For tests and the tmux check
   (`tests/fixtures/crew/tmux-console.json`); never set it for normal use.
 
-**Settings Roles tab.** "<Role> default" rows edit `[crew.roles.<role>]` (`a` switches the agent
-to that agent's defaults, `m` and `e` type model and effort, `x` returns to the built-in). "<Role>
+**Settings Roles tab.** "<Role> default" rows edit `[crew.roles.<role>]` (`a` opens
+the live agent picker, `m` and `e` open the live model and effort pickers, and
+`x` restores the built-in default). "<Role>
 prompt" rows open `roles/<role>.md` in `$VISUAL` / `$EDITOR` (a missing file starts from the
 additions template with the built-in prompt quoted in an HTML comment). User presets list with
 `r` rename and `x` delete (asked twice). Role spec and preset changes go through `config.toml`
@@ -1546,8 +1536,7 @@ list tools between turns; calls require an active turn for its role and the matc
 `notify` (false), `stall_minutes` (10, 0 = off), `fresh_context_pct` (70,
 0 = off, at most 100), `snapshot_max_files` (20000), `snapshot_max_file_mb` (5). `[crew.roles.<role>]` (`agent`, `model`, `effort`, `subagents`) and `[crew.presets.<name>]`
 (role = spec string). An omitted or empty `model` uses the agent's default, and an omitted
-or empty `effort` lets the agent choose. Unknown keys are rejected, except the removed
-`budget_tokens` and `budget_minutes`, which are ignored.
+or empty `effort` lets the agent choose. Unknown keys are rejected.
 
 **Live checks (Phase 2b).** Authenticated checks used read-only credential mounts and disposable
 frag homes. Claude Haiku 5.5 low completed a snapshots task through Executor, Tester and Reviewer,

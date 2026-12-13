@@ -20,7 +20,9 @@ any session, including an old one, continues as a crew.
 - **TUI**: session list with sorting and filters, grouped full-text search, session detail
   and a settings modal. It adapts to narrow and low terminals.
 - **Per-role choices**: agent, model and effort per crew role, with role defaults and presets in
-  `config.toml` (Settings, Roles tab).
+  `config.toml` (Settings, Roles tab). Model and effort pickers use live agent catalogs.
+- **Usage**. Press `u` or run `frag usage` for live subscription quotas and local usage stats.
+  Quotas and catalogs have no disk cache. frag's curl calls ignore `~/.curlrc`.
 - **Curation**: subagent runs, one-shot `-p`/`exec` calls and empty sessions are hidden by
   default (`frag ls --all` shows them). Deletion goes to a trash first.
 
@@ -80,14 +82,18 @@ Presets: `default` (all five roles), `cheap` (Coordinator, Executor, Reviewer on
 and `review-only` (reviews current changes, no Planner). Save your own with `ctrl+s`; they go to
 `[crew.presets.<name>]` in `config.toml`.
 
-Safety:
-- Approvals default to `auto`. `ask` shows a card for every permission request (Deny is
-  preselected); `bypass` needs the typed word `bypass`.
+The console shows Chat, Plan, Diff and Roles. Diff previews edits while the Executor works.
+
+- Approvals default to `auto`. `ask` shows a card for permission requests. Deny is preselected.
+  `bypass` requires typing `bypass`.
 - Planner and Reviewer are read-only. The Coordinator has no file tools.
 - Changes are tracked: `snapshots` (private store, per task or file undo), `git` (a branch
   `frag/<session>`, one commit per accepted task, never pushed) or `off`. Undo and discarding
-  a branch need typed confirmation.
-- A crew has no token or time limit. An agent's rate limit pauses it; it resumes by itself after a reset.
+  a branch need typed confirmation. In Git mode, frag names new protected files and leaves
+  them out of commits, including `.env`, `.ssh`, agent directories and build output such as
+  `target`.
+- A crew has no token or time limit. A rate-limited role waits for its reset. Other roles can
+  keep working.
 
 ## Memory
 

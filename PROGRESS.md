@@ -1007,3 +1007,19 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
 - A rate limit from a role's replaced agent/model (live driver differs from the role spec) only
   requeues the turn: no limit, no strike for the new model.
 - 7 new tests; 600 workspace tests (twice), strict all-targets Clippy 0 warnings. No TUI change.
+
+### 2026-12-13 · crew phase 14: live data and console design
+- Quotas, models and efforts come from the agents, with no disk caches. Failed refreshes
+  clear stale values. Crews have no token or time limits and count new input plus output.
+- Reworked the console to follow the design screens. The New session and Continue dialogs,
+  console and Settings use live pickers. Diff shows edits while the Executor runs and switches
+  to the captured patch. Approval cards show the full request before Allow.
+- Git capture names and excludes new protected files, even when staged. Snapshot undo checks
+  live files before restoring them. Git revert, merge and discard handle conflicts and branch
+  changes. Claude quota polling asks the CLI to renew an expired login before reporting expiry.
+- Offline builds, strict Clippy and workspace tests passed in the work-package reports.
+  Final count: 738 workspace tests. The separate capture test rendered all
+  18 design screens at five sizes with mock data. Mock tmux checks covered the console and
+  the live-to-captured Diff transition. An isolated Claude startup probe wrote no transcript.
+- Open: verify Claude login renewal with a signed-in account, run a real crew with this version,
+  and check the real TUI in tmux at 160x8, 120x30, 60x16 and 50x30.

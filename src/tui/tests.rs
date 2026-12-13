@@ -66,10 +66,14 @@ fn fx() -> Fx {
     Fx { app, dir, claude_sid: sa, mixed_sid: sb }
 }
 
-fn render_buffer(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
+fn render_terminal(app: &mut App, w: u16, h: u16) -> Terminal<TestBackend> {
     let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
     t.draw(|f| ui::draw(f, app)).unwrap();
-    t.backend().buffer().clone()
+    t
+}
+
+fn render_buffer(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
+    render_terminal(app, w, h).backend().buffer().clone()
 }
 
 fn buffer_text(b: &ratatui::buffer::Buffer) -> String {
@@ -265,7 +269,7 @@ fn search_enter_routes_input_to_the_new_crew_and_esc_restores_search() {
     f.app.on_key(code(KeyCode::Enter));
     assert!(render(&mut f.app, 120, 30).contains("Continue as crew"));
     f.app.on_key(code(KeyCode::Esc));
-    assert_eq!(f.app.search.as_ref().map(|s| s.query.as_str()), Some("pelican"));
+    assert_eq!(f.app.search.as_ref().map(|s| s.query.text()), Some("pelican"));
     f.app.on_key(code(KeyCode::Enter));
     confirm_continue(&mut f);
     let sid = continuing_crew(&f, &f.claude_sid).expect("a crew continues the search hit");
@@ -273,7 +277,7 @@ fn search_enter_routes_input_to_the_new_crew_and_esc_restores_search() {
     type_str(&mut f.app, "crew input");
     assert!(matches!(&f.app.screen, Screen::Console(c) if c.sid == sid && c.draft() == "crew input"));
     f.app.on_key(code(KeyCode::Esc));
-    assert_eq!(f.app.search.as_ref().map(|s| s.query.as_str()), Some("pelican"));
+    assert_eq!(f.app.search.as_ref().map(|s| s.query.text()), Some("pelican"));
     f.app.shutdown();
 }
 
@@ -482,7 +486,7 @@ fn search_opens_detail_at_turn() {
     // esc goes back to the search, query and selection kept.
     f.app.on_key(code(KeyCode::Esc));
     assert!(matches!(f.app.screen, Screen::List));
-    assert_eq!(f.app.search.as_ref().map(|s| s.query.as_str()), Some("docs"));
+    assert_eq!(f.app.search.as_ref().map(|s| s.query.text()), Some("docs"));
     f.app.shutdown();
 }
 
@@ -1676,7 +1680,7 @@ fn enter_on_unpulled_rw_remote_session_opens_pull_picker() {
     assert_eq!(p.snap.id, "snap-rw-open");
     assert!(p.acquire_rw_lock);
     assert!(!p.share_as_private);
-    assert_eq!(p.cwd, "/work/alpha");
+    assert_eq!(p.cwd.text(), "/work/alpha");
     let out = render(&mut f.app, 100, 24);
     assert!(out.contains("Pull shared session") && out.contains("Agent") && out.contains("Folder"), "{out}");
 }
@@ -2276,7 +2280,7 @@ fn search_enter_remote_ro_transitions_to_detail_stashes_search_and_esc_returns()
     // `Esc` from Detail returns cleanly to Search with query preserved.
     f.app.on_key(code(KeyCode::Esc));
     assert!(matches!(f.app.screen, Screen::List));
-    assert!(f.app.search.as_ref().is_some_and(|s| s.query == "remote"));
+    assert!(f.app.search.as_ref().is_some_and(|s| s.query.text() == "remote"));
     assert!(f.app.search_back.is_none());
 }
 
@@ -2967,6 +2971,8 @@ fn crew_start_is_pending_once_and_is_hosted_after_the_dialog_closes() -> anyhow:
         Ok(())
     };
     git(&["init", "-q", "-b", "base"])?;
+    git(&["config", "user.name", "F"])?;
+    git(&["config", "user.email", "f@example.invalid"])?;
     git(&["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "Base"])?;
     fx.app.ctx.cfg.crew.changes = Changes::Git;
     fx.app.cwd = folder.display().to_string();
@@ -3004,6 +3010,7 @@ fn quit_cancels_a_hung_crew_start_and_ctrl_c_rolls_back_an_unclaimed_start() -> 
     use std::time::{Duration, Instant};
     for hung in [true, false] {
         let mut fx = fx();
+        fx.app.ctx.store = Store::open(&fx.app.ctx.paths.db)?;
         let folder = fx.dir.path().join("repo");
         fs::create_dir(&folder)?;
         let git = |args: &[&str]| -> anyhow::Result<String> {
@@ -3012,6 +3019,8 @@ fn quit_cancels_a_hung_crew_start_and_ctrl_c_rolls_back_an_unclaimed_start() -> 
             Ok(String::from_utf8(output.stdout)?.trim().to_owned())
         };
         git(&["init", "-q", "-b", "base"])?;
+        git(&["config", "user.name", "F"])?;
+        git(&["config", "user.email", "f@example.invalid"])?;
         fs::write(folder.join(".gitattributes"), "source filter=slow\n")?;
         fs::write(folder.join("source"), "base\n")?;
         git(&["add", "."])?;
@@ -3029,6 +3038,8 @@ fn quit_cancels_a_hung_crew_start_and_ctrl_c_rolls_back_an_unclaimed_start() -> 
             git(&["config", "filter.slow.clean", "sleep 30 & echo $! > ../helper; wait"])?;
         }
         fx.app.on_key(code(KeyCode::Enter));
+        let form = crew_dialog(&mut fx.app);
+        assert!(form.starting, "start was not queued: {:?}", form.error);
         if hung {
             wait_until("startup filter started", || helper.exists());
         } else {
@@ -5084,7 +5095,8 @@ fn crew_bare_approvals_opens_a_picker_and_fix_numbers_pick_tasks() -> anyhow::Re
 }
 
 #[test]
-fn crew_new_dialog_lets_review_only_start_on_a_dirty_git_tree_in_snapshots() -> anyhow::Result<()> {
+fn crew_new_dialog_uses_snapshots_on_a_dirty_git_tree_for_every_preset() -> anyhow::Result<()> {
+    use crate::crew::model::Changes;
     let mut fx = fx();
     let folder = fx.dir.path().join("repo");
     std::fs::create_dir_all(&folder)?;
@@ -5093,45 +5105,30 @@ fn crew_new_dialog_lets_review_only_start_on_a_dirty_git_tree_in_snapshots() -> 
     git(&["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "Base"])?;
     std::fs::write(folder.join("dirty"), "user edit")?;
     fx.app.cwd = folder.display().to_string();
-    fx.app.ctx.cfg.crew.changes = crate::crew::model::Changes::Git;
+    fx.app.ctx.cfg.crew.changes = Changes::Git;
     fx.app.on_key(ch('n'));
     settle_folder(&mut fx.app);
-    let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
-    assert!(form.folder(&fx.app.ctx).is_err(), "default preset keeps the clean-tree rule");
-    let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("git needs a clean tree: commit/stash or pick snapshots"), "{out}");
-    // Enter does not start a crew that would fail: the dialog stays with the reason.
-    fx.app.on_key(KeyEvent::from(KeyCode::Enter));
-    assert!(matches!(&fx.app.dialog, Some(Dialog::CrewNew(form)) if form.error.as_deref()
-        == Some("git needs a clean tree: commit/stash or pick snapshots")));
-    // Narrow terminals wrap the notes under the row instead of cutting them.
-    for (w, h) in [(60, 16), (50, 30)] {
-        let flat = render(&mut fx.app, w, h).replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("git needs a clean tree: commit/stash or pick snapshots"), "{w}x{h}: {flat}");
-        assert!(flat.contains("git repo · main · dirty"), "{w}x{h}: {flat}");
-    }
-    let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
-    form.preset = "review-only".into();
-    assert!(form.folder(&fx.app.ctx).is_ok());
-    // Left from a blocked git (default preset) moves to snapshots, the next mode, not to off.
-    form.preset = "default".into();
-    fx.app.on_key(KeyEvent::from(KeyCode::Down));
-    fx.app.on_key(KeyEvent::from(KeyCode::Down));
-    settle_folder(&mut fx.app);
-    fx.app.on_key(KeyEvent::from(KeyCode::Left));
-    let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
-    assert_eq!(form.changes, crate::crew::model::Changes::Snapshots);
-    form.changes = crate::crew::model::Changes::Git;
-    form.preset = "review-only".into();
-    assert!(form.folder(&fx.app.ctx).is_ok());
+    let form = crew_dialog(&mut fx.app);
+    assert_eq!(form.changes, Changes::Snapshots);
+    assert_eq!(form.preset, "default");
+    fx.app.on_key(code(KeyCode::Down));
+    fx.app.on_key(code(KeyCode::Down));
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
-        let out = render(&mut fx.app, w, h);
-        assert!(out.contains("New session"), "{out}");
+        let flat = render(&mut fx.app, w, h).replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        for text in ["New session", "(•) snapshots", "uncommitted changes · git needs a clean tree", "git repo · main · dirty"] {
+            assert!(flat.contains(text), "{w}x{h}: {text}: {flat}");
+        }
     }
-    let out = render(&mut fx.app, 160, 30);
-    assert!(out.contains("dirty tree: review-only uses snapshots"), "{out}");
-    let flat = render(&mut fx.app, 50, 30).replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(flat.contains("dirty tree: review-only uses snapshots"), "{flat}");
+    let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!("expected crew dialog") };
+    form.preset = "review-only".into();
+    form.changes = Changes::Git;
+    assert!(form.folder(&fx.app.ctx).is_err());
+    fx.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(&fx.app.dialog, Some(Dialog::CrewNew(form)) if form.error.as_deref()
+        == Some("uncommitted changes · git needs a clean tree")));
+    // The disabled Git choice leads to snapshots even with review-only selected.
+    fx.app.on_key(code(KeyCode::Left));
+    assert_eq!(crew_dialog(&mut fx.app).changes, Changes::Snapshots);
     Ok(())
 }
 
@@ -5539,14 +5536,21 @@ fn crew_new_dialog_matches_the_160_by_40_design() -> anyhow::Result<()> {
     let folder = fx.dir.path().join("repo");
     std::fs::create_dir(&folder)?;
     for args in [&["init", "-q", "-b", "feat/crew"][..],
-        &["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "Base"]] {
+        &["config", "user.name", "F"], &["config", "user.email", "f@example.invalid"],
+        &["commit", "-q", "--allow-empty", "-m", "Base"]] {
         assert!(std::process::Command::new("git").current_dir(&folder).args(args).status()?.success());
     }
     fx.app.cwd = "~/repo".into();
     fx.app.on_key(ch('n'));
     type_str(&mut fx.app, "frag crew ls a alias fcl");
-    for _ in 0..3 { fx.app.on_key(code(KeyCode::Down)); }
+    settle_folder(&mut fx.app);
+    assert_eq!(crew_dialog(&mut fx.app).changes, crate::crew::model::Changes::Git);
+    for _ in 0..2 { fx.app.on_key(code(KeyCode::Down)); }
+    // The design shows snapshots chosen by hand in a clean repository.
+    fx.app.on_key(code(KeyCode::Left));
+    fx.app.on_key(code(KeyCode::Down));
     type_str(&mut fx.app, "~/.config/zsh");
+    fx.app.on_key(code(KeyCode::Esc));
     for _ in 0..3 { fx.app.on_key(code(KeyCode::Down)); }
     settle_catalogs(&mut fx.app);
     settle_folder(&mut fx.app);
@@ -5579,7 +5583,7 @@ fn crew_new_dialog_matches_the_160_by_40_design() -> anyhow::Result<()> {
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────╯"#, "\n{out}");
     fx.app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     type_str(&mut fx.app, "frag");
-    assert!(render(&mut fx.app, 160, 40).contains("Save roles as preset › frag▏   enter Save"));
+    assert!(render(&mut fx.app, 160, 40).contains("Save roles as preset › frag   enter Save"));
     fx.app.on_key(code(KeyCode::Esc));
     assert_eq!(crew_pane(&render(&mut fx.app, 160, 40), "New session"), out);
     Ok(())

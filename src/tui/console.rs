@@ -1,4 +1,4 @@
-use super::{crew_card::{Card, Choice, View as CardViewState}, crew_chat::Chat, crew_diff::Diff, crew_input::Input,
+use super::{crew_card::{Card, Choice, View as CardViewState}, crew_chat::Chat, crew_diff::Diff, crew_input::{self, Cursor, Input, Wrapped},
     crew_picker::{self as live_picker, AgentHint, Picker}, crew_state::{role_abbreviation, role_name, task_icon}, theme};
 use crate::cli::Ctx;
 use crate::crew::{changes::{DiffStat, Tracker}, config::{RoleConfig, Roles}, db, engine::Command, model::{Approvals, ContextUsage, Role, Task, TaskStatus}};
@@ -41,7 +41,7 @@ pub struct Console {
     roles_view: crew_tabs::RolesView,
     pub(super) pending: Vec<i64>,
     role_index: usize,
-    role_edit: Option<(RoleEdit, String)>,
+    role_edit: Option<(RoleEdit, Input)>,
     /// Subagent picker of the selected role (`s` in the Roles tab): the cursor.
     subs: Option<usize>,
     /// The open agent, model or effort picker and its role.
@@ -704,7 +704,7 @@ impl Console {
             Choice::Agent(role) => self.open_picker(role, live_picker::Kind::Agent)?,
             Choice::Bypass => {
                 self.close_picker();
-                self.role_edit = Some((RoleEdit::Bypass, String::new()));
+                self.role_edit = Some((RoleEdit::Bypass, Input::default()));
             }
         }
         Ok(None)
@@ -732,17 +732,18 @@ impl Console {
             if key.code == KeyCode::Enter && !text.trim().is_empty() {
                 anyhow::ensure!(!self.read_only(), "crew is read-only");
                 if matches!(edit, RoleEdit::Preset) {
-                    if ctx.cfg.crew.presets.contains_key(&text) && self.overwrite.as_deref() != Some(&text) {
-                        self.overwrite = Some(text.clone());
-                        self.role_edit = Some((edit, text.clone()));
-                        anyhow::bail!("preset {text} exists: press enter again to overwrite it");
+                    if ctx.cfg.crew.presets.contains_key(text.text()) && self.overwrite.as_deref() != Some(text.text()) {
+                        let name = text.text().to_owned();
+                        self.overwrite = Some(name.clone());
+                        self.role_edit = Some((edit, text));
+                        anyhow::bail!("preset {name} exists: press enter again to overwrite it");
                     }
-                    return Ok(Some(Action::Save(text, self.data.row.roles.clone())));
+                    return Ok(Some(Action::Save(text.into_text(), self.data.row.roles.clone())));
                 }
-                anyhow::ensure!(text == "bypass", "type bypass to confirm");
-                return Ok(Some(Action::Command(Command::Approvals(Approvals::Bypass, Some(text)))));
+                anyhow::ensure!(text.text() == "bypass", "type bypass to confirm");
+                return Ok(Some(Action::Command(Command::Approvals(Approvals::Bypass, Some(text.into_text())))));
             }
-            super::app::text_edit(&mut text, key);
+            text.key_line(key);
             self.role_edit = Some((edit, text));
             return Ok(None);
         }
@@ -942,7 +943,7 @@ impl Console {
             "approvals" => {
                 let approvals: Approvals = args.parse().context("usage /approvals auto|bypass|ask")?;
                 if approvals == Approvals::Bypass {
-                    self.role_edit = Some((RoleEdit::Bypass, String::new()));
+                    self.role_edit = Some((RoleEdit::Bypass, Input::default()));
                     return Ok(None);
                 }
                 Command::Approvals(approvals, None)
@@ -1033,7 +1034,7 @@ impl Console {
                         None
                     }
                     KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        self.role_edit = Some((RoleEdit::Preset, String::new()));
+                        self.role_edit = Some((RoleEdit::Preset, Input::default()));
                         None
                     }
                     _ => None,
@@ -1041,6 +1042,22 @@ impl Console {
             }
         }
         Ok(None)
+    }
+
+    pub(super) fn paste(&mut self, text: &str) {
+        if self.read_only() || self.asking.is_some() { return; }
+        self.armed = None;
+        if let Some((_, picker, _)) = &mut self.choose {
+            picker.paste(text);
+        } else if let Some((_, input)) = &mut self.role_edit {
+            input.paste(text, false);
+        } else if !self.panel {
+            let input = self.question_command.as_mut()
+                .or_else(|| self.answer.as_mut().map(|(_, answer)| answer)).unwrap_or(&mut self.input);
+            input.paste(text, true);
+        } else if self.tab == Tab::Diff {
+            self.diff.paste(text);
+        }
     }
 
     pub(super) fn cancel(&mut self) -> bool { self.choose.take().is_some() || self.asking.take().is_some() || self.role_edit.take().is_some() || self.close_picker() || self.subs.take().is_some() || self.diff.cancel() }
@@ -1151,7 +1168,7 @@ fn chat_filter(console: &Console) -> String {
 fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, bare: bool, gap: u16, visible: bool) {
     let data = &console.data;
     let width = area.width.saturating_sub(if bare { 0 } else { 4 });
-    let focused = !console.panel && !console.read_only();
+    let focused = !console.panel && !console.read_only() && !console.choosing() && console.role_edit.is_none();
     let input = console.active_input();
     let prompt = if console.read_only() { "Message · Read-only" }
         else if console.question_command.is_some() { "Command" }
@@ -1160,15 +1177,15 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
         .and_then(|s| s.parse().ok()).or_else(|| data.card.as_ref().filter(|c| c.takes_answer()).map(|c| c.role));
     let target = role_name(addressed.unwrap_or(Role::Coordinator));
     let empty = input.text().is_empty();
-    let input_prefix = if console.read_only() { if bare { prompt.into() } else { String::new() } }
+    let input_prefix = if console.read_only() { if bare { prompt.to_owned() } else { String::new() } }
         else if bare { format!("{prompt} › ") } else { "› ".into() };
     let placeholder = if console.read_only() { "" }
         else if prompt == "Answer" { "Type an answer" }
         else if prompt == "Command" { "/command · F4 Answer" }
         else if width < 82 || narrow && width < 90 { "to Coordinator · @role · /command" }
         else { "Write to the Coordinator; @role for one role; / for commands such as /approvals" };
-    let input_rows = super::crew_input::wrap(&format!("{input_prefix}{}",
-        if empty { placeholder.into() } else { input.display(focused) }), usize::from(width));
+    let text_style = if empty || console.read_only() { theme::dim() } else { theme::plain() };
+    let input_rows = Wrapped::new(input, &input_prefix, placeholder, usize::from(width), text_style, focused && visible);
     let border = if bare { 0 } else { 2 };
     let has_card = !console.team && (data.card.is_some() || console.role_edit.is_some() || console.choosing()
         || console.tab == Tab::Diff && ((console.panel && console.diff.confirming()) || data.can_finish()));
@@ -1183,7 +1200,7 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
         let cap = usize::from((room + if bare { 2 } else { 1 }).clamp(1, if bare { 2 } else { most }));
         console_card(console, width, bare, cap)
     }).flatten();
-    let card_height = card.as_ref().map_or(0, |(_, _, _, rows)| rows.len() as u16 + border.max(1));
+    let card_height = card.as_ref().map_or(0, |(_, _, _, rows, _)| rows.len() as u16 + border.max(1));
     let notice_height = u16::from(console.read_only());
     let [body, _, card_area, _, input] = Layout::vertical([
         Constraint::Min(0), Constraint::Length(card_gap), Constraint::Length(card_height),
@@ -1241,10 +1258,10 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
         }
     }
 
-    if let Some((mut heading, mut detail, mut style, mut rows)) = card {
+    if let Some((mut heading, mut detail, mut style, mut rows, mut cursor)) = card {
         let actual = usize::from(card_area.height.saturating_sub(border.max(1)));
         if actual < rows.len() && let Some(view) = console_card(console, width, bare, actual) {
-            (heading, detail, style, rows) = view;
+            (heading, detail, style, rows, cursor) = view;
         }
         let mut view = console.card_view.get();
         if visible && view.readable && data.card.as_ref().is_some_and(|card| card.id == view.id && card.is_permission()) {
@@ -1269,15 +1286,21 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
         }
         if !visible || card_area.height < border.max(1) { view.permission_choice = None; }
         console.card_view.set(view);
-        if bare {
+        let content = if bare {
             let [head, content] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(card_area);
             one(frame, head, Line::styled(heading, style.patch(theme::bold())));
             frame.render_widget(Paragraph::new(rows), content);
+            content
         } else {
             let pane = super::ui::crew_pane(title(&heading, style), style);
             let pane = if title(heading, style).width() + note(&detail).width() + 2 <= usize::from(card_area.width)
                 && !detail.is_empty() { pane.title(note(detail)) } else { pane };
+            let content = pane.inner(card_area);
             frame.render_widget(Paragraph::new(rows).block(pane), card_area);
+            content
+        };
+        if visible && let Some((column, row)) = cursor {
+            crew_input::place_cursor(frame, content, Some(column), row);
         }
     }
 
@@ -1286,24 +1309,21 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
         input_pane = input_pane.title(note(format!("to {target}")))
             .title_bottom(note("alt+enter New line · ↑ History"));
     }
-    let text_style = if empty || console.read_only() { theme::dim() } else { theme::plain() };
-    let rows = super::crew_input::window(&input_rows, usize::from(input_lines));
-    let mut rows = rows.split('\n').map(|row| Line::styled(row.to_owned(), text_style)).collect::<Vec<_>>();
-    if let Some(first) = rows.first_mut()
-        && let Some(text) = first.to_string().strip_prefix(&input_prefix) {
-        *first = Line::from(vec![Span::styled(input_prefix, theme::key()), Span::styled(text.to_owned(), text_style)]);
-    }
-    let input_widget = Paragraph::new(rows);
-    frame.render_widget(if bare { input_widget } else { input_widget.block(input_pane) }, input);
+    let input = if bare { input } else {
+        let inner = input_pane.inner(input);
+        frame.render_widget(input_pane, input);
+        inner
+    };
+    input_rows.draw(frame, input);
 }
 
-type CardView = (String, String, Style, Vec<Line<'static>>);
+type CardView = (String, String, Style, Vec<Line<'static>>, Cursor);
 
 fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option<CardView> {
     if let Some((role, picker, _)) = &console.choose {
-        let (mut heading, note, rows) = console.with_picker(*role, picker.agent(), |data| picker.card(&data, usize::from(width), cap));
+        let (mut heading, note, rows, cursor) = console.with_picker(*role, picker.agent(), |data| picker.card(&data, usize::from(width), cap));
         if bare && !note.is_empty() { heading = format!("{heading} · {note}"); }
-        return Some((heading, note, theme::accent(), rows));
+        return Some((heading, note, theme::accent(), rows, cursor.map(|column| (column, 0))));
     }
     if let Some((role, want, _)) = &console.asking {
         let agent = match want {
@@ -1311,19 +1331,18 @@ fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option
             Want::On(spec) => Some(spec.agent),
         };
         return Some((format!("Change {}", role_name(*role)), String::new(), theme::accent(),
-            vec![Line::styled(agent.map_or_else(String::new, live_picker::asking), theme::dim())]));
+            vec![Line::styled(agent.map_or_else(String::new, live_picker::asking), theme::dim())], None));
     }
     if let Some((edit, text)) = &console.role_edit {
         let label = match edit { RoleEdit::Preset => "Preset name",
             RoleEdit::Bypass => "Bypass skips write approvals. Type bypass to confirm" }.to_owned();
-        let rows = super::crew_input::wrap(&format!("{label} › {text}▏"), usize::from(width));
-        let content = super::crew_input::window(&rows, cap);
-        let rows = content.split('\n').map(|row| Line::raw(row.to_owned())).collect();
-        return Some((label, String::new(), theme::accent(), rows));
+        let prefix = if matches!(edit, RoleEdit::Bypass) { "Type bypass › ".to_owned() } else { format!("{label} › ") };
+        let (line, cursor) = text.line(Line::raw(prefix), usize::from(width), theme::plain(), true);
+        return Some((label, String::new(), theme::accent(), vec![line], cursor.map(|column| (column, 0))));
     }
     if console.tab == Tab::Diff && console.panel && console.diff.confirming() {
-        let (heading, rows) = console.diff.confirmation(&console.data.tracker, usize::from(width), cap)?;
-        return Some((heading, String::new(), theme::err(), rows));
+        let (heading, rows, cursor) = console.diff.confirmation(&console.data.tracker, usize::from(width), cap)?;
+        return Some((heading, String::new(), theme::err(), rows, cursor));
     }
     if console.tab == Tab::Diff && console.data.can_finish() {
         let tracker = &console.data.tracker;
@@ -1346,7 +1365,7 @@ fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option
                 |path| wrap(super::crew_diff::protected_notice(path)))
         };
         rows.truncate(cap);
-        return Some((format!("Session branch · {branch}"), String::new(), theme::accent(), rows));
+        return Some((format!("Session branch · {branch}"), String::new(), theme::accent(), rows, None));
     }
     let card = console.data.card.as_ref()?;
     let mut rate = None;
@@ -1379,7 +1398,7 @@ fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option
         note = if note.is_empty() { progress } else { format!("{progress} · {note}") };
     }
     if bare && !note.is_empty() { heading.push_str(&format!(" · {note}")); }
-    Some((heading, note, card.style(), rows))
+    Some((heading, note, card.style(), rows, None))
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option<&str>) {

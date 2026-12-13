@@ -588,6 +588,13 @@ borders. Palette 0, 7 and 15 are never a text color on the default background (l
 set them to the background color); palette 8 and 15 only appear together (the selection).
 `NO_COLOR` leaves bold, italic and reversed text only.
 
+**Text fields.** All text inputs share the terminal's block cursor. Left and Right move by
+grapheme; Ctrl+Left/Right and Alt+B/F move by word. Home and End go to the ends of the
+logical line. Ctrl+W and Alt+Backspace delete back one word, Ctrl+U deletes to the start,
+and Delete removes the next grapheme. Bracketed paste inserts at the cursor. Single-line
+fields scroll horizontally; Answer, Command and Message wrap at display-cell boundaries
+and scroll to keep the cursor visible. Screen actions take precedence over editing keys.
+
 **Session list** (start screen). Tabs with counts under the current filter: Active / Archived /
 Hidden / Trash (`A`/`tab` cycles). Columns: Session (title), Agent (the agents the session lives
 in, each once: `CL` for Claude, `CX` for Codex, `AG` for Agy), Folder (up to 48 columns,
@@ -1259,13 +1266,12 @@ review of the current changes instead of a Coordinator plan. frag adds task 1 `R
 changes` whose details hold the scope: in a git repo `git status --short`, the branch against its
 base (`origin/HEAD`, else `main` or `master`: log and diff stat) and `git diff HEAD` (bounded);
 elsewhere the request names the files. In git changes mode on a dirty tree (uncommitted or
-untracked files) a `review-only` crew starts anyway (also without a goal: a New crew from the
-dialog then opens idle) in snapshots mode for that crew:
+untracked files) a `review-only` crew started from the CLI falls back to snapshots for that crew:
 it never touches the user's uncommitted files or branch. `frag crew start` prints and the Chat
 shows `Dirty tree: review-only uses snapshots (your uncommitted files and branch stay as they
-are)`; the New crew dialog offers git mode on a dirty repository root only for `review-only` and
-its Changes row reads `git · dirty tree: review-only uses snapshots`. Other presets keep the
-clean-tree rule. The Tester (when on and `test = auto`) runs the tests,
+are)`. Other presets keep the clean-tree rule. The New session dialog selects snapshots on a
+dirty tree for every preset and shows the reason on the Changes row. A New crew with no goal
+opens idle. The Tester (when on and `test = auto`) runs the tests,
 then the Reviewer (when on and `review = auto`) reports findings; with both off the crew starts
 normally. The last report accepts task 1 and gives the Coordinator all findings: its next
 `crew_set_tasks` adds them as `proposed` tasks, which never run on their own, and the Chat shows
@@ -1431,8 +1437,21 @@ active gives way to the title and State.
   reason and `r` retries. When ready, a stored model missing from the catalog is marked
   `not offered` and blocks starting. When unavailable, the stored choice can be used. An empty
   model is saved on the new crew as the live default's ID if the catalog is ready.
-  Git mode needs a Git name and email; without them the crew does not start.
-  If Git mode is blocked, the Changes row explains why, and the arrow keys select snapshots. Folder probes and crew creation, including the final Git
+  Typing in Folder or Track also opens path suggestions below the field. Earlier session
+  folders come first, then children of the typed path, then fuzzy matches under home.
+  Paths support `~` and relative input. Track also completes the comma-separated entry at
+  the cursor, with relative paths based on the crew folder. Rows show Git repository and
+  branch information. Up and Down choose a row, Tab completes it (or the first suggestion),
+  Enter accepts the choice, and Esc closes the list. With no selection, Enter keeps the
+  typed path. Background walks are cancelled on edits or close and bounded by time, depth
+  and entries. The home walk skips hidden paths, `node_modules`, `target`, links and mounts.
+  The shared file search uses Git's tracked and non-ignored untracked files in a repository,
+  or a bounded walk outside one, and excludes protected paths.
+  The background Folder probe selects Git only for a clean repository root on a branch with
+  a commit and a Git name and email. Otherwise it selects snapshots and the Changes row
+  explains why. Changes selected by hand and an Off default from Settings take precedence
+  until the dialog closes. Home itself skips the Git status scan. Results for earlier folder
+  values are discarded. Folder probes and crew creation, including the final Git
   status check and branch switch, run in the background. After confirmation the dialog shows
   `starting…` and accepts no second start. Closing it leaves the confirmed start running and
   the crew appears in the session list when ready. When a Folder or Changes note exceeds the

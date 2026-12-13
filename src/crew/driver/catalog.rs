@@ -7,25 +7,27 @@ use crate::query_child::QueryChild;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// For the whole probe; the child's process group is killed at the end.
 const LIMIT: Duration = Duration::from_secs(20);
 const MAX_PAGES: usize = 20;
 
+/// Catalog and quota renewal share Claude's OAuth state.
+pub(crate) fn lock_claude_query() -> MutexGuard<'static, ()> {
+    static QUERY: Mutex<()> = Mutex::new(());
+    QUERY.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 /// Starts the agent in frag's home with an empty working folder, so no project setup is read.
 pub fn fetch(paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<Vec<ModelInfo>> {
+    let _claude_query = (agent == AgentKind::Claude).then(lock_claude_query);
     let binary = &cfg.agent(agent).binary;
     let cwd = tempfile::tempdir()?;
     let end = Instant::now() + LIMIT;
     let mut command = match agent {
-        AgentKind::Claude => {
-            let mut command = Command::new(binary);
-            // Strict without a config: the user's MCP servers are not started for a question.
-            command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config"])
-                .env("CLAUDE_CONFIG_DIR", paths.claude_root());
-            command
-        }
+        AgentKind::Claude => claude_query(paths, cfg),
         AgentKind::Codex => {
             let mut command = Command::new(binary);
             command.arg("app-server").env("CODEX_HOME", paths.codex_root());
@@ -50,9 +52,30 @@ pub fn fetch(paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<Vec<ModelI
     Ok(models)
 }
 
+fn claude_query(paths: &Paths, cfg: &Config) -> Command {
+    let mut command = Command::new(&cfg.agent(AgentKind::Claude).binary);
+    // Strict without a config: the user's MCP servers are not started for a question.
+    command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json",
+        "--verbose", "--strict-mcp-config", "--no-session-persistence"])
+        .env("CLAUDE_CONFIG_DIR", paths.claude_root()).env_remove("FRAG_WORKSPACE");
+    command
+}
+
+fn claude_initialize() -> Value {
+    json!({"type":"control_request","request_id":"1","request":{"subtype":"initialize","hooks":{}}})
+}
+
+/// Caller holds the Claude query lock. Let the CLI finish startup and exit after EOF.
+pub(crate) fn try_claude_renewal(paths: &Paths, cfg: &Config, limit: Duration) {
+    let Ok(cwd) = tempfile::tempdir() else { return };
+    let request = format!("{}\n", claude_initialize());
+    let _ = QueryChild::output(claude_query(paths, cfg).current_dir(cwd.path()),
+        request.as_bytes(), Instant::now() + limit);
+}
+
 fn claude(command: &mut Command, end: Instant) -> Result<Vec<ModelInfo>> {
     let mut child = QueryChild::spawn(command, end)?;
-    child.send(&json!({"type":"control_request","request_id":"1","request":{"subtype":"initialize","hooks":{}}}))?;
+    child.send(&claude_initialize())?;
     let frame = child.reply(end, |frame| frame["type"] == "control_response" && frame["response"]["request_id"] == "1")
         .context("Claude initialize failed")?;
     ensure!(frame["response"]["subtype"] == "success", "Claude rejected initialize");

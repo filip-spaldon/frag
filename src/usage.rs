@@ -4,16 +4,20 @@
 
 use crate::cli::home_rel;
 use crate::config::{Config, Paths};
+use crate::crew::driver::catalog::{lock_claude_query, try_claude_renewal};
 use crate::model::{AgentKind, now_ms};
 use crate::query_child::QueryChild;
 use crate::store::Store;
 use chrono::{DateTime, Local, TimeZone, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::{HashMap, hash_map::RandomState};
 use std::fs;
+use std::hash::BuildHasher;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -148,7 +152,8 @@ fn default_source(agent: AgentKind) -> &'static str {
 
 pub fn fetch_live(paths: &Paths, cfg: &Config, agent: AgentKind) -> LiveQuota {
     match agent {
-        AgentKind::Claude => fetch_claude_live(paths),
+        AgentKind::Claude => fetch_claude_live(paths, cfg, &mut claude_usage_command(CLAUDE_USAGE_URL),
+            Duration::from_secs(20)),
         AgentKind::Codex => fetch_codex_live(paths, cfg),
         AgentKind::Agy => fetch_agy_live(paths, cfg),
     }
@@ -156,17 +161,41 @@ pub fn fetch_live(paths: &Paths, cfg: &Config, agent: AgentKind) -> LiveQuota {
 
 // ---------- Claude ----------
 
-fn fetch_claude_live(paths: &Paths) -> LiveQuota {
+struct ClaudeLogin {
+    token: String,
+    expires_at_ms: Option<i64>,
+    tier: Option<String>,
+}
+
+impl ClaudeLogin {
+    fn read(root: &Path) -> Option<Self> {
+        let creds = read_claude_credentials(root)?;
+        let oauth = creds.get("claudeAiOauth")?;
+        Some(Self {
+            token: oauth.get("accessToken")?.as_str().filter(|token| !token.is_empty())?.to_owned(),
+            expires_at_ms: oauth.get("expiresAt").and_then(Value::as_i64),
+            tier: oauth.get("subscriptionType").and_then(Value::as_str).map(capitalize_plan),
+        })
+    }
+
+    fn expired(&self) -> bool {
+        self.expires_at_ms.is_some_and(|expires| expires <= now_ms())
+    }
+
+    fn generation(&self) -> u64 {
+        static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        HASHER.hash_one((&self.token, self.expires_at_ms))
+    }
+}
+
+enum ClaudeUsageError {
+    Expired,
+    Unavailable(String),
+}
+
+fn fetch_claude_live(paths: &Paths, cfg: &Config, usage: &mut Command, renewal_limit: Duration) -> LiveQuota {
     let root = paths.claude_root();
     let mut out = LiveQuota { source: default_source(AgentKind::Claude).into(), ..LiveQuota::default() };
-
-    let creds = read_claude_credentials(&root);
-    let oauth = creds.as_ref().and_then(|v| v.get("claudeAiOauth"));
-    let token = oauth.and_then(|o| o.get("accessToken")).and_then(Value::as_str).map(str::to_string);
-    out.tier = oauth
-        .and_then(|o| o.get("subscriptionType"))
-        .and_then(Value::as_str)
-        .map(capitalize_plan);
 
     // Optional email from `.claude.json` in frag's Claude home.
     if let Ok(s) = fs::read_to_string(root.join(".claude.json"))
@@ -178,50 +207,93 @@ fn fetch_claude_live(paths: &Paths) -> LiveQuota {
             .map(str::to_string);
     }
 
-    let Some(token) = token.filter(|t| !t.is_empty()) else {
+    let Some(login) = ClaudeLogin::read(&root) else {
         out.status = Some("not signed in (run `frag login claude`)".into());
         return out;
     };
-
-    let output = QueryChild::output(&mut claude_usage_command(CLAUDE_USAGE_URL),
-        claude_auth_header(&token).as_bytes(), Instant::now() + Duration::from_secs(12));
-
-    let output = match output {
-        Ok(output) => output,
-        Err(error) => {
-            out.status = Some(if error.kind() == io::ErrorKind::TimedOut { "network timeout" } else { "curl unavailable" }.into());
-            return out;
+    let result = fetch_claude_limits(usage, &login);
+    out.tier = login.tier.clone();
+    let result = match result {
+        Err(ClaudeUsageError::Expired) => {
+            retry_claude_limits(paths, cfg, usage, renewal_limit, login.generation(), &mut out)
         }
+        result => result,
     };
+
+    match result {
+        Ok(limits) => {
+            out.limits = limits;
+            out.fetched_at_ms = now_ms();
+        }
+        Err(ClaudeUsageError::Expired) => out.status = Some("auth expired (run `frag login claude`)".into()),
+        Err(ClaudeUsageError::Unavailable(message)) => out.status = Some(message),
+    }
+    out
+}
+
+/// Whether a login that could not be renewed may be tried again.
+fn renewal_due(since: Duration) -> bool { since >= Duration::from_secs(15 * 60) }
+
+fn retry_claude_limits(
+    paths: &Paths, cfg: &Config, usage: &mut Command, renewal_limit: Duration, failed: u64, out: &mut LiveQuota,
+) -> Result<Vec<QuotaWindow>, ClaudeUsageError> {
+    use ClaudeUsageError::Expired;
+    // Keep only an in-memory fingerprint of the last attempt per home. An attempt without a network
+    // fails too, so the same login gets another one later.
+    static ATTEMPTED: LazyLock<Mutex<HashMap<PathBuf, (u64, Instant)>>> = LazyLock::new(Mutex::default);
+    let _query = lock_claude_query();
+    let root = paths.claude_root();
+    let mut login = ClaudeLogin::read(&root).ok_or(Expired)?;
+    let generation = login.generation();
+    // A catalog query or running role may have renewed the login while we waited.
+    if generation != failed && !login.expired() {
+        let result = fetch_claude_limits(usage, &login);
+        out.tier = login.tier;
+        return result;
+    }
+    let mut attempted = ATTEMPTED.lock().unwrap_or_else(|error| error.into_inner());
+    if attempted.get(&root).is_some_and(|(last, at)| *last == generation && !renewal_due(at.elapsed())) {
+        return Err(Expired);
+    }
+    attempted.insert(root.clone(), (generation, Instant::now()));
+    try_claude_renewal(paths, cfg, renewal_limit);
+    login = ClaudeLogin::read(&root).ok_or(Expired)?;
+    let result = fetch_claude_limits(usage, &login);
+    if matches!(result, Err(Expired)) {
+        attempted.insert(root, (login.generation(), Instant::now()));
+    }
+    out.tier = login.tier;
+    result
+}
+
+fn fetch_claude_limits(usage: &mut Command, login: &ClaudeLogin) -> Result<Vec<QuotaWindow>, ClaudeUsageError> {
+    use ClaudeUsageError::{Expired, Unavailable};
+    if login.expired() {
+        return Err(Expired);
+    }
+    let output = QueryChild::output(usage,
+        claude_auth_header(&login.token).as_bytes(), Instant::now() + Duration::from_secs(12))
+        .map_err(|error| Unavailable(if error.kind() == io::ErrorKind::TimedOut {
+            "network timeout"
+        } else { "curl unavailable" }.into()))?;
     if !output.status.success() {
-        out.status = Some("network error".into());
-        return out;
+        return Err(Unavailable("network error".into()));
     }
 
     let raw = String::from_utf8_lossy(&output.stdout);
     let (body, code_str) = raw.rsplit_once('\n').unwrap_or((&raw, ""));
     let code: u16 = code_str.trim().parse().unwrap_or(0);
     if code == 429 {
-        out.status = Some("rate limited (429)".into());
-        return out;
+        return Err(Unavailable("rate limited (429)".into()));
     }
-    if code == 401 || code == 403 {
-        out.status = Some("auth expired (run `frag login claude`)".into());
-        return out;
+    if code == 401 {
+        return Err(Expired);
     }
     if !(200..300).contains(&code) {
-        out.status = Some(format!("HTTP {code}"));
-        return out;
+        return Err(Unavailable(format!("HTTP {code}")));
     }
 
-    match parse_claude_usage(body) {
-        Ok(limits) => {
-            out.limits = limits;
-            out.fetched_at_ms = now_ms();
-        }
-        Err(msg) => out.status = Some(msg),
-    }
-    out
+    parse_claude_usage(body).map_err(Unavailable)
 }
 
 /// The request without its login: every process of the machine can read a command line.
@@ -807,6 +879,164 @@ pub fn fmt_tokens(n: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+    struct ClaudeRenewalFixture {
+        _dir: tempfile::TempDir,
+        paths: Paths,
+        cfg: Config,
+    }
+
+    impl ClaudeRenewalFixture {
+        fn new(expired: bool, action: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::with_home(dir.path());
+            let root = paths.claude_root();
+            fs::create_dir_all(&root).unwrap();
+            let expires = if expired { 1 } else { i64::MAX };
+            fs::write(root.join(".credentials.json"), json!({
+                "claudeAiOauth": {"accessToken": "mock-old", "expiresAt": expires}
+            }).to_string()).unwrap();
+
+            let script = dir.path().join("claude-mock");
+            let setup = r#"#!/bin/sh
+set -eu
+test "${FRAG_WORKSPACE-unset}" = unset
+test "$*" = "-p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config --no-session-persistence"
+read -r request
+case "$request" in
+    *'"subtype":"initialize"'*) ;;
+    *) exit 2 ;;
+esac
+if read -r extra; then exit 2; fi
+printf '%s\n' "$$" >> "$CLAUDE_CONFIG_DIR/renewal-pids"
+"#;
+            fs::write(&script, format!("{setup}{action}\n")).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut cfg = Config::default();
+            cfg.agents.claude.binary = script.to_string_lossy().into_owned();
+            Self { _dir: dir, paths, cfg }
+        }
+
+        fn fetch(&self, usage: &mut Command, limit: Duration) -> LiveQuota {
+            fetch_claude_live(&self.paths, &self.cfg, usage, limit)
+        }
+
+        fn attempts(&self) -> Vec<String> {
+            fs::read_to_string(self.paths.claude_root().join("renewal-pids")).unwrap()
+                .lines().map(str::to_owned).collect()
+        }
+    }
+
+    const MOCK_RENEW_CLAUDE: &str = r#"
+printf '%s\n' '{"claudeAiOauth":{"accessToken":"mock-new","expiresAt":9223372036854775807,"subscriptionType":"max"}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
+"#;
+    const CLAUDE_EXPIRED_STATUS: Option<&str> = Some("auth expired (run `frag login claude`)");
+
+    fn claude_usage_endpoint(
+        dir: &Path, requests: &'static [(&'static str, u16)],
+    ) -> (Command, thread::JoinHandle<()>) {
+        let socket = dir.join("usage.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            for &(token, code) in requests {
+                let mut connection = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                            thread::sleep(Duration::from_millis(5)),
+                        Err(error) => panic!("missing local usage request: {error}"),
+                    }
+                };
+                connection.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let has_header = BufReader::new(&connection).lines().map(Result::unwrap)
+                    .take_while(|line| !line.is_empty()).any(|line| line == format!("Authorization: Bearer {token}"));
+                assert!(has_header);
+                let body = r#"{"five_hour":{"utilization":24}}"#;
+                write!(connection, "HTTP/1.1 {code} response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()).unwrap();
+            }
+        });
+        let mut usage = claude_usage_command("http://localhost/usage");
+        usage.args(["--noproxy", "*", "--unix-socket"]).arg(socket);
+        (usage, server)
+    }
+
+    #[test]
+    fn claude_usage_renews_an_expired_login_before_requesting_quota() {
+        let fixture = ClaudeRenewalFixture::new(true, MOCK_RENEW_CLAUDE);
+        let (mut usage, server) = claude_usage_endpoint(fixture._dir.path(), &[("mock-new", 200)]);
+        let quota = fixture.fetch(&mut usage, Duration::from_secs(3));
+        assert_eq!(quota.status, None);
+        assert_eq!(quota.tier.as_deref(), Some("Max"));
+        assert_eq!(quota.limits[0].percent, 0.24);
+        assert_eq!(fixture.attempts().len(), 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn claude_usage_reports_expiry_and_does_not_repeat_a_failed_renewal_on_poll() {
+        let fixture = ClaudeRenewalFixture::new(true, "exit 1");
+        let mut usage = claude_usage_command("http://unused.invalid/usage");
+        usage.arg("--unix-socket").arg(fixture._dir.path().join("absent.sock"));
+        for _ in 0..3 {
+            let quota = fixture.fetch(&mut usage, Duration::from_secs(3));
+            assert_eq!(quota.status.as_deref(), CLAUDE_EXPIRED_STATUS);
+            assert!(quota.limits.is_empty());
+        }
+        assert_eq!(fixture.attempts().len(), 1);
+        fs::write(fixture.paths.claude_root().join(".credentials.json"), json!({
+            "claudeAiOauth": {"accessToken": "mock-other", "expiresAt": 1}
+        }).to_string()).unwrap();
+        assert_eq!(fixture.fetch(&mut usage, Duration::from_secs(3)).status.as_deref(), CLAUDE_EXPIRED_STATUS);
+        assert_eq!(fixture.attempts().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_renewal_is_due_again_after_fifteen_minutes() {
+        assert!(!renewal_due(Duration::from_secs(15 * 60 - 1)));
+        assert!(renewal_due(Duration::from_secs(15 * 60)));
+    }
+
+    #[test]
+    fn claude_usage_renews_and_retries_once_after_a_401() {
+        let fixture = ClaudeRenewalFixture::new(false, MOCK_RENEW_CLAUDE);
+        let (mut usage, server) = claude_usage_endpoint(fixture._dir.path(), &[("mock-old", 401), ("mock-new", 200)]);
+        let quota = fixture.fetch(&mut usage, Duration::from_secs(3));
+        assert_eq!(quota.status, None);
+        assert_eq!(quota.limits[0].percent, 0.24);
+        assert_eq!(fixture.attempts().len(), 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn claude_usage_does_not_renew_again_when_the_retry_also_returns_401() {
+        let fixture = ClaudeRenewalFixture::new(false, MOCK_RENEW_CLAUDE);
+        let (mut usage, server) = claude_usage_endpoint(fixture._dir.path(),
+            &[("mock-old", 401), ("mock-new", 401), ("mock-new", 401)]);
+        for _ in 0..2 {
+            assert_eq!(fixture.fetch(&mut usage, Duration::from_secs(3)).status.as_deref(), CLAUDE_EXPIRED_STATUS);
+        }
+        assert_eq!(fixture.attempts().len(), 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn claude_usage_stops_a_hanging_renewal_at_the_deadline() {
+        let fixture = ClaudeRenewalFixture::new(true, "exec sleep 30");
+        let mut usage = claude_usage_command("http://unused.invalid/usage");
+        usage.arg("--unix-socket").arg(fixture._dir.path().join("absent.sock"));
+        let started = Instant::now();
+        let quota = fixture.fetch(&mut usage, Duration::from_millis(500));
+        assert_eq!(quota.status.as_deref(), CLAUDE_EXPIRED_STATUS);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let attempts = fixture.attempts();
+        assert_eq!(attempts.len(), 1);
+        crate::query_child::tests::assert_process_stopped(&attempts[0]);
+    }
 
     #[test]
     fn parses_claude_usage_payload() {
@@ -844,9 +1074,6 @@ mod tests {
 
     #[test]
     fn curl_trace_config_cannot_record_the_claude_header() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixListener;
-
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let trace = dir.path().join("trace");
         let socket = dir.path().join("http");
@@ -893,7 +1120,6 @@ mod tests {
 
     #[test]
     fn agy_usage_drains_both_pipes_before_waiting_for_exit() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(temp.path());
         let profile = paths.agy_root().join("antigravity-cli");

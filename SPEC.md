@@ -680,6 +680,11 @@ frag-isolated home (`env/claude` OAuth API — reading `.credentials.json` or, o
 `CLAUDE_CONFIG_DIR`-scoped login Keychain entry — `env/codex` `app-server` RPC, `env/agy`
 `agy -p /usage`), alongside instant offline stats from `frag.db` (today/7d/all-time tokens,
 sessions, prompts, 7-day sparkline/bars, top models).
+On a locally expired Claude OAuth token or an HTTP 401, frag gives the configured Claude CLI
+a chance to renew its own login, at most once in 15 minutes for the same login. The background
+probe sends only stream-JSON `initialize`, with session persistence disabled and a deadline.
+It shares a lock with Claude's catalog probe. frag rereads the login and retries the quota
+request once if the token is usable. If auth is still expired, it shows `frag login claude`.
 
 **Live data** (`src/live.rs`): one service in the TUI process owns the quotas and the model catalogs
 of the enabled agents, in memory only. Nothing is cached in a file (`usage-cache.json` and

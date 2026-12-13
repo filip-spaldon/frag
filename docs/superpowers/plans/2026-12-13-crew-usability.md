@@ -152,12 +152,12 @@ Codex works; Opus 5.5 low subagents may take its packages when Claude's weekly l
 | Package | State |
 |---|---|
 | E panes, quotas | merged (224e234): 756 tests, clippy clean |
-| A + B inputs, folder search | half done on `use/dialog`; Codex goes on after its 5-hour limit |
-| C chat, two variants | half done on `use/chat`; Codex goes on after its 5-hour limit; the user picks the variant |
+| A + B inputs, folder search | merged |
+| C chat, two variants | merged (with A, B, H: 778 tests, clippy clean); Strip is the default until the user picks |
 | F crew behavior | code written on `use/engine`; Codex finishes it (tests, Slovak fixture, SPEC, flaky test) since 15:56 |
 | H `frag <agent>` fallback | merged: 765 tests, clippy clean; real agents through it not tried yet |
 | G slimmer homes | after F and H, they change how agents start |
-| D message box, images | after A and B |
+| D message box, images | Codex does it on `use/engine` right after F |
 | End | one review, fixes, captures at five sizes, live question and cost check with the user's OK, install after the user's OK |
 
 Found in F: the Coordinator got three native sessions because frag shut every agent down when the crew was done and again for the memory pass. Open: a

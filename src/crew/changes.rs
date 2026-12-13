@@ -200,6 +200,11 @@ impl Tracker {
                 tracker.repo = PathBuf::from(tracker.git_text(&["rev-parse", "--show-toplevel"])?);
                 ensure!(tracker.repo == tracker.cwd, "git mode requires the repository root");
                 tracker.clean()?;
+                // Without it the first accepted task could not be committed.
+                for ident in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
+                    tracker.git(&["var", ident], &[], None)
+                        .map_err(|_| anyhow::anyhow!("git mode needs your Git name and email: set user.name and user.email, or pick snapshots"))?;
+                }
                 let base = tracker.git_text(&["symbolic-ref", "--short", "HEAD"])?;
                 let head = tracker.git_text(&["rev-parse", "HEAD"])?;
                 let branch = format!("frag/{sid}");
@@ -2103,6 +2108,18 @@ mod tests {
         let error = t.adopt_head().unwrap_err().to_string();
         assert!(error.contains("reset or rebase"), "{error}");
         assert_eq!(t.head, old);
+        Ok(())
+    }
+
+    #[test]
+    fn git_mode_without_an_identity_does_not_start() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        repo(temp.path())?;
+        assert!(Command::new("git").current_dir(temp.path()).args(["config", "user.name", ""]).status()?.success());
+        let error = Tracker::new(Changes::Git, temp.path(), temp.path(), "test", &[], (50, 5)).unwrap_err();
+        assert!(format!("{error:#}").contains("Git name and email"), "{error:#}");
+        let branch = Command::new("git").current_dir(temp.path()).args(["branch", "--list", "frag/*"]).output()?;
+        assert!(branch.stdout.is_empty());
         Ok(())
     }
 

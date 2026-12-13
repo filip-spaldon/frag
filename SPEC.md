@@ -1398,6 +1398,7 @@ active gives way to the title and State.
   reason and `r` retries. When ready, a stored model missing from the catalog is marked
   `not offered` and blocks starting. When unavailable, the stored choice can be used. An empty
   model is saved on the new crew as the live default's ID if the catalog is ready.
+  Git mode needs a Git name and email; without them the crew does not start.
   If Git mode is blocked, the Changes row explains why, and the arrow keys select snapshots. Folder probes and crew creation, including the final Git
   status check and branch switch, run in the background. After confirmation the dialog shows
   `starting…` and accepts no second start. Closing it leaves the confirmed start running and

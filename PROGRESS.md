@@ -1018,7 +1018,7 @@ Out of scope (future): herdr/tmux parallel sessions, more adapters.
   live files before restoring them. Git revert, merge and discard handle conflicts and branch
   changes. Claude quota polling asks the CLI to renew an expired login before reporting expiry.
 - Offline builds, strict Clippy and workspace tests passed in the work-package reports.
-  Final count: 748 workspace tests. The separate capture test rendered all
+  Final count: 749 workspace tests. The separate capture test rendered all
   18 design screens at five sizes with mock data. Mock tmux checks covered the console and
   the live-to-captured Diff transition. An isolated Claude startup probe wrote no transcript.
 - Open: verify Claude login renewal with a signed-in account, run a real crew with this version,

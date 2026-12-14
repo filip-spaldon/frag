@@ -813,17 +813,17 @@ impl Engine {
                     // The coordinator owns tasks and can pass the requested input into the matching assignment.
                     Role::Coordinator
                 } else { role };
-                if self.runtime.goal.is_empty() {
-                    self.runtime.goal = text.clone();
-                }
+                let unfinished = has_unfinished_tasks(&tx, &self.sid)?;
+                let start_new_goal = self.runtime.goal.is_empty()
+                    || (self.runtime.status != Status::Running && !self.runtime.plan_pending_approval && !unfinished);
                 self.runtime.propose = false;
                 let payload = if images.is_empty() { Value::Null } else { json!({"images":images}) };
                 let event = self.log(&tx, "user", None, &text, payload)?;
-                // A reply to a plan continues the same goal, even after the summary ended the run.
-                if self.runtime.status != Status::Running && !self.runtime.plan_pending_approval {
+                // Keep the original goal while unfinished tasks or a pending plan remain.
+                if start_new_goal {
                     self.runtime.goal.clone_from(&text);
                     self.runtime.goal_event = event;
-                    self.runtime.planned = false;
+                    if self.runtime.status != Status::Running { self.runtime.planned = false; }
                 }
                 self.runtime.plan_pending_approval = false;
                 let mut next = Assignment::new(role, None, text);
@@ -1035,8 +1035,16 @@ impl Engine {
                         WHERE session_id=?1 AND turn_id!='user' AND status IN ('pending','waiting')", params![self.sid, now_ms()])?;
                     tx.execute("UPDATE crew_roles SET status='idle' WHERE session_id=?1 AND status IN ('paused','rate limit','waiting')",
                         [&self.sid])?;
+                    let unfinished = has_unfinished_tasks(&tx, &self.sid)?;
+                    let start_new_goal = self.runtime.goal.is_empty()
+                        || (self.runtime.status == Status::Stopped && !self.runtime.plan_pending_approval && !unfinished);
                     self.log(&tx, "resumed", None, "Resumed with user message", Value::Null)?;
                     let event = self.log(&tx, "user", None, &text, Value::Null)?;
+                    if start_new_goal {
+                        self.runtime.goal.clone_from(&text);
+                        self.runtime.goal_event = event;
+                        self.runtime.planned = false;
+                    }
                     let mut next = Assignment::new(Role::Coordinator, None, text);
                     next.message = Some(event);
                     self.runtime.queue.push_back(next);
@@ -2430,6 +2438,11 @@ fn edit_path(tracker: &Tracker, paths: &Paths, role: Role, path: &Path) -> Resul
         "crew cannot edit Frag state");
     changes::safe_path(&path)?;
     Ok(path)
+}
+
+fn has_unfinished_tasks(db: &Connection, sid: &str) -> Result<bool> {
+    Ok(db::tasks(db, sid)?.iter().any(|task| !matches!(task.status,
+        TaskStatus::Accepted | TaskStatus::Skipped | TaskStatus::Proposed)))
 }
 
 fn require_accepts_message(status: Status) -> Result<()> {

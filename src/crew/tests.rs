@@ -4796,3 +4796,87 @@ fn approved_edit_in_new_outside_directory_captures_preimage_for_diff_and_undo() 
     assert!(!new_file.exists());
     Ok(())
 }
+
+#[test]
+fn unfinished_tasks_preserve_original_goal_across_messages_resume_and_restart() -> Result<()> {
+    let original_goal = "Build brightness sync plugin for LG DualUp and Gigabyte M27Q using omarchy skill.";
+    let followup_msg = "ano mozes pokracovat, zapol som auto brightness";
+    let resume_msg = "pokracuj testom senzora";
+    let second_goal = "Now add a dark theme toggle.";
+    let script = Script([
+        (Role::Coordinator, vec![
+            vec![assign(Role::Planner)],
+            vec![message("Plan summary. Confirm?")],
+        ]),
+        (Role::Planner, vec![vec![
+            call("crew_submit_plan", json!({"tasks":[{"title":"Task one","verify_md":"ok"}]})),
+        ]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    fs::write(fixture.folder.join("plugin.txt"), "ok\n")?;
+    let (source, _seen) = spy(&script, BTreeMap::new());
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(),
+        CrewConfig { test: Check::Off, review: Check::Auto, ..off() }, source, NewCrew {
+            title: "Goal persistence", goal: original_goal, folder: &fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    let sid = engine.id().to_owned();
+    let initial_goal_event = runtime(&fixture, &sid)?["goal_event"].as_i64().unwrap();
+    // Planner creates task 1 (Pending) and Coordinator summarizes -> crew is Done with plan_pending_approval.
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    // User asks a question (clearing plan_pending_approval); Coordinator answers without dispatching,
+    // so crew reaches Done again with task 1 STILL Pending (exact event 382->383 bug).
+    drop(engine);
+    let script_q = Script([
+        (Role::Coordinator, vec![vec![message("Od teba staci potvrdit, ci mam pokracovat.")]]),
+    ].into());
+    let (source_q, _) = spy(&script_q, BTreeMap::new());
+    let mut engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &sid, source_q)?;
+    engine.command(Command::Message("co teraz potrebujes?".into()))?;
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Pending]);
+    assert_eq!(runtime(&fixture, &sid)?["plan_pending_approval"], false);
+    // Simulate frag restart (Engine::restore) before the user sends a follow-up message.
+    drop(engine);
+    let script2 = Script([
+        (Role::Coordinator, vec![
+            vec![assign(Role::Executor)],
+            vec![message("All done with task 1.")],
+            vec![message("Starting second goal.")],
+        ]),
+        (Role::Executor, vec![vec![
+            DriverEvent::FileChange { path: "plugin.txt".into(), added: 1, removed: 0, patch: None, kind: None },
+            done(),
+        ]]),
+        (Role::Reviewer, vec![vec![review("pass")]]),
+    ].into());
+    let (source2, seen2) = spy(&script2, BTreeMap::new());
+    let mut engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &sid, source2)?;
+    engine.command(Command::Message(followup_msg.into()))?;
+    // Original goal and goal_event must NOT be overwritten while task 1 is unfinished.
+    assert_eq!(runtime(&fixture, &sid)?["goal"], original_goal);
+    assert_eq!(runtime(&fixture, &sid)?["goal_event"], initial_goal_event);
+    // Also pause and use /resume <text> while task 1 is still unfinished.
+    engine.command(Command::Pause)?;
+    engine.command(Command::ResumeWith(resume_msg.into()))?;
+    assert_eq!(runtime(&fixture, &sid)?["goal"], original_goal);
+    assert_eq!(runtime(&fixture, &sid)?["goal_event"], initial_goal_event);
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    let prompts = seen2.lock().unwrap();
+    let exec_prompt = prompts.iter().find(|turn| turn.role == Role::Executor).expect("executor prompt");
+    let rev_prompt = prompts.iter().find(|turn| turn.role == Role::Reviewer).expect("reviewer prompt");
+    for turn in [exec_prompt, rev_prompt] {
+        assert!(turn.text.contains(original_goal), "{:?} lost original goal:\n{}", turn.role, turn.text);
+        assert!(turn.text.contains(followup_msg), "{:?} lost followup message:\n{}", turn.role, turn.text);
+        assert!(turn.text.contains(resume_msg), "{:?} lost resume message:\n{}", turn.role, turn.text);
+    }
+    drop(prompts);
+    // Once all tasks are Accepted, a new user message starts a new goal.
+    engine.command(Command::Message(second_goal.into()))?;
+    assert_eq!(runtime(&fixture, &sid)?["goal"], second_goal);
+    assert!(runtime(&fixture, &sid)?["goal_event"].as_i64().unwrap() > initial_goal_event);
+    Ok(())
+}

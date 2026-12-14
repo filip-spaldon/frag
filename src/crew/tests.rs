@@ -6121,3 +6121,68 @@ fn codex_tester_starts_fresh_session_per_new_task_without_old_seed_and_reuses_se
     assert!(!task2_prompt.contains("Alpha v1"), "should not carry Task 1 report: {task2_prompt}");
     Ok(())
 }
+
+#[test]
+fn four_task_plan_scenario_under_always_checks_verifies_thorough_turn_counts() -> Result<()> {
+    use Role::*;
+    let plan = json!({"tasks":[
+        {"title":"Probe monitor capabilities","level":"normal","verify_md":"Inspect probe output"},
+        {"title":"Build DDC/CI sync controller","level":"hard","verify_md":"Check off mode"},
+        {"title":"Build Omarchy bar widget","level":"hard","verify_md":"Check slider"},
+        {"title":"Document usage in README","level":"simple","verify_md":"Read usage instructions"}
+    ]});
+    let off_mode = "sync off mode writes to wrong path";
+    let slider = "missing brightness slider";
+    let guard = "missing error guard in widget.qml";
+    let fail = |bug: &str| call("crew_test", json!({"result":"fail","evidence":"Regression reproduced","failures":[bug]}));
+    let fixture = Fixture::new(Script([
+        (Coordinator, vec![vec![assign(Planner)], plan_summary(), vec![assign(Executor)], vec![message("Delivered.")]]),
+        (Planner, vec![vec![call("crew_submit_plan", plan)]]),
+        (Executor, vec![
+            vec![write("probe.py", "probe"), done()],
+            vec![write("sync.py", "bug1"), done()],
+            vec![write("sync.py", "fixed1"), done()],
+            vec![write("widget.qml", "bug2"), done()],
+            vec![write("widget.qml", "fixed2"), done()],
+            vec![write("widget.qml", "fixed3"), done()],
+            vec![write("README.md", "docs"), done()],
+        ]),
+        (Tester, vec![
+            vec![test("pass")],               // Task 1
+            vec![fail(off_mode)],             // Task 2 fail #1
+            vec![test("pass")],               // Task 2 recheck
+            vec![fail(slider)],               // Task 3 fail #2
+            vec![test("pass")],               // Task 3 recheck (Reviewer fail skips Tester!)
+            vec![test("pass")],               // Task 4 (simple still tested under Check::Always)
+        ]),
+        (Reviewer, vec![
+            vec![review("pass")],             // Task 1
+            vec![review("pass")],             // Task 2
+            vec![call("crew_review", json!({"verdict":"fail","findings":[guard]}))], // Task 3 fail #3
+            vec![call("crew_review", json!({"verdict":"pass","findings":[],"notes":"minor naming nit"}))], // Task 3 recheck
+            vec![review("pass")],             // Task 4 (simple still reviewed under Check::Always)
+        ]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig {
+        test: Check::Always, review: Check::Always, ..auto_snapshot_config()
+    })?;
+    let sid = engine.id().to_owned();
+    let store = fixture.store()?;
+    approve_plan(&mut engine, &fixture)?;
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    assert!(rejected(&fixture, &sid)?.is_empty());
+    assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted; 4]);
+    let events = db::events(&store.conn, &sid)?;
+    let turns = events.iter().filter(|e| e.kind == "turn").collect::<Vec<_>>();
+    // 23 turns total (vs 30 in legacy flow: -6 Coordinator relay turns from 2.4, -1 Tester rerun after Reviewer fail from 2.3).
+    assert_eq!(turns.len(), 23);
+    for (role, count) in [(Coordinator, 4), (Planner, 1), (Executor, 7), (Tester, 6), (Reviewer, 5)] {
+        assert_eq!(turns.iter().filter(|t| t.role == Some(role)).count(), count, "{role}");
+    }
+    assert_eq!(texts(&fixture, &sid, "check_failed")?.len(), 3);
+    for (file, content) in [("probe.py", "probe"), ("sync.py", "fixed1"), ("widget.qml", "fixed3"), ("README.md", "docs")] {
+        assert_eq!(fs::read_to_string(fixture.folder.join(file))?, content);
+    }
+    Ok(())
+}

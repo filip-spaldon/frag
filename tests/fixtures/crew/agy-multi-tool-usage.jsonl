@@ -1,0 +1,12 @@
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"usage_update","used":0,"size":1048576}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Read sync.py","kind":"read","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":"ok"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"usage_update","used":65000,"size":1048576}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"tool_call","toolCallId":"t2","title":"Check ddcutil","kind":"execute","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"tool_call_update","toolCallId":"t2","status":"completed","content":"ddcutil 3.0.2"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"usage_update","used":112000,"size":1048576}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"tool_call","toolCallId":"t3","title":"Edit BarWidget.qml","kind":"edit","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"tool_call_update","toolCallId":"t3","status":"completed","content":"edited"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"usage_update","used":148000,"size":1048576}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session>","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}
+{"jsonrpc":"2.0","id":90,"result":{"stopReason":"end_turn","usage":{"inputTokens":1394000,"outputTokens":6000,"cachedReadTokens":1240000,"cachedWriteTokens":0,"thoughtTokens":1200,"totalTokens":1400000}}}

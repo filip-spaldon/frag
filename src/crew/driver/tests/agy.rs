@@ -102,17 +102,49 @@ fn agy_context_combines_acp_window_and_prompt_input() -> Result<()> {
     for line in lines { driver.frame(serde_json::from_str(line)?)?; }
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: 10102, output: 2 })));
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(Some(usage)))
-        if usage.input == 10102 && usage.window.get() == 1_048_576));
+        if usage.input == 10104 && usage.window.get() == 1_048_576));
     Ok(())
 }
 
 #[test]
-fn agy_cache_reads_count_for_the_context_but_not_as_new_input() -> Result<()> {
+fn agy_multi_tool_turn_uses_last_usage_update_for_context_and_keeps_usage_separate() -> Result<()> {
+    let mut driver = test_driver("parser")?;
+    driver.events.clear();
+    let recorded = fixture("agy-multi-tool-usage.jsonl");
+    let mut lines = recorded.lines();
+    // Initial usage_update before turn sets the window only.
+    driver.frame(serde_json::from_str(lines.next().unwrap())?)?;
+    assert_eq!(driver.context_window, Some(1_048_576));
+    driver.active = Some((90, Role::Reviewer));
+    for line in lines { driver.frame(serde_json::from_str(line)?)?; }
+    let usage = driver.events.iter().find_map(|event| match event {
+        DriverEvent::Usage { input, output } => Some((*input, *output)),
+        _ => None,
+    });
+    let context = driver.events.iter().find_map(|event| match event {
+        DriverEvent::ContextUsage(usage) => Some(*usage),
+        _ => None,
+    }).expect("context event");
+    // Consumption subtracts cache reads across the multi-tool turn; context comes from the last usage_update.used.
+    assert_eq!(usage, Some((154_000, 6_000)));
+    assert_eq!(context.map(|c| (c.input, c.window.get())), Some((148_000, 1_048_576)));
+
+    // Without a usage_update in the next turn, context is unknown (None), never derived from cumulative inputTokens.
+    driver.events.clear();
+    driver.active = Some((91, Role::Reviewer));
+    driver.frame(json!({"jsonrpc":"2.0","id":91,"result":{"stopReason":"end_turn",
+        "usage":{"inputTokens":1_500_000,"outputTokens":100,"cachedReadTokens":1_400_000,"totalTokens":1_500_100}}}))?;
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::Usage { input: 100_000, output: 100 })));
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::ContextUsage(None))));
+    Ok(())
+}
+
+#[test]
+fn agy_cache_reads_do_not_count_as_new_input_and_missing_usage_update_keeps_context_unknown() -> Result<()> {
     let recorded = fixture("agy-context-live.jsonl");
     let reply: Value = serde_json::from_str(recorded.lines().last().unwrap())?;
-    // The recorded counts (10102 in, 2 out) with cache reads: inside the input when the total is
-    // input plus output, apart from it when the total adds them, unknown otherwise.
-    for (total, new_input, context) in [(10_104, 1_102, 10_102), (19_104, 10_102, 19_102), (5, 10_102, 10_102)] {
+    // Cache reads are subtracted from new input when total == input + output, and left alone otherwise.
+    for (total, new_input) in [(10_104, 1_102), (19_104, 10_102), (5, 10_102)] {
         let mut driver = test_driver("parser")?;
         driver.events.clear();
         driver.context_window = Some(1_048_576);
@@ -122,7 +154,7 @@ fn agy_cache_reads_count_for_the_context_but_not_as_new_input() -> Result<()> {
         reply["result"]["usage"]["totalTokens"] = json!(total);
         driver.frame(reply)?;
         assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input, output: 2 }) if input == new_input));
-        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(Some(usage))) if usage.input == context));
+        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(None))));
     }
     Ok(())
 }

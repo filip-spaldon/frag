@@ -23,6 +23,7 @@ pub(super) struct AgyDriver {
     effort: String,
     config: Value,
     context_window: Option<u64>,
+    context_used: Option<u64>,
     preamble: Option<String>,
     active: Option<(u64, Role)>,
     interrupted: bool,
@@ -67,7 +68,7 @@ impl AgyDriver {
             (result, session)
         };
         let mut driver = Self {
-            rpc, session, effort, config: result["configOptions"].clone(), context_window: None,
+            rpc, session, effort, config: result["configOptions"].clone(), context_window: None, context_used: None,
             // A loaded session already has its instructions.
             preamble: resume.is_none().then_some(setup.preamble), active: None, interrupted: false, structured: false,
             image_prompts: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
@@ -109,6 +110,9 @@ impl AgyDriver {
         match frame["method"].as_str() {
             Some("session/update") if params["update"]["sessionUpdate"] == "usage_update" => {
                 self.context_window = params["update"]["size"].as_u64();
+                if self.active.is_some() {
+                    self.context_used = params["update"]["used"].as_u64();
+                }
             }
             Some("session/update") if self.active.is_some() => self.update(&params["update"]),
             Some("session/request_permission") if !frame["id"].is_null() => {
@@ -177,9 +181,10 @@ impl AgyDriver {
             None if self.active.is_some_and(|(id, _)| frame["id"] == id) => {
                 self.active = None;
                 self.permissions.clear();
+                let context_used = self.context_used.take();
                 let result = &frame["result"];
                 let usage = &result["usage"];
-                let (new_input, prompt) = input_tokens(usage);
+                let new_input = input_tokens(usage);
                 if usage.is_object() {
                     self.events.push_back(DriverEvent::Usage {
                         input: new_input.unwrap_or_default(),
@@ -198,9 +203,11 @@ impl AgyDriver {
                     self.events.push_back(DriverEvent::Exited { code: None, error: Some(error.into()) });
                     return Ok(());
                 } else {
-                    // ACP used includes generated tokens. Use the prompt response input count.
+                    // `session/prompt` usage sums `inputTokens` across every model call in a
+                    // multi-tool turn, so current context occupancy comes only from the latest
+                    // `usage_update.used`; when absent, leave context unknown (no fresh_session).
                     self.events.push_back(DriverEvent::ContextUsage(super::ContextUsage::from_counts(
-                        prompt, self.context_window,
+                        context_used, self.context_window,
                     )));
                 }
                 let structured = if self.structured { serde_json::from_str(&text).ok() } else { None };
@@ -474,24 +481,19 @@ fn quota_reset(text: &str, now: i64) -> Option<i64> {
 
 fn string(value: &Value) -> String { value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()) }
 
-/// New input (without cache reads) and the whole prompt (with them) of an ACP `usage`.
+/// New input tokens (excluding cache reads) reported in an ACP `session/prompt` `usage`.
 ///
-/// Every recorded reply has `cachedReadTokens: 0`, so the fixtures alone do not prove whether
-/// `inputTokens` includes them. They do show that `totalTokens` is the whole context (it equals
-/// `usage_update.used`) and is input plus output, with thought tokens inside the output. So a reply
-/// whose total is input plus output has its cache reads inside the input. One whose total also
-/// adds the cache reads reports them apart. Any other reply is taken as it is.
-fn input_tokens(usage: &Value) -> (Option<u64>, Option<u64>) {
-    let Some(input) = usage["inputTokens"].as_u64() else { return (None, None) };
+/// When `totalTokens` equals `inputTokens + outputTokens`, cache reads are already inside
+/// `inputTokens` and are subtracted for consumption reporting; otherwise `inputTokens` is taken as is.
+fn input_tokens(usage: &Value) -> Option<u64> {
+    let input = usage["inputTokens"].as_u64()?;
     let cached = usage["cachedReadTokens"].as_u64().unwrap_or_default();
     let total = usage["totalTokens"].as_u64();
     let sum = input.saturating_add(usage["outputTokens"].as_u64().unwrap_or_default());
     if total == Some(sum) {
-        (Some(input.saturating_sub(cached)), Some(input))
-    } else if total == Some(sum.saturating_add(cached)) {
-        (Some(input), Some(input.saturating_add(cached)))
+        Some(input.saturating_sub(cached))
     } else {
-        (Some(input), Some(input))
+        Some(input)
     }
 }
 
@@ -515,6 +517,7 @@ impl Driver for AgyDriver {
         }))?;
         self.preamble = None;
         self.active = Some((id, turn.role));
+        self.context_used = None;
         self.interrupted = false;
         self.structured = turn.output_schema.is_some();
         self.tools.clear();
@@ -558,6 +561,7 @@ impl Driver for AgyDriver {
         let options = acp_model_options(model, &effort);
         if options.iter().any(|(id, model)| *id == "model" && current(&self.config, id) != Some(model)) {
             self.context_window = None;
+            self.context_used = None;
         }
         self.set_options(&options, CONTROL_TIMEOUT)?;
         self.effort = effort;

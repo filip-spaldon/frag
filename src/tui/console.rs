@@ -457,6 +457,7 @@ impl Console {
             }
         }
         if changed {
+            self.chat.invalidate();
             self.chat.names = self.catalogs.iter().filter_map(|(agent, state)| match state {
                 State::Ready(models, _) => Some((agent, models)),
                 _ => None,

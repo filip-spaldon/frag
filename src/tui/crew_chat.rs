@@ -78,6 +78,8 @@ struct ViewRow {
 /// What the last draw put where, in lines: the keys scroll by it.
 #[derive(Default)]
 struct View {
+    lines: Vec<Line<'static>>,
+    width: usize,
     rows: Vec<ViewRow>,
     end: usize,
     height: usize,
@@ -139,6 +141,7 @@ impl Chat {
     pub fn refresh(&mut self, ctx: &Ctx, sid: &str, tracker: &crate::crew::changes::Tracker) -> Result<()> {
         let conn = &ctx.store.conn;
         let events = db::events_after(conn, sid, self.cursor)?;
+        self.invalidate();
         self.tracker = Some(tracker.clone());
         if events.is_empty() {
             return Ok(());
@@ -193,6 +196,7 @@ impl Chat {
     }
 
     fn push(&mut self, mut event: Event, args: Value) {
+        self.invalidate();
         self.cursor = event.id;
         let kind = event.kind.as_str();
         let parent = event.parent_id.and_then(|id| self.tools.get(&id)).copied();
@@ -590,6 +594,7 @@ impl Chat {
     pub fn key(&mut self, ctx: &Ctx, sid: &str, key: KeyCode) -> Result<()> {
         match key {
             KeyCode::Char('f') => {
+                self.invalidate();
                 self.filter = self.next_filter();
                 self.selected = None;
                 self.expanded = None;
@@ -603,6 +608,7 @@ impl Chat {
     }
 
     pub(super) fn toggle_expand_all(&mut self) {
+        self.invalidate();
         self.expand_all = !self.expand_all;
         if !self.expand_all {
             self.open_groups.clear();
@@ -639,6 +645,7 @@ impl Chat {
                 }
             }
         }
+        self.invalidate();
         self.selected = Some(key);
         self.view.get_mut().pinned = true;
         Ok(())
@@ -740,10 +747,18 @@ impl Chat {
         Ok(detail)
     }
 
+    pub(super) fn invalidate(&mut self) {
+        self.view.get_mut().width = 0;
+    }
+
     pub fn draw(&self, frame: &mut Frame, area: Rect, panel: bool) {
         let height = usize::from(area.height);
         let width = usize::from(area.width).max(1);
         let mut view = self.view.borrow_mut();
+        if width == view.width && height == view.height {
+            self.draw_visible(frame, area, panel, &view);
+            return;
+        }
         let rows: Vec<_> = self.visible().collect();
         if rows.is_empty() {
             *view = View::default();
@@ -854,12 +869,21 @@ impl Chat {
         view.rows = layout;
         view.end = lines.len();
         view.height = height;
-        if panel && let Some(row) = view.rows.iter().find(|row| row.stop && Some(row.key) == self.selected) {
-            let line = &mut lines[row.start];
+        view.width = width;
+        view.lines = lines;
+        self.draw_visible(frame, area, panel, &view);
+    }
+
+    fn draw_visible(&self, frame: &mut Frame, area: Rect, panel: bool, view: &View) {
+        let mut lines = view.lines[view.top..].iter().take(view.height).cloned().collect::<Vec<_>>();
+        if panel && let Some(selected) = self.selected
+            && let Some(row) = view.rows.iter().find(|row| row.stop && row.key == selected)
+            && let Some(line) = row.start.checked_sub(view.top).and_then(|i| lines.get_mut(i))
+        {
             line.style = line.style.patch(theme::selected());
             for span in &mut line.spans { span.style = theme::on_selected(span.style); }
         }
-        frame.render_widget(Paragraph::new(lines.into_iter().skip(view.top).take(height).collect::<Vec<_>>()), area);
+        frame.render_widget(Paragraph::new(lines), area);
     }
 
     fn fold_summary<'a>(&self, block: impl Iterator<Item = &'a ChatRow>, width: usize) -> String {

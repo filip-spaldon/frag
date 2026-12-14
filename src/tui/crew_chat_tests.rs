@@ -34,6 +34,11 @@ impl Fixture {
             task_id: turn.task_id, parent_id: Some(turn.id), text: name.into(), payload: Value::Null }, args);
     }
 
+    fn open_group(&mut self, id: i64) {
+        self.0.open_groups.insert(id);
+        self.0.invalidate();
+    }
+
     fn render(&self, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| self.0.draw(frame, frame.area(), false)).unwrap();
@@ -141,7 +146,7 @@ fn subagent_nests_tools_and_aligns_usage() {
     let tail = "✓ 1 tool · 31k tok";
     let subhead = format!("{subhead}{}{tail}", " ".repeat(108 - display_width(subhead) - display_width(tail) - 2));
     assert!(fx.render(108, 6).contains("▸ 2 steps · 1 tool, 1 search · running Grep…"));
-    fx.0.open_groups.insert(sub);
+    fx.open_group(sub);
     assert_eq!(inside(&fx.render(108, 6), 108), [
         &header("Planner  claude-opus-5-5 · high · task 2", 108),
         "  ▾ 2 steps · 1 tool, 1 search · running Grep…",
@@ -230,7 +235,7 @@ fn pytest_gives_a_summary_and_an_arbitrary_exit_gives_its_code() {
     let mut fx = Fixture::new();
     let executor = fx.turn(Role::Executor, "codex", "gpt-6.2-sol", "medium", 1);
     let run = fx.in_turn(executor, "tool_start", "pytest", json!({"name":"commandExecution"}));
-    fx.0.open_groups.insert(run);
+    fx.open_group(run);
     fx.add("tool_result", Some(Role::Executor), Some(run),
         "===== 1 failed, 38 passed, 1 skipped in 0.22s =====", json!({"ok":false,"exit_code":1}));
     let run = fx.in_turn(executor, "tool_start", "make check", json!({"name":"commandExecution"}));
@@ -250,7 +255,7 @@ fn pytest_gives_a_summary_and_an_arbitrary_exit_gives_its_code() {
 fn long_turn_survives_every_width() {
     let mut fx = Fixture::new();
     let executor = fx.turn(Role::Executor, "codex", "gpt-6.2-sol", "medium", 1);
-    fx.0.open_groups.insert(executor + 1);
+    fx.open_group(executor + 1);
     for line in 0..55 {
         let command = format!("/usr/bin/bash -lc 'sed -n {line}p src/界👩‍💻.rs'");
         let tool = fx.in_turn(executor, "tool_start", &command, json!({"name":"commandExecution"}));
@@ -331,7 +336,7 @@ fn coordinator_tool_stops_with_batched_results() {
         }
         fx.in_turn(turn, "message", "The requested result.", Value::Null);
         assert!(fx.render(80, 8).contains("▸ 2 steps · 2 tools"));
-        fx.0.open_groups.insert(memory);
+        fx.open_group(memory);
         let screen = fx.render(80, 8);
         let memory_line = screen.lines().find(|line| line.contains("memory_query")).unwrap();
         let history_line = screen.lines().find(|line| line.contains("history_show")).unwrap();
@@ -479,7 +484,7 @@ fn scrolling_stops_at_both_ends_and_the_selected_row_is_highlighted_whole() {
     let mut fx = Fixture::new();
     let turn = fx.turn(Role::Coordinator, "claude", "sonnet", "medium", 1);
     let tools = (0..6).map(|i| fx.in_turn(turn, "tool_start", &format!("command {i}"), json!({"name":"Bash"}))).collect::<Vec<_>>();
-    fx.0.open_groups.insert(tools[0]);
+    fx.open_group(tools[0]);
     // A Chat longer than the pane and one that fits into it.
     for height in [4, 20] {
         fx.render(80, height);
@@ -646,7 +651,7 @@ fn approval_outcomes_fold_long_lines_and_stay_with_their_role() -> Result<()> {
     fx.in_turn(next, "thinking", "New turn", Value::Null);
     let folded = inside(&fx.render(50, 20), 50);
     assert!(folded.contains("▸ 3 steps · 3 approvals") && folded.contains("▸ thinking · New turn"), "{folded}");
-    fx.0.open_groups.insert(denied);
+    fx.open_group(denied);
     let group = inside(&fx.render(50, 20), 50);
     assert_eq!(group.lines().count(), 7);
     for marker in ["▸ ✗ denied:", "▸ ✓ A long", "▸ ✓ Already allowed"] { assert!(group.contains(marker), "{group}"); }
@@ -673,4 +678,23 @@ fn chat_keeps_only_final_reply_when_pre_handoff_commentary_precedes_it() {
     let rendered = fx.render(108, 20);
     assert!(rendered.contains("Ovladac presiel testami. Nasleduje widget."), "{rendered}");
     assert!(!rendered.contains("All 15 tests passed."), "{rendered}");
+}
+
+#[test]
+fn unchanged_long_chat_reuses_layout_and_refreshes_for_new_events() {
+    let mut fx = Fixture::new();
+    for i in 0..2000 {
+        fx.add("user", None, None, &format!("A long message {i} {}", "more text ".repeat(20)), Value::Null);
+    }
+    let start = std::time::Instant::now();
+    let first = fx.render(120, 30);
+    let elapsed = start.elapsed();
+    let layout = fx.0.view.borrow().rows.as_ptr();
+    let redraw = std::time::Instant::now();
+    for _ in 0..5 { assert_eq!(fx.render(120, 30), first); }
+    eprintln!("2000 messages, first {elapsed:?}, mean redraw {:?}", redraw.elapsed() / 5);
+    assert_eq!(fx.0.view.borrow().rows.as_ptr(), layout);
+    fx.add("user", None, None, "Latest", Value::Null);
+    assert!(fx.render(120, 30).contains("Latest"));
+    assert!(fx.render(50, 16).contains("Latest"));
 }

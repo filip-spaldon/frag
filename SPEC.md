@@ -1674,7 +1674,7 @@ active gives way to the title and State.
   Codex receives verified `localImage` items, and Agy receives ACP image blocks. When the Coordinator
   delegates, roles receive the goal's images along with the user's message.
   F2 opens scrollable picker details. Refreshing a catalog requires renewed confirmation.
-- Chat projects events into role-turn blocks. Each turn is a rounded card in its agent's color. The
+- Chat reuses unchanged lines across redraws. It projects events into role-turn blocks. Each turn is a rounded card in its agent's color. The
   top border gives the role, model, effort, task number, retry and local clock. Older turns fall back
   to the current role configuration. At narrow widths the header drops model and effort and tools use
   less padding. The user's own messages and answers start with two spaces and a bold green `❯`

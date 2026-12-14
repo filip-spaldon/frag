@@ -1413,3 +1413,4 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 
 ### 2026-12-14 · Quota render tests
 - Check filled and empty cells in both modes. All four targeted tests pass with and without NO_COLOR.
+- Reuse Chat layout until events, catalog, expansion, filter or dimensions change. 24 Chat tests passed. Debug redraw of 2,000 messages fell from 124 ms to 1.6 ms on the same host.

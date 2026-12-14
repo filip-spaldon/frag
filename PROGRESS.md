@@ -1360,3 +1360,40 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Verified with `NO_COLOR` unset: offline build, strict workspace all-targets Clippy (0 warnings),
   full workspace tests (**911 passed, 0 failed, 2 ignored**; +25 new tests), and `capture_crew`
   (**1 passed**). Installed via `cargo install --offline --locked --path .`; not pushed.
+
+### 2026-12-14 · Follow-up: Planner retry timing, full-goal review scope, Codex Tester fresh session & deduplicated rules, Check::Always comparison
+- `1d08086` (**1 — Planner after failed check**): tracked per-task `failed_checks` in
+  `src/crew/engine.rs`; on unplanned tasks, the first failed check goes directly to Executor with
+  stepped-up effort, while Planner (`plan_retry`) triggers only after the second failed check of
+  that task or immediately on Executor `crew_ask(harder: true)`. `plan_retry` now dispatches
+  Executor directly without a Coordinator turn (while keeping user message priority and keeping
+  plan approval mandatory for new `hard` tasks). Added
+  `unplanned_task_calls_planner_only_after_second_failure_or_harder_and_dispatches_retry_directly`.
+- `1bb8978` (**2 — Final goal review scope**): kept triggering final review only when the goal
+  included a `hard` task, but expanded `goal_review_tasks`, `prompts::final_review`, and
+  `crew_diff` to cover all accepted tasks of the current goal (`simple`, `normal`, `hard`) while
+  excluding previous goals, listing no-change tasks by title + outcome, and naming exact Plan task
+  numbers to open individually whenever `crew_diff` truncates. Updated existing hard-only diff
+  assertions and added
+  `final_review_covers_all_current_goal_tasks_excludes_previous_goals_and_names_truncated_tasks`.
+- `97f0533` (**3 — Approved 2.7 optimizations**):
+  - Codex Tester (`src/crew/engine.rs`): tracks `task` on `Live` and `Native`; starts each new
+    task in a fresh native session without cross-task transcript seeding (receiving only goal,
+    user messages, task, Executor report and changed files), while reusing the session across
+    re-checks of the same task. Added
+    `codex_tester_starts_fresh_session_per_new_task_without_old_seed_and_reuses_session_on_recheck`.
+  - Codex shared rules deduplication (`src/crew/driver/mod.rs`): verified across 25 real Codex
+    rollouts (including Coordinator with `skip_host_skill_discovery=true`, Tester, resumed threads,
+    and repos with their own `AGENTS.md`) that `$CODEX_HOME/AGENTS.md` (written by `env::sync`
+    before every launch) reliably delivers shared rules on start and resume; removed the duplicate
+    shared rules from `developerInstructions` (keeping only role prompt + non-Coordinator
+    `## Subagent scope`). Added
+    `codex_crew_roles_deliver_shared_rules_once_via_agents_md_including_on_resume`.
+- `b883955` (**4 — `Check::Always` comparison**): added
+  `four_task_plan_scenario_under_always_checks_verifies_thorough_turn_counts` verifying the same
+  4-task / 3-bug scenario takes **23 turns** under `Check::Always` (Coordinator 4, Planner 1,
+  Executor 7, Tester 6, Reviewer 5) vs **30 legacy** (−6 Coordinator relay turns from 2.4, −1
+  Tester rerun after Reviewer fail from 2.3) and **19 under `Check::Auto`**.
+- Verified with `NO_COLOR` unset: offline build, strict workspace all-targets Clippy (0 warnings),
+  full workspace tests (**916 passed, 0 failed, 2 ignored**; +5 new tests), and `capture_crew`
+  (**1 passed**). Installed via `cargo install --offline --locked --path .`; not pushed.

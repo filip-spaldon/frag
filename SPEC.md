@@ -310,7 +310,10 @@ settings back key by key, preserves frag-owned keys and adopts locally installed
   `--allowedTools mcp__frag` and host permission handling. Prompts go over stdin. Settings,
   system prompt and MCP files are private (`0600`) and removed when the driver drops.
 - Codex threads turn off `features.hooks`, `plugins`, `apps` and `tui_workspace`. The Coordinator
-  also sets `features.skip_host_skill_discovery` and disables both multi-agent features.
+  also sets `features.skip_host_skill_discovery` and disables both multi-agent features. Shared
+  rules are delivered once via `$CODEX_HOME/AGENTS.md` (synced before every launch and retained
+  across `thread/resume`), while `developerInstructions` carries only the role prompt and, for
+  non-Coordinator roles, the subagent scope note.
 - Agy runs `acp --disable-telemetry`. Only the Coordinator adds
   `--include-default-customizations=false`. When the caller has no explicit `CARGO_HOME` or
   `RUSTUP_HOME`, the role uses the corresponding existing `.cargo` or `.rustup` directory in
@@ -1118,7 +1121,8 @@ saves `plan_pending_approval` and rejects Executor dispatch until a user message
 image or `/resume <text>`) or an explicit selection of proposed tasks arrives. The Coordinator
 interprets the reply, starts the Executor only on approval, sends revisions back to the Planner
 and respects rejection. Each new submission requires another reply. Planning a retry within an
-already approved failed task keeps its approval. While unfinished tasks remain (or a plan awaits
+already approved failed task keeps its approval and dispatches the Executor directly without a
+Coordinator turn (unless a user message is queued). While unfinished tasks remain (or a plan awaits
 approval), follow-up messages, `/resume <text>` and restarts preserve the original goal and
 `goal_event` so roles receive both the verbatim goal and later messages; a new goal starts only
 once previous tasks are finished or cancelled.
@@ -1131,8 +1135,11 @@ hardcoding model lists) and record the change in Chat. Routing never changes the
 approvals, hooks, tools or subagent allowance. Routing `fixed` uses configured roles and efforts at
 every level. The New session dialog defaults to `auto`. The `/routing auto|fixed` command changes
 the saved setting starting with the next task. A failed check or an ordinary Executor `crew_ask`
-with `harder: true` raises the task one level for the next try and records the escalation.
-Sensitive questions still go to the user. In assume mode this includes questions without explicit
+with `harder: true` raises the task one level for the next try and records the escalation. On an
+unplanned task, the first failed check goes directly to the Executor at higher effort; the Planner
+(`plan_retry`) is invoked only after the second failed check of that task, or immediately on
+Executor `harder: true` (new `hard` tasks without a plan still go to the Planner first and require
+plan approval). Sensitive questions still go to the user. In assume mode this includes questions without explicit
 scope, even with `harder`.
 
 **Complexity-based checks and re-checks.** `[crew] test` and `review` accept `auto` (default),
@@ -1143,9 +1150,16 @@ that escalated to `hard`) runs Tester per task and defers Reviewer to ONE final 
 all tasks finish. Under `Routing::Fixed` or `always`, both enabled checks run after every task
 with changes. Explicit user requests (`test: true` / `review: true` on `crew_run` / plan items, or
 `crew_run` with `requested: true` for a standalone check) always run unless the role is disabled.
-The final goal review inspects the combined changes via `crew_diff` (with omitted `task`), checks
+The final goal review triggers only when the goal included a `hard` task, and then covers all
+accepted tasks of the current goal (`simple`, `normal`, and `hard`) while excluding tasks from
+earlier goals. It lists every task of the goal (showing title and outcome for tasks without file
+changes), inspects the combined changes via `crew_diff` (with omitted `task`; any truncation note
+explicitly names which Plan task numbers to open individually), checks
 correctness and completeness against the user's request alongside security, and turns findings
-into ONE combined fix task while keeping earlier tasks individually undoable. When a check fails,
+into ONE combined fix task while keeping earlier tasks individually undoable. A Tester running on
+Codex starts each new task in a fresh native session without seeding earlier tasks' transcript
+(receiving only the goal, user messages, its task, the Executor report, and changed files), while
+keeping the same session across re-checks of the same task. When a check fails,
 the engine sends the findings directly to the Executor (up to `max_tries`, skipping a Coordinator
 turn unless a user message or `/steer` is queued), and only the role that found the bug re-checks
 the fix with its previous findings and the incremental diff since the last check. Both check roles

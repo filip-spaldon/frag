@@ -1603,10 +1603,12 @@ active gives way to the title and State.
 - Chat projects events into role-turn blocks. Each turn is a rounded card in its agent's color. The
   top border gives the role, model, effort, task number, retry and local clock. Older turns fall back
   to the current role configuration. At narrow widths the header drops model and effort and tools use
-  less padding. The user's own messages and answers have no header: `❯` and the text on their own
-  full-width background. This is the only RGB style. On true-color terminals with color enabled,
+  less padding. The user's own messages and answers start with two spaces and a bold green `❯`
+  on a full-width background. Wrapped lines align with the text. A shaded blank line pads each
+  edge inside the block and an unshaded line separates it from adjacent content. Chat panes four
+  rows high or shorter omit the blank lines. This is the only RGB style. On true-color terminals with color enabled,
   frag queries the background once at startup (OSC 11 followed by DA1, up to 100 ms). It keeps the
-  default foreground and mixes the background 6% toward white on dark themes or black on light
+  default foreground and mixes the background 12% toward white on dark themes or black on light
   themes. Without a usable reply or true color, the text is white on dark gray. `NO_COLOR` uses
   bold alone. If DA1 is missing, the input loop filters late replies for up to two seconds.
   Messages and questions wrap by grapheme and display width. Long engine reports fold after 12 lines.
@@ -1618,11 +1620,18 @@ active gives way to the title and State.
   produce no log entries before the first user message, and consecutive changes to the same
   role appear as one line with the latest settings. A memory pass appears as one dim result
   line that opens to show its report.
-  Antigravity's ACP thought chunks appear as a closed dim thinking row. An ordinary Antigravity
-  message immediately followed by a tool call within the same turn appears as a closed dim
-  progress note. The Executor's `crew_done` summary and verification appear in one expandable
-  report row. Its repeated closing message is shown once, and the Coordinator's answer remains
-  visible.
+  Within each role card, two or more consecutive steps fold into a single line showing the
+  count, breakdown and latest unfinished tool. Steps include tools, thinking, progress and
+  approvals. An approval and its answer count once. A single step appears directly. Antigravity's
+  ACP thought chunks form a thinking row. An ordinary Antigravity message immediately before
+  a tool call in the same turn becomes a progress note.
+  `enter` on a group shows or hides its steps. Thinking and progress start as one-line previews.
+  They open individually with `enter`, as do tools with details and long or multiline approvals.
+  In the Chat panel or Message input, `Ctrl+O` expands all steps across roles. Individual steps
+  and groups can still be folded. Pressing `Ctrl+O` again clears open details and folds all groups.
+  Role narration, the Executor's `crew_done` summary and verification, and test and review
+  findings appear in full as Markdown. Repeated closing messages appear once. These outputs
+  stay visible between groups and fold with their role header.
   Only role headers and rows with details are selection stops. `enter` folds or unfolds a turn
   at its header, showing a one-line summary when folded. On a detail row it opens or closes
   tool arguments, output and diffs, or other folded details. Prose scrolls without a selection

@@ -112,7 +112,7 @@ pub(super) fn set_chat_background(rgb: [u8; 3]) {
 fn soft_background([r, g, b]: [u8; 3]) -> Color {
     let luminance = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
     let target = if luminance < 127.5 { 255.0 } else { 0.0 };
-    let mix = |v: u8| (0.94 * v as f32 + 0.06 * target).round() as u8;
+    let mix = |v: u8| (0.88 * v as f32 + 0.12 * target).round() as u8;
     Color::Rgb(mix(r), mix(g), mix(b))
 }
 
@@ -251,9 +251,10 @@ mod tests {
     #[test]
     fn chat_background_tracks_the_terminal() {
         let dark = soft_background([0; 3]);
-        assert_eq!(dark, Color::Rgb(15, 15, 15));
-        assert_eq!(soft_background([255; 3]), Color::Rgb(240, 240, 240));
-        assert_eq!(soft_background([0, 255, 0]), Color::Rgb(0, 240, 0));
+        assert_eq!(dark, Color::Rgb(31, 31, 31));
+        assert_eq!(soft_background([255; 3]), Color::Rgb(224, 224, 224));
+        assert_eq!(soft_background([0, 255, 0]), Color::Rgb(0, 224, 0));
+        assert_eq!(soft_background([25, 30, 40]), Color::Rgb(53, 57, 66));
         assert_eq!(chat_style(true, Some(dark)), Style::new().bg(dark));
         assert_eq!(chat_style(true, None), Style::new().bg(Color::DarkGray).fg(Color::White));
         assert_eq!(chat_style(false, Some(dark)), bold());

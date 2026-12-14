@@ -1208,6 +1208,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             let keys = [
                 ("Esc", "Close card or go back"), ("Tab", "Switch input and panel"),
                 ("↑↓ / PgUp / PgDn", "Read the card or scroll the panel"),
+                ("Ctrl+O", "Expand or fold all Chat steps"),
                 ("←→ then Enter", "Choose and confirm an approval"),
                 ("F2", "Read picker details or return to its list"),
                 ("r", "Retry an unavailable catalog"),
@@ -1220,8 +1221,8 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 Span::styled(format!("{key_name:<19}"), key()), Span::raw(*label),
             ])).collect();
             let mut width = 74;
-            if area.height < 12 && area.width >= 130 {
-                let right = lines.split_off(lines.len() / 2);
+            if area.height < 13 && area.width >= 130 {
+                let right = lines.split_off(lines.len().div_ceil(2));
                 for (line, other) in lines.iter_mut().zip(right) {
                     line.spans.push(Span::raw(" ".repeat(64 - line.width())));
                     line.spans.extend(other.spans);

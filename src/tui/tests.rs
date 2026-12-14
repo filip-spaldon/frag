@@ -3121,10 +3121,25 @@ fn crew_chat_composes_tool_results_and_attributes_answers() -> anyhow::Result<()
     add("answer", None, None, "The first", json!({"question_id":2,"answered_by":"you"}))?;
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
+    let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    type_str(&mut fx.app, "Draft");
+    let folded = render(&mut fx.app, 120, 30);
+    assert!(folded.contains("▸ 2 steps · 1 read, 1 tool") && !folded.contains("result payload"), "{folded}");
+    fx.app.on_key(ctrl_o);
+    let all = render(&mut fx.app, 120, 30);
+    assert!(all.contains("▾ 2 steps") && all.contains("result payload"), "{all}");
+    let Screen::Console(console) = &fx.app.screen else { panic!("expected console") };
+    assert_eq!(console.draft(), "Draft");
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ctrl_o);
+    let closed = render(&mut fx.app, 120, 30);
+    assert!(closed.contains("▸ 2 steps") && !closed.contains("result payload"), "{closed}");
+    fx.app.on_key(code(KeyCode::Up));
+    fx.app.on_key(code(KeyCode::Enter));
     let out = render(&mut fx.app, 120, 30);
     assert!(out.contains("Read") && out.contains("Explore") && out.contains("? asks: Which option?")
-        && out.contains("❯ The first") && !out.contains("result payload"), "{out}");
-    fx.app.on_key(code(KeyCode::Tab));
+        && out.contains("  ❯ The first") && !out.contains("result payload"), "{out}");
+    fx.app.on_key(code(KeyCode::End));
     fx.app.on_key(code(KeyCode::Up)); // Stop on Explore, past the answer and question.
     fx.app.on_key(code(KeyCode::Enter));
     let out = render(&mut fx.app, 120, 30);
@@ -3470,9 +3485,10 @@ fn crew_console_question_mark_types_in_input_and_opens_help_in_panel() -> anyhow
     assert!(matches!(fx.app.dialog, Some(Dialog::Help)));
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let help = render(&mut fx.app, w, h);
-        for label in ["Crew keys", "F1 / ? (in panel)", "p / /pause", "/resume [text]"] {
+        for label in ["Crew keys", "Ctrl+O", "F1 / ? (in panel)", "p / /pause", "/resume [text]"] {
             assert!(help.contains(label), "{label} at {w}x{h}\n{help}");
         }
+        if w >= 60 { assert!(help.contains("Expand or fold all Chat steps"), "{help}"); }
     }
     fx.app.on_key(code(KeyCode::Esc));
     fx.app.on_key(code(KeyCode::Tab));
@@ -4458,6 +4474,9 @@ fn crew_chat_filter_cycles_through_roles_and_subagents() -> anyhow::Result<()> {
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
     fx.app.on_key(code(KeyCode::Tab));
+    let folded = render(&mut fx.app, 120, 30);
+    assert!(folded.contains("▸ 3 steps · 2 tools, 1 search") && !folded.contains("grep inside"), "{folded}");
+    fx.app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
     let out = render(&mut fx.app, 120, 30);
     assert!(out.contains("Task") && out.contains("Explore") && out.contains("reviewer note"), "{out}");
     // Coordinator, Planner, Executor
@@ -4628,10 +4647,14 @@ fn crew_console_shows_subagent_runs_quota_diff_stat_and_role_keys() -> anyhow::R
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
     settle_live(&mut fx.app, crate::model::now_ms());
+    let folded = render(&mut fx.app, 160, 40);
+    assert!(folded.contains("▸ 4 steps · 2 tools, 1 search, 1 read · running Scout…"), "{folded}");
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(code(KeyCode::Up));
+    fx.app.on_key(code(KeyCode::Enter));
     let out = render(&mut fx.app, 160, 40);
     assert!(out.contains("▸ Explore  subagent find the search SQL") && out.contains("2 tools · 31k tok"), "{out}");
     assert!(out.contains("▸ Scout") && out.contains("  42%") && out.contains("+3 −1"), "{out}");
-    fx.app.on_key(code(KeyCode::Tab));
     fx.app.on_key(ch('4'));
     assert!(render(&mut fx.app, 160, 40).contains("▸ Scout"));
     // From the Chat tab: `r` selects the Executor in the sidebar, `m` edits its model.

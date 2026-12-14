@@ -1207,3 +1207,17 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   turn, including the extra inbox ID. Footer checks now expect the Help key for the active field.
 - With NO_COLOR unset, offline build, strict workspace all-targets Clippy (0 warnings),
   full workspace tests (865 passed, 0 failed, 2 ignored), and `capture_crew` (1 passed) all passed.
+
+### 2026-12-14 · Chat activity groups, Markdown reports and padded user prompts
+- Chat folds consecutive steps in each role card into a count and breakdown with a live tool
+  hint. An approval and its answer count once. Enter opens groups and individual details,
+  including thinking and progress. Ctrl+O expands or folds all steps from the input or panel.
+- Executor summaries and verification, test evidence, review findings and check failures show
+  in full as Markdown. User messages and answers have a bold green marker, a 12% OSC 11 tint,
+  shaded padding and space between cards. Panes up to four rows high omit the blank lines.
+- Added four tests. Updated navigation and screen fixtures to open the new groups before checking
+  nested tools, results and selection. Replaced the old folded report, note, prompt and tint
+  expectations with checks for the new defaults. Checked isolated console renders against the
+  design at 160×8, 120×30, 60×16 and 50×30.
+- With NO_COLOR unset, offline build, strict workspace all-targets Clippy (0 warnings),
+  full workspace tests (869 passed, 0 failed, 2 ignored), and `capture_crew` (1 passed) all passed.

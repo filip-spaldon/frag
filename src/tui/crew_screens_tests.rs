@@ -1055,13 +1055,25 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
             });
         }
         let chat = name == "chat";
-        if chat {
-            render_buffer(&mut fx.app, 160, 40);
+        if chat || matches!(name, "route" | "done") {
+            let folded = render(&mut fx.app, 160, 40);
             fx.app.on_key(code(KeyCode::Tab));
-            fx.app.on_key(code(KeyCode::Home));
-            // Header, memory, history, Planner, Executor, Read, Bash.
-            for _ in 0..6 { fx.app.on_key(code(KeyCode::Down)); }
-            fx.app.on_key(code(KeyCode::Enter));
+            if chat {
+                assert!(folded.contains("▸ 2 steps · 2 tools") && folded.contains("▸ 3 steps · 1 read, 2 commands · running Bash…"), "{folded}");
+                fx.app.on_key(code(KeyCode::Home));
+                // Open the Coordinator and Executor groups, then the first Bash result.
+                for down in [1, 5, 2] {
+                    for _ in 0..down { fx.app.on_key(code(KeyCode::Down)); }
+                    fx.app.on_key(code(KeyCode::Enter));
+                    render_buffer(&mut fx.app, 160, 40);
+                }
+            } else {
+                // Show the Planner's nested reads or the Executor's approved patch in the capture.
+                let (summary, up) = if name == "route" { ("▸ 12 steps", 1) } else { ("▸ 2 steps · 1 approval, 1 tool", 5) };
+                assert!(folded.contains(summary), "{folded}");
+                for _ in 0..up { fx.app.on_key(code(KeyCode::Up)); }
+                fx.app.on_key(code(KeyCode::Enter));
+            }
             fx.app.on_key(code(KeyCode::End));
             fx.app.on_key(code(KeyCode::Tab));
         }
@@ -1138,7 +1150,7 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                 ("model", 60.., _) => &["5h 33%  7d 66% · now"],
                 ("model", ..) => &["7d 66% · now"],
                 ("chat", 160, 40) => &["Planner", "Executor",
-                    "Tester", "Reviewer", "thinking", "Yes, include 50 columns.", "▾ Bash", "make contrast", "docs/終"],
+                    "Tester", "Reviewer", "▸ thinking", "  ❯ Yes, include 50 columns.", "▾ Bash", "make contrast", "docs/終"],
                 ("chat", _, _) => &["│  Both layouts keep"],
                 ("console", 160, 40) => &["the Tester’s failure", "task 2 ✓ passed"],
                 ("done", 160, 40) => &["outside the repo · tracked by snapshots", "all tasks done"],

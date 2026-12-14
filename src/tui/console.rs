@@ -758,6 +758,10 @@ impl Console {
     pub(super) fn key(&mut self, ctx: &Ctx, key: crossterm::event::KeyEvent) -> Result<Option<Action>> {
         use crossterm::event::{KeyCode, KeyModifiers};
         let armed = self.armed.take();
+        if self.tab == Tab::Chat && key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.chat.toggle_expand_all();
+            return Ok(None);
+        }
         if self.choose.is_some() { return self.picker_key(key); }
         // Only esc (`cancel`) ends the short wait for a catalog.
         if self.asking.is_some() { return Ok(None); }

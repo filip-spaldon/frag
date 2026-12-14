@@ -140,8 +140,11 @@ fn subagent_nests_tools_and_aligns_usage() {
     let subhead = "  ▸ Explore  subagent find CLI subcommands";
     let tail = "✓ 1 tool · 31k tok";
     let subhead = format!("{subhead}{}{tail}", " ".repeat(108 - display_width(subhead) - display_width(tail) - 2));
+    assert!(fx.render(108, 6).contains("▸ 2 steps · 1 tool, 1 search · running Grep…"));
+    fx.0.open_groups.insert(sub);
     assert_eq!(inside(&fx.render(108, 6), 108), [
         &header("Planner  claude-opus-5-5 · high · task 2", 108),
+        "  ▾ 2 steps · 1 tool, 1 search · running Grep…",
         &subhead,
         "    ▸ Grep            Subcommand",
     ].join("\n"));
@@ -156,7 +159,7 @@ fn coordinator_answer_stays_with_question() {
     let coordinator = fx.turn(Role::Coordinator, "claude", "claude-haiku-5-5", "low", 1);
     fx.in_turn(coordinator, "answer", "No, --all adds them.", json!({"question_id":3,"answered_by":"coordinator"}));
     assert_eq!(inside(&fx.render(108, 8), 108), [
-        "❯ Add crew ls", 
+        "", "  ❯ Add crew ls", "", "",
         &header("Executor  gpt-6.2-sol · medium · task 2", 108),
         "  ? asks: Should crew ls show archived sessions?  crew_ask",
         "  ↳ Coordinator: No, --all adds them.  answered without you",
@@ -227,13 +230,15 @@ fn pytest_gives_a_summary_and_an_arbitrary_exit_gives_its_code() {
     let mut fx = Fixture::new();
     let executor = fx.turn(Role::Executor, "codex", "gpt-6.2-sol", "medium", 1);
     let run = fx.in_turn(executor, "tool_start", "pytest", json!({"name":"commandExecution"}));
+    fx.0.open_groups.insert(run);
     fx.add("tool_result", Some(Role::Executor), Some(run),
         "===== 1 failed, 38 passed, 1 skipped in 0.22s =====", json!({"ok":false,"exit_code":1}));
     let run = fx.in_turn(executor, "tool_start", "make check", json!({"name":"commandExecution"}));
     fx.0.expanded = Some((run, "make check".into()));
     fx.add("tool_result", Some(Role::Executor), Some(run), "process ended", json!({"ok":false,"exit_code":1}));
-    assert_eq!(inside(&fx.render(108, 6), 108), [
+    assert_eq!(inside(&fx.render(108, 7), 108), [
         &header("Executor  gpt-6.2-sol · medium · task 2", 108),
+        "  ▾ 2 steps · 2 commands",
         "  ▸ exec_command    pytest   ✗ 1 failed",
         "  ▾ exec_command    make check   ✗ exit 1",
         "    make check",
@@ -245,6 +250,7 @@ fn pytest_gives_a_summary_and_an_arbitrary_exit_gives_its_code() {
 fn long_turn_survives_every_width() {
     let mut fx = Fixture::new();
     let executor = fx.turn(Role::Executor, "codex", "gpt-6.2-sol", "medium", 1);
+    fx.0.open_groups.insert(executor + 1);
     for line in 0..55 {
         let command = format!("/usr/bin/bash -lc 'sed -n {line}p src/界👩‍💻.rs'");
         let tool = fx.in_turn(executor, "tool_start", &command, json!({"name":"commandExecution"}));
@@ -324,6 +330,8 @@ fn coordinator_tool_stops_with_batched_results() {
             fx.add("tool_result", Some(Role::Coordinator), Some(id), result, json!({"ok":true}));
         }
         fx.in_turn(turn, "message", "The requested result.", Value::Null);
+        assert!(fx.render(80, 8).contains("▸ 2 steps · 2 tools"));
+        fx.0.open_groups.insert(memory);
         let screen = fx.render(80, 8);
         let memory_line = screen.lines().find(|line| line.contains("memory_query")).unwrap();
         let history_line = screen.lines().find(|line| line.contains("history_show")).unwrap();
@@ -333,7 +341,11 @@ fn coordinator_tool_stops_with_batched_results() {
         fx.0.scroll(KeyCode::Up);
         assert_eq!(fx.0.selected, Some(ChatKey::Row(memory)));
         fx.0.scroll(KeyCode::Up);
+        assert_eq!(fx.0.selected, Some(ChatKey::Group(memory)));
+        fx.0.scroll(KeyCode::Up);
         assert_eq!(fx.0.selected, Some(ChatKey::Header(turn)));
+        fx.0.scroll(KeyCode::Down);
+        assert_eq!(fx.0.selected, Some(ChatKey::Group(memory)));
         fx.0.scroll(KeyCode::Down);
         assert_eq!(fx.0.selected, Some(ChatKey::Row(memory)));
     }
@@ -435,22 +447,24 @@ fn agy_progress_executor_report_role_changes_and_memory_pass() -> Result<()> {
 
     let collapsed = fx.render(108, 30);
     assert!(!collapsed.contains("hidden model") && !collapsed.contains("intermediate model"), "{collapsed}");
-    assert!(collapsed.contains("final model") && collapsed.contains("thinking · Gather evidence")
-        && collapsed.contains("progress · No special wording") && collapsed.contains("memory: saved nothing"), "{collapsed}");
-    assert!(collapsed.contains("✓ done") && collapsed.contains("The sample passed."));
+    assert!(collapsed.contains("final model") && collapsed.contains("▸ 3 steps · thinking, progress, 1 command")
+        && collapsed.contains("memory: saved nothing"), "{collapsed}");
+    assert!(collapsed.contains("Verification: All checks passed") && collapsed.contains("The sample passed."));
     assert_eq!(collapsed.matches("Checked the sample").count(), 1);
     assert_eq!(collapsed.matches("memory:").count(), 1);
-    assert!(!collapsed.contains("All checks passed") && !collapsed.contains("Notes query"));
+    assert!(!collapsed.contains("Gather evidence") && !collapsed.contains("Notes query"));
+    let ctx = context();
+    fx.0.selected = Some(ChatKey::Group(thought));
+    fx.0.key(&ctx, "fixture", KeyCode::Enter)?;
+    let open = fx.render(108, 30);
+    assert!(open.contains("▸ thinking · Gather evidence") && open.contains("▸ progress · No special wording")
+        && open.contains("✓ done"), "{open}");
     let view = fx.0.view.borrow();
-    for (id, expected) in [(thought, false), (progress, false), (report, true), (memory, true)] {
+    for (id, expected) in [(thought, true), (progress, true), (report, false), (memory, true)] {
         assert_eq!(view.rows.iter().find(|row| row.key == ChatKey::Row(id)).unwrap().stop, expected);
     }
     drop(view);
 
-    let ctx = context();
-    fx.0.selected = Some(ChatKey::Row(report));
-    fx.0.key(&ctx, "fixture", KeyCode::Enter)?;
-    let open = fx.render(108, 30);
     assert!(open.contains("Verification: All checks passed"), "{open}");
     assert_eq!(open.matches("Checked the sample").count(), 1);
     fx.0.key(&ctx, "fixture", KeyCode::Enter)?;
@@ -465,6 +479,7 @@ fn scrolling_stops_at_both_ends_and_the_selected_row_is_highlighted_whole() {
     let mut fx = Fixture::new();
     let turn = fx.turn(Role::Coordinator, "claude", "sonnet", "medium", 1);
     let tools = (0..6).map(|i| fx.in_turn(turn, "tool_start", &format!("command {i}"), json!({"name":"Bash"}))).collect::<Vec<_>>();
+    fx.0.open_groups.insert(tools[0]);
     // A Chat longer than the pane and one that fits into it.
     for height in [4, 20] {
         fx.render(80, height);
@@ -489,4 +504,158 @@ fn scrolling_stops_at_both_ends_and_the_selected_row_is_highlighted_whole() {
     let marked = |y: u16| (0..80).filter(|x| buffer[(*x, y)].style().add_modifier.contains(ratatui::style::Modifier::BOLD)
         && buffer[(*x, y)].bg == theme::selected().bg.unwrap_or(ratatui::style::Color::Reset)).count();
     assert_eq!((0..20).filter(|y| marked(*y) == 80).count(), 1);
+}
+
+#[test]
+fn activity_group_collapses_thinking_progress_tools_and_approvals_with_ctrl_o() -> Result<()> {
+    let mut fx = Fixture::new();
+    let ctx = context();
+    let turn = fx.turn(Role::Coordinator, "codex", "gpt", "high", 1);
+    let thought = fx.in_turn(turn, "thinking", "First thought\nNext thought\nFull reasoning", Value::Null);
+    let progress = fx.in_turn(turn, "progress", "Checking\nMore progress\nLast detail", Value::Null);
+    let command = fx.in_turn(turn, "tool_start", "make test", json!({"name":"commandExecution"}));
+    let approval = fx.in_turn(turn, "permission", "Allow check\nOnly the sample", json!(5));
+    fx.add("permission_answer", None, None, "Allowed", json!(5));
+    fx.in_turn(turn, "message", "The **next** check", Value::Null);
+    fx.in_turn(turn, "tool_start", "notes.md", json!({"name":"Read"}));
+    fx.in_turn(turn, "tool_start", "notes", json!({"name":"Grep"}));
+    let reviewer = fx.turn(Role::Reviewer, "claude", "sonnet", "medium", 1);
+    fx.in_turn(reviewer, "progress", "One note\nSecond line\nReviewer detail", Value::Null);
+
+    let closed = inside(&fx.render(108, 30), 108);
+    assert_eq!(closed, [
+        &header("Coordinator  gpt · high", 108),
+        "  ▸ 4 steps · thinking, progress, 1 command, 1 approval · running exec_command…",
+        "  The next check",
+        "  ▸ 2 steps · 1 read, 1 search · running Grep…",
+        &header("Reviewer  sonnet · medium · task 2", 108),
+        "  ▸ progress · One note Second line",
+    ].join("\n"));
+    assert!(inside(&fx.render(50, 30), 50).contains("running exec_command…"));
+    fx.0.scroll(KeyCode::Home);
+    fx.0.scroll(KeyCode::Down);
+    assert_eq!(fx.0.selected, Some(ChatKey::Group(thought)));
+    let enter = |fx: &mut Fixture| fx.0.key(&ctx, "fixture", KeyCode::Enter);
+    enter(&mut fx)?;
+    let group = inside(&fx.render(108, 30), 108);
+    for part in ["▾ 4 steps", "▸ thinking · First thought", "▸ progress · Checking", "▸ exec_command",
+        "▸ ! approval: Allow check", "✓ allowed by you", "▸ 2 steps"] {
+        assert!(group.contains(part), "{part}\n{group}");
+    }
+    assert!(!group.contains("Full reasoning") && !group.contains("Only the sample"));
+    enter(&mut fx)?;
+    assert_eq!(inside(&fx.render(108, 30), 108), closed);
+    enter(&mut fx)?;
+    fx.render(108, 30);
+    for (id, text) in [(thought, "▾ thinking\n    First thought\n    Next thought\n    Full reasoning"),
+        (progress, "▾ progress\n    Checking\n    More progress\n    Last detail"),
+        (command, "    make test"), (approval, "    Only the sample")]
+    {
+        fx.0.scroll(KeyCode::Down);
+        assert_eq!(fx.0.selected, Some(ChatKey::Row(id)));
+        enter(&mut fx)?;
+        let expanded = inside(&fx.render(108, 30), 108);
+        assert!(expanded.contains(text), "{text}\n{expanded}");
+    }
+
+    fx.0.toggle_expand_all();
+    fx.add("tool_result", Some(Role::Coordinator), Some(command), "Completed check", json!({"ok":true}));
+    let all = inside(&fx.render(108, 40), 108);
+    for part in ["▾ 4 steps", "▾ 2 steps", "▾ thinking", "Full reasoning", "Last detail", "▾ exec_command",
+        "Completed check", "Only the sample", "▾ Read", "▾ Grep", "Reviewer detail"] {
+        assert!(all.contains(part), "{part}\n{all}");
+    }
+    assert!(!all.contains("running exec_command") && !all.contains('▸'));
+    fx.0.toggle_expand_all();
+    assert!(fx.0.open_groups.is_empty() && fx.0.expanded.is_none());
+    assert_eq!(inside(&fx.render(108, 30), 108), closed.replace(" · running exec_command…", ""));
+    Ok(())
+}
+
+#[test]
+fn executor_report_is_expanded_by_default_and_user_prompt_has_padding() {
+    let mut fx = Fixture::new();
+    let planner = fx.turn(Role::Planner, "claude", "opus", "high", 1);
+    fx.in_turn(planner, "message", "Ready", Value::Null);
+    let prompt = fx.add("user", None, None, "Check the sample\nInclude tests", Value::Null);
+    let exec = fx.turn(Role::Executor, "codex", "gpt", "high", 1);
+    fx.in_turn(exec, "message", "**Updated** the sample", Value::Null);
+    fx.handoff(exec, "crew_done", json!({"summary":"**Updated** the sample","verification":"Ran `cargo test`\n- **Passed**"}));
+    let report = fx.0.cursor;
+    fx.in_turn(exec, "message", "**Updated** the sample", Value::Null);
+    fx.in_turn(exec, "message", "See `notes.md`", Value::Null);
+    let view = inside(&fx.render(80, 20), 80);
+    assert_eq!(view, [
+        &header("Planner  opus · high · task 2", 80), "  Ready",
+        "", "", "  ❯ Check the sample", "    Include tests", "", "",
+        &header("Executor  gpt · high · task 2", 80),
+        "  Updated the sample", "  Verification: Ran cargo test", "  • Passed", "  See notes.md",
+    ].join("\n"));
+    for id in [prompt, report] {
+        assert!(!fx.0.view.borrow().rows.iter().find(|r| r.key == ChatKey::Row(id)).unwrap().stop);
+    }
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    terminal.draw(|frame| fx.0.draw(frame, frame.area(), false)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let bg = |style: Style| style.bg.unwrap_or(ratatui::style::Color::Reset);
+    for y in 3..=8 {
+        for x in 0..80 {
+            let style = if (4..=7).contains(&y) { theme::chat_user() } else { theme::plain() };
+            assert_eq!(buffer[(x, y)].bg, bg(style), "{x},{y}");
+            if !(5..=6).contains(&y) { assert_eq!(buffer[(x, y)].symbol(), " "); }
+        }
+    }
+    let marker = &buffer[(2, 5)];
+    assert_eq!(marker.symbol(), "❯");
+    assert_eq!(marker.fg, theme::you().fg.unwrap_or(ratatui::style::Color::Reset));
+    assert!(marker.modifier.contains(theme::you().add_modifier));
+    assert!(buffer[(3, 10)].modifier.contains(theme::bold().add_modifier));
+    let mut compact = Fixture::new();
+    compact.add("user", None, None, "Check tests", Value::Null);
+    for height in 1..=4 {
+        assert_eq!(compact.render(160, height), "  ❯ Check tests");
+    }
+    assert_eq!(compact.render(10, 4), "  ❯ Check\n    tests");
+}
+
+#[test]
+fn verdict_evidence_and_findings_render_markdown_without_a_stop() {
+    let mut fx = Fixture::new();
+    let tester = fx.turn(Role::Tester, "claude", "sonnet", "low", 1);
+    fx.handoff(tester, "crew_test", json!({"result":"pass","evidence":"## Results\n- **Two** passed"}));
+    let review = fx.turn(Role::Reviewer, "codex", "gpt", "medium", 1);
+    fx.handoff(review, "crew_review", json!({"verdict":"fail","findings":["- Fix `main`","- Add **tests**"]}));
+    let retry = fx.turn(Role::Tester, "agy", "gemini", "high", 2);
+    fx.in_turn(retry, "check_failed", "Missing **file**\n- `data.txt`", json!(2));
+    let view = inside(&fx.render(80, 20), 80);
+    for part in ["✓ pass:\n    Results\n    • Two passed", "✗ revise:\n    • Fix main\n    • Add tests",
+        "✗ fail:\n    Missing file\n    • data.txt"] {
+        assert!(view.contains(part), "{part}\n{view}");
+    }
+    assert!(fx.0.view.borrow().rows.iter().all(|row| row.stop == matches!(row.key, ChatKey::Header(_))));
+}
+
+#[test]
+fn approval_outcomes_fold_long_lines_and_stay_with_their_role() -> Result<()> {
+    let mut fx = Fixture::new();
+    let turn = fx.turn(Role::Planner, "agy", "gemini", "high", 1);
+    let denied = fx.in_turn(turn, "permission_denied", "A long description of a request denied by the Planner", Value::Null);
+    fx.in_turn(turn, "permission_bypassed", "A long description of a request allowed by the policy", Value::Null);
+    fx.in_turn(turn, "permission_remembered", "Already allowed\nRemembered path", Value::Null);
+    let next = fx.turn(Role::Planner, "agy", "gemini", "high", 1);
+    fx.in_turn(next, "thinking", "New turn", Value::Null);
+    let folded = inside(&fx.render(50, 20), 50);
+    assert!(folded.contains("▸ 3 steps · 3 approvals") && folded.contains("▸ thinking · New turn"), "{folded}");
+    fx.0.open_groups.insert(denied);
+    let group = inside(&fx.render(50, 20), 50);
+    assert_eq!(group.lines().count(), 7);
+    for marker in ["▸ ✗ denied:", "▸ ✓ A long", "▸ ✓ Already allowed"] { assert!(group.contains(marker), "{group}"); }
+    fx.0.toggle_expand_all();
+    let all = inside(&fx.render(50, 20), 50);
+    for text in ["the Planner", "the policy", "Remembered path", "▾ thinking"] { assert!(all.contains(text), "{all}"); }
+    fx.0.selected = Some(ChatKey::Group(denied));
+    fx.0.key(&context(), "fixture", KeyCode::Enter)?;
+    let closed = inside(&fx.render(50, 20), 50);
+    assert!(closed.contains("▸ 3 steps") && !closed.contains("Remembered path") && closed.contains("▾ thinking"), "{closed}");
+    Ok(())
 }

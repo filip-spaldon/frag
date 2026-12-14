@@ -20,6 +20,10 @@ pub(super) struct Chat {
     cursor: i64,
     selected: Option<ChatKey>,
     folded: BTreeSet<i64>,
+    open_groups: BTreeSet<i64>,
+    expand_all: bool,
+    /// Individual Enter overrides while Ctrl+O is showing all steps.
+    closed_steps: BTreeSet<ChatKey>,
     memory_row: Option<usize>,
     memory_turn: Option<i64>,
     expanded: Option<(i64, String)>,
@@ -57,9 +61,10 @@ enum Speaker {
     Rule,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ChatKey {
     Header(i64),
+    Group(i64),
     Row(i64),
 }
 
@@ -571,6 +576,15 @@ impl Chat {
         Ok(())
     }
 
+    pub(super) fn toggle_expand_all(&mut self) {
+        self.expand_all = !self.expand_all;
+        if !self.expand_all {
+            self.open_groups.clear();
+            self.closed_steps.clear();
+            self.expanded = None;
+        }
+    }
+
     fn toggle(&mut self, ctx: &Ctx, sid: &str) -> Result<()> {
         let view = self.view.get_mut();
         let mut stops = view.rows.iter().filter(|row| row.stop && (view.top..view.top + view.height).contains(&row.start));
@@ -582,10 +596,21 @@ impl Chat {
                 let turn = self.rows.iter().find(|row| row.event.id == id).map_or(id, ChatRow::turn_id);
                 if !self.folded.remove(&turn) { self.folded.insert(turn); }
             }
-            ChatKey::Row(id) if self.expanded.as_ref().is_some_and(|(open, _)| *open == id) => self.expanded = None,
+            ChatKey::Group(id) if !self.expand_all => {
+                if !self.open_groups.remove(&id) { self.open_groups.insert(id); }
+            }
+            ChatKey::Group(_) => {
+                if !self.closed_steps.remove(&key) { self.closed_steps.insert(key); }
+            }
             ChatKey::Row(id) => {
                 let Some(row) = self.rows.iter().find(|row| row.event.id == id) else { return Ok(()) };
-                self.expanded = Some((id, self.full_text(ctx, sid, row)?));
+                if self.expand_all && row.activity().is_some() {
+                    if !self.closed_steps.remove(&key) { self.closed_steps.insert(key); }
+                } else if self.expanded.as_ref().is_some_and(|(open, _)| *open == id) {
+                    self.expanded = None;
+                } else {
+                    self.expanded = Some((id, self.full_text(ctx, sid, row)?));
+                }
             }
         }
         self.selected = Some(key);
@@ -678,11 +703,6 @@ impl Chat {
             return Ok(tool.expanded());
         }
         if event.kind == "memory_pass" { return Ok(row.note.clone()); }
-        if event.kind == "handoff" && event.text == "crew_done" {
-            let mut detail = executor_report(&row.args);
-            append_detail(&mut detail, &row.note);
-            return Ok(detail);
-        }
         if row.speaker == Speaker::Rule { return Ok(self.rule_text(row)); }
         if event.kind == "permission" {
             return Ok(permission_description(&event.text));
@@ -712,6 +732,12 @@ impl Chat {
         for block in ordered.chunk_by(|a, b| a.speaker == b.speaker && a.speaker != Speaker::You) {
             let first = block[0];
             let speaker = first.speaker;
+            if speaker == Speaker::You {
+                let start = lines.len();
+                user_prompt(&mut lines, &first.event.text, width, height);
+                layout.push(ViewRow { key: ChatKey::Row(first.event.id), start, end: lines.len(), stop: false });
+                continue;
+            }
             let role = matches!(speaker, Speaker::Role(..));
             let card = role && width >= 4;
             let color = self.agent(speaker).map_or_else(theme::line, theme::agent);
@@ -720,7 +746,7 @@ impl Chat {
             let folded = role && self.folded.contains(&turn);
             let first_header = speaker != Speaker::Rule && headers.insert(turn);
             if folded && !first_header { continue; }
-            if !matches!(speaker, Speaker::Rule | Speaker::You) {
+            if speaker != Speaker::Rule {
                 let key = ChatKey::Header(if first_header { turn } else { first.event.id });
                 let summary = folded.then(|| {
                     if matches!(speaker, Speaker::Role(_, Some(_), _)) {
@@ -748,38 +774,32 @@ impl Chat {
                 lines.push(header);
             }
             if folded { continue; }
-            for row in block {
-                let start = lines.len();
-                let open = self.expanded.as_ref().filter(|(id, _)| *id == row.event.id).map(|(_, text)| {
-                    if row.event.kind == "memory_pass" { row.note.as_str() } else { text.as_str() }
-                });
-                let (mut body, stop) = if speaker == Speaker::Rule {
-                    let caption = self.rule_text(row);
-                    let memory = row.event.kind == "memory_pass";
-                    let stop = if memory { !row.note.is_empty() } else { display_width(&one_line(&caption)) > inner.saturating_sub(9) };
-                    let mut body = vec![rule_line(&caption, inner, stop, open.is_some())];
-                    if let Some(detail) = open { body.extend(wrapped(detail, "  ", inner)); }
-                    (body, stop)
-                } else {
-                    self.body(row, open, inner)
-                };
-                if speaker == Speaker::You && let Some(line) = body.first_mut() && line.spans[0].content.starts_with("  ") {
-                    let text = line.spans[0].content[2..].to_owned();
-                    line.spans[0].content = text.into();
-                    line.spans.insert(0, Span::styled("❯ ", theme::accent()));
-                }
-                for line in &mut body {
-                    if card {
-                        line.spans.insert(0, Span::styled("│", color));
-                        line.spans.push(Span::styled(format!("{}│", " ".repeat(inner.saturating_sub(line.width() - 1))), color));
-                    } else if speaker == Speaker::You {
-                        line.spans.push(Span::raw(" ".repeat(width.saturating_sub(line.width()))));
-                        line.style = theme::chat_user();
+            let body_start = lines.len();
+            for run in block.chunk_by(|a, b| role && a.activity().is_some() && b.activity().is_some()) {
+                if run.len() > 1 {
+                    let id = run[0].event.id;
+                    let key = ChatKey::Group(id);
+                    let open = (self.expand_all || self.open_groups.contains(&id)) && !self.closed_steps.contains(&key);
+                    if let Some(line) = activity_summary(run, open, inner) {
+                        layout.push(ViewRow { key, start: lines.len(), end: lines.len() + 1, stop: true });
+                        lines.push(line);
+                        if !open { continue; }
                     }
                 }
-                lines.extend(body);
-                if lines.len() > start {
-                    layout.push(ViewRow { key: ChatKey::Row(row.event.id), start, end: lines.len(), stop });
+                for row in run {
+                    let start = lines.len();
+                    let (body, stop) = self.row_lines(row, inner);
+                    lines.extend(body);
+                    if lines.len() > start {
+                        layout.push(ViewRow { key: ChatKey::Row(row.event.id), start, end: lines.len(), stop });
+                    }
+                }
+            }
+            if card {
+                for line in &mut lines[body_start..] {
+                    let pad = inner.saturating_sub(line.width());
+                    line.spans.insert(0, Span::styled("│", color));
+                    line.spans.push(Span::styled(format!("{}│", " ".repeat(pad)), color));
                 }
             }
             if card && height > 3 {
@@ -888,34 +908,47 @@ impl Chat {
         right_aligned(spans, &clock, width)
     }
 
-    fn body(&self, row: &ChatRow, detail: Option<&str>, width: usize) -> (Vec<Line<'static>>, bool) {
+    fn row_lines(&self, row: &ChatRow, width: usize) -> (Vec<Line<'static>>, bool) {
+        let event = &row.event;
+        let kind = event.kind.as_str();
+        let key = ChatKey::Row(event.id);
+        let detail = self.expanded.as_ref().filter(|(id, _)| *id == event.id).map(|(_, text)| text.as_str());
+        if row.speaker == Speaker::Rule {
+            let caption = self.rule_text(row);
+            let memory = kind == "memory_pass";
+            let stop = if memory { !row.note.is_empty() } else { display_width(&one_line(&caption)) > width.saturating_sub(9) };
+            let mut lines = vec![rule_line(&caption, width, stop, detail.is_some())];
+            if let Some(text) = detail { lines.extend(wrapped(if memory { &row.note } else { text }, "  ", width)); }
+            return (lines, stop);
+        }
+        let open = (detail.is_some() || self.expand_all) && !self.closed_steps.contains(&key);
         if let Some(tool) = &row.tool {
             let stop = tool.has_detail();
-            let mut lines = self.tool_lines(row, tool, width, stop, detail.is_some());
-            if let Some(detail) = detail {
-                lines.extend(wrapped(detail, "    ", width));
+            let mut lines = self.tool_lines(row, tool, width, stop, open);
+            if open && stop {
+                let live;
+                let output = if let Some(text) = detail { text } else {
+                    live = tool.expanded();
+                    &live
+                };
+                lines.extend(wrapped(output, "    ", width));
             }
             return (lines, stop);
         }
-        let event = &row.event;
-        let kind = event.kind.as_str();
         let mut stop = false;
         let lines = match kind {
             "handoff" if event.text == "crew_done" => {
-                stop = true;
-                let marker = disclosure(true, detail.is_some());
-                let summary = one_line(row.args["summary"].as_str().unwrap_or_default());
-                let caption = if detail.is_some() { format!("  {marker} Report") }
-                    else { format!("  {marker} Report · {summary}") };
-                let mut lines = vec![Line::styled(fit(&caption, width), theme::dim())];
-                if let Some(detail) = detail {
-                    lines.extend(super::markdown::render(detail, "    ", width, theme::plain()));
-                }
-                lines
+                let mut report = executor_report(&row.args);
+                append_detail(&mut report, &row.note);
+                super::markdown::render(&report, "  ", width, theme::plain())
             }
             "thinking" | "progress" => {
-                let caption = format!("  {kind} · {}", one_line(event.text.trim()));
-                vec![Line::styled(fit(&caption, width), theme::dim())]
+                stop = true;
+                let mut caption = format!("  {} {kind}", disclosure(true, open));
+                if !open { caption.push_str(&format!(" · {}", one_line(event.text.trim()))); }
+                let mut lines = vec![Line::styled(fit(&caption, width), theme::dim())];
+                if open { lines.extend(wrapped(event.text.trim(), "    ", width)); }
+                lines
             }
             "handoff" | "check_failed" => {
                 stop = kind == "handoff" && !row.args.is_null()
@@ -941,7 +974,7 @@ impl Chat {
                 let single_width = display_width(&format!("  ! approval: {description}  approvals: ask"));
                 if description.contains('\n') || single_width > width {
                     stop = true;
-                    let marker = disclosure(true, detail.is_some());
+                    let marker = disclosure(true, open);
                     let mut spans = vec![
                         Span::styled(format!("  {marker} "), theme::accent()),
                         Span::styled("! ", theme::warn()),
@@ -960,44 +993,31 @@ impl Chat {
                     } else {
                         Line::styled(fit(&format!("  {marker} ! approval: {first}"), width), theme::warn())
                     }];
-                    if let Some(detail) = detail {
-                        lines.extend(wrapped(detail, "    ", width));
+                    if open {
+                        lines.extend(wrapped(&description, "    ", width));
                     }
                     lines
                 } else {
                     marked("!", theme::warn(), &format!("approval: {description}"), "approvals: ask", width)
                 }
             }
-            "permission_remembered" | "permission_bypassed" => {
-                if event.text.contains('\n') {
+            "permission_remembered" | "permission_bypassed" | "permission_denied" => {
+                let denied = kind == "permission_denied";
+                let (mark, style) = verdict_style(!denied);
+                let label = if denied { "denied: " } else { "" };
+                if event.text.contains('\n') || 4 + label.len() + display_width(&event.text) > width {
                     stop = true;
                     let first = one_line(event.text.lines().next().unwrap_or(&event.text));
-                    let marker = disclosure(true, detail.is_some());
+                    let marker = disclosure(true, open);
                     let mut lines = vec![Line::from(vec![
                         Span::styled(format!("  {marker} "), theme::accent()),
-                        Span::styled("✓ ", theme::ok()),
-                        Span::raw(fit(&first, width.saturating_sub(6))),
+                        Span::styled(format!("{mark} "), style),
+                        Span::raw(fit(&format!("{label}{first}"), width.saturating_sub(6))),
                     ])];
-                    if let Some(detail) = detail { lines.extend(wrapped(detail, "    ", width)); }
+                    if open { lines.extend(wrapped(&event.text, "    ", width)); }
                     lines
                 } else {
-                    marked("✓", theme::ok(), &event.text, "", width)
-                }
-            }
-            "permission_denied" => {
-                if event.text.contains('\n') {
-                    stop = true;
-                    let first = one_line(event.text.lines().next().unwrap_or(&event.text));
-                    let marker = disclosure(true, detail.is_some());
-                    let mut lines = vec![Line::from(vec![
-                        Span::styled(format!("  {marker} "), theme::accent()),
-                        Span::styled("✗ ", theme::err()),
-                        Span::raw(fit(&format!("denied: {first}"), width.saturating_sub(6))),
-                    ])];
-                    if let Some(detail) = detail { lines.extend(wrapped(detail, "    ", width)); }
-                    lines
-                } else {
-                    marked("✗", theme::err(), &format!("denied: {}", event.text), "", width)
+                    marked(mark, style, &format!("{label}{}", event.text), "", width)
                 }
             }
             "permission_answer" => {
@@ -1008,9 +1028,8 @@ impl Chat {
             "rate_limit" => marked("⏸", theme::warn(), &format!("paused: {}", event.text), "", width),
             "message" => super::markdown::render(detail.unwrap_or(&event.text), "  ", width, theme::plain()),
             _ => {
-                let prose = matches!(kind, "user" | "answer");
                 let mut text = wrapped(detail.unwrap_or(&event.text), "  ", width);
-                stop = !prose && (detail.is_some() || text.len() > FOLD + 1);
+                stop = detail.is_some() || text.len() > FOLD + 1;
                 if stop && let Some(line) = text.first_mut() {
                     line.spans[0] = Span::styled(format!("{} ", disclosure(true, detail.is_some())), theme::accent());
                 }
@@ -1042,12 +1061,22 @@ impl Chat {
                 (true, true) => "pass", (true, false) => "fail",
                 (false, true) => "accept", (false, false) => "revise",
             };
-            let evidence = ["evidence", "findings", "failures"].iter()
+            let mut evidence = ["evidence", "findings", "failures"].iter()
                 .filter_map(|key| args.get(key)).map(|value| readable(value, false))
                 .filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n");
-            let body = if evidence.is_empty() { label.into() } else { format!("{label}: {evidence}") };
+            if event.kind == "check_failed" && args.is_null() { evidence = event.text.clone(); }
             let (mark, style) = verdict_style(passed);
-            return marked(mark, style, &body, "", width);
+            if evidence.is_empty() { return marked(mark, style, label, "", width); }
+            if evidence.contains('\n') {
+                let mut lines = marked(mark, style, &format!("{label}:"), "", width);
+                lines.extend(super::markdown::render(&evidence, "    ", width, theme::plain()));
+                return lines;
+            }
+            let mut spans = vec![Span::styled(format!("{mark} "), style), Span::raw(format!("{label}: "))];
+            spans.extend(super::markdown::inline(&evidence, theme::plain()));
+            let mut lines = ui::wrap_line(&Line::from(spans), width.saturating_sub(2));
+            for line in &mut lines { line.spans.insert(0, Span::raw("  ")); }
+            return lines;
         }
         let label = if row.args["role"] == "planner" && event.text == "crew_run" {
             row.args["instruction"].as_str().filter(|text| !text.is_empty())
@@ -1641,6 +1670,28 @@ fn wrapped(text: &str, prefix: &str, width: usize) -> Vec<Line<'static>> {
         }).collect()
 }
 
+fn user_prompt(lines: &mut Vec<Line<'static>>, text: &str, width: usize, height: usize) {
+    let padded = height > 4;
+    let blank = || Line::styled(" ".repeat(width), theme::chat_user());
+    if padded {
+        if lines.last().is_some_and(|line| line.width() > 0) { lines.push(Line::default()); }
+        lines.push(blank());
+    }
+    let indent = if width >= 6 { "    " } else if width >= 4 { "  " } else { "" };
+    for (i, mut line) in wrapped(text, indent, width).into_iter().enumerate() {
+        if i == 0 && !indent.is_empty() {
+            line.spans[0] = Span::raw(&indent[2..]);
+            line.spans.insert(1, Span::styled("❯ ", theme::you()));
+        }
+        line.spans.push(Span::raw(" ".repeat(width.saturating_sub(line.width()))));
+        lines.push(line.style(theme::chat_user()));
+    }
+    if padded {
+        lines.push(blank());
+        lines.push(Line::default());
+    }
+}
+
 fn verdict_style(success: bool) -> (&'static str, Style) {
     if success { ("✓", theme::ok()) } else { ("✗", theme::err()) }
 }
@@ -1721,12 +1772,72 @@ fn append_detail(detail: &mut String, text: &str) {
 }
 
 impl ChatRow {
+    fn activity(&self) -> Option<&'static str> {
+        if let Some(tool) = &self.tool {
+            return Some(match tool.name.as_str() {
+                "Bash" | "exec_command" | "run_shell_command" | "execute_command" | "terminal" => "command",
+                "Read" | "read" | "read_file" | "view_file" => "read",
+                "Grep" | "Glob" | "grep" | "glob" | "grep_search" | "find_by_name" => "search",
+                _ => "tool",
+            });
+        }
+        match self.event.kind.as_str() {
+            "thinking" => Some("thinking"),
+            "progress" => Some("progress"),
+            "permission" | "permission_answer" | "permission_denied" | "permission_remembered" | "permission_bypassed" => Some("approval"),
+            _ => None,
+        }
+    }
+
     fn turn_id(&self) -> i64 {
         match self.speaker {
             Speaker::Role(_, Some(turn), _) => turn,
             _ => self.event.id,
         }
     }
+}
+
+/// Keep an approval and its answer together as one step, even when tools run between them.
+fn activity_summary(run: &[&ChatRow], open: bool, width: usize) -> Option<Line<'static>> {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    let mut pending = 0;
+    let mut steps = 0;
+    let mut running = None;
+    for row in run {
+        match row.event.kind.as_str() {
+            "permission" => pending += 1,
+            "permission_answer" if pending > 0 => {
+                pending -= 1;
+                continue;
+            }
+            _ => {}
+        }
+        let label = row.activity()?;
+        steps += 1;
+        if let Some((_, count)) = counts.iter_mut().find(|(name, _)| *name == label) {
+            *count += 1;
+        } else {
+            counts.push((label, 1));
+        }
+        if let Some(tool) = &row.tool && !tool.finished { running = Some(&tool.name); }
+    }
+    if steps < 2 { return None; }
+    let breakdown = counts.into_iter().map(|(name, count)| match (name, count) {
+        ("thinking" | "progress", 1) => name.to_owned(),
+        ("thinking" | "progress", _) => format!("{count} {name} notes"),
+        ("search", 2..) => format!("{count} searches"),
+        (_, 1) => format!("1 {name}"),
+        _ => format!("{count} {name}s"),
+    }).collect::<Vec<_>>().join(", ");
+    let prefix = format!("  {} {steps} steps", disclosure(true, open));
+    let mut caption = format!("{prefix} · {breakdown}");
+    if let Some(name) = running {
+        let hint = format!(" · running {name}…");
+        let room = width.saturating_sub(display_width(&hint));
+        caption = if room > display_width(&prefix) + 4 { fit(&caption, room) } else { prefix };
+        caption.push_str(&hint);
+    }
+    Some(Line::styled(fit(&caption, width), theme::dim()))
 }
 
 fn tool_line(indent: &str, marker: &str, name: &str, argument: &str, mut tail: Vec<Span<'static>>, width: usize) -> Line<'static> {

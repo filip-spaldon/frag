@@ -111,7 +111,7 @@ pub enum DriverEvent {
     Question { id: RequestId, text: String, options: Vec<String> },
     /// Tokens since the last report. `input` is new input only, without cache reads: agents send the
     /// whole cached prompt again with every model call. `ContextUsage` includes the cache.
-    Usage { input: u64, output: u64 },
+    Usage { input: Option<u64>, cache_read: Option<u64>, output: Option<u64> },
     ContextUsage(Option<ContextUsage>),
     Cost { usd: f64 },
     RateLimited { resets_at: Option<i64> },

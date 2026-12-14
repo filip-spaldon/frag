@@ -33,7 +33,8 @@ pub(super) struct CodexDriver {
     commentary: String,
     commentary_items: BTreeSet<String>,
     /// Last reported thread totals: input (with cached input), cached input, output.
-    usage: (u64, u64, u64),
+    usage: (Option<u64>, Option<u64>, Option<u64>),
+    reported_usage: bool,
     /// A resumed thread reports totals that include its earlier turns: they only set the baseline.
     resumed: bool,
     rate_limits: Value,
@@ -74,7 +75,8 @@ impl CodexDriver {
         Ok(Self {
             rpc, thread: thread.into(), model, effort: start.effort, start_request: None, turn: None,
             active: false, interrupt_pending: false, interrupted: false, structured: false,
-            text: String::new(), commentary: String::new(), commentary_items: BTreeSet::new(), usage: (0, 0, 0), resumed: resume.is_some(), rate_limits: Value::Null, events, requests: BTreeMap::new(),
+            text: String::new(), commentary: String::new(), commentary_items: BTreeSet::new(),
+            usage: (None, None, None), reported_usage: false, resumed: resume.is_some(), rate_limits: Value::Null, events, requests: BTreeMap::new(),
             pending_edits: BTreeMap::new(), started_items: BTreeSet::new(), completed_items: BTreeSet::new(),
         })
     }
@@ -111,11 +113,11 @@ impl CodexDriver {
         }
         if self.resumed && method == "thread/tokenUsage/updated" {
             let usage = &params["tokenUsage"];
-            let count = |part: &str, key: &str| usage[part][key].as_u64().unwrap_or_default();
             let current = self.turn.as_deref().is_some_and(|id| params["turnId"] == id);
             if self.turn.is_some() && !current { return Ok(()); }
             // The first current update includes the new request in its running total.
-            let before = |key| count("total", key).saturating_sub(if current { count("last", key) } else { 0 });
+            let before = |key: &str| usage["total"][key].as_u64().map(|total|
+                total.saturating_sub(if current { usage["last"][key].as_u64().unwrap_or(0) } else { 0 }));
             self.usage = (before("inputTokens"), before("cachedInputTokens"), before("outputTokens"));
             if !current { return Ok(()); }
             self.resumed = false;
@@ -143,14 +145,18 @@ impl CodexDriver {
                 if self.turn.as_deref().is_some_and(|id| params["turnId"] != id) { return Ok(()); }
                 let token_usage = &params["tokenUsage"];
                 let total = &token_usage["total"];
-                let usage = (total["inputTokens"].as_u64().unwrap_or(self.usage.0),
-                    total["cachedInputTokens"].as_u64().unwrap_or(self.usage.1),
-                    total["outputTokens"].as_u64().unwrap_or(self.usage.2));
+                let delta = |key: &str, previous: &mut Option<u64>| {
+                    let value = total[key].as_u64()?;
+                    Some(value.saturating_sub(previous.replace(value).unwrap_or(0)))
+                };
+                let cache_read = delta("cachedInputTokens", &mut self.usage.1);
                 // inputTokens includes cachedInputTokens; only the rest is new.
-                let input = usage.0.saturating_sub(self.usage.0).saturating_sub(usage.1.saturating_sub(self.usage.1));
-                let output = usage.2.saturating_sub(self.usage.2);
-                self.usage = usage;
-                if input != 0 || output != 0 { self.events.push_back(DriverEvent::Usage { input, output }); }
+                let input = delta("inputTokens", &mut self.usage.0).map(|n| n.saturating_sub(cache_read.unwrap_or(0)));
+                let output = delta("outputTokens", &mut self.usage.2);
+                if !self.reported_usage || [input, cache_read, output].into_iter().flatten().any(|n| n > 0) {
+                    self.events.push_back(DriverEvent::Usage { input, cache_read, output });
+                    self.reported_usage = true;
+                }
                 // last.inputTokens already includes cachedInputTokens.
                 self.events.push_back(DriverEvent::ContextUsage(super::ContextUsage::from_counts(
                     token_usage["last"]["inputTokens"].as_u64(), token_usage["modelContextWindow"].as_u64(),
@@ -486,6 +492,7 @@ impl Driver for CodexDriver {
         if let Some(schema) = turn.output_schema { params["outputSchema"] = schema; }
         self.start_request = Some(self.rpc.request("turn/start", params)?);
         self.active = true;
+        self.reported_usage = false;
         self.turn = None;
         self.interrupt_pending = false;
         self.interrupted = false;

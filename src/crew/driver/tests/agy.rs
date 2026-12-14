@@ -83,7 +83,7 @@ fn parses_recorded_acp_reply_and_usage() -> Result<()> {
     for line in fixture("agy-acp-live-turn.jsonl").lines() { driver.frame(serde_json::from_str(line)?)?; }
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Ready { .. })));
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::TextDelta(text)) if text == "READY"));
-    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: 9287, output: 27 })));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: Some(9287), cache_read: Some(0), output: Some(27) })));
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(None))));
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::TurnDone { text, .. }) if text == "READY"));
     Ok(())
@@ -100,7 +100,7 @@ fn agy_context_combines_acp_window_and_prompt_input() -> Result<()> {
     assert_eq!(driver.context_window, Some(1_048_576));
     driver.active = Some((90, Role::Executor));
     for line in lines { driver.frame(serde_json::from_str(line)?)?; }
-    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: 10102, output: 2 })));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: Some(10102), cache_read: _, output: Some(2) })));
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(Some(usage)))
         if usage.input == 10104 && usage.window.get() == 1_048_576));
     Ok(())
@@ -118,7 +118,7 @@ fn agy_multi_tool_turn_uses_last_usage_update_for_context_and_keeps_usage_separa
     driver.active = Some((90, Role::Reviewer));
     for line in lines { driver.frame(serde_json::from_str(line)?)?; }
     let usage = driver.events.iter().find_map(|event| match event {
-        DriverEvent::Usage { input, output } => Some((*input, *output)),
+        DriverEvent::Usage { input: Some(input), output: Some(output), .. } => Some((*input, *output)),
         _ => None,
     });
     let context = driver.events.iter().find_map(|event| match event {
@@ -134,7 +134,7 @@ fn agy_multi_tool_turn_uses_last_usage_update_for_context_and_keeps_usage_separa
     driver.active = Some((91, Role::Reviewer));
     driver.frame(json!({"jsonrpc":"2.0","id":91,"result":{"stopReason":"end_turn",
         "usage":{"inputTokens":1_500_000,"outputTokens":100,"cachedReadTokens":1_400_000,"totalTokens":1_500_100}}}))?;
-    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::Usage { input: 100_000, output: 100 })));
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::Usage { input: Some(100_000), cache_read: _, output: Some(100) })));
     assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::ContextUsage(None))));
     Ok(())
 }
@@ -153,7 +153,7 @@ fn agy_cache_reads_do_not_count_as_new_input_and_missing_usage_update_keeps_cont
         reply["result"]["usage"]["cachedReadTokens"] = json!(9_000);
         reply["result"]["usage"]["totalTokens"] = json!(total);
         driver.frame(reply)?;
-        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input, output: 2 }) if input == new_input));
+        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: Some(input), cache_read: Some(9000), output: Some(2) }) if input == new_input));
         assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(None))));
     }
     Ok(())
@@ -512,4 +512,14 @@ for role_checks in [
     assert!(matches!(next(&mut driver)?, DriverEvent::ContextUsage(None)));
     assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
     Box::new(driver).shutdown()
+}
+
+#[test]
+fn usage_preserves_omitted_fields() -> Result<()> {
+    let mut driver = test_driver("parser")?;
+    driver.events.clear();
+    driver.active = Some((90, Role::Executor));
+    driver.frame(json!({"jsonrpc":"2.0","id":90,"result":{"stopReason":"end_turn","usage":{}}}))?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: None, cache_read: None, output: None })));
+    Ok(())
 }

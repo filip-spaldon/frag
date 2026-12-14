@@ -22,6 +22,8 @@ use std::time::Duration;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Assignment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
     role: Role,
     task: Option<TaskId>,
     text: String,
@@ -45,13 +47,33 @@ struct Assignment {
 }
 
 impl Assignment {
-    fn new(role: Role, task: Option<TaskId>, text: impl Into<String>) -> Self {
-        Self { role, task, text: text.into(), followup: false, propose: false, light: false, expand_plan: false, level: None, message: None, again: None }
+    fn new(reason: &str, role: Role, task: Option<TaskId>, text: impl Into<String>) -> Self {
+        Self { reason: Some(reason.into()), role, task, text: text.into(), followup: false, propose: false, light: false, expand_plan: false, level: None, message: None, again: None }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct TurnUsage {
+    pub input: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub output: Option<u64>,
+}
+
+impl TurnUsage {
+    pub fn merge(&mut self, other: Self) {
+        fn add(total: &mut Option<u64>, delta: Option<u64>) {
+            if let Some(n) = delta { *total = Some(total.unwrap_or(0).saturating_add(n)); }
+        }
+        add(&mut self.input, other.input);
+        add(&mut self.cache_read, other.cache_read);
+        add(&mut self.output, other.output);
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Turn {
+    #[serde(default)]
+    usage: TurnUsage,
     key: String,
     #[serde(flatten)]
     assignment: Assignment,
@@ -509,7 +531,7 @@ impl Engine {
         let runtime = Runtime {
             approvals: cfg.approvals, config: cfg, goal: request.goal.into(), context: String::new(),
             status: if has_goal { Status::Running } else { Status::Idle },
-            queue: has_goal.then(|| Assignment::new(Role::Coordinator, None, request.goal)).into_iter().collect(),
+            queue: has_goal.then(|| Assignment::new("user_message", Role::Coordinator, None, request.goal)).into_iter().collect(),
             active: None,
             cursors: BTreeMap::new(), question_count: BTreeMap::new(), question: None, waiting: None,
             decisions: Vec::new(), tokens: 0, role_context: BTreeMap::new(),
@@ -579,7 +601,7 @@ impl Engine {
                     params![engine.sid, id, engine.tracker.tasks[&id].before])?;
             }
             db::status(&tx, &engine.sid, id, status)?;
-            engine.runtime.queue = [Assignment::new(role, Some(id), format!("{prompt}\n\n{scope}"))].into();
+            engine.runtime.queue = [Assignment::new("review_only", role, Some(id), format!("{prompt}\n\n{scope}"))].into();
             engine.runtime.review = Some(id);
             engine.log(&tx, "review_start", None, "Review of the current changes: findings become proposed tasks, /fix <numbers> runs the ones you pick", Value::Null)?;
             engine.checkpoint(&tx)?;
@@ -647,7 +669,7 @@ impl Engine {
     /// open call survives.
     #[cfg(test)]
     pub(super) fn drop_keeps_open_tools(&mut self, active: Role, dropped: Role) -> bool {
-        self.runtime.active = Some(Turn { key: "probe".into(), assignment: Assignment::new(active, None, ""), event_id: 0,
+        self.runtime.active = Some(Turn { usage: TurnUsage::default(), key: "probe".into(), assignment: Assignment::new("probe", active, None, ""), event_id: 0,
             consumed: 0, approvals: None, tools: BTreeMap::new(), granted_path: None, driver_id: None, memory_pass: false, spec: None });
         self.open_tools.insert("tool".into());
         self.drop_driver(dropped);
@@ -788,7 +810,7 @@ impl Engine {
                 ensure!(self.runtime.status == Status::Stopped, "crew is not stopped");
                 ensure!(self.runtime.pending_write.is_none(), "interrupted fixture write requires inspection");
                 self.tracker.check_head()?;
-                self.runtime.queue.push_back(Assignment::new(Role::Coordinator, None,
+                self.runtime.queue.push_back(Assignment::new("restart", Role::Coordinator, None,
                     "The user restarted the crew after a stop. Review the task list and continue the work."));
                 self.runtime.restart_clock();
                 self.runtime.status = Status::Running;
@@ -826,7 +848,7 @@ impl Engine {
                     if self.runtime.status != Status::Running { self.runtime.planned = false; }
                 }
                 self.runtime.plan_pending_approval = false;
-                let mut next = Assignment::new(role, None, text);
+                let mut next = Assignment::new("user_message", role, None, text);
                 next.message = Some(event);
                 self.runtime.queue.push_back(next);
                 if self.runtime.status != Status::Running { self.runtime.restart_clock(); }
@@ -843,7 +865,7 @@ impl Engine {
                 }
                 let list = numbers.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
                 let note = note.filter(|note| !note.trim().is_empty());
-                self.runtime.queue.push_back(Assignment::new(Role::Coordinator, None, format!(
+                self.runtime.queue.push_back(Assignment::new("run_tasks", Role::Coordinator, None, format!(
                     "The user picked proposed tasks {list} to fix; they are pending now. Assign the Executor with crew_run, \
                     one task at a time. Leave the other proposed tasks alone.")));
                 self.runtime.propose = false;
@@ -862,7 +884,7 @@ impl Engine {
                 } else { false };
                 if !steered {
                     let target = target.map_or_else(|| "the crew".into(), |role| role.to_string());
-                    self.runtime.queue.push_back(Assignment::new(Role::Coordinator, None, format!("Apply the user's steering for {target}.")));
+                    self.runtime.queue.push_back(Assignment::new("steering", Role::Coordinator, None, format!("Apply the user's steering for {target}.")));
                 }
                 self.log(&tx, "user", None, &format!("/steer {text}"), json!({"live":steered,"role":target}))?;
             }
@@ -961,7 +983,7 @@ impl Engine {
                                 "Do it another way or skip it.".to_owned()
                             };
                             // The full assignment text goes along: the Coordinator needs all of it.
-                            *assignment = Assignment::new(Role::Coordinator, assignment.task, format!(
+                            *assignment = Assignment::new("handback", Role::Coordinator, assignment.task, format!(
                                 "The user turned {role} off. Its assignment is handed back to you. {note}\nAssignment:\n{}", assignment.text));
                             handed += 1;
                         }
@@ -1045,7 +1067,7 @@ impl Engine {
                         self.runtime.goal_event = event;
                         self.runtime.planned = false;
                     }
-                    let mut next = Assignment::new(Role::Coordinator, None, text);
+                    let mut next = Assignment::new("resume_message", Role::Coordinator, None, text);
                     next.message = Some(event);
                     self.runtime.queue.push_back(next);
                 } else {
@@ -1086,7 +1108,9 @@ impl Engine {
                 shutdown_drivers(&mut self.drivers);
                 flush_messages(&tx, &self.sid, self.runtime.active.as_ref(), &mut self.deltas)?;
                 self.runtime.queue.clear();
-                self.runtime.active = None;
+                if let Some(turn) = self.runtime.active.take() {
+                    log_turn_usage(&tx, &self.sid, turn.assignment.role, turn.assignment.task, turn.event_id, turn.usage)?;
+                }
                 self.runtime.question = None;
                 self.runtime.waiting = None;
                 self.runtime.limits.clear();
@@ -1118,7 +1142,7 @@ impl Engine {
                     self.runtime.status = if text == "stop" { Status::Stopped } else { Status::Running };
                     if text != "stop" {
                         let ord = db::tasks(&tx, &self.sid)?.into_iter().find(|t| t.id == task).map_or(task, |t| t.ord);
-                        self.runtime.queue.push_front(Assignment::new(Role::Coordinator, Some(task), format!("User chose {text} for task {ord}.")));
+                        self.runtime.queue.push_front(Assignment::new("try_limit", Role::Coordinator, Some(task), format!("User chose {text} for task {ord}.")));
                     }
                     db::resolve(&tx, &self.sid, id, "answered", &json!(text), "you")?;
                     self.log(&tx, "answer", None, &text, json!({"question_id":id,"answered_by":"you"}))?;
@@ -1138,6 +1162,7 @@ impl Engine {
                 self.runtime.waiting = None;
                 db::resolve(&tx, &self.sid, id, "answered", &json!(text), "you")?;
                 next.text = format!("User answer: {text}\nContinue your assignment: {}", next.text);
+                next.reason = Some("answer".into());
                 next.again = Some(CONTINUE.into());
                 self.runtime.queue.push_front(next);
                 self.runtime.status = Status::Running;
@@ -1818,10 +1843,17 @@ impl Engine {
         let sid = &self.sid;
         let paths = &self.paths;
         let tracker = &mut self.tracker;
-        let role_context = &mut self.runtime.role_context;
         let mut observe = |event: &DriverEvent| -> Result<()> {
             if let DriverEvent::ContextUsage(usage) = event {
-                update_context(role_context, role, *usage);
+                update_context(&mut self.runtime.role_context, role, *usage);
+            }
+            if let DriverEvent::Usage { input, cache_read, output } = event {
+                // Late reports are deltas with the same parent as the closing report.
+                let tx = db.unchecked_transaction()?;
+                add_usage(&tx, sid, &mut self.runtime, role, input.unwrap_or(0), output.unwrap_or(0))?;
+                log_turn_usage(&tx, sid, role, closed.task, closed.event_id,
+                    TurnUsage { input: *input, cache_read: *cache_read, output: *output })?;
+                tx.commit()?;
             }
             if let (Some(task), DriverEvent::FileChange { path, kind, patch, .. }) = (closed.task, event) {
                 let result = track_edit(tracker, paths, role, task, path, kind.as_ref(), patch.as_deref());
@@ -1934,7 +1966,11 @@ impl Engine {
                     crate::store::record_crew_native(&tx, agent, native_id, &self.sid, &role.to_string())?;
                 }
             }
-            DriverEvent::Usage { input, output } => add_usage(&tx, &self.sid, &mut self.runtime, role, *input, *output)?,
+            DriverEvent::Usage { input, cache_read, output } => {
+                let usage = TurnUsage { input: *input, cache_read: *cache_read, output: *output };
+                add_usage(&tx, &self.sid, &mut self.runtime, role, input.unwrap_or(0), output.unwrap_or(0))?;
+                turn.usage.merge(usage);
+            }
             DriverEvent::ContextUsage(usage) => update_context(&mut self.runtime.role_context, role, *usage),
             DriverEvent::Cost { usd } => { self.log(&tx, "cost", Some(&turn), "", json!({"usd":usd}))?; }
             DriverEvent::ToolCall { name, arguments } => {
@@ -2492,12 +2528,12 @@ fn begin_turn(db: &Connection, sid: &str, state: &mut Runtime, assignment: Assig
         params![sid, id], |row| Ok((row.get(0)?, row.get(1)?))).optional()).transpose()?.flatten();
     let event_id = db::event(db, sid, EventInput {
         kind: "turn", role: Some(role), task: assignment.task, parent: None,
-        text: &assignment.text, payload: json!({"access":role.access(),"approvals":approvals,"turn_key":key,
+        text: &assignment.text, payload: json!({"reason":assignment.reason,"access":role.access(),"approvals":approvals,"turn_key":key,
             "agent":agent,"model":model,"effort":effort,"task_ord":task.map(|t| t.0),"try":task.map(|t| t.1),"level":level,"memory_pass":memory_pass}),
     })?;
     db.execute("UPDATE crew_roles SET status='running' WHERE session_id=?1 AND role=?2", params![sid, role.to_string()])?;
     transcript::user(db, sid, role, &key, &assignment.text)?;
-    state.active = Some(Turn { key, assignment, event_id,
+    state.active = Some(Turn { usage: TurnUsage::default(), key, assignment, event_id,
         consumed: 0, approvals, tools: BTreeMap::new(), granted_path: None, driver_id: None, memory_pass, spec });
     Ok(())
 }
@@ -2522,7 +2558,7 @@ fn schedule_memory_pass(db: &Connection, sid: &str, state: &mut Runtime, tracker
     let digest = memory_digest(db, sid, &tasks, tracker)?;
     db::event(db, sid, EventInput { kind: "memory_pass", role: None, task: None, parent: None,
         text: "Memory pass", payload: Value::Null })?;
-    begin_turn(db, sid, state, Assignment::new(Role::Coordinator, None, prompts::memory_pass(&sessions, &digest)), None, true)?;
+    begin_turn(db, sid, state, Assignment::new("memory_pass", Role::Coordinator, None, prompts::memory_pass(&sessions, &digest)), None, true)?;
     // Reserve the pass before any transport or memory write. A restart can only close it.
     state.memory_accepted = Some(accepted);
     Ok(true)
@@ -2588,7 +2624,19 @@ pub(super) fn memory_digest(db: &Connection, sid: &str, tasks: &[Task], tracker:
     Ok(digest)
 }
 
+fn log_turn_usage(db: &Connection, sid: &str, role: Role, task: Option<TaskId>, parent: i64, usage: TurnUsage) -> Result<()> {
+    // The task may have advanced since dispatch, especially while draining a driver.
+    let payload: String = db.query_row("SELECT payload_json FROM crew_events WHERE session_id=?1 AND id=?2",
+        params![sid, parent], |row| row.get(0))?;
+    let dispatch: Value = serde_json::from_str(&payload)?;
+    db::event(db, sid, EventInput { kind: "turn_usage", role: Some(role), task, parent: Some(parent), text: "",
+        payload: json!({"role":role,"task":task,"task_ord":dispatch["task_ord"],"try":dispatch["try"],
+            "reason":dispatch["reason"],"input":usage.input,"cache_read":usage.cache_read,"output":usage.output}) })?;
+    Ok(())
+}
+
 fn close_turn(db: &Connection, sid: &str, state: &mut Runtime, turn: &Turn, status: &str) -> Result<()> {
+    log_turn_usage(db, sid, turn.assignment.role, turn.assignment.task, turn.event_id, turn.usage)?;
     *state.cursors.entry(turn.assignment.role).or_default() += 1;
     state.active = None;
     db.execute("UPDATE crew_roles SET status=?3 WHERE session_id=?1 AND role=?2",
@@ -2685,6 +2733,7 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
             handoff_recovery_assignment(role)
         } else {
             let mut retry = turn.assignment.clone();
+            retry.reason = Some("handoff_recovery".into());
             retry.followup = false;
             retry.again = None;
             retry.text = retry.text.trim_end_matches(&format!("\n{REQUIRE_HANDOFF}")).to_owned();
@@ -2694,6 +2743,7 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
         workflow.event("paused", HANDOFF_PAUSE, Value::Null)?;
     } else {
         let mut retry = turn.assignment.clone();
+        retry.reason = Some("handoff_retry".into());
         retry.followup = true;
         let sent = retry.text.len();
         for error in &rejected {
@@ -2718,7 +2768,7 @@ const REQUIRE_HANDOFF: &str = "End with the crew tool required for this assignme
 const HANDOFF_PAUSE: &str = "Role ended twice without a valid handoff";
 
 fn handoff_recovery_assignment(role: Role) -> Assignment {
-    Assignment::new(Role::Coordinator, None, format!(
+    Assignment::new("handoff_recovery", Role::Coordinator, None, format!(
         "The crew paused because {role} ended twice without a valid crew tool. \
          Review the current task status and recent messages, then either continue with crew_run \
          or reply to the user explaining what is needed."
@@ -2760,12 +2810,12 @@ impl Workflow<'_> {
         db::tasks(self.db, self.sid)?.into_iter().find(|task| task.id == id).context("task does not belong to this crew")
     }
 
-    fn queue(&mut self, role: Role, task: Option<TaskId>, text: impl Into<String>) {
-        self.state.queue.push_front(Assignment::new(role, task, text));
+    fn queue(&mut self, reason: &str, role: Role, task: Option<TaskId>, text: impl Into<String>) {
+        self.state.queue.push_front(Assignment::new(reason, role, task, text));
     }
 
-    fn coordinator(&mut self, task: Option<TaskId>, text: &str) {
-        self.queue(Role::Coordinator, task, format!("{}: {text}", self.turn.assignment.role));
+    fn coordinator(&mut self, reason: &str, task: Option<TaskId>, text: &str) {
+        self.queue(reason, Role::Coordinator, task, format!("{}: {text}", self.turn.assignment.role));
     }
 
     fn action(&mut self, item: &InboxItem) -> Result<Outcome> {
@@ -2838,6 +2888,7 @@ impl Workflow<'_> {
                 let question = self.state.question.take().unwrap();
                 let mut next = question.asking;
                 next.text = format!("Coordinator answer: {text}\nContinue your assignment: {}", next.text);
+                next.reason = Some("answer".into());
                 next.again = Some(CONTINUE.into());
                 self.state.queue.push_front(next);
                 Ok(Outcome::Handoff)
@@ -2869,7 +2920,7 @@ impl Workflow<'_> {
                 let stat = self.capture(task.id, false)?;
                 if !stat.files.is_empty() && self.state.config.test == Check::Auto && self.enabled(Role::Tester) {
                     db::status(self.db, self.sid, task.id, TaskStatus::Testing)?;
-                    self.queue(Role::Tester, Some(task.id), format!("Test task {}: {}", task.ord, task.input.title));
+                    self.queue("test", Role::Tester, Some(task.id), format!("Test task {}: {}", task.ord, task.input.title));
                 } else {
                     self.review_or_accept(&task, &stat)?;
                 }
@@ -2888,7 +2939,7 @@ impl Workflow<'_> {
                     self.capture(task.id, false)?;
                     self.event("review_start", "Git HEAD changed after capture. Checking the new tree.", Value::Null)?;
                     const AGAIN: &str = "Git HEAD changed after capture. Check the new tree.";
-                    self.queue(self.turn.assignment.role, Some(task.id), format!("{}\n{AGAIN}", self.turn.assignment.text));
+                    self.queue("recheck", self.turn.assignment.role, Some(task.id), format!("{}\n{AGAIN}", self.turn.assignment.text));
                     self.state.queue[0].again = Some(AGAIN.into());
                     return Ok(Outcome::Handoff);
                 }
@@ -2922,14 +2973,14 @@ impl Workflow<'_> {
             params![self.sid, task.id, args.to_string()])?;
         if name == "crew_test" && self.state.config.review == Check::Auto && self.enabled(Role::Reviewer) {
             db::status(self.db, self.sid, task.id, TaskStatus::Reviewing)?;
-            self.queue(Role::Reviewer, Some(task.id), prompts::REVIEW_REVIEWER);
+            self.queue("review_only", Role::Reviewer, Some(task.id), prompts::REVIEW_REVIEWER);
             return Ok(Outcome::Handoff);
         }
         db::status(self.db, self.sid, task.id, TaskStatus::Accepted)?;
         self.state.review = None;
         self.state.propose = true;
         self.event("accepted", "Review finished", Value::Null)?;
-        self.queue(Role::Coordinator, None, prompts::REVIEW_FINDINGS);
+        self.queue("review_summary", Role::Coordinator, None, prompts::REVIEW_FINDINGS);
         self.state.queue[0].propose = true;
         Ok(Outcome::Handoff)
     }
@@ -2963,7 +3014,7 @@ impl Workflow<'_> {
                 // A plan would add pending tasks: the review report proposes findings itself.
                 ensure!(!self.proposing(), "review findings are proposed: add them with crew_set_tasks, not a plan");
                 ensure!(id.is_none(), "planner assignments describe the crew goal");
-                self.queue(role, None, text);
+                self.queue("plan", role, None, text);
                 self.state.queue[0].level = Some(level.unwrap_or(Level::Normal));
             }
             Role::Tester | Role::Reviewer => bail!("checks start from the task workflow"),
@@ -2992,7 +3043,7 @@ impl Workflow<'_> {
         let auto = *self.state.task_routing.entry(task.id).or_insert(self.state.routing) == Routing::Auto;
         self.state.levels.insert(task.id, level);
         if auto && level == Level::Hard && !self.state.planned && self.enabled(Role::Planner) {
-            let mut planner = Assignment::new(Role::Planner, Some(task.id), prompts::plan_first(text));
+            let mut planner = Assignment::new(if next.is_none() { "plan" } else { "plan_retry" }, Role::Planner, Some(task.id), prompts::plan_first(text));
             planner.expand_plan = next.is_none();
             self.event("planner_first", "Hard work: the Planner goes first", json!({"level":level,"task":task.id}))?;
             self.state.queue.push_front(planner);
@@ -3005,7 +3056,7 @@ impl Workflow<'_> {
         self.event("task_dispatched", &format!("Task {} to Executor", task.ord),
             json!({"task_ord":task.ord,"try":task.tries + 1,"level":level,
             "instruction":text,"task":task.id,"snapshot":self.tracker.mode == Changes::Snapshots && task.tries == 0}))?;
-        self.queue(Role::Executor, Some(task.id), text);
+        self.queue(if task.tries == 0 { "execute" } else { "rework" }, Role::Executor, Some(task.id), text);
         self.state.queue[0].light = auto && level == Level::Simple;
         Ok(())
     }
@@ -3025,7 +3076,7 @@ impl Workflow<'_> {
             "review": self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)}))?;
         self.state.plan_pending_approval = true;
         let titles = inputs.iter().take(6).map(|t| t.title.as_str()).collect::<Vec<_>>().join(", ");
-        self.coordinator(None, &format!(
+        self.coordinator("plan_summary", None, &format!(
             "Plan submitted: {titles}. Summarize the plan clearly in Chat and mention the full plan in the Plan tab. \
              End your turn without calling crew_run. Wait for the user to approve, revise or reject the plan."));
         Ok(())
@@ -3039,7 +3090,7 @@ impl Workflow<'_> {
         self.event("plan", "Planner submitted a plan", json!({"first":task.ord,"last":task.ord,
             "test": self.state.config.test == Check::Auto && self.enabled(Role::Tester),
             "review": self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)}))?;
-        self.coordinator(Some(id), &format!("The plan for task {} is ready. Assign the Executor to continue it.", task.ord));
+        self.coordinator("plan_summary", Some(id), &format!("The plan for task {} is ready. Assign the Executor to continue it.", task.ord));
         Ok(())
     }
 
@@ -3068,7 +3119,7 @@ impl Workflow<'_> {
     fn review_or_accept(&mut self, task: &Task, stat: &DiffStat) -> Result<()> {
         if !stat.files.is_empty() && self.state.config.review == Check::Auto && self.enabled(Role::Reviewer) {
             db::status(self.db, self.sid, task.id, TaskStatus::Reviewing)?;
-            self.queue(Role::Reviewer, Some(task.id), format!("Review task {}: {}", task.ord, task.input.title));
+            self.queue("review", Role::Reviewer, Some(task.id), format!("Review task {}: {}", task.ord, task.input.title));
         } else {
             self.accept(task.id)?;
         }
@@ -3090,7 +3141,7 @@ impl Workflow<'_> {
             "all_done":tasks.iter().all(|task| matches!(task.status, TaskStatus::Accepted | TaskStatus::Skipped))}))?;
         let summary = if stat.files.is_empty() { "Task accepted.".into() }
             else { format!("Task accepted, {} changed files.", stat.files.len()) };
-        self.coordinator(Some(id), &summary);
+        self.coordinator("final_summary", Some(id), &summary);
         Ok(())
     }
 
@@ -3099,7 +3150,7 @@ impl Workflow<'_> {
         self.escalate(task, "its check failed")?;
         if task.tries < self.state.config.max_tries {
             db::status(self.db, self.sid, task.id, TaskStatus::Running)?;
-            self.coordinator(Some(task.id), "Check failed. Assign the Executor a fix.");
+            self.coordinator("rework", Some(task.id), "Check failed. Assign the Executor a fix.");
         } else {
             db::status(self.db, self.sid, task.id, TaskStatus::Blocked)?;
             let text = format!("Task {} reached the try limit. Retry, skip, or stop?", task.ord);
@@ -3145,6 +3196,7 @@ impl Workflow<'_> {
             self.state.decisions.push(prompts::short(&note, 180));
             let mut next = self.turn.assignment.clone();
             next.text = format!("{note}\n{}", next.text);
+            next.reason = Some("answer".into());
             next.again = Some(CONTINUE.into());
             self.state.queue.push_front(next);
             return Ok(());
@@ -3156,7 +3208,7 @@ impl Workflow<'_> {
         db::resolve(self.db, self.sid, item.id, "waiting", &Value::Null, "engine")?;
         self.event("question", text, json!({"question_id":item.id,"sensitive":sensitive,"at_limit":at_limit}))?;
         let direction = if sensitive || at_limit { "Forward to the user using crew_ask_user and give the reason." } else { "Answer from known context or forward to the user with a reason." };
-        self.coordinator(task, &format!("Question {}: {text}{}\n{direction}", item.id,
+        self.coordinator("question", task, &format!("Question {}: {text}{}\n{direction}", item.id,
             if options_text.is_empty() { String::new() } else { format!("\nOptions: {options_text}") }));
         self.state.question = Some(question);
         Ok(())

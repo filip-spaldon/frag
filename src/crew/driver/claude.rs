@@ -230,8 +230,9 @@ impl ClaudeDriver {
                 let usage = &frame["usage"];
                 if usage.is_object() {
                     self.events.push_back(DriverEvent::Usage {
-                        input: sum_tokens(usage, &["input_tokens", "cache_creation_input_tokens"]).unwrap_or_default(),
-                        output: usage["output_tokens"].as_u64().unwrap_or_default(),
+                        input: sum_tokens(usage, &["input_tokens", "cache_creation_input_tokens"]),
+                        cache_read: usage["cache_read_input_tokens"].as_u64(),
+                        output: usage["output_tokens"].as_u64(),
                     });
                 }
                 let context = self.prompt_usage.take().and_then(|(model, input)| {

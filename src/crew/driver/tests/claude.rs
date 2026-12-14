@@ -16,10 +16,14 @@ fn claude_context_uses_latest_main_prompt_and_its_model_window() -> Result<()> {
         }}));
         driver.frame(&serde_json::from_str(lines.next().unwrap())?);
         // New input and cache writes count; cache reads (649, 7571) only fill the context.
-        assert!(matches!(driver.events[0], DriverEvent::Usage { input, .. } if input == new_input));
+        assert!(matches!(driver.events[0], DriverEvent::Usage { input: Some(n), cache_read: Some(cache), output: Some(_) }
+            if n == new_input && cache == input - new_input));
         assert!(matches!(driver.events[1], DriverEvent::ContextUsage(Some(usage))
             if usage.input == input && usage.window.get() == 1_000_000));
     }
+    driver.events.clear();
+    driver.frame(&json!({"type":"result","subtype":"success","usage":{}}));
+    assert!(matches!(driver.events[0], DriverEvent::Usage { input: None, cache_read: None, output: None }));
     driver.events.clear();
     driver.frame(&json!({"type":"result","subtype":"success"}));
     assert!(matches!(driver.events[0], DriverEvent::ContextUsage(None)));

@@ -132,6 +132,9 @@ impl PlanView {
             if !checks.is_empty() {
                 lines.extend(wrap_line(&Line::styled(format!("   {}", checks.join(" · ")), dim), width));
             }
+            if let Some(usage) = data.usage.tasks.get(&Some(task.id)) {
+                append_text(&mut lines, &task_usage(usage), "   Usage  ", width, dim);
+            }
             if let Some(snapshot) = &data.snapshot {
                 for (_, role, text) in snapshot.results.iter().filter(|(id, role, _)| *id == task.id
                     && !matches!((role, &task.test, &task.review),
@@ -211,6 +214,24 @@ fn append_text(lines: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: 
             lines.push(Line::from(std::iter::once(Span::styled(pad, style)).chain(wrapped.spans).collect::<Vec<_>>()));
         }
     }
+}
+
+fn amount(value: Option<u64>) -> String {
+    match value {
+        None => DASH.into(),
+        Some(n) if n < 1000 => n.to_string(),
+        Some(n) => crate::usage::fmt_tokens(n.min(i64::MAX as u64) as i64),
+    }
+}
+
+fn task_usage(task: &super::TaskUsage) -> String {
+    let total = |usage: &super::TurnUsage| amount(usage.input.into_iter().chain(usage.output).reduce(u64::saturating_add));
+    let mut parts = vec![format!("{} tok", total(&task.tokens))];
+    if let Some(cache) = task.tokens.cache_read { parts.push(format!("{} cache", amount(Some(cache)))); }
+    for (role, tokens) in &task.roles {
+        parts.push(format!("{} {}", role_name(*role), total(tokens)));
+    }
+    parts.join(" · ")
 }
 
 fn verdict(label: &str, value: Option<&Value>, key: &str) -> Option<String> {
@@ -383,8 +404,18 @@ pub(super) fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
     let mut lines = Vec::new();
     let has_header = height >= 5;
     let header_rows = 2 * usize::from(has_header);
-    let details = data.roles.iter().find(|role| role.role == selected)
+    let mut details = data.roles.iter().find(|role| role.role == selected)
         .map_or_else(Vec::new, |role| role_details(console, role, width, &columns));
+    if !data.usage.tasks.is_empty() {
+        details.push(Line::raw(""));
+        details.push(Line::styled(head_fit("Usage by task", width), theme::bold()));
+        let mut tasks: Vec<_> = data.usage.tasks.iter().collect();
+        tasks.sort_by_key(|(id, usage)| usage.ord.or(**id));
+        for (id, usage) in tasks {
+            let label = id.map_or_else(|| "General".into(), |id| format!("Task {}", usage.ord.unwrap_or(id)));
+            append_text(&mut details, &task_usage(usage), &format!("{label}  "), width, theme::dim());
+        }
+    }
     let picker_rows = if console.subs.is_some() { (console.sub_names.len() + 1).min(height) } else { 0 };
     let table_rows = (height - picker_rows).min(data.roles.len() + header_rows);
     let detail_room = height.saturating_sub(table_rows + 1);
@@ -514,6 +545,13 @@ fn role_details(console: &Console, role: &RoleState, width: usize,
         field("Last task", last.into(), plain, "", ""),
         field("State", state, state_style, "", ""),
     ];
+    let usage = data.usage.roles.get(&role.role);
+    if let Some(usage) = usage {
+        let tokens = usage.tokens;
+        let value = format!("{} in · {} out · {} cache · {} {}", amount(tokens.input), amount(tokens.output),
+            amount(tokens.cache_read), usage.turns, plural(usage.turns, "turn", "turns"));
+        append_text(&mut lines, &value, &format!("{:<label_width$}", "Tokens"), width, plain);
+    }
     if let Some(agent) = role.agent {
         let (model, effort, model_style) = console.role_model(role);
         let effort_style = theme::effort(&effort);
@@ -527,7 +565,7 @@ fn role_details(console: &Console, role: &RoleState, width: usize,
             (6, context(data, role.role), plain),
             (7, crate::usage::fmt_tokens(role.tokens), plain),
         ] {
-            if missing(index) {
+            if missing(index) && (index != 7 || usage.is_none()) {
                 lines.push(field(COLUMNS[index].0, if value.is_empty() { DASH.into() } else { value }, style, "", ""));
             }
         }

@@ -1,14 +1,14 @@
 use super::{crew_card::{Card, Choice, View as CardViewState}, crew_chat::Chat, crew_diff::Diff, crew_input::{self, Cursor, Input, Wrapped},
     crew_picker::{self as live_picker, AgentHint, Picker}, crew_state::{role_abbreviation, role_name, task_icon}, theme};
 use crate::cli::Ctx;
-use crate::crew::{changes::{DiffStat, Tracker}, config::{RoleConfig, Roles}, db, engine::Command, model::{Approvals, ContextUsage, Role, Task, TaskStatus}};
+use crate::crew::{changes::{DiffStat, Tracker}, config::{RoleConfig, Roles}, db, engine::{Command, TurnUsage}, model::{Approvals, ContextUsage, Role, Task, TaskId, TaskStatus}};
 use crate::live::{Live, ModelInfo, State};
 use crate::model::{AgentKind, now_ms};
 use anyhow::Result;
 use ratatui::{Frame, layout::{Constraint, Layout, Rect}, style::Style, text::{Line, Span}, widgets::{Borders, Paragraph}};
 use serde::Deserialize;
 use rusqlite::OptionalExtension;
-use std::{cell::Cell, path::Path};
+use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, path::Path};
 
 #[path = "crew_tabs.rs"]
 mod crew_tabs;
@@ -93,7 +93,51 @@ enum Want {
 /// The catalog of an agent that is not enabled, or of a team crew, which shows stored names.
 static NO_CATALOG: State<Vec<ModelInfo>> = State::Unavailable(String::new());
 
+#[derive(Default)]
+struct Usage {
+    roles: BTreeMap<Role, RoleUsage>,
+    tasks: BTreeMap<Option<TaskId>, TaskUsage>,
+}
+
+#[derive(Default)]
+struct RoleUsage {
+    tokens: TurnUsage,
+    turns: usize,
+}
+
+#[derive(Default)]
+struct TaskUsage {
+    ord: Option<i64>,
+    tokens: TurnUsage,
+    roles: BTreeMap<Role, TurnUsage>,
+}
+
+impl Usage {
+    fn load(conn: &rusqlite::Connection, sid: &str) -> Result<Self> {
+        let mut usage = Self::default();
+        let mut turns = BTreeSet::new();
+        let mut statement = conn.prepare("SELECT role,task_id,COALESCE(parent_id,id),
+            json_extract(payload_json,'$.task_ord'),payload_json FROM crew_events
+            WHERE session_id=?1 AND kind='turn_usage'")?;
+        let mut rows = statement.query([sid])?;
+        while let Some(row) = rows.next()? {
+            let role: Role = row.get::<_, String>(0)?.parse()?;
+            let tokens: TurnUsage = serde_json::from_str(&row.get::<_, String>(4)?)?;
+            let totals = usage.roles.entry(role).or_default();
+            totals.tokens.merge(tokens);
+            // A driver can still report usage while draining an already closed turn.
+            if turns.insert((role, row.get::<_, i64>(2)?)) { totals.turns += 1; }
+            let task = usage.tasks.entry(row.get(1)?).or_default();
+            task.ord = task.ord.or(row.get(3)?);
+            task.tokens.merge(tokens);
+            task.roles.entry(role).or_default().merge(tokens);
+        }
+        Ok(usage)
+    }
+}
+
 struct Overview {
+    usage: Usage,
     title: String,
     row: db::CrewRow,
     tracker: Tracker,
@@ -327,7 +371,8 @@ impl Overview {
                 role.running.clear();
             }
         }
-        Ok(Self { title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, snapshot, branch_open, card, continued, worked_until, pause_role, pause_reason, fresh_context_pct, permission_wait })
+        let usage = Usage::load(conn, sid)?;
+        Ok(Self { usage, title: ctx.store.session(sid)?.title, row, tracker, tasks, roles, runtime, plan, snapshot, branch_open, card, continued, worked_until, pause_role, pause_reason, fresh_context_pct, permission_wait })
     }
 
     fn can_finish(&self) -> bool {

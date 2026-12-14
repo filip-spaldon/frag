@@ -187,8 +187,9 @@ impl AgyDriver {
                 let new_input = input_tokens(usage);
                 if usage.is_object() {
                     self.events.push_back(DriverEvent::Usage {
-                        input: new_input.unwrap_or_default(),
-                        output: usage["outputTokens"].as_u64().unwrap_or_default(),
+                        input: new_input,
+                        cache_read: usage["cachedReadTokens"].as_u64(),
+                        output: usage["outputTokens"].as_u64(),
                     });
                 }
                 let error = frame["error"]["message"].as_str();

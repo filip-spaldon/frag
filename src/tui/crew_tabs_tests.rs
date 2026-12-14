@@ -283,3 +283,50 @@ fn plan_uses_only_recorded_context_subagents_and_checks() -> anyhow::Result<()> 
     assert!(!out.contains("lookup after submission") && !out.contains("then Reviewer (diff)"), "{out}");
     Ok(())
 }
+
+#[test]
+fn console_displays_usage_by_task_and_role() -> anyhow::Result<()> {
+    let mut fx = Fixture::new()?;
+    let conn = &fx.ctx.store.conn;
+    let sid = &fx.console.sid;
+    let task = fx.console.data.tasks[0].id;
+    for (role, id, input, cache, output) in [
+        (Role::Executor, Some(task), Some(10000), Some(42000), Some(2000)),
+        (Role::Reviewer, Some(task), None, None, Some(6000)),
+        (Role::Planner, None, None, None, None),
+    ] {
+        db::event(conn, sid, EventInput { kind: "turn_usage", role: Some(role), task: id, parent: None,
+            text: "", payload: json!({"task_ord":id.map(|_| 1),"input":input,"cache_read":cache,"output":output}) })?;
+    }
+    fx.console.refresh(&fx.ctx)?;
+    fx.key(KeyCode::Char('2'))?;
+    let plan = body(&fx.render(160, 40));
+    let breakdown = "18k tok · 42k cache · Executor 12k · Reviewer 6k";
+    assert!(plan.contains(&format!("Usage  {breakdown}")), "{plan}");
+    for (w, h) in [(160, 8), (60, 16), (50, 30)] {
+        fx.key(KeyCode::Home)?;
+        let mut screen = full(&fx.render(w, h));
+        for _ in 0..15 {
+            if screen.contains("Usage") { break; }
+            fx.key(KeyCode::Down)?;
+            screen = full(&fx.render(w, h));
+        }
+        assert!(screen.contains("Usage"), "{screen}");
+    }
+    fx.reviewer()?;
+    let roles = body(&fx.render(160, 40));
+    for part in ["Tokens        — in · 6k out · — cache", "Usage by task", "General  — tok · Planner —", &format!("Task 1  {breakdown}")] {
+        assert!(roles.contains(part), "{part}\n{roles}");
+    }
+    for (w, h) in [(160, 8), (60, 16), (50, 30)] {
+        fx.console.roles_view.reset_scroll();
+        let mut screen = full(&fx.render(w, h));
+        for _ in 0..fx.console.roles_view.max.get() {
+            if screen.contains("Usage by task") { break; }
+            fx.key(KeyCode::PageDown)?;
+            screen = full(&fx.render(w, h));
+        }
+        assert!(screen.contains("Usage by task"), "{screen}");
+    }
+    Ok(())
+}

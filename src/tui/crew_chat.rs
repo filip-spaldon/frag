@@ -273,7 +273,7 @@ impl Chat {
                 }
                 return;
             }
-            "cost" | "driver_start" | "before_edit" | "snapshot_result" | "snapshot_diff" => return,
+            "cost" | "turn_usage" | "driver_start" | "before_edit" | "snapshot_result" | "snapshot_diff" => return,
             "file_change" => {
                 // Older patch events can end in the middle of JSON. Their file events retain paths.
                 if let Some(tool) = self.rows.iter_mut().rev().take_while(|row| row.speaker == speaker)

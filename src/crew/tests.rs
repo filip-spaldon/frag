@@ -146,6 +146,7 @@ fn memory_pass_runs_once_per_new_accepted_work() -> Result<()> {
     assert_eq!(db::crew(&store.conn, &sid)?.status, "done");
     let events = db::events(&store.conn, &sid)?;
     assert!(events.iter().any(|e| e.kind == "message" && e.text == "Saved nothing"));
+    assert!(events.iter().any(|e| e.kind == "turn_usage" && e.payload["reason"] == "memory_pass"));
     assert_eq!(memory_passes(&fixture, &sid)?, 1);
     drop(engine);
     let mut engine = fixture.restore(&sid)?;
@@ -206,6 +207,7 @@ fn memory_pass_failure_keeps_done_without_retry() -> Result<()> {
         assert_eq!(db::crew(&store.conn, &sid)?.status, "done");
         let events = db::events(&store.conn, &sid)?;
         assert_eq!(events.iter().filter(|e| e.kind == "memory_error").count(), 1);
+        assert!(events.iter().any(|e| e.kind == "turn_usage" && e.payload["reason"] == "memory_pass"));
     }
     Ok(())
 }
@@ -586,7 +588,7 @@ fn approvals_apply_next_turn_and_pin_one_fixture_write() -> Result<()> {
 fn rate_limit_pause_and_script_resumes_without_replay() -> Result<()> {
     let fixture = Fixture::new(Script([
         (Role::Coordinator, vec![vec![DriverEvent::RateLimited { resets_at: Some(5) }],
-            vec![DriverEvent::Usage { input: 5, output: 5 }, message("Finished")]]),
+            vec![DriverEvent::Usage { input: Some(5), cache_read: None, output: Some(5) }, message("Finished")]]),
     ].into()))?;
     let mut engine = fixture.create(off())?;
     drive(&mut engine)?;
@@ -606,7 +608,7 @@ fn rate_limit_pause_and_script_resumes_without_replay() -> Result<()> {
 
 #[test]
 fn tokens_and_time_never_pause_a_crew_and_the_clock_restarts() -> Result<()> {
-    let usage = || DriverEvent::Usage { input: 5_000_000, output: 1 };
+    let usage = || DriverEvent::Usage { input: Some(5_000_000), cache_read: None, output: Some(1) };
     let fixture = Fixture::new(Script([(Role::Coordinator, vec![
         vec![usage(), message("First")], vec![usage(), message("Second")],
     ])].into()))?;
@@ -634,7 +636,7 @@ fn tokens_and_time_never_pause_a_crew_and_the_clock_restarts() -> Result<()> {
 #[test]
 fn a_saved_crew_with_the_removed_budget_keys_resumes_past_them() -> Result<()> {
     let fixture = Fixture::new(Script([(Role::Coordinator, vec![
-        vec![DriverEvent::Usage { input: 50, output: 0 }, message("Finished")],
+        vec![DriverEvent::Usage { input: Some(50), cache_read: None, output: Some(0) }, message("Finished")],
     ])].into()))?;
     let engine = fixture.create(off())?;
     let id = engine.id().to_owned();
@@ -672,7 +674,7 @@ fn a_saved_crew_with_the_removed_budget_keys_resumes_past_them() -> Result<()> {
 fn interrupted_turn_restarts_at_durable_cursor() -> Result<()> {
     let fixture = Fixture::new(Script([
         (Role::Coordinator, vec![direct(), vec![message("Finished")]]),
-        (Role::Executor, vec![vec![DriverEvent::Usage { input: 5, output: 2 },
+        (Role::Executor, vec![vec![DriverEvent::Usage { input: Some(5), cache_read: None, output: Some(2) },
             write("sample", "new"), done()]]),
         (Role::Tester, vec![vec![test("pass")]]),
         (Role::Reviewer, vec![vec![review("pass")]]),
@@ -1262,7 +1264,7 @@ fn spy(script: &Script, skip: BTreeMap<Role, usize>) -> (DriverSource, Seen) {
 fn role_context_persists_latest_sample_and_clears_on_native_respawn() -> Result<()> {
     let context = |input| DriverEvent::ContextUsage(ContextUsage::from_counts(Some(input), Some(1000)));
     let script = Script(BTreeMap::from([(Role::Coordinator, vec![
-        vec![context(320), DriverEvent::Usage { input: 660, output: 10 }, context(340), message("Finished")],
+        vec![context(320), DriverEvent::Usage { input: Some(660), cache_read: None, output: Some(10) }, context(340), message("Finished")],
         vec![message("Finished again")],
     ])]));
     let fixture = Fixture::new(script.clone())?;
@@ -1847,6 +1849,7 @@ fn waiting_crew_keeps_its_drivers_and_takes_the_answer_from_the_inbox() -> Resul
                 DriverEvent::ToolEnd { id: "edit".into(), ok: true, summary: "completed edit".into() },
                 DriverEvent::FileChange { path: outside.to_string_lossy().into_owned(), added: 1, removed: 1,
                     patch: Some("@@ -1 +1 @@\n-old\n+new\n".into()), kind: Some(super::driver::PatchKind::Update) },
+                DriverEvent::Usage { input: None, cache_read: Some(31), output: Some(7) },
                 DriverEvent::Message("trailing words".into())],
             vec![done()],
         ]),
@@ -1882,6 +1885,13 @@ fn waiting_crew_keeps_its_drivers_and_takes_the_answer_from_the_inbox() -> Resul
     let rows: Vec<(String, String)> = store.conn.prepare("SELECT COALESCE(i.text,''),i.source_ref FROM items i JOIN segments g ON g.id=i.segment_id
         WHERE g.session_id=?1 ORDER BY i.ord")?
         .query_map([&session], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let events = db::events(&store.conn, &id)?;
+    let first = events.iter().find(|e| e.kind == "turn" && e.role == Some(Role::Executor)).unwrap();
+    let reports = events.iter().filter(|e| e.kind == "turn_usage" && e.parent_id == Some(first.id)).collect::<Vec<_>>();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[1].payload["reason"], "execute");
+    assert_eq!(reports[1].payload["cache_read"], 31);
+    assert_eq!(runtime(&fixture, &id)?["tokens"], 7);
     let trailing = rows.iter().find(|r| r.0 == "trailing words").unwrap_or_else(|| panic!("drained message missing: {rows:?}"));
     // ...and it sits before the next turn's prompt, under the turn that produced it.
     let order: Vec<(String, i64)> = store.conn.prepare("SELECT i.kind||':'||COALESCE(i.text,''),i.turn FROM items i JOIN segments g ON g.id=i.segment_id
@@ -5044,5 +5054,38 @@ fn readonly_roles_cannot_use_always_for_session_for_commands() -> Result<()> {
     engine.apply(Command::Permission(true), Some(r2))?;
     drive(&mut engine)?;
     assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    Ok(())
+}
+
+#[test]
+fn turn_usage_records_tokens_cache_unknowns_and_dispatch_reason() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![message("Finished")]]),
+        (Role::Executor, vec![vec![
+            DriverEvent::Usage { input: Some(12), cache_read: None, output: None },
+            DriverEvent::Usage { input: Some(3), cache_read: Some(42), output: Some(0) },
+            done(),
+        ]]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    let sid = engine.id();
+    let events = db::events(&store.conn, sid)?;
+    let task = db::tasks(&store.conn, sid)?[0].id;
+    let reports = events.iter().filter(|e| e.kind == "turn_usage").collect::<Vec<_>>();
+    assert_eq!(reports[0].payload, json!({"role":"coordinator","task":null,"task_ord":null,"try":null,
+        "reason":"user_message","input":null,"cache_read":null,"output":null}));
+    let report = reports[1];
+    let turn = events.iter().find(|e| Some(e.id) == report.parent_id).unwrap();
+    assert_eq!(turn.kind, "turn");
+    assert_eq!(turn.payload["reason"], "execute");
+    assert_eq!((report.role, report.task_id, report.text.as_str()), (Some(Role::Executor), Some(task), ""));
+    assert_eq!(report.payload, json!({"role":"executor","task":task,"task_ord":1,"try":1,
+        "reason":"execute","input":15,"cache_read":42,"output":0}));
+    let counts: (i64, i64) = store.conn.query_row("SELECT tokens_in,tokens_out FROM crew_roles
+        WHERE session_id=?1 AND role='executor'", [sid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    assert_eq!(counts, (15, 0));
+    assert_eq!(runtime(&fixture, sid)?["tokens"], 15);
     Ok(())
 }

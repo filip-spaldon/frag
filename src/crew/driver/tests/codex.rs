@@ -9,7 +9,7 @@ fn codex_context_uses_last_input_with_cache_and_reported_window() -> Result<()> 
     {
         driver.turn = Some(id.into());
         driver.frame(serde_json::from_str(line)?)?;
-        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: used, output: 5 }) if used == new_input));
+        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Usage { input: Some(used), cache_read: Some(9728), output: Some(5) }) if used == new_input));
         assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ContextUsage(Some(usage)))
             if usage.input == input && usage.window.get() == 258400));
     }
@@ -35,7 +35,7 @@ fn codex_usage_counts_only_new_input_over_many_cached_calls() -> Result<()> {
             "tokenUsage":{"total":total,"last":{"inputTokens":50_000},"modelContextWindow":258_400}}}))?;
         while let Some(event) = driver.events.pop_front() {
             match event {
-                DriverEvent::Usage { input, output } => counted = (counted.0 + input, counted.1 + output),
+                DriverEvent::Usage { input: Some(input), output: Some(output), .. } => counted = (counted.0 + input, counted.1 + output),
                 DriverEvent::ContextUsage(usage) => assert_eq!(usage.unwrap().input, 50_000),
                 other => panic!("{other:?}"),
             }
@@ -318,7 +318,7 @@ print(json.dumps(dict(method='turn/completed', params={'turn':{'id':'new','statu
     assert_eq!(driver.native_id(), Some("saved"));
     driver.send(turn("seed and prompt"))?;
     assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
-    assert!(matches!(next(&mut driver)?, DriverEvent::Usage { input: 5, output: 3 }));
+    assert!(matches!(next(&mut driver)?, DriverEvent::Usage { input: Some(5), cache_read: _, output: Some(3) }));
     assert!(matches!(next(&mut driver)?, DriverEvent::ContextUsage(_)));
     assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
     Ok(())
@@ -420,5 +420,26 @@ fn codex_keeps_only_final_answer_and_falls_back_to_commentary_when_alone() -> Re
     driver.frame(json!({"method":"turn/completed","params":{"threadId":"<thread>","turn":{"id":"t2","status":"completed","items":[]}}}))?;
     assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::Message(t) if t == "Only commentary")));
     assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { text, .. } if text == "Only commentary")));
+    Ok(())
+}
+
+#[test]
+fn usage_preserves_missing_fields_and_skips_repeated_totals() -> Result<()> {
+    let mut driver = CodexDriver::test_driver()?;
+    driver.active = true;
+    for (total, expected) in [
+        (json!({"inputTokens":0}), Some((Some(0), None, None))),
+        (json!({"inputTokens":0}), None),
+        (json!({"cachedInputTokens":9}), Some((None, Some(9), None))),
+        (json!({"outputTokens":2}), Some((None, None, Some(2)))),
+        (json!({"inputTokens":20,"cachedInputTokens":14,"outputTokens":2}), Some((Some(15), Some(5), Some(0)))),
+    ] {
+        driver.frame(json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":total}}}))?;
+        let usage = driver.events.drain(..).find_map(|event| match event {
+            DriverEvent::Usage { input, cache_read, output } => Some((input, cache_read, output)),
+            _ => None,
+        });
+        assert_eq!(usage, expected);
+    }
     Ok(())
 }

@@ -5656,3 +5656,255 @@ fn planner_and_wrapup_prompts_cover_minimal_tasks_deployment_and_sandbox_limits(
     let tester = prompts::default_prompt(Role::Tester).to_ascii_lowercase();
     assert!(tester.contains("sandbox"), "{tester}");
 }
+
+fn auto_snapshot_config() -> CrewConfig {
+    CrewConfig { changes: Changes::Snapshots, test: Check::Auto, review: Check::Auto,
+        memory: Memory::Off, max_tries: 3, ..CrewConfig::default() }
+}
+
+fn step_to_assignment(engine: &mut Engine, fixture: &Fixture, role: Role, task: Option<i64>) -> Result<()> {
+    for _ in 0..150 {
+        if engine.active_role_key().is_some_and(|(active, _)| active == role)
+            && (task.is_none() || runtime(fixture, engine.id())?["active"]["task"] == json!(task)) {
+            return Ok(());
+        }
+        if !engine.step()? { break; }
+    }
+    anyhow::bail!("never reached {role} for task {task:?}")
+}
+
+#[test]
+fn four_task_plan_scenario_finds_all_three_bugs_with_reduced_turns() -> Result<()> {
+    use Role::*;
+    let plan = json!({"tasks":[
+        {"title":"Probe monitor capabilities","level":"normal","verify_md":"Inspect probe output"},
+        {"title":"Build DDC/CI sync controller","level":"hard","verify_md":"Check off mode"},
+        {"title":"Build Omarchy bar widget","level":"hard","verify_md":"Check slider"},
+        {"title":"Document usage in README","level":"simple","verify_md":"Read usage instructions"}
+    ]});
+    let off_mode = "sync off mode writes to wrong path";
+    let slider = "missing brightness slider";
+    let guard = "missing error guard in sync.py";
+    let fail = |bug: &str| call("crew_test", json!({"result":"fail","evidence":"Regression reproduced","failures":[bug]}));
+    let fixture = Fixture::new(Script([
+        (Coordinator, vec![vec![assign(Planner)], plan_summary(), vec![assign(Executor)], vec![message("Delivered.")]]),
+        (Planner, vec![vec![call("crew_submit_plan", plan)]]),
+        (Executor, vec![
+            vec![write("probe.py", "probe"), done()],
+            vec![write("sync.py", "bug1"), done()],
+            vec![write("sync.py", "fixed1"), done()],
+            vec![write("widget.qml", "bug2"), done()],
+            vec![write("widget.qml", "fixed2"), done()],
+            vec![write("README.md", "docs"), done()],
+            vec![write("sync.py", "fixed3"), done()],
+        ]),
+        (Tester, vec![vec![test("pass")], vec![fail(off_mode)], vec![test("pass")], vec![fail(slider)], vec![test("pass")]]),
+        (Reviewer, vec![
+            vec![call("crew_review", json!({"verdict":"fail","findings":[guard]}))],
+            vec![call("crew_review", json!({"verdict":"pass","findings":[],"notes":"minor naming nit"}))],
+        ]),
+    ].into()))?;
+    let mut engine = fixture.create(auto_snapshot_config())?;
+    let sid = engine.id().to_owned();
+    let store = fixture.store()?;
+    approve_plan(&mut engine, &fixture)?;
+    step_to_assignment(&mut engine, &fixture, Reviewer, None)?;
+    assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted; 4]);
+    let scope = tools::Scope::bind(&store.conn, &sid, Reviewer, None)?;
+    let diff = scope.call(&store.conn, "crew_diff", &json!({}))?;
+    assert_eq!(diff.matches("=== Task ").count(), 2);
+    for expected in ["=== Task 2: Build DDC/CI sync controller ===", "+fixed1",
+        "=== Task 3: Build Omarchy bar widget ===", "+fixed2"] {
+        assert!(diff.contains(expected), "{diff}");
+    }
+    assert!(!diff.contains("probe.py") && !diff.contains("README.md"));
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    assert!(rejected(&fixture, &sid)?.is_empty());
+    assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted; 5]);
+    let tasks = db::tasks(&store.conn, &sid)?;
+    assert_eq!(tasks[4].input.title, "Address final review findings");
+    assert_eq!(tasks[4].review.as_ref().unwrap()["notes"], "minor naming nit");
+    let events = db::events(&store.conn, &sid)?;
+    let turns = events.iter().filter(|e| e.kind == "turn").collect::<Vec<_>>();
+    let usage = events.iter().filter(|e| e.kind == "turn_usage").collect::<Vec<_>>();
+    let expected = [
+        (Coordinator, "user_message", None), (Planner, "plan", None),
+        (Coordinator, "plan_summary", None), (Coordinator, "user_message", None),
+        (Executor, "execute", Some(1)), (Tester, "test", Some(1)),
+        (Executor, "execute", Some(2)), (Tester, "test", Some(2)),
+        (Executor, "rework", Some(2)), (Tester, "recheck", Some(2)),
+        (Executor, "execute", Some(3)), (Tester, "test", Some(3)),
+        (Executor, "rework", Some(3)), (Tester, "recheck", Some(3)),
+        (Executor, "execute", Some(4)), (Reviewer, "final_review", None),
+        (Executor, "execute", Some(5)), (Reviewer, "recheck", Some(5)),
+        (Coordinator, "final_summary", Some(5)),
+    ];
+    assert_eq!((turns.len(), usage.len()), (19, 19));
+    for (role, count) in [(Coordinator, 4), (Planner, 1), (Executor, 7), (Tester, 5), (Reviewer, 2)] {
+        assert_eq!(turns.iter().filter(|t| t.role == Some(role)).count(), count, "{role}");
+    }
+    for ((turn, report), (role, reason, ord)) in turns.iter().zip(usage).zip(expected) {
+        assert_eq!(report.parent_id, Some(turn.id));
+        for event in [*turn, report] {
+            assert_eq!(event.role, Some(role));
+            assert_eq!(event.payload["reason"], reason);
+            assert_eq!(event.payload["task_ord"], json!(ord));
+        }
+    }
+    let failures = texts(&fixture, &sid, "check_failed")?;
+    assert_eq!(failures.len(), 3);
+    for (failure, (index, bug, before, after)) in failures.iter().zip([
+        (8, off_mode, "-bug1", "+fixed1"), (12, slider, "-bug2", "+fixed2"), (16, guard, "-fixed1", "+fixed3"),
+    ]) {
+        assert!(failure.contains(bug));
+        assert!(turns[index].text.contains(bug));
+        let prompt = &turns[index + 1].text;
+        assert!(prompt.contains(bug) && prompt.contains(before) && prompt.contains(after), "{prompt}");
+    }
+    for (file, content) in [("probe.py", "probe"), ("sync.py", "fixed3"), ("widget.qml", "fixed2"), ("README.md", "docs")] {
+        assert_eq!(fs::read_to_string(fixture.folder.join(file))?, content);
+    }
+    Ok(())
+}
+
+#[test]
+fn new_workflow_handles_pause_stoj_restart_try_limit_and_undo() -> Result<()> {
+    use Role::*;
+    let hard_plan = |reply: &str| -> Result<(Fixture, Engine)> {
+        let plan = json!({"tasks":[
+            {"title":"First","level":"hard","verify_md":"Check first"},
+            {"title":"Second","level":"hard","verify_md":"Check second"}
+        ]});
+        let fixture = Fixture::new(Script([
+            (Coordinator, vec![vec![assign(Planner)], plan_summary(), vec![assign(Executor)], vec![message(reply)]]),
+            (Planner, vec![vec![call("crew_submit_plan", plan)]]),
+            (Executor, vec![vec![write("one", "first"), done()], vec![write("two", "second"), done()],
+                vec![write("one", "corrected"), done()]]),
+            (Tester, vec![vec![test("pass")], vec![test("pass")]]),
+            (Reviewer, vec![vec![call("crew_review", json!({"verdict":"fail","findings":["Correct first"]}))],
+                vec![review("pass")]]),
+        ].into()))?;
+        fs::write(fixture.folder.join("two"), "original")?;
+        let mut engine = fixture.create(auto_snapshot_config())?;
+        approve_plan(&mut engine, &fixture)?;
+        Ok((fixture, engine))
+    };
+
+    // Restart once while paused on task 2 and again during the combined fix.
+    let (fixture, mut engine) = hard_plan("Delivered.")?;
+    let sid = engine.id().to_owned();
+    let store = fixture.store()?;
+    let tasks = db::tasks(&store.conn, &sid)?;
+    step_to_assignment(&mut engine, &fixture, Executor, Some(tasks[1].id))?;
+    assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted, TaskStatus::Running]);
+    engine.command(Command::Pause)?;
+    drop(engine);
+    let mut engine = fixture.restore(&sid)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "paused");
+    engine.command(Command::Resume)?;
+    step_to_assignment(&mut engine, &fixture, Reviewer, None)?;
+    assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted; 2]);
+    step_to_assignment(&mut engine, &fixture, Executor, None)?;
+    let tasks = db::tasks(&store.conn, &sid)?;
+    assert_eq!(tasks.len(), 3);
+    let fix = &tasks[2];
+    assert_eq!(fix.input.title, "Address final review findings");
+    let before = runtime(&fixture, &sid)?;
+    assert_eq!(before["active"]["task"], fix.id);
+    assert_eq!(before["goal_review"]["tasks"], json!([tasks[0].id, tasks[1].id]));
+    assert_eq!(before["goal_review"]["fix_task"], fix.id);
+    let failed = &before["failed_check"][fix.id.to_string()];
+    assert_eq!(failed["role"], "reviewer");
+    assert_eq!(failed["findings"], "- Correct first");
+    drop(engine);
+    let mut engine = fixture.restore(&sid)?;
+    let restored = runtime(&fixture, &sid)?;
+    for key in ["goal_review", "failed_check"] {
+        assert_eq!(restored[key], before[key]);
+    }
+    drive(&mut engine)?;
+    let state = runtime(&fixture, &sid)?;
+    assert_eq!(state["status"], "done");
+    assert!(state["goal_review"].is_null());
+    assert_eq!(state["failed_check"], json!({}));
+    assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted; 3]);
+    let events = db::events(&store.conn, &sid)?;
+    let turns = events.iter().filter(|e| e.kind == "turn").collect::<Vec<_>>();
+    assert_eq!(turns.iter().map(|t| t.role.unwrap()).collect::<Vec<_>>(), [
+        Coordinator, Planner, Coordinator, Coordinator, Executor, Tester, Executor, Tester,
+        Reviewer, Executor, Reviewer, Coordinator,
+    ]);
+    assert_eq!(turns[8].payload["reason"], "final_review");
+    assert_eq!(turns[10].payload["reason"], "recheck");
+    assert!(turns[10].text.contains("Correct first") && turns[10].text.contains("+corrected"));
+
+    // Undo task 2 first. Its snapshot must leave the later fix to task 1 intact.
+    let one = fixture.folder.join("one");
+    let two = fixture.folder.join("two");
+    assert_eq!(fs::read_to_string(&two)?, "second");
+    assert_eq!(fs::read_to_string(&one)?, "corrected");
+    engine.command(Command::Undo(tasks[1].id, None, "undo".into()))?;
+    assert_eq!(fs::read_to_string(&two)?, "original");
+    assert_eq!(fs::read_to_string(&one)?, "corrected");
+    engine.command(Command::Undo(fix.id, None, "undo".into()))?;
+    assert_eq!(fs::read_to_string(&one)?, "first");
+    assert_eq!(fs::read_to_string(&two)?, "original");
+
+    // A user interruption during review takes priority over dispatching the fix.
+    let (fixture, mut engine) = hard_plan("Stopped.")?;
+    let sid = engine.id().to_owned();
+    step_to_assignment(&mut engine, &fixture, Reviewer, None)?;
+    engine.command(Command::Message("stoj".into()))?;
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    let tasks = db::tasks(&fixture.store()?.conn, &sid)?;
+    assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted, TaskStatus::Accepted, TaskStatus::Pending]);
+    assert_eq!(tasks[2].input.title, "Address final review findings");
+    assert_eq!(tasks[2].tries, 0);
+    let events = db::events(&fixture.store()?.conn, &sid)?;
+    let turns = events.iter().filter(|e| e.kind == "turn").collect::<Vec<_>>();
+    assert_eq!(turns[turns.len() - 2].payload["reason"], "final_review");
+    let stop = turns.last().unwrap();
+    assert_eq!(stop.role, Some(Coordinator));
+    assert!(stop.text.contains("stoj"));
+    assert!(texts(&fixture, &sid, "followup")?.is_empty());
+    assert!(rejected(&fixture, &sid)?.is_empty());
+
+    // Only the user's retry decision should bring the Coordinator back.
+    let fixture = Fixture::new(Script([
+        (Coordinator, vec![vec![assign(Planner)], plan_summary(), vec![assign(Executor)],
+            vec![assign(Executor)], vec![message("Delivered.")]]),
+        (Planner, vec![vec![call("crew_submit_plan", task())]]),
+        (Executor, ["first", "second", "third", "fixed"].map(|v| vec![write("sample", v), done()]).into()),
+        (Tester, ["fail", "fail", "fail", "pass"].map(|v| vec![test(v)]).into()),
+        (Reviewer, vec![vec![review("pass")]]),
+    ].into()))?;
+    let mut engine = fixture.create(auto_snapshot_config())?;
+    approve_plan(&mut engine, &fixture)?;
+    let sid = engine.id().to_owned();
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    let task = &db::tasks(&store.conn, &sid)?[0];
+    assert_eq!((task.status, task.tries), (TaskStatus::Blocked, 3));
+    assert_eq!(runtime(&fixture, &sid)?["waiting"]["Retry"]["task"], task.id);
+    let events = db::events(&store.conn, &sid)?;
+    let turns = events.iter().filter(|e| e.kind == "turn").map(|e| (e.role.unwrap(), e.payload["reason"].as_str().unwrap()));
+    assert_eq!(turns.collect::<Vec<_>>(), [
+        (Coordinator, "user_message"), (Planner, "plan"), (Coordinator, "plan_summary"),
+        (Coordinator, "user_message"), (Executor, "execute"), (Tester, "test"),
+        (Executor, "rework"), (Tester, "recheck"), (Executor, "rework"), (Tester, "recheck"),
+    ]);
+    engine.command(Command::Answer("retry".into()))?;
+    assert_eq!(db::tasks(&store.conn, &sid)?[0].tries, 0);
+    step_to_assignment(&mut engine, &fixture, Coordinator, Some(task.id))?;
+    let state = runtime(&fixture, &sid)?;
+    assert!(state["waiting"].is_null());
+    assert_eq!(state["active"]["reason"], "try_limit");
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted]);
+    assert_eq!(db::tasks(&store.conn, &sid)?[0].tries, 1);
+    assert!(rejected(&fixture, &sid)?.is_empty());
+    Ok(())
+}

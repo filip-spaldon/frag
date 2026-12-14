@@ -4232,9 +4232,7 @@ fn failed_check_and_harder_each_raise_a_task_once_and_routing_changes_next_task(
         (Role::Coordinator, vec![vec![call("crew_set_tasks", json!({"tasks":[
             {"title":"First","verify_md":"Check it","level":"simple"},
             {"title":"Second","verify_md":"Check it","level":"simple"}
-        ]})), assign(Role::Executor)],
-            vec![assign(Role::Executor)], vec![message("Done.")]]),
-        (Role::Planner, vec![vec![call("crew_submit_plan", task())]]),
+        ]})), assign(Role::Executor)], vec![message("Done.")]]),
         (Role::Executor, vec![vec![call("crew_ask", json!({"question":"Needs more work","harder":true,"scope":"ordinary"}))],
             vec![write("sample", "first"), done()], vec![write("sample", "second"), done()], vec![done()]]),
         (Role::Tester, vec![vec![call("crew_test", json!({"result":"fail","evidence":"full failure evidence","failures":["details"]}))], vec![test("pass")]]),
@@ -5906,5 +5904,99 @@ fn new_workflow_handles_pause_stoj_restart_try_limit_and_undo() -> Result<()> {
     assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted]);
     assert_eq!(db::tasks(&store.conn, &sid)?[0].tries, 1);
     assert!(rejected(&fixture, &sid)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn unplanned_task_calls_planner_only_after_second_failure_or_harder_and_dispatches_retry_directly() -> Result<()> {
+    use Role::*;
+    let catalog = crate::live::ModelInfo {
+        id: "m1".into(), efforts: ["low", "medium", "high"].map(str::to_owned).into(),
+        default_effort: Some("low".into()), ..Default::default()
+    };
+
+    // Case 1: Single failed check on an unplanned normal task -> direct Executor rework with higher effort, NO Planner.
+    let script = Script([
+        (Coordinator, vec![vec![call("crew_run", json!({"role":"executor","level":"normal","instruction":"Implement feature"}))],
+            vec![message("Done.")]]),
+        (Planner, vec![vec![call("crew_submit_plan", task())]]),
+        (Executor, vec![
+            vec![write("app.txt", "v1"), done()],
+            vec![write("app.txt", "v2"), done()],
+        ]),
+        (Tester, vec![vec![test("fail")], vec![test("pass")]]),
+        (Reviewer, vec![vec![review("pass")]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    stats.lock().unwrap().catalog = Some(catalog.clone());
+    engine.command(Command::SetRole(Executor, Some(RoleConfig {
+        agent: AgentKind::Codex, model: "m1".into(), effort: "low".into(), subagents: Vec::new(),
+    })))?;
+    drive(&mut engine)?;
+    let sid = engine.id().to_owned();
+    let events = db::events(&fixture.store()?.conn, &sid)?;
+    let turns = events.iter().filter(|e| e.kind == "turn").collect::<Vec<_>>();
+    assert_eq!(turns.iter().map(|t| t.role.unwrap()).collect::<Vec<_>>(), [
+        Coordinator, Executor, Tester, Executor, Tester, Reviewer, Coordinator,
+    ]);
+    assert_eq!(turns[1].payload["effort"], "low");
+    assert_eq!(turns[3].payload["effort"], "medium");
+    assert_eq!(turns[3].payload["reason"], "rework");
+
+    // Case 2: Two failed checks on an unplanned normal task -> 1st goes directly to Executor (higher effort),
+    // 2nd calls Planner (plan_retry), then retry plan dispatches Executor directly without Coordinator!
+    let script = Script([
+        (Coordinator, vec![vec![call("crew_run", json!({"role":"executor","level":"normal","instruction":"Implement feature"}))],
+            vec![message("Done after retry plan.")]]),
+        (Planner, vec![vec![call("crew_submit_plan", task())]]),
+        (Executor, vec![
+            vec![write("app.txt", "v1"), done()],
+            vec![write("app.txt", "v2"), done()],
+            vec![write("app.txt", "v3"), done()],
+        ]),
+        (Tester, vec![vec![test("fail")], vec![test("fail")], vec![test("pass")]]),
+        (Reviewer, vec![vec![review("pass")]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    stats.lock().unwrap().catalog = Some(catalog);
+    engine.command(Command::SetRole(Executor, Some(RoleConfig {
+        agent: AgentKind::Codex, model: "m1".into(), effort: "low".into(), subagents: Vec::new(),
+    })))?;
+    drive(&mut engine)?;
+    let sid = engine.id().to_owned();
+    let events = db::events(&fixture.store()?.conn, &sid)?;
+    let turns = events.iter().filter(|e| e.kind == "turn").collect::<Vec<_>>();
+    assert_eq!(turns.iter().map(|t| t.role.unwrap()).collect::<Vec<_>>(), [
+        Coordinator, Executor, Tester, Executor, Tester, Planner, Executor, Tester, Reviewer, Coordinator,
+    ]);
+    assert_eq!(turns[5].payload["reason"], "plan_retry");
+    assert_eq!(turns[6].payload["reason"], "rework");
+    assert_eq!(turns[6].payload["effort"], "medium");
+
+    // Case 3: Executor asks harder: true on normal unplanned task -> immediately calls Planner, then Executor directly (no Coordinator);
+    // and user message queued during Planner still takes priority over dispatching Executor.
+    let fixture = Fixture::new(Script([
+        (Coordinator, vec![vec![call("crew_run", json!({"role":"executor","level":"normal","instruction":"Implement feature"}))],
+            vec![message("Stopped on user request.")]]),
+        (Planner, vec![vec![call("crew_submit_plan", task())]]),
+        (Executor, vec![
+            vec![call("crew_ask", json!({"question":"Needs architectural plan","harder":true,"scope":"ordinary"}))],
+            vec![write("app.txt", "should-not-run"), done()],
+        ]),
+    ].into()))?;
+    let mut engine = fixture.create(auto_snapshot_config())?;
+    step_to_assignment(&mut engine, &fixture, Planner, None)?;
+    engine.command(Command::Message("stoj".into()))?;
+    drive(&mut engine)?;
+    let sid = engine.id().to_owned();
+    let events = db::events(&fixture.store()?.conn, &sid)?;
+    let turns = events.iter().filter(|e| e.kind == "turn").collect::<Vec<_>>();
+    assert_eq!(turns.iter().map(|t| t.role.unwrap()).collect::<Vec<_>>(), [
+        Coordinator, Executor, Planner, Coordinator,
+    ]);
+    assert_eq!(turns[3].text, "stoj");
+    assert!(!fixture.folder.join("app.txt").exists());
     Ok(())
 }

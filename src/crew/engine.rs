@@ -231,6 +231,8 @@ struct Runtime {
     goal_review: Option<GoalReview>,
     #[serde(default)]
     failed_check: BTreeMap<TaskId, FailedCheck>,
+    #[serde(default)]
+    failed_checks: BTreeMap<TaskId, u32>,
     /// The Planner submitted a plan for the current goal.
     #[serde(default)]
     planned: bool,
@@ -260,6 +262,7 @@ impl Runtime {
 
     fn skip_task(&mut self, id: TaskId) {
         self.failed_check.remove(&id);
+        self.failed_checks.remove(&id);
         if self.is_goal_fix(id) { self.clear_goal_review(); }
     }
 }
@@ -582,6 +585,7 @@ impl Engine {
             review: None, propose: false, routing, levels: BTreeMap::new(), task_routing: BTreeMap::new(), planned: false,
             requested_test: BTreeSet::new(), requested_review: BTreeSet::new(),
             goal_review_tasks: Vec::new(), goal_review: None, failed_check: BTreeMap::new(),
+            failed_checks: BTreeMap::new(),
             plan_pending_approval: false, goal_event: 0,
             seen: BTreeMap::new(), native: BTreeMap::new(),
         };
@@ -889,6 +893,7 @@ impl Engine {
                 if start_new_goal {
                     self.runtime.clear_goal_review();
                     self.runtime.failed_check.clear();
+                    self.runtime.failed_checks.clear();
                     self.runtime.goal.clone_from(&text);
                     self.runtime.goal_event = event;
                     if self.runtime.status != Status::Running { self.runtime.planned = false; }
@@ -1113,6 +1118,7 @@ impl Engine {
                     if start_new_goal {
                         self.runtime.clear_goal_review();
                         self.runtime.failed_check.clear();
+                        self.runtime.failed_checks.clear();
                         self.runtime.goal.clone_from(&text);
                         self.runtime.goal_event = event;
                         self.runtime.planned = false;
@@ -1184,6 +1190,7 @@ impl Engine {
                         "retry" => {
                             db::status(&tx, &self.sid, task, TaskStatus::Running)?;
                             tx.execute("UPDATE crew_tasks SET tries=0 WHERE session_id=?1 AND id=?2", params![self.sid, task])?;
+                            self.runtime.failed_checks.remove(&task);
                         }
                         "skip" => {
                             db::status(&tx, &self.sid, task, TaskStatus::Skipped)?;
@@ -2963,6 +2970,7 @@ impl Workflow<'_> {
                         self.present_plan(self.task(id)?.ord, &inputs)?;
                     } else {
                         for item in items { self.request_checks(id, item); }
+                        self.state.planned = true;
                         self.plan_retry(id, &args["tasks"])?;
                     }
                     self.state.planned = true;
@@ -3184,6 +3192,10 @@ impl Workflow<'_> {
     /// Sends `next`, or a task made from the instruction, to the Executor. With automatic routing
     /// hard work without a plan goes to the Planner first and simple work runs light.
     fn dispatch(&mut self, next: Option<&Task>, text: &str, level: Option<Level>) -> Result<TaskId> {
+        self.dispatch_with_plan(next, text, level, false)
+    }
+
+    fn dispatch_with_plan(&mut self, next: Option<&Task>, text: &str, level: Option<Level>, force_plan_retry: bool) -> Result<TaskId> {
         let known = next.and_then(|task| self.state.levels.get(&task.id).copied());
         let level = match (known, level) {
             _ if next.is_some_and(|task| self.state.is_goal_fix(task.id)) => Level::Hard,
@@ -3201,7 +3213,11 @@ impl Workflow<'_> {
         ensure!(task.tries < self.state.config.max_tries, "task try limit reached");
         let auto = *self.state.task_routing.entry(task.id).or_insert(self.state.routing) == Routing::Auto;
         self.state.levels.insert(task.id, level);
-        if auto && level == Level::Hard && !self.state.planned && !self.state.is_goal_fix(task.id) && self.enabled(Role::Planner) {
+        let failed = self.state.failed_checks.get(&task.id).copied().unwrap_or(0);
+        if auto && level == Level::Hard && !self.state.planned && !self.state.is_goal_fix(task.id)
+            && self.enabled(Role::Planner)
+            && (next.is_none() || task.tries == 0 || force_plan_retry || failed >= 2)
+        {
             let mut planner = Assignment::new(if next.is_none() { "plan" } else { "plan_retry" }, Role::Planner, Some(task.id), prompts::plan_first(text));
             planner.expand_plan = next.is_none();
             self.event("planner_first", "Hard work: the Planner goes first", json!({"level":level,"task":task.id}))?;
@@ -3258,12 +3274,17 @@ impl Workflow<'_> {
     /// A plan for a task that already ran: its changes stay one task, so the steps join its details.
     fn plan_retry(&mut self, id: TaskId, steps: &Value) -> Result<()> {
         let task = self.task(id)?;
-        let details = prompts::short(&format!("{}\n\nPlan:\n{}", task.input.details_md, prompts::plan_steps(steps)), 16_000);
+        let plan_steps = prompts::plan_steps(steps);
+        let details = prompts::short(&format!("{}\n\nPlan:\n{plan_steps}", task.input.details_md), 16_000);
         self.db.execute("UPDATE crew_tasks SET details_md=?3 WHERE session_id=?1 AND id=?2", params![self.sid, id, details])?;
         self.event("plan", "Planner submitted a plan", json!({"first":task.ord,"last":task.ord,
             "test": self.state.config.test != Check::Off && self.enabled(Role::Tester),
             "review": self.state.config.review != Check::Off && self.enabled(Role::Reviewer)}))?;
-        self.coordinator("plan_summary", Some(id), &format!("The plan for task {} is ready. Assign the Executor to continue it.", task.ord));
+        if self.user_turn_queued() { return Ok(()); }
+        let task = self.task(id)?;
+        let instruction = format!("Follow the retry plan for task {} ({}):\n{plan_steps}\n\nRun the task verification before calling crew_done.",
+            task.ord, task.input.title);
+        self.dispatch(Some(&task), &instruction, Some(Level::Hard))?;
         Ok(())
     }
 
@@ -3370,6 +3391,7 @@ impl Workflow<'_> {
         }
         db::status(self.db, self.sid, id, TaskStatus::Accepted)?;
         self.state.failed_check.remove(&id);
+        self.state.failed_checks.remove(&id);
         let tasks = db::tasks(self.db, self.sid)?;
         let task = tasks.iter().find(|task| task.id == id).context("task does not belong to this crew")?;
         let fix = self.state.is_goal_fix(id);
@@ -3446,6 +3468,7 @@ impl Workflow<'_> {
         }
         let since_ref = self.tracker.tasks.get(&task.id).and_then(|entry| entry.after.clone());
         self.state.failed_check.insert(task.id, FailedCheck { role, findings: findings.clone(), since_ref });
+        *self.state.failed_checks.entry(task.id).or_default() += 1;
         self.event("check_failed", &args.to_string(), json!(task.tries))?;
         self.escalate(task, "its check failed")?;
         if task.tries < self.state.config.max_tries {
@@ -3484,7 +3507,7 @@ impl Workflow<'_> {
                 db::resolve(self.db, self.sid, item.id, "answered", &json!("The task runs again one level up."), "engine")?;
                 let reason = item.payload["question"].as_str().unwrap_or_default();
                 let note = format!("The last try stopped: {reason}");
-                self.dispatch(Some(&task), &format!("{}\n{note}", self.turn.assignment.text), None)?;
+                self.dispatch_with_plan(Some(&task), &format!("{}\n{note}", self.turn.assignment.text), None, true)?;
                 if self.state.queue[0].role == Role::Executor { self.state.queue[0].again = Some(note); }
                 return Ok(());
             }

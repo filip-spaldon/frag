@@ -1419,3 +1419,4 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Add the mouse setting and terminal mode handoff. 10 focused settings, help and probe checks passed. Pointer dispatch follows.
 - Preserve process locks on additional store connections. 20 store tests passed.
 - Keep Chat layout across empty refreshes. 25 Chat tests passed.
+- Preserve editor job control and custom Ctrl+Z bindings. Key capture regression passed.

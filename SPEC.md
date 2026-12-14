@@ -591,7 +591,7 @@ set them to the background color); palette 8 and 15 only appear together (select
 
 **Mouse.** Button and wheel reporting is on by default. Settings → Config → `m`
 changes `[frag] mouse` immediately. Shift-drag selects text on terminals that support it.
-Suspension, editor handoff and TUI exit release the terminal. The OSC probe runs before capture.
+Suspension, editor handoff and TUI exit release the terminal. The OSC probe runs before capture. Ctrl+Z suspends unless rebound or being captured in Settings.
 
 **Text fields.** All text inputs share the terminal's block cursor. Left and Right move by
 grapheme; Ctrl+Left/Right and Alt+B/F move by word. Home and End go to the ends of the

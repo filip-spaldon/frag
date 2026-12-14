@@ -6208,3 +6208,17 @@ fn mouse_setting_defaults_on_and_persists_without_losing_comments() -> anyhow::R
     assert!(render(&mut fx.app, 120, 30).contains("Mouse on"));
     Ok(())
 }
+
+#[test]
+fn suspend_respects_custom_bindings_and_key_capture() {
+    let mut fx = fx();
+    let key = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert!(super::should_suspend(&fx.app, key));
+    fx.app.ctx.cfg.keys.new = "ctrl+z".into();
+    assert!(!super::should_suspend(&fx.app, key));
+    fx.app.ctx.cfg.keys = Default::default();
+    fx.app.on_key(ch(','));
+    let Some(Dialog::Settings(st)) = &mut fx.app.dialog else { panic!() };
+    st.capturing_key = Some(crate::config::KeyAction::New);
+    assert!(!super::should_suspend(&fx.app, key));
+}

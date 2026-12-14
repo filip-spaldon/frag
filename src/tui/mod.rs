@@ -101,7 +101,7 @@ pub fn run() -> Result<()> {
         app.live = crate::live::Live::start(&app.ctx.paths);
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
         app.resume_rate_limited();
-        let res = event_loop(&mut term, &mut app, startup);
+        let res = event_loop(&mut term, &mut app, startup, previous);
         app.shutdown();
         res
     })();
@@ -118,7 +118,13 @@ fn refresh_with_status(term: &mut Term, app: &mut App, text: &str) -> Result<()>
     Ok(())
 }
 
-fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup) -> Result<()> {
+fn should_suspend(app: &App, key: event::KeyEvent) -> bool {
+    key.code == event::KeyCode::Char('z') && key.modifiers == event::KeyModifiers::CONTROL
+        && !matches!(&app.dialog, Some(app::Dialog::Settings(st)) if st.capturing_key.is_some())
+        && !crate::config::KeyAction::ALL.iter().any(|&a| app.ctx.cfg.keys.matches(a, key))
+}
+
+fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, previous: libc::sighandler_t) -> Result<()> {
     let background::Startup { mut keys, mut late } = startup;
     // Start the window after indexing, since replies may already be queued on stdin.
     let expires = Instant::now() + Duration::from_secs(2);
@@ -155,7 +161,9 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup) -> R
                     // Suspend: normal screen, cooked mode, visible cursor.
                     leave();
                     captured = false;
+                    if previous != libc::SIG_ERR { unsafe { libc::signal(libc::SIGTSTP, previous); } }
                     app.execute(p);
+                    unsafe { libc::signal(libc::SIGTSTP, suspend_request as *const () as libc::sighandler_t); }
                     enter(Some(term))?;
                 }
             }
@@ -186,7 +194,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup) -> R
             }
         }
         for key in keys.drain(..) {
-            if key.code == event::KeyCode::Char('z') && key.modifiers == event::KeyModifiers::CONTROL {
+            if should_suspend(app, key) {
                 SUSPEND.store(true, Ordering::Relaxed);
                 continue;
             }

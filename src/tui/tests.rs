@@ -6522,5 +6522,8 @@ fn mouse_attach_targets_stop_at_last_painted_row() {
     assert!(matches!(&app.dialog, Some(Dialog::Pick(p)) if p.sel == 0));
     click(app, (x, y));
     assert!(matches!(&app.dialog, Some(Dialog::Pick(p)) if p.sel == 10));
-    assert!(render(app, 160, 8).contains("Row target 10"));
+    for (w, h) in [(160, 8), (32, 8), (50, 30)] {
+        let out = render(app, w, h);
+        assert!(out.contains("Row target 10"), "{out}");
+    }
 }

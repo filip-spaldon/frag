@@ -1231,8 +1231,21 @@ fn hint_line(pairs: &[(&str, &str)]) -> Line<'static> {
     Line::from(hints(pairs))
 }
 
-fn pick_rows(p: &PickForm, height: u16) -> std::ops::Range<usize> {
-    let count = usize::from(height.saturating_sub(4)).clamp(1, 11);
+fn pick_header(stage: &PickStage) -> Line<'static> {
+    Line::styled(match stage {
+        PickStage::Segment => "Which segment to move?",
+        PickStage::Target => "Attach to which session?",
+    }, bold())
+}
+
+fn pick_footer() -> Line<'static> {
+    hint_line(&[("↑↓", "Move"), ("enter", "Select"), ("esc", "Cancel")])
+}
+
+fn pick_rows(p: &PickForm, area: Rect) -> std::ops::Range<usize> {
+    let width = usize::from(area.width.min(90).saturating_sub(6)).max(1);
+    let reserved = 2 + wrap_line(&pick_header(&p.stage), width).len() + wrap_line(&pick_footer(), width).len();
+    let count = usize::from(area.height).saturating_sub(reserved).clamp(1, 11);
     let (selected, len) = match p.stage {
         PickStage::Segment => (p.seg_sel, p.segs.len()),
         PickStage::Target => (p.sel, p.targets.len()),
@@ -1533,12 +1546,10 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         }
         Dialog::Pick(p) => {
             let w = usize::from(area.width.min(90).saturating_sub(6));
-            let rows = pick_rows(p, area.height);
-            let mut v = Vec::new();
+            let rows = pick_rows(p, area);
+            let mut v = vec![pick_header(&p.stage), Line::raw("")];
             match p.stage {
                 PickStage::Segment => {
-                    v.push(Line::styled("Which segment to move?", bold()));
-                    v.push(Line::raw(""));
                     for i in rows {
                         let s = &p.segs[i];
                         let spans = vec![
@@ -1550,8 +1561,6 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                     }
                 }
                 PickStage::Target => {
-                    v.push(Line::styled("Attach to which session?", bold()));
-                    v.push(Line::raw(""));
                     for i in rows {
                         let s = &p.targets[i];
                         let mut spans = vec![Span::raw(format!("{}  ", truncate(&s.title, 44)))];
@@ -1562,7 +1571,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 }
             }
             v.push(Line::raw(""));
-            v.push(hint_line(&[("↑↓", "Move"), ("enter", "Select"), ("esc", "Cancel")]));
+            v.push(pick_footer());
             ("Attach segment", false, v, 90, 19)
         }
     };
@@ -1626,7 +1635,7 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
                 _ => {}
             }
             Dialog::Pick(p) if *source >= 2 => {
-                if let Some(i) = pick_rows(p, f.area().height).nth(*source - 2) { select(i); }
+                if let Some(i) = pick_rows(p, f.area()).nth(*source - 2) { select(i); }
             }
             _ => {}
         }

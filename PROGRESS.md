@@ -1422,3 +1422,4 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Preserve editor job control and custom Ctrl+Z bindings. Key capture regression passed.
 - Record visible list, search, settings and dialog controls during layout. Six mouse checks passed, including resize, input placement and modal isolation.
 - Connect new crew fields, path suggestions and live pickers to the frame. 10 mouse and new crew checks passed.
+- Wire console tabs, panes, wrapped drafts and request buttons. 24 focused tests passed, including question replacement, draft preservation and wheel bounds.

@@ -215,6 +215,7 @@ pub(super) fn place_cursor(frame: &mut Frame, area: Rect, column: Option<usize>,
 }
 
 pub(super) struct Wrapped {
+    positions: Vec<(usize, usize, usize)>,
     rows: Vec<Line<'static>>,
     cursor: Option<(usize, usize)>,
 }
@@ -227,10 +228,12 @@ impl Wrapped {
         let mut cursor = None;
         let empty = input.is_empty();
         let value = if empty { placeholder } else { input.text() };
-        let prefix_graphemes = prefix.graphemes(true).map(|g| (g, super::theme::key(), false));
-        let value_graphemes = value.grapheme_indices(true).map(|(i, g)| (g, style, i == input.cursor));
-        for (g, style, at_cursor) in prefix_graphemes.chain(value_graphemes) {
+        let mut positions = Vec::new();
+        let prefix_graphemes = prefix.graphemes(true).map(|g| (g, super::theme::key(), false, None));
+        let value_graphemes = value.grapheme_indices(true).map(|(i, g)| (g, style, i == input.cursor, Some(if empty { 0 } else { i })));
+        for (g, style, at_cursor, index) in prefix_graphemes.chain(value_graphemes) {
             if g == "\n" {
+                if let Some(i) = index { positions.push((rows.len() - 1, column, i)); }
                 if focused && at_cursor {
                     cursor = Some(if column == width { (0, rows.len()) } else { (column, rows.len() - 1) });
                 }
@@ -247,6 +250,7 @@ impl Wrapped {
             if focused && at_cursor {
                 cursor = Some(if column == width { (0, rows.len()) } else { (column, rows.len() - 1) });
             }
+            if let Some(i) = index { positions.push((rows.len() - 1, column, i)); }
             rows.last_mut().unwrap().spans.push(Span::styled(g.to_owned(), style));
             column += size;
         }
@@ -255,7 +259,25 @@ impl Wrapped {
             cursor = Some((column, rows.len() - 1));
         }
         if cursor.is_some_and(|(_, row)| row == rows.len()) { rows.push(Line::default()); }
-        Self { rows, cursor }
+        positions.push((rows.len() - 1, column, input.len()));
+        Self { rows, cursor, positions }
+    }
+
+    fn start(&self, height: usize) -> usize {
+        self.cursor.map_or(self.rows.len(), |(_, row)| row + 1).saturating_sub(height)
+    }
+
+    pub(super) fn controls(&self, area: Rect) {
+        use super::{console::Pointer, mouse::{self, Target}};
+        let first = self.start(area.height.into());
+        let target = |index| Target::Console(Pointer::Message(index));
+        mouse::hit(area, target(0));
+        for &(row, column, index) in self.positions.iter().skip_while(|p| p.0 < first)
+            .take_while(|p| p.0 < first + area.height as usize)
+        {
+            // Later graphemes cover the rest of the line, including both cells of wide glyphs.
+            mouse::hit(mouse::part(mouse::row(area, row - first), column, area.width.into()), target(index));
+        }
     }
 
     pub(super) fn len(&self) -> usize { self.rows.len() }
@@ -263,7 +285,7 @@ impl Wrapped {
     pub(super) fn draw(self, frame: &mut Frame, area: Rect) {
         if area.is_empty() { return; }
         let height = usize::from(area.height);
-        let start = (self.cursor.map_or(self.rows.len(), |(_, row)| row + 1)).saturating_sub(height);
+        let start = self.start(height);
         let lines = self.rows.into_iter().skip(start).take(height).collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(lines), area);
         if let Some((column, row)) = self.cursor { place_cursor(frame, area, Some(column), row - start); }

@@ -1,4 +1,5 @@
 //! Each frame records controls in paint order. Only the top layer receives input.
+use super::console::{Pointer, Pane};
 use super::{app::{App, Dialog, Screen, View}, theme};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{layout::{Position, Rect}, text::Line};
@@ -8,6 +9,8 @@ use std::{cell::RefCell, time::{Duration, Instant}};
 pub(super) enum Target {
     Key(KeyEvent),
     Help,
+    Console(Pointer),
+    Scroll(Pane),
     Row(usize, String),
     View(View),
     Settings(usize),
@@ -71,25 +74,39 @@ fn spec(name: &str) -> Option<KeyEvent> {
 
 /// Called only on program-owned hint lines, never on user or agent text.
 pub(super) fn hints(area: Rect, line: &Line) {
+    footer(area, line, None);
+}
+
+pub(super) fn footer(area: Rect, line: &Line, permission: Option<usize>) {
     let mut x = 0;
     for (i, span) in line.spans.iter().enumerate() {
         let start = x;
         x += span.width();
         if span.style != theme::key() { continue; }
         let name = span.content.trim();
+        if name == "/pause" {
+            hit(part(area, start, span.width() + line.spans.get(i + 1).map_or(0, |s| s.width())), Target::Console(Pointer::Pause));
+            continue;
+        }
         if name == "^s" {
             hit(part(area, start, span.width()), Target::Key(spec("ctrl+s").unwrap()));
             continue;
         }
         let label = line.spans.get(i + 1).map_or(0, |s| s.width());
         let rect = part(area, start, span.width() + label);
+        if name == "enter" && let Some(i) = permission {
+            hit(rect, Target::Console(Pointer::Permission(i)));
+            continue;
+        }
         let keys: &[&str] = match name {
             "↑↓" | "↑/↓" => &["↑", "↓"],
             "←→" | "←/→" => &["←", "→"],
             "Pg↑↓" | "pgup/dn" | "pgup/pgdn" | "PgUp/PgDn" | "PgUp PgDn" => &["pgup", "pgdn"],
             "g G" => &["g", "G"], "[]" | "[/]" => &["[", "]"],
             "a m e o" => &["a", "m", "e", "o"], "a m e" => &["a", "m", "e"],
-            "1-4" | "1–4" => &["1", "2", "3", "4"],
+            "1-4" | "1–4" => &["1", "2", "4"],
+            "1-3" => &["1", "2", "3"],
+            "1-0" => &["1", "2", "0"],
             "enter y" | "y enter" => &["enter"], "esc n" | "n esc" => &["esc"],
             "tab ↑↓" => &["tab"],
             _ => &[name],
@@ -111,6 +128,7 @@ pub(super) struct Mouse {
     pressed: Option<Hit>,
     last: Option<(Instant, Position, Hit)>,
     scope: String,
+    request: Option<super::crew_card::Card>,
 }
 
 impl Mouse {
@@ -130,11 +148,11 @@ impl Mouse {
         self.hits = hits;
     }
 
-    fn gesture(&mut self, event: MouseEvent) -> Option<(Target, bool)> {
+    pub(super) fn gesture(&mut self, event: MouseEvent) -> Option<(Target, bool)> {
         use MouseEventKind::*;
         let pos = Position::new(event.column, event.row);
         let wheel = matches!(event.kind, ScrollUp | ScrollDown | ScrollLeft | ScrollRight);
-        let current = self.hits.iter().rev().find(|h| h.rect.contains(pos) && matches!(h.target, Target::Wheel | Target::Cycle(..) | Target::Step(..)) == wheel);
+        let current = self.hits.iter().rev().find(|h| h.rect.contains(pos) && matches!(h.target, Target::Wheel | Target::Scroll(_) | Target::Cycle(..) | Target::Step(..)) == wheel);
         match event.kind {
             Down(MouseButton::Left) => self.pressed = current.cloned(),
             Up(MouseButton::Left) => {
@@ -144,7 +162,8 @@ impl Mouse {
                     time.elapsed() < Duration::from_millis(450) && at.x.abs_diff(pos.x) <= 1 && at.y == pos.y
                 });
                 if let Some((_, _, last)) = previous {
-                    if pressed == last && matches!(pressed.target, Target::Row(..) | Target::Pick(_) | Target::New(..)) {
+                    if pressed == last && matches!(pressed.target, Target::Row(..) | Target::Pick(_) | Target::New(..)
+                        | Target::Console(Pointer::Menu(..) | Pointer::Sub(_) | Pointer::Role(_) | Pointer::Approval(_))) {
                         return Some((pressed.target, true));
                     }
                     return None;
@@ -174,9 +193,14 @@ impl App {
             None => match &self.screen {
                 Screen::List => format!("list {:?} {:?}", self.view, self.selected().map(|s| &s.id)),
                 Screen::Detail(d) => format!("detail {}", d.session.id),
-                Screen::Console(c) => c.sid.clone(),
+                Screen::Console(c) => c.pointer_scope(),
             },
         };
+        let request = match &self.screen { Screen::Console(c) => c.request(), _ => None };
+        if request != self.mouse.request.as_ref() {
+            self.mouse.pressed = None;
+            self.mouse.request = request.cloned();
+        }
         self.mouse.finish(size, scope);
     }
 
@@ -184,12 +208,17 @@ impl App {
         match &mut self.dialog {
             Some(Dialog::Settings(d)) => d.picker.as_mut().map(|(_, p)| p),
             Some(Dialog::CrewNew(d)) => d.picker_mut(),
+            None => if let Screen::Console(c) = &mut self.screen { c.picker_mut() } else { None },
             _ => None,
         }
     }
 
     pub(super) fn on_mouse(&mut self, event: MouseEvent) {
         if !self.ctx.cfg.frag.mouse { return; }
+        if let Screen::Console(c) = &self.screen && self.mouse.request.as_ref() != c.request() {
+            self.mouse.pressed = None;
+            return;
+        }
         let Some((target, double)) = self.mouse.gesture(event) else { return };
         let direction = match event.kind {
             MouseEventKind::ScrollUp => KeyCode::Up,
@@ -198,6 +227,18 @@ impl App {
             _ => KeyCode::Down,
         };
         match target {
+            Target::Console(pointer) => {
+                if let Screen::Console(c) = &mut self.screen && self.dialog.is_none() && self.mouse.request.as_ref() == c.request() {
+                    let result = c.pointer(&self.ctx, pointer, double);
+                    self.console_action(result);
+                }
+            }
+            Target::Scroll(pane) => {
+                if let Screen::Console(c) = &mut self.screen && self.dialog.is_none() {
+                    let result = c.wheel(&self.ctx, pane, direction);
+                    self.console_action(result);
+                }
+            }
             Target::Help => self.dialog = Some(Dialog::Help),
             Target::Key(key) => self.on_key(key),
             Target::Wheel => self.on_key(direction.into()),
@@ -239,7 +280,8 @@ impl App {
                     Some(Dialog::PullRemote(d)) => { d.field = 1; Some(&mut d.cwd) }
                     Some(Dialog::Publish(d)) => { d.field = 1; Some(&mut d.topics_input) }
                     Some(Dialog::Settings(d)) => d.editing.as_mut().map(|(_, input)| input),
-                    None => self.search.as_mut().map(|s| &mut s.query),
+                    None => if let Screen::Console(c) = &mut self.screen { c.card_input() }
+                        else { self.search.as_mut().map(|s| &mut s.query) },
                     _ => None,
                 } { input.place(at); }
             }

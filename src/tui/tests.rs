@@ -6356,3 +6356,128 @@ fn mouse_new_crew_changes_fields_and_keeps_bypass_typed() {
     click(app, at);
     assert!(matches!(&app.dialog, Some(Dialog::CrewNew(d)) if d.title.text() == "Draft"));
 }
+
+#[test]
+fn mouse_console_tabs_and_wrapped_message_preserve_the_draft() -> anyhow::Result<()> {
+    let mut fx = fx();
+    crew_fixture(&mut fx, "Mouse console")?;
+    let app = &mut fx.app;
+    app.reload();
+    app.on_key(code(KeyCode::Enter));
+    let roles = locate(app, "4 Roles");
+    click(app, roles);
+    assert!(render(app, 120, 30).contains("Subagents"));
+    let chat = locate(app, "1 Chat");
+    click(app, chat);
+    let at = locate(app, "› to Coordinator");
+    click(app, at);
+    app.on_paste("first\n界👩‍💻last");
+    let (x, y) = locate(app, "first");
+    click(app, (x + 2, y + 1));
+    app.on_key(ch('X'));
+    let Screen::Console(c) = &app.screen else { panic!() };
+    assert_eq!(c.draft(), "first\n界👩‍💻Xlast");
+    Ok(())
+}
+
+#[test]
+fn mouse_card_requires_one_rendered_request_per_gesture() -> anyhow::Result<()> {
+    use super::{console::{Action, Pointer}, mouse::Target};
+    use crate::crew::engine::Command;
+    use crossterm::event::{MouseEvent, MouseButton::Left, MouseEventKind::*};
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Mouse approval")?;
+    let request = |fx: &Fx, name: &str| crew_wait(fx, &sid,
+        json!({"Permission":{"id":0,"request":name,"path":"a.rs","remember_path":true}}),
+        ("permission", "Write a", json!(1)));
+    request(&fx, "first")?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let at = locate(&mut fx.app, "Allow ");
+    let up = MouseEvent { kind: Up(Left), column: at.0, row: at.1, modifiers: KeyModifiers::NONE };
+    mouse_at(&mut fx.app, Down(Left), at);
+    let id = request(&fx, "second")?;
+    let Screen::Console(c) = &mut fx.app.screen else { panic!() };
+    c.refresh(&fx.app.ctx)?;
+    assert_eq!(locate(&mut fx.app, "Allow "), at);
+    assert!(fx.app.mouse.gesture(up).is_none());
+    mouse_at(&mut fx.app, Down(Left), at);
+    let Some((Target::Console(p @ Pointer::Permission(1)), false)) = fx.app.mouse.gesture(up) else { panic!() };
+    let Screen::Console(c) = &mut fx.app.screen else { panic!() };
+    assert!(matches!(c.pointer(&fx.app.ctx, p, false)?, Some(Action::Reply(Command::Permission(true), reply)) if reply == id));
+    request(&fx, "third")?;
+    let Screen::Console(c) = &mut fx.app.screen else { panic!() };
+    c.refresh(&fx.app.ctx)?;
+    assert_eq!(locate(&mut fx.app, "Allow "), at);
+    mouse_at(&mut fx.app, Down(Left), at);
+    assert!(fx.app.mouse.gesture(up).is_none());
+    Ok(())
+}
+
+#[test]
+fn mouse_double_click_cannot_answer_two_questions() -> anyhow::Result<()> {
+    use crossterm::event::{MouseEvent, MouseButton::Left, MouseEventKind::*};
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Mouse question")?;
+    let question = |fx: &Fx, text: &str| crew_wait(fx, &sid,
+        json!({"Question":{"id":0,"asking":{"role":"executor"},"text":text,"options":["first option","second option"]}}),
+        ("ask_user", text, json!(null)));
+    question(&fx, "Choose one")?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    let at = locate(&mut fx.app, "first option");
+    let up = MouseEvent { kind: Up(Left), column: at.0, row: at.1, modifiers: KeyModifiers::NONE };
+    mouse_at(&mut fx.app, Down(Left), at);
+    assert!(fx.app.mouse.gesture(up).is_some());
+    question(&fx, "Choose two")?;
+    let Screen::Console(c) = &mut fx.app.screen else { panic!() };
+    c.refresh(&fx.app.ctx)?;
+    assert_eq!(locate(&mut fx.app, "first option"), at);
+    mouse_at(&mut fx.app, Down(Left), at);
+    assert!(fx.app.mouse.gesture(up).is_none());
+    Ok(())
+}
+
+#[test]
+fn mouse_wheel_scrolls_chat_while_typing_and_stops() -> anyhow::Result<()> {
+    use crate::crew::db::{self, EventInput};
+    use crossterm::event::MouseEventKind::*;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Mouse scrolling")?;
+    let text = (0..100).map(|i| format!("point{i:02}")).collect::<Vec<_>>().join("\n");
+    db::event(&fx.app.ctx.store.conn, &sid, EventInput { kind: "user", role: None, task: None,
+        parent: None, text: &text, payload: serde_json::Value::Null })?;
+    let app = &mut fx.app;
+    app.reload();
+    app.on_key(code(KeyCode::Enter));
+    let at = locate(app, "point99");
+    for _ in 0..50 { mouse_at(app, ScrollUp, at); }
+    let top = render(app, 120, 30);
+    assert!(top.contains("point00") && !top.contains("point99"));
+    mouse_at(app, ScrollUp, at);
+    assert_eq!(render(app, 120, 30), top);
+    app.on_key(ch('X'));
+    for _ in 0..50 { mouse_at(app, ScrollDown, at); }
+    assert!(render(app, 120, 30).contains("point99"));
+    let Screen::Console(c) = &app.screen else { panic!() };
+    assert_eq!(c.draft(), "X");
+    Ok(())
+}
+
+#[test]
+fn mouse_pause_keeps_draft() -> anyhow::Result<()> {
+    use super::console::{Action, Pointer};
+    use crate::crew::engine::Command;
+    let mut fx = fx();
+    crew_fixture(&mut fx, "Mouse pause")?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    fx.app.on_paste("keep this");
+    let Screen::Console(c) = &mut fx.app.screen else { panic!() };
+    assert!(matches!(c.pointer(&fx.app.ctx, Pointer::Pause, false)?, Some(Action::Command(Command::Pause))));
+    c.submitted(1);
+    assert_eq!(c.draft(), "keep this");
+    Ok(())
+}

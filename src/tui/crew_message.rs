@@ -53,6 +53,21 @@ impl Row {
 }
 
 impl Console {
+    pub(super) fn select_message(&mut self, index: usize) {
+        if let Some(menu) = &mut self.message.menu { menu.index = index; }
+    }
+
+    pub(super) fn message_controls(&self, area: ratatui::layout::Rect) {
+        use crate::tui::mouse::{self, Target};
+        let Some(menu) = &self.message.menu else { return };
+        let (_, rows) = menu.rows(self);
+        let selected = menu.index.min(rows.len().saturating_sub(1));
+        let first = (selected + 1).saturating_sub(area.height as usize);
+        for (i, row) in rows.iter().enumerate().skip(first).take(area.height.into()) {
+            mouse::hit(mouse::row(area, i - first), Target::Console(super::Pointer::Menu(i, row.label.clone())));
+        }
+    }
+
     pub(super) fn cancel_message_menu(&mut self) -> bool { self.message.menu.take().is_some() }
 
     pub(super) fn cancel_clipboard(&mut self) -> bool { self.message.clipboard.take().is_some() }

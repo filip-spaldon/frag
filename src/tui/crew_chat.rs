@@ -62,7 +62,7 @@ enum Speaker {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ChatKey {
+pub(super) enum ChatKey {
     Header(i64),
     Group(i64),
     Row(i64),
@@ -619,6 +619,18 @@ impl Chat {
         }
     }
 
+    pub(super) fn wheel(&mut self, up: bool) {
+        let view = self.view.get_mut();
+        let bottom = view.end.saturating_sub(view.height);
+        view.top = if up { view.top.saturating_sub(3) } else { (view.top + 3).min(bottom) };
+        view.pinned = view.top < bottom;
+    }
+
+    pub(super) fn activate(&mut self, ctx: &Ctx, sid: &str, key: ChatKey) -> Result<()> {
+        self.selected = Some(key);
+        self.toggle(ctx, sid)
+    }
+
     fn toggle(&mut self, ctx: &Ctx, sid: &str) -> Result<()> {
         let view = self.view.get_mut();
         let mut stops = view.rows.iter().filter(|row| row.stop && (view.top..view.top + view.height).contains(&row.start));
@@ -881,6 +893,11 @@ impl Chat {
     }
 
     fn draw_visible(&self, frame: &mut Frame, area: Rect, panel: bool, view: &View) {
+        use super::{console::Pointer, mouse::{self, Target}};
+        let first = view.rows.partition_point(|row| row.start < view.top);
+        for row in view.rows[first..].iter().take_while(|r| r.start < view.top + view.height).filter(|r| r.stop) {
+            mouse::hit(mouse::row(area, row.start - view.top), Target::Console(Pointer::Chat(row.key)));
+        }
         let mut lines = view.lines[view.top..].iter().take(view.height).cloned().collect::<Vec<_>>();
         if panel && let Some(selected) = self.selected
             && let Some(row) = view.rows.iter().find(|row| row.stop && row.key == selected)

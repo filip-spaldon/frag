@@ -61,6 +61,8 @@ pub(super) struct View {
     pub options: u16,
     pub option_rows: [Option<(usize, usize)>; 10],
     pub permission_choice: Option<usize>,
+    /// Visible button column, row and width, relative to the card body.
+    pub buttons: [Option<(usize, usize, usize)>; 10],
 }
 
 impl Card {
@@ -338,7 +340,15 @@ impl Card {
                 let labels = choices.iter().enumerate().map(|(i, label)| Span::styled(format!(" {label} "),
                     if i == choice { theme::selected() } else { theme::plain() })).collect::<Vec<_>>();
                 let line = Line::from(labels);
-                shown.push(if line.width() <= width { line } else {
+                shown.push(if line.width() <= width {
+                    let mut x = 0;
+                    for (i, span) in line.spans.iter().enumerate() {
+                        view.buttons[i] = Some((x, shown.len(), span.width()));
+                        x += span.width();
+                    }
+                    line
+                } else {
+                    if choices[choice].len() <= width { view.buttons[choice] = Some((0, shown.len(), choices[choice].len())); }
                     Line::styled(super::ui::head_fit(choices[choice], width), theme::selected())
                 });
             }
@@ -380,6 +390,14 @@ impl Card {
                 compact.push(Span::raw(escape_controls(label)));
             }
             let compact = Line::from(compact);
+            let compact_buttons = |view: &mut View, y| {
+                let mut x = 0;
+                for (i, pair) in compact.spans.chunks(3).enumerate() {
+                    let width = pair[0].width() + pair[1].width();
+                    view.buttons[i] = Some((x, y, width));
+                    x += width + 3;
+                }
+            };
             let text = request(&self.text);
             if self.takes_answer() {
                 rows.extend(text);
@@ -389,6 +407,7 @@ impl Card {
                 view.offset = offset.min(view.end);
                 view.visible_end = (view.offset + room).min(text.len());
                 let mut shown = text.into_iter().skip(view.offset).take(room).collect::<Vec<_>>();
+                compact_buttons(&mut view, shown.len());
                 shown.push(compact);
                 return (shown, view);
             } else {
@@ -396,6 +415,7 @@ impl Card {
             }
             if !self.options.is_empty() && self.options.len() <= 10 && compact.width() <= width {
                 options.extend((0..self.options.len()).map(|i| (i, rows.len(), rows.len() + 1)));
+                compact_buttons(&mut view, rows.len());
                 rows.push(compact);
             } else {
                 for (i, option) in self.options.iter().enumerate() {
@@ -416,6 +436,11 @@ impl Card {
         }
         view.visible_end = (view.offset + cap).min(rows.len());
         for (index, start, end) in options {
+            if let Some((x, y, w)) = view.buttons[index] {
+                view.buttons[index] = (view.offset..view.visible_end).contains(&y).then(|| (x, y - view.offset, w));
+            } else if (view.offset..view.visible_end).contains(&start) {
+                view.buttons[index] = Some((0, start - view.offset, width));
+            }
             if self.takes_answer() {
                 if start < view.visible_end && view.offset < end && rows[start..end].iter().all(|row| row.width() <= width) {
                     view.option_rows[index] = Some((start, end));

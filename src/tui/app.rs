@@ -2649,7 +2649,7 @@ impl App {
     }
 
     /// Carries out what a key, or a catalog that arrived, asks of the open console.
-    fn console_action(&mut self, result: Result<Option<super::console::Action>>) {
+    pub(super) fn console_action(&mut self, result: Result<Option<super::console::Action>>) {
         let Screen::Console(console) = &self.screen else { return };
         let sid = console.sid.clone();
         use super::console::Action;

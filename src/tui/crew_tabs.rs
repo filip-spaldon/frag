@@ -1,4 +1,5 @@
-use super::{Console, Overview, RoleState, aligned, handoff_text, home_path, line_stat, plural};
+use crate::tui::mouse::{self, Target};
+use super::{Pane, Pointer, Console, Overview, RoleState, aligned, handoff_text, home_path, line_stat, plural};
 use crate::cli::Ctx;
 use crate::crew::{changes::DiffStat, engine::clock_text, model::{Access, Check, Role, Routing, Task}};
 use crate::model::AgentKind;
@@ -21,6 +22,11 @@ pub(super) struct PlanView {
 }
 
 impl PlanView {
+    pub(super) fn click(&mut self, id: i64, row: usize) {
+        self.selected.set(Some((id, row)));
+        self.key(KeyCode::Enter);
+    }
+
     pub(super) fn key(&mut self, key: KeyCode) {
         let (scroll, max) = self.bounds.get();
         let page = self.height.get().saturating_sub(2).max(1);
@@ -176,6 +182,11 @@ impl PlanView {
         self.bounds.set((scroll, max));
         self.height.set(usize::from(area.height));
         let selected = headings.iter().rev().find(|(_, row)| *row <= scroll).or(headings.first()).copied();
+        for &(id, row) in &headings {
+            if row >= scroll {
+                mouse::hit(mouse::row(area, row - scroll), Target::Console(Pointer::Plan(id, row)));
+            }
+        }
         *self.headings.borrow_mut() = headings;
         self.selected.set(selected);
         if let Some((_, row)) = selected {
@@ -435,6 +446,7 @@ pub(super) fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
     view.max.set(max);
     let scroll = view.scroll.min(max);
 
+    if console.subs.is_none() { mouse::hit(area, Target::Scroll(Pane::RoleDetails)); }
     if console.subs.is_none() && separate && scroll > 0 {
         lines.extend(details.into_iter().skip(scroll - 1));
     } else {
@@ -447,6 +459,11 @@ pub(super) fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
         let index = data.roles.iter().position(|role| role.role == selected).unwrap_or(0);
         let start = (index + 1).saturating_sub(role_room);
         for role in data.roles.iter().skip(start).take(role_room) {
+            if console.subs.is_none() && let Some(i) = Role::ALL.iter().position(|&r| r == role.role) {
+                let row = mouse::row(area, lines.len());
+                mouse::hit(row, Target::Scroll(Pane::Roles));
+                mouse::hit(row, Target::Console(Pointer::Role(i)));
+            }
             let enabled = view.enabled_subagents(data, role).len();
             let (state, style) = data.role_state(role);
             let on = role.agent.is_some();
@@ -476,6 +493,9 @@ pub(super) fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
             }
             let room = height.saturating_sub(lines.len());
             let first = (at + 1).saturating_sub(room);
+            for i in first..console.sub_names.len().min(first + room) {
+                mouse::hit(mouse::row(area, lines.len() + i - first), Target::Console(Pointer::Sub(i)));
+            }
             lines.extend(console.sub_names.iter().enumerate().skip(first).take(room).map(|(i, name)| {
                 let on = spec.is_some_and(|spec| spec.allows_subagent(name));
                 Line::styled(head_fit(&format!("[{}] {name}", if on { "x" } else { " " }), width),

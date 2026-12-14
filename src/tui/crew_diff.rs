@@ -1,4 +1,4 @@
-use super::{crew_input::{Cursor, Input}, theme};
+use super::{console::{Pane, Pointer}, mouse::{self, Target}, crew_input::{Cursor, Input}, theme};
 use crate::cli::plain;
 use crate::crew::{changes::{EndAction, TaskChanges, Tracker, DIFF_TIMEOUT, live_diff::{LiveFile, LiveScan}}, engine::Command, model::{Changes, TaskId}};
 use anyhow::{Result, ensure};
@@ -258,6 +258,27 @@ impl Diff {
         Ok((rows, summaries))
     }
 
+    pub(super) fn identity(&self) -> String {
+        format!("{:?} {} {:?}", self.selection(), self.confirming(), self.branch_summary())
+    }
+
+    pub(super) fn input_mut(&mut self) -> Option<&mut Input> {
+        self.confirm.as_mut().map(|(_, input)| input)
+    }
+
+    pub(super) fn input_controls(&self, area: Rect, column: usize) {
+        if let Some((_, input)) = &self.confirm { input.mouse_line(area, column); }
+    }
+
+    pub(super) fn choose_row(&mut self, index: usize, tracker: &Tracker) {
+        if index < self.rows.len() && index != self.selected {
+            self.selected = index;
+            self.offset = 0;
+            self.horizontal = 0;
+            self.request_patch(tracker);
+        }
+    }
+
     fn selection(&self) -> Option<(TaskId, Option<PathBuf>)> {
         self.rows.get(self.selected).map(|row| (row.task, row.file.clone()))
     }
@@ -471,10 +492,9 @@ impl Diff {
                 ChangeAction::Discard => Command::Finish(EndAction::Discard, Some(text.into_text())),
             }));
         }
-        let previous = self.selected;
         match key.code {
-            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down => self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1)),
+            KeyCode::Up => self.choose_row(self.selected.saturating_sub(1), tracker),
+            KeyCode::Down => self.choose_row(self.selected + 1, tracker),
             KeyCode::Left => self.horizontal = self.horizontal.min(self.max_horizontal.get()).saturating_sub(12),
             KeyCode::Right => self.horizontal = self.horizontal.saturating_add(12).min(self.max_horizontal.get()),
             KeyCode::PageUp => self.offset = self.offset.min(self.last_offset()).saturating_sub(self.page.get().clamp(1, 8)),
@@ -492,11 +512,6 @@ impl Diff {
             KeyCode::Char('k') if writable && finish => return Ok(Some(Command::Finish(EndAction::Keep, None))),
             KeyCode::Char('d') if writable && finish => self.confirm = Some((ChangeAction::Discard, Input::default())),
             _ => {}
-        }
-        if previous != self.selected {
-            self.offset = 0;
-            self.horizontal = 0;
-            self.request_patch(tracker);
         }
         Ok(None)
     }
@@ -606,6 +621,8 @@ impl Diff {
         let room = if show_facts { room - facts_height } else { room };
         let start = (self.selected + 1).saturating_sub(room);
         for (index, row) in self.rows.iter().enumerate().skip(start).take(room) {
+            mouse::hit(Rect::new(area.x, y, area.width, 1),
+                Target::Console(Pointer::Diff(index, format!("{} {:?}", row.task, row.file))));
             let selected = index == self.selected;
             if selected { buf.set_style(Rect::new(area.x, y, area.width, 1), theme::selected()); }
             let mut label = vec![Span::styled(if selected { "▌" } else { " " }, theme::accent())];
@@ -652,6 +669,7 @@ impl Diff {
     }
 
     fn draw_patch(&self, frame: &mut Frame, area: Rect) -> u16 {
+        mouse::hit(area, Target::Scroll(Pane::Patch));
         if area.is_empty() { return 0; }
         let row = &self.rows[self.selected];
         let buf = frame.buffer_mut();

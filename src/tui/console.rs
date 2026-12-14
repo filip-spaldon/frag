@@ -10,6 +10,11 @@ use serde::Deserialize;
 use rusqlite::OptionalExtension;
 use std::{cell::Cell, collections::{BTreeMap, BTreeSet}, path::Path};
 
+#[path = "console_mouse.rs"]
+mod pointer;
+pub(super) use pointer::{Pane, Pointer};
+use super::mouse::{self, Target};
+
 #[path = "crew_tabs.rs"]
 mod crew_tabs;
 
@@ -796,6 +801,27 @@ impl Console {
             || !self.data.card.as_ref().is_some_and(|card| card.is_permission() || self.input.text().is_empty())
     }
 
+    fn choose_approval(&mut self, index: usize) {
+        self.approval_index = index.min(2);
+        self.card_offset = 0;
+        self.card_view.set(CardViewState::default());
+    }
+
+    fn pause(&self) -> Option<Action> {
+        (!self.read_only()).then_some(Action::Command(Command::Pause))
+    }
+
+    fn permission_reply(&self, card: &Card, choice: usize) -> Option<Action> {
+        if self.read_only() || !card.is_permission() || choice >= card.permission_choices().len() { return None; }
+        let command = match choice {
+            0 => Command::Permission(false),
+            1 => Command::Permission(true),
+            2 => Command::AlwaysPermission,
+            _ => return None,
+        };
+        Some(Action::Reply(command, card.id))
+    }
+
     pub(super) fn key(&mut self, ctx: &Ctx, key: crossterm::event::KeyEvent) -> Result<Option<Action>> {
         use crossterm::event::{KeyCode, KeyModifiers};
         let armed = self.armed.take();
@@ -882,13 +908,11 @@ impl Console {
                 if card.is_approvals() {
                     match key.code {
                         KeyCode::Char(d @ ('1'..='3')) if !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => {
-                            self.approval_index = (d as usize) - ('1' as usize);
-                            self.card_offset = 0;
-                            self.card_view.set(CardViewState::default());
+                            self.choose_approval((d as usize) - ('1' as usize));
                             return Ok(None);
                         }
-                        KeyCode::Up => { self.approval_index = self.approval_index.saturating_sub(1); self.card_offset = 0; self.card_view.set(CardViewState::default()); return Ok(None); }
-                        KeyCode::Down => { self.approval_index = (self.approval_index + 1).min(2); self.card_offset = 0; self.card_view.set(CardViewState::default()); return Ok(None); }
+                        KeyCode::Up => { self.choose_approval(self.approval_index.saturating_sub(1)); return Ok(None); }
+                        KeyCode::Down => { self.choose_approval(self.approval_index + 1); return Ok(None); }
                         KeyCode::Enter => {
                             let view = self.card_view.get();
                             if view.id != card.id || view.options & (1 << self.approval_index) == 0 { return Ok(None); }
@@ -920,13 +944,7 @@ impl Console {
                         KeyCode::Enter if (self.input.text().is_empty() && self.message.images.is_empty())
                             || self.permission_selected || self.permission_choice > 0 => {
                             if view.id != card.id || view.permission_choice != Some(self.permission_choice) { return Ok(None); }
-                            let command = match self.permission_choice {
-                                0 => Command::Permission(false),
-                                1 if card.permission_choices().len() >= 2 => Command::Permission(true),
-                                2 if card.permission_choices().len() == 3 => Command::AlwaysPermission,
-                                _ => return Ok(None),
-                            };
-                            return Ok(Some(Action::Reply(command, card.id)));
+                            return Ok(self.permission_reply(card, self.permission_choice));
                         }
                         _ => {}
                     }
@@ -973,8 +991,7 @@ impl Console {
                 self.tab = Tab::Roles;
                 self.diff.close_live();
             }
-            KeyCode::Char('p') if self.tab != Tab::Roles && !self.read_only() =>
-                return Ok(Some(Action::Command(Command::Pause))),
+            KeyCode::Char('p') if self.tab != Tab::Roles => return Ok(self.pause()),
             // The Roles panel in the sidebar: `r` selects a role, `a m e o` change it from any tab.
             KeyCode::Char('r') if self.tab != Tab::Roles => self.role_index = (self.role_index + 1) % Role::ALL.len(),
             KeyCode::Char('R') if self.tab != Tab::Roles =>
@@ -1223,6 +1240,10 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>, 
         Constraint::Min(0), Constraint::Length(gap), Constraint::Length(1),
     ]).areas(area);
     draw_header(frame, header, &console.data, narrow);
+    if !narrow {
+        mouse::hit(mouse::part(header, usize::from(header.width).saturating_sub(8), 8),
+            Target::Key(crossterm::event::KeyCode::Esc.into()));
+    }
     if summary_rows > 0 { draw_summary(frame, summary, &console.data); }
     let right = if narrow { main } else {
         let [left, _, right] = Layout::horizontal([
@@ -1329,10 +1350,13 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
 
     let tabs = [(Tab::Chat, "1 Chat"), (Tab::Plan, "2 Plan"), (Tab::Diff, "3 Diff"), (Tab::Roles, "4 Roles")];
     let mut tabs_line = if bare { Vec::new() } else { vec![Span::styled("─ ", theme::line())] };
+    let mut x = usize::from(!bare && body.height >= 2) + usize::from(!bare) * 2;
     for (tab, label) in tabs {
         let label = if narrow && tab != Tab::Chat && tab != console.tab { &label[..1] } else { label };
         let available = tab != Tab::Plan || data.plan.is_some();
         let style = if tab == console.tab { theme::pill() } else if available { theme::plain() } else { theme::dim() };
+        mouse::hit(mouse::part(mouse::row(body, 0), x, label.len() + 2), Target::Console(Pointer::Tab(label.as_bytes()[0] as char)));
+        x += label.len() + 2;
         tabs_line.push(Span::styled(format!(" {label} "), style));
     }
     let body_note = match console.tab {
@@ -1370,6 +1394,8 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
         one(frame, notice, Line::styled("Running in another frag process · read-only", theme::warn()));
     }
     if !content.is_empty() {
+        mouse::hit(content, Target::Console(Pointer::Panel));
+        mouse::hit(content, Target::Scroll(Pane::Body));
         match console.tab {
             Tab::Chat => console.chat.draw(frame, content, console.panel),
             Tab::Plan => console.plan_view.draw(frame, content, data, &console.chat, |agent, model| console.resolved(agent, model)),
@@ -1398,9 +1424,19 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
         }
         if !visible || card_area.height < border.max(1) { view.permission_choice = None; }
         console.card_view.set(view);
+        if let Some(i) = view.permission_choice && view.buttons[i].is_none()
+            && let Some(card) = data.card.as_ref().filter(|card| card.id == view.id && card.is_permission())
+        {
+            let action = card.permission_choices()[i];
+            if heading.starts_with(action) {
+                let x = if bare { 0 } else { 3 };
+                mouse::hit(mouse::part(mouse::row(card_area, 0), x, action.len()), Target::Console(Pointer::Permission(i)));
+            }
+        }
         let content = if bare {
             let [head, content] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(card_area);
             one(frame, head, Line::styled(heading, style.patch(theme::bold())));
+            console.card_controls(content, &rows, cursor);
             frame.render_widget(Paragraph::new(rows), content);
             content
         } else {
@@ -1408,6 +1444,7 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
             let pane = if title(heading, style).width() + note(&detail).width() + 2 <= usize::from(card_area.width)
                 && !detail.is_empty() { pane.title(note(detail)) } else { pane };
             let content = pane.inner(card_area);
+            console.card_controls(content, &rows, cursor);
             frame.render_widget(Paragraph::new(rows).block(pane), card_area);
             content
         };
@@ -1426,6 +1463,9 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
         frame.render_widget(input_pane, input);
         inner
     };
+    if !console.read_only() && !console.choosing() && console.role_edit.is_none() && !console.diff.confirming() {
+        input_rows.controls(input);
+    }
     input_rows.draw(frame, input);
 }
 
@@ -1534,6 +1574,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
         && console.data.card.is_none() && console.input.text().is_empty()).then(|| console.data.rate_text()).flatten();
     if let Some(message) = message.or(rate.as_deref()) {
         let text = Span::styled(super::ui::head_fit(message, room), theme::warn());
+        mouse::hints(mouse::part(area, width.saturating_sub(tail.width()), tail.width()), &tail);
         one(frame, area, aligned(vec![text], tail.spans, width));
         return;
     }
@@ -1617,7 +1658,12 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
     let keys = keys.into_iter().filter(|(key, ..)| *key != "esc").map(|(key, label, rank)| (key, label, rank + 1)).collect::<Vec<_>>();
     let tail = footer_end(width, esc, help);
     let hints = super::ui::fit_hints(&keys, width.saturating_sub(tail.width() + 1));
-    one(frame, area, aligned(hints, tail.spans, width));
+    let line = aligned(hints, tail.spans, width);
+    let permission = (!console.panel && !console.choosing() && console.role_edit.is_none()
+        && !console.message_menu_open() && console.question_command.is_none()
+        && console.data.card.as_ref().is_some_and(Card::is_permission)).then_some(console.permission_choice);
+    mouse::footer(area, &line, permission);
+    one(frame, area, line);
 }
 
 fn footer_end(width: usize, escape: &str, help: &str) -> Line<'static> {
@@ -1869,6 +1915,16 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, console: &Console, gap: u16) {
     let mut blocks = data.roles.iter().enumerate().map(|(i, role)| role_block(console, role, i == selected, activity, width)).collect::<Vec<_>>();
     // Keep the whole block of the selected role in view.
     let start = (0..selected).find(|&start| blocks[start..=selected].iter().map(Vec::len).sum::<usize>() <= rows).unwrap_or(selected);
+    let mut y = 0;
+    mouse::hit(roles, Target::Scroll(Pane::Roles));
+    for (i, block) in blocks.iter().enumerate().skip(start) {
+        if let Some(at) = Role::ALL.iter().position(|r| *r == data.roles[i].role) {
+            for dy in 0..block.len() {
+                mouse::hit(mouse::row(pane.inner(roles), y + dy), Target::Console(Pointer::Role(at)));
+            }
+        }
+        y += block.len();
+    }
     let lines = blocks.drain(start..).flatten().collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(lines).block(pane), roles);
     draw_tasks(frame, tasks, console);

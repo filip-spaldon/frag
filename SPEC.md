@@ -1904,7 +1904,7 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
   Native files move to `~/.local/share/frag/trash/<id>/` and can be restored until purge. Only
   the files the user confirmed move: if the session's files changed while the prompt was open,
   nothing moves and the user has to confirm the new list.
-- Restoring skips a file whose original path is taken (e.g. sync brought back an older copy):
+- Restoring preserves any occupied directory entry (e.g. sync brought back an older copy):
   that file and its manifest entry stay in the trash, frag reports it, and the trash directory
   goes only once nothing is left in it.
 - A native session id must be a hyphenated UUID (as in the agents' file names). Ingest skips

@@ -44,10 +44,14 @@ fn inside_frag_homes(paths: &Paths, p: &Path) -> Result<()> {
 }
 
 fn move_file(from: &Path, to: &Path) -> Result<()> {
-    if fs::rename(from, to).is_ok() {
-        return Ok(());
+    match crate::crew::changes::rename_exclusive(from, to) {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
+        result => return result.with_context(|| format!("moving {} to {}", from.display(), to.display())),
     }
-    fs::copy(from, to).with_context(|| format!("copying {}", from.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(to.parent().context("missing destination folder")?)?;
+    std::io::copy(&mut fs::File::open(from)?, &mut tmp)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(to).map_err(|e| e.error)?;
     fs::remove_file(from).with_context(|| format!("removing {}", from.display()))?;
     Ok(())
 }
@@ -92,7 +96,7 @@ pub fn restore_dir(dir: &Path) -> Result<Restored> {
         if !e.stored.exists() {
             continue;
         }
-        if e.original.exists() {
+        if fs::symlink_metadata(&e.original).is_ok() {
             r.kept.push(e.original.clone());
             left.push(e);
             continue;
@@ -207,6 +211,21 @@ pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_keeps_an_occupied_directory_entry() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let file = d.path().join("session.jsonl");
+        let trash = d.path().join("trash");
+        fs::write(&file, "session")?;
+        let manifest = move_files(std::slice::from_ref(&file), &trash)?;
+        std::os::unix::fs::symlink("pending", &file)?;
+        let result = restore_dir(&trash)?;
+        assert_eq!(result.kept, vec![file.clone()]);
+        assert_eq!(fs::read_link(file)?, Path::new("pending"));
+        assert_eq!(read_manifest(&trash), Some(manifest));
+        Ok(())
+    }
 
     #[test]
     fn move_and_restore() {

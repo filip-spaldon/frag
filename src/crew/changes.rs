@@ -1553,7 +1553,7 @@ fn apply_restore(restore: &[Restore], verify: impl Fn(&Path, Option<&SnapshotEnt
             fs::rename(file, &displaced)?;
             let result = verify(&displaced, expected.as_ref()).and_then(|()| install().map(drop).map_err(Into::into));
             if let Err(err) = result {
-                if let Err(recovery) = restore_displaced(&displaced, file) {
+                if let Err(recovery) = rename_exclusive(&displaced, file) {
                     let _ = dir.keep();
                     return Err(err.context(format!("cannot put displaced file back ({recovery}); saved at {}", displaced.display())));
                 }
@@ -1575,7 +1575,7 @@ fn apply_restore(restore: &[Restore], verify: impl Fn(&Path, Option<&SnapshotEnt
     Ok(())
 }
 
-fn restore_displaced(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     let c_path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
     let (from, to) = (c_path(from)?, c_path(to)?);
     // Both names are in the same directory tree. Never replace a new entry at the original name.

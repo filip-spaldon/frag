@@ -1241,14 +1241,14 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::Usage(u) => return draw_usage(f, u, app, area),
         Dialog::Help if matches!(app.screen, Screen::Console(_)) => {
             let keys = [
-                ("Shift + drag", "Select text if supported by the terminal"),
+                ("Shift + drag", "Select text where supported"),
                 ("Esc", "Close card or go back"), ("Tab", "Switch input and panel"),
                 ("↑↓ / PgUp / PgDn", "Read the card or scroll the panel"),
                 ("Ctrl+O", "Expand or fold all Chat steps"),
                 ("←→ then Enter", "Choose and confirm an approval"),
-                ("F2", "Read picker details or return to its list"),
+                ("F2", "Toggle picker details"),
                 ("r", "Retry an unavailable catalog"),
-                ("F4", "Switch between answer and command input"),
+                ("F4", "Switch answer and command input"),
                 ("F1 / ? (in panel)", "Show these keys"),
                 ("p / /pause", "Pause a running crew"),
                 ("/resume [text]", "Resume crew, or send text to Coordinator"),

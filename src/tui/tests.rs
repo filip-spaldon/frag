@@ -3485,7 +3485,7 @@ fn crew_console_question_mark_types_in_input_and_opens_help_in_panel() -> anyhow
     assert!(matches!(fx.app.dialog, Some(Dialog::Help)));
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
         let help = render(&mut fx.app, w, h);
-        for label in ["Crew keys", "Ctrl+O", "F1 / ? (in panel)", "p / /pause", "/resume [text]"] {
+        for label in ["Crew keys", "Shift + drag", "Ctrl+O", "F1 / ? (in panel)", "p / /pause", "/resume [text]"] {
             assert!(help.contains(label), "{label} at {w}x{h}\n{help}");
         }
         if w >= 60 { assert!(help.contains("Expand or fold all Chat steps"), "{help}"); }

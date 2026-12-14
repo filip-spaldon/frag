@@ -698,3 +698,18 @@ fn unchanged_long_chat_reuses_layout_and_refreshes_for_new_events() {
     assert!(fx.render(120, 30).contains("Latest"));
     assert!(fx.render(50, 16).contains("Latest"));
 }
+
+#[test]
+fn empty_refresh_preserves_chat_layout() -> Result<()> {
+    let mut fx = Fixture::new();
+    let dir = tempfile::tempdir()?;
+    let tracker = crate::crew::changes::Tracker::new(crate::crew::model::Changes::Off,
+        dir.path(), dir.path(), "sample", &[], (10, 1))?;
+    let ctx = context();
+    fx.add("user", None, None, "Hello", Value::Null);
+    fx.0.refresh(&ctx, "sample", &tracker)?;
+    fx.render(80, 20);
+    fx.0.refresh(&ctx, "sample", &tracker)?;
+    assert_eq!(fx.0.view.borrow().width, 80);
+    Ok(())
+}

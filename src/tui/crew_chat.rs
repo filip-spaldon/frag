@@ -141,8 +141,10 @@ impl Chat {
     pub fn refresh(&mut self, ctx: &Ctx, sid: &str, tracker: &crate::crew::changes::Tracker) -> Result<()> {
         let conn = &ctx.store.conn;
         let events = db::events_after(conn, sid, self.cursor)?;
-        self.invalidate();
-        self.tracker = Some(tracker.clone());
+        if self.tracker.is_none() || !events.is_empty() {
+            self.invalidate();
+            self.tracker = Some(tracker.clone());
+        }
         if events.is_empty() {
             return Ok(());
         }
@@ -745,6 +747,10 @@ impl Chat {
             detail.push_str(&format!("\n{}", readable(&row.args, false)));
         }
         Ok(detail)
+    }
+
+    pub(super) fn tracker_changed(&mut self) {
+        self.tracker = None;
     }
 
     pub(super) fn invalidate(&mut self) {

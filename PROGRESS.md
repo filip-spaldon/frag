@@ -1418,3 +1418,4 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 ### 2026-12-14 · Terminal input
 - Add the mouse setting and terminal mode handoff. 10 focused settings, help and probe checks passed. Pointer dispatch follows.
 - Preserve process locks on additional store connections. 20 store tests passed.
+- Keep Chat layout across empty refreshes. 25 Chat tests passed.

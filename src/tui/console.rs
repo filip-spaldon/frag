@@ -617,6 +617,7 @@ impl Console {
         if data.row.cwd != self.data.row.cwd && !self.team && data.tracker.branch.is_none() {
             self.folder_branch = folder_branch(&data.row.cwd);
         }
+        if data.row.tracker != self.data.row.tracker { self.chat.tracker_changed(); }
         self.data = data;
         self.local_card();
         if self.tab == Tab::Roles { self.roles_view.load(ctx, &self.sid, self.team)?; }

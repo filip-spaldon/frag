@@ -1,7 +1,7 @@
 use super::{Answer, Applied, Driver, DriverEvent, RequestId, TurnInput, CONTROL_TIMEOUT, SHUTDOWN_GRACE, START_TIMEOUT, child_event};
 use super::process::Item;
 use super::rpc::Rpc;
-use super::super::{model::Role, tools};
+use super::super::model::Role;
 use crate::adapters::{HeadlessRequest, agy::{AcpSetup, AgyAdapter, acp_model_options}};
 use crate::config::{AgentCfg, Paths};
 use anyhow::{Context, Result, bail, ensure};
@@ -123,10 +123,11 @@ impl AgyDriver {
                         .and_then(|tool| tool.crew_name.as_deref())
                 };
                 if let Some((_, role)) = self.active
-                    && name.is_some_and(|name| tools::names(role).any(|allowed| allowed == name))
+                    && name.is_some_and(|name| crate::mcp::crew_allows_tool(role, name, false)
+                        || (role == Role::Coordinator && crate::mcp::crew_allows_tool(role, name, true)))
                     && let Some(option) = permission_option(&params["options"], "allow_once")
                 {
-                    // This role's frag MCP endpoint still checks the driver and validates each call.
+                    // This role's frag MCP endpoint still checks the driver, memory_pass and validates each call.
                     return self.rpc.reply(&frame["id"], json!({"outcome":{"outcome":"selected","optionId":option}}));
                 }
                 let id = string(&frame["id"]);

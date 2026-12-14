@@ -1155,3 +1155,22 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - `↑↓` in Chat stop at the first and the last row; Down at the end no longer starts again at the top.
   The selected row is highlighted over its whole width instead of underlined.
 - 1 new test; 851 workspace tests, strict Clippy clean.
+
+### 2026-12-14 · Crew permissions, paused hint and hiding crew-role native sessions
+- `AgyDriver` (`src/crew/driver/agy.rs`, `src/mcp.rs`): auto-approve all role-allowed `frag` MCP
+  tools (`crew_*`, `history_*`, `memory_*`) matching `frag mcp`'s `crew_allows_tool`, instead of
+  only `crew_*`.
+- `Engine` (`src/crew/engine.rs`, `src/tui/crew_chat.rs`, `src/tui/console.rs`): show approval
+  cards whenever an agent explicitly asks for permission in `auto` mode or for non-edit requests in
+  read-only roles (`Planner`/`Reviewer`); keep auto-denying Coordinator, memory passes and read-only
+  edit requests; auto-allow write-role permission requests in `bypass` (`permission_bypassed`).
+- Clearer status-specific error when messaging a paused/stopped/waiting crew
+  (`crew is paused — use /resume`).
+- Hide crew-member native sessions (`src/crew/schema.sql`, `src/store.rs`, `src/ingest.rs`,
+  `src/crew/engine.rs`): additive `crew_native_sessions` table records every `(agent, native_id)`
+  started by a crew role; `ingest` skips them and backfills/hides previously indexed standalone
+  copies (`kind='role', hidden='crew-role'`) so only the parent crew session is visible. Verified on
+  an isolated temporary backup copy of the real v9 DB (430 sessions preserved, `~/Work/test` reduced
+  from 3 visible rows to 1 crew row, `crew_native_sessions=4`, integrity ok, 0 FK errors).
+- Added 4 tests; verified with `NO_COLOR` unset: offline build, strict workspace all-targets Clippy
+  0 warnings, 855 workspace tests passed (0 failed, 2 ignored), and `capture_crew` passed.

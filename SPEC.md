@@ -129,7 +129,10 @@ as a crew role or directly through `frag <agent>`. Each crew driver builds its c
 `HeadlessRequest` (`src/adapters/mod.rs`: cwd, model, effort, role, approvals and the shared
 injection, §9). A role keeps its native session across turns and may resume it in a new process
 when compatible (§16.5). The agent owns the native transcript. frag records the same work
-through driver events in SQLite. The native transcripts from both launch paths are indexed like any other.
+through driver events in SQLite and in each role's hidden `crew-role` session. Direct launches
+(`frag <agent>`) are indexed like any other native session; native transcripts recorded in
+`crew_native_sessions` / `crew_roles` belong to their crew and are skipped by ingest (previously
+indexed standalone copies are converted to hidden `crew-role` sessions).
 `frag login` runs
 the agent's own login flow (§16.2).
 
@@ -1217,9 +1220,14 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   Live and captured patch previews use the same size limit. The captured patch takes over when available.
 
 **Approvals and cards.** `[crew] approvals`: `auto` (default; write roles run with the agent's
-automatic mode), `ask` (permission cards and remembered file edits), `bypass` (needs the typed word
-`bypass`). Read-only roles always use read-only modes (Claude manual with restricted tools, Codex
-read-only sandbox, Agy plan). Codex write roles run in the `workspace-write` sandbox with approval
+automatic mode, and frag still shows an approval card whenever the agent explicitly asks for
+permission), `ask` (permission cards and remembered file edits), `bypass` (needs the typed word
+`bypass`; write-role permission requests pass through automatically). Read-only roles always use
+read-only modes (Claude manual with restricted tools, Codex read-only sandbox, Agy plan); non-edit
+permission requests from read-only roles show an approval card to the user, while edit requests and
+Coordinator/memory-pass external requests are denied automatically. Antigravity auto-approves the
+current role's allowed `frag` MCP tools (crew, history and memory tools enforced by `frag mcp`).
+Codex write roles run in the `workspace-write` sandbox with approval
 policy `never` (auto) or `untrusted` (ask). In ask mode, edits and commands outside
 Codex's safe list can prompt for approval. `/approvals` and `frag crew approvals` change the mode during the
 run. Bare `/approvals` opens auto, ask and bypass. Select with arrows or a digit, then press

@@ -349,3 +349,56 @@ reply(prompt, dict(stopReason='end_turn'))
     assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
     Box::new(driver).shutdown()
 }
+
+#[test]
+fn agy_allows_frag_memory_and_history_mcp_tools_by_role() -> Result<()> {
+    let script = r#"
+import json
+def read(): return json.loads(input())
+def send(msg): print(json.dumps(dict(jsonrpc='2.0', **msg)), flush=True)
+def reply(req, result): send(dict(id=req['id'], result=result))
+reply(read(), dict(protocolVersion=1))
+reply(read(), dict(sessionId='s1'))
+opts = [dict(optionId='allow-1',kind='allow_once'), dict(optionId='deny-1',kind='reject_once')]
+for role_checks in [
+    [('memory_query', 'allow-1'), ('memory_read', 'allow-1'), ('history_search', 'allow-1'), ('memory_write', 'deny-1')],
+    [('memory_write', 'allow-1'), ('memory_feedback', 'allow-1')],
+]:
+    prompt = read()
+    for tool, expected in role_checks:
+        call = dict(toolCallId='t/'+tool, title='MCP Tool '+tool, kind='execute',
+                    rawInput=dict(ServerName='frag', ToolName=tool, Arguments={}))
+        send(dict(method='session/update',params=dict(sessionId='s1',update=dict(sessionUpdate='tool_call', **call))))
+        send(dict(id=tool,method='session/request_permission',params=dict(sessionId='s1',
+                  toolCall=dict(toolCallId=call['toolCallId']),options=opts)))
+        assert read()['result'] == {'outcome':{'outcome':'selected','optionId':expected}}, (tool, expected)
+    reply(prompt, dict(stopReason='end_turn'))
+"#;
+    let mut command = Command::new("python3");
+    command.args(["-u", "-c", script]);
+    let mut driver = AgyDriver::open(&mut command, AcpSetup { cwd: "/fixture".into(), mcp_servers: json!([{"name":"frag"}]),
+        options: Vec::new(), preamble: String::new() }, "low".into(), None)?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::Ready { .. }));
+
+    let mut planner = turn("Plan");
+    planner.role = Role::Planner;
+    driver.send(planner)?;
+    for tool in ["memory_query", "memory_read", "history_search"] {
+        assert!(matches!(next(&mut driver)?, DriverEvent::ToolStart { name, .. } if name == format!("MCP Tool {tool}")));
+    }
+    assert!(matches!(next(&mut driver)?, DriverEvent::ToolStart { name, .. } if name == "MCP Tool memory_write"));
+    assert!(matches!(next(&mut driver)?, DriverEvent::Permission { id, .. } if id == "memory_write"));
+    driver.answer("memory_write".into(), Answer::Permission(false))?;
+    assert!(matches!(next(&mut driver)?, DriverEvent::ContextUsage(None)));
+    assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
+
+    let mut executor = turn("Execute");
+    executor.role = Role::Executor;
+    driver.send(executor)?;
+    for tool in ["memory_write", "memory_feedback"] {
+        assert!(matches!(next(&mut driver)?, DriverEvent::ToolStart { name, .. } if name == format!("MCP Tool {tool}")));
+    }
+    assert!(matches!(next(&mut driver)?, DriverEvent::ContextUsage(None)));
+    assert!(matches!(next(&mut driver)?, DriverEvent::TurnDone { .. }));
+    Box::new(driver).shutdown()
+}

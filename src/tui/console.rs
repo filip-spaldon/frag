@@ -214,7 +214,7 @@ impl Overview {
         let worked_until = conn.query_row("SELECT COALESCE((SELECT w.ts FROM crew_events w WHERE w.session_id=?1 AND w.ts>=?2
                 AND w.kind IN ('paused','stopped','question','ask_user','permission')
                 AND NOT EXISTS(SELECT 1 FROM crew_events r WHERE r.session_id=?1 AND r.id>w.id AND r.kind IN
-                    ('answer','resumed','permission_answer','permission_cancelled','permission_denied','turn'))
+                    ('answer','resumed','permission_answer','permission_cancelled','permission_denied','permission_bypassed','turn'))
                 ORDER BY w.id DESC LIMIT 1),
             (SELECT MAX(ts) FROM crew_events WHERE session_id=?1
                 AND kind IN ('message','cost','paused','stopped','question','ask_user','permission')))",

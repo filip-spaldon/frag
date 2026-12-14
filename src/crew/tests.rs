@@ -4342,3 +4342,80 @@ fn picked_task_note_is_sent_once() -> Result<()> {
     assert_eq!(coordinator_sends(&stats)[1].text.matches("Keep the API.").count(), 1);
     Ok(())
 }
+
+#[test]
+fn permission_requests_ask_in_auto_and_read_only_deny_edits_and_allow_in_bypass() -> Result<()> {
+    use super::driver::{PatchKind, PermissionEdit};
+    let read_perm = |id: &str| DriverEvent::Permission {
+        id: id.into(), description: format!("Read external {id}"), path: None, edit: None, scope_unknown: false,
+    };
+    let edit_perm = |id: &str| DriverEvent::Permission {
+        id: id.into(), description: format!("Edit {id}"), path: Some("sample".into()),
+        edit: Some(PermissionEdit { tool: "Edit".into(), patch: None, kind: Some(PatchKind::Update), text_edit: None }),
+        scope_unknown: false,
+    };
+
+    // 1. Auto mode: Coordinator external permission is auto-denied; Planner non-edit asks the user;
+    //    Planner edit is auto-denied; Executor explicit permission asks the user.
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![
+            vec![read_perm("coord-p"), assign(Role::Planner)],
+            vec![assign(Role::Executor)],
+            vec![message("Done.")],
+        ]),
+        (Role::Planner, vec![vec![
+            read_perm("plan-read"),
+            edit_perm("plan-edit"),
+            call("crew_submit_plan", json!({"tasks":[{"title":"Work","verify_md":"ok"}]})),
+        ]]),
+        (Role::Executor, vec![vec![read_perm("exec-cmd"), done()]]),
+        (Role::Tester, vec![vec![test("pass")]]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    let store = fixture.store()?;
+    let sid = engine.id().to_owned();
+    // Coordinator auto-denies coord-p, hands off to Planner, then Planner waits on plan-read.
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&store.conn, &sid)?.status, "waiting");
+    assert_eq!(texts(&fixture, &sid, "permission_denied")?, ["Read external coord-p"]);
+    assert_eq!(texts(&fixture, &sid, "permission")?, ["Read external plan-read"]);
+    engine.command(Command::Permission(true))?;
+    // Planner auto-denies plan-edit, submits plan; Coordinator assigns Executor; Executor waits on exec-cmd.
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&store.conn, &sid)?.status, "waiting");
+    assert_eq!(texts(&fixture, &sid, "permission_denied")?, ["Read external coord-p", "Edit plan-edit"]);
+    assert_eq!(texts(&fixture, &sid, "permission")?, ["Read external plan-read", "Read external exec-cmd"]);
+    engine.command(Command::Permission(true))?;
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&store.conn, &sid)?.status, "done");
+
+    // 2. Bypass mode: Executor permission passes through without waiting.
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![message("Done.")]]),
+        (Role::Executor, vec![vec![edit_perm("bypass-edit"), done()]]),
+        (Role::Tester, vec![vec![test("pass")]]),
+    ].into()))?;
+    let mut cfg = off();
+    cfg.approvals = Approvals::Bypass;
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(), cfg, fixture.script.clone(),
+        super::engine::NewCrew { title: "Bypass", goal: "Update", folder: &fixture.folder,
+            preset: "default", extra: &[], bypass_confirmation: Some("bypass") })?;
+    let sid = engine.id().to_owned();
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&fixture.store()?.conn, &sid)?.status, "done");
+    assert!(texts(&fixture, &sid, "permission")?.is_empty());
+    assert_eq!(texts(&fixture, &sid, "permission_bypassed")?, ["Allowed by bypass · Edit bypass-edit"]);
+    Ok(())
+}
+
+#[test]
+fn message_while_paused_names_slash_resume() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![message("Ready")]]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    engine.command(Command::Pause)?;
+    let err = engine.command(Command::Message("continue".into())).unwrap_err().to_string();
+    assert_eq!(err, "crew is paused — use /resume");
+    Ok(())
+}

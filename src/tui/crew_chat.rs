@@ -936,7 +936,7 @@ impl Chat {
                 });
                 marked("!", theme::warn(), &format!("approval: {description}"), "approvals: ask", width)
             }
-            "permission_remembered" => marked("✓", theme::ok(), &event.text, "", width),
+            "permission_remembered" | "permission_bypassed" => marked("✓", theme::ok(), &event.text, "", width),
             "permission_answer" => {
                 let allowed = event.text.eq_ignore_ascii_case("allowed");
                 let (mark, style) = verdict_style(allowed);

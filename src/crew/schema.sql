@@ -32,3 +32,10 @@ CREATE TABLE IF NOT EXISTS crew_inbox (
   answered_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS crew_inbox_turn ON crew_inbox(session_id,turn_id,id);
+CREATE TABLE IF NOT EXISTS crew_native_sessions (
+  agent TEXT NOT NULL,
+  native_id TEXT NOT NULL,
+  crew_session_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  PRIMARY KEY (agent, native_id)
+);

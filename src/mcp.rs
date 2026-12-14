@@ -226,6 +226,16 @@ fn tools() -> Value {
     ])
 }
 
+/// Whether a crew role may call `name` on frag's own MCP server.
+pub(crate) fn crew_allows_tool(role: crate::crew::model::Role, name: &str, memory_pass: bool) -> bool {
+    // Crew data stays local, so team workspace tools are off. Every role keeps history and
+    // memory reads. The Coordinator can write memory during its dedicated pass.
+    name.starts_with("history_") || matches!(name, "memory_query" | "memory_read" | "memory_topic")
+        || (matches!(name, "memory_write" | "memory_feedback")
+            && (memory_pass || role.access() == crate::crew::model::Access::Write))
+        || (!memory_pass && crew_tools::names(role).any(|tool| tool == name))
+}
+
 impl Server {
     pub fn handle(&self, msg: &Value) -> Option<Value> {
         let method = msg.get("method")?.as_str()?;
@@ -250,12 +260,7 @@ impl Server {
 
     fn crew_allows(&self, name: &str, memory_pass: bool) -> bool {
         let Some(scope) = &self.crew else { return !name.starts_with("crew_") };
-        // Crew data stays local, so team workspace tools are off. Every role keeps history and
-        // memory reads. The Coordinator can write memory during its dedicated pass.
-        name.starts_with("history_") || matches!(name, "memory_query" | "memory_read" | "memory_topic")
-            || (matches!(name, "memory_write" | "memory_feedback")
-                && (memory_pass || scope.role.access() == crate::crew::model::Access::Write))
-            || (!memory_pass && crew_tools::names(scope.role).any(|tool| tool == name))
+        crew_allows_tool(scope.role, name, memory_pass)
     }
 
     fn crew_memory_pass(&self) -> bool {

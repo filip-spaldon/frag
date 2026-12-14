@@ -706,6 +706,32 @@ pub fn segment_id(agent: AgentKind, native_id: &str) -> String {
     format!("{}:{}", agent.as_str(), native_id)
 }
 
+fn hide_crew_native_row(conn: &Connection, agent: AgentKind, native_id: &str, crew_sid: &str, role: &str) -> Result<()> {
+    let seg = segment_id(agent, native_id);
+    conn.execute(
+        "UPDATE sessions
+         SET kind='role',
+             parent_id=CASE WHEN EXISTS(SELECT 1 FROM sessions p WHERE p.id=?2) THEN ?2 ELSE NULL END,
+             role=?3,
+             hidden='crew-role'
+         WHERE origin='external' AND kind='chat' AND named=0 AND keep=0
+           AND id=(SELECT session_id FROM segments WHERE id=?1)
+           AND (SELECT COUNT(*) FROM segments WHERE session_id=sessions.id)=1",
+        params![seg, crew_sid, role],
+    )?;
+    Ok(())
+}
+
+/// Records a native session started by a crew role and hides any standalone copy already indexed.
+pub(crate) fn record_crew_native(conn: &Connection, agent: AgentKind, native_id: &str, crew_sid: &str, role: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO crew_native_sessions(agent, native_id, crew_session_id, role)
+         VALUES(?1, ?2, ?3, ?4)",
+        params![agent.as_str(), native_id, crew_sid, role],
+    )?;
+    hide_crew_native_row(conn, agent, native_id, crew_sid, role)
+}
+
 pub(crate) fn rename_session(db: &Connection, session_id: &str, title: &str) -> Result<String> {
     let clean = title
         .chars()
@@ -806,8 +832,9 @@ impl Store {
                 conn.execute_batch(WORKSPACE_SCHEMA)?;
                 conn.execute_batch(SIDE_SCHEMA)?;
             }
-            // Also install additive memory tables on the first open after an upgrade.
+            // Also install additive memory and crew tables on the first open after an upgrade.
             conn.execute_batch(MEMORY_SCHEMA)?;
+            conn.execute_batch(include_str!("crew/schema.sql"))?;
         }
         Ok(Store { conn })
     }
@@ -1121,6 +1148,58 @@ impl Store {
                AND (SELECT COUNT(*) FROM segments WHERE session_id=sessions.id)=1",
             [segment],
         )?;
+        Ok(())
+    }
+
+    /// True when `(agent, native_id)` was started as a crew role session.
+    pub fn is_crew_native(&self, agent: AgentKind, native_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM crew_native_sessions WHERE agent=?1 AND native_id=?2)
+                 OR EXISTS(SELECT 1 FROM crew_roles WHERE agent=?1 AND native_id=?2)",
+            params![agent.as_str(), native_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Hides an already-indexed standalone external session that belongs to a crew role.
+    pub fn hide_crew_native_copy(&self, agent: AgentKind, native_id: &str) -> Result<()> {
+        let owner: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT crew_session_id, role FROM crew_native_sessions WHERE agent=?1 AND native_id=?2
+                 UNION ALL
+                 SELECT session_id, role FROM crew_roles WHERE agent=?1 AND native_id=?2
+                 LIMIT 1",
+                params![agent.as_str(), native_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((crew_sid, role)) = owner else { return Ok(()) };
+        hide_crew_native_row(&self.conn, agent, native_id, &crew_sid, &role)
+    }
+
+    /// Backfills `crew_native_sessions` from `crew_roles` and hides any previously indexed
+    /// standalone copies of crew-role native sessions.
+    pub fn hide_all_crew_native_copies(&self) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO crew_native_sessions(agent, native_id, crew_session_id, role)
+             SELECT agent, native_id, session_id, role
+             FROM crew_roles
+             WHERE agent IS NOT NULL AND native_id IS NOT NULL AND native_id != ''",
+            [],
+        )?;
+        let rows: Vec<(String, String, String, String)> = {
+            let mut st = self.conn.prepare(
+                "SELECT agent, native_id, crew_session_id, role FROM crew_native_sessions",
+            )?;
+            let mapped = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            mapped.collect::<rusqlite::Result<_>>()?
+        };
+        for (agent_s, native_id, crew_sid, role) in rows {
+            if let Some(agent) = AgentKind::parse(&agent_s) {
+                hide_crew_native_row(&self.conn, agent, &native_id, &crew_sid, &role)?;
+            }
+        }
         Ok(())
     }
 

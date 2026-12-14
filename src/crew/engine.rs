@@ -790,7 +790,7 @@ impl Engine {
                 ensure!(!text.trim().is_empty() || !images.is_empty(), "empty crew message");
                 ensure!(images.len() <= images::MAX_IMAGES, "attach at most 10 images");
                 for image in &images { image.path(&self.paths, &self.sid)?; }
-                ensure!(matches!(self.runtime.status, Status::Idle | Status::Running | Status::Done), "crew needs a response or resume");
+                require_accepts_message(self.runtime.status)?;
                 let role = text.split_once(' ').and_then(|(first, _)| first.strip_prefix('@')?.parse::<Role>().ok())
                     .unwrap_or(Role::Coordinator);
                 ensure!(self.roles.get(&role).is_some_and(Option::is_some), "{role} is disabled");
@@ -817,7 +817,7 @@ impl Engine {
             }
             Command::RunTasks(numbers, note) => {
                 ensure!(!numbers.is_empty(), "name the task numbers to run");
-                ensure!(matches!(self.runtime.status, Status::Idle | Status::Running | Status::Done), "crew needs a response or resume");
+                require_accepts_message(self.runtime.status)?;
                 let tasks = db::tasks(&tx, &self.sid)?;
                 for number in &numbers {
                     let task = tasks.iter().find(|task| task.ord == *number).with_context(|| format!("no task {number}"))?;
@@ -1837,6 +1837,9 @@ impl Engine {
                 let native_id = self.drivers.get(&role).and_then(|live| live.driver.native_id()).unwrap_or(native_id);
                 tx.execute("UPDATE crew_roles SET native_id=?3 WHERE session_id=?1 AND role=?2",
                     params![self.sid, role.to_string(), native_id])?;
+                if !native_id.is_empty() && let Some(agent) = self.drivers.get(&role).map(|live| live.agent) {
+                    crate::store::record_crew_native(&tx, agent, native_id, &self.sid, &role.to_string())?;
+                }
             }
             DriverEvent::Usage { input, output } => add_usage(&tx, &self.sid, &mut self.runtime, role, *input, *output)?,
             DriverEvent::ContextUsage(usage) => update_context(&mut self.runtime.role_context, role, *usage),
@@ -1891,7 +1894,31 @@ impl Engine {
                 self.log(&tx, "driver_exit", Some(&turn), error.as_deref().unwrap_or("Role exited"), json!(code))?;
             }
             DriverEvent::Permission { id, description, path, edit, scope_unknown } => {
-                if turn.approvals == Some(Approvals::Ask) {
+                let deny = turn.memory_pass
+                    || role.access() == Access::ToolsOnly
+                    || (role.access() == Access::ReadOnly && edit.is_some());
+                if deny {
+                    if let Some(live) = self.drivers.get_mut(&role) {
+                        live.driver.answer(id.clone(), Answer::Permission(false))?;
+                    }
+                    self.log(&tx, "permission_denied", Some(&turn), description, Value::Null)?;
+                } else if turn.approvals == Some(Approvals::Bypass) {
+                    if edit.is_some() && self.tracker.mode == Changes::Snapshots
+                        && let Some(task) = turn.assignment.task
+                        && let Some((resolved, _)) = path.as_deref()
+                            .and_then(|path| permission_path(&self.tracker, &self.paths, role, Path::new(path)).ok())
+                    {
+                        let _ = self.tracker.before_edit(task, &resolved);
+                    }
+                    if let Some(live) = self.drivers.get_mut(&role) {
+                        live.driver.answer(id.clone(), Answer::Permission(true))?;
+                    }
+                    if let Some(path) = path {
+                        turn.granted_path = Some(self.tracker.cwd.join(path));
+                    }
+                    self.log(&tx, "permission_bypassed", Some(&turn),
+                        &format!("Allowed by bypass · {description}"), Value::Null)?;
+                } else {
                     let exact = path.as_deref().filter(|_| edit.is_some())
                         .and_then(|path| permission_path(&self.tracker, &self.paths, role, Path::new(path)).ok());
                     let remember_path = !scope_unknown && exact.is_some() && edit.as_ref()
@@ -1937,11 +1964,6 @@ impl Engine {
                             params![self.sid, role.to_string()])?;
                         self.log(&tx, "permission", Some(&turn), description, json!(key))?;
                     }
-                } else {
-                    if let Some(live) = self.drivers.get_mut(&role) {
-                        live.driver.answer(id.clone(), Answer::Permission(false))?;
-                    }
-                    self.log(&tx, "permission_denied", Some(&turn), description, Value::Null)?;
                 }
             }
             DriverEvent::PermissionCancelled { .. } => {}
@@ -2287,6 +2309,15 @@ fn edit_path(tracker: &Tracker, paths: &Paths, role: Role, path: &Path) -> Resul
         "crew cannot edit Frag state");
     changes::safe_path(&path)?;
     Ok(path)
+}
+
+fn require_accepts_message(status: Status) -> Result<()> {
+    match status {
+        Status::Idle | Status::Running | Status::Done => Ok(()),
+        Status::Waiting => bail!("crew is waiting for your response"),
+        Status::Paused => bail!("crew is paused — use /resume"),
+        Status::Stopped => bail!("crew is stopped — use /resume"),
+    }
 }
 
 fn check_approvals(mode: Approvals, confirmation: Option<&str>) -> Result<()> {

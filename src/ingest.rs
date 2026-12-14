@@ -64,6 +64,11 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
         return Ok(FileReport::default());
     }
     let path_id = adapter.native_id_from_path(path);
+    if let Some(id) = path_id.as_deref() && store.is_crew_native(agent, id)? {
+        store.hide_crew_native_copy(agent, id)?;
+        store.put_ingest_state(&IngestState { path: path_s, agent, inode, size, offset: size, mtime })?;
+        return Ok(FileReport { changed: true, ..Default::default() });
+    }
     let seg = match (store.segment_by_path(&path_s)?, path_id.as_deref()) {
         // Claude can move the JSONL to another project on /cd. Keep the import offset.
         (None, Some(id)) if agent == AgentKind::Claude => store.segment(&segment_id(agent, id))?,
@@ -120,6 +125,11 @@ pub fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra
     if !crate::adapters::valid_native_id(&native_id) {
         // Not an agent session: its id could reach a command line as an option.
         store.put_ingest_state(&state_for(0))?;
+        return Ok(FileReport { changed: true, unknown_records: parsed.unknown_records, ..Default::default() });
+    }
+    if store.is_crew_native(agent, &native_id)? {
+        store.hide_crew_native_copy(agent, &native_id)?;
+        store.put_ingest_state(&state_for(parsed.new_offset as i64))?;
         return Ok(FileReport { changed: true, unknown_records: parsed.unknown_records, ..Default::default() });
     }
     if seg.is_none() && parsed.items.is_empty() && parsed.meta.cwd.is_none() {
@@ -180,6 +190,7 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     if full {
         store.clear_ingest_state()?;
     }
+    store.hide_all_crew_native_copies()?;
     let noise_res = noise::compile(&cfg.noise.extra_patterns);
     let mut rep = IngestReport::default();
     for kind in AgentKind::ALL {
@@ -730,5 +741,63 @@ mod tests {
         assert_eq!(reason(&format!("claude:{}", nid("short"))), None);
         assert_eq!(reason(&format!("claude:{}", nid("cap"))), None);
         assert_eq!(store.list_sessions(&Default::default()).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn crew_role_native_sessions_are_skipped_and_existing_copies_hidden() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(home.path());
+        let proj = paths.claude_root().join("projects/-w");
+        std::fs::create_dir_all(&proj).unwrap();
+        let skipped_id = nid("c1");
+        let existing_id = nid("c2");
+        let normal_id = nid("c3");
+        for id in [&skipped_id, &existing_id, &normal_id] {
+            std::fs::write(proj.join(format!("{id}.jsonl")), format!("{U1}\n{A1}\n")).unwrap();
+        }
+        let store = Store::open_in_memory().unwrap();
+        let cfg = Config::default();
+
+        // Simulate an already-indexed standalone session before the crew_roles backfill runs.
+        run(&store, &paths, &cfg, false).unwrap();
+        assert_eq!(store.list_sessions(&crate::store::SessionFilter { exclude_crew_roles: true, ..Default::default() }).unwrap().len(), 3);
+
+        // Create a crew session, attach existing_id via crew_roles and skipped_id via record_crew_native.
+        let crew_sid = "crew-main-1";
+        store.conn.execute(
+            "INSERT INTO sessions(id,title,cwd,origin,created_at,updated_at,kind) VALUES(?1,'test','/w','frag',1,1,'crew')",
+            [crew_sid],
+        ).unwrap();
+        store.conn.execute(
+            "INSERT INTO crews(session_id,status,preset,roles_json,approvals,changes_mode,tracked_json,budget_json,runtime_json,created_at,updated_at)
+             VALUES(?1,'paused','default','{}','auto','off','{}','{}','{}',1,1)",
+            [crew_sid],
+        ).unwrap();
+        store.conn.execute(
+            "INSERT INTO crew_roles(session_id,role,agent,enabled,status,native_id) VALUES(?1,'planner','claude',1,'idle',?2)",
+            [crew_sid, &existing_id],
+        ).unwrap();
+        crate::store::record_crew_native(&store.conn, AgentKind::Claude, &skipped_id, crew_sid, "coordinator").unwrap();
+
+        // Also write a brand-new crew role transcript that has never been indexed before.
+        let fresh_role_id = nid("c4");
+        crate::store::record_crew_native(&store.conn, AgentKind::Claude, &fresh_role_id, crew_sid, "executor").unwrap();
+        std::fs::write(proj.join(format!("{fresh_role_id}.jsonl")), format!("{U1}\n{A1}\n")).unwrap();
+
+        run(&store, &paths, &cfg, false).unwrap();
+        // Never indexed as a standalone segment/session.
+        assert!(store.segment(&format!("claude:{fresh_role_id}")).unwrap().is_none());
+        // Previously indexed copies are converted to hidden crew-role sessions and excluded from Shown and Hidden views.
+        let shown = store.list_sessions(&crate::store::SessionFilter {
+            exclude_crew_roles: true, visibility: crate::store::Visibility::Shown, ..Default::default()
+        }).unwrap();
+        let hidden = store.list_sessions(&crate::store::SessionFilter {
+            exclude_crew_roles: true, visibility: crate::store::Visibility::Hidden, ..Default::default()
+        }).unwrap();
+        let shown_ids: Vec<_> = shown.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(shown.len(), 2, "only the crew and the normal native session should be visible: {shown_ids:?}");
+        assert!(shown_ids.contains(&crew_sid));
+        assert!(hidden.is_empty(), "crew role copies must not appear in Hidden either");
+        assert_eq!(store.view_counts_for_workspace(None).unwrap()[0], 2);
     }
 }

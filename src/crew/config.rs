@@ -3,6 +3,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn always_checks_parse_validate_and_round_trip() -> anyhow::Result<()> {
+        let cfg: CrewConfig = toml::from_str("test = \"always\"\nreview = \"always\"")?;
+        cfg.validate()?;
+        assert_eq!((cfg.test, cfg.review), (Check::Always, Check::Always));
+        let saved: CrewConfig = toml::from_str(&toml::to_string(&cfg)?)?;
+        assert_eq!((saved.test, saved.review), (cfg.test, cfg.review));
+        Ok(())
+    }
+
+    #[test]
     fn memory_mode_defaults_to_auto_and_rejects_unknown_values() -> anyhow::Result<()> {
         assert_eq!(toml::from_str::<CrewConfig>("")?.memory, Memory::Auto);
         assert_eq!(toml::from_str::<CrewConfig>("memory = 'auto'")?.memory, Memory::Auto);

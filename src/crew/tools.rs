@@ -1,4 +1,4 @@
-use super::{changes::Tracker, db, model::Role};
+use super::{changes::{DiffStat, Tracker}, db, model::{Role, TaskStatus}, snapshot::{DIFF_LIMIT, clip_diff}};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -21,7 +21,8 @@ pub fn names(role: Role) -> impl Iterator<Item = &'static str> {
 
 fn fields(name: &str) -> &'static [(&'static str, &'static str, bool)] {
     match name {
-        "crew_run" => &[("role", "string", true), ("instruction", "string", true), ("task", "integer", false), ("level", "string", false)],
+        "crew_run" => &[("role", "string", true), ("instruction", "string", true), ("task", "integer", false),
+            ("level", "string", false), ("test", "boolean", false), ("review", "boolean", false), ("requested", "boolean", false)],
         "crew_set_tasks" | "crew_submit_plan" => &[("tasks", "array", true)],
         "crew_task" => &[("id", "integer", true), ("status", "string", true), ("note", "string", true)],
         "crew_ask" => &[("question", "string", true), ("options", "array", false), ("scope", "string", false),
@@ -33,7 +34,7 @@ fn fields(name: &str) -> &'static [(&'static str, &'static str, bool)] {
         "crew_test" => &[("result", "string", true), ("evidence", "string", true), ("failures", "array", false)],
         "crew_review" => &[("verdict", "string", true), ("findings", "array", true)],
         "crew_status" => &[("task", "integer", false)],
-        "crew_diff" => &[("task", "integer", true), ("path", "string", false)],
+        "crew_diff" => &[("task", "integer", false), ("path", "string", false)],
         _ => &[],
     }
 }
@@ -44,7 +45,7 @@ pub fn schema(name: &str) -> Value {
         if *field == "tasks" {
             property["items"] = json!({"type":"object","required":["title","verify_md"],"additionalProperties":false,
                 "properties":{"title":{"type":"string"},"details_md":{"type":"string"},"verify_md":{"type":"string"},
-                    "level":{"type":"string","enum":LEVELS}}});
+                    "level":{"type":"string","enum":LEVELS},"test":{"type":"boolean"},"review":{"type":"boolean"}}});
         }
         let choices: &[&str] = match (*field, name) {
             ("role", _) => &["planner", "executor", "tester", "reviewer"],
@@ -65,7 +66,7 @@ pub fn schema(name: &str) -> Value {
 
 pub fn definitions(role: Role) -> impl Iterator<Item = Value> {
     names(role).map(|name| json!({"name":name, "inputSchema":schema(name), "description":match name {
-        "crew_run" => "Assign one role its next turn. For the Executor it runs the next task, or creates one from the instruction when none is runnable. level: simple is one clear step, normal (default) is clear work in a few files, hard has several parts, an unclear approach or risk. End your turn after dispatch.",
+        "crew_run" => "Assign one role its next turn. For the Executor it runs the next task, or creates one from the instruction when none is runnable. level: simple is one clear step, normal (default) is clear work in a few files, hard has several parts, an unclear approach or risk. Only for explicit user requests, set test or review on Executor work, or requested for a standalone Tester or Reviewer. End your turn after dispatch.",
         "crew_set_tasks" => "Add tasks to the crew plan, each with a verification step and a level.",
         "crew_task" => "Skip a pending task or reopen a skipped task.",
         "crew_ask_user" => "Pause for the user's answer. Forward a role's question using its inbox ID in for and say why in reason.",
@@ -75,7 +76,7 @@ pub fn definitions(role: Role) -> impl Iterator<Item = Value> {
         "crew_test" => "Report test result and evidence.",
         "crew_review" => "Report review verdict and findings.",
         "crew_ask" => "Ask the Coordinator a question and end this turn. Mark scope, deletion, outside files and public actions sensitive. The Executor sets harder to true when the task is harder than its level: it runs again one level up.",
-        "crew_diff" => "Read a crew task's recorded diff.",
+        "crew_diff" => "Read one Plan task's diff, or omit task for the combined goal review diff or all accepted changes.",
         _ => "Read crew status, tasks and diff statistics. With a task number: its details, full reports and findings, and the user's messages.",
     }}))
 }
@@ -114,6 +115,9 @@ pub fn validate(role: Role, name: &str, args: &Value) -> Result<()> {
         ensure!(level.as_str().is_some_and(|level| LEVELS.contains(&level)), "expected level simple, normal or hard");
     }
     for task in args["tasks"].as_array().into_iter().flatten() {
+        for field in ["test", "review"] {
+            ensure!(task.get(field).is_none_or(Value::is_boolean), "invalid task {field}");
+        }
         if let Some(level) = task.get("level") {
             ensure!(level.as_str().is_some_and(|level| LEVELS.contains(&level)), "expected task level simple, normal or hard");
         }
@@ -241,12 +245,37 @@ pub(super) fn call_active(db: &Connection, sid: &str, role: Role, turn: &str, na
             let diff = (|| {
                 let crew = db::crew(db, sid)?;
                 let tracker: Tracker = serde_json::from_str(&crew.tracker)?;
-                let number = args["task"].as_i64().context("missing task")?;
                 let tasks = db::tasks(db, sid)?;
-                let task = tasks.iter().find(|t| t.ord == number)
-                    .or_else(|| tasks.iter().find(|t| t.id == number))
-                    .map_or(number, |t| t.id);
-                tracker.diff(task, args.get("path").and_then(Value::as_str).map(Path::new))
+                let path = args["path"].as_str().map(Path::new);
+                if let Some(number) = args["task"].as_i64() {
+                    let task = tasks.iter().find(|t| t.ord == number)
+                        .or_else(|| tasks.iter().find(|t| t.id == number))
+                        .context("task does not belong to this crew")?;
+                    return tracker.diff(task.id, path);
+                }
+                let runtime: Value = serde_json::from_str(&crew.runtime)?;
+                let covered = runtime["goal_review"]["tasks"].as_array();
+                let mut combined = String::new();
+                for task in tasks {
+                    if task.status != TaskStatus::Accepted || covered.is_some_and(|ids| !ids.iter().any(|id| id == task.id)) {
+                        continue;
+                    }
+                    let Some(stat) = task.diff_stat.as_deref() else { continue };
+                    if serde_json::from_str::<DiffStat>(stat)?.files.is_empty() { continue; }
+                    let diff = tracker.diff(task.id, path)?;
+                    if diff.is_empty() { continue; }
+                    combined.push_str(&format!("=== Task {}: {} ===\n", task.ord, task.input.title));
+                    let remaining = DIFF_LIMIT.saturating_sub(combined.len());
+                    combined.push_str(clip_diff(&diff, remaining));
+                    if !combined.ends_with('\n') { combined.push('\n'); }
+                    if diff.len() > remaining || combined.len() > DIFF_LIMIT {
+                        const NOTE: &str = "\n[Diff truncated. Call crew_diff with a task number for its full diff.]";
+                        combined.truncate(clip_diff(&combined, DIFF_LIMIT - NOTE.len()).len());
+                        combined.push_str(NOTE);
+                        break;
+                    }
+                }
+                Ok(combined)
             })();
             match diff {
                 Ok(text) => {

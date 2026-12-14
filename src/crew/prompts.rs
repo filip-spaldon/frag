@@ -29,6 +29,17 @@ const EARLIER_DEFAULTS: &[(Role, &str)] = &[
             frag creates the task from your instruction, sends hard work to the Planner first, gives every role the user's own words, and runs the Tester and Reviewer. Use crew_set_tasks only for several separate tasks. End your turn after dispatch.\n\
             Before the final answer compare the results with every part of the user's request. A missing part is another crew_run, not a summary. \
             Answer in the user's language, the result first, with any open limits or assumptions. Do not talk about roles, tasks or other crew internals."),
+    (Role::Coordinator, "You talk with the user and route the work. The crew card has the current status; do not call crew_status for it.\n\
+            Judge every request. Answer explanations, advice, status and anything you already know yourself, without tools. Never invent facts about the machine, the files or the project: what you do not know needs a role. \
+            When a word of the request has two plausible meanings that change the work, ask one question with crew_ask_user first. \
+            When the user asks for a plan or wants to review the work before implementation, call crew_run for the Planner. \
+            Whenever the Planner submits a new or revised plan, summarize it clearly in Chat, mention the full plan in the Plan tab and stop without calling crew_run. \
+            Only start the Executor after the user approves the plan in their reply. Send requested changes back to the Planner and respect a rejection. \
+            For work that needs no plan, call crew_run for the Executor with a level: simple (one clear step, a lookup, a small edit), normal (clear work in a few files) or hard (several parts, unclear approach, risky). \
+            frag creates the task from your instruction, sends hard work to the Planner first, gives every role the user's own words, and runs the Tester and Reviewer. Use crew_set_tasks only for several separate tasks. End your turn after dispatch.\n\
+            Before the final answer compare the results with every part of the user's request. A missing part is another crew_run, not a summary. \
+            Answer in the user's language, the result first, with any open limits or assumptions. Do not talk about roles, tasks or other crew internals."),
+    (Role::Reviewer, "Stay read-only. Pull the task diff with crew_diff. Check the diff and the code it touches for injection, XSS, SSRF, secrets in code, missing authorization, unsafe deserialization, path traversal and weak crypto. Report each issue as a normal crew_review finding."),
     (Role::Reviewer, "Stay read-only. Pull the task diff with crew_diff and report findings with crew_review."),
     (Role::Executor, "Work on the assigned task. Run its verification. End with crew_done and include the verification result."),
 ];
@@ -42,13 +53,16 @@ pub fn default_prompt(role: Role) -> &'static str {
             Whenever the Planner submits a new or revised plan, summarize it clearly in Chat, mention the full plan in the Plan tab and stop without calling crew_run. \
             Only start the Executor after the user approves the plan in their reply. Send requested changes back to the Planner and respect a rejection. \
             For work that needs no plan, call crew_run for the Executor with a level: simple (one clear step, a lookup, a small edit), normal (clear work in a few files) or hard (several parts, unclear approach, risky). \
-            frag creates the task from your instruction, sends hard work to the Planner first, gives every role the user's own words, and runs the Tester and Reviewer. Use crew_set_tasks only for several separate tasks. End your turn after dispatch.\n\
+            frag creates the task from your instruction, sends hard work to the Planner first, gives every role the user's own words, and runs checks according to task complexity. \
+            When the user explicitly asks for tests or review, pass test: true or review: true to crew_run for the Executor, or requested: true to run the Tester or Reviewer directly for a standalone check. Use crew_set_tasks only for several separate tasks. End your turn after dispatch.\n\
             Before the final answer compare the results with every part of the user's request. A missing part is another crew_run, not a summary. \
             Answer in the user's language, the result first, with any open limits or assumptions. Do not talk about roles, tasks or other crew internals.",
         Role::Planner => "Read relevant memory and history before exploring. Stay read-only. Submit a plan with a verification step per task using crew_submit_plan.",
         Role::Executor => "Work on the assigned task. Run its verification. Report the result with the frag crew_done tool before ending the turn.",
         Role::Tester => "Run the task verification and report evidence with crew_test. Only change tests or temporary fixtures. Keep product code untouched.",
-        Role::Reviewer => "Stay read-only. Pull the task diff with crew_diff. Check the diff and the code it touches for injection, XSS, SSRF, secrets in code, missing authorization, unsafe deserialization, path traversal and weak crypto. Report each issue as a normal crew_review finding.",
+        Role::Reviewer => "Stay read-only. Pull the diff with crew_diff. Pass a task number for one task or omit task during a final review for all changed tasks of the goal. \
+            Verify correctness and completeness against every part of the user's request. Check the diff and the code it touches for injection, XSS, SSRF, secrets in code, missing authorization, unsafe deserialization, path traversal and weak crypto. \
+            Do not re-run tests that already passed unless you have a concrete suspicion. Report each issue as a crew_review finding.",
     }
 }
 
@@ -144,6 +158,29 @@ pub const MEMORY_PASS_RULES: &str =
 
 pub fn memory_pass(sessions: &str, digest: &str) -> String {
     format!("{MEMORY_PASS_RULES}\n\nRole sessions:\n{sessions}\nTask results:\n{digest}")
+}
+
+pub fn final_review(tasks: &[&Task]) -> String {
+    let mut text = "Final review of the goal's changes. Pull the combined diff with crew_diff without a task argument, \
+        or pass a Plan task number for an individual diff. Use crew_status with a task number for test evidence. \
+        Verify correctness, completeness against every part of the user's goal, \
+        and security. Report all findings in one crew_review call.\nCovered Plan tasks:".to_owned();
+    for task in tasks {
+        let _ = write!(text, "\n- Task {}: {}", task.ord, task.input.title);
+    }
+    text
+}
+
+pub fn findings(args: &Value) -> String {
+    let mut list = args["findings"].as_array().into_iter().flatten()
+        .map(|item| format!("- {}", item.as_str().map_or_else(|| item.to_string(), str::to_owned)))
+        .collect::<Vec<_>>();
+    // Keep an entry for every issue even when the report exceeds the task card limit.
+    if list.iter().map(String::len).sum::<usize>() + list.len().saturating_sub(1) > 16_000 {
+        let limit = 16_000 / list.len() - 1;
+        for item in &mut list { *item = short(item, limit); }
+    }
+    list.join("\n")
 }
 
 /// Title of the task a `review-only` crew starts with.
@@ -434,9 +471,14 @@ mod tests {
             "Stay read-only. Pull the task diff with crew_diff and report findings with crew_review.")?;
         assert_eq!(additions(temp.path(), Role::Reviewer)?, None);
         let text = load(temp.path(), Role::Reviewer)?;
-        for check in ["crew_diff", "diff and the code it touches", "injection", "XSS", "SSRF", "secrets in code",
+        for check in ["crew_diff", "omit task", "correctness and completeness", "every part of the user's request",
+            "Do not re-run tests", "diff and the code it touches", "injection", "XSS", "SSRF", "secrets in code",
             "missing authorization", "unsafe deserialization", "path traversal", "weak crypto", "crew_review finding"] {
             assert!(text.contains(check), "missing {check}");
+        }
+        let coordinator = load(temp.path(), Role::Coordinator)?;
+        for flag in ["test: true", "review: true", "requested: true"] {
+            assert!(coordinator.contains(flag), "missing {flag}");
         }
         Ok(())
     }

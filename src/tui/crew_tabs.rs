@@ -1,6 +1,6 @@
 use super::{Console, Overview, RoleState, aligned, handoff_text, home_path, line_stat, plural};
 use crate::cli::Ctx;
-use crate::crew::{changes::DiffStat, engine::clock_text, model::{Access, Role, Task}};
+use crate::crew::{changes::DiffStat, engine::clock_text, model::{Access, Check, Role, Routing, Task}};
 use crate::model::AgentKind;
 use crate::tui::{crew_chat::Chat, crew_state::{role_name, task_icon}, theme, ui::{head_fit, tail_fit, wrap_line}};
 use crossterm::event::KeyCode;
@@ -153,11 +153,20 @@ impl PlanView {
             append_text(&mut lines, &subagent, "Subagent  ", width, dim);
         }
         if let Some((test, review)) = plan.checks {
+            let auto = data.runtime.routing == Routing::Auto;
             let mut workflow = "Each task: Executor".to_owned();
-            if test { workflow.push_str(", then Tester (verification)"); }
-            if review { workflow.push_str(", then Reviewer (diff)"); }
-            if test || review { workflow.push_str(" when the task changes files"); }
+            if test {
+                workflow.push_str(", then Tester (verification) when the task changes files");
+                if auto && data.runtime.config.test == Check::Auto { workflow.push_str(" (except simple tasks)"); }
+            }
             workflow.push('.');
+            if review {
+                workflow.push_str(if auto && data.runtime.config.review == Check::Auto {
+                    " One final review covers hard tasks with changes."
+                } else {
+                    " Reviewer checks every task with changes."
+                });
+            }
             append_text(&mut lines, &workflow, "", width, dim);
         }
         // Every task heading can reach the top, even when the last task is short.

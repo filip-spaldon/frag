@@ -1764,8 +1764,8 @@ impl Overview {
             else { role.result.as_ref().or(role.activity.as_ref()) };
         let Some(text) = text else {
             return match role.role {
-                Role::Tester => "tries each task with changes",
-                Role::Reviewer => "reads each task with changes",
+                Role::Tester => "runs verification checks",
+                Role::Reviewer => "reviews changes and reports findings",
                 _ => "",
             }.into();
         };

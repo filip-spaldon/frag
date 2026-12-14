@@ -435,7 +435,7 @@ fn git_acceptance_retries_review_after_an_index_conflict_and_names_late_edits() 
     git(&["add", "sample"])?;
     git(&["commit", "-qm", "Base"])?;
     let base = git(&["rev-parse", "HEAD"])?;
-    let mut engine = fixture.create(CrewConfig { changes: Changes::Git, test: Check::Off,
+    let mut engine = fixture.create(CrewConfig { changes: Changes::Git, test: Check::Off, review: Check::Always,
         memory: Memory::Off, ..CrewConfig::default() })?;
     let store = fixture.store()?;
     let sid = engine.id().to_owned();
@@ -679,7 +679,7 @@ fn interrupted_turn_restarts_at_durable_cursor() -> Result<()> {
         (Role::Tester, vec![vec![test("pass")]]),
         (Role::Reviewer, vec![vec![review("pass")]]),
     ].into()))?;
-    let mut engine = fixture.create(off())?;
+    let mut engine = fixture.create(CrewConfig { review: Check::Always, ..off() })?;
     for _ in 0..30 {
         engine.step()?;
         if fixture.folder.join("sample").exists() {
@@ -3639,6 +3639,271 @@ fn run_at(level: Option<&str>, instruction: &str) -> DriverEvent {
 }
 
 #[test]
+fn auto_routing_checks_follow_task_level_and_defer_hard_review_to_goal_end() -> Result<()> {
+    let plan = json!({"tasks":[
+        {"title":"Small","level":"simple","verify_md":"Check small"},
+        {"title":"Ordinary","verify_md":"Check ordinary"},
+        {"title":"Complex","level":"hard","verify_md":"Check complex"},
+        {"title":"Escalated","level":"normal","verify_md":"Check retry"},
+        {"title":"Risky","level":"hard","verify_md":"Check risky"},
+        {"title":"Last","level":"simple","verify_md":"Check last"}
+    ]});
+    let mut coordinator = vec![vec![assign(Role::Planner)], plan_summary()];
+    coordinator.extend((0..8).map(|_| vec![assign(Role::Executor)]));
+    coordinator.push(vec![message("All done.")]);
+    let files = ["small", "ordinary", "complex", "retry", "retry", "risky", "last", "fix"];
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, coordinator),
+        (Role::Planner, vec![vec![call("crew_submit_plan", plan)]]),
+        (Role::Executor, files.iter().enumerate().map(|(i, file)| vec![write(file, &format!("change {i}\n")), done()]).collect()),
+        (Role::Tester, ["pass", "pass", "fail", "pass", "pass", "pass"].map(|v| vec![test(v)]).into()),
+        (Role::Reviewer, vec![
+            vec![call("crew_review", json!({"verdict":"fail","findings":["Missing validation",{"file":"risky","issue":"Wrong result"}]}))],
+            vec![review("pass")],
+        ]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig { memory: Memory::Off, ..CrewConfig::default() })?;
+    let sid = engine.id().to_owned();
+    approve_plan(&mut engine, &fixture)?;
+    for _ in 0..150 {
+        if engine.active_role_key().is_some_and(|(role, _)| role == Role::Reviewer) { break; }
+        assert!(engine.step()?);
+    }
+    let store = fixture.store()?;
+    let original = db::tasks(&store.conn, &sid)?;
+    assert_eq!(original.len(), 6);
+    assert!(original.iter().all(|t| t.status == TaskStatus::Accepted && t.review.is_none()));
+    assert_eq!(original.iter().map(|t| t.test.is_some()).collect::<Vec<_>>(), [false, true, true, true, true, false]);
+    assert_eq!(original[3].tries, 2);
+    let state = runtime(&fixture, &sid)?;
+    assert_eq!(state["levels"][original[3].id.to_string()], "hard");
+    assert_eq!(state["goal_review"]["tasks"], json!([original[2].id,original[3].id,original[4].id]));
+    assert_eq!(state["goal_review_tasks"], json!([]));
+    assert_eq!(state["active"]["reason"], "final_review");
+    assert!(state["active"]["task"].is_null());
+    let scope = tools::Scope::bind(&store.conn, &sid, Role::Reviewer, None)?;
+    let diff = scope.call(&store.conn, "crew_diff", &json!({}))?;
+    for expected in ["=== Task 3: Complex ===", "+change 2", "=== Task 4: Escalated ===", "+change 4",
+        "=== Task 5: Risky ===", "+change 5"] { assert!(diff.contains(expected), "{diff}"); }
+    assert_eq!(diff.matches("=== Task ").count(), 3);
+    let single = scope.call(&store.conn, "crew_diff", &json!({"task":2}))?;
+    assert!(single.contains("+change 1") && !single.contains("+change 2"));
+    drop(engine);
+    let mut engine = fixture.restore(&sid)?;
+    drive(&mut engine)?;
+    let tasks = db::tasks(&store.conn, &sid)?;
+    assert_eq!(tasks.len(), 7);
+    for (before, after) in original.iter().zip(&tasks) {
+        assert_eq!(after.status, TaskStatus::Accepted);
+        assert_eq!(before.before_ref, after.before_ref);
+        assert_eq!(before.after_ref, after.after_ref);
+    }
+    let fix = &tasks[6];
+    assert_eq!(fix.input.title, "Address final review findings");
+    assert!(fix.input.details_md.contains("Missing validation") && fix.input.details_md.contains("Wrong result"));
+    assert_eq!(fix.input.verify_md, "Verify every review finding is fixed and no regressions were introduced.");
+    assert_eq!(fix.status, TaskStatus::Accepted);
+    assert_eq!(fix.test.as_ref().unwrap()["result"], "pass");
+    assert_eq!(fix.review.as_ref().unwrap()["verdict"], "pass");
+    let state = runtime(&fixture, &sid)?;
+    assert_eq!(state["status"], "done");
+    assert!(state["goal_review"].is_null());
+    assert_eq!(state["goal_review_tasks"], json!([]));
+    assert_eq!(state["levels"][fix.id.to_string()], "hard");
+    assert_eq!(state["task_routing"][fix.id.to_string()], "auto");
+    let events = db::events(&store.conn, &sid)?;
+    let checks = |role| events.iter().filter(|e| e.kind == "turn" && e.role == Some(role))
+        .map(|e| e.payload["task_ord"].as_i64()).collect::<Vec<_>>();
+    assert_eq!(checks(Role::Tester), [2,3,4,4,5,7].map(Some));
+    assert_eq!(checks(Role::Reviewer), [None, Some(7)]);
+    assert_eq!(texts(&fixture, &sid, "review_start")?, ["Final review of the goal's changes"]);
+    assert!(events.iter().any(|e| e.kind == "turn" && e.payload["reason"] == "final_review"
+        && e.text.contains("Task 4: Escalated") && e.text.contains("crew_diff") && e.text.contains("one crew_review")));
+    assert!(events.iter().any(|e| e.kind == "turn" && e.role == Some(Role::Coordinator)
+        && e.task_id == Some(fix.id) && e.payload["reason"] == "rework"));
+    assert!(rejected(&fixture, &sid)?.is_empty());
+    for (index, file) in [(2, "complex"), (3, "retry"), (4, "risky"), (6, "fix")] {
+        engine.command(Command::Undo(tasks[index].id, None, "undo".into()))?;
+        assert!(!fixture.folder.join(file).exists());
+    }
+    assert!(fixture.folder.join("ordinary").exists());
+    Ok(())
+}
+
+#[test]
+fn combined_diff_without_goal_review_filters_paths_and_caps_all_accepted_changes() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![run_at(None, "Small")], vec![run_at(None, "Large")],
+            vec![run_at(None, "Unchanged")], vec![message("Done.")]]),
+        (Role::Executor, vec![vec![write("small", "first\n"), done()],
+            vec![write("large", &"ééé\n".repeat(45_000)), done()], vec![done()]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig {
+        test: Check::Off, review: Check::Off, memory: Memory::Off, ..CrewConfig::default()
+    })?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    let diff = |args| tools::call_active(&store.conn, engine.id(), Role::Reviewer, "diff", "crew_diff", &args);
+    let combined = diff(json!({}))?;
+    assert!(combined.starts_with("=== Task 1: Small ===") && combined.contains("=== Task 2: Large ==="));
+    assert!(combined.len() <= super::snapshot::DIFF_LIMIT && combined.contains("Diff truncated"));
+    let only = diff(json!({"path":"small"}))?;
+    assert!(only.contains("+first") && !only.contains("Task 2") && !only.contains("Task 3"), "{only}");
+    Ok(())
+}
+
+#[test]
+fn explicit_test_or_review_request_runs_for_simple_task_but_respects_disabled_roles() -> Result<()> {
+    for disabled in [None, Some(Role::Tester), Some(Role::Reviewer)] {
+        let fixture = Fixture::new(Script([
+            (Role::Coordinator, vec![
+                vec![call("crew_run", json!({"role":"executor","instruction":"Check sample","level":"simple","test":true,"review":true}))],
+                vec![message("Done.")],
+            ]),
+            (Role::Executor, vec![vec![done()]]),
+            (Role::Tester, vec![vec![test("pass")]]),
+            (Role::Reviewer, vec![vec![review("pass")]]),
+        ].into()))?;
+        let mut engine = fixture.create(CrewConfig { test: Check::Off, review: Check::Off, ..off() })?;
+        if let Some(role) = disabled { engine.command(Command::SetRole(role, None))?; }
+        drive(&mut engine)?;
+        let task = db::tasks(&fixture.store()?.conn, engine.id())?.pop().unwrap();
+        assert_eq!(task.status, TaskStatus::Accepted);
+        assert_eq!(task.test.is_some(), disabled != Some(Role::Tester));
+        assert_eq!(task.review.is_some(), disabled != Some(Role::Reviewer));
+        assert!(rejected(&fixture, engine.id())?.is_empty());
+    }
+    for role in [Role::Tester, Role::Reviewer] {
+        let request = call("crew_run", json!({"role":role,"instruction":"Check the current work","requested":true}));
+        let fixture = Fixture::new(Script([
+            (Role::Coordinator, vec![vec![assign(role)], vec![request.clone()], vec![message("Reported.")]]),
+            (role, vec![vec![if role == Role::Tester { test("pass") } else { review("fail") }]]),
+        ].into()))?;
+        let cfg = CrewConfig { test: Check::Off, review: Check::Off, ..off() };
+        let mut engine = fixture.create(cfg.clone())?;
+        drive(&mut engine)?;
+        assert_eq!(rejected(&fixture, engine.id())?, ["checks start from the task workflow"]);
+        assert_eq!(db::reports(&fixture.store()?.conn, engine.id())?[0].role, role);
+        assert!(statuses(&fixture, engine.id())?.is_empty());
+        assert_eq!(runtime(&fixture, engine.id())?["status"], "done");
+        let fixture = Fixture::new(Script([
+            (Role::Coordinator, vec![vec![request], vec![message("Unavailable.")]]),
+        ].into()))?;
+        let mut engine = fixture.create(cfg)?;
+        engine.command(Command::SetRole(role, None))?;
+        drive(&mut engine)?;
+        assert_eq!(rejected(&fixture, engine.id())?, [format!("{role} is unavailable")]);
+    }
+    Ok(())
+}
+
+#[test]
+fn final_review_reuses_one_fix_through_try_limit_and_clears_on_skip() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![run_at(Some("hard"), "Original")], vec![assign(Role::Executor)],
+            vec![run_at(Some("simple"), "Retry")], vec![message("Skipped.")], vec![run_at(Some("hard"), "New goal")],
+            vec![message("Passed.")]]),
+        (Role::Executor, vec![vec![write("original", "one"), done()], vec![done()], vec![done()],
+            vec![write("new", "two"), done()]]),
+        (Role::Reviewer, vec![vec![review("fail")], vec![review("fail")],
+            vec![call("crew_review", json!({"verdict":"fail","findings":["Still broken"]}))], vec![review("pass")]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig { test: Check::Off, memory: Memory::Off, max_tries: 2, ..off() })?;
+    engine.command(Command::SetRole(Role::Planner, None))?;
+    let sid = engine.id().to_owned();
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    let tasks = db::tasks(&store.conn, &sid)?;
+    assert_eq!(tasks.len(), 2);
+    let fix = &tasks[1];
+    assert_eq!(fix.tries, 2);
+    assert_eq!(fix.status, TaskStatus::Blocked);
+    assert_eq!(fix.input.details_md, "- Still broken");
+    assert_eq!(fix.review.as_ref().unwrap()["verdict"], "fail");
+    let state = runtime(&fixture, &sid)?;
+    assert_eq!(state["levels"][fix.id.to_string()], "hard");
+    assert_eq!(state["waiting"]["Retry"]["task"], fix.id);
+    assert_eq!(state["goal_review"]["fix_task"], fix.id);
+    engine.command(Command::Answer("skip".into()))?;
+    drive(&mut engine)?;
+    assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted, TaskStatus::Skipped]);
+    assert!(runtime(&fixture, &sid)?["goal_review"].is_null());
+    engine.command(Command::Message("New goal".into()))?;
+    drive(&mut engine)?;
+    let events = db::events(&store.conn, &sid)?;
+    let covered = events.iter().filter(|e| e.kind == "review_start").map(|e| &e.payload["task_ords"]).collect::<Vec<_>>();
+    assert_eq!(covered, [&json!([1]), &json!([3])]);
+    assert!(events.iter().any(|e| e.kind == "accepted" && e.text == "Final review passed"));
+    assert!(runtime(&fixture, &sid)?["goal_review"].is_null());
+    assert_eq!(texts(&fixture, &sid, "check_failed")?.len(), 3);
+    assert!(rejected(&fixture, &sid)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn plan_and_task_list_check_requests_apply_only_to_their_own_tasks() -> Result<()> {
+    for (role, tool) in [(Role::Coordinator, "crew_set_tasks"), (Role::Planner, "crew_submit_plan")] {
+        let items = json!({"tasks":[
+            {"title":"First","verify_md":"Check","level":"simple","test":true,"review":false},
+            {"title":"Second","verify_md":"Check","level":"hard","test":false,"review":true}
+        ]});
+        for field in ["test", "review"] {
+            assert_eq!(tools::schema(tool)["properties"]["tasks"]["items"]["properties"][field]["type"], "boolean");
+            let mut invalid = items.clone();
+            invalid["tasks"][0][field] = json!("true");
+            assert!(tools::validate(role, tool, &invalid).is_err());
+        }
+        let mut coordinator = if role == Role::Planner {
+            vec![vec![assign(Role::Planner)], plan_summary(), vec![assign(Role::Executor)]]
+        } else {
+            vec![vec![call(tool, items.clone()), assign(Role::Executor)]]
+        };
+        coordinator.extend([vec![assign(Role::Executor)], vec![message("Done.")]]);
+        let fixture = Fixture::new(Script([
+            (Role::Coordinator, coordinator),
+            (Role::Planner, vec![vec![call("crew_submit_plan", items)]]),
+            (Role::Executor, vec![vec![write("one", "1"), done()], vec![write("two", "2"), done()]]),
+            (Role::Tester, vec![vec![test("pass")]]),
+            (Role::Reviewer, vec![vec![review("pass")]]),
+        ].into()))?;
+        let mut engine = fixture.create(CrewConfig { test: Check::Off, memory: Memory::Off, ..off() })?;
+        if role == Role::Planner { approve_plan(&mut engine, &fixture)?; }
+        else { engine.command(Command::SetRole(Role::Planner, None))?; }
+        drive(&mut engine)?;
+        let tasks = db::tasks(&fixture.store()?.conn, engine.id())?;
+        assert!(tasks[0].test.is_some() && tasks[0].review.is_none());
+        assert!(tasks[1].test.is_none() && tasks[1].review.is_some());
+        assert!(texts(&fixture, engine.id(), "review_start")?.is_empty());
+        assert!(rejected(&fixture, engine.id())?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_routing_and_always_check_keep_per_task_tester_and_reviewer() -> Result<()> {
+    for (routing, check) in [(Routing::Fixed, Check::Auto), (Routing::Auto, Check::Always)] {
+        let fixture = Fixture::new(Script([
+            (Role::Coordinator, vec![vec![run_at(Some("simple"), "First")], vec![run_at(Some("hard"), "Second")],
+                vec![run_at(None, "No changes")], vec![message("Done.")]]),
+            (Role::Executor, vec![vec![write("one", "1"), done()], vec![write("two", "2"), done()], vec![done()]]),
+            (Role::Tester, vec![vec![test("pass")]; 2]),
+            (Role::Reviewer, vec![vec![review("pass")]; 2]),
+        ].into()))?;
+        let mut engine = fixture.create(CrewConfig { test: check, review: check, memory: Memory::Off, ..off() })?;
+        engine.command(Command::SetRole(Role::Planner, None))?;
+        engine.command(Command::Routing(routing))?;
+        drive(&mut engine)?;
+        let tasks = db::tasks(&fixture.store()?.conn, engine.id())?;
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks.iter().all(|task| task.status == TaskStatus::Accepted));
+        assert!(tasks[..2].iter().all(|task| task.test.is_some() && task.review.is_some()));
+        assert!(tasks[2].test.is_none() && tasks[2].review.is_none());
+        assert!(texts(&fixture, engine.id(), "review_start")?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn slovak_lookup_preserves_both_questions_in_three_turns() -> Result<()> {
     let replay: Value = serde_json::from_str(include_str!("../../tests/fixtures/crew/slovak-lookup.json"))?;
     let user = replay["user"].as_str().unwrap();
@@ -4834,7 +5099,7 @@ fn unfinished_tasks_preserve_original_goal_across_messages_resume_and_restart() 
     fs::write(fixture.folder.join("plugin.txt"), "ok\n")?;
     let (source, _seen) = spy(&script, BTreeMap::new());
     let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(),
-        CrewConfig { test: Check::Off, review: Check::Auto, ..off() }, source, NewCrew {
+        CrewConfig { test: Check::Off, review: Check::Always, ..off() }, source, NewCrew {
             title: "Goal persistence", goal: original_goal, folder: &fixture.folder, preset: "default",
             extra: &[], bypass_confirmation: None,
         })?;
@@ -4977,7 +5242,7 @@ fn task_numbering_uses_plan_ord_when_db_id_differs_across_crews_and_tools() -> R
     ].into());
     let (source, seen) = spy(&script, BTreeMap::new());
     let mut engine = Engine::create(first_fixture.store()?, first_fixture.paths.clone(),
-        CrewConfig { changes: Changes::Snapshots, test: Check::Auto, review: Check::Auto, ..off() }, source, NewCrew {
+        CrewConfig { changes: Changes::Snapshots, test: Check::Auto, review: Check::Always, ..off() }, source, NewCrew {
             title: "Second crew", goal: "Update sample", folder: &first_fixture.folder, preset: "default",
             extra: &[], bypass_confirmation: None,
         })?;
@@ -5032,7 +5297,7 @@ fn readonly_roles_cannot_use_always_for_session_for_commands() -> Result<()> {
         ]]),
     ].into()))?;
     let mut engine = fixture.create(CrewConfig {
-        approvals: Approvals::Auto, changes: Changes::Snapshots, test: Check::Off, review: Check::Auto, ..off()
+        approvals: Approvals::Auto, changes: Changes::Snapshots, test: Check::Off, review: Check::Always, ..off()
     })?;
     let sid = engine.id().to_owned();
     // Planner command must not offer Always for session and AlwaysPermission must be rejected.

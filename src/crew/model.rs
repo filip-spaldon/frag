@@ -55,7 +55,7 @@ names!(Approvals { Auto => "auto", Ask => "ask", Bypass => "bypass" });
 names!(Questions { Ask => "ask", Assume => "assume" });
 names!(Routing { Auto => "auto", Fixed => "fixed" });
 names!(Level { Simple => "simple", Normal => "normal", Hard => "hard" });
-names!(Check { Auto => "auto", Off => "off" });
+names!(Check { Auto => "auto", Always => "always", Off => "off" });
 names!(Status {
     Idle => "idle", Running => "running", Paused => "paused", Waiting => "waiting",
     Done => "done", Stopped => "stopped",

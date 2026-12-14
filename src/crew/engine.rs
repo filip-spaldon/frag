@@ -147,6 +147,12 @@ enum Waiting {
 }
 
 #[derive(Deserialize, Serialize)]
+struct GoalReview {
+    tasks: Vec<TaskId>,
+    fix_task: Option<TaskId>,
+}
+
+#[derive(Deserialize, Serialize)]
 struct Runtime {
     config: CrewConfig,
     goal: String,
@@ -203,6 +209,14 @@ struct Runtime {
     levels: BTreeMap<TaskId, Level>,
     #[serde(default)]
     task_routing: BTreeMap<TaskId, Routing>,
+    #[serde(default)]
+    requested_test: BTreeSet<TaskId>,
+    #[serde(default)]
+    requested_review: BTreeSet<TaskId>,
+    #[serde(default)]
+    goal_review_tasks: Vec<TaskId>,
+    #[serde(default)]
+    goal_review: Option<GoalReview>,
     /// The Planner submitted a plan for the current goal.
     #[serde(default)]
     planned: bool,
@@ -220,6 +234,15 @@ struct Runtime {
 
 impl Runtime {
     fn restart_clock(&mut self) { self.window_at = now_ms(); }
+
+    fn clear_goal_review(&mut self) {
+        self.goal_review_tasks.clear();
+        self.goal_review = None;
+    }
+
+    fn is_goal_fix(&self, id: TaskId) -> bool {
+        self.goal_review.as_ref().is_some_and(|review| review.fix_task == Some(id))
+    }
 }
 
 pub struct NewCrew<'a> {
@@ -538,6 +561,8 @@ impl Engine {
             started_at: now_ms(), window_at: 0, fixture, pending_write: None,
             limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(), memory_accepted: Some(0), head_moved: false, head_rewritten: false,
             review: None, propose: false, routing, levels: BTreeMap::new(), task_routing: BTreeMap::new(), planned: false,
+            requested_test: BTreeSet::new(), requested_review: BTreeSet::new(),
+            goal_review_tasks: Vec::new(), goal_review: None,
             plan_pending_approval: false, goal_event: 0,
             seen: BTreeMap::new(), native: BTreeMap::new(),
         };
@@ -616,7 +641,7 @@ impl Engine {
     /// proposed tasks that run only when the user picks them (`Command::RunTasks`). Returns the
     /// first check (role, task status, prompt) and the review scope, prepared before the crew exists.
     fn review_start(roles: &Roles, cfg: &CrewConfig, cwd: &Path, goal: &str) -> Option<(Role, TaskStatus, &'static str, String)> {
-        let enabled = |role: Role, check: Check| check == Check::Auto && roles.get(&role).is_some_and(Option::is_some);
+        let enabled = |role: Role, check: Check| check != Check::Off && roles.get(&role).is_some_and(Option::is_some);
         let first = if enabled(Role::Tester, cfg.test) { (Role::Tester, TaskStatus::Testing, prompts::REVIEW_TESTER) }
             else if enabled(Role::Reviewer, cfg.review) { (Role::Reviewer, TaskStatus::Reviewing, prompts::REVIEW_REVIEWER) }
             else { return None };
@@ -843,6 +868,7 @@ impl Engine {
                 let event = self.log(&tx, "user", None, &text, payload)?;
                 // Keep the original goal while unfinished tasks or a pending plan remain.
                 if start_new_goal {
+                    self.runtime.clear_goal_review();
                     self.runtime.goal.clone_from(&text);
                     self.runtime.goal_event = event;
                     if self.runtime.status != Status::Running { self.runtime.planned = false; }
@@ -912,7 +938,7 @@ impl Engine {
             }
             Command::Changes(mode) => {
                 if self.tracker.mode == mode { return Ok(()); }
-                ensure!(self.runtime.review.is_none()
+                ensure!(self.runtime.review.is_none() && self.runtime.goal_review.is_none()
                     && self.runtime.active.is_none() && self.drivers.values().all(|live| live.draining.is_none())
                     && !matches!(self.runtime.waiting, Some(Waiting::Permission { .. } | Waiting::Retry { .. }))
                     && !db::tasks(&tx, &self.sid)?.iter().any(|task|
@@ -967,6 +993,7 @@ impl Engine {
                     }
                     if spec.is_none() {
                         // Work queued for a role that is now off goes back to the Coordinator, who sees it as a turn and a decision.
+                        if role == Role::Reviewer { self.runtime.clear_goal_review(); }
                         let mut handed = 0;
                         let tasks = db::tasks(&tx, &self.sid)?;
                         for assignment in self.runtime.queue.iter_mut().filter(|assignment| assignment.role == role) {
@@ -1063,6 +1090,7 @@ impl Engine {
                     self.log(&tx, "resumed", None, "Resumed with user message", Value::Null)?;
                     let event = self.log(&tx, "user", None, &text, Value::Null)?;
                     if start_new_goal {
+                        self.runtime.clear_goal_review();
                         self.runtime.goal.clone_from(&text);
                         self.runtime.goal_event = event;
                         self.runtime.planned = false;
@@ -1108,6 +1136,7 @@ impl Engine {
                 shutdown_drivers(&mut self.drivers);
                 flush_messages(&tx, &self.sid, self.runtime.active.as_ref(), &mut self.deltas)?;
                 self.runtime.queue.clear();
+                if self.runtime.goal_review.is_some() { self.runtime.clear_goal_review(); }
                 if let Some(turn) = self.runtime.active.take() {
                     log_turn_usage(&tx, &self.sid, turn.assignment.role, turn.assignment.task, turn.event_id, turn.usage)?;
                 }
@@ -1138,6 +1167,7 @@ impl Engine {
                         "stop" => self.runtime.queue.clear(),
                         _ => bail!("answer retry, skip, or stop"),
                     }
+                    if text != "retry" && self.runtime.is_goal_fix(task) { self.runtime.clear_goal_review(); }
                     self.runtime.waiting = None;
                     self.runtime.status = if text == "stop" { Status::Stopped } else { Status::Running };
                     if text != "stop" {
@@ -2487,8 +2517,11 @@ fn edit_path(tracker: &Tracker, paths: &Paths, role: Role, path: &Path) -> Resul
 }
 
 fn has_unfinished_tasks(db: &Connection, sid: &str) -> Result<bool> {
-    Ok(db::tasks(db, sid)?.iter().any(|task| !matches!(task.status,
-        TaskStatus::Accepted | TaskStatus::Skipped | TaskStatus::Proposed)))
+    Ok(!all_finished(&db::tasks(db, sid)?))
+}
+
+fn all_finished(tasks: &[Task]) -> bool {
+    tasks.iter().all(|task| matches!(task.status, TaskStatus::Accepted | TaskStatus::Skipped | TaskStatus::Proposed))
 }
 
 fn require_accepts_message(status: Status) -> Result<()> {
@@ -2701,6 +2734,10 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
         if handed_off {
             return Ok(false);
         }
+        // Skipping the last pending task can also finish a goal with deferred checks.
+        if !workflow.state.goal_review_tasks.is_empty() && workflow.start_goal_review(&db::tasks(db, sid)?)? {
+            return Ok(false);
+        }
         // A rejected action gets a follow-up with its error, even when nothing else is queued.
         if rejected.is_empty() && workflow.state.question.is_none()
             && (!turn.assignment.followup || !text.trim().is_empty())
@@ -2775,14 +2812,15 @@ fn handoff_recovery_assignment(role: Role) -> Assignment {
     ))
 }
 
-/// Tasks from a tool call with their levels (missing means normal).
-fn task_inputs(tasks: &Value) -> Result<(Vec<TaskInput>, Vec<Level>)> {
-    let mut tasks = tasks.as_array().cloned().unwrap_or_default();
-    let levels = tasks.iter_mut().map(|task| task.as_object_mut().and_then(|fields| fields.remove("level")).map_or(Ok(Level::Normal),
-        |level| serde_json::from_value(level).context("expected level simple, normal or hard"))).collect::<Result<_>>()?;
-    let inputs: Vec<TaskInput> = serde_json::from_value(Value::Array(tasks))?;
+/// Routing and check requests live in the runtime, separate from the task card.
+fn task_inputs(tasks: &[Value]) -> Result<Vec<TaskInput>> {
+    let mut cards = tasks.to_vec();
+    for fields in cards.iter_mut().filter_map(Value::as_object_mut) {
+        for key in ["level", "test", "review"] { fields.remove(key); }
+    }
+    let inputs: Vec<TaskInput> = serde_json::from_value(Value::Array(cards))?;
     db::validate_tasks(&inputs)?;
-    Ok((inputs, levels))
+    Ok(inputs)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2829,23 +2867,25 @@ impl Workflow<'_> {
         match name {
             "crew_run" => self.run(args),
             "crew_set_tasks" | "crew_submit_plan" => {
-                let (inputs, levels) = task_inputs(&args["tasks"])?;
+                let items = args["tasks"].as_array().context("missing tasks")?;
+                let inputs = task_inputs(items)?;
                 if name == "crew_submit_plan" && let Some(id) = task {
                     if self.turn.assignment.expand_plan {
                         let first = &inputs[0];
                         self.db.execute("UPDATE crew_tasks SET title=?3,details_md=?4,verify_md=?5 WHERE session_id=?1 AND id=?2",
                             params![self.sid, id, first.title, first.details_md, first.verify_md])?;
-                        self.state.levels.insert(id, levels[0]);
-                        if inputs.len() > 1 { self.add_tasks(&inputs[1..], &levels[1..])?; }
+                        self.plan_task(id, &items[0])?;
+                        if inputs.len() > 1 { self.add_tasks(&inputs[1..], &items[1..])?; }
                         self.present_plan(self.task(id)?.ord, &inputs)?;
                     } else {
+                        for item in items { self.request_checks(id, item); }
                         self.plan_retry(id, &args["tasks"])?;
                     }
                     self.state.planned = true;
                     return Ok(Outcome::Handoff);
                 }
                 let first: i64 = self.db.query_row("SELECT COALESCE(MAX(ord),0)+1 FROM crew_tasks WHERE session_id=?1", [self.sid], |row| row.get(0))?;
-                self.add_tasks(&inputs, &levels)?;
+                self.add_tasks(&inputs, items)?;
                 // Proposal mode lasts until the user picks tasks or writes: every batch stays proposed.
                 if name == "crew_set_tasks" && self.proposing() {
                     self.db.execute("UPDATE crew_tasks SET status='proposed' WHERE session_id=?1 AND ord>=?2", params![self.sid, first])?;
@@ -2875,6 +2915,7 @@ impl Workflow<'_> {
                     (TaskStatus::Pending, TaskStatus::Skipped) | (TaskStatus::Skipped, TaskStatus::Pending)),
                     "only pending or skipped tasks may be changed manually");
                 db::status(self.db, self.sid, task.id, status)?;
+                if status == TaskStatus::Skipped && self.state.is_goal_fix(task.id) { self.state.clear_goal_review(); }
                 self.event("task", args["note"].as_str().unwrap(), json!({"task":task.id,"status":status}))?;
                 Ok(Outcome::Handled)
             }
@@ -2918,7 +2959,7 @@ impl Workflow<'_> {
                 let task = self.task(task.context("executor has no task")?)?;
                 ensure!(task.status == TaskStatus::Running, "task is not executing");
                 let stat = self.capture(task.id, false)?;
-                if !stat.files.is_empty() && self.state.config.test == Check::Auto && self.enabled(Role::Tester) {
+                if self.needs_test(&task, &stat) {
                     db::status(self.db, self.sid, task.id, TaskStatus::Testing)?;
                     self.queue("test", Role::Tester, Some(task.id), format!("Test task {}: {}", task.ord, task.input.title));
                 } else {
@@ -2927,6 +2968,21 @@ impl Workflow<'_> {
                 Ok(Outcome::Handoff)
             }
             "crew_test" | "crew_review" if task.is_some() && task == self.state.review => self.review_report(name, args),
+            // Once a fix exists, only a review of that task can close the goal review.
+            "crew_review" if task.is_none() && self.state.goal_review.as_ref().is_some_and(|r| r.fix_task.is_none()) => {
+                if args["verdict"] == "fail" {
+                    self.goal_review_failed(args)?;
+                } else {
+                    self.state.goal_review = None;
+                    self.event("accepted", "Final review passed", Value::Null)?;
+                    self.coordinator("final_summary", None, "Final review passed. Summarize the result for the user.");
+                }
+                Ok(Outcome::Handoff)
+            }
+            "crew_test" | "crew_review" if task.is_none() => {
+                self.coordinator("final_summary", None, "Report the requested check and its findings to the user.");
+                Ok(Outcome::Handoff)
+            }
             "crew_test" | "crew_review" => {
                 let task = self.task(task.context("check has no task")?)?;
                 let (status, column, result) = if name == "crew_test" {
@@ -2944,9 +3000,13 @@ impl Workflow<'_> {
                     return Ok(Outcome::Handoff);
                 }
                 if args[result] == "fail" {
+                    if name == "crew_review" && self.state.is_goal_fix(task.id) {
+                        self.db.execute("UPDATE crew_tasks SET details_md=?3 WHERE session_id=?1 AND id=?2",
+                            params![self.sid, task.id, prompts::findings(args)])?;
+                    }
                     self.check_failed(&task, &args.to_string())?;
                 } else if name == "crew_test" && (self.tracker.mode != Changes::Git
-                    || self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)) {
+                    || self.review_after_test(&task)) {
                     let stat = self.capture(task.id, false)?;
                     self.review_or_accept(&task, &stat)?;
                 } else {
@@ -2971,7 +3031,7 @@ impl Workflow<'_> {
         if name == "crew_test" { self.capture(task.id, true)?; }
         self.db.execute(&format!("UPDATE crew_tasks SET {column}=?3 WHERE session_id=?1 AND id=?2"),
             params![self.sid, task.id, args.to_string()])?;
-        if name == "crew_test" && self.state.config.review == Check::Auto && self.enabled(Role::Reviewer) {
+        if name == "crew_test" && self.state.config.review != Check::Off && self.enabled(Role::Reviewer) {
             db::status(self.db, self.sid, task.id, TaskStatus::Reviewing)?;
             self.queue("review_only", Role::Reviewer, Some(task.id), prompts::REVIEW_REVIEWER);
             return Ok(Outcome::Handoff);
@@ -3008,7 +3068,8 @@ impl Workflow<'_> {
                 let next = tasks.iter().find(|t| t.status == TaskStatus::Running)
                     .or_else(|| tasks.iter().find(|t| t.status == TaskStatus::Pending));
                 ensure!(id.is_none_or(|id| next.is_some_and(|next| next.ord == id || next.id == id)), "only the next task can be executed");
-                self.dispatch(next, text, level)?;
+                let task = self.dispatch(next, text, level)?;
+                self.request_checks(task, args);
             }
             Role::Planner => {
                 // A plan would add pending tasks: the review report proposes findings itself.
@@ -3017,7 +3078,18 @@ impl Workflow<'_> {
                 self.queue("plan", role, None, text);
                 self.state.queue[0].level = Some(level.unwrap_or(Level::Normal));
             }
-            Role::Tester | Role::Reviewer => bail!("checks start from the task workflow"),
+            Role::Tester | Role::Reviewer => {
+                ensure!(args["requested"] == true, "checks start from the task workflow");
+                let mut instruction = text.to_owned();
+                if let Some(number) = id {
+                    let tasks = db::tasks(self.db, self.sid)?;
+                    let task = tasks.iter().find(|t| t.ord == number).or_else(|| tasks.iter().find(|t| t.id == number))
+                        .context("task does not belong to this crew")?;
+                    instruction = format!("Task {}: {}\n{text}", task.ord, task.input.title);
+                    self.request_checks(task.id, args);
+                }
+                self.queue("requested_check", role, None, format!("{instruction}\nReport the requested check without changing files."));
+            }
             Role::Coordinator => unreachable!(),
         }
         Ok(Outcome::Handoff)
@@ -3025,9 +3097,10 @@ impl Workflow<'_> {
 
     /// Sends `next`, or a task made from the instruction, to the Executor. With automatic routing
     /// hard work without a plan goes to the Planner first and simple work runs light.
-    fn dispatch(&mut self, next: Option<&Task>, text: &str, level: Option<Level>) -> Result<()> {
+    fn dispatch(&mut self, next: Option<&Task>, text: &str, level: Option<Level>) -> Result<TaskId> {
         let known = next.and_then(|task| self.state.levels.get(&task.id).copied());
         let level = match (known, level) {
+            _ if next.is_some_and(|task| self.state.is_goal_fix(task.id)) => Level::Hard,
             // A tried task never goes back to a lower level.
             (Some(known), Some(level)) if next.is_some_and(|task| task.tries > 0) => known.max(level),
             (known, level) => level.or(known).unwrap_or(Level::Normal),
@@ -3035,19 +3108,19 @@ impl Workflow<'_> {
         let task = match next {
             Some(task) => task.clone(),
             None => {
-                self.add_tasks(&[prompts::task_from(text)], &[level])?;
+                db::add_tasks(self.db, self.sid, &[prompts::task_from(text)])?;
                 db::tasks(self.db, self.sid)?.pop().context("missing new task")?
             }
         };
         ensure!(task.tries < self.state.config.max_tries, "task try limit reached");
         let auto = *self.state.task_routing.entry(task.id).or_insert(self.state.routing) == Routing::Auto;
         self.state.levels.insert(task.id, level);
-        if auto && level == Level::Hard && !self.state.planned && self.enabled(Role::Planner) {
+        if auto && level == Level::Hard && !self.state.planned && !self.state.is_goal_fix(task.id) && self.enabled(Role::Planner) {
             let mut planner = Assignment::new(if next.is_none() { "plan" } else { "plan_retry" }, Role::Planner, Some(task.id), prompts::plan_first(text));
             planner.expand_plan = next.is_none();
             self.event("planner_first", "Hard work: the Planner goes first", json!({"level":level,"task":task.id}))?;
             self.state.queue.push_front(planner);
-            return Ok(());
+            return Ok(task.id);
         }
         self.tracker.begin_task(task.id, &task.input.title)?;
         self.db.execute("UPDATE crew_tasks SET status='running',tries=tries+1,before_ref=?3,test_json=NULL,review_json=NULL
@@ -3058,22 +3131,34 @@ impl Workflow<'_> {
             "instruction":text,"task":task.id,"snapshot":self.tracker.mode == Changes::Snapshots && task.tries == 0}))?;
         self.queue(if task.tries == 0 { "execute" } else { "rework" }, Role::Executor, Some(task.id), text);
         self.state.queue[0].light = auto && level == Level::Simple;
+        Ok(task.id)
+    }
+
+    fn request_checks(&mut self, id: TaskId, args: &Value) {
+        if args["test"] == true { self.state.requested_test.insert(id); }
+        if args["review"] == true { self.state.requested_review.insert(id); }
+    }
+
+    fn plan_task(&mut self, id: TaskId, args: &Value) -> Result<()> {
+        let level = args["level"].as_str().unwrap_or("normal").parse()?;
+        self.state.levels.insert(id, level);
+        self.request_checks(id, args);
         Ok(())
     }
 
-    fn add_tasks(&mut self, inputs: &[TaskInput], levels: &[Level]) -> Result<()> {
+    fn add_tasks(&mut self, inputs: &[TaskInput], items: &[Value]) -> Result<()> {
         db::add_tasks(self.db, self.sid, inputs)?;
         let tasks = db::tasks(self.db, self.sid)?;
         let new = &tasks[tasks.len() - inputs.len()..];
-        self.state.levels.extend(new.iter().map(|task| task.id).zip(levels.iter().copied()));
+        for (task, item) in new.iter().zip(items) { self.plan_task(task.id, item)?; }
         Ok(())
     }
 
     fn present_plan(&mut self, first: i64, inputs: &[TaskInput]) -> Result<()> {
         let last: i64 = self.db.query_row("SELECT MAX(ord) FROM crew_tasks WHERE session_id=?1", [self.sid], |row| row.get(0))?;
         self.event("plan", "Planner submitted a plan", json!({"first":first,"last":last,
-            "test": self.state.config.test == Check::Auto && self.enabled(Role::Tester),
-            "review": self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)}))?;
+            "test": self.state.config.test != Check::Off && self.enabled(Role::Tester),
+            "review": self.state.config.review != Check::Off && self.enabled(Role::Reviewer)}))?;
         self.state.plan_pending_approval = true;
         let titles = inputs.iter().take(6).map(|t| t.title.as_str()).collect::<Vec<_>>().join(", ");
         self.coordinator("plan_summary", None, &format!(
@@ -3088,15 +3173,15 @@ impl Workflow<'_> {
         let details = prompts::short(&format!("{}\n\nPlan:\n{}", task.input.details_md, prompts::plan_steps(steps)), 16_000);
         self.db.execute("UPDATE crew_tasks SET details_md=?3 WHERE session_id=?1 AND id=?2", params![self.sid, id, details])?;
         self.event("plan", "Planner submitted a plan", json!({"first":task.ord,"last":task.ord,
-            "test": self.state.config.test == Check::Auto && self.enabled(Role::Tester),
-            "review": self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)}))?;
+            "test": self.state.config.test != Check::Off && self.enabled(Role::Tester),
+            "review": self.state.config.review != Check::Off && self.enabled(Role::Reviewer)}))?;
         self.coordinator("plan_summary", Some(id), &format!("The plan for task {} is ready. Assign the Executor to continue it.", task.ord));
         Ok(())
     }
 
     /// Raises a task one level for its next try. False when it is already hard.
     fn escalate(&mut self, task: &Task, why: &str) -> Result<bool> {
-        let level = self.state.levels.get(&task.id).copied().unwrap_or(Level::Normal);
+        let level = self.task_level(task.id);
         let Some(next) = level.next() else { return Ok(false) };
         self.state.levels.insert(task.id, next);
         self.event("level", &format!("Task {} goes up from {level} to {next}: {why}", task.ord), json!({"from":level,"to":next}))?;
@@ -3116,10 +3201,54 @@ impl Workflow<'_> {
         Ok(stat)
     }
 
+    fn task_is_auto(&self, id: TaskId) -> bool {
+        *self.state.task_routing.get(&id).unwrap_or(&self.state.routing) == Routing::Auto
+    }
+
+    fn task_level(&self, id: TaskId) -> Level {
+        self.state.levels.get(&id).copied().unwrap_or(Level::Normal)
+    }
+
+    fn needs_test(&self, task: &Task, stat: &DiffStat) -> bool {
+        if !self.enabled(Role::Tester) { return false; }
+        if self.state.requested_test.contains(&task.id) { return true; }
+        if stat.files.is_empty() { return false; }
+        match self.state.config.test {
+            Check::Off => false,
+            Check::Always => true,
+            Check::Auto => !self.task_is_auto(task.id) || self.task_level(task.id) != Level::Simple,
+        }
+    }
+
+    fn review_each_change(&self, id: TaskId) -> bool {
+        match self.state.config.review {
+            Check::Off => false,
+            Check::Always => true,
+            Check::Auto => !self.task_is_auto(id),
+        }
+    }
+
+    fn needs_per_task_review(&self, task: &Task, stat: &DiffStat) -> bool {
+        self.enabled(Role::Reviewer) && (self.state.requested_review.contains(&task.id)
+            || !stat.files.is_empty() && self.review_each_change(task.id))
+    }
+
+    // In Git mode keep the pre-test capture unless a Reviewer will check a new capture.
+    fn review_after_test(&self, task: &Task) -> bool {
+        self.enabled(Role::Reviewer) && (self.state.is_goal_fix(task.id)
+            || self.state.requested_review.contains(&task.id) || self.review_each_change(task.id))
+    }
+
     fn review_or_accept(&mut self, task: &Task, stat: &DiffStat) -> Result<()> {
-        if !stat.files.is_empty() && self.state.config.review == Check::Auto && self.enabled(Role::Reviewer) {
+        let fix = self.state.is_goal_fix(task.id) && self.enabled(Role::Reviewer);
+        if fix || self.needs_per_task_review(task, stat) {
             db::status(self.db, self.sid, task.id, TaskStatus::Reviewing)?;
-            self.queue("review", Role::Reviewer, Some(task.id), format!("Review task {}: {}", task.ord, task.input.title));
+            let mut text = format!("Review task {}: {}", task.ord, task.input.title);
+            if fix {
+                text.push_str(&format!("\nUse crew_diff with task {} to verify every final review finding is fixed. \
+                    Check for regressions and report in one crew_review call.", task.ord));
+            }
+            self.queue("review", Role::Reviewer, Some(task.id), text);
         } else {
             self.accept(task.id)?;
         }
@@ -3136,12 +3265,56 @@ impl Workflow<'_> {
         db::status(self.db, self.sid, id, TaskStatus::Accepted)?;
         let tasks = db::tasks(self.db, self.sid)?;
         let task = tasks.iter().find(|task| task.id == id).context("task does not belong to this crew")?;
+        let fix = self.state.is_goal_fix(id);
+        if !fix && self.task_is_auto(id) && self.task_level(id) == Level::Hard
+            && self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)
+            && !stat.files.is_empty() && !self.state.requested_review.contains(&id)
+            && !self.state.goal_review_tasks.contains(&id) {
+            self.state.goal_review_tasks.push(id);
+        }
         self.event("accepted", &format!("Accepted task {}", task.ord), json!({"task_ord":task.ord,
             "files":stat.files.len(),"stat":stat.stat.lines().last(),"snapshot":self.tracker.mode == Changes::Snapshots,
-            "all_done":tasks.iter().all(|task| matches!(task.status, TaskStatus::Accepted | TaskStatus::Skipped))}))?;
+            "all_done":all_finished(&tasks)}))?;
+        if fix {
+            self.state.goal_review = None;
+        } else if self.start_goal_review(&tasks)? {
+            return Ok(());
+        }
         let summary = if stat.files.is_empty() { "Task accepted.".into() }
             else { format!("Task accepted, {} changed files.", stat.files.len()) };
         self.coordinator("final_summary", Some(id), &summary);
+        Ok(())
+    }
+
+    fn start_goal_review(&mut self, tasks: &[Task]) -> Result<bool> {
+        if self.state.goal_review_tasks.is_empty() || self.state.goal_review.is_some() || self.state.review.is_some()
+            || self.state.config.review != Check::Auto || !self.enabled(Role::Reviewer) || !all_finished(tasks) {
+            return Ok(false);
+        }
+        let covered: Vec<_> = tasks.iter().filter(|task| self.state.goal_review_tasks.contains(&task.id)).collect();
+        let numbers: Vec<_> = covered.iter().map(|task| task.ord).collect();
+        self.event("review_start", "Final review of the goal's changes",
+            json!({"tasks":self.state.goal_review_tasks,"task_ords":numbers}))?;
+        self.state.goal_review = Some(GoalReview {
+            tasks: std::mem::take(&mut self.state.goal_review_tasks), fix_task: None,
+        });
+        self.queue("final_review", Role::Reviewer, None, prompts::final_review(&covered));
+        Ok(true)
+    }
+
+    fn goal_review_failed(&mut self, args: &Value) -> Result<()> {
+        self.event("check_failed", &args.to_string(), Value::Null)?;
+        let input = TaskInput {
+            title: "Address final review findings".into(),
+            details_md: prompts::findings(args),
+            verify_md: "Verify every review finding is fixed and no regressions were introduced.".into(),
+        };
+        db::add_tasks(self.db, self.sid, &[input])?;
+        let id = self.db.last_insert_rowid();
+        self.state.levels.insert(id, Level::Hard);
+        self.state.task_routing.insert(id, Routing::Auto);
+        self.state.goal_review.as_mut().context("no goal review running")?.fix_task = Some(id);
+        self.coordinator("rework", Some(id), "Final review failed. Assign the Executor to fix all findings in the new task.");
         Ok(())
     }
 

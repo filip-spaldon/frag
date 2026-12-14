@@ -1348,6 +1348,17 @@ fn memory_tab_publish_dialog_gate1_secret_warning_and_responsive_render() {
         assert!(!out.contains("sk-ant-api03"), "{w}x{h} must never expose raw secret:\n{out}");
     }
 
+    let Some(Dialog::Publish(p)) = &mut f.app.dialog else { panic!() };
+    let original = p.topics_input.clone();
+    p.topics_input.set(&format!("{}ending", "a".repeat(120)));
+    p.field = 0;
+    let at = locate(&mut f.app, "ending");
+    click(&mut f.app, at);
+    let Some(Dialog::Publish(p)) = &mut f.app.dialog else { panic!() };
+    assert_eq!(p.topics_input.before_cursor().len(), 120);
+    p.topics_input = original;
+    p.field = 0;
+
     // Cycle workspace with Right arrow, then toggle --redact with 'x'.
     f.app.on_key(code(KeyCode::Right));
     f.app.on_key(ch('x'));
@@ -1683,6 +1694,13 @@ fn enter_on_unpulled_rw_remote_session_opens_pull_picker() {
     assert_eq!(p.cwd.text(), "/work/alpha");
     let out = render(&mut f.app, 100, 24);
     assert!(out.contains("Pull shared session") && out.contains("Agent") && out.contains("Folder"), "{out}");
+    let Some(Dialog::PullRemote(p)) = &mut f.app.dialog else { panic!() };
+    p.field = 0;
+    p.cwd.set(&format!("{}ending", "a".repeat(120)));
+    let at = locate(&mut f.app, "ending");
+    click(&mut f.app, at);
+    let Some(Dialog::PullRemote(p)) = &f.app.dialog else { panic!() };
+    assert_eq!(p.cwd.before_cursor().len(), 120);
 }
 
 #[test]

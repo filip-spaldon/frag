@@ -1212,7 +1212,7 @@ fn field(label: &str, value: String, active: bool) -> Line<'static> {
 fn input_field(label: &str, value: &Input, active: bool, width: usize, style: Style) -> (Line<'static>, Option<usize>) {
     let mut prefix = field_head(label, active);
     prefix.push(Span::raw(" "));
-    value.line(Line::from(prefix), width, if active { theme::selected().patch(style) } else { style }, active)
+    value.layout_line(Line::from(prefix), width, if active { theme::selected().patch(style) } else { style }, active)
 }
 
 fn folder_field(value: &Input, state: FolderState, active: bool, width: usize) -> (Line<'static>, Option<usize>) {
@@ -1603,7 +1603,7 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
             Dialog::PullRemote(d) if !d.create && *source == 2 => select(0),
             Dialog::PullRemote(d) if !d.create && *source == 3 => {
                 select(1);
-                d.cwd.mouse_line(area, col.unwrap_or(13 + Line::raw(d.cwd.before_cursor()).width()));
+                if let Some(column) = col { d.cwd.mouse_line(area, *column); }
             }
             Dialog::Divergence(_) if (2..4).contains(source) => select(*source - 2),
             Dialog::ShareSession(d) => match &d.kind {
@@ -1626,7 +1626,11 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
     let lines: Vec<_> = body.into_iter().map(|(line, _, _)| line).chain(tail).collect();
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(lines).block(block), r);
-    if let Some((row, column)) = cursor { crew_input::place_cursor(f, inner, Some(column), row); }
+    if let Some((row, column)) = cursor
+        && !matches!(dialog, Dialog::PullRemote(p) if p.field != 1 || p.create)
+    {
+        crew_input::place_cursor(f, inner, Some(column), row);
+    }
 }
 
 /// The grapheme clusters of `text` with their byte offsets and display widths, measured as
@@ -2149,10 +2153,10 @@ fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {
     )));
     mouse::hit(mouse::row(inner, 1), Target::Row(0, "workspace".into()));
     mouse::hit(mouse::row(inner, 2), Target::Row(1, "topics".into()));
-    p.topics_input.mouse_line(mouse::row(inner, 2), cursor.unwrap_or(13 + Line::raw(p.topics_input.before_cursor()).width()));
+    if let Some(column) = cursor { p.topics_input.mouse_line(mouse::row(inner, 2), column); }
     mouse::hints(mouse::row(inner, v.len() - 1), v.last().unwrap());
     f.render_widget(Paragraph::new(v), inner);
-    crew_input::place_cursor(f, inner, cursor, 2);
+    crew_input::place_cursor(f, inner, cursor.filter(|_| p.field == 1), 2);
 }
 
 /// The quota as the Usage dialog shows it.

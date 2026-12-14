@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+type RoutedSpec = (RoleConfig, Option<(String, String)>);
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Assignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,6 +36,8 @@ struct Assignment {
     /// Simple work: runs on the Coordinator's agent and model at its lowest effort.
     #[serde(default)]
     light: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    step_up_effort: bool,
     #[serde(default)]
     expand_plan: bool,
     #[serde(default)]
@@ -48,7 +52,7 @@ struct Assignment {
 
 impl Assignment {
     fn new(reason: &str, role: Role, task: Option<TaskId>, text: impl Into<String>) -> Self {
-        Self { reason: Some(reason.into()), role, task, text: text.into(), followup: false, propose: false, light: false, expand_plan: false, level: None, message: None, again: None }
+        Self { reason: Some(reason.into()), role, task, text: text.into(), followup: false, propose: false, light: false, step_up_effort: false, expand_plan: false, level: None, message: None, again: None }
     }
 }
 
@@ -86,7 +90,7 @@ struct Turn {
     driver_id: Option<String>,
     #[serde(default)]
     memory_pass: bool,
-    /// What a light turn runs on instead of the role's own config.
+    /// What an automatically routed turn runs on instead of the role's own config.
     #[serde(default)]
     spec: Option<RoleConfig>,
 }
@@ -1530,20 +1534,39 @@ impl Engine {
             }
         }
         let at = self.runtime.queue.iter().position(|a| self.runnable(a)).context("no turn queued")?;
-        let light = if self.runtime.queue[at].light {
-            let role = self.runtime.queue[at].role;
-            let Some(spec) = self.light_spec(role)? else {
+        let queued = &self.runtime.queue[at];
+        let role = queued.role;
+        let (spec, raised) = if queued.light || queued.step_up_effort {
+            let resolved = if queued.light {
+                self.light_spec(role)?.map(|spec| (spec, None))
+            } else {
+                self.stepped_up_spec(role)?
+            };
+            let Some((spec, raised)) = resolved else {
                 // A catalog probe must not block processing Pause, Stop or Quit.
                 thread::sleep(Duration::from_millis(25));
                 return Ok(false);
             };
-            Some(spec)
-        } else { None };
+            (Some(spec), raised)
+        } else { (None, None) };
         let assignment = self.runtime.queue.remove(at).context("no turn queued")?;
         self.last_activity = None;
         self.open_tools.clear();
         let tx = self.store.immediate_tx()?;
-        begin_turn(&tx, &self.sid, &mut self.runtime, assignment, light, false)?;
+        if let Some((from, to)) = raised {
+            let mut text = format!("Executor effort raised from {from} to {to}");
+            let mut payload = json!({"role":role,"from":from,"to":to});
+            if let Some(id) = assignment.task {
+                let ord: i64 = tx.query_row("SELECT ord FROM crew_tasks WHERE session_id=?1 AND id=?2",
+                    params![self.sid, id], |row| row.get(0))?;
+                text.push_str(&format!(" for task {ord}"));
+                payload["task_ord"] = json!(ord);
+            }
+            db::event(&tx, &self.sid, EventInput {
+                kind: "level", role: Some(role), task: assignment.task, parent: None, text: &text, payload,
+            })?;
+        }
+        begin_turn(&tx, &self.sid, &mut self.runtime, assignment, spec, false)?;
         self.checkpoint(&tx)?;
         tx.commit()?;
         Ok(true)
@@ -1859,23 +1882,43 @@ impl Engine {
         Some(RoleConfig { subagents: own.subagents, ..coordinator })
     }
 
+    /// Outer None means the probe is pending. A missing model or unavailable catalog gives Some(None).
+    fn catalog_model(&mut self, agent: AgentKind, model_id: &str) -> Option<Option<&crate::live::ModelInfo>> {
+        use std::sync::mpsc::TryRecvError;
+        if !self.catalogs.contains_key(&agent) && let DriverSource::Real(factory) = &self.source {
+            let query = self.catalog_queries.entry(agent).or_insert_with(|| factory.models(&self.paths, agent));
+            let models = match query.try_recv() {
+                Ok(models) => models,
+                Err(TryRecvError::Disconnected) => Vec::new(),
+                Err(TryRecvError::Empty) => return None,
+            };
+            self.catalog_queries.remove(&agent);
+            self.catalogs.insert(agent, models);
+        }
+        Some(self.catalogs.get(&agent).into_iter().flatten().find(|model| {
+            if model_id.is_empty() || agent == AgentKind::Claude && model_id == "default" { model.default }
+            else { model.id == model_id || model.resolved == model_id }
+        }))
+    }
+
+    fn stepped_up_spec(&mut self, role: Role) -> Result<Option<RoutedSpec>> {
+        let mut own = self.role_spec(role, false).with_context(|| format!("role {role} is off"))?;
+        let Some(model) = self.catalog_model(own.agent, &own.model) else { return Ok(None) };
+        let raised = model.and_then(|model| {
+            let current = if own.effort.is_empty() { model.default_effort.as_deref() } else { Some(own.effort.as_str()) }?;
+            let idx = model.efforts.iter().position(|effort| effort == current)?;
+            let next = model.efforts.get(idx + 1)?;
+            (next != current).then(|| (current.to_owned(), next.clone()))
+        });
+        if let Some((_, next)) = &raised { own.effort.clone_from(next); }
+        Ok(Some((own, raised)))
+    }
+
     /// `role_spec` of simple work at the lowest effort the agent offers for the model. Without a
     /// catalog the Coordinator's effort stays.
     fn light_spec(&mut self, role: Role) -> Result<Option<RoleConfig>> {
         let mut spec = self.role_spec(role, true).with_context(|| format!("role {role} is off"))?;
-        use std::sync::mpsc::TryRecvError;
-        if !self.catalogs.contains_key(&spec.agent) && let DriverSource::Real(factory) = &self.source {
-            let query = self.catalog_queries.entry(spec.agent).or_insert_with(|| factory.models(&self.paths, spec.agent));
-            let models = match query.try_recv() {
-                Ok(models) => models,
-                Err(TryRecvError::Disconnected) => Vec::new(),
-                Err(TryRecvError::Empty) => return Ok(None),
-            };
-            self.catalog_queries.remove(&spec.agent);
-            self.catalogs.insert(spec.agent, models);
-        }
-        let model = self.catalogs.get(&spec.agent).into_iter().flatten().find(|model| if spec.model.is_empty() || spec.agent == AgentKind::Claude && spec.model == "default" { model.default }
-            else { model.id == spec.model || model.resolved == spec.model });
+        let Some(model) = self.catalog_model(spec.agent, &spec.model) else { return Ok(None) };
         // Catalogs list efforts from the lowest up.
         if let Some(model) = model { spec.effort = model.efforts.first().cloned().unwrap_or_default(); }
         Ok(Some(spec))
@@ -3164,7 +3207,9 @@ impl Workflow<'_> {
             json!({"task_ord":task.ord,"try":task.tries + 1,"level":level,
             "instruction":text,"task":task.id,"snapshot":self.tracker.mode == Changes::Snapshots && task.tries == 0}))?;
         self.queue(if task.tries == 0 { "execute" } else { "rework" }, Role::Executor, Some(task.id), text);
-        self.state.queue[0].light = auto && level == Level::Simple;
+        let assignment = &mut self.state.queue[0];
+        assignment.light = auto && level == Level::Simple;
+        assignment.step_up_effort = auto && !assignment.light && (level == Level::Hard || task.tries > 0);
         Ok(task.id)
     }
 

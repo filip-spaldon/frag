@@ -4106,6 +4106,84 @@ fn routing_uses_only_the_live_effort_and_keeps_executor_access_and_approvals() -
     Ok(())
 }
 
+fn check_executor_effort(routing: Routing, level: &str, effort: &str, expected: [&str; 2]) -> Result<()> {
+    let script = Script([
+        (Role::Coordinator, vec![vec![call("crew_run", json!({
+            "role":"executor","instruction":"Update the sample","level":level,"test":true
+        }))], vec![message("Done.")]]),
+        (Role::Executor, vec![vec![write("sample", "first"), done()], vec![write("sample", "fixed"), done()]]),
+        (Role::Tester, vec![vec![test("fail")], vec![test("pass")]]),
+        (Role::Reviewer, vec![vec![review("pass")]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    stats.lock().unwrap().catalog = Some(crate::live::ModelInfo {
+        id: "sample-model".into(), efforts: vec!["low".into(), "medium".into(), "high".into()],
+        default_effort: Some("medium".into()), ..Default::default()
+    });
+    engine.command(Command::SetRole(Role::Planner, None))?;
+    engine.command(Command::Routing(routing))?;
+    engine.command(Command::SetRole(Role::Executor, Some(RoleConfig {
+        agent: AgentKind::Codex, model: "sample-model".into(), effort: effort.into(), subagents: vec![],
+    })))?;
+    drive(&mut engine)?;
+    let events = db::events(&fixture.store()?.conn, engine.id())?;
+    let turns: Vec<_> = events.iter().enumerate()
+        .filter(|(_, event)| event.kind == "turn" && event.role == Some(Role::Executor)).collect();
+    assert_eq!(turns.len(), 2);
+    let mut changes = 0;
+    for (i, (at, turn)) in turns.into_iter().enumerate() {
+        assert_eq!(turn.payload["try"], i + 1);
+        assert_eq!(turn.payload["level"], if i == 0 { level } else if level == "simple" { "normal" } else { "hard" });
+        assert_eq!(turn.payload["effort"], expected[i]);
+        if expected[i] != effort {
+            changes += 1;
+            let event = &events[at - 1];
+            let from = if effort.is_empty() { "medium" } else { effort };
+            assert_eq!(event.kind, "level");
+            assert_eq!(event.text, format!("Executor effort raised from {from} to {} for task 1", expected[i]));
+            assert_eq!(event.payload, json!({"role":"executor","from":from,"to":expected[i],"task_ord":1}));
+        }
+    }
+    assert_eq!(events.iter().filter(|e| e.kind == "level" && e.payload["role"] == "executor").count(), changes);
+    let stats = stats.lock().unwrap();
+    let first = stats.builds.iter().position(|(role, _)| *role == Role::Executor).unwrap();
+    assert_eq!(stats.built_specs[first].effort, expected[0]);
+    if level == "simple" {
+        let retry = stats.builds.iter().position(|build| *build == (Role::Executor, AgentKind::Codex)).unwrap();
+        assert_eq!(stats.built_specs[retry].effort, expected[1]);
+    } else if expected[0] != expected[1] {
+        assert!(stats.models.contains(&("sample-model".into(), Some(expected[1].into()))));
+    }
+    Ok(())
+}
+
+#[test]
+fn executor_effort_steps_up_one_catalog_level_on_hard_and_failed_check_in_auto_routing() -> Result<()> {
+    check_executor_effort(Routing::Auto, "normal", "low", ["low", "medium"])?;
+    check_executor_effort(Routing::Auto, "simple", "low", ["low", "medium"])?;
+    check_executor_effort(Routing::Auto, "hard", "", ["high", "high"])?;
+    check_executor_effort(Routing::Auto, "hard", "high", ["high", "high"])?;
+    check_executor_effort(Routing::Auto, "hard", "unknown", ["unknown", "unknown"])
+}
+
+#[test]
+fn fixed_routing_does_not_step_up_executor_effort_on_hard_or_rework() -> Result<()> {
+    check_executor_effort(Routing::Fixed, "hard", "low", ["low", "low"])
+}
+
+#[test]
+fn executor_verifies_every_requirement_before_crew_done() {
+    for prompt in [prompts::default_prompt(Role::Executor), prompts::executor_handoff(AgentKind::Claude),
+        prompts::executor_handoff(AgentKind::Codex), prompts::executor_handoff(AgentKind::Agy)] {
+        assert!(prompt.contains("Before calling crew_done, check every requirement"));
+        assert!(prompt.contains("every requirement from the user's request for this task"));
+        assert!(prompt.contains("In verification, state how you verified each requirement"));
+        assert!(prompt.contains("concrete limitation"));
+        assert!(prompt.contains("Never omit a requested feature or check"));
+    }
+}
+
 #[test]
 fn hard_work_plans_first_and_replays_its_pending_plan_after_restore() -> Result<()> {
     let script = Script([

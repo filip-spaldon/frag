@@ -52,12 +52,21 @@ const EARLIER_DEFAULTS: &[(Role, &str)] = &[
             Answer in the user's language, the result first, with any open limits or assumptions. Do not talk about roles, tasks or other crew internals."),
     (Role::Reviewer, "Stay read-only. Pull the task diff with crew_diff. Check the diff and the code it touches for injection, XSS, SSRF, secrets in code, missing authorization, unsafe deserialization, path traversal and weak crypto. Report each issue as a normal crew_review finding."),
     (Role::Reviewer, "Stay read-only. Pull the task diff with crew_diff and report findings with crew_review."),
+    (Role::Executor, "Work on the assigned task. Run its verification. Report the result with the frag crew_done tool before ending the turn."),
     (Role::Executor, "Work on the assigned task. Run its verification. End with crew_done and include the verification result."),
     (Role::Tester, "Run the task verification and report evidence with crew_test. Only change tests or temporary fixtures. Keep product code untouched."),
     (Role::Reviewer, "Stay read-only. Pull the diff with crew_diff. Pass a task number for one task or omit task during a final review for all changed tasks of the goal. \
             Verify correctness and completeness against every part of the user's request. Check the diff and the code it touches for injection, XSS, SSRF, secrets in code, missing authorization, unsafe deserialization, path traversal and weak crypto. \
             Do not re-run tests that already passed unless you have a concrete suspicion. Report each issue as a crew_review finding."),
 ];
+
+macro_rules! executor_checklist {
+    () => {
+        "Before calling crew_done, check every requirement of the task one by one, including every requirement from the user's request for this task. \
+         In verification, state how you verified each requirement and the result, or describe the concrete limitation that prevented the check. \
+         Never omit a requested feature or check."
+    };
+}
 
 pub fn default_prompt(role: Role) -> &'static str {
     match role {
@@ -74,7 +83,8 @@ pub fn default_prompt(role: Role) -> &'static str {
             Before the final answer compare the results with every part of the user's request. A missing part is another crew_run, not a summary. \
             Answer in the user's language, the result first, with any open limits or assumptions. Do not talk about roles, tasks or other crew internals.",
         Role::Planner => "Read relevant memory and history before exploring. Stay read-only. Submit a plan with a verification step per task using crew_submit_plan.",
-        Role::Executor => "Work on the assigned task. Run its verification. Report the result with the frag crew_done tool before ending the turn.",
+        Role::Executor => concat!("Work on the assigned task. Run its verification. ", executor_checklist!(),
+            " Report the result with the frag crew_done tool before ending the turn."),
         Role::Tester => "Run the task verification. Only change tests or temporary fixtures. Keep product code untouched. \
             Report all failures at once with evidence in one crew_test call. Note minor nits that affect neither functionality nor security in evidence without failing the task.",
         Role::Reviewer => "Stay read-only. Use the supplied diff or pull it with crew_diff. Pass a task number for one task or omit task during a final review for all changed tasks of the goal. \
@@ -157,12 +167,13 @@ pub fn card(sid: &str, goal: Option<&str>, tasks: &[Task], current: Option<TaskI
 }
 
 pub fn executor_handoff(agent: crate::model::AgentKind) -> &'static str {
-    let done = r#"Before ending the turn, call the frag MCP tool crew_done with exactly {"summary":"what changed","verification":"what you checked and the result"}. Frag already knows the task ID. If verification is blocked, report the limitation in verification."#;
     match agent {
         crate::model::AgentKind::Agy => concat!(
             "Prefer read tools for file-only verification. If a shell command is denied, use a read tool where appropriate and report any check you could not run. ",
-            r#"Before ending the turn, call crew_done from the frag MCP server with exactly two string fields: summary and verification. Frag already knows the task ID."#),
-        _ => done,
+            executor_checklist!(),
+            " Before ending the turn, call crew_done from the frag MCP server with exactly two string fields: summary and verification. Frag already knows the task ID."),
+        _ => concat!(executor_checklist!(),
+            r#" Before ending the turn, call the frag MCP tool crew_done with exactly {"summary":"what changed","verification":"checks and results for each requirement"}. Frag already knows the task ID."#),
     }
 }
 

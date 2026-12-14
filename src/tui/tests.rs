@@ -5361,6 +5361,11 @@ fn crew_new_dialog_uses_snapshots_on_a_dirty_git_tree_for_every_preset() -> anyh
     fx.app.on_key(code(KeyCode::Enter));
     assert!(matches!(&fx.app.dialog, Some(Dialog::CrewNew(form)) if form.error.as_deref()
         == Some("uncommitted changes · git needs a clean tree")));
+    let at = locate(&mut fx.app, "no tracking");
+    click(&mut fx.app, at);
+    let Some(Dialog::CrewNew(form)) = &mut fx.app.dialog else { panic!() };
+    assert_eq!(form.changes, Changes::Off);
+    form.changes = Changes::Git;
     // The disabled Git choice leads to snapshots even with review-only selected.
     fx.app.on_key(code(KeyCode::Left));
     assert_eq!(crew_dialog(&mut fx.app).changes, Changes::Snapshots);

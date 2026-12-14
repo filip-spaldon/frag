@@ -516,6 +516,7 @@ impl CrewNew {
                 return double.then_some(KeyCode::Enter);
             }
             Click::Control(key) => return Some(key),
+            Click::Changes(mode) => self.choose_changes(mode),
             Click::Advance(n) => {
                 for _ in 0..n {
                     if let Err(e) = self.adjust(ctx, field, KeyCode::Right.into()) {
@@ -529,13 +530,18 @@ impl CrewNew {
         None
     }
 
+    fn choose_changes(&mut self, mode: Changes) {
+        if mode == Changes::Git && !self.git_allowed() { return; }
+        self.changes_manual = true;
+        self.set_changes(mode);
+    }
+
     fn adjust(&mut self, ctx: &Ctx, field: Field, key: KeyEvent) -> Result<()> {
         match field {
             Field::Changes => {
                 let modes = if self.git_allowed() { &[Changes::Snapshots, Changes::Git, Changes::Off][..] }
                     else { &[Changes::Snapshots, Changes::Off][..] };
-                self.changes_manual = true;
-                self.set_changes(cycle(modes, &self.changes, key));
+                self.choose_changes(cycle(modes, &self.changes, key));
             }
             Field::Approvals =>
                 self.approvals = cycle(&[Approvals::Auto, Approvals::Bypass, Approvals::Ask], &self.approvals, key),
@@ -612,9 +618,7 @@ impl CrewNew {
                 continue;
             }
             let (current, count) = match field {
-                Field::Changes => (match self.changes {
-                    Changes::Snapshots => 0, Changes::Git => 1, Changes::Off => 1 + usize::from(self.git_allowed())
-                }, 2 + usize::from(self.git_allowed())),
+                Field::Changes => (0, 3),
                 Field::Approvals => (match self.approvals { Approvals::Auto => 0, Approvals::Bypass => 1, Approvals::Ask => 2 }, 3),
                 Field::Questions => (usize::from(self.questions == Questions::Assume), 2),
                 Field::Routing => (usize::from(self.routing == Routing::Fixed), 2),
@@ -627,10 +631,12 @@ impl CrewNew {
                 let index = option;
                 option += 1;
                 if field == Field::Changes && !self.git_allowed() && index == 1 { continue; }
-                let index = if field == Field::Changes && !self.git_allowed() && index == 2 { 1 } else { index };
                 if index >= count { continue; }
                 let end = starts.get(i + 1).copied().unwrap_or(line.width());
-                mouse::hit(mouse::part(area, x, end - x), target(Click::Advance((index + count - current) % count)));
+                let action = if field == Field::Changes {
+                    Click::Changes([Changes::Snapshots, Changes::Git, Changes::Off][index])
+                } else { Click::Advance((index + count - current) % count) };
+                mouse::hit(mouse::part(area, x, end - x), target(action));
             }
         }
     }
@@ -670,7 +676,7 @@ impl CrewNew {
 pub(super) enum Field { Title, Folder, Changes, Track, Approvals, Questions, Routing, Preset, Role(Role) }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) enum Click { Focus, Cursor(usize), Suggestion(usize, String), Control(KeyCode), Advance(usize) }
+pub(super) enum Click { Focus, Changes(Changes), Cursor(usize), Suggestion(usize, String), Control(KeyCode), Advance(usize) }
 
 pub(super) fn agent_defaults(ctx: &Ctx, agent: AgentKind) -> RoleConfig {
     let config = ctx.cfg.agent(agent);

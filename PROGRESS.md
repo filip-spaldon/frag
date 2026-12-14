@@ -1427,3 +1427,4 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Ignore clipped keys and ambiguous range captions in footers. Two focused regressions passed.
 - Keep the crew Help shortcuts visible at 60×16 alongside Shift-drag. Regression passed at four sizes.
 - Reserve Settings footer space while editing, confirming or rebinding. All 12 Settings tests passed.
+- Let the user leave a previously selected Git mode by clicking Off. Four new crew dialog checks passed.

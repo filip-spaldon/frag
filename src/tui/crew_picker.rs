@@ -140,6 +140,8 @@ impl Picker {
         self
     }
 
+    pub(super) fn filtering(&self) -> bool { self.details.is_none() }
+
     pub(super) fn agent(&self) -> AgentKind { self.agent }
 
     fn kind(&self) -> Kind {

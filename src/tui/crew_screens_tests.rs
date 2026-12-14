@@ -1086,7 +1086,8 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
             }
             if matches!(name, "approve" | "question" | "rate" | "approvals" | "model" | "narrow") {
                 let footer = screen.lines().last().unwrap_or_default();
-                assert!(footer.contains("esc") && footer.contains("? Keys"), "{stem}: {footer}");
+                let help = if matches!(name, "question" | "model") { "F1 Keys" } else { "? Keys" };
+                assert!(footer.contains("esc") && footer.contains(help), "{stem}: {footer}");
             }
             if name == "approvals" {
                 assert!(screen.contains("▌ 2 ask"), "{stem}");

@@ -1192,3 +1192,18 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   `coordinator_can_present_expanded_plan_and_wait_for_approval_without_starting_executor`);
   verified with `NO_COLOR` unset: offline build, strict workspace all-targets Clippy 0 warnings,
   858 workspace tests passed (0 failed, 2 ignored), and `capture_crew` passed.
+
+### 2026-12-14 · Crew input, pause and resume, and plan approval
+- Crew Console inserts `?` in active text fields and picker filters. `F1` opens Help everywhere,
+  and `?` opens it in the panel and on non-text cards. The footer follows focus and advertises
+  `/pause` during work. The Help dialog uses two columns on wide, short screens.
+- `/resume` offers the existing resume or restart and a message editor. `/resume <text>` replaces
+  interrupted work and queued retries with a fresh Coordinator turn after the usual safety checks.
+  A user message during a Coordinator task allows a plain reply without a forced handoff.
+- New and revised plans persist a gate against Executor dispatch until the user replies or picks
+  proposed tasks. The Coordinator summarizes the plan, waits and interprets the reply. A reply
+  retains the planned goal. Retry plans for failed tasks keep their existing behavior.
+- Added 7 tests. Updated scripted crews and the console fixture for the summary and approval
+  turn, including the extra inbox ID. Footer checks now expect the Help key for the active field.
+- With NO_COLOR unset, offline build, strict workspace all-targets Clippy (0 warnings),
+  full workspace tests (865 passed, 0 failed, 2 ignored), and `capture_crew` (1 passed) all passed.

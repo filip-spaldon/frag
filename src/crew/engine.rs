@@ -182,6 +182,9 @@ struct Runtime {
     /// The Planner submitted a plan for the current goal.
     #[serde(default)]
     planned: bool,
+    /// New plans require a user reply before the Coordinator can dispatch the Executor.
+    #[serde(default)]
+    plan_pending_approval: bool,
     /// The `user` event that started the current goal (a message to an idle or finished crew).
     #[serde(default)]
     goal_event: i64,
@@ -329,6 +332,7 @@ pub enum Command {
     AlwaysPermission,
     Pause,
     Resume,
+    ResumeWith(String),
     Stop,
     Undo(TaskId, Option<PathBuf>, String),
     Finish(EndAction, Option<String>),
@@ -388,6 +392,7 @@ impl Command {
             Command::AlwaysPermission => ("permission", json!({"always":true})),
             Command::Pause => ("pause", json!({})),
             Command::Resume => ("resume", json!({})),
+            Command::ResumeWith(text) => ("resume", json!({"text":text})),
             Command::Stop => ("stop", json!({})),
             Command::Undo(task, path, confirm) => ("undo", json!({"task":task,"path":path,"confirm":confirm})),
             Command::Finish(action, confirm) => ("finish", json!({"action":match action {
@@ -430,7 +435,10 @@ impl Command {
             "set_role" => Command::SetRole(text("role").context("role change needs a role")?.parse()?,
                 serde_json::from_value(args.get("spec").context("role change needs a spec")?.clone())?),
             "pause" => Command::Pause,
-            "resume" => Command::Resume,
+            "resume" => match text("text").filter(|s| !s.trim().is_empty()) {
+                Some(text) => Command::ResumeWith(text),
+                None => Command::Resume,
+            },
             "stop" => Command::Stop,
             "undo" => Command::Undo(args["task"].as_i64().context("undo needs a task")?,
                 text("path").map(PathBuf::from), text("confirm").unwrap_or_default()),
@@ -502,7 +510,8 @@ impl Engine {
             decisions: Vec::new(), tokens: 0, role_context: BTreeMap::new(),
             started_at: now_ms(), window_at: 0, fixture, pending_write: None,
             limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(), memory_accepted: Some(0), head_moved: false, head_rewritten: false,
-            review: None, propose: false, routing, levels: BTreeMap::new(), task_routing: BTreeMap::new(), planned: false, goal_event: 0,
+            review: None, propose: false, routing, levels: BTreeMap::new(), task_routing: BTreeMap::new(), planned: false,
+            plan_pending_approval: false, goal_event: 0,
             seen: BTreeMap::new(), native: BTreeMap::new(),
         };
         let review = (has_goal && request.preset == "review-only")
@@ -757,7 +766,8 @@ impl Engine {
         ensure!(status == "active", "crew session is not active");
         // HEAD can move again during a HEAD pause (a reset after a commit): keep the flag current,
         // even when the resume below fails, so the card offers only what can work.
-        if self.runtime.status == Status::Paused && self.runtime.head_moved && matches!(command, Command::Resume | Command::Head(HeadChoice::Adopt | HeadChoice::SwitchBack, _)) {
+        if self.runtime.status == Status::Paused && self.runtime.head_moved && matches!(command,
+            Command::Resume | Command::ResumeWith(_) | Command::Head(HeadChoice::Adopt | HeadChoice::SwitchBack, _)) {
             let rewritten = self.tracker.head_rewritten();
             if rewritten != self.runtime.head_rewritten {
                 self.runtime.head_rewritten = rewritten;
@@ -804,11 +814,13 @@ impl Engine {
                 self.runtime.propose = false;
                 let payload = if images.is_empty() { Value::Null } else { json!({"images":images}) };
                 let event = self.log(&tx, "user", None, &text, payload)?;
-                if self.runtime.status != Status::Running {
+                // A reply to a plan continues the same goal, even after the summary ended the run.
+                if self.runtime.status != Status::Running && !self.runtime.plan_pending_approval {
                     self.runtime.goal.clone_from(&text);
                     self.runtime.goal_event = event;
                     self.runtime.planned = false;
                 }
+                self.runtime.plan_pending_approval = false;
                 let mut next = Assignment::new(role, None, text);
                 next.message = Some(event);
                 self.runtime.queue.push_back(next);
@@ -830,6 +842,7 @@ impl Engine {
                     "The user picked proposed tasks {list} to fix; they are pending now. Assign the Executor with crew_run, \
                     one task at a time. Leave the other proposed tasks alone.")));
                 self.runtime.propose = false;
+                self.runtime.plan_pending_approval = false;
                 if self.runtime.status != Status::Running { self.runtime.restart_clock(); }
                 self.runtime.status = Status::Running;
                 self.log(&tx, "user", None, &format!("Run tasks {list}{}", note.as_ref().map_or_else(String::new, |note| format!(": {note}"))),
@@ -991,17 +1004,45 @@ impl Engine {
                 self.runtime.limit_pause = false;
                 self.log(&tx, "paused", None, "Paused by user", Value::Null)?;
             }
-            Command::Resume => {
-                ensure!(self.runtime.status == Status::Paused, "crew is not paused");
+            command @ (Command::Resume | Command::ResumeWith(_)) => {
+                if let Command::ResumeWith(text) = &command {
+                    ensure!(!text.trim().is_empty(), "resume needs a message");
+                    ensure!(matches!(self.runtime.status, Status::Paused | Status::Stopped), "crew is not paused or stopped");
+                } else {
+                    ensure!(self.runtime.status == Status::Paused, "crew is not paused");
+                }
                 ensure!(self.runtime.pending_write.is_none(), "interrupted fixture write requires inspection");
                 self.tracker.check_head()?;
+                if let Command::ResumeWith(text) = command {
+                    if let Some(turn) = self.runtime.active.take() {
+                        if let Some(live) = self.drivers.remove(&turn.assignment.role) { live.shutdown(); }
+                        self.open_tools.clear();
+                        flush_messages(&tx, &self.sid, Some(&turn), &mut self.deltas)?;
+                        close_turn(&tx, &self.sid, &mut self.runtime, &turn, "idle")?;
+                    }
+                    self.runtime.queue.clear();
+                    self.runtime.question = None;
+                    self.runtime.waiting = None;
+                    self.runtime.plan_pending_approval = false;
+                    self.runtime.propose = false;
+                    tx.execute("UPDATE crew_inbox SET status='cancelled',answered_by='you',answered_at=?2
+                        WHERE session_id=?1 AND turn_id!='user' AND status IN ('pending','waiting')", params![self.sid, now_ms()])?;
+                    tx.execute("UPDATE crew_roles SET status='idle' WHERE session_id=?1 AND status IN ('paused','rate limit','waiting')",
+                        [&self.sid])?;
+                    self.log(&tx, "resumed", None, "Resumed with user message", Value::Null)?;
+                    let event = self.log(&tx, "user", None, &text, Value::Null)?;
+                    let mut next = Assignment::new(Role::Coordinator, None, text);
+                    next.message = Some(event);
+                    self.runtime.queue.push_back(next);
+                } else {
+                    self.log(&tx, "resumed", None, "Resumed by user", Value::Null)?;
+                }
                 self.runtime.restart_clock();
                 self.runtime.status = Status::Running;
                 self.runtime.limits.clear();
                 self.runtime.limit_pause = false;
                 self.runtime.head_moved = false;
                 self.runtime.head_rewritten = false;
-                self.log(&tx, "resumed", None, "Resumed by user", Value::Null)?;
             }
             Command::Head(choice @ (HeadChoice::Adopt | HeadChoice::SwitchBack), _) => {
                 ensure!(self.runtime.pending_write.is_none(), "interrupted fixture write requires inspection");
@@ -1761,10 +1802,7 @@ impl Engine {
         if self.runtime.active.as_ref().is_some_and(|turn| turn.assignment.role == role) {
             self.open_tools.clear();
         }
-        if let Some(mut live) = self.drivers.remove(&role) {
-            let _ = live.driver.interrupt();
-            let _ = live.driver.shutdown();
-        }
+        if let Some(live) = self.drivers.remove(&role) { live.shutdown(); }
     }
 
     fn shutdown_all(&mut self) { shutdown_drivers(&mut self.drivers); }
@@ -2515,9 +2553,12 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
             && !db::tasks(db, sid)?.iter().any(|t| matches!(t.status, TaskStatus::Pending | TaskStatus::Running)) {
             return Ok(!text.trim().is_empty());
         }
-        if !turn.assignment.followup && rejected.is_empty() && !text.trim().is_empty()
-            && turn.assignment.task.is_none() && !handled
-            && workflow.state.question.is_none() {
+        // A plan summary (including a corrected dispatch) or a new message can interrupt
+        // the task loop. Leave the user's queued turn in charge of what happens next.
+        if rejected.is_empty() && !handled && !text.trim().is_empty() && workflow.state.question.is_none()
+            && (workflow.state.plan_pending_approval || !turn.assignment.followup && turn.assignment.task.is_none()
+                || db.query_row("SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND kind='user' AND id>?2)",
+                    params![sid, turn.event_id], |row| row.get::<_, bool>(0))?) {
             return Ok(false);
         }
     } else if handled {
@@ -2612,15 +2653,7 @@ impl Workflow<'_> {
                             params![self.sid, id, first.title, first.details_md, first.verify_md])?;
                         self.state.levels.insert(id, levels[0]);
                         if inputs.len() > 1 { self.add_tasks(&inputs[1..], &levels[1..])?; }
-                        let (first, last) = (self.task(id)?.ord, db::tasks(self.db, self.sid)?.last().context("missing planned task")?.ord);
-                        self.event("plan", "Planner submitted a plan", json!({"first":first,"last":last,
-                            "test": self.state.config.test == Check::Auto && self.enabled(Role::Tester),
-                            "review": self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)}))?;
-                        let titles = inputs.iter().take(6).map(|t| t.title.as_str()).collect::<Vec<_>>().join(", ");
-                        self.coordinator(None, &format!(
-                            "Plan submitted: {titles}. The crew card has the task IDs. \
-                             If the user asked for a plan or approval before implementation, present the plan and stop without starting the Executor; \
-                             otherwise assign the Executor to its next task."));
+                        self.present_plan(self.task(id)?.ord, &inputs)?;
                     } else {
                         self.plan_retry(id, &args["tasks"])?;
                     }
@@ -2637,16 +2670,8 @@ impl Workflow<'_> {
                     self.event("proposed", &format!("{list}\nPick the ones to fix: /fix {numbers}"), json!({"first":first,"count":inputs.len()}))?;
                 }
                 if name == "crew_submit_plan" {
-                    let titles = inputs.iter().take(6).map(|t| t.title.as_str()).collect::<Vec<_>>().join(", ");
-                    let last: i64 = self.db.query_row("SELECT MAX(ord) FROM crew_tasks WHERE session_id=?1", [self.sid], |row| row.get(0))?;
-                    self.event("plan", "Planner submitted a plan", json!({"first":last - inputs.len() as i64 + 1,"last":last,
-                        "test": self.state.config.test == Check::Auto && self.enabled(Role::Tester),
-                        "review": self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)}))?;
+                    self.present_plan(first, &inputs)?;
                     self.state.planned = true;
-                    self.coordinator(None, &format!(
-                        "Plan submitted: {titles}. The crew card has the task IDs. \
-                         If the user asked for a plan or approval before implementation, present the plan and stop without starting the Executor; \
-                         otherwise assign the Executor to its next task."));
                     Ok(Outcome::Handoff)
                 } else {
                     Ok(Outcome::Handled)
@@ -2787,6 +2812,8 @@ impl Workflow<'_> {
         let level = args["level"].as_str().map(str::parse).transpose()?;
         match role {
             Role::Executor => {
+                ensure!(!self.state.plan_pending_approval,
+                    "plan awaits user approval first — summarize the plan for the user and wait for their reply before starting the Executor");
                 ensure!(!self.proposing(), "review findings are proposed: the user picks the tasks to fix (/fix <numbers>)");
                 let tasks = db::tasks(self.db, self.sid)?;
                 let next = tasks.iter().find(|t| t.status == TaskStatus::Running)
@@ -2850,6 +2877,19 @@ impl Workflow<'_> {
         let tasks = db::tasks(self.db, self.sid)?;
         let new = &tasks[tasks.len() - inputs.len()..];
         self.state.levels.extend(new.iter().map(|task| task.id).zip(levels.iter().copied()));
+        Ok(())
+    }
+
+    fn present_plan(&mut self, first: i64, inputs: &[TaskInput]) -> Result<()> {
+        let last: i64 = self.db.query_row("SELECT MAX(ord) FROM crew_tasks WHERE session_id=?1", [self.sid], |row| row.get(0))?;
+        self.event("plan", "Planner submitted a plan", json!({"first":first,"last":last,
+            "test": self.state.config.test == Check::Auto && self.enabled(Role::Tester),
+            "review": self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)}))?;
+        self.state.plan_pending_approval = true;
+        let titles = inputs.iter().take(6).map(|t| t.title.as_str()).collect::<Vec<_>>().join(", ");
+        self.coordinator(None, &format!(
+            "Plan submitted: {titles}. Summarize the plan clearly in Chat and mention the full plan in the Plan tab. \
+             End your turn without calling crew_run. Wait for the user to approve, revise or reject the plan."));
         Ok(())
     }
 
@@ -3257,9 +3297,13 @@ impl Drop for Engine {
     fn drop(&mut self) { self.release_memory_driver(); }
 }
 
-fn shutdown_drivers(drivers: &mut BTreeMap<Role, Live>) {
-    for (_, mut live) in std::mem::take(drivers) {
-        let _ = live.driver.interrupt();
-        let _ = live.driver.shutdown();
+impl Live {
+    fn shutdown(mut self) {
+        let _ = self.driver.interrupt();
+        let _ = self.driver.shutdown();
     }
+}
+
+fn shutdown_drivers(drivers: &mut BTreeMap<Role, Live>) {
+    for live in std::mem::take(drivers).into_values() { live.shutdown(); }
 }

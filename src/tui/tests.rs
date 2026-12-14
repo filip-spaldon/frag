@@ -3455,6 +3455,67 @@ fn wait_for(mut done: impl FnMut() -> anyhow::Result<bool>) -> anyhow::Result<()
 }
 
 #[test]
+fn crew_console_question_mark_types_in_input_and_opens_help_in_panel() -> anyhow::Result<()> {
+    let mut fx = fx();
+    crew_fixture(&mut fx, "Question marks")?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    type_str(&mut fx.app, "? Ready?");
+    assert!(fx.app.dialog.is_none());
+    let Screen::Console(console) = &fx.app.screen else { panic!("expected console") };
+    assert_eq!(console.draft(), "? Ready?");
+    let input = render(&mut fx.app, 120, 30);
+    assert!(input.contains("/pause Pause") && input.contains("F1 Keys"), "{input}");
+    fx.app.on_key(code(KeyCode::F(1)));
+    assert!(matches!(fx.app.dialog, Some(Dialog::Help)));
+    for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
+        let help = render(&mut fx.app, w, h);
+        for label in ["Crew keys", "F1 / ? (in panel)", "p / /pause", "/resume [text]"] {
+            assert!(help.contains(label), "{label} at {w}x{h}\n{help}");
+        }
+    }
+    fx.app.on_key(code(KeyCode::Esc));
+    fx.app.on_key(code(KeyCode::Tab));
+    let panel = render(&mut fx.app, 120, 30);
+    assert!(panel.contains("p Pause") && panel.contains("? Keys"), "{panel}");
+    fx.app.on_key(ch('?'));
+    assert!(matches!(fx.app.dialog, Some(Dialog::Help)));
+    fx.app.on_key(code(KeyCode::Esc));
+    fx.app.on_key(code(KeyCode::F(1)));
+    assert!(matches!(fx.app.dialog, Some(Dialog::Help)));
+    Ok(())
+}
+
+#[test]
+fn crew_resume_question_goes_directly_or_through_the_message_editor() -> anyhow::Result<()> {
+    use super::console::Action;
+    use crate::crew::engine::Command;
+    let mut fx = fx();
+    crew_fixture(&mut fx, "Resume")?;
+    fx.app.reload();
+    fx.app.on_key(code(KeyCode::Enter));
+    for menu in [false, true] {
+        type_str(&mut fx.app, "/resume");
+        if menu {
+            fx.app.on_key(code(KeyCode::Enter));
+            let out = render(&mut fx.app, 120, 30);
+            assert!(out.contains("Resume crew") && out.contains("Resume with message"), "{out}");
+            fx.app.on_key(code(KeyCode::Down));
+            fx.app.on_key(code(KeyCode::Enter));
+        } else {
+            fx.app.on_key(ch(' '));
+        }
+        type_str(&mut fx.app, "some question?");
+        assert!(fx.app.dialog.is_none());
+        let Screen::Console(console) = &mut fx.app.screen else { panic!("expected console") };
+        assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
+            Some(Action::Command(Command::ResumeWith(text))) if text == "some question?"));
+        console.submitted(0);
+    }
+    Ok(())
+}
+
+#[test]
 fn crew_input_slash_commands_become_engine_commands_and_unknown_ones_fail() -> anyhow::Result<()> {
     use super::console::Action;
     use crate::crew::{engine::Command, model::{Approvals, Role}};
@@ -3673,7 +3734,7 @@ fn crew_question_options_scroll_and_hidden_digits_do_not_submit() -> anyhow::Res
         render(&mut fx.app, 50, 8);
     }
     let frame = render(&mut fx.app, 50, 8);
-    assert!(frame.contains("0 Option 10") && frame.contains("? Keys") && frame.contains("esc Back"), "{frame}");
+    assert!(frame.contains("0 Option 10") && frame.contains("F1 Keys") && frame.contains("esc Back"), "{frame}");
     let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
     assert!(matches!(console.key(&fx.app.ctx, ch('0'))?,
         Some(Action::Reply(Command::Answer(text), reply)) if text == options[9] && reply == id));
@@ -5944,5 +6005,38 @@ fn crew_answer_preserves_indentation_and_trailing_spaces() -> anyhow::Result<()>
     console.paste(&fx.app.ctx, line)?;
     assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
         Some(Action::Reply(Command::Answer(answer), request)) if answer == line && request == id));
+    Ok(())
+}
+
+#[test]
+fn crew_question_mark_follows_card_and_panel_focus() -> anyhow::Result<()> {
+    use super::console::{Action, Console};
+    use crate::crew::engine::Command;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Card focus")?;
+    let id = crew_wait(&fx, &sid, json!({"User":{"id":0,"continuation":{"role":"coordinator"}}}),
+        ("ask_user", "Confirm?", json!(null)))?;
+    fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid.clone(), false)?));
+    type_str(&mut fx.app, "Why?");
+    assert!(fx.app.dialog.is_none());
+    fx.app.on_key(code(KeyCode::F(4)));
+    type_str(&mut fx.app, "/steer ready?");
+    assert!(fx.app.dialog.is_none());
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+    assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
+        Some(Action::Command(Command::Steer(text))) if text == "ready?"));
+    console.key(&fx.app.ctx, code(KeyCode::F(4)))?;
+    assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
+        Some(Action::Reply(Command::Answer(text), reply)) if text == "Why?" && reply == id));
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('?'));
+    assert!(matches!(fx.app.dialog, Some(Dialog::Help)));
+    fx.app.on_key(code(KeyCode::Esc));
+    crew_wait(&fx, &sid, json!({"Permission":{"id":0,"request":"edit","description":"Edit sample"}}),
+        ("permission", "Edit sample", json!(null)))?;
+    fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid, false)?));
+    fx.app.on_key(ch('?'));
+    assert!(matches!(fx.app.dialog, Some(Dialog::Help)));
     Ok(())
 }

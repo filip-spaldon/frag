@@ -41,6 +41,15 @@
   ],
   [
    {
+    "event": "turn_done",
+    "data": {
+     "text": "I propose updating the sample to the flat layout and adding a fixture check. See the Plan tab for details. Do you approve?",
+     "structured": null
+    }
+   }
+  ],
+  [
+   {
     "event": "sleep_ms",
     "data": {
      "ms": 500
@@ -69,7 +78,7 @@
     "data": {
      "name": "crew_ask_user",
      "arguments": {
-      "for": 7,
+      "for": 8,
       "question": "The Executor asks: may it also remove the old sample file?"
      }
     }

@@ -1212,12 +1212,24 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("F2", "Read picker details or return to its list"),
                 ("r", "Retry an unavailable catalog"),
                 ("F4", "Switch between answer and command input"),
-                ("Alt+?", "Type a literal question mark"),
+                ("F1 / ? (in panel)", "Show these keys"),
+                ("p / /pause", "Pause a running crew"),
+                ("/resume [text]", "Resume crew, or send text to Coordinator"),
             ];
-            let lines = keys.iter().map(|(key_name, label)| Line::from(vec![
+            let mut lines: Vec<_> = keys.iter().map(|(key_name, label)| Line::from(vec![
                 Span::styled(format!("{key_name:<19}"), key()), Span::raw(*label),
             ])).collect();
-            ("Crew keys", false, lines, 74, 11)
+            let mut width = 74;
+            if area.height < 12 && area.width >= 130 {
+                let right = lines.split_off(lines.len() / 2);
+                for (line, other) in lines.iter_mut().zip(right) {
+                    line.spans.push(Span::raw(" ".repeat(64 - line.width())));
+                    line.spans.extend(other.spans);
+                }
+                width = 130;
+            }
+            let height = lines.len() as u16 + 3;
+            ("Crew keys", false, lines, width, height)
         }
         Dialog::Help => {
             let k = &app.ctx.cfg.keys;

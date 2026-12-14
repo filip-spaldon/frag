@@ -83,7 +83,7 @@ pub(super) enum Action {
 }
 
 #[derive(Clone, Copy)]
-enum RoleEdit { Preset, Bypass, Rename, Undo(crate::crew::model::TaskId, i64), Fix, Steer }
+enum RoleEdit { Preset, Bypass, Rename, Undo(crate::crew::model::TaskId, i64), Fix, Steer, Resume }
 
 /// A role change that needs the catalog of the role's agent.
 enum Want {
@@ -745,6 +745,16 @@ impl Console {
 
     fn read_only(&self) -> bool { self.external || self.team }
 
+    /// Whether a printable key goes to a text field. Editors can overlay the panel.
+    pub(super) fn typing(&self) -> bool {
+        if let Some((_, picker, _)) = &self.choose { return picker.filtering(); }
+        if self.asking.is_some() || self.read_only() { return false; }
+        if self.role_edit.is_some() { return true; }
+        if self.panel || self.choosing_message_option() { return false; }
+        self.question_command.is_some() || self.answer.is_some()
+            || !self.data.card.as_ref().is_some_and(|card| card.is_permission() || self.input.text().is_empty())
+    }
+
     pub(super) fn key(&mut self, ctx: &Ctx, key: crossterm::event::KeyEvent) -> Result<Option<Action>> {
         use crossterm::event::{KeyCode, KeyModifiers};
         let armed = self.armed.take();
@@ -775,6 +785,7 @@ impl Console {
                     RoleEdit::Rename => Command::Rename(text.into_text()),
                     RoleEdit::Fix => Command::Message(format!("Fix request: {}", text.text())),
                     RoleEdit::Steer => Command::Steer(text.into_text()),
+                    RoleEdit::Resume => Command::ResumeWith(text.into_text()),
                 };
                 return Ok(Some(Action::Command(command)));
             }
@@ -951,9 +962,10 @@ impl Console {
         let (name, args) = command.split_once(char::is_whitespace).map_or((command, ""), |(name, args)| (name, args.trim()));
         let no_args = || ensure_args_empty(args);
         let command = match name {
-            "pause" | "resume" | "stop" | "changes" | "questions" | "preset" | "role" | "subagents"
+            "pause" | "stop" | "changes" | "questions" | "preset" | "role" | "subagents"
             | "rename" | "undo" => { no_args()?; return self.open_message_command(ctx, name); }
-            "routing" | "steer" | "fix" if args.is_empty() => return self.open_message_command(ctx, name),
+            "routing" | "steer" | "fix" | "resume" if args.is_empty() => return self.open_message_command(ctx, name),
+            "resume" => Command::ResumeWith(args.into()),
             "steer" => { ensure!(!args.is_empty(), "usage /steer <text>"); Command::Steer(args.into()) }
             "fix" => {
                 ensure!(!args.is_empty(), "usage /fix <task numbers> [text] or /fix <text>");
@@ -1402,6 +1414,7 @@ fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option
             RoleEdit::Undo(_, number) => format!("Undo task {number} · type undo"),
             RoleEdit::Fix => "Fix request".into(),
             RoleEdit::Steer => "Direction for the active turn".into(),
+            RoleEdit::Resume => "Resume with message to Coordinator".into(),
         };
         let prefix = if matches!(edit, RoleEdit::Bypass) { "Type bypass › ".to_owned() } else { format!("{label} › ") };
         let (line, cursor) = text.line(Line::raw(prefix), usize::from(width), theme::plain(), true);
@@ -1470,7 +1483,8 @@ fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option
 
 fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option<&str>) {
     let width = usize::from(area.width);
-    let tail = footer_end(width, "Back");
+    let help = if console.typing() { "F1" } else { "?" };
+    let tail = footer_end(width, "Back", help);
     let room = width.saturating_sub(tail.width() + 1);
     let rate = (!console.panel && !console.read_only() && console.role_edit.is_none() && !console.choosing()
         && console.data.card.is_none() && console.input.text().is_empty()).then(|| console.data.rate_text()).flatten();
@@ -1515,8 +1529,10 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
         } else if console.answer.is_some() {
             vec![("enter", "Send answer", 0), ("F4", "Command", 1), ("tab", "Panel", 2)]
         } else {
-            vec![("enter", "Send", 0), ("@", "Role", 2), ("/", "Commands", 1), ("tab", "Panel", 0),
-                ("esc", "Back (keeps running)", 0)]
+            let mut keys = vec![("enter", "Send", 0), ("@", "Role", 2), ("/", "Commands", 1)];
+            if console.data.row.status == "running" { keys.push(("/pause", "Pause", 2)); }
+            keys.extend([("tab", "Panel", 0), ("esc", "Back (keeps running)", 0)]);
+            keys
         }
     } else if console.tab == Tab::Diff {
         let mut keys = vec![("↑↓", "Select", 2), ("PgUp/PgDn", "Patch", 2), ("←→", "Scroll", 2)];
@@ -1555,21 +1571,17 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
     let esc = keys.iter().find(|(key, ..)| *key == "esc").map_or("Back", |(_, label, _)| *label);
     let esc = esc.split_whitespace().next().unwrap_or("Back");
     let keys = keys.into_iter().filter(|(key, ..)| *key != "esc").map(|(key, label, rank)| (key, label, rank + 1)).collect::<Vec<_>>();
-    let tail = footer_end(width, esc);
+    let tail = footer_end(width, esc, help);
     let hints = super::ui::fit_hints(&keys, width.saturating_sub(tail.width() + 1));
     one(frame, area, aligned(hints, tail.spans, width));
 }
 
-fn footer_end(width: usize, escape: &str) -> Line<'static> {
-    let full = live_picker::key_line(&[("esc", escape), ("?", "Keys")], "  ");
+fn footer_end(width: usize, escape: &str, help: &str) -> Line<'static> {
+    let gap = if width < 64 { " " } else { "  " };
+    let full = live_picker::key_line(&[("esc", escape), (help, "Keys")], gap);
     if full.width() <= width { return full; }
-    Line::styled(match width {
-        0 | 1 => "?",
-        2 => "e?",
-        3 => "es?",
-        4 => "esc?",
-        _ => "esc ?",
-    }, theme::key())
+    let esc = &"esc "[..width.saturating_sub(help.len()).min(4)];
+    Line::styled(format!("{esc}{help}"), theme::key())
 }
 
 impl Overview {

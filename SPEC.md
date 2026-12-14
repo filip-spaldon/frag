@@ -1107,7 +1107,15 @@ a level uses the existing task's level if it has one.
 | answer | The Coordinator answers from context, including explanations and status. |
 | simple | The Executor uses the Coordinator's agent and model at the lowest offered effort. |
 | normal | The Executor uses its configured agent, model and effort. |
-| hard | An enabled Planner goes first when the goal has no plan. The Executor then runs the planned tasks. |
+| hard | An enabled Planner goes first when the goal has no plan. Execution of a new plan waits for user approval. |
+
+**Plan approval.** When the Planner submits a new or revised plan, the Coordinator summarizes it
+in Chat, points to the full Plan tab and ends the turn without calling `crew_run`. The engine
+saves `plan_pending_approval` and rejects Executor dispatch until a user message (including an
+image or `/resume <text>`) or an explicit selection of proposed tasks arrives. The Coordinator
+interprets the reply, starts the Executor only on approval, sends revisions back to the Planner
+and respects rejection. Each new submission requires another reply. Planning a retry within an
+already approved failed task keeps its approval. A reply to a plan preserves the original goal.
 
 A background lookup gets the offered efforts from the agent's live catalog. If the catalog is
 unavailable or the model cannot be identified, the Coordinator's effort is used. Routing never
@@ -1122,7 +1130,9 @@ follow-up turn. Crew tools queue actions that the engine applies when the turn e
 omit action IDs, except for question IDs used to route answers. When the engine rejects a
 Coordinator action, the Coordinator gets the error in its follow-up turn. It fixes the action or,
 when no runnable task remains, ends with a summary and no crew tool. An empty follow-up or a
-summary with work still runnable pauses the crew unless the turn hands off. After the final task
+summary with work still runnable normally pauses the crew unless the turn hands off. The Coordinator
+can end with a plain reply when presenting a plan, answering a message or yielding to a user message
+that arrived during its task turn. After the final task
 is accepted and the request is complete, the default Coordinator prompt directs it to report the
 outcome without tools. Each Executor turn gives the exact `crew_done` fields, `summary` and
 `verification`; the task ID is implicit. The crew resumes from SQLite after a crash.
@@ -1557,22 +1567,28 @@ active gives way to the title and State.
   reports as styled terminal Markdown (headings, bold, italic, inline code, lists, quotes, tables
   and code blocks) and collapses multi-line approval requests to one expandable line (`▸`). Plan
   tasks start expanded with Markdown rendering and support `↑↓`/`j`/`k`, `PgUp`/`PgDn`, `Home`/`End`,
-  `[`/`]` task jumps, `enter` to fold/expand one task and `c` to fold/expand all. When a plan is
-  submitted via `crew_submit_plan`, the Coordinator can present it and end its turn without starting
-  the Executor so the user can approve or revise it first. Question, approval, rate limit, picker and confirmation
-  cards sit above the Message pane. The pane shows the recipient and grows up to four text rows.
+  `[`/`]` task jumps, `enter` to fold/expand one task and `c` to fold/expand all. Question, approval,
+  rate limit, picker and confirmation cards sit above the Message pane. The pane shows the
+  recipient and grows up to four text rows.
   `alt+enter` inserts a line, `↑` recalls history, and `tab` toggles panel focus or completes
   a selected role or file from the `@` list. At the start of the message a role addresses it.
   File choices insert a folder-relative path. The file list searches tracked and non-ignored
   untracked files with the shared path finder and excludes protected files. Panel keys `1`–`4` change tabs, `p` pauses, `r`/`R` select the role in the
   sidebar, and `a m e o` change it (in Diff, `m` merges when offered). The footer shows keys
-  for the active pane. `esc` returns to the list while the crew runs. Unsent input stays with
+  for the active pane, including `/pause` in Message while running. `F1` opens Crew keys anywhere.
+  `?` types a literal question mark in text fields and picker filters, and opens Crew keys in
+  the panel and on non-text cards. `esc` returns to the list while the crew runs. Unsent input stays with
   the crew. Typing `/` opens the command list with a description and current value for each row.
   Typing filters the list, Up and Down choose a row, and Enter opens its choices or input.
   Commands include `/changes /approvals /questions /routing /preset /agent /model /effort /role
   /subagents /rename /pause /resume /steer /stop /fix /undo`. They use the crew engine's
-  command inbox. Role commands open a role list first, then the live agent, model, effort or
-  subagent list, or the on/off choices for optional roles. Undo requires typing `undo`.
+  command inbox. `/resume` offers Resume crew (restart if stopped) and Resume with message.
+  `/resume <text>` sends the message directly. For a paused or stopped crew this abandons the
+  interrupted turn and queued retries, clears rate-limit waits and starts a fresh Coordinator turn
+  with the user's text. Existing tasks and changes remain. Both resume paths check Git HEAD and
+  refuse to continue an interrupted fixture write. Role commands open a role list first, then
+  the live agent, model, effort or subagent list, or the on/off choices for optional roles.
+  Undo requires typing `undo`.
   `ctrl+v` reads an image using `wl-paste`, `xclip`, `pngpaste` or `osascript` under a shared
   deadline (`esc` cancels an in-flight read; timeouts and >5 MiB responses fail immediately). Pasting
   or picking an image path (including `./` relative paths) also attaches it. The Message pane shows

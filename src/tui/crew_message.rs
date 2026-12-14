@@ -59,12 +59,16 @@ impl Console {
 
     pub(super) fn message_menu_open(&self) -> bool { self.message.menu.is_some() }
 
+    pub(super) fn choosing_message_option(&self) -> bool {
+        self.message.menu.as_ref().is_some_and(|menu| matches!(menu.kind, Kind::Choices { .. } | Kind::Subagents(..)))
+    }
+
     fn composer(&mut self) -> &mut Input { self.question_command.as_mut().unwrap_or(&mut self.input) }
 
     pub(super) fn update_message_menu(&mut self) {
         let input = self.active_input();
         let before = input.before_cursor();
-        if self.message.menu.as_ref().is_some_and(|menu| matches!(menu.kind, Kind::Choices { .. } | Kind::Subagents(..))) { return; }
+        if self.choosing_message_option() { return; }
         if before.trim_start().strip_prefix('/').is_some_and(|query| !query.chars().any(char::is_whitespace))
             && before.len() == input.len()
         {
@@ -175,8 +179,11 @@ impl Console {
                 return Ok(None);
             }
             "pause" => vec![Row::new("Pause crew", &current.status, Pick::Submit(Command::Pause))],
-            "resume" => vec![Row::new("Resume crew", &current.status, Pick::Submit(
-                if current.status == "stopped" { Command::Restart } else { Command::Resume }))],
+            "resume" => vec![
+                Row::new("Resume crew", &current.status, Pick::Submit(
+                    if current.status == "stopped" { Command::Restart } else { Command::Resume })),
+                Row::new("Resume with message", "Send to Coordinator", Pick::Edit(RoleEdit::Resume)),
+            ],
             "stop" => vec![Row::new("Stop crew", &current.status, Pick::Submit(Command::Stop))],
             "steer" => vec![Row::new("Send direction", &current.status, Pick::Edit(RoleEdit::Steer))],
             "fix" => std::iter::once(Row::new("Describe a fix", "", Pick::Edit(RoleEdit::Fix)))

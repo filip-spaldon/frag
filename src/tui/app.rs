@@ -2621,7 +2621,8 @@ impl App {
 
     fn console_key(&mut self, key: KeyEvent) {
         let Screen::Console(console) = &mut self.screen else { return };
-        if key.code == KeyCode::Char('?') && !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) {
+        if key.code == KeyCode::F(1) || key.code == KeyCode::Char('?')
+            && !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) && !console.typing() {
             self.dialog = Some(Dialog::Help);
             return;
         }

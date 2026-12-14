@@ -1049,6 +1049,12 @@ impl Engine {
                     next.message = Some(event);
                     self.runtime.queue.push_back(next);
                 } else {
+                    if db::current_pause(&tx, &self.sid)?.is_some_and(|pause| pause.reason == HANDOFF_PAUSE)
+                        && self.runtime.queue.front().is_some_and(|item| item.role == Role::Coordinator && item.text.contains(REQUIRE_HANDOFF))
+                    {
+                        self.runtime.queue.pop_front();
+                        self.runtime.queue.push_front(handoff_recovery_assignment(Role::Coordinator));
+                    }
                     self.log(&tx, "resumed", None, "Resumed by user", Value::Null)?;
                 }
                 self.runtime.restart_clock();
@@ -2649,12 +2655,20 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
             && !db::tasks(db, sid)?.iter().any(|t| matches!(t.status, TaskStatus::Pending | TaskStatus::Running)) {
             return Ok(!text.trim().is_empty());
         }
-        // A plan summary (including a corrected dispatch) or a new message can interrupt
-        // the task loop. Leave the user's queued turn in charge of what happens next.
+        // A plan summary (including a corrected dispatch) or a new user message (queued or
+        // received since the Coordinator's previous turn) can interrupt the task loop so the
+        // Coordinator can stop work and wait for the user without calling `crew_run`.
+        let prev_turn: i64 = db.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM crew_events WHERE session_id=?1 AND kind='turn' AND role='coordinator' AND id<?2",
+            params![sid, turn.event_id], |row| row.get(0))?;
+        let user_intervened = workflow.state.queue.iter().any(|item| item.message.is_some())
+            || db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND kind='user' AND id>?2 AND id!=?3)",
+                params![sid, prev_turn, workflow.state.goal_event], |row| row.get::<_, bool>(0))?;
         if rejected.is_empty() && !handled && !text.trim().is_empty() && workflow.state.question.is_none()
-            && (workflow.state.plan_pending_approval || !turn.assignment.followup && turn.assignment.task.is_none()
-                || db.query_row("SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND kind='user' AND id>?2)",
-                    params![sid, turn.event_id], |row| row.get::<_, bool>(0))?) {
+            && (workflow.state.plan_pending_approval
+                || !turn.assignment.followup && turn.assignment.task.is_none()
+                || user_intervened) {
             return Ok(false);
         }
     } else if handled {
@@ -2663,28 +2677,48 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
 
     if turn.assignment.followup {
         workflow.state.status = Status::Paused;
-        let mut retry = turn.assignment.clone();
-        retry.followup = false;
-        workflow.state.queue.push_front(retry);
-        workflow.event("paused", "Role ended twice without a valid handoff", Value::Null)?;
+        let next = if role == Role::Coordinator {
+            handoff_recovery_assignment(role)
+        } else {
+            let mut retry = turn.assignment.clone();
+            retry.followup = false;
+            retry.again = None;
+            retry.text = retry.text.trim_end_matches(&format!("\n{REQUIRE_HANDOFF}")).to_owned();
+            retry
+        };
+        workflow.state.queue.push_front(next);
+        workflow.event("paused", HANDOFF_PAUSE, Value::Null)?;
     } else {
         let mut retry = turn.assignment.clone();
         retry.followup = true;
         let sent = retry.text.len();
         for error in &rejected {
-            retry.text.push_str(&format!("\n{error}"));
+            if !retry.text.contains(error) { retry.text.push_str(&format!("\n{error}")); }
         }
         if role == Role::Coordinator && !rejected.is_empty() {
-            retry.text.push_str("\nCorrect the rejected action. If the goal is already complete, \
-                end with a short summary for the user and no crew tool.");
-        } else {
-            retry.text.push_str("\nEnd with the crew tool required for this assignment.");
+            let note = "Correct the rejected action. If the goal is already complete, \
+                end with a short summary for the user and no crew tool.";
+            if !retry.text.contains(note) { retry.text.push_str(&format!("\n{note}")); }
+        } else if !retry.text.contains(REQUIRE_HANDOFF) {
+            retry.text.push_str(&format!("\n{REQUIRE_HANDOFF}"));
         }
-        retry.again = Some(retry.text[sent..].trim_start().to_owned());
+        let suffix = retry.text[sent..].trim_start();
+        retry.again = Some(if suffix.is_empty() { REQUIRE_HANDOFF.to_owned() } else { suffix.to_owned() });
         workflow.state.queue.push_front(retry);
         workflow.event("followup", "Role ended without its crew tool", Value::Null)?;
     }
     Ok(false)
+}
+
+const REQUIRE_HANDOFF: &str = "End with the crew tool required for this assignment.";
+const HANDOFF_PAUSE: &str = "Role ended twice without a valid handoff";
+
+fn handoff_recovery_assignment(role: Role) -> Assignment {
+    Assignment::new(Role::Coordinator, None, format!(
+        "The crew paused because {role} ended twice without a valid crew tool. \
+         Review the current task status and recent messages, then either continue with crew_run \
+         or reply to the user explaining what is needed."
+    ))
 }
 
 /// Tasks from a tool call with their levels (missing means normal).

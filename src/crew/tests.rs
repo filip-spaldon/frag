@@ -4880,3 +4880,60 @@ fn unfinished_tasks_preserve_original_goal_across_messages_resume_and_restart() 
     assert!(runtime(&fixture, &sid)?["goal_event"].as_i64().unwrap() > initial_goal_event);
     Ok(())
 }
+
+#[test]
+fn stoj_during_executor_or_tester_lets_coordinator_stop_without_crew_run_and_keeps_tasks_unfinished() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![
+            vec![call("crew_set_tasks", task()), assign(Role::Executor)],
+            vec![message("Zastavene. Jas monitorov sa nemenil.")],
+            vec![message("Praca zostava zastavena, cakam na teba.")],
+        ]),
+        (Role::Executor, vec![vec![
+            DriverEvent::SleepMs { ms: 20 },
+            DriverEvent::MockWrite { path: "sample.txt".into(), text: "x".into() },
+            done(),
+        ]]),
+        (Role::Tester, vec![vec![test("fail")]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig { test: Check::Auto, review: Check::Off, ..off() })?;
+    let sid = engine.id().to_owned();
+    // Advance until Executor is active, then user sends "stoj" BEFORE Tester and Coordinator run (event 329).
+    for _ in 0..30 {
+        assert!(engine.step()?);
+        if runtime(&fixture, &sid)?["active"]["role"] == "executor" { break; }
+    }
+    assert_eq!(runtime(&fixture, &sid)?["active"]["role"], "executor");
+    engine.command(Command::Message("stoj".into()))?;
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    assert!(texts(&fixture, &sid, "followup")?.is_empty(), "must not demand crew_run after user asked to stop");
+    assert!(texts(&fixture, &sid, "paused")?.is_empty(), "must not pause with handoff error");
+    assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Running]);
+    Ok(())
+}
+
+#[test]
+fn plain_resume_after_handoff_pause_does_not_repeat_failed_prompt_or_duplicate_handoff_sentence() -> Result<()> {
+    let fixture = Fixture::new(Script([(Role::Coordinator, vec![
+        vec![call("crew_set_tasks", task())],
+        vec![message("Still stuck")],
+        vec![message("Resumed cleanly, waiting for your instructions.")],
+    ])].into()))?;
+    let mut engine = fixture.create(off())?;
+    let sid = engine.id().to_owned();
+    drive(&mut engine)?;
+    assert_eq!(texts(&fixture, &sid, "paused")?, ["Role ended twice without a valid handoff"]);
+    // Plain /resume must NOT repeat the failed prompt or append the handoff sentence twice.
+    engine.command(Command::Resume)?;
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    assert_eq!(texts(&fixture, &sid, "paused")?.len(), 1);
+    let turns = texts(&fixture, &sid, "turn")?;
+    let last_turn = turns.last().unwrap();
+    assert!(!last_turn.contains("End with the crew tool required for this assignment."), "{last_turn}");
+    for turn in &turns {
+        assert!(turn.matches("End with the crew tool required for this assignment.").count() <= 1, "{turn}");
+    }
+    Ok(())
+}

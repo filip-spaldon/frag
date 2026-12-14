@@ -1124,7 +1124,7 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                 ("diff", _, _) => &["Undo task 3", "aliases.zsh", "t3-before", "Restore the file", "type undo"],
                 ("git", _, _) => &["Session branch", "2 commits on feat/crew", "m Merge", "k Keep", "d Discard"],
                 ("plan", 160, 40) => &["used memory and history", "Context  memory:", "history: frag ls flags",
-                    "Subagent  Explore", "Each task: Executor", "Add `crew ls`"],
+                    "Subagent  Explore", "Each task: Executor", "Add crew ls"],
                 ("route", 160, 40) => &["routed: plan first", "no task yet", "src/cli.rs:200–259"],
                 ("levels", 160, 40) => &["simple", "normal", "hard", "Claude", "low"],
                 ("routing", _, _) => &["Routing", "fixed roles"],

@@ -1536,7 +1536,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
         vec![("↑↓", "Subagent", 0), ("space", "Toggle", 0), ("esc", "Close", 0)]
     } else {
         let mut keys = match console.tab {
-            Tab::Plan => vec![("↑↓", "Scroll", 1), ("enter", "Fold/expand", 2)],
+            Tab::Plan => vec![("↑↓", "Scroll", 1), ("pgup/pgdn", "Page", 2), ("[/]", "Task", 2), ("enter", "Fold/expand", 2)],
             Tab::Roles if !console.read_only() => vec![("↑↓", "Role", 0), ("a m e o", "Change", 1),
                 ("s", "Subagents", 2), ("p", "Prompt", 2), ("ctrl+s", "Preset", 2)],
             Tab::Roles => vec![("↑↓", "Role", 1)],

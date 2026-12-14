@@ -6,7 +6,7 @@ use crate::tui::{crew_chat::Chat, crew_state::{role_name, task_icon}, theme, ui:
 use crossterm::event::KeyCode;
 use ratatui::{Frame, layout::Rect, style::Style, text::{Line, Span}, widgets::Paragraph};
 use serde_json::Value;
-use std::{cell::Cell, collections::{BTreeMap, BTreeSet}};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet}};
 
 const DASH: &str = "—";
 
@@ -14,20 +14,42 @@ const DASH: &str = "—";
 pub(super) struct PlanView {
     scroll: usize,
     bounds: Cell<(usize, usize)>,
+    height: Cell<usize>,
+    headings: RefCell<Vec<(i64, usize)>>,
     selected: Cell<Option<(i64, usize)>>,
-    expanded: BTreeSet<i64>,
+    collapsed: BTreeSet<i64>,
 }
 
 impl PlanView {
     pub(super) fn key(&mut self, key: KeyCode) {
         let (scroll, max) = self.bounds.get();
+        let page = self.height.get().saturating_sub(2).max(1);
+        let headings = self.headings.borrow();
         self.scroll = match key {
-            KeyCode::Up => scroll.saturating_sub(1),
-            KeyCode::Down => scroll.saturating_add(1).min(max),
+            KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => scroll.saturating_add(1).min(max),
+            KeyCode::PageUp | KeyCode::Char('b') => scroll.saturating_sub(page),
+            KeyCode::PageDown | KeyCode::Char(' ') => scroll.saturating_add(page).min(max),
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => max,
+            KeyCode::Char(']' | 'n') | KeyCode::Right => {
+                headings.iter().find(|(_, row)| *row > scroll).map_or(max, |(_, row)| (*row).min(max))
+            }
+            KeyCode::Char('[' | 'N') | KeyCode::Left => {
+                headings.iter().rev().find(|(_, row)| *row < scroll).map_or(0, |(_, row)| *row)
+            }
             KeyCode::Enter => {
                 let Some((id, row)) = self.selected.get() else { return };
-                if !self.expanded.remove(&id) { self.expanded.insert(id); }
+                if !self.collapsed.remove(&id) { self.collapsed.insert(id); }
                 row
+            }
+            KeyCode::Char('c') => {
+                if self.collapsed.is_empty() {
+                    self.collapsed.extend(headings.iter().map(|(id, _)| *id));
+                } else {
+                    self.collapsed.clear();
+                }
+                scroll.min(max)
             }
             _ => return,
         };
@@ -72,8 +94,9 @@ impl PlanView {
         ]), width);
         if !data.runtime.goal.trim().is_empty() {
             lines.push(Line::raw(""));
-            lines.extend(wrap_line(&Line::from(vec![Span::styled("Goal  ", dim),
-                Span::raw(plain_markdown(&data.runtime.goal))]), width));
+            let mut spans = vec![Span::styled("Goal  ", dim)];
+            spans.extend(crate::tui::markdown::inline(&data.runtime.goal.lines().map(str::trim).collect::<Vec<_>>().join(" "), theme::plain()));
+            lines.extend(wrap_line(&Line::from(spans), width));
         }
         if let Some(snapshot) = &data.snapshot {
             append_text(&mut lines, &snapshot.plan, "", width, dim);
@@ -84,19 +107,20 @@ impl PlanView {
             headings.push((task.id, lines.len()));
             lines.push(task_heading(task, width));
             let mut details = Vec::new();
-            if data.snapshot.as_ref().is_none_or(|snapshot| snapshot.plan.is_empty()) {
-                append_text(&mut details, &task.input.details_md, "   ", width, theme::plain());
+            if data.snapshot.as_ref().is_none_or(|snapshot| snapshot.plan.is_empty())
+                && !task.input.details_md.trim().is_empty()
+            {
+                details.extend(crate::tui::markdown::render(&task.input.details_md, "   ", width, theme::plain()));
             }
-            const PREVIEW: usize = 3;
-            if details.len() > PREVIEW && !self.expanded.contains(&task.id) {
-                details.truncate(PREVIEW);
-                details.push(Line::styled(head_fit("   … enter to expand", width), dim));
+            if !details.is_empty() && self.collapsed.contains(&task.id) {
+                details.clear();
+                details.push(Line::styled(head_fit("   … folded · enter to expand", width), dim));
             }
             lines.extend(details);
             if !task.input.verify_md.trim().is_empty() {
-                let verify = Line::from(vec![Span::styled("   Verify ", dim),
-                    Span::raw(plain_markdown(&task.input.verify_md))]);
-                lines.extend(wrap_line(&verify, width));
+                let mut spans = vec![Span::styled("   Verify ", dim)];
+                spans.extend(crate::tui::markdown::inline(&task.input.verify_md.lines().map(str::trim).collect::<Vec<_>>().join(" "), theme::plain()));
+                lines.extend(wrap_line(&Line::from(spans), width));
             }
             let checks = [
                 data.runtime.levels.get(&task.id).map(ToString::to_string),
@@ -138,7 +162,9 @@ impl PlanView {
             .max(headings.last().filter(|_| headings.len() > 1).map_or(0, |entry| entry.1));
         let scroll = self.scroll.min(max);
         self.bounds.set((scroll, max));
+        self.height.set(usize::from(area.height));
         let selected = headings.iter().rev().find(|(_, row)| *row <= scroll).or(headings.first()).copied();
+        *self.headings.borrow_mut() = headings;
         self.selected.set(selected);
         if let Some((_, row)) = selected {
             lines[row].spans[0] = Span::styled("▌ ", theme::accent());

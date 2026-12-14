@@ -203,6 +203,26 @@ fn approval_and_review_completion() {
 }
 
 #[test]
+fn multiline_approval_folds_until_expanded_and_messages_render_markdown() {
+    let mut fx = Fixture::new();
+    let planner = fx.turn(Role::Planner, "agy", "gemini-4-neon", "high", 1);
+    let perm = fx.in_turn(planner, "permission",
+        "echo \"=== TOOLS ===\"\nfor cmd in ddcutil hyprctl; do echo $cmd; done\nWaitMsBeforeAsync: 10000", json!(7));
+    fx.add("permission_answer", None, None, "Allowed", json!(7));
+    fx.in_turn(planner, "message", "# Summary\n\nChecked **both** monitors with `ddcutil`:\n- LG DualUp\n- Gigabyte M27Q", Value::Null);
+    let collapsed = inside(&fx.render(108, 14), 108);
+    assert!(collapsed.contains("▸ ! approval: echo \"=== TOOLS ===\""), "{collapsed}");
+    assert!(!collapsed.contains("WaitMsBeforeAsync"), "{collapsed}");
+    assert!(collapsed.contains("Summary") && !collapsed.contains("# Summary"), "{collapsed}");
+    assert!(collapsed.contains("Checked both monitors with ddcutil:") && !collapsed.contains("**both**"), "{collapsed}");
+    assert!(collapsed.contains("• LG DualUp"), "{collapsed}");
+
+    fx.0.expanded = Some((perm, "echo \"=== TOOLS ===\"\nfor cmd in ddcutil hyprctl; do echo $cmd; done\nWaitMsBeforeAsync: 10000".into()));
+    let expanded = inside(&fx.render(108, 16), 108);
+    assert!(expanded.contains("▾ ! approval: echo \"=== TOOLS ===\"") && expanded.contains("WaitMsBeforeAsync: 10000"), "{expanded}");
+}
+
+#[test]
 fn pytest_gives_a_summary_and_an_arbitrary_exit_gives_its_code() {
     let mut fx = Fixture::new();
     let executor = fx.turn(Role::Executor, "codex", "gpt-6.2-sol", "medium", 1);

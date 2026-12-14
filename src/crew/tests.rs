@@ -4419,3 +4419,30 @@ fn message_while_paused_names_slash_resume() -> Result<()> {
     assert_eq!(err, "crew is paused — use /resume");
     Ok(())
 }
+
+#[test]
+fn coordinator_can_present_expanded_plan_and_wait_for_approval_without_starting_executor() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![
+            vec![call("crew_run", json!({"role":"executor","level":"hard","instruction":"Plan first and report for approval"}))],
+            vec![message("Here is the plan. Reply to approve before implementation starts.")],
+        ]),
+        (Role::Planner, vec![vec![call("crew_submit_plan", json!({"tasks":[
+            {"title":"Verify hardware","details_md":"Check DDC/CI","verify_md":"probe ok"},
+            {"title":"Build plugin","details_md":"Write QML","verify_md":"validate ok"},
+        ]}))]]),
+        (Role::Executor, vec![vec![done()]]),
+    ].into()))?;
+    let mut engine = fixture.create(off())?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    let sid = engine.id();
+    assert_eq!(db::crew(&store.conn, sid)?.status, "done");
+    let roles: Vec<_> = db::events(&store.conn, sid)?.into_iter().filter(|e| e.kind == "turn")
+        .map(|e| e.role.unwrap()).collect();
+    assert_eq!(roles, [Role::Coordinator, Role::Planner, Role::Coordinator]);
+    let tasks = db::tasks(&store.conn, sid)?;
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|t| t.status == TaskStatus::Pending));
+    Ok(())
+}

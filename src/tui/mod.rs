@@ -14,6 +14,7 @@ mod crew_picker;
 mod crew_quota;
 mod crew_notify;
 mod crew_state;
+mod markdown;
 pub mod theme;
 pub mod ui;
 

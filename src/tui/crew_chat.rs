@@ -684,6 +684,9 @@ impl Chat {
             return Ok(detail);
         }
         if row.speaker == Speaker::Rule { return Ok(self.rule_text(row)); }
+        if event.kind == "permission" {
+            return Ok(permission_description(&event.text));
+        }
         let mut detail = event.text.clone();
         if matches!(event.kind.as_str(), "handoff" | "task_dispatched") && !row.args.is_null() {
             detail.push_str(&format!("\n{}", readable(&row.args, false)));
@@ -905,7 +908,9 @@ impl Chat {
                 let caption = if detail.is_some() { format!("  {marker} Report") }
                     else { format!("  {marker} Report · {summary}") };
                 let mut lines = vec![Line::styled(fit(&caption, width), theme::dim())];
-                if let Some(detail) = detail { lines.extend(wrapped(detail, "    ", width)); }
+                if let Some(detail) = detail {
+                    lines.extend(super::markdown::render(detail, "    ", width, theme::plain()));
+                }
                 lines
             }
             "thinking" | "progress" => {
@@ -931,20 +936,79 @@ impl Chat {
             "answer" if event.payload["answered_by"] == "coordinator" =>
                 marked("↳ Coordinator:", self.coordinator_style(), &event.text, &row.note, width),
             "permission" => {
-                let description = event.text.split_once(" {").map_or_else(|| event.text.clone(), |(name, input)| {
-                    format!("{} {}", short_name(name), readable_input(&format!("{{{input}"), false))
-                });
-                marked("!", theme::warn(), &format!("approval: {description}"), "approvals: ask", width)
+                let description = permission_description(&event.text);
+                let first = one_line(description.lines().next().unwrap_or(&description));
+                let single_width = display_width(&format!("  ! approval: {description}  approvals: ask"));
+                if description.contains('\n') || single_width > width {
+                    stop = true;
+                    let marker = disclosure(true, detail.is_some());
+                    let mut spans = vec![
+                        Span::styled(format!("  {marker} "), theme::accent()),
+                        Span::styled("! ", theme::warn()),
+                    ];
+                    let right = "approvals: ask";
+                    let room = width.saturating_sub(span_width(&spans) + display_width(right) + 2);
+                    spans.push(Span::raw(fit(&format!("approval: {first}"), room)));
+                    let mut lines = vec![if room > 0 {
+                        let mut line = spans;
+                        let used = span_width(&line);
+                        if width > used + display_width(right) + 1 {
+                            line.push(Span::raw("  "));
+                            line.push(Span::styled(right, theme::dim()));
+                        }
+                        Line::from(line)
+                    } else {
+                        Line::styled(fit(&format!("  {marker} ! approval: {first}"), width), theme::warn())
+                    }];
+                    if let Some(detail) = detail {
+                        lines.extend(wrapped(detail, "    ", width));
+                    }
+                    lines
+                } else {
+                    marked("!", theme::warn(), &format!("approval: {description}"), "approvals: ask", width)
+                }
             }
-            "permission_remembered" | "permission_bypassed" => marked("✓", theme::ok(), &event.text, "", width),
+            "permission_remembered" | "permission_bypassed" => {
+                if event.text.contains('\n') {
+                    stop = true;
+                    let first = one_line(event.text.lines().next().unwrap_or(&event.text));
+                    let marker = disclosure(true, detail.is_some());
+                    let mut lines = vec![Line::from(vec![
+                        Span::styled(format!("  {marker} "), theme::accent()),
+                        Span::styled("✓ ", theme::ok()),
+                        Span::raw(fit(&first, width.saturating_sub(6))),
+                    ])];
+                    if let Some(detail) = detail { lines.extend(wrapped(detail, "    ", width)); }
+                    lines
+                } else {
+                    marked("✓", theme::ok(), &event.text, "", width)
+                }
+            }
+            "permission_denied" => {
+                if event.text.contains('\n') {
+                    stop = true;
+                    let first = one_line(event.text.lines().next().unwrap_or(&event.text));
+                    let marker = disclosure(true, detail.is_some());
+                    let mut lines = vec![Line::from(vec![
+                        Span::styled(format!("  {marker} "), theme::accent()),
+                        Span::styled("✗ ", theme::err()),
+                        Span::raw(fit(&format!("denied: {first}"), width.saturating_sub(6))),
+                    ])];
+                    if let Some(detail) = detail { lines.extend(wrapped(detail, "    ", width)); }
+                    lines
+                } else {
+                    marked("✗", theme::err(), &format!("denied: {}", event.text), "", width)
+                }
+            }
             "permission_answer" => {
                 let allowed = event.text.eq_ignore_ascii_case("allowed");
                 let (mark, style) = verdict_style(allowed);
                 marked(mark, style, &format!("{} by you · {}", event.text.to_lowercase(), clock(event.ts)), "", width)
             }
             "rate_limit" => marked("⏸", theme::warn(), &format!("paused: {}", event.text), "", width),
+            "message" => super::markdown::render(detail.unwrap_or(&event.text), "  ", width, theme::plain()),
             _ => {
-                let prose = matches!(kind, "message" | "user" | "answer");
+                let prose = matches!(kind, "user" | "answer");
                 let mut text = wrapped(detail.unwrap_or(&event.text), "  ", width);
                 stop = !prose && (detail.is_some() || text.len() > FOLD + 1);
                 if stop && let Some(line) = text.first_mut() {
@@ -1348,6 +1412,12 @@ impl PatchFile {
         Self { path: event.text.clone(), diff: String::new(),
             added: 0, removed: 0, counted: false }
     }
+}
+
+fn permission_description(text: &str) -> String {
+    text.split_once(" {").map_or_else(|| text.to_owned(), |(name, input)| {
+        format!("{} {}", short_name(name), readable_input(&format!("{{{input}"), false))
+    })
 }
 
 fn short_name(name: &str) -> &str {

@@ -1174,3 +1174,21 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   from 3 visible rows to 1 crew row, `crew_native_sessions=4`, integrity ok, 0 FK errors).
 - Added 4 tests; verified with `NO_COLOR` unset: offline build, strict workspace all-targets Clippy
   0 warnings, 855 workspace tests passed (0 failed, 2 ignored), and `capture_crew` passed.
+
+### 2026-12-14 · Markdown preview, folded Chat approvals, expanded Plan tab and plan approval handoff
+- Added terminal Markdown renderer (`src/tui/markdown.rs`) using only `theme.rs` 16-color styles
+  and wired it into Chat agent messages / expanded reports (`src/tui/crew_chat.rs`) and Plan task
+  details / verification (`src/tui/crew_tabs.rs`).
+- Collapsed multi-line or long approval rows (`permission`, `permission_denied`, `permission_bypassed`)
+  in Chat to one line with `▸`/`▾` expand-on-Enter.
+- Plan tab (`src/tui/crew_tabs.rs`, `src/tui/console.rs`) now keeps all tasks expanded by default
+  with `PgUp`/`PgDn`, `Home`/`End`, `j`/`k`, `[`/`]` (and `←`/`→`) task jumps, `Enter` fold/expand
+  and `c` fold/expand all.
+- Fixed `crew_submit_plan` (`src/crew/engine.rs`, `src/crew/prompts.rs`) so `expand_plan` returns
+  to the Coordinator with `task = None` and lets it present the plan and stop for user approval
+  instead of forcing immediate Executor dispatch.
+- Added 3 tests (`renders_headings_inline_lists_code_and_preserves_snake_case`,
+  `multiline_approval_folds_until_expanded_and_messages_render_markdown`,
+  `coordinator_can_present_expanded_plan_and_wait_for_approval_without_starting_executor`);
+  verified with `NO_COLOR` unset: offline build, strict workspace all-targets Clippy 0 warnings,
+  858 workspace tests passed (0 failed, 2 ignored), and `capture_crew` passed.

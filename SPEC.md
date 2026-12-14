@@ -1553,7 +1553,13 @@ active gives way to the title and State.
   the live quota table. Short or narrow
   terminals use two summary rows, compact tabs and, at very low heights, borderless input and cards.
 - The body border carries `1 Chat`, `2 Plan`, `3 Diff` and `4 Roles`. A new plan opens its tab
-  and Plan shows an empty-state hint until one exists. Question, approval, rate limit, picker and confirmation
+  and Plan shows an empty-state hint until one exists. Chat renders agent messages and expanded
+  reports as styled terminal Markdown (headings, bold, italic, inline code, lists, quotes, tables
+  and code blocks) and collapses multi-line approval requests to one expandable line (`▸`). Plan
+  tasks start expanded with Markdown rendering and support `↑↓`/`j`/`k`, `PgUp`/`PgDn`, `Home`/`End`,
+  `[`/`]` task jumps, `enter` to fold/expand one task and `c` to fold/expand all. When a plan is
+  submitted via `crew_submit_plan`, the Coordinator can present it and end its turn without starting
+  the Executor so the user can approve or revise it first. Question, approval, rate limit, picker and confirmation
   cards sit above the Message pane. The pane shows the recipient and grows up to four text rows.
   `alt+enter` inserts a line, `↑` recalls history, and `tab` toggles panel focus or completes
   a selected role or file from the `@` list. At the start of the message a role addresses it.

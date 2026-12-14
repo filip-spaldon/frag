@@ -2616,7 +2616,11 @@ impl Workflow<'_> {
                         self.event("plan", "Planner submitted a plan", json!({"first":first,"last":last,
                             "test": self.state.config.test == Check::Auto && self.enabled(Role::Tester),
                             "review": self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)}))?;
-                        self.coordinator(Some(id), "The plan is ready. Assign the Executor to its next task.");
+                        let titles = inputs.iter().take(6).map(|t| t.title.as_str()).collect::<Vec<_>>().join(", ");
+                        self.coordinator(None, &format!(
+                            "Plan submitted: {titles}. The crew card has the task IDs. \
+                             If the user asked for a plan or approval before implementation, present the plan and stop without starting the Executor; \
+                             otherwise assign the Executor to its next task."));
                     } else {
                         self.plan_retry(id, &args["tasks"])?;
                     }
@@ -2639,7 +2643,10 @@ impl Workflow<'_> {
                         "test": self.state.config.test == Check::Auto && self.enabled(Role::Tester),
                         "review": self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)}))?;
                     self.state.planned = true;
-                    self.coordinator(task, &format!("Plan submitted: {titles}. The crew card has the task IDs."));
+                    self.coordinator(None, &format!(
+                        "Plan submitted: {titles}. The crew card has the task IDs. \
+                         If the user asked for a plan or approval before implementation, present the plan and stop without starting the Executor; \
+                         otherwise assign the Executor to its next task."));
                     Ok(Outcome::Handoff)
                 } else {
                     Ok(Outcome::Handled)

@@ -3153,7 +3153,7 @@ fn crew_chat_shows_whole_messages_and_scrolls_through_them() -> anyhow::Result<(
         assert!(out.contains("finalword"), "{w}x{h}\n{out}");
     }
     let out = render(&mut fx.app, 120, 30);
-    assert!(out.contains("lastpoint") && out.contains("- point60"), "{out}");
+    assert!(out.contains("lastpoint") && out.contains("• point60"), "{out}");
     // Every line of the long message can be reached, up and down, also with page keys from the input.
     fx.app.on_key(code(KeyCode::Tab));
     for (key, steps) in [(KeyCode::Up, 90), (KeyCode::Down, 90), (KeyCode::PageUp, 8), (KeyCode::PageDown, 8)] {
@@ -3162,7 +3162,7 @@ fn crew_chat_shows_whole_messages_and_scrolls_through_them() -> anyhow::Result<(
             fx.app.on_key(code(key));
             seen.push_str(&render(&mut fx.app, 120, 30));
         }
-        for n in 1..=60 { assert!(seen.contains(&format!("- point{n:02}")), "{key:?} skips {n}"); }
+        for n in 1..=60 { assert!(seen.contains(&format!("• point{n:02}")), "{key:?} skips {n}"); }
         assert!(seen.contains("Report") && seen.contains("lastpoint"), "{key:?}");
         if key == KeyCode::Down { fx.app.on_key(code(KeyCode::Tab)); }
     }

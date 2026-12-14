@@ -120,7 +120,7 @@ fn plan_at_160x40() -> anyhow::Result<()> {
 Goal  Complete the fixture
 
 ▌ ✓ 1  Add crew list{}+60 −3
-   Show `crew ls` and the session state.
+   Show crew ls and the session state.
    Verify cargo build --offline
    1 try · Test ✓ passed · Review ✓ accepted
 
@@ -133,6 +133,8 @@ Goal  Complete the fixture
   ○ 3  Document crew list{}pending
    Add an example.
    Verify Read the help text."#, plan_time(fx.ts), " ".repeat(78), " ".repeat(74), " ".repeat(72)));
+    assert!(buffer[(55, 8)].modifier.contains(ratatui::style::Modifier::BOLD));
+    assert_eq!(buffer[(60, 8)].fg, theme::accent().fg.unwrap_or(ratatui::style::Color::Reset));
     Ok(())
 }
 
@@ -196,15 +198,28 @@ fn empty_and_folded_plan_scroll_with_keys() -> anyhow::Result<()> {
         (&fx.console.sid, "A long description with enough words to fill several narrow lines. ".repeat(12) + "END-OF-DETAILS"))?;
     fx.console.refresh(&fx.ctx)?;
     fx.key(KeyCode::Char('2'))?;
-    let out = full(&fx.render(50, 30));
-    assert!(out.contains("enter to expand") && !out.contains("END-OF-DETAILS"), "{out}");
-    fx.key(KeyCode::Enter)?;
-    let mut expanded = String::new();
-    for _ in 0..45 {
+    // Tasks start expanded so the whole plan is immediately readable; PageDown and `]` navigate quickly.
+    let mut expanded = full(&fx.render(50, 30));
+    assert!(!expanded.contains("enter to expand"), "{expanded}");
+    for _ in 0..8 {
+        fx.key(KeyCode::PageDown)?;
         expanded.push_str(&full(&fx.render(50, 30)));
-        fx.key(KeyCode::Down)?;
     }
-    assert!(expanded.contains("END-OF-DETAILS") && expanded.contains("▌ ○ 3"), "{expanded}");
+    assert!(expanded.contains("END-OF-DETAILS"), "{expanded}");
+    fx.key(KeyCode::Home)?;
+    fx.render(50, 30);
+    // Enter folds the selected task; Enter again expands it.
+    fx.key(KeyCode::Enter)?;
+    let folded = full(&fx.render(50, 30));
+    assert!(folded.contains("folded · enter to expand") && !folded.contains("END-OF-DETAILS"), "{folded}");
+    fx.key(KeyCode::Enter)?;
+    fx.render(50, 30);
+    // `]` jumps directly across task headings.
+    fx.key(KeyCode::Char(']'))?;
+    fx.render(50, 30);
+    fx.key(KeyCode::Char(']'))?;
+    let jumped = full(&fx.render(50, 30));
+    assert!(jumped.contains("▌ ○ 3"), "{jumped}");
     fx.ctx.store.conn.execute("DELETE FROM crew_events WHERE session_id=?1 AND kind='plan'", [&fx.console.sid])?;
     fx.console.refresh(&fx.ctx)?;
     assert!(full(&fx.render(160, 40)).contains("The Coordinator asks the Planner when the work needs a plan."));
@@ -262,7 +277,7 @@ fn plan_uses_only_recorded_context_subagents_and_checks() -> anyhow::Result<()> 
     let out = full(&fx.render(160, 40));
     for text in ["used memory and history", "Context  memory: crew CLI", "history: session abc",
         "Subagent  Explore · Find CLI tests · 1 tool · 31k tok",
-        "Each task: Executor, then Tester (verification) when the task changes files", "`crew ls`"] {
+        "Each task: Executor, then Tester (verification) when the task changes files", "Show crew ls and the session state."] {
         assert!(out.contains(text), "{text}\n{out}");
     }
     assert!(!out.contains("lookup after submission") && !out.contains("then Reviewer (diff)"), "{out}");

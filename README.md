@@ -58,7 +58,17 @@ frag ls / frag search <text> / frag show <id>
 frag doctor                            # versions, formats, protected paths
 ```
 
-In the TUI press `?` for all keys, `,` for settings, or `n` for a new crew. `enter` on an old session continues it as a crew after you choose its roles.
+In the TUI press `?` for help, `,` for settings, or `n` for a new crew. Press `Enter` on an old
+session to choose roles and continue it as a crew. In the console, use `F1` for help while typing.
+
+Mouse input is on by default. Click a session to select it and double-click to open it. Click
+tabs, fields, visible shortcut labels and Chat headings directly. The wheel scrolls the pane
+under the pointer. To approve a request, press and release on the same control. Confirmations
+that ask you to type a word still require that word.
+
+To copy text, hold Shift while dragging if your terminal supports it. To switch mouse input
+off or back on, open Settings with `,`, select Config and press `m`. The change takes effect
+immediately and is saved as `mouse` under `[frag]` in `config.toml`.
 
 Use the direct commands if the TUI or a crew is unavailable. Each forwards agent arguments
 as given, for example `frag claude --resume` or `frag codex --help`. Direct launches use

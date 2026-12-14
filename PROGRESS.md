@@ -1434,3 +1434,9 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Refresh one locked patch release. The dependency set is unchanged. Version check passed, along with 938 workspace tests in each color mode.
 - Measure wrapped Attach hints before sizing the list. Regression passed down to 32×8.
 - Show only offered shortcuts in question and branch prompts. Ten targeted question, header and mouse checks passed.
+
+### 2026-12-14 · Final verification on improve/security-flow-mouse
+- Completed independent review and follow-up checks. Documented mouse input, text selection and terminal handoff in README, help and SPEC.
+- Offline build and workspace Clippy with all targets and warnings denied passed. Workspace tests passed twice, with 938 passed and two ignored per run, both with NO_COLOR unset and with NO_COLOR=1.
+- The separate crew capture passed across 39 scenarios. Compared the layouts with 18 design references. Tested simulated mouse input in tmux and a direct PTY at 160×8, 120×30, 60×16 and 50×30, including resize.
+- Open checks include physical terminal selection and the installed-agent catalog test. The verification used isolated fixtures and stubs.

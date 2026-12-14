@@ -589,10 +589,25 @@ borders. Palette 0, 7 and 15 are never a text color on the default background (l
 set them to the background color); palette 8 and 15 only appear together (selection and chat fallback).
 `NO_COLOR` leaves bold, italic and reversed text only. Empty quota cells use ░. With color, fill and track use separate theme styles.
 
-**Mouse.** Button and wheel reporting is on by default. Settings → Config → `m`
-changes `[frag] mouse` immediately. A click selects a row, a double click opens it, and footer hints use the same commands as keys. Settings reserves room for the active prompt above the footer. Only fully visible keys are active. Question and branch prompts show only the available shortcut range. Number ranges accept clicks on the printed digits. Dialogs capture input. The Attach picker allows for wrapped hints, keeps the selection visible and only accepts clicks on displayed rows. Press and release must match. Help includes Shift-drag for text selection on terminals that support it, alongside the crew pause and resume keys.
-In the console, the wheel scrolls the pane under the pointer. Click a tab, a Chat or Plan heading, a Diff file, a role or a visible request choice to act on it. Clicks place the cursor at the displayed grapheme, including wrapped messages and horizontally scrolled fields. Switching requests cancels a held click. A second click cannot answer a new card. Typed confirmations still require text.
-Suspension, editor handoff and TUI exit release the terminal. The OSC probe runs before capture and skips queued mouse reports. Ctrl+Z suspends unless rebound or being captured in Settings.
+**Mouse.** Click and wheel reporting is on by default. In Settings → Config, `m`
+changes `[frag] mouse` immediately. Help explains Shift-drag for text selection on
+terminals that support it. Crew help also lists pause and resume.
+
+- Click a row to select it and double-click to open it. Tabs and visible footer keys
+  use the same commands as the keyboard. For a range, only the printed digits are
+  clickable. Question and branch prompts show the available shortcut range.
+- A dialog captures input. Settings reserves room for the active prompt above the
+  footer. The Attach picker accounts for wrapped hints and keeps the selected row visible.
+- In the console the wheel scrolls the pane under the pointer. Click Chat and Plan
+  headings to fold or expand them. Click a file in Diff, a role, or a request choice
+  to select it. Text clicks use grapheme positions from the rendered line, including
+  wrapped messages and horizontally scrolled fields.
+- A press and release must match the same control and request. A changed card cancels
+  a held click. A second click cannot answer a new card. Typed confirmations still
+  require text.
+- Suspension, editor handoff and TUI exit release the terminal. The OSC probe runs
+  before capture and skips queued mouse reports. Ctrl+Z suspends unless rebound or
+  being captured in Settings. Returning to the TUI restores the configured mode.
 
 **Text fields.** All text inputs share the terminal's block cursor. Left and Right move by
 grapheme; Ctrl+Left/Right and Alt+B/F move by word. Home and End go to the ends of the

@@ -228,8 +228,10 @@ fn role_request(role: Role, spec: &RoleConfig, approvals: Approvals, context: &B
     };
     injection.instructions_text = match spec.agent {
         AgentKind::Claude => None,
-        AgentKind::Codex => Some(format!("{}{scope}", crate::render::codex_instructions_for(context.paths, cfg,
-            &|name| role.access() != Access::ToolsOnly && spec.allows_subagent(name)))),
+        // Codex already loads `$CODEX_HOME/AGENTS.md` (written by env::sync before every launch)
+        // on thread/start and retains it across thread/resume; avoid duplicating shared rules in
+        // developerInstructions and pass only the role-specific subagent scope note.
+        AgentKind::Codex => (!scope.is_empty()).then(|| scope.trim_start().to_owned()),
         AgentKind::Agy => Some(format!("{}{}{scope}", crate::render::agy_instructions(context.paths),
             crate::render::subagents_section(&subagents, "follow it yourself, or give its instructions and the task to a separate process"))),
     };
@@ -355,11 +357,51 @@ agents = ["claude", "codex", "agy"]"#)?;
                 AgentKind::Agy => agy::AgyAdapter::new(paths.agy_root()).headless_command(&req, cfg.agent(agent))?.1.preamble,
             };
             println!("{role} {agent} {} bytes", text.len());
-            assert!(text.starts_with("Shared instructions.") && text.ends_with(&instructions));
-            let catalog = agent != AgentKind::Claude && role != Role::Coordinator;
-            assert_eq!(text.contains("- lint: Check style."), catalog);
-            assert_eq!(text.contains("## Subagent scope"), catalog);
+            assert!(text.ends_with(&instructions));
+            if agent == AgentKind::Codex {
+                let home_agents = fs::read_to_string(paths.codex_root().join("AGENTS.md"))?;
+                assert!(home_agents.starts_with("Shared instructions."));
+                assert!(home_agents.contains("- lint: Check style."));
+                assert!(!text.contains("Shared instructions."));
+            } else {
+                assert!(text.starts_with("Shared instructions."));
+                let catalog = agent != AgentKind::Claude && role != Role::Coordinator;
+                assert_eq!(text.contains("- lint: Check style."), catalog);
+            }
+            let scope_note = agent != AgentKind::Claude && role != Role::Coordinator;
+            assert_eq!(text.contains("## Subagent scope"), scope_note);
             assert_eq!(req.injection.subagents.is_empty(), role == Role::Coordinator);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_crew_roles_deliver_shared_rules_once_via_agents_md_including_on_resume() -> Result<()> {
+    use crate::{adapters::codex, crew::prompts};
+    use std::fs;
+
+    let dir = tempfile::tempdir()?;
+    let paths = Paths::with_home(dir.path());
+    fs::create_dir_all(paths.config_dir.join("agents"))?;
+    fs::write(paths.config_dir.join("config.toml"), "[frag]\nagents = [\"codex\"]\n")?;
+    fs::write(paths.config_dir.join("AGENTS.md"), "Shared Codex rules once.")?;
+    fs::write(paths.config_dir.join("agents/lint.md"), "---\nname: lint\ndescription: Check style.\n---\n")?;
+    let cfg = Config::load(&paths)?;
+    for role in Role::ALL {
+        let spec = RoleConfig { agent: AgentKind::Codex, model: String::new(), effort: String::new(), subagents: Vec::new() };
+        let instructions = prompts::load(&paths.config_dir, role)?;
+        for resume in [None, Some("01a27469-0803-7ff1-ac65-1f2aeca3ed3b")] {
+            let context = BuildContext { paths: &paths, cwd: dir.path(), crew: "crew", frag_session: "session",
+                driver_id: "driver", instructions: &instructions, resume };
+            let req = role_request(role, &spec, Approvals::Auto, &context, &cfg)?;
+            let home_agents = fs::read_to_string(paths.codex_root().join("AGENTS.md"))?;
+            assert!(home_agents.contains("Shared Codex rules once."), "{role}: missing shared rules in CODEX_HOME/AGENTS.md");
+            let (_, start) = codex::CodexAdapter::new(paths.codex_root()).headless_command(&req, cfg.agent(AgentKind::Codex))?;
+            assert!(!start.developer_instructions.contains("Shared Codex rules once."),
+                "{role}: shared rules duplicated in developer_instructions");
+            assert!(start.developer_instructions.ends_with(&instructions));
+            assert_eq!(start.developer_instructions.contains("## Subagent scope"), role != Role::Coordinator);
         }
     }
     Ok(())

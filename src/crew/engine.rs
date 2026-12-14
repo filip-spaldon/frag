@@ -120,6 +120,8 @@ struct Native {
     access: Option<Access>,
     #[serde(default)]
     subagents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskId>,
     /// Its last turn ended normally. A session cut short is never resumed.
     clean: bool,
 }
@@ -366,6 +368,7 @@ struct Live {
     // Continues an earlier native session and has not answered yet: a failure now means the resume failed.
     resuming: bool,
     subagents: Vec<String>,
+    task: Option<TaskId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1610,6 +1613,18 @@ impl Engine {
         }
         // Past `fresh_context_pct` of its window the role starts this turn in a fresh native session
         // seeded from frag's transcript, as after an agent change. Only here, between turns.
+        let prev_task = live.as_ref().and_then(|l| l.task)
+            .or_else(|| self.runtime.native.get(&role).and_then(|n| n.task));
+        let fresh_codex_tester = role == Role::Tester && spec.agent == AgentKind::Codex
+            && active.assignment.task.is_some()
+            && prev_task.is_some_and(|prev| Some(prev) != active.assignment.task);
+        if fresh_codex_tester {
+            self.runtime.native.remove(&role);
+            self.runtime.role_context.remove(&role);
+            if let Some(old) = live.take() {
+                let _ = old.driver.shutdown();
+            }
+        }
         let pct = self.runtime.config.fresh_context_pct;
         let full = self.runtime.role_context.get(&role).filter(|usage| pct > 0 && !active.memory_pass
             && usage.input.saturating_mul(100) >= usage.window.get().saturating_mul(u64::from(pct)))
@@ -1713,7 +1728,7 @@ impl Engine {
             live.as_ref().and_then(|live| live.driver.native_id().map(str::to_owned)));
         let newest: i64 = self.store.conn.query_row("SELECT COALESCE(MAX(id),0) FROM crew_events WHERE session_id=?1",
             [&self.sid], |r| r.get(0))?;
-        let text = self.turn_text(active, blank)?;
+        let text = self.turn_text(active, blank, spec.agent)?;
         let images = if active.memory_pass { Vec::new() } else {
             let since = self.runtime.seen.get(&role).map_or(0, |seen| seen.event);
             let mut query = self.store.conn.prepare_cached("SELECT json_extract(payload_json,'$.images')
@@ -1748,9 +1763,10 @@ impl Engine {
                 },
                 id: driver_id, agent: spec.agent, model: spec.model.clone(), reported_model: None, effort: spec.effort.clone(),
                 approvals, access: role.access(), prompt: prompt.into(), draining: None, subagents: spec.subagents.clone(),
-                deferred_permissions: VecDeque::new(), resuming: resume.is_some(),
+                deferred_permissions: VecDeque::new(), resuming: resume.is_some(), task: active.assignment.task,
             },
         };
+        live.task = active.assignment.task;
         if let Err(error) = live.driver.send(TurnInput { role, text, images, output_schema: None, native_id }) {
             let _ = live.driver.shutdown();
             return Err(error);
@@ -1773,7 +1789,7 @@ impl Engine {
     }
 
     /// What a turn says: the changing crew card, the handoff of its role and, for a blank session, a seed.
-    fn turn_text(&self, active: &Turn, blank: bool) -> Result<String> {
+    fn turn_text(&self, active: &Turn, blank: bool, agent: AgentKind) -> Result<String> {
         let assignment = &active.assignment;
         if active.memory_pass { return Ok(assignment.text.clone()); }
         let (db, role) = (&self.store.conn, assignment.role);
@@ -1803,7 +1819,14 @@ impl Engine {
         let in_handoff = events.iter().any(|e| e.id == self.runtime.goal_event && db::user_words(e, context) == Some(goal));
         let show_goal = blank && (!in_handoff || (assignment.message != Some(self.runtime.goal_event) && goal.len() <= 650));
         let card = prompts::card(&self.sid, show_goal.then_some(goal), &tasks, assignment.task, &self.tracker);
-        let seed = if blank {
+        let skip_seed = blank && role == Role::Tester && agent == AgentKind::Codex
+            && active.assignment.task.is_some_and(|task_id| {
+                !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND kind='turn' AND role='tester' AND task_id=?2 AND id<?3)",
+                    params![self.sid, task_id, active.event_id], |row| row.get::<_, bool>(0),
+                ).unwrap_or(false)
+            });
+        let seed = if blank && !skip_seed {
             transcript::seed(db, &self.sid, role, &active.key, &card, &self.runtime.decisions, transcript::SEED_BUDGET.min(10_000))?
         } else { None };
         let seeded_goal = show_goal && seed.as_ref().is_some_and(|text| text.contains(&format!("\nGoal: {goal}\n")));
@@ -2463,7 +2486,7 @@ fn keep_native(state: &mut Runtime, role: Role, live: &Live, clean: bool) {
     let writes = matches!(role.access(), Access::Tests | Access::Write);
     state.native.insert(role, Native { id: id.into(), agent: live.agent, model: live.model.clone(),
         effort: Some(live.effort.clone()), approvals: writes.then_some(live.approvals), prompt: hash(&live.prompt),
-        access: Some(live.access), subagents: live.subagents.clone(), clean });
+        access: Some(live.access), subagents: live.subagents.clone(), task: live.task, clean });
 }
 
 fn flush_messages(db: &Connection, sid: &str, turn: Option<&Turn>, buffer: &mut transcript::Deltas) -> Result<()> {

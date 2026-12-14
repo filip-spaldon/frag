@@ -6072,3 +6072,52 @@ fn final_review_covers_all_current_goal_tasks_excludes_previous_goals_and_names_
     assert_eq!(runtime(&fixture, &sid)?["status"], "done");
     Ok(())
 }
+
+#[test]
+fn codex_tester_starts_fresh_session_per_new_task_without_old_seed_and_reuses_session_on_recheck() -> Result<()> {
+    use Role::*;
+    let plan = json!({"tasks":[
+        {"title":"Task Alpha","level":"normal","verify_md":"Verify alpha"},
+        {"title":"Task Beta","level":"normal","verify_md":"Verify beta"}
+    ]});
+    let script = Script([
+        (Coordinator, vec![vec![assign(Planner)], plan_summary(), vec![assign(Executor)], vec![message("All done.")]]),
+        (Planner, vec![vec![call("crew_submit_plan", plan)]]),
+        (Executor, vec![
+            vec![write("alpha.txt", "bad"), call("crew_done", json!({"summary":"Alpha v1","verification":"Ran alpha"}))],
+            vec![write("alpha.txt", "good"), call("crew_done", json!({"summary":"Alpha v2","verification":"Re-ran alpha"}))],
+            vec![write("beta.txt", "ok"), call("crew_done", json!({"summary":"Beta v1","verification":"Ran beta"}))],
+        ]),
+        (Tester, vec![
+            vec![call("crew_test", json!({"result":"fail","evidence":"Alpha broke uniquely_alpha_err","failures":["uniquely_alpha_err"]}))],
+            vec![test("pass")],
+            vec![test("pass")],
+        ]),
+        (Reviewer, vec![vec![review("pass")]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    engine.command(Command::SetRole(Tester, Some(RoleConfig {
+        agent: AgentKind::Codex, model: "m1".into(), effort: "low".into(), subagents: Vec::new(),
+    })))?;
+    approve_plan(&mut engine, &fixture)?;
+    drive(&mut engine)?;
+    let sid = engine.id().to_owned();
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    let st = stats.lock().unwrap();
+    // Tester ran 3 turns: Task 1 fail (build #1), Task 1 recheck (reuses build #1), Task 2 new task (fresh build #2).
+    assert_eq!(st.builds.iter().filter(|(r, _)| *r == Tester).count(), 2, "builds={:?}", st.builds);
+    let sends: Vec<_> = st.sends.iter().filter(|t| t.role == Tester).collect();
+    assert_eq!(sends.len(), 3);
+    // Task 2 prompt has goal, Task 2 details, Executor report for Task 2, changed file beta.txt,
+    // and NO cross-task seed or Task 1 transcript.
+    let task2_prompt = &sends[2].text;
+    assert!(task2_prompt.contains("Task Beta"), "{task2_prompt}");
+    assert!(task2_prompt.contains("Beta v1"), "{task2_prompt}");
+    assert!(task2_prompt.contains("beta.txt"), "{task2_prompt}");
+    assert!(task2_prompt.contains("Update the sample"), "goal missing: {task2_prompt}");
+    assert!(!seeded(sends[2]), "should not seed older tasks: {task2_prompt}");
+    assert!(!task2_prompt.contains("uniquely_alpha_err"), "should not carry Task 1 failure: {task2_prompt}");
+    assert!(!task2_prompt.contains("Alpha v1"), "should not carry Task 1 report: {task2_prompt}");
+    Ok(())
+}

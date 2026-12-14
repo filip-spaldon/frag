@@ -1440,3 +1440,6 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Offline build and workspace Clippy with all targets and warnings denied passed. Workspace tests passed twice, with 938 passed and two ignored per run, both with NO_COLOR unset and with NO_COLOR=1.
 - The separate crew capture passed across 39 scenarios. Compared the layouts with 18 design references. Tested simulated mouse input in tmux and a direct PTY at 160×8, 120×30, 60×16 and 50×30, including resize.
 - Open checks include physical terminal selection and the installed-agent catalog test. The verification used isolated fixtures and stubs.
+
+### 2026-12-14 · Follow-up regression checks
+- Respect terminal job control and keep a hosted crew running on Ctrl+Z. Three focused tests passed. The PTY test covers direct and sh launches, interactive Bash and an interactive shell with a wrapper, including fg and mouse restoration.

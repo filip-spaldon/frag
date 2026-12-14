@@ -606,8 +606,10 @@ terminals that support it. Crew help also lists pause and resume.
   a held click. A second click cannot answer a new card. Typed confirmations still
   require text.
 - Suspension, editor handoff and TUI exit release the terminal. The OSC probe runs
-  before capture and skips queued mouse reports. Ctrl+Z suspends unless rebound or
-  being captured in Settings. Returning to the TUI restores the configured mode.
+  before capture and skips queued mouse reports. Ctrl+Z suspends the foreground job under shell job control,
+  unless rebound or being captured in Settings. A standalone launch stays responsive.
+  While a crew is starting or running in this window, frag asks you to pause it first.
+  Returning to the TUI restores the configured mode.
 
 **Text fields.** All text inputs share the terminal's block cursor. Left and Right move by
 grapheme; Ctrl+Left/Right and Alt+B/F move by word. Home and End go to the ends of the

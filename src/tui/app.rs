@@ -1511,6 +1511,14 @@ impl App {
     }
 
     /// Quits, or first asks what to do with agents that still run.
+    pub(super) fn can_suspend(&mut self) -> bool {
+        if self.crew_start.is_some() || self.crew_host.is_running() {
+            self.info("Pause the crew before suspending frag");
+            return false;
+        }
+        true
+    }
+
     fn request_quit(&mut self) {
         if !self.crew_host.is_running() {
             if let Some(start) = &self.crew_start { start.cancel.cancel(); }

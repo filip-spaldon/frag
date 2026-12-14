@@ -6235,6 +6235,18 @@ fn mouse_setting_defaults_on_and_persists_without_losing_comments() -> anyhow::R
 }
 
 #[test]
+fn suspend_leaves_the_hosted_crew_running() -> anyhow::Result<()> {
+    let mut fx = fx();
+    assert!(fx.app.can_suspend());
+    hosted_sleeping_crew(&mut fx, "Ctrl+Z")?;
+    assert!(!fx.app.can_suspend());
+    assert!(render(&mut fx.app, 60, 16).contains("Pause the crew"));
+    assert!(fx.app.crew_host.is_running());
+    fx.app.shutdown();
+    Ok(())
+}
+
+#[test]
 fn suspend_respects_custom_bindings_and_key_capture() {
     let mut fx = fx();
     let key = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);

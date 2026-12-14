@@ -131,11 +131,24 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
     let expires = Instant::now() + Duration::from_secs(2);
     let mut captured = false;
     while !app.quit {
-        if SUSPEND.swap(false, Ordering::Relaxed) {
+        if SUSPEND.swap(false, Ordering::Relaxed) && app.can_suspend() {
             app.mouse.reset();
             leave();
             captured = false;
-            unsafe { libc::raise(libc::SIGSTOP); }
+            // Stop the foreground job together, including any shell wrapper waiting on us.
+            // For a standalone terminal the kernel ignores SIGTSTP in the orphaned group.
+            unsafe {
+                let handler = libc::signal(libc::SIGTSTP, libc::SIG_DFL);
+                if handler != libc::SIG_ERR {
+                    let group = libc::getpgrp();
+                    if group != libc::getsid(0) && group == libc::tcgetpgrp(libc::STDIN_FILENO) {
+                        libc::kill(0, libc::SIGTSTP);
+                    } else {
+                        libc::raise(libc::SIGTSTP);
+                    }
+                    libc::signal(libc::SIGTSTP, handler);
+                }
+            }
             enter(Some(term))?;
         }
         if captured != app.ctx.cfg.frag.mouse {

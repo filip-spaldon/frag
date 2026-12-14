@@ -956,7 +956,7 @@ impl Engine {
                                 .filter(|task| matches!(task.status, TaskStatus::Testing | TaskStatus::Reviewing));
                             let note = if let Some(task) = gate {
                                 db::status(&tx, &self.sid, task.id, TaskStatus::Running)?;
-                                format!("The {role} check of task {} is cancelled and the task is running again: re-plan it (for example assign the Executor to finish it).", task.id)
+                                format!("The {role} check of task {} is cancelled and the task is running again: re-plan it (for example assign the Executor to finish it).", task.ord)
                             } else {
                                 "Do it another way or skip it.".to_owned()
                             };
@@ -1117,7 +1117,8 @@ impl Engine {
                     self.runtime.waiting = None;
                     self.runtime.status = if text == "stop" { Status::Stopped } else { Status::Running };
                     if text != "stop" {
-                        self.runtime.queue.push_front(Assignment::new(Role::Coordinator, Some(task), format!("User chose {text} for task {task}.")));
+                        let ord = db::tasks(&tx, &self.sid)?.into_iter().find(|t| t.id == task).map_or(task, |t| t.ord);
+                        self.runtime.queue.push_front(Assignment::new(Role::Coordinator, Some(task), format!("User chose {text} for task {ord}.")));
                     }
                     db::resolve(&tx, &self.sid, id, "answered", &json!(text), "you")?;
                     self.log(&tx, "answer", None, &text, json!({"question_id":id,"answered_by":"you"}))?;
@@ -1215,8 +1216,9 @@ impl Engine {
             Command::Undo(task, path, confirmation) => {
                 ensure!(matches!(self.runtime.status, Status::Done | Status::Stopped | Status::Idle), "crew is still working");
                 self.tracker.undo(task, path.as_deref(), &confirmation)?;
+                let ord = db::tasks(&tx, &self.sid)?.into_iter().find(|t| t.id == task).map_or(task, |t| t.ord);
                 db::event(&tx, &self.sid, EventInput { kind: "undo", role: None, task: Some(task), parent: None,
-                    text: &format!("Undid task {task}"), payload: json!(path) })?;
+                    text: &format!("Undid task {ord}"), payload: json!(path) })?;
                 if undo_pass {
                     interrupt_memory_pass(&tx, &self.sid, &mut self.runtime, &mut self.deltas, "Memory pass interrupted by undo")?;
                 }
@@ -2808,7 +2810,11 @@ impl Workflow<'_> {
                 }
             }
             "crew_task" => {
-                let task = self.task(args["id"].as_i64().unwrap())?;
+                let number = args["id"].as_i64().unwrap();
+                let tasks = db::tasks(self.db, self.sid)?;
+                let task = tasks.iter().find(|t| t.ord == number)
+                    .or_else(|| tasks.iter().find(|t| t.id == number))
+                    .context("task does not belong to this crew")?.clone();
                 let status = args["status"].as_str().unwrap().parse::<TaskStatus>()?;
                 // Proposed tasks belong to the user: only the user's pick (RunTasks) changes them.
                 ensure!(task.status != TaskStatus::Proposed,
@@ -2861,7 +2867,7 @@ impl Workflow<'_> {
                 let stat = self.capture(task.id, false)?;
                 if !stat.files.is_empty() && self.state.config.test == Check::Auto && self.enabled(Role::Tester) {
                     db::status(self.db, self.sid, task.id, TaskStatus::Testing)?;
-                    self.queue(Role::Tester, Some(task.id), format!("Test task {}: {}", task.id, task.input.title));
+                    self.queue(Role::Tester, Some(task.id), format!("Test task {}: {}", task.ord, task.input.title));
                 } else {
                     self.review_or_accept(&task, &stat)?;
                 }
@@ -2948,7 +2954,7 @@ impl Workflow<'_> {
                 let tasks = db::tasks(self.db, self.sid)?;
                 let next = tasks.iter().find(|t| t.status == TaskStatus::Running)
                     .or_else(|| tasks.iter().find(|t| t.status == TaskStatus::Pending));
-                ensure!(id.is_none_or(|id| next.is_some_and(|next| next.id == id)), "only the next task can be executed");
+                ensure!(id.is_none_or(|id| next.is_some_and(|next| next.ord == id || next.id == id)), "only the next task can be executed");
                 self.dispatch(next, text, level)?;
             }
             Role::Planner => {
@@ -3031,7 +3037,7 @@ impl Workflow<'_> {
         self.event("plan", "Planner submitted a plan", json!({"first":task.ord,"last":task.ord,
             "test": self.state.config.test == Check::Auto && self.enabled(Role::Tester),
             "review": self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)}))?;
-        self.coordinator(Some(id), &format!("The plan for task {id} is ready. Assign the Executor to continue it."));
+        self.coordinator(Some(id), &format!("The plan for task {} is ready. Assign the Executor to continue it.", task.ord));
         Ok(())
     }
 
@@ -3060,7 +3066,7 @@ impl Workflow<'_> {
     fn review_or_accept(&mut self, task: &Task, stat: &DiffStat) -> Result<()> {
         if !stat.files.is_empty() && self.state.config.review == Check::Auto && self.enabled(Role::Reviewer) {
             db::status(self.db, self.sid, task.id, TaskStatus::Reviewing)?;
-            self.queue(Role::Reviewer, Some(task.id), format!("Review task {}: {}", task.id, task.input.title));
+            self.queue(Role::Reviewer, Some(task.id), format!("Review task {}: {}", task.ord, task.input.title));
         } else {
             self.accept(task.id)?;
         }
@@ -3077,7 +3083,7 @@ impl Workflow<'_> {
         db::status(self.db, self.sid, id, TaskStatus::Accepted)?;
         let tasks = db::tasks(self.db, self.sid)?;
         let task = tasks.iter().find(|task| task.id == id).context("task does not belong to this crew")?;
-        self.event("accepted", &format!("Accepted task {id}"), json!({"task_ord":task.ord,
+        self.event("accepted", &format!("Accepted task {}", task.ord), json!({"task_ord":task.ord,
             "files":stat.files.len(),"stat":stat.stat.lines().last(),"snapshot":self.tracker.mode == Changes::Snapshots,
             "all_done":tasks.iter().all(|task| matches!(task.status, TaskStatus::Accepted | TaskStatus::Skipped))}))?;
         let summary = if stat.files.is_empty() { "Task accepted.".into() }
@@ -3094,7 +3100,7 @@ impl Workflow<'_> {
             self.coordinator(Some(task.id), "Check failed. Assign the Executor a fix.");
         } else {
             db::status(self.db, self.sid, task.id, TaskStatus::Blocked)?;
-            let text = format!("Task {} reached the try limit. Retry, skip, or stop?", task.id);
+            let text = format!("Task {} reached the try limit. Retry, skip, or stop?", task.ord);
             let id = db::enqueue(self.db, self.sid, Role::Coordinator, &self.turn.key, "try_limit",
                 &json!({"task":task.id,"question":text,"options":["retry","skip","stop"]}))?;
             db::resolve(self.db, self.sid, id, "waiting", &Value::Null, "engine")?;

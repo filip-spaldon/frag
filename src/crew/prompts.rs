@@ -99,8 +99,9 @@ pub fn additions_template(role: Role) -> String {
 pub fn card(sid: &str, goal: Option<&str>, tasks: &[Task], current: Option<TaskId>, tracker: &Tracker) -> String {
     let mut card = format!("Crew {sid}");
     if let Some(goal) = goal { let _ = write!(card, "\nGoal: {}", short(goal, 650)); }
+    let current_ord = current.and_then(|id| tasks.iter().find(|t| t.id == id).map(|t| t.ord)).or(current);
     let _ = write!(card, "\nCurrent task: {}\nChanges: {}",
-        current.map_or_else(|| "none".into(), |id| id.to_string()), tracker.mode);
+        current_ord.map_or_else(|| "none".into(), |ord| ord.to_string()), tracker.mode);
     if let Some(branch) = &tracker.branch {
         let _ = write!(card, " branch {branch}");
     } else {
@@ -113,12 +114,12 @@ pub fn card(sid: &str, goal: Option<&str>, tasks: &[Task], current: Option<TaskI
     }
     let runnable = tasks.iter().find(|t| t.status == TaskStatus::Running)
         .or_else(|| tasks.iter().find(|t| t.status == TaskStatus::Pending));
-    let _ = write!(card, "\nRunnable task: {}", runnable.map_or_else(|| "none".into(), |t| t.id.to_string()));
+    let _ = write!(card, "\nRunnable task: {}", runnable.map_or_else(|| "none".into(), |t| t.ord.to_string()));
     let relevant = tasks.iter().filter(|t| Some(t.id) == current)
         .chain(tasks.iter().filter(|t| Some(t.id) != current && !matches!(t.status, TaskStatus::Accepted | TaskStatus::Skipped)))
         .chain(tasks.iter().filter(|t| matches!(t.status, TaskStatus::Accepted | TaskStatus::Skipped)));
     for task in relevant.take(20) {
-        let _ = write!(card, "\n{} [{}] {}", task.id, task.status, short(&task.input.title, 80));
+        let _ = write!(card, "\n{} [{}] {}", task.ord, task.status, short(&task.input.title, 80));
     }
     short(&card, 4_000)
 }
@@ -237,7 +238,7 @@ impl Handoff<'_> {
         if let Some(task) = task.filter(|_| self.new_task && role != Role::Coordinator) {
             let details = task.input.details_md.trim();
             let details = if details.is_empty() || self.assignment == details { String::new() } else { format!("\n{details}") };
-            out.add(&format!("Task {}: {}", task.id, task.input.title), &format!("Verify: {}{details}", task.input.verify_md), &rest(self.task));
+            out.add(&format!("Task {}: {}", task.ord, task.input.title), &format!("Verify: {}{details}", task.input.verify_md), &rest(self.task));
         }
 
         let mine = |report: &Report| self.task.is_some() && report.task == self.task;
@@ -281,14 +282,14 @@ impl Handoff<'_> {
 
     fn add_report(&self, out: &mut Sections, report: &Report, rest: &str) {
         let task = report.task.and_then(|id| self.tasks.iter().find(|task| task.id == id));
-        let task = task.map_or_else(String::new, |task| format!(" on task {} ({})", task.id, short(&task.input.title, 160)));
+        let task = task.map_or_else(String::new, |task| format!(" on task {} ({})", task.ord, short(&task.input.title, 160)));
         out.add(&format!("Report of the {}{task}:", report.role), &report_text(report), rest);
     }
 
     /// What the Coordinator has to settle before it may answer.
     fn open(&self) -> String {
         let open = self.tasks.iter().filter(|task| !matches!(task.status, TaskStatus::Accepted | TaskStatus::Skipped | TaskStatus::Proposed))
-            .map(|task| format!("task {} ({}, {})", task.id, task.input.title, task.status)).collect::<Vec<_>>();
+            .map(|task| format!("task {} ({}, {})", task.ord, task.input.title, task.status)).collect::<Vec<_>>();
         format!("{}. Compare the user's words with the reports: every part without a result is still open and needs another crew_run.",
             if open.is_empty() { "no task".into() } else { open.join(", ") })
     }
@@ -581,5 +582,34 @@ mod handoffs {
         for _ in 0..50 { out.add("Other heading", &report, "crew_status with task 8"); }
         assert!(out.text.chars().count() <= TURN_LIMIT);
         assert!(out.text.ends_with(TURN_CUT), "missing overall cut note");
+    }
+
+    #[test]
+    fn prompts_use_plan_order_number_when_task_id_differs_from_ord() {
+        let tasks = [
+            serde_json::from_value::<Task>(json!({"id":2,"ord":1,"title":"Hardware gate","details_md":"","verify_md":"ok","status":"accepted","tries":1})).unwrap(),
+            serde_json::from_value::<Task>(json!({"id":4,"ord":3,"title":"Build widget","details_md":"Details","verify_md":"Check widget","status":"running","tries":1,"diff_stat":r#"{"files":["w.qml"],"stat":""}"#})).unwrap(),
+            serde_json::from_value::<Task>(json!({"id":5,"ord":4,"title":"Activate","details_md":"","verify_md":"ok","status":"pending","tries":0})).unwrap(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Tracker::new(crate::crew::model::Changes::Off, dir.path(), dir.path(), "s", &[], (10, 1)).unwrap();
+        let card = card("s", None, &tasks, Some(4), &tracker);
+        assert!(card.contains("Current task: 3\n"), "{card}");
+        assert!(card.contains("Runnable task: 3\n"), "{card}");
+        assert!(card.contains("\n3 [running] Build widget"), "{card}");
+        assert!(card.contains("\n4 [pending] Activate"), "{card}");
+        assert!(card.contains("\n1 [accepted] Hardware gate"), "{card}");
+        let reports = [
+            report(1, 4, Role::Executor, "crew_done", json!({"summary":"Done","verification":"Verified"})),
+        ];
+        let coord = Handoff { assignment: "Check", from_user: false, messages: vec![], answers: vec![],
+            level: None, memory: vec![], tasks: &tasks, task: Some(4), new_task: true, reports: reports.iter().collect() }
+            .text(Role::Coordinator, TURN_LIMIT);
+        assert!(coord.contains("task 3 (Build widget, running)") && coord.contains("on task 3 (Build widget)"), "{coord}");
+        assert!(!coord.contains("task 4 (Build widget"), "{coord}");
+        let exec = Handoff { assignment: "Do it", from_user: false, messages: vec![], answers: vec![],
+            level: None, memory: vec![], tasks: &tasks, task: Some(4), new_task: true, reports: vec![] }
+            .text(Role::Executor, TURN_LIMIT);
+        assert!(exec.contains("Task 3: Build widget") && !exec.contains("Task 4:"), "{exec}");
     }
 }

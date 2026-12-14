@@ -241,7 +241,11 @@ pub(super) fn call_active(db: &Connection, sid: &str, role: Role, turn: &str, na
             let diff = (|| {
                 let crew = db::crew(db, sid)?;
                 let tracker: Tracker = serde_json::from_str(&crew.tracker)?;
-                let task = args["task"].as_i64().context("missing task")?;
+                let number = args["task"].as_i64().context("missing task")?;
+                let tasks = db::tasks(db, sid)?;
+                let task = tasks.iter().find(|t| t.ord == number)
+                    .or_else(|| tasks.iter().find(|t| t.id == number))
+                    .map_or(number, |t| t.id);
                 tracker.diff(task, args.get("path").and_then(Value::as_str).map(Path::new))
             })();
             match diff {

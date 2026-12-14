@@ -4937,3 +4937,50 @@ fn plain_resume_after_handoff_pause_does_not_repeat_failed_prompt_or_duplicate_h
     }
     Ok(())
 }
+
+#[test]
+fn task_numbering_uses_plan_ord_when_db_id_differs_across_crews_and_tools() -> Result<()> {
+    // First crew consumes crew_tasks.id = 1 so the second crew's Plan task 1 has DB id = 2.
+    let first_fixture = Fixture::new(Script([(Role::Coordinator, vec![direct(), vec![message("Done.")]]),
+        (Role::Executor, vec![vec![done()]])].into()))?;
+    let mut first = first_fixture.create(off())?;
+    drive(&mut first)?;
+    let script = Script([
+        (Role::Coordinator, vec![
+            vec![call("crew_set_tasks", task()), call("crew_run", json!({"role":"executor","task":1,"instruction":"Work on task 1"}))],
+            vec![message("All done.")],
+        ]),
+        (Role::Executor, vec![vec![
+            DriverEvent::MockWrite { path: "sample.txt".into(), text: "updated\n".into() },
+            done(),
+        ]]),
+        (Role::Tester, vec![vec![test("pass")]]),
+        (Role::Reviewer, vec![vec![review("pass")]]),
+    ].into());
+    let (source, seen) = spy(&script, BTreeMap::new());
+    let mut engine = Engine::create(first_fixture.store()?, first_fixture.paths.clone(),
+        CrewConfig { changes: Changes::Snapshots, test: Check::Auto, review: Check::Auto, ..off() }, source, NewCrew {
+            title: "Second crew", goal: "Update sample", folder: &first_fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    let sid = engine.id().to_owned();
+    drive(&mut engine)?;
+    assert_eq!(runtime(&first_fixture, &sid)?["status"], "done");
+    let tasks = db::tasks(&first_fixture.store()?.conn, &sid)?;
+    assert_eq!((tasks[0].id, tasks[0].ord), (2, 1));
+    let prompts = seen.lock().unwrap();
+    let tester = prompts.iter().find(|t| t.role == Role::Tester).expect("tester prompt");
+    let reviewer = prompts.iter().find(|t| t.role == Role::Reviewer).expect("reviewer prompt");
+    assert!(tester.text.contains("Test task 1:") && !tester.text.contains("Test task 2:"), "{}", tester.text);
+    assert!(reviewer.text.contains("Review task 1:") && !reviewer.text.contains("Review task 2:"), "{}", reviewer.text);
+    drop(prompts);
+    let accepted = texts(&first_fixture, &sid, "accepted")?;
+    assert_eq!(accepted, ["Accepted task 1"]);
+    // crew_diff accepts the Plan number (1) even though DB id is 2.
+    let diff = super::tools::call_active(&first_fixture.store()?.conn, &sid, Role::Reviewer, "t", "crew_diff", &json!({"task":1}))?;
+    assert!(diff.contains("sample.txt"), "{diff}");
+    // Undo event logs the Plan number (1), not DB id (2).
+    engine.command(Command::Undo(tasks[0].id, None, "undo".into()))?;
+    assert_eq!(texts(&first_fixture, &sid, "undo")?, ["Undid task 1"]);
+    Ok(())
+}

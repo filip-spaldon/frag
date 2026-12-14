@@ -375,13 +375,13 @@ struct Live {
 struct FileTarget {
     parent_device: u64,
     parent_inode: u64,
-    exists: bool,
+    file: Option<(u64, u64)>,
 }
 
 impl FileTarget {
     fn still_matches(self, current: Self) -> bool {
         self.parent_device == current.parent_device && self.parent_inode == current.parent_inode
-            && (!self.exists || current.exists)
+            && (self.file.is_none() || self.file == current.file)
     }
 }
 
@@ -2587,16 +2587,16 @@ fn permission_path(tracker: &Tracker, paths: &Paths, role: Role, path: &Path) ->
     ensure!(resolved == parent, "file parent is not resolved");
     let metadata = std::fs::symlink_metadata(&resolved)?;
     ensure!(metadata.is_dir(), "file parent is not a directory");
-    let exists = match std::fs::symlink_metadata(&path) {
+    let file = match std::fs::symlink_metadata(&path) {
         Ok(meta) => {
-            ensure!(meta.is_file(), "not a regular file");
-            true
+            ensure!(meta.is_file() && meta.nlink() == 1, "expected a dedicated regular file");
+            Some((meta.dev(), meta.ino()))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err.into()),
     };
     Ok((resolved.join(path.file_name().context("missing file name")?),
-        FileTarget { parent_device: metadata.dev(), parent_inode: metadata.ino(), exists }))
+        FileTarget { parent_device: metadata.dev(), parent_inode: metadata.ino(), file }))
 }
 
 fn edit_path(tracker: &Tracker, paths: &Paths, role: Role, path: &Path) -> Result<PathBuf> {

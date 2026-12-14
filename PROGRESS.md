@@ -1409,3 +1409,4 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 ### 2026-12-14 · Local data handling
 - Require a dedicated database file. Store, trash and Undo subset, 29 passed. Full workspace checks pending.
 - Preserve occupied entries when moving sessions. Same 29 tests passed.
+- Check file identity for remembered edits. Permission subset, 15 passed.

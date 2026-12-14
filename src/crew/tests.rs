@@ -2407,6 +2407,30 @@ fn wait_for_permission(fixture: &Fixture, engine: &mut Engine, request: &str) ->
 }
 
 #[test]
+fn remembered_file_choice_requires_the_same_dedicated_file() -> Result<()> {
+    use super::driver::PatchKind;
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct()]),
+        (Role::Executor, vec![vec![
+            file_permission("first", "sample", PatchKind::Update),
+            file_permission("next", "sample", PatchKind::Update),
+            done(),
+        ]]),
+    ].into()))?;
+    let file = fixture.folder.join("sample");
+    fs::write(&file, "old")?;
+    let mut engine = fixture.create(CrewConfig { approvals: Approvals::Ask, ..off() })?;
+    let first = wait_for_permission(&fixture, &mut engine, "first")?;
+    engine.apply(Command::AlwaysPermission, Some(first))?;
+    fs::rename(&file, fixture.folder.join("saved"))?;
+    fs::write(&file, "other")?;
+    let next = wait_for_permission(&fixture, &mut engine, "next")?;
+    fs::hard_link(&file, fixture.folder.join("alias"))?;
+    assert!(engine.apply(Command::AlwaysPermission, Some(next)).is_err());
+    Ok(())
+}
+
+#[test]
 fn remembered_permission_cannot_grant_delete_rename_or_another_role() -> Result<()> {
     use super::driver::PatchKind;
     let path = "tests/sample";

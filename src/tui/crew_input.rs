@@ -35,16 +35,20 @@ impl Input {
 
     /// The rendered cursor anchors the visible slice, including horizontal scrolling.
     pub(super) fn mouse_line(&self, area: Rect, cursor: usize) {
-        use super::mouse::{Target, hit, part};
+        self.map_line(area, cursor, super::mouse::Target::Text);
+    }
+
+    pub(super) fn map_line(&self, area: Rect, cursor: usize, target: impl Fn(usize) -> super::mouse::Target) {
+        use super::mouse::{hit, part};
         let cells = super::ui::grapheme_cells(&self.text);
         let before: usize = cells.iter().take_while(|(i, _)| *i < self.cursor).map(|(_, w)| w).sum();
         let mut x = cursor as isize - before as isize;
         for (i, w) in cells {
-            if x >= isize::try_from(area.width).unwrap() { break; }
-            if x >= 0 { hit(part(area, x as usize, w), Target::Text(i)); }
+            if x >= area.width as isize { break; }
+            if x >= 0 { hit(part(area, x as usize, w), target(i)); }
             x += w as isize;
         }
-        hit(part(area, x.max(0) as usize, area.width.into()), Target::Text(self.text.len()));
+        hit(part(area, x.max(0) as usize, area.width.into()), target(self.text.len()));
     }
 
     pub fn text(&self) -> &str { &self.text }
@@ -158,7 +162,12 @@ impl Input {
     }
 
     /// Build a horizontal viewport, reserving a cell for the cursor at the end of the value.
-    pub(super) fn line(&self, mut prefix: Line<'static>, width: usize, style: Style, focused: bool) -> (Line<'static>, Option<usize>) {
+    pub(super) fn line(&self, prefix: Line<'static>, width: usize, style: Style, focused: bool) -> (Line<'static>, Option<usize>) {
+        let (line, cursor) = self.layout_line(prefix, width, style, focused);
+        (line, cursor.filter(|_| focused))
+    }
+
+    pub(super) fn layout_line(&self, mut prefix: Line<'static>, width: usize, style: Style, focused: bool) -> (Line<'static>, Option<usize>) {
         if width == 0 { return (Line::default(), None); }
         if prefix.width() >= width {
             prefix = super::ui::wrap_line(&prefix, width.saturating_sub(1).max(1)).into_iter().next().unwrap_or_default();
@@ -186,7 +195,7 @@ impl Input {
             used += size;
         }
         prefix.spans.push(Span::styled(value, style));
-        (prefix, focused.then_some(left + column))
+        (prefix, Some(left + column))
     }
 }
 

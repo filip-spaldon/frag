@@ -1,5 +1,6 @@
 //! Shared live picker for role changes in crew dialogs and the console.
 
+use super::mouse::{self, Target};
 use super::{crew_input::{self, Input}, crew_quota::{self, Quotas}, theme, ui};
 use crate::{live::{ModelInfo, State}, model::AgentKind};
 use crossterm::event::{KeyCode, KeyEvent};
@@ -257,6 +258,31 @@ impl Picker {
         }
     }
 
+    pub(super) fn select(&mut self, selection: (String, String)) {
+        *self.selected.get_mut() = Some(selection);
+    }
+
+    pub(super) fn place(&mut self, at: usize) { self.filter.place(at); }
+
+    pub(super) fn controls(&self, area: Rect, data: &Data<'_>, lines: &[Line], cursor: Option<usize>) {
+        if self.details.is_some() {
+            mouse::hit(area, Target::Wheel);
+            return;
+        }
+        let (rows, selected) = self.rows(data);
+        let at = selected.unwrap_or(0);
+        mouse::hit(area, Target::Step((at > 0).then_some(KeyCode::Up), (at + 1 < rows.len()).then_some(KeyCode::Down)));
+        if let Some(col) = cursor { self.filter.mouse_line(mouse::row(area, 0), col); }
+        let first = lines.iter().position(|line| line.spans.first().is_some_and(|s| matches!(s.content.as_ref(), "▌ " | "  ")));
+        if let Some(y) = first {
+            let count = lines.len() - y;
+            let start = (at + 1).saturating_sub(count);
+            for (i, entry) in rows.iter().skip(start).take(count).enumerate() {
+                mouse::hit(mouse::row(area, y + i), Target::Pick(entry.selection()));
+            }
+        }
+    }
+
     fn filter_line(&self, width: usize) -> (Line<'static>, Option<usize>) {
         self.filter.line(Line::styled("Filter › ", theme::key()), width, theme::plain(), true)
     }
@@ -501,9 +527,13 @@ impl Picker {
         };
         if inner.height == 0 { return; }
         let body = Rect { height: inner.height - 1, ..inner };
+        self.controls(body, &data, &lines, cursor);
         frame.render_widget(Paragraph::new(lines), body);
         crew_input::place_cursor(frame, body, cursor, 0);
-        frame.render_widget(Paragraph::new(keys(&self.hints(&data))), Rect { y: inner.bottom() - 1, height: 1, ..inner });
+        let footer = Rect { y: inner.bottom() - 1, height: 1, ..inner };
+        let line = keys(&self.hints(&data));
+        mouse::hints(footer, &line);
+        frame.render_widget(Paragraph::new(line), footer);
     }
 }
 

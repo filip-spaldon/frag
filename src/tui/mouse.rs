@@ -12,6 +12,9 @@ pub(super) enum Target {
     View(View),
     Settings(usize),
     Text(usize),
+    New(super::crew_new::Field, super::crew_new::Click),
+    Pick((String, String)),
+    Step(Option<KeyCode>, Option<KeyCode>),
     Wheel,
     Cycle(usize, usize),
 }
@@ -131,7 +134,7 @@ impl Mouse {
         use MouseEventKind::*;
         let pos = Position::new(event.column, event.row);
         let wheel = matches!(event.kind, ScrollUp | ScrollDown | ScrollLeft | ScrollRight);
-        let current = self.hits.iter().rev().find(|h| h.rect.contains(pos) && matches!(h.target, Target::Wheel | Target::Cycle(..)) == wheel);
+        let current = self.hits.iter().rev().find(|h| h.rect.contains(pos) && matches!(h.target, Target::Wheel | Target::Cycle(..) | Target::Step(..)) == wheel);
         match event.kind {
             Down(MouseButton::Left) => self.pressed = current.cloned(),
             Up(MouseButton::Left) => {
@@ -141,7 +144,7 @@ impl Mouse {
                     time.elapsed() < Duration::from_millis(450) && at.x.abs_diff(pos.x) <= 1 && at.y == pos.y
                 });
                 if let Some((_, _, last)) = previous {
-                    if pressed == last && matches!(pressed.target, Target::Row(..)) {
+                    if pressed == last && matches!(pressed.target, Target::Row(..) | Target::Pick(_) | Target::New(..)) {
                         return Some((pressed.target, true));
                     }
                     return None;
@@ -177,6 +180,14 @@ impl App {
         self.mouse.finish(size, scope);
     }
 
+    fn active_picker(&mut self) -> Option<&mut super::crew_picker::Picker> {
+        match &mut self.dialog {
+            Some(Dialog::Settings(d)) => d.picker.as_mut().map(|(_, p)| p),
+            Some(Dialog::CrewNew(d)) => d.picker_mut(),
+            _ => None,
+        }
+    }
+
     pub(super) fn on_mouse(&mut self, event: MouseEvent) {
         if !self.ctx.cfg.frag.mouse { return; }
         let Some((target, double)) = self.mouse.gesture(event) else { return };
@@ -205,8 +216,24 @@ impl App {
                     st.reload(&self.ctx, &self.cwd);
                 }
             }
+            Target::New(field, action) => {
+                if let Some(Dialog::CrewNew(form)) = &mut self.dialog
+                    && let Some(key) = form.click(&self.ctx, field, action, double)
+                { self.on_key(key.into()); }
+            }
+            Target::Step(up, down) => {
+                if let Some(key) = if direction == KeyCode::Up { up } else { down } { self.on_key(key.into()); }
+            }
+            Target::Pick(selection) => {
+                if let Some(picker) = self.active_picker() {
+                    picker.select(selection);
+                    if double { self.on_key(KeyCode::Enter.into()); }
+                }
+            }
             Target::Text(at) => {
+                if let Some(picker) = self.active_picker() { picker.place(at); return; }
                 if let Some(input) = match &mut self.dialog {
+                    Some(Dialog::CrewNew(d)) => d.edit_input(),
                     Some(Dialog::Rename(d)) => Some(&mut d.title),
                     Some(Dialog::Delete(d)) => Some(&mut d.typed),
                     Some(Dialog::PullRemote(d)) => { d.field = 1; Some(&mut d.cwd) }

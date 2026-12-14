@@ -6340,3 +6340,19 @@ fn mouse_help_preserves_search_and_arrow_hits_match_glyphs() {
     click(app, (at.0 + 1, at.1));
     assert!(matches!(&app.dialog, Some(Dialog::Settings(s)) if s.tab == crate::settings::Tab::Skills));
 }
+
+#[test]
+fn mouse_new_crew_changes_fields_and_keeps_bypass_typed() {
+    let mut fx = fx();
+    let app = &mut fx.app;
+    app.on_key(ch('n'));
+    let at = locate(app, "bypass");
+    click(app, at);
+    assert!(matches!(&app.dialog, Some(Dialog::CrewNew(d)) if d.approvals == crate::crew::model::Approvals::Bypass));
+    let at = locate(app, "Title");
+    click(app, at);
+    type_str(app, "Draft");
+    let at = locate(app, "Folder");
+    click(app, at);
+    assert!(matches!(&app.dialog, Some(Dialog::CrewNew(d)) if d.title.text() == "Draft"));
+}

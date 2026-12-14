@@ -1572,7 +1572,7 @@ active gives way to the title and State.
   Title and Folder (with Git status), radio choices for Changes, Approvals, Questions and Routing,
   Track also (extra snapshot roots), a horizontal Preset selector, and a role table with agent,
   resolved model name, effort and live quota. `tab` or `↑↓` moves the focus, `←→` changes the
-  focused choice, and `enter` starts. The content scrolls in short terminals and the keys stay
+  focused choice, and `enter` starts. The mouse selects fields, choices and live picker rows. The content scrolls in short terminals and the keys stay
   visible. `ctrl+s` opens the inline Save roles as preset prompt (the previous `config.toml` is
   backed up and its comments kept).
   On a role, `a` lists enabled agents with their quotas, `m` lists the agent's live models,

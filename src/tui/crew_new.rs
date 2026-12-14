@@ -1,3 +1,4 @@
+use super::mouse::{self, Target};
 use super::{app::{folder_path, nav}, crew_input::{self, Input}, path_search::{self, Job, Search, Source}, crew_picker::{self as picker, Picker}, crew_state::role_name, theme, ui};
 use crate::cli::Ctx;
 use crate::crew::{config::{CrewConfig, RoleConfig, Roles}, driver::{DriverSource, RealFactory, mock::Script}, model::{Approvals, Changes, Questions, Role, Routing}};
@@ -377,22 +378,7 @@ impl CrewNew {
                         self.path_edited(ctx, field, changed);
                     }
                 }
-                Field::Changes if horizontal(key) => {
-                    let modes = if self.git_allowed() { &[Changes::Snapshots, Changes::Git, Changes::Off][..] }
-                        else { &[Changes::Snapshots, Changes::Off][..] };
-                    self.changes_manual = true;
-                    self.set_changes(cycle(modes, &self.changes, key));
-                }
-                Field::Approvals if horizontal(key) =>
-                    self.approvals = cycle(&[Approvals::Auto, Approvals::Bypass, Approvals::Ask], &self.approvals, key),
-                Field::Questions if horizontal(key) =>
-                    self.questions = cycle(&[Questions::Ask, Questions::Assume], &self.questions, key),
-                Field::Routing if horizontal(key) =>
-                    self.routing = cycle(&[Routing::Auto, Routing::Fixed], &self.routing, key),
-                Field::Preset if horizontal(key) => {
-                    self.preset = cycle(&self.presets, &self.preset, key);
-                    self.roles = self.preset_roles(ctx, &self.preset)?;
-                }
+                _ if horizontal(key) && !matches!(field, Field::Role(_)) => self.adjust(ctx, field, key)?,
                 Field::Role(role) => self.role_key(ctx, role, key)?,
                 _ => {}
             }
@@ -497,6 +483,158 @@ impl CrewNew {
         Ok(())
     }
 
+    pub(super) fn picker_mut(&mut self) -> Option<&mut Picker> { self.picker.as_mut().map(|(_, p)| p) }
+
+    pub(super) fn edit_input(&mut self) -> Option<&mut Input> { self.editing.as_mut().map(|(_, t)| t) }
+
+    pub(super) fn click(&mut self, ctx: &Ctx, field: Field, click: Click, double: bool) -> Option<KeyCode> {
+        if self.starting || self.editing.is_some() || self.picker.is_some() { return None; }
+        let fields = self.fields();
+        let index = fields.iter().position(|f| *f == field)?;
+        if self.field != index {
+            if fields.get(self.field) == Some(&Field::Folder) { self.expedite_git(ctx); }
+            self.paths = None;
+            self.field = self.fields().iter().position(|f| *f == field)?;
+            self.scroll = 0;
+        }
+        match click {
+            Click::Cursor(at) => match field {
+                Field::Title => self.title.place(at),
+                Field::Folder => self.cwd.place(at),
+                Field::Track => {
+                    let before = track_range(&self.track).start;
+                    self.track.place(at);
+                    if self.paths.is_some() && track_range(&self.track).start != before {
+                        self.path_edited(ctx, field, false);
+                    }
+                }
+                _ => {}
+            }
+            Click::Suggestion(i, name) => {
+                if self.paths.as_ref()?.matches.get(i)?.value != name { return None; }
+                self.path_choice = Some(i);
+                return double.then_some(KeyCode::Enter);
+            }
+            Click::Control(key) => return Some(key),
+            Click::Advance(n) => {
+                for _ in 0..n {
+                    if let Err(e) = self.adjust(ctx, field, KeyCode::Right.into()) {
+                        self.error = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            Click::Focus => {}
+        }
+        None
+    }
+
+    fn adjust(&mut self, ctx: &Ctx, field: Field, key: KeyEvent) -> Result<()> {
+        match field {
+            Field::Changes => {
+                let modes = if self.git_allowed() { &[Changes::Snapshots, Changes::Git, Changes::Off][..] }
+                    else { &[Changes::Snapshots, Changes::Off][..] };
+                self.changes_manual = true;
+                self.set_changes(cycle(modes, &self.changes, key));
+            }
+            Field::Approvals =>
+                self.approvals = cycle(&[Approvals::Auto, Approvals::Bypass, Approvals::Ask], &self.approvals, key),
+            Field::Questions =>
+                self.questions = cycle(&[Questions::Ask, Questions::Assume], &self.questions, key),
+            Field::Routing =>
+                self.routing = cycle(&[Routing::Auto, Routing::Fixed], &self.routing, key),
+            Field::Preset => {
+                self.preset = cycle(&self.presets, &self.preset, key);
+                self.roles = self.preset_roles(ctx, &self.preset)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn controls(&self, body: Rect, first: usize, field: Field, (lines, start): (&[Line], usize),
+                cap: usize, live: &Live) {
+        let target = |click| Target::New(field, click);
+        let mut option = 0;
+        for (dy, line) in lines.iter().enumerate() {
+            let at = start + dy;
+            let area = at.checked_sub(first).map_or(Rect::default(), |y| mouse::row(body, y));
+            mouse::hit(area, target(Click::Focus));
+            let input = match field {
+                Field::Title => Some(&self.title),
+                Field::Folder => Some(&self.cwd),
+                Field::Track => Some(&self.track),
+                _ => None,
+            };
+            if let Some(input) = input {
+                if dy == 0 {
+                    if let Some((_, Some(col))) = text_rows(self, field, self.fields().get(self.field) == Some(&field), body.width.into()) {
+                        input.map_line(area, col, |i| target(Click::Cursor(i)));
+                        mouse::hit(mouse::part(area, 0, 12), target(Click::Focus));
+                    }
+                } else if let Some(search) = &self.paths && self.fields().get(self.field) == Some(&field) {
+                    let selected = self.path_choice.unwrap_or(0);
+                    let i = (selected + 1).saturating_sub(cap) + dy - 1;
+                    if dy <= cap && let Some(entry) = search.matches.get(i) {
+                        mouse::hit(area, target(Click::Suggestion(i, entry.value.clone())));
+                        mouse::hit(area, Target::Step((selected > 0).then_some(KeyCode::Up),
+                            (selected + 1 < search.matches.len()).then_some(KeyCode::Down)));
+                    }
+                }
+                continue;
+            }
+            if let Field::Role(role) = field {
+                if dy == 0 {
+                    let on = self.roles.get(&role).is_some_and(Option::is_some);
+                    if on || !role.required() {
+                        mouse::hit(mouse::part(area, 16, 9), target(Click::Control(KeyCode::Char(if on { 'a' } else { 'o' }))));
+                    }
+                    let model = model_column(self, live);
+                    if on && usize::from(body.width) >= 70.max(25 + model + 9 + QUOTA) {
+                        mouse::hit(mouse::part(area, 25, model), target(Click::Control(KeyCode::Char('m'))));
+                        mouse::hit(mouse::part(area, 25 + model, 9), target(Click::Control(KeyCode::Char('e'))));
+                    }
+                }
+                continue;
+            }
+            if field == Field::Preset {
+                let current = self.presets.iter().position(|v| v == &self.preset).unwrap_or(0);
+                let mut x = 0;
+                for span in &line.spans {
+                    if x >= 12 && let Some(n) = self.presets.iter().position(|v| v == span.content.trim()) {
+                        mouse::hit(mouse::part(area, x, span.width()), target(Click::Advance((n + self.presets.len() - current) % self.presets.len())));
+                    }
+                    if span.content == "ctrl+s" {
+                        mouse::hit(mouse::part(area, x, 22), Target::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)));
+                    }
+                    x += span.width();
+                }
+                continue;
+            }
+            let (current, count) = match field {
+                Field::Changes => (match self.changes {
+                    Changes::Snapshots => 0, Changes::Git => 1, Changes::Off => 1 + usize::from(self.git_allowed())
+                }, 2 + usize::from(self.git_allowed())),
+                Field::Approvals => (match self.approvals { Approvals::Auto => 0, Approvals::Bypass => 1, Approvals::Ask => 2 }, 3),
+                Field::Questions => (usize::from(self.questions == Questions::Assume), 2),
+                Field::Routing => (usize::from(self.routing == Routing::Fixed), 2),
+                _ => continue,
+            };
+            let text = line.to_string();
+            let starts = text.match_indices('(').filter(|(i, _)| text[*i..].starts_with("( )") || text[*i..].starts_with("(•)"))
+                .map(|(i, _)| Line::raw(&text[..i]).width()).collect::<Vec<_>>();
+            for (i, &x) in starts.iter().enumerate() {
+                let index = option;
+                option += 1;
+                if field == Field::Changes && !self.git_allowed() && index == 1 { continue; }
+                let index = if field == Field::Changes && !self.git_allowed() && index == 2 { 1 } else { index };
+                if index >= count { continue; }
+                let end = starts.get(i + 1).copied().unwrap_or(line.width());
+                mouse::hit(mouse::part(area, x, end - x), target(Click::Advance((index + count - current) % count)));
+            }
+        }
+    }
+
     fn fields(&self) -> Vec<Field> {
         let mut fields = Vec::new();
         if self.from.is_none() { fields.push(Field::Title); }
@@ -529,7 +667,10 @@ impl CrewNew {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Field { Title, Folder, Changes, Track, Approvals, Questions, Routing, Preset, Role(Role) }
+pub(super) enum Field { Title, Folder, Changes, Track, Approvals, Questions, Routing, Preset, Role(Role) }
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Click { Focus, Cursor(usize), Suggestion(usize, String), Control(KeyCode), Advance(usize) }
 
 pub(super) fn agent_defaults(ctx: &Ctx, agent: AgentKind) -> RoleConfig {
     let config = ctx.cfg.agent(agent);
@@ -733,7 +874,7 @@ fn text_rows(form: &CrewNew, field: Field, focused: bool, width: usize) -> Optio
     let show_inline = !note.is_empty() && note_width + value_width.max(7) <= usable;
     let width_for_input = if show_inline { width - note_width - usize::from(focused) } else { width };
     let active = field != Field::Track || form.changes == Changes::Snapshots;
-    let (mut line, column) = input.line(prefix, width_for_input, if active { theme::plain() } else { theme::dim() }, focused);
+    let (mut line, column) = input.layout_line(prefix, width_for_input, if active { theme::plain() } else { theme::dim() }, focused);
     if show_inline {
         // Leave the cursor on a blank cell when it is at the end of the value.
         line.spans.push(Span::styled(format!("  {note}"), style));
@@ -803,6 +944,8 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
     let mut lines = Vec::new();
     let mut focused = 0..1;
     let mut field_cursor = None;
+    let suggestion_cap = usize::from(inner.height.saturating_sub(4)).clamp(1, 4);
+    let mut controls = Vec::new();
     if wide { lines.push(Line::default()); }
     for field in [Field::Title, Field::Folder, Field::Changes, Field::Track, Field::Approvals, Field::Questions, Field::Routing, Field::Preset]
         .into_iter().chain(Role::ALL.map(Field::Role)) {
@@ -821,8 +964,7 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
             if active {
                 field_cursor = Some((start, cursor));
                 if matches!(field, Field::Folder | Field::Track) {
-                    let cap = usize::from(inner.height.saturating_sub(4)).clamp(1, 4);
-                    let suggestions = suggestion_rows(form, width, cap);
+                    let suggestions = suggestion_rows(form, width, suggestion_cap);
                     let end = start + 1 + suggestions.len();
                     rows.splice(1..1, suggestions);
                     focused = start..end;
@@ -832,6 +974,7 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
         } else {
             lines.extend(field_rows(form, field, active, live, width));
         }
+        if fields.contains(&field) { controls.push((field, start..lines.len())); }
         if field == focus && focused.start != start { focused = start..lines.len(); }
     }
     let note = if form.from.is_some() {
@@ -887,9 +1030,28 @@ pub(super) fn draw(frame: &mut Frame, form: &CrewNew, ctx: &Ctx, live: &Live) {
     }
     let first = focused.end.saturating_sub(body_rows).min(focused.start);
     let first = first.saturating_add_signed(form.scroll as isize).min(lines.len().saturating_sub(body_rows));
+    if form.editing.is_none() {
+        let body = Rect { height: body_rows as u16, ..inner };
+        mouse::hit(body, Target::Step((first > 0).then_some(KeyCode::PageUp),
+            (first + body_rows < lines.len()).then_some(KeyCode::PageDown)));
+        for (field, range) in controls {
+            form.controls(body, first, field, (&lines[range.clone()], range.start), suggestion_cap, live);
+        }
+    }
     frame.render_widget(Paragraph::new(lines.into_iter().skip(first).take(body_rows).collect::<Vec<_>>()),
         Rect { height: body_rows as u16, ..inner });
     let y = inner.bottom() - footer_rows;
+    if let Some((_, text)) = &form.editing {
+        if let Some((at, Some(col))) = status_cursor && at >= status_start {
+            let area = mouse::row(Rect { y: y - status_rows as u16, height: status_rows as u16, ..inner }, at - status_start);
+            text.mouse_line(area, col);
+            mouse::hints(area, &status[at]);
+        }
+    } else {
+        for (i, line) in footer.iter().enumerate() {
+            mouse::hints(mouse::row(Rect { y, height: footer_rows, ..inner }, i), line);
+        }
+    }
     frame.render_widget(Paragraph::new(status.into_iter().skip(status_start).take(status_rows).collect::<Vec<_>>()),
         Rect { y: y - status_rows as u16, height: status_rows as u16, ..inner });
     frame.render_widget(Paragraph::new(footer), Rect { y, height: footer_rows, ..inner });

@@ -164,11 +164,29 @@ pub(super) mod tests {
         State::Ready(vec![window("5h", five, "2h10m"), window("7d", seven, "Tue")], 0)
     }
 
-    fn expected(s: &str) -> String {
-        if theme::colored() { s.replace('░', "█") } else { s.to_owned() }
+    fn text(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(|line| {
+            let mut text = String::new();
+            for span in &line.spans {
+                if theme::colored() && span.style == theme::track() {
+                    text.push_str(&span.content.replace('█', "░"));
+                } else {
+                    text.push_str(&span.content);
+                }
+            }
+            text.trim_end().to_owned()
+        }).collect()
     }
 
-    fn text(lines: &[Line]) -> Vec<String> { lines.iter().map(|line| line.to_string().trim_end().to_owned()).collect() }
+    #[test]
+    fn quota_bar_separates_used_and_remaining_cells() {
+        for (used, cells) in [(0.0, 0), (0.01, 1), (0.37, 3), (0.8, 6), (0.99, 7), (1.0, 8)] {
+            let [fill, track] = bar(used, 8);
+            assert_eq!(fill, Span::styled("█".repeat(cells), theme::quota(used)));
+            let empty = if theme::colored() { "█" } else { "░" };
+            assert_eq!(track, Span::styled(empty.repeat(8 - cells), theme::track()));
+        }
+    }
 
     #[test]
     fn a_narrow_table_drops_bars_then_resets_then_the_less_used_window() {
@@ -179,9 +197,9 @@ pub(super) mod tests {
         let first = |room, height| text(&table(&agents, &quotas, room, height).0)[0].clone();
         assert_eq!(text(&table(&agents, &quotas, 43, 4).0), [
             "CL 5h ███░░░░░  37%  resets 2h10m       now", "   7d █████░░░  66%  resets Tue          4m",
-            "CX 5h ██████░░  80%  resets 2h10m       now", "   7d █░░░░░░░  12%  resets Tue         now"].map(expected));
-        assert_eq!(first(60, 2), expected("CL 5h ███░░░░░  37% 2h10m  7d █████░░░  66% Tue  4m"));
-        assert_eq!(first(43, 2), expected("CL 5h █░░░  37% 2h10m  7d ███░  66% Tue  4m"));
+            "CX 5h ██████░░  80%  resets 2h10m       now", "   7d █░░░░░░░  12%  resets Tue         now"]);
+        assert_eq!(first(60, 2), "CL 5h ███░░░░░  37% 2h10m  7d █████░░░  66% Tue  4m");
+        assert_eq!(first(43, 2), "CL 5h █░░░  37% 2h10m  7d ███░  66% Tue  4m");
         assert_eq!(first(42, 2), "CL 5h  37% 2h10m  7d  66% Tue  4m");
         assert_eq!(first(30, 2), "CL 5h 37%  7d 66% · 4m");
         assert_eq!(first(20, 2), "CL 7d 66% · 4m");
@@ -198,7 +216,7 @@ pub(super) mod tests {
             (AgentKind::Codex, weekly(Ok(0.2))), (AgentKind::Agy, weekly(Err("agy /usage timeout".into())))];
         let show = |height| text(&table(&AgentKind::ALL, &quotas, 43, height).0);
         assert_eq!(show(3), ["CL unavailable · rate limited (429)", "CX 7d ██░░░░░░  20%                     now",
-            "AG 7d unavailable · agy /usage timeout"].map(expected));
+            "AG 7d unavailable · agy /usage timeout"]);
         assert_eq!(show(2)[2], "AG 7d unavailable");
         assert_eq!(text(&table(&[AgentKind::Agy], &quotas, 43, 3).0).len(), 1, "only the agents of the crew");
         assert!(short(AgentKind::Codex, &quotas, 5).is_empty() && short(AgentKind::Codex, &Vec::new(), 11)[0].content == "unavailable");

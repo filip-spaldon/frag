@@ -587,7 +587,7 @@ The TUI uses blue for keys and focus,
 bright yellow for Claude, bright cyan for Codex, yellow for hidden reasons, bright black for
 borders. Palette 0, 7 and 15 are never a text color on the default background (light themes may
 set them to the background color); palette 8 and 15 only appear together (selection and chat fallback).
-`NO_COLOR` leaves bold, italic and reversed text only. Empty quota cells use ░.
+`NO_COLOR` leaves bold, italic and reversed text only. Empty quota cells use ░. With color, fill and track use separate theme styles.
 
 **Mouse.** Button and wheel reporting is on by default. Settings → Config → `m`
 changes `[frag] mouse` immediately. A click selects a row, a double click opens it, and footer hints use the same commands as keys. Settings reserves room for the active prompt above the footer. Only fully visible keys are active. Number ranges accept clicks on the printed digits. Dialogs capture input. The Attach picker keeps the selection visible and only accepts clicks on displayed rows. Press and release must match. Help includes Shift-drag for text selection on terminals that support it, alongside the crew pause and resume keys.

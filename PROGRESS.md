@@ -1430,3 +1430,4 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Let the user leave a previously selected Git mode by clicking Off. Four new crew dialog checks passed.
 - Use the displayed text slice for unfocused Folder and Topics clicks. Both offset regressions passed.
 - Use the same visible range for keyboard selection, rendering and Attach clicks. Two picker checks passed.
+- Check quota fill and track widths and styles, including both endpoints. Four quota tests passed per color mode.

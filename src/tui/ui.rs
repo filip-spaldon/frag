@@ -1813,7 +1813,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     }
     // The keys, the copy question and the preview take the bottom.
     let preview_h = if ih > 22 { 8 } else { 0 };
-    let ask = usize::from(st.copy.is_some());
+    let ask = usize::from(st.copy.is_some() || st.confirm.is_some() || st.editing.is_some() || st.capturing_key.is_some());
     let bot_gap = usize::from(ih > 6);
     let hints_h = usize::from(ih >= 2);
     let bottom_h = preview_h + ask + bot_gap + hints_h;

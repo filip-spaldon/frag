@@ -4981,7 +4981,9 @@ fn settings_roles_tab_edits_defaults_and_manages_presets() {
     f.app.on_key(ch('x'));
     assert!(f.app.ctx.cfg.crew.presets.contains_key("better"), "one x only asks");
     for (w, h) in [(160, 8), (120, 30), (60, 16), (50, 30)] {
-        assert!(render(&mut f.app, w, h).contains("x again deletes") || h < 16, "{w}x{h}");
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("x again deletes") || h < 16, "{w}x{h}");
+        assert!(out.contains("esc Close"), "{w}x{h}\n{out}");
     }
     f.app.on_key(ch('x'));
     assert!(!f.app.ctx.cfg.crew.presets.contains_key("better"));

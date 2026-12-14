@@ -394,8 +394,7 @@ fn routes_question_without_starting_other_roles() -> Result<()> {
 #[test]
 fn planner_executor_tester_reviewer_and_retry_order() -> Result<()> {
     let fixture = Fixture::new(Script([
-        (Role::Coordinator, vec![vec![assign(Role::Planner)], plan_summary(), vec![assign(Role::Executor)],
-            vec![assign(Role::Executor)], vec![message("Accepted.")]]),
+        (Role::Coordinator, vec![vec![assign(Role::Planner)], plan_summary(), vec![assign(Role::Executor)], vec![message("Accepted.")]]),
         (Role::Planner, vec![vec![call("crew_submit_plan", task())]]),
         (Role::Executor, vec![vec![write("sample", "first"), done()], vec![write("sample", "fixed"), done()]]),
         (Role::Tester, vec![vec![test("fail")], vec![write("tests/sample", "test fixture"), test("pass")]]),
@@ -407,12 +406,83 @@ fn planner_executor_tester_reviewer_and_retry_order() -> Result<()> {
     let store = fixture.store()?;
     let roles: Vec<_> = db::events(&store.conn, engine.id())?.iter().filter(|e| e.kind == "turn").map(|e| e.role.unwrap()).collect();
     assert_eq!(roles, [Role::Coordinator, Role::Planner, Role::Coordinator, Role::Coordinator, Role::Executor, Role::Tester,
-        Role::Coordinator, Role::Executor, Role::Tester, Role::Reviewer, Role::Coordinator]);
+        Role::Executor, Role::Tester, Role::Reviewer, Role::Coordinator]);
     let tasks = db::tasks(&store.conn, engine.id())?;
     assert_eq!(tasks[0].status, TaskStatus::Accepted);
     assert_eq!(tasks[0].tries, 2);
     assert!(tasks[0].diff_stat.as_ref().unwrap().contains("tests/sample"));
     assert_eq!(fs::read_to_string(fixture.folder.join("sample"))?, "fixed");
+    Ok(())
+}
+
+fn two_task_plan(first_check: DriverEvent) -> Result<(Fixture, Engine)> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![assign(Role::Planner)], plan_summary(), vec![assign(Role::Executor)], vec![message("Done.")]]),
+        (Role::Planner, vec![vec![call("crew_submit_plan", json!({"tasks":[finding("First"), finding("Second")]}))]]),
+        (Role::Executor, vec![vec![write("one", "first"), done()], vec![write("one", "fixed"), done()],
+            vec![write("two", "second"), done()]]),
+        (Role::Tester, vec![vec![first_check], vec![test("pass")], vec![test("pass")]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig { test: Check::Always, review: Check::Off, memory: Memory::Off, ..off() })?;
+    approve_plan(&mut engine, &fixture)?;
+    Ok((fixture, engine))
+}
+
+#[test]
+fn failed_check_and_approved_plan_next_task_dispatch_executor_directly_without_coordinator() -> Result<()> {
+    let (fixture, mut engine) = two_task_plan(call("crew_test", json!({
+        "result":"fail","evidence":"suite failed","failures":["missing validation"]
+    })))?;
+    let store = fixture.store()?;
+    for _ in 0..50 {
+        assert!(engine.step()?);
+        let first = &db::tasks(&store.conn, engine.id())?[0];
+        if first.tries == 2 {
+            assert!(first.test.is_none());
+            break;
+        }
+    }
+    drive(&mut engine)?;
+    let sid = engine.id();
+    let events = db::events(&store.conn, sid)?;
+    let turns = events.iter().filter(|e| e.kind == "turn").collect::<Vec<_>>();
+    assert_eq!(turns.iter().filter(|t| t.role == Some(Role::Coordinator)).count(), 4);
+    assert_eq!(turns.iter().map(|t| t.role.unwrap()).collect::<Vec<_>>(), [
+        Role::Coordinator, Role::Planner, Role::Coordinator, Role::Coordinator,
+        Role::Executor, Role::Tester, Role::Executor, Role::Tester, Role::Executor, Role::Tester, Role::Coordinator,
+    ]);
+    assert_eq!(turns[6].payload["reason"], "rework");
+    assert!(turns[6].text.contains("missing validation"));
+    assert_eq!(turns[7].payload["reason"], "recheck");
+    assert!(turns[8].text.contains("Work on task 2: Second"));
+    assert_eq!(turns[10].payload["reason"], "final_summary");
+    assert_eq!(statuses(&fixture, sid)?, [TaskStatus::Accepted, TaskStatus::Accepted]);
+    assert!(rejected(&fixture, sid)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn user_message_or_stoj_takes_priority_over_direct_rework_and_next_task() -> Result<()> {
+    for (result, first) in [("pass", TaskStatus::Accepted), ("fail", TaskStatus::Running)] {
+        let (fixture, mut engine) = two_task_plan(test(result))?;
+        for _ in 0..50 {
+            if engine.active_role_key().is_some_and(|(role, _)| role == Role::Tester) { break; }
+            assert!(engine.step()?);
+        }
+        assert!(engine.active_role_key().is_some_and(|(role, _)| role == Role::Tester));
+        engine.command(Command::Message("stoj".into()))?;
+        drive(&mut engine)?;
+        let sid = engine.id();
+        let events = db::events(&fixture.store()?.conn, sid)?;
+        let turns = events.iter().filter(|e| e.kind == "turn").collect::<Vec<_>>();
+        assert_eq!(turns.len(), 7);
+        assert_eq!(turns[6].role, Some(Role::Coordinator));
+        assert_eq!(turns[6].text, "stoj");
+        assert_eq!(texts(&fixture, sid, "task_dispatched")?.len(), 1);
+        assert_eq!(statuses(&fixture, sid)?, [first, TaskStatus::Pending]);
+        assert_eq!(runtime(&fixture, sid)?["status"], "done");
+        assert!(texts(&fixture, sid, "followup")?.is_empty());
+    }
     Ok(())
 }
 
@@ -473,7 +543,7 @@ fn git_acceptance_retries_review_after_an_index_conflict_and_names_late_edits() 
 #[test]
 fn reviewer_rejection_counts_toward_try_limit() -> Result<()> {
     let fixture = Fixture::new(Script([
-        (Role::Coordinator, vec![direct(), vec![assign(Role::Executor)], vec![assign(Role::Executor)]]),
+        (Role::Coordinator, vec![direct()]),
         (Role::Executor, (0..3).map(|_| vec![write("sample", "new"), done()]).collect()),
         (Role::Tester, (0..3).map(|_| vec![test("pass")]).collect()),
         (Role::Reviewer, (0..3).map(|_| vec![review("fail")]).collect()),
@@ -551,7 +621,7 @@ fn assume_handles_only_ordinary_questions_and_caps_repeats() -> Result<()> {
 #[test]
 fn approvals_apply_next_turn_and_pin_one_fixture_write() -> Result<()> {
     let fixture = Fixture::new(Script([
-        (Role::Coordinator, vec![direct(), vec![assign(Role::Executor)]]),
+        (Role::Coordinator, vec![direct()]),
         (Role::Executor, vec![vec![write("sample", "first"), done()], vec![
             DriverEvent::Permission { id: "p".into(), description: "Change sample".into(), path: Some("sample".into()), edit: None, scope_unknown: false, kind: None },
             write("sample", "allowed"), write("other", "blocked"), done(),
@@ -580,7 +650,7 @@ fn approvals_apply_next_turn_and_pin_one_fixture_write() -> Result<()> {
     let approvals: Vec<_> = db::events(&store.conn, &id)?.into_iter().filter(|e| e.kind == "turn")
         .map(|e| (e.role.unwrap(), e.payload["approvals"].clone())).collect();
     assert_eq!(approvals, [(Role::Coordinator, Value::Null), (Role::Executor, json!("auto")),
-        (Role::Tester, json!("ask")), (Role::Coordinator, Value::Null), (Role::Executor, json!("ask"))]);
+        (Role::Tester, json!("ask")), (Role::Executor, json!("ask"))]);
     Ok(())
 }
 
@@ -1371,8 +1441,7 @@ fn delta_only_turn_is_recorded_once_with_the_final_text() -> Result<()> {
 #[test]
 fn respawned_role_gets_a_seed_and_the_first_turn_does_not() -> Result<()> {
     let script: Script = Script([
-        (Role::Coordinator, vec![vec![assign(Role::Planner)], plan_summary(), vec![assign(Role::Executor)],
-            vec![assign(Role::Executor)], vec![message("Accepted.")]]),
+        (Role::Coordinator, vec![vec![assign(Role::Planner)], plan_summary(), vec![assign(Role::Executor)], vec![message("Accepted.")]]),
         (Role::Planner, vec![vec![call("crew_submit_plan", task())]]),
         (Role::Executor, vec![vec![delta("First pass"), write("sample", "first"), done()], vec![write("sample", "fixed"), done()]]),
         (Role::Tester, vec![vec![test("fail")], vec![write("tests/sample", "test fixture"), test("pass")]]),
@@ -1405,7 +1474,7 @@ fn respawned_role_gets_a_seed_and_the_first_turn_does_not() -> Result<()> {
     let again = seen.lock().unwrap().iter().find(|t| t.role == Role::Executor).cloned().unwrap();
     assert!(again.text.starts_with("Context from your earlier work"), "{}", again.text);
     assert!(again.text.contains("First pass") && again.text.contains("Goal: Update the sample"), "{}", again.text);
-    assert!(again.text.contains("=== Current assignment ===\nDo the next work"));
+    assert!(again.text.contains("=== Current assignment ===\nFix the tester findings for task 1"));
     assert!(again.text.len() < transcript::SEED_BUDGET + 100);
     assert!(!again.text.contains("omitted"));
     Ok(())
@@ -1556,7 +1625,7 @@ fn real_roles_keep_one_live_driver_and_later_turns_are_not_seeded() -> Result<()
     drive(&mut engine)?;
     assert_eq!(db::crew(&fixture.store()?.conn, engine.id())?.status, "done");
     let sends = coordinator_sends(&stats);
-    assert_eq!(sends.len(), 5);
+    assert_eq!(sends.len(), 4);
     assert_eq!(count(&stats, Role::Coordinator), 1);
     assert_eq!(count(&stats, Role::Executor), 1);
     assert!(sends.iter().all(|t| !seeded(t)), "{sends:?}");
@@ -1569,7 +1638,7 @@ fn real_roles_keep_one_live_driver_and_later_turns_are_not_seeded() -> Result<()
 #[test]
 fn exited_driver_is_respawned_with_a_seed() -> Result<()> {
     let script = loop_script(vec![vec![assign(Role::Planner)], vec![DriverEvent::Exited { code: Some(1), error: None }],
-        plan_summary(), vec![assign(Role::Executor)], vec![assign(Role::Executor)], vec![message("Accepted.")]]);
+        plan_summary(), vec![assign(Role::Executor)], vec![message("Accepted.")]]);
     let fixture = Fixture::new(script.clone())?;
     let (mut engine, stats) = counting_crew(&fixture, &script)?;
     drive(&mut engine)?;
@@ -1590,7 +1659,7 @@ fn exited_driver_is_respawned_with_a_seed() -> Result<()> {
 #[test]
 fn continued_history_reaches_a_respawned_coordinator() -> Result<()> {
     let script = loop_script(vec![vec![assign(Role::Planner)], vec![DriverEvent::Exited { code: Some(1), error: None }],
-        plan_summary(), vec![assign(Role::Executor)], vec![assign(Role::Executor)], vec![message("Accepted.")]]);
+        plan_summary(), vec![assign(Role::Executor)], vec![message("Accepted.")]]);
     let fixture = Fixture::new(script.clone())?;
     let (mut engine, stats) = counting_crew(&fixture, &script)?;
     engine.set_context("HISTORY-MARKER old pelican talk")?;
@@ -2756,7 +2825,7 @@ fn run_until_two_coordinator_turns(engine: &mut Engine, fixture: &Fixture, stats
 }
 
 fn standard_script() -> Script {
-    loop_script(vec![vec![assign(Role::Planner)], plan_summary(), vec![assign(Role::Executor)], vec![assign(Role::Executor)], vec![message("Accepted.")]])
+    loop_script(vec![vec![assign(Role::Planner)], plan_summary(), vec![assign(Role::Executor)], vec![message("Accepted.")]])
 }
 
 #[test]
@@ -3648,9 +3717,7 @@ fn auto_routing_checks_follow_task_level_and_defer_hard_review_to_goal_end() -> 
         {"title":"Risky","level":"hard","verify_md":"Check risky"},
         {"title":"Last","level":"simple","verify_md":"Check last"}
     ]});
-    let mut coordinator = vec![vec![assign(Role::Planner)], plan_summary()];
-    coordinator.extend((0..8).map(|_| vec![assign(Role::Executor)]));
-    coordinator.push(vec![message("All done.")]);
+    let coordinator = vec![vec![assign(Role::Planner)], plan_summary(), vec![assign(Role::Executor)], vec![message("All done.")]];
     let files = ["small", "ordinary", "complex", "retry", "retry", "risky", "last", "fix"];
     let fixture = Fixture::new(Script([
         (Role::Coordinator, coordinator),
@@ -3719,8 +3786,8 @@ fn auto_routing_checks_follow_task_level_and_defer_hard_review_to_goal_end() -> 
     assert_eq!(texts(&fixture, &sid, "review_start")?, ["Final review of the goal's changes"]);
     assert!(events.iter().any(|e| e.kind == "turn" && e.payload["reason"] == "final_review"
         && e.text.contains("Task 4: Escalated") && e.text.contains("crew_diff") && e.text.contains("one crew_review")));
-    assert!(events.iter().any(|e| e.kind == "turn" && e.role == Some(Role::Coordinator)
-        && e.task_id == Some(fix.id) && e.payload["reason"] == "rework"));
+    assert!(events.iter().any(|e| e.kind == "turn" && e.role == Some(Role::Executor)
+        && e.task_id == Some(fix.id) && e.payload["reason"] == "execute" && e.text.contains("Missing validation")));
     assert!(rejected(&fixture, &sid)?.is_empty());
     for (index, file) in [(2, "complex"), (3, "retry"), (4, "risky"), (6, "fix")] {
         engine.command(Command::Undo(tasks[index].id, None, "undo".into()))?;
@@ -3748,7 +3815,7 @@ fn recheck_runs_only_failing_role_with_previous_findings_and_diff_since_last_che
             reviews.insert(0, vec![call("crew_review", json!({"verdict":"fail","findings":[finding]}))]);
         }
         let fixture = Fixture::new(Script([
-            (Role::Coordinator, vec![vec![run_at(Some(level), "Update sample")], vec![assign(Role::Executor)], vec![message("Done.")]]),
+            (Role::Coordinator, vec![vec![run_at(Some(level), "Update sample")], vec![message("Done.")]]),
             (Role::Executor, vec![
                 vec![write("a.txt", "earlier unchanged line\nValidation\n1\n2\n3\n4\nbroken\n"), done()],
                 vec![write("a.txt", "earlier unchanged line\nValidation\n1\n2\n3\n4\nfixed\n"), write("b.txt", "added\n"), done()],
@@ -3867,8 +3934,7 @@ fn explicit_test_or_review_request_runs_for_simple_task_but_respects_disabled_ro
 #[test]
 fn final_review_reuses_one_fix_through_try_limit_and_clears_on_skip() -> Result<()> {
     let fixture = Fixture::new(Script([
-        (Role::Coordinator, vec![vec![run_at(Some("hard"), "Original")], vec![assign(Role::Executor)],
-            vec![run_at(Some("simple"), "Retry")], vec![message("Skipped.")], vec![run_at(Some("hard"), "New goal")],
+        (Role::Coordinator, vec![vec![run_at(Some("hard"), "Original")], vec![message("Skipped.")], vec![run_at(Some("hard"), "New goal")],
             vec![message("Passed.")]]),
         (Role::Executor, vec![vec![write("original", "one"), done()], vec![write("fix", "partial\n"), done()],
             vec![write("fix", "revised\n"), done()],
@@ -3935,7 +4001,7 @@ fn plan_and_task_list_check_requests_apply_only_to_their_own_tasks() -> Result<(
         } else {
             vec![vec![call(tool, items.clone()), assign(Role::Executor)]]
         };
-        coordinator.extend([vec![assign(Role::Executor)], vec![message("Done.")]]);
+        coordinator.push(vec![message("Done.")]);
         let fixture = Fixture::new(Script([
             (Role::Coordinator, coordinator),
             (Role::Planner, vec![vec![call("crew_submit_plan", items)]]),
@@ -4045,7 +4111,7 @@ fn hard_work_plans_first_and_replays_its_pending_plan_after_restore() -> Result<
     let script = Script([
         (Role::Coordinator, vec![vec![run_at(Some("hard"), "Change both components")],
             vec![message("Plan: change both components and verify each one. Approve?")], vec![assign(Role::Executor)],
-            vec![assign(Role::Executor)], vec![message("Both done.")]]),
+            vec![message("Both done.")]]),
         (Role::Planner, vec![vec![call("crew_submit_plan", json!({"tasks":[
             {"title":"First component","details_md":"Plan details A","verify_md":"Check A"},
             {"title":"Second component","details_md":"Plan details B","verify_md":"Check B","level":"hard"}
@@ -4088,7 +4154,7 @@ fn failed_check_and_harder_each_raise_a_task_once_and_routing_changes_next_task(
         (Role::Coordinator, vec![vec![call("crew_set_tasks", json!({"tasks":[
             {"title":"First","verify_md":"Check it","level":"simple"},
             {"title":"Second","verify_md":"Check it","level":"simple"}
-        ]})), assign(Role::Executor)], vec![assign(Role::Executor)], vec![assign(Role::Executor)],
+        ]})), assign(Role::Executor)],
             vec![assign(Role::Executor)], vec![message("Done.")]]),
         (Role::Planner, vec![vec![call("crew_submit_plan", task())]]),
         (Role::Executor, vec![vec![call("crew_ask", json!({"question":"Needs more work","harder":true,"scope":"ordinary"}))],
@@ -4493,7 +4559,7 @@ fn changes_switch_is_refused_while_turn_is_active_or_task_is_blocked() -> Result
     drop(engine);
 
     let fixture = Fixture::new(Script([
-        (Role::Coordinator, vec![direct(), vec![assign(Role::Executor)], vec![assign(Role::Executor)]]),
+        (Role::Coordinator, vec![direct()]),
         (Role::Executor, (0..3).map(|_| vec![write("sample", "new"), done()]).collect()),
         (Role::Tester, (0..3).map(|_| vec![test("pass")]).collect()),
         (Role::Reviewer, (0..3).map(|_| vec![review("fail")]).collect()),
@@ -4716,6 +4782,36 @@ fn goal_address_and_queued_steering_are_sent_once() -> Result<()> {
 }
 
 #[test]
+fn picks_during_a_check_reach_coordinator_before_the_first_pick_then_advance_directly() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![assign(Role::Executor)], vec![message("Fixed.")]]),
+        (Role::Executor, vec![vec![write("sample", "first"), done()], vec![done()], vec![done()]]),
+        (Role::Tester, vec![vec![test("pass")]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig { review: Check::Off, memory: Memory::Off, ..off() })?;
+    for _ in 0..50 {
+        if engine.active_role_key().is_some_and(|(role, _)| role == Role::Tester) { break; }
+        assert!(engine.step()?);
+    }
+    assert!(engine.active_role_key().is_some_and(|(role, _)| role == Role::Tester));
+    let store = fixture.store()?;
+    db::add_tasks(&store.conn, engine.id(), &[prompts::task_from("Second"), prompts::task_from("Third")])?;
+    for task in &db::tasks(&store.conn, engine.id())?[1..] {
+        db::status(&store.conn, engine.id(), task.id, TaskStatus::Proposed)?;
+    }
+    engine.command(Command::RunTasks(vec![2, 3], Some("Keep the API.".into())))?;
+    drive(&mut engine)?;
+    let events = db::events(&store.conn, engine.id())?;
+    let turns = events.iter().filter(|e| e.kind == "turn").collect::<Vec<_>>();
+    assert_eq!(turns.iter().map(|t| t.role.unwrap()).collect::<Vec<_>>(), [
+        Role::Coordinator, Role::Executor, Role::Tester, Role::Coordinator, Role::Executor, Role::Executor, Role::Coordinator,
+    ]);
+    assert_eq!(turns[3].payload["reason"], "run_tasks");
+    assert_eq!(statuses(&fixture, engine.id())?, [TaskStatus::Accepted; 3]);
+    Ok(())
+}
+
+#[test]
 fn picked_task_note_is_sent_once() -> Result<()> {
     let script = Script([(Role::Coordinator, vec![vec![message("Ready")], vec![message("Received")]])].into());
     let fixture = Fixture::new(script.clone())?;
@@ -4844,7 +4940,7 @@ fn plan_approval_gate_blocks_executor_until_user_replies() -> Result<()> {
             vec![assign(Role::Planner)], vec![assign(Role::Executor)], plan_summary(),
             vec![assign(Role::Planner)], vec![assign(Role::Executor)],
             vec![message("Revised plan: update the sample and add a check. Approve?")],
-            vec![assign(Role::Executor)], vec![assign(Role::Executor)], vec![message("Done.")],
+            vec![assign(Role::Executor)], vec![message("Done.")],
         ]),
         (Role::Planner, vec![vec![call("crew_submit_plan", task())],
             vec![call("crew_submit_plan", json!({"tasks":[{"title":"Add a check","verify_md":"Run it"}]}))]]),
@@ -4944,7 +5040,7 @@ fn resume_with_text_abandons_an_active_turn_and_its_queued_tool_call() -> Result
 #[test]
 fn message_during_coordinator_task_allows_plain_reply_with_work_remaining() -> Result<()> {
     let fixture = Fixture::new(Script([
-        (Role::Coordinator, vec![vec![call("crew_set_tasks", task()), call("crew_set_tasks", task()), assign(Role::Executor)],
+        (Role::Coordinator, vec![direct(),
             vec![message("First task complete.")], vec![message("Stopping here.")]]),
         (Role::Executor, vec![vec![done()]]),
     ].into()))?;
@@ -4956,6 +5052,8 @@ fn message_during_coordinator_task_allows_plain_reply_with_work_remaining() -> R
         if active["role"] == "coordinator" && active["task"].is_number() { break; }
     }
     assert_eq!(runtime(&fixture, &sid)?["active"]["task"], 1);
+    // Add work during the summary so it was not already dispatched at acceptance.
+    db::add_tasks(&fixture.store()?.conn, &sid, &[prompts::task_from("Another task")])?;
     engine.command(Command::Message("stoj".into()))?;
     drive(&mut engine)?;
     assert_eq!(runtime(&fixture, &sid)?["status"], "done");
@@ -5247,7 +5345,6 @@ fn stoj_during_executor_or_tester_lets_coordinator_stop_without_crew_run_and_kee
         (Role::Coordinator, vec![
             vec![call("crew_set_tasks", task()), assign(Role::Executor)],
             vec![message("Zastavene. Jas monitorov sa nemenil.")],
-            vec![message("Praca zostava zastavena, cakam na teba.")],
         ]),
         (Role::Executor, vec![vec![
             DriverEvent::SleepMs { ms: 20 },

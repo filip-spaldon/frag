@@ -909,7 +909,7 @@ impl Engine {
                 let note = note.filter(|note| !note.trim().is_empty());
                 self.runtime.queue.push_back(Assignment::new("run_tasks", Role::Coordinator, None, format!(
                     "The user picked proposed tasks {list} to fix; they are pending now. Assign the Executor with crew_run, \
-                    one task at a time. Leave the other proposed tasks alone.")));
+                    starting with the first pending task. frag advances through the rest. Leave the other proposed tasks alone.")));
                 self.runtime.propose = false;
                 self.runtime.plan_pending_approval = false;
                 if self.runtime.status != Status::Running { self.runtime.restart_clock(); }
@@ -2773,7 +2773,7 @@ fn finish_turn(db: &Connection, sid: &str, state: &mut Runtime, tracker: &mut Tr
         let prev_turn: i64 = db.query_row(
             "SELECT COALESCE(MAX(id), 0) FROM crew_events WHERE session_id=?1 AND kind='turn' AND role='coordinator' AND id<?2",
             params![sid, turn.event_id], |row| row.get(0))?;
-        let user_intervened = workflow.state.queue.iter().any(|item| item.message.is_some())
+        let user_intervened = workflow.has_user_message()
             || db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM crew_events WHERE session_id=?1 AND kind='user' AND id>?2 AND id!=?3)",
                 params![sid, prev_turn, workflow.state.goal_event], |row| row.get::<_, bool>(0))?;
@@ -2869,6 +2869,15 @@ impl Workflow<'_> {
 
     fn task(&self, id: TaskId) -> Result<Task> {
         db::tasks(self.db, self.sid)?.into_iter().find(|task| task.id == id).context("task does not belong to this crew")
+    }
+
+    fn has_user_message(&self) -> bool {
+        self.state.queue.iter().any(|item| item.message.is_some())
+    }
+
+    fn user_turn_queued(&self) -> bool {
+        // These commands carry instructions in the assignment and the user's words in a separate event.
+        self.has_user_message() || self.state.queue.iter().any(|item| matches!(item.reason.as_deref(), Some("run_tasks" | "steering")))
     }
 
     fn queue(&mut self, reason: &str, role: Role, task: Option<TaskId>, text: impl Into<String>) {
@@ -3016,7 +3025,8 @@ impl Workflow<'_> {
                     (TaskStatus::Reviewing, "review_json", "verdict")
                 };
                 ensure!(task.status == status, "check does not match task state");
-                if args[result] != "fail" && self.tracker.captured_on_old_head(task.id) {
+                let failed = args[result] == "fail";
+                if !failed && self.tracker.captured_on_old_head(task.id) {
                     self.capture(task.id, false)?;
                     self.event("review_start", "Git HEAD changed after capture. Checking the new tree.", Value::Null)?;
                     const AGAIN: &str = "Git HEAD changed after capture. Check the new tree.";
@@ -3024,18 +3034,19 @@ impl Workflow<'_> {
                     self.state.queue[0].again = Some(AGAIN.into());
                     return Ok(Outcome::Handoff);
                 }
-                if args[result] == "fail" {
-                    self.check_failed(&task, args)?;
-                } else if name == "crew_test" && (self.tracker.mode != Changes::Git
-                    || self.review_after_test(&task)) {
-                    let stat = self.capture(task.id, false)?;
-                    self.state.failed_check.remove(&task.id);
-                    self.review_or_accept(&task, &stat)?;
-                } else {
-                    self.accept(task.id)?;
+                // Save a pass only after successful capture, and a failure before dispatch resets it.
+                if !failed {
+                    if name == "crew_test" && (self.tracker.mode != Changes::Git || self.review_after_test(&task)) {
+                        let stat = self.capture(task.id, false)?;
+                        self.state.failed_check.remove(&task.id);
+                        self.review_or_accept(&task, &stat)?;
+                    } else {
+                        self.accept(task.id)?;
+                    }
                 }
                 self.db.execute(&format!("UPDATE crew_tasks SET {column}=?3 WHERE session_id=?1 AND id=?2"),
                     params![self.sid, task.id, args.to_string()])?;
+                if failed { self.check_failed(&task, args)?; }
                 Ok(Outcome::Handoff)
             }
             _ => bail!("unknown queued action {name}"),
@@ -3322,6 +3333,11 @@ impl Workflow<'_> {
         } else if self.start_goal_review(&tasks)? {
             return Ok(());
         }
+        if self.user_turn_queued() { return Ok(()); }
+        if !self.state.plan_pending_approval && let Some(next) = tasks.iter().find(|t| t.status == TaskStatus::Pending) {
+            self.dispatch(Some(next), &format!("Work on task {}: {}", next.ord, next.input.title), None)?;
+            return Ok(());
+        }
         let summary = if stat.files.is_empty() { "Task accepted.".into() }
             else { format!("Task accepted, {} changed files.", stat.files.len()) };
         self.coordinator("final_summary", Some(id), &summary);
@@ -3358,7 +3374,12 @@ impl Workflow<'_> {
         self.state.task_routing.insert(id, Routing::Auto);
         self.state.goal_review.as_mut().context("no goal review running")?.fix_task = Some(id);
         self.state.failed_check.insert(id, FailedCheck { role: Role::Reviewer, findings, since_ref: None });
-        self.coordinator("rework", Some(id), "Final review failed. Assign the Executor to fix all findings in the new task.");
+        if !self.user_turn_queued() {
+            let fix_task = self.task(id)?;
+            let fix_instruction = format!("Fix all final review findings:\n{}\n\nRun the task verification before calling crew_done.",
+                fix_task.input.details_md);
+            self.dispatch(Some(&fix_task), &fix_instruction, Some(Level::Hard))?;
+        }
         Ok(())
     }
 
@@ -3370,12 +3391,18 @@ impl Workflow<'_> {
                 params![self.sid, task.id, findings])?;
         }
         let since_ref = self.tracker.tasks.get(&task.id).and_then(|entry| entry.after.clone());
-        self.state.failed_check.insert(task.id, FailedCheck { role, findings, since_ref });
+        self.state.failed_check.insert(task.id, FailedCheck { role, findings: findings.clone(), since_ref });
         self.event("check_failed", &args.to_string(), json!(task.tries))?;
         self.escalate(task, "its check failed")?;
         if task.tries < self.state.config.max_tries {
             db::status(self.db, self.sid, task.id, TaskStatus::Running)?;
-            self.coordinator("rework", Some(task.id), "Check failed. Assign the Executor a fix.");
+            if !self.user_turn_queued() {
+                let fix = format!(
+                    "Fix the {role} findings for task {} ({}):\n{findings}\n\nAddress every finding and run the task verification before calling crew_done.",
+                    task.ord, task.input.title
+                );
+                self.dispatch(Some(task), &fix, None)?;
+            }
         } else {
             db::status(self.db, self.sid, task.id, TaskStatus::Blocked)?;
             let text = format!("Task {} reached the try limit. Retry, skip, or stop?", task.ord);
@@ -3396,6 +3423,10 @@ impl Workflow<'_> {
         if !sensitive && item.payload["harder"] == true && self.turn.assignment.role == Role::Executor && let Some(id) = task {
             let task = self.task(id)?;
             if task.tries < self.state.config.max_tries && self.escalate(&task, "the Executor found it harder")? {
+                if self.user_turn_queued() {
+                    db::resolve(self.db, self.sid, item.id, "answered", &json!("Retry deferred for user input."), "engine")?;
+                    return Ok(());
+                }
                 db::resolve(self.db, self.sid, item.id, "answered", &json!("The task runs again one level up."), "engine")?;
                 let reason = item.payload["question"].as_str().unwrap_or_default();
                 let note = format!("The last try stopped: {reason}");

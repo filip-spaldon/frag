@@ -1164,6 +1164,7 @@ impl Engine {
                             "folder cannot be remembered for reading");
                         Some(SessionGrant::ReadDir(canonical))
                     } else if remember_commands {
+                        ensure!(role.access() != Access::ReadOnly, "read-only roles cannot remember shell commands");
                         Some(SessionGrant::Commands)
                     } else {
                         bail!("no exact file edit to remember");
@@ -2026,7 +2027,8 @@ impl Engine {
                         .then(|| path.as_deref().and_then(|path| read_target_and_dir(&self.tracker, &self.paths, Path::new(path)).ok()))
                         .flatten();
                     let remember_read_dir = read_target.as_ref().map(|(_, dir)| dir.clone());
-                    let remember_commands = !scope_unknown && edit.is_none() && *kind == Some(PermissionKind::Command);
+                    let remember_commands = role.access() != Access::ReadOnly
+                        && !scope_unknown && edit.is_none() && *kind == Some(PermissionKind::Command);
                     let tracked = exact.as_ref().zip(turn.assignment.task)
                         .is_some_and(|((path, _), task)| self.tracker.has_snapshot_baseline(task, path));
                     let mut granted = false;

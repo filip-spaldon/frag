@@ -4685,35 +4685,43 @@ fn session_command_permission_auto_allows_role_commands_and_resets_on_ask() -> R
             vec![message("Done.")],
         ]),
         (Role::Planner, vec![vec![
-            cmd("p-cmd-1", "Check ddcutil\nddcutil --version"),
-            cmd("p-cmd-2", "Check ls\nls -la"),
             edit,
             call("crew_submit_plan", json!({"tasks":[{"title":"Work","verify_md":"ok"}]})),
         ]]),
         (Role::Executor, vec![vec![
             cmd("e-cmd-1", "Run tests\ncargo test"),
             cmd("e-cmd-2", "Run lint\ncargo clippy"),
+            DriverEvent::MockWrite { path: "app.txt".into(), text: "ok\n".into() },
             done(),
         ]]),
+        (Role::Tester, vec![vec![
+            cmd("t-cmd-1", "Run check\ncargo test"),
+            cmd("t-cmd-2", "Run check 2\ncargo test --doc"),
+            test("pass"),
+        ]]),
     ].into()))?;
-    let mut engine = fixture.create(CrewConfig { approvals: Approvals::Auto, ..off() })?;
+    let mut engine = fixture.create(CrewConfig {
+        approvals: Approvals::Auto, changes: Changes::Snapshots, test: Check::Auto, review: Check::Off, ..off()
+    })?;
     let sid = engine.id().to_owned();
-    let p1 = wait_for_permission(&fixture, &mut engine, "p-cmd-1")?;
-    assert_eq!(runtime(&fixture, &sid)?["waiting"]["Permission"]["remember_commands"], true);
-    engine.apply(Command::AlwaysPermission, Some(p1))?;
-    // p-cmd-2 is auto-allowed for Planner, edit is still auto-denied, Planner submits plan.
+    // Planner edit is still auto-denied and Planner submits plan.
     drive(&mut engine)?;
     let events = db::events(&fixture.store()?.conn, &sid)?;
-    assert!(events.iter().any(|e| e.kind == "permission_remembered" && e.text.contains("Allowed by session commands · Check ls")));
     assert!(events.iter().any(|e| e.kind == "permission_denied" && e.text.contains("Edit file")));
-    // Approve the plan -> Executor command still asks (per-role session grant).
+    // Approve the plan -> Executor command offers Always for session and auto-allows e-cmd-2.
     engine.command(Command::Message("go".into()))?;
     let e1 = wait_for_permission(&fixture, &mut engine, "e-cmd-1")?;
+    assert_eq!(runtime(&fixture, &sid)?["waiting"]["Permission"]["remember_commands"], true);
     engine.apply(Command::AlwaysPermission, Some(e1))?;
-    // Lowering approvals to Ask clears session command grants, so e-cmd-2 asks again.
+    // Tester still asks (per-role session grant), then lowering approvals to Ask clears it so t-cmd-2 asks again.
+    let t1 = wait_for_permission(&fixture, &mut engine, "t-cmd-1")?;
+    assert_eq!(runtime(&fixture, &sid)?["waiting"]["Permission"]["remember_commands"], true);
+    let events = db::events(&fixture.store()?.conn, &sid)?;
+    assert!(events.iter().any(|e| e.kind == "permission_remembered" && e.text.contains("Allowed by session commands · Run lint")));
+    engine.apply(Command::AlwaysPermission, Some(t1))?;
     engine.command(Command::Approvals(Approvals::Ask, None))?;
-    let e2 = wait_for_permission(&fixture, &mut engine, "e-cmd-2")?;
-    engine.apply(Command::Permission(true), Some(e2))?;
+    let t2 = wait_for_permission(&fixture, &mut engine, "t-cmd-2")?;
+    engine.apply(Command::Permission(true), Some(t2))?;
     drive(&mut engine)?;
     assert_eq!(runtime(&fixture, &sid)?["status"], "done");
     Ok(())
@@ -4982,5 +4990,59 @@ fn task_numbering_uses_plan_ord_when_db_id_differs_across_crews_and_tools() -> R
     // Undo event logs the Plan number (1), not DB id (2).
     engine.command(Command::Undo(tasks[0].id, None, "undo".into()))?;
     assert_eq!(texts(&first_fixture, &sid, "undo")?, ["Undid task 1"]);
+    Ok(())
+}
+
+#[test]
+fn readonly_roles_cannot_use_always_for_session_for_commands() -> Result<()> {
+    let cmd = |id: &str, desc: &str| DriverEvent::Permission {
+        id: id.into(), description: desc.into(), path: None, edit: None,
+        scope_unknown: false, kind: Some(super::driver::PermissionKind::Command),
+    };
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![
+            vec![assign(Role::Planner)],
+            vec![message("Plan ready.")],
+            vec![assign(Role::Executor)],
+            vec![message("Done.")],
+        ]),
+        (Role::Planner, vec![vec![
+            cmd("p-cmd-1", "Check tool\nddcutil --version"),
+            cmd("p-cmd-2", "Second command\necho hi"),
+            call("crew_submit_plan", json!({"tasks":[{"title":"Work","verify_md":"ok"}]})),
+        ]]),
+        (Role::Executor, vec![vec![
+            DriverEvent::MockWrite { path: "app.txt".into(), text: "ok\n".into() },
+            done(),
+        ]]),
+        (Role::Reviewer, vec![vec![
+            cmd("r-cmd-1", "Inspect git\ngit status"),
+            cmd("r-cmd-2", "Second inspect\ngit diff"),
+            review("pass"),
+        ]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig {
+        approvals: Approvals::Auto, changes: Changes::Snapshots, test: Check::Off, review: Check::Auto, ..off()
+    })?;
+    let sid = engine.id().to_owned();
+    // Planner command must not offer Always for session and AlwaysPermission must be rejected.
+    let p1 = wait_for_permission(&fixture, &mut engine, "p-cmd-1")?;
+    assert_ne!(runtime(&fixture, &sid)?["waiting"]["Permission"]["remember_commands"], true);
+    assert!(engine.apply(Command::AlwaysPermission, Some(p1)).is_err());
+    engine.apply(Command::Permission(true), Some(p1))?;
+    // Second Planner command still asks.
+    let p2 = wait_for_permission(&fixture, &mut engine, "p-cmd-2")?;
+    engine.apply(Command::Permission(true), Some(p2))?;
+    drive(&mut engine)?;
+    // Approve plan -> Executor runs -> Reviewer runs and also must not get Always for session.
+    engine.command(Command::Message("go".into()))?;
+    let r1 = wait_for_permission(&fixture, &mut engine, "r-cmd-1")?;
+    assert_ne!(runtime(&fixture, &sid)?["waiting"]["Permission"]["remember_commands"], true);
+    assert!(engine.apply(Command::AlwaysPermission, Some(r1)).is_err());
+    engine.apply(Command::Permission(true), Some(r1))?;
+    let r2 = wait_for_permission(&fixture, &mut engine, "r-cmd-2")?;
+    engine.apply(Command::Permission(true), Some(r2))?;
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
     Ok(())
 }

@@ -66,6 +66,10 @@ cargo install --offline --locked --path .   # install after a finished change (l
 - A running frag TUI keeps the old binary. Tell the user to restart it (`q`, then `frag`).
 
 ## Workflow
+- Develop on branch `dev` in `~/Projects/frag`. It holds all current work. `master` holds released
+  versions only; merge `dev` into it only when the user asks for it.
+- Parallel work may use a temporary git worktree under `~/Work/<task>/`, branched from `dev`. Merge it
+  back into `dev`, then remove the worktree. Never leave finished work only in a worktree.
 - Experiments, clones and probe scripts go to `~/Work/<task>/`. Delete them once the change is
   committed in this repo and verified identical.
 - Code review (separate reviewer agent) before committing a change that touches many files.

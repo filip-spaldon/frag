@@ -1397,3 +1397,11 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Verified with `NO_COLOR` unset: offline build, strict workspace all-targets Clippy (0 warnings),
   full workspace tests (**916 passed, 0 failed, 2 ignored**; +5 new tests), and `capture_crew`
   (**1 passed**). Installed via `cargo install --offline --locked --path .`; not pushed.
+
+### 2026-12-14 · Development moved to `dev`
+- Created `dev` in `~/Projects/frag` from `feat/crew-live` (`0915cb5`). It contains every earlier
+  work branch. New work goes there; `AGENTS.md` (Workflow) has the rule.
+- An unfinished model and effort picker from 2026-12-12 is kept unmerged in
+  `wip/crew-pickers-2026-12-12`; `dev` already has live pickers.
+- Workspace tests on `dev`: 916 passed, 0 failed, 2 ignored. Docs only, no code change.
+- Open: live crew run compared with the earlier one, removal of the old worktrees, push.

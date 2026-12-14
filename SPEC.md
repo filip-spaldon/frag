@@ -1924,6 +1924,8 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 
 ## 19. Tech stack
 
+`Cargo.lock` records the dependency versions tested for offline builds across the workspace.
+
 Rust (edition 2024), ratatui + crossterm, clap, rusqlite (bundled, with FTS5), notify,
 serde / serde_json, toml, uuid (v4 for Claude ids, v7 for Codex ids), ulid (frag ids), rmcp (MCP
 over stdio), directories, anyhow / thiserror. One binary, installed with `cargo install --path .`

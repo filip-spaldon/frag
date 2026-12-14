@@ -786,15 +786,17 @@ impl Store {
                 Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
             }
         }
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
         use rusqlite::OpenFlags;
-        let file = std::fs::OpenOptions::new().read(true).write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        let meta = file.metadata()?;
+        // Closing a separate descriptor here would release the process's SQLite locks.
+        let meta = std::fs::symlink_metadata(path)?;
         anyhow::ensure!(meta.is_file() && meta.nlink() == 1, "expected a private database file at {}", path.display());
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("setting permissions on {}", path.display()))?;
+        if meta.mode() & 0o7777 != 0o600 {
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+            if unsafe { libc::fchmodat(libc::AT_FDCWD, name.as_ptr(), 0o600, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+                return Err(std::io::Error::last_os_error()).with_context(|| format!("setting permissions on {}", path.display()));
+            }
+        }
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let conn = Connection::open_with_flags(path, flags).with_context(|| format!("opening {}", path.display()))?;
         let opened = std::fs::symlink_metadata(path)?;
@@ -2348,6 +2350,25 @@ mod tests {
 
     fn item(r: &str, kind: ItemKind, text: &str, starts: bool) -> ParsedItem {
         ParsedItem { source_ref: r.into(), kind, text: Some(text.into()), tool: None, ts: None, starts_turn: starts }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opening_another_store_preserves_existing_process_locks() -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("frag.db");
+        let _first = Store::open(&path)?;
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
+        // Use an unrelated byte so the test does not depend on SQLite's journal mode.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_len = 1;
+        assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) }, 0);
+        let _second = Store::open(&path)?;
+        assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) }, 0);
+        assert_eq!(i32::from(lock.l_type), libc::F_WRLCK);
+        Ok(())
     }
 
     #[test]

@@ -590,7 +590,7 @@ set them to the background color); palette 8 and 15 only appear together (select
 `NO_COLOR` leaves bold, italic and reversed text only. Empty quota cells use ░.
 
 **Mouse.** Button and wheel reporting is on by default. Settings → Config → `m`
-changes `[frag] mouse` immediately. Shift-drag selects text on terminals that support it.
+changes `[frag] mouse` immediately. A click selects a row, a double click opens it, and footer hints use the same commands as keys. Dialogs capture input. Press and release must match. Shift-drag selects text on terminals that support it.
 Suspension, editor handoff and TUI exit release the terminal. The OSC probe runs before capture. Ctrl+Z suspends unless rebound or being captured in Settings.
 
 **Text fields.** All text inputs share the terminal's block cursor. Left and Right move by

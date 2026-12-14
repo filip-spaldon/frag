@@ -1420,3 +1420,4 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Preserve process locks on additional store connections. 20 store tests passed.
 - Keep Chat layout across empty refreshes. 25 Chat tests passed.
 - Preserve editor job control and custom Ctrl+Z bindings. Key capture regression passed.
+- Record visible list, search, settings and dialog controls during layout. Six mouse checks passed, including resize, input placement and modal isolation.

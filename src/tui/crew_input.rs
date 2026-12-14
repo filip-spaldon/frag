@@ -29,6 +29,24 @@ impl std::ops::Deref for Input {
 }
 
 impl Input {
+    pub(super) fn place(&mut self, at: usize) {
+        if at <= self.text.len() && self.text.is_char_boundary(at) { self.cursor = at; }
+    }
+
+    /// The rendered cursor anchors the visible slice, including horizontal scrolling.
+    pub(super) fn mouse_line(&self, area: Rect, cursor: usize) {
+        use super::mouse::{Target, hit, part};
+        let cells = super::ui::grapheme_cells(&self.text);
+        let before: usize = cells.iter().take_while(|(i, _)| *i < self.cursor).map(|(_, w)| w).sum();
+        let mut x = cursor as isize - before as isize;
+        for (i, w) in cells {
+            if x >= isize::try_from(area.width).unwrap() { break; }
+            if x >= 0 { hit(part(area, x as usize, w), Target::Text(i)); }
+            x += w as isize;
+        }
+        hit(part(area, x.max(0) as usize, area.width.into()), Target::Text(self.text.len()));
+    }
+
     pub fn text(&self) -> &str { &self.text }
 
     pub fn into_text(self) -> String { self.text }

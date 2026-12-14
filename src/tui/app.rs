@@ -414,7 +414,7 @@ impl SettingsForm {
         f
     }
 
-    fn reload(&mut self, ctx: &Ctx, cwd: &str) {
+    pub(super) fn reload(&mut self, ctx: &Ctx, cwd: &str) {
         self.entries = match self.tab {
             Tab::Memory => settings::memory_entries(&ctx.store, &ctx.paths, &ctx.cfg, self.memory_filter),
             Tab::Workspaces => settings::workspace_entries(&ctx.store, &ctx.paths, &ctx.cfg),
@@ -1041,6 +1041,7 @@ struct CrewStart {
 }
 
 pub struct App {
+    pub(super) mouse: super::mouse::Mouse,
     pub ctx: Ctx,
     /// Process-local active workspace (`"personal"` or a configured remote workspace name).
     pub workspace: String,
@@ -1099,6 +1100,7 @@ impl App {
 
     pub fn with_cwd(ctx: Ctx, cwd: String) -> Self {
         let mut a = App {
+            mouse: Default::default(),
             ctx,
             workspace: "personal".into(),
             view: View::Active,
@@ -1518,6 +1520,15 @@ impl App {
         }
     }
 
+    pub(super) fn change_view(&mut self, view: View) {
+        self.view = view;
+        if self.sort.col == SortCol::Hidden && self.view != View::Hidden {
+            self.sort = Sort::default();
+        }
+        self.sel = 0;
+        self.reload();
+    }
+
     fn list_key(&mut self, k: KeyEvent) {
         let n = self.list_len();
         let keys = &self.ctx.cfg.keys;
@@ -1583,12 +1594,7 @@ impl App {
         if keys.matches(KeyAction::View, k)
             || (!k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && k.code == KeyCode::Char('A') && keys.get(KeyAction::View) == "tab")
         {
-            self.view = self.view.next();
-            if self.sort.col == SortCol::Hidden && self.view != View::Hidden {
-                self.sort = Sort::default();
-            }
-            self.sel = 0;
-            self.reload();
+            self.change_view(self.view.next());
             return;
         }
         if keys.matches(KeyAction::Sort, k) {

@@ -483,6 +483,7 @@ impl Picker {
         let rect = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
         let block = ui::pane(&self.title(), true);
         let inner = block.inner(rect);
+        super::mouse::modal();
         frame.render_widget(Clear, rect);
         frame.render_widget(block, rect);
         let body = usize::from(inner.height.saturating_sub(1));

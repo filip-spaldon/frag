@@ -6222,3 +6222,121 @@ fn suspend_respects_custom_bindings_and_key_capture() {
     st.capturing_key = Some(crate::config::KeyAction::New);
     assert!(!super::should_suspend(&fx.app, key));
 }
+
+fn mouse_at(app: &mut App, kind: crossterm::event::MouseEventKind, at: (u16, u16)) {
+    app.on_mouse(crossterm::event::MouseEvent { kind, column: at.0, row: at.1, modifiers: KeyModifiers::NONE });
+}
+
+fn click(app: &mut App, at: (u16, u16)) {
+    use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+    mouse_at(app, Down(Left), at);
+    mouse_at(app, Up(Left), at);
+}
+
+fn locate(app: &mut App, needle: &str) -> (u16, u16) {
+    let buf = render_buffer(app, 120, 30);
+    for y in 0..30 {
+        let line = (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        if let Some(i) = line.find(needle) { return (line[..i].chars().count() as u16, y); }
+    }
+    panic!("missing {needle} in {}", buffer_text(&buf))
+}
+
+#[test]
+fn mouse_list_footer_modal_and_resize() {
+    use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+    let mut fx = fx();
+    let app = &mut fx.app;
+    let second_title = app.sessions[1].title.clone();
+    let second = locate(app, &second_title);
+    click(app, second);
+    assert_eq!(app.sel, 1);
+    mouse_at(app, ScrollDown, second);
+    assert_eq!(app.sel, 1);
+    mouse_at(app, ScrollUp, second);
+    assert_eq!(app.sel, 0);
+    let at = locate(app, "New crew");
+    mouse_at(app, Down(Left), at);
+    render(app, 50, 16);
+    mouse_at(app, Up(Left), at);
+    assert!(app.dialog.is_none());
+    let at = locate(app, "New crew");
+    click(app, at);
+    type_str(app, "draft");
+    render(app, 120, 30);
+    click(app, (0, 0));
+    assert!(matches!(&app.dialog, Some(Dialog::CrewNew(form)) if form.title.text() == "draft"));
+    app.on_key(code(KeyCode::Esc));
+    let tab = locate(app, "Archived");
+    click(app, tab);
+    assert_eq!(app.view, View::Archived);
+}
+
+#[test]
+fn mouse_double_click_opens_one_row() {
+    let mut fx = fx();
+    let app = &mut fx.app;
+    let at = locate(app, "Fix the pelican bug");
+    click(app, at);
+    render(app, 120, 30);
+    click(app, at);
+    assert!(matches!(app.dialog, Some(Dialog::CrewNew(_))));
+}
+
+#[test]
+fn mouse_delete_requires_release_on_the_same_request() {
+    use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+    let mut fx = fx();
+    let app = &mut fx.app;
+    app.on_key(ch('d'));
+    let at = locate(app, "enter y Trash");
+    mouse_at(app, Down(Left), at);
+    mouse_at(app, Up(Left), (1, 1));
+    assert!(matches!(app.dialog, Some(Dialog::Delete(_))));
+    mouse_at(app, Down(Left), at);
+    app.on_key(code(KeyCode::Esc));
+    app.on_key(code(KeyCode::Down));
+    app.on_key(ch('d'));
+    render(app, 120, 30);
+    mouse_at(app, Up(Left), at);
+    assert!(matches!(app.dialog, Some(Dialog::Delete(_))));
+    click(app, at);
+    assert!(app.dialog.is_none());
+    assert_eq!(app.sessions.len(), 1);
+}
+
+#[test]
+fn mouse_search_and_rename_use_display_cells() {
+    let mut fx = fx();
+    let app = &mut fx.app;
+    app.on_key(ch('/'));
+    type_str(app, "Z界👩‍💻abc");
+    render(app, 120, 30);
+    click(app, (9, 3));
+    app.on_key(ch('X'));
+    assert_eq!(app.search.as_ref().unwrap().query.text(), "Z界👩‍💻Xabc");
+    app.on_key(code(KeyCode::Esc));
+    app.on_key(ch('e'));
+    let at = locate(app, "Title");
+    click(app, (at.0 + 11, at.1));
+    app.on_key(ch('X'));
+    assert!(matches!(&app.dialog, Some(Dialog::Rename(d)) if d.title.starts_with('X')));
+}
+
+#[test]
+fn mouse_help_preserves_search_and_arrow_hits_match_glyphs() {
+    let mut fx = fx();
+    let app = &mut fx.app;
+    app.on_key(ch('/'));
+    type_str(app, "docs");
+    let at = locate(app, "? Keys");
+    click(app, at);
+    assert!(matches!(app.dialog, Some(Dialog::Help)));
+    app.on_key(code(KeyCode::Esc));
+    assert_eq!(app.search.as_ref().unwrap().query.text(), "docs");
+    app.on_key(code(KeyCode::Esc));
+    app.on_key(ch(','));
+    let at = locate(app, "←→");
+    click(app, (at.0 + 1, at.1));
+    assert!(matches!(&app.dialog, Some(Dialog::Settings(s)) if s.tab == crate::settings::Tab::Skills));
+}

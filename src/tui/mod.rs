@@ -15,6 +15,7 @@ mod crew_quota;
 mod crew_notify;
 mod crew_state;
 mod markdown;
+mod mouse;
 pub mod theme;
 pub mod ui;
 
@@ -131,6 +132,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
     let mut captured = false;
     while !app.quit {
         if SUSPEND.swap(false, Ordering::Relaxed) {
+            app.mouse.reset();
             leave();
             captured = false;
             unsafe { libc::raise(libc::SIGSTOP); }
@@ -159,6 +161,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
             match p {
                 app::Pending::Edit { .. } | app::Pending::CrewEdit { .. } => {
                     // Suspend: normal screen, cooked mode, visible cursor.
+                    app.mouse.reset();
                     leave();
                     captured = false;
                     if previous != libc::SIG_ERR { unsafe { libc::signal(libc::SIGTSTP, previous); } }
@@ -187,13 +190,19 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
                             keys.push(key);
                         }
                     }
-                    Event::Paste(text) => app.on_paste(&text),
+                    Event::Mouse(mouse) if captured => {
+                        app.on_mouse(mouse);
+                        break;
+                    }
+                    Event::Paste(text) => { app.mouse.reset(); app.on_paste(&text); }
+                    Event::Resize(..) | Event::FocusLost => app.mouse.reset(),
                     _ => {}
                 }
                 if late.is_none() || !keys.is_empty() || !event::poll(Duration::ZERO)? { break; }
             }
         }
         for key in keys.drain(..) {
+            app.mouse.reset();
             if should_suspend(app, key) {
                 SUSPEND.store(true, Ordering::Relaxed);
                 continue;

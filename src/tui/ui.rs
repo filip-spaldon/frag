@@ -2,6 +2,7 @@
 
 use super::crew_input::{self, Input};
 use super::app::*;
+use super::mouse::{self, Target};
 use super::theme::{self, accent, bold, key, line, plain};
 use crate::cli::{self, home_rel, truncate};
 use crate::config::{AccessRole, KeyAction, Paths};
@@ -27,6 +28,12 @@ fn compact(area: Rect) -> bool {
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    mouse::begin(app.ctx.cfg.frag.mouse && app.busy.is_none());
+    draw_screen(f, app);
+    app.finish_mouse(f.area());
+}
+
+fn draw_screen(f: &mut Frame, app: &mut App) {
     if let Screen::Console(console) = &app.screen {
         super::console::draw(f, console, app.msg.as_ref().map(|msg| msg.text.as_str()), app.dialog.is_none());
         if let Some(dialog) = &app.dialog { draw_dialog(f, dialog, app); }
@@ -275,6 +282,14 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
     };
     let fit = tries.iter().position(|(l, r)| width(l) + width(r) + 2 <= w).unwrap_or(tries.len() - 1);
     let (l, r) = tries.into_iter().nth(fit).unwrap();
+    let mut x = 0;
+    for span in &l {
+        if let Some(view) = View::ALL.into_iter().find(|v| span.content.starts_with(&format!(" {} ", v.title()))) {
+            mouse::hit(mouse::part(area, x, span.width()), Target::View(view));
+        }
+        x += span.width();
+    }
+    if x + width(&r) + 2 <= w { mouse::hit(mouse::part(area, w.saturating_sub(6), 6), Target::Help); }
     f.render_widget(Paragraph::new(spread(l, r, w)), area);
 }
 
@@ -381,6 +396,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         }
         Line::from(fit_hints(&items, w))
     };
+    if app.msg.is_none() && app.busy.is_none() { mouse::hints(area, &l); }
     f.render_widget(Paragraph::new(l), area);
 }
 
@@ -515,6 +531,10 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
     let n = app.sessions.len();
     let visible = (inner.height as usize).saturating_sub(if tight { 1 } else { 2 });
     let first = table_state.offset();
+    mouse::hit(inner, Target::Wheel);
+    for (i, session) in app.sessions.iter().enumerate().skip(first).take(visible) {
+        mouse::hit(mouse::row(inner, usize::from(inner.height) - visible + i - first), Target::Row(i, session.id.clone()));
+    }
     let range = format!("{}–{} of {n}", first + 1, (first + visible).min(n));
     // Without a bottom border the range goes to the right of the top one.
     let block = match (n > 0 && visible > 0, tight) {
@@ -716,6 +736,11 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
     let n = app.list_rows.len();
     let visible = (inner.height as usize).saturating_sub(if tight { 1 } else { 2 });
     let first = table_state.offset();
+    mouse::hit(inner, Target::Wheel);
+    for (i, row) in app.list_rows.iter().enumerate().skip(first).take(visible) {
+        let id = match row { ListRow::Local { session, .. } => &session.id, ListRow::Remote(s) => &s.id };
+        mouse::hit(mouse::row(inner, usize::from(inner.height) - visible + i - first), Target::Row(i, id.clone()));
+    }
     let range = format!("{}–{} of {n}", first + 1, (first + visible).min(n));
     let block = match (n > 0 && visible > 0, tight) {
         (false, _) => block,
@@ -765,6 +790,7 @@ fn draw_search(f: &mut Frame, area: Rect, app: &App, scroll: &mut usize) {
     let input_width = usize::from(inner.width);
     let room = if input_width >= status_width + 12 { input_width - status_width - 2 } else { input_width };
     let (query, cursor) = s.query.line(Line::styled("/ ", key()), room, plain(), app.dialog.is_none());
+    if let Some(cursor) = cursor { s.query.mouse_line(mouse::part(inner, 0, room), cursor); }
     f.render_widget(Paragraph::new(query), inner);
     if room < input_width && inner.height > 0 {
         f.buffer_mut().set_string(inner.right() - status_width as u16, inner.y, status, plain());
@@ -789,7 +815,9 @@ fn draw_search(f: &mut Frame, area: Rect, app: &App, scroll: &mut usize) {
     let mut lines = Vec::new();
     let (mut sel_top, mut sel_line) = (0, 0);
     let mut prev: Option<&str> = None;
+    let mut rows = Vec::new();
     for (i, h) in s.hits.iter().enumerate() {
+        let first = lines.len();
         if prev != Some(h.session_id.as_str()) {
             if prev.is_some() {
                 lines.push(Line::raw(""));
@@ -815,6 +843,7 @@ fn draw_search(f: &mut Frame, area: Rect, app: &App, scroll: &mut usize) {
             sel_line = lines.len();
         }
         lines.push(hit_line(h, i == s.sel, w, now));
+        rows.extend((first..lines.len()).map(|y| (y, i)));
     }
     let h = (body.height as usize).max(1);
     if sel_top < *scroll {
@@ -822,6 +851,10 @@ fn draw_search(f: &mut Frame, area: Rect, app: &App, scroll: &mut usize) {
     }
     if sel_line >= *scroll + h {
         *scroll = sel_line + 1 - h;
+    }
+    mouse::hit(list, Target::Wheel);
+    for (y, i) in rows.into_iter().skip(*scroll).take(h) {
+        mouse::hit(mouse::row(body, y - *scroll), Target::Row(i, s.hits[i].session_id.clone()));
     }
     f.render_widget(Paragraph::new(lines).scroll((*scroll as u16, 0)), body);
     let block = match (s.hits.is_empty(), tight) {
@@ -898,6 +931,7 @@ fn hit_line(h: &SearchHit, on: bool, w: usize, now: i64) -> Line<'static> {
 
 fn draw_detail(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
     let Screen::Detail(d) = &app.screen else { return };
+    mouse::hit(body, Target::Wheel);
     let (conv, block, tight) = draw_detail_chrome(f, top, body, app, d);
     let inner = block.inner(conv);
     let Screen::Detail(d) = &mut app.screen else { return };
@@ -1198,6 +1232,7 @@ fn hint_line(pairs: &[(&str, &str)]) -> Line<'static> {
 }
 
 fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
+    mouse::modal();
     let area = f.area();
     let mut cursor = None;
     let (title, danger, lines, w, h): (&str, bool, Vec<Line>, u16, u16) = match d {
@@ -1520,40 +1555,75 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         }
     };
     let _ = h;
-    fit_dialog(f, area, title, danger, lines, w, cursor);
+    fit_dialog(f, d, title, danger, lines, w, cursor);
 }
 
 /// Renders a dialog that fits any terminal: long lines wrap (never cut), and when the dialog is
 /// taller than the screen its blank lines go first, then the top padding, then lines from the
 /// end of the body, so the last line (the keys) always shows.
-fn fit_dialog(f: &mut Frame, area: Rect, title: &str, danger: bool, mut lines: Vec<Line<'static>>, w: u16, cursor: Option<(usize, usize)>) {
+fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lines: Vec<Line<'static>>, w: u16, cursor: Option<(usize, usize)>) {
+    let area = f.area();
     let w = w.min(area.width);
     let iw = (w as usize).saturating_sub(6).max(1);
     // Keep an active input on a single row, including when a short screen drops body rows.
-    let tail = lines.pop().map(|line| wrap_line(&line, iw)).unwrap_or_default();
+    let hint = if matches!(dialog, Dialog::Help) { None } else {
+        lines.iter().rposition(|line| line.spans.iter().any(|span| span.style == key() && span.content.contains("esc")))
+    };
+    let tail = hint.map(|i| wrap_line(&lines.remove(i), iw))
+        .unwrap_or_else(|| lines.pop().map(|line| wrap_line(&line, iw)).unwrap_or_default());
     let mut body = Vec::new();
     for (row, line) in lines.into_iter().enumerate() {
         if let Some((_, column)) = cursor.filter(|(at, _)| *at == row) {
-            body.push((line, Some(column)));
+            body.push((line, Some(column), row));
         } else {
-            body.extend(wrap_line(&line, iw).into_iter().map(|line| (line, None)));
+            body.extend(wrap_line(&line, iw).into_iter().map(|line| (line, None, row)));
         }
     }
     let mut pad = 1u16;
     let room = |pad: u16| (area.height as usize).saturating_sub(2 + pad as usize + tail.len());
-    if body.len() > room(pad) { body.retain(|(line, cursor)| cursor.is_some() || width(&line.spans) > 0); }
+    if body.len() > room(pad) { body.retain(|(line, cursor, _)| cursor.is_some() || width(&line.spans) > 0); }
     if body.len() > room(pad) { pad = 0; }
     let cap = room(pad);
-    if cap > 0 && let Some(at) = body.iter().position(|(_, column)| column.is_some()).filter(|&at| at >= cap) {
+    if cap > 0 && let Some(at) = body.iter().position(|(_, column, _)| column.is_some()).filter(|&at| at >= cap) {
         let input = body.remove(at);
         body[cap - 1] = input;
     }
     body.truncate(cap);
-    let cursor = body.iter().enumerate().find_map(|(row, (_, column))| column.map(|column| (row, column)));
-    let lines: Vec<_> = body.into_iter().map(|(line, _)| line).chain(tail).collect();
-    let r = centered(area, w, lines.len() as u16 + 2 + pad);
+    let cursor = body.iter().enumerate().find_map(|(row, (_, column, _))| column.map(|column| (row, column)));
+    let r = centered(area, w, (body.len() + tail.len()) as u16 + 2 + pad);
     let block = frame(title, danger).padding(Padding::new(2, 2, pad, 0));
     let inner = block.inner(r);
+    if matches!(dialog, Dialog::Pick(_)) { mouse::hit(inner, Target::Wheel); }
+    for (y, (_, col, source)) in body.iter().enumerate() {
+        let area = mouse::row(inner, y);
+        let select = |i| mouse::hit(area, Target::Row(i, title.to_string()));
+        match dialog {
+            Dialog::Rename(d) => if let Some(col) = col { d.title.mouse_line(area, *col); },
+            Dialog::Delete(d) => if let Some(col) = col { d.typed.mouse_line(area, *col); },
+            Dialog::PullRemote(d) if !d.create && *source == 2 => select(0),
+            Dialog::PullRemote(d) if !d.create && *source == 3 => {
+                select(1);
+                d.cwd.mouse_line(area, col.unwrap_or(13 + Line::raw(d.cwd.before_cursor()).width()));
+            }
+            Dialog::Divergence(_) if (2..4).contains(source) => select(*source - 2),
+            Dialog::ShareSession(d) => match &d.kind {
+                ShareSessionMode::Recovery { .. } if (4..6).contains(source) => select(*source - 4),
+                ShareSessionMode::Share { crew_diffs, .. } if (1..=3 + usize::from(crew_diffs.is_some())).contains(source) => select(*source - 1),
+                _ => {}
+            }
+            Dialog::Pick(p) if *source >= 2 => {
+                let (first, count) = if p.stage == PickStage::Segment { (0, p.segs.len()) }
+                    else { (p.sel.saturating_sub(10), p.targets.len()) };
+                let i = first + *source - 2;
+                if i < count { select(i); }
+            }
+            _ => {}
+        }
+    }
+    if hint.is_some() {
+        for (i, line) in tail.iter().enumerate() { mouse::hints(mouse::row(inner, body.len() + i), line); }
+    }
+    let lines: Vec<_> = body.into_iter().map(|(line, _, _)| line).chain(tail).collect();
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(lines).block(block), r);
     if let Some((row, column)) = cursor { crew_input::place_cursor(f, inner, Some(column), row); }
@@ -1706,6 +1776,9 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         if idx > tab_start {
             tabs.push(Span::raw(" "));
         }
+        if st.capturing_key.is_none() && st.editing.is_none() {
+            mouse::hit(mouse::part(mouse::row(inner, 0), width(&tabs), sp.width()), Target::Settings(idx));
+        }
         tabs.push(sp);
     }
     let mut v: Vec<Line> = vec![Line::from(tabs)];
@@ -1746,6 +1819,11 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     let bottom_h = preview_h + ask + bot_gap + hints_h;
     let list_h = ih.saturating_sub(v.len() + bottom_h);
     let start = st.sel.saturating_sub(list_h.saturating_sub(1));
+    let browsing = st.capturing_key.is_none() && st.editing.is_none();
+    if browsing {
+        mouse::hit(inner, Target::Wheel);
+        mouse::hit(mouse::row(inner, 0), Target::Cycle(active_tab, settings::Tab::ALL.len()));
+    }
     if list_h > 0 {
         if st.entries.is_empty() {
             let empty_msg = if st.tab == settings::Tab::Workspaces {
@@ -1756,6 +1834,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             v.push(Line::styled(empty_msg, theme::dim()));
         } else {
             for (i, e) in st.entries.iter().enumerate().skip(start).take(list_h) {
+                if browsing { mouse::hit(mouse::row(inner, v.len()), Target::Row(i, e.name.clone())); }
                 let mut spans = vec![Span::styled(
                     format!("{:<name_w$}", truncate(&e.name, name_w.saturating_sub(1))),
                     if i == st.sel { bold() } else { plain() },
@@ -1983,8 +2062,11 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             }
         }
         keys.push(("esc", "Close", 0));
-        v.push(Line::from(fit_hints(&keys, w)));
+        let line = Line::from(fit_hints(&keys, w));
+        mouse::hints(mouse::row(inner, v.len()), &line);
+        v.push(line);
     }
+    if let (Some((_, text)), Some((y, col))) = (&st.editing, cursor) { text.mouse_line(mouse::row(inner, y), col); }
     f.render_widget(Paragraph::new(v), inner);
     if let Some((row, column)) = cursor { crew_input::place_cursor(f, inner, Some(column), row); }
     if let Some((_, picker)) = &st.picker {
@@ -2059,12 +2141,16 @@ fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {
         &[
             ("tab ↑↓", "Field", 2),
             ("←→", "Workspace", 1),
-            ("x", redact_label, 0),
+            (if p.field == 1 { "ctrl+x" } else { "x" }, redact_label, 0),
             ("enter", "Publish", 0),
             ("esc", "Back", 0),
         ],
         w,
     )));
+    mouse::hit(mouse::row(inner, 1), Target::Row(0, "workspace".into()));
+    mouse::hit(mouse::row(inner, 2), Target::Row(1, "topics".into()));
+    p.topics_input.mouse_line(mouse::row(inner, 2), cursor.unwrap_or(13 + Line::raw(p.topics_input.before_cursor()).width()));
+    mouse::hints(mouse::row(inner, v.len() - 1), v.last().unwrap());
     f.render_widget(Paragraph::new(v), inner);
     crew_input::place_cursor(f, inner, cursor, 2);
 }
@@ -2111,6 +2197,8 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
             tab_line.push(Span::raw(" "));
         }
         let on = t == u.tab;
+        let key = crossterm::event::KeyCode::Char((b'1' + i as u8) as char);
+        mouse::hit(mouse::part(mouse::row(inner, 0), width(&tab_line), t.title().len() + 2), Target::Key(key.into()));
         tab_line.push(Span::styled(
             format!(" {} ", t.title()),
             if on { theme::selected().add_modifier(Modifier::BOLD) } else { theme::dim() },
@@ -2297,7 +2385,10 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
         v.push(Line::raw(""));
     }
     let hints_line = fit_hints(&[("←→", "Tab", 1), ("1-4", "Agent", 2), ("r", "Refresh", 0), ("esc", "Close", 0)], w);
-    v.push(Line::from(hints_line));
+    let line = Line::from(hints_line);
+    mouse::hints(mouse::row(inner, v.len()), &line);
+    mouse::hit(inner, Target::Cycle(tabs.iter().position(|t| t == &u.tab).unwrap_or(0), tabs.len()));
+    v.push(line);
     f.render_widget(Paragraph::new(v), inner);
 }
 

@@ -1115,7 +1115,10 @@ saves `plan_pending_approval` and rejects Executor dispatch until a user message
 image or `/resume <text>`) or an explicit selection of proposed tasks arrives. The Coordinator
 interprets the reply, starts the Executor only on approval, sends revisions back to the Planner
 and respects rejection. Each new submission requires another reply. Planning a retry within an
-already approved failed task keeps its approval. A reply to a plan preserves the original goal.
+already approved failed task keeps its approval. While unfinished tasks remain (or a plan awaits
+approval), follow-up messages, `/resume <text>` and restarts preserve the original goal and
+`goal_event` so roles receive both the verbatim goal and later messages; a new goal starts only
+once previous tasks are finished or cancelled.
 
 A background lookup gets the offered efforts from the agent's live catalog. If the catalog is
 unavailable or the model cannot be identified, the Coordinator's effort is used. Routing never
@@ -1126,13 +1129,15 @@ or an ordinary Executor `crew_ask` with `harder: true` raises the task one level
 and records the escalation. Sensitive questions still go to the user. In assume mode this includes questions without explicit scope, even with `harder`. After each task
 with changes the enabled checks run as configured, Tester then Reviewer. A failed check goes back to the Executor.
 After `max_tries` (3) the Coordinator asks you. A role that ends a turn without its tool gets one
-follow-up turn. Crew tools queue actions that the engine applies when the turn ends; their replies
+follow-up turn without duplicating the handoff reminder sentence. Crew tools queue actions that the engine applies when the turn ends; their replies
 omit action IDs, except for question IDs used to route answers. When the engine rejects a
 Coordinator action, the Coordinator gets the error in its follow-up turn. It fixes the action or,
 when no runnable task remains, ends with a summary and no crew tool. An empty follow-up or a
-summary with work still runnable normally pauses the crew unless the turn hands off. The Coordinator
-can end with a plain reply when presenting a plan, answering a message or yielding to a user message
-that arrived during its task turn. After the final task
+summary with work still runnable normally pauses the crew unless the turn hands off; a plain
+`/resume` after a Coordinator double-handoff pause runs a clean recovery turn instead of
+repeating the failed prompt. The Coordinator can end with a plain reply when presenting a plan,
+answering a message or yielding to a user message that is queued or arrived since its previous
+turn, leaving unfinished tasks intact while the crew waits for the user. After the final task
 is accepted and the request is complete, the default Coordinator prompt directs it to report the
 outcome without tools. Each Executor turn gives the exact `crew_done` fields, `summary` and
 `verification`; the task ID is implicit. The crew resumes from SQLite after a crash.
@@ -1140,6 +1145,8 @@ outcome without tools. Each Executor turn gives the exact `crew_done` fields, `s
 **Role handoffs.** Every role receives verbatim user messages for the goal, user answers and
 decisions, and the task's level. A message received during work is available to subsequent turns. Role addresses remain in the original text.
 Queued steering and fix notes reach the role through the user event, once per handoff.
+All role prompts, events and crew tools (`crew_run`, `crew_task`, `crew_diff`, `crew_status`)
+use the Plan's task number (`ord`).
 The Planner receives shared memory hits and earlier findings. The Executor receives the task,
 verification, plan details and earlier results with changed files. Retries include the full
 failure or finding. The Tester receives the task, verification, Executor report and changed files.
@@ -1186,8 +1193,11 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   acquires an immediate transaction for binding and enqueue, then waits up to five seconds for
   frag to capture an edit baseline. For Codex, frag reverses eligible patches on a private copy
   and checks that forward application reproduces the observed bytes. Deletion undo requires a
-  recorded baseline mode. Observed edits without a preimage are listed as untracked and cannot be
-  undone. Shell edits outside the tracked roots require advance coverage.
+  recorded baseline mode. Approved outside-root edits (including new files in directories that do
+  not yet exist) capture an edit baseline before the change runs; observed edits without a
+  preimage (such as auto-mode writes outside tracked roots that never requested permission) are
+  listed as untracked in Diff with a clear explanation and no Undo. Shell edits outside the
+  tracked roots require advance coverage.
 - `git`: branch `frag/<session>` from a clean base (a clean repository root on a branch with a
   commit), one commit per accepted task with a `Frag-Session` trailer. Undo is a revert commit;
   history is never rewritten; a conflicted revert is aborted. Branch switches and merges use
@@ -1255,7 +1265,10 @@ height with line numbers and scroll progress. Unknown tools show their raw reque
 and the host and protocol of a network approval, including network requests without a command.
 A standalone grant applies for the rest of the turn. If the agent does not say what it wants to
 change or supplies a field whose meaning for the scope is unknown, the card offers only Deny.
-A supplied single-file patch shows a preview and line counts.
+A supplied single-file patch shows a preview and line counts. Antigravity `edit`, `delete` and
+`move` permission requests populate structured edit metadata with change previews (`Always for
+this path` for single-file edits; deletes and moves always ask; read-only roles still auto-deny
+edits).
 A structured edit of an existing or new file can be remembered in memory for the same role and
 agent (`Always for this path`). Deletes and renames always ask, and a reported deletion drops the remembered path. Before
 each automatic reply, frag checks the resolved path, the parent directory's device and inode, and
@@ -1316,7 +1329,9 @@ cached tokens, as a rounded percentage of the agent's reported context window. C
 the latest top-level assistant message's input, cache-read and cache-creation counts and the
 matching model's `modelUsage.contextWindow` from the result. Codex uses
 `thread/tokenUsage/updated` with `last.inputTokens` and `modelContextWindow`. Antigravity uses
-the ACP prompt response's `usage.inputTokens` and the session's `usage_update.size`.
+the turn's latest `usage_update.used` and the session's `usage_update.size` (separate from
+cumulative `session/prompt` `usage.inputTokens` counted for token consumption); when no
+`usage_update` arrives in the turn, context stays unknown and does not trigger a fresh session.
 The crew checkpoints the latest sample per role in runtime JSON and clears it when the role
 starts a fresh native session. Missing prompt counts or a missing or zero window show `—`.
 

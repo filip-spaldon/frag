@@ -1277,3 +1277,40 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   `chat_keeps_only_final_reply_when_pre_handoff_commentary_precedes_it`).
 - With NO_COLOR unset, offline build, strict workspace all-targets Clippy (0 warnings),
   full workspace tests (877 passed, 0 failed, 2 ignored), and `capture_crew` (1 passed) all passed.
+
+### 2026-12-14 · Session 74e9c5c29b96 crew fixes (Diff/Undo, goal preservation, Agy context, stop/resume, task numbering)
+- `09eed4c` — **Agy structured edits, new-dir preimages and untracked Diff notices**
+  (`src/crew/driver/agy.rs`, `src/crew/engine.rs`, `src/tui/crew_diff.rs`): populated
+  `PermissionEdit` for `edit` (`edit_file`/`write_file`/ACP diff), `delete` and `move` with
+  previews (`Always for this path` for single-file edits; deletes/moves always ask; read-only
+  roles stay blocked); switched `before_edit` to `edit_path` (also capturing move destinations) so
+  new files in non-existent outside directories record verified absent preimages for Diff/Undo;
+  added Diff notices clearly explaining untracked auto-edits without promising Undo. Added 3 tests.
+- `cc2d469` — **Preserve original goal while unfinished tasks remain** (`src/crew/engine.rs`):
+  kept `runtime.goal` and `goal_event` across follow-up messages, `/resume <text>` and restarts
+  while any task is unfinished (or a plan awaits approval), resetting only once previous tasks are
+  finished or cancelled. Added 1 test.
+- `4d47e9c` — **Agy context occupancy from `usage_update.used`** (`src/crew/driver/agy.rs`,
+  `tests/fixtures/crew/agy-multi-tool-usage.jsonl`): confirmed `session/prompt` `inputTokens`
+  sums across multi-tool model calls; derived `ContextUsage` from the turn's latest
+  `usage_update.used` while keeping cumulative consumption (`Usage`) separate and emitting
+  unknown context (no `fresh_session`) when no `usage_update` arrived. Added 1 test + fixture and
+  updated 2 Agy context tests.
+- `79c66d1` — **Coordinator stop on user request and clean `/resume`** (`src/crew/engine.rs`):
+  allowed Coordinator to stop with a plain reply (keeping tasks unfinished) when a user message is
+  queued or arrived since its previous turn; prevented duplicate appending of
+  `"End with the crew tool required for this assignment."`; routed plain `/resume` after a
+  Coordinator double-handoff pause to a clean recovery turn instead of repeating the failed prompt.
+  Added 2 tests.
+- `af2c6ae` — **Consistent Plan task numbering (`ord`)** (`src/crew/prompts.rs`,
+  `src/crew/engine.rs`, `src/crew/tools.rs`): switched role prompts, events and crew tools
+  (`crew_run`, `crew_task`, `crew_diff`) from SQLite `task.id` to Plan `task.ord` (with `id`
+  fallback in tools). Added 2 tests.
+- **Verified open item (not modified, per request):** confirmed with a mock agent that
+  `"Always for session"` (`allowed_command_roles`) also applies to read-only roles (`Planner`,
+  `Reviewer`), allowing Agy read-only roles (`--mode plan`, which retains workspace-writable shell)
+  to run subsequent shell writes without prompting. Minimal fix: guard `remember_commands` and
+  `Command::AlwaysPermission` with `role.access() != Access::ReadOnly`.
+- With `NO_COLOR` unset: offline build, strict workspace all-targets Clippy (0 warnings),
+  full workspace tests (886 passed, 0 failed, 2 ignored; +9 new tests), and `capture_crew`
+  (1 passed) all passed. Not pushed or installed yet.

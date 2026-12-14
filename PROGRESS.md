@@ -1429,3 +1429,4 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Reserve Settings footer space while editing, confirming or rebinding. All 12 Settings tests passed.
 - Let the user leave a previously selected Git mode by clicking Off. Four new crew dialog checks passed.
 - Use the displayed text slice for unfocused Folder and Topics clicks. Both offset regressions passed.
+- Use the same visible range for keyboard selection, rendering and Attach clicks. Two picker checks passed.

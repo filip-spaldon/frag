@@ -6506,3 +6506,21 @@ fn mouse_pause_keeps_draft() -> anyhow::Result<()> {
     assert_eq!(c.draft(), "keep this");
     Ok(())
 }
+
+#[test]
+fn mouse_attach_targets_stop_at_last_painted_row() {
+    let mut fx = fx();
+    let app = &mut fx.app;
+    let targets = (0..15).map(|i| {
+        let mut row = app.sessions[0].clone();
+        row.title = format!("Row target {i}");
+        row
+    }).collect();
+    app.dialog = Some(Dialog::Pick(PickForm { stage: PickStage::Target, segs: Vec::new(), seg_sel: 0, targets, sel: 0 }));
+    let (x, y) = locate(app, "Row target 10");
+    click(app, (x, y + 1));
+    assert!(matches!(&app.dialog, Some(Dialog::Pick(p)) if p.sel == 0));
+    click(app, (x, y));
+    assert!(matches!(&app.dialog, Some(Dialog::Pick(p)) if p.sel == 10));
+    assert!(render(app, 160, 8).contains("Row target 10"));
+}

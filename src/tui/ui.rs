@@ -1231,6 +1231,16 @@ fn hint_line(pairs: &[(&str, &str)]) -> Line<'static> {
     Line::from(hints(pairs))
 }
 
+fn pick_rows(p: &PickForm, height: u16) -> std::ops::Range<usize> {
+    let count = usize::from(height.saturating_sub(4)).clamp(1, 11);
+    let (selected, len) = match p.stage {
+        PickStage::Segment => (p.seg_sel, p.segs.len()),
+        PickStage::Target => (p.sel, p.targets.len()),
+    };
+    let start = (selected + 1).saturating_sub(count);
+    start..(start + count).min(len)
+}
+
 fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
     mouse::modal();
     let area = f.area();
@@ -1522,13 +1532,15 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             ("Delete", x.native, v, 100, if x.native { 12 + x.warning.len() as u16 } else { 8 })
         }
         Dialog::Pick(p) => {
-            let w = 90usize - 6;
+            let w = usize::from(area.width.min(90).saturating_sub(6));
+            let rows = pick_rows(p, area.height);
             let mut v = Vec::new();
             match p.stage {
                 PickStage::Segment => {
                     v.push(Line::styled("Which segment to move?", bold()));
                     v.push(Line::raw(""));
-                    for (i, s) in p.segs.iter().enumerate() {
+                    for i in rows {
+                        let s = &p.segs[i];
                         let spans = vec![
                             Span::raw(format!("{}. ", i + 1)),
                             Span::styled(s.agent.name(), theme::agent(s.agent)),
@@ -1540,8 +1552,8 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 PickStage::Target => {
                     v.push(Line::styled("Attach to which session?", bold()));
                     v.push(Line::raw(""));
-                    let first = p.sel.saturating_sub(10);
-                    for (i, s) in p.targets.iter().enumerate().skip(first).take(11) {
+                    for i in rows {
+                        let s = &p.targets[i];
                         let mut spans = vec![Span::raw(format!("{}  ", truncate(&s.title, 44)))];
                         spans.extend(theme::agents(&s.chain));
                         spans.push(Span::raw(format!("  {}", home_rel(&app.ctx.paths, &s.cwd))));
@@ -1575,6 +1587,8 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
     for (row, line) in lines.into_iter().enumerate() {
         if let Some((_, column)) = cursor.filter(|(at, _)| *at == row) {
             body.push((line, Some(column), row));
+        } else if matches!(dialog, Dialog::Pick(_)) && row >= 2 {
+            body.push((line, None, row));
         } else {
             body.extend(wrap_line(&line, iw).into_iter().map(|line| (line, None, row)));
         }
@@ -1612,10 +1626,7 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
                 _ => {}
             }
             Dialog::Pick(p) if *source >= 2 => {
-                let (first, count) = if p.stage == PickStage::Segment { (0, p.segs.len()) }
-                    else { (p.sel.saturating_sub(10), p.targets.len()) };
-                let i = first + *source - 2;
-                if i < count { select(i); }
+                if let Some(i) = pick_rows(p, f.area().height).nth(*source - 2) { select(i); }
             }
             _ => {}
         }

@@ -314,7 +314,10 @@ settings back key by key, preserves frag-owned keys and adopts locally installed
 - Agy runs `acp --disable-telemetry`. Only the Coordinator adds
   `--include-default-customizations=false`. When the caller has no explicit `CARGO_HOME` or
   `RUSTUP_HOME`, the role uses the corresponding existing `.cargo` or `.rustup` directory in
-  the caller's home. Each variable is independent. The Agy profile remains isolated.
+  the caller's home. Each variable is independent. The Agy profile remains isolated; whenever
+  its process `HOME` differs from the user's real home, the ACP preamble includes the real
+  home and XDG config directory and instructs the role to use absolute paths or explicit
+  `HOME`/`XDG_CONFIG_HOME` when running commands against the user's system or config files.
 
 The crew binds `frag mcp --session <id>` to the role session and passes the crew identity
 and frag paths to that MCP child. The Coordinator gets only frag among the shared servers.
@@ -1121,14 +1124,41 @@ approval), follow-up messages, `/resume <text>` and restarts preserve the origin
 once previous tasks are finished or cancelled.
 
 A background lookup gets the offered efforts from the agent's live catalog. If the catalog is
-unavailable or the model cannot be identified, the Coordinator's effort is used. Routing never
-changes the Executor's access, approvals, hooks, tools or subagent allowance. Routing `fixed`
-uses configured roles at every level. The New session dialog defaults to
-`auto`. The `/routing auto|fixed` command changes the saved setting starting with the next task. A failed check
-or an ordinary Executor `crew_ask` with `harder: true` raises the task one level for the next try
-and records the escalation. Sensitive questions still go to the user. In assume mode this includes questions without explicit scope, even with `harder`. After each task
-with changes the enabled checks run as configured, Tester then Reviewer. A failed check goes back to the Executor.
-After `max_tries` (3) the Coordinator asks you. A role that ends a turn without its tool gets one
+unavailable or the model cannot be identified, the configured effort is used. Under `Routing::Auto`,
+simple work runs at the lowest offered effort on the Coordinator's model, while `hard` tasks and
+post-failure rework raise the Executor's effort one step up in the agent's live catalog (never
+hardcoding model lists) and record the change in Chat. Routing never changes the Executor's access,
+approvals, hooks, tools or subagent allowance. Routing `fixed` uses configured roles and efforts at
+every level. The New session dialog defaults to `auto`. The `/routing auto|fixed` command changes
+the saved setting starting with the next task. A failed check or an ordinary Executor `crew_ask`
+with `harder: true` raises the task one level for the next try and records the escalation.
+Sensitive questions still go to the user. In assume mode this includes questions without explicit
+scope, even with `harder`.
+
+**Complexity-based checks and re-checks.** `[crew] test` and `review` accept `auto` (default),
+`always` (per-task check on every task with changes even under `Routing::Auto`), and `off`.
+Under `Routing::Auto` with `auto` checks: `simple` skips Tester and Reviewer (Executor
+verification suffices); `normal` runs Tester after each task with changes; `hard` (including tasks
+that escalated to `hard`) runs Tester per task and defers Reviewer to ONE final goal review after
+all tasks finish. Under `Routing::Fixed` or `always`, both enabled checks run after every task
+with changes. Explicit user requests (`test: true` / `review: true` on `crew_run` / plan items, or
+`crew_run` with `requested: true` for a standalone check) always run unless the role is disabled.
+The final goal review inspects the combined changes via `crew_diff` (with omitted `task`), checks
+correctness and completeness against the user's request alongside security, and turns findings
+into ONE combined fix task while keeping earlier tasks individually undoable. When a check fails,
+the engine sends the findings directly to the Executor (up to `max_tries`, skipping a Coordinator
+turn unless a user message or `/steer` is queued), and only the role that found the bug re-checks
+the fix with its previous findings and the incremental diff since the last check. Both check roles
+report all issues at once and record minor nits (`notes` on `crew_review`, or `evidence` on
+`crew_test`) without failing the task. After a task is accepted, the next pending task of an
+approved plan starts directly on the Executor unless a user message is queued or a plan awaits
+approval; the Coordinator runs for plan approval, user messages/`stoj`, questions, try limits and
+the final reply. Before `crew_done`, the Executor walks through every task requirement and reports
+how each was verified (or any concrete sandbox limitation). The Planner creates as few tasks as
+possible, includes deployment/service-restart steps in the task plan and verification, and notes
+sandbox verification limitations without creating extra tasks; the Coordinator reports sandbox
+limitations for the user to check instead of creating another task. After `max_tries` (3) the
+Coordinator asks you. A role that ends a turn without its tool gets one
 follow-up turn without duplicating the handoff reminder sentence. Crew tools queue actions that the engine applies when the turn ends; their replies
 omit action IDs, except for question IDs used to route answers. When the engine rejects a
 Coordinator action, the Coordinator gets the error in its follow-up turn. It fixes the action or,
@@ -1159,7 +1189,8 @@ with the task number for full details, reports and findings.
 
 **Memory pass.** With `[crew] memory = "auto"`, a Coordinator summary that finishes the crew
 after new accepted work starts one extra turn in the live Coordinator session while the crew stays
-`done`. It skips the pass when the crew has at most one task, no changed files and no failed checks.
+`done`. It skips the pass when the crew has at most one task, no changed files and no failed checks,
+or when a continuation adds only a single `simple` task.
 A streamed assistant summary counts even when the terminal event has empty text. The pass
 receives role session IDs and a bounded digest of accepted and failed tasks, with Executor
 summaries and Tester/Reviewer verdicts. The digest marks fully or partially undone results
@@ -1274,10 +1305,10 @@ agent (`Always for this path`). Deletes and renames always ask, and a reported d
 each automatic reply, frag checks the resolved path, the parent directory's device and inode, and
 whether the target is a regular file or is absent. File/directory read approvals (`Read`) offer
 `Always read folder` (canonical directory, excluding `/` and `$HOME`, checked via canonical target
-prefix so symlinks pointing outside still ask) for the current session in memory. Plain shell
-command approvals (`Command`, excluding unsandboxed `BypassSandbox`, network, and extra-permission
-escalations) offer `Always for session` per `(role, agent)` in memory (cleared on `/approvals ask`
-and `Stop`). Chat records each automatic approval. The
+prefix so symlinks pointing outside still ask) for the current session in memory. Plain shell command approvals (`Command`, excluding unsandboxed `BypassSandbox`, network, and
+extra-permission escalations) offer `Always for session` per `(role, agent)` in memory for write
+roles only (never for read-only roles `Planner` and `Reviewer`, enforced both in the card offer
+and in `Command::AlwaysPermission`; cleared on `/approvals ask` and `Stop`). Chat records each automatic approval. The
 agent opens the path separately after either kind of Allow, so frag cannot bind the approval to
 the file the agent ultimately opens. Native cancellation or resolution closes the matching card.
 If the process has ended, frag cancels the request and Chat says the turn starts again when you
@@ -1303,7 +1334,10 @@ limits remain. Token counts are new input plus output over the whole crew. Cache
 out, because an agent sends its cached prompt again with every model call: Codex `inputTokens`
 minus `cachedInputTokens`, Claude `input_tokens` plus `cache_creation_input_tokens`, Antigravity
 `inputTokens` minus `cachedReadTokens` when `totalTokens` shows that the input includes them.
-Context use (below) includes the cache. A Claude `cost` event stores the increase in that
+Context use (below) includes the cache. Every closed turn logs a `turn_usage` event recording
+new input, cache read, output (each stored as JSON `null` when omitted by the agent, never `0`),
+role, task/Plan order, attempt (`try`), and dispatch reason; Plan and Roles tabs display usage by
+task and role. A Claude `cost` event stores the increase in that
 process's cumulative dollar cost for the turn. The header's clock counts from your last message to an
 idle or done crew, `/resume`, a restart, an answer or a rate limit that has reset, and stops when
 the crew does. The removed keys `budget_tokens` and `budget_minutes` are still accepted in

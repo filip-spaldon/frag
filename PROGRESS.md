@@ -1314,3 +1314,49 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - With `NO_COLOR` unset: offline build, strict workspace all-targets Clippy (0 warnings),
   full workspace tests (886 passed, 0 failed, 2 ignored; +9 new tests), and `capture_crew`
   (1 passed) all passed. Not pushed or installed yet.
+
+### 2026-12-14 · Part 1 security/Agy HOME fixes and Part 2 crew efficiency overhaul
+- `0840732` (**1.1**): Disallowed `"Always for session"` shell command grants for read-only roles
+  (`Planner`, `Reviewer`) both in the approval card (`remember_commands`) and in
+  `Command::AlwaysPermission`. Added `readonly_roles_cannot_use_always_for_session_for_commands`.
+- `fe7c251` (**1.2**): Added real user `HOME` and `XDG_CONFIG_HOME` environment note to Antigravity
+  ACP preambles when running in frag's isolated Agy home (`src/adapters/agy.rs`), keeping login and
+  the isolated Agy home unchanged. Added `agy_preamble_documents_real_home_and_keeps_isolated_process_home`.
+- `1fd112b` (**2.1**): Changed `DriverEvent::Usage` across Claude, Codex and Agy to preserve unknown
+  fields as `Option<u64>` (stored as JSON `null`, never `0`); recorded per-turn `turn_usage` events
+  with `input`, `cache_read`, `output`, `role`, `task`/`task_ord`, `try`, and dispatch `reason`;
+  displayed usage by task and role in Plan and Roles tabs.
+- `08b29a2` (**2.2**): Added `Check::Always` for opt-in per-task checks; gated `Routing::Auto`
+  checks by task level (`simple` skips Tester/Reviewer, `normal` runs Tester only, `hard` including
+  escalated tasks runs Tester per task and ONE final goal review via combined `crew_diff` whose
+  findings become ONE combined fix task while keeping per-task Undo); preserved per-task checks for
+  `Routing::Fixed` and explicit user requests (`test`/`review`/`requested`, respecting disabled
+  roles); updated Reviewer prompt to verify correctness/completeness without re-running passing tests.
+- `2b0e4c8` (**2.3**): Added `Tracker::diff_since` and `Runtime.failed_check` so only the role that
+  found a bug re-checks fixes (skipping Tester on Reviewer failures, including final-review fixes)
+  with its previous findings and incremental diff; added optional `notes` on `crew_review` and
+  updated Tester/Reviewer prompts to report all issues at once without failing on minor nits.
+- `9b6ba9a` (**2.4**): Dispatched failed-check rework and the next pending task of an approved plan
+  directly to Executor without Coordinator relay turns, keeping user messages/`stoj`, `/steer`,
+  plan approval, questions, try limits and final replies on Coordinator.
+- `42ba356` (**2.5**): Stepped up Executor effort one level from the agent's live catalog on `hard`
+  tasks and rework under `Routing::Auto` (untouched under `Routing::Fixed`), logged in Chat;
+  required Executor to verify every task requirement before `crew_done`.
+- `b0c0eea` (**2.6**): Updated Planner, Coordinator and Tester prompts (minimal task count,
+  deployment/service restart inside tasks, report sandbox limitations to user instead of extra
+  tasks) and skipped memory pass after a continuation with a single `simple` task.
+- `aef1344` (**Verification**): Added 4-task mock scenario matching session `74e9c5c29b96`
+  (all 3 bugs found and fixed in **19 turns** vs **30 turns** before: Coordinator 10→4, Planner 1→1,
+  Executor 7→7, Tester 7→5, Reviewer 5→2) plus flow tests for pause, `"stoj"`, `Engine::restore`
+  restart, try limit and per-task Undo.
+- **2.7 measurement (read-only, no code changed):** Inspected Codex Tester rollout
+  `01a27469-0803-7ff1-ac65-1f2aeca3ed3b` (9 turns, 75 model calls, 4 tasks): initial 36,010 ctx =
+  ~11.4k Codex base/tools + ~3.9k `developer_instructions` + ~2.65k duplicated `AGENTS.md` shared
+  rules + ~3.2k seed/prompt + ~13.7k turn-1 tool outputs; 1 persistent session used 164,642 new
+  input + 5,002,112 cached input. Fresh Tester session per new task (without full cross-task seed)
+  keeps new input comparable (~150k–160k, avoiding cross-task cache-TTL misses) while cutting cache
+  reads by ~55–60% (~2.0M vs 5.0M); deduplicating `AGENTS.md` vs `developer_instructions` would
+  also save ~2.65k tokens on every Codex call.
+- Verified with `NO_COLOR` unset: offline build, strict workspace all-targets Clippy (0 warnings),
+  full workspace tests (**911 passed, 0 failed, 2 ignored**; +25 new tests), and `capture_crew`
+  (**1 passed**). Installed via `cargo install --offline --locked --path .`; not pushed.

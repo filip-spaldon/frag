@@ -274,14 +274,20 @@ fn agy_multiline_command_approval_puts_summary_and_scope_first_and_skips_timing_
                 "NotificationTimeoutSeconds":30,"BypassSandbox":false,"IsDaemon":false,
                 "toolSummary":"Read-only tool check"}}
     }}))?;
-    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Permission { description, .. })
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Permission { description, kind: Some(crate::crew::driver::PermissionKind::Command), .. })
         if description == format!("Read-only tool check\nin /home/user/work\n\n{script}")));
     driver.frame(json!({"method":"session/request_permission","id":"p3","params":{
         "sessionId":"<session>", "toolCall":{"title":"echo \"=== TOOLS ===\"...","kind":"execute",
             "rawInput":{"CommandLine":script,"BypassSandbox":true,"toolSummary":"Unsandboxed check"}}
     }}))?;
-    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Permission { description, .. })
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Permission { description, kind: None, .. })
         if description == format!("Unsandboxed check\nBypassSandbox: true\n\n{script}")));
+    driver.frame(json!({"method":"session/request_permission","id":"p4","params":{
+        "sessionId":"<session>", "toolCall":{"title":"File ../other/a.txt","kind":"read",
+            "rawInput":{"Path":"/home/user/other/a.txt"}}
+    }}))?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Permission { path: Some(path), kind: Some(crate::crew::driver::PermissionKind::Read), .. })
+        if path == "/home/user/other/a.txt"));
     Ok(())
 }
 

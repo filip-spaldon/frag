@@ -1240,3 +1240,19 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   long-approval, and screen capture assertions.
 - With NO_COLOR unset, offline build, strict workspace all-targets Clippy (0 warnings),
   full workspace tests (872 passed, 0 failed, 2 ignored), and `capture_crew` (1 passed) all passed.
+
+### 2026-12-14 · Session-scoped read-folder and command approvals
+- Added `PermissionKind` (`Read`, `Command`) on `DriverEvent::Permission` (`src/crew/driver/mod.rs`)
+  populated by Agy (`read`/`search`, `execute` unless `BypassSandbox: true`), Claude (`Read`/`Glob`/`Grep`/`LS`,
+  `Bash`), and Codex (plain `item/commandExecution/requestApproval` without network or extra permissions).
+- Added in-memory session-only approval grants on `Engine` (`allowed_read_dirs`, `allowed_command_roles`),
+  never persisted to `runtime_json` and cleared on `Stop` (`allowed_command_roles` also clears on `/approvals ask`):
+  - File/folder read approvals offer `Always read folder` (canonical directory, excluding `/` and `$HOME`,
+    re-checked by canonical prefix so symlinks pointing outside still prompt).
+  - Plain command approvals offer `Always for session` per `(role, agent)` while read-only roles still
+    auto-deny any edit request.
+- Added 3 tests (`session_read_folder_permission_auto_allows_only_inside_folder_and_stays_in_session`,
+  `session_command_permission_auto_allows_role_commands_and_resets_on_ask`,
+  `crew_approval_card_offers_session_read_folder_and_command_buttons`) and extended Agy driver tests.
+- With NO_COLOR unset, offline build, strict workspace all-targets Clippy (0 warnings),
+  full workspace tests (875 passed, 0 failed, 2 ignored), and `capture_crew` (1 passed) all passed.

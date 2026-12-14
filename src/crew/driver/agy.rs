@@ -136,9 +136,21 @@ impl AgyDriver {
                 if let Some(input) = call.get("rawInput").filter(|input| !input.is_null()) {
                     describe_input(&mut description, &call["kind"], input);
                 }
+                let bypass_sandbox = call["rawInput"]["BypassSandbox"].as_bool() == Some(true);
+                let kind = match call["kind"].as_str() {
+                    Some("read" | "search") => Some(super::PermissionKind::Read),
+                    Some("execute") if !bypass_sandbox => Some(super::PermissionKind::Command),
+                    _ => None,
+                };
+                let path = call["locations"][0]["path"].as_str()
+                    .or_else(|| (kind == Some(super::PermissionKind::Read)).then(|| {
+                        call["rawInput"]["Path"].as_str()
+                            .or_else(|| call["rawInput"]["path"].as_str())
+                            .or_else(|| call["rawInput"]["SearchDirectory"].as_str())
+                    }).flatten())
+                    .map(str::to_owned);
                 self.events.push_back(DriverEvent::Permission {
-                    id, description,
-                    path: call["locations"][0]["path"].as_str().map(str::to_owned), edit: None, scope_unknown: false,
+                    id, description, path, edit: None, scope_unknown: false, kind,
                 });
             }
             Some(_) if !frame["id"].is_null() => {

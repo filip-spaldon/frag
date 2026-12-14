@@ -198,10 +198,17 @@ impl ClaudeDriver {
                             if let Some(fields) = details.as_object_mut() { fields.remove("file_path"); }
                             format!("{tool} {details}")
                         };
+                        let kind = match tool {
+                            "Read" | "Glob" | "Grep" | "LS" => Some(super::PermissionKind::Read),
+                            "Bash" => Some(super::PermissionKind::Command),
+                            _ => None,
+                        };
+                        let path = input["file_path"].as_str()
+                            .or_else(|| (kind == Some(super::PermissionKind::Read)).then(|| input["path"].as_str()).flatten())
+                            .map(str::to_owned);
                         self.events.push_back(DriverEvent::Permission {
-                            id: id.into(), description,
-                            path: input["file_path"].as_str().map(str::to_owned),
-                            edit, scope_unknown: false,
+                            id: id.into(), description, path,
+                            edit, scope_unknown: false, kind,
                         });
                     }
                 }

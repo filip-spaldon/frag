@@ -20,10 +20,13 @@ pub(super) struct Card {
     text: String,
     options: Vec<String>,
     pub forward_reason: Option<String>,
-    remember_path: bool,
+    remember: Remember,
     scope_unknown: bool,
     has_patch: bool,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Remember { None, Path, ReadFolder, Commands }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind { Answer, Permission, Rate, Head, Approvals }
@@ -78,7 +81,7 @@ impl Card {
         let role = |value: &Value| value.as_str().and_then(|name| name.parse::<Role>().ok());
         let task_note = |tool: &str, task: Option<i64>| task.map_or_else(|| tool.into(), |n| format!("{tool} · task {n}"));
         let answer = |role, title, note, text, options| Self { id, role, kind: Kind::Answer, title, note, text, options,
-            forward_reason: None, remember_path: false, scope_unknown: false, has_patch: false };
+            forward_reason: None, remember: Remember::None, scope_unknown: false, has_patch: false };
         Ok(Some(match kind.as_str() {
             "Question" => {
                 let asker = role(&waiting["asking"]["role"]).unwrap_or(Role::Executor);
@@ -147,8 +150,17 @@ impl Card {
                 let role = event_role.and_then(|name| name.parse().ok()).or_else(|| role(&runtime["active"]["role"]))
                     .or_else(|| role(&runtime["active"]["assignment"]["role"])).unwrap_or(Role::Executor);
                 let approvals = runtime["approvals"].as_str().unwrap_or("ask");
+                let remember = if waiting["remember_path"].as_bool() == Some(true) {
+                    Remember::Path
+                } else if waiting["remember_read_dir"].as_str().is_some() {
+                    Remember::ReadFolder
+                } else if waiting["remember_commands"].as_bool() == Some(true) {
+                    Remember::Commands
+                } else {
+                    Remember::None
+                };
                 Self { id, role, kind: Kind::Permission, title: format!("Approval · {} · approvals: {approvals}", role_name(role)),
-                    note, text, options: Vec::new(), forward_reason: None, remember_path: waiting["remember_path"].as_bool() == Some(true), scope_unknown, has_patch }
+                    note, text, options: Vec::new(), forward_reason: None, remember, scope_unknown, has_patch }
             }
             "Retry" => {
                 let (text, _, task, _) = event("ask_user")?;
@@ -168,13 +180,13 @@ impl Card {
             return Some(Self { id: head_id, role: Role::Coordinator, kind: Kind::Head, title: "Git HEAD moved outside frag".into(), note: String::new(),
                 text: "The crew branch no longer contains the crew's last commit (reset or rebase), so adopting it \
                     would lose crew work. Switch back to the crew branch (clean tree only) or stop the crew.".into(),
-                options: ["switch back", "stop"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false, has_patch: false });
+                options: ["switch back", "stop"].map(String::from).into(), forward_reason: None, remember: Remember::None, scope_unknown: false, has_patch: false });
         }
         if runtime["head_moved"].as_bool() == Some(true) {
             return Some(Self { id: head_id, role: Role::Coordinator, kind: Kind::Head, title: "Git HEAD moved outside frag".into(), note: String::new(),
                 text: "You committed or switched branches. Adopt the new HEAD of the crew branch and continue, \
                     switch back to the crew branch (clean tree only), or stop the crew.".into(),
-                options: ["adopt", "switch back", "stop"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false, has_patch: false });
+                options: ["adopt", "switch back", "stop"].map(String::from).into(), forward_reason: None, remember: Remember::None, scope_unknown: false, has_patch: false });
         }
         let limits = runtime["limits"].as_object().filter(|limits| runtime["limit_pause"].as_bool() == Some(true) && !limits.is_empty())?;
         let role = limits.keys().find_map(|name| name.parse::<Role>().ok())?;
@@ -187,14 +199,14 @@ impl Card {
         };
         Some(Self { id: RATE_ID, role, kind: Kind::Rate, title: format!("{} paused · rate limit", role_name(role)),
             note: reset.map_or_else(String::new, |at| format!("resets {}", crate::crew::engine::clock_text(at))), text,
-            options: ["Wait for the reset", "Another model", "Another agent"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false, has_patch: false })
+            options: ["Wait for the reset", "Another model", "Another agent"].map(String::from).into(), forward_reason: None, remember: Remember::None, scope_unknown: false, has_patch: false })
     }
 
     /// The `/approvals` picker.
     pub fn approvals(current: &str) -> Self {
         Self { id: APPROVALS_ID, role: Role::Coordinator, kind: Kind::Approvals, title: format!("/approvals · now {current}"),
             note: "applies from each role’s next turn".into(), text: String::new(),
-            options: ["auto", "ask", "bypass"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false, has_patch: false }
+            options: ["auto", "ask", "bypass"].map(String::from).into(), forward_reason: None, remember: Remember::None, scope_unknown: false, has_patch: false }
     }
 
     pub fn description(&self) -> &str { &self.text }
@@ -205,8 +217,13 @@ impl Card {
     pub fn takes_answer(&self) -> bool { self.kind == Kind::Answer }
 
     pub fn permission_choices(&self) -> &[&'static str] {
-        let choices = &["Deny", "Allow", "Always for this path"];
-        &choices[..if self.scope_unknown { 1 } else if self.remember_path { 3 } else { 2 }]
+        if self.scope_unknown { return &["Deny"]; }
+        match self.remember {
+            Remember::None => &["Deny", "Allow"],
+            Remember::Path => &["Deny", "Allow", "Always for this path"],
+            Remember::ReadFolder => &["Deny", "Allow", "Always read folder"],
+            Remember::Commands => &["Deny", "Allow", "Always for session"],
+        }
     }
 
     pub fn is_rate(&self) -> bool { self.kind == Kind::Rate }
@@ -516,14 +533,14 @@ fn unified_preview(patch: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Card, Kind};
+    use super::{Card, Kind, Remember};
     use crate::crew::model::Role;
 
     #[test]
     fn card_rows_keep_grapheme_clusters_and_fit_display_cells() {
         let text = format!("{} 👩\u{200d}💻 日本語 {}", "#\u{fe0f}".repeat(9), "#\u{fe0f}".repeat(30));
         let card = Card { id: 1, role: Role::Coordinator, kind: Kind::Answer, title: "Title 👩\u{200d}💻 #\u{fe0f}".into(),
-            note: String::new(), text, options: Vec::new(), forward_reason: None, remember_path: false, scope_unknown: false, has_patch: false };
+            note: String::new(), text, options: Vec::new(), forward_reason: None, remember: Remember::None, scope_unknown: false, has_patch: false };
         for width in [8u16, 13, 20] {
             for line in card.lines(width, 6, 0, 0).0 {
                 let row = line.to_string();

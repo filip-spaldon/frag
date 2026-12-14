@@ -2,7 +2,7 @@ use super::changes::{self, DiffStat, EndAction, Tracker};
 use super::config::{CrewConfig, Memory, RoleConfig, Roles};
 use crate::model::AgentKind;
 use super::db::{self, EventInput};
-use super::driver::{BuildContext, Answer, Driver, DriverEvent, DriverSource, PatchKind, TurnInput, mock::MockDriver};
+use super::driver::{BuildContext, Answer, Driver, DriverEvent, DriverSource, PatchKind, PermissionKind, TurnInput, mock::MockDriver};
 use super::model::{Access, Approvals, Changes, Check, ContextUsage, InboxItem, Level, Questions, Role, Routing, Status, Task, TaskId, TaskInput, TaskStatus};
 use super::{images::{self, Image}, prompts, tools, transcript};
 use crate::config::Paths;
@@ -117,6 +117,8 @@ enum Waiting {
         #[serde(default)] edit: Option<super::driver::PermissionEdit>,
         #[serde(default)] tracked: bool,
         #[serde(default)] remember_path: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] remember_read_dir: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] remember_commands: bool,
         #[serde(default)] scope_unknown: bool,
     },
     Retry { id: i64, task: TaskId },
@@ -219,6 +221,9 @@ pub struct Engine {
     source: DriverSource,
     drivers: BTreeMap<Role, Live>,
     allowed_paths: BTreeMap<(Role, AgentKind, PathBuf), FileTarget>,
+    // Session-only read folder and command grants (memory only, never written to runtime_json).
+    allowed_read_dirs: BTreeSet<PathBuf>,
+    allowed_command_roles: BTreeSet<(Role, AgentKind)>,
     // Key of the turn already sent to its role's driver; a new key means send (and maybe spawn).
     sent: Option<String>,
     // Text deltas of the open turn, written to its transcript in one piece.
@@ -516,7 +521,7 @@ impl Engine {
         };
         let review = (has_goal && request.preset == "review-only")
             .then(|| Self::review_start(&roles, &runtime.config, &tracker.cwd, request.goal)).flatten();
-        let mut engine = Self { store, paths, sid, tracker, runtime, owns_memory_pass: false, memory_lease: None, roles, source, drivers: BTreeMap::new(), allowed_paths: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None, catalogs: BTreeMap::new(), catalog_queries: BTreeMap::new() };
+        let mut engine = Self { store, paths, sid, tracker, runtime, owns_memory_pass: false, memory_lease: None, roles, source, drivers: BTreeMap::new(), allowed_paths: BTreeMap::new(), allowed_read_dirs: BTreeSet::new(), allowed_command_roles: BTreeSet::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None, catalogs: BTreeMap::new(), catalog_queries: BTreeMap::new() };
         // A git-mode start switched to the crew branch: any failure before the commit goes back.
         match engine.publish(&request, has_goal, review_snapshots, review) {
             Ok(()) => Ok(engine),
@@ -605,7 +610,7 @@ impl Engine {
         ensure!(runtime.fixture == source.fixture_id()?, "driver source does not match the saved crew");
         let mut engine = Self {
             store, paths, sid: sid.into(), roles: row.roles, runtime, owns_memory_pass: false, memory_lease: None, source,
-            tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), allowed_paths: BTreeMap::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None, catalogs: BTreeMap::new(), catalog_queries: BTreeMap::new(),
+            tracker: serde_json::from_str(&row.tracker)?, drivers: BTreeMap::new(), allowed_paths: BTreeMap::new(), allowed_read_dirs: BTreeSet::new(), allowed_command_roles: BTreeSet::new(), sent: None, deltas: Default::default(), fixed_now: None, released: false, last_activity: None, open_tools: BTreeSet::new(), inbox_seen: None, catalogs: BTreeMap::new(), catalog_queries: BTreeMap::new(),
         };
         if engine.has_orphaned_permission()
             && let Ok(_lock) = crate::launch::ActiveSessionLock::try_acquire(&engine.paths, sid)
@@ -865,6 +870,7 @@ impl Engine {
                 check_approvals(mode, confirmation.as_deref())?;
                 let previous = self.runtime.approvals;
                 self.runtime.approvals = mode;
+                if mode == Approvals::Ask { self.allowed_command_roles.clear(); }
                 self.log(&tx, "approvals", None, &format!("Approvals set to {mode} for new turns"),
                     json!({"from":previous,"to":mode}))?;
             }
@@ -1061,6 +1067,8 @@ impl Engine {
             }
             Command::Stop | Command::Head(HeadChoice::Stop, _) => {
                 self.allowed_paths.clear();
+                self.allowed_read_dirs.clear();
+                self.allowed_command_roles.clear();
                 shutdown_drivers(&mut self.drivers);
                 flush_messages(&tx, &self.sid, self.runtime.active.as_ref(), &mut self.deltas)?;
                 self.runtime.queue.clear();
@@ -1122,15 +1130,29 @@ impl Engine {
             }
             Command::Permission(_) | Command::AlwaysPermission => {
                 let allowed = !matches!(command, Command::Permission(false));
-                let Some(Waiting::Permission { id, request, path, edit, remember_path, scope_unknown, .. }) = self.runtime.waiting.clone() else {
+                let Some(Waiting::Permission { id, request, path, edit, remember_path, remember_read_dir, remember_commands, scope_unknown, .. }) = self.runtime.waiting.clone() else {
                     bail!("crew is not waiting for a permission decision");
                 };
                 ensure!(!allowed || !scope_unknown, "the agent did not say what it wants to change");
                 let active = self.runtime.active.as_mut().context("permission has no active turn")?;
                 let role = active.assignment.role;
+                enum SessionGrant { Path(PathBuf, FileTarget), ReadDir(PathBuf), Commands }
                 let remember = if matches!(command, Command::AlwaysPermission) {
-                    let path = path.as_deref().filter(|_| remember_path).context("no exact file edit to remember")?;
-                    Some(permission_path(&self.tracker, &self.paths, role, path)?)
+                    if remember_path {
+                        let path = path.as_deref().context("no exact file edit to remember")?;
+                        let (resolved, target) = permission_path(&self.tracker, &self.paths, role, path)?;
+                        Some(SessionGrant::Path(resolved, target))
+                    } else if let Some(dir) = remember_read_dir {
+                        let canonical = std::fs::canonicalize(&dir)?;
+                        let home = self.paths.home.canonicalize().unwrap_or_else(|_| self.paths.home.clone());
+                        ensure!(canonical.is_dir() && canonical != Path::new("/") && canonical != home,
+                            "folder cannot be remembered for reading");
+                        Some(SessionGrant::ReadDir(canonical))
+                    } else if remember_commands {
+                        Some(SessionGrant::Commands)
+                    } else {
+                        bail!("no exact file edit to remember");
+                    }
                 } else { None };
                 if allowed && edit.is_some() && self.tracker.mode == Changes::Snapshots
                     && let Some(task) = active.assignment.task
@@ -1153,10 +1175,20 @@ impl Engine {
                 self.runtime.status = Status::Running;
                 self.runtime.restart_clock();
                 self.log(&tx, "permission_answer", None, if allowed { "Allowed" } else { "Denied" }, json!(id))?;
-                if let Some(((path, parent), agent)) = remember.zip(agent) {
+                if let Some(grant) = remember {
                     self.checkpoint(&tx)?;
                     tx.commit()?;
-                    self.allowed_paths.insert((role, agent, path), parent);
+                    match grant {
+                        SessionGrant::Path(path, parent) => {
+                            if let Some(agent) = agent { self.allowed_paths.insert((role, agent, path), parent); }
+                        }
+                        SessionGrant::ReadDir(dir) => {
+                            self.allowed_read_dirs.insert(dir);
+                        }
+                        SessionGrant::Commands => {
+                            if let Some(agent) = agent { self.allowed_command_roles.insert((role, agent)); }
+                        }
+                    }
                     return Ok(());
                 }
             }
@@ -1931,7 +1963,7 @@ impl Engine {
                 self.runtime.queue.push_front(turn.assignment.clone());
                 self.log(&tx, "driver_exit", Some(&turn), error.as_deref().unwrap_or("Role exited"), json!(code))?;
             }
-            DriverEvent::Permission { id, description, path, edit, scope_unknown } => {
+            DriverEvent::Permission { id, description, path, edit, scope_unknown, kind } => {
                 let deny = turn.memory_pass
                     || role.access() == Access::ToolsOnly
                     || (role.access() == Access::ReadOnly && edit.is_some());
@@ -1961,6 +1993,11 @@ impl Engine {
                         .and_then(|path| permission_path(&self.tracker, &self.paths, role, Path::new(path)).ok());
                     let remember_path = !scope_unknown && exact.is_some() && edit.as_ref()
                         .is_some_and(|edit| matches!(edit.kind, Some(PatchKind::Add | PatchKind::Update)));
+                    let read_target = (!scope_unknown && edit.is_none() && *kind == Some(PermissionKind::Read))
+                        .then(|| path.as_deref().and_then(|path| read_target_and_dir(&self.tracker, &self.paths, Path::new(path)).ok()))
+                        .flatten();
+                    let remember_read_dir = read_target.as_ref().map(|(_, dir)| dir.clone());
+                    let remember_commands = !scope_unknown && edit.is_none() && *kind == Some(PermissionKind::Command);
                     let tracked = exact.as_ref().zip(turn.assignment.task)
                         .is_some_and(|((path, _), task)| self.tracker.has_snapshot_baseline(task, path));
                     let mut granted = false;
@@ -1988,15 +2025,35 @@ impl Engine {
                             self.allowed_paths.remove(&key);
                         }
                     }
+                    if !granted && let Some((resolved, _)) = &read_target
+                        && self.allowed_read_dirs.iter().any(|dir| resolved.starts_with(dir))
+                        && let Some(live) = self.drivers.get_mut(&role)
+                    {
+                        live.driver.answer(id.clone(), Answer::Permission(true))?;
+                        self.log(&tx, "permission_remembered", Some(&turn),
+                            &format!("Allowed by session read folder · {}", resolved.display()), json!(resolved))?;
+                        granted = true;
+                    }
+                    if !granted && remember_commands
+                        && let Some(live) = self.drivers.get_mut(&role)
+                        && self.allowed_command_roles.contains(&(role, live.agent))
+                    {
+                        live.driver.answer(id.clone(), Answer::Permission(true))?;
+                        let first = description.lines().next().unwrap_or(description).trim();
+                        self.log(&tx, "permission_remembered", Some(&turn),
+                            &format!("Allowed by session commands · {first}"), Value::Null)?;
+                        granted = true;
+                    }
                     if !granted {
-                        let path = if matches!(self.source, DriverSource::Mock(_)) && edit.is_none() && path.is_some() {
+                        let path = if matches!(self.source, DriverSource::Mock(_)) && edit.is_none() && *kind != Some(PermissionKind::Read) && path.is_some() {
                             Some(write_path(&self.tracker, &self.paths, &turn, path.as_deref().unwrap_or_default())?)
                         } else {
                             path.as_ref().map(PathBuf::from)
                         };
                         let key = db::enqueue(&tx, &self.sid, role, &turn.key, "permission", &json!({"description":description,"path":path}))?;
                         self.runtime.waiting = Some(Waiting::Permission { id: key, request: id.clone(), path,
-                            description: Some(description.clone()), edit: edit.clone(), tracked, remember_path, scope_unknown: *scope_unknown });
+                            description: Some(description.clone()), edit: edit.clone(), tracked, remember_path,
+                            remember_read_dir, remember_commands, scope_unknown: *scope_unknown });
                         self.runtime.status = Status::Waiting;
                         tx.execute("UPDATE crew_roles SET status='waiting' WHERE session_id=?1 AND role=?2",
                             params![self.sid, role.to_string()])?;
@@ -2310,6 +2367,19 @@ fn track_edit(tracker: &mut Tracker, paths: &Paths, role: Role, task: TaskId,
         (Some(kind), Some(patch)) => tracker.record_patch(task, &absolute, kind, patch),
         _ => tracker.observe_edit(task, &absolute),
     }
+}
+
+fn read_target_and_dir(tracker: &Tracker, paths: &Paths, path: &Path) -> Result<(PathBuf, PathBuf)> {
+    let raw = tracker.cwd.join(path);
+    let resolved = std::fs::canonicalize(&raw)?;
+    let dir = if resolved.is_dir() {
+        resolved.clone()
+    } else {
+        resolved.parent().context("read path needs a parent directory")?.to_path_buf()
+    };
+    let home = paths.home.canonicalize().unwrap_or_else(|_| paths.home.clone());
+    ensure!(dir != Path::new("/") && dir != home, "folder cannot be remembered for reading");
+    Ok((resolved, dir))
 }
 
 fn permission_path(tracker: &Tracker, paths: &Paths, role: Role, path: &Path) -> Result<(PathBuf, FileTarget)> {

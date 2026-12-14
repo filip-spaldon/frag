@@ -329,13 +329,16 @@ impl CodexDriver {
                                 && !params["availableDecisions"].as_array().is_some_and(|choices| choices.contains(&json!("accept"))))
                     }
                 };
-                DriverEvent::Permission { id: key.clone(), description: details.join("\n"), path, edit, scope_unknown }
+                let kind = (method == "item/commandExecution/requestApproval" && !scope_unknown
+                    && params["networkApprovalContext"].is_null() && params["additionalPermissions"].is_null())
+                    .then_some(super::PermissionKind::Command);
+                DriverEvent::Permission { id: key.clone(), description: details.join("\n"), path, edit, scope_unknown, kind }
             }
             "mcpServer/elicitation/request" if params["mode"] == "form"
                 && params["_meta"]["codex_approval_kind"] == "mcp_tool_call" =>
             {
                 let description = params["message"].as_str().context("Codex MCP approval is missing its message")?;
-                DriverEvent::Permission { id: key.clone(), description: description.into(), path: None, edit: None, scope_unknown: false }
+                DriverEvent::Permission { id: key.clone(), description: description.into(), path: None, edit: None, scope_unknown: false, kind: None }
             }
             _ => return self.rpc.reject(id, -32601, "Unsupported Codex server request"),
         };

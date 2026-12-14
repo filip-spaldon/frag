@@ -32,6 +32,15 @@ pub enum PatchKind {
 }
 
 /// A structured single-file edit from a provider's permission protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionKind {
+    /// Reading or searching files/directories (no writes).
+    Read,
+    /// Running a shell command.
+    Command,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PermissionEdit {
     pub tool: String,
@@ -113,7 +122,7 @@ pub enum DriverEvent {
     MockWrite { path: String, text: String },
     SleepMs { ms: u64 },
     Permission { id: RequestId, description: String, path: Option<String>, #[serde(default)] edit: Option<PermissionEdit>,
-        #[serde(default)] scope_unknown: bool },
+        #[serde(default)] scope_unknown: bool, #[serde(default)] kind: Option<PermissionKind> },
     PermissionCancelled { id: RequestId },
 }
 

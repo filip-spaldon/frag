@@ -3753,6 +3753,34 @@ fn crew_long_script_approval_renders_summary_header_and_gutter() -> anyhow::Resu
 }
 
 #[test]
+fn crew_approval_card_offers_session_read_folder_and_command_buttons() -> anyhow::Result<()> {
+    use super::console::{Action, Console};
+    use crate::crew::engine::Command;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Session approvals")?;
+    for (waiting, label) in [
+        (json!({"Permission":{"id":0,"request":"read1","path":"/tmp/ext/a.txt","description":"Read a.txt","remember_read_dir":"/tmp/ext"}}), "Always read folder"),
+        (json!({"Permission":{"id":0,"request":"cmd1","description":"Check version\nddcutil --version","remember_commands":true}}), "Always for session"),
+    ] {
+        let id = crew_wait(&fx, &sid, waiting, ("permission", label, json!(null)))?;
+        fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid.clone(), false)?));
+        let initial = render(&mut fx.app, 120, 30);
+        assert!(initial.contains(label), "missing {label:?}\n{initial}");
+        for _ in 0..2 {
+            let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+            console.key(&fx.app.ctx, code(KeyCode::Right))?;
+        }
+        let chosen = render_buffer(&mut fx.app, 120, 30);
+        assert!(styled_text(&chosen, &format!(" {label} "), super::theme::selected()), "{}", buffer_text(&chosen));
+        let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+        assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
+            Some(Action::Reply(Command::AlwaysPermission, reply)) if reply == id));
+    }
+    Ok(())
+}
+
+#[test]
 fn crew_question_keeps_a_message_draft_and_submits_a_literal_slash_answer() -> anyhow::Result<()> {
     use super::console::{Action, Console};
     use crate::crew::engine::Command;

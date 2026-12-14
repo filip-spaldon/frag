@@ -551,7 +551,7 @@ fn approvals_apply_next_turn_and_pin_one_fixture_write() -> Result<()> {
     let fixture = Fixture::new(Script([
         (Role::Coordinator, vec![direct(), vec![assign(Role::Executor)]]),
         (Role::Executor, vec![vec![write("sample", "first"), done()], vec![
-            DriverEvent::Permission { id: "p".into(), description: "Change sample".into(), path: Some("sample".into()), edit: None, scope_unknown: false },
+            DriverEvent::Permission { id: "p".into(), description: "Change sample".into(), path: Some("sample".into()), edit: None, scope_unknown: false, kind: None },
             write("sample", "allowed"), write("other", "blocked"), done(),
         ]]),
         (Role::Tester, vec![vec![test("fail")]]),
@@ -1962,7 +1962,7 @@ fn drain_denies_permissions_interrupts_questions_and_honors_ctrl_c() -> Result<(
     transcript::user(&store.conn, &sid, Role::Executor, "k1", "Work")?;
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut driver = Idle { log: log.clone(), events: [
-        DriverEvent::Permission { id: "p1".into(), description: "write x".into(), path: Some("x".into()), edit: None, scope_unknown: false },
+        DriverEvent::Permission { id: "p1".into(), description: "write x".into(), path: Some("x".into()), edit: None, scope_unknown: false, kind: None },
         DriverEvent::Question { id: "q1".into(), text: "which?".into(), options: vec![] },
     ].into() };
     let clean = super::engine::drain_driver(&store.conn, &sid, Role::Executor, &mut driver, "k1", &|| Ok(false), &mut |_| Ok(()))?;
@@ -2215,8 +2215,8 @@ fn native_permission_cancellation_clears_the_waiting_crew() -> Result<()> {
     let script = Script([
         (Role::Coordinator, vec![direct(), vec![message("Accepted.")]]),
         (Role::Executor, vec![vec![
-            DriverEvent::Permission { id: "request".into(), description: "Edit".into(), path: None, edit: None, scope_unknown: false },
-            DriverEvent::Permission { id: "next".into(), description: "Second edit".into(), path: None, edit: None, scope_unknown: false },
+            DriverEvent::Permission { id: "request".into(), description: "Edit".into(), path: None, edit: None, scope_unknown: false, kind: None },
+            DriverEvent::Permission { id: "next".into(), description: "Second edit".into(), path: None, edit: None, scope_unknown: false, kind: None },
             DriverEvent::PermissionCancelled { id: "request".into() },
             done(),
         ]]),
@@ -2256,7 +2256,7 @@ fn remembered_permission_is_exact_revalidates_symlinks_and_stays_out_of_runtime(
     use super::driver::PermissionEdit;
     let edit = || Some(PermissionEdit { tool: "Edit".into(), patch: Some("+line".into()), kind: Some(super::driver::PatchKind::Update), text_edit: None });
     let permission = |id: &str, path: &str, edit| DriverEvent::Permission {
-        id: id.into(), description: "Edit".into(), path: Some(path.into()), edit, scope_unknown: false,
+        id: id.into(), description: "Edit".into(), path: Some(path.into()), edit, scope_unknown: false, kind: None,
     };
     let fixture = Fixture::new(Script([
         (Role::Coordinator, vec![direct()]),
@@ -2311,7 +2311,7 @@ fn remembered_permission_is_exact_revalidates_symlinks_and_stays_out_of_runtime(
 fn file_permission(id: &str, path: &str, kind: super::driver::PatchKind) -> DriverEvent {
     DriverEvent::Permission { id: id.into(), description: "File change".into(), path: Some(path.into()),
         edit: Some(super::driver::PermissionEdit { tool: "apply_patch".into(), patch: Some("+line".into()),
-            kind: Some(kind), text_edit: None }), scope_unknown: false }
+            kind: Some(kind), text_edit: None }), scope_unknown: false, kind: None }
 }
 
 fn wait_for_permission(fixture: &Fixture, engine: &mut Engine, request: &str) -> Result<i64> {
@@ -2426,7 +2426,7 @@ fn unknown_permission_scope_cannot_be_approved_through_engine_commands() -> Resu
     let fixture = Fixture::new(Script([
         (Role::Coordinator, vec![direct()]),
         (Role::Executor, vec![vec![DriverEvent::Permission { id: "unknown".into(), description: "Edit".into(),
-            path: None, edit: None, scope_unknown: true }]]),
+            path: None, edit: None, scope_unknown: true, kind: None }]]),
     ].into()))?;
     let mut engine = fixture.create(CrewConfig { approvals: Approvals::Ask, ..off() })?;
     let id = wait_for_permission(&fixture, &mut engine, "unknown")?;
@@ -2483,7 +2483,7 @@ fn denying_a_file_permission_does_not_add_it_to_snapshots() -> Result<()> {
         (Role::Coordinator, vec![direct()]),
         (Role::Executor, vec![vec![DriverEvent::Permission {
             id: "denied".into(), description: "Edit".into(), path: Some("new-file".into()),
-            scope_unknown: false,
+            scope_unknown: false, kind: None,
             edit: Some(PermissionEdit { tool: "Edit".into(), patch: Some("+line".into()), kind: Some(super::driver::PatchKind::Update), text_edit: None }),
         }, done()]]),
     ].into()))?;
@@ -4383,12 +4383,12 @@ fn picked_task_note_is_sent_once() -> Result<()> {
 fn permission_requests_ask_in_auto_and_read_only_deny_edits_and_allow_in_bypass() -> Result<()> {
     use super::driver::{PatchKind, PermissionEdit};
     let read_perm = |id: &str| DriverEvent::Permission {
-        id: id.into(), description: format!("Read external {id}"), path: None, edit: None, scope_unknown: false,
+        id: id.into(), description: format!("Read external {id}"), path: None, edit: None, scope_unknown: false, kind: None,
     };
     let edit_perm = |id: &str| DriverEvent::Permission {
         id: id.into(), description: format!("Edit {id}"), path: Some("sample".into()),
         edit: Some(PermissionEdit { tool: "Edit".into(), patch: None, kind: Some(PatchKind::Update), text_edit: None }),
-        scope_unknown: false,
+        scope_unknown: false, kind: None,
     };
 
     // 1. Auto mode: Coordinator external permission is auto-denied; Planner non-edit asks the user;
@@ -4610,5 +4610,111 @@ fn message_during_coordinator_task_allows_plain_reply_with_work_remaining() -> R
     assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted, TaskStatus::Pending]);
     assert_eq!(texts(&fixture, &sid, "turn")?.last().unwrap(), "stoj");
     assert!(texts(&fixture, &sid, "followup")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn session_read_folder_permission_auto_allows_only_inside_folder_and_stays_in_session() -> Result<()> {
+    use super::driver::PermissionKind;
+    let ext = tempfile::tempdir()?;
+    let allowed_dir = ext.path().join("project");
+    let sub_dir = allowed_dir.join("sub");
+    let other_dir = ext.path().join("other");
+    fs::create_dir_all(&sub_dir)?;
+    fs::create_dir_all(&other_dir)?;
+    let a = allowed_dir.join("a.txt");
+    let b = sub_dir.join("b.txt");
+    let c = other_dir.join("c.txt");
+    fs::write(&a, "a")?;
+    fs::write(&b, "b")?;
+    fs::write(&c, "c")?;
+    let escape = allowed_dir.join("escape.txt");
+    std::os::unix::fs::symlink(&c, &escape)?;
+    let read = |id: &str, path: &std::path::Path| DriverEvent::Permission {
+        id: id.into(), description: format!("Read {}", path.display()),
+        path: Some(path.display().to_string()), edit: None, scope_unknown: false,
+        kind: Some(PermissionKind::Read),
+    };
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![assign(Role::Planner)], vec![message("Plan ready.")]]),
+        (Role::Planner, vec![vec![
+            read("r1", &a),
+            read("r2", &b),
+            read("r3", &c),
+            read("r4", &escape),
+            call("crew_submit_plan", json!({"tasks":[{"title":"Work","verify_md":"ok"}]})),
+        ]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig { approvals: Approvals::Auto, ..off() })?;
+    let sid = engine.id().to_owned();
+    let first = wait_for_permission(&fixture, &mut engine, "r1")?;
+    let expected_dir = fs::canonicalize(&allowed_dir)?;
+    assert_eq!(runtime(&fixture, &sid)?["waiting"]["Permission"]["remember_read_dir"], expected_dir.to_string_lossy().as_ref());
+    engine.apply(Command::AlwaysPermission, Some(first))?;
+    // r2 (inside allowed_dir/sub) is auto-approved; next wait must be r3 (other_dir).
+    let third = wait_for_permission(&fixture, &mut engine, "r3")?;
+    let events = db::events(&fixture.store()?.conn, &sid)?;
+    assert!(events.iter().any(|e| e.kind == "permission_remembered" && e.text.contains("session read folder")));
+    engine.apply(Command::Permission(true), Some(third))?;
+    // Symlink inside allowed_dir pointing outside must STILL ask (canonicalizes to other_dir).
+    let fourth = wait_for_permission(&fixture, &mut engine, "r4")?;
+    engine.apply(Command::Permission(false), Some(fourth))?;
+    drive(&mut engine)?;
+    let persisted = runtime(&fixture, &sid)?;
+    assert!(persisted.get("allowed_read_dirs").is_none());
+    Ok(())
+}
+
+#[test]
+fn session_command_permission_auto_allows_role_commands_and_resets_on_ask() -> Result<()> {
+    use super::driver::{PatchKind, PermissionEdit, PermissionKind};
+    let cmd = |id: &str, text: &str| DriverEvent::Permission {
+        id: id.into(), description: text.into(), path: None, edit: None,
+        scope_unknown: false, kind: Some(PermissionKind::Command),
+    };
+    let edit = DriverEvent::Permission {
+        id: "plan-edit".into(), description: "Edit file".into(), path: Some("sample".into()),
+        edit: Some(PermissionEdit { tool: "Edit".into(), patch: None, kind: Some(PatchKind::Update), text_edit: None }),
+        scope_unknown: false, kind: None,
+    };
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![
+            vec![assign(Role::Planner)],
+            vec![message("Plan ready. Approve?")],
+            vec![assign(Role::Executor)],
+            vec![message("Done.")],
+        ]),
+        (Role::Planner, vec![vec![
+            cmd("p-cmd-1", "Check ddcutil\nddcutil --version"),
+            cmd("p-cmd-2", "Check ls\nls -la"),
+            edit,
+            call("crew_submit_plan", json!({"tasks":[{"title":"Work","verify_md":"ok"}]})),
+        ]]),
+        (Role::Executor, vec![vec![
+            cmd("e-cmd-1", "Run tests\ncargo test"),
+            cmd("e-cmd-2", "Run lint\ncargo clippy"),
+            done(),
+        ]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig { approvals: Approvals::Auto, ..off() })?;
+    let sid = engine.id().to_owned();
+    let p1 = wait_for_permission(&fixture, &mut engine, "p-cmd-1")?;
+    assert_eq!(runtime(&fixture, &sid)?["waiting"]["Permission"]["remember_commands"], true);
+    engine.apply(Command::AlwaysPermission, Some(p1))?;
+    // p-cmd-2 is auto-allowed for Planner, edit is still auto-denied, Planner submits plan.
+    drive(&mut engine)?;
+    let events = db::events(&fixture.store()?.conn, &sid)?;
+    assert!(events.iter().any(|e| e.kind == "permission_remembered" && e.text.contains("Allowed by session commands · Check ls")));
+    assert!(events.iter().any(|e| e.kind == "permission_denied" && e.text.contains("Edit file")));
+    // Approve the plan -> Executor command still asks (per-role session grant).
+    engine.command(Command::Message("go".into()))?;
+    let e1 = wait_for_permission(&fixture, &mut engine, "e-cmd-1")?;
+    engine.apply(Command::AlwaysPermission, Some(e1))?;
+    // Lowering approvals to Ask clears session command grants, so e-cmd-2 asks again.
+    engine.command(Command::Approvals(Approvals::Ask, None))?;
+    let e2 = wait_for_permission(&fixture, &mut engine, "e-cmd-2")?;
+    engine.apply(Command::Permission(true), Some(e2))?;
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
     Ok(())
 }

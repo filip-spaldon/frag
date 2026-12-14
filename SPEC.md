@@ -1257,9 +1257,14 @@ A standalone grant applies for the rest of the turn. If the agent does not say w
 change or supplies a field whose meaning for the scope is unknown, the card offers only Deny.
 A supplied single-file patch shows a preview and line counts.
 A structured edit of an existing or new file can be remembered in memory for the same role and
-agent. Deletes and renames always ask, and a reported deletion drops the remembered path. Before
+agent (`Always for this path`). Deletes and renames always ask, and a reported deletion drops the remembered path. Before
 each automatic reply, frag checks the resolved path, the parent directory's device and inode, and
-whether the target is a regular file or is absent. Chat records each automatic approval. The
+whether the target is a regular file or is absent. File/directory read approvals (`Read`) offer
+`Always read folder` (canonical directory, excluding `/` and `$HOME`, checked via canonical target
+prefix so symlinks pointing outside still ask) for the current session in memory. Plain shell
+command approvals (`Command`, excluding unsandboxed `BypassSandbox`, network, and extra-permission
+escalations) offer `Always for session` per `(role, agent)` in memory (cleared on `/approvals ask`
+and `Stop`). Chat records each automatic approval. The
 agent opens the path separately after either kind of Allow, so frag cannot bind the approval to
 the file the agent ultimately opens. Native cancellation or resolution closes the matching card.
 If the process has ended, frag cancels the request and Chat says the turn starts again when you

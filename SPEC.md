@@ -587,7 +587,7 @@ The TUI uses blue for keys and focus,
 bright yellow for Claude, bright cyan for Codex, yellow for hidden reasons, bright black for
 borders. Palette 0, 7 and 15 are never a text color on the default background (light themes may
 set them to the background color); palette 8 and 15 only appear together (selection and chat fallback).
-`NO_COLOR` leaves bold, italic and reversed text only.
+`NO_COLOR` leaves bold, italic and reversed text only. Empty quota cells use ░.
 
 **Text fields.** All text inputs share the terminal's block cursor. Left and Right move by
 grapheme; Ctrl+Left/Right and Alt+B/F move by word. Home and End go to the ends of the

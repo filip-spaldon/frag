@@ -1410,3 +1410,6 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Require a dedicated database file. Store, trash and Undo subset, 29 passed. Full workspace checks pending.
 - Preserve occupied entries when moving sessions. Same 29 tests passed.
 - Check file identity for remembered edits. Permission subset, 15 passed.
+
+### 2026-12-14 · Quota render tests
+- Check filled and empty cells in both modes. All four targeted tests pass with and without NO_COLOR.

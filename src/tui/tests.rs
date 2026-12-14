@@ -4692,7 +4692,8 @@ fn live_quota_changes_in_an_open_console_and_dialogs() -> anyhow::Result<()> {
         assert!(out.contains("CL …"), "{out}");
     }
     settle_live(&mut fx.app, t0);
-    assert!(render(&mut fx.app, 160, 40).contains("5h ████████  33%"));
+    let bar = if super::theme::colored() { "████████" } else { "███░░░░░" };
+    assert!(render(&mut fx.app, 160, 40).contains(&format!("5h {bar}  33%")));
     assert!(!render(&mut fx.app, 160, 40).contains('…'), "every quota of the crew loads");
     quotas.set(AgentKind::Claude, Ok(0.57));
     settle_live(&mut fx.app, t0 + 240_000);

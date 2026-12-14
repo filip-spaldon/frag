@@ -164,6 +164,10 @@ pub(super) mod tests {
         State::Ready(vec![window("5h", five, "2h10m"), window("7d", seven, "Tue")], 0)
     }
 
+    fn expected(s: &str) -> String {
+        if theme::colored() { s.replace('░', "█") } else { s.to_owned() }
+    }
+
     fn text(lines: &[Line]) -> Vec<String> { lines.iter().map(|line| line.to_string().trim_end().to_owned()).collect() }
 
     #[test]
@@ -174,10 +178,10 @@ pub(super) mod tests {
         let agents = [AgentKind::Claude, AgentKind::Codex];
         let first = |room, height| text(&table(&agents, &quotas, room, height).0)[0].clone();
         assert_eq!(text(&table(&agents, &quotas, 43, 4).0), [
-            "CL 5h ████████  37%  resets 2h10m       now", "   7d ████████  66%  resets Tue          4m",
-            "CX 5h ████████  80%  resets 2h10m       now", "   7d ████████  12%  resets Tue         now"]);
-        assert_eq!(first(60, 2), "CL 5h ████████  37% 2h10m  7d ████████  66% Tue  4m");
-        assert_eq!(first(43, 2), "CL 5h ████  37% 2h10m  7d ████  66% Tue  4m");
+            "CL 5h ███░░░░░  37%  resets 2h10m       now", "   7d █████░░░  66%  resets Tue          4m",
+            "CX 5h ██████░░  80%  resets 2h10m       now", "   7d █░░░░░░░  12%  resets Tue         now"].map(expected));
+        assert_eq!(first(60, 2), expected("CL 5h ███░░░░░  37% 2h10m  7d █████░░░  66% Tue  4m"));
+        assert_eq!(first(43, 2), expected("CL 5h █░░░  37% 2h10m  7d ███░  66% Tue  4m"));
         assert_eq!(first(42, 2), "CL 5h  37% 2h10m  7d  66% Tue  4m");
         assert_eq!(first(30, 2), "CL 5h 37%  7d 66% · 4m");
         assert_eq!(first(20, 2), "CL 7d 66% · 4m");
@@ -193,8 +197,8 @@ pub(super) mod tests {
         let quotas = vec![(AgentKind::Claude, State::Unavailable("rate limited (429)".into())),
             (AgentKind::Codex, weekly(Ok(0.2))), (AgentKind::Agy, weekly(Err("agy /usage timeout".into())))];
         let show = |height| text(&table(&AgentKind::ALL, &quotas, 43, height).0);
-        assert_eq!(show(3), ["CL unavailable · rate limited (429)", "CX 7d ████████  20%                     now",
-            "AG 7d unavailable · agy /usage timeout"]);
+        assert_eq!(show(3), ["CL unavailable · rate limited (429)", "CX 7d ██░░░░░░  20%                     now",
+            "AG 7d unavailable · agy /usage timeout"].map(expected));
         assert_eq!(show(2)[2], "AG 7d unavailable");
         assert_eq!(text(&table(&[AgentKind::Agy], &quotas, 43, 3).0).len(), 1, "only the agents of the crew");
         assert!(short(AgentKind::Codex, &quotas, 5).is_empty() && short(AgentKind::Codex, &Vec::new(), 11)[0].content == "unavailable");

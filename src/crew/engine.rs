@@ -152,6 +152,14 @@ struct GoalReview {
     fix_task: Option<TaskId>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct FailedCheck {
+    role: Role,
+    findings: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    since_ref: Option<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Runtime {
     config: CrewConfig,
@@ -217,6 +225,8 @@ struct Runtime {
     goal_review_tasks: Vec<TaskId>,
     #[serde(default)]
     goal_review: Option<GoalReview>,
+    #[serde(default)]
+    failed_check: BTreeMap<TaskId, FailedCheck>,
     /// The Planner submitted a plan for the current goal.
     #[serde(default)]
     planned: bool,
@@ -242,6 +252,11 @@ impl Runtime {
 
     fn is_goal_fix(&self, id: TaskId) -> bool {
         self.goal_review.as_ref().is_some_and(|review| review.fix_task == Some(id))
+    }
+
+    fn skip_task(&mut self, id: TaskId) {
+        self.failed_check.remove(&id);
+        if self.is_goal_fix(id) { self.clear_goal_review(); }
     }
 }
 
@@ -562,7 +577,7 @@ impl Engine {
             limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(), memory_accepted: Some(0), head_moved: false, head_rewritten: false,
             review: None, propose: false, routing, levels: BTreeMap::new(), task_routing: BTreeMap::new(), planned: false,
             requested_test: BTreeSet::new(), requested_review: BTreeSet::new(),
-            goal_review_tasks: Vec::new(), goal_review: None,
+            goal_review_tasks: Vec::new(), goal_review: None, failed_check: BTreeMap::new(),
             plan_pending_approval: false, goal_event: 0,
             seen: BTreeMap::new(), native: BTreeMap::new(),
         };
@@ -869,6 +884,7 @@ impl Engine {
                 // Keep the original goal while unfinished tasks or a pending plan remain.
                 if start_new_goal {
                     self.runtime.clear_goal_review();
+                    self.runtime.failed_check.clear();
                     self.runtime.goal.clone_from(&text);
                     self.runtime.goal_event = event;
                     if self.runtime.status != Status::Running { self.runtime.planned = false; }
@@ -993,6 +1009,7 @@ impl Engine {
                     }
                     if spec.is_none() {
                         // Work queued for a role that is now off goes back to the Coordinator, who sees it as a turn and a decision.
+                        self.runtime.failed_check.retain(|_, failed| failed.role != role);
                         if role == Role::Reviewer { self.runtime.clear_goal_review(); }
                         let mut handed = 0;
                         let tasks = db::tasks(&tx, &self.sid)?;
@@ -1091,6 +1108,7 @@ impl Engine {
                     let event = self.log(&tx, "user", None, &text, Value::Null)?;
                     if start_new_goal {
                         self.runtime.clear_goal_review();
+                        self.runtime.failed_check.clear();
                         self.runtime.goal.clone_from(&text);
                         self.runtime.goal_event = event;
                         self.runtime.planned = false;
@@ -1163,11 +1181,16 @@ impl Engine {
                             db::status(&tx, &self.sid, task, TaskStatus::Running)?;
                             tx.execute("UPDATE crew_tasks SET tries=0 WHERE session_id=?1 AND id=?2", params![self.sid, task])?;
                         }
-                        "skip" => db::status(&tx, &self.sid, task, TaskStatus::Skipped)?,
-                        "stop" => self.runtime.queue.clear(),
+                        "skip" => {
+                            db::status(&tx, &self.sid, task, TaskStatus::Skipped)?;
+                            self.runtime.skip_task(task);
+                        }
+                        "stop" => {
+                            self.runtime.queue.clear();
+                            if self.runtime.is_goal_fix(task) { self.runtime.clear_goal_review(); }
+                        }
                         _ => bail!("answer retry, skip, or stop"),
                     }
-                    if text != "retry" && self.runtime.is_goal_fix(task) { self.runtime.clear_goal_review(); }
                     self.runtime.waiting = None;
                     self.runtime.status = if text == "stop" { Status::Stopped } else { Status::Running };
                     if text != "stop" {
@@ -2915,7 +2938,7 @@ impl Workflow<'_> {
                     (TaskStatus::Pending, TaskStatus::Skipped) | (TaskStatus::Skipped, TaskStatus::Pending)),
                     "only pending or skipped tasks may be changed manually");
                 db::status(self.db, self.sid, task.id, status)?;
-                if status == TaskStatus::Skipped && self.state.is_goal_fix(task.id) { self.state.clear_goal_review(); }
+                if status == TaskStatus::Skipped { self.state.skip_task(task.id); }
                 self.event("task", args["note"].as_str().unwrap(), json!({"task":task.id,"status":status}))?;
                 Ok(Outcome::Handled)
             }
@@ -2959,7 +2982,9 @@ impl Workflow<'_> {
                 let task = self.task(task.context("executor has no task")?)?;
                 ensure!(task.status == TaskStatus::Running, "task is not executing");
                 let stat = self.capture(task.id, false)?;
-                if self.needs_test(&task, &stat) {
+                if let Some(failed) = self.state.failed_check.get(&task.id).cloned() && self.enabled(failed.role) {
+                    self.recheck(&task, &failed)?;
+                } else if self.needs_test(&task, &stat) {
                     db::status(self.db, self.sid, task.id, TaskStatus::Testing)?;
                     self.queue("test", Role::Tester, Some(task.id), format!("Test task {}: {}", task.ord, task.input.title));
                 } else {
@@ -3000,14 +3025,11 @@ impl Workflow<'_> {
                     return Ok(Outcome::Handoff);
                 }
                 if args[result] == "fail" {
-                    if name == "crew_review" && self.state.is_goal_fix(task.id) {
-                        self.db.execute("UPDATE crew_tasks SET details_md=?3 WHERE session_id=?1 AND id=?2",
-                            params![self.sid, task.id, prompts::findings(args)])?;
-                    }
-                    self.check_failed(&task, &args.to_string())?;
+                    self.check_failed(&task, args)?;
                 } else if name == "crew_test" && (self.tracker.mode != Changes::Git
                     || self.review_after_test(&task)) {
                     let stat = self.capture(task.id, false)?;
+                    self.state.failed_check.remove(&task.id);
                     self.review_or_accept(&task, &stat)?;
                 } else {
                     self.accept(task.id)?;
@@ -3037,6 +3059,7 @@ impl Workflow<'_> {
             return Ok(Outcome::Handoff);
         }
         db::status(self.db, self.sid, task.id, TaskStatus::Accepted)?;
+        self.state.failed_check.remove(&task.id);
         self.state.review = None;
         self.state.propose = true;
         self.event("accepted", "Review finished", Value::Null)?;
@@ -3209,6 +3232,24 @@ impl Workflow<'_> {
         self.state.levels.get(&id).copied().unwrap_or(Level::Normal)
     }
 
+    fn recheck(&mut self, task: &Task, failed: &FailedCheck) -> Result<()> {
+        let changes_since = match &failed.since_ref {
+            Some(since) => self.tracker.diff_since(task.id, since).or_else(|_| {
+                self.tracker.diff(task.id, None).map(|diff| format!("[Incremental diff unavailable. Full task diff follows.]\n{diff}"))
+            }),
+            None => self.tracker.diff(task.id, None),
+        }.unwrap_or_else(|_| format!("[Diff unavailable. Try crew_diff with task {}.]", task.ord));
+        let text = prompts::recheck(failed.role, task.ord, &task.input.title, &failed.findings, &changes_since);
+        let status = match failed.role {
+            Role::Tester => TaskStatus::Testing,
+            Role::Reviewer => TaskStatus::Reviewing,
+            _ => bail!("invalid check role"),
+        };
+        db::status(self.db, self.sid, task.id, status)?;
+        self.queue("recheck", failed.role, Some(task.id), text);
+        Ok(())
+    }
+
     fn needs_test(&self, task: &Task, stat: &DiffStat) -> bool {
         if !self.enabled(Role::Tester) { return false; }
         if self.state.requested_test.contains(&task.id) { return true; }
@@ -3263,6 +3304,7 @@ impl Workflow<'_> {
             self.event("post_review", &format!("Changed after the captured review and left uncommitted: {}", names.join(", ")), json!(names))?;
         }
         db::status(self.db, self.sid, id, TaskStatus::Accepted)?;
+        self.state.failed_check.remove(&id);
         let tasks = db::tasks(self.db, self.sid)?;
         let task = tasks.iter().find(|task| task.id == id).context("task does not belong to this crew")?;
         let fix = self.state.is_goal_fix(id);
@@ -3304,9 +3346,10 @@ impl Workflow<'_> {
 
     fn goal_review_failed(&mut self, args: &Value) -> Result<()> {
         self.event("check_failed", &args.to_string(), Value::Null)?;
+        let findings = prompts::findings(args);
         let input = TaskInput {
             title: "Address final review findings".into(),
-            details_md: prompts::findings(args),
+            details_md: findings.clone(),
             verify_md: "Verify every review finding is fixed and no regressions were introduced.".into(),
         };
         db::add_tasks(self.db, self.sid, &[input])?;
@@ -3314,12 +3357,21 @@ impl Workflow<'_> {
         self.state.levels.insert(id, Level::Hard);
         self.state.task_routing.insert(id, Routing::Auto);
         self.state.goal_review.as_mut().context("no goal review running")?.fix_task = Some(id);
+        self.state.failed_check.insert(id, FailedCheck { role: Role::Reviewer, findings, since_ref: None });
         self.coordinator("rework", Some(id), "Final review failed. Assign the Executor to fix all findings in the new task.");
         Ok(())
     }
 
-    fn check_failed(&mut self, task: &Task, evidence: &str) -> Result<()> {
-        self.event("check_failed", evidence, json!(task.tries))?;
+    fn check_failed(&mut self, task: &Task, args: &Value) -> Result<()> {
+        let role = self.turn.assignment.role;
+        let findings = prompts::check_findings(role, args);
+        if role == Role::Reviewer && self.state.is_goal_fix(task.id) {
+            self.db.execute("UPDATE crew_tasks SET details_md=?3 WHERE session_id=?1 AND id=?2",
+                params![self.sid, task.id, findings])?;
+        }
+        let since_ref = self.tracker.tasks.get(&task.id).and_then(|entry| entry.after.clone());
+        self.state.failed_check.insert(task.id, FailedCheck { role, findings, since_ref });
+        self.event("check_failed", &args.to_string(), json!(task.tries))?;
         self.escalate(task, "its check failed")?;
         if task.tries < self.state.config.max_tries {
             db::status(self.db, self.sid, task.id, TaskStatus::Running)?;

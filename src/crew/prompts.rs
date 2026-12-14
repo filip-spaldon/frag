@@ -42,6 +42,10 @@ const EARLIER_DEFAULTS: &[(Role, &str)] = &[
     (Role::Reviewer, "Stay read-only. Pull the task diff with crew_diff. Check the diff and the code it touches for injection, XSS, SSRF, secrets in code, missing authorization, unsafe deserialization, path traversal and weak crypto. Report each issue as a normal crew_review finding."),
     (Role::Reviewer, "Stay read-only. Pull the task diff with crew_diff and report findings with crew_review."),
     (Role::Executor, "Work on the assigned task. Run its verification. End with crew_done and include the verification result."),
+    (Role::Tester, "Run the task verification and report evidence with crew_test. Only change tests or temporary fixtures. Keep product code untouched."),
+    (Role::Reviewer, "Stay read-only. Pull the diff with crew_diff. Pass a task number for one task or omit task during a final review for all changed tasks of the goal. \
+            Verify correctness and completeness against every part of the user's request. Check the diff and the code it touches for injection, XSS, SSRF, secrets in code, missing authorization, unsafe deserialization, path traversal and weak crypto. \
+            Do not re-run tests that already passed unless you have a concrete suspicion. Report each issue as a crew_review finding."),
 ];
 
 pub fn default_prompt(role: Role) -> &'static str {
@@ -59,10 +63,12 @@ pub fn default_prompt(role: Role) -> &'static str {
             Answer in the user's language, the result first, with any open limits or assumptions. Do not talk about roles, tasks or other crew internals.",
         Role::Planner => "Read relevant memory and history before exploring. Stay read-only. Submit a plan with a verification step per task using crew_submit_plan.",
         Role::Executor => "Work on the assigned task. Run its verification. Report the result with the frag crew_done tool before ending the turn.",
-        Role::Tester => "Run the task verification and report evidence with crew_test. Only change tests or temporary fixtures. Keep product code untouched.",
-        Role::Reviewer => "Stay read-only. Pull the diff with crew_diff. Pass a task number for one task or omit task during a final review for all changed tasks of the goal. \
+        Role::Tester => "Run the task verification. Only change tests or temporary fixtures. Keep product code untouched. \
+            Report all failures at once with evidence in one crew_test call. Note minor nits that affect neither functionality nor security in evidence without failing the task.",
+        Role::Reviewer => "Stay read-only. Use the supplied diff or pull it with crew_diff. Pass a task number for one task or omit task during a final review for all changed tasks of the goal. \
             Verify correctness and completeness against every part of the user's request. Check the diff and the code it touches for injection, XSS, SSRF, secrets in code, missing authorization, unsafe deserialization, path traversal and weak crypto. \
-            Do not re-run tests that already passed unless you have a concrete suspicion. Report each issue as a crew_review finding.",
+            Do not re-run tests that already passed unless you have a concrete suspicion. Report all issues at once, one crew_review finding per issue. \
+            Put minor nits that affect neither functionality nor security in notes. If only nits remain, use verdict \"pass\" and empty findings.",
     }
 }
 
@@ -164,17 +170,47 @@ pub fn final_review(tasks: &[&Task]) -> String {
     let mut text = "Final review of the goal's changes. Pull the combined diff with crew_diff without a task argument, \
         or pass a Plan task number for an individual diff. Use crew_status with a task number for test evidence. \
         Verify correctness, completeness against every part of the user's goal, \
-        and security. Report all findings in one crew_review call.\nCovered Plan tasks:".to_owned();
+        and security. Report all findings in one crew_review call. Put minor nits that affect neither functionality nor security \
+        in notes and pass the review if only nits remain.\nCovered Plan tasks:".to_owned();
     for task in tasks {
         let _ = write!(text, "\n- Task {}: {}", task.ord, task.input.title);
     }
     text
 }
 
-pub fn findings(args: &Value) -> String {
-    let mut list = args["findings"].as_array().into_iter().flatten()
-        .map(|item| format!("- {}", item.as_str().map_or_else(|| item.to_string(), str::to_owned)))
-        .collect::<Vec<_>>();
+pub fn recheck(role: Role, ord: i64, title: &str, findings: &str, changes_since: &str) -> String {
+    let (tool, notes) = if role == Role::Tester { ("crew_test", "evidence") } else { ("crew_review", "notes") };
+    let previous = cut(findings, 9_000, &format!("crew_status with task {ord}")).unwrap_or_default();
+    let mut text = format!("Re-check task {ord}: {title}\n\
+        Verify that every previous finding is resolved and that the fix introduced no regressions. \
+        Report all remaining issues at once in one {tool} call. Record minor nits that affect neither functionality \
+        nor security in {notes} without failing the check.\n\nPrevious findings:\n{previous}\n\nChanges since the last check:\n");
+    let limit = 8_000.min(SECTION_LIMIT.saturating_sub(text.chars().count() + 100));
+    let diff = super::snapshot::clip_diff(changes_since, limit);
+    text.push_str(diff);
+    if diff.len() < changes_since.len() {
+        let _ = write!(text, "\n[Diff truncated. Call crew_diff with task {ord} for the full task diff.]");
+    }
+    text
+}
+
+fn check_items(role: Role, args: &Value) -> Vec<String> {
+    let mut list = Vec::new();
+    let key = if role == Role::Tester {
+        list.push(format!("Evidence: {}", args["evidence"].as_str().unwrap_or_default()));
+        "failures"
+    } else { "findings" };
+    for item in args[key].as_array().into_iter().flatten() {
+        list.push(format!("- {}", item.as_str().map_or_else(|| item.to_string(), str::to_owned)));
+    }
+    if let Some(notes) = args["notes"].as_str() { list.push(format!("Notes: {notes}")); }
+    list
+}
+
+pub fn findings(args: &Value) -> String { check_findings(Role::Reviewer, args) }
+
+pub fn check_findings(role: Role, args: &Value) -> String {
+    let mut list = check_items(role, args);
     // Keep an entry for every issue even when the report exceeds the task card limit.
     if list.iter().map(String::len).sum::<usize>() + list.len().saturating_sub(1) > 16_000 {
         let limit = 16_000 / list.len() - 1;
@@ -376,12 +412,14 @@ pub fn is_failed(body: &Value) -> bool { body["result"] == "fail" || body["verdi
 fn report_text(report: &Report) -> String {
     let body = &report.body;
     let text = |key: &str| body[key].as_str().unwrap_or_default();
-    let list = |key: &str| body[key].as_array().into_iter().flatten()
-        .map(|item| format!("\n- {}", item.as_str().map_or_else(|| item.to_string(), str::to_owned))).collect::<String>();
     match report.kind.as_str() {
         "crew_done" => format!("{}\nVerification: {}", text("summary"), text("verification")),
-        "crew_test" => format!("Result: {}\nEvidence: {}{}", text("result"), text("evidence"), list("failures")),
-        "crew_review" => format!("Verdict: {}{}", text("verdict"), list("findings")),
+        "crew_test" | "crew_review" => {
+            let mut summary = if report.kind == "crew_test" { format!("Result: {}", text("result")) }
+                else { format!("Verdict: {}", text("verdict")) };
+            for item in check_items(report.role, body) { let _ = write!(summary, "\n{item}"); }
+            summary
+        }
         _ => plan_steps(&body["tasks"]),
     }
 }

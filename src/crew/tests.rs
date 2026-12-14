@@ -3656,7 +3656,7 @@ fn auto_routing_checks_follow_task_level_and_defer_hard_review_to_goal_end() -> 
         (Role::Coordinator, coordinator),
         (Role::Planner, vec![vec![call("crew_submit_plan", plan)]]),
         (Role::Executor, files.iter().enumerate().map(|(i, file)| vec![write(file, &format!("change {i}\n")), done()]).collect()),
-        (Role::Tester, ["pass", "pass", "fail", "pass", "pass", "pass"].map(|v| vec![test(v)]).into()),
+        (Role::Tester, ["pass", "pass", "fail", "pass", "pass"].map(|v| vec![test(v)]).into()),
         (Role::Reviewer, vec![
             vec![call("crew_review", json!({"verdict":"fail","findings":["Missing validation",{"file":"risky","issue":"Wrong result"}]}))],
             vec![review("pass")],
@@ -3703,7 +3703,7 @@ fn auto_routing_checks_follow_task_level_and_defer_hard_review_to_goal_end() -> 
     assert!(fix.input.details_md.contains("Missing validation") && fix.input.details_md.contains("Wrong result"));
     assert_eq!(fix.input.verify_md, "Verify every review finding is fixed and no regressions were introduced.");
     assert_eq!(fix.status, TaskStatus::Accepted);
-    assert_eq!(fix.test.as_ref().unwrap()["result"], "pass");
+    assert!(fix.test.is_none());
     assert_eq!(fix.review.as_ref().unwrap()["verdict"], "pass");
     let state = runtime(&fixture, &sid)?;
     assert_eq!(state["status"], "done");
@@ -3714,7 +3714,7 @@ fn auto_routing_checks_follow_task_level_and_defer_hard_review_to_goal_end() -> 
     let events = db::events(&store.conn, &sid)?;
     let checks = |role| events.iter().filter(|e| e.kind == "turn" && e.role == Some(role))
         .map(|e| e.payload["task_ord"].as_i64()).collect::<Vec<_>>();
-    assert_eq!(checks(Role::Tester), [2,3,4,4,5,7].map(Some));
+    assert_eq!(checks(Role::Tester), [2,3,4,4,5].map(Some));
     assert_eq!(checks(Role::Reviewer), [None, Some(7)]);
     assert_eq!(texts(&fixture, &sid, "review_start")?, ["Final review of the goal's changes"]);
     assert!(events.iter().any(|e| e.kind == "turn" && e.payload["reason"] == "final_review"
@@ -3727,6 +3727,73 @@ fn auto_routing_checks_follow_task_level_and_defer_hard_review_to_goal_end() -> 
         assert!(!fixture.folder.join(file).exists());
     }
     assert!(fixture.folder.join("ordinary").exists());
+    Ok(())
+}
+
+#[test]
+fn recheck_runs_only_failing_role_with_previous_findings_and_diff_since_last_check() -> Result<()> {
+    for (role, level, review_mode, finding) in [
+        (Role::Reviewer, "normal", Check::Always, "fix validation"),
+        (Role::Reviewer, "hard", Check::Auto, "missing edge case"),
+        (Role::Tester, "normal", Check::Auto, "test_x failed"),
+    ] {
+        let goal_fix = level == "hard";
+        let mut tests = vec![vec![test("pass")]];
+        let mut reviews = vec![vec![call("crew_review", json!({
+            "verdict":"pass","findings":[],"notes":"minor naming nit"
+        }))]];
+        if role == Role::Tester {
+            tests.insert(0, vec![call("crew_test", json!({"result":"fail","evidence":"suite failed","failures":[finding]}))]);
+        } else {
+            reviews.insert(0, vec![call("crew_review", json!({"verdict":"fail","findings":[finding]}))]);
+        }
+        let fixture = Fixture::new(Script([
+            (Role::Coordinator, vec![vec![run_at(Some(level), "Update sample")], vec![assign(Role::Executor)], vec![message("Done.")]]),
+            (Role::Executor, vec![
+                vec![write("a.txt", "earlier unchanged line\nValidation\n1\n2\n3\n4\nbroken\n"), done()],
+                vec![write("a.txt", "earlier unchanged line\nValidation\n1\n2\n3\n4\nfixed\n"), write("b.txt", "added\n"), done()],
+            ]),
+            (Role::Tester, tests),
+            (Role::Reviewer, reviews),
+        ].into()))?;
+        let (source, seen) = spy(&fixture.script, BTreeMap::new());
+        let cfg = CrewConfig { review: review_mode, test: Check::Always, memory: Memory::Off, ..CrewConfig::default() };
+        let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(), cfg, source, NewCrew {
+            title: "Re-check", goal: "Update sample", folder: &fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+        engine.command(Command::SetRole(Role::Planner, None))?;
+        drive(&mut engine)?;
+        let sid = engine.id();
+        let store = fixture.store()?;
+        assert!(rejected(&fixture, sid)?.is_empty());
+        let tasks = db::tasks(&store.conn, sid)?;
+        assert_eq!(tasks.len(), if goal_fix { 2 } else { 1 });
+        assert!(tasks.iter().all(|task| task.status == TaskStatus::Accepted));
+        let task = tasks.last().unwrap();
+        assert_eq!(task.tries, if goal_fix { 1 } else { 2 });
+        assert_eq!(runtime(&fixture, sid)?["failed_check"], json!({}));
+        let events = db::events(&store.conn, sid)?;
+        let checks = events.iter().filter(|e| e.kind == "turn" && matches!(e.role, Some(Role::Tester | Role::Reviewer)))
+            .map(|e| (e.role.unwrap(), e.payload["reason"].as_str().unwrap(), e.task_id)).collect::<Vec<_>>();
+        let first = Some(tasks[0].id);
+        let retry = (role, "recheck", Some(task.id));
+        if role == Role::Tester {
+            assert_eq!(checks, [(Role::Tester, "test", first), retry, (Role::Reviewer, "final_review", None)]);
+        } else {
+            let initial = if goal_fix { ("final_review", None) } else { ("review", first) };
+            assert_eq!(checks, [(Role::Tester, "test", first), (Role::Reviewer, initial.0, initial.1), retry]);
+            assert_eq!(task.review.as_ref().unwrap()["notes"], "minor naming nit");
+        }
+        let turns = seen.lock().unwrap();
+        let prompt = &turns.iter().filter(|turn| turn.role == role).nth(1).unwrap().text;
+        for expected in [finding, "-broken\n+fixed", "+++ b/b.txt", "+added"] {
+            assert!(prompt.contains(expected), "missing {expected} in {prompt}");
+        }
+        assert!(!prompt.contains("earlier unchanged line"), "{prompt}");
+        if role == Role::Tester { assert!(prompt.contains("suite failed")); }
+        assert!(turns.last().unwrap().text.contains("Notes: minor naming nit"));
+    }
     Ok(())
 }
 
@@ -3803,12 +3870,14 @@ fn final_review_reuses_one_fix_through_try_limit_and_clears_on_skip() -> Result<
         (Role::Coordinator, vec![vec![run_at(Some("hard"), "Original")], vec![assign(Role::Executor)],
             vec![run_at(Some("simple"), "Retry")], vec![message("Skipped.")], vec![run_at(Some("hard"), "New goal")],
             vec![message("Passed.")]]),
-        (Role::Executor, vec![vec![write("original", "one"), done()], vec![done()], vec![done()],
+        (Role::Executor, vec![vec![write("original", "one"), done()], vec![write("fix", "partial\n"), done()],
+            vec![write("fix", "revised\n"), done()],
             vec![write("new", "two"), done()]]),
-        (Role::Reviewer, vec![vec![review("fail")], vec![review("fail")],
+        (Role::Reviewer, vec![vec![review("fail")],
+            vec![call("crew_review", json!({"verdict":"fail","findings":["Incomplete fix"]}))],
             vec![call("crew_review", json!({"verdict":"fail","findings":["Still broken"]}))], vec![review("pass")]]),
     ].into()))?;
-    let mut engine = fixture.create(CrewConfig { test: Check::Off, memory: Memory::Off, max_tries: 2, ..off() })?;
+    let mut engine = fixture.create(CrewConfig { test: Check::Off, memory: Memory::Off, max_tries: 2, ..CrewConfig::default() })?;
     engine.command(Command::SetRole(Role::Planner, None))?;
     let sid = engine.id().to_owned();
     drive(&mut engine)?;
@@ -3824,10 +3893,18 @@ fn final_review_reuses_one_fix_through_try_limit_and_clears_on_skip() -> Result<
     assert_eq!(state["levels"][fix.id.to_string()], "hard");
     assert_eq!(state["waiting"]["Retry"]["task"], fix.id);
     assert_eq!(state["goal_review"]["fix_task"], fix.id);
+    let failed = &state["failed_check"][fix.id.to_string()];
+    assert_eq!(failed["findings"], "- Still broken");
+    assert_eq!(failed["since_ref"].as_str(), fix.after_ref.as_deref());
+    let events = db::events(&store.conn, &sid)?;
+    let rechecks = events.iter().filter(|e| e.kind == "turn" && e.payload["reason"] == "recheck").collect::<Vec<_>>();
+    assert_eq!(rechecks.len(), 2);
+    assert!(rechecks[1].text.contains("Incomplete fix") && rechecks[1].text.contains("-partial\n+revised"));
     engine.command(Command::Answer("skip".into()))?;
     drive(&mut engine)?;
     assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted, TaskStatus::Skipped]);
     assert!(runtime(&fixture, &sid)?["goal_review"].is_null());
+    assert_eq!(runtime(&fixture, &sid)?["failed_check"], json!({}));
     engine.command(Command::Message("New goal".into()))?;
     drive(&mut engine)?;
     let events = db::events(&store.conn, &sid)?;

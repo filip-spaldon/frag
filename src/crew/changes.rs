@@ -723,16 +723,28 @@ impl Tracker {
             Some(cancel.as_ref().map_or(&super::engine::INTERRUPT, |cancel| &cancel.flag)))
     }
 
+    pub fn diff_since(&self, task: TaskId, since_ref: &str) -> Result<String> {
+        let tracker = self.task_tracker(task);
+        if tracker.mode == Changes::Off { return self.diff(task, None); }
+        let cancel = git_cancelled();
+        tracker.read_diff(task, None, Some(since_ref), Instant::now() + DIFF_TIMEOUT,
+            Some(cancel.as_ref().map_or(&super::engine::INTERRUPT, |cancel| &cancel.flag)))
+    }
+
     pub(crate) fn diff_until(&self, task: TaskId, path: Option<&Path>, deadline: Instant,
                             cancelled: Option<&AtomicBool>) -> Result<String> {
-        let tracker = self.task_tracker(task);
-        if !std::ptr::eq(tracker, self) { return tracker.diff_until(task, path, deadline, cancelled); }
+        self.task_tracker(task).read_diff(task, path, None, deadline, cancelled)
+    }
+
+    fn read_diff(&self, task: TaskId, path: Option<&Path>, since_ref: Option<&str>, deadline: Instant,
+                 cancelled: Option<&AtomicBool>) -> Result<String> {
         let entry = self.tasks.get(&task).context("task has no changes")?;
         if self.mode == Changes::Off {
             return Ok(entry.edited.iter().filter(|p| path.is_none_or(|wanted| wanted == *p))
                 .map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
         }
-        let (before, after) = refs(entry)?;
+        let before = since_ref.or(entry.before.as_deref()).context("no before ref")?;
+        let after = entry.after.as_deref().context("no after ref")?;
         let absolute = path.map(|path| self.absolute(path)).transpose()?;
         if self.mode == Changes::Git && let Some(file) = absolute.as_ref().filter(|file| !file.starts_with(&self.repo)) {
             return Ok(if entry.edited.contains(file) { format!("untracked edit (no undo) {}\n", file.display()) } else { String::new() });
@@ -1623,6 +1635,27 @@ mod tests {
         assert!(!cwd.join("added").exists());
         assert_eq!(fs::read_to_string(cwd.join("main"))?, "old\n");
         assert_eq!(fs::read_to_string(cwd.join("unchanged"))?, "keep");
+        Ok(())
+    }
+
+    #[test]
+    fn diff_since_returns_only_changes_after_previous_check_ref() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let cwd = root.join("work");
+        fs::create_dir(&cwd)?;
+        let mut tracker = Tracker::new(Changes::Snapshots, &cwd, &root.join("data"), "test", &[], (50, 5))?;
+        tracker.begin_task(1, "Fix validation")?;
+        fs::write(cwd.join("earlier"), "already checked\n")?;
+        fs::write(cwd.join("main"), "broken\n")?;
+        tracker.end_task(1, false)?;
+        let since = tracker.tasks[&1].after.clone().unwrap();
+        fs::write(cwd.join("main"), "fixed\n")?;
+        tracker.end_task(1, false)?;
+        assert!(tracker.diff(1, None)?.contains("+already checked"));
+        let diff = tracker.diff_since(1, &since)?;
+        assert!(diff.contains("diff --git a/main b/main") && diff.contains("-broken\n+fixed"), "{diff}");
+        assert!(!diff.contains("earlier") && !diff.contains("already checked"), "{diff}");
         Ok(())
     }
 

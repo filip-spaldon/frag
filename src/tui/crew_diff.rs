@@ -238,11 +238,14 @@ impl Diff {
                 let label = file.strip_prefix(&tracker.cwd).map_or_else(|_| home_path(&file, home.as_deref()),
                     |relative| relative.to_string_lossy().into_owned());
                 let counts = stats.as_ref().and_then(|stats| stats.get(&file).copied().flatten());
+                let notices = if untracked {
+                    untracked_notices(outside)
+                } else { Vec::new() };
                 rows.push(Change {
                     task, file: Some(file), label, marker: None, commit: None, counts,
                     detail: if outside { format!("{task_detail} · outside the repo") } else { task_detail.clone() },
                     summary: if untracked { "untracked · no undo".into() } else { summary.clone() },
-                    undo, untracked, notices: Vec::new(), snapshot: None,
+                    undo, untracked, notices, snapshot: None,
                     hint: if undo { "u undo file · type undo to confirm" }
                         else if committed && !outside { "Select task to revert with u" } else { "" },
                 });
@@ -292,8 +295,13 @@ impl Diff {
             let label = file.path.strip_prefix(&tracker.cwd).map_or_else(|_| home_path(&file.path, home),
                 |relative| relative.to_string_lossy().into_owned());
             let mut row = row(Some(file.path.clone()), label, file.counts.map(|(added, removed)| Counts { added, removed }));
+            let outside = !file.path.starts_with(&tracker.cwd);
             row.untracked = !tracker.has_preimage(task, &file.path);
-            if !file.path.starts_with(&tracker.cwd) { row.detail.push_str(" · outside the repo"); }
+            if outside { row.detail.push_str(" · outside the repo"); }
+            if row.untracked {
+                row.summary = "untracked · no undo".into();
+                row.notices = untracked_notices(outside);
+            }
             row
         }));
         rows
@@ -709,6 +717,15 @@ pub(super) fn fit_path(path: &str, width: usize) -> String {
 
 pub(super) fn protected_notice(path: &Path) -> String {
     format!("not committed: {} (protected)", path.to_string_lossy().escape_debug())
+}
+
+fn untracked_notices(outside: bool) -> Vec<String> {
+    let reason = if outside {
+        "No pre-edit snapshot (outside tracked folder, edited without approval)."
+    } else {
+        "No pre-edit snapshot was captured before this edit."
+    };
+    vec![reason.into(), "Diff and undo are unavailable for this file.".into()]
 }
 
 fn draw_scrolled_line(buf: &mut ratatui::buffer::Buffer, x: u16, y: u16, line: &Line<'_>, width: u16, offset: usize) {

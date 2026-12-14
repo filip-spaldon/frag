@@ -1154,11 +1154,17 @@ impl Engine {
                         bail!("no exact file edit to remember");
                     }
                 } else { None };
-                if allowed && edit.is_some() && self.tracker.mode == Changes::Snapshots
+                if allowed && let Some(edit) = edit.as_ref() && self.tracker.mode == Changes::Snapshots
                     && let Some(task) = active.assignment.task
-                    && let Some(path) = path.as_deref().and_then(|path| permission_path(&self.tracker, &self.paths, role, path).ok())
                 {
-                    let _ = self.tracker.before_edit(task, &path.0);
+                    if let Some(path) = path.as_deref().and_then(|path| edit_path(&self.tracker, &self.paths, role, path).ok()) {
+                        let _ = self.tracker.before_edit(task, &path);
+                    }
+                    if let Some(PatchKind::Move { destination }) = &edit.kind
+                        && let Ok(dest) = edit_path(&self.tracker, &self.paths, role, Path::new(destination))
+                    {
+                        let _ = self.tracker.before_edit(task, &dest);
+                    }
                 }
                 let agent = if let Some(live) = self.drivers.get_mut(&role) {
                     live.driver.answer(request, Answer::Permission(allowed))?;
@@ -1973,12 +1979,19 @@ impl Engine {
                     }
                     self.log(&tx, "permission_denied", Some(&turn), description, Value::Null)?;
                 } else if turn.approvals == Some(Approvals::Bypass) {
-                    if edit.is_some() && self.tracker.mode == Changes::Snapshots
+                    if let Some(edit) = edit.as_ref() && self.tracker.mode == Changes::Snapshots
                         && let Some(task) = turn.assignment.task
-                        && let Some((resolved, _)) = path.as_deref()
-                            .and_then(|path| permission_path(&self.tracker, &self.paths, role, Path::new(path)).ok())
                     {
-                        let _ = self.tracker.before_edit(task, &resolved);
+                        if let Some(resolved) = path.as_deref()
+                            .and_then(|path| edit_path(&self.tracker, &self.paths, role, Path::new(path)).ok())
+                        {
+                            let _ = self.tracker.before_edit(task, &resolved);
+                        }
+                        if let Some(PatchKind::Move { destination }) = &edit.kind
+                            && let Ok(dest) = edit_path(&self.tracker, &self.paths, role, Path::new(destination))
+                        {
+                            let _ = self.tracker.before_edit(task, &dest);
+                        }
                     }
                     if let Some(live) = self.drivers.get_mut(&role) {
                         live.driver.answer(id.clone(), Answer::Permission(true))?;

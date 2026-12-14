@@ -297,6 +297,52 @@ fn agy_multiline_command_approval_puts_summary_and_scope_first_and_skips_timing_
 }
 
 #[test]
+fn agy_edit_delete_and_move_permissions_build_structured_edits_with_previews() -> Result<()> {
+    use crate::crew::driver::PatchKind;
+    let mut driver = test_driver("parser")?;
+    driver.events.clear();
+    driver.frame(json!({"method":"session/request_permission","id":"e1","params":{
+        "sessionId":"<session>", "toolCall":{"name":"edit_file","title":"File BarWidget.qml","kind":"edit",
+            "locations":[{"path":"/ext/plugin/BarWidget.qml"}],
+            "rawInput":{"Path":"/ext/plugin/BarWidget.qml","Edits":[{"Target":"old line","Replacement":"new line"}]}}
+    }}))?;
+    let Some(DriverEvent::Permission { path: Some(p), edit: Some(edit), scope_unknown: false, kind: None, .. }) = driver.events.pop_front()
+        else { panic!("expected structured edit permission"); };
+    assert_eq!(p, "/ext/plugin/BarWidget.qml");
+    assert_eq!(edit.tool, "edit_file");
+    assert!(matches!(edit.kind, Some(PatchKind::Update)));
+    let te = edit.text_edit.expect("text_edit preview");
+    assert_eq!((te.old.as_str(), te.new.as_str()), ("old line", "new line"));
+
+    driver.frame(json!({"method":"session/request_permission","id":"e2","params":{
+        "sessionId":"<session>", "toolCall":{"name":"write_file","title":"File manifest.json","kind":"edit",
+            "rawInput":{"Path":"/ext/newdir/manifest.json","Content":"{\n  \"id\": \"p\"\n}"}}
+    }}))?;
+    let Some(DriverEvent::Permission { path: Some(p), edit: Some(edit), scope_unknown: false, .. }) = driver.events.pop_front()
+        else { panic!("expected structured write_file permission"); };
+    assert_eq!(p, "/ext/newdir/manifest.json");
+    assert!(matches!(edit.kind, Some(PatchKind::Add)));
+    assert!(edit.patch.as_deref().is_some_and(|patch| patch.contains("+\"id\": \"p\"") || patch.contains("+  \"id\": \"p\"")));
+
+    driver.frame(json!({"method":"session/request_permission","id":"d1","params":{
+        "sessionId":"<session>", "toolCall":{"name":"delete_file","title":"Delete old.txt","kind":"delete",
+            "locations":[{"path":"/ext/old.txt"}]}
+    }}))?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Permission {
+        path: Some(p), edit: Some(edit), scope_unknown: false, ..
+    }) if p == "/ext/old.txt" && matches!(edit.kind, Some(PatchKind::Delete))));
+
+    driver.frame(json!({"method":"session/request_permission","id":"m1","params":{
+        "sessionId":"<session>", "toolCall":{"name":"move_file","title":"Move a to b","kind":"move",
+            "locations":[{"path":"/ext/a.txt"}], "rawInput":{"Path":"/ext/a.txt","Destination":"/ext/b.txt"}}
+    }}))?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Permission {
+        path: Some(p), edit: Some(edit), scope_unknown: false, ..
+    }) if p == "/ext/a.txt" && matches!(edit.kind, Some(PatchKind::Move { ref destination }) if destination == "/ext/b.txt")));
+    Ok(())
+}
+
+#[test]
 fn acp_keeps_thoughts_and_pre_tool_messages_out_of_the_final_reply() -> Result<()> {
     let mut driver = test_driver("parser")?;
     driver.events.clear();

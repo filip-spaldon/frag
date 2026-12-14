@@ -4718,3 +4718,81 @@ fn session_command_permission_auto_allows_role_commands_and_resets_on_ask() -> R
     assert_eq!(runtime(&fixture, &sid)?["status"], "done");
     Ok(())
 }
+
+#[test]
+fn approved_edit_in_new_outside_directory_captures_preimage_for_diff_and_undo() -> Result<()> {
+    use super::driver::{PatchKind, PermissionEdit};
+    let outside = tempfile::tempdir()?;
+    let new_dir = outside.path().join("new-plugin").join("i18n");
+    let new_file = new_dir.join("en.json");
+    let existing = outside.path().join("existing.txt");
+    fs::write(&existing, "before\n")?;
+    let add_perm = DriverEvent::Permission {
+        id: "add-new".into(), description: "write_file".into(),
+        path: Some(new_file.display().to_string()),
+        edit: Some(PermissionEdit { tool: "write_file".into(), patch: Some("+hello".into()),
+            kind: Some(PatchKind::Add), text_edit: None }),
+        scope_unknown: false, kind: None,
+    };
+    let edit_perm = DriverEvent::Permission {
+        id: "edit-existing".into(), description: "edit_file".into(),
+        path: Some(existing.display().to_string()),
+        edit: Some(PermissionEdit { tool: "edit_file".into(), patch: Some("-before\n+after".into()),
+            kind: Some(PatchKind::Update), text_edit: None }),
+        scope_unknown: false, kind: None,
+    };
+    // 1. Planner (read-only) structured edit permission is automatically denied.
+    let readonly = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![assign(Role::Planner)], vec![message("Plan ready.")]]),
+        (Role::Planner, vec![vec![
+            edit_perm.clone(),
+            call("crew_submit_plan", json!({"tasks":[{"title":"Create plugin","verify_md":"ok"}]})),
+        ]]),
+    ].into()))?;
+    let mut ro_engine = readonly.create(CrewConfig { changes: Changes::Snapshots, approvals: Approvals::Auto, ..off() })?;
+    let ro_sid = ro_engine.id().to_owned();
+    drive(&mut ro_engine)?;
+    let ro_events = db::events(&readonly.store()?.conn, &ro_sid)?;
+    assert!(ro_events.iter().any(|e| e.kind == "permission_denied" && e.role == Some(Role::Planner)));
+
+    // 2. Executor approved edit in a not-yet-existing outside directory captures preimage for Diff and Undo.
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct(), vec![message("Done.")]]),
+        (Role::Executor, vec![vec![
+            add_perm,
+            DriverEvent::FileChange { path: new_file.display().to_string(), added: 1, removed: 0, patch: None, kind: None },
+            edit_perm,
+            DriverEvent::FileChange { path: existing.display().to_string(), added: 1, removed: 1, patch: None, kind: None },
+            done(),
+        ]]),
+    ].into()))?;
+    let (source, _) = spy(&fixture.script, BTreeMap::new());
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(),
+        CrewConfig { changes: Changes::Snapshots, approvals: Approvals::Auto, test: Check::Off, review: Check::Off, ..off() }, source, NewCrew {
+            title: "Outside edit", goal: "Create plugin", folder: &fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    let sid = engine.id().to_owned();
+    let first = wait_for_permission(&fixture, &mut engine, "add-new")?;
+    engine.apply(Command::Permission(true), Some(first))?;
+    // Simulate Agy creating the new directory and file after permission was granted.
+    fs::create_dir_all(&new_dir)?;
+    fs::write(&new_file, "hello\n")?;
+    let second = wait_for_permission(&fixture, &mut engine, "edit-existing")?;
+    assert_eq!(runtime(&fixture, &sid)?["waiting"]["Permission"]["remember_path"], true);
+    engine.apply(Command::Permission(true), Some(second))?;
+    fs::write(&existing, "after\n")?;
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done", "{:?}", db::events(&fixture.store()?.conn, &sid)?);
+    let row = db::crew(&fixture.store()?.conn, &sid)?;
+    let tracker: crate::crew::changes::Tracker = serde_json::from_str(&row.tracker)?;
+    let task = db::tasks(&fixture.store()?.conn, &sid)?[0].id;
+    assert!(tracker.has_preimage(task, &new_file), "new file in new outside dir must have snapshot preimage");
+    assert!(tracker.has_preimage(task, &existing), "existing outside file must have snapshot preimage");
+    let diff = tracker.diff(task, Some(&new_file))?;
+    assert!(diff.contains("+hello") && !diff.contains("untracked edit"), "{diff}");
+    // Undo removes the newly created outside file.
+    engine.command(Command::Undo(task, Some(new_file.clone()), "undo".into()))?;
+    assert!(!new_file.exists());
+    Ok(())
+}

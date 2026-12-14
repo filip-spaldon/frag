@@ -3781,6 +3781,49 @@ fn crew_approval_card_offers_session_read_folder_and_command_buttons() -> anyhow
 }
 
 #[test]
+fn crew_diff_explains_untracked_outside_edit_without_promising_undo() -> anyhow::Result<()> {
+    use super::console::Console;
+    use crate::crew::{changes::Tracker, db, model::Changes};
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Untracked diff")?;
+    let outside = tempfile::tempdir()?;
+    let cwd = tempfile::tempdir()?;
+    let file = outside.path().join("auto_edited.txt");
+    std::fs::write(&file, "edited in auto without approval\n")?;
+    let mut tracker = Tracker::new(Changes::Snapshots, cwd.path(), &fx.app.ctx.paths.data_dir, &sid, &[], (50, 5))?;
+    db::add_tasks(&fx.app.ctx.store.conn, &sid, &[crate::crew::model::TaskInput {
+        title: "Auto edit".into(), details_md: String::new(), verify_md: "ok".into(),
+    }])?;
+    let task = db::tasks(&fx.app.ctx.store.conn, &sid)?[0].id;
+    tracker.begin_task(task, "Auto edit")?;
+    tracker.observe_edit(task, &file)?;
+    tracker.end_task(task, true)?;
+    fx.app.ctx.store.conn.execute(
+        "UPDATE crews SET changes_mode='snapshots', status='done', tracked_json=?2 WHERE session_id=?1",
+        rusqlite::params![sid, serde_json::to_string(&tracker)?],
+    )?;
+    fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid, false)?));
+    fx.app.on_key(code(KeyCode::Tab));
+    fx.app.on_key(ch('3'));
+    for _ in 0..20 {
+        let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+        if !console.poll_diff(&fx.app.ctx.paths.data_dir) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fx.app.on_key(code(KeyCode::Down));
+    for _ in 0..20 {
+        let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+        if !console.poll_diff(&fx.app.ctx.paths.data_dir) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let screen = render(&mut fx.app, 120, 30);
+    assert!(screen.contains("untracked · no undo"), "{screen}");
+    assert!(screen.contains("No pre-edit snapshot") && screen.contains("Diff and undo are unavailable"), "{screen}");
+    assert!(!screen.contains("u undo file"), "{screen}");
+    Ok(())
+}
+
+#[test]
 fn crew_question_keeps_a_message_draft_and_submits_a_literal_slash_answer() -> anyhow::Result<()> {
     use super::console::{Action, Console};
     use crate::crew::engine::Command;

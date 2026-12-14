@@ -132,25 +132,43 @@ impl AgyDriver {
                 }
                 let id = string(&frame["id"]);
                 self.permissions.insert(id.clone(), (frame["id"].clone(), params["options"].clone()));
-                let mut description = call["title"].as_str().unwrap_or("Antigravity tool approval").to_owned();
-                if let Some(input) = call.get("rawInput").filter(|input| !input.is_null()) {
-                    describe_input(&mut description, &call["kind"], input);
-                }
                 let bypass_sandbox = call["rawInput"]["BypassSandbox"].as_bool() == Some(true);
-                let kind = match call["kind"].as_str() {
-                    Some("read" | "search") => Some(super::PermissionKind::Read),
-                    Some("execute") if !bypass_sandbox => Some(super::PermissionKind::Command),
-                    _ => None,
+                let (edit, edit_scope_unknown) = permission_edit(call);
+                let kind = if edit.is_some() {
+                    None
+                } else {
+                    match call["kind"].as_str() {
+                        Some("read" | "search") => Some(super::PermissionKind::Read),
+                        Some("execute") if !bypass_sandbox => Some(super::PermissionKind::Command),
+                        _ => None,
+                    }
                 };
                 let path = call["locations"][0]["path"].as_str()
-                    .or_else(|| (kind == Some(super::PermissionKind::Read)).then(|| {
+                    .or_else(|| (edit.is_some() || kind == Some(super::PermissionKind::Read)).then(|| {
                         call["rawInput"]["Path"].as_str()
                             .or_else(|| call["rawInput"]["path"].as_str())
+                            .or_else(|| call["rawInput"]["FilePath"].as_str())
+                            .or_else(|| call["rawInput"]["TargetFile"].as_str())
                             .or_else(|| call["rawInput"]["SearchDirectory"].as_str())
                     }).flatten())
                     .map(str::to_owned);
+                let scope_unknown = edit_scope_unknown || (edit.is_some() && path.is_none());
+                let mut description = if let Some(edit) = edit.as_ref().filter(|e| e.patch.is_some() || e.text_edit.is_some()) {
+                    edit.tool.clone()
+                } else {
+                    let mut description = call["title"].as_str().unwrap_or("Antigravity tool approval").to_owned();
+                    if let Some(input) = call.get("rawInput").filter(|input| !input.is_null()) {
+                        describe_input(&mut description, &call["kind"], input);
+                    }
+                    description
+                };
+                if let Some(super::PermissionEdit { kind: Some(super::PatchKind::Move { destination }), .. }) = &edit
+                    && !description.contains(destination)
+                {
+                    description.push_str(&format!("\n→ {destination}"));
+                }
                 self.events.push_back(DriverEvent::Permission {
-                    id, description, path, edit: None, scope_unknown: false, kind,
+                    id, description, path, edit, scope_unknown, kind,
                 });
             }
             Some(_) if !frame["id"].is_null() => {
@@ -322,6 +340,77 @@ fn describe_input(description: &mut String, kind: &Value, input: &Value) {
     for extra in extras {
         description.push_str(&format!("\n{extra}"));
     }
+}
+
+fn permission_edit(call: &Value) -> (Option<super::PermissionEdit>, bool) {
+    let Some(call_kind) = call["kind"].as_str().filter(|k| matches!(*k, "edit" | "delete" | "move")) else {
+        return (None, false);
+    };
+    let input = &call["rawInput"];
+    let tool = call["name"].as_str().unwrap_or(match call_kind {
+        "delete" => "Delete",
+        "move" => "Move",
+        _ => "Edit",
+    }).to_owned();
+    let (patch_kind, scope_unknown) = match call_kind {
+        "delete" => (Some(super::PatchKind::Delete), false),
+        "move" => {
+            let dest = ["Destination", "destination", "NewPath", "newPath", "To", "to"]
+                .iter().find_map(|key| input[key].as_str().filter(|s| !s.is_empty()));
+            match dest {
+                Some(destination) => (Some(super::PatchKind::Move { destination: destination.to_owned() }), false),
+                None => (None, true),
+            }
+        }
+        _ => {
+            let is_add = tool == "write_file" && input["Overwrite"] != true && input["Append"] != true;
+            (Some(if is_add { super::PatchKind::Add } else { super::PatchKind::Update }), false)
+        }
+    };
+    let mut text_edit = None;
+    let mut patch = None;
+    if call_kind == "edit" {
+        if let (Some(old), Some(new)) = (input["Target"].as_str(), input["Replacement"].as_str()) {
+            text_edit = Some(super::TextEdit { old: old.to_owned(), new: new.to_owned() });
+        } else if let Some(edits) = input["Edits"].as_array().filter(|list| !list.is_empty()) {
+            if edits.len() == 1
+                && let (Some(old), Some(new)) = (edits[0]["Target"].as_str(), edits[0]["Replacement"].as_str())
+            {
+                text_edit = Some(super::TextEdit { old: old.to_owned(), new: new.to_owned() });
+            } else {
+                let mut hunks = Vec::new();
+                for item in edits {
+                    if let (Some(old), Some(new)) = (item["Target"].as_str(), item["Replacement"].as_str()) {
+                        if !hunks.is_empty() { hunks.push("@@".to_owned()); }
+                        hunks.extend(old.split_terminator('\n').map(|line| format!("-{line}")));
+                        hunks.extend(new.split_terminator('\n').map(|line| format!("+{line}")));
+                    }
+                }
+                if !hunks.is_empty() { patch = Some(hunks.join("\n")); }
+            }
+        } else if let Some(content) = input["Content"].as_str() {
+            let lines = content.split_terminator('\n').map(|line| format!("+{line}")).collect::<Vec<_>>();
+            if !lines.is_empty() { patch = Some(lines.join("\n")); }
+        } else if let Some(blocks) = call["content"].as_array() {
+            for block in blocks {
+                if block["type"] == "diff" {
+                    if let Some(diff) = block["diff"].as_str().filter(|s| !s.is_empty()) {
+                        patch = Some(diff.to_owned());
+                        break;
+                    }
+                    if let (Some(old), Some(new)) = (block["oldText"].as_str(), block["newText"].as_str()) {
+                        text_edit = Some(super::TextEdit { old: old.to_owned(), new: new.to_owned() });
+                        break;
+                    }
+                    if let Some(new) = block["newText"].as_str().filter(|s| !s.is_empty()) {
+                        patch = Some(new.split_terminator('\n').map(|line| format!("+{line}")).collect::<Vec<_>>().join("\n"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (Some(super::PermissionEdit { tool, patch, kind: patch_kind, text_edit }), scope_unknown)
 }
 
 fn crew_mcp_name(call: &Value) -> Option<&str> {

@@ -126,8 +126,10 @@ fn chat_style(color: bool, bg: Option<Color>) -> Style {
     else { Style::new().bg(Color::DarkGray).fg(Color::White) }
 }
 
-pub fn chat_focus() -> Style {
-    Style::new().add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
+/// A part of the selected row: secondary text and borders must stay readable on its background.
+pub fn on_selected(style: Style) -> Style {
+    let style = style.remove_modifier(Modifier::DIM);
+    if style.fg == Some(Color::DarkGray) { style.fg(Color::White) } else { style }
 }
 
 /// Secondary text.

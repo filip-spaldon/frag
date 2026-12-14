@@ -439,3 +439,34 @@ fn agy_progress_executor_report_role_changes_and_memory_pass() -> Result<()> {
     assert!(fx.render(108, 30).contains("Nothing was reusable."));
     Ok(())
 }
+
+#[test]
+fn scrolling_stops_at_both_ends_and_the_selected_row_is_highlighted_whole() {
+    let mut fx = Fixture::new();
+    let turn = fx.turn(Role::Coordinator, "claude", "sonnet", "medium", 1);
+    let tools = (0..6).map(|i| fx.in_turn(turn, "tool_start", &format!("command {i}"), json!({"name":"Bash"}))).collect::<Vec<_>>();
+    // A Chat longer than the pane and one that fits into it.
+    for height in [4, 20] {
+        fx.render(80, height);
+        fx.0.scroll(KeyCode::Home);
+        for _ in 0..20 { fx.0.scroll(KeyCode::Down); fx.render(80, height); }
+        let last = (fx.0.view.borrow().top, fx.0.selected);
+        assert_eq!(last.1, Some(ChatKey::Row(tools[5])));
+        for _ in 0..20 { fx.0.scroll(KeyCode::Down); fx.render(80, height); }
+        assert_eq!((fx.0.view.borrow().top, fx.0.selected), last);
+        for _ in 0..40 { fx.0.scroll(KeyCode::Up); fx.render(80, height); }
+        assert_eq!((fx.0.view.borrow().top, fx.0.selected), (0, Some(ChatKey::Header(turn))));
+    }
+    // Following the end without a selection, Down does not jump to the first row.
+    fx.0.scroll(KeyCode::End);
+    fx.0.scroll(KeyCode::Down);
+    assert_eq!(fx.0.selected, None);
+
+    fx.0.scroll(KeyCode::Up);
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    terminal.draw(|frame| fx.0.draw(frame, frame.area(), true)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let marked = |y: u16| (0..80).filter(|x| buffer[(*x, y)].style().add_modifier.contains(ratatui::style::Modifier::BOLD)
+        && buffer[(*x, y)].bg == theme::selected().bg.unwrap_or(ratatui::style::Color::Reset)).count();
+    assert_eq!((0..20).filter(|y| marked(*y) == 80).count(), 1);
+}

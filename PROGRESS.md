@@ -1150,3 +1150,8 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   `PRAGMA foreign_key_check` = 0 errors.
 - Verified with `NO_COLOR` unset: offline build, strict workspace all-targets Clippy 0 warnings,
   850 workspace tests passed (0 failed, 2 ignored), and `capture_crew` passed.
+
+### 2026-12-14 · Chat scroll ends and row highlight
+- `↑↓` in Chat stop at the first and the last row; Down at the end no longer starts again at the top.
+  The selected row is highlighted over its whole width instead of underlined.
+- 1 new test; 851 workspace tests, strict Clippy clean.

@@ -618,6 +618,11 @@ impl Chat {
             KeyCode::Up | KeyCode::Down => {
                 let current = stops().find(|row| Some(row.key) == self.selected).map(|row| row.start);
                 let up = key == KeyCode::Up;
+                // The end is the end: without a stop in view to go on from, Down never starts again at the top.
+                if !up && top == bottom && !current.is_some_and(|line| (top..edge).contains(&line)) {
+                    view.pinned = false;
+                    return;
+                }
                 let next = if up {
                     let before = current.filter(|line| (top..edge).contains(line)).unwrap_or(edge);
                     stops().rfind(|row| row.start < before && row.start >= top.saturating_sub(1))
@@ -634,10 +639,7 @@ impl Chat {
                     view.top = top.saturating_sub(1);
                 } else {
                     view.top = (top + 1).min(bottom);
-                    if view.top == bottom {
-                        view.pinned = false;
-                        self.selected = None;
-                    }
+                    if view.top == bottom { view.pinned = false; }
                 }
             }
             _ => {}
@@ -804,7 +806,9 @@ impl Chat {
         view.end = lines.len();
         view.height = height;
         if panel && let Some(row) = view.rows.iter().find(|row| row.stop && Some(row.key) == self.selected) {
-            lines[row.start].style = lines[row.start].style.patch(theme::chat_focus());
+            let line = &mut lines[row.start];
+            line.style = line.style.patch(theme::selected());
+            for span in &mut line.spans { span.style = theme::on_selected(span.style); }
         }
         frame.render_widget(Paragraph::new(lines.into_iter().skip(view.top).take(height).collect::<Vec<_>>()), area);
     }

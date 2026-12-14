@@ -1597,7 +1597,8 @@ active gives way to the title and State.
   at its header, showing a one-line summary when folded. On a detail row it opens or closes
   tool arguments, output and diffs, or other folded details. Prose scrolls without a selection
   stop, including long messages recovered from the role transcript. `↑↓` move to the next stop
-  if it is in view or just beyond the edge, or scroll one line. `pgup` and `pgdn` scroll a page
+  if it is in view or just beyond the edge, or scroll one line; they stop at the first and the last
+  row. The selected row is highlighted over its whole width. `pgup` and `pgdn` scroll a page
   even while the Message box has focus. `home` and `end` go to the ends while Chat has focus.
   Chat follows new rows at the end and keeps the view and selection in place while reading
   earlier rows. `f` filters by role or subagent. Plan shows its version, the Planner's turn settings, time and task count.

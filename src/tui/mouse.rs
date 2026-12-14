@@ -83,7 +83,15 @@ pub(super) fn footer(area: Rect, line: &Line, permission: Option<usize>) {
         let start = x;
         x += span.width();
         if span.style != theme::key() { continue; }
+        if x > area.width as usize || area.height == 0 { continue; }
         let name = span.content.trim();
+        // Range captions describe multiple actions. Only visible digits name an action.
+        if matches!(name, "1-4" | "1–4" | "1-3" | "1-0") {
+            for (offset, c) in name.chars().enumerate().filter(|(_, c)| c.is_ascii_digit()) {
+                hit(part(area, start + offset, 1), Target::Key(KeyCode::Char(c).into()));
+            }
+            continue;
+        }
         if name == "/pause" {
             hit(part(area, start, span.width() + line.spans.get(i + 1).map_or(0, |s| s.width())), Target::Console(Pointer::Pause));
             continue;
@@ -104,9 +112,6 @@ pub(super) fn footer(area: Rect, line: &Line, permission: Option<usize>) {
             "Pg↑↓" | "pgup/dn" | "pgup/pgdn" | "PgUp/PgDn" | "PgUp PgDn" => &["pgup", "pgdn"],
             "g G" => &["g", "G"], "[]" | "[/]" => &["[", "]"],
             "a m e o" => &["a", "m", "e", "o"], "a m e" => &["a", "m", "e"],
-            "1-4" | "1–4" => &["1", "2", "4"],
-            "1-3" => &["1", "2", "3"],
-            "1-0" => &["1", "2", "0"],
             "enter y" | "y enter" => &["enter"], "esc n" | "n esc" => &["esc"],
             "tab ↑↓" => &["tab"],
             _ => &[name],
@@ -309,5 +314,23 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::text::Span;
+
+    #[test]
+    fn clipped_and_grouped_hints_do_not_invent_actions() {
+        begin(true);
+        hints(Rect::new(0, 0, 12, 1), &Line::from(vec![Span::styled("1-3", theme::key()), Span::raw(" Choose")]));
+        let controls = FRAME.take().unwrap();
+        assert_eq!(controls.len(), 2);
+        assert!(controls.iter().all(|hit| hit.rect.right() <= 3 && !hit.rect.contains(Position::new(1, 0))));
+        begin(true);
+        hints(Rect::new(0, 0, 1, 1), &Line::styled("a m e o", theme::key()));
+        assert!(FRAME.take().unwrap().len() <= 1);
     }
 }

@@ -1424,3 +1424,4 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Connect new crew fields, path suggestions and live pickers to the frame. 10 mouse and new crew checks passed.
 - Wire console tabs, panes, wrapped drafts and request buttons. 24 focused tests passed, including question replacement, draft preservation and wheel bounds.
 - Ignore queued SGR mouse reports during the terminal background probe. Eight probe tests passed.
+- Ignore clipped keys and ambiguous range captions in footers. Two focused regressions passed.

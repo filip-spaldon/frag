@@ -590,7 +590,7 @@ set them to the background color); palette 8 and 15 only appear together (select
 `NO_COLOR` leaves bold, italic and reversed text only. Empty quota cells use ░.
 
 **Mouse.** Button and wheel reporting is on by default. Settings → Config → `m`
-changes `[frag] mouse` immediately. A click selects a row, a double click opens it, and footer hints use the same commands as keys. Dialogs capture input. Press and release must match. Shift-drag selects text on terminals that support it.
+changes `[frag] mouse` immediately. A click selects a row, a double click opens it, and footer hints use the same commands as keys. Only fully visible keys are active. Number ranges accept clicks on the printed digits. Dialogs capture input. Press and release must match. Shift-drag selects text on terminals that support it.
 In the console, the wheel scrolls the pane under the pointer. Click a tab, a Chat or Plan heading, a Diff file, a role or a visible request choice to act on it. Clicking a message places its cursor on a grapheme boundary. Switching requests cancels a held click. A second click cannot answer a new card. Typed confirmations still require text.
 Suspension, editor handoff and TUI exit release the terminal. The OSC probe runs before capture and skips queued mouse reports. Ctrl+Z suspends unless rebound or being captured in Settings.
 

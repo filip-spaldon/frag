@@ -786,13 +786,20 @@ impl Store {
                 Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
             }
         }
-        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("setting permissions on {}", path.display()))?;
-        }
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        use rusqlite::OpenFlags;
+        let file = std::fs::OpenOptions::new().read(true).write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        let meta = file.metadata()?;
+        anyhow::ensure!(meta.is_file() && meta.nlink() == 1, "expected a private database file at {}", path.display());
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let conn = Connection::open_with_flags(path, flags).with_context(|| format!("opening {}", path.display()))?;
+        let opened = std::fs::symlink_metadata(path)?;
+        anyhow::ensure!((opened.dev(), opened.ino(), opened.nlink()) == (meta.dev(), meta.ino(), 1),
+            "database changed while opening {}", path.display());
         Self::init(conn, Some(path))
     }
 
@@ -2341,6 +2348,19 @@ mod tests {
 
     fn item(r: &str, kind: ItemKind, text: &str, starts: bool) -> ParsedItem {
         ParsedItem { source_ref: r.into(), kind, text: Some(text.into()), tool: None, ts: None, starts_turn: starts }
+    }
+
+    #[test]
+    fn store_requires_a_dedicated_regular_file() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let db = d.path().join("frag.db");
+        let alias = d.path().join("other");
+        drop(Store::open(&db)?);
+        std::os::unix::fs::symlink(&db, &alias)?;
+        assert!(Store::open(&alias).is_err());
+        std::fs::hard_link(&db, d.path().join("copy"))?;
+        assert!(Store::open(&db).is_err());
+        Ok(())
     }
 
     #[test]

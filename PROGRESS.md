@@ -1405,3 +1405,6 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   `wip/crew-pickers-2026-12-12`; `dev` already has live pickers.
 - Workspace tests on `dev`: 916 passed, 0 failed, 2 ignored. Docs only, no code change.
 - Open: live crew run compared with the earlier one, removal of the old worktrees, push.
+
+### 2026-12-14 · Local data handling
+- Require a dedicated database file. Store, trash and Undo subset, 29 passed. Full workspace checks pending.

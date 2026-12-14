@@ -223,6 +223,21 @@ impl AgyAdapter {
         }
         req.apply_env(&mut c, AgentKind::Agy);
         let mut preamble = req.injection.instructions_text.clone().unwrap_or_default();
+        if home != req.frag_paths.home {
+            let real_home = req.frag_paths.home.display();
+            let real_config = req.frag_paths.config_dir.parent()
+                .map_or_else(|| req.frag_paths.home.join(".config"), Path::to_path_buf);
+            if !preamble.is_empty() {
+                preamble.push_str("\n\n");
+            }
+            preamble.push_str(&format!(
+                "Environment note: your process HOME is isolated ({}) for Antigravity's own profile. \
+                 The user's real home directory is {} and config directory is {}. \
+                 When inspecting or running commands against the user's system or config files, \
+                 use absolute paths under {} or explicitly set HOME={} XDG_CONFIG_HOME={} instead of relying on ~ or $HOME.",
+                home.display(), real_home, real_config.display(), real_home, real_home, real_config.display()
+            ));
+        }
         if !preamble.is_empty() && !req.role_prompt.is_empty() {
             preamble.push_str("\n\n");
         }

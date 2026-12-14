@@ -282,7 +282,9 @@ fn agy_headless_command_and_acp_setup() {
     assert_eq!(env(&c, "HOME").as_deref(), Some("/home/agy"));
     assert_eq!(env(&c, "FRAG_ROLE").as_deref(), Some("reviewer"));
     crew_env_ok(&c, "agy");
-    assert_eq!(setup.preamble, "SHARED\n\nROLE");
+    assert!(setup.preamble.starts_with("SHARED\n\n"));
+    assert!(setup.preamble.ends_with("\n\nROLE"));
+    assert!(setup.preamble.contains("HOME=/frag-home"));
     assert_eq!(setup.options.last().unwrap(), &("mode", "plan".to_string()));
     assert_eq!(setup.options[0], ("model", "m1".to_string()));
     assert!(setup.options.contains(&("thought_level", "low".to_string())));
@@ -424,4 +426,18 @@ fn agy_role_inherits_or_discovers_rust_homes() -> anyhow::Result<()> {
         assert_eq!(env(&cmd, "HOME").as_deref(), r.frag_paths.agy_home().to_str());
     }
     Ok(())
+}
+
+#[test]
+fn agy_preamble_documents_real_home_and_keeps_isolated_process_home() {
+    let adapter = AgyAdapter::new(PathBuf::from("/isolated/agy/.gemini"));
+    let cfg = AgentCfg::default();
+    let (cmd, setup) = adapter.headless_command(&req(Role::Executor, Approvals::Auto), &cfg).unwrap();
+    // Isolated Agy process HOME is unchanged.
+    assert_eq!(env(&cmd, "HOME").as_deref(), Some("/isolated/agy"));
+    // Preamble informs the role of the user's real HOME and XDG_CONFIG_HOME.
+    assert!(setup.preamble.contains("/frag-home"), "{}", setup.preamble);
+    assert!(setup.preamble.contains("/frag-home/.config"), "{}", setup.preamble);
+    assert!(setup.preamble.contains("HOME=/frag-home"), "{}", setup.preamble);
+    assert!(setup.preamble.contains("XDG_CONFIG_HOME=/frag-home/.config"), "{}", setup.preamble);
 }

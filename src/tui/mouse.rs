@@ -86,7 +86,7 @@ pub(super) fn footer(area: Rect, line: &Line, permission: Option<usize>) {
         if x > area.width as usize || area.height == 0 { continue; }
         let name = span.content.trim();
         // Range captions describe multiple actions. Only visible digits name an action.
-        if matches!(name, "1-4" | "1–4" | "1-3" | "1-0") {
+        if matches!(name.as_bytes(), [b'1', b'-', b'0'..=b'9']) || name == "1–4" {
             for (offset, c) in name.chars().enumerate().filter(|(_, c)| c.is_ascii_digit()) {
                 hit(part(area, start + offset, 1), Target::Key(KeyCode::Char(c).into()));
             }

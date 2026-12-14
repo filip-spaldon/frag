@@ -6452,6 +6452,11 @@ fn mouse_double_click_cannot_answer_two_questions() -> anyhow::Result<()> {
     question(&fx, "Choose one")?;
     fx.app.reload();
     fx.app.on_key(code(KeyCode::Enter));
+    let frame = render(&mut fx.app, 120, 30);
+    assert!(!frame.contains("1-0 Option") && frame.contains("1-2 Option"));
+    let caption = locate(&mut fx.app, "Option ");
+    mouse_at(&mut fx.app, Down(Left), caption);
+    assert!(fx.app.mouse.gesture(MouseEvent { kind: Up(Left), column: caption.0, row: caption.1, modifiers: KeyModifiers::NONE }).is_none());
     let at = locate(&mut fx.app, "first option");
     let up = MouseEvent { kind: Up(Left), column: at.0, row: at.1, modifiers: KeyModifiers::NONE };
     mouse_at(&mut fx.app, Down(Left), at);

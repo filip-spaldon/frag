@@ -1433,3 +1433,4 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Check quota fill and track widths and styles, including both endpoints. Four quota tests passed per color mode.
 - Refresh one locked patch release. The dependency set is unchanged. Version check passed, along with 938 workspace tests in each color mode.
 - Measure wrapped Attach hints before sizing the list. Regression passed down to 32×8.
+- Show only offered shortcuts in question and branch prompts. Ten targeted question, header and mouse checks passed.

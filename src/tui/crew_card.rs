@@ -309,13 +309,18 @@ impl Card {
     }
 
     pub fn footer(&self) -> Vec<(&str, &str, u8)> {
+        let digits = ["", "1", "1-2", "1-3", "1-4", "1-5", "1-6", "1-7", "1-8", "1-9", "1-0"][self.options.len().min(10)];
         match self.kind {
             Kind::Permission => vec![("↑↓", "Scroll", 0), ("←→", "Choose", 0), ("enter", "Confirm", 0), ("tab", "Input", 2)],
             Kind::Rate => vec![("1", "Wait", 0), ("2", "Model", 0), ("3", "Agent", 0), ("tab", "Input", 1), ("esc", "Back", 0)],
             Kind::Approvals => vec![("↑↓", "Choose", 0), ("enter", "Apply", 0), ("pgup/dn", "Read", 0), ("esc", "Close", 0)],
-            Kind::Answer => vec![("pgup/dn", "Read", 0), ("enter", "Send answer", 0), ("F4", "Command", 0),
-                ("1-0", "Option", 2), ("tab", "Panel", 2)],
-            Kind::Head => vec![("1-3", "Choose", 0), ("pgup/dn", "Read", 1)],
+            Kind::Answer => {
+                let mut keys = vec![("pgup/dn", "Read", 0), ("enter", "Send answer", 0), ("F4", "Command", 0)];
+                if !digits.is_empty() { keys.push((digits, "Option", 2)); }
+                keys.push(("tab", "Panel", 2));
+                keys
+            }
+            Kind::Head => vec![(digits, "Choose", 0), ("pgup/dn", "Read", 1)],
         }
     }
 

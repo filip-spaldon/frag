@@ -32,13 +32,18 @@ enum Reply {
     Input,
 }
 
+fn is_reply_prefix(bytes: &[u8]) -> bool {
+    bytes.starts_with(OSC) || bytes.starts_with(DA)
+}
+
 // Use the same framing on both sides of the raw input / key event boundary.
 fn classify(bytes: &[u8]) -> Reply {
     if let Some(body) = bytes.strip_prefix(OSC) {
         if let Some(value) = body.strip_suffix(b"\x07").or_else(|| body.strip_suffix(b"\x1b\\")) {
             return Reply::Background(rgb(value));
         }
-        if body.len() <= 64 && !body.strip_suffix(b"\x1b").unwrap_or(body).contains(&27) {
+        let content = body.strip_suffix(b"\x1b").unwrap_or(body);
+        if body.len() <= 64 && content.iter().all(|b| (0x20..=0x7e).contains(b)) {
             return Reply::Pending;
         }
     } else if let Some(body) = bytes.strip_prefix(DA) {
@@ -80,10 +85,19 @@ fn read_reply(fd: RawFd) -> (Option<[u8; 3]>, Startup) {
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         // Read one byte so keys after DA1 stay in the terminal for crossterm.
         let mut byte = 0u8;
-        unsafe {
-            if libc::poll(&mut poll, 1, left.as_millis() as i32) <= 0
-                || libc::read(fd, (&mut byte as *mut u8).cast(), 1) != 1 { break; }
+        let timeout = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted { continue; }
+            break;
         }
+        if ready == 0 { break; }
+        let read = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
+        if read < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted { continue; }
+            break;
+        }
+        if read != 1 { break; }
         // An unterminated OSC can be followed directly by the DA1 marker.
         if byte == b'[' && pending.starts_with(OSC) && pending.ends_with(b"\x1b") {
             pending.truncate(1);
@@ -94,16 +108,27 @@ fn read_reply(fd: RawFd) -> (Option<[u8; 3]>, Startup) {
             Reply::End => { done = true; break; }
             Reply::Background(value) => color = value,
             Reply::Input => {
+                // Never spill an already-identified OSC 11 / DA1 reply into user input.
+                let was_reply = is_reply_prefix(&pending);
                 // A new ESC can start a reply immediately after an ordinary Escape key.
                 if byte == 27 { pending.pop(); }
-                input.append(&mut pending);
+                if was_reply {
+                    let keep_byte = byte != 27 && !(0x20..=0x7e).contains(&byte);
+                    pending.clear();
+                    if keep_byte { input.push(byte); }
+                } else {
+                    input.append(&mut pending);
+                }
                 if byte == 27 { pending.push(byte); }
                 continue;
             }
         }
         pending.clear();
     }
-    let late = (!done).then(|| LateReplyFilter { held: startup_keys(&pending), pending });
+    let late = (!done).then(|| LateReplyFilter {
+        held: if is_reply_prefix(&pending) { Vec::new() } else { startup_keys(&pending) },
+        pending,
+    });
     (color, Startup { keys: startup_keys(&input), late })
 }
 
@@ -155,6 +180,14 @@ impl LateReplyFilter {
     // Crossterm normally consumes DA1 itself. OSC and ST arrive as Alt+] and Alt+\,
     // or as separate Escape and character events when split across reads.
     pub fn feed(&mut self, key: KeyEvent, keys: &mut Vec<KeyEvent>) -> bool {
+        let was_reply = is_reply_prefix(&self.pending);
+        if matches!(key.code, KeyCode::Char('[')) && key.modifiers.is_empty()
+            && self.pending.starts_with(OSC) && self.pending.ends_with(b"\x1b")
+        {
+            // An unterminated OSC can be followed directly by the DA1 marker.
+            self.pending.truncate(1);
+            self.held.clear();
+        }
         let start = self.pending.len();
         match (key.code, key.modifiers) {
             (KeyCode::Char(c @ (']' | '[' | '\\')), KeyModifiers::ALT) => self.pending.extend([27, c as u8]),
@@ -164,16 +197,21 @@ impl LateReplyFilter {
             _ => self.pending.push(0xff),
         }
         match classify(&self.pending) {
-            Reply::Pending => { self.held.push(key); return false; }
-            Reply::End => return true,
+            Reply::Pending => {
+                if is_reply_prefix(&self.pending) { self.held.clear(); } else { self.held.push(key); }
+                return false;
+            }
+            Reply::End => { self.held.clear(); return true; }
             Reply::Background(_) => self.held.clear(),
             Reply::Input => {
-                keys.append(&mut self.held);
+                if was_reply { self.held.clear(); } else { keys.append(&mut self.held); }
                 if start > 0 && self.pending[start] == 27 {
                     self.pending.clear();
                     return self.feed(key, keys);
                 }
-                keys.push(key);
+                if !was_reply || self.pending[start] == 0xff {
+                    keys.push(key);
+                }
             }
         }
         self.pending.clear();
@@ -181,7 +219,7 @@ impl LateReplyFilter {
     }
 
     pub fn expire(self, keys: &mut Vec<KeyEvent>) {
-        if !self.pending.starts_with(OSC) && !self.pending.starts_with(DA) {
+        if !is_reply_prefix(&self.pending) {
             keys.extend(self.held);
         }
     }
@@ -294,6 +332,50 @@ mod tests {
             }
             filter.expire(&mut keys);
             assert_eq!(keys, ordinary.repeat(2));
+        }
+    }
+
+    #[test]
+    fn malformed_or_unterminated_replies_never_leak_and_preserve_real_keys() {
+        // An unterminated OSC 11 interrupted by Enter during raw probe must not leak OSC bytes
+        // and must preserve the real Enter key before DA1 ends the probe.
+        let (rx, mut tx) = io::pipe().unwrap();
+        tx.write_all(b"\x1b]11;rgb:12/34\r\x1b[?1;2c").unwrap();
+        drop(tx);
+        let (color, startup) = read_reply(rx.as_raw_fd());
+        assert!(color.is_none() && startup.late.is_none());
+        assert_eq!(startup.keys, [KeyCode::Enter.into()]);
+
+        // Partial OSC 11 handed off to LateReplyFilter followed by a real navigation key:
+        // OSC bytes must never leak and the real key must survive.
+        let (rx, mut tx) = io::pipe().unwrap();
+        tx.write_all(b"\x1b]11;rgb:1a1a/1b").unwrap();
+        drop(tx);
+        let Startup { mut keys, late } = read_reply(rx.as_raw_fd()).1;
+        let mut filter = late.unwrap();
+        assert!(!filter.feed(KeyCode::Down.into(), &mut keys));
+        assert_eq!(keys, [KeyCode::Down.into()]);
+
+        // Partial OSC 11 handed off to LateReplyFilter that simply expires must not leak bytes.
+        let (rx, mut tx) = io::pipe().unwrap();
+        tx.write_all(b"\x1b]11;rgb:1a1a/1b").unwrap();
+        drop(tx);
+        let Startup { mut keys, late } = read_reply(rx.as_raw_fd()).1;
+        late.unwrap().expire(&mut keys);
+        assert!(keys.is_empty());
+
+        // Unterminated OSC 11 followed directly by DA1 (both separate Esc+[ and Alt+[).
+        let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        for da_start in [vec![KeyCode::Esc.into(), KeyCode::Char('[').into()], vec![alt('[')]] {
+            let mut filter = LateReplyFilter { pending: b"\x1b]11;rgb:1a1a".to_vec(), held: vec![] };
+            let mut keys = vec![];
+            let mut done = false;
+            for key in da_start.into_iter().chain(startup_keys(b"?62;4c")) {
+                assert!(!done);
+                done = filter.feed(key, &mut keys);
+            }
+            assert!(done);
+            assert!(keys.is_empty());
         }
     }
 }

@@ -133,7 +133,10 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup) -> R
         if late.is_some() && Instant::now() >= expires && let Some(filter) = late.take() {
             filter.expire(&mut keys);
         }
-        let wait = Duration::from_millis(if animating { 33 } else { 500 });
+        let mut wait = Duration::from_millis(if animating { 33 } else { 500 });
+        if late.is_some() {
+            wait = wait.min(expires.saturating_duration_since(Instant::now()));
+        }
         if keys.is_empty() && event::poll(wait)? {
             // Drain a queued reply without redrawing the screen for each hex digit.
             loop {

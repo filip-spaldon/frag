@@ -1127,3 +1127,26 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   Answer whitespace, hard-linked attachments and tracking switches during driver drain. See REVIEW-CODEX.md.
 - Added seven tests. Verified with `NO_COLOR` unset: offline build, strict workspace all-targets
   Clippy 0 warnings, and 849 workspace tests passed (0 failed, 2 ignored).
+
+### 2026-12-14 — Audit of 0f2951b, 5cd2857 and 03983bb
+
+- `0f2951b` (`src/tui/background.rs`, `src/tui/mod.rs`): fixed three terminal reply-handling bugs:
+  (1) malformed or partial `OSC 11` / `DA1` prefixes could spill into user input during raw probe
+  or `LateReplyFilter`, and non-printable/navigation keys (`0xff`, `\r`) arriving after a partial
+  OSC reply could be swallowed or leak OSC bytes; added printable-ASCII check on OSC bodies,
+  discarded reply prefixes instead of flushing them to keys, preserved real interrupting keys, and
+  handled unterminated OSC followed directly by DA1 in `LateReplyFilter`;
+  (2) retried `libc::poll`/`libc::read` on `EINTR` and clamped sub-millisecond poll timeouts to
+  `1 ms`;
+  (3) clamped `event::poll` wait to the `LateReplyFilter` expiry so a held `Esc` flushes promptly.
+  Added `malformed_or_unterminated_replies_never_leak_and_preserve_real_keys`.
+- `5cd2857` (slimmer role launches): verified approvals, edit-hook tracking, `permissions` denies,
+  login, read-only role boundaries, `0600` private settings + cleanup, direct `frag claude|codex|agy`
+  homes, `security-guidance` restricted to Reviewer only, and tightened `--tools`/`features` test
+  assertions — no regressions found.
+- `03983bb` (`memory_file_hashes`): verified on an isolated temporary SQLite backup copy of the real
+  v9 DB (420 sessions, 466 segments, 32,935 items, 323 memory pages, 1,524 tags, 44 links, 1 crew);
+  all counts preserved, 323/323 hashes populated, `PRAGMA integrity_check` = `ok`,
+  `PRAGMA foreign_key_check` = 0 errors.
+- Verified with `NO_COLOR` unset: offline build, strict workspace all-targets Clippy 0 warnings,
+  850 workspace tests passed (0 failed, 2 ignored), and `capture_crew` passed.

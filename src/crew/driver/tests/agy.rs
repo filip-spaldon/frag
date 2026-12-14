@@ -155,6 +155,11 @@ fn agy_quota_preserves_reported_reset_time() -> Result<()> {
     driver.active = Some((91, Role::Executor));
     driver.frame(serde_json::from_str(lines.next().unwrap())?)?;
     assert!(matches!(driver.events[0], DriverEvent::RateLimited { resets_at: None }));
+    assert_eq!(quota_reset("Individual quota reached. Resets in 8m28s.", 1_000), Some(1_000 + 8 * 60 + 28));
+    assert_eq!(quota_reset("Resets in 1h5m28s.", 1_000), Some(1_000 + 3600 + 5 * 60 + 28));
+    assert_eq!(quota_reset("Resets in 2d 3hrs, 10 mins and 5 secs.", 1_000), Some(1_000 + 2 * 86400 + 3 * 3600 + 10 * 60 + 5));
+    assert_eq!(quota_reset("Resets in 5 months.", 1_000), None);
+    assert_eq!(quota_reset("Resets in 10ms.", 1_000), None);
     Ok(())
 }
 

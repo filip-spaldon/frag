@@ -1256,3 +1256,12 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   `crew_approval_card_offers_session_read_folder_and_command_buttons`) and extended Agy driver tests.
 - With NO_COLOR unset, offline build, strict workspace all-targets Clippy (0 warnings),
   full workspace tests (875 passed, 0 failed, 2 ignored), and `capture_crew` (1 passed) all passed.
+
+### 2026-12-14 · Antigravity compact quota reset duration parsing
+- Fixed `quota_reset` in `src/crew/driver/agy.rs` to parse compact shorthand durations emitted by
+  Agy (e.g. `Resets in 8m28s.`, `1h5m28s`, `2d 3hrs`) alongside spelled-out units, while rejecting
+  unknown units (`months`, `ms`), so auto-resume schedules the actual reset time instead of reporting
+  `reset time unknown`.
+- Extended `agy_quota_preserves_reported_reset_time` in `src/crew/driver/tests/agy.rs`.
+- With NO_COLOR unset, offline build, strict workspace all-targets Clippy (0 warnings),
+  full workspace tests (875 passed, 0 failed, 2 ignored), and `capture_crew` (1 passed) all passed.

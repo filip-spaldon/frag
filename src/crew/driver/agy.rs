@@ -348,24 +348,39 @@ fn limited(text: &str) -> bool {
 
 fn quota_reset(text: &str, now: i64) -> Option<i64> {
     use std::sync::LazyLock;
-    static RESET: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
-        r"(?i)\b(?:will reset|resets?) in ((?:[0-9]+\s+(?:days?|hours?|minutes?|seconds?)(?:,\s*|\s+and\s+|\s+)?)+)"
+    static PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r"(?i)\b(?:will reset|resets?) in\s+"
     ).expect("valid quota reset regex"));
-    let duration = RESET.captures(text)?.get(1)?.as_str();
-    let mut parts = duration.split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|part| !part.is_empty() && !part.eq_ignore_ascii_case("and"));
+    let mut rest = &text[PREFIX.find(text)?.end()..];
     let mut reset = now;
-    while let Some(number) = parts.next() {
-        let seconds = match parts.next()?.to_ascii_lowercase().trim_end_matches('s') {
-            "day" => 86400,
-            "hour" => 3600,
-            "minute" => 60,
-            "second" => 1,
+    let mut matched = false;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if let Some(after_and) = rest.get(..3).filter(|p| p.eq_ignore_ascii_case("and"))
+            .and_then(|_| rest.get(3..))
+            .filter(|tail| tail.starts_with(char::is_whitespace))
+        {
+            rest = after_and.trim_start();
+        }
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 { break; }
+        let number = rest[..digits].parse::<i64>().ok()?;
+        let after_num = rest[digits..].trim_start();
+        let letters = after_num.bytes().take_while(u8::is_ascii_alphabetic).count();
+        if letters == 0 { break; }
+        let seconds = match after_num[..letters].to_ascii_lowercase().as_str() {
+            "d" | "day" | "days" => 86400,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            _ if matched => break,
             _ => return None,
         };
-        reset = reset.checked_add(number.parse::<i64>().ok()?.checked_mul(seconds)?)?;
+        reset = reset.checked_add(number.checked_mul(seconds)?)?;
+        matched = true;
+        rest = &after_num[letters..];
     }
-    Some(reset)
+    matched.then_some(reset)
 }
 
 fn string(value: &Value) -> String { value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()) }

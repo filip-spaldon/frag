@@ -5606,3 +5606,53 @@ fn turn_usage_records_tokens_cache_unknowns_and_dispatch_reason() -> Result<()> 
     assert_eq!(runtime(&fixture, sid)?["tokens"], 15);
     Ok(())
 }
+
+#[test]
+fn memory_pass_skips_continuation_with_single_simple_task() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![
+            direct(),
+            vec![message("First done.")],
+            vec![message("Saved memory once.")],
+            vec![call("crew_run", json!({"role":"executor","level":"simple","instruction":"Quick follow-up"}))],
+            vec![message("Simple follow-up done.")],
+            vec![call("crew_run", json!({"role":"executor","level":"normal","instruction":"Real follow-up"}))],
+            vec![message("Normal follow-up done.")],
+            vec![message("Saved memory twice.")],
+        ]),
+        (Role::Executor, vec![
+            vec![write("sample", "first"), done()],
+            vec![write("sample", "simple"), done()],
+            vec![write("sample", "normal"), done()],
+        ]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig {
+        changes: Changes::Snapshots, memory: Memory::Auto, test: Check::Off, review: Check::Off, ..off()
+    })?;
+    let sid = engine.id().to_owned();
+    drive(&mut engine)?;
+    assert_eq!(memory_passes(&fixture, &sid)?, 1);
+    // Continuing with a single simple task must NOT trigger another memory pass.
+    engine.command(Command::Message("Small tweak".into()))?;
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    assert_eq!(memory_passes(&fixture, &sid)?, 1);
+    // Continuing with a normal task still runs the memory pass.
+    engine.command(Command::Message("Bigger follow-up".into()))?;
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    assert_eq!(memory_passes(&fixture, &sid)?, 2);
+    Ok(())
+}
+
+#[test]
+fn planner_and_wrapup_prompts_cover_minimal_tasks_deployment_and_sandbox_limits() {
+    let planner = prompts::default_prompt(Role::Planner).to_ascii_lowercase();
+    assert!(planner.contains("few tasks"), "{planner}");
+    assert!(planner.contains("deploy") || planner.contains("restart"), "{planner}");
+    assert!(planner.contains("sandbox"), "{planner}");
+    let coordinator = prompts::default_prompt(Role::Coordinator).to_ascii_lowercase();
+    assert!(coordinator.contains("sandbox"), "{coordinator}");
+    let tester = prompts::default_prompt(Role::Tester).to_ascii_lowercase();
+    assert!(tester.contains("sandbox"), "{tester}");
+}

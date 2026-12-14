@@ -2639,8 +2639,17 @@ fn begin_turn(db: &Connection, sid: &str, state: &mut Runtime, assignment: Assig
 
 fn schedule_memory_pass(db: &Connection, sid: &str, state: &mut Runtime, tracker: &Tracker) -> Result<bool> {
     let tasks = db::tasks(db, sid)?;
-    let accepted = tasks.iter().filter(|task| task.status == TaskStatus::Accepted).count();
-    if accepted <= state.memory_accepted.unwrap_or(accepted) {
+    let accepted_tasks: Vec<&Task> = tasks.iter().filter(|task| task.status == TaskStatus::Accepted).collect();
+    let accepted = accepted_tasks.len();
+    let prev = state.memory_accepted.unwrap_or(accepted);
+    if accepted <= prev {
+        return Ok(false);
+    }
+    // A continuation with a single simple task does not warrant another memory pass.
+    if prev > 0 && accepted - prev == 1
+        && state.levels.get(&accepted_tasks[accepted - 1].id).copied() == Some(Level::Simple)
+    {
+        state.memory_accepted = Some(accepted);
         return Ok(false);
     }
     // One trivial task teaches nothing: no second task, no changed file, no failed check.

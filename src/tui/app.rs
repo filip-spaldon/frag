@@ -3298,6 +3298,13 @@ impl App {
         };
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char(',') => return,
+            KeyCode::Char('m') if f.tab == Tab::Config => {
+                let enabled = !self.ctx.cfg.frag.mouse;
+                match crate::config::set_mouse(&self.ctx.paths, enabled) {
+                    Ok(()) => self.ctx.cfg.frag.mouse = enabled,
+                    Err(error) => self.error(format!("{error:#}")),
+                }
+            }
             KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => {
                 f.tab = tab_at(1);
                 f.sel = 0;

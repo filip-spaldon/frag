@@ -205,6 +205,7 @@ pub struct AgentsCfg {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct FragCfg {
+    pub mouse: bool,
     /// Agents frag runs (`claude`, `codex`).
     pub agents: Vec<String>,
     /// False until `frag setup` ran (no `[frag]` table yet).
@@ -214,7 +215,7 @@ pub struct FragCfg {
 
 impl Default for FragCfg {
     fn default() -> Self {
-        FragCfg { agents: vec!["claude".into(), "codex".into()], configured: false }
+        FragCfg { mouse: true, agents: vec!["claude".into(), "codex".into()], configured: false }
     }
 }
 
@@ -998,6 +999,14 @@ fn edit_config(paths: &Paths, change: impl FnOnce(&mut toml_edit::DocumentMut) -
     config.crew.validate()?;
     if let Some(previous) = previous { backup_text(&path, &previous)?; }
     write_private_file(&path, &text)
+}
+
+pub fn set_mouse(paths: &Paths, enabled: bool) -> Result<()> {
+    edit_config(paths, |doc| {
+        let frag = doc.entry("frag").or_insert(toml_edit::table());
+        frag.as_table_like_mut().context("invalid frag table")?.insert("mouse", toml_edit::value(enabled));
+        Ok(())
+    })
 }
 
 /// The `[crew.presets]` table of a document, when there is one.

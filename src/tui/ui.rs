@@ -1206,6 +1206,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::Usage(u) => return draw_usage(f, u, app, area),
         Dialog::Help if matches!(app.screen, Screen::Console(_)) => {
             let keys = [
+                ("Shift + drag", "Select text if supported by the terminal"),
                 ("Esc", "Close card or go back"), ("Tab", "Switch input and panel"),
                 ("↑↓ / PgUp / PgDn", "Read the card or scroll the panel"),
                 ("Ctrl+O", "Expand or fold all Chat steps"),
@@ -1239,6 +1240,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             let quit_pair = format!("{}  esc", k.get(KeyAction::Quit));
             let view_pair = if k.get(KeyAction::View) == "tab" { "tab  A".into() } else { k.get(KeyAction::View).to_string() };
             let keys: Vec<(String, &'static str)> = vec![
+                ("Shift+drag".into(), "Select text if supported by the terminal"),
                 ("↑↓  j k".into(), "Move"),
                 ("g  G".into(), "Top / bottom"),
                 ("enter".into(), "Open a crew, or continue an old session as one"),
@@ -1920,6 +1922,9 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         } else {
             vec![("←→", "Tab", 1), ("↑↓", "Move", 2)]
         };
+        if st.tab == settings::Tab::Config {
+            keys.insert(0, ("m", if app.ctx.cfg.frag.mouse { "Mouse on" } else { "Mouse off" }, 0));
+        }
         if st.tab == settings::Tab::Memory {
             let has_remote = !app.ctx.cfg.workspaces.remote.is_empty();
             let has_rw = app.ctx.cfg.workspaces.remote.iter().any(|w| {

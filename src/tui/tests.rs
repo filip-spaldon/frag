@@ -6190,3 +6190,21 @@ fn crew_question_mark_follows_card_and_panel_focus() -> anyhow::Result<()> {
     assert!(matches!(fx.app.dialog, Some(Dialog::Help)));
     Ok(())
 }
+
+#[test]
+fn mouse_setting_defaults_on_and_persists_without_losing_comments() -> anyhow::Result<()> {
+    let mut fx = fx();
+    let path = fx.app.ctx.paths.config_dir.join("config.toml");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(&path, "[frag]\n# keep this\n")?;
+    fx.app.on_key(ch(','));
+    fx.app.on_key(code(KeyCode::Left));
+    assert!(render(&mut fx.app, 120, 30).contains("Mouse on"));
+    fx.app.on_key(ch('m'));
+    assert!(render(&mut fx.app, 120, 30).contains("Mouse off"));
+    let saved = std::fs::read_to_string(&path)?;
+    assert!(saved.contains("# keep this") && saved.contains("mouse = false"));
+    fx.app.on_key(ch('m'));
+    assert!(render(&mut fx.app, 120, 30).contains("Mouse on"));
+    Ok(())
+}

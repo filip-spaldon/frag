@@ -589,6 +589,10 @@ borders. Palette 0, 7 and 15 are never a text color on the default background (l
 set them to the background color); palette 8 and 15 only appear together (selection and chat fallback).
 `NO_COLOR` leaves bold, italic and reversed text only. Empty quota cells use ░.
 
+**Mouse.** Button and wheel reporting is on by default. Settings → Config → `m`
+changes `[frag] mouse` immediately. Shift-drag selects text on terminals that support it.
+Suspension, editor handoff and TUI exit release the terminal. The OSC probe runs before capture.
+
 **Text fields.** All text inputs share the terminal's block cursor. Left and Right move by
 grapheme; Ctrl+Left/Right and Alt+B/F move by word. Home and End go to the ends of the
 logical line. Ctrl+W and Alt+Backspace delete back one word, Ctrl+U deletes to the start,

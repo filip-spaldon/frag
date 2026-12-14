@@ -30,12 +30,28 @@ use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use std::io::{IsTerminal, Stdout, stdout};
+use std::io::{IsTerminal, Stdout, Write, stdout};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
+// Normal button tracking and SGR coordinates. No motion reports.
+fn capture(enabled: bool) -> Result<()> {
+    let mut out = stdout().lock();
+    out.write_all(if enabled { b"\x1b[?1006h\x1b[?1000h" } else { b"\x1b[?1000l\x1b[?1006l" })?;
+    out.flush()?;
+    Ok(())
+}
+
+static SUSPEND: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn suspend_request(_: libc::c_int) {
+    SUSPEND.store(true, Ordering::Relaxed);
+}
+
 fn leave() {
+    let _ = capture(false);
     let _ = disable_raw_mode();
     let _ = execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen, SetCursorStyle::DefaultUserShape, Show);
 }
@@ -77,8 +93,9 @@ pub fn run() -> Result<()> {
         leave();
         prev(info);
     }));
-    let startup = enter(None)?;
+    let previous = unsafe { libc::signal(libc::SIGTSTP, suspend_request as *const () as libc::sighandler_t) };
     let res = (|| -> Result<()> {
+        let startup = enter(None)?;
         let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
         let mut app = App::new(ctx);
         app.live = crate::live::Live::start(&app.ctx.paths);
@@ -89,6 +106,7 @@ pub fn run() -> Result<()> {
         res
     })();
     leave();
+    if previous != libc::SIG_ERR { unsafe { libc::signal(libc::SIGTSTP, previous); } }
     res
 }
 
@@ -104,7 +122,18 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup) -> R
     let background::Startup { mut keys, mut late } = startup;
     // Start the window after indexing, since replies may already be queued on stdin.
     let expires = Instant::now() + Duration::from_secs(2);
+    let mut captured = false;
     while !app.quit {
+        if SUSPEND.swap(false, Ordering::Relaxed) {
+            leave();
+            captured = false;
+            unsafe { libc::raise(libc::SIGSTOP); }
+            enter(Some(term))?;
+        }
+        if captured != app.ctx.cfg.frag.mouse {
+            captured = app.ctx.cfg.frag.mouse;
+            capture(captured)?;
+        }
         // Poll faster while the UI shows live activity.
         let animating = app.tick();
         draw(term, app)?;
@@ -125,6 +154,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup) -> R
                 app::Pending::Edit { .. } | app::Pending::CrewEdit { .. } => {
                     // Suspend: normal screen, cooked mode, visible cursor.
                     leave();
+                    captured = false;
                     app.execute(p);
                     enter(Some(term))?;
                 }
@@ -156,6 +186,10 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup) -> R
             }
         }
         for key in keys.drain(..) {
+            if key.code == event::KeyCode::Char('z') && key.modifiers == event::KeyModifiers::CONTROL {
+                SUSPEND.store(true, Ordering::Relaxed);
+                continue;
+            }
             app.on_key(key);
             if app.quit { break; }
         }

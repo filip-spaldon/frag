@@ -395,3 +395,30 @@ fn codex_set_model_rejects_clearing_model_or_effort() -> Result<()> {
     assert_eq!(driver.set_model("other", Some("high"))?, Applied::NextTurn);
     Ok(())
 }
+
+#[test]
+fn codex_keeps_only_final_answer_and_falls_back_to_commentary_when_alone() -> Result<()> {
+    let mut driver = CodexDriver::test_driver()?;
+    driver.active = true;
+    driver.turn = Some("t1".into());
+    driver.frame(json!({"method":"item/started","params":{"threadId":"<thread>","item":{"type":"agentMessage","id":"c1","phase":"commentary"}}}))?;
+    driver.frame(json!({"method":"item/agentMessage/delta","params":{"threadId":"<thread>","itemId":"c1","delta":"English commentary"}}))?;
+    driver.frame(json!({"method":"item/completed","params":{"threadId":"<thread>","item":{"type":"agentMessage","id":"c1","phase":"commentary","text":"English commentary"}}}))?;
+    driver.frame(json!({"method":"item/started","params":{"threadId":"<thread>","item":{"type":"agentMessage","id":"f1","phase":"final_answer"}}}))?;
+    driver.frame(json!({"method":"item/agentMessage/delta","params":{"threadId":"<thread>","itemId":"f1","delta":"Finalna odpoved"}}))?;
+    driver.frame(json!({"method":"item/completed","params":{"threadId":"<thread>","item":{"type":"agentMessage","id":"f1","phase":"final_answer","text":"Finalna odpoved"}}}))?;
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"<thread>","turn":{"id":"t1","status":"completed","items":[]}}}))?;
+    assert!(driver.events.iter().all(|event| !matches!(event, DriverEvent::TextDelta(t) | DriverEvent::Message(t) if t.contains("English commentary"))));
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::Message(t) if t == "Finalna odpoved")));
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { text, .. } if text == "Finalna odpoved")));
+
+    // When a turn ends with commentary only and no final_answer, keep it so no reply is lost.
+    driver.events.clear();
+    driver.active = true;
+    driver.turn = Some("t2".into());
+    driver.frame(json!({"method":"item/completed","params":{"threadId":"<thread>","item":{"type":"agentMessage","id":"c2","phase":"commentary","text":"Only commentary"}}}))?;
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"<thread>","turn":{"id":"t2","status":"completed","items":[]}}}))?;
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::Message(t) if t == "Only commentary")));
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { text, .. } if text == "Only commentary")));
+    Ok(())
+}

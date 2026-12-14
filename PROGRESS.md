@@ -1265,3 +1265,15 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Extended `agy_quota_preserves_reported_reset_time` in `src/crew/driver/tests/agy.rs`.
 - With NO_COLOR unset, offline build, strict workspace all-targets Clippy (0 warnings),
   full workspace tests (875 passed, 0 failed, 2 ignored), and `capture_crew` (1 passed) all passed.
+
+### 2026-12-14 · Show only final reply instead of pre-tool Codex commentary
+- `CodexDriver` (`src/crew/driver/codex.rs`) now suppresses `agentMessage` items with
+  `phase = "commentary"` from `TextDelta`/`Message` and keeps them only as a `TurnDone` fallback
+  when a turn emits no `final_answer`.
+- Chat (`src/tui/crew_chat.rs`) hides an earlier `message` row within a turn when a later
+  `message` immediately follows it (ignoring hidden internal handoff tools such as `crew_run`),
+  cleaning up already-recorded sessions too.
+- Added 2 tests (`codex_keeps_only_final_answer_and_falls_back_to_commentary_when_alone`,
+  `chat_keeps_only_final_reply_when_pre_handoff_commentary_precedes_it`).
+- With NO_COLOR unset, offline build, strict workspace all-targets Clippy (0 warnings),
+  full workspace tests (877 passed, 0 failed, 2 ignored), and `capture_crew` (1 passed) all passed.

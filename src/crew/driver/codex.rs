@@ -30,6 +30,8 @@ pub(super) struct CodexDriver {
     interrupted: bool,
     structured: bool,
     text: String,
+    commentary: String,
+    commentary_items: BTreeSet<String>,
     /// Last reported thread totals: input (with cached input), cached input, output.
     usage: (u64, u64, u64),
     /// A resumed thread reports totals that include its earlier turns: they only set the baseline.
@@ -72,7 +74,7 @@ impl CodexDriver {
         Ok(Self {
             rpc, thread: thread.into(), model, effort: start.effort, start_request: None, turn: None,
             active: false, interrupt_pending: false, interrupted: false, structured: false,
-            text: String::new(), usage: (0, 0, 0), resumed: resume.is_some(), rate_limits: Value::Null, events, requests: BTreeMap::new(),
+            text: String::new(), commentary: String::new(), commentary_items: BTreeSet::new(), usage: (0, 0, 0), resumed: resume.is_some(), rate_limits: Value::Null, events, requests: BTreeMap::new(),
             pending_edits: BTreeMap::new(), started_items: BTreeSet::new(), completed_items: BTreeSet::new(),
         })
     }
@@ -125,7 +127,8 @@ impl CodexDriver {
                 if self.interrupt_pending { self.interrupt()?; }
             }
             "item/agentMessage/delta" | "item/plan/delta" => {
-                if let Some(text) = params["delta"].as_str() {
+                let ignored = params["itemId"].as_str().is_some_and(|id| self.commentary_items.contains(id));
+                if !ignored && let Some(text) = params["delta"].as_str() {
                     self.events.push_back(DriverEvent::TextDelta(text.into()));
                 }
             }
@@ -168,6 +171,8 @@ impl CodexDriver {
                 self.active = false;
                 self.requests.clear();
                 let message = error["message"].as_str().unwrap_or("Codex turn failed");
+                self.commentary_items.clear();
+                let commentary = std::mem::take(&mut self.commentary);
                 if is_rate_error(error) {
                     self.rate_limited();
                     self.events.push_back(DriverEvent::Message(message.into()));
@@ -176,8 +181,13 @@ impl CodexDriver {
                     self.text.clear();
                     return Ok(());
                 }
-                let structured = if self.structured { serde_json::from_str(&self.text).ok() } else { None };
-                self.events.push_back(DriverEvent::TurnDone { text: std::mem::take(&mut self.text), structured });
+                let mut text = std::mem::take(&mut self.text);
+                if text.trim().is_empty() && !commentary.trim().is_empty() {
+                    text = commentary;
+                    self.events.push_back(DriverEvent::Message(text.clone()));
+                }
+                let structured = if self.structured { serde_json::from_str(&text).ok() } else { None };
+                self.events.push_back(DriverEvent::TurnDone { text, structured });
             }
             "error" if params["willRetry"] != true => {
                 if is_rate_error(&params["error"]) {
@@ -208,9 +218,15 @@ impl CodexDriver {
         if completed && !self.completed_items.insert(id.into()) { return; }
         match kind {
             "agentMessage" | "plan" => {
+                let commentary = kind == "agentMessage" && item["phase"] == "commentary";
+                if commentary { self.commentary_items.insert(id.into()); }
                 if completed && let Some(text) = item["text"].as_str().filter(|s| !s.is_empty()) {
-                    if kind == "agentMessage" { self.text = text.into(); }
-                    self.events.push_back(DriverEvent::Message(text.into()));
+                    if commentary {
+                        self.commentary = text.into();
+                    } else {
+                        if kind == "agentMessage" { self.text = text.into(); }
+                        self.events.push_back(DriverEvent::Message(text.into()));
+                    }
                 }
             }
             "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall"
@@ -476,6 +492,9 @@ impl Driver for CodexDriver {
         self.started_items.clear();
         self.pending_edits.clear();
         self.completed_items.clear();
+        self.text.clear();
+        self.commentary.clear();
+        self.commentary_items.clear();
         Ok(())
     }
 

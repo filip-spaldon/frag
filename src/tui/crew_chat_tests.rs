@@ -659,3 +659,18 @@ fn approval_outcomes_fold_long_lines_and_stay_with_their_role() -> Result<()> {
     assert!(closed.contains("▸ 3 steps") && !closed.contains("Remembered path") && closed.contains("▾ thinking"), "{closed}");
     Ok(())
 }
+
+#[test]
+fn chat_keeps_only_final_reply_when_pre_handoff_commentary_precedes_it() {
+    let mut fx = Fixture::new();
+    let turn = fx.turn(Role::Coordinator, "codex", "gpt", "low", 1);
+    fx.in_turn(turn, "message", "All 15 tests passed. Moving on.", Value::Null);
+    let call = fx.in_turn(turn, "tool_start", r#"{"role":"executor"}"#, json!({"name":"mcp__frag__crew_run"}));
+    fx.add("tool_result", Some(Role::Coordinator), Some(call), "Action queued.", json!({"ok":true}));
+    fx.in_turn(turn, "message", "Ovladac presiel testami. Nasleduje widget.", Value::Null);
+    fx.add("task_dispatched", Some(Role::Coordinator), Some(turn), "Task 3 to Executor", json!({"try":1}));
+    fx.handoff(turn, "crew_run", json!({"role":"executor","task":3}));
+    let rendered = fx.render(108, 20);
+    assert!(rendered.contains("Ovladac presiel testami. Nasleduje widget."), "{rendered}");
+    assert!(!rendered.contains("All 15 tests passed."), "{rendered}");
+}

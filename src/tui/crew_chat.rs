@@ -383,6 +383,7 @@ impl Chat {
             }
             "handoff" => {
                 self.hide_tool(speaker, &event.text);
+                self.hide_superseded_messages(speaker);
                 if matches!(event.text.as_str(), "crew_test" | "crew_review") && !args.is_null() {
                     for row in self.rows.iter_mut().rev().take_while(|row| row.event.parent_id == event.parent_id) {
                         if row.event.kind == "check_failed" {
@@ -460,6 +461,8 @@ impl Chat {
             self.tools.insert(event.id, self.rows.len());
         }
 
+        let is_message = kind == "message";
+        let message_speaker = speaker;
         if matches!(kind, "accepted" | "paused" | "resumed" | "stopped" | "approvals" | "role_changed" | "plan"
             | "snapshot" | "task" | "continued" | "handback" | "undo" | "post_review" | "level" | "planner_first" | "branch_finished"
             | "review_start" | "memory_pass" | "memory_error" | "settings")
@@ -468,6 +471,7 @@ impl Chat {
             speaker = Speaker::Rule;
         }
         self.rows.push(ChatRow { event, speaker, depth, sub, run, tool, args, note, hidden: false });
+        if is_message { self.hide_superseded_messages(message_speaker); }
     }
 
     pub(super) fn plan_context(&self, turn: i64, plan: i64) -> (Vec<(&'static str, &str)>, Vec<String>) {
@@ -516,6 +520,28 @@ impl Chat {
             .find(|row| !row.hidden && row.tool.as_ref().is_some_and(|tool| tool.name == name))
         {
             row.hidden = true;
+        }
+    }
+
+    /// When a turn has a final message immediately following an earlier message (ignoring hidden
+    /// rows such as internal `crew_run` handoffs), keep only the final reply visible.
+    fn hide_superseded_messages(&mut self, speaker: Speaker) {
+        if !matches!(speaker, Speaker::Role(_, Some(_), _)) { return; }
+        let mut seen_message = false;
+        for row in self.rows.iter_mut().rev()
+            .take_while(|row| row.speaker == speaker || row.speaker == Speaker::Rule
+                || matches!(row.event.kind.as_str(), "answer" | "ask_user"))
+        {
+            if row.speaker != speaker || row.hidden { continue; }
+            if row.event.kind == "message" {
+                if seen_message {
+                    row.hidden = true;
+                } else {
+                    seen_message = true;
+                }
+            } else {
+                seen_message = false;
+            }
         }
     }
 

@@ -1635,7 +1635,9 @@ active gives way to the title and State.
   count, breakdown and latest unfinished tool. Steps include tools, thinking, progress and
   approvals. An approval and its answer count once. A single step appears directly. Antigravity's
   ACP thought chunks form a thinking row. An ordinary Antigravity message immediately before
-  a tool call in the same turn becomes a progress note.
+  a tool call in the same turn becomes a progress note. Codex `commentary` messages are suppressed
+  whenever the turn produces a `final_answer`, and Chat keeps only the final reply when an earlier
+  message immediately precedes it across hidden handoff tools.
   `enter` on a group shows or hides its steps. Thinking and progress start as one-line previews.
   They open individually with `enter`, as do tools with details and long or multiline approvals.
   In the Chat panel or Message input, `Ctrl+O` expands all steps across roles. Individual steps

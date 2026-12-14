@@ -5928,3 +5928,21 @@ fn crew_plan_header_prefers_role_model_over_turn_default() -> anyhow::Result<()>
     assert!(header.contains("claude-opus-5-5") && !header.contains("default"), "{header}\n{out}");
     Ok(())
 }
+
+#[test]
+fn crew_answer_preserves_indentation_and_trailing_spaces() -> anyhow::Result<()> {
+    use super::console::{Action, Console};
+    use crate::crew::engine::Command;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Answer whitespace")?;
+    let mut console = Console::open(&fx.app.ctx, sid.clone(), false)?;
+    let waiting = json!({"Question":{"id":0,"asking":{"role":"executor"},"text":"Which line?","options":[]}});
+    let id = crew_wait(&fx, &sid, waiting, ("ask_user", "Which line?", json!(null)))?;
+    console.refresh(&fx.app.ctx)?;
+    let line = "    return value  ";
+    console.paste(&fx.app.ctx, line)?;
+    assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
+        Some(Action::Reply(Command::Answer(answer), request)) if answer == line && request == id));
+    Ok(())
+}

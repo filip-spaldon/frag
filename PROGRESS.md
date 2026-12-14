@@ -1120,3 +1120,10 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   `sync_backward_compat_inference_and_preserves_salience_on_edit` 25/25 runs passed,
   13/13 `memory::index::tests` passed, and 842 workspace tests passed (0 failed, 2 ignored;
   +1 new deterministic regression test).
+
+### 2026-12-14 — Second review of 0886b60 and 37950d2
+
+- Fixed unknown legacy effort, unclassified harder questions in assume mode, duplicated user text,
+  Answer whitespace, hard-linked attachments and tracking switches during driver drain. See REVIEW-CODEX.md.
+- Added seven tests. Verified with `NO_COLOR` unset: offline build, strict workspace all-targets
+  Clippy 0 warnings, and 849 workspace tests passed (0 failed, 2 ignored).

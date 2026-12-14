@@ -1041,7 +1041,8 @@ protocol frames (`tests/fixtures/crew/`, §8.4) cover the engine without real ag
 - One live driver and one native session per role while compatible. SQLite records the native ID
   and whether the last turn finished cleanly. The engine clears that flag before sending another
   turn. A new process tries the agent's native resume when the saved agent, model, effort, role access,
-  subagent allowance, prompt and write-role approval mode match. An interrupted or incompatible
+  subagent allowance, prompt and write-role approval mode match. A missing saved effort requires a fresh session.
+  An interrupted or incompatible
   session, or a rejected resume before work begins, starts a new session seeded with a compact render
   of frag's transcript (task card, decisions, a summary and the last turns). Details stay reachable
   through `history_*`. Each process gets a new MCP binding, including when it resumes a session.
@@ -1111,7 +1112,7 @@ changes the Executor's access, approvals, hooks, tools or subagent allowance. Ro
 uses configured roles at every level. The New session dialog defaults to
 `auto`. The `/routing auto|fixed` command changes the saved setting starting with the next task. A failed check
 or an ordinary Executor `crew_ask` with `harder: true` raises the task one level for the next try
-and records the escalation. Sensitive questions still go to the user. After each task
+and records the escalation. Sensitive questions still go to the user. In assume mode this includes questions without explicit scope, even with `harder`. After each task
 with changes the enabled checks run as configured, Tester then Reviewer. A failed check goes back to the Executor.
 After `max_tries` (3) the Coordinator asks you. A role that ends a turn without its tool gets one
 follow-up turn. Crew tools queue actions that the engine applies when the turn ends; their replies
@@ -1124,7 +1125,8 @@ outcome without tools. Each Executor turn gives the exact `crew_done` fields, `s
 `verification`; the task ID is implicit. The crew resumes from SQLite after a crash.
 
 **Role handoffs.** Every role receives verbatim user messages for the goal, user answers and
-decisions, and the task's level. A message received during work is available to subsequent turns.
+decisions, and the task's level. A message received during work is available to subsequent turns. Role addresses remain in the original text.
+Queued steering and fix notes reach the role through the user event, once per handoff.
 The Planner receives shared memory hits and earlier findings. The Executor receives the task,
 verification, plan details and earlier results with changed files. Retries include the full
 failure or finding. The Tester receives the task, verification, Executor report and changed files.
@@ -1202,7 +1204,7 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   SSH and frag directories are protected by absolute path. frag never pushes.
 - `off`: edited files only, listed from events; no undo.
 - `/changes` chooses the tracking mode for the next task and is refused while a task is running or
-  blocked, a review is in progress, a role turn is active, or the crew is waiting on permission/retry.
+  blocked, a review is in progress, a role turn is active or still draining, or the crew is waiting on permission/retry.
   Entering Git requires a clean repository root. Earlier tasks keep their original Diff and undo.
   A crew branch stays available for finishing while another mode is active.
 - Undo names the task, selected file or files, source snapshot or commit, and effect. It requires
@@ -1245,7 +1247,7 @@ context with `crew_answer` or forwards it with `crew_ask_user`. At most `max_que
 (3) per task; then the Coordinator decides or asks you. Sensitive questions (scope, deletion,
 outside files, public actions) always reach you. The question card names the asking role and shows the Coordinator's reason when supplied. Options scroll into view and the tenth
 option uses `0`. A digit submits an option after the full text has been displayed. The Answer
-buffer belongs to the request and accepts literal slash-prefixed text. F4 switches between
+buffer belongs to the request and preserves surrounding whitespace and literal slash-prefixed text. F4 switches between
 answer and slash-command input. The message draft returns after the question. Replies carry the
 request ID, and the engine rejects stale replies. Chat shows a Coordinator
 answer’s recorded reason and memory attribution, and each workflow rule can be selected on its own.
@@ -1563,7 +1565,7 @@ active gives way to the title and State.
   `[image 1 · 1101x141]`; Backspace at the start of the field removes the last attachment. A message
   can attach up to ten PNG, JPEG, WebP or GIF files of at most 5 MiB each, and each turn forwards at
   most the ten most recent goal images. Protected files (including through symlinked frag data roots)
-  and symbolic links are rejected.
+  and symbolic links are rejected. Files with multiple hard links are also refused to prevent aliases of protected files.
   The session keeps private copies (0600) until purge. Claude receives image content blocks,
   Codex receives verified `localImage` items, and Agy receives ACP image blocks. When the Coordinator
   delegates, roles receive the goal's images along with the user's message.

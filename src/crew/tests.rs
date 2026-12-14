@@ -4171,11 +4171,11 @@ fn repeated_identical_user_message_is_delivered_verbatim() -> Result<()> {
 }
 
 #[test]
-fn crew_ask_harder_without_scope_escalates_under_assume_but_sensitive_does_not() -> Result<()> {
+fn crew_ask_harder_ordinary_escalates_under_assume_but_sensitive_does_not() -> Result<()> {
     let escalate_script = Script([
         (Role::Coordinator, vec![vec![run_at(Some("simple"), "Lookup")], vec![message("Done.")]]),
         (Role::Executor, vec![
-            vec![call("crew_ask", json!({"question":"Needs more work","harder":true}))],
+            vec![call("crew_ask", json!({"question":"Needs more work","harder":true,"scope":"ordinary"}))],
             vec![done()],
         ]),
     ].into());
@@ -4247,5 +4247,98 @@ fn crew_status_resolves_by_task_id_when_id_differs_from_number() -> Result<()> {
     assert_eq!(details["task"]["id"], task.id);
     assert_eq!(details["task"]["details_md"], "Look up current value");
     assert_eq!(details["reports"][0]["report"]["verification"], "Verified value");
+    Ok(())
+}
+
+#[test]
+fn assume_requires_user_confirmation_for_unclassified_harder_questions() -> Result<()> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![vec![run_at(Some("simple"), "Lookup")],
+            vec![call("crew_ask_user", json!({"question":"Delete it?","for":2}))]]),
+        (Role::Executor, vec![vec![call("crew_ask", json!({"question":"Delete it?","harder":true}))]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig { questions: Questions::Assume, ..off() })?;
+    drive(&mut engine)?;
+    assert_eq!(db::crew(&fixture.store()?.conn, engine.id())?.status, "waiting");
+    assert!(texts(&fixture, engine.id(), "level")?.is_empty());
+    assert_eq!(db::tasks(&fixture.store()?.conn, engine.id())?[0].tries, 1);
+    Ok(())
+}
+
+#[test]
+fn unknown_legacy_effort_does_not_match_default_on_restore() -> Result<()> {
+    let script = Script([(Role::Coordinator, vec![vec![message("First")], vec![message("Second")]])].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    stats.lock().unwrap().can_resume = true;
+    let sid = engine.id().to_owned();
+    let mut spec = coordinator_spec(&fixture, &sid)?;
+    spec.effort.clear();
+    engine.command(Command::SetRole(Role::Coordinator, Some(spec)))?;
+    drive(&mut engine)?;
+    drop(engine);
+    assert_eq!(runtime(&fixture, &sid)?["native"]["coordinator"]["effort"], "");
+    fixture.store()?.conn.execute("UPDATE crews SET runtime_json=json_remove(runtime_json,'$.native.coordinator.effort')
+        WHERE session_id=?1", [&sid])?;
+    let source = DriverSource::Real(Box::new(CountingFactory { script, stats: stats.clone() }));
+    let mut engine = Engine::restore(fixture.store()?, fixture.paths.clone(), &sid, source)?;
+    engine.command(Command::Message("Next question".into()))?;
+    drive(&mut engine)?;
+    let stats = stats.lock().unwrap();
+    assert!(stats.resumes.is_empty());
+    assert!(seeded(&stats.sends[1]));
+    Ok(())
+}
+
+#[test]
+fn changes_waits_for_the_planners_trailing_events() -> Result<()> {
+    let script = Script([
+        (Role::Coordinator, vec![vec![assign(Role::Planner)]]),
+        (Role::Planner, vec![vec![call("crew_ask", json!({"question":"What next?"})), delta("trailing")]]),
+    ].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, _) = counting_crew(&fixture, &script)?;
+    for _ in 0..20 {
+        assert!(engine.step()?);
+        if !texts(&fixture, engine.id(), "question")?.is_empty() { break; }
+    }
+    assert_eq!(texts(&fixture, engine.id(), "question")?, ["What next?"]);
+    assert!(engine.active_role_key().is_none());
+    assert!(db::tasks(&fixture.store()?.conn, engine.id())?.is_empty());
+    assert!(engine.command(Command::Changes(Changes::Off)).unwrap_err().to_string().contains("task is running"));
+    Ok(())
+}
+
+#[test]
+fn goal_address_and_queued_steering_are_sent_once() -> Result<()> {
+    let script = Script([(Role::Coordinator, vec![vec![message("First")], vec![message("Second")], vec![message("Third")]])].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    while coordinator_sends(&stats).is_empty() { assert!(engine.step()?); }
+    engine.command(Command::Steer("Preserve  whitespace.".into()))?;
+    drive(&mut engine)?;
+    engine.command(Command::Message("@executor  Read this file.  ".into()))?;
+    drive(&mut engine)?;
+    let turns = coordinator_sends(&stats);
+    assert_eq!(turns[0].text.matches("Update the sample").count(), 1);
+    assert_eq!(turns[1].text.matches("Preserve  whitespace.").count(), 1);
+    assert_eq!(turns[2].text.matches("Read this file.").count(), 1);
+    assert!(turns[2].text.contains("@executor  Read this file.  "));
+    Ok(())
+}
+
+#[test]
+fn picked_task_note_is_sent_once() -> Result<()> {
+    let script = Script([(Role::Coordinator, vec![vec![message("Ready")], vec![message("Received")]])].into());
+    let fixture = Fixture::new(script.clone())?;
+    let (mut engine, stats) = counting_crew(&fixture, &script)?;
+    drive(&mut engine)?;
+    let store = fixture.store()?;
+    db::add_tasks(&store.conn, engine.id(), &[prompts::task_from("Proposal")])?;
+    let task = &db::tasks(&store.conn, engine.id())?[0];
+    db::status(&store.conn, engine.id(), task.id, TaskStatus::Proposed)?;
+    engine.command(Command::RunTasks(vec![task.ord], Some("Keep the API.".into())))?;
+    drive(&mut engine)?;
+    assert_eq!(coordinator_sends(&stats)[1].text.matches("Keep the API.").count(), 1);
     Ok(())
 }

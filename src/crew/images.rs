@@ -5,7 +5,7 @@ use std::{
     ffi::CString,
     fs::{self, File},
     io::{Read, Write},
-    os::{fd::{AsRawFd, FromRawFd}, unix::fs::{DirBuilderExt, PermissionsExt}},
+    os::{fd::{AsRawFd, FromRawFd}, unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt}},
     path::{Component, Path, PathBuf},
 };
 
@@ -48,6 +48,9 @@ pub(crate) fn safe_source(path: &Path) -> Result<()> {
     super::changes::safe_path(path)?;
     ensure!(!path.components().any(|component| component.as_os_str().to_str().is_some_and(|name|
         name == "mcp.local.toml" || name.starts_with(".env."))), "protected path {}", path.display());
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ensure!(!meta.is_file() || meta.nlink() == 1, "hard-linked file {}", path.display());
+    }
     Ok(())
 }
 
@@ -89,7 +92,7 @@ fn open_path(path: &Path, leaf_flags: libc::c_int) -> Result<File> {
 fn read_regular(path: &Path) -> Result<Vec<u8>> {
     let file = open_path(path, libc::O_NONBLOCK)?;
     let meta = file.metadata()?;
-    ensure!(meta.is_file(), "image must be a regular file");
+    ensure!(meta.is_file() && meta.nlink() == 1, "image must be a regular file without hard links");
     ensure!(meta.len() <= MAX_BYTES as u64, "image exceeds 5 MB");
     let mut bytes = Vec::new();
     file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
@@ -121,7 +124,7 @@ impl Image {
         let path = directory(paths, sid).join(name);
         let file = open_path(&path, libc::O_NONBLOCK)?;
         let meta = file.metadata()?;
-        ensure!(meta.is_file() && meta.len() <= MAX_BYTES as u64 && meta.permissions().mode() & 0o777 == 0o600,
+        ensure!(meta.is_file() && meta.nlink() == 1 && meta.len() <= MAX_BYTES as u64 && meta.permissions().mode() & 0o777 == 0o600,
             "invalid stored image");
         Ok(path)
     }
@@ -232,6 +235,26 @@ mod tests {
         assert_eq!(read_regular(&path)?, gif);
         drop(draft);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn hard_links_cannot_alias_protected_or_stored_images() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let paths = Paths::with_home(root);
+        let gif = b"GIF89a\x01\0\x01\0";
+        let secret = root.join(".env.secret.gif");
+        fs::write(&secret, gif)?;
+        let alias = root.join("public.gif");
+        fs::hard_link(secret, &alias)?;
+        assert!(safe_source(&alias).is_err());
+        assert!(from_path(&paths, "fixture", &alias).is_err());
+        let draft = store(&paths, "fixture", gif)?;
+        let path = draft.image.path(&paths, "fixture")?;
+        fs::hard_link(&path, root.join("copy.gif"))?;
+        assert!(draft.image.path(&paths, "fixture").is_err());
+        assert!(verify(&path).is_err());
         Ok(())
     }
 

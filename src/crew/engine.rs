@@ -86,7 +86,7 @@ struct Native {
     agent: AgentKind,
     model: String,
     #[serde(default)]
-    effort: String,
+    effort: Option<String>,
     /// Write roles only: another mode needs a new session.
     approvals: Option<Approvals>,
     prompt: String,
@@ -791,16 +791,13 @@ impl Engine {
                 ensure!(images.len() <= images::MAX_IMAGES, "attach at most 10 images");
                 for image in &images { image.path(&self.paths, &self.sid)?; }
                 ensure!(matches!(self.runtime.status, Status::Idle | Status::Running | Status::Done), "crew needs a response or resume");
-                let (role, instruction) = text.split_once(' ').and_then(|(first, rest)| {
-                    first.strip_prefix('@')?.parse::<Role>().ok().map(|role| (role, rest))
-                }).unwrap_or((Role::Coordinator, text.as_str()));
+                let role = text.split_once(' ').and_then(|(first, _)| first.strip_prefix('@')?.parse::<Role>().ok())
+                    .unwrap_or(Role::Coordinator);
                 ensure!(self.roles.get(&role).is_some_and(Option::is_some), "{role} is disabled");
-                let (role, instruction) = if matches!(role, Role::Executor | Role::Tester | Role::Reviewer) {
+                let role = if matches!(role, Role::Executor | Role::Tester | Role::Reviewer) {
                     // The coordinator owns tasks and can pass the requested input into the matching assignment.
-                    (Role::Coordinator, format!("User message for {role}: {instruction}"))
-                } else {
-                    (role, instruction.to_owned())
-                };
+                    Role::Coordinator
+                } else { role };
                 if self.runtime.goal.is_empty() {
                     self.runtime.goal = text.clone();
                 }
@@ -812,7 +809,7 @@ impl Engine {
                     self.runtime.goal_event = event;
                     self.runtime.planned = false;
                 }
-                let mut next = Assignment::new(role, None, instruction);
+                let mut next = Assignment::new(role, None, text);
                 next.message = Some(event);
                 self.runtime.queue.push_back(next);
                 if self.runtime.status != Status::Running { self.runtime.restart_clock(); }
@@ -829,10 +826,9 @@ impl Engine {
                 }
                 let list = numbers.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
                 let note = note.filter(|note| !note.trim().is_empty());
-                let extra = note.as_ref().map_or_else(String::new, |note| format!("\nFix request: {note}"));
                 self.runtime.queue.push_back(Assignment::new(Role::Coordinator, None, format!(
                     "The user picked proposed tasks {list} to fix; they are pending now. Assign the Executor with crew_run, \
-                    one task at a time. Leave the other proposed tasks alone.{extra}")));
+                    one task at a time. Leave the other proposed tasks alone.")));
                 self.runtime.propose = false;
                 if self.runtime.status != Status::Running { self.runtime.restart_clock(); }
                 self.runtime.status = Status::Running;
@@ -848,7 +844,7 @@ impl Engine {
                 } else { false };
                 if !steered {
                     let target = target.map_or_else(|| "the crew".into(), |role| role.to_string());
-                    self.runtime.queue.push_back(Assignment::new(Role::Coordinator, None, format!("User steering for {target}: {text}")));
+                    self.runtime.queue.push_back(Assignment::new(Role::Coordinator, None, format!("Apply the user's steering for {target}.")));
                 }
                 self.log(&tx, "user", None, &format!("/steer {text}"), json!({"live":steered,"role":target}))?;
             }
@@ -876,7 +872,7 @@ impl Engine {
             Command::Changes(mode) => {
                 if self.tracker.mode == mode { return Ok(()); }
                 ensure!(self.runtime.review.is_none()
-                    && self.runtime.active.is_none()
+                    && self.runtime.active.is_none() && self.drivers.values().all(|live| live.draining.is_none())
                     && !matches!(self.runtime.waiting, Some(Waiting::Permission { .. } | Waiting::Retry { .. }))
                     && !db::tasks(&tx, &self.sid)?.iter().any(|task|
                         matches!(task.status, TaskStatus::Running | TaskStatus::Testing | TaskStatus::Reviewing | TaskStatus::Blocked)),
@@ -1458,7 +1454,7 @@ impl Engine {
         }
         let fresh = live.is_none();
         let mut resume = self.runtime.native.get(&role).filter(|native| !mock && fresh && native.clean && native.agent == spec.agent
-            && native.model == spec.model && native.effort == spec.effort && native.prompt == hash(&prompt)
+            && native.model == spec.model && native.effort.as_ref() == Some(&spec.effort) && native.prompt == hash(&prompt)
             && native.access == Some(role.access()) && native.subagents == spec.subagents
             && native.approvals == writes.then_some(approvals)).map(|native| native.id.clone());
         // From here the session has an open turn: a crash must not resume it.
@@ -1575,7 +1571,6 @@ impl Engine {
         if active.memory_pass { return Ok(assignment.text.clone()); }
         let (db, role) = (&self.store.conn, assignment.role);
         let tasks = db::tasks(db, &self.sid)?;
-        let card = prompts::card(&self.sid, blank.then_some(self.runtime.goal.as_str()), &tasks, assignment.task, &self.tracker);
         let seen = self.runtime.seen.get(&role).cloned().unwrap_or_default();
         let events = db::events_after(db, &self.sid, seen.event.max(self.runtime.goal_event.saturating_sub(1)))?;
         let mut reports = db::reports(db, &self.sid)?;
@@ -1595,8 +1590,22 @@ impl Engine {
                 assignment.text[..assignment.text.len() - context.len()].trim_end(),
             _ => &assignment.text,
         };
+        // A seed includes a goal on its task card. Keep the verbatim event instead
+        // whenever that card would shorten it or it is the current assignment.
+        let goal = self.runtime.goal.as_str();
+        let in_handoff = events.iter().any(|e| e.id == self.runtime.goal_event && db::user_words(e, context) == Some(goal));
+        let show_goal = blank && (!in_handoff || (assignment.message != Some(self.runtime.goal_event) && goal.len() <= 650));
+        let card = prompts::card(&self.sid, show_goal.then_some(goal), &tasks, assignment.task, &self.tracker);
+        let seed = if blank {
+            transcript::seed(db, &self.sid, role, &active.key, &card, &self.runtime.decisions, transcript::SEED_BUDGET.min(10_000))?
+        } else { None };
+        let seeded_goal = show_goal && seed.as_ref().is_some_and(|text| text.contains(&format!("\nGoal: {goal}\n")));
+        let card = if show_goal && in_handoff && seed.is_none() {
+            prompts::card(&self.sid, None, &tasks, assignment.task, &self.tracker)
+        } else { card };
         let messages = events.iter().filter_map(|event| {
             let steered = !blank && event.payload["live"] == true && event.payload["role"] == json!(role);
+            if seeded_goal && event.id == self.runtime.goal_event { return None; }
             if steered || from_user && assignment.message == Some(event.id) { return None; }
             db::user_words(event, context).map(str::to_owned)
         }).collect();
@@ -1609,9 +1618,6 @@ impl Engine {
             new_task: assignment.task.is_some_and(|id| !seen.tasks.contains(&id)),
             reports: reports.iter().collect(),
         };
-        let seed = if blank {
-            transcript::seed(db, &self.sid, role, &active.key, &card, &self.runtime.decisions, transcript::SEED_BUDGET.min(10_000))?
-        } else { None };
         let background = if blank && role == Role::Coordinator && !context.is_empty() {
             format!("Background from the earlier session this crew continues:\n{}\n\n",
                 prompts::cut(context, 11_900, "history_show with the earlier session ID").unwrap_or_default())
@@ -2166,7 +2172,7 @@ fn keep_native(state: &mut Runtime, role: Role, live: &Live, clean: bool) {
     let Some(id) = live.driver.native_id() else { return };
     let writes = matches!(role.access(), Access::Tests | Access::Write);
     state.native.insert(role, Native { id: id.into(), agent: live.agent, model: live.model.clone(),
-        effort: live.effort.clone(), approvals: writes.then_some(live.approvals), prompt: hash(&live.prompt),
+        effort: Some(live.effort.clone()), approvals: writes.then_some(live.approvals), prompt: hash(&live.prompt),
         access: Some(live.access), subagents: live.subagents.clone(), clean });
 }
 
@@ -2895,7 +2901,7 @@ impl Workflow<'_> {
         let task = self.turn.assignment.task;
         let scope = item.payload["scope"].as_str();
         let sensitive = scope == Some("sensitive") || self.state.config.questions == Questions::Assume && scope != Some("ordinary");
-        if scope != Some("sensitive") && item.payload["harder"] == true && self.turn.assignment.role == Role::Executor && let Some(id) = task {
+        if !sensitive && item.payload["harder"] == true && self.turn.assignment.role == Role::Executor && let Some(id) = task {
             let task = self.task(id)?;
             if task.tries < self.state.config.max_tries && self.escalate(&task, "the Executor found it harder")? {
                 db::resolve(self.db, self.sid, item.id, "answered", &json!("The task runs again one level up."), "engine")?;

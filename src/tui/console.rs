@@ -880,8 +880,8 @@ impl Console {
             }
             if let Some((id, answer)) = &mut self.answer {
                 if key.code == KeyCode::Enter && !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
-                    let text = answer.text().trim();
-                    return Ok((!text.is_empty()).then(|| Action::Reply(Command::Answer(text.into()), *id)));
+                    let text = answer.text();
+                    return Ok((!text.trim().is_empty()).then(|| Action::Reply(Command::Answer(text.into()), *id)));
                 }
                 answer.key(key);
                 return Ok(None);

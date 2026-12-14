@@ -247,7 +247,8 @@ impl AgyDriver {
     }
 }
 
-/// Adds what the title leaves out: a command once and its folder; raw JSON only for other tools.
+/// Adds what the title leaves out: summary and folder first for multi-line commands,
+/// omitting internal harness timing fields; raw JSON only for other tools.
 fn describe_input(description: &mut String, kind: &Value, input: &Value) {
     let field = |names: &[&'static str]| names.iter().find_map(|&name|
         input[name].as_str().filter(|text| !text.is_empty()).map(|text| (name, text)));
@@ -256,15 +257,58 @@ fn describe_input(description: &mut String, kind: &Value, input: &Value) {
         description.push_str(&format!("\n{input}"));
         return;
     };
-    if !description.contains(command) { description.push_str(&format!("\n{command}")); }
     let folder = field(&["Cwd", "cwd"]);
-    if let Some((_, folder)) = folder { description.push_str(&format!("\nin {folder}")); }
+    let summary = field(&["toolSummary", "toolAction"]);
+    let mut extras = Vec::new();
     for (name, value) in input.as_object().into_iter().flatten() {
-        if name == command_key || folder.is_some_and(|(key, _)| name == key) || value.is_null()
-            || matches!(name.as_str(), "toolSummary" | "toolAction") && value.as_str().is_some_and(|text| description.contains(text))
+        if name == command_key
+            || folder.is_some_and(|(key, _)| name == key)
+            || summary.is_some_and(|(key, _)| name == key)
+            || value.is_null()
+            || matches!(name.as_str(), "WaitMsBeforeAsync" | "NotificationTimeoutSeconds")
+            || matches!(name.as_str(), "BypassSandbox" | "IsDaemon") && value.as_bool() == Some(false)
         { continue; }
         let value = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
-        description.push_str(&format!("\n{name}: {value}"));
+        extras.push(format!("{name}: {value}"));
+    }
+    if command.contains('\n') {
+        let mut head = Vec::new();
+        let trimmed = description.trim().trim_end_matches("...").trim_end_matches('…').trim();
+        let title_is_command = description.trim() == command.trim()
+            || (!trimmed.is_empty() && command.starts_with(trimmed))
+            || description == "Antigravity tool approval";
+        if let Some((_, summary)) = summary {
+            head.push(summary.to_owned());
+            if !title_is_command && !summary.contains(description.as_str()) {
+                head.push(description.clone());
+            }
+        } else if !title_is_command {
+            head.push(description.clone());
+        }
+        if let Some((_, folder)) = folder {
+            head.push(format!("in {folder}"));
+        }
+        head.extend(extras);
+        if head.is_empty() {
+            *description = command.to_owned();
+        } else {
+            *description = format!("{}\n\n{command}", head.join("\n"));
+        }
+        return;
+    }
+    if let Some((_, summary)) = summary
+        && !description.contains(summary)
+    {
+        if description.trim() == command.trim() || description == "Antigravity tool approval" {
+            *description = format!("{summary}\n{command}");
+        } else {
+            description.push_str(&format!("\n{summary}"));
+        }
+    }
+    if !description.contains(command) { description.push_str(&format!("\n{command}")); }
+    if let Some((_, folder)) = folder { description.push_str(&format!("\nin {folder}")); }
+    for extra in extras {
+        description.push_str(&format!("\n{extra}"));
     }
 }
 

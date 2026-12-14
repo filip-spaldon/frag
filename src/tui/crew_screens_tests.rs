@@ -1105,7 +1105,7 @@ fn capture_crew_design_screens() -> anyhow::Result<()> {
                 assert!(screen.contains("▌ 2 ask"), "{stem}");
             }
             if name == "approve" && height == 8 {
-                assert!(screen.contains("enter Deny") && !screen.contains("+alias fcl='frag crew ls'"), "{stem}");
+                assert!(screen.contains("←→ Choose") && screen.contains("enter Confirm") && !screen.contains("+alias fcl='frag crew ls'"), "{stem}");
             }
             if (width, height) == (160, 40) {
                 assert!(screen.contains(marker), "{stem} missing {marker:?}\n{screen}");

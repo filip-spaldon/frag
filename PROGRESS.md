@@ -1221,3 +1221,22 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   design at 160×8, 120×30, 60×16 and 50×30.
 - With NO_COLOR unset, offline build, strict workspace all-targets Clippy (0 warnings),
   full workspace tests (869 passed, 0 failed, 2 ignored), and `capture_crew` (1 passed) all passed.
+
+### 2026-12-14 · Antigravity auto mode and approval card UX
+- Antigravity write roles in `approvals = auto` now pass `--mode auto` instead of `accept-edits`,
+  keeping `--dangerously-skip-permissions` strictly for `bypass` (`src/adapters/agy.rs`).
+- Approval cards still start on Deny and keep `scope_unknown` Deny-only, but Allow is now
+  selectable immediately without scrolling through every line (`src/tui/console.rs`, `src/tui/crew_card.rs`).
+- Confirming a permission card hides it immediately via `dismissed` instead of resetting focus
+  back to Deny on the still-visible card before SQLite updates, eliminating the Allow→Deny flash.
+- Multi-line Antigravity command approvals now place `toolSummary`, working folder (`in ~/…`),
+  and non-default scope fields (`BypassSandbox: true`, etc.) ahead of the script while omitting
+  internal timing keys (`WaitMsBeforeAsync`, `NotificationTimeoutSeconds`); long approval cards
+  expand up to one third of console height (5–12 rows) with a numbered code gutter and `X-Y/N`
+  scroll progress (`src/crew/driver/agy.rs`, `src/tui/crew_card.rs`, `src/tui/console.rs`).
+- Added 3 tests (`agy_multiline_command_approval_puts_summary_and_scope_first_and_skips_timing_noise`,
+  `crew_confirming_allow_hides_card_without_flashing_deny`,
+  `crew_long_script_approval_renders_summary_header_and_gutter`) and updated existing Agy mode,
+  long-approval, and screen capture assertions.
+- With NO_COLOR unset, offline build, strict workspace all-targets Clippy (0 warnings),
+  full workspace tests (872 passed, 0 failed, 2 ignored), and `capture_crew` (1 passed) all passed.

@@ -264,6 +264,28 @@ fn agy_approval_shows_the_command_once_and_keeps_scope() -> Result<()> {
 }
 
 #[test]
+fn agy_multiline_command_approval_puts_summary_and_scope_first_and_skips_timing_noise() -> Result<()> {
+    let mut driver = test_driver("parser")?;
+    driver.events.clear();
+    let script = "echo \"=== TOOLS ===\"\nfor cmd in a b; do\n  echo \"$cmd\"\ndone";
+    driver.frame(json!({"method":"session/request_permission","id":"p2","params":{
+        "sessionId":"<session>", "toolCall":{"title":script,"kind":"execute",
+            "rawInput":{"CommandLine":script,"Cwd":"/home/user/work","WaitMsBeforeAsync":10000,
+                "NotificationTimeoutSeconds":30,"BypassSandbox":false,"IsDaemon":false,
+                "toolSummary":"Read-only tool check"}}
+    }}))?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Permission { description, .. })
+        if description == format!("Read-only tool check\nin /home/user/work\n\n{script}")));
+    driver.frame(json!({"method":"session/request_permission","id":"p3","params":{
+        "sessionId":"<session>", "toolCall":{"title":"echo \"=== TOOLS ===\"...","kind":"execute",
+            "rawInput":{"CommandLine":script,"BypassSandbox":true,"toolSummary":"Unsandboxed check"}}
+    }}))?;
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Permission { description, .. })
+        if description == format!("Unsandboxed check\nBypassSandbox: true\n\n{script}")));
+    Ok(())
+}
+
+#[test]
 fn acp_keeps_thoughts_and_pre_tool_messages_out_of_the_final_reply() -> Result<()> {
     let mut driver = test_driver("parser")?;
     driver.events.clear();

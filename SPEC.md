@@ -1230,9 +1230,11 @@ as the pass completes. Pauses, stops and failed crew turns do not trigger a pass
   Live and captured patch previews use the same size limit. The captured patch takes over when available.
 
 **Approvals and cards.** `[crew] approvals`: `auto` (default; write roles run with the agent's
-automatic mode, and frag still shows an approval card whenever the agent explicitly asks for
+automatic mode — Antigravity uses `--mode auto` without `--dangerously-skip-permissions` —
+and frag still shows an approval card whenever the agent explicitly asks for
 permission), `ask` (permission cards and remembered file edits), `bypass` (needs the typed word
-`bypass`; write-role permission requests pass through automatically). Read-only roles always use
+`bypass`; write-role permission requests pass through automatically, and Antigravity adds
+`--dangerously-skip-permissions`). Read-only roles always use
 read-only modes (Claude manual with restricted tools, Codex read-only sandbox, Agy plan); non-edit
 permission requests from read-only roles show an approval card to the user, while edit requests and
 Coordinator/memory-pass external requests are denied automatically. Antigravity auto-approves the
@@ -1242,10 +1244,14 @@ policy `never` (auto) or `untrusted` (ask). In ask mode, edits and commands outs
 Codex's safe list can prompt for approval. `/approvals` and `frag crew approvals` change the mode during the
 run. Bare `/approvals` opens auto, ask and bypass. Select with arrows or a digit, then press
 `enter`. Page through descriptions with PgUp/PgDn. Bypass requires typed confirmation, and
-changes apply from each role's next turn. Approval cards start on Deny. Allow becomes available after the entire request has been shown. The selected action must be visible before Enter confirms it,
-including when the card has one body row. Codex cards list the files and their operations, with
-rename destinations, or every requested permission. Antigravity command cards show the command once, its working folder when supplied and any
-additional request fields. Unknown tools show their raw request. Command approvals show additional permissions
+changes apply from each role's next turn. Approval cards start on Deny and let the user switch to
+Allow immediately without scrolling through the whole request. The selected action must be visible
+before Enter confirms it, including when the card has one body row; confirming hides the card at
+once so it does not flash back to Deny while the reply is applied. Codex cards list the files and
+their operations, with rename destinations, or every requested permission. Antigravity command
+cards put the tool summary, working folder and non-default scope fields before multi-line scripts
+(omitting internal timing fields), and long command cards expand up to a third of the console
+height with line numbers and scroll progress. Unknown tools show their raw request. Command approvals show additional permissions
 and the host and protocol of a network approval, including network requests without a command.
 A standalone grant applies for the rest of the turn. If the agent does not say what it wants to
 change or supplies a field whose meaning for the scope is unknown, the card offers only Deny.

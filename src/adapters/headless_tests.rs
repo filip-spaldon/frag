@@ -308,7 +308,7 @@ fn agy_modes_and_bypass_flag() {
     assert_eq!(mode(&setup), "auto");
     let (c, setup) = go(Role::Executor, Approvals::Auto);
     assert!(!args(&c).contains(&"--dangerously-skip-permissions".to_string()));
-    assert_eq!(mode(&setup), "accept-edits");
+    assert_eq!(mode(&setup), "auto");
     assert_eq!(mode(&go(Role::Tester, Approvals::Ask).1), "default");
     for approvals in [Approvals::Auto, Approvals::Ask, Approvals::Bypass] {
         for role in [Role::Planner, Role::Reviewer, Role::Coordinator] {

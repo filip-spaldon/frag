@@ -3661,7 +3661,7 @@ fn crew_question_card_takes_typed_answers_only_with_text_in_the_input() -> anyho
 }
 
 #[test]
-fn crew_permission_requires_contiguous_review_and_deny_remains_available() -> anyhow::Result<()> {
+fn crew_long_permission_allows_immediate_choice_and_readable_scroll() -> anyhow::Result<()> {
     use super::console::{Action, Console};
     use crate::crew::engine::Command;
     use serde_json::json;
@@ -3671,29 +3671,84 @@ fn crew_permission_requires_contiguous_review_and_deny_remains_available() -> an
     let id = crew_wait(&fx, &sid, json!({"Permission":{"id":0,"request":"long","description":request}}),
         ("permission", &request, json!(null)))?;
     fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid, false)?));
-    let frame = render(&mut fx.app, 50, 8);
-    assert!(frame.contains("argument 0") && !frame.contains("argument 19"), "{frame}");
+    let frame = render(&mut fx.app, 60, 24);
+    assert!(frame.contains(" 1 │ argument 0") && !frame.contains("argument 19"), "{frame}");
+    assert!(frame.contains("↑↓ Scroll"), "{frame}");
     let key = |fx: &mut Fx, key| {
         let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
         console.key(&fx.app.ctx, code(key))
     };
-    assert!(key(&mut fx, KeyCode::Right).is_err());
+    // Defaults to Deny, and Allow is immediately selectable without scrolling through every row.
     assert!(matches!(key(&mut fx, KeyCode::Enter)?, Some(Action::Reply(Command::Permission(false), reply)) if reply == id));
-    // Key repeat before redraw must not count the skipped rows.
-    for _ in 0..25 { key(&mut fx, KeyCode::PageDown)?; }
-    render(&mut fx.app, 50, 8);
-    assert!(key(&mut fx, KeyCode::Right).is_err());
-    for _ in 0..20 { key(&mut fx, KeyCode::PageUp)?; }
-    render(&mut fx.app, 50, 8);
-    for _ in 0..19 {
-        key(&mut fx, KeyCode::PageDown)?;
-        render(&mut fx.app, 50, 8);
-    }
-    assert!(render(&mut fx.app, 50, 8).contains("argument 19"));
     assert!(key(&mut fx, KeyCode::Right)?.is_none());
+    // Selected action must still be rendered before Enter confirms it.
     assert!(key(&mut fx, KeyCode::Enter)?.is_none());
-    render(&mut fx.app, 50, 8);
+    render(&mut fx.app, 60, 24);
     assert!(matches!(key(&mut fx, KeyCode::Enter)?, Some(Action::Reply(Command::Permission(true), reply)) if reply == id));
+    // Scrolling still reveals the end of the script.
+    for _ in 0..10 {
+        key(&mut fx, KeyCode::PageDown)?;
+        render(&mut fx.app, 60, 24);
+    }
+    assert!(render(&mut fx.app, 60, 24).contains("20 │ argument 19"));
+    Ok(())
+}
+
+#[test]
+fn crew_confirming_allow_hides_card_without_flashing_deny() -> anyhow::Result<()> {
+    use super::console::{Action, Console};
+    use crate::crew::engine::Command;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "No flash")?;
+    let first = crew_wait(&fx, &sid, json!({"Permission":{"id":0,"request":"r1","description":"Run check"}}),
+        ("permission", "Run check", json!(null)))?;
+    fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid.clone(), false)?));
+    render(&mut fx.app, 120, 30);
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+    console.key(&fx.app.ctx, code(KeyCode::Right))?;
+    let allow_buf = render_buffer(&mut fx.app, 120, 30);
+    assert!(styled_text(&allow_buf, " Allow ", super::theme::selected()));
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+    assert!(matches!(console.key(&fx.app.ctx, code(KeyCode::Enter))?,
+        Some(Action::Reply(Command::Permission(true), reply)) if reply == first));
+    console.submitted_reply(1);
+    // Before DB updates, rendering must NOT flash the card back to Deny.
+    let after = render_buffer(&mut fx.app, 120, 30);
+    assert!(!styled_text(&after, " Deny ", super::theme::selected()), "{}", buffer_text(&after));
+    assert!(!buffer_text(&after).contains("Approval · Executor"), "{}", buffer_text(&after));
+    // Even after a refresh while the same permission row is still waiting in SQLite, it stays hidden.
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+    console.refresh(&fx.app.ctx)?;
+    let still_hidden = render(&mut fx.app, 120, 30);
+    assert!(!still_hidden.contains("Approval · Executor"), "{still_hidden}");
+    // A brand-new permission request appears cleanly, defaulting to Deny.
+    let second = crew_wait(&fx, &sid, json!({"Permission":{"id":0,"request":"r2","description":"Second check"}}),
+        ("permission", "Second check", json!(null)))?;
+    assert_ne!(first, second);
+    let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+    console.refresh(&fx.app.ctx)?;
+    let next_buf = render_buffer(&mut fx.app, 120, 30);
+    assert!(buffer_text(&next_buf).contains("Second check") && styled_text(&next_buf, " Deny ", super::theme::selected()));
+    Ok(())
+}
+
+#[test]
+fn crew_long_script_approval_renders_summary_header_and_gutter() -> anyhow::Result<()> {
+    use super::console::Console;
+    use serde_json::json;
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Script approval")?;
+    let home = fx.app.ctx.paths.home.display().to_string();
+    let body = (1..=12).map(|i| format!("echo step_{i}")).collect::<Vec<_>>().join("\n");
+    let description = format!("Read-only hardware check\nin {home}/work\nBypassSandbox: true\n\n{body}");
+    crew_wait(&fx, &sid, json!({"Permission":{"id":0,"request":"script","description":description}}),
+        ("permission", &description, json!(null)))?;
+    fx.app.screen = Screen::Console(Box::new(Console::open(&fx.app.ctx, sid, false)?));
+    let screen = render(&mut fx.app, 120, 30);
+    for expected in ["Read-only hardware check", "in ~/work", "BypassSandbox: true", " 1 │ echo step_1", " 5 │ echo step_5", "1-8/15 · ↑↓ Scroll"] {
+        assert!(screen.contains(expected), "missing {expected:?}\n{screen}");
+    }
     Ok(())
 }
 
@@ -4731,7 +4786,7 @@ fn crew_diff_counts_files_in_the_singular() {
 fn crew_card_text_wraps_on_words() {
     let card = super::crew_card::Card::approvals("ask");
     for width in [40u16, 50, 60] {
-        let lines = card.lines(width, 10, 0, 1, false).0.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let lines = card.lines(width, 10, 0, 1).0.iter().map(ToString::to_string).collect::<Vec<_>>();
         for word in ["Bypass", "approvals.", "confirm."] {
             assert!(lines.iter().any(|line| line.split(' ').any(|part| part == word)), "{word} at {width}: {lines:?}");
         }

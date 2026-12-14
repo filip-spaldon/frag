@@ -204,8 +204,7 @@ impl AgyAdapter {
         options.push(("mode", match grant {
             super::Grant::ReadOnly => "plan",
             super::Grant::Write { ask: true } => "default",
-            super::Grant::Write { ask: false } => "accept-edits",
-            super::Grant::Bypass => "auto",
+            super::Grant::Write { ask: false } | super::Grant::Bypass => "auto",
         }.into()));
         let mut c = command(&cfg.binary, home);
         c.args(["acp", "--disable-telemetry"]);

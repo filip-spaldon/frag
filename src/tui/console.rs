@@ -34,8 +34,6 @@ pub struct Console {
     permission_selected: bool,
     card_offset: usize,
     card_view: Cell<CardViewState>,
-    /// Request, wrap width, contiguous rows reviewed, and whether review is complete.
-    reviewed: Cell<(i64, usize, usize, bool)>,
     option_review: Cell<(i64, usize, [usize; 10])>,
     permission_choice: usize,
     /// A destructive card option pressed once (card id, key, option): the same key again confirms it,
@@ -65,7 +63,7 @@ pub struct Console {
     /// The `/approvals` picker card is open.
     picker: bool,
     approval_index: usize,
-    /// A console card the user chose to wait on (rate limit): hidden while it stays the same.
+    /// A console card the user chose to wait on (rate limit) or already answered (permission): hidden while it stays the same.
     dismissed: Option<Card>,
 }
 
@@ -371,7 +369,7 @@ impl Console {
         let folder_branch = if team || data.tracker.branch.is_some() { None } else { folder_branch(&data.row.cwd) };
         let mut console = Self { picker: false, approval_index: 0, dismissed: None, folder_branch,
             data, sid, external, team, panel: false, tab: Tab::Chat, chat,
-            input: Input::default(), answer: None, question_command: None, message: Default::default(), permission_selected: false, card_offset: 0, card_view: Default::default(), reviewed: Default::default(), option_review: Default::default(), permission_choice: 0, armed: None, plan_view: Default::default(), roles_view: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, choose: None, asking: None, catalogs: Default::default(), defaults: Default::default(), sub_names: Vec::new(), overwrite: None,
+            input: Input::default(), answer: None, question_command: None, message: Default::default(), permission_selected: false, card_offset: 0, card_view: Default::default(), option_review: Default::default(), permission_choice: 0, armed: None, plan_view: Default::default(), roles_view: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, choose: None, asking: None, catalogs: Default::default(), defaults: Default::default(), sub_names: Vec::new(), overwrite: None,
             quotas: Vec::new(), rate_quota: None,
         };
         console.local_card();
@@ -564,7 +562,9 @@ impl Console {
                 self.diff.refresh(&self.sid, &data.tracker);
             }
         }
-        if data.card.as_ref().is_some_and(|card| self.data.card.as_ref().is_none_or(|old| old.id != card.id)) {
+        if data.card != self.dismissed
+            && data.card.as_ref().is_some_and(|card| self.data.card.as_ref().is_none_or(|old| old.id != card.id))
+        {
             self.reset_card_view();
             if self.input.text().is_empty() || data.card.as_ref().is_some_and(Card::takes_answer) { self.panel = false; }
         }
@@ -598,7 +598,6 @@ impl Console {
     fn reset_card_view(&mut self) {
         self.card_offset = 0;
         self.card_view.set(CardViewState::default());
-        self.reviewed.set(Default::default());
         self.option_review.set(Default::default());
         self.permission_choice = 0;
         self.permission_selected = false;
@@ -611,11 +610,6 @@ impl Console {
 
     fn active_input(&self) -> &Input {
         self.question_command.as_ref().or_else(|| self.answer.as_ref().map(|(_, answer)| answer)).unwrap_or(&self.input)
-    }
-
-    fn approval_reviewed(&self, id: i64) -> bool {
-        let (review, _, _, done) = self.reviewed.get();
-        review == id && done
     }
 
     fn scroll_card(&mut self, key: crossterm::event::KeyCode) {
@@ -869,23 +863,21 @@ impl Console {
                     return self.card_choice(choice);
                 }
                 if card.is_permission() {
-                    let reviewed = self.approval_reviewed(card.id);
                     match key.code {
                         KeyCode::Left => { self.permission_choice = self.permission_choice.saturating_sub(1); self.permission_selected = true; return Ok(None); }
                         KeyCode::Right if card.permission_choices().len() == 1 => return Ok(None),
-                        KeyCode::Right if reviewed => {
+                        KeyCode::Right => {
                             self.permission_choice = (self.permission_choice + 1).min(card.permission_choices().len() - 1);
                             return Ok(None);
                         }
-                        KeyCode::Right => anyhow::bail!("Read the whole request before allowing"),
                         KeyCode::Enter if (self.input.text().is_empty() && self.message.images.is_empty())
                             || self.permission_selected || self.permission_choice > 0 => {
                             if view.id != card.id || view.permission_choice != Some(self.permission_choice) { return Ok(None); }
                             let command = match self.permission_choice {
                                 0 => Command::Permission(false),
-                                1 if reviewed && card.permission_choices().len() >= 2 => Command::Permission(true),
-                                2 if reviewed && card.permission_choices().len() == 3 => Command::AlwaysPermission,
-                                _ => anyhow::bail!("Read the whole request before allowing"),
+                                1 if card.permission_choices().len() >= 2 => Command::Permission(true),
+                                2 if card.permission_choices().len() == 3 => Command::AlwaysPermission,
+                                _ => return Ok(None),
                             };
                             return Ok(Some(Action::Reply(command, card.id)));
                         }
@@ -1144,6 +1136,10 @@ impl Console {
     pub(super) fn submitted_reply(&mut self, request: i64) {
         self.pending.push(request);
         if let Some((_, answer)) = &mut self.answer { *answer = Input::default(); }
+        if self.data.card.as_ref().is_some_and(Card::is_permission) {
+            self.dismissed = self.data.card.take();
+            self.card_view.set(CardViewState::default());
+        }
         self.permission_choice = 0;
         self.permission_selected = false;
     }
@@ -1271,8 +1267,9 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
     let input_lines = if bare && has_card { 1 } else { (input_rows.len() as u16).clamp(1, input_max) };
     let card = has_card.then(|| {
         let room = area.height.saturating_sub(reserve + border + input_lines);
-        // A list of choices takes more rows than a card where the terminal has them.
-        let most = if console.choose.is_some() { (area.height / 3).clamp(5, 12) } else { 5 };
+        // A list of choices or a long approval takes more rows where the terminal has them.
+        let tall = console.choose.is_some() || data.card.as_ref().is_some_and(Card::is_permission);
+        let most = if tall { (area.height / 3).clamp(5, 12) } else { 5 };
         let cap = usize::from((room + if bare { 2 } else { 1 }).clamp(1, if bare { 2 } else { most }));
         console_card(console, width, bare, cap)
     }).flatten();
@@ -1340,14 +1337,6 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
             (heading, detail, style, rows, cursor) = view;
         }
         let mut view = console.card_view.get();
-        if visible && view.readable && data.card.as_ref().is_some_and(|card| card.id == view.id && card.is_permission()) {
-            let (id, width, end, done) = console.reviewed.get();
-            let end = if id == view.id && width == view.width { end } else { 0 };
-            if view.offset <= end {
-                console.reviewed.set((view.id, view.width, end.max(view.visible_end),
-                    (id == view.id && done) || view.offset >= view.end));
-            }
-        }
         if visible && data.card.as_ref().is_some_and(|card| card.takes_answer() && card.id == view.id) {
             let (id, width, reviewed) = console.option_review.get();
             let mut reviewed = if id == view.id && width == view.width { reviewed } else { [0; 10] };
@@ -1466,7 +1455,7 @@ fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option
         && title(&card.title, card.style()).width() + note(&card.note).width() + 2 > usize::from(width);
     let concise_rate = narrow_rate.then(|| card.with_rate_summary_in_body());
     let card = concise_rate.as_ref().unwrap_or(card);
-    let (rows, mut view) = card.lines(width, cap, console.card_offset, index, console.approval_reviewed(card.id));
+    let (rows, mut view) = card.lines(width, cap, console.card_offset, index);
     let mut heading = card.title.clone();
     if card.is_permission() {
         let action = card.permission_choices()[index];
@@ -1478,7 +1467,11 @@ fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option
     console.card_view.set(view);
     let mut note = card.note.clone();
     if view.end > 0 && !card.is_approvals() {
-        let progress = format!("{} · ↑↓ Read", if view.offset < view.end { "more" } else { "end" });
+        let progress = if card.is_permission() && view.total > 0 {
+            format!("{}-{}/{} · ↑↓ Scroll", view.offset + 1, view.visible_end, view.total)
+        } else {
+            format!("{} · ↑↓ Read", if view.offset < view.end { "more" } else { "end" })
+        };
         note = if note.is_empty() { progress } else { format!("{progress} · {note}") };
     }
     if bare && !note.is_empty() { heading.push_str(&format!(" · {note}")); }
@@ -1525,7 +1518,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, console: &Console, message: Option
                     if *key == "pgup/dn" { *key = "Pg↑↓"; }
                 }
             }
-            if card.is_permission() && (!console.approval_reviewed(card.id) || card.permission_choices().len() == 1) {
+            if card.is_permission() && card.permission_choices().len() == 1 {
                 keys.retain(|(key, ..)| *key != "←→");
                 if let Some((_, label, _)) = keys.iter_mut().find(|(key, ..)| *key == "enter") { *label = "Deny"; }
             }

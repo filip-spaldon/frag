@@ -22,6 +22,7 @@ pub(super) struct Card {
     pub forward_reason: Option<String>,
     remember_path: bool,
     scope_unknown: bool,
+    has_patch: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,7 +54,7 @@ pub(super) struct View {
     pub offset: usize,
     pub end: usize,
     pub visible_end: usize,
-    pub readable: bool,
+    pub total: usize,
     pub options: u16,
     pub option_rows: [Option<(usize, usize)>; 10],
     pub permission_choice: Option<usize>,
@@ -77,7 +78,7 @@ impl Card {
         let role = |value: &Value| value.as_str().and_then(|name| name.parse::<Role>().ok());
         let task_note = |tool: &str, task: Option<i64>| task.map_or_else(|| tool.into(), |n| format!("{tool} · task {n}"));
         let answer = |role, title, note, text, options| Self { id, role, kind: Kind::Answer, title, note, text, options,
-            forward_reason: None, remember_path: false, scope_unknown: false };
+            forward_reason: None, remember_path: false, scope_unknown: false, has_patch: false };
         Ok(Some(match kind.as_str() {
             "Question" => {
                 let asker = role(&waiting["asking"]["role"]).unwrap_or(Role::Executor);
@@ -115,6 +116,7 @@ impl Card {
                     }));
                 let scope_unknown = waiting["scope_unknown"] == true;
                 let tracked = waiting["tracked"].as_bool() == Some(true);
+                let has_patch = patch.is_some();
                 let mut text = if let Some(raw) = path {
                     let label = Path::new(raw).strip_prefix(home).map_or_else(|_| raw.to_owned(),
                         |relative| format!("~/{}", relative.display()));
@@ -136,17 +138,17 @@ impl Card {
                     } else {
                         format!("{description} · {label}")
                     }
-                } else { description.into() };
+                } else { shorten_home_in_lines(description, home) };
                 if scope_unknown {
                     text = if text.is_empty() { "the agent did not say what it wants to change".into() }
                         else { format!("the agent did not say what it wants to change\n{text}") };
                 }
-                if patch.is_none() && tracked { text.push_str("\ntracked by snapshots"); }
+                if !has_patch && tracked { text.push_str("\ntracked by snapshots"); }
                 let role = event_role.and_then(|name| name.parse().ok()).or_else(|| role(&runtime["active"]["role"]))
                     .or_else(|| role(&runtime["active"]["assignment"]["role"])).unwrap_or(Role::Executor);
                 let approvals = runtime["approvals"].as_str().unwrap_or("ask");
                 Self { id, role, kind: Kind::Permission, title: format!("Approval · {} · approvals: {approvals}", role_name(role)),
-                    note, text, options: Vec::new(), forward_reason: None, remember_path: waiting["remember_path"].as_bool() == Some(true), scope_unknown }
+                    note, text, options: Vec::new(), forward_reason: None, remember_path: waiting["remember_path"].as_bool() == Some(true), scope_unknown, has_patch }
             }
             "Retry" => {
                 let (text, _, task, _) = event("ask_user")?;
@@ -166,13 +168,13 @@ impl Card {
             return Some(Self { id: head_id, role: Role::Coordinator, kind: Kind::Head, title: "Git HEAD moved outside frag".into(), note: String::new(),
                 text: "The crew branch no longer contains the crew's last commit (reset or rebase), so adopting it \
                     would lose crew work. Switch back to the crew branch (clean tree only) or stop the crew.".into(),
-                options: ["switch back", "stop"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false });
+                options: ["switch back", "stop"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false, has_patch: false });
         }
         if runtime["head_moved"].as_bool() == Some(true) {
             return Some(Self { id: head_id, role: Role::Coordinator, kind: Kind::Head, title: "Git HEAD moved outside frag".into(), note: String::new(),
                 text: "You committed or switched branches. Adopt the new HEAD of the crew branch and continue, \
                     switch back to the crew branch (clean tree only), or stop the crew.".into(),
-                options: ["adopt", "switch back", "stop"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false });
+                options: ["adopt", "switch back", "stop"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false, has_patch: false });
         }
         let limits = runtime["limits"].as_object().filter(|limits| runtime["limit_pause"].as_bool() == Some(true) && !limits.is_empty())?;
         let role = limits.keys().find_map(|name| name.parse::<Role>().ok())?;
@@ -185,14 +187,14 @@ impl Card {
         };
         Some(Self { id: RATE_ID, role, kind: Kind::Rate, title: format!("{} paused · rate limit", role_name(role)),
             note: reset.map_or_else(String::new, |at| format!("resets {}", crate::crew::engine::clock_text(at))), text,
-            options: ["Wait for the reset", "Another model", "Another agent"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false })
+            options: ["Wait for the reset", "Another model", "Another agent"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false, has_patch: false })
     }
 
     /// The `/approvals` picker.
     pub fn approvals(current: &str) -> Self {
         Self { id: APPROVALS_ID, role: Role::Coordinator, kind: Kind::Approvals, title: format!("/approvals · now {current}"),
             note: "applies from each role’s next turn".into(), text: String::new(),
-            options: ["auto", "ask", "bypass"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false }
+            options: ["auto", "ask", "bypass"].map(String::from).into(), forward_reason: None, remember_path: false, scope_unknown: false, has_patch: false }
     }
 
     pub fn description(&self) -> &str { &self.text }
@@ -289,7 +291,7 @@ impl Card {
 
     pub fn footer(&self) -> Vec<(&str, &str, u8)> {
         match self.kind {
-            Kind::Permission => vec![("↑↓", "Read", 0), ("←→", "Choose", 0), ("enter", "Confirm", 0), ("tab", "Input", 2)],
+            Kind::Permission => vec![("↑↓", "Scroll", 0), ("←→", "Choose", 0), ("enter", "Confirm", 0), ("tab", "Input", 2)],
             Kind::Rate => vec![("1", "Wait", 0), ("2", "Model", 0), ("3", "Agent", 0), ("tab", "Input", 1), ("esc", "Back", 0)],
             Kind::Approvals => vec![("↑↓", "Choose", 0), ("enter", "Apply", 0), ("pgup/dn", "Read", 0), ("esc", "Close", 0)],
             Kind::Answer => vec![("pgup/dn", "Read", 0), ("enter", "Send answer", 0), ("F4", "Command", 0),
@@ -298,30 +300,26 @@ impl Card {
         }
     }
 
-    pub fn lines(&self, width: u16, cap: usize, offset: usize, choice: usize, reviewed: bool) -> (Vec<Line<'static>>, View) {
+    pub fn lines(&self, width: u16, cap: usize, offset: usize, choice: usize) -> (Vec<Line<'static>>, View) {
         let width = usize::from(width).max(1);
         let wrap = |line: Line<'static>| super::ui::wrap_line(&line, width);
         let request = |text: &str| text.split('\n').filter(|_| !text.is_empty()).flat_map(|line| {
-            let line = escape_controls(line);
-            let style = if self.is_permission() && line.starts_with('+') { theme::ok() }
-                else if self.is_permission() && line.starts_with('-') { theme::err() } else { theme::plain() };
-            wrap(Line::styled(line, style))
+            wrap(Line::styled(escape_controls(line), theme::plain()))
         }).collect::<Vec<_>>();
         let mut view = View { id: self.id, width, ..View::default() };
         if self.is_permission() {
-            let rows = request(&self.text);
+            let rows = permission_rows(&self.text, width, self.scope_unknown, self.has_patch);
             // Keep a dedicated row for the choices when there is room.
             let room = if cap >= 2 { cap - 1 } else { cap };
+            view.total = rows.len();
             view.end = rows.len().saturating_sub(room.max(1));
             view.offset = offset.min(view.end);
             view.visible_end = (view.offset + room).min(rows.len());
-            view.readable = room > 0 && !rows.is_empty() && rows.iter().all(|row| row.width() <= width);
             let mut shown = rows.into_iter().skip(view.offset).take(room).collect::<Vec<_>>();
             if cap >= 2 {
-                let allowed = reviewed || view.readable && view.offset == 0 && view.end == 0;
                 let choices = self.permission_choices();
                 let labels = choices.iter().enumerate().map(|(i, label)| Span::styled(format!(" {label} "),
-                    if i == choice { theme::selected() } else if i > 0 && !allowed { theme::dim() } else { theme::plain() })).collect::<Vec<_>>();
+                    if i == choice { theme::selected() } else { theme::plain() })).collect::<Vec<_>>();
                 let line = Line::from(labels);
                 shown.push(if line.width() <= width { line } else {
                     Line::styled(super::ui::head_fit(choices[choice], width), theme::selected())
@@ -422,6 +420,81 @@ fn escape_controls(text: &str) -> String {
     text.chars().flat_map(|c| if c.is_control() { c.escape_default().collect::<Vec<_>>() } else { vec![c] }).collect()
 }
 
+fn shorten_home_in_lines(text: &str, home: &Path) -> String {
+    let home = home.to_string_lossy();
+    if home.is_empty() { return text.to_owned(); }
+    let prefix = format!("in {home}");
+    text.split('\n').map(|line| {
+        if let Some(rest) = line.strip_prefix(&prefix) && (rest.is_empty() || rest.starts_with('/')) {
+            format!("in ~{rest}")
+        } else {
+            line.to_owned()
+        }
+    }).collect::<Vec<_>>().join("\n")
+}
+
+fn permission_rows(text: &str, width: usize, scope_unknown: bool, has_patch: bool) -> Vec<Line<'static>> {
+    if text.is_empty() { return Vec::new(); }
+    let wrap = |line: Line<'static>, limit: usize| super::ui::wrap_line(&line, limit);
+    let mut rows = Vec::new();
+    let mut rest = text;
+    if scope_unknown {
+        if let Some((first, tail)) = rest.split_once('\n') {
+            rows.extend(wrap(Line::styled(escape_controls(first), theme::warn()), width));
+            rest = tail;
+        } else {
+            return wrap(Line::styled(escape_controls(rest), theme::warn()), width);
+        }
+    }
+    if has_patch {
+        for line in rest.split('\n') {
+            let line = escape_controls(line);
+            let style = if line.starts_with('+') { theme::ok() }
+                else if line.starts_with('-') { theme::err() } else { theme::plain() };
+            rows.extend(wrap(Line::styled(line, style), width));
+        }
+        return rows;
+    }
+    let (header, body) = match rest.split_once("\n\n") {
+        Some((head, body)) if !head.is_empty() && body.contains('\n') => (Some(head), body),
+        _ => (None, rest),
+    };
+    if let Some(head) = header {
+        for (i, line) in head.split('\n').enumerate() {
+            let line = escape_controls(line);
+            let style = if line.starts_with("BypassSandbox:") { theme::warn() }
+                else if i == 0 && !line.starts_with("in ") { theme::bold() }
+                else { theme::dim() };
+            rows.extend(wrap(Line::styled(line, style), width));
+        }
+    }
+    let body_lines: Vec<&str> = body.split('\n').collect();
+    if width >= 36 && (header.is_some() || body_lines.len() >= 4) {
+        let digits = body_lines.len().to_string().len().max(2);
+        let gutter_width = digits + 3;
+        let code_width = width.saturating_sub(gutter_width).max(1);
+        let cont = format!("{:digits$} │ ", "");
+        for (i, line) in body_lines.into_iter().enumerate() {
+            let first = format!("{:>digits$} │ ", i + 1);
+            let wrapped = wrap(Line::styled(escape_controls(line), theme::plain()), code_width);
+            if wrapped.is_empty() {
+                rows.push(Line::from(vec![Span::styled(first, theme::dim())]));
+            } else {
+                for (part, mut line) in wrapped.into_iter().enumerate() {
+                    let prefix = if part == 0 { first.clone() } else { cont.clone() };
+                    line.spans.insert(0, Span::styled(prefix, theme::dim()));
+                    rows.push(line);
+                }
+            }
+        }
+    } else {
+        for line in body_lines {
+            rows.extend(wrap(Line::styled(escape_controls(line), theme::plain()), width));
+        }
+    }
+    rows
+}
+
 fn unified_preview(patch: &str) -> Vec<String> {
     let (mut old, mut new) = (0usize, 0usize);
     let count = |range: &str| range.split_once(',').map_or(1, |(_, count)| count.parse().unwrap_or(0));
@@ -450,9 +523,9 @@ mod tests {
     fn card_rows_keep_grapheme_clusters_and_fit_display_cells() {
         let text = format!("{} 👩\u{200d}💻 日本語 {}", "#\u{fe0f}".repeat(9), "#\u{fe0f}".repeat(30));
         let card = Card { id: 1, role: Role::Coordinator, kind: Kind::Answer, title: "Title 👩\u{200d}💻 #\u{fe0f}".into(),
-            note: String::new(), text, options: Vec::new(), forward_reason: None, remember_path: false, scope_unknown: false };
+            note: String::new(), text, options: Vec::new(), forward_reason: None, remember_path: false, scope_unknown: false, has_patch: false };
         for width in [8u16, 13, 20] {
-            for line in card.lines(width, 6, 0, 0, false).0 {
+            for line in card.lines(width, 6, 0, 0).0 {
                 let row = line.to_string();
                 assert!(unicode_width::UnicodeWidthStr::width(row.as_str()) <= usize::from(width), "{width}: {row:?}");
                 assert!(!row.starts_with('\u{fe0f}') && !row.starts_with('\u{200d}') && !row.ends_with('\u{200d}'), "{width}: {row:?}");

@@ -255,23 +255,38 @@ pub(super) fn call_active(db: &Connection, sid: &str, role: Role, turn: &str, na
                 }
                 let runtime: Value = serde_json::from_str(&crew.runtime)?;
                 let covered = runtime["goal_review"]["tasks"].as_array();
-                let mut combined = String::new();
-                for task in tasks {
+                let mut candidates = Vec::new();
+                for task in &tasks {
                     if task.status != TaskStatus::Accepted || covered.is_some_and(|ids| !ids.iter().any(|id| id == task.id)) {
                         continue;
                     }
                     let Some(stat) = task.diff_stat.as_deref() else { continue };
                     if serde_json::from_str::<DiffStat>(stat)?.files.is_empty() { continue; }
+                    candidates.push(task);
+                }
+                let mut combined = String::new();
+                for (index, task) in candidates.iter().enumerate() {
                     let diff = tracker.diff(task.id, path)?;
                     if diff.is_empty() { continue; }
-                    combined.push_str(&format!("=== Task {}: {} ===\n", task.ord, task.input.title));
-                    let remaining = DIFF_LIMIT.saturating_sub(combined.len());
-                    combined.push_str(clip_diff(&diff, remaining));
-                    if !combined.ends_with('\n') { combined.push('\n'); }
-                    if diff.len() > remaining || combined.len() > DIFF_LIMIT {
-                        const NOTE: &str = "\n[Diff truncated. Call crew_diff with a task number for its full diff.]";
-                        combined.truncate(clip_diff(&combined, DIFF_LIMIT - NOTE.len()).len());
-                        combined.push_str(NOTE);
+                    let header = format!("=== Task {}: {} ===\n", task.ord, task.input.title);
+                    let fits = combined.len() + header.len() + diff.len() + usize::from(!diff.ends_with('\n')) <= DIFF_LIMIT;
+                    if fits {
+                        combined.push_str(&header);
+                        combined.push_str(&diff);
+                        if !combined.ends_with('\n') { combined.push('\n'); }
+                    } else {
+                        let missing: Vec<_> = candidates[index..].iter().map(|t| t.ord.to_string()).collect();
+                        let label = if missing.len() == 1 { "task" } else { "tasks" };
+                        let note = format!("\n[Diff truncated. Call crew_diff with {label} {} for the full diff.]", missing.join(", "));
+                        let budget = DIFF_LIMIT.saturating_sub(note.len());
+                        if combined.len() + header.len() < budget {
+                            combined.push_str(&header);
+                            let remaining = budget.saturating_sub(combined.len());
+                            combined.push_str(clip_diff(&diff, remaining));
+                        } else {
+                            combined.truncate(clip_diff(&combined, budget).len());
+                        }
+                        combined.push_str(&note);
                         break;
                     }
                 }

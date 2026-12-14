@@ -228,6 +228,8 @@ struct Runtime {
     #[serde(default)]
     goal_review_tasks: Vec<TaskId>,
     #[serde(default)]
+    goal_review_needed: bool,
+    #[serde(default)]
     goal_review: Option<GoalReview>,
     #[serde(default)]
     failed_check: BTreeMap<TaskId, FailedCheck>,
@@ -253,6 +255,7 @@ impl Runtime {
 
     fn clear_goal_review(&mut self) {
         self.goal_review_tasks.clear();
+        self.goal_review_needed = false;
         self.goal_review = None;
     }
 
@@ -584,7 +587,7 @@ impl Engine {
             limits: BTreeMap::new(), limit_pause: false, limit_hits: BTreeMap::new(), memory_accepted: Some(0), head_moved: false, head_rewritten: false,
             review: None, propose: false, routing, levels: BTreeMap::new(), task_routing: BTreeMap::new(), planned: false,
             requested_test: BTreeSet::new(), requested_review: BTreeSet::new(),
-            goal_review_tasks: Vec::new(), goal_review: None, failed_check: BTreeMap::new(),
+            goal_review_tasks: Vec::new(), goal_review_needed: false, goal_review: None, failed_check: BTreeMap::new(),
             failed_checks: BTreeMap::new(),
             plan_pending_approval: false, goal_event: 0,
             seen: BTreeMap::new(), native: BTreeMap::new(),
@@ -3395,11 +3398,16 @@ impl Workflow<'_> {
         let tasks = db::tasks(self.db, self.sid)?;
         let task = tasks.iter().find(|task| task.id == id).context("task does not belong to this crew")?;
         let fix = self.state.is_goal_fix(id);
-        if !fix && self.task_is_auto(id) && self.task_level(id) == Level::Hard
-            && self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)
-            && !stat.files.is_empty() && !self.state.requested_review.contains(&id)
-            && !self.state.goal_review_tasks.contains(&id) {
-            self.state.goal_review_tasks.push(id);
+        if !fix {
+            if !self.state.goal_review_tasks.contains(&id) {
+                self.state.goal_review_tasks.push(id);
+            }
+            if self.task_is_auto(id) && self.task_level(id) == Level::Hard
+                && self.state.config.review == Check::Auto && self.enabled(Role::Reviewer)
+                && !self.state.requested_review.contains(&id)
+            {
+                self.state.goal_review_needed = true;
+            }
         }
         self.event("accepted", &format!("Accepted task {}", task.ord), json!({"task_ord":task.ord,
             "files":stat.files.len(),"stat":stat.stat.lines().last(),"snapshot":self.tracker.mode == Changes::Snapshots,
@@ -3426,13 +3434,22 @@ impl Workflow<'_> {
             return Ok(false);
         }
         let covered: Vec<_> = tasks.iter().filter(|task| self.state.goal_review_tasks.contains(&task.id)).collect();
+        let has_hard = self.state.goal_review_needed || covered.iter().any(|task|
+            self.task_is_auto(task.id) && self.task_level(task.id) == Level::Hard
+                && !self.state.requested_review.contains(&task.id));
+        let has_changes = covered.iter().any(|task| task.diff_stat.as_deref()
+            .and_then(|stat| serde_json::from_str::<DiffStat>(stat).ok())
+            .is_some_and(|stat| !stat.files.is_empty()));
+        if !has_hard || !has_changes { return Ok(false); }
         let numbers: Vec<_> = covered.iter().map(|task| task.ord).collect();
+        let reports = db::reports(self.db, self.sid)?;
         self.event("review_start", "Final review of the goal's changes",
             json!({"tasks":self.state.goal_review_tasks,"task_ords":numbers}))?;
+        self.state.goal_review_needed = false;
         self.state.goal_review = Some(GoalReview {
             tasks: std::mem::take(&mut self.state.goal_review_tasks), fix_task: None,
         });
-        self.queue("final_review", Role::Reviewer, None, prompts::final_review(&covered));
+        self.queue("final_review", Role::Reviewer, None, prompts::final_review(&covered, &reports));
         Ok(true)
     }
 

@@ -209,14 +209,33 @@ pub fn memory_pass(sessions: &str, digest: &str) -> String {
     format!("{MEMORY_PASS_RULES}\n\nRole sessions:\n{sessions}\nTask results:\n{digest}")
 }
 
-pub fn final_review(tasks: &[&Task]) -> String {
+pub fn final_review(tasks: &[&Task], reports: &[Report]) -> String {
     let mut text = "Final review of the goal's changes. Pull the combined diff with crew_diff without a task argument, \
         or pass a Plan task number for an individual diff. Use crew_status with a task number for test evidence. \
         Verify correctness, completeness against every part of the user's goal, \
         and security. Report all findings in one crew_review call. Put minor nits that affect neither functionality nor security \
-        in notes and pass the review if only nits remain.\nCovered Plan tasks:".to_owned();
+        in notes and pass the review if only nits remain.\nGoal Plan tasks:".to_owned();
     for task in tasks {
-        let _ = write!(text, "\n- Task {}: {}", task.ord, task.input.title);
+        let files = task.diff_stat.as_deref()
+            .and_then(|stat| serde_json::from_str::<DiffStat>(stat).ok())
+            .map_or(0, |stat| stat.files.len());
+        if files > 0 {
+            let label = if files == 1 { "file" } else { "files" };
+            let _ = write!(text, "\n- Task {}: {} ({files} {label} changed)", task.ord, task.input.title);
+        } else {
+            let outcome = reports.iter().rev()
+                .find(|report| report.task == Some(task.id) && report.kind == "crew_done")
+                .and_then(|report| report.body["summary"].as_str())
+                .map(|summary| short(summary, 240));
+            match outcome {
+                Some(summary) if !summary.trim().is_empty() => {
+                    let _ = write!(text, "\n- Task {}: {} (no file changes; outcome: {summary})", task.ord, task.input.title);
+                }
+                _ => {
+                    let _ = write!(text, "\n- Task {}: {} (no file changes; accepted)", task.ord, task.input.title);
+                }
+            }
+        }
     }
     text
 }

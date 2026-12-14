@@ -3744,15 +3744,18 @@ fn auto_routing_checks_follow_task_level_and_defer_hard_review_to_goal_end() -> 
     assert_eq!(original[3].tries, 2);
     let state = runtime(&fixture, &sid)?;
     assert_eq!(state["levels"][original[3].id.to_string()], "hard");
-    assert_eq!(state["goal_review"]["tasks"], json!([original[2].id,original[3].id,original[4].id]));
+    assert_eq!(state["goal_review"]["tasks"], json!(original.iter().map(|t| t.id).collect::<Vec<_>>()));
     assert_eq!(state["goal_review_tasks"], json!([]));
     assert_eq!(state["active"]["reason"], "final_review");
     assert!(state["active"]["task"].is_null());
     let scope = tools::Scope::bind(&store.conn, &sid, Role::Reviewer, None)?;
     let diff = scope.call(&store.conn, "crew_diff", &json!({}))?;
-    for expected in ["=== Task 3: Complex ===", "+change 2", "=== Task 4: Escalated ===", "+change 4",
-        "=== Task 5: Risky ===", "+change 5"] { assert!(diff.contains(expected), "{diff}"); }
-    assert_eq!(diff.matches("=== Task ").count(), 3);
+    for expected in ["=== Task 1: Small ===", "+change 0", "=== Task 2: Ordinary ===", "+change 1",
+        "=== Task 3: Complex ===", "+change 2", "=== Task 4: Escalated ===", "+change 4",
+        "=== Task 5: Risky ===", "+change 5", "=== Task 6: Last ===", "+change 6"] {
+        assert!(diff.contains(expected), "{diff}");
+    }
+    assert_eq!(diff.matches("=== Task ").count(), 6);
     let single = scope.call(&store.conn, "crew_diff", &json!({"task":2}))?;
     assert!(single.contains("+change 1") && !single.contains("+change 2"));
     drop(engine);
@@ -5710,12 +5713,15 @@ fn four_task_plan_scenario_finds_all_three_bugs_with_reduced_turns() -> Result<(
     assert_eq!(statuses(&fixture, &sid)?, [TaskStatus::Accepted; 4]);
     let scope = tools::Scope::bind(&store.conn, &sid, Reviewer, None)?;
     let diff = scope.call(&store.conn, "crew_diff", &json!({}))?;
-    assert_eq!(diff.matches("=== Task ").count(), 2);
-    for expected in ["=== Task 2: Build DDC/CI sync controller ===", "+fixed1",
-        "=== Task 3: Build Omarchy bar widget ===", "+fixed2"] {
+    assert_eq!(diff.matches("=== Task ").count(), 4);
+    for expected in [
+        "=== Task 1: Probe monitor capabilities ===", "+probe",
+        "=== Task 2: Build DDC/CI sync controller ===", "+fixed1",
+        "=== Task 3: Build Omarchy bar widget ===", "+fixed2",
+        "=== Task 4: Document usage in README ===", "+docs",
+    ] {
         assert!(diff.contains(expected), "{diff}");
     }
-    assert!(!diff.contains("probe.py") && !diff.contains("README.md"));
     drive(&mut engine)?;
     assert_eq!(runtime(&fixture, &sid)?["status"], "done");
     assert!(rejected(&fixture, &sid)?.is_empty());
@@ -5998,5 +6004,71 @@ fn unplanned_task_calls_planner_only_after_second_failure_or_harder_and_dispatch
     ]);
     assert_eq!(turns[3].text, "stoj");
     assert!(!fixture.folder.join("app.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn final_review_covers_all_current_goal_tasks_excludes_previous_goals_and_names_truncated_tasks() -> Result<()> {
+    use Role::*;
+    let plan = json!({"tasks":[
+        {"title":"Check system state","level":"simple","verify_md":"Read status"},
+        {"title":"Normal helper","level":"normal","verify_md":"Run helper"},
+        {"title":"Hard core","level":"hard","verify_md":"Run core"},
+        {"title":"Simple readme","level":"simple","verify_md":"Check readme"}
+    ]});
+    let big = "x".repeat(160_000);
+    let fixture = Fixture::new(Script([
+        (Coordinator, vec![
+            // Goal 1: normal task only -> no final review.
+            vec![call("crew_run", json!({"role":"executor","level":"normal","instruction":"Goal 1 work"}))],
+            vec![message("Goal 1 done.")],
+            // Goal 2: planned 4 tasks (simple no-change, normal, hard, simple).
+            vec![assign(Planner)],
+            plan_summary(),
+            vec![assign(Executor)],
+            vec![message("Goal 2 done.")],
+        ]),
+        (Planner, vec![vec![call("crew_submit_plan", plan)]]),
+        (Executor, vec![
+            vec![write("goal1.txt", "from-goal-1"), done()],
+            vec![call("crew_done", json!({"summary":"Verified hardware state ok","verification":"Read sysfs"}))],
+            vec![write("normal.txt", &big), done()],
+            vec![write("hard.txt", &big), done()],
+            vec![write("readme.txt", "final docs"), done()],
+        ]),
+        (Tester, vec![vec![test("pass")], vec![test("pass")], vec![test("pass")]]),
+        (Reviewer, vec![vec![review("pass")]]),
+    ].into()))?;
+    let mut engine = fixture.create(auto_snapshot_config())?;
+    let sid = engine.id().to_owned();
+    let store = fixture.store()?;
+    // Goal 1 completes with NO Reviewer turn.
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
+    assert!(!db::events(&store.conn, &sid)?.iter().any(|e| e.role == Some(Reviewer)));
+    // Goal 2 starts -> plan -> approve -> runs through to final review.
+    engine.command(Command::Message("Start goal 2".into()))?;
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["plan_pending_approval"], true);
+    engine.command(Command::Message("go".into()))?;
+    step_to_assignment(&mut engine, &fixture, Reviewer, None)?;
+    let events = db::events(&store.conn, &sid)?;
+    let review_turn = events.iter().rev().find(|e| e.kind == "turn" && e.role == Some(Reviewer)).unwrap();
+    // Prompt lists all 4 tasks of Goal 2 (and NOT Task 1 from Goal 1), with outcome for the no-change task.
+    assert!(!review_turn.text.contains("Goal 1 work"), "{}", review_turn.text);
+    assert!(review_turn.text.contains("Task 2: Check system state"), "{}", review_turn.text);
+    assert!(review_turn.text.contains("Verified hardware state ok"), "{}", review_turn.text);
+    assert!(review_turn.text.contains("Task 3: Normal helper"), "{}", review_turn.text);
+    assert!(review_turn.text.contains("Task 4: Hard core"), "{}", review_turn.text);
+    assert!(review_turn.text.contains("Task 5: Simple readme"), "{}", review_turn.text);
+    // Combined crew_diff excludes Goal 1's file and names the truncated/omitted tasks (3, 4, 5).
+    let scope = tools::Scope::bind(&store.conn, &sid, Reviewer, None)?;
+    let diff = scope.call(&store.conn, "crew_diff", &json!({}))?;
+    assert!(!diff.contains("goal1.txt"), "{diff}");
+    assert!(diff.contains("=== Task 3: Normal helper ==="), "{diff}");
+    assert!(diff.contains("Diff truncated"), "{diff}");
+    assert!(diff.contains("4") && diff.contains("5"), "truncation note must name tasks to open individually: {diff}");
+    drive(&mut engine)?;
+    assert_eq!(runtime(&fixture, &sid)?["status"], "done");
     Ok(())
 }

@@ -6,6 +6,7 @@ use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
 
 const OSC: &[u8] = b"\x1b]11;";
+const SGR_MOUSE: &[u8] = b"\x1b[<";
 const DA: &[u8] = b"\x1b[?";
 
 fn truecolor(term: &str, color: &str) -> bool {
@@ -26,6 +27,7 @@ fn rgb(reply: &[u8]) -> Option<[u8; 3]> {
 }
 
 enum Reply {
+    Mouse,
     Pending,
     Background(Option<[u8; 3]>),
     End,
@@ -33,7 +35,7 @@ enum Reply {
 }
 
 fn is_reply_prefix(bytes: &[u8]) -> bool {
-    bytes.starts_with(OSC) || bytes.starts_with(DA)
+    bytes.starts_with(OSC) || bytes.starts_with(DA) || bytes.starts_with(SGR_MOUSE)
 }
 
 // Use the same framing on both sides of the raw input / key event boundary.
@@ -49,6 +51,12 @@ fn classify(bytes: &[u8]) -> Reply {
     } else if let Some(body) = bytes.strip_prefix(DA) {
         if body.ends_with(b"c") { return Reply::End; }
         if body.len() <= 256 && body.iter().all(|b| b.is_ascii_digit() || *b == b';') {
+            return Reply::Pending;
+        }
+    } else if let Some(body) = bytes.strip_prefix(SGR_MOUSE) {
+        // A report may already be queued when the previous terminal owner released the mouse.
+        if body.ends_with(b"M") || body.ends_with(b"m") { return Reply::Mouse; }
+        if body.len() <= 32 && body.iter().all(|b| b.is_ascii_digit() || *b == b';') {
             return Reply::Pending;
         }
     } else if OSC.starts_with(bytes) || DA.starts_with(bytes) {
@@ -106,6 +114,7 @@ fn read_reply(fd: RawFd) -> (Option<[u8; 3]>, Startup) {
         match classify(&pending) {
             Reply::Pending => continue,
             Reply::End => { done = true; break; }
+            Reply::Mouse => {}
             Reply::Background(value) => color = value,
             Reply::Input => {
                 // Never spill an already-identified OSC 11 / DA1 reply into user input.
@@ -202,7 +211,7 @@ impl LateReplyFilter {
                 return false;
             }
             Reply::End => { self.held.clear(); return true; }
-            Reply::Background(_) => self.held.clear(),
+            Reply::Mouse | Reply::Background(_) => self.held.clear(),
             Reply::Input => {
                 if was_reply { self.held.clear(); } else { keys.append(&mut self.held); }
                 if start > 0 && self.pending[start] == 27 {
@@ -256,7 +265,7 @@ mod tests {
         use std::io::Read;
         for osc in ["\x1b]11;rgb:12/Ab/34\x07", "\x1b]11;rgb:1212/abab/3434\x1b\\"] {
             let (mut rx, mut tx) = io::pipe().unwrap();
-            write!(tx, "é\x1b[A{osc}q\x1b[?1;2c!").unwrap();
+            write!(tx, "é\x1b[A\x1b[<0;2;3M{osc}\x1b[<0;2;3mq\x1b[?1;2c!").unwrap();
             let (color, startup) = read_reply(rx.as_raw_fd());
             assert_eq!(color, Some([18, 171, 52]));
             assert!(startup.late.is_none());

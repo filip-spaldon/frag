@@ -84,6 +84,8 @@ pub trait Driver: Send {
     #[allow(dead_code)] // Steering has no CLI entry point yet.
     fn steer(&mut self, text: &str) -> Result<bool>;
     fn interrupt(&mut self) -> Result<()>;
+    /// Native operation associated with a pending host approval, before answer consumes it.
+    fn edit_tool_id(&self, _request: &str) -> Option<&str> { None }
     fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()>;
     fn set_approvals(&mut self, _: Approvals) -> Result<()> {
         anyhow::bail!("approval changes require a fresh process")
@@ -107,7 +109,7 @@ pub enum DriverEvent {
     ToolOutputDelta { id: String, text: String },
     SubagentStart { id: String, parent: String, name: String, model: Option<String> },
     SubagentEnd { id: String, tokens: u64, summary: String },
-    FileChange { path: String, added: u32, removed: u32, patch: Option<String>, #[serde(default)] kind: Option<PatchKind> },
+    FileChange { #[serde(default)] tool_id: Option<String>, path: String, added: u32, removed: u32, patch: Option<String>, #[serde(default)] kind: Option<PatchKind> },
     Question { id: RequestId, text: String, options: Vec<String> },
     /// Tokens since the last report. `input` is new input only, without cache reads: agents send the
     /// whole cached prompt again with every model call. `ContextUsage` includes the cache.

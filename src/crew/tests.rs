@@ -1307,6 +1307,9 @@ impl Driver for Spy {
     }
     fn steer(&mut self, text: &str) -> Result<bool> { self.0.steer(text) }
     fn interrupt(&mut self) -> Result<()> { self.0.interrupt() }
+    fn edit_tool_id(&self, request: &str) -> Option<&str> {
+        match request { "first" => Some("edit"), "second" => Some("edit2"), _ => None }
+    }
     fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()> { self.0.answer(id, answer) }
     fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<Applied> { self.0.set_model(model, effort) }
     fn native_id(&self) -> Option<&str> { self.0.native_id() }
@@ -1386,7 +1389,7 @@ fn role_events_become_searchable_items_and_deltas_fold() -> Result<()> {
             DriverEvent::ToolStart { id: "b1".into(), parent: None, name: "Bash".into(), summary: "ls walrus".into() },
             DriverEvent::ToolEnd { id: "b1".into(), ok: true, summary: "x".repeat(20_000) },
             write("sample", "first"),
-            DriverEvent::FileChange { path: "sample".into(), added: 1, removed: 0, patch: None, kind: None },
+            DriverEvent::FileChange { tool_id: None, path: "sample".into(), added: 1, removed: 0, patch: None, kind: None },
             done(), delta("All "), delta("done"), DriverEvent::Message("All done".into()), message("All done"),
         ]]),
     ].into()))?;
@@ -1916,7 +1919,7 @@ fn waiting_crew_keeps_its_drivers_and_takes_the_answer_from_the_inbox() -> Resul
                 DriverEvent::ToolStart { id: "edit".into(), parent: None, name: "fileChange".into(), summary: "edit".into() },
                 DriverEvent::ToolOutputDelta { id: "edit".into(), text: "streamed edit output".into() },
                 DriverEvent::ToolEnd { id: "edit".into(), ok: true, summary: "completed edit".into() },
-                DriverEvent::FileChange { path: outside.to_string_lossy().into_owned(), added: 1, removed: 1,
+                DriverEvent::FileChange { tool_id: None, path: outside.to_string_lossy().into_owned(), added: 1, removed: 1,
                     patch: Some("@@ -1 +1 @@\n-old\n+new\n".into()), kind: Some(super::driver::PatchKind::Update) },
                 DriverEvent::Usage { input: None, cache_read: Some(31), output: Some(7) },
                 DriverEvent::Message("trailing words".into())],
@@ -2406,6 +2409,177 @@ fn wait_for_permission(fixture: &Fixture, engine: &mut Engine, request: &str) ->
     anyhow::bail!("missing permission request {request}")
 }
 
+fn changed_file(path: &str, tool: &str) -> DriverEvent {
+    DriverEvent::FileChange { tool_id: Some(tool.into()), path: path.into(), added: 1, removed: 1, patch: None,
+        kind: Some(super::driver::PatchKind::Update) }
+}
+
+fn remembered_edit_fixture(events: Vec<DriverEvent>) -> Result<(Fixture, Engine)> {
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct()]),
+        (Role::Executor, vec![events]),
+    ].into()))?;
+    fs::write(fixture.folder.join("sample"), "original")?;
+    let (source, _) = spy(&fixture.script, BTreeMap::new());
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(),
+        CrewConfig { approvals: Approvals::Ask, ..off() }, source, NewCrew {
+            title: "Repeated saves", goal: "Update sample", folder: &fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    let id = wait_for_permission(&fixture, &mut engine, "first")?;
+    engine.apply(Command::AlwaysPermission, Some(id))?;
+    Ok((fixture, engine))
+}
+
+#[test]
+fn remembered_edit_follows_two_atomic_saves_once_each() -> Result<()> {
+    use super::driver::PatchKind::Update;
+    let (fixture, mut engine) = remembered_edit_fixture(vec![
+        file_permission("first", "sample", Update),
+        DriverEvent::ToolEnd { id: "parallel".into(), ok: false, summary: "unrelated".into() },
+        changed_file("sample", "edit"),
+        file_permission("second", "sample", Update), changed_file("sample", "edit2"),
+        changed_file("sample", "edit2"), file_permission("new request", "sample", Update),
+    ])?;
+    let file = fixture.folder.join("sample");
+    let replace = || -> Result<()> {
+        let tmp = fixture.folder.join("next");
+        fs::write(&tmp, "saved")?;
+        fs::rename(tmp, &file)?;
+        Ok(())
+    };
+    replace()?;
+    assert!(engine.step()?);
+    assert!(engine.step()?);
+    assert!(engine.step()?);
+    assert!(runtime(&fixture, engine.id())?["waiting"].is_null(), "second edit should be automatic");
+    replace()?;
+    assert!(engine.step()?);
+    replace()?;
+    wait_for_permission(&fixture, &mut engine, "new request")?;
+    let events = db::events(&fixture.store()?.conn, engine.id())?;
+    assert_eq!(events.iter().filter(|e| e.kind == "permission_remembered").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn remembered_edit_tracks_overlapping_approvals_independently() -> Result<()> {
+    use super::driver::PatchKind::Update;
+    let (fixture, mut engine) = remembered_edit_fixture(vec![
+        file_permission("first", "sample", Update), file_permission("second", "sample", Update),
+        changed_file("sample", "edit"), changed_file("sample", "edit2"),
+        file_permission("third", "sample", Update), file_permission("stop", "other", Update),
+    ])?;
+    assert!(engine.step()?);
+    for name in ["one", "two"] {
+        let tmp = fixture.folder.join(name);
+        fs::write(&tmp, name)?;
+        fs::rename(tmp, fixture.folder.join("sample"))?;
+        assert!(engine.step()?);
+    }
+    wait_for_permission(&fixture, &mut engine, "stop")?;
+    Ok(())
+}
+
+#[test]
+fn remembered_edit_handles_atomic_fixture_writes() -> Result<()> {
+    use super::driver::PatchKind::{Add, Update};
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct()]),
+        (Role::Executor, vec![vec![
+            file_permission("create", "sample", Add), write("sample", "created"),
+            file_permission("second", "sample", Update), write("sample", "edited"),
+            file_permission("third", "sample", Update), write("sample", "final"),
+            file_permission("stop", "other", Add),
+        ]]),
+    ].into()))?;
+    let mut engine = fixture.create(CrewConfig { approvals: Approvals::Ask, ..off() })?;
+    let id = wait_for_permission(&fixture, &mut engine, "create")?;
+    engine.apply(Command::AlwaysPermission, Some(id))?;
+    wait_for_permission(&fixture, &mut engine, "stop")?;
+    assert_eq!(fs::read_to_string(fixture.folder.join("sample"))?, "final");
+    Ok(())
+}
+
+#[test]
+fn remembered_edit_cannot_adopt_a_file_after_failure() -> Result<()> {
+    use super::driver::PatchKind::Update;
+    let (fixture, mut engine) = remembered_edit_fixture(vec![
+        file_permission("first", "sample", Update),
+        DriverEvent::ToolEnd { id: "edit".into(), ok: false, summary: "failed".into() },
+        changed_file("sample", "edit"), file_permission("again", "sample", Update),
+    ])?;
+    let file = fixture.folder.join("sample");
+    fs::rename(&file, fixture.folder.join("old"))?;
+    fs::write(file, "other")?;
+    wait_for_permission(&fixture, &mut engine, "again")?;
+    Ok(())
+}
+
+#[test]
+fn remembered_edit_cannot_adopt_another_tools_save() -> Result<()> {
+    use super::driver::PatchKind::Update;
+    let (fixture, mut engine) = remembered_edit_fixture(vec![
+        file_permission("first", "sample", Update), changed_file("sample", "unrelated"),
+        file_permission("again", "sample", Update),
+    ])?;
+    let file = fixture.folder.join("sample");
+    fs::rename(&file, fixture.folder.join("old"))?;
+    fs::write(file, "other")?;
+    wait_for_permission(&fixture, &mut engine, "again")?;
+    Ok(())
+}
+
+#[test]
+fn remembered_edit_rechecks_file_links_at_completion() -> Result<()> {
+    use super::driver::PatchKind::Update;
+    for symlink in [false, true] {
+        let (fixture, mut engine) = remembered_edit_fixture(vec![
+            file_permission("first", "sample", Update), changed_file("sample", "edit"),
+            file_permission("again", "sample", Update),
+        ])?;
+        let file = fixture.folder.join("sample");
+        let other = fixture.folder.join("other");
+        fs::rename(&file, &other)?;
+        if symlink { std::os::unix::fs::symlink(other, file)?; }
+        else { fs::hard_link(other, file)?; }
+        wait_for_permission(&fixture, &mut engine, "again")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn remembered_edit_is_not_renewed_by_another_role() -> Result<()> {
+    use super::driver::PatchKind::Update;
+    let path = "tests/sample";
+    let fixture = Fixture::new(Script([
+        (Role::Coordinator, vec![direct()]),
+        (Role::Executor, vec![vec![file_permission("first", path, Update), changed_file(path, "edit"), done()],
+            vec![file_permission("review", path, Update)]]),
+        (Role::Tester, vec![vec![file_permission("test", path, Update), changed_file(path, "test"),
+            call("crew_test", json!({"result":"fail","evidence":"failed","failures":["retry"]}))]]),
+    ].into()))?;
+    let file = fixture.folder.join(path);
+    fs::write(&file, "old")?;
+    let (source, _) = spy(&fixture.script, BTreeMap::new());
+    let mut engine = Engine::create(fixture.store()?, fixture.paths.clone(),
+        CrewConfig { changes: Changes::Snapshots, approvals: Approvals::Ask, test: Check::Always, ..off() }, source, NewCrew {
+            title: "Role grants", goal: "Test sample", folder: &fixture.folder, preset: "default",
+            extra: &[], bypass_confirmation: None,
+        })?;
+    let executor = db::crew(&fixture.store()?.conn, engine.id())?.roles[&Role::Executor].clone();
+    engine.command(Command::SetRole(Role::Tester, executor))?;
+    let id = wait_for_permission(&fixture, &mut engine, "first")?;
+    engine.apply(Command::AlwaysPermission, Some(id))?;
+    fs::write(&file, "executor")?;
+    let id = wait_for_permission(&fixture, &mut engine, "test")?;
+    engine.apply(Command::Permission(true), Some(id))?;
+    fs::rename(&file, fixture.folder.join("old"))?;
+    fs::write(&file, "updated")?;
+    wait_for_permission(&fixture, &mut engine, "review")?;
+    Ok(())
+}
+
 #[test]
 fn remembered_file_choice_requires_the_same_dedicated_file() -> Result<()> {
     use super::driver::PatchKind;
@@ -2497,7 +2671,7 @@ fn remembered_permission_rechecks_parent_identity_and_forgets_deleted_paths() ->
             file_permission("remember", path, PatchKind::Update),
             file_permission("parent-replaced", path, PatchKind::Update),
             file_permission("delete", path, PatchKind::Delete),
-            DriverEvent::FileChange { path: path.into(), added: 0, removed: 1, patch: None, kind: Some(PatchKind::Delete) },
+            DriverEvent::FileChange { tool_id: None, path: path.into(), added: 0, removed: 1, patch: None, kind: Some(PatchKind::Delete) },
             file_permission("after-delete", path, PatchKind::Add),
         ]]),
     ].into()))?;
@@ -5321,9 +5495,9 @@ fn approved_edit_in_new_outside_directory_captures_preimage_for_diff_and_undo() 
         (Role::Coordinator, vec![direct(), vec![message("Done.")]]),
         (Role::Executor, vec![vec![
             add_perm,
-            DriverEvent::FileChange { path: new_file.display().to_string(), added: 1, removed: 0, patch: None, kind: None },
+            DriverEvent::FileChange { tool_id: None, path: new_file.display().to_string(), added: 1, removed: 0, patch: None, kind: None },
             edit_perm,
-            DriverEvent::FileChange { path: existing.display().to_string(), added: 1, removed: 1, patch: None, kind: None },
+            DriverEvent::FileChange { tool_id: None, path: existing.display().to_string(), added: 1, removed: 1, patch: None, kind: None },
             done(),
         ]]),
     ].into()))?;
@@ -5408,7 +5582,7 @@ fn unfinished_tasks_preserve_original_goal_across_messages_resume_and_restart() 
             vec![message("Starting second goal.")],
         ]),
         (Role::Executor, vec![vec![
-            DriverEvent::FileChange { path: "plugin.txt".into(), added: 1, removed: 0, patch: None, kind: None },
+            DriverEvent::FileChange { tool_id: None, path: "plugin.txt".into(), added: 1, removed: 0, patch: None, kind: None },
             done(),
         ]]),
         (Role::Reviewer, vec![vec![review("pass")]]),

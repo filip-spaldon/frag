@@ -1339,7 +1339,9 @@ edits).
 A structured edit of an existing or new file can be remembered in memory for the same role and
 agent (`Always for this path`). Deletes and renames always ask, and a reported deletion drops the remembered path. Before
 each automatic reply, frag checks the resolved path, the parent directory's device and inode, and
-whether the target is still the same dedicated file or is absent. File/directory read approvals (`Read`) offer
+whether the file still matches the remembered identity or remains absent. Each approved edit
+can refresh that identity once on successful completion, including an atomic save in the same
+directory. The new file must be a regular file with one link. File/directory read approvals (`Read`) offer
 `Always read folder` (canonical directory, excluding `/` and `$HOME`, checked via canonical target
 prefix so symlinks pointing outside still ask) for the current session in memory. Plain shell command approvals (`Command`, excluding unsandboxed `BypassSandbox`, network, and
 extra-permission escalations) offer `Always for session` per `(role, agent)` in memory for write

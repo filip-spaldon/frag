@@ -264,7 +264,7 @@ impl CodexDriver {
                                 let patch = change["diff"].as_str();
                                 let (added, removed) = patch.map_or((0, 0), patch_counts);
                                 let kind = file_edit_kind(&change["kind"]);
-                                self.events.push_back(DriverEvent::FileChange {
+                                self.events.push_back(DriverEvent::FileChange { tool_id: Some(id.into()),
                                     path: path.into(), added, removed, patch: patch.map(str::to_owned), kind,
                                 });
                             }
@@ -522,6 +522,10 @@ impl Driver for CodexDriver {
             }
         }
         Ok(())
+    }
+
+    fn edit_tool_id(&self, request: &str) -> Option<&str> {
+        self.requests.get(request)?.params["itemId"].as_str()
     }
 
     fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()> {

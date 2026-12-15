@@ -15,6 +15,7 @@ pub(super) struct ClaudeDriver {
     _files: Option<LaunchFiles>,
     events: VecDeque<DriverEvent>,
     pending: BTreeMap<String, Value>,
+    file_tools: BTreeMap<String, String>,
     native_id: Option<String>,
     expected_resume: Option<String>,
     model: String,
@@ -95,7 +96,7 @@ impl ClaudeDriver {
     fn spawn(command: &mut Command, model: &str, effort: &str, files: Option<LaunchFiles>) -> Result<Self> {
         let mut driver = Self {
             child: JsonChild::spawn(command)?, _files: files, events: VecDeque::new(),
-            pending: BTreeMap::new(), native_id: None, expected_resume: None, model: model.into(), effort: effort.into(),
+            pending: BTreeMap::new(), file_tools: BTreeMap::new(), native_id: None, expected_resume: None, model: model.into(), effort: effort.into(),
             active: false, prompt_usage: None, approvals: None, interrupted: false, cost: 0.0,
         };
         driver.control(json!({"subtype":"initialize","hooks":{}}), Some(START_TIMEOUT))?;
@@ -154,14 +155,30 @@ impl ClaudeDriver {
                         Some("text") => if let Some(text) = block["text"].as_str() {
                             self.events.push_back(DriverEvent::Message(text.into()));
                         },
-                        Some("tool_use") => self.events.push_back(DriverEvent::ToolStart {
-                            id: block["id"].as_str().unwrap_or_default().into(), parent: parent.clone(),
-                            name: block["name"].as_str().unwrap_or("tool").into(), summary: block["input"].to_string(),
-                        }),
-                        Some("tool_result") => self.events.push_back(DriverEvent::ToolEnd {
-                            id: block["tool_use_id"].as_str().unwrap_or_default().into(),
-                            ok: block["is_error"] != true, summary: content(&block["content"]),
-                        }),
+                        Some("tool_use") => {
+                            let id = block["id"].as_str().unwrap_or_default();
+                            let name = block["name"].as_str().unwrap_or("tool");
+                            if !id.is_empty() && matches!(name, "Edit" | "Write")
+                                && let Some(path) = block["input"]["file_path"].as_str()
+                            {
+                                self.file_tools.insert(id.into(), path.into());
+                            }
+                            self.events.push_back(DriverEvent::ToolStart {
+                                id: id.into(), parent: parent.clone(), name: name.into(), summary: block["input"].to_string(),
+                            });
+                        }
+                        Some("tool_result") => {
+                            let id = block["tool_use_id"].as_str().unwrap_or_default();
+                            let ok = block["is_error"] != true;
+                            self.events.push_back(DriverEvent::ToolEnd {
+                                id: id.into(), ok, summary: content(&block["content"]),
+                            });
+                            if let Some(path) = self.file_tools.remove(id) && ok {
+                                self.events.push_back(DriverEvent::FileChange { tool_id: Some(id.into()),
+                                    path, added: 0, removed: 0, patch: None, kind: Some(super::PatchKind::Update),
+                                });
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -227,6 +244,7 @@ impl ClaudeDriver {
             Some("result") => {
                 self.active = false;
                 self.pending.clear();
+                self.file_tools.clear();
                 let usage = &frame["usage"];
                 if usage.is_object() {
                     self.events.push_back(DriverEvent::Usage {
@@ -317,6 +335,15 @@ impl Driver for ClaudeDriver {
         Ok(())
     }
 
+    fn edit_tool_id(&self, request: &str) -> Option<&str> {
+        let request = self.pending.get(request)?;
+        if let Some(id) = request["tool_use_id"].as_str() { return Some(id); }
+        let path = request["input"]["file_path"].as_str()?;
+        let mut matches = self.file_tools.iter().filter(|(_, file)| *file == path);
+        let (id, _) = matches.next()?;
+        matches.next().is_none().then_some(id)
+    }
+
     fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()> {
         let request = self.pending.get(&id).context("unknown Claude host request")?;
         let mut input = request["input"].clone();
@@ -334,6 +361,11 @@ impl Driver for ClaudeDriver {
         };
         self.child.ensure_running()?;
         self.child.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}}))?;
+        if response["behavior"] == "allow" && matches!(request["tool_name"].as_str(), Some("Edit" | "Write"))
+            && let (Some(tool), Some(path)) = (request["tool_use_id"].as_str(), input["file_path"].as_str())
+        {
+            self.file_tools.insert(tool.into(), path.into());
+        }
         self.pending.remove(&id);
         Ok(())
     }

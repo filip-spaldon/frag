@@ -1443,3 +1443,6 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 
 ### 2026-12-14 · Follow-up regression checks
 - Respect terminal job control and keep a hosted crew running on Ctrl+Z. Three focused tests passed. The PTY test covers direct and sh launches, interactive Bash and an interactive shell with a wrapper, including fg and mouse restoration.
+
+### 2026-12-15 · Follow-up regression checks
+- Keep the session file choice across approved atomic saves. Track each operation through normal and late driver reports, including Claude edits and mock writes. All 56 focused permission and driver tests passed.

@@ -292,7 +292,7 @@ pub struct Engine {
     memory_lease: Option<crate::launch::ActiveSessionLock>,
     source: DriverSource,
     drivers: BTreeMap<Role, Live>,
-    allowed_paths: BTreeMap<(Role, AgentKind, PathBuf), FileTarget>,
+    allowed_paths: FileGrants,
     // Session-only read folder and command grants (memory only, never written to runtime_json).
     allowed_read_dirs: BTreeSet<PathBuf>,
     allowed_command_roles: BTreeSet<(Role, AgentKind)>,
@@ -378,10 +378,64 @@ struct FileTarget {
     file: Option<(u64, u64)>,
 }
 
-impl FileTarget {
-    fn still_matches(self, current: Self) -> bool {
-        self.parent_device == current.parent_device && self.parent_inode == current.parent_inode
-            && (self.file.is_none() || self.file == current.file)
+type FileGrants = BTreeMap<(Role, AgentKind, PathBuf), FileGrant>;
+
+struct FileGrant {
+    target: FileTarget,
+    // A native tool can transfer the grant once, in the turn that requested it.
+    turn: i64,
+    pending: BTreeSet<Option<String>>,
+}
+
+impl FileGrant {
+    fn approved(target: FileTarget, turn: &Turn, tool: Option<&str>) -> Self {
+        Self { target, turn: turn.event_id, pending: [tool.map(str::to_owned)].into() }
+    }
+
+    fn complete(&mut self, turn: i64, tool: Option<&str>, current: FileTarget) -> bool {
+        if self.turn != turn || !self.pending.remove(&tool.map(str::to_owned)) {
+            return self.target == current;
+        }
+        if current.file.is_none() || self.target.parent_device != current.parent_device
+            || self.target.parent_inode != current.parent_inode { return false; }
+        self.target = current;
+        true
+    }
+}
+
+fn observe_file_grants(grants: &mut FileGrants, tracker: &Tracker, paths: &Paths, role: Role,
+    agent: AgentKind, turn: i64, event: &DriverEvent)
+{
+    if grants.is_empty() { return; }
+    let (path, tool, kind) = match event {
+        DriverEvent::FileChange { path, tool_id, kind, .. } => (path, tool_id.as_deref(), kind.as_ref()),
+        DriverEvent::MockWrite { path, .. } => (path, None, None),
+        DriverEvent::ToolEnd { id, ok: false, .. } => {
+            for ((owner, provider, _), grant) in grants.iter_mut() {
+                if (*owner, *provider) == (role, agent) && grant.turn == turn {
+                    grant.pending.retain(|op| op.as_ref() != Some(id));
+                }
+            }
+            return;
+        }
+        _ => return,
+    };
+    let changed = tracker.cwd.join(path);
+    match kind {
+        Some(PatchKind::Delete) => grants.retain(|(_, _, granted), _| *granted != changed),
+        Some(PatchKind::Move { destination }) => {
+            let destination = tracker.cwd.join(destination);
+            grants.retain(|(_, _, granted), _| *granted != changed && *granted != destination);
+        }
+        Some(PatchKind::Add | PatchKind::Update) | None => {
+            let key = (role, agent, changed);
+            if let Some(grant) = grants.get_mut(&key)
+                && !permission_path(tracker, paths, role, &key.2)
+                    .is_ok_and(|(resolved, target)| resolved == key.2 && grant.complete(turn, tool, target))
+            {
+                grants.remove(&key);
+            }
+        }
     }
 }
 
@@ -1246,12 +1300,13 @@ impl Engine {
                 ensure!(!allowed || !scope_unknown, "the agent did not say what it wants to change");
                 let active = self.runtime.active.as_mut().context("permission has no active turn")?;
                 let role = active.assignment.role;
-                enum SessionGrant { Path(PathBuf, FileTarget), ReadDir(PathBuf), Commands }
+                enum SessionGrant { Path(PathBuf, FileGrant), ReadDir(PathBuf), Commands }
                 let remember = if matches!(command, Command::AlwaysPermission) {
                     if remember_path {
                         let path = path.as_deref().context("no exact file edit to remember")?;
                         let (resolved, target) = permission_path(&self.tracker, &self.paths, role, path)?;
-                        Some(SessionGrant::Path(resolved, target))
+                        let tool = self.drivers.get(&role).and_then(|live| live.driver.edit_tool_id(&request));
+                        Some(SessionGrant::Path(resolved, FileGrant::approved(target, active, tool)))
                     } else if let Some(dir) = remember_read_dir {
                         let canonical = std::fs::canonicalize(&dir)?;
                         let home = self.paths.home.canonicalize().unwrap_or_else(|_| self.paths.home.clone());
@@ -1296,8 +1351,8 @@ impl Engine {
                     self.checkpoint(&tx)?;
                     tx.commit()?;
                     match grant {
-                        SessionGrant::Path(path, parent) => {
-                            if let Some(agent) = agent { self.allowed_paths.insert((role, agent, path), parent); }
+                        SessionGrant::Path(path, grant) => {
+                            if let Some(agent) = agent { self.allowed_paths.insert((role, agent, path), grant); }
                         }
                         SessionGrant::ReadDir(dir) => {
                             self.allowed_read_dirs.insert(dir);
@@ -1973,6 +2028,7 @@ impl Engine {
         let paths = &self.paths;
         let tracker = &mut self.tracker;
         let mut observe = |event: &DriverEvent| -> Result<()> {
+            observe_file_grants(&mut self.allowed_paths, tracker, paths, role, old.agent, closed.event_id, event);
             if let DriverEvent::ContextUsage(usage) = event {
                 update_context(&mut self.runtime.role_context, role, *usage);
             }
@@ -2081,6 +2137,9 @@ impl Engine {
         let streamed = transcript::buffered(&tx, &self.sid, role, &turn.key, &event, &mut self.deltas)?;
         if let Some(text) = self.deltas.event_text(&event, streamed) {
             self.log(&tx, "message", Some(&turn), &text, Value::Null)?;
+        }
+        if let Some(live) = self.drivers.get(&role) {
+            observe_file_grants(&mut self.allowed_paths, &self.tracker, &self.paths, role, live.agent, turn.event_id, &event);
         }
         match &event {
             DriverEvent::Ready { native_id, model } => {
@@ -2201,16 +2260,21 @@ impl Engine {
                         && let Some((resolved, target)) = &exact && let Some(requested) = path.as_deref()
                     {
                         let key = (role, live.agent, resolved.clone());
-                        if self.allowed_paths.get(&key).is_some_and(|grant| grant.still_matches(*target)) {
+                        if let Some(grant) = self.allowed_paths.get_mut(&key) && grant.target == *target {
                             if self.tracker.mode == Changes::Snapshots && let Some(task) = turn.assignment.task {
                                 let _ = self.tracker.before_edit(task, resolved);
                             }
                             if permission_path(&self.tracker, &self.paths, role, Path::new(requested))
                                 .is_ok_and(|(path, current)| path == *resolved && current == *target)
                             {
+                                let tool = live.driver.edit_tool_id(id).map(str::to_owned);
                                 live.driver.answer(id.clone(), Answer::Permission(true))?;
                                 turn.granted_path = Some(resolved.clone());
-                                self.allowed_paths.insert(key, *target);
+                                if grant.turn != turn.event_id {
+                                    grant.turn = turn.event_id;
+                                    grant.pending.clear();
+                                }
+                                grant.pending.insert(tool);
                                 self.log(&tx, "permission_remembered", Some(&turn),
                                     &format!("Allowed by remembered path · {}", resolved.display()), json!(resolved))?;
                                 granted = true;
@@ -2263,24 +2327,6 @@ impl Engine {
                 terminal = true;
             }
             DriverEvent::FileChange { path, patch, kind, .. } => {
-                let changed = self.tracker.cwd.join(path);
-                match kind {
-                    Some(PatchKind::Delete) => self.allowed_paths.retain(|(_, _, granted), _| *granted != changed),
-                    Some(PatchKind::Move { destination }) => {
-                        let destination = self.tracker.cwd.join(destination);
-                        self.allowed_paths.retain(|(_, _, granted), _| *granted != changed && *granted != destination);
-                    }
-                    Some(PatchKind::Add | PatchKind::Update) => {
-                        if let Some(live) = self.drivers.get(&role)
-                            && let Ok((path, current)) = permission_path(&self.tracker, &self.paths, role, &changed)
-                            && let Some(target) = self.allowed_paths.get_mut(&(role, live.agent, path))
-                            && target.still_matches(current)
-                        {
-                            *target = current;
-                        }
-                    }
-                    None => {}
-                }
                 if matches!(self.source, DriverSource::Mock(_)) {
                     // A fixture cannot claim a write that was never authorized or seen.
                     let task = turn.assignment.task.context("edit has no task")?;
@@ -2460,12 +2506,17 @@ impl Engine {
         self.runtime.pending_write = Some(path.clone());
         self.checkpoint(&self.store.conn)?;
         changes::write_file(&path, text.as_bytes(), None)?;
+        let role = turn.assignment.role;
+        let event = DriverEvent::MockWrite { path: path.display().to_string(), text: String::new() };
+        if let Some(live) = self.drivers.get(&role) {
+            observe_file_grants(&mut self.allowed_paths, &self.tracker, &self.paths, role, live.agent, turn.event_id, &event);
+        }
         turn.granted_path = None;
         self.runtime.pending_write = None;
         let tx = self.store.immediate_tx()?;
         self.log(&tx, "file_change", Some(&turn), &path.display().to_string(), Value::Null)?;
         flush_messages(&tx, &self.sid, Some(&turn), &mut self.deltas)?;
-        transcript::record(&tx, &self.sid, turn.assignment.role, &turn.key, &DriverEvent::MockWrite { path: path.display().to_string(), text: String::new() })?;
+        transcript::record(&tx, &self.sid, role, &turn.key, &event)?;
         self.runtime.active = Some(turn);
         self.checkpoint(&tx)?;
         tx.commit()?;

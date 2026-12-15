@@ -32,7 +32,7 @@ pub(super) struct AgyDriver {
     progress: String,
     image_prompts: bool,
     events: VecDeque<DriverEvent>,
-    permissions: BTreeMap<String, (Value, Value)>,
+    permissions: BTreeMap<String, (Value, Value, Value)>,
     tools: BTreeMap<String, Tool>,
 }
 
@@ -135,7 +135,7 @@ impl AgyDriver {
                     return self.rpc.reply(&frame["id"], json!({"outcome":{"outcome":"selected","optionId":option}}));
                 }
                 let id = string(&frame["id"]);
-                self.permissions.insert(id.clone(), (frame["id"].clone(), params["options"].clone()));
+                self.permissions.insert(id.clone(), (frame["id"].clone(), params["options"].clone(), call["toolCallId"].clone()));
                 let bypass_sandbox = call["rawInput"]["BypassSandbox"].as_bool() == Some(true);
                 let (edit, edit_scope_unknown) = permission_edit(call);
                 let kind = if edit.is_some() {
@@ -277,7 +277,7 @@ impl AgyDriver {
                 id: id.into(), ok, summary: update.to_string(),
             });
             if ok {
-                self.events.extend(tool.paths.into_iter().map(|path| DriverEvent::FileChange {
+                self.events.extend(tool.paths.into_iter().map(|path| DriverEvent::FileChange { tool_id: Some(id.into()),
                     path, added: 0, removed: 0, patch: None, kind: None,
                 }));
             }
@@ -529,7 +529,7 @@ impl Driver for AgyDriver {
 
     fn interrupt(&mut self) -> Result<()> {
         if self.active.is_some() && !self.interrupted {
-            for (id, _) in self.permissions.values() {
+            for (id, _, _) in self.permissions.values() {
                 self.rpc.reply(id, json!({"outcome":{"outcome":"cancelled"}}))?;
             }
             self.permissions.clear();
@@ -540,8 +540,12 @@ impl Driver for AgyDriver {
         Ok(())
     }
 
+    fn edit_tool_id(&self, request: &str) -> Option<&str> {
+        self.permissions.get(request)?.2.as_str()
+    }
+
     fn answer(&mut self, id: RequestId, answer: Answer) -> Result<()> {
-        let (raw_id, options) = self.permissions.get(&id).context("unknown ACP permission request")?;
+        let (raw_id, options, _) = self.permissions.get(&id).context("unknown ACP permission request")?;
         let Answer::Permission(granted) = answer else { bail!("Antigravity needs a permission decision"); };
         let kind = if granted { "allow_once" } else { "reject_once" };
         let outcome = match permission_option(options, kind) {

@@ -1447,3 +1447,5 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 ### 2026-12-15 · Follow-up regression checks
 - Keep the session file choice across approved atomic saves. Track each operation through normal and late driver reports, including Claude edits and mock writes. All 56 focused permission and driver tests passed.
 - Support symlinked data directories for creation, reopening, migration, backups and existing database connections. Clarify file requirements in errors. All 25 focused store, hook and launch tests passed.
+- Fall back to an exclusive copy for trash and restore on filesystems without exclusive rename. All ten trash tests passed, including simulated unsupported operations, occupied destinations and cleanup after an interrupted copy.
+- Final offline verification passed. Build and workspace Clippy with warnings denied succeeded. Each workspace run passed 953 tests with two ignored, both with NO_COLOR unset and with NO_COLOR=1. The separate crew screen capture passed. The installed-agent catalog test remained skipped.

@@ -44,16 +44,49 @@ fn inside_frag_homes(paths: &Paths, p: &Path) -> Result<()> {
 }
 
 fn move_file(from: &Path, to: &Path) -> Result<()> {
-    match crate::crew::changes::rename_exclusive(from, to) {
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
+    finish_move(from, to, crate::crew::changes::rename_exclusive(from, to))
+}
+
+fn finish_move(from: &Path, to: &Path, renamed: std::io::Result<()>) -> Result<()> {
+    match renamed {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => {}
         result => return result.with_context(|| format!("moving {} to {}", from.display(), to.display())),
     }
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut input = fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(from)?;
+    let source = input.metadata()?;
+    anyhow::ensure!(source.is_file(), "expected a regular file at {}", from.display());
     let mut tmp = tempfile::NamedTempFile::new_in(to.parent().context("missing destination folder")?)?;
-    std::io::copy(&mut fs::File::open(from)?, &mut tmp)?;
+    std::io::copy(&mut input, &mut tmp)?;
     tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(to).map_err(|e| e.error)?;
+    // The destination may also lack exclusive rename. Publish the completed copy
+    // with an exclusive link, or create a fresh file on volumes without links.
+    match fs::hard_link(tmp.path(), to) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => {
+            use std::io::Seek;
+            tmp.as_file_mut().rewind()?;
+            copy_without_links(tmp.as_file_mut(), to)?;
+        }
+        result => result?,
+    }
+    let current = fs::symlink_metadata(from)?;
+    anyhow::ensure!((current.dev(), current.ino()) == (source.dev(), source.ino()),
+        "source changed during copy at {}", from.display());
     fs::remove_file(from).with_context(|| format!("removing {}", from.display()))?;
     Ok(())
+}
+
+fn copy_without_links(input: &mut impl std::io::Read, to: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let mut output = crate::adapters::create_private(to)?;
+    let result = std::io::copy(input, &mut output).and_then(|_| output.sync_all());
+    if result.is_err()
+        && let (Ok(created), Ok(current)) = (output.metadata(), fs::symlink_metadata(to))
+        && (created.dev(), created.ino()) == (current.dev(), current.ino())
+    {
+        fs::remove_file(to).with_context(|| format!("removing incomplete copy at {}", to.display()))?;
+    }
+    result.with_context(|| format!("copying to {}", to.display()))
 }
 
 /// Moves files into `dir` and records the originals in `dir/manifest.json`.
@@ -211,6 +244,85 @@ pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_copies_exclusively_when_rename_is_unavailable() -> Result<()> {
+        for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP, libc::EXDEV] {
+            let d = tempfile::tempdir()?;
+            let src = d.path().join("session");
+            let dest = d.path().join("stored");
+            let fallback = || finish_move(&src, &dest, Err(std::io::Error::from_raw_os_error(code)));
+            fs::write(&src, "transcript")?;
+            fallback()?;
+            assert_eq!(fs::read_to_string(&dest)?, "transcript");
+            assert!(!src.exists());
+            fs::write(&src, "new")?;
+            assert!(fallback().is_err());
+            assert_eq!(fs::read_to_string(&src)?, "new");
+            assert_eq!(fs::read_to_string(&dest)?, "transcript");
+            let link = d.path().join("link");
+            std::os::unix::fs::symlink("missing", &link)?;
+            assert!(finish_move(&src, &link, Err(std::io::Error::from_raw_os_error(code))).is_err());
+            assert_eq!(fs::read_link(link)?, Path::new("missing"));
+            assert!(!d.path().join("missing").exists());
+            assert_eq!(fs::read_to_string(&src)?, "new");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn copy_without_hard_links_still_requires_a_free_name() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut input = b"first".as_slice();
+        let dest = d.path().join("dest");
+        copy_without_links(&mut input, &dest)?;
+        input = b"second".as_slice();
+        assert!(copy_without_links(&mut input, &dest).is_err());
+        assert_eq!(fs::read_to_string(&dest)?, "first");
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink("missing", &link)?;
+        assert!(copy_without_links(&mut input, &link).is_err());
+        assert!(!d.path().join("missing").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_exclusive_copy_cleans_up_only_its_own_file() -> Result<()> {
+        use std::io::{self, Read};
+        struct Failure<'a>(Option<&'a Path>);
+        impl Read for Failure<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if let Some(path) = self.0 {
+                    fs::rename(path, path.with_extension("old"))?;
+                    fs::write(path, "replacement")?;
+                }
+                Err(io::Error::other("copy interrupted"))
+            }
+        }
+        let d = tempfile::tempdir()?;
+        let dest = d.path().join("dest");
+        let mut input = b"partial".as_slice().chain(Failure(None));
+        assert!(copy_without_links(&mut input, &dest).is_err());
+        assert!(!dest.exists(), "a retry needs the name to remain free");
+        let mut input = b"partial".as_slice().chain(Failure(Some(&dest)));
+        assert!(copy_without_links(&mut input, &dest).is_err());
+        assert_eq!(fs::read_to_string(dest)?, "replacement");
+        Ok(())
+    }
+
+    #[test]
+    fn move_propagates_rename_errors_unrelated_to_support() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let src = d.path().join("original");
+        let dest = d.path().join("dest");
+        fs::write(&src, "sample")?;
+        for code in [libc::EACCES, libc::EEXIST] {
+            assert!(finish_move(&src, &dest, Err(std::io::Error::from_raw_os_error(code))).is_err());
+            assert_eq!(fs::read_to_string(&src)?, "sample");
+            assert!(!dest.exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn restore_keeps_an_occupied_directory_entry() -> Result<()> {

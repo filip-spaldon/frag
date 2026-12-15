@@ -1,4 +1,4 @@
-use super::{crew_state::role_name, theme, ui};
+use super::{crew_state::role_name, selection::{self, Document, Region}, theme, ui};
 use crate::cli::Ctx;
 use crate::crew::{db, model::{Event, Role}};
 use crate::model::AgentKind;
@@ -78,6 +78,7 @@ struct ViewRow {
 /// What the last draw put where, in lines: the keys scroll by it.
 #[derive(Default)]
 struct View {
+    document: std::sync::Arc<Document>,
     lines: Vec<Line<'static>>,
     width: usize,
     rows: Vec<ViewRow>,
@@ -620,9 +621,13 @@ impl Chat {
     }
 
     pub(super) fn wheel(&mut self, up: bool) {
+        for _ in 0..3 { self.scroll_line(up); }
+    }
+
+    pub(super) fn scroll_line(&mut self, up: bool) {
         let view = self.view.get_mut();
         let bottom = view.end.saturating_sub(view.height);
-        view.top = if up { view.top.saturating_sub(3) } else { (view.top + 3).min(bottom) };
+        view.top = if up { view.top.saturating_sub(1) } else { (view.top + 1).min(bottom) };
         view.pinned = view.top < bottom;
     }
 
@@ -786,6 +791,7 @@ impl Chat {
         }
         let ordered = verdict_order(&rows).into_iter().map(|index| rows[index]).collect::<Vec<_>>();
         let mut layout = Vec::new();
+        let mut document = Document::default();
         let mut lines = Vec::new();
         let mut headers = BTreeSet::new();
         for block in ordered.chunk_by(|a, b| a.speaker == b.speaker && a.speaker != Speaker::You) {
@@ -793,7 +799,7 @@ impl Chat {
             let speaker = first.speaker;
             if speaker == Speaker::You {
                 let start = lines.len();
-                user_prompt(&mut lines, &first.event.text, width, height);
+                user_prompt(&mut lines, &mut document, &first.event.text, width, height);
                 layout.push(ViewRow { key: ChatKey::Row(first.event.id), start, end: lines.len(), stop: false });
                 continue;
             }
@@ -830,6 +836,7 @@ impl Chat {
                     header.spans.insert(usize::from(card), Span::raw(if folded { "▸ " } else { "▾ " }));
                 }
                 layout.push(ViewRow { key, start: lines.len(), end: lines.len() + 1, stop: role });
+                document.skip();
                 lines.push(header);
             }
             if folded { continue; }
@@ -841,6 +848,7 @@ impl Chat {
                     let open = (self.expand_all || self.open_groups.contains(&id)) && !self.closed_steps.contains(&key);
                     if let Some(line) = activity_summary(run, open, inner) {
                         layout.push(ViewRow { key, start: lines.len(), end: lines.len() + 1, stop: true });
+                        document.skip();
                         lines.push(line);
                         if !open { continue; }
                     }
@@ -848,6 +856,7 @@ impl Chat {
                 for row in run {
                     let start = lines.len();
                     let (body, stop) = self.row_lines(row, inner);
+                    document.extend(&body, isize::from(card));
                     lines.extend(body);
                     if lines.len() > start {
                         layout.push(ViewRow { key: ChatKey::Row(row.event.id), start, end: lines.len(), stop });
@@ -862,6 +871,7 @@ impl Chat {
                 }
             }
             if card && height > 3 {
+                document.skip();
                 lines.push(Line::styled(format!("╰{}╯", "─".repeat(inner)), color));
             }
         }
@@ -888,12 +898,14 @@ impl Chat {
         view.end = lines.len();
         view.height = height;
         view.width = width;
+        view.document = document.into();
         view.lines = lines;
         self.draw_visible(frame, area, panel, &view);
     }
 
     fn draw_visible(&self, frame: &mut Frame, area: Rect, panel: bool, view: &View) {
         use super::{console::Pointer, mouse::{self, Target}};
+        selection::register(Region::Chat, area, view.top, view.document.clone());
         let first = view.rows.partition_point(|row| row.start < view.top);
         for row in view.rows[first..].iter().take_while(|r| r.start < view.top + view.height).filter(|r| r.stop) {
             mouse::hit(mouse::row(area, row.start - view.top), Target::Console(Pointer::Chat(row.key)));
@@ -1743,15 +1755,17 @@ fn wrapped(text: &str, prefix: &str, width: usize) -> Vec<Line<'static>> {
         }).collect()
 }
 
-fn user_prompt(lines: &mut Vec<Line<'static>>, text: &str, width: usize, height: usize) {
+fn user_prompt(lines: &mut Vec<Line<'static>>, document: &mut Document, text: &str, width: usize, height: usize) {
     let padded = height > 4;
     let blank = || Line::styled(" ".repeat(width), theme::chat_user());
     if padded {
-        if lines.last().is_some_and(|line| line.width() > 0) { lines.push(Line::default()); }
+        if lines.last().is_some_and(|line| line.width() > 0) { lines.push(Line::default()); document.skip(); }
         lines.push(blank());
+        document.skip();
     }
     let indent = if width >= 6 { "    " } else if width >= 4 { "  " } else { "" };
     for (i, mut line) in wrapped(text, indent, width).into_iter().enumerate() {
+        document.line(&line, indent.len() as isize, 1);
         if i == 0 && !indent.is_empty() {
             line.spans[0] = Span::raw(&indent[2..]);
             line.spans.insert(1, Span::styled("❯ ", theme::you()));
@@ -1762,6 +1776,8 @@ fn user_prompt(lines: &mut Vec<Line<'static>>, text: &str, width: usize, height:
     if padded {
         lines.push(blank());
         lines.push(Line::default());
+        document.skip();
+        document.skip();
     }
 }
 

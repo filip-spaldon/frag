@@ -6544,3 +6544,250 @@ fn mouse_attach_targets_stop_at_last_painted_row() {
         assert!(out.contains("Row target 10"), "{out}");
     }
 }
+
+fn drag(app: &mut App, from: (u16, u16), to: (u16, u16)) {
+    use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+    mouse_at(app, Down(Left), from);
+    mouse_at(app, Drag(Left), to);
+    mouse_at(app, Up(Left), to);
+}
+
+#[test]
+fn selection_chat_copies_logical_messages_and_scrolls_at_edges() -> anyhow::Result<()> {
+    use crate::crew::{db::{self, EventInput}, model::Role};
+    use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+    let mut fx = fx();
+    let (sid, _) = crew_fixture(&mut fx, "Copy")?;
+    let text = (0..45).map(|i| format!("point{i:02}")).collect::<Vec<_>>().join("\n");
+    let prompt = format!("prompt {}endprompt", "👩‍💻界 ".repeat(20));
+    let reply = format!("answer {}finalword", "long word ".repeat(12));
+    let app = &mut fx.app;
+    for (kind, role, content) in [("user", None, &text), ("user", None, &prompt), ("message", Some(Role::Coordinator), &reply)] {
+        db::event(&app.ctx.store.conn, &sid, EventInput { kind, role, task: None,
+            parent: None, text: content, payload: serde_json::Value::Null })?;
+    }
+    app.reload();
+    app.on_key(code(KeyCode::Enter));
+    let start = locate(app, "prompt ");
+    let end = locate(app, "finalword");
+    drag(app, start, (end.0 + 8, end.1));
+    let expected = format!("{prompt}\n{reply}");
+    assert_eq!(app.mouse.selection.text(), Some(expected.as_str()));
+    render(app, 120, 30);
+    assert!(app.mouse.selection.text().is_some());
+    app.on_key(code(KeyCode::Esc));
+    assert!(app.mouse.selection.text().is_none());
+    assert!(matches!(app.screen, Screen::Console(_)));
+    let last = locate(app, "point44");
+    mouse_at(app, Down(Left), (last.0 + 6, last.1));
+    mouse_at(app, Drag(Left), (0, 0));
+    for n in 0..50 {
+        app.scroll_selection(std::time::Instant::now() + std::time::Duration::from_millis(n * 60));
+        render_buffer(app, 120, 30);
+    }
+    mouse_at(app, Up(Left), (0, 0));
+    assert_eq!(app.mouse.selection.text(), Some(format!("Keep it visible\n{text}").as_str()));
+    Ok(())
+}
+
+#[test]
+fn selection_does_not_activate_controls_or_edit_inputs() {
+    use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+    let mut fx = fx();
+    let app = &mut fx.app;
+    let button = locate(app, "New crew");
+    mouse_at(app, Down(Left), button);
+    mouse_at(app, Drag(Left), (1, 1));
+    mouse_at(app, Up(Left), button);
+    assert!(app.dialog.is_none());
+    let title = app.sessions[1].title.clone();
+    let at = locate(app, &title);
+    drag(app, at, (at.0 + 1, at.1));
+    assert_eq!(app.sel, 0);
+    assert!(app.mouse.selection.text().is_some());
+    app.on_key(ch('/'));
+    type_str(app, "findtext");
+    let at = locate(app, "findtext");
+    drag(app, at, (at.0 + 3, at.1));
+    assert_eq!(app.mouse.selection.text(), Some("find"));
+    app.on_key(ch('!'));
+    render(app, 120, 30);
+    assert!(app.mouse.selection.text().is_none());
+    assert_eq!(app.search.as_ref().unwrap().query.text(), "findtext!");
+}
+
+
+#[test]
+fn selection_detail_help_and_wrapped_draft() -> anyhow::Result<()> {
+    let mut fx = fx();
+    fx.app.sel = fx.app.sessions.iter().position(|s| s.id == fx.claude_sid).unwrap();
+    fx.app.on_key(ch('v'));
+    let at = locate(&mut fx.app, "find the pelican bug");
+    drag(&mut fx.app, at, (at.0 + 19, at.1));
+    assert_eq!(fx.app.mouse.selection.text(), Some("find the pelican bug"));
+    fx.app.on_key(code(KeyCode::Esc));
+    fx.app.on_key(code(KeyCode::Esc));
+    fx.app.dialog = Some(Dialog::Help);
+    let at = locate(&mut fx.app, "Shift+drag");
+    drag(&mut fx.app, at, (at.0 + 9, at.1));
+    assert_eq!(fx.app.mouse.selection.text(), Some("Shift+drag"));
+    fx.app.on_key(code(KeyCode::Esc));
+    assert!(matches!(fx.app.dialog, Some(Dialog::Help)));
+    fx.app.on_key(code(KeyCode::Esc));
+    let (sid, _) = crew_fixture(&mut fx, "Draft")?;
+    let app = &mut fx.app;
+    app.screen = Screen::Console(Box::new(super::console::Console::open(&app.ctx, sid, false)?));
+    app.on_paste("first\n界👩‍💻last");
+    let start = locate(app, "first");
+    drag(app, start, (start.0 + 6, start.1 + 1));
+    assert_eq!(app.mouse.selection.text(), Some("first\n界👩‍💻last"));
+    Ok(())
+}
+
+#[test]
+fn selection_double_and_triple_click_survive_panel_focus() -> anyhow::Result<()> {
+    let mut f = fx();
+    let (sid, _) = crew_fixture(&mut f, "Word click")?;
+    let app = &mut f.app;
+    app.screen = Screen::Console(Box::new(super::console::Console::open(&app.ctx, sid, false)?));
+    for expected in [None, Some("Keep"), Some("Keep it visible")] {
+        let at = locate(app, "Keep it visible");
+        click(app, at);
+        assert_eq!(app.mouse.selection.text(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn selection_request_text_excludes_buttons_and_drag_never_allows() -> anyhow::Result<()> {
+    use serde_json::json;
+    use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+    let mut f = fx();
+    let (sid, _) = crew_fixture(&mut f, "Approval")?;
+    crew_wait(&f, &sid, json!({"Permission":{"id":0,"request":"file","path":"a.rs","remember_path":true}}),
+        ("permission", "Write sample", json!(1)))?;
+    let app = &mut f.app;
+    app.reload();
+    app.on_key(code(KeyCode::Enter));
+    let allow = locate(app, "Allow ");
+    let buf = render_buffer(app, 120, 30);
+    let at = (0..allow.1).rev().find_map(|y| {
+        let line = (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        line.find("Write sample").map(|i| (line[..i].chars().count() as u16, y))
+    }).expect("request text");
+    drag(app, at, (119, 29));
+    assert_eq!(app.mouse.selection.text(), Some("Write sample · a.rs"));
+    mouse_at(app, Down(Left), allow);
+    mouse_at(app, Drag(Left), at);
+    mouse_at(app, Up(Left), allow);
+    assert!(render(app, 120, 30).contains("Allow "));
+    mouse_at(app, Down(Left), allow);
+    let release = crossterm::event::MouseEvent { kind: Up(Left), column: allow.0 + 1,
+        row: allow.1, modifiers: KeyModifiers::NONE };
+    assert!(app.mouse.gesture(release).is_none());
+    Ok(())
+}
+
+#[test]
+fn selection_avoids_the_prefix_of_a_scrolled_search() {
+    let mut f = fx();
+    let app = &mut f.app;
+    app.on_key(ch('/'));
+    type_str(app, &"abc".repeat(60));
+    let at = locate(app, "/ ");
+    drag(app, at, (at.0 + 5, at.1));
+    assert!(app.mouse.selection.text().is_none());
+    drag(app, (at.0 + 2, at.1), (at.0 + 5, at.1));
+    assert_eq!(app.mouse.selection.text().unwrap().len(), 4);
+    drag(app, (at.0 + 5, at.1), (0, at.1));
+    assert_eq!(app.mouse.selection.text().unwrap().len(), 4);
+}
+
+#[test]
+fn selection_never_includes_workspace_badges() {
+    let mut f = fx();
+    let app = &mut f.app;
+    add_remote_ws(app, "frag-team", "https://hub.example.com", "rw");
+    let title = "Example title that must be cropped before any badge";
+    let sid = app.ctx.store.create_session_in(title, "/work/team", "frag", "frag-team", "rw").unwrap();
+    app.ctx.store.set_session_sync_status(&sid, "secret_blocked").unwrap();
+    app.workspace = "frag-team".into();
+    app.reload();
+    let at = locate(app, "Example");
+    let badge = locate(app, "[secret blocked]");
+    drag(app, badge, (badge.0 + 3, badge.1));
+    assert!(app.mouse.selection.text().is_none());
+    drag(app, at, (119, at.1));
+    assert!(app.mouse.selection.text().unwrap().ends_with('…'));
+}
+
+#[test]
+fn selection_scrolls_titles_without_selecting_or_opening_a_session() {
+    use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+    let mut f = fx();
+    let app = &mut f.app;
+    let sample = app.sessions[0].clone();
+    app.sessions = (0..60).map(|i| {
+        let mut row = sample.clone();
+        row.id = format!("fixture{i}");
+        row.title = format!("Sample {i:02}");
+        row
+    }).collect();
+    app.sel = 0;
+    let at = locate(app, "Sample 00");
+    mouse_at(app, Down(Left), at);
+    mouse_at(app, Drag(Left), (119, 29));
+    for n in 0..3 {
+        app.scroll_selection(std::time::Instant::now() + std::time::Duration::from_millis(n * 60));
+        render_buffer(app, 120, 30);
+    }
+    mouse_at(app, Up(Left), (119, 29));
+    assert!(app.mouse.selection.text().unwrap().contains("Sample 24"));
+    assert_eq!(app.sel, 0);
+    render_buffer(app, 120, 30);
+    let at = (90, at.1);
+    mouse_at(app, Down(Left), at);
+    render_buffer(app, 120, 30);
+    mouse_at(app, Up(Left), at);
+    assert_eq!(app.sel, 3);
+    assert!(matches!(app.screen, Screen::List));
+}
+
+#[test]
+fn selection_stays_within_one_column_of_short_crew_help() -> anyhow::Result<()> {
+    let mut f = fx();
+    let (sid, _) = crew_fixture(&mut f, "Help text")?;
+    let app = &mut f.app;
+    app.screen = Screen::Console(Box::new(super::console::Console::open(&app.ctx, sid, false)?));
+    app.dialog = Some(Dialog::Help);
+    let b = render_buffer(app, 160, 8);
+    let at = (0..8).find_map(|y| {
+        let line = (0..160).map(|x| b[(x, y)].symbol()).collect::<String>();
+        line.find("Shift + drag").map(|i| (line[..i].chars().count() as u16, y))
+    }).unwrap();
+    drag(app, at, (159, at.1));
+    let copied = app.mouse.selection.text().unwrap();
+    assert!(copied.starts_with("Shift + drag") && copied.len() < 64, "{copied}");
+    Ok(())
+}
+
+#[test]
+fn short_help_keeps_exit_hint_without_mouse() {
+    let mut f = fx();
+    f.app.ctx.cfg.frag.mouse = false;
+    f.app.dialog = Some(Dialog::Help);
+    assert!(render(&mut f.app, 60, 12).contains("Quit / back"));
+}
+
+#[test]
+fn selection_crossing_search_groups_only_copies_snippets() {
+    let mut f = fx();
+    let app = &mut f.app;
+    app.on_key(ch('/'));
+    type_str(app, "the");
+    let mut rows = ["find the pelican bug", "write the docs"].map(|s| (locate(app, s), s));
+    rows.sort_by_key(|r| r.0.1);
+    let [((x, y), first), ((a, b), second)] = rows;
+    drag(app, (x, y), (a + second.len() as u16 - 1, b));
+    assert_eq!(app.mouse.selection.text(), Some(format!("{first}\n{second}").as_str()));
+}

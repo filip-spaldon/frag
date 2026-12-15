@@ -324,7 +324,7 @@ impl Card {
         }
     }
 
-    pub fn lines(&self, width: u16, cap: usize, offset: usize, choice: usize) -> (Vec<Line<'static>>, View) {
+    pub fn lines(&self, width: u16, cap: usize, offset: usize, choice: usize) -> (Vec<Line<'static>>, View, super::selection::Document) {
         let width = usize::from(width).max(1);
         let wrap = |line: Line<'static>| super::ui::wrap_line(&line, width);
         let request = |text: &str| text.split('\n').filter(|_| !text.is_empty()).flat_map(|line| {
@@ -339,6 +339,7 @@ impl Card {
             view.end = rows.len().saturating_sub(room.max(1));
             view.offset = offset.min(view.end);
             view.visible_end = (view.offset + room).min(rows.len());
+            let document = super::selection::Document::lines(&rows);
             let mut shown = rows.into_iter().skip(view.offset).take(room).collect::<Vec<_>>();
             if cap >= 2 {
                 let choices = self.permission_choices();
@@ -357,10 +358,11 @@ impl Card {
                     Line::styled(super::ui::head_fit(choices[choice], width), theme::selected())
                 });
             }
-            return (shown, view);
+            return (shown, view, document);
         }
         let mut rows = Vec::new();
         let mut options = Vec::new();
+        let mut document = super::selection::Document::default();
         if self.is_approvals() {
             let descriptions = [
                 "agents work inside their sandbox and ask nothing",
@@ -404,6 +406,7 @@ impl Card {
                 }
             };
             let text = request(&self.text);
+            document.extend(&text, 0);
             if self.takes_answer() {
                 rows.extend(text);
             } else if compact.width() <= width && !self.options.is_empty() && cap > 0 {
@@ -414,7 +417,7 @@ impl Card {
                 let mut shown = text.into_iter().skip(view.offset).take(room).collect::<Vec<_>>();
                 compact_buttons(&mut view, shown.len());
                 shown.push(compact);
-                return (shown, view);
+                return (shown, view, document);
             } else {
                 rows.extend(text);
             }
@@ -458,7 +461,7 @@ impl Card {
         if self.takes_answer() && shown.len() < cap {
             shown.push(Line::styled(super::ui::head_fit("or type another answer below", width), theme::dim()));
         }
-        (shown, view)
+        (shown, view, document)
     }
 
 }

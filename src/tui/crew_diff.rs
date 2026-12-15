@@ -471,6 +471,10 @@ impl Diff {
 
     pub(super) fn reading(&self) -> bool { self.rows_job.is_some() || self.patch_job.is_some() }
 
+    pub(super) fn scroll_line(&mut self, up: bool) {
+        self.offset = if up { self.offset.saturating_sub(1) } else { (self.offset + 1).min(self.last_offset()) };
+    }
+
     fn last_offset(&self) -> usize { self.patch.len().saturating_sub(self.page.get().max(1)) }
 
     fn number(&self, task: TaskId) -> i64 { self.numbers.get(&task).copied().unwrap_or(task) }
@@ -714,6 +718,8 @@ impl Diff {
         let max = self.patch.iter().map(Line::width).max().unwrap_or(0).saturating_sub(width);
         self.max_horizontal.set(max);
         let horizontal = self.horizontal.min(max);
+        super::selection::register(super::selection::Region::Patch, Rect { y, height: room as u16, ..area },
+            self.offset.min(self.last_offset()), patch_document(&self.patch, horizontal).into());
         for line in self.patch.iter().skip(self.offset.min(self.last_offset())).take(room) {
             if horizontal == 0 { buf.set_line(area.x, y, line, area.width); }
             else {
@@ -774,6 +780,29 @@ fn render_patch(row: &Change, raw: &str) -> Vec<Line<'static>> {
         patch.push(Line::styled(row.hint, theme::dim()));
     }
     patch
+}
+
+fn patch_document(lines: &[Line], horizontal: usize) -> super::selection::Document {
+    let mut doc = super::selection::Document::default();
+    for line in lines {
+        let text = line.to_string();
+        if let Some(content) = text.strip_prefix(['+', '-', ' ']) {
+            // The renderer skips an entire grapheme if the viewport cuts through it.
+            use unicode_segmentation::UnicodeSegmentation;
+            let mut skipped = 0;
+            if horizontal != 0 {
+                for g in text.graphemes(true) {
+                    skipped += g.width();
+                    if skipped >= horizontal { break; }
+                }
+            }
+            doc.push(1 - skipped as isize, content, false);
+        } else {
+            // Hunk headers contain file coordinates, not file content.
+            doc.skip();
+        }
+    }
+    doc
 }
 
 fn patch_lines(raw: &str, multiple: bool) -> Vec<Line<'static>> {
@@ -902,3 +931,20 @@ pub(super) fn files_text(count: usize) -> String { format!("{count} file{}", if 
 #[cfg(test)]
 #[path = "crew_diff_tests.rs"]
 mod tests;
+
+#[test]
+fn patch_selection_excludes_gutter_hunk_numbers_and_markers() {
+    let patch = patch_lines("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -21,2 +21,2 @@\n-old\n+new\n  indent\n", false);
+    assert_eq!(patch_document(&patch, 0).content(), "old\nnew\n indent");
+    use super::selection::{self, Region, Selection};
+    use crossterm::event::{MouseEvent, MouseButton::Left, MouseEventKind::*, KeyModifiers};
+    let patch = [Line::raw("+界ab")];
+    let mut selected = Selection::default();
+    selection::begin(true, None);
+    selection::register(Region::Patch, Rect::new(0, 0, 4, 1), 0, patch_document(&patch, 2).into());
+    selected.finish();
+    for kind in [Down(Left), Drag(Left), Up(Left)] {
+        selected.handle(MouseEvent { kind, column: 0, row: 0, modifiers: KeyModifiers::NONE });
+    }
+    assert_eq!(selected.text(), Some("a"));
+}

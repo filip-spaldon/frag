@@ -46,6 +46,19 @@ impl Console {
         if let Some((_, text)) = &mut self.role_edit { Some(text) } else { self.diff.input_mut() }
     }
 
+    pub(in crate::tui) fn scroll_selection(&mut self, region: crate::tui::selection::Region, up: bool) {
+        use crate::tui::selection::Region;
+        let key = if up { KeyCode::Up } else { KeyCode::Down };
+        match region {
+            Region::Chat => self.chat.scroll_line(up),
+            Region::Plan => self.plan_view.key(key),
+            Region::Role => self.roles_view.scroll(if up { KeyCode::PageUp } else { KeyCode::PageDown }),
+            Region::Patch => self.diff.scroll_line(up),
+            Region::Card => self.scroll_card(key),
+            _ => {}
+        }
+    }
+
     pub(in crate::tui) fn wheel(&mut self, ctx: &Ctx, pane: Pane, direction: KeyCode) -> Result<Option<Action>> {
         let up = direction == KeyCode::Up;
         let page = if up { KeyCode::PageUp } else { KeyCode::PageDown };
@@ -163,11 +176,16 @@ impl Console {
             if let Some((_, text)) = &self.role_edit { text.mouse_line(mouse::row(area, row), column); }
             else { self.diff.input_controls(mouse::row(area, row), column); }
         } else if self.tab == Tab::Diff && self.data.can_finish() {
+            use crate::tui::selection::{self, Region, Document};
             mouse::hit(area, Target::Scroll(Pane::Branch));
+            selection::register(Region::Card, area, 0, Document::lines(lines).into());
         } else if let Some(card) = self.data.card.as_ref() {
             mouse::hit(area, Target::Scroll(Pane::Card));
             let view = self.card_view.get();
             if view.id != card.id { return; }
+            let height = area.height.min(view.visible_end.saturating_sub(view.offset) as u16);
+            crate::tui::selection::register(crate::tui::selection::Region::Card, Rect { height, ..area },
+                view.offset, self.card_text.borrow().clone());
             for (i, button) in view.buttons.iter().enumerate() {
                 if let Some((x, y, w)) = *button {
                     let rect = mouse::part(mouse::row(area, y), x, w);

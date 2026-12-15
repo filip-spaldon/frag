@@ -39,6 +39,7 @@ pub(super) fn begin(enabled: bool) {
 }
 
 pub(super) fn modal() {
+    super::selection::modal();
     FRAME.with_borrow_mut(|map| {
         if let Some(hits) = map { hits.clear(); }
     });
@@ -129,10 +130,11 @@ pub(super) fn footer(area: Rect, line: &Line, permission: Option<usize>) {
 
 #[derive(Default)]
 pub(super) struct Mouse {
+    pub(super) selection: super::selection::Selection,
     pub(super) clipboard: super::clipboard::Clipboard,
     size: Rect,
     hits: Vec<Hit>,
-    pressed: Option<Hit>,
+    pressed: Option<(Hit, Position)>,
     last: Option<(Instant, Position, Hit)>,
     scope: String,
     request: Option<super::crew_card::Card>,
@@ -140,6 +142,11 @@ pub(super) struct Mouse {
 
 impl Mouse {
     pub(super) fn reset(&mut self) {
+        self.selection = Default::default();
+        self.cancel_press();
+    }
+
+    pub(super) fn cancel_press(&mut self) {
         self.pressed = None;
         self.last = None;
         self.hits.clear();
@@ -147,9 +154,12 @@ impl Mouse {
 
     pub(super) fn finish(&mut self, size: Rect, scope: String) {
         let hits = FRAME.take().unwrap_or_default();
-        if size != self.size || scope != self.scope || self.pressed.as_ref().is_some_and(|p| !hits.contains(p)) {
+        if size != self.size || scope != self.scope || self.pressed.as_ref().is_some_and(|(p, _)| !hits.contains(p)) {
             self.pressed = None;
         }
+        // A text click may focus the panel. Keep its click count if the text map still matches.
+        if size != self.size { self.selection.clear(); }
+        self.selection.finish();
         self.scope = scope;
         self.size = size;
         self.hits = hits;
@@ -161,10 +171,10 @@ impl Mouse {
         let wheel = matches!(event.kind, ScrollUp | ScrollDown | ScrollLeft | ScrollRight);
         let current = self.hits.iter().rev().find(|h| h.rect.contains(pos) && matches!(h.target, Target::Wheel | Target::Scroll(_) | Target::Cycle(..) | Target::Step(..)) == wheel);
         match event.kind {
-            Down(MouseButton::Left) => self.pressed = current.cloned(),
+            Down(MouseButton::Left) => self.pressed = current.cloned().map(|hit| (hit, pos)),
             Up(MouseButton::Left) => {
-                let pressed = self.pressed.take()?;
-                if current != Some(&pressed) { return None; }
+                let (pressed, start) = self.pressed.take()?;
+                if start != pos || current != Some(&pressed) { return None; }
                 let previous = self.last.take().filter(|(time, at, _)| {
                     time.elapsed() < Duration::from_millis(450) && at.x.abs_diff(pos.x) <= 1 && at.y == pos.y
                 });
@@ -206,6 +216,7 @@ impl App {
         let request = match &self.screen { Screen::Console(c) => c.request(), _ => None };
         if request != self.mouse.request.as_ref() {
             self.mouse.pressed = None;
+            self.mouse.selection.clear();
             self.mouse.request = request.cloned();
         }
         self.mouse.finish(size, scope);
@@ -220,10 +231,53 @@ impl App {
         }
     }
 
+    pub(super) fn drag_mouse(&mut self, event: MouseEvent) -> bool {
+        if !matches!(event.kind, MouseEventKind::Drag(_)) { return false; }
+        self.mouse.pressed = None;
+        self.mouse.last = None;
+        if !self.ctx.cfg.frag.mouse || !event.modifiers.is_empty() { return self.mouse.selection.clear(); }
+        self.mouse.selection.handle(event).changed
+    }
+
+    pub(super) fn scroll_selection(&mut self, now: Instant) {
+        use super::selection::Region;
+        let Some((region, up)) = self.mouse.selection.step(now) else { return };
+        match &mut self.screen {
+            Screen::Console(c) if self.dialog.is_none() => c.scroll_selection(region, up),
+            Screen::Detail(d) if region == Region::Detail => {
+                d.scroll = if up { d.scroll.saturating_sub(1) } else { d.scroll + 1 };
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn on_mouse(&mut self, event: MouseEvent) {
         if !self.ctx.cfg.frag.mouse { return; }
         if let Screen::Console(c) = &self.screen && self.mouse.request.as_ref() != c.request() {
             self.mouse.pressed = None;
+            return;
+        }
+        if matches!(event.kind, MouseEventKind::Drag(_)) { self.drag_mouse(event); return; }
+        if !event.modifiers.is_empty() {
+            self.mouse.pressed = None;
+            self.mouse.selection.clear();
+            return;
+        }
+        let pos = Position::new(event.column, event.row);
+        if matches!(event.kind, MouseEventKind::Down(_)) {
+            self.mouse.clipboard.dismiss();
+            if self.mouse.hits.iter().rev().any(|hit| hit.rect.contains(pos) && matches!(hit.target,
+                Target::Key(_) | Target::Status | Target::Console(Pointer::Permission(_) | Pointer::Option(_) | Pointer::Approval(_)))) {
+                self.mouse.selection.clear();
+                self.mouse.gesture(event);
+                return;
+            }
+        }
+        let selection = self.mouse.selection.handle(event);
+        if let Some(text) = selection.copy { self.mouse.clipboard.copy(text); }
+        if selection.consumed {
+            self.mouse.pressed = None;
+            self.mouse.last = None;
             return;
         }
         let Some((target, double)) = self.mouse.gesture(event) else { return };
@@ -294,6 +348,7 @@ impl App {
                 } { input.place(at); }
             }
             Target::Row(i, _) => {
+                self.mouse.selection.offset = None;
                 match &mut self.dialog {
                     Some(Dialog::Settings(st)) => {
                         st.sel = i;

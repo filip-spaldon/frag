@@ -694,6 +694,8 @@ fn unchanged_long_chat_reuses_layout_and_refreshes_for_new_events() {
     for _ in 0..5 { assert_eq!(fx.render(120, 30), first); }
     eprintln!("2000 messages, first {elapsed:?}, mean redraw {:?}", redraw.elapsed() / 5);
     assert_eq!(fx.0.view.borrow().rows.as_ptr(), layout);
+    measure_drag(&fx.0);
+    assert_eq!(fx.0.view.borrow().rows.as_ptr(), layout);
     fx.add("user", None, None, "Latest", Value::Null);
     assert!(fx.render(120, 30).contains("Latest"));
     assert!(fx.render(50, 16).contains("Latest"));
@@ -712,4 +714,30 @@ fn empty_refresh_preserves_chat_layout() -> Result<()> {
     fx.0.refresh(&ctx, "sample", &tracker)?;
     assert_eq!(fx.0.view.borrow().width, 80);
     Ok(())
+}
+
+fn measure_drag(chat: &Chat) {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseButton::Left, MouseEventKind::*};
+    let mut selection = selection::Selection::default();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut draw = |mark: &mut selection::Selection| {
+        terminal.draw(|f| {
+            selection::begin(true, None);
+            chat.draw(f, f.area(), false);
+            mark.finish();
+            mark.paint(f);
+        }).unwrap();
+    };
+    draw(&mut selection);
+    let at = |kind, x| MouseEvent { kind, column: x, row: 26, modifiers: KeyModifiers::NONE };
+    selection.handle(at(Down(Left), 4));
+    let now = std::time::Instant::now();
+    for x in 5..105 {
+        assert!(selection.handle(at(Drag(Left), x)).changed);
+        assert!(!selection.handle(at(Drag(Left), x)).changed);
+        draw(&mut selection);
+    }
+    let elapsed = now.elapsed();
+    assert!(selection.handle(at(Up(Left), 104)).copy.is_some());
+    eprintln!("2000 messages, 120x30 drag, 100 changed and 100 repeated positions, mean frame {:?}", elapsed / 100);
 }

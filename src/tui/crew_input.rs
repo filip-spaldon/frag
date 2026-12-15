@@ -12,6 +12,8 @@ pub struct Input {
     history: VecDeque<String>,
     history_at: Option<usize>,
     draft: String,
+    // Prefix width at the last layout, before the horizontally scrolling value.
+    prefix: std::cell::Cell<usize>,
 }
 
 impl From<&str> for Input {
@@ -43,9 +45,14 @@ impl Input {
         let cells = super::ui::grapheme_cells(&self.text);
         let before: usize = cells.iter().take_while(|(i, _)| *i < self.cursor).map(|(_, w)| w).sum();
         let mut x = cursor as isize - before as isize;
+        let mut doc = super::selection::Document::default();
+        let left = self.prefix.get();
+        doc.push(x - left as isize, &self.text, false);
+        let value = part(area, left, area.width.into());
+        super::selection::register(super::selection::Region::Input, value, 0, doc.into());
         for (i, w) in cells {
             if x >= area.width as isize { break; }
-            if x >= 0 { hit(part(area, x as usize, w), target(i)); }
+            if x >= left as isize { hit(part(area, x as usize, w), target(i)); }
             x += w as isize;
         }
         hit(part(area, x.max(0) as usize, area.width.into()), target(self.text.len()));
@@ -174,6 +181,7 @@ impl Input {
             if prefix.width() >= width { prefix = Line::default(); }
         }
         let left = prefix.width();
+        self.prefix.set(left);
         let room = width - left;
         let cells = super::ui::grapheme_cells(&self.text);
         let split = cells.partition_point(|(i, _)| *i < self.cursor);
@@ -215,6 +223,7 @@ pub(super) fn place_cursor(frame: &mut Frame, area: Rect, column: Option<usize>,
 }
 
 pub(super) struct Wrapped {
+    document: std::sync::Arc<super::selection::Document>,
     positions: Vec<(usize, usize, usize)>,
     rows: Vec<Line<'static>>,
     cursor: Option<(usize, usize)>,
@@ -260,16 +269,29 @@ impl Wrapped {
         }
         if cursor.is_some_and(|(_, row)| row == rows.len()) { rows.push(Line::default()); }
         positions.push((rows.len() - 1, column, input.len()));
-        Self { rows, cursor, positions }
+        let mut document = super::selection::Document::default();
+        if !empty {
+            let mut starts = positions.iter().peekable();
+            for row in 0..rows.len() {
+                let Some(&&(_, x, start)) = starts.peek().filter(|p| p.0 == row) else { document.skip(); continue };
+                while starts.peek().is_some_and(|p| p.0 == row) { starts.next(); }
+                let end = starts.peek().map_or(input.len(), |p| p.2);
+                let text = &input.text()[start..end];
+                document.push(x as isize, text.strip_suffix('\n').unwrap_or(text), !text.ends_with('\n'));
+            }
+        }
+        Self { document: document.into(), rows, cursor, positions }
     }
 
     fn start(&self, height: usize) -> usize {
-        self.cursor.map_or(self.rows.len(), |(_, row)| row + 1).saturating_sub(height)
+        let top = self.cursor.map_or(self.rows.len(), |(_, row)| row + 1).saturating_sub(height);
+        super::selection::offset(super::selection::Region::Message, top, self.rows.len().saturating_sub(height))
     }
 
     pub(super) fn controls(&self, area: Rect) {
         use super::{console::Pointer, mouse::{self, Target}};
         let first = self.start(area.height.into());
+        super::selection::register(super::selection::Region::Message, area, first, self.document.clone());
         let target = |index| Target::Console(Pointer::Message(index));
         mouse::hit(area, target(0));
         for &(row, column, index) in self.positions.iter().skip_while(|p| p.0 < first)
@@ -288,7 +310,9 @@ impl Wrapped {
         let start = self.start(height);
         let lines = self.rows.into_iter().skip(start).take(height).collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(lines), area);
-        if let Some((column, row)) = self.cursor { place_cursor(frame, area, Some(column), row - start); }
+        if let Some((column, row)) = self.cursor.filter(|(_, row)| (start..start + height).contains(row)) {
+            place_cursor(frame, area, Some(column), row - start);
+        }
     }
 }
 

@@ -715,6 +715,7 @@ pub enum Tone {
 
 #[derive(Clone, Debug)]
 pub struct DLine {
+    soft: bool,
     pub parts: Vec<(String, Tone)>,
     /// Right-aligned text: the time of a message.
     pub right: Option<String>,
@@ -724,7 +725,7 @@ pub struct DLine {
 
 impl DLine {
     fn new(kind: LineKind, turn: i64, parts: Vec<(String, Tone)>) -> Self {
-        DLine { parts, right: None, kind, turn }
+        DLine { parts, right: None, kind, turn, soft: false }
     }
 
     #[cfg(test)]
@@ -743,61 +744,36 @@ pub struct Detail {
     pub read_only_banner: Option<String>,
     pub show_tools: bool,
     pub lines: Vec<DLine>,
+    pub(super) document: std::sync::Arc<super::selection::Document>,
     pub built_width: usize,
     pub scroll: usize,
     pub jump: Option<i64>,
     pub view_h: usize,
 }
 
-pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(8);
+fn wrapped_text(text: &str, width: usize) -> Vec<(String, bool)> {
     let mut out = Vec::new();
-    for raw in text.lines() {
-        let clean: String = raw
-            .chars()
-            .flat_map(|c| match c {
-                '\t' => "    ".chars().collect::<Vec<_>>(),
-                c if c.is_control() => vec![' '],
-                c => vec![c],
-            })
-            .collect();
-        let mut cur = String::new();
-        let mut n = 0usize;
-        for word in clean.split(' ') {
-            let wl = word.chars().count();
-            if n > 0 && n + 1 + wl > width {
-                out.push(std::mem::take(&mut cur));
-                n = 0;
-            }
-            if n > 0 {
-                cur.push(' ');
-                n += 1;
-            }
-            // Break words longer than the width.
-            if wl > width {
-                let chars: Vec<char> = word.chars().collect();
-                let mut chunks = chars.chunks(width).peekable();
-                while let Some(c) = chunks.next() {
-                    let s: String = c.iter().collect();
-                    if chunks.peek().is_some() {
-                        out.push(std::mem::take(&mut cur) + &s);
-                        n = 0;
-                    } else {
-                        cur.push_str(&s);
-                        n += c.len();
-                    }
-                }
-            } else {
-                cur.push_str(word);
-                n += wl;
-            }
-        }
-        out.push(cur);
+    for raw in text.split_terminator('\n') {
+        let line = ratatui::text::Line::raw(raw.replace('\t', "    "));
+        let rows = super::ui::wrap_line(&line, width.max(8));
+        let n = rows.len();
+        out.extend(rows.into_iter().enumerate().map(|(i, row)| (row.to_string(), i + 1 < n)));
     }
-    if out.is_empty() {
-        out.push(String::new());
-    }
+    if out.is_empty() { out.push((String::new(), false)); }
     out
+}
+
+#[cfg(test)]
+pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    wrapped_text(text, width).into_iter().map(|(row, _)| row.trim_end().to_owned()).collect()
+}
+
+fn message_rows(lines: &mut Vec<DLine>, text: &str, width: usize, turn: i64, tone: Tone) {
+    for (row, soft) in wrapped_text(text, width) {
+        let mut line = DLine::new(LineKind::Text, turn, vec![(format!("  {row}"), tone)]);
+        line.soft = soft;
+        lines.push(line);
+    }
 }
 
 /// Dialog lines of the side questions asked before turn `upto`: a `btw` head with the agent and
@@ -818,14 +794,10 @@ fn side_lines(
         let mut head = DLine::new(LineKind::Head, s.turn, parts);
         head.right = s.asked_at.map(|t| theme::head_time(t, day, now));
         lines.push(head);
-        for l in wrap_text(&s.question, w - 2) {
-            lines.push(DLine::new(LineKind::Text, s.turn, vec![(format!("  {l}"), Tone::Bold)]));
-        }
+        message_rows(lines, &s.question, w - 2, s.turn, Tone::Bold);
         match &s.answer {
             Some(a) => {
-                for l in wrap_text(a, w - 2) {
-                    lines.push(DLine::new(LineKind::Text, s.turn, vec![(format!("  {l}"), Tone::Plain)]));
-                }
+                message_rows(lines, a, w - 2, s.turn, Tone::Plain);
             }
             None => {
                 let why = if s.agent == AgentKind::Claude { "answer not saved by Claude Code" } else { "no answer recorded" };
@@ -880,9 +852,7 @@ impl Detail {
             let text = it.text.as_deref().unwrap_or("");
             match it.kind {
                 ItemKind::User | ItemKind::Assistant => {
-                    for l in wrap_text(text, w - 2) {
-                        lines.push(DLine::new(LineKind::Text, it.turn, vec![(format!("  {l}"), Tone::Plain)]));
-                    }
+                    message_rows(&mut lines, text, w - 2, it.turn, Tone::Plain);
                 }
                 ItemKind::CompactSummary => lines.push(DLine::new(
                     LineKind::Marker,
@@ -910,14 +880,16 @@ impl Detail {
                     if let Some(out) = it.tool_output.as_deref().filter(|o| self.show_tools && !o.is_empty()) {
                         let gutter = if it.tool_error == Some(true) { Tone::Err } else { Tone::Line };
                         let cut: String = out.chars().take(1500).collect();
-                        let mut ls = wrap_text(&cut, w.saturating_sub(6));
+                        let mut ls = wrapped_text(&cut, w.saturating_sub(6));
                         let more = ls.len() > 12 || out.chars().count() > 1500;
                         ls.truncate(12);
                         if more {
-                            ls.push("…(truncated)".into());
+                            ls.push(("…(truncated)".into(), false));
                         }
-                        for l in ls {
-                            lines.push(DLine::new(LineKind::Output, it.turn, vec![("    │ ".into(), gutter), (l, Tone::Plain)]));
+                        for (l, soft) in ls {
+                            let mut line = DLine::new(LineKind::Output, it.turn, vec![("    │ ".into(), gutter), (l, Tone::Plain)]);
+                            line.soft = soft;
+                            lines.push(line);
                         }
                     }
                 }
@@ -925,6 +897,20 @@ impl Detail {
             }
         }
         side_lines(&mut lines, &mut sides, i64::MAX, w, &mut day, now);
+        let mut document = super::selection::Document::default();
+        for line in &lines {
+            match line.kind {
+                LineKind::Text => document.push(2, line.parts[0].0.strip_prefix("  ").unwrap_or(&line.parts[0].0), line.soft),
+                LineKind::Output => document.push(6, &line.parts[1].0, line.soft),
+                LineKind::Marker => {
+                    let text: String = line.parts.iter().map(|p| p.0.as_str()).collect();
+                    let body = text.trim_start_matches([' ', '▸', '▾']);
+                    document.push((text.chars().count() - body.chars().count()) as isize, body, false);
+                }
+                _ => document.skip(),
+            }
+        }
+        self.document = document.into();
         self.lines = lines;
         if let Some(t) = self.jump.take() {
             let head = self.lines.iter().position(|l| l.turn >= t && l.kind == LineKind::Head);
@@ -1448,6 +1434,10 @@ impl App {
             return;
         }
         self.mouse.clipboard.dismiss();
+        if k.code == KeyCode::Esc && self.mouse.selection.clear() { return; }
+        if matches!(self.mouse.selection.offset, Some((super::selection::Region::Message | super::selection::Region::Preview, _))) {
+            self.mouse.selection.offset = None;
+        }
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             if self.quitting.is_some() {
                 self.quit = true;
@@ -2180,6 +2170,7 @@ impl App {
                 read_only_banner,
                 show_tools: false,
                 lines: Vec::new(),
+                document: Default::default(),
                 built_width: 0,
                 scroll: 0,
                 jump,
@@ -2279,6 +2270,7 @@ impl App {
             read_only_banner: Some(banner),
             show_tools: false,
             lines: Vec::new(),
+            document: Default::default(),
             built_width: 0,
             scroll: 0,
             jump,

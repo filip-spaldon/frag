@@ -1,4 +1,5 @@
 use crate::tui::mouse::{self, Target};
+use crate::tui::selection::{self, Document, Region};
 use super::{Pane, Pointer, Console, Overview, RoleState, aligned, handoff_text, home_path, line_stat, plural};
 use crate::cli::Ctx;
 use crate::crew::{changes::DiffStat, engine::clock_text, model::{Access, Check, Role, Routing, Task}};
@@ -179,6 +180,7 @@ impl PlanView {
         let max = lines.len().saturating_sub(usize::from(area.height))
             .max(headings.last().filter(|_| headings.len() > 1).map_or(0, |entry| entry.1));
         let scroll = self.scroll.min(max);
+        selection::register(Region::Plan, area, scroll, Document::lines(&lines).into());
         self.bounds.set((scroll, max));
         self.height.set(usize::from(area.height));
         let selected = headings.iter().rev().find(|(_, row)| *row <= scroll).or(headings.first()).copied();
@@ -448,6 +450,7 @@ pub(super) fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
 
     if console.subs.is_none() { mouse::hit(area, Target::Scroll(Pane::RoleDetails)); }
     if console.subs.is_none() && separate && scroll > 0 {
+        selection::register(Region::Role, area, scroll - 1, Document::lines(&details).into());
         lines.extend(details.into_iter().skip(scroll - 1));
     } else {
         if has_header && table_rows > header_rows {
@@ -503,6 +506,9 @@ pub(super) fn draw_roles(frame: &mut Frame, area: Rect, console: &Console) {
             }));
         } else if !separate {
             lines.push(Line::raw(""));
+            let top = lines.len() as u16;
+            let body = Rect { y: area.y + top, height: area.height.saturating_sub(top), ..area };
+            selection::register(Region::Role, body, scroll, Document::lines(&details).into());
             lines.extend(details.into_iter().skip(scroll));
         }
     }

@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn late_replies_at_every_byte_boundary() {
         for end in ["\x07", "\x1b\\"] {
-            let reply = format!("\x1b]11;rgb:aaaa/1234/5678{end}\x1b[?62;4;6c");
+            let reply = format!("\x1b[<32;24;6M\x1b]11;rgb:aaaa/1234/5678{end}\x1b[?62;4;6c");
             for split in 0..reply.len() {
                 let (rx, mut tx) = io::pipe().unwrap();
                 write!(tx, "x{}", &reply[..split]).unwrap();

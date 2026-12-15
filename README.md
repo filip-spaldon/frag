@@ -66,9 +66,19 @@ tabs, fields, visible shortcut labels and Chat headings directly. The wheel scro
 under the pointer. To approve a request, press and release on the same control. Confirmations
 that ask you to type a word still require that word.
 
-To copy text, hold Shift while dragging if your terminal supports it. To switch mouse input
-off or back on, open Settings with `,`, select Config and press `m`. The change takes effect
-immediately and is saved as `mouse` under `[frag]` in `config.toml`.
+Drag over text and release to copy it. Hold near the top or bottom of a pane to scroll.
+Double-click a word or triple-click a logical line to copy it. Wrapped text rejoins on copy.
+Chat borders and Diff markers stay out of the clipboard. Click elsewhere or press `Esc` to
+clear the highlight. On list rows, double-click still opens the session.
+
+frag tries `wl-copy` on Wayland, `xclip` or `xsel` on X11, and `pbcopy` on macOS.
+Without a helper it requests clipboard access through OSC 52 (up to 48 KiB). The terminal
+must allow clipboard writes. In tmux, `tmux set -s set-clipboard on` lets applications
+set the clipboard. Enable this only if you trust the applications in your tmux server.
+
+Hold Shift while dragging for native terminal selection where supported. To switch mouse
+input and selection off or back on, open Settings with `,`, select Config and press `m`.
+The change takes effect immediately and is saved as `mouse` under `[frag]` in `config.toml`.
 
 Use the direct commands if the TUI or a crew is unavailable. Each forwards agent arguments
 as given, for example `frag claude --resume` or `frag codex --help`. Direct launches use

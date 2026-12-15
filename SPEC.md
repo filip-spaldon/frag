@@ -599,6 +599,18 @@ frag sends OSC 52 for up to 48 KiB of UTF-8. In tmux it checks `set-clipboard` a
 passthrough only when enabled. Control sequences are removed before copying. The status
 line reports the character count or a short error and never displays the payload.
 
+- Left-drag selects text within the pane where the press began. Release copies the text
+  and reports `Copied N characters` or an error. Drag near a vertical edge to scroll.
+  Double-click in text copies a word and triple-click copies the whole logical line.
+  Click elsewhere or press Esc to clear the highlight. A changed text map cancels stale
+  gestures. Disabling mouse input disables selection. Shift-drag stays with the terminal.
+- Chat, Plan, role details, patch contents, request descriptions, session details, list
+  titles, search snippets, Help, dialog text and input fields expose logical rows from
+  rendering. Copy joins soft wraps, preserves real line breaks and omits gutters, borders,
+  prompts and patch signs. Display cells map to grapheme boundaries. A burst of movement
+  shares a redraw. Repeated positions do not trigger extra draws.
+- Dragging never activates a control. A click requires matching press and release positions.
+  Keyboard commands including Ctrl+C and Ctrl+X retain their bindings.
 - Click a row to select it and double-click to open it. Tabs and visible footer keys
   use the same commands as the keyboard. For a range, only the printed digits are
   clickable. Question and branch prompts show the available shortcut range.

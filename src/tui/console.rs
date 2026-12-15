@@ -39,6 +39,7 @@ pub struct Console {
     permission_selected: bool,
     card_offset: usize,
     card_view: Cell<CardViewState>,
+    card_text: std::cell::RefCell<std::sync::Arc<super::selection::Document>>,
     option_review: Cell<(i64, usize, [usize; 10])>,
     permission_choice: usize,
     /// A destructive card option pressed once (card id, key, option): the same key again confirms it,
@@ -419,7 +420,7 @@ impl Console {
         let folder_branch = if team || data.tracker.branch.is_some() { None } else { folder_branch(&data.row.cwd) };
         let mut console = Self { picker: false, approval_index: 0, dismissed: None, folder_branch,
             data, sid, external, team, panel: false, tab: Tab::Chat, chat,
-            input: Input::default(), answer: None, question_command: None, message: Default::default(), permission_selected: false, card_offset: 0, card_view: Default::default(), option_review: Default::default(), permission_choice: 0, armed: None, plan_view: Default::default(), roles_view: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, choose: None, asking: None, catalogs: Default::default(), defaults: Default::default(), sub_names: Vec::new(), overwrite: None,
+            input: Input::default(), answer: None, question_command: None, message: Default::default(), permission_selected: false, card_offset: 0, card_view: Default::default(), card_text: Default::default(), option_review: Default::default(), permission_choice: 0, armed: None, plan_view: Default::default(), roles_view: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, choose: None, asking: None, catalogs: Default::default(), defaults: Default::default(), sub_names: Vec::new(), overwrite: None,
             quotas: Vec::new(), rate_quota: None,
         };
         console.local_card();
@@ -1542,7 +1543,8 @@ fn console_card(console: &Console, width: u16, bare: bool, cap: usize) -> Option
         && title(&card.title, card.style()).width() + note(&card.note).width() + 2 > usize::from(width);
     let concise_rate = narrow_rate.then(|| card.with_rate_summary_in_body());
     let card = concise_rate.as_ref().unwrap_or(card);
-    let (rows, mut view) = card.lines(width, cap, console.card_offset, index);
+    let (rows, mut view, document) = card.lines(width, cap, console.card_offset, index);
+    console.card_text.replace(document.into());
     let mut heading = card.title.clone();
     if card.is_permission() {
         let action = card.permission_choices()[index];

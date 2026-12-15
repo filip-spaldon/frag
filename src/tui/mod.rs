@@ -17,6 +17,7 @@ mod crew_notify;
 mod crew_state;
 mod markdown;
 mod mouse;
+mod selection;
 pub mod theme;
 pub mod ui;
 
@@ -158,7 +159,8 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
         }
         // Poll faster while the UI shows live activity.
         app.mouse.clipboard.poll();
-        let animating = app.tick() || app.mouse.clipboard.busy();
+        app.scroll_selection(Instant::now());
+        let animating = app.tick() || app.mouse.clipboard.busy() || app.mouse.selection.at_edge();
         draw(term, app)?;
         if app.want_refresh {
             app.want_refresh = false;
@@ -194,8 +196,11 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
         if late.is_some() {
             wait = wait.min(expires.saturating_duration_since(Instant::now()));
         }
+        let tick = Instant::now() + wait;
         if keys.is_empty() && event::poll(wait)? {
-            // Drain a queued reply without redrawing the screen for each hex digit.
+            // Process a burst of drag reports before drawing, without delaying a release.
+            let until = Instant::now() + Duration::from_millis(8);
+            let mut moved = false;
             loop {
                 match event::read()? {
                     Event::Key(key) => {
@@ -204,6 +209,14 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
                         } else {
                             keys.push(key);
                         }
+                    }
+                    Event::Mouse(mouse) if captured && matches!(mouse.kind,
+                        event::MouseEventKind::Moved | event::MouseEventKind::Drag(_)) => {
+                        moved |= app.drag_mouse(mouse);
+                        let deadline = if moved { until } else { tick };
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if !left.is_zero() && event::poll(left)? { continue; }
+                        break;
                     }
                     Event::Mouse(mouse) if captured => {
                         app.on_mouse(mouse);
@@ -217,7 +230,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
             }
         }
         for key in keys.drain(..) {
-            app.mouse.reset();
+            app.mouse.cancel_press();
             if should_suspend(app, key) {
                 SUSPEND.store(true, Ordering::Relaxed);
                 continue;

@@ -82,16 +82,16 @@ for mode, argv in [('direct', [frag]), ('sh', ['sh', '-c', '"$FRAG_BIN"; exit $?
             expect(b'ready> ')
             command = b'"$FRAG_BIN"' if mode == 'interactive' else b"""sh -c '"$FRAG_BIN"; exit $?'"""
             os.write(fd, command + b'\n')
-        expect(b'\x1b[?1000h')
+        expect(b'\x1b[?1002h')
         os.write(fd, b'\x1a')
-        expect(b'\x1b[?1000l')
+        expect(b'\x1b[?1002l')
         if interactive:
             expect(b'ready> ')
             assert os.tcgetpgrp(fd) == pid
             os.write(fd, b'fg\n')
-        expect(b'\x1b[?1000h')
+        expect(b'\x1b[?1002h')
         os.write(fd, b'q')
-        expect(b'\x1b[?1000l')
+        expect(b'\x1b[?1002l')
         if interactive:
             expect(b'ready> ')
             os.write(fd, b'exit\n')

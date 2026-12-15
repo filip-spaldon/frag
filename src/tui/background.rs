@@ -265,7 +265,7 @@ mod tests {
         use std::io::Read;
         for osc in ["\x1b]11;rgb:12/Ab/34\x07", "\x1b]11;rgb:1212/abab/3434\x1b\\"] {
             let (mut rx, mut tx) = io::pipe().unwrap();
-            write!(tx, "é\x1b[A\x1b[<0;2;3M{osc}\x1b[<0;2;3mq\x1b[?1;2c!").unwrap();
+            write!(tx, "é\x1b[A\x1b[<0;2;3M\x1b[<32;42;18M{osc}\x1b[<0;2;3mq\x1b[?1;2c!").unwrap();
             let (color, startup) = read_reply(rx.as_raw_fd());
             assert_eq!(color, Some([18, 171, 52]));
             assert!(startup.late.is_none());

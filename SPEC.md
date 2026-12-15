@@ -589,7 +589,7 @@ borders. Palette 0, 7 and 15 are never a text color on the default background (l
 set them to the background color); palette 8 and 15 only appear together (selection and chat fallback).
 `NO_COLOR` leaves bold, italic and reversed text only. Empty quota cells use ░. With color, fill and track use separate theme styles.
 
-**Mouse.** Click and wheel reporting is on by default. In Settings → Config, `m`
+**Mouse.** Click, drag and wheel reporting is on by default. SGR mode 1006 uses button-event tracking (1002) without all-motion tracking (1003). In Settings → Config, `m`
 changes `[frag] mouse` immediately. Help explains Shift-drag for text selection on
 terminals that support it. Crew help also lists pause and resume.
 

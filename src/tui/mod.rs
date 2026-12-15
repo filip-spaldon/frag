@@ -37,10 +37,10 @@ use std::time::{Duration, Instant};
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
-// Normal button tracking and SGR coordinates. No motion reports.
+// SGR coordinates and motion only while a button is pressed.
 fn capture(enabled: bool) -> Result<()> {
     let mut out = stdout().lock();
-    out.write_all(if enabled { b"\x1b[?1006h\x1b[?1000h" } else { b"\x1b[?1000l\x1b[?1006l" })?;
+    out.write_all(if enabled { b"\x1b[?1006h\x1b[?1000h\x1b[?1002h" } else { b"\x1b[?1002l\x1b[?1000l\x1b[?1006l" })?;
     out.flush()?;
     Ok(())
 }

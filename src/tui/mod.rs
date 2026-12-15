@@ -2,6 +2,7 @@
 
 pub mod app;
 mod background;
+mod clipboard;
 mod console;
 mod crew_card;
 mod crew_chat;
@@ -156,7 +157,8 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
             capture(captured)?;
         }
         // Poll faster while the UI shows live activity.
-        let animating = app.tick();
+        app.mouse.clipboard.poll();
+        let animating = app.tick() || app.mouse.clipboard.busy();
         draw(term, app)?;
         if app.want_refresh {
             app.want_refresh = false;

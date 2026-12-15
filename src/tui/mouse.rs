@@ -9,6 +9,7 @@ use std::{cell::RefCell, time::{Duration, Instant}};
 pub(super) enum Target {
     Key(KeyEvent),
     Help,
+    Status,
     Console(Pointer),
     Scroll(Pane),
     Row(usize, String),
@@ -128,6 +129,7 @@ pub(super) fn footer(area: Rect, line: &Line, permission: Option<usize>) {
 
 #[derive(Default)]
 pub(super) struct Mouse {
+    pub(super) clipboard: super::clipboard::Clipboard,
     size: Rect,
     hits: Vec<Hit>,
     pressed: Option<Hit>,
@@ -244,6 +246,7 @@ impl App {
                     self.console_action(result);
                 }
             }
+            Target::Status => {}
             Target::Help => self.dialog = Some(Dialog::Help),
             Target::Key(key) => self.on_key(key),
             Target::Wheel => self.on_key(direction.into()),

@@ -1452,3 +1452,4 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 
 ### 2026-12-15 · Text selection
 - Enable terminal motion reports while a mouse button is held. The isolated PTY test failed before the change and passed afterwards in all four launch modes. Background probing now has a queued drag report in its input fixture.
+- Add asynchronous clipboard output and terminal fallback. Four tests with isolated mock helpers cover command selection, stdin, timeout, sanitizing, tmux policy, payload size and shutdown.

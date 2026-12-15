@@ -593,6 +593,12 @@ set them to the background color); palette 8 and 15 only appear together (select
 changes `[frag] mouse` immediately. Help explains Shift-drag for text selection on
 terminals that support it. Crew help also lists pause and resume.
 
+Clipboard writes use a worker with a two-second helper deadline. Text goes through stdin
+to `wl-copy` on Wayland, `xclip` or `xsel` on X11, or `pbcopy` on macOS. Without a helper,
+frag sends OSC 52 for up to 48 KiB of UTF-8. In tmux it checks `set-clipboard` and uses
+passthrough only when enabled. Control sequences are removed before copying. The status
+line reports the character count or a short error and never displays the payload.
+
 - Click a row to select it and double-click to open it. Tabs and visible footer keys
   use the same commands as the keyboard. For a range, only the printed digits are
   clickable. Question and branch prompts show the available shortcut range.

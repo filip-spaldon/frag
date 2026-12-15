@@ -1447,6 +1447,7 @@ impl App {
         if k.kind == KeyEventKind::Release {
             return;
         }
+        self.mouse.clipboard.dismiss();
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             if self.quitting.is_some() {
                 self.quit = true;
@@ -3830,6 +3831,7 @@ impl App {
 
     /// Releases the workspace reservation and pauses running crews before quitting.
     pub fn shutdown(&mut self) {
+        self.mouse.clipboard.shutdown();
         if let Some(start) = self.crew_start.take() {
             start.cancel.cancel();
             let _ = start.worker.join();

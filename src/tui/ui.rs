@@ -30,6 +30,12 @@ fn compact(area: Rect) -> bool {
 pub fn draw(f: &mut Frame, app: &mut App) {
     mouse::begin(app.ctx.cfg.frag.mouse && app.busy.is_none());
     draw_screen(f, app);
+    if let Some(message) = app.mouse.clipboard.status() && !f.area().is_empty() {
+        let area = Rect { y: f.area().bottom() - 1, height: 1, ..f.area() };
+        f.render_widget(Clear, area);
+        f.render_widget(Paragraph::new(message).style(theme::bold()), area);
+        mouse::hit(area, Target::Status);
+    }
     app.finish_mouse(f.area());
 }
 

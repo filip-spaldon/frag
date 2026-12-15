@@ -1446,3 +1446,4 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 
 ### 2026-12-15 · Follow-up regression checks
 - Keep the session file choice across approved atomic saves. Track each operation through normal and late driver reports, including Claude edits and mock writes. All 56 focused permission and driver tests passed.
+- Support symlinked data directories for creation, reopening, migration, backups and existing database connections. Clarify file requirements in errors. All 25 focused store, hook and launch tests passed.

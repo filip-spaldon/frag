@@ -72,7 +72,7 @@ pub(super) fn run() -> Result<()> {
     let until = Instant::now() + DEADLINE;
     let paths = Paths::from_env()?;
     // The parent engine created the store. A hook must never initialize or migrate it.
-    let conn = Connection::open_with_flags(&paths.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let conn = crate::store::DatabaseFile::existing(&paths.db)?.connect(rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.busy_timeout(Duration::from_millis(100))?;
     let tx = edit_tx(&conn)?;
     let scope = Scope::bind_driver(&tx, crew.to_str().context("invalid crew ID")?,

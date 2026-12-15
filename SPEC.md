@@ -98,7 +98,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `env-ws/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
 | `~/.local/state/frag/` | `frag.log` | never |
 
-`~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. Opening another connection preserves process locks.
+`~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. The data directory and its ancestors can be symlinks. The store, migration backups, launch checks and crew hooks use the resolved directory. Opening another connection preserves process locks.
 
 `generated/` holds per-process artifacts, regenerated when sources change (mtime check when a crew process starts):
 

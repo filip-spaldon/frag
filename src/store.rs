@@ -774,35 +774,67 @@ enum Within {
     ForAgent,
 }
 
-impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            if let Some(p) = path.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            match crate::adapters::create_private(path) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
-            }
-        }
+/// A resolved directory and a dedicated database file, shared by the store and
+/// the two callers that must open an existing database without initializing it.
+pub(crate) struct DatabaseFile {
+    path: std::path::PathBuf,
+    meta: std::fs::Metadata,
+}
+
+impl DatabaseFile {
+    pub(crate) fn existing(path: &Path) -> Result<Self> {
+        Self::resolve(path, false)
+    }
+
+    fn resolve(path: &Path, create: bool) -> Result<Self> {
         use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-        use rusqlite::OpenFlags;
+        let name = path.file_name().context("missing database file name")?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if create && !parent.exists() { std::fs::create_dir_all(parent)?; }
+        // SQLite's NOFOLLOW applies to every component. Resolve only the directory.
+        let path = parent.canonicalize().with_context(|| format!("resolving {}", parent.display()))?.join(name);
         // Closing a separate descriptor here would release the process's SQLite locks.
-        let meta = std::fs::symlink_metadata(path)?;
-        anyhow::ensure!(meta.is_file() && meta.nlink() == 1, "expected a private database file at {}", path.display());
-        if meta.mode() & 0o7777 != 0o600 {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
+                match crate::adapters::create_private(&path) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+                }
+                std::fs::symlink_metadata(&path)?
+            }
+            result => result?,
+        };
+        ensure!(!meta.is_symlink(), "database file must not be a symlink: {}", path.display());
+        ensure!(meta.is_file(), "expected a regular database file at {}", path.display());
+        ensure!(meta.nlink() == 1, "database file must have no other hard links: {}", path.display());
+        if create && meta.mode() & 0o7777 != 0o600 {
             let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
             if unsafe { libc::fchmodat(libc::AT_FDCWD, name.as_ptr(), 0o600, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
                 return Err(std::io::Error::last_os_error()).with_context(|| format!("setting permissions on {}", path.display()));
             }
         }
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let conn = Connection::open_with_flags(path, flags).with_context(|| format!("opening {}", path.display()))?;
-        let opened = std::fs::symlink_metadata(path)?;
-        anyhow::ensure!((opened.dev(), opened.ino(), opened.nlink()) == (meta.dev(), meta.ino(), 1),
-            "database changed while opening {}", path.display());
-        Self::init(conn, Some(path))
+        Ok(Self { path, meta })
+    }
+
+    pub(crate) fn path(&self) -> &Path { &self.path }
+
+    pub(crate) fn connect(&self, flags: rusqlite::OpenFlags) -> Result<Connection> {
+        use std::os::unix::fs::MetadataExt;
+        let conn = Connection::open_with_flags(&self.path, flags | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)
+            .with_context(|| format!("opening {}", self.path.display()))?;
+        let opened = std::fs::symlink_metadata(&self.path)?;
+        ensure!((opened.dev(), opened.ino(), opened.nlink()) == (self.meta.dev(), self.meta.ino(), 1),
+            "database changed while opening {}", self.path.display());
+        Ok(conn)
+    }
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = DatabaseFile::resolve(path, true)?;
+        let conn = db.connect(rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        Self::init(conn, Some(db.path()))
     }
 
     pub fn immediate_tx(&self) -> Result<Transaction<'_>> {
@@ -2372,15 +2404,41 @@ mod tests {
     }
 
     #[test]
+    fn store_accepts_a_symlinked_data_home_or_ancestor() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("real");
+        std::fs::create_dir(&root)?;
+        let link = d.path().join("data");
+        std::os::unix::fs::symlink(&root, &link)?;
+        let path = link.join("subdir/frag/frag.db");
+        let store = Store::open(&path)?;
+        let sid = store.create_session("sample", "/work", "frag")?;
+        let direct = root.join("subdir/frag/frag.db");
+        Store::open(&direct)?.session(&sid)?;
+        let parent = d.path().join("frag");
+        std::os::unix::fs::symlink(direct.parent().unwrap(), &parent)?;
+        Store::open(&parent.join("frag.db"))?.session(&sid)?;
+        for flags in [rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE] {
+            let conn = DatabaseFile::existing(&path)?.connect(flags)?;
+            let n: i64 = conn.query_row("SELECT COUNT(*) FROM sessions WHERE id=?1", [&sid], |r| r.get(0))?;
+            assert_eq!(n, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn store_requires_a_dedicated_regular_file() -> Result<()> {
         let d = tempfile::tempdir()?;
         let db = d.path().join("frag.db");
         let alias = d.path().join("other");
         drop(Store::open(&db)?);
         std::os::unix::fs::symlink(&db, &alias)?;
-        assert!(Store::open(&alias).is_err());
+        assert!(Store::open(&alias).err().unwrap().to_string().contains("symlink"));
+        let looped = d.path().join("loop");
+        std::os::unix::fs::symlink(&looped, &looped)?;
+        assert!(Store::open(&looped).err().unwrap().to_string().contains("symlink"));
         std::fs::hard_link(&db, d.path().join("copy"))?;
-        assert!(Store::open(&db).is_err());
+        assert!(Store::open(&db).err().unwrap().to_string().contains("hard link"));
         Ok(())
     }
 
@@ -2597,7 +2655,9 @@ mod tests {
                 )
                 .unwrap();
         }
-        let st = Store::open(&db).unwrap();
+        let alias = d.path().join("data");
+        std::os::unix::fs::symlink(d.path(), &alias).unwrap();
+        let st = Store::open(&alias.join("frag.db")).unwrap();
         let v: i64 = st.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
         let count = |seg: &str| -> i64 {

@@ -133,20 +133,22 @@ fn requested_native_id(agent: AgentKind, args: &[OsString]) -> Option<&str> {
 }
 
 fn running_crew_role(paths: &Paths, agent: AgentKind, native_id: &str) -> Result<bool> {
-    use rusqlite::{Connection, OpenFlags, params};
+    use rusqlite::{OpenFlags, params};
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let db = crate::store::DatabaseFile::existing(&paths.db)?;
     let mut header = [0; 20];
-    std::fs::File::open(&paths.db)?.read_exact(&mut header)?;
+    std::fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(db.path())?.read_exact(&mut header)?;
     if header[18..20] == [2, 2] {
         // SQLite can create sidecars even for a read-only WAL connection. The crew's
         // connection already holds both open when it is running.
         for suffix in ["-wal", "-shm"] {
-            let mut sidecar = paths.db.as_os_str().to_os_string();
+            let mut sidecar = db.path().as_os_str().to_os_string();
             sidecar.push(suffix);
             if !Path::new(&sidecar).is_file() { return Ok(false); }
         }
     }
-    let conn = Connection::open_with_flags(&paths.db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = db.connect(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(Duration::ZERO)?;
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM crew_roles r JOIN crews c USING (session_id)

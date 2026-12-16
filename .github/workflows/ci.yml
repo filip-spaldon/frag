@@ -19,6 +19,15 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # Git-mode fixtures need an identity; a fresh runner has none.
+      - name: Git identity
+        run: |
+          git config --global user.name "frag CI"
+          git config --global user.email "ci@example.invalid"
+      # frag refuses symlinked path components, and macOS TMPDIR sits under the /var symlink.
+      - name: Canonical TMPDIR
+        if: runner.os == 'macOS'
+        run: echo "TMPDIR=$(realpath "$RUNNER_TEMP")" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --workspace --quiet
       - name: Clippy

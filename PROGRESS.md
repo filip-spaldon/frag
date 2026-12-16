@@ -1490,3 +1490,16 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   and quota layouts with mock data. The sandbox denied tmux socket access.
 - Independent testing, review and Crew acceptance remain pending before local tagging.
   The installed-agent catalog and system clipboard were not exercised.
+
+### 2026-12-16 · CI on master: git identity, macOS TMPDIR, portable process check
+- The master CI run for v0.10.0-beta.1 failed in `cargo test` (the Release workflow passed).
+  Ubuntu: 9 git-mode tests found no Git identity; a fresh runner has no `user.name`/`user.email`.
+  macOS: `$TMPDIR` sits under the `/var` symlink, which frag's no-follow opens refuse
+  ("unsafe path /var", "Not a directory", SQLite CANTOPEN_SYMLINK); one test read `/proc`.
+- CI now sets a Git identity and, on macOS, a canonical `TMPDIR`. The process test checks
+  liveness with `ps -o stat=` instead of `/proc`.
+- Reproduced locally: no identity failed the same tests; a symlinked `TMPDIR` failed 36 tests,
+  all among the macOS failures. With the identity: 895 + 9 + 2 + 39 + 29 tests pass, strict
+  Clippy clean. `live_quota_changes_in_an_open_console_and_dialogs` failed on macOS only, likely
+  timing; watch the next run.
+- Open: a crew in a directory under a symlink (for example `/tmp` on macOS) is still refused.

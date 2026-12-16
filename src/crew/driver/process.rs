@@ -272,9 +272,11 @@ mod tests {
         child.poll_timeout(Duration::from_secs(5)).expect("no item within 5 s")
     }
 
+    // `ps` instead of /proc: macOS has no /proc. A zombie counts as dead.
     fn alive(pid: &str) -> bool {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        !(stat.is_empty() || stat.rsplit(')').next().is_some_and(|r| r.trim_start().starts_with('Z')))
+        let out = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        !(stat.trim().is_empty() || stat.trim_start().starts_with('Z'))
     }
 
     #[test]

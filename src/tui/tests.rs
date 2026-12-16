@@ -3379,7 +3379,8 @@ fn crew_diff_shows_the_patch_and_requires_confirmation_for_file_undo() -> anyhow
     type_str(&mut fx.app, "undo");
     fx.app.on_key(code(KeyCode::Enter));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while std::fs::read_to_string(&file)? != "before fixture\n" {
+    // Undo displaces the file before it links the restored one: a read may briefly find nothing.
+    while std::fs::read_to_string(&file).ok().as_deref() != Some("before fixture\n") {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(10));
     }

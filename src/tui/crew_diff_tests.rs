@@ -13,7 +13,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<()> {
 }
 
 fn fixture(mode: Changes) -> Result<(tempfile::TempDir, Tracker, PathBuf)> {
-    let dir = tempfile::tempdir()?;
+    // No ".tmp" prefix: the 108-column layouts must fit the path on macOS (/private/tmp) too.
+    let dir = tempfile::Builder::new().prefix("").tempdir()?;
     let cwd = dir.path().join("work");
     let outside = dir.path().join("aliases.zsh");
     fs::create_dir_all(cwd.join("src/crew"))?;

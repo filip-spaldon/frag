@@ -1509,3 +1509,8 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   was never picked up by a hosted runner.
 - The macOS rerun left 2 of 47 failures: the 108-column diff tests show a temporary path in a
   46-column pane, and `$RUNNER_TEMP` made it too long. macOS CI now uses `realpath /tmp`.
+- The next macOS run left 3 failures. Two 108-column diff layouts wrapped the longer
+  `/private/tmp/.tmpXXXXXX` path; their fixture now makes its directory without the `.tmp`
+  prefix (reproduced with a 12-character TMPDIR on Linux). The undo test read the file while undo
+  had displaced it before linking the restored copy; its wait now treats a missing file as
+  not yet restored.

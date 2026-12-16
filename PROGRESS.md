@@ -1507,3 +1507,5 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   `needless_nonzero_get` in `src/crew/engine.rs`; the division now uses the `NonZeroU64` directly.
   Strict Clippy is clean on 1.100.0 and on the local default 1.98.1. The macOS job of that run
   was never picked up by a hosted runner.
+- The macOS rerun left 2 of 47 failures: the 108-column diff tests show a temporary path in a
+  46-column pane, and `$RUNNER_TEMP` made it too long. macOS CI now uses `realpath /tmp`.

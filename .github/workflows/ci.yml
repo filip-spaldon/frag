@@ -25,9 +25,10 @@ jobs:
           git config --global user.name "frag CI"
           git config --global user.email "ci@example.invalid"
       # frag refuses symlinked path components, and macOS TMPDIR sits under the /var symlink.
+      # Keep it short too: the 108-column diff tests show a temporary path in a 46-column pane.
       - name: Canonical TMPDIR
         if: runner.os == 'macOS'
-        run: echo "TMPDIR=$(realpath "$RUNNER_TEMP")" >> "$GITHUB_ENV"
+        run: echo "TMPDIR=$(realpath /tmp)" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --workspace --quiet
       - name: Clippy

@@ -7,6 +7,7 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ### Fixed
 - CI: git-mode test fixtures get a Git identity, macOS uses a short canonical `TMPDIR`, and the
   process test no longer reads `/proc`.
+- CI also runs on pushes to `dev` and by hand, and a newer push cancels the older run.
 - The lock-held probe unlocks explicitly, so a child forked meanwhile cannot make a session look
   open in another frag window.
 

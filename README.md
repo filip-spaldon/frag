@@ -8,6 +8,8 @@ history across all of them. frag runs agents as headless crew roles or directly 
 
 ## Features
 
+- **Crew.** A team of agent roles (Coordinator, Planner, Executor, Tester, Reviewer) works on one
+  goal in your folder, with tracked changes, approvals and undo. See [Crew](#crew).
 - **Session history.** List, search and read sessions from all supported agents. Older
   multi-agent sessions retain their full indexed history. Tool outputs are available through
   the MCP tools `history_search`, `history_show` and `history_tool_output`.
@@ -25,6 +27,8 @@ history across all of them. frag runs agents as headless crew roles or directly 
   Quotas and catalogs have no disk cache. frag's curl calls ignore `~/.curlrc`.
 - **Curation**: subagent runs, one-shot `-p`/`exec` calls and empty sessions are hidden by
   default (`frag ls --all` shows them). Deletion goes to a trash first.
+- **Team workspaces** (optional): share memory notes, sessions and read-only crew snapshots
+  through a self-hosted `frag-server`. See [Team workspaces](#team-workspaces).
 
 ## Requirements
 
@@ -35,11 +39,15 @@ history across all of them. frag runs agents as headless crew roles or directly 
 ## Install
 
 ```sh
-cargo install --git https://github.com/filip-spaldon/frag
+cargo install --locked --git https://github.com/filip-spaldon/frag
 ```
 
-Or download a prebuilt binary (Linux `x86_64`, macOS `aarch64` / `x86_64`) from the
+This builds the latest final release from `master`. Or download a prebuilt binary (Linux
+`x86_64`, macOS `aarch64` / `x86_64`) from the
 [releases](https://github.com/filip-spaldon/frag/releases) and put it on your `PATH`.
+
+Beta versions are marked as pre-releases. To build one, pass its tag, for example
+`--tag v0.10.0-beta.1`. Betas carry new features before a final release and may change.
 
 ## Getting started
 
@@ -97,9 +105,13 @@ goal in the console. `enter` on an older session continues it as a crew. From th
 
 ```sh
 frag crew new --preset default --changes snapshots --prompt "add a --json flag"
-frag crew show <id> | frag crew log <id>
-frag crew message <id> "also update the docs"
+frag crew ls                           # crews, newest activity first
+frag crew show <id> | frag crew log <id> [--follow]
+frag crew message <id> "also update the docs"   # start with @role to address another role
+frag crew answer <id> <request> <text>  # answer a question, or allow/deny a request
+frag crew run-tasks <id> 2 3           # run proposed tasks (the console's /fix 2 3)
 frag crew pause|resume|stop <id>
+frag crew run <id>                     # continue a stopped or paused crew in the foreground
 frag crew undo <id> <task> --confirm undo
 frag crew finish <id> merge|keep|discard
 ```
@@ -120,6 +132,8 @@ The console shows Chat, Plan, Diff and Roles. Diff previews edits while the Exec
   `target`.
 - A crew has no token or time limit. A rate-limited role waits for its reset. Other roles can
   keep working.
+- A review-only crew proposes fixes as tasks. They run only when you choose them (`/fix` in the
+  console, `frag crew run-tasks` from the CLI).
 
 ## Memory
 
@@ -161,6 +175,23 @@ similarity (silently falling back to FTS5 if the server is stopped):
    model = "bge-m3"
    ```
 
+## Team workspaces
+
+Team workspaces are optional. A self-hosted `frag-server` (PostgreSQL with pgvector) shares
+memory notes, workspace instructions and skills, session snapshots and read-only crew snapshots.
+Sessions you share read-write take an exclusive lock lease. Your personal store stays local.
+
+```sh
+frag server init                       # docker-compose.yml and a 0600 .env for frag-server
+frag workspace join <url> --workspace <id> --token <token>
+frag workspace sync
+frag session share|pull|push ...
+```
+
+Before anything leaves your machine, frag scans it for secrets and refuses to send it (or
+redacts it with `--redact`). The server scans every write again. Details are in
+[SPEC.md](SPEC.md), section 16.4.
+
 ## Data locations
 
 | Path | Content | In git |
@@ -169,6 +200,9 @@ similarity (silently falling back to FTS5 if the server is stopped):
 | `~/.local/share/frag/frag.db` | session index, memory index and full-text search | no |
 | `~/.local/share/frag/memory/episodes` | auto-captured local session episodes | no |
 | `~/.local/share/frag/env/<agent>` | frag's agent homes, including logins and transcripts | no |
+| `~/.local/share/frag/snapshots` | private change stores of crews in snapshots mode | no |
+| `~/.local/share/frag/crew-images` | images attached to crew messages | no |
+| `~/.local/share/frag/workspaces`, `quarantine` | team workspace caches, blocked secret captures | no |
 
 The index and agent homes contain full transcripts, which may include secrets from command
 output. Keep them out of version control.
@@ -178,6 +212,12 @@ output. Keep them out of version control.
 Early and evolving. Native session formats of the agents are undocumented and change between
 versions; frag reads them defensively, and `frag doctor` reports format problems. The design
 is in [SPEC.md](SPEC.md), the change log in [CHANGELOG.md](CHANGELOG.md).
+
+## Development
+
+New work happens on feature branches that merge into `dev` after a local test. Beta releases are
+tagged from `dev`. `master` holds final versions only, and final releases are tagged from it. CI
+runs the tests and strict Clippy on Linux and macOS for `master`, `dev` and pull requests.
 
 ## License
 

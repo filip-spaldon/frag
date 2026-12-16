@@ -578,7 +578,10 @@ items wait for the next ingest, so those transfers keep no coverage record.
 
 ## 14. TUI
 
-Fatal TUI errors show the direct fallback commands (`frag claude`, `frag codex`, `frag agy`).
+**Upgrading from v0.8.0 to v0.10.0-beta.1.** New session guides you through crew setup.
+Continue starts a crew from indexed history. Older transfers remain readable, but new transfers
+and attaching to a background agent are no longer available. Direct commands (`frag claude`,
+`frag codex`, `frag agy`) accept native arguments (§15). Fatal TUI errors list these commands.
 
 **Look.** Rounded panes with the title on the border, key hints with the keys highlighted, the
 selected row on a colored bar, dialogs over a dimmed screen. The soft OSC 11 RGB background in `theme::chat_user()`
@@ -778,8 +781,11 @@ slots in order, `5h`, `7d`, `3P 7d`. Missing or expired values say `unavailable`
 third-party bucket shows 0%. The compact pane wraps between slots as needed. The narrow console shows
 them below the task summary. On short screens the overview puts all three inline with Tasks when
 they fit. Otherwise it reserves wrapped rows for them, dropping the role summary first and then
-the task summary if needed to leave space for tabs, content and input. In pickers and New session, Agy
-keeps its fullest own window and up to two active third-party windows when present. Elsewhere missing
+the task summary if needed to leave space for tabs, content and input. Below 14 rows, open cards
+and pickers keep their height and show quotas only if they fit inline. The focused Roles panel
+omits these quotas at that height. Below eight rows the console omits the summary.
+In pickers and New session, Agy keeps its fullest own window and up to two active third-party
+windows when present. Elsewhere missing
 windows are omitted and other model-family windows appear only in Usage.
 The bars look like those of the Usage view. A percentage is yellow from 75 and red
 from 90. The Crew pane has a line per window when the column has room, else a line per agent:

@@ -1467,3 +1467,26 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Reproduced the missing Agy slots at 60x12. Keep the inline Tasks layout when it fits. Otherwise reserve wrapped rows for all three slots, yielding summary space before tabs and input. Preserve the height of short-screen pickers and request cards.
 - Extended the running console test with available and unavailable values at 60x12, 44x10, 32x9, 50x8 and 160x8. Checked mock PTY output using an isolated database copy, including three unavailable rows at 32x9. The 50x8 picker details regression found during verification was fixed and its test passed.
 - Offline build, all-target Clippy with warnings denied, diff checks and 37 focused NO_COLOR tests passed. Final offline workspace run had 936 passes, 38 sandbox permission failures and 2 ignored. No tmux or installation retry.
+
+### 2026-12-16 · Local prerelease v0.10.0-beta.1
+- Includes 205 commits since v0.8.0 before the version bump, with 172 from dev, 31 from the
+  security, workflow and mouse branch, and two Crew quota fixes. Only the frag package changes version.
+- The redesigned Crew console brings together Chat, Plan, Diff and Roles. New session guides
+  you through folder, preset, approvals and change tracking. Continue uses indexed history.
+  Transfers and background attachment are retired. Direct agent commands still accept native arguments.
+- Roles use live model and effort catalogs and show quota age, context use and usage by task and role.
+  Automatic routing adjusts testing and review to task difficulty. Session approvals can cover a file,
+  folder reads or a command. Diff previews tracked edits. Choose private snapshots with undo,
+  one Git commit per accepted task or no tracking. Teams can share read-only crew snapshots.
+- Mouse controls support clicks, wheel scrolling and drag selection within a pane. Release copies
+  text across soft wraps. Double-click copies a word and triple-click copies a logical line.
+  Reliability fixes cover terminal handoff, database locks, atomic saves and occupied trash paths.
+- Crew keeps Antigravity 5h, 7d and 3P 7d in order, distinguishes 0% from unavailable and wraps
+  the slots on short screens when they cannot fit inline. Picker ranking stays unchanged.
+- Locked offline build, binary version and strict workspace Clippy passed. In each color mode,
+  75 focused tests passed. Each workspace run had 936 passes, 38 sandbox permission failures
+  and two ignored tests. The separate mock design capture passed for 39 scenarios. Compared
+  console and narrow layouts with the references. Private PTY checks covered mouse input, copy
+  and quota layouts with mock data. The sandbox denied tmux socket access.
+- Independent testing, review and Crew acceptance remain pending before local tagging.
+  The installed-agent catalog and system clipboard were not exercised.

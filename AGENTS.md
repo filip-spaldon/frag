@@ -66,10 +66,15 @@ cargo install --offline --locked --path .   # install after a finished change (l
 - A running frag TUI keeps the old binary. Tell the user to restart it (`q`, then `frag`).
 
 ## Workflow
-- Develop on branch `dev` in `~/Projects/frag`. It holds all current work. `master` holds released
-  versions only; merge `dev` into it only when the user asks for it.
-- Parallel work may use a temporary git worktree under `~/Work/<task>/`, branched from `dev`. Merge it
-  back into `dev`, then remove the worktree. Never leave finished work only in a worktree.
+- Branches and releases:
+  - Each new feature or fix gets its own branch from `dev`. Never commit straight to `dev` or
+    `master`.
+  - After a local test, merge the branch into `dev`. The local test build comes from `dev`.
+  - Beta release: push `dev` to origin and tag a beta (`vX.Y.Z-beta.N`) from `dev`.
+  - `master` holds final versions only. Merge `dev` into it only for a final (non-beta) release the
+    user asks for; final releases are tagged from `master`. No betas and no fixes on `master`.
+- Parallel work may use a temporary git worktree under `~/Work/<task>/` for its branch. Merge the
+  branch into `dev`, then remove the worktree. Never leave finished work only in a worktree.
 - Experiments, clones and probe scripts go to `~/Work/<task>/`. Delete them once the change is
   committed in this repo and verified identical.
 - Code review (separate reviewer agent) before committing a change that touches many files.

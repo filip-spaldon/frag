@@ -5632,6 +5632,28 @@ fn crew_console_running_frame_at_five_sizes() -> anyhow::Result<()> {
             println!("{out}");
         }
     }
+    for missing in [false, true] {
+        if missing {
+            let Screen::Console(console) = &mut fx.app.screen else { unreachable!() };
+            let crate::live::State::Ready(windows, _) = &mut console.quotas[2].1 else { unreachable!() };
+            for window in windows { window.used = Err("not reported".into()); }
+        }
+        for (w, h) in [(60, 12), (44, 10), (32, 9), (50, 8), (160, 8)] {
+            let out = render(&mut fx.app, w, h);
+            let slots = if missing { ["AG 5h unavailable", "7d unavailable", "3P 7d unavailable"] }
+                else { ["AG 5h 92%", "7d 30%", "3P 7d 52%"] };
+            let mut rest = out.as_str();
+            for slot in slots {
+                rest = rest.split_once(slot).unwrap_or_else(|| panic!("{slot} at {w}x{h}\n{out}")).1;
+            }
+            for label in ["Tasks", "1 Chat", "Message", "›"] {
+                assert!(out.contains(label), "{label} at {w}x{h}\n{out}");
+            }
+            if w == 160 {
+                assert!(out.lines().any(|line| line.contains("Tasks") && line.contains("3P 7d")), "{out}");
+            }
+        }
+    }
     Ok(())
 }
 

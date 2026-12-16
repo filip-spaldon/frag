@@ -776,7 +776,9 @@ the New session role table those of every enabled agent, and the model picker th
 agent reports more general windows, the two fullest are shown. In the Crew pane Agy always has three
 slots in order, `5h`, `7d`, `3P 7d`. Missing or expired values say `unavailable`. An untouched weekly
 third-party bucket shows 0%. The compact pane wraps between slots as needed. The narrow console shows
-them below the task summary or inline on short screens if they fit. In pickers and New session, Agy
+them below the task summary. On short screens the overview puts all three inline with Tasks when
+they fit. Otherwise it reserves wrapped rows for them, dropping the role summary first and then
+the task summary if needed to leave space for tabs, content and input. In pickers and New session, Agy
 keeps its fullest own window and up to two active third-party windows when present. Elsewhere missing
 windows are omitted and other model-family windows appear only in Usage.
 The bars look like those of the Usage view. A percentage is yellow from 75 and red

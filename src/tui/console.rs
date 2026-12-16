@@ -1238,15 +1238,9 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>, 
     let gap = u16::from(area.height >= 34);
     let margin = if area.width >= 100 && !narrow { 2 } else { u16::from(area.width >= 32) };
     let area = Rect::new(area.x + margin, area.y, area.width - 2 * margin, area.height);
-    let summary_rows = if narrow && area.height >= 8 {
-        if bare && console.panel && console.tab == Tab::Roles { u16::from(area.width < 40) } else { 2 }
-    } else { 0 };
-    let agy = if summary_rows == 2 && console.data.agents().contains(&AgentKind::Agy) {
-        super::crew_quota::table(&[AgentKind::Agy], &console.quotas, usize::from(area.width), 1).0
-    } else { Vec::new() };
-    let extra = if bare { 0 } else { agy.len() as u16 };
-    let [header, _, summary, quota, main, _, footer] = Layout::vertical([
-        Constraint::Length(u16::from(area.height > 1)), Constraint::Length(gap), Constraint::Length(summary_rows), Constraint::Length(extra),
+    let summary = if narrow && area.height >= 8 { summary_lines(console, area, bare) } else { Vec::new() };
+    let [header, _, overview, main, _, footer] = Layout::vertical([
+        Constraint::Length(u16::from(area.height > 1)), Constraint::Length(gap), Constraint::Length(summary.len() as u16),
         Constraint::Min(0), Constraint::Length(gap), Constraint::Length(1),
     ]).areas(area);
     draw_header(frame, header, &console.data, narrow);
@@ -1254,10 +1248,7 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>, 
         mouse::hit(mouse::part(header, usize::from(header.width).saturating_sub(8), 8),
             Target::Key(crossterm::event::KeyCode::Esc.into()));
     }
-    if summary_rows > 0 {
-        draw_summary(frame, summary, &console.data, if bare && agy.len() == 1 { agy.first() } else { None });
-        if extra > 0 { frame.render_widget(Paragraph::new(agy), quota); }
-    }
+    if !summary.is_empty() { frame.render_widget(Paragraph::new(summary), overview); }
     let right = if narrow { main } else {
         let [left, _, right] = Layout::horizontal([
             Constraint::Length(47), Constraint::Length(1), Constraint::Min(1),
@@ -1316,6 +1307,11 @@ fn chat_filter(console: &Console) -> String {
     label.strip_prefix("1 Chat (").and_then(|label| label.strip_suffix(')')).unwrap_or("all roles").into()
 }
 
+fn has_console_card(console: &Console) -> bool {
+    !console.team && (console.data.card.is_some() || console.role_edit.is_some() || console.choosing() || console.message_menu_open()
+        || console.tab == Tab::Diff && ((console.panel && console.diff.confirming()) || console.data.can_finish()))
+}
+
 fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, bare: bool, gap: u16, visible: bool) {
     let data = &console.data;
     let width = area.width.saturating_sub(if bare { 0 } else { 4 });
@@ -1340,8 +1336,7 @@ fn draw_right(frame: &mut Frame, area: Rect, console: &Console, narrow: bool, ba
     let text_style = if empty || console.read_only() { theme::dim() } else { theme::plain() };
     let input_rows = Wrapped::new(input, &input_prefix, placeholder, usize::from(width), text_style, focused && visible);
     let border = if bare { 0 } else { 2 };
-    let has_card = !console.team && (data.card.is_some() || console.role_edit.is_some() || console.choosing() || console.message_menu_open()
-        || console.tab == Tab::Diff && ((console.panel && console.diff.confirming()) || data.can_finish()));
+    let has_card = has_console_card(console);
     let card_gap = gap * u16::from(has_card);
     let reserve = gap + 1 + u16::from(has_card) * (card_gap + border.max(1) + 1);
     let input_max = area.height.saturating_sub(reserve + border).clamp(1, if bare { 2 } else { 4 });
@@ -1864,8 +1859,9 @@ fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
     if count == 1 { one } else { many }
 }
 
-fn draw_summary(frame: &mut Frame, area: Rect, data: &Overview, quota: Option<&Line<'static>>) {
-    let [roles, tasks] = Layout::vertical([Constraint::Length(1); 2]).areas(area);
+fn summary_lines(console: &Console, area: Rect, bare: bool) -> Vec<Line<'static>> {
+    let data = &console.data;
+    let width = usize::from(area.width);
     let mut role_spans = vec![Span::styled("Roles ", theme::dim())];
     for role in &data.roles {
         let name = role_abbreviation(role.role, area.width < 62);
@@ -1881,7 +1877,10 @@ fn draw_summary(frame: &mut Frame, area: Rect, data: &Overview, quota: Option<&L
         };
         role_spans.extend([Span::raw(format!(" {name} ")), Span::styled(short.to_owned(), style), Span::raw(if area.width < 62 { " " } else { "  " })]);
     }
-    one(frame, roles, aligned(role_spans, Vec::new(), usize::from(roles.width)));
+    let roles = aligned(role_spans, Vec::new(), width);
+    if bare && console.panel && console.tab == Tab::Roles {
+        return if area.width < 40 { vec![roles] } else { Vec::new() };
+    }
     let mut icons = vec![Span::styled("Tasks ", theme::dim())];
     for task in &data.tasks {
         let (icon, style) = task_icon(task.status);
@@ -1891,13 +1890,26 @@ fn draw_summary(frame: &mut Frame, area: Rect, data: &Overview, quota: Option<&L
     let level = active.and_then(|task| data.runtime.levels.get(&task.id)).map_or_else(String::new, |level| format!("{level} · "));
     let tries = active.filter(|task| task.tries > 1).map_or_else(String::new, |task| format!("try {} · ", task.tries));
     let stats = vec![Span::styled(format!("{level}{tries}{} · {}", data.tokens(), data.elapsed()), theme::dim())];
-    if let Some(line) = quota
-        && icons.iter().chain(&stats).map(Span::width).sum::<usize>() + line.width() + 3 <= usize::from(tasks.width)
+    let mut quotas = if data.agents().contains(&AgentKind::Agy) {
+        super::crew_quota::table(&[AgentKind::Agy], &console.quotas, width, 1).0
+    } else { Vec::new() };
+    if bare && let [line] = quotas.as_slice()
+        && icons.iter().chain(&stats).map(Span::width).sum::<usize>() + line.width() + 3 <= width
     {
         icons.push(Span::raw("  "));
         icons.extend(line.spans.clone());
+        quotas.clear();
+    } else if bare && has_console_card(console) {
+        // Keep the existing height for pickers, requests and confirmations.
+        quotas.clear();
     }
-    one(frame, tasks, aligned(icons, stats, usize::from(tasks.width)));
+    // Reserve header, footer and three rows for tabs, content and input.
+    let room = usize::from(area.height).saturating_sub(5 + quotas.len());
+    let mut lines = Vec::new();
+    if room >= 2 { lines.push(roles); }
+    if room >= 1 { lines.push(aligned(icons, stats, width)); }
+    lines.extend(quotas);
+    lines
 }
 
 /// Insertions and deletions from the summary line of a recorded git diff stat.

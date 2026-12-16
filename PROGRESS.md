@@ -1462,3 +1462,8 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
 - Show 5h, 7d and 3P 7d in order, including 0% and unavailable values. Wrap compact rows between slots and include the trio in the narrow summary. Keep picker, New session and Usage selection unchanged.
 - Offline build and workspace Clippy with warnings denied passed. Workspace tests had 936 passes, 2 ignored and 38 failures with Operation not permitted in the sandbox. All 36 focused tests passed with NO_COLOR=1.
 - The separate mock design capture passed. Compared console and narrow references. A private PTY with mock agents and an isolated database copy showed the three slots at 160x50, 160x8, 120x30, 60x16 and 50x30. Sandbox blocked tmux sockets and writes to the install directory. Full unrestricted tests, tmux and installation remain open.
+
+### 2026-12-16 · Short Crew overview
+- Reproduced the missing Agy slots at 60x12. Keep the inline Tasks layout when it fits. Otherwise reserve wrapped rows for all three slots, yielding summary space before tabs and input. Preserve the height of short-screen pickers and request cards.
+- Extended the running console test with available and unavailable values at 60x12, 44x10, 32x9, 50x8 and 160x8. Checked mock PTY output using an isolated database copy, including three unavailable rows at 32x9. The 50x8 picker details regression found during verification was fixed and its test passed.
+- Offline build, all-target Clippy with warnings denied, diff checks and 37 focused NO_COLOR tests passed. Final offline workspace run had 936 passes, 38 sandbox permission failures and 2 ignored. No tmux or installation retry.

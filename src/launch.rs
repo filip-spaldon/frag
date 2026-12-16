@@ -310,8 +310,14 @@ fn open_session_lock(path: &Path, create: bool) -> Result<std::fs::File> {
 }
 
 fn is_lock_held(path: &Path) -> bool {
-    open_session_lock(path, false)
-        .is_ok_and(|file| matches!(file.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
+    let Ok(file) = open_session_lock(path, false) else { return false };
+    match file.try_lock_shared() {
+        // Unlock explicitly: a child forked meanwhile shares the probe's open file until it execs,
+        // and closing our copy alone would leave the shared lock blocking an exclusive acquire.
+        Ok(()) => { let _ = file.unlock(); false }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
 }
 
 /// Returns the set of session IDs currently open in any live frag window on this machine.

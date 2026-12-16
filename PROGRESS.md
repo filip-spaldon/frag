@@ -1514,3 +1514,8 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   prefix (reproduced with a 12-character TMPDIR on Linux). The undo test read the file while undo
   had displaced it before linking the restored copy; its wait now treats a missing file as
   not yet restored.
+- The next macOS run failed one test (`search_enter_routes_input_to_the_new_crew_and_esc_restores_search`):
+  "session is already open in another frag window". `is_lock_held` released its probe's shared
+  lock only by closing the file, so a child forked meanwhile by another thread kept it until exec
+  and the following exclusive acquire failed. The probe now unlocks explicitly, like
+  `ActiveSessionLock` on drop. Not reproducible on Linux; watch the next macOS run.

@@ -1,0 +1,118 @@
+# Changelog
+
+Notable changes per release. The design and current behavior are in [SPEC.md](SPEC.md).
+
+## Unreleased
+
+### Fixed
+- CI: git-mode test fixtures get a Git identity, macOS uses a short canonical `TMPDIR`, and the
+  process test no longer reads `/proc`.
+- The lock-held probe unlocks explicitly, so a child forked meanwhile cannot make a session look
+  open in another frag window.
+
+## v0.10.0-beta.1 (2026-12-16)
+
+### Added
+- **Crew**: frag's own way to run the agents. A Coordinator, Planner, Executor, Tester and
+  Reviewer run headless as roles of Claude Code, Codex or Antigravity, with one native session per
+  role. The crew console has Chat, Plan, Diff and Roles tabs.
+- Change tracking per task in `snapshots`, `git` or `off` mode, with a live diff of the running task
+  and file undo behind a typed confirmation.
+- Approvals in `auto`, `ask` or `bypass` mode, with session-scoped "always" grants for read
+  folders and commands.
+- Task levels, role handoffs, rework sent directly to the Executor, checks gated by level and one
+  final goal review for hard work. Review-only crews.
+- Rate-limit pauses with automatic resume, stall pauses, HEAD-moved cards and a memory pass after a
+  finished crew.
+- `frag crew` CLI (`ls`, `log --follow`, `run-tasks`) and crew checks in `frag doctor`.
+- Old sessions continue as a crew seeded from their history. Crews can be shared to team
+  workspaces as read-only snapshots.
+- Live quota and model catalog service: quotas, models and efforts come from the agents while frag
+  runs. Quota bars with age and reset times; per-turn usage with cache reads.
+- `frag <agent>` runs an agent directly in frag's home as a fallback.
+- TUI: Markdown rendering, one text field with a cursor everywhere, path search in the crew
+  dialog, message box with lists and images.
+- Mouse support: clicks, wheel scrolling, drag selection and copy of logical text (OSC 52 and
+  clipboard helpers).
+
+### Changed
+- Store schema v9 (frag backs the database up before it migrates).
+- Crews have no token or time limits and count only new input.
+
+### Removed
+- Session transfer between agents.
+- The PTY host and agent pass-through; shared workspace sessions open as crews instead of an
+  interactive launch.
+- The usage cache file.
+
+## v0.8.0 (2026-12-11)
+
+### Added
+- **Team workspaces**: `frag-server` hub (PostgreSQL with pgvector, exclusive read-write session
+  locks, embedded admin UI with an Assets tab), client sync, publish and auto-capture, workspace
+  MCP tools, and the `frag-privacy` firewall crate. Store schema v7.
+- TUI workspace switcher, unified session list, and sharing and recovery dialogs.
+- Background agents: detach (`ctrl+]`) and reattach, attention marks, and `k` to stop one.
+- Agents' side questions stay with their parent session.
+- Every agent is told when to use frag's MCP tools.
+
+### Fixed
+- Concurrent launches of the same session are refused.
+- Personal sessions are never auto-published to wildcard remote workspaces.
+- Hardened server auth and RBAC, PostgreSQL TLS and locks, token writes and sync cursors.
+
+## v0.7.0-beta.1 (2026-12-08)
+
+### Added
+- macOS support (Apple Silicon and Intel): portable PTY calls, APFS copy-on-write copies, and a
+  login Keychain fallback for Claude Code OAuth credentials.
+- GitHub Actions CI on Ubuntu and macOS, and prebuilt binaries for Linux x86_64 and macOS
+  aarch64 and x86_64 with `.sha256` checksums.
+
+## v0.6.0 (2026-12-06)
+
+### Added
+- Usage and quotas (`u` in the TUI, `frag usage`): live subscription quotas from each agent's frag
+  home and offline token, session and prompt statistics from `frag.db`.
+- Customizable keybindings under `[keys]` in `config.toml` and in Settings → Keys.
+
+## v0.5.5 (2026-12-05)
+
+### Added
+- Session rename (`e` in the TUI, `frag rename`).
+
+### Changed
+- TUI-launched agents run in a PTY relay while frag keeps the alternate screen.
+- Faster agent exit: episode capture syncs the local full-text index only.
+- The New session dialog asks only for agent, folder and title.
+
+## v0.5.0 (2026-12-04)
+
+### Added
+- Shared memory: curated Markdown notes plus a derived SQLite index (schema v6), automatic episode
+  capture, optional LLM extraction and consolidation, MCP memory tools, optional local embeddings,
+  `frag memory` CLI and a Memory tab in Settings.
+- tmux pane titles follow the session title.
+
+### Changed
+- Each Antigravity launch pins its model and keeps its own model and effort.
+
+## v0.2.0 (2026-12-03)
+
+### Added
+- Google Antigravity (`agy`) as a supported agent.
+- Model and effort remembered per session and per agent.
+- Session titles and folders follow renames and `/cd` inside the agents.
+
+### Changed
+- Simpler transfer dialog with `native` and `seeded` modes.
+
+### Fixed
+- SQLite `IMMEDIATE` transactions, a `0600` database, validated model and effort arguments and
+  other hardening.
+
+## v0.1.0 (2026-12-01)
+
+First public release: a terminal session hub for Claude Code, Codex and Google Antigravity with one
+session history across agents, transfers with the dialog carried over, and a shared layer of
+instructions, skills, subagents, memory, MCP servers and settings.

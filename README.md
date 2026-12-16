@@ -177,7 +177,7 @@ output. Keep them out of version control.
 
 Early and evolving. Native session formats of the agents are undocumented and change between
 versions; frag reads them defensively, and `frag doctor` reports format problems. The design
-is in [SPEC.md](SPEC.md), the change log in [PROGRESS.md](PROGRESS.md).
+is in [SPEC.md](SPEC.md), the change log in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

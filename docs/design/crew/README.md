@@ -21,8 +21,8 @@ against them, not against a text description. They are frozen frames of the Clau
 ## Decisions that override the drawings
 
 - Crews have no token or time limit. Tokens (without cache reads) and time are plain figures.
-- Every figure, model and effort is live from the agent (see the plan in
-  `docs/superpowers/plans/2026-12-12-crew-live-and-design.md`). The names drawn here are samples.
+- Every figure, model and effort is live from the agent (see SPEC.md). The names drawn here are
+  samples.
 - Nothing resumes a native session; "Continue as crew" seeds the crew from frag's history.
 - Colors come from the 16 terminal colors in `src/tui/theme.rs`; the PNGs use Tokyo Night.
 - A notification toast is the desktop's `notify-send`, not a widget in the TUI.

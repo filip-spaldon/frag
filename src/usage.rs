@@ -66,6 +66,9 @@ pub struct LiveQuota {
     pub tier: Option<String>,
     pub source: String,
     pub limits: Vec<QuotaWindow>,
+    /// Untouched third-party weekly buckets are visible only in the Crew pane.
+    #[serde(skip)]
+    pub unused_weekly: Vec<QuotaWindow>,
     pub fetched_at_ms: i64,
     pub status: Option<String>,
     pub reset_credits: Option<i64>,
@@ -623,8 +626,9 @@ fn fetch_agy_live(paths: &Paths, cfg: &Config) -> LiveQuota {
 
     let body = String::from_utf8_lossy(&output.stdout);
     match parse_agy_usage(&body) {
-        Ok(limits) => {
+        Ok((limits, unused_weekly)) => {
             out.limits = limits;
+            out.unused_weekly = unused_weekly;
             out.fetched_at_ms = now_ms();
         }
         Err(msg) => out.status = Some(msg),
@@ -650,7 +654,7 @@ fn read_agy_email(token_path: &Path) -> Option<String> {
         .and_then(jwt_email)
 }
 
-fn parse_agy_usage(body: &str) -> Result<Vec<QuotaWindow>, String> {
+fn parse_agy_usage(body: &str) -> Result<(Vec<QuotaWindow>, Vec<QuotaWindow>), String> {
     let v: Value = serde_json::from_str(body.trim()).map_err(|_| "invalid JSON".to_string())?;
     let status = v.get("status").and_then(Value::as_str).unwrap_or("");
     if !status.is_empty() && !status.eq_ignore_ascii_case("SUCCESS") {
@@ -712,6 +716,7 @@ fn parse_agy_usage(body: &str) -> Result<Vec<QuotaWindow>, String> {
         }
     }
 
+    let mut unused_weekly = Vec::new();
     for (i, g) in groups.iter().enumerate() {
         if Some(i) == gemini_idx {
             continue;
@@ -727,12 +732,10 @@ fn parse_agy_usage(body: &str) -> Result<Vec<QuotaWindow>, String> {
         if let Some(buckets) = g.get("buckets").and_then(Value::as_array) {
             for b in buckets.iter().filter_map(Value::as_object) {
                 let Some(pct) = agy_bucket_used(b) else { continue };
-                if pct <= 0.0 {
-                    continue;
-                }
                 let win = b.get("window").and_then(Value::as_str).unwrap_or("").to_lowercase();
                 let span = if win.contains("week") { "7d" } else { "5h" };
-                limits.push(QuotaWindow {
+                let target = if pct > 0.0 { &mut limits } else if span == "7d" { &mut unused_weekly } else { continue };
+                target.push(QuotaWindow {
                     label: format!("{short} {span}"),
                     percent: pct,
                     resets_at_ms: agy_bucket_reset_ms(b),
@@ -741,7 +744,7 @@ fn parse_agy_usage(body: &str) -> Result<Vec<QuotaWindow>, String> {
         }
     }
 
-    Ok(limits)
+    Ok((limits, unused_weekly))
 }
 
 fn agy_bucket_used(b: &serde_json::Map<String, Value>) -> Option<f64> {
@@ -1268,6 +1271,7 @@ printf '{"id":2,"result":{"helper":%s}}\n' "$!"
                         {
                             "displayName": "Claude/GPT",
                             "buckets": [
+                                {"window": "weekly", "remainingFraction": 1.0},
                                 {"window": "weekly", "resetTime": "2026-12-09T11:03:00Z"}
                             ]
                         }
@@ -1275,7 +1279,8 @@ printf '{"id":2,"result":{"helper":%s}}\n' "$!"
                 }
             }
         }"#;
-        let limits = parse_agy_usage(body).unwrap();
+        let (limits, unused) = parse_agy_usage(body).unwrap();
+        assert_eq!(unused[0].percent, 0.0);
         assert_eq!(limits.len(), 3);
         assert_eq!(limits[0].label, "Session (5h)");
         assert!((limits[0].percent - 0.15).abs() < 1e-4);

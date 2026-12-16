@@ -109,8 +109,26 @@ fn tall_line(window: &Window, room: usize, label: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The quota table of the Crew pane in at most `height` lines, and what its columns are: a line
-/// per window when all of them fit, else a line per agent.
+/// Keep all three Agy windows, wrapping between values when unavailable markers need more space.
+fn compact_agy(windows: &[Window], inner: usize) -> Vec<Vec<Span<'static>>> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    while start < windows.len() {
+        let mut end = windows.len();
+        loop {
+            let spans = windows_line(&windows[start..end], PLAIN, [0; 2]);
+            if width(&spans) <= inner || end == start + 1 {
+                lines.push(spans);
+                start = end;
+                break;
+            }
+            end -= 1;
+        }
+    }
+    lines
+}
+
+/// One line per window when tall, otherwise one per agent plus any Agy continuation lines.
 pub(super) fn table(agents: &[AgentKind], quotas: &Quotas, room: usize, height: usize) -> (Vec<Line<'static>>, &'static str) {
     let rows = quotas.iter().filter(|(agent, _)| agents.contains(agent)).collect::<Vec<_>>();
     let inner = room.saturating_sub(3);
@@ -137,9 +155,22 @@ pub(super) fn table(agents: &[AgentKind], quotas: &Quotas, room: usize, height: 
 
     let windows = |state: &State<Vec<Window>>| match state { State::Ready(windows, _) => windows.clone(), _ => Vec::new() };
     let resets = [0, 1].map(|i| rows.iter().filter_map(|(_, state)| windows(state).get(i).map(|window| window.reset.len())).max().unwrap_or(0));
-    let parts = FITS.into_iter().find(|parts| rows.iter().all(|(_, state)| width(&windows_line(&windows(state), *parts, resets)) <= inner))
+    let fixed = |agent: AgentKind, state: &State<Vec<Window>>| agent == AgentKind::Agy
+        && matches!(state, State::Ready(windows, _) if windows.len() == 3);
+    let parts = FITS.into_iter().find(|parts| rows.iter().all(|(agent, state)| fixed(*agent, state) || width(&windows_line(&windows(state), *parts, resets)) <= inner))
         .unwrap_or(FITS[FITS.len() - 1]);
-    let lines = rows.iter().map(|(agent, state)| {
+    let mut lines = Vec::new();
+    let mut reset = false;
+    for (agent, state) in rows {
+        if fixed(*agent, state) {
+            for (i, row) in compact_agy(&windows(state), inner).into_iter().enumerate() {
+                let mut spans = if i == 0 { lead(agent) } else { vec![Span::raw("   ")] };
+                spans.extend(row);
+                lines.push(Line::from(spans));
+            }
+            continue;
+        }
+        reset |= parts.reset;
         let mut spans = lead(agent);
         spans.extend(match state {
             State::Ready(windows, _) if !windows.is_empty() => windows_line(windows, parts, resets),
@@ -149,9 +180,9 @@ pub(super) fn table(agents: &[AgentKind], quotas: &Quotas, room: usize, height: 
             }
             _ => short(*agent, quotas, inner),
         });
-        Line::from(spans)
-    }).collect();
-    (lines, legend(parts.reset))
+        lines.push(Line::from(spans));
+    }
+    (lines, legend(reset))
 }
 
 #[cfg(test)]
@@ -220,6 +251,24 @@ pub(super) mod tests {
         assert_eq!(show(2)[2], "AG 7d unavailable");
         assert_eq!(text(&table(&[AgentKind::Agy], &quotas, 43, 3).0).len(), 1, "only the agents of the crew");
         assert!(short(AgentKind::Codex, &quotas, 5).is_empty() && short(AgentKind::Codex, &Vec::new(), 11)[0].content == "unavailable");
+    }
+
+    #[test]
+    fn agy_keeps_three_windows_in_tall_compact_and_wrapped_rows() {
+        let State::Ready(mut windows, _) = ready(0.0, 0.72) else { unreachable!() };
+        windows.push(Window { label: "3P 7d".into(), used: Ok(0.52), reset: "Tue".into(), age_ms: 240_000 });
+        let agents = [AgentKind::Agy];
+        for (room, height) in [(50, 3), (43, 1), (24, 3)] {
+            let quotas = vec![(AgentKind::Agy, State::Ready(windows.clone(), 0))];
+            let lines = table(&agents, &quotas, room, height).0;
+            assert!(lines.len() <= height && lines.iter().all(|l| l.width() <= room));
+            let out = text(&lines).join(" ");
+            for value in ["AG 5h", " 0%", "7d", "72%", "3P 7d", "52%", "4m"] { assert!(out.contains(value), "{out}"); }
+        }
+        for w in &mut windows { w.used = Err("missing".into()); }
+        let quotas = vec![(AgentKind::Agy, State::Ready(windows, 0))];
+        let lines = table(&agents, &quotas, 43, 2).0;
+        assert_eq!(text(&lines), ["AG 5h unavailable  7d unavailable", "   3P 7d unavailable"]);
     }
 
     #[test]

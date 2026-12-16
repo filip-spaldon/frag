@@ -773,14 +773,17 @@ always visible: `now`, `40s`, `4m`.
 
 The Crew pane shows the 5h and 7d windows of every agent an enabled role uses, the agent pickers and
 the New session role table those of every enabled agent, and the model picker those of its agent. If an
-agent reports more general windows, the two fullest are shown. Agy counts its own and the third-party
-(Claude/GPT) models apart: its fullest own window and up to two third-party ones (`3P 5h`, `3P 7d`) are
-shown. A window an agent does not have is left out, and other model-family windows appear only in Usage.
+agent reports more general windows, the two fullest are shown. In the Crew pane Agy always has three
+slots in order, `5h`, `7d`, `3P 7d`. Missing or expired values say `unavailable`. An untouched weekly
+third-party bucket shows 0%. The compact pane wraps between slots as needed. The narrow console shows
+them below the task summary or inline on short screens if they fit. In pickers and New session, Agy
+keeps its fullest own window and up to two active third-party windows when present. Elsewhere missing
+windows are omitted and other model-family windows appear only in Usage.
 The bars look like those of the Usage view. A percentage is yellow from 75 and red
 from 90. The Crew pane has a line per window when the column has room, else a line per agent:
 `CL 5h █░░░  33% 2h10m  7d ███░  66% Wed  4m` (used, reset, age of the oldest value in the
-line). A line that does not fit drops the bars, then the reset times, then the less used window,
-never a part of a value.
+line). A line that does not fit drops the bars, then the reset times, then the less used window
+(except for the three fixed Agy slots), never a part of a value.
 
 Model catalogs load when needed and refresh every 60 s while viewed. A failed refresh immediately
 makes the catalog unavailable, with the reason and `r` to retry. Picker acceptance checks the

@@ -239,7 +239,7 @@ impl QuotaSlot {
         (self.asked, self.hold) = (now, 0);
         match result {
             Ok(quota) => {
-                self.at = quota.limits.iter().map(|window| (window.label.clone(), now)).collect();
+                self.at = quota.limits.iter().chain(&quota.unused_weekly).map(|window| (window.label.clone(), now)).collect();
                 self.quota = Some(quota);
                 self.error = None;
                 self.failures = 0;
@@ -384,9 +384,20 @@ impl Live {
             State::Loading => return State::Loading,
             State::Unavailable(reason) => return State::Unavailable(reason),
         };
+        let windows = self.display_windows(agent, self.quotas[&agent].quota.iter().flat_map(|q| &q.limits));
+        // Agy bills its own models and the third-party ones apart: the fullest own window and
+        // both third-party ones. Every other agent: its two fullest windows.
+        let (mut windows, mut third) = windows.into_iter().partition::<Vec<_>, _>(|window| !window.label.starts_with(THIRD_PARTY));
+        keep_fullest(&mut windows, if agent == AgentKind::Agy && !third.is_empty() { 1 } else { 2 });
+        keep_fullest(&mut third, 2);
+        windows.append(&mut third);
+        State::Ready(windows, at)
+    }
+
+    fn display_windows<'a>(&self, agent: AgentKind, limits: impl Iterator<Item = &'a usage::QuotaWindow>) -> Vec<Window> {
         let slot = &self.quotas[&agent];
         let reason = slot.reason(self.now).unwrap_or_else(|| "asking again".into());
-        let mut windows: Vec<Window> = slot.quota.iter().flat_map(|quota| &quota.limits).filter_map(|window| {
+        limits.filter_map(|window| {
             let live = slot.current(window, self.now);
             Some(Window {
                 label: general_window_label(&window.label).map(str::to_owned)
@@ -395,14 +406,23 @@ impl Live {
                 reset: if live { usage::format_reset(window.resets_at_ms, self.now, true) } else { String::new() },
                 age_ms: self.now - slot.received(window),
             })
-        }).collect();
-        // Agy bills its own models and the third-party ones apart: the fullest own window and
-        // both third-party ones. Every other agent: its two fullest windows.
-        let (mut windows, mut third) = windows.drain(..).partition::<Vec<_>, _>(|window| !window.label.starts_with(THIRD_PARTY));
-        keep_fullest(&mut windows, if agent == AgentKind::Agy && !third.is_empty() { 1 } else { 2 });
-        keep_fullest(&mut third, 2);
-        windows.append(&mut third);
-        State::Ready(windows, at)
+        }).collect()
+    }
+
+    /// The Crew sidebar reserves all three slots even before the first successful poll.
+    pub fn crew_agy(&self) -> State<Vec<Window>> {
+        let slot = &self.quotas[&AgentKind::Agy];
+        let limits = slot.quota.iter().flat_map(|q| q.limits.iter().chain(&q.unused_weekly));
+        let windows = self.display_windows(AgentKind::Agy, limits);
+        let slots = ["5h", "7d", "3P 7d"].map(|label| {
+            let mut matches = windows.iter().filter(|w| w.label == label);
+            matches.clone().find(|w| w.used.is_ok()).or_else(|| matches.next()).cloned()
+                .unwrap_or_else(|| Window {
+                    label: label.into(), used: Err(slot.error.clone().unwrap_or_else(|| "not reported".into())),
+                    reset: String::new(), age_ms: 0,
+                })
+        });
+        State::Ready(slots.into(), slot.asked)
     }
 
     /// Ends frag's own back-off, never the 5 minutes between requests or the agent's
@@ -736,7 +756,7 @@ pub mod tests {
     }
 
     #[test]
-    fn agy_shows_its_fullest_own_window_and_both_third_party_ones() {
+    fn agy_picker_ranks_windows_but_crew_keeps_fixed_slots() {
         let mut fx = Fx::new();
         fx.cfg.frag.agents.push("agy".into());
         fx.live.tx.send(Event::Quota(AgentKind::Agy, Ok(LiveQuota {
@@ -746,6 +766,25 @@ pub mod tests {
         fx.tick(&[], &[], T0);
         let State::Ready(windows, _) = fx.live.windows(AgentKind::Agy) else { panic!() };
         assert_eq!(windows.iter().map(|window| window.label.as_str()).collect::<Vec<_>>(), ["7d", "3P 5h", "3P 7d"]);
+        let crew = |fx: &Fx| {
+            let State::Ready(slots, _) = fx.live.crew_agy() else { panic!() };
+            assert_eq!(slots.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(), ["5h", "7d", "3P 7d"]);
+            slots.into_iter().map(|w| w.used.ok()).collect::<Vec<_>>()
+        };
+        assert_eq!(crew(&fx), [Some(0.0), Some(1.0), Some(0.52)]);
+        fx.live.tx.send(Event::Quota(AgentKind::Agy, Ok(LiveQuota {
+            limits: vec![window("Claude/GPT 5h", 1.0), window("Session (5h)", 0.9)],
+            ..LiveQuota::default()
+        }))).unwrap();
+        fx.tick(&[], &[], T0 + 1);
+        assert_eq!(crew(&fx), [Some(0.9), None, None]);
+        fx.live.tx.send(Event::Quota(AgentKind::Agy, Ok(LiveQuota {
+            unused_weekly: vec![window("Claude/GPT 7d", 0.0)], ..LiveQuota::default()
+        }))).unwrap();
+        fx.tick(&[], &[], T0 + 2);
+        assert_eq!(crew(&fx), [None, None, Some(0.0)]);
+        fx.tick(&[], &[], T0 + 2 + QUOTA_MAX_MS);
+        assert_eq!(crew(&fx), [None, None, None]);
     }
 
     #[test]

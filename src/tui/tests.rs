@@ -5605,22 +5605,25 @@ fn crew_console_running_frame_at_five_sizes() -> anyhow::Result<()> {
     let mut console = Console::open(&fx.app.ctx, sid, false)?;
     console.quotas = {
         use super::crew_quota::tests::ready;
-        vec![(AgentKind::Claude, ready(0.33, 0.8)), (AgentKind::Codex, ready(0.66, 0.2)), (AgentKind::Agy, ready(0.92, 0.3))]
+        let mut agy = ready(0.92, 0.3);
+        let crate::live::State::Ready(windows, _) = &mut agy else { unreachable!() };
+        windows.push(crate::live::Window { label: "3P 7d".into(), used: Ok(0.52), reset: "Tue".into(), age_ms: 0 });
+        vec![(AgentKind::Claude, ready(0.33, 0.8)), (AgentKind::Codex, ready(0.66, 0.2)), (AgentKind::Agy, agy)]
     };
     fx.app.screen = Screen::Console(Box::new(console));
 
     for (w, h) in [(160, 40), (120, 30), (60, 16), (50, 30), (160, 8)] {
         let buffer = render_buffer(&mut fx.app, w, h);
         let out = buffer_text(&buffer);
-        for text in ["◆ frag", "Reviewing 2/3", "Roles", "Tasks", "Chat", "Message", "›"] {
+        for text in ["◆ frag", "Reviewing 2/3", "Roles", "Tasks", "Chat", "Message", "›", "AG 5h 92%  7d 30%  3P 7d 52%"] {
             assert!(out.contains(text), "{text} at {w}x{h}\n{out}");
         }
         if w >= 100 && h >= 24 {
             for text in ["Crew", "1 of 3", "+60 −3", "+52 −2", "try 2", "97k tok", "Changes   snapshots · 3 taken",
-                "CL 5h ", "  33%", "CX 5h ", "  66%", "AG 5h ", "  92% 2h10m", " now │", "used · resets · age", "a m e o change · 4 Roles", "all roles · f Filter", "↑ History"] {
+                "CL 5h ", "  33%", "CX 5h ", "  66%", "AG 5h ", " now │", "used · resets · age", "a m e o change · 4 Roles", "all roles · f Filter", "↑ History"] {
                 assert!(out.contains(text), "{text} at {w}x{h}\n{out}");
             }
-            assert!(styled_text(&buffer, "  92%", theme::err()) && styled_text(&buffer, "  80%", theme::warn()), "{out}");
+            assert!(styled_text(&buffer, " 92%", theme::err()) && styled_text(&buffer, "  80%", theme::warn()), "{out}");
         } else {
             assert!(out.contains("✓1") && out.contains("◐2") && out.contains("○3"), "{w}x{h}\n{out}");
         }

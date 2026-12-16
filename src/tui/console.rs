@@ -65,6 +65,7 @@ pub struct Console {
     overwrite: Option<String>,
     /// The quota of each enabled agent, set by `App::tick` from the live service.
     pub(super) quotas: super::crew_quota::Quotas,
+    picker_quotas: super::crew_quota::Quotas,
     rate_quota: Option<(Role, String)>,
     /// The `/approvals` picker card is open.
     picker: bool,
@@ -421,7 +422,7 @@ impl Console {
         let mut console = Self { picker: false, approval_index: 0, dismissed: None, folder_branch,
             data, sid, external, team, panel: false, tab: Tab::Chat, chat,
             input: Input::default(), answer: None, question_command: None, message: Default::default(), permission_selected: false, card_offset: 0, card_view: Default::default(), card_text: Default::default(), option_review: Default::default(), permission_choice: 0, armed: None, plan_view: Default::default(), roles_view: Default::default(), pending: Vec::new(), diff: Diff::default(), role_index: 0, role_edit: None, subs: None, choose: None, asking: None, catalogs: Default::default(), defaults: Default::default(), sub_names: Vec::new(), overwrite: None,
-            quotas: Vec::new(), rate_quota: None,
+            quotas: Vec::new(), picker_quotas: Vec::new(), rate_quota: None,
         };
         console.local_card();
         Ok(console)
@@ -437,7 +438,11 @@ impl Console {
 
     /// Takes what the live service knows now.
     pub(super) fn set_live(&mut self, ctx: &Ctx, live: &Live) {
-        self.quotas = live.quotas(&ctx.cfg);
+        self.picker_quotas = live.quotas(&ctx.cfg);
+        self.quotas.clone_from(&self.picker_quotas);
+        if let Some((_, state)) = self.quotas.iter_mut().find(|(agent, _)| *agent == AgentKind::Agy) {
+            *state = live.crew_agy();
+        }
         self.rate_quota = self.data.card.as_ref().filter(|card| card.is_rate()).and_then(|card| {
             let agent = self.data.row.roles.get(&card.role)?.as_ref()?.agent;
             let State::Ready(quota, _) = live.quota(agent) else { return None };
@@ -528,7 +533,7 @@ impl Console {
 
     fn with_picker<T>(&self, role: Role, agent: AgentKind, run: impl FnOnce(live_picker::Data<'_>) -> T) -> T {
         let agents = self.defaults.keys().copied().collect::<Vec<_>>();
-        run(live_picker::Data { catalog: self.catalog(agent), agents: &agents, quotas: &self.quotas, hints: &self.agent_hints(role) })
+        run(live_picker::Data { catalog: self.catalog(agent), agents: &agents, quotas: &self.picker_quotas, hints: &self.agent_hints(role) })
     }
 
     fn picker_key(&mut self, key: crossterm::event::KeyEvent) -> Result<Option<Action>> {
@@ -1236,8 +1241,12 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>, 
     let summary_rows = if narrow && area.height >= 8 {
         if bare && console.panel && console.tab == Tab::Roles { u16::from(area.width < 40) } else { 2 }
     } else { 0 };
-    let [header, _, summary, main, _, footer] = Layout::vertical([
-        Constraint::Length(u16::from(area.height > 1)), Constraint::Length(gap), Constraint::Length(summary_rows),
+    let agy = if summary_rows == 2 && console.data.agents().contains(&AgentKind::Agy) {
+        super::crew_quota::table(&[AgentKind::Agy], &console.quotas, usize::from(area.width), 1).0
+    } else { Vec::new() };
+    let extra = if bare { 0 } else { agy.len() as u16 };
+    let [header, _, summary, quota, main, _, footer] = Layout::vertical([
+        Constraint::Length(u16::from(area.height > 1)), Constraint::Length(gap), Constraint::Length(summary_rows), Constraint::Length(extra),
         Constraint::Min(0), Constraint::Length(gap), Constraint::Length(1),
     ]).areas(area);
     draw_header(frame, header, &console.data, narrow);
@@ -1245,7 +1254,10 @@ pub(super) fn draw(frame: &mut Frame, console: &Console, message: Option<&str>, 
         mouse::hit(mouse::part(header, usize::from(header.width).saturating_sub(8), 8),
             Target::Key(crossterm::event::KeyCode::Esc.into()));
     }
-    if summary_rows > 0 { draw_summary(frame, summary, &console.data); }
+    if summary_rows > 0 {
+        draw_summary(frame, summary, &console.data, if bare && agy.len() == 1 { agy.first() } else { None });
+        if extra > 0 { frame.render_widget(Paragraph::new(agy), quota); }
+    }
     let right = if narrow { main } else {
         let [left, _, right] = Layout::horizontal([
             Constraint::Length(47), Constraint::Length(1), Constraint::Min(1),
@@ -1852,7 +1864,7 @@ fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
     if count == 1 { one } else { many }
 }
 
-fn draw_summary(frame: &mut Frame, area: Rect, data: &Overview) {
+fn draw_summary(frame: &mut Frame, area: Rect, data: &Overview, quota: Option<&Line<'static>>) {
     let [roles, tasks] = Layout::vertical([Constraint::Length(1); 2]).areas(area);
     let mut role_spans = vec![Span::styled("Roles ", theme::dim())];
     for role in &data.roles {
@@ -1879,6 +1891,12 @@ fn draw_summary(frame: &mut Frame, area: Rect, data: &Overview) {
     let level = active.and_then(|task| data.runtime.levels.get(&task.id)).map_or_else(String::new, |level| format!("{level} · "));
     let tries = active.filter(|task| task.tries > 1).map_or_else(String::new, |task| format!("try {} · ", task.tries));
     let stats = vec![Span::styled(format!("{level}{tries}{} · {}", data.tokens(), data.elapsed()), theme::dim())];
+    if let Some(line) = quota
+        && icons.iter().chain(&stats).map(Span::width).sum::<usize>() + line.width() + 3 <= usize::from(tasks.width)
+    {
+        icons.push(Span::raw("  "));
+        icons.extend(line.spans.clone());
+    }
     one(frame, tasks, aligned(icons, stats, usize::from(tasks.width)));
 }
 

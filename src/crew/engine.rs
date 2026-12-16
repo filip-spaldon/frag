@@ -1683,7 +1683,7 @@ impl Engine {
         let pct = self.runtime.config.fresh_context_pct;
         let full = self.runtime.role_context.get(&role).filter(|usage| pct > 0 && !active.memory_pass
             && usage.input.saturating_mul(100) >= usage.window.get().saturating_mul(u64::from(pct)))
-            .map(|usage| usage.input.saturating_mul(100) / usage.window.get());
+            .map(|usage| usage.input.saturating_mul(100) / usage.window);
         if full.is_some() {
             self.runtime.native.remove(&role);
         }

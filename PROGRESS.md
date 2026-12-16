@@ -1503,3 +1503,7 @@ Live first-request token counts remain unverified. Live home cleanup awaits user
   Clippy clean. `live_quota_changes_in_an_open_console_and_dialogs` failed on macOS only, likely
   timing; watch the next run.
 - Open: a crew in a directory under a symlink (for example `/tmp` on macOS) is still refused.
+- Follow-up: the next run passed the ubuntu tests, but Clippy 1.100.1 (CI stable) flagged
+  `needless_nonzero_get` in `src/crew/engine.rs`; the division now uses the `NonZeroU64` directly.
+  Strict Clippy is clean on 1.100.0 and on the local default 1.98.1. The macOS job of that run
+  was never picked up by a hosted runner.

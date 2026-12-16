@@ -9,7 +9,9 @@ settings) and keeps one session history across agents.
   (adapters) matter for almost every change.
 - `docs/design/crew/`: the agreed look of the crew UI, one PNG and text per screen. Compare every
   crew UI change with captures of the real TUI beside these screens; the spec text is not enough.
-- `PROGRESS.md`: what has been done, with dates. The tail shows the current state and open items.
+- `~/Work/frag-dev/PROGRESS.md` (local, outside the repo): the development log, with dates. Its
+  tail shows the state the last session ended in and the open items. Planning notes are in
+  `~/Work/frag-dev/superpowers/`. `CHANGELOG.md` in the repo lists user-visible changes per release.
 - History of the conversation that built frag: frag MCP `history_search` / `history_show`
   (session `55911d822ad0`).
 
@@ -78,8 +80,12 @@ cargo install --offline --locked --path .   # install after a finished change (l
 - Experiments, clones and probe scripts go to `~/Work/<task>/`. Delete them once the change is
   committed in this repo and verified identical.
 - Code review (separate reviewer agent) before committing a change that touches many files.
-- Update `SPEC.md` (behavior) and append a dated entry to `PROGRESS.md` (what changed, tests
-  count, what is open) with every change.
+- With every change: update `SPEC.md` (behavior), add user-visible changes to the `Unreleased`
+  section of `CHANGELOG.md`, and append a dated entry to `~/Work/frag-dev/PROGRESS.md` (what
+  changed, tests count, what is open). Never put the log back in the repo.
+- Before a session ends, also when it stops early, append the end state to
+  `~/Work/frag-dev/PROGRESS.md`: branch and last commit, uncommitted or unmerged work, worktrees,
+  running processes and the next step.
 - Commits: Conventional Commits in English, author Filip Spaldon. Never push without the user's
   explicit OK.
 - Code, comments, commit messages and docs in English.

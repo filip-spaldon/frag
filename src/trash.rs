@@ -44,7 +44,7 @@ fn inside_frag_homes(paths: &Paths, p: &Path) -> Result<()> {
 }
 
 fn move_file(from: &Path, to: &Path) -> Result<()> {
-    finish_move(from, to, crate::crew::changes::rename_exclusive(from, to))
+    finish_move(from, to, frag::fs_safe::rename_exclusive(from, to))
 }
 
 fn finish_move(from: &Path, to: &Path, renamed: std::io::Result<()>) -> Result<()> {
@@ -150,12 +150,10 @@ pub fn restore_dir(dir: &Path) -> Result<Restored> {
 
 /// Native transcript files of a session, per segment.
 pub fn native_files(store: &Store, sid: &str) -> Result<Vec<(AgentKind, PathBuf)>> {
-    let mut files = Vec::new();
-    for id in std::iter::once(sid.to_string()).chain(store.session_children(sid)?) {
-        // Frag-owned crew transcripts have no native file.
-        files.extend(store.session_segments(&id)?.into_iter().filter(|s| !s.transcript_path.is_empty()).map(|s| (s.agent, PathBuf::from(s.transcript_path))));
-    }
-    Ok(files)
+    Ok(store.session_segments(sid)?.into_iter()
+        .filter(|s| !s.transcript_path.is_empty())
+        .map(|s| (s.agent, PathBuf::from(s.transcript_path)))
+        .collect())
 }
 
 /// Confirmation text for native deletion (SPEC §18): every file, restore and purge info, Codex note.
@@ -214,7 +212,7 @@ pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize
     let ids: Vec<String> = {
         let mut st = store
             .conn
-            .prepare("SELECT id FROM sessions WHERE status='trashed' AND trashed_at IS NOT NULL AND trashed_at < ?1 AND (parent_id IS NULL OR parent_id NOT IN (SELECT id FROM sessions WHERE status='trashed' AND trashed_at < ?1))")?;
+            .prepare("SELECT id FROM sessions WHERE kind='chat' AND status='trashed' AND trashed_at IS NOT NULL AND trashed_at < ?1")?;
         st.query_map([cutoff], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
     for id in &ids {
@@ -223,19 +221,6 @@ pub fn purge_expired(store: &Store, paths: &Paths, cfg: &Config) -> Result<usize
         if d.exists() {
             fs::remove_dir_all(&d)?;
         }
-        for child in store.session_children(id)? {
-            safe_session_id(&child)?;
-            let child_dir = session_dir(paths, &child);
-            if child_dir.exists() {
-                fs::remove_dir_all(child_dir)?;
-            }
-        }
-        let snapshots = paths.data_dir.join("snapshots").join(format!("{id}.git"));
-        if snapshots.exists() {
-            fs::remove_dir_all(snapshots)?;
-        }
-        let images = crate::crew::images::directory(paths, id);
-        if images.exists() { fs::remove_dir_all(images)?; }
         store.purge_session(id)?;
     }
     Ok(ids.len())

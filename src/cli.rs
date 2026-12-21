@@ -1435,7 +1435,7 @@ pub fn session_ls(ws_name: String, topic: Option<String>) -> Result<()> {
         println!(
             "{:<16} {:<3} v{:<3} {:>3}t  {:<18} @{:<12} {}",
             plain(&r.id),
-            plain(if r.is_crew { "ro crew" } else { &r.access_mode }),
+            plain(&r.access_mode),
             r.version,
             r.turn_count,
             plain(&lock),
@@ -1456,9 +1456,8 @@ pub fn session_pull(snap_id: String, ws_name: String) -> Result<()> {
     let ctx = Ctx::open()?;
     let _reservation = reserve_workspace_snapshot(&ctx, &ws_name, &snap_id)?;
     let res = workspace::pull_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id)?;
-    let action = if res.record.crew.is_some() { "open the read-only crew console" } else { "continue it as a crew" };
     println!(
-        "pulled {} (v{}, mode={}) from workspace '{}' -> local session {} (press enter in `frag` to {action})",
+        "pulled {} (v{}, mode={}) from workspace '{}' -> local session {}",
         plain(&res.record.id),
         res.record.version,
         plain(&res.record.access_mode),

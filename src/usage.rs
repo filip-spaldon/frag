@@ -4,7 +4,7 @@
 
 use crate::cli::home_rel;
 use crate::config::{Config, Paths};
-use crate::crew::driver::catalog::{lock_claude_query, try_claude_renewal};
+use crate::catalog::{lock_claude_query, try_claude_renewal};
 use crate::model::{AgentKind, now_ms};
 use crate::query_child::QueryChild;
 use crate::store::Store;
@@ -66,9 +66,6 @@ pub struct LiveQuota {
     pub tier: Option<String>,
     pub source: String,
     pub limits: Vec<QuotaWindow>,
-    /// Untouched third-party weekly buckets are visible only in the Crew pane.
-    #[serde(skip)]
-    pub unused_weekly: Vec<QuotaWindow>,
     pub fetched_at_ms: i64,
     pub status: Option<String>,
     pub reset_credits: Option<i64>,
@@ -121,31 +118,6 @@ pub fn fetch_snapshot(paths: &Paths, store: &Store, cfg: &Config, filter: Option
         AgentUsage { live, ..local_usage(paths, store, cfg, agent) }
     }).collect();
     UsageSnapshot { agents, updated_at_ms: now_ms() }
-}
-
-/// The quota windows in a frame a running role got: Codex `rateLimits` of
-/// `account/rateLimits/updated`, Claude `rate_limit_info` of `rate_limit_event`.
-pub fn pushed_windows(agent: AgentKind, frame: &Value) -> Vec<QuotaWindow> {
-    match agent {
-        // Only the general limit: a model's own limit has another id.
-        AgentKind::Codex if frame["limitId"].as_str().is_none_or(|id| id == "codex") => {
-            parse_codex_rate_limits(&serde_json::json!({"rateLimits": frame})).0
-        }
-        AgentKind::Claude => {
-            let label = match frame["rateLimitType"].as_str() {
-                Some("five_hour") => "Session (5h)",
-                Some("seven_day") => "Weekly (7d)",
-                _ => return Vec::new(),
-            };
-            // Unlike the usage endpoint, the event gives a fraction (the Claude Code 2.1 schema:
-            // "the fraction of the window used (usually 0-1)").
-            let percent = if frame["status"] == "rejected" { Some(1.0) }
-                else { frame.get("utilization").and_then(as_f64).map(|used| used.clamp(0.0, 1.0)) };
-            let resets_at_ms = frame["resetsAt"].as_i64().filter(|&s| s > 0).map(|s| s * 1000);
-            percent.map(|percent| QuotaWindow { label: label.into(), percent, resets_at_ms }).into_iter().collect()
-        }
-        _ => Vec::new(),
-    }
 }
 
 fn default_source(agent: AgentKind) -> &'static str {
@@ -376,7 +348,7 @@ fn read_claude_keychain_credentials(root: &Path) -> Option<Value> {
     None
 }
 
-#[allow(dead_code)] // Called on macOS and verified by unit tests on all platforms.
+#[cfg(any(test, target_os = "macos"))]
 fn parse_keychain_json(raw: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str::<Value>(raw) {
         return Some(v);
@@ -394,13 +366,13 @@ fn parse_keychain_json(raw: &str) -> Option<Value> {
     None
 }
 
-#[allow(dead_code)] // Called on macOS and verified by unit tests on all platforms.
+#[cfg(any(test, target_os = "macos"))]
 fn claude_keychain_service(config_dir: &str) -> String {
     format!("Claude Code-credentials-{}", sha256_prefix8(config_dir.as_bytes()))
 }
 
 /// First 8 lowercase hex characters of SHA-256 (FIPS 180-4), zero external dependencies.
-#[allow(dead_code)]
+#[cfg(any(test, target_os = "macos"))]
 fn sha256_prefix8(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -626,9 +598,8 @@ fn fetch_agy_live(paths: &Paths, cfg: &Config) -> LiveQuota {
 
     let body = String::from_utf8_lossy(&output.stdout);
     match parse_agy_usage(&body) {
-        Ok((limits, unused_weekly)) => {
+        Ok(limits) => {
             out.limits = limits;
-            out.unused_weekly = unused_weekly;
             out.fetched_at_ms = now_ms();
         }
         Err(msg) => out.status = Some(msg),
@@ -654,7 +625,7 @@ fn read_agy_email(token_path: &Path) -> Option<String> {
         .and_then(jwt_email)
 }
 
-fn parse_agy_usage(body: &str) -> Result<(Vec<QuotaWindow>, Vec<QuotaWindow>), String> {
+fn parse_agy_usage(body: &str) -> Result<Vec<QuotaWindow>, String> {
     let v: Value = serde_json::from_str(body.trim()).map_err(|_| "invalid JSON".to_string())?;
     let status = v.get("status").and_then(Value::as_str).unwrap_or("");
     if !status.is_empty() && !status.eq_ignore_ascii_case("SUCCESS") {
@@ -716,7 +687,6 @@ fn parse_agy_usage(body: &str) -> Result<(Vec<QuotaWindow>, Vec<QuotaWindow>), S
         }
     }
 
-    let mut unused_weekly = Vec::new();
     for (i, g) in groups.iter().enumerate() {
         if Some(i) == gemini_idx {
             continue;
@@ -734,8 +704,8 @@ fn parse_agy_usage(body: &str) -> Result<(Vec<QuotaWindow>, Vec<QuotaWindow>), S
                 let Some(pct) = agy_bucket_used(b) else { continue };
                 let win = b.get("window").and_then(Value::as_str).unwrap_or("").to_lowercase();
                 let span = if win.contains("week") { "7d" } else { "5h" };
-                let target = if pct > 0.0 { &mut limits } else if span == "7d" { &mut unused_weekly } else { continue };
-                target.push(QuotaWindow {
+                if pct <= 0.0 { continue; }
+                limits.push(QuotaWindow {
                     label: format!("{short} {span}"),
                     percent: pct,
                     resets_at_ms: agy_bucket_reset_ms(b),
@@ -744,7 +714,7 @@ fn parse_agy_usage(body: &str) -> Result<(Vec<QuotaWindow>, Vec<QuotaWindow>), S
         }
     }
 
-    Ok((limits, unused_weekly))
+    Ok(limits)
 }
 
 fn agy_bucket_used(b: &serde_json::Map<String, Value>) -> Option<f64> {
@@ -910,6 +880,8 @@ pub fn fmt_tokens(n: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    include!("test_process.rs");
+
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
@@ -1093,7 +1065,7 @@ printf '%s\n' '{"claudeAiOauth":{"accessToken":"mock-new","expiresAt":9223372036
         assert!(started.elapsed() < Duration::from_secs(5));
         let attempts = fixture.attempts();
         assert_eq!(attempts.len(), 1);
-        crate::query_child::tests::assert_process_stopped(&attempts[0]);
+        assert_process_stopped(&attempts[0]);
     }
 
     #[test]
@@ -1211,7 +1183,7 @@ printf '{"id":2,"result":{"helper":%s}}\n' "$!"
         let reply = codex_quota_reply(&mut child, end).unwrap();
         let pid = reply["result"]["helper"].as_u64().unwrap().to_string();
         drop(child);
-        crate::query_child::tests::assert_process_stopped(&pid);
+        assert_process_stopped(&pid);
     }
 
     #[test]
@@ -1234,24 +1206,6 @@ printf '{"id":2,"result":{"helper":%s}}\n' "$!"
         assert!((limits[0].percent - 0.125).abs() < 1e-6);
         assert_eq!(limits[1].label, "Weekly (7d)");
         assert!((limits[1].percent - 0.40).abs() < 1e-6);
-    }
-
-    #[test]
-    fn reads_windows_pushed_by_running_roles() {
-        use serde_json::json;
-        let window = |label: &str, percent, resets_at_ms| QuotaWindow { label: label.into(), percent, resets_at_ms };
-        let mut codex = json!({"limitId":"codex","primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":1796600000},"secondary":null});
-        assert_eq!(pushed_windows(AgentKind::Codex, &codex), [window("Session (5h)", 0.42, Some(1_796_600_000_000))]);
-        codex["limitId"] = "one-model".into();
-        assert!(pushed_windows(AgentKind::Codex, &codex).is_empty());
-        let mut claude = json!({"status":"allowed_warning","rateLimitType":"five_hour","utilization":0.9,"resetsAt":1796600000});
-        assert_eq!(pushed_windows(AgentKind::Claude, &claude), [window("Session (5h)", 0.9, Some(1_796_600_000_000))]);
-        claude["status"] = "allowed".into();
-        claude["utilization"] = 0.01.into();
-        assert!((pushed_windows(AgentKind::Claude, &claude)[0].percent - 0.01).abs() < 1e-9);
-        claude.as_object_mut().unwrap().remove("utilization");
-        assert!(pushed_windows(AgentKind::Claude, &claude).is_empty());
-        assert_eq!(pushed_windows(AgentKind::Claude, &json!({"status":"rejected","rateLimitType":"seven_day"})), [window("Weekly (7d)", 1.0, None)]);
     }
 
     #[test]
@@ -1279,8 +1233,7 @@ printf '{"id":2,"result":{"helper":%s}}\n' "$!"
                 }
             }
         }"#;
-        let (limits, unused) = parse_agy_usage(body).unwrap();
-        assert_eq!(unused[0].percent, 0.0);
+        let limits = parse_agy_usage(body).unwrap();
         assert_eq!(limits.len(), 3);
         assert_eq!(limits[0].label, "Session (5h)");
         assert!((limits[0].percent - 0.15).abs() < 1e-4);

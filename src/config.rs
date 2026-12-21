@@ -45,7 +45,7 @@ impl Paths {
 
     /// Paths relative to a home directory only, ignoring XDG_* variables (used by tests, so a
     /// test can never touch the real config).
-    #[allow(dead_code)] // used by tests
+    #[cfg(test)]
     pub fn with_home(home: &Path) -> Self {
         Self::with_bases(home, home.join(".config"), home.join(".local/share"), home.join(".local/state"))
     }
@@ -78,12 +78,10 @@ impl Paths {
         self.config_dir.join("memory")
     }
 
-    #[allow(dead_code)] // Phase 1; wired via memory::index / Phase 2 CLI & MCP
     pub fn memory_episodes_dir(&self) -> PathBuf {
         self.data_dir.join("memory/episodes")
     }
 
-    #[allow(dead_code)] // Phase 1; wired via memory::index / Phase 2 CLI & MCP
     pub fn effective_episodes_dir(&self, cfg: &Config) -> PathBuf {
         if cfg.memory.episodes_in_config {
             self.memory_dir().join("auto/episodes")
@@ -96,7 +94,6 @@ impl Paths {
         self.config_dir.join("skills")
     }
 
-    #[allow(dead_code)] // Phase 1; wired in Phase 2
     pub fn workspace_tokens_file(&self) -> PathBuf {
         self.config_dir.join("workspaces.local.toml")
     }
@@ -167,14 +164,12 @@ pub struct Config {
     /// Scope of the shared subagents (`agents/*.md`), by file stem.
     pub subagents: BTreeMap<String, SkillCfg>,
     pub trash: TrashCfg,
-    pub crew: crate::crew::config::CrewConfig,
     pub noise: NoiseCfg,
     #[serde(default)]
     pub memory: MemoryCfg,
     #[serde(default)]
     pub keys: KeysCfg,
     #[serde(default)]
-    #[allow(dead_code)] // Phase 1; wired in Phase 2
     pub workspaces: WorkspacesCfg,
 }
 
@@ -241,7 +236,6 @@ pub struct NoiseCfg {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
-#[allow(dead_code)] // Phase 1; CLI/MCP/capture wired in Phase 2
 pub struct MemoryCfg {
     pub auto_capture: bool,
     /// `auto` | `manual` | `off`
@@ -261,7 +255,6 @@ pub struct MemoryCfg {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
-#[allow(dead_code)] // Phase 1; CLI/MCP/capture wired in Phase 2
 pub struct EmbeddingsCfg {
     pub endpoint: String,
     pub model: String,
@@ -271,7 +264,6 @@ pub struct EmbeddingsCfg {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[allow(dead_code)] // Phase 1; wired in Phase 2
 pub enum AccessRole {
     Ro,
     Rw,
@@ -279,7 +271,7 @@ pub enum AccessRole {
 }
 
 impl AccessRole {
-    #[allow(dead_code)] // Phase 1; wired in Phase 2
+
     pub fn as_str(self) -> &'static str {
         match self {
             AccessRole::Ro => "ro",
@@ -288,7 +280,6 @@ impl AccessRole {
         }
     }
 
-    #[allow(dead_code)] // Phase 1; wired in Phase 2
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "ro" => Some(AccessRole::Ro),
@@ -307,7 +298,6 @@ impl fmt::Display for AccessRole {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[allow(dead_code)] // Phase 1; wired in Phase 2
 pub enum AutoPublishMode {
     #[default]
     Live,
@@ -316,7 +306,7 @@ pub enum AutoPublishMode {
 }
 
 impl AutoPublishMode {
-    #[allow(dead_code)] // Phase 1; wired in Phase 2
+
     pub fn as_str(self) -> &'static str {
         match self {
             AutoPublishMode::Live => "live",
@@ -325,7 +315,6 @@ impl AutoPublishMode {
         }
     }
 
-    #[allow(dead_code)] // Phase 1; wired in Phase 2
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "live" => Some(AutoPublishMode::Live),
@@ -344,7 +333,6 @@ impl fmt::Display for AutoPublishMode {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[allow(dead_code)] // Phase 1; wired in Phase 2
 pub struct RemoteWorkspaceCfg {
     pub name: String,
     pub url: String,
@@ -375,7 +363,6 @@ impl Default for RemoteWorkspaceCfg {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[allow(dead_code)] // Phase 1; wired in Phase 2
 pub struct WorkspacesCfg {
     pub active: String,
     pub remote: Vec<RemoteWorkspaceCfg>,
@@ -391,7 +378,7 @@ impl Default for WorkspacesCfg {
 }
 
 impl EmbeddingsCfg {
-    #[allow(dead_code)] // Phase 1; wired via memory::index
+
     pub fn to_embed_config(&self) -> crate::memory::embed::EmbedConfig {
         crate::memory::embed::EmbedConfig {
             endpoint: self.endpoint.clone(),
@@ -404,7 +391,6 @@ impl EmbeddingsCfg {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyAction {
-    New,
     Rename,
     Search,
     Filter,
@@ -423,13 +409,10 @@ pub enum KeyAction {
     Quit,
     Workspace,
     Share,
-    /// Stops the selected crew; only acts on a crew row.
-    Stop,
 }
 
 impl KeyAction {
-    pub const ALL: [KeyAction; 20] = [
-        KeyAction::New,
+    pub const ALL: [KeyAction; 18] = [
         KeyAction::Rename,
         KeyAction::Search,
         KeyAction::Filter,
@@ -448,12 +431,10 @@ impl KeyAction {
         KeyAction::Quit,
         KeyAction::Workspace,
         KeyAction::Share,
-        KeyAction::Stop,
     ];
 
     pub fn toml_key(self) -> &'static str {
         match self {
-            KeyAction::New => "new",
             KeyAction::Rename => "rename",
             KeyAction::Search => "search",
             KeyAction::Filter => "filter",
@@ -472,13 +453,11 @@ impl KeyAction {
             KeyAction::Quit => "quit",
             KeyAction::Workspace => "workspace",
             KeyAction::Share => "share",
-            KeyAction::Stop => "stop",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            KeyAction::New => "New crew",
             KeyAction::Rename => "Rename session",
             KeyAction::Search => "Search",
             KeyAction::Filter => "Filter",
@@ -497,13 +476,11 @@ impl KeyAction {
             KeyAction::Quit => "Quit",
             KeyAction::Workspace => "Switch workspace",
             KeyAction::Share => "Share / recovery",
-            KeyAction::Stop => "Stop background agent",
         }
     }
 
     pub fn default_key(self) -> &'static str {
         match self {
-            KeyAction::New => "n",
             KeyAction::Rename => "e",
             KeyAction::Search => "/",
             KeyAction::Filter => "f",
@@ -522,7 +499,6 @@ impl KeyAction {
             KeyAction::Quit => "q",
             KeyAction::Workspace => "w",
             KeyAction::Share => "p",
-            KeyAction::Stop => "k",
         }
     }
 }
@@ -530,7 +506,6 @@ impl KeyAction {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct KeysCfg {
-    pub new: String,
     pub rename: String,
     pub search: String,
     pub filter: String,
@@ -549,13 +524,11 @@ pub struct KeysCfg {
     pub quit: String,
     pub workspace: String,
     pub share: String,
-    pub stop: String,
 }
 
 impl Default for KeysCfg {
     fn default() -> Self {
         KeysCfg {
-            new: KeyAction::New.default_key().into(),
             rename: KeyAction::Rename.default_key().into(),
             search: KeyAction::Search.default_key().into(),
             filter: KeyAction::Filter.default_key().into(),
@@ -574,7 +547,6 @@ impl Default for KeysCfg {
             quit: KeyAction::Quit.default_key().into(),
             workspace: KeyAction::Workspace.default_key().into(),
             share: KeyAction::Share.default_key().into(),
-            stop: KeyAction::Stop.default_key().into(),
         }
     }
 }
@@ -582,7 +554,6 @@ impl Default for KeysCfg {
 impl KeysCfg {
     pub fn get(&self, a: KeyAction) -> &str {
         match a {
-            KeyAction::New => &self.new,
             KeyAction::Rename => &self.rename,
             KeyAction::Search => &self.search,
             KeyAction::Filter => &self.filter,
@@ -601,13 +572,11 @@ impl KeysCfg {
             KeyAction::Quit => &self.quit,
             KeyAction::Workspace => &self.workspace,
             KeyAction::Share => &self.share,
-            KeyAction::Stop => &self.stop,
         }
     }
 
     pub fn set(&mut self, a: KeyAction, spec: String) {
         let slot = match a {
-            KeyAction::New => &mut self.new,
             KeyAction::Rename => &mut self.rename,
             KeyAction::Search => &mut self.search,
             KeyAction::Filter => &mut self.filter,
@@ -626,7 +595,6 @@ impl KeysCfg {
             KeyAction::Quit => &mut self.quit,
             KeyAction::Workspace => &mut self.workspace,
             KeyAction::Share => &mut self.share,
-            KeyAction::Stop => &mut self.stop,
         };
         *slot = spec;
     }
@@ -830,7 +798,6 @@ impl Config {
         let table: toml::Table = toml::from_str(&text).with_context(parse_context)?;
         let mut cfg: Config = toml::from_str(&text).with_context(parse_context)?;
         cfg.frag.configured = table.contains_key("frag");
-        cfg.crew.validate().with_context(parse_context)?;
         let memory = table.get("memory").and_then(toml::Value::as_table);
         if let Some(transfer) = table.get("transfer").and_then(toml::Value::as_table) {
             for ((old, new), command) in LEGACY_MEMORY_COMMAND_KEYS.into_iter().zip([
@@ -928,7 +895,6 @@ impl Config {
     }
 
     /// Remote workspaces matching any of `project_keys` (or global workspaces with empty `projects`).
-    #[allow(dead_code)] // Phase 1; wired in Phase 2
     pub fn workspaces_for_project(&self, project_keys: &[String]) -> Vec<&RemoteWorkspaceCfg> {
         self.workspaces
             .remote
@@ -947,44 +913,7 @@ impl Config {
     }
 }
 
-pub fn save_crew_preset(paths: &Paths, name: &str, roles: &crate::crew::config::Roles) -> Result<()> {
-    anyhow::ensure!(!name.is_empty() && name.len() <= 60 &&
-        name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
-        "use 1–60 letters, digits, hyphens or underscores for the preset name");
-    anyhow::ensure!(!matches!(name, "default" | "cheap" | "review-only"), "use a user preset name");
-    crate::crew::config::validate_roles(roles)?;
-    let path = paths.config_dir.join("config.toml");
-    let previous = match fs::read_to_string(&path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-    };
-    let mut doc: toml_edit::DocumentMut = previous.as_deref().unwrap_or_default().parse()?;
-    let mut item = doc.as_item_mut();
-    for key in ["crew", "presets", name] {
-        let inline = item.is_inline_table();
-        let table = item.as_table_like_mut().with_context(|| format!("invalid preset table at {key}"))?;
-        let empty = if inline { toml_edit::value(toml_edit::InlineTable::new()) } else { toml_edit::table() };
-        item = table.entry(key).or_insert(empty);
-    }
-    let table = item.as_table_like_mut().context("invalid preset table")?;
-    for role in crate::crew::model::Role::ALL {
-        let value = roles.get(&role).and_then(Option::as_ref).map_or_else(
-            || "off".to_owned(), |spec| {
-                let subagents = if spec.subagents.is_empty() { String::new() } else { format!(":{}", spec.subagents.join(",")) };
-                format!("{}:{}:{}{subagents}", spec.agent.as_str(), spec.model, spec.effort)
-            });
-        table.insert(&role.to_string(), toml_edit::value(value));
-    }
-    let text = doc.to_string();
-    let config: Config = toml::from_str(&text)?;
-    config.crew.validate()?;
-    if let Some(previous) = previous { backup_text(&path, &previous)?; }
-    write_private_file(&path, &text)
-}
-
-/// Applies `change` to `config.toml` through toml_edit, checks that the result still parses and
-/// that `[crew]` is valid, backs the old text up as `config.toml.bak.<epoch>` and writes it.
+/// Edits and validates config.toml, with a backup of the original text.
 fn edit_config(paths: &Paths, change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {
     let path = paths.config_dir.join("config.toml");
     let previous = match fs::read_to_string(&path) {
@@ -995,8 +924,7 @@ fn edit_config(paths: &Paths, change: impl FnOnce(&mut toml_edit::DocumentMut) -
     let mut doc: toml_edit::DocumentMut = previous.as_deref().unwrap_or_default().parse()?;
     change(&mut doc)?;
     let text = doc.to_string();
-    let config: Config = toml::from_str(&text)?;
-    config.crew.validate()?;
+    toml::from_str::<Config>(&text)?;
     if let Some(previous) = previous { backup_text(&path, &previous)?; }
     write_private_file(&path, &text)
 }
@@ -1005,62 +933,6 @@ pub fn set_mouse(paths: &Paths, enabled: bool) -> Result<()> {
     edit_config(paths, |doc| {
         let frag = doc.entry("frag").or_insert(toml_edit::table());
         frag.as_table_like_mut().context("invalid frag table")?.insert("mouse", toml_edit::value(enabled));
-        Ok(())
-    })
-}
-
-/// The `[crew.presets]` table of a document, when there is one.
-fn preset_table(doc: &mut toml_edit::DocumentMut) -> Option<&mut dyn toml_edit::TableLike> {
-    doc.get_mut("crew")?.as_table_like_mut()?.get_mut("presets")?.as_table_like_mut()
-}
-
-/// Sets (or, with `None`, removes) a role's default spec in `[crew.roles.<role>]`. `default`
-/// and the roles of user presets without their own value follow it. Other keys of the table
-/// (the role's `subagents`) stay.
-pub fn save_crew_role_default(paths: &Paths, role: crate::crew::model::Role, spec: Option<&crate::crew::config::RoleConfig>) -> Result<()> {
-    edit_config(paths, |doc| {
-        let key = role.to_string();
-        let Some(spec) = spec else {
-            if let Some(roles) = doc.get_mut("crew").and_then(|c| c.as_table_like_mut()).and_then(|c| c.get_mut("roles")).and_then(|r| r.as_table_like_mut()) {
-                roles.remove(&key);
-            }
-            return Ok(());
-        };
-        let mut item = doc.as_item_mut();
-        for name in ["crew", "roles", key.as_str()] {
-            let inline = item.is_inline_table();
-            let table = item.as_table_like_mut().with_context(|| format!("invalid table at {name}"))?;
-            let empty = if inline { toml_edit::value(toml_edit::InlineTable::new()) } else { toml_edit::table() };
-            item = table.entry(name).or_insert(empty);
-        }
-        let table = item.as_table_like_mut().context("invalid role table")?;
-        table.insert("agent", toml_edit::value(spec.agent.as_str()));
-        table.insert("model", toml_edit::value(spec.model.as_str()));
-        table.insert("effort", toml_edit::value(spec.effort.as_str()));
-        Ok(())
-    })
-}
-
-/// Renames a user preset (`[crew.presets.<name>]`). The new name follows the save rules.
-pub fn rename_crew_preset(paths: &Paths, old: &str, new: &str) -> Result<()> {
-    anyhow::ensure!(!new.is_empty() && new.len() <= 60 && new.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
-        "use 1–60 letters, digits, hyphens or underscores for the preset name");
-    anyhow::ensure!(!matches!(new, "default" | "cheap" | "review-only"), "use a user preset name");
-    anyhow::ensure!(old != new, "the name is the same");
-    edit_config(paths, |doc| {
-        let table = preset_table(doc).context("no user presets")?;
-        anyhow::ensure!(!table.contains_key(new), "preset {new} exists");
-        let item = table.remove(old).with_context(|| format!("no preset {old}"))?;
-        table.insert(new, item);
-        Ok(())
-    })
-}
-
-/// Deletes a user preset. The built-in presets cannot be deleted.
-pub fn delete_crew_preset(paths: &Paths, name: &str) -> Result<()> {
-    edit_config(paths, |doc| {
-        let table = preset_table(doc).context("no user presets")?;
-        table.remove(name).with_context(|| format!("no preset {name}"))?;
         Ok(())
     })
 }
@@ -1114,7 +986,6 @@ fn write_private_file(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)] // Phase 1; wired in Phase 2
 pub fn load_workspace_tokens(paths: &Paths) -> BTreeMap<String, String> {
     let file = paths.workspace_tokens_file();
     let Ok(text) = fs::read_to_string(&file) else {
@@ -1129,7 +1000,6 @@ pub fn load_workspace_tokens(paths: &Paths) -> BTreeMap<String, String> {
         .collect()
 }
 
-#[allow(dead_code)] // Phase 1; wired in Phase 2
 pub fn save_workspace_token(paths: &Paths, workspace: &str, token: &str) -> Result<()> {
     let name = workspace.trim();
     if name.is_empty() {
@@ -1144,7 +1014,6 @@ pub fn save_workspace_token(paths: &Paths, workspace: &str, token: &str) -> Resu
     write_private_file(&file, &doc.to_string())
 }
 
-#[allow(dead_code)] // Phase 1; wired in Phase 2
 pub fn remove_workspace_token(paths: &Paths, workspace: &str) -> Result<()> {
     let file = paths.workspace_tokens_file();
     if !file.exists() {
@@ -1179,7 +1048,6 @@ fn populate_remote_workspace_table(t: &mut toml_edit::Table, ws: &RemoteWorkspac
     t.insert("allow_insecure_http", toml_edit::value(ws.allow_insecure_http));
 }
 
-#[allow(dead_code)] // Phase 1; wired in Phase 2
 pub fn save_remote_workspace(paths: &Paths, ws: &RemoteWorkspaceCfg) -> Result<()> {
     if ws.name.trim().is_empty() {
         anyhow::bail!("remote workspace name cannot be empty");
@@ -1225,7 +1093,6 @@ pub fn save_remote_workspace(paths: &Paths, ws: &RemoteWorkspaceCfg) -> Result<(
     fs::write(&file, doc.to_string()).with_context(|| format!("writing {}", file.display()))
 }
 
-#[allow(dead_code)] // Phase 1; wired in Phase 2
 pub fn remove_remote_workspace(paths: &Paths, name: &str) -> Result<()> {
     let file = paths.config_dir.join("config.toml");
     if !file.exists() {
@@ -1318,63 +1185,6 @@ fn fill_agent(agent: &mut AgentCfg, def: &AgentCfg, table: &toml::Table, name: &
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn saved_crew_preset_keeps_role_subagents() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::with_home(dir.path());
-        fs::create_dir_all(&paths.config_dir).unwrap();
-        let mut roles = Config::default().crew.preset("default").unwrap();
-        roles.get_mut(&crate::crew::model::Role::Executor).unwrap().as_mut().unwrap().subagents = vec!["reviewer-lite".into(), "scout".into()];
-        save_crew_preset(&paths, "mine", &roles).unwrap();
-        let loaded = Config::load(&paths).unwrap().crew.preset("mine").unwrap();
-        let executor = loaded[&crate::crew::model::Role::Executor].as_ref().unwrap();
-        assert_eq!(executor.subagents, ["reviewer-lite", "scout"]);
-        assert_eq!(executor.effort, roles[&crate::crew::model::Role::Executor].as_ref().unwrap().effort);
-    }
-
-    #[test]
-    fn role_defaults_presets_rename_and_delete_back_up_config_toml() {
-        use crate::crew::{config::RoleConfig, model::Role};
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::with_home(dir.path());
-        fs::create_dir_all(&paths.config_dir).unwrap();
-        let file = paths.config_dir.join("config.toml");
-        fs::write(&file, "# mine\n[frag]\nagents = ['claude']\n").unwrap();
-        let backups = || fs::read_dir(&paths.config_dir).unwrap().flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("config.toml.bak.")).count();
-        let spec = RoleConfig { agent: AgentKind::Codex, model: "m1".into(), effort: "low".into(), subagents: Vec::new() };
-        save_crew_role_default(&paths, Role::Planner, Some(&spec)).unwrap();
-        assert_eq!(backups(), 1);
-        let text = fs::read_to_string(&file).unwrap();
-        assert!(text.starts_with("# mine\n") && text.contains("[crew.roles.planner]"), "{text}");
-        let crew = Config::load(&paths).unwrap().crew;
-        let planner = |crew: &crate::crew::config::CrewConfig, preset: &str| crew.preset(preset).unwrap()[&Role::Planner].clone().unwrap();
-        assert_eq!((planner(&crew, "default").agent, planner(&crew, "default").model.as_str()), (AgentKind::Codex, "m1"));
-        assert!(crew.preset("cheap").unwrap()[&Role::Planner].is_none(), "built-in presets stay");
-        // Changing it again keeps the table's other keys and the comment.
-        save_crew_role_default(&paths, Role::Planner, Some(&RoleConfig { effort: "high".into(), ..spec.clone() })).unwrap();
-        assert_eq!(planner(&Config::load(&paths).unwrap().crew, "default").effort, "high");
-        save_crew_role_default(&paths, Role::Planner, None).unwrap();
-        assert_eq!(planner(&Config::load(&paths).unwrap().crew, "default").agent, AgentKind::Claude);
-        let mut roles = Config::default().crew.preset("default").unwrap();
-        save_crew_preset(&paths, "mine", &roles).unwrap();
-        assert!(Config::load(&paths).unwrap().crew.presets.contains_key("mine"));
-        assert!(rename_crew_preset(&paths, "mine", "cheap").is_err());
-        assert!(rename_crew_preset(&paths, "mine", "bad name").is_err());
-        rename_crew_preset(&paths, "mine", "better").unwrap();
-        let crew = Config::load(&paths).unwrap().crew;
-        assert!(crew.presets.contains_key("better") && !crew.presets.contains_key("mine"));
-        roles.clear();
-        save_crew_preset(&paths, "other", &Config::default().crew.preset("cheap").unwrap()).unwrap();
-        assert!(rename_crew_preset(&paths, "better", "other").is_err(), "no overwrite");
-        delete_crew_preset(&paths, "better").unwrap();
-        assert!(delete_crew_preset(&paths, "better").is_err());
-        let crew = Config::load(&paths).unwrap().crew;
-        assert!(!crew.presets.contains_key("better") && crew.presets.contains_key("other"));
-        assert!(fs::read_to_string(&file).unwrap().starts_with("# mine\n"));
-        assert!(backups() >= 5);
-    }
 
     #[test]
     fn memory_commands_fall_back_to_legacy_keys_independently() {

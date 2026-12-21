@@ -151,13 +151,11 @@ fn codex_models(page: &Value) -> Vec<ModelInfo> {
 mod tests {
     use super::*;
 
-    fn fixture(name: &str) -> Value { serde_json::from_str(&super::super::test_support::fixture(name)).unwrap() }
-
     fn ids(models: &[ModelInfo]) -> Vec<&str> { models.iter().map(|model| model.id.as_str()).collect() }
 
     #[test]
     fn claude_catalog_marks_the_default() {
-        let mut answer = fixture("claude-models-live.json");
+        let mut answer = serde_json::from_str(include_str!("../tests/fixtures/claude-models-live.json")).unwrap();
         let models = claude_models(&answer);
         assert_eq!(ids(&models), ["opus", "haiku"]);
         assert_eq!(models[0], ModelInfo {
@@ -176,7 +174,8 @@ mod tests {
 
     #[test]
     fn codex_catalog_skips_hidden_models() {
-        let models = codex_models(&fixture("codex-models-live.json"));
+        let page = serde_json::from_str(include_str!("../tests/fixtures/codex-models-live.json")).unwrap();
+        let models = codex_models(&page);
         assert_eq!(ids(&models), ["gpt-6.3-astra", "gpt-6.2-sol"]);
         assert!(models[0].default && !models[1].default);
         assert_eq!((models[0].name.as_str(), models[0].default_effort.as_deref()), ("GPT-6.3-Astra", Some("low")));
@@ -196,26 +195,5 @@ exec sleep 60"#;
         assert_eq!(ids(&models), ["a", "b"]);
         assert!(claude(Command::new("sh").args(["-c", "exec sleep 60"]), Instant::now() + Duration::from_millis(100)).is_err());
         assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    /// Asks the installed agents with empty homes (no login, no turn):
-    /// `cargo test live_catalogs -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "starts the installed agents"]
-    fn live_catalogs_in_empty_homes() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::with_home(dir.path());
-        paths.ensure().unwrap();
-        for agent in AgentKind::ALL {
-            let started = Instant::now();
-            let models = fetch(&paths, &Config::default(), agent).unwrap();
-            println!("{agent} {:?}", started.elapsed());
-            for model in &models { println!("  {model:?}"); }
-            // An empty Agy home has no settings that name a model.
-            assert_eq!(models.iter().filter(|model| model.default).count(), usize::from(agent != AgentKind::Agy));
-        }
-        assert!(!paths.claude_root().join("projects").exists() && !paths.codex_root().join("sessions").exists());
-        let conversations = crate::adapters::agy::conversations(&paths.agy_root());
-        assert!(std::fs::read_dir(conversations).map_or(true, |mut files| files.next().is_none()));
     }
 }

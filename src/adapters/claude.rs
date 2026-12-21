@@ -1,16 +1,13 @@
 //! Claude Code adapter: reads `~/.claude/projects/<slug>/<uuid>.jsonl` (SPEC §8.1).
 
 use super::{Adapter, read_lines_from};
-use crate::config::AgentCfg;
 use crate::curation;
 use crate::markers;
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, SideQa, ToolCall, ToolOutput, parse_ts};
 use crate::noise::{self, Class};
-use crate::crew::model::Access;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// `/btw` side questions from Claude Code's prompt history (`history.jsonl` in its home), read
 /// from byte offset `from`: (native session id, question) and the offset after the last complete
@@ -47,114 +44,7 @@ impl ClaudeAdapter {
     }
 }
 
-impl ClaudeAdapter {
-    /// `claude -p` over stream-json for one crew role in frag's home. Read-only roles have a
-    /// restricted native tool list.
-    pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<Command> {
-        req.validate()?;
-        req.frag_mcp()?;
-        let inj = &req.injection;
-        let mut c = Command::new(&cfg.binary);
-        c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
-        if let Some(id) = &req.resume { c.args(["--resume", id]); }
-        if !req.model.is_empty() { c.args(["--model", &req.model]); }
-        if !req.effort.is_empty() { c.args(["--effort", &req.effort]); }
-        c.arg("--strict-mcp-config");
-        // Secrets (server headers, env tokens) and instructions never go through argv.
-        let mcp_file = inj.mcp_config_file.as_ref().context("headless Claude needs a private MCP config file")?;
-        c.arg("--mcp-config").arg(mcp_file);
-        if !headless_system_prompt(req)?.is_empty() {
-            let file = inj.system_prompt_file.as_ref().context("headless Claude needs a private system prompt file")?;
-            c.arg("--append-system-prompt-file").arg(file);
-        }
-        // Keep the login home, but load only the role settings. Merging over user
-        // settings would still run hooks, including those of installed plugins.
-        c.args(["--setting-sources", "", "--settings"])
-            .arg(inj.settings_file.as_ref().context("headless Claude needs private settings")?);
-        if req.access == Access::ToolsOnly {
-            c.arg("--disable-slash-commands");
-        } else {
-            for dir in &inj.plugin_dirs {
-                c.arg("--plugin-dir").arg(dir);
-            }
-        }
-        let grant = req.grant();
-        c.arg("--permission-mode").arg(match grant {
-            super::Grant::ReadOnly => "manual",
-            super::Grant::Write { ask: true } => "manual",
-            super::Grant::Write { ask: false } => "auto",
-            super::Grant::Bypass => "bypassPermissions",
-        });
-        c.args(["--permission-prompts", "host"]);
-        if grant == (super::Grant::Write { ask: true }) {
-            c.args(["--permission-prompt-tool", "stdio"]);
-        }
-        if !matches!(grant, super::Grant::ReadOnly) {
-            // Lets `set_permission_mode` move a running write role to bypass.
-            c.arg("--allow-dangerously-skip-permissions");
-        }
-        // Claude plan mode blocks external MCP calls, including the crew's handoffs.
-        match req.access {
-            Access::ToolsOnly => { c.args(["--tools", ""]); }
-            Access::ReadOnly => { c.args(["--tools", "Read,Glob,Grep,Skill"]); }
-            Access::Tests | Access::Write => {}
-        }
-        c.args(["--allowedTools", "mcp__frag"]);
-        // LIVE-CHECK: `Task(name)` / `Agent(name)` deny rules (both spellings) remove the
-        // subagent from the Task/Agent tool; verify with a real role that a denied subagent,
-        // built-ins included, is refused and the plugin's allowed one still runs.
-        let deny = subagent_deny_rules(&inj.denied_subagents);
-        if !deny.is_empty() {
-            c.arg("--disallowedTools").arg(deny.join(","));
-        }
-        req.apply_env(&mut c, AgentKind::Claude);
-        c.env("CLAUDE_CONFIG_DIR", &self.root);
-        Ok(c)
-    }
-}
-
-/// Deny rules for the subagents a crew role may not use. `*` denies the whole tool; Claude calls
-/// it `Task` in older versions and `Agent` in newer ones, so both are denied.
-pub fn subagent_deny_rules(denied: &[String]) -> Vec<String> {
-    let mut rules = Vec::new();
-    if denied.iter().any(|n| n == "*") {
-        return vec!["Task".into(), "Agent".into()];
-    }
-    for name in denied {
-        rules.push(format!("Task({name})"));
-        rules.push(format!("Agent({name})"));
-    }
-    rules
-}
-
-/// The system prompt of a crew role: shared instructions, then the role prompt. The caller
-/// writes it to a private file and passes the path in `Injection::system_prompt_file`.
-pub fn headless_system_prompt(req: &super::HeadlessRequest) -> Result<String> {
-    let mut text = match &req.injection.instructions_file {
-        Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
-        None => String::new(),
-    };
-    if !text.is_empty() && !req.role_prompt.is_empty() {
-        text.push_str("\n\n");
-    }
-    text.push_str(&req.role_prompt);
-    Ok(text)
-}
-
-/// The `--mcp-config` JSON of a crew role: shared servers plus `frag mcp` with the crew
-/// environment. The caller writes it to a private file (`launch::write_private_mcp`) and passes
-/// the path in `Injection::mcp_config_file` (secrets stay out of argv).
-pub fn headless_mcp_json(req: &super::HeadlessRequest) -> Result<String> {
-    req.frag_mcp()?;
-    let json = mcp_config_json(&req.injection, Some(&req.frag_session)).context("no MCP servers")?;
-    let mut v: serde_json::Value = serde_json::from_str(&json)?;
-    let env: serde_json::Map<String, serde_json::Value> =
-        req.mcp_env(AgentKind::Claude).into_iter().map(|(k, val)| (k.to_string(), val.into())).collect();
-    v["mcpServers"]["frag"]["env"] = env.into();
-    Ok(v.to_string())
-}
-
-pub fn mcp_config_json(inj: &super::Injection, frag_session: Option<&str>) -> Option<String> {
+pub fn mcp_config_json(inj: &super::Injection) -> Option<String> {
     let mut servers = serde_json::Map::new();
     for (name, m) in &inj.mcp {
         let v = if let Some(url) = &m.url {
@@ -169,11 +59,7 @@ pub fn mcp_config_json(inj: &super::Injection, frag_session: Option<&str>) -> Op
         servers.insert(name.clone(), v);
     }
     if let Some(bin) = &inj.frag_bin {
-        let mut args = vec!["mcp".to_string()];
-        if let Some(id) = frag_session {
-            args.extend(["--session".to_string(), id.to_string()]);
-        }
-        servers.insert("frag".into(), serde_json::json!({"command": bin.to_string_lossy(), "args": args}));
+        servers.insert("frag".into(), serde_json::json!({"command": bin.to_string_lossy(), "args": ["mcp"]}));
     }
     (!servers.is_empty()).then(|| serde_json::json!({ "mcpServers": servers }).to_string())
 }

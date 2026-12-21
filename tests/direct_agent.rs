@@ -233,34 +233,6 @@ fn locked_and_newer_database_are_left_alone_by_launch_and_login() {
 }
 
 #[test]
-fn warns_for_explicit_native_ids_in_running_crews() {
-    let f = Fixture::new();
-    let db = rusqlite::Connection::open(f.db()).unwrap();
-    db.execute_batch("PRAGMA journal_mode=WAL;
-        CREATE TABLE crews(session_id, status);
-        CREATE TABLE crew_roles(session_id, agent, native_id);
-        INSERT INTO crews VALUES ('crew', 'running');").unwrap();
-    for agent in AGENTS {
-        db.execute("INSERT INTO crew_roles VALUES ('crew', ?1, ?2)", [agent, NATIVE_ID]).unwrap();
-        let args = match agent {
-            "claude" => vec!["claude".into(), "-r".into(), NATIVE_ID.into()],
-            "codex" => vec!["codex".into(), "exec".into(), "resume".into(), NATIVE_ID.into()],
-            _ => vec!["agy".into(), format!("--conversation={NATIVE_ID}")],
-        };
-        let out = f.command().args(&args).output().unwrap();
-        assert_eq!(out.status.code(), Some(37));
-        let stderr = String::from_utf8(out.stderr).unwrap();
-        assert_eq!(stderr.lines().count(), 1, "{stderr}");
-        assert!(stderr.contains(&format!("native session {NATIVE_ID} belongs to a running crew")));
-    }
-    for args in [["claude", "--", NATIVE_ID], ["codex", "resume", "--last"]] {
-        assert!(f.command().args(args).output().unwrap().stderr.is_empty());
-    }
-    db.execute("UPDATE crews SET status='done'", []).unwrap();
-    assert!(f.command().args(["claude", "--resume", NATIVE_ID]).output().unwrap().stderr.is_empty());
-}
-
-#[test]
 fn missing_program_or_home_has_a_recovery_command() {
     let f = Fixture::new();
     fs::remove_file(f.path("bin/agy")).unwrap();

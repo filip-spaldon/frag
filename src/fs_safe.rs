@@ -1,0 +1,153 @@
+//! Safe writes and exclusive renames for local files.
+
+use anyhow::{Context, Result, ensure};
+use std::fs;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+fn protected_name(path: &Path) -> bool {
+    path.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".ssh" | ".claude" | ".codex"
+        | ".agents" | ".gemini" | ".aws" | ".gnupg" | ".env" | ".claude.json")))
+        || path.ancestors().any(|p| [".config/frag", ".local/share/frag", ".local/state/frag"].iter().any(|suffix| p.ends_with(suffix)))
+}
+
+fn protected_location(path: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return false };
+    [".ssh", ".claude", ".codex", ".gemini", ".agents", ".aws", ".gnupg", ".claude.json"]
+        .iter().any(|name| path.starts_with(home.join(name)))
+        || [("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"), ("XDG_STATE_HOME", ".local/state")]
+            .into_iter().any(|(key, fallback)| {
+                let base = std::env::var_os(key).filter(|v| !v.is_empty())
+                    .map_or_else(|| home.join(fallback), PathBuf::from);
+                path.starts_with(base.join("frag"))
+            })
+}
+
+fn artifact_name(path: &Path) -> bool {
+    path.components().any(|c| matches!(c.as_os_str().to_str(), Some("target" | "node_modules" | ".venv")))
+}
+
+pub fn safe_path(path: &Path) -> Result<()> {
+    ensure!(!protected_name(path) && !artifact_name(path), "protected path {}", path.display());
+    safe_location(path)
+}
+
+fn safe_location(path: &Path) -> Result<()> {
+    ensure!(path.is_absolute() && !protected_location(path), "protected or relative path {}", path.display());
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        ensure!(matches!(component, Component::RootDir | Component::Normal(_)), "unsafe path component");
+        prefix.push(component);
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => ensure!(!meta.is_symlink() && (prefix == path || meta.is_dir()), "unsafe path {}", prefix.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+fn file_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(meta.is_file() && !meta.is_symlink(), "not a regular file: {}", path.display());
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub fn write_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    safe_path(path)?;
+    write_safe_file(path, bytes, mode)
+}
+
+fn write_safe_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    let parent = path.parent().context("file has no parent")?;
+    ensure!(parent.is_dir(), "file parent must already exist");
+    let existing = file_metadata(path)?;
+    // An existing file keeps its permissions, including during undo; a restore only
+    // brings back the executable bit the snapshot recorded.
+    let mode = match (existing, mode) {
+        (Some(meta), Some(snapshot)) => restore_exec(meta.permissions().mode() & 0o777, snapshot),
+        (Some(meta), None) => meta.permissions().mode() & 0o777,
+        (None, _) => if mode == Some(0o755) { 0o700 } else { 0o600 },
+    };
+    let tmp = parent.join(format!(".frag-write-{}", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn restore_exec(perms: u32, snapshot: u32) -> u32 {
+    if snapshot == 0o755 { perms | ((perms & 0o444) >> 2) } else { perms & !0o111 }
+}
+
+pub fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    let c_path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
+    let (from, to) = (c_path(from)?, c_path(to)?);
+    // Both names are in the same directory tree. Never replace a new entry at the original name.
+    #[cfg(target_os = "linux")]
+    let result = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn rejects_protected_paths_and_symlink_ancestors() -> Result<()> {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let root = dir.path().canonicalize()?;
+        let link = root.join("alias");
+        symlink(&root, &link)?;
+        assert!(safe_path(&link.join("file")).is_err());
+        assert!(safe_path(&root.join(".git/config")).is_err());
+        assert!(safe_path(Path::new("relative")).is_err());
+        assert!(!root.join("file").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn writes_privately_and_preserves_existing_permissions() -> Result<()> {
+        // The build sandbox can put TMPDIR under target, which safe_path intentionally rejects.
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let file = dir.path().canonicalize()?.join("script");
+        write_file(&file, b"before", Some(0o755))?;
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o700);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640))?;
+        write_file(&file, b"after", None)?;
+        assert_eq!(fs::read(&file)?, b"after");
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o640);
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_rename_preserves_both_files_on_collision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        fs::write(&from, "source")?;
+        fs::write(&to, "destination")?;
+        assert_eq!(rename_exclusive(&from, &to).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&from)?, b"source");
+        assert_eq!(fs::read(&to)?, b"destination");
+        Ok(())
+    }
+}

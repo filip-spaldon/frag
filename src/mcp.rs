@@ -1,7 +1,6 @@
 //! MCP server over stdio (SPEC §11): session history and shared memory tools for agents launched
 //! by frag. Newline-delimited JSON-RPC 2.0. Every output is hard-capped.
 
-use crate::crew::tools as crew_tools;
 use crate::config::{self, AccessRole, AutoPublishMode, Config, Paths};
 use crate::memory::{QueryOpts, WriteNoteReq, index as memory_index, resolve_project};
 use crate::model::AgentKind;
@@ -47,16 +46,7 @@ pub fn serve(session: Option<String>, workspace: Option<String>) -> Result<()> {
     let cwd = std::env::var_os("FRAG_CWD")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let crew = match std::env::var("FRAG_CREW_DRIVER") {
-        Ok(driver) => Some(crew_tools::Scope::bind_driver(&store.conn,
-            &std::env::var("FRAG_CREW")?, std::env::var("FRAG_ROLE")?.parse()?,
-            session.as_deref().context("missing frag role session")?, &driver)?),
-        Err(std::env::VarError::NotPresent) => bind_crew(&store.conn, std::env::var_os("FRAG_CREW"), std::env::var_os("FRAG_ROLE"), session.as_deref())?,
-        Err(error) => return Err(error.into()),
-    };
-    let workspace = if crew.is_some() { Some("personal".into()) } else { workspace };
-    let session = crew.as_ref().map(|scope| scope.role_session.clone()).or(session);
-    let server = Server { store, paths, cfg, session, agent, cwd, workspace, crew };
+    let server = Server { store, paths, cfg, session, agent, cwd, workspace };
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -83,26 +73,6 @@ pub struct Server {
     pub cwd: Option<PathBuf>,
     /// Active workspace override (from `frag mcp --workspace <ws>`).
     pub workspace: Option<String>,
-    pub crew: Option<crew_tools::Scope>,
-}
-
-/// Crew tools exist only when both FRAG_CREW and FRAG_ROLE name a running crew and its role.
-pub(crate) fn bind_crew(conn: &rusqlite::Connection, crew: Option<std::ffi::OsString>,
-                        role: Option<std::ffi::OsString>, session: Option<&str>) -> Result<Option<crew_tools::Scope>> {
-    match (crew, role) {
-        (None, None) => Ok(None),
-        (Some(id), Some(role)) => Ok(Some(crew_tools::Scope::bind(conn,
-            id.to_str().context("invalid FRAG_CREW")?,
-            role.to_str().context("invalid FRAG_ROLE")?.parse()?, session)?)),
-        _ => bail!("FRAG_CREW and FRAG_ROLE must be supplied together"),
-    }
-}
-
-fn ensure_local_crew_args(args: &Value) -> Result<()> {
-    if !matches!(args.get("workspace").and_then(Value::as_str), None | Some("personal")) {
-        bail!("crew history and memory are local");
-    }
-    Ok(())
 }
 
 fn tools() -> Value {
@@ -207,7 +177,7 @@ fn tools() -> Value {
         },
         {
             "name": "workspace_sessions",
-            "description": "List shared session snapshots in a remote team workspace, with crew snapshots marked. Defaults to active workspace when omitted.",
+            "description": "List shared session snapshots in a remote team workspace. Defaults to active workspace when omitted.",
             "inputSchema": {"type": "object", "properties": {
                 "workspace": {"type": "string", "description": "Remote workspace name (defaults to active workspace)"},
                 "topic": {"type": "string", "description": "Optional topic slug filter"},
@@ -216,7 +186,7 @@ fn tools() -> Value {
         },
         {
             "name": "workspace_session_read",
-            "description": "Read shared turns, summary, lock status, and crew roles and task statuses from a remote workspace or local cache. Defaults to active workspace when omitted.",
+            "description": "Read shared turns, summary, lock status from a remote workspace or local cache. Defaults to active workspace when omitted.",
             "inputSchema": {"type": "object", "required": ["id"], "properties": {
                 "workspace": {"type": "string", "description": "Remote workspace name (defaults to active workspace)"},
                 "id": {"type": "string", "description": "Shared session snapshot id"},
@@ -224,16 +194,6 @@ fn tools() -> Value {
             }}
         }
     ])
-}
-
-/// Whether a crew role may call `name` on frag's own MCP server.
-pub(crate) fn crew_allows_tool(role: crate::crew::model::Role, name: &str, memory_pass: bool) -> bool {
-    // Crew data stays local, so team workspace tools are off. Every role keeps history and
-    // memory reads. The Coordinator can write memory during its dedicated pass.
-    name.starts_with("history_") || matches!(name, "memory_query" | "memory_read" | "memory_topic")
-        || (matches!(name, "memory_write" | "memory_feedback")
-            && (memory_pass || role.access() == crate::crew::model::Access::Write))
-        || (!memory_pass && crew_tools::names(role).any(|tool| tool == name))
 }
 
 impl Server {
@@ -248,7 +208,7 @@ impl Server {
                 "instructions": "History of all frag sessions and agents: when the user refers to earlier work, history_search (all_sessions=true) then history_show, before searching files. Shared/team memory: memory_query first, memory_write for verified lessons. Team shared sessions: workspace_sessions, workspace_session_read. Turn numbers count a session's prompts (tN is the N-th user message); history_show lists tool calls, history_tool_output their full output."
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": self.tool_list() })),
+            "tools/list" => Ok(json!({ "tools": tools() })),
             "tools/call" => Ok(self.call(&msg["params"])),
             _ => Err((-32601, format!("method not found: {method}"))),
         };
@@ -258,59 +218,18 @@ impl Server {
         })
     }
 
-    fn crew_allows(&self, name: &str, memory_pass: bool) -> bool {
-        let Some(scope) = &self.crew else { return !name.starts_with("crew_") };
-        crew_allows_tool(scope.role, name, memory_pass)
-    }
-
-    fn crew_memory_pass(&self) -> bool {
-        self.crew.as_ref().is_some_and(|scope| scope.memory_pass(&self.store.conn, &self.paths))
-    }
-
-    fn tool_list(&self) -> Vec<Value> {
-        // One list for the life of a role's session: the memory pass reuses the Coordinator's session
-        // and its prompt cache. `call_tool` refuses what the current turn may not use.
-        let coordinator = self.crew.as_ref().is_some_and(|scope| scope.role == crate::crew::model::Role::Coordinator);
-        let mut list: Vec<_> = tools().as_array().unwrap().iter().filter(|tool|
-            self.crew_allows(tool["name"].as_str().unwrap_or_default(), coordinator)).cloned().collect();
-        if let Some(scope) = &self.crew {
-            list.extend(crew_tools::definitions(scope.role));
-        }
-        list
-    }
-
     pub fn call(&self, p: &Value) -> Value {
         let name = p["name"].as_str().unwrap_or("");
         let empty = json!({});
         let args = p.get("arguments").unwrap_or(&empty);
         let r = self.call_tool(name, args);
-        // A cut handoff names crew_status for the rest, so its answer is never cut here.
-        let max = if name == "crew_status" { usize::MAX } else { Self::max_chars(args) };
         match r {
-            Ok(text) => json!({"content": [{"type": "text", "text": cap(text, max)}]}),
+            Ok(text) => json!({"content": [{"type": "text", "text": cap(text, Self::max_chars(args))}]}),
             Err(e) => json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true}),
         }
     }
 
     fn call_tool(&self, name: &str, args: &Value) -> Result<String> {
-        // Serialize normal pass closure. The memory handlers also recheck the owner
-        // immediately before publishing a change in case the engine exits uncleanly.
-        let _transition = self.crew.as_ref().filter(|scope| scope.role == crate::crew::model::Role::Coordinator
-            && matches!(name, "memory_write" | "memory_feedback"))
-            .map(|scope| crate::launch::lock_memory_mutation(&self.paths, &scope.sid)).transpose()?;
-        if !self.crew_allows(name, self.crew_memory_pass()) {
-            bail!("tool {name} is unavailable in this scope");
-        }
-        if let Some(scope) = &self.crew {
-            if name.starts_with("crew_") {
-                let tx = self.store.immediate_tx()?;
-                let result = scope.call(&tx, name, args);
-                tx.commit()?;
-                return result;
-            }
-            scope.check(&self.store.conn, &self.paths)?;
-            ensure_local_crew_args(args)?;
-        }
         match name {
             "history_sessions" => self.sessions(args),
             "history_search" => self.search(args),
@@ -883,8 +802,7 @@ impl Server {
             supersedes,
             origin_session: self.session.clone(),
         };
-        let res = memory_index::write_note_checked(&self.store, &self.paths, &self.cfg, &req,
-            &|| self.check_memory_commit())?;
+        let res = memory_index::write_note(&self.store, &self.paths, &self.cfg, &req)?;
         let mut out = format!("saved memory note\nid: {}\npath: {}", res.id, res.rel_path);
         if !res.superseded.is_empty() {
             out.push_str(&format!("\nsuperseded: {}", res.superseded.join(", ")));
@@ -899,18 +817,7 @@ impl Server {
         let id = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("id is required")?;
         let signal = args["signal"].as_str().map(str::trim).filter(|s| !s.is_empty()).context("signal is required")?;
         memory_index::sync(&self.store, &self.paths, &self.cfg)?;
-        memory_index::apply_feedback_checked(&self.store, &self.paths, &self.cfg, id, signal,
-            &|| self.check_memory_commit())
-    }
-
-    fn check_memory_commit(&self) -> Result<()> {
-        if let Some(scope) = &self.crew
-            && scope.role == crate::crew::model::Role::Coordinator
-            && !scope.memory_pass(&self.store.conn, &self.paths)
-        {
-            bail!("memory pass owner or driver has ended");
-        }
-        Ok(())
+        memory_index::apply_feedback(&self.store, &self.paths, &self.cfg, id, signal)
     }
 
     fn memory_topic(&self, args: &Value) -> Result<String> {
@@ -1017,7 +924,7 @@ impl Server {
             };
             let mut line = format!(
                 "{} | {} | {} | @{author} | v{} | {} turns | {} | topics: {}",
-                r.id, if r.is_crew { "ro crew" } else { &r.access_mode }, one_line(&r.title), r.version, r.turn_count, lock_str, topics_str
+                r.id, r.access_mode, one_line(&r.title), r.version, r.turn_count, lock_str, topics_str
             );
             let sum = one_line(&r.summary);
             if !sum.is_empty() {
@@ -1086,27 +993,6 @@ impl Server {
         }
         if !rec.summary.trim().is_empty() {
             out.push_str(&format!("summary: {}\n", one_line(&rec.summary)));
-        }
-        if let Some(crew) = rec.crew.as_ref().map(crate::crew::snapshot::Snapshot::from_json) {
-            // An unreadable crew object still leaves the shared chat turns readable.
-            let crew = match crew {
-                Ok(crew) => crew,
-                Err(error) => {
-                    out.push_str(&format!("crew: not shown ({}); chat turns follow\n", one_line(&format!("{error:#}"))));
-                    out.push('\n');
-                    return Ok(Self::append_turns(out, &rec));
-                }
-            };
-            out.push_str(&format!("crew: {} | changes: {}\n", crew.status, crew.changes));
-            for role in crew.roles {
-                let spec = role.agent.map_or_else(|| "off".to_owned(), |agent| {
-                    format!("{agent} {} {}", role.model.as_deref().unwrap_or(""), role.effort.as_deref().unwrap_or(""))
-                });
-                out.push_str(&format!("  {}: {}\n", role.role, one_line(&spec)));
-            }
-            for task in crew.tasks {
-                out.push_str(&format!("  #{} [{}] {}\n", task.number, task.status, one_line(&task.title)));
-            }
         }
         out.push('\n');
         Ok(Self::append_turns(out, &rec))
@@ -1179,11 +1065,9 @@ fn cached_session_summaries(
         {
             continue;
         }
-        let is_crew = row.is_crew();
-        let (turns, _) = row.snapshot().unwrap_or_default();
+        let turns = row.snapshot().unwrap_or_default();
         out.push(RemoteSessionSummary {
             id: row.id,
-            workspace_id: row.workspace,
             title: row.title,
             summary: row.summary,
             topics,
@@ -1193,9 +1077,8 @@ fn cached_session_summaries(
             lock_expires_at: row.lock_expires_at.map(|ms| ms.to_string()),
             version: row.version,
             turn_count: turns.len(),
-            is_crew,
+            is_crew: false,
             tools_included: row.tools_included,
-            created_at: row.updated_at.to_string(),
             updated_at: row.updated_at.to_string(),
         });
     }
@@ -1209,10 +1092,9 @@ fn cache_row_to_record(row: &SharedSessionCacheRow) -> Result<RemoteSessionRecor
         row.id
     );
     let topics: Vec<String> = serde_json::from_str(&row.topics_json).unwrap_or_default();
-    let (turns, crew) = row.snapshot()?;
+    let turns = row.snapshot()?;
     Ok(RemoteSessionRecord {
         id: row.id.clone(),
-        workspace_id: row.workspace.clone(),
         title: row.title.clone(),
         summary: row.summary.clone(),
         topics,
@@ -1222,9 +1104,8 @@ fn cache_row_to_record(row: &SharedSessionCacheRow) -> Result<RemoteSessionRecor
         lock_expires_at: row.lock_expires_at.map(|ms| ms.to_string()),
         version: row.version,
         turns,
-        crew,
+        crew: None,
         tools_included: row.tools_included,
-        created_at: row.updated_at.to_string(),
         updated_at: row.updated_at.to_string(),
     })
 }
@@ -1348,7 +1229,7 @@ mod tests {
         store.apply_outputs(&seg, &[ToolOutput { call_id: "call2".into(), output: "x".repeat(50_000), is_error: true }]).unwrap();
         store.refresh_segment_stats(&seg).unwrap();
         let sid = store.ensure_session_for_segment(&seg).unwrap();
-        (Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, workspace: None, crew: None }, sid, dir)
+        (Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, workspace: None }, sid, dir)
     }
 
     fn text(v: &Value) -> String {
@@ -1402,7 +1283,7 @@ mod tests {
         store.refresh_segment_stats(&b).unwrap();
         let sid = store.ensure_session_for_segment(&a).unwrap();
         store.attach_segment(&b, &sid).unwrap();
-        let s = Server { store, paths, cfg: Config::default(), session: Some(sid), agent: None, cwd: None, workspace: None, crew: None };
+        let s = Server { store, paths, cfg: Config::default(), session: Some(sid), agent: None, cwd: None, workspace: None };
         let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3"}})));
         let at = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));
         assert!(at("t1 user: first") < at("t2 user: second") && at("t2 user: second") < at("t3 user: third"), "{out}");
@@ -1428,7 +1309,7 @@ mod tests {
         let qa = |key: &str, at: i64, q: &str, ans: Option<&str>| crate::model::SideQa { key: key.into(), asked_at: Some(at), question: q.into(), answer: ans.map(str::to_string) };
         store.upsert_side_questions(AgentKind::Claude, "a", "/history", None, &[qa("a@150", 150, "claude side question", None)]).unwrap();
         store.upsert_side_questions(AgentKind::Codex, "b", "/side", None, &[qa("s#1", 250, "what is 2+2?", Some("FOUR-SIDE"))]).unwrap();
-        let mut s = Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, workspace: None, crew: None };
+        let mut s = Server { store, paths, cfg: Config::default(), session: Some(sid.clone()), agent: None, cwd: None, workspace: None };
         let out = text(&s.call(&json!({"name":"history_show","arguments":{"turns":"1-3"}})));
         let at = |w: &str| out.find(w).unwrap_or_else(|| panic!("{w}: {out}"));
         let order = [
@@ -1762,6 +1643,7 @@ mod tests {
             &RemoteNoteRecord {
                 id: "rule-4-wheels".into(),
                 workspace_id: "auto-team".into(),
+                created_at: "2026-02-01T00:00:00Z".into(),
                 title: "Wheels Count Invariant".into(),
                 description: "Car always has 4 wheels".into(),
                 body: "Never design a 3-wheel car unless explicitly exempted.".into(),
@@ -1775,7 +1657,6 @@ mod tests {
                 version: 2,
                 supersedes: vec![],
                 verified_at: Some("2026-02-01T00:00:00Z".into()),
-                created_at: "2026-02-01T00:00:00Z".into(),
                 updated_at: "2026-02-01T00:00:00Z".into(),
             },
         )
@@ -1847,7 +1728,6 @@ mod tests {
             "cache-team",
             &RemoteSessionRecord {
                 id: "snap-101".into(),
-                workspace_id: "cache-team".into(),
                 title: "Suspension Tuning".into(),
                 summary: "Agreed on 4 wheels and coilovers.".into(),
                 topics: vec!["vehicle".into()],
@@ -1870,7 +1750,6 @@ mod tests {
                 ],
                 crew: None,
                 tools_included: false,
-                created_at: "2026-02-01T00:00:00Z".into(),
                 updated_at: "2026-02-01T00:00:00Z".into(),
             },
         )
@@ -1895,10 +1774,10 @@ mod tests {
     }
 
     #[test]
-    fn workspace_session_read_reports_list_only_cache_and_unreadable_crews() {
+    fn workspace_session_read_reports_list_only_cache() {
         let (s, _, _d) = server();
         let row = |version: i64, turns_json: &str| SharedSessionCacheRow {
-            id: "snap-c1".into(), workspace: "cache-team".into(), title: "Team crew".into(), summary: String::new(),
+            id: "snap-c1".into(), workspace: "cache-team".into(), title: "Team session".into(), summary: String::new(),
             topics_json: "[]".into(), shared_by: "bob".into(), access_mode: "ro".into(), locked_by: None,
             lock_expires_at: None, version, turns_json: turns_json.into(), tools_included: false, updated_at: version,
         };
@@ -1910,19 +1789,6 @@ mod tests {
             assert_eq!(out["isError"], true, "{}", text(&out));
             assert!(text(&out).contains("not cached locally"), "{}", text(&out));
         }
-        // A crew object this frag cannot read still leaves the chat readable.
-        let turns = json!([{"role":"user","text":"Plan the release"},{"role":"executor","text":"Release notes drafted"}]);
-        s.store.upsert_shared_session_cache(&row(2, &json!({"turns": turns, "crew": {"format": 2}}).to_string())).unwrap();
-        let out = read();
-        assert_ne!(out["isError"], true, "{}", text(&out));
-        let out = text(&out);
-        assert!(out.contains("crew: not shown (unsupported crew snapshot format 2"), "{out}");
-        assert!(out.contains("Plan the release") && out.contains("--- t1 executor ---\nRelease notes drafted"), "{out}");
-        let valid = json!({"format":1,"status":"done","changes":"off","roles":[],"plan":null,
-            "tasks":[{"number":1,"title":"Draft notes","description":"","verification":"","status":"accepted","tries":1}]});
-        s.store.upsert_shared_session_cache(&row(3, &json!({"turns": turns, "crew": valid}).to_string())).unwrap();
-        let out = text(&read());
-        assert!(out.contains("#1 [accepted] Draft notes") && out.contains("Release notes drafted"), "{out}");
     }
 
     #[test]
@@ -2073,7 +1939,6 @@ mod tests {
             agent: Some(AgentKind::Claude),
             cwd: Some(dir.path().join("Projects/misc")),
             workspace: None,
-            crew: None,
         };
         // CLI --workspace overrides FRAG_WORKSPACE env fallback; Server::active_workspace itself is env-independent.
         assert_eq!(
@@ -2197,7 +2062,6 @@ mod tests {
             "team-a",
             &RemoteSessionRecord {
                 id: "snap-a1".into(),
-                workspace_id: "team-a".into(),
                 title: "Team A Investigation".into(),
                 summary: "Checked DB locks.".into(),
                 topics: vec!["arch".into()],
@@ -2207,14 +2071,8 @@ mod tests {
                 lock_expires_at: None,
                 version: 1,
                 turns: vec![RemoteSessionTurn { role: "user".into(), text: "Check DB locks".into(), ts: None }],
-                crew: Some(json!({
-                    "format": 1, "status": "done", "changes": "off",
-                    "roles": [{"role":"executor","agent":"codex","model":"test","effort":"low"}],
-                    "tasks": [{"number":1,"title":"Inspect lock","description":"Read logs",
-                        "verification":"Confirm exit","status":"accepted","tries":1}]
-                })),
+                crew: None,
                 tools_included: false,
-                created_at: "2026-02-01T00:00:00Z".into(),
                 updated_at: "2026-02-01T00:00:00Z".into(),
             },
         )
@@ -2226,10 +2084,9 @@ mod tests {
         let mt = text(&rpc_call(&s, "memory_topic", json!({"topic": "arch"})));
         assert!(mt.contains("Team Arch Rule"), "{mt}");
         let ws_ls = text(&rpc_call(&s, "workspace_sessions", json!({})));
-        assert!(ws_ls.contains("snap-a1 | ro crew"), "{ws_ls}");
+        assert!(ws_ls.contains("snap-a1 | ro |"), "{ws_ls}");
         let ws_rd = text(&rpc_call(&s, "workspace_session_read", json!({"id": "snap-a1"})));
         assert!(ws_rd.contains("Check DB locks"), "{ws_rd}");
-        assert!(ws_rd.contains("executor: codex test low") && ws_rd.contains("#1 [accepted] Inspect lock"), "{ws_rd}");
 
         // ro workspace returns clear error hinting workspace: "personal".
         s.workspace = Some("team-ro".into());
@@ -2276,7 +2133,6 @@ mod tests {
             agent: Some(AgentKind::Claude),
             cwd: Some(cwd),
             workspace: Some("team-a".into()),
-            crew: None,
         };
 
         // Write a personal note and cache notes in team-a and team-b sharing a unique token.
@@ -2294,8 +2150,8 @@ mod tests {
 
         let now_rfc = chrono::Utc::now().to_rfc3339();
         let make_remote = |ws: &str, id: &str, title: &str| workspace::RemoteNoteRecord {
-            id: id.into(),
             workspace_id: ws.into(),
+            id: id.into(),
             title: title.into(),
             description: "Shared note".into(),
             body: format!("Note in {ws} covering quasar_protocol rules."),
@@ -2423,7 +2279,6 @@ mod tests {
             agent: Some(AgentKind::Claude),
             cwd: Some(dir.path().to_path_buf()),
             workspace: Some("team-redact".into()),
-            crew: None,
         };
 
         let res = rpc_call(

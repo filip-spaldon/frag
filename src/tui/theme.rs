@@ -1,16 +1,11 @@
 //! Styles and text formats of the TUI.
-//!
-//! Only the OSC 11 background in chat_user may use RGB. The terminal sets the 16 ANSI colors,
-//! light or dark. Palette 0, 7 and 15 are never a text color on the default background, because
-//! light themes may set them to the background color; palette 8 and 15 only appear together
-//! (selection and chat fallback), a pair every theme keeps apart. With `NO_COLOR` set, only bold, italic and
-//! reversed text remain.
+//! Uses the terminal ANSI palette. With `NO_COLOR` set, only text modifiers remain.
 
 use crate::model::AgentKind;
+use std::sync::OnceLock;
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
-use std::sync::OnceLock;
 
 pub fn colored() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -70,14 +65,6 @@ pub fn agent(a: AgentKind) -> Style {
         AgentKind::Agy => Color::LightMagenta,
     })
 }
-pub fn effort(value: &str) -> Style {
-    match value {
-        "minimal" | "low" => fg(Color::Cyan),
-        "medium" => fg(Color::Green),
-        "" => dim(),
-        _ => warn(),
-    }
-}
 /// The `btw` label of a side question: like a marker, but italic so it stands out without color.
 pub fn side() -> Style {
     accent().add_modifier(Modifier::BOLD | Modifier::ITALIC)
@@ -101,35 +88,6 @@ pub fn selected() -> Style {
     } else {
         Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
     }
-}
-
-static CHAT_BG: OnceLock<Color> = OnceLock::new();
-
-pub(super) fn set_chat_background(rgb: [u8; 3]) {
-    let _ = CHAT_BG.set(soft_background(rgb));
-}
-
-fn soft_background([r, g, b]: [u8; 3]) -> Color {
-    let luminance = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
-    let target = if luminance < 127.5 { 255.0 } else { 0.0 };
-    let mix = |v: u8| (0.88 * v as f32 + 0.12 * target).round() as u8;
-    Color::Rgb(mix(r), mix(g), mix(b))
-}
-
-pub fn chat_user() -> Style {
-    chat_style(colored(), CHAT_BG.get().copied())
-}
-
-fn chat_style(color: bool, bg: Option<Color>) -> Style {
-    if !color { bold() }
-    else if let Some(bg) = bg { Style::new().bg(bg) }
-    else { Style::new().bg(Color::DarkGray).fg(Color::White) }
-}
-
-/// A part of the selected row: secondary text and borders must stay readable on its background.
-pub fn on_selected(style: Style) -> Style {
-    let style = style.remove_modifier(Modifier::DIM);
-    if style.fg == Some(Color::DarkGray) { style.fg(Color::White) } else { style }
 }
 
 /// Secondary text.
@@ -247,18 +205,6 @@ pub fn date_time(ms: i64) -> String {
 mod tests {
     use super::*;
     use chrono::{Duration, TimeZone};
-
-    #[test]
-    fn chat_background_tracks_the_terminal() {
-        let dark = soft_background([0; 3]);
-        assert_eq!(dark, Color::Rgb(31, 31, 31));
-        assert_eq!(soft_background([255; 3]), Color::Rgb(224, 224, 224));
-        assert_eq!(soft_background([0, 255, 0]), Color::Rgb(0, 224, 0));
-        assert_eq!(soft_background([25, 30, 40]), Color::Rgb(53, 57, 66));
-        assert_eq!(chat_style(true, Some(dark)), Style::new().bg(dark));
-        assert_eq!(chat_style(true, None), Style::new().bg(Color::DarkGray).fg(Color::White));
-        assert_eq!(chat_style(false, Some(dark)), bold());
-    }
 
     #[test]
     fn last_active_reads_naturally() {

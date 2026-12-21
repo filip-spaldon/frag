@@ -62,10 +62,10 @@ mod tests {
     use std::time::Duration;
     use super::*;
 
-    const LIVE: &str = include_str!("../../../tests/fixtures/crew/agy-models-live.tsv");
+    const LIVE: &str = include_str!("../../../tests/fixtures/agy-models-live.tsv");
 
     #[test]
-    fn groups_variants_into_models_the_driver_accepts() {
+    fn groups_variants_into_models() {
         let models = parse(LIVE);
         let rows: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.name.as_str(), m.efforts.join(" "))).collect();
         assert_eq!(rows, [
@@ -78,14 +78,6 @@ mod tests {
             ("claude-opus-5-5", "Claude Opus 5.5", "low medium high".into()),
             ("claude-sonnet-5-5", "Claude Sonnet 5.5", "low medium high".into()),
         ]);
-        for model in &models {
-            let effort = model.efforts.last().map_or("", String::as_str);
-            let options = super::super::acp_model_options(&model.id, effort);
-            assert_eq!(options[0], ("model", model.id.clone()));
-            assert_eq!(options.get(1).map(|(_, level)| level.as_str()), model.efforts.last().map(String::as_str));
-        }
-        // The built-in preset's Antigravity role is offered.
-        assert!(models.iter().any(|m| m.id == "gemini-4-hydrogen" && m.efforts.iter().any(|e| e == "high")));
         assert_eq!(parse("x-max\tX (Max)\nx-none\tX (None)\nx\tX\nFetching…\n")[0].efforts, ["none", "max"]);
     }
 

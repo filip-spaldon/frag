@@ -101,7 +101,6 @@ pub struct NoteDetail {
     pub outgoing: Vec<String>,
     pub backlinks: Vec<String>,
     pub origin_session: Option<String>,
-    pub abs_path: PathBuf,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -122,6 +121,7 @@ pub struct WriteNoteReq {
 
 #[derive(Clone, Debug)]
 pub struct WriteNoteResult {
+    #[cfg(test)]
     pub path: PathBuf,
     pub rel_path: String,
     pub id: String,
@@ -2065,7 +2065,6 @@ pub fn read_note(
     let projects = load_page_projects(&store.conn, &page.path)?;
     let outgoing = load_outgoing_links(&store.conn, &page.path)?;
     let backlinks = load_backlinks(&store.conn, &page.path)?;
-    let abs_path = resolve_abs_path(paths, cfg, page.tier, &page.path);
     let body = page.body.clone();
     let origin_session = page.origin_session.clone();
     let snippet = default_snippet(&page);
@@ -2080,7 +2079,6 @@ pub fn read_note(
         outgoing,
         backlinks,
         origin_session,
-        abs_path,
     })
 }
 
@@ -2091,16 +2089,6 @@ pub fn write_note(
     paths: &Paths,
     cfg: &Config,
     req: &WriteNoteReq,
-) -> Result<WriteNoteResult> {
-    write_note_checked(store, paths, cfg, req, &|| Ok(()))
-}
-
-pub(crate) fn write_note_checked(
-    store: &Store,
-    paths: &Paths,
-    cfg: &Config,
-    req: &WriteNoteReq,
-    check_commit: &dyn Fn() -> Result<()>,
 ) -> Result<WriteNoteResult> {
     if req.title.trim().is_empty() {
         bail!("memory note title cannot be empty");
@@ -2177,7 +2165,7 @@ pub(crate) fn write_note_checked(
         format!("{body_scrubbed}\n")
     };
     let rendered = frontmatter::render(&meta, &body_final);
-    atomic_write(&abs_path, &rendered, false, check_commit)?;
+    atomic_write(&abs_path, &rendered, false)?;
 
     let mut force_paths = HashSet::new();
     force_paths.insert(rel_path.clone());
@@ -2200,7 +2188,7 @@ pub(crate) fn write_note_checked(
             &[("status", Some("superseded")), ("modified", Some(&now_iso))],
         );
         let is_private = old_page.tier == MemoryTier::Episode && !cfg.memory.episodes_in_config;
-        atomic_write(&old_abs, &updated, is_private, check_commit)?;
+        atomic_write(&old_abs, &updated, is_private)?;
         force_paths.insert(old_page.path.clone());
         superseded.push(old_page.path);
     }
@@ -2218,6 +2206,7 @@ pub(crate) fn write_note_checked(
     )?;
 
     Ok(WriteNoteResult {
+        #[cfg(test)]
         path: abs_path,
         rel_path,
         id,
@@ -2308,17 +2297,6 @@ pub fn apply_feedback(
     id_or_path: &str,
     signal: &str,
 ) -> Result<String> {
-    apply_feedback_checked(store, paths, cfg, id_or_path, signal, &|| Ok(()))
-}
-
-pub(crate) fn apply_feedback_checked(
-    store: &Store,
-    paths: &Paths,
-    cfg: &Config,
-    id_or_path: &str,
-    signal: &str,
-    check_commit: &dyn Fn() -> Result<()>,
-) -> Result<String> {
     let page = resolve_page_row(store, paths, cfg, id_or_path)?;
     let sig = signal.trim().to_ascii_lowercase();
     let now = now_ms();
@@ -2336,7 +2314,7 @@ pub(crate) fn apply_feedback_checked(
                 "INSERT INTO memory_access_log (page_path, ts, signal) VALUES (?1, ?2, ?3)",
                 params![page.path, now, sig],
             )?;
-            check_commit()?;
+
             tx.commit()?;
             Ok(format!("{}: {} (salience {:.2})", page.path, sig, next))
         }
@@ -2345,7 +2323,7 @@ pub(crate) fn apply_feedback_checked(
                 bail!("cannot modify remote workspace note '{}' locally", page.id);
             }
             let val = if sig == "pin" { "true" } else { "false" };
-            update_note_frontmatter(store, paths, cfg, &page, &[("pinned", Some(val))], check_commit)?;
+            update_note_frontmatter(store, paths, cfg, &page, &[("pinned", Some(val))])?;
             Ok(format!("{}: pinned={val}", page.path))
         }
         "archive" | "restore" => {
@@ -2360,7 +2338,7 @@ pub(crate) fn apply_feedback_checked(
                 cfg,
                 &page,
                 &[("status", Some(val)), ("modified", Some(&now_iso))],
-                check_commit,
+
             )?;
             Ok(format!("{}: status={val}", page.path))
         }
@@ -2376,14 +2354,14 @@ fn update_note_frontmatter(
     cfg: &Config,
     page: &PageRow,
     updates: &[(&str, Option<&str>)],
-    check_commit: &dyn Fn() -> Result<()>,
+
 ) -> Result<()> {
     let abs = resolve_abs_path(paths, cfg, page.tier, &page.path);
     let raw = fs::read_to_string(&abs)
         .with_context(|| format!("reading {}", abs.display()))?;
     let updated = frontmatter::update_fields(&raw, updates);
     let is_private = page.tier == MemoryTier::Episode && !cfg.memory.episodes_in_config;
-    atomic_write(&abs, &updated, is_private, check_commit)?;
+    atomic_write(&abs, &updated, is_private)?;
     let mut force = HashSet::new();
     force.insert(page.path.clone());
     sync_inner(
@@ -2448,7 +2426,6 @@ pub fn promote_episode(
         cfg,
         &ep_page,
         &[("status", Some("archived")), ("modified", Some(&now_iso))],
-        &|| Ok(()),
     )?;
 
     Ok(created)
@@ -2487,7 +2464,7 @@ pub fn stats(store: &Store, cfg: &Config) -> Result<MemoryStats> {
     let uncaptured_sessions = store.conn.query_row(
         "SELECT COUNT(*) FROM sessions s
          LEFT JOIN memory_capture mc ON mc.session_id = s.id
-         WHERE s.status = 'active' AND s.hidden IS NULL
+         WHERE s.kind = 'chat' AND s.status = 'active' AND s.hidden IS NULL
            AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) >= ?1
            AND (mc.session_id IS NULL
                 OR mc.last_turns < COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0))",
@@ -2590,7 +2567,7 @@ pub fn ensure_episodes_dir(paths: &Paths, cfg: &Config) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn atomic_write(target: &Path, content: &str, private: bool, check_commit: &dyn Fn() -> Result<()>) -> Result<()> {
+fn atomic_write(target: &Path, content: &str, private: bool) -> Result<()> {
     let parent = target
         .parent()
         .with_context(|| format!("path has no parent: {}", target.display()))?;
@@ -2618,7 +2595,7 @@ fn atomic_write(target: &Path, content: &str, private: bool, check_commit: &dyn 
         Ok(())
     })();
 
-    let publish = write_res.and_then(|()| check_commit()).and_then(|()| {
+    let publish = write_res.and_then(|()| {
         fs::rename(&tmp, target).with_context(|| format!("renaming temp file to {}", target.display()))
     });
     if let Err(err) = publish {
@@ -3372,7 +3349,7 @@ mod tests {
 
         // Private atomic_write creates 0600 file.
         let priv_path = paths.data_dir.join("memory/priv-test.md");
-        atomic_write(&priv_path, "secret\n", true, &|| Ok(())).unwrap();
+        atomic_write(&priv_path, "secret\n", true).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

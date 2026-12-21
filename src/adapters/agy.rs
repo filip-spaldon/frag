@@ -3,7 +3,6 @@
 pub(crate) mod catalog;
 
 use super::{Adapter, valid_native_id};
-use crate::config::AgentCfg;
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags};
@@ -11,34 +10,6 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// What the driver sends to `agy acp` for a crew role.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AcpSetup {
-    pub cwd: PathBuf,
-    /// `mcpServers` of `session/new`.
-    pub mcp_servers: Value,
-    /// `session/set_config_option` pairs (config id, value): `model`, `thought_level`, `mode`.
-    pub options: Vec<(&'static str, String)>,
-    /// Instructions sent before the first prompt.
-    pub preamble: String,
-}
-
-pub(crate) fn acp_supports_effort(model: &str) -> bool {
-    !model.starts_with("gemini-pro-orchestrator")
-}
-
-pub(crate) fn acp_model_options(model: &str, effort: &str) -> Vec<(&'static str, String)> {
-    // ACP exposes base model IDs and a separate thought_level selector, even when the
-    // CLI catalog lists variants such as gemini-4-hydrogen-low.
-    let model = catalog::split_variant(model).map_or(model, |(base, _)| base);
-    let mut options = Vec::new();
-    if !model.is_empty() { options.push(("model", model.to_owned())); }
-    if !effort.is_empty() && acp_supports_effort(model) {
-        options.push(("thought_level", effort.to_owned()));
-    }
-    options
-}
 
 pub struct AgyAdapter {
     root: PathBuf,
@@ -175,76 +146,6 @@ fn imported_metadata(root: &Path, native_id: &str) -> PathBuf {
 }
 
 impl AgyAdapter {
-    /// `agy acp` with frag's Agy home as `HOME`, plus the `session/new` and
-    /// `session/set_config_option` content of one crew role. Always a new session.
-    pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<(Command, AcpSetup)> {
-        req.validate()?;
-        let home = self.root.parent().context("missing Antigravity profile home")?;
-        let inj = &req.injection;
-        let pairs = |m: &std::collections::BTreeMap<String, String>| -> Vec<Value> {
-            m.iter().map(|(k, v)| serde_json::json!({"name": k, "value": v})).collect()
-        };
-        let mut servers = Vec::new();
-        for (name, m) in &inj.mcp {
-            if !crate::settings::valid_name(name) || m.is_sse() {
-                continue;
-            }
-            if let Some(url) = &m.url {
-                servers.push(serde_json::json!({"type": "http", "name": name, "url": url, "headers": pairs(&m.headers)}));
-            } else if let Some(command) = &m.command {
-                servers.push(serde_json::json!({"name": name, "command": command, "args": m.args, "env": pairs(&m.env)}));
-            }
-        }
-        let (bin, args) = req.frag_mcp()?;
-        let env: std::collections::BTreeMap<String, String> =
-            req.mcp_env(AgentKind::Agy).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        servers.push(serde_json::json!({"name": "frag", "command": bin, "args": args, "env": pairs(&env)}));
-        let mut options = acp_model_options(&req.model, &req.effort);
-        let grant = req.grant();
-        options.push(("mode", match grant {
-            super::Grant::ReadOnly => "plan",
-            super::Grant::Write { ask: true } => "default",
-            super::Grant::Write { ask: false } | super::Grant::Bypass => "auto",
-        }.into()));
-        let mut c = command(&cfg.binary, home);
-        c.args(["acp", "--disable-telemetry"]);
-        if req.access == super::Access::ToolsOnly {
-            c.arg("--include-default-customizations=false");
-        }
-        // HOME isolates Agy's profile. Keep the caller's existing Rust toolchain.
-        for (key, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
-            let path = req.frag_paths.home.join(dir);
-            if std::env::var_os(key).is_none() && path.is_dir() {
-                c.env(key, path);
-            }
-        }
-        if grant == super::Grant::Bypass {
-            c.arg("--dangerously-skip-permissions");
-        }
-        req.apply_env(&mut c, AgentKind::Agy);
-        let mut preamble = req.injection.instructions_text.clone().unwrap_or_default();
-        if home != req.frag_paths.home {
-            let real_home = req.frag_paths.home.display();
-            let real_config = req.frag_paths.config_dir.parent()
-                .map_or_else(|| req.frag_paths.home.join(".config"), Path::to_path_buf);
-            if !preamble.is_empty() {
-                preamble.push_str("\n\n");
-            }
-            preamble.push_str(&format!(
-                "Environment note: your process HOME is isolated ({}) for Antigravity's own profile. \
-                 The user's real home directory is {} and config directory is {}. \
-                 When inspecting or running commands against the user's system or config files, \
-                 use absolute paths under {} or explicitly set HOME={} XDG_CONFIG_HOME={} instead of relying on ~ or $HOME.",
-                home.display(), real_home, real_config.display(), real_home, real_home, real_config.display()
-            ));
-        }
-        if !preamble.is_empty() && !req.role_prompt.is_empty() {
-            preamble.push_str("\n\n");
-        }
-        preamble.push_str(&req.role_prompt);
-        Ok((c, AcpSetup { cwd: req.cwd.clone(), mcp_servers: servers.into(), options, preamble }))
-    }
-
     pub fn new(root: PathBuf) -> Self {
         Self { root }
     }

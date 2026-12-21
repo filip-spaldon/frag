@@ -1,4 +1,4 @@
-#![allow(dead_code)] // Phase 1 core; CLI/MCP/capture wired in Phase 2
+
 
 //! Shared memory engine: frontmatter parsing, secret scrubbing, local embeddings,
 //! project scope resolution, and SQLite FTS5/vector derived index.

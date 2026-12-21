@@ -1,46 +1,16 @@
 //! Codex adapter: reads `~/.codex/sessions/**/rollout-*.jsonl` (SPEC §8.2).
 
 use super::{Adapter, read_lines_from};
-use crate::config::AgentCfg;
 use crate::curation;
 use crate::markers;
 use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem, ToolCall, ToolOutput, parse_ts};
 use crate::noise::{self, Class};
-use anyhow::{Result};
+use anyhow::Result;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-
-/// What the driver sends in `thread/start` for a crew role; none of it goes into argv.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CodexStart {
-    pub cwd: PathBuf,
-    pub model: String,
-    pub effort: String,
-    /// Shared developer instructions plus the role prompt.
-    pub developer_instructions: String,
-    /// `config` of the thread: `mcp_servers` (shared servers and `frag mcp` with the crew
-    /// environment) and `model_reasoning_effort`.
-    pub config: Value,
-    /// `read-only`, `workspace-write` or `danger-full-access`.
-    pub sandbox: &'static str,
-    /// `never` or `untrusted` (ask: Codex asks before edits and untrusted commands).
-    pub approval_policy: &'static str,
-}
-
-impl CodexStart {
-    pub fn thread_start_params(&self) -> Value {
-        let mut params = serde_json::json!({
-            "cwd": self.cwd, "developerInstructions": self.developer_instructions,
-            "sandbox": self.sandbox, "approvalPolicy": self.approval_policy, "config": self.config,
-        });
-        if !self.model.is_empty() { params["model"] = serde_json::json!(self.model); }
-        params
-    }
-}
 
 pub struct CodexAdapter {
     root: PathBuf,
@@ -56,80 +26,6 @@ pub(crate) fn mcp_server(m: &crate::settings::McpServer) -> Option<Value> {
 }
 
 impl CodexAdapter {
-    /// `codex app-server` in frag's Codex home, plus the `thread/start` settings of one crew
-    /// role. The driver sends the same settings with `thread/resume` when the request names a thread.
-    pub fn headless_command(&self, req: &super::HeadlessRequest, cfg: &AgentCfg) -> Result<(Command, CodexStart)> {
-        req.validate()?;
-        let inj = &req.injection;
-        // A write role that runs without asking (auto, bypass) also uses the shared MCP servers
-        // without asking: under approval policy `never` Codex refuses unannotated MCP tools.
-        let approve_shared = matches!(req.grant(), super::Grant::Write { ask: false } | super::Grant::Bypass);
-        let mut servers = serde_json::Map::new();
-        // Home entries supplied for the direct CLI must still obey the role's MCP selection.
-        for name in crate::env::codex_manages_mcp(&req.frag_paths)?.into_iter().map(|(name, _)| name) {
-            if crate::settings::valid_name(&name) {
-                servers.insert(name, serde_json::json!({"enabled": false}));
-            }
-        }
-        for (name, m) in &inj.mcp {
-            if !crate::settings::valid_name(name) {
-                continue;
-            }
-            let Some(mut v) = mcp_server(m) else { continue };
-            if approve_shared {
-                v["default_tools_approval_mode"] = "approve".into();
-            }
-            servers.insert(name.clone(), v);
-        }
-        let (command, args) = req.frag_mcp()?;
-        let env: serde_json::Map<String, Value> =
-            req.mcp_env(AgentKind::Codex).into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
-        // frag's own tools are scoped per role. Codex treats tools without annotations as
-        // destructive and refuses them under approval policy `never`, so approve them here.
-        servers.insert("frag".into(), serde_json::json!({"command": command, "args": args, "env": env,
-            "default_tools_approval_mode": "approve"}));
-        let mut text = inj.instructions_text.clone().unwrap_or_default();
-        if !text.is_empty() && !req.role_prompt.is_empty() {
-            text.push_str("\n\n");
-        }
-        text.push_str(&req.role_prompt);
-        let (sandbox, approval_policy) = match req.grant() {
-            super::Grant::ReadOnly => ("read-only", "never"),
-            super::Grant::Write { ask: true } => ("workspace-write", "untrusted"),
-            super::Grant::Write { ask: false } => ("workspace-write", "never"),
-            super::Grant::Bypass => ("danger-full-access", "never"),
-        };
-        let start = CodexStart {
-            cwd: req.cwd.clone(), model: req.model.clone(), effort: req.effort.clone(),
-            developer_instructions: text,
-            config: {
-                // Shared and plugin skills already have links in the home. A thread needs
-                // neither plugin startup hooks nor the interactive app and workspace UI.
-                let mut config = serde_json::json!({"mcp_servers": servers, "features": {
-                    "hooks": false, "plugins": false, "apps": false, "tui_workspace": false
-                }});
-                if !req.effort.is_empty() { config["model_reasoning_effort"] = serde_json::json!(req.effort); }
-                // A role without subagents gets no agent tools at all, not only an instruction.
-                let coordinator = req.access == super::Access::ToolsOnly;
-                if coordinator || inj.denied_subagents.iter().any(|name| name == "*") {
-                    config["features"]["multi_agent"] = false.into();
-                    config["features"]["multi_agent_v2"] = false.into();
-                }
-                if coordinator {
-                    config["features"]["skip_host_skill_discovery"] = true.into();
-                }
-                config
-            },
-            sandbox, approval_policy,
-        };
-        let mut c = Command::new(&cfg.binary);
-        c.arg("app-server");
-        req.apply_env(&mut c, AgentKind::Codex);
-        // frag's own Codex home: the user's ~/.codex stays out of it.
-        c.env("CODEX_HOME", &self.root);
-        Ok((c, start))
-    }
-
     pub fn new(root: PathBuf) -> Self {
         Self { root, workspace_envs: None }
     }

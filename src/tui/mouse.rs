@@ -1,5 +1,4 @@
 //! Each frame records controls in paint order. Only the top layer receives input.
-use super::console::{Pointer, Pane};
 use super::{app::{App, Dialog, Screen, View}, theme};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{layout::{Position, Rect}, text::Line};
@@ -10,15 +9,10 @@ pub(super) enum Target {
     Key(KeyEvent),
     Help,
     Status,
-    Console(Pointer),
-    Scroll(Pane),
     Row(usize, String),
     View(View),
     Settings(usize),
     Text(usize),
-    New(super::crew_new::Field, super::crew_new::Click),
-    Pick((String, String)),
-    Step(Option<KeyCode>, Option<KeyCode>),
     Wheel,
     Cycle(usize, usize),
 }
@@ -76,10 +70,6 @@ fn spec(name: &str) -> Option<KeyEvent> {
 
 /// Called only on program-owned hint lines, never on user or agent text.
 pub(super) fn hints(area: Rect, line: &Line) {
-    footer(area, line, None);
-}
-
-pub(super) fn footer(area: Rect, line: &Line, permission: Option<usize>) {
     let mut x = 0;
     for (i, span) in line.spans.iter().enumerate() {
         let start = x;
@@ -94,20 +84,12 @@ pub(super) fn footer(area: Rect, line: &Line, permission: Option<usize>) {
             }
             continue;
         }
-        if name == "/pause" {
-            hit(part(area, start, span.width() + line.spans.get(i + 1).map_or(0, |s| s.width())), Target::Console(Pointer::Pause));
-            continue;
-        }
         if name == "^s" {
             hit(part(area, start, span.width()), Target::Key(spec("ctrl+s").unwrap()));
             continue;
         }
         let label = line.spans.get(i + 1).map_or(0, |s| s.width());
         let rect = part(area, start, span.width() + label);
-        if name == "enter" && let Some(i) = permission {
-            hit(rect, Target::Console(Pointer::Permission(i)));
-            continue;
-        }
         let keys: &[&str] = match name {
             "↑↓" | "↑/↓" => &["↑", "↓"],
             "←→" | "←/→" => &["←", "→"],
@@ -137,7 +119,6 @@ pub(super) struct Mouse {
     pressed: Option<(Hit, Position)>,
     last: Option<(Instant, Position, Hit)>,
     scope: String,
-    request: Option<super::crew_card::Card>,
 }
 
 impl Mouse {
@@ -169,7 +150,7 @@ impl Mouse {
         use MouseEventKind::*;
         let pos = Position::new(event.column, event.row);
         let wheel = matches!(event.kind, ScrollUp | ScrollDown | ScrollLeft | ScrollRight);
-        let current = self.hits.iter().rev().find(|h| h.rect.contains(pos) && matches!(h.target, Target::Wheel | Target::Scroll(_) | Target::Cycle(..) | Target::Step(..)) == wheel);
+        let current = self.hits.iter().rev().find(|h| h.rect.contains(pos) && matches!(h.target, Target::Wheel | Target::Cycle(..)) == wheel);
         match event.kind {
             Down(MouseButton::Left) => self.pressed = current.cloned().map(|hit| (hit, pos)),
             Up(MouseButton::Left) => {
@@ -179,8 +160,7 @@ impl Mouse {
                     time.elapsed() < Duration::from_millis(450) && at.x.abs_diff(pos.x) <= 1 && at.y == pos.y
                 });
                 if let Some((_, _, last)) = previous {
-                    if pressed == last && matches!(pressed.target, Target::Row(..) | Target::Pick(_) | Target::New(..)
-                        | Target::Console(Pointer::Menu(..) | Pointer::Sub(_) | Pointer::Role(_) | Pointer::Approval(_))) {
+                    if pressed == last && matches!(pressed.target, Target::Row(..)) {
                         return Some((pressed.target, true));
                     }
                     return None;
@@ -203,32 +183,15 @@ impl App {
     pub(super) fn finish_mouse(&mut self, size: Rect) {
         let scope = match &self.dialog {
             Some(Dialog::Delete(d)) => format!("delete {} {}", d.sid, d.native),
-            Some(Dialog::StopCrew { sid }) => format!("stop {sid}"),
-            Some(Dialog::Settings(s)) => format!("settings {:?} {} {:?}", s.tab, s.sel, s.confirm),
+            Some(Dialog::Settings(s)) => format!("settings {:?} {}", s.tab, s.sel),
             Some(d) => format!("{:?}", std::mem::discriminant(d)),
             None if self.search.is_some() => "search".into(),
             None => match &self.screen {
                 Screen::List => format!("list {:?} {:?}", self.view, self.selected().map(|s| &s.id)),
                 Screen::Detail(d) => format!("detail {}", d.session.id),
-                Screen::Console(c) => c.pointer_scope(),
             },
         };
-        let request = match &self.screen { Screen::Console(c) => c.request(), _ => None };
-        if request != self.mouse.request.as_ref() {
-            self.mouse.pressed = None;
-            self.mouse.selection.clear();
-            self.mouse.request = request.cloned();
-        }
         self.mouse.finish(size, scope);
-    }
-
-    fn active_picker(&mut self) -> Option<&mut super::crew_picker::Picker> {
-        match &mut self.dialog {
-            Some(Dialog::Settings(d)) => d.picker.as_mut().map(|(_, p)| p),
-            Some(Dialog::CrewNew(d)) => d.picker_mut(),
-            None => if let Screen::Console(c) = &mut self.screen { c.picker_mut() } else { None },
-            _ => None,
-        }
     }
 
     pub(super) fn drag_mouse(&mut self, event: MouseEvent) -> bool {
@@ -243,7 +206,6 @@ impl App {
         use super::selection::Region;
         let Some((region, up)) = self.mouse.selection.step(now) else { return };
         match &mut self.screen {
-            Screen::Console(c) if self.dialog.is_none() => c.scroll_selection(region, up),
             Screen::Detail(d) if region == Region::Detail => {
                 d.scroll = if up { d.scroll.saturating_sub(1) } else { d.scroll + 1 };
             }
@@ -253,10 +215,6 @@ impl App {
 
     pub(super) fn on_mouse(&mut self, event: MouseEvent) {
         if !self.ctx.cfg.frag.mouse { return; }
-        if let Screen::Console(c) = &self.screen && self.mouse.request.as_ref() != c.request() {
-            self.mouse.pressed = None;
-            return;
-        }
         if matches!(event.kind, MouseEventKind::Drag(_)) { self.drag_mouse(event); return; }
         if !event.modifiers.is_empty() {
             self.mouse.pressed = None;
@@ -267,7 +225,7 @@ impl App {
         if matches!(event.kind, MouseEventKind::Down(_)) {
             self.mouse.clipboard.dismiss();
             if self.mouse.hits.iter().rev().any(|hit| hit.rect.contains(pos) && matches!(hit.target,
-                Target::Key(_) | Target::Status | Target::Console(Pointer::Permission(_) | Pointer::Option(_) | Pointer::Approval(_)))) {
+                Target::Key(_) | Target::Status)) {
                 self.mouse.selection.clear();
                 self.mouse.gesture(event);
                 return;
@@ -288,18 +246,6 @@ impl App {
             _ => KeyCode::Down,
         };
         match target {
-            Target::Console(pointer) => {
-                if let Screen::Console(c) = &mut self.screen && self.dialog.is_none() && self.mouse.request.as_ref() == c.request() {
-                    let result = c.pointer(&self.ctx, pointer, double);
-                    self.console_action(result);
-                }
-            }
-            Target::Scroll(pane) => {
-                if let Screen::Console(c) = &mut self.screen && self.dialog.is_none() {
-                    let result = c.wheel(&self.ctx, pane, direction);
-                    self.console_action(result);
-                }
-            }
             Target::Status => {}
             Target::Help => self.dialog = Some(Dialog::Help),
             Target::Key(key) => self.on_key(key),
@@ -319,31 +265,13 @@ impl App {
                     st.reload(&self.ctx, &self.cwd);
                 }
             }
-            Target::New(field, action) => {
-                if let Some(Dialog::CrewNew(form)) = &mut self.dialog
-                    && let Some(key) = form.click(&self.ctx, field, action, double)
-                { self.on_key(key.into()); }
-            }
-            Target::Step(up, down) => {
-                if let Some(key) = if direction == KeyCode::Up { up } else { down } { self.on_key(key.into()); }
-            }
-            Target::Pick(selection) => {
-                if let Some(picker) = self.active_picker() {
-                    picker.select(selection);
-                    if double { self.on_key(KeyCode::Enter.into()); }
-                }
-            }
             Target::Text(at) => {
-                if let Some(picker) = self.active_picker() { picker.place(at); return; }
                 if let Some(input) = match &mut self.dialog {
-                    Some(Dialog::CrewNew(d)) => d.edit_input(),
                     Some(Dialog::Rename(d)) => Some(&mut d.title),
                     Some(Dialog::Delete(d)) => Some(&mut d.typed),
                     Some(Dialog::PullRemote(d)) => { d.field = 1; Some(&mut d.cwd) }
                     Some(Dialog::Publish(d)) => { d.field = 1; Some(&mut d.topics_input) }
-                    Some(Dialog::Settings(d)) => d.editing.as_mut().map(|(_, input)| input),
-                    None => if let Screen::Console(c) = &mut self.screen { c.card_input() }
-                        else { self.search.as_mut().map(|s| &mut s.query) },
+                    None => self.search.as_mut().map(|s| &mut s.query),
                     _ => None,
                 } { input.place(at); }
             }
@@ -353,7 +281,6 @@ impl App {
                     Some(Dialog::Settings(st)) => {
                         st.sel = i;
                         st.copy = None;
-                        st.confirm = None;
                     }
                     Some(Dialog::Pick(p)) if p.stage == super::app::PickStage::Segment => p.seg_sel = i,
                     Some(Dialog::Pick(p)) => p.sel = i,

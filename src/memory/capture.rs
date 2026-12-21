@@ -305,7 +305,7 @@ pub fn capture_all_pending(
                     mc.method
              FROM sessions s
              LEFT JOIN memory_capture mc ON mc.session_id = s.id
-             WHERE s.status != 'trashed'
+             WHERE s.kind = 'chat' AND s.status != 'trashed'
                AND s.hidden IS NULL
                AND COALESCE((SELECT SUM(g.turns) FROM segments g WHERE g.session_id = s.id), 0) >= ?1
                AND (

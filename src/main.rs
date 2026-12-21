@@ -3,14 +3,14 @@
 mod adapters;
 mod cli;
 mod config;
-mod crew;
+mod catalog;
 mod curation;
 mod doctor;
 mod env;
 mod ingest;
 mod launch;
 mod live;
-mod query_child;
+use frag::query_child;
 mod llm;
 mod markers;
 mod mcp;
@@ -40,11 +40,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run or inspect an agent crew
-    Crew {
-        #[command(subcommand)]
-        cmd: crew::cli::CrewCmd,
-    },
+    /// Crew rebuild status
+    Crew,
     /// List sessions
     Ls {
         #[arg(long)]
@@ -345,9 +342,6 @@ enum SessionCmd {
         topic: Vec<String>,
         #[arg(long)]
         include_tools: bool,
-        /// Include recorded crew task diffs (up to 256 KiB)
-        #[arg(long)]
-        diffs: bool,
         #[arg(long)]
         redact: bool,
         #[arg(long)]
@@ -360,7 +354,7 @@ enum SessionCmd {
         #[arg(long)]
         topic: Option<String>,
     },
-    /// Pull a remote shared session snapshot into a local session (a crew snapshot opens read-only)
+    /// Pull a remote shared session snapshot into a local session
     Pull {
         snap_id: String,
         #[arg(long)]
@@ -424,7 +418,10 @@ fn main() -> Result<()> {
     }));
     let cli = Cli::parse();
     match cli.cmd {
-        Some(Cmd::Crew { cmd }) => crew::cli::run(cmd),
+        Some(Cmd::Crew) => {
+            println!("the crew is being rebuilt");
+            Ok(())
+        }
         Some(Cmd::Index { full }) => cli::index(full),
         Some(Cmd::Ls { agent, cwd, workspace, all, json }) => cli::ls(agent, cwd, workspace, all, json),
         Some(Cmd::Search { query, session, all, json }) => cli::search(query, session, all, json),
@@ -479,9 +476,9 @@ fn main() -> Result<()> {
             },
         },
         Some(Cmd::Session { cmd }) => match cmd {
-            SessionCmd::Share { sid, workspace, mode, topic, include_tools, diffs, redact, dry_run } => {
+            SessionCmd::Share { sid, workspace, mode, topic, include_tools, redact, dry_run } => {
                 cli::session_share(workspace::ShareSessionOpts {
-                    session: sid, workspace, mode, topics: topic, include_tools, diffs, redact, dry_run,
+                    session: sid, workspace, mode, topics: topic, include_tools, redact, dry_run,
                 })
             }
             SessionCmd::Ls { workspace, topic } => cli::session_ls(workspace, topic),
@@ -512,16 +509,6 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_crew_run_tasks() {
-        let cli = Cli::try_parse_from(["frag", "crew", "run-tasks", "abc", "2", "3"]).unwrap();
-        match cli.cmd {
-            Some(Cmd::Crew { cmd: crew::cli::CrewCmd::RunTasks { id, tasks } }) => assert_eq!((id.as_str(), tasks), ("abc", vec![2, 3])),
-            _ => panic!("expected Crew RunTasks"),
-        }
-        assert!(Cli::try_parse_from(["frag", "crew", "run-tasks", "abc"]).is_err());
-    }
 
     #[test]
     fn parses_memory_subcommands_and_defaults() {
@@ -653,7 +640,6 @@ mod tests {
             "--topic",
             "deploy",
             "--include-tools",
-            "--diffs",
             "--redact",
             "--dry-run",
         ])
@@ -667,7 +653,6 @@ mod tests {
                         mode,
                         topic,
                         include_tools,
-                        diffs,
                         redact,
                         dry_run,
                     },
@@ -677,7 +662,6 @@ mod tests {
                 assert_eq!(mode, "rw");
                 assert_eq!(topic, vec!["deploy"]);
                 assert!(include_tools);
-                assert!(diffs);
                 assert!(redact);
                 assert!(dry_run);
             }

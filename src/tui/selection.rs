@@ -7,7 +7,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Region { Chat, Plan, Patch, Role, Detail, Preview, Card, Dialog, HelpRight, Input, Message }
+pub(super) enum Region { Detail, Preview, Dialog, HelpRight, Input }
 
 #[derive(PartialEq, Eq)]
 struct Row {
@@ -24,9 +24,6 @@ pub(super) struct Document {
 }
 
 impl Document {
-    #[cfg(test)]
-    pub fn content(&self) -> &str { &self.text }
-
     pub fn skip(&mut self) { self.rows.push(None); }
 
     pub fn push(&mut self, x: isize, text: &str, soft: bool) {
@@ -250,7 +247,7 @@ impl Selection {
         if (up && area.top == 0) || (!up && (mark.pos.y < area.rect.bottom() - 1 || area.top >= max))
             || self.last_step.is_some_and(|t| now.duration_since(t) < Duration::from_millis(45)) { return None; }
         self.last_step = Some(now);
-        if matches!(area.region, Region::Dialog | Region::HelpRight | Region::Message | Region::Preview) {
+        if matches!(area.region, Region::Dialog | Region::HelpRight | Region::Preview) {
             let region = if area.region == Region::HelpRight { Region::Dialog } else { area.region };
             self.offset = Some((region, if up { area.top - 1 } else { area.top + 1 }));
         }
@@ -294,7 +291,7 @@ mod tests {
         let mut doc = Document::default();
         for &(text, soft) in lines { doc.push(0, text, soft); }
         begin(true, None);
-        register(Region::Chat, Rect::new(1, 1, 12, 3), 0, doc.into());
+        register(Region::Detail, Rect::new(1, 1, 12, 3), 0, doc.into());
         let mut s = Selection::default();
         s.finish();
         s
@@ -330,7 +327,7 @@ mod tests {
         let mut doc = Document::default();
         doc.push(0, "new", false);
         begin(true, None);
-        register(Region::Chat, Rect::new(1, 1, 12, 3), 0, doc.into());
+        register(Region::Detail, Rect::new(1, 1, 12, 3), 0, doc.into());
         s.finish();
         assert!(s.handle(event(Up(MouseButton::Left), 3, 1)).copy.is_none());
     }

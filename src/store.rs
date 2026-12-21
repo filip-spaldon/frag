@@ -301,7 +301,7 @@ fn migrate_v9(conn: &Connection) -> Result<()> {
     add_column(conn, "sessions", "kind", "TEXT NOT NULL DEFAULT 'chat' CHECK(kind IN ('chat','crew','role'))")?;
     add_column(conn, "sessions", "parent_id", "TEXT REFERENCES sessions(id) ON DELETE CASCADE")?;
     add_column(conn, "sessions", "role", "TEXT")?;
-    conn.execute_batch(include_str!("crew/schema.sql"))?;
+    conn.execute_batch(include_str!("legacy_crew_schema.sql"))?;
     Ok(())
 }
 
@@ -537,13 +537,11 @@ pub struct SegmentUpsert<'a> {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // row mirror; not every field is read yet
 pub struct SegmentRow {
     pub id: String,
     pub session_id: Option<String>,
     pub position: Option<i64>,
     pub agent: AgentKind,
-    pub native_id: String,
     pub transcript_path: String,
     pub cwd: String,
     pub origin: String,
@@ -555,10 +553,7 @@ pub struct SegmentRow {
     pub git_branch: Option<String>,
     pub started_at: Option<i64>,
     pub last_activity_at: Option<i64>,
-    pub context_tokens: Option<i64>,
-    pub dialog_chars: i64,
-    pub marker_chars: i64,
-    pub io_chars: i64,
+    #[cfg(test)]
     pub items_count: i64,
     pub turns: i64,
     /// Legacy transfers with coverage metadata keep the logical session's title.
@@ -566,7 +561,6 @@ pub struct SegmentRow {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // row mirror; not every field is read yet
 pub struct SessionRow {
     pub id: String,
     pub title: String,
@@ -594,7 +588,6 @@ pub struct SessionRow {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // row mirror; not every field is read yet
 pub struct ItemRow {
     pub id: i64,
     pub segment_id: String,
@@ -604,19 +597,15 @@ pub struct ItemRow {
     pub kind: ItemKind,
     pub text: Option<String>,
     pub tool_name: Option<String>,
-    pub tool_call_id: Option<String>,
     pub marker: Option<String>,
     /// Only loaded when requested (`with_io`).
     pub tool_input: Option<String>,
     pub tool_output: Option<String>,
     pub tool_error: Option<bool>,
-    pub chars: i64,
-    pub io_chars: i64,
     pub ts: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // row mirror; not every field is read yet
 pub struct SearchHit {
     pub item_id: i64,
     pub session_id: String,
@@ -649,15 +638,11 @@ pub struct SideRow {
 
 /// A side question matching a search.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // row mirror; not every field is read yet
 pub struct SideHit {
-    pub id: String,
     pub session_id: String,
-    pub segment_id: String,
     /// Session-global turn it follows (`SideRow::turn`).
     pub turn: i64,
     pub snippet: String,
-    pub agent: AgentKind,
     pub asked_at: Option<i64>,
 }
 
@@ -685,7 +670,6 @@ pub struct SessionFilter {
     /// Statuses to include; empty = active only.
     pub statuses: Vec<String>,
     pub visibility: Visibility,
-    pub exclude_crew_roles: bool,
     pub workspace: Option<String>,
     pub limit: Option<usize>,
 }
@@ -706,31 +690,6 @@ pub fn segment_id(agent: AgentKind, native_id: &str) -> String {
     format!("{}:{}", agent.as_str(), native_id)
 }
 
-fn hide_crew_native_row(conn: &Connection, agent: AgentKind, native_id: &str, crew_sid: &str, role: &str) -> Result<()> {
-    let seg = segment_id(agent, native_id);
-    conn.execute(
-        "UPDATE sessions
-         SET kind='role',
-             parent_id=CASE WHEN EXISTS(SELECT 1 FROM sessions p WHERE p.id=?2) THEN ?2 ELSE NULL END,
-             role=?3,
-             hidden='crew-role'
-         WHERE origin='external' AND kind='chat' AND named=0 AND keep=0
-           AND id=(SELECT session_id FROM segments WHERE id=?1)
-           AND (SELECT COUNT(*) FROM segments WHERE session_id=sessions.id)=1",
-        params![seg, crew_sid, role],
-    )?;
-    Ok(())
-}
-
-/// Records a native session started by a crew role and hides any standalone copy already indexed.
-pub(crate) fn record_crew_native(conn: &Connection, agent: AgentKind, native_id: &str, crew_sid: &str, role: &str) -> Result<()> {
-    conn.execute(
-        "INSERT OR IGNORE INTO crew_native_sessions(agent, native_id, crew_session_id, role)
-         VALUES(?1, ?2, ?3, ?4)",
-        params![agent.as_str(), native_id, crew_sid, role],
-    )?;
-    hide_crew_native_row(conn, agent, native_id, crew_sid, role)
-}
 
 pub(crate) fn rename_session(db: &Connection, session_id: &str, title: &str) -> Result<String> {
     let clean = title
@@ -782,6 +741,7 @@ pub(crate) struct DatabaseFile {
 }
 
 impl DatabaseFile {
+    #[cfg(test)]
     pub(crate) fn existing(path: &Path) -> Result<Self> {
         Self::resolve(path, false)
     }
@@ -841,7 +801,7 @@ impl Store {
         Ok(Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?)
     }
 
-    #[allow(dead_code)] // used by tests
+    #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?, None)
     }
@@ -875,7 +835,7 @@ impl Store {
             }
             // Also install additive memory and crew tables on the first open after an upgrade.
             conn.execute_batch(MEMORY_SCHEMA)?;
-            conn.execute_batch(include_str!("crew/schema.sql"))?;
+            conn.execute_batch(include_str!("legacy_crew_schema.sql"))?;
         }
         Ok(Store { conn })
     }
@@ -1123,8 +1083,7 @@ impl Store {
         let segments = self.session_segments(session_id)?;
         let io_cols = if with_io { "tool_input, tool_output" } else { "NULL, NULL" };
         let sql = format!(
-            "SELECT id, segment_id, turn, kind, text, tool_name, tool_call_id, marker, {io_cols},
-                    tool_error, chars, io_chars, ts
+            "SELECT id, segment_id, turn, kind, text, tool_name, marker, {io_cols}, tool_error, ts
              FROM items WHERE segment_id=?1 ORDER BY ord"
         );
         let mut st = self.conn.prepare_cached(&sql)?;
@@ -1140,14 +1099,11 @@ impl Store {
                     kind: ItemKind::parse(&r.get::<_, String>(3)?).unwrap_or(ItemKind::Injected),
                     text: r.get(4)?,
                     tool_name: r.get(5)?,
-                    tool_call_id: r.get(6)?,
-                    marker: r.get(7)?,
-                    tool_input: r.get(8)?,
-                    tool_output: r.get(9)?,
-                    tool_error: r.get::<_, Option<i64>>(10)?.map(|v| v != 0),
-                    chars: r.get(11)?,
-                    io_chars: r.get(12)?,
-                    ts: r.get(13)?,
+                    marker: r.get(6)?,
+                    tool_input: r.get(7)?,
+                    tool_output: r.get(8)?,
+                    tool_error: r.get::<_, Option<i64>>(9)?.map(|v| v != 0),
+                    ts: r.get(10)?,
                 })
             })?;
             per_seg.push(rows.collect::<rusqlite::Result<_>>()?);
@@ -1202,47 +1158,6 @@ impl Store {
         )?)
     }
 
-    /// Hides an already-indexed standalone external session that belongs to a crew role.
-    pub fn hide_crew_native_copy(&self, agent: AgentKind, native_id: &str) -> Result<()> {
-        let owner: Option<(String, String)> = self
-            .conn
-            .query_row(
-                "SELECT crew_session_id, role FROM crew_native_sessions WHERE agent=?1 AND native_id=?2
-                 UNION ALL
-                 SELECT session_id, role FROM crew_roles WHERE agent=?1 AND native_id=?2
-                 LIMIT 1",
-                params![agent.as_str(), native_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((crew_sid, role)) = owner else { return Ok(()) };
-        hide_crew_native_row(&self.conn, agent, native_id, &crew_sid, &role)
-    }
-
-    /// Backfills `crew_native_sessions` from `crew_roles` and hides any previously indexed
-    /// standalone copies of crew-role native sessions.
-    pub fn hide_all_crew_native_copies(&self) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO crew_native_sessions(agent, native_id, crew_session_id, role)
-             SELECT agent, native_id, session_id, role
-             FROM crew_roles
-             WHERE agent IS NOT NULL AND native_id IS NOT NULL AND native_id != ''",
-            [],
-        )?;
-        let rows: Vec<(String, String, String, String)> = {
-            let mut st = self.conn.prepare(
-                "SELECT agent, native_id, crew_session_id, role FROM crew_native_sessions",
-            )?;
-            let mapped = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-            mapped.collect::<rusqlite::Result<_>>()?
-        };
-        for (agent_s, native_id, crew_sid, role) in rows {
-            if let Some(agent) = AgentKind::parse(&agent_s) {
-                hide_crew_native_row(&self.conn, agent, &native_id, &crew_sid, &role)?;
-            }
-        }
-        Ok(())
-    }
 
     /// Stores the side questions asked in the conversation `parent_native_id` of `agent`, read
     /// from `source`. Re-reading a question updates it; a known answer is never cleared.
@@ -1345,12 +1260,12 @@ impl Store {
             extra_where.push_str(&format!(" AND s.workspace = ?{}", params_vec.len()));
         }
         let sql = format!(
-            "SELECT q.id, g.session_id, q.segment_id, snippet(side_fts, -1, '«', '»', '…', 16), q.agent, q.asked_at
+            "SELECT g.session_id, snippet(side_fts, -1, '«', '»', '…', 16), q.asked_at
              FROM side_fts
              JOIN side_questions q ON q.rowid = side_fts.rowid
              JOIN segments g ON g.id = q.segment_id
              JOIN sessions s ON s.id = g.session_id
-             WHERE side_fts MATCH ?1 AND s.status != 'trashed'{extra_where} {}
+             WHERE side_fts MATCH ?1 AND s.kind='chat' AND s.status != 'trashed'{extra_where} {}
              ORDER BY rank LIMIT {limit}",
             if include_hidden { "" } else { "AND s.hidden IS NULL" },
         );
@@ -1358,13 +1273,10 @@ impl Store {
         let mut hits: Vec<SideHit> = st
             .query_map(rusqlite::params_from_iter(params_vec), |r| {
                 Ok(SideHit {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    segment_id: r.get(2)?,
+                    session_id: r.get(0)?,
                     turn: 0,
-                    snippet: r.get(3)?,
-                    agent: AgentKind::parse(&r.get::<_, String>(4)?).unwrap_or(AgentKind::Claude),
-                    asked_at: r.get(5)?,
+                    snippet: r.get(1)?,
+                    asked_at: r.get(2)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -1393,39 +1305,6 @@ impl Store {
                    AND model<>'' AND model NOT LIKE '<%' ORDER BY COALESCE(last_activity_at,0) DESC LIMIT 1",
                 [agent.as_str()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?)
-    }
-
-    /// One item with full tool I/O.
-    #[allow(dead_code)]
-    pub fn item(&self, id: i64) -> Result<Option<ItemRow>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT i.id, i.segment_id, i.turn, i.kind, i.text, i.tool_name, i.tool_call_id, i.marker,
-                        i.tool_input, i.tool_output, i.tool_error, i.chars, i.io_chars, i.ts, g.agent
-                 FROM items i JOIN segments g ON g.id=i.segment_id WHERE i.id=?1",
-                [id],
-                |r| {
-                    Ok(ItemRow {
-                        id: r.get(0)?,
-                        segment_id: r.get(1)?,
-                        turn: r.get(2)?,
-                        kind: ItemKind::parse(&r.get::<_, String>(3)?).unwrap_or(ItemKind::Injected),
-                        text: r.get(4)?,
-                        tool_name: r.get(5)?,
-                        tool_call_id: r.get(6)?,
-                        marker: r.get(7)?,
-                        tool_input: r.get(8)?,
-                        tool_output: r.get(9)?,
-                        tool_error: r.get::<_, Option<i64>>(10)?.map(|v| v != 0),
-                        chars: r.get(11)?,
-                        io_chars: r.get(12)?,
-                        ts: r.get(13)?,
-                        agent: AgentKind::parse(&r.get::<_, String>(14)?).unwrap_or(AgentKind::Claude),
-                    })
-                },
             )
             .optional()?)
     }
@@ -1498,7 +1377,7 @@ impl Store {
 
     pub fn session_by_remote_snap(&self, workspace: &str, snap_id: &str) -> Result<Option<SessionRow>> {
         let mut rows = self.query_sessions(
-            "WHERE s.workspace = ?1 AND s.remote_snap_id = ?2 AND s.status != 'trashed'",
+            "WHERE s.kind='chat' AND s.workspace = ?1 AND s.remote_snap_id = ?2 AND s.status != 'trashed'",
             &[&workspace, &snap_id],
             Some(1),
         )?;
@@ -1518,7 +1397,7 @@ impl Store {
         let mut counts = [0usize; 4];
         let mut st = self.conn.prepare(
             "SELECT status, hidden IS NOT NULL, COUNT(*) FROM sessions
-             WHERE (?1 IS NULL OR workspace = ?1) AND kind<>'role'
+             WHERE (?1 IS NULL OR workspace = ?1) AND kind='chat'
              GROUP BY status, hidden IS NOT NULL",
         )?;
         let rows = st.query_map([workspace], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, i64>(2)?)))?;
@@ -1536,11 +1415,6 @@ impl Store {
         Ok(counts)
     }
 
-    pub fn has_crew(&self, sid: &str) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM crews WHERE session_id=?1)",
-            [sid], |r| r.get(0))?)
-    }
-
     /// True for a crew or one of its role sessions.
     pub fn is_crew_session(&self, sid: &str) -> Result<bool> {
         Ok(self.conn.query_row(
@@ -1550,13 +1424,6 @@ impl Store {
 
     /// Moves a segment to the end of a session. An external session left empty is deleted.
     pub fn attach_segment(&self, segment_id: &str, session_id: &str) -> Result<()> {
-        // A crew role session holds only the frag-owned transcript the crew engine writes;
-        // native files never attach to it (SPEC: Review 4).
-        let owned: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?2 AND hidden='crew-role')
-               AND NOT EXISTS(SELECT 1 FROM segments WHERE id=?1 AND source='crew')",
-            params![segment_id, session_id], |r| r.get(0))?;
-        ensure!(!owned, "native transcripts never attach to a crew role session");
         let prev: Option<String> = self
             .conn
             .query_row("SELECT session_id FROM segments WHERE id=?1", [segment_id], |r| r.get(0))
@@ -1711,7 +1578,7 @@ impl Store {
                         s.origin='external' AND s.keep=0 AND (s.hidden IS NULL OR s.hidden='copy')
                           AND NOT EXISTS (SELECT 1 FROM launches l WHERE l.session_id=s.id),
                         s.hidden IS NULL OR s.hidden='copy'
-                 FROM sessions s WHERE s.status != 'trashed'",
+                 FROM sessions s WHERE s.kind='chat' AND s.status != 'trashed'",
             )?;
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<rusqlite::Result<_>>()?
@@ -1778,7 +1645,7 @@ impl Store {
 
     /// Shows a hidden session for good: the curation rules skip it from now on.
     pub fn set_keep(&self, session_id: &str) -> Result<()> {
-        self.conn.execute("UPDATE sessions SET keep=1, hidden=NULL WHERE id=?1 AND kind<>'role'", [session_id])?;
+        self.conn.execute("UPDATE sessions SET keep=1, hidden=NULL WHERE id=?1 AND kind='chat'", [session_id])?;
         Ok(())
     }
 
@@ -1791,21 +1658,10 @@ impl Store {
     /// `active` | `archived` | `trashed`
     pub fn set_status(&self, session_id: &str, status: &str) -> Result<()> {
         let trashed_at = (status == "trashed").then(now_ms);
-        // Crew role sessions follow their crew only when they were in the crew's old state,
-        // so a role session trashed on its own stays in the trash when the crew comes back.
-        let old: Option<(String, Option<i64>)> = self.conn.query_row(
-            "SELECT status, trashed_at FROM sessions WHERE id=?1", [session_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         self.conn.execute(
             "UPDATE sessions SET status=?2, trashed_at=?3, updated_at=?4 WHERE id=?1",
             params![session_id, status, trashed_at, now_ms()],
         )?;
-        if let Some((old_status, old_trashed_at)) = old {
-            self.conn.execute(
-                "UPDATE sessions SET status=?2, trashed_at=?3, updated_at=?4
-                 WHERE parent_id=?1 AND status=?5 AND trashed_at IS ?6",
-                params![session_id, status, trashed_at, now_ms(), old_status, old_trashed_at],
-            )?;
-        }
         Ok(())
     }
 
@@ -1820,23 +1676,18 @@ impl Store {
     pub fn purge_session(&self, session_id: &str) -> Result<()> {
         let tx = self.immediate_tx()?;
         tx.execute(
-            "DELETE FROM ingest_state WHERE path IN (SELECT transcript_path FROM segments WHERE session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent_id=?1))",
+            "DELETE FROM ingest_state WHERE path IN (SELECT transcript_path FROM segments WHERE session_id=?1)",
             [session_id],
         )?;
-        tx.execute("DELETE FROM segments WHERE session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent_id=?1)", [session_id])?;
+        tx.execute("DELETE FROM segments WHERE session_id=?1", [session_id])?;
         tx.execute("DELETE FROM sessions WHERE id=?1", [session_id])?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn session_children(&self, id: &str) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare("SELECT id FROM sessions WHERE parent_id=?1 ORDER BY id")?;
-        Ok(st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
-    }
-
     /// Resolves a full id or a unique prefix.
     pub fn resolve_session(&self, id_or_prefix: &str) -> Result<String> {
-        let mut st = self.conn.prepare_cached("SELECT id FROM sessions WHERE id LIKE ?1 || '%' LIMIT 2")?;
+        let mut st = self.conn.prepare_cached("SELECT id FROM sessions WHERE kind='chat' AND id LIKE ?1 || '%' LIMIT 2")?;
         let ids: Vec<String> = st
             .query_map([id_or_prefix], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -1871,20 +1722,14 @@ impl Store {
 
     fn query_sessions(&self, where_: &str, args: &[&dyn rusqlite::ToSql], limit: Option<usize>) -> Result<Vec<SessionRow>> {
         let limit = limit.map(|l| format!(" LIMIT {l}")).unwrap_or_default();
-        // A crew has no segments of its own: its size and turns are those of its Chat. The role
-        // transcripts would count every prompt and crew card again.
-        let chat = |kinds: &str| format!(
-            "(SELECT COALESCE(SUM(length(text)),0) FROM crew_events WHERE session_id=s.id AND kind IN ({kinds}))");
         let sql = format!(
             "SELECT s.id, s.title, {SESSION_CWD}, s.origin, s.status, s.created_at, s.updated_at,
                     (SELECT group_concat(agent, ',') FROM (SELECT agent FROM segments WHERE session_id=s.id ORDER BY position)),
                     (SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id),
-                    CASE s.kind WHEN 'crew' THEN {} ELSE (SELECT COALESCE(SUM(dialog_chars),0) FROM segments WHERE session_id=s.id) END,
-                    CASE s.kind WHEN 'crew' THEN {} ELSE (SELECT COALESCE(SUM(marker_chars),0) FROM segments WHERE session_id=s.id) END,
-                    (SELECT COALESCE(SUM(io_chars),0) FROM segments WHERE session_id=s.id
-                        OR (s.kind='crew' AND session_id IN (SELECT id FROM sessions WHERE parent_id=s.id))),
-                    CASE s.kind WHEN 'crew' THEN (SELECT COUNT(*) FROM crew_events WHERE session_id=s.id AND kind='user')
-                        ELSE (SELECT COALESCE(SUM(turns),0) FROM segments WHERE session_id=s.id) END,
+                    (SELECT COALESCE(SUM(dialog_chars),0) FROM segments WHERE session_id=s.id),
+                    (SELECT COALESCE(SUM(marker_chars),0) FROM segments WHERE session_id=s.id),
+                    (SELECT COALESCE(SUM(io_chars),0) FROM segments WHERE session_id=s.id),
+                    (SELECT COALESCE(SUM(turns),0) FROM segments WHERE session_id=s.id),
                     s.hidden,
                     s.workspace,
                     s.share_mode,
@@ -1895,7 +1740,6 @@ impl Store {
                     s.redact_on_push
              FROM sessions s {where_}
              ORDER BY COALESCE((SELECT MAX(last_activity_at) FROM segments WHERE session_id=s.id), s.updated_at) DESC{limit}",
-            chat("'user','message'"), chat("'tool_start','subagent_start','snapshot_tool'"),
         );
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map(args, |r| {
@@ -1944,7 +1788,7 @@ impl Store {
 
     /// `search` for a launched agent (MCP): tool calls and outputs too, but stored reasoning is
     /// never handed out.
-    #[allow(dead_code)] // used by tests
+    #[cfg(test)]
     pub fn search_for_agent(&self, query: &str, session: Option<&str>, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
         self.search_for_agent_in_workspace(query, session, None, limit, include_hidden)
     }
@@ -1954,7 +1798,7 @@ impl Store {
     }
 
     /// The newest `limit` matches.
-    #[allow(dead_code)] // used by tests
+    #[cfg(test)]
     pub fn search_newest(&self, query: &str, limit: usize, include_hidden: bool) -> Result<Vec<SearchHit>> {
         self.search_newest_in_workspace(query, None, limit, include_hidden)
     }
@@ -1995,7 +1839,7 @@ impl Store {
              JOIN items i ON i.id = items_fts.rowid
              JOIN segments g ON g.id = i.segment_id
              JOIN sessions s ON s.id = g.session_id
-             WHERE items_fts MATCH ?1 AND s.status != 'trashed' AND i.kind != 'injected'{extra_where} {} {}
+             WHERE items_fts MATCH ?1 AND s.kind='chat' AND s.status != 'trashed' AND i.kind != 'injected'{extra_where} {} {}
              ORDER BY {order} LIMIT {limit}",
             if include_hidden { "" } else { "AND s.hidden IS NULL" },
             match within {
@@ -2096,10 +1940,7 @@ const SESSION_CWD: &str = "COALESCE(
 fn filter_sql(f: &SessionFilter) -> (String, Vec<String>) {
     let statuses = if f.statuses.is_empty() { vec!["active".to_string()] } else { f.statuses.clone() };
     let list = statuses.iter().map(|s| format!("'{}'", s.replace('\'', ""))).collect::<Vec<_>>().join(",");
-    let mut where_ = format!("WHERE s.status IN ({list})");
-    if f.exclude_crew_roles {
-        where_.push_str(" AND s.kind<>'role'");
-    }
+    let mut where_ = format!("WHERE s.kind='chat' AND s.status IN ({list})");
     match f.visibility {
         Visibility::Shown => where_.push_str(" AND s.hidden IS NULL"),
         Visibility::Hidden => where_.push_str(" AND s.hidden IS NOT NULL"),
@@ -2135,9 +1976,9 @@ fn normalize_share_mode(mode: &str) -> Result<&'static str> {
     }
 }
 
-const SEGMENT_SELECT: &str = "SELECT id, session_id, position, agent, native_id, transcript_path, cwd, origin,
+const SEGMENT_SELECT: &str = "SELECT id, session_id, position, agent, transcript_path, cwd, origin,
     transferred_from, import_bytes, title, model, effort, git_branch, started_at, last_activity_at,
-    context_tokens, dialog_chars, marker_chars, io_chars, items_count, turns, covers IS NOT NULL FROM segments";
+    turns, items_count, covers IS NOT NULL FROM segments";
 
 fn segment_from_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
     Ok(SegmentRow {
@@ -2145,25 +1986,21 @@ fn segment_from_row(r: &rusqlite::Row) -> rusqlite::Result<SegmentRow> {
         session_id: r.get(1)?,
         position: r.get(2)?,
         agent: AgentKind::parse(&r.get::<_, String>(3)?).unwrap_or(AgentKind::Claude),
-        native_id: r.get(4)?,
-        transcript_path: r.get(5)?,
-        cwd: r.get(6)?,
-        origin: r.get(7)?,
-        transferred_from: r.get(8)?,
-        import_bytes: r.get(9)?,
-        title: r.get(10)?,
-        model: r.get(11)?,
-        effort: r.get(12)?,
-        git_branch: r.get(13)?,
-        started_at: r.get(14)?,
-        last_activity_at: r.get(15)?,
-        context_tokens: r.get(16)?,
-        dialog_chars: r.get(17)?,
-        marker_chars: r.get(18)?,
-        io_chars: r.get(19)?,
-        items_count: r.get(20)?,
-        turns: r.get(21)?,
-        legacy_coverage: r.get(22)?,
+        transcript_path: r.get(4)?,
+        cwd: r.get(5)?,
+        origin: r.get(6)?,
+        transferred_from: r.get(7)?,
+        import_bytes: r.get(8)?,
+        title: r.get(9)?,
+        model: r.get(10)?,
+        effort: r.get(11)?,
+        git_branch: r.get(12)?,
+        started_at: r.get(13)?,
+        last_activity_at: r.get(14)?,
+        #[cfg(test)]
+        items_count: r.get(16)?,
+        turns: r.get(15)?,
+        legacy_coverage: r.get(17)?,
     })
 }
 
@@ -2191,7 +2028,8 @@ impl Store {
             "SELECT g.model, COALESCE(g.last_activity_at, g.started_at), g.dialog_chars + g.marker_chars, g.turns
              FROM segments g
              LEFT JOIN sessions s ON s.id = g.session_id
-             WHERE g.agent = ?1 AND COALESCE(s.status, 'active') != 'trashed'",
+             WHERE g.agent = ?1 AND COALESCE(s.status, 'active') != 'trashed'
+               AND COALESCE(s.kind, 'chat') = 'chat'",
         )?;
         let rows = stmt.query_map([agent.as_str()], |r| {
             Ok((
@@ -2260,7 +2098,6 @@ impl Store {
         })
     }
 
-    #[allow(dead_code)] // Phase 1; wired in Phase 2
     pub fn upsert_shared_session_cache(&self, row: &SharedSessionCacheRow) -> Result<()> {
         self.conn.execute(
             "INSERT INTO shared_sessions_cache (
@@ -2302,13 +2139,13 @@ impl Store {
     pub fn list_shared_sessions_cache(&self, workspace: Option<&str>) -> Result<Vec<SharedSessionCacheRow>> {
         if let Some(ws) = workspace {
             let mut st = self.conn.prepare(&format!(
-                "{SHARED_SESSION_SELECT} WHERE workspace = ?1 ORDER BY updated_at DESC, id ASC"
+                "{SHARED_SESSION_SELECT} WHERE workspace = ?1 AND NOT ({LEGACY_CREW_CACHE}) ORDER BY updated_at DESC, id ASC"
             ))?;
             let rows = st.query_map([ws], shared_session_from_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         } else {
             let mut st = self.conn.prepare(&format!(
-                "{SHARED_SESSION_SELECT} ORDER BY updated_at DESC, id ASC"
+                "{SHARED_SESSION_SELECT} WHERE NOT ({LEGACY_CREW_CACHE}) ORDER BY updated_at DESC, id ASC"
             ))?;
             let rows = st.query_map([], shared_session_from_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -2326,7 +2163,7 @@ impl Store {
             .optional()?)
     }
 
-    #[allow(dead_code)] // Phase 1; wired in Phase 2
+    #[cfg(test)]
     pub fn set_memory_topics(&self, page_path: &str, topics: &[String]) -> Result<()> {
         let tx = self.immediate_tx()?;
         tx.execute("DELETE FROM memory_topics WHERE page_path = ?1", [page_path])?;
@@ -2343,7 +2180,6 @@ impl Store {
         Ok(())
     }
 
-    #[allow(dead_code)] // Phase 1; wired in Phase 2
     pub fn list_memory_topics(&self, page_path: &str) -> Result<Vec<String>> {
         let mut st = self
             .conn
@@ -2353,6 +2189,8 @@ impl Store {
     }
 }
 
+// Legacy crew snapshots and their list-only placeholders are objects.
+const LEGACY_CREW_CACHE: &str = "substr(ltrim(turns_json),1,1) = '{'";
 const SHARED_SESSION_SELECT: &str = "SELECT id, workspace, title, summary, topics_json, shared_by,
     access_mode, locked_by, lock_expires_at, version, turns_json, tools_included, updated_at
     FROM shared_sessions_cache";
@@ -2382,6 +2220,50 @@ mod tests {
 
     fn item(r: &str, kind: ItemKind, text: &str, starts: bool) -> ParsedItem {
         ParsedItem { source_ref: r.into(), kind, text: Some(text.into()), tool: None, ts: None, starts_turn: starts }
+    }
+
+    #[test]
+    fn ordinary_sessions_work_without_a_crew() -> Result<()> {
+        let st = Store::open_in_memory()?;
+        let dir = tempfile::tempdir()?;
+        let paths = crate::config::Paths::with_home(dir.path());
+        let meta = SegmentMeta { title: Some("Session".into()), ..Default::default() };
+        let mut sessions = Vec::new();
+        for native_id in ["ordinary", "legacy", "legacy-role"] {
+            let seg = st.upsert_segment(&SegmentUpsert {
+                agent: AgentKind::Claude, native_id, transcript_path: "/fixture", cwd: "/work", meta: &meta,
+            })?;
+            st.insert_items(&seg, &[item("1", ItemKind::User, "pelican fixture", true)])?;
+            st.refresh_segment_stats(&seg)?;
+            sessions.push(st.ensure_session_for_segment(&seg)?);
+        }
+        let [chat, crew, role] = sessions.as_slice() else { unreachable!() };
+        st.conn.execute("UPDATE sessions SET kind='crew' WHERE id=?1", [crew])?;
+        st.conn.execute("UPDATE sessions SET kind='role', parent_id=?2, role='executor', hidden='crew-role' WHERE id=?1",
+            [role, crew])?;
+        st.conn.execute("INSERT INTO crews(session_id,status,preset,roles_json,approvals,changes_mode,tracked_json,budget_json,runtime_json,created_at,updated_at)
+            VALUES(?1,'idle','default','{}','auto','off','[]','{}','{}',1,1)", [crew])?;
+
+        let listed = st.list_sessions(&SessionFilter { visibility: Visibility::Any, ..Default::default() })?;
+        assert_eq!(listed.iter().map(|row| &row.id).collect::<Vec<_>>(), vec![chat]);
+        assert_eq!(st.view_counts_for_workspace(Some("personal"))?, [1, 0, 0, 0]);
+        let hits = st.search("pelican", None, 10, true)?;
+        assert_eq!(hits.iter().map(|hit| &hit.session_id).collect::<Vec<_>>(), vec![chat]);
+        let shown = st.resolve_session(chat)?;
+        assert_eq!(st.session_items(&shown, false)?[0].text.as_deref(), Some("pelican fixture"));
+        assert!(st.resolve_session(crew).is_err());
+        assert!(st.resolve_session(role).is_err());
+        st.set_status(&shown, "archived")?;
+        assert_eq!(st.session(&shown)?.status, "archived");
+        assert_eq!(st.session(crew)?.status, "active");
+        paths.ensure()?;
+        std::fs::create_dir_all(&paths.config_dir)?;
+        std::fs::write(paths.config_dir.join("config.toml"), "[crew]\napprovals = 'obsolete'\n")?;
+        let cfg = crate::config::Config::load(&paths)?;
+        let instructions = crate::settings::entries(&paths, &cfg, crate::settings::Tab::Instructions, dir.path());
+        assert_eq!(instructions[0].name, "AGENTS.md");
+        assert!(!crate::settings::Tab::ALL.iter().any(|tab| tab.title() == "Roles"));
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -3270,7 +3152,7 @@ mod crew_migration_tests {
     use super::*;
 
     #[test]
-    fn v8_upgrade_preserves_chats_and_cascades_crew_lifecycle() -> Result<()> {
+    fn v8_upgrade_preserves_chats_and_legacy_schema() -> Result<()> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(MEMORY_SCHEMA)?;
@@ -3282,17 +3164,8 @@ mod crew_migration_tests {
         assert_eq!(store.conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 9);
         let kind: String = store.conn.query_row("SELECT kind FROM sessions WHERE id='old'", [], |r| r.get(0))?;
         assert_eq!(kind, "chat");
-        store.conn.execute("UPDATE sessions SET kind='crew' WHERE id='old'", [])?;
-        store.conn.execute("INSERT INTO sessions(id,title,cwd,created_at,updated_at,kind,parent_id,role,hidden)
-            VALUES('child','Executor','/work',1,1,'role','old','executor','crew-role')", [])?;
-        store.set_keep("child")?;
-        assert_eq!(store.session("child")?.hidden.as_deref(), Some("crew-role"));
-        for status in ["archived", "trashed", "active"] {
-            store.set_status("old", status)?;
-            assert_eq!(store.session("child")?.status, status);
-        }
-        store.purge_session("old")?;
-        assert!(store.session("child").is_err());
+        let count: i64 = store.conn.query_row("SELECT COUNT(*) FROM crews", [], |r| r.get(0))?;
+        assert_eq!(count, 0);
         Ok(())
     }
 }

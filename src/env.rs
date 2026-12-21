@@ -39,7 +39,6 @@ pub fn codex_hooks(paths: &Paths) -> PathBuf {
 #[derive(Clone, Debug, Default)]
 pub struct Plugin {
     pub id: String,
-    pub install_path: PathBuf,
     pub skills: Vec<PathBuf>,
     pub agents: Vec<PathBuf>,
     pub commands: usize,
@@ -78,7 +77,6 @@ pub fn claude_plugins(paths: &Paths) -> Vec<Plugin> {
         }
         out.push(Plugin {
             id: id.clone(),
-            install_path: path.clone(),
             skills: entries("skills", &|p: &Path| p.join("SKILL.md").is_file()),
             agents: entries("agents", &|p: &Path| p.extension().is_some_and(|x| x == "md")),
             commands: entries("commands", &|p: &Path| p.is_file()).len(),

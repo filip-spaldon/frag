@@ -1,21 +1,8 @@
 //! Terminal UI (SPEC §14). `app` holds state and key handling, `ui` draws, `theme` has the styles.
 
 pub mod app;
-mod background;
 mod clipboard;
-mod console;
-mod crew_card;
-mod crew_chat;
-mod crew_diff;
-mod crew_host;
-mod crew_input;
-pub mod path_search;
-mod crew_new;
-mod crew_picker;
-mod crew_quota;
-mod crew_notify;
-mod crew_state;
-mod markdown;
+mod input;
 mod mouse;
 mod selection;
 pub mod theme;
@@ -59,14 +46,13 @@ fn leave() {
     let _ = execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen, SetCursorStyle::DefaultUserShape, Show);
 }
 
-fn enter(term: Option<&mut Term>) -> Result<background::Startup> {
+fn enter(term: Option<&mut Term>) -> Result<()> {
     enable_raw_mode()?;
-    let startup = if term.is_none() { background::probe() } else { background::Startup::default() };
     execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste, SetCursorStyle::SteadyBlock)?;
     if let Some(t) = term {
         t.clear()?;
     }
-    Ok(startup)
+    Ok(())
 }
 
 fn draw(term: &mut Term, app: &mut App) -> Result<()> {
@@ -98,13 +84,12 @@ pub fn run() -> Result<()> {
     }));
     let previous = unsafe { libc::signal(libc::SIGTSTP, suspend_request as *const () as libc::sighandler_t) };
     let res = (|| -> Result<()> {
-        let startup = enter(None)?;
+        enter(None)?;
         let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
         let mut app = App::new(ctx);
         app.live = crate::live::Live::start(&app.ctx.paths);
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
-        app.resume_rate_limited();
-        let res = event_loop(&mut term, &mut app, startup, previous);
+        let res = event_loop(&mut term, &mut app, previous);
         app.shutdown();
         res
     })();
@@ -127,13 +112,10 @@ fn should_suspend(app: &App, key: event::KeyEvent) -> bool {
         && !crate::config::KeyAction::ALL.iter().any(|&a| app.ctx.cfg.keys.matches(a, key))
 }
 
-fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, previous: libc::sighandler_t) -> Result<()> {
-    let background::Startup { mut keys, mut late } = startup;
-    // Start the window after indexing, since replies may already be queued on stdin.
-    let expires = Instant::now() + Duration::from_secs(2);
+fn event_loop(term: &mut Term, app: &mut App, previous: libc::sighandler_t) -> Result<()> {
     let mut captured = false;
     while !app.quit {
-        if SUSPEND.swap(false, Ordering::Relaxed) && app.can_suspend() {
+        if SUSPEND.swap(false, Ordering::Relaxed) {
             app.mouse.reset();
             leave();
             captured = false;
@@ -175,40 +157,32 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
             continue;
         }
         if let Some(p) = app.pending.take() {
-            match p {
-                app::Pending::Edit { .. } | app::Pending::CrewEdit { .. } => {
-                    // Suspend: normal screen, cooked mode, visible cursor.
-                    app.mouse.reset();
-                    leave();
-                    captured = false;
-                    if previous != libc::SIG_ERR { unsafe { libc::signal(libc::SIGTSTP, previous); } }
-                    app.execute(p);
-                    unsafe { libc::signal(libc::SIGTSTP, suspend_request as *const () as libc::sighandler_t); }
-                    enter(Some(term))?;
-                }
-            }
+            // Suspend: normal screen, cooked mode, visible cursor.
+            app.mouse.reset();
+            leave();
+            captured = false;
+            if previous != libc::SIG_ERR { unsafe { libc::signal(libc::SIGTSTP, previous); } }
+            app.execute(p);
+            unsafe { libc::signal(libc::SIGTSTP, suspend_request as *const () as libc::sighandler_t); }
+            enter(Some(term))?;
             continue;
         }
-        if late.is_some() && Instant::now() >= expires && let Some(filter) = late.take() {
-            filter.expire(&mut keys);
-        }
-        let mut wait = Duration::from_millis(if animating { 33 } else { 500 });
-        if late.is_some() {
-            wait = wait.min(expires.saturating_duration_since(Instant::now()));
-        }
+        let wait = Duration::from_millis(if animating { 33 } else { 500 });
         let tick = Instant::now() + wait;
-        if keys.is_empty() && event::poll(wait)? {
+        if event::poll(wait)? {
             // Process a burst of drag reports before drawing, without delaying a release.
             let until = Instant::now() + Duration::from_millis(8);
             let mut moved = false;
             loop {
                 match event::read()? {
                     Event::Key(key) => {
-                        if let Some(filter) = &mut late {
-                            if filter.feed(key, &mut keys) { late = None; }
+                        app.mouse.cancel_press();
+                        if should_suspend(app, key) {
+                            SUSPEND.store(true, Ordering::Relaxed);
                         } else {
-                            keys.push(key);
+                            app.on_key(key);
                         }
+                        break;
                     }
                     Event::Mouse(mouse) if captured && matches!(mouse.kind,
                         event::MouseEventKind::Moved | event::MouseEventKind::Drag(_)) => {
@@ -222,21 +196,11 @@ fn event_loop(term: &mut Term, app: &mut App, startup: background::Startup, prev
                         app.on_mouse(mouse);
                         break;
                     }
-                    Event::Paste(text) => { app.mouse.reset(); app.on_paste(&text); }
-                    Event::Resize(..) | Event::FocusLost => app.mouse.reset(),
-                    _ => {}
+                    Event::Paste(text) => { app.mouse.reset(); app.on_paste(&text); break; }
+                    Event::Resize(..) | Event::FocusLost => { app.mouse.reset(); break; }
+                    _ => break,
                 }
-                if late.is_none() || !keys.is_empty() || !event::poll(Duration::ZERO)? { break; }
             }
-        }
-        for key in keys.drain(..) {
-            app.mouse.cancel_press();
-            if should_suspend(app, key) {
-                SUSPEND.store(true, Ordering::Relaxed);
-                continue;
-            }
-            app.on_key(key);
-            if app.quit { break; }
         }
     }
     Ok(())

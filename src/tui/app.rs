@@ -3,7 +3,7 @@
 use crate::cli::{self, Ctx};
 use crate::ingest;
 use crate::launch;
-use super::{console::Console, crew_input::Input, crew_new::{self, CrewNew}, crew_picker::{self, Picker}, crew_host::CrewHost, crew_state::{self, CrewState}, theme};
+use super::{input::Input, theme};
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
 use crate::trash;
@@ -17,7 +17,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -177,12 +176,10 @@ fn parse_turn_ts_ms(ts: Option<&TurnTimestamp>) -> Option<i64> {
     }
 }
 
-/// How a shared turn shows in the remote preview and search. Crew snapshots label role
-/// messages with the role (`executor`) and tool rows with `tool:<role>`.
 fn remote_turn_kind(role: &str) -> ItemKind {
     if role.eq_ignore_ascii_case("user") {
         ItemKind::User
-    } else if role.eq_ignore_ascii_case("tool") || role.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("tool:")) {
+    } else if role.eq_ignore_ascii_case("tool") {
         ItemKind::Tool
     } else {
         ItemKind::Assistant
@@ -213,11 +210,11 @@ pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx) {
             SortCol::Prompts => {
                 let ta = match a {
                     ListRow::Local { session, .. } => session.turns,
-                    ListRow::Remote(snap) => snap.snapshot().map_or(0, |(turns, _)| turns.len()) as i64,
+                    ListRow::Remote(snap) => snap.snapshot().map_or(0, |turns| turns.len()) as i64,
                 };
                 let tb = match b {
                     ListRow::Local { session, .. } => session.turns,
-                    ListRow::Remote(snap) => snap.snapshot().map_or(0, |(turns, _)| turns.len()) as i64,
+                    ListRow::Remote(snap) => snap.snapshot().map_or(0, |turns| turns.len()) as i64,
                 };
                 ta.cmp(&tb)
             }
@@ -240,9 +237,8 @@ pub fn sort_list_rows(rows: &mut [ListRow], sort: Sort, ctx: &Ctx) {
 }
 
 /// Sorts the session list; ties keep the most recently active first.
-fn sort_sessions(rows: &mut [SessionRow], sort: Sort, ctx: &Ctx, states: &HashMap<String, CrewState>) {
+fn sort_sessions(rows: &mut [SessionRow], sort: Sort, ctx: &Ctx) {
     let active = |s: &SessionRow| s.last_activity_at.unwrap_or(s.updated_at);
-    let rank = |s: &SessionRow| states.get(&s.id).map_or(6, |state| state.rank);
     let text = |s: &SessionRow| -> String {
         match sort.col {
             SortCol::Session => s.title.to_lowercase(),
@@ -254,7 +250,6 @@ fn sort_sessions(rows: &mut [SessionRow], sort: Sort, ctx: &Ctx, states: &HashMa
     };
     rows.sort_by(|a, b| {
         let o = match sort.col {
-            SortCol::State => rank(a).cmp(&rank(b)),
             SortCol::Prompts => a.turns.cmp(&b.turns),
             SortCol::Size => cli::size_tokens(&ctx.cfg, a).cmp(&cli::size_tokens(&ctx.cfg, b)),
             SortCol::LastActive => active(a).cmp(&active(b)),
@@ -269,15 +264,11 @@ pub struct Msg {
     pub err: bool,
 }
 
-/// History of an old session put into the first Coordinator turn of the crew that continues it.
-const CONTINUE_BUDGET: usize = 16 * 1024;
-
 /// Something that needs the real terminal; the main loop suspends the TUI to run it.
 #[derive(Clone, Debug)]
 pub enum Pending {
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
     Edit { path: PathBuf, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter },
-    CrewEdit { role: crate::crew::model::Role },
 }
 
 // ---------- settings ----------
@@ -292,12 +283,6 @@ pub struct SettingsForm {
     pub memory_filter: settings::MemoryFilter,
     /// When `Some`, the next key press replaces this action's keybinding.
     pub capturing_key: Option<KeyAction>,
-    /// Roles tab: the preset being renamed and its new name.
-    pub editing: Option<(String, Input)>,
-    /// Roles tab: the open agent, model or effort picker of a role default.
-    pub(super) picker: Option<(crate::crew::model::Role, Picker)>,
-    /// Roles tab: the preset row waiting for a second `x` to be deleted.
-    pub confirm: Option<usize>,
 }
 
 /// Live Gate 1 (`frag-privacy`) pre-flight status shown in the Publish dialog.
@@ -409,7 +394,7 @@ impl SettingsForm {
     }
 
     pub fn with_filter(ctx: &Ctx, cwd: &str, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter) -> Self {
-        let mut f = SettingsForm { tab, sel, entries: Vec::new(), copy: None, memory_filter, capturing_key: None, editing: None, picker: None, confirm: None };
+        let mut f = SettingsForm { tab, sel, entries: Vec::new(), copy: None, memory_filter, capturing_key: None };
         f.reload(ctx, cwd);
         f
     }
@@ -423,8 +408,6 @@ impl SettingsForm {
         self.sel = self.sel.min(self.entries.len().saturating_sub(1));
         self.copy = None;
         self.capturing_key = None;
-        self.editing = None;
-        self.confirm = None;
     }
 }
 
@@ -561,7 +544,6 @@ pub enum ShareSessionMode {
         ws_sel: usize,
         share_mode: String,
         redact: bool,
-        crew_diffs: Option<bool>,
         field: usize,
         scan: Gate1Status,
     },
@@ -590,7 +572,7 @@ impl ShareSessionForm {
     }
 
     pub fn recompute_scan(&mut self, ctx: &Ctx) {
-        let ShareSessionMode::Share { workspaces, ws_sel, share_mode, crew_diffs, scan, .. } = &mut self.kind else {
+        let ShareSessionMode::Share { workspaces, ws_sel, share_mode, scan, .. } = &mut self.kind else {
             return;
         };
         let ws_name = workspaces.get(*ws_sel).map(String::as_str).unwrap_or("");
@@ -598,7 +580,7 @@ impl ShareSessionForm {
         let fw = workspace::build_firewall(&meta.extra_patterns, &ctx.cfg.memory.redact_patterns);
         let mut opts = ShareSessionOpts {
             session: self.sid.clone(), workspace: ws_name.to_owned(), mode: share_mode.clone(),
-            topics: Vec::new(), include_tools: false, diffs: crew_diffs.unwrap_or_default(),
+            topics: Vec::new(), include_tools: false,
             redact: false, dry_run: true,
         };
         match workspace::scan_local_snapshot_detailed(&ctx.store, &fw, &self.sid, &opts) {
@@ -664,7 +646,6 @@ pub enum Dialog {
     Settings(SettingsForm),
     Publish(PublishForm),
     Usage(Box<UsageForm>),
-    CrewNew(Box<CrewNew>),
     PullRemote(PullRemoteForm),
     Divergence(DivergenceForm),
     ShareSession(ShareSessionForm),
@@ -672,10 +653,6 @@ pub enum Dialog {
     Delete(DeleteForm),
     Pick(PickForm),
     Help,
-    /// `q` while crews run in this window: pause them all and quit, or cancel.
-    QuitRunning,
-    /// Stop key on a crew row: stop that crew (it keeps its state), or cancel.
-    StopCrew { sid: String },
 }
 
 enum Outcome {
@@ -996,7 +973,6 @@ pub fn group_hits(hits: Vec<SearchHit>, last_active: impl Fn(&str) -> Option<i64
 pub enum Screen {
     List,
     Detail(Box<Detail>),
-    Console(Box<Console>),
 }
 
 struct WorkspaceOpen {
@@ -1005,25 +981,12 @@ struct WorkspaceOpen {
     reservation: launch::ActiveSessionLock,
 }
 
-/// The end of an old session's history, as the seed of the crew that continues it.
-fn continue_history(store: &crate::store::Store, old: &str) -> Result<String> {
-    crate::crew::transcript::history_seed(&store.conn, old, CONTINUE_BUDGET)?
-        .context("this session has no history to continue")
-}
-
 /// Gives the server lease of a pulled `rw` session back (if still held), then the reservation.
 fn release_open(ctx: &Ctx, open: WorkspaceOpen) {
     if workspace::get_lock_lease(&ctx.paths, &open.workspace, &open.snap_id).ok().flatten().is_some() {
         let _ = workspace::unlock_session(&ctx.store, &ctx.paths, &ctx.cfg, &open.workspace, &open.snap_id, false);
     }
     drop(open.reservation);
-}
-
-struct CrewStart {
-    result: Receiver<Result<crate::crew::engine::Engine>>,
-    worker: std::thread::JoinHandle<()>,
-    cancel: std::sync::Arc<crate::crew::changes::GitCancellation>,
-    mock: Option<crate::crew::driver::mock::Script>,
 }
 
 pub struct App {
@@ -1035,7 +998,6 @@ pub struct App {
     pub filter: Filter,
     pub sort: Sort,
     pub sessions: Vec<SessionRow>,
-    pub(super) crew_states: HashMap<String, CrewState>,
     /// Unified rows for the current view/workspace (`Local` + unpulled `Remote` in remote workspaces).
     pub list_rows: Vec<ListRow>,
     /// Sessions per view (`View::ALL` order) under the current filter, for the tabs.
@@ -1058,25 +1020,9 @@ pub struct App {
     pub active_sessions: std::collections::HashSet<String>,
     active_sessions_checked: Instant,
     workspace_open: Option<WorkspaceOpen>,
-    quitting: Option<Instant>,
-    pub(super) crew_host: CrewHost,
-    crew_start: Option<CrewStart>,
     /// Live quotas and model catalogs; off until `tui::run` starts it.
     pub live: Live,
-    /// Agents of the crews hosted here, read every 2 s: their quota is kept current.
-    notifier: super::crew_notify::Notifier,
-    pub(super) crew_mock: Option<crate::crew::driver::mock::Script>,
-    crew_db_version: i64,
-    /// Engine or DB changes not yet shown. They are applied at most every `CREW_RELOAD`.
-    crew_stale: bool,
-    crew_reloaded: Instant,
-    /// The session list lags behind while the console is open and reloads when it closes.
-    list_stale: bool,
-    /// Unsent console input per crew, kept while the console is closed.
-    drafts: HashMap<String, (String, Vec<crate::crew::images::Draft>)>,
 }
-
-const CREW_RELOAD: Duration = Duration::from_millis(250);
 
 impl App {
     pub fn new(ctx: Ctx) -> Self {
@@ -1093,7 +1039,6 @@ impl App {
             filter: Filter::All,
             sort: Sort::default(),
             sessions: Vec::new(),
-            crew_states: HashMap::new(),
             list_rows: Vec::new(),
             counts: [0; 4],
             sel: 0,
@@ -1111,17 +1056,7 @@ impl App {
             active_sessions: std::collections::HashSet::new(),
             active_sessions_checked: Instant::now(),
             workspace_open: None,
-            quitting: None,
-            crew_host: CrewHost::default(),
-            crew_start: None,
             live: Live::off(),
-            notifier: Default::default(),
-            crew_mock: None,
-            crew_db_version: -1,
-            crew_stale: false,
-            crew_reloaded: Instant::now().checked_sub(CREW_RELOAD).unwrap_or_else(Instant::now),
-            list_stale: false,
-            drafts: HashMap::new(),
         };
         a.reload();
         a
@@ -1166,18 +1101,6 @@ impl App {
     pub fn selected_has_secret_blocked(&self) -> bool {
         self.selected()
             .is_some_and(|s| s.sync_status == "secret_blocked")
-    }
-
-    /// Whether Enter on the selected row opens a crew console (not a session to continue).
-    pub fn selected_opens_crew(&self) -> bool {
-        if self.workspace == "personal" {
-            return self.selected().is_some_and(|s| self.crew_states.contains_key(&s.id));
-        }
-        match self.selected_list_row() {
-            Some(ListRow::Local { session, .. }) => self.is_crew_kind(&session.id) || self.crew_states.contains_key(&session.id),
-            Some(ListRow::Remote(snap)) => snap.is_crew(),
-            None => false,
-        }
     }
 
     pub fn selected_can_share(&self) -> bool {
@@ -1230,7 +1153,6 @@ impl App {
             cwd_prefix: (self.filter == Filter::Cwd).then(|| self.cwd.clone()),
             statuses: vec![v.status().to_string()],
             visibility: v.visibility(),
-            exclude_crew_roles: true,
             workspace: Some(self.workspace.clone()),
             ..Default::default()
         };
@@ -1252,10 +1174,9 @@ impl App {
             }
         };
 
-        self.crew_states = crew_state::load(&self.ctx.store.conn).unwrap_or_default();
         if self.workspace == "personal" {
             let mut rows = local_rows;
-            sort_sessions(&mut rows, self.sort, &self.ctx, &self.crew_states);
+            sort_sessions(&mut rows, self.sort, &self.ctx);
             self.list_rows = rows
                 .iter()
                 .cloned()
@@ -1329,7 +1250,7 @@ impl App {
             }
             sort_list_rows(&mut list_rows, self.sort, &self.ctx);
             let mut sorted_local = local_rows;
-            sort_sessions(&mut sorted_local, self.sort, &self.ctx, &self.crew_states);
+            sort_sessions(&mut sorted_local, self.sort, &self.ctx);
             self.sessions = sorted_local;
             self.list_rows = list_rows;
             self.counts = counts;
@@ -1388,43 +1309,10 @@ impl App {
         }
     }
 
-    /// Runs a launch in the real terminal (the caller has suspended the TUI), then refreshes.
+    /// Runs the editor in the real terminal after suspending the TUI.
     pub fn execute(&mut self, p: Pending) {
-        if let Pending::Edit { path, tab, sel, memory_filter } = p {
-            return self.edit(&path, tab, sel, memory_filter);
-        }
-        if let Pending::CrewEdit { role } = p {
-            let path = self.ctx.paths.config_dir.join("roles").join(format!("{role}.md"));
-            let result = (|| -> Result<bool> {
-                let existed = path.exists();
-                settings::ensure_file(&self.ctx.paths, &path)?;
-                if existed {
-                    crate::config::backup_text(&path, &std::fs::read_to_string(&path)?)?;
-                }
-                run_editor(&path)
-            })();
-            match result {
-                Ok(true) => self.info(format!("saved {}", path.display())),
-                Ok(false) => self.error("the editor exited with an error"),
-                Err(error) => self.error(format!("{error:#}")),
-            }
-            // The Roles tab says where the role's prompt comes from.
-            if let Screen::Console(console) = &mut self.screen
-                && let Err(error) = console.refresh(&self.ctx) { self.error(format!("{error:#}")); }
-        }
-    }
-
-    /// Asks every running crew to pause; `tick` quits once they are done.
-    fn stop_all_and_quit(&mut self) {
-        if let Some(start) = &self.crew_start { start.cancel.cancel(); }
-        self.crew_host.request_pause(&self.ctx.store);
-        self.quitting = Some(Instant::now());
-        self.busy = Some(self.quit_status());
-    }
-
-    fn quit_status(&self) -> String {
-        let crews = self.crew_host.running().len();
-        format!("pausing {crews} crew{}, saving their state…   ctrl+c quits now", if crews == 1 { "" } else { "s" })
+        let Pending::Edit { path, tab, sel, memory_filter } = p;
+        self.edit(&path, tab, sel, memory_filter);
     }
 
     // ---------- keys ----------
@@ -1435,18 +1323,11 @@ impl App {
         }
         self.mouse.clipboard.dismiss();
         if k.code == KeyCode::Esc && self.mouse.selection.clear() { return; }
-        if matches!(self.mouse.selection.offset, Some((super::selection::Region::Message | super::selection::Region::Preview, _))) {
+        if matches!(self.mouse.selection.offset, Some((super::selection::Region::Preview, _))) {
             self.mouse.selection.offset = None;
         }
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
-            if self.quitting.is_some() {
-                self.quit = true;
-            } else {
-                self.request_quit();
-            }
-            return;
-        }
-        if self.quitting.is_some() {
+            self.quit = true;
             return;
         }
         self.msg = None;
@@ -1454,8 +1335,6 @@ impl App {
             self.dialog_key(k);
         } else if self.search.is_some() {
             self.search_key(k);
-        } else if matches!(self.screen, Screen::Console(_)) {
-            self.console_key(k);
         } else if matches!(self.screen, Screen::Detail(_)) {
             self.detail_key(k);
         } else {
@@ -1467,55 +1346,29 @@ impl App {
     }
 
     pub(super) fn on_paste(&mut self, text: &str) {
-        if self.quitting.is_some() { return; }
         match &mut self.dialog {
-            Some(Dialog::CrewNew(form)) => form.paste(&self.ctx, text),
-            Some(Dialog::Settings(form)) => {
-                if let Some((_, picker)) = &mut form.picker { picker.paste(text); }
-                else if let Some((_, input)) = &mut form.editing { input.paste(text, false); }
-            }
             Some(Dialog::Publish(form)) if form.field == 1 => {
-                if form.topics_input.paste(text, false) {
+                if form.topics_input.paste(text) {
                     form.error = None;
                     form.recompute_scan(&self.ctx);
                 }
             }
             Some(Dialog::PullRemote(form)) if form.field == 1 && !form.create => {
-                if form.cwd.paste(text, false) { form.error = None; }
+                if form.cwd.paste(text) { form.error = None; }
             }
             Some(Dialog::Rename(form)) => {
-                if form.title.paste(text, false) { form.error = None; }
+                if form.title.paste(text) { form.error = None; }
             }
-            Some(Dialog::Delete(form)) if form.native => { form.typed.paste(text, false); }
+            Some(Dialog::Delete(form)) if form.native => { form.typed.paste(text); }
             None => {
                 self.msg = None;
-                if let Some(search) = &mut self.search {
-                    if search.query.paste(text, false) { self.run_search(); }
-                } else if let Screen::Console(console) = &mut self.screen
-                    && let Err(error) = console.paste(&self.ctx, text)
+                if let Some(search) = &mut self.search
+                    && search.query.paste(text)
                 {
-                    self.error(format!("{error:#}"));
+                    self.run_search();
                 }
             }
             _ => {}
-        }
-    }
-
-    /// Quits, or first asks what to do with agents that still run.
-    pub(super) fn can_suspend(&mut self) -> bool {
-        if self.crew_start.is_some() || self.crew_host.is_running() {
-            self.info("Pause the crew before suspending frag");
-            return false;
-        }
-        true
-    }
-
-    fn request_quit(&mut self) {
-        if !self.crew_host.is_running() {
-            if let Some(start) = &self.crew_start { start.cancel.cancel(); }
-            self.quit = true;
-        } else {
-            self.dialog = Some(Dialog::QuitRunning);
         }
     }
 
@@ -1532,22 +1385,11 @@ impl App {
         let n = self.list_len();
         let keys = &self.ctx.cfg.keys;
         if keys.matches(KeyAction::Quit, k) {
-            self.request_quit();
+            self.quit = true;
             return;
         }
         if keys.matches(KeyAction::Help, k) {
             self.dialog = Some(Dialog::Help);
-            return;
-        }
-        if keys.matches(KeyAction::Stop, k)
-            && let Some(sid) = self.selected().map(|s| s.id.clone()).filter(|sid| self.crew_states.contains_key(sid))
-        {
-            // Only on a crew row; elsewhere `k` still moves up.
-            if self.crew_host.contains(&sid) {
-                self.dialog = Some(Dialog::StopCrew { sid });
-            } else {
-                self.info("this crew is not running in this window");
-            }
             return;
         }
         if keys.matches(KeyAction::Settings, k) {
@@ -1564,17 +1406,6 @@ impl App {
         }
         if keys.matches(KeyAction::Share, k) {
             self.open_share_session();
-            return;
-        }
-        if keys.matches(KeyAction::New, k) {
-            if self.workspace == "personal" {
-                match CrewNew::new(&self.ctx, &self.cwd) {
-                    Ok(form) => self.dialog = Some(Dialog::CrewNew(Box::new(form))),
-                    Err(error) => self.error(format!("{error:#}")),
-                }
-            } else {
-                self.info("crews live in Personal: press w to switch there, then n");
-            }
             return;
         }
         if keys.matches(KeyAction::Rename, k) {
@@ -1678,7 +1509,7 @@ impl App {
         if self.workspace == "personal" {
             let keep = self.selected().map(|s| s.id.clone());
             let mut rows = std::mem::take(&mut self.sessions);
-            sort_sessions(&mut rows, self.sort, &self.ctx, &self.crew_states);
+            sort_sessions(&mut rows, self.sort, &self.ctx);
             self.sessions = rows;
             self.sel = keep.and_then(|id| self.sessions.iter().position(|s| s.id == id)).unwrap_or(0);
         } else {
@@ -1717,20 +1548,6 @@ impl App {
         }
     }
 
-    /// Whether the session is a crew or a crew role session (`sessions.kind`).
-    fn is_crew_kind(&self, sid: &str) -> bool {
-        self.ctx.store.is_crew_session(sid).unwrap_or(false)
-    }
-
-    /// Open a team crew in the read-only console.
-    fn open_team_crew(&mut self, sid: &str) {
-        if self.ctx.store.has_crew(sid).unwrap_or(false) {
-            if let Err(error) = self.open_console(sid.to_owned()) { self.error(format!("{error:#}")); }
-        } else {
-            self.open_detail_with_banner(sid, None, Some("team workspace crew — read-only".into()));
-        }
-    }
-
     fn open_selected_detail(&mut self) {
         if self.workspace == "personal" {
             if let Some(id) = self.selected().map(|s| s.id.clone()) {
@@ -1759,9 +1576,6 @@ impl App {
     }
 
     fn remote_preview_banner(&self, snap: &SharedSessionCacheRow) -> String {
-        if snap.is_crew() {
-            return "remote crew preview · Enter opens the read-only console".into();
-        }
         let my_actor = workspace::load_workspace_state(&self.ctx.paths, &snap.workspace).actor;
         let locker = active_lock_actor(snap.locked_by.as_deref(), snap.lock_expires_at, now_ms());
         let can_write = self
@@ -1777,45 +1591,14 @@ impl App {
         } else if snap.access_mode == "ro" {
             "read-only (ro) — press f to fork a private local copy".to_string()
         } else if can_write {
-            "remote rw preview — press Enter on list to continue as a crew, or f to fork privately".to_string()
+            "remote rw preview — press Enter on list to pull, or f to fork privately".to_string()
         } else {
             "read-only workspace role — press f to fork a private local copy".to_string()
         }
     }
 
-    /// Open a pulled team crew. When a sync cached a newer version of its snapshot, pull that
-    /// one first (it replaces the old import), so Enter never reopens a stale crew.
-    fn open_latest_team_crew(&mut self, local: &SessionRow) {
-        let newer = local.remote_snap_id.as_deref()
-            .and_then(|snap| self.ctx.store.get_shared_session_cache(snap).ok().flatten())
-            .filter(|row| row.workspace == local.workspace && row.is_crew() && row.version > local.remote_version);
-        let Some(row) = newer else { return self.open_team_crew(&local.id) };
-        let cwd = Some(PathBuf::from(&local.cwd)).filter(|path| path.is_dir())
-            .or_else(|| folder_path(&self.ctx.paths.home, &self.cwd).filter(|path| path.is_dir()));
-        match workspace::pull_session_with(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg,
-            &local.workspace, &row.id, None, cwd.as_deref())
-        {
-            Ok(pulled) => {
-                self.reload();
-                self.select_session(&pulled.local_session_id);
-                self.info(format!("loaded crew snapshot v{}", pulled.record.version));
-                self.open_team_crew(&pulled.local_session_id);
-            }
-            Err(error) => {
-                self.open_team_crew(&local.id);
-                self.error(format!("showing v{}: loading v{} failed: {error:#}", local.remote_version, row.version));
-            }
-        }
-    }
 
     fn open_local_session(&mut self, s: &SessionRow) {
-        if s.workspace != "personal" && self.is_crew_kind(&s.id) {
-            return self.open_latest_team_crew(s);
-        }
-        if self.crew_states.contains_key(&s.id) {
-            if let Err(error) = self.open_console(s.id.clone()) { self.error(format!("{error:#}")); }
-            return;
-        }
         if s.status == "trashed" {
             return self.error("session is in the trash; press r to restore it first");
         }
@@ -1857,7 +1640,7 @@ impl App {
                         self.info(format!("fast-forwarded to v{remote_version}"));
                     }
                     match self.ctx.store.session(&session_id) {
-                        Ok(target) => self.open_as_crew(&target),
+                        Ok(target) => self.open_detail(&target.id, None),
                         Err(e) => self.error(format!("{e:#}")),
                     }
                 }
@@ -1886,34 +1669,18 @@ impl App {
             }
             return;
         }
-        self.open_as_crew(s);
+        self.open_detail(&s.id, None);
     }
 
     fn open_remote_row(&mut self, snap: &SharedSessionCacheRow) {
         if launch::is_workspace_session_active(&self.ctx.paths, &self.workspace, &snap.id) {
             return self.error("session is already open in another frag window");
         }
-        if let Ok(Some(local)) = self.ctx.store.session_by_remote_snap(&self.workspace, &snap.id) {
-            if self.is_crew_kind(&local.id) { return self.open_latest_team_crew(&local); }
-            if launch::is_session_active(&self.ctx.paths, &local.id) {
-                self.active_sessions.insert(local.id);
-                return self.error("session is already open in another frag window");
-            }
-        }
-        if snap.is_crew() {
-            let ws = self.workspace.clone();
-            let cwd = folder_path(&self.ctx.paths.home, &self.cwd).filter(|path| path.is_dir());
-            match workspace::pull_session_with(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg,
-                &ws, &snap.id, None, cwd.as_deref())
-            {
-                Ok(pulled) => {
-                    self.reload();
-                    self.select_session(&pulled.local_session_id);
-                    self.open_team_crew(&pulled.local_session_id);
-                }
-                Err(error) => self.error(format!("{error:#}")),
-            }
-            return;
+        if let Ok(Some(local)) = self.ctx.store.session_by_remote_snap(&self.workspace, &snap.id)
+            && launch::is_session_active(&self.ctx.paths, &local.id)
+        {
+            self.active_sessions.insert(local.id);
+            return self.error("session is already open in another frag window");
         }
         let can_write = self
             .active_remote_workspace()
@@ -1946,11 +1713,6 @@ impl App {
         let Some(s) = self.selected().cloned() else { return };
         if s.status == "trashed" {
             self.error("session is in the trash; press r to restore it first");
-            return;
-        }
-        let crew = self.ctx.store.has_crew(&s.id).unwrap_or(false);
-        if !crew && self.is_crew_kind(&s.id) {
-            self.error("crew role sessions cannot be shared");
             return;
         }
         if s.sync_status == "secret_blocked" {
@@ -2014,9 +1776,8 @@ impl App {
             kind: ShareSessionMode::Share {
                 workspaces,
                 ws_sel,
-                share_mode: if crew { "ro" } else { "rw" }.into(),
+                share_mode: "rw".into(),
                 redact: false,
-                crew_diffs: crew.then_some(false),
                 field: 0,
                 scan: Gate1Status::default(),
             },
@@ -2056,19 +1817,6 @@ impl App {
             });
         }
         Ok(outcome)
-    }
-
-    /// `enter` on a session: the dialog that continues it as a crew seeded from its history. A
-    /// pulled shared session gives its server lease and snapshot reservation back here: the crew
-    /// reads the local copy and is a separate session, nothing is written back to the shared one.
-    fn open_as_crew(&mut self, s: &SessionRow) {
-        if s.status == "trashed" {
-            return self.error("session is in the trash; press r to restore it first");
-        }
-        let result = launch::ActiveSessionLock::try_acquire(&self.ctx.paths, &s.id)
-            .and_then(|_source| self.open_continue(&s.id));
-        self.release_workspace_open();
-        if let Err(error) = result { self.error(format!("{error:#}")); }
     }
 
     fn open_rename(&mut self) {
@@ -2203,7 +1951,7 @@ impl App {
     }
 
     pub fn open_remote_detail(&mut self, snap: &SharedSessionCacheRow, jump: Option<i64>, banner: String) {
-        let (turns, _) = snap.snapshot().unwrap_or_default();
+        let turns = snap.snapshot().unwrap_or_default();
         let mut items = Vec::with_capacity(turns.len());
         let mut turn_no = 0i64;
         let mut dialog_chars = 0i64;
@@ -2225,13 +1973,10 @@ impl App {
                 kind,
                 text: (kind != ItemKind::Tool).then(|| t.text.clone()),
                 tool_name: (kind == ItemKind::Tool).then(|| "tool".to_string()),
-                tool_call_id: None,
                 marker: (kind == ItemKind::Tool).then(|| "tool".to_string()),
                 tool_input: None,
                 tool_output: (kind == ItemKind::Tool).then(|| t.text.clone()),
                 tool_error: None,
-                chars,
-                io_chars: 0,
                 ts: parse_turn_ts_ms(t.ts.as_ref()).or(Some(snap.updated_at)),
             });
         }
@@ -2314,10 +2059,6 @@ impl App {
                         }
                     }
                 }
-            }
-            KeyCode::Char('f') | KeyCode::Enter if d.remote_snap.as_ref().is_some_and(|s| s.is_crew()) => {
-                let snap = d.remote_snap.clone().unwrap();
-                self.open_remote_row(&snap);
             }
             KeyCode::Char('f') if d.remote_snap.is_some() => {
                 let snap = d.remote_snap.clone().unwrap();
@@ -2430,7 +2171,7 @@ impl App {
                             continue;
                         }
                         let remote_sid = format!("remote:{}", row.id);
-                        let (turns, _) = row.snapshot().unwrap_or_default();
+                        let turns = row.snapshot().unwrap_or_default();
                         let mut turn_no = 0i64;
                         let mut matched_turns = 0usize;
                         for (idx, t) in turns.iter().enumerate() {
@@ -2516,7 +2257,7 @@ impl App {
             KeyCode::Up => s.sel = s.sel.saturating_sub(1),
             KeyCode::PageDown => s.sel = (s.sel + 10).min(n.saturating_sub(1)),
             KeyCode::PageUp => s.sel = s.sel.saturating_sub(10),
-            // Continue the match's session; the search stays behind a dialog that is cancelled.
+            // Open the matching session.
             KeyCode::Enter => {
                 let Some(h) = s.hits.get(s.sel).cloned() else { return };
                 if let Some(snap) = s.remote_snaps.get(&h.session_id).cloned() {
@@ -2551,20 +2292,11 @@ impl App {
             Some(Dialog::Settings(f)) => return self.settings_key(f, k),
             Some(Dialog::Publish(f)) => return self.publish_key(f, k),
             Some(Dialog::Usage(f)) => return self.usage_key(f, k),
-            Some(Dialog::CrewNew(f)) => return self.crew_new_key(f, k),
-            Some(Dialog::QuitRunning) => {
-                match k.code {
-                    KeyCode::Char('k') | KeyCode::Char('K') => self.stop_all_and_quit(),
-                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {}
-                    _ => self.dialog = Some(Dialog::QuitRunning),
-                }
-                return;
-            }
             Some(d) => d,
             None => return,
         };
         let out = match &mut d {
-            Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::QuitRunning | Dialog::CrewNew(_) => Outcome::Keep,
+            Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) => Outcome::Keep,
             Dialog::Help => {
                 if matches!(k.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter) {
                     Outcome::Close
@@ -2578,281 +2310,11 @@ impl App {
             Dialog::Rename(f) => rename_key(f, k),
             Dialog::Delete(f) => delete_key(f, k),
             Dialog::Pick(f) => pick_key(f, k),
-            Dialog::StopCrew { .. } => match k.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => Outcome::Done,
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Outcome::Close,
-                _ => Outcome::Keep,
-            },
         };
         match out {
             Outcome::Keep => self.dialog = Some(d),
             Outcome::Close => {}
             Outcome::Done => self.confirm(d),
-        }
-    }
-
-    fn save_crew_preset(&mut self, name: &str, roles: &crate::crew::config::Roles) -> Result<()> {
-        crate::config::save_crew_preset(&self.ctx.paths, name, roles)?;
-        self.ctx.cfg.crew.presets = crate::config::Config::load(&self.ctx.paths)?.crew.presets;
-        Ok(())
-    }
-
-    fn crew_source(&self) -> Result<crate::crew::driver::DriverSource> {
-        use crate::crew::driver::{DriverSource, RealFactory};
-        if let Some(script) = &self.crew_mock {
-            Ok(DriverSource::Mock(script.clone()))
-        } else if let Some(path) = std::env::var_os("FRAG_CREW_MOCK_SCRIPT") {
-            Ok(DriverSource::Mock(crate::crew::cli::script(Path::new(&path))?))
-        } else {
-            Ok(DriverSource::Real(Box::new(RealFactory)))
-        }
-    }
-
-    /// Crews that paused for a rate limit with a known reset keep waiting for it: host them
-    /// again, so a restarted frag resumes them at the reset time (or at once when it passed).
-    pub(super) fn resume_rate_limited(&mut self) {
-        let ids: Vec<String> = self.ctx.store.conn.prepare(
-            "SELECT c.session_id FROM crews c JOIN sessions s ON s.id=c.session_id
-             WHERE c.status='paused' AND s.status='active' AND s.workspace='personal' AND json_extract(c.runtime_json,'$.limit_pause')=1
-               AND NOT EXISTS(SELECT 1 FROM json_each(c.runtime_json,'$.limits') WHERE value IS NULL)")
-            .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
-            .unwrap_or_default();
-        for sid in ids {
-            if self.crew_host.contains(&sid) || launch::is_session_active(&self.ctx.paths, &sid) { continue; }
-            let Ok(source) = self.crew_source() else { continue };
-            if let Err(error) = self.crew_host.resume(&self.ctx, &sid, source) {
-                self.error(format!("Crew {sid}: {error:#}"));
-            }
-        }
-    }
-
-    fn console_key(&mut self, key: KeyEvent) {
-        let Screen::Console(console) = &mut self.screen else { return };
-        if key.code == KeyCode::F(1) || key.code == KeyCode::Char('?')
-            && !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) && !console.typing() {
-            self.dialog = Some(Dialog::Help);
-            return;
-        }
-        if key.code == KeyCode::Esc {
-            if !console.cancel() {
-                let draft = console.draft().to_owned();
-                let sid = console.sid.clone();
-                let images = console.take_draft_images();
-                if draft.trim().is_empty() && images.is_empty() { self.drafts.remove(&sid); }
-                else { self.drafts.insert(sid, (draft, images)); }
-                self.screen = Screen::List;
-                self.search = self.search_back.take();
-            }
-            return;
-        }
-        let result = console.key(&self.ctx, key);
-        self.console_action(result);
-    }
-
-    /// Carries out what a key, or a catalog that arrived, asks of the open console.
-    pub(super) fn console_action(&mut self, result: Result<Option<super::console::Action>>) {
-        let Screen::Console(console) = &self.screen else { return };
-        let sid = console.sid.clone();
-        use super::console::Action;
-        let reply = matches!(result, Ok(Some(Action::Reply(..))));
-        let images = matches!(result, Ok(Some(Action::Command(crate::crew::engine::Command::ImageMessage(..)))));
-        let result = result.and_then(|command| {
-            match command {
-                Some(Action::Command(command)) => {
-                    let source = self.crew_source()?;
-                    Ok(Some(self.crew_host.submit(&self.ctx, &sid, source, command, None)?))
-                }
-                Some(Action::Reply(command, id)) => {
-                    let source = self.crew_source()?;
-                    Ok(Some(self.crew_host.submit(&self.ctx, &sid, source, command, Some(id))?))
-                }
-                Some(Action::Edit(role)) => {
-                    self.pending = Some(Pending::CrewEdit { role });
-                    Ok(None)
-                }
-                Some(Action::Save(name, roles)) => {
-                    self.save_crew_preset(&name, &roles)?;
-                    self.info(format!("Saved preset {name}"));
-                    Ok(None)
-                }
-                Some(Action::Retry(agent)) => {
-                    self.live.retry_models(agent);
-                    Ok(None)
-                }
-                None => Ok(None),
-            }
-        });
-        match result {
-            Ok(Some(request)) => {
-                if let Screen::Console(console) = &mut self.screen {
-                    if images { console.submitted_images(); }
-                    if reply { console.submitted_reply(request); } else { console.submitted(request); }
-                }
-            }
-            Ok(None) => {}
-            Err(error) => self.error(format!("{error:#}")),
-        }
-    }
-
-    /// Opens the dialog that continues an old session as a crew. Nothing is created or started
-    /// before the user confirms it.
-    pub(super) fn open_continue(&mut self, old: &str) -> Result<()> {
-        let session = self.ctx.store.session(old)?;
-        continue_history(&self.ctx.store, old)?;
-        let mut form = CrewNew::continuing(&self.ctx, &session)?;
-        if let Some(script) = &self.crew_mock { form.mock_script = Some(script.clone()); }
-        self.dialog = Some(Dialog::CrewNew(Box::new(form)));
-        Ok(())
-    }
-
-    /// The crew of the dialog: an idle one, or one seeded from an old session's history in frag's
-    /// DB (no native resume). The old session and its native files are only read; the crew names it
-    /// in a `continued` event.
-    fn start_crew(&mut self, form: &mut CrewNew, bypass: bool) -> Result<()> {
-        use crate::crew::{db::{self, EventInput}, engine::{Engine, NewCrew}};
-        let folder = form.folder(&self.ctx)?;
-        let roles = form.roles_for_start(&self.ctx, &self.live)?;
-        let mut cfg = self.ctx.cfg.crew.clone();
-        cfg.changes = form.changes;
-        cfg.approvals = form.approvals;
-        cfg.questions = form.questions;
-        let routing = form.routing;
-        let paths = self.ctx.paths.clone();
-        let old = form.continues.clone();
-        let title = form.title.trim().to_owned();
-        let preset = form.preset.clone();
-        let extra = form.extra(&self.ctx, &folder);
-        let source = form.source();
-        let cancel = std::sync::Arc::new(crate::crew::changes::GitCancellation::default());
-        let worker_cancel = cancel.clone();
-        let (send, result) = mpsc::channel();
-        let worker = std::thread::Builder::new().name("frag-crew-start".into()).spawn(move || {
-            let start = || -> Result<_> {
-                let _source = old.as_ref().map(|old| launch::ActiveSessionLock::try_acquire(&paths, old)).transpose()?;
-                let store = crate::store::Store::open(&paths.db)?;
-                let seed = old.as_ref().map(|old| -> Result<_> {
-                    Ok((old, continue_history(&store, old)?, store.session(old)?.title))
-                }).transpose()?;
-                let goal = seed.as_ref().map_or_else(String::new, |(old, history, title)| format!(
-                    "Continue the earlier session {old} (\"{title}\") as a crew. It has no native resume: its history from frag's \
-                    database follows. Read it, then continue the work; ask the user when the next step is unclear.\n\n{history}"));
-                let engine_store = crate::store::Store::open(&paths.db)?;
-                engine_store.conn.busy_timeout(Duration::from_secs(1))?;
-                let mut engine = Engine::create_with_routing(engine_store,
-                    paths, cfg, source, NewCrew {
-                        title: &title, goal: &goal, folder: &folder, preset: &preset, extra: &extra,
-                        bypass_confirmation: bypass.then_some("bypass"),
-                    }, roles, routing)?;
-                let sid = engine.id().to_owned();
-                if let Some((old, history, _)) = &seed {
-                    let prepared = engine.set_context(history).and_then(|()| db::event(&store.conn, &sid, EventInput {
-                        kind: "continued", role: None, task: None, parent: None,
-                        text: &format!("Continues session {old}"), payload: serde_json::json!({"session": old}) }).map(drop));
-                    if let Err(error) = prepared {
-                        engine.cancel_start()?;
-                        return Err(error);
-                    }
-                }
-                Ok(engine)
-            };
-            let _ = send.send(crate::crew::changes::with_git_cancellation(worker_cancel, start));
-        })?;
-        self.crew_start = Some(CrewStart { result, worker, cancel, mock: form.mock_script.clone() });
-        form.starting = true;
-        Ok(())
-    }
-
-    fn poll_crew_start(&mut self) {
-        if self.quit || self.quitting.is_some() { return; }
-        let Some(start) = self.crew_start.as_ref() else { return };
-        let result = match start.result.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("crew start worker stopped")),
-        };
-        let start = self.crew_start.take().unwrap();
-        let _ = start.worker.join();
-        let attached = matches!(&self.dialog, Some(Dialog::CrewNew(form)) if form.starting);
-        let result = result.and_then(|engine| {
-            let sid = engine.id().to_owned();
-            let hosted = crate::crew::engine::host_new(engine, self.crew_host.changes())?;
-            self.crew_host.register(sid.clone(), hosted);
-            self.crew_mock = start.mock;
-            self.reload();
-            if attached {
-                self.dialog = None;
-                self.select_session(&sid);
-                self.open_console(sid)?;
-            } else {
-                self.info(format!("Crew {} started", cli::short(&sid)));
-            }
-            Ok(())
-        });
-        if let Err(error) = result {
-            let message = format!("{error:#}");
-            if let Some(Dialog::CrewNew(form)) = &mut self.dialog && form.starting {
-                form.starting = false;
-                form.error = Some(message);
-            } else {
-                self.error(message);
-            }
-        }
-    }
-
-    fn open_console(&mut self, sid: String) -> Result<()> {
-        let external = !self.crew_host.contains(&sid) && launch::is_session_active(&self.ctx.paths, &sid);
-        if !external && !self.crew_host.contains(&sid) && self.ctx.store.conn.query_row(
-            "SELECT status='waiting' AND json_type(runtime_json,'$.waiting.Permission')='object'
-                AND json_type(runtime_json,'$.active')='object' AND json_extract(runtime_json,'$.fixture') IS NULL
-             FROM crews WHERE session_id=?1", [&sid], |row| row.get::<_, Option<bool>>(0),
-        )? == Some(true) {
-            crate::crew::engine::Engine::restore(crate::store::Store::open(&self.ctx.paths.db)?,
-                self.ctx.paths.clone(), &sid, self.crew_source()?)?;
-        }
-        let mut console = Console::open(&self.ctx, sid.clone(), external)?;
-        console.set_live(&self.ctx, &self.live);
-        if let Some((draft, images)) = self.drafts.remove(&sid) {
-            console.restore_draft(&draft);
-            console.restore_draft_images(images);
-        }
-        if self.search.is_some() {
-            self.search_back = self.search.take();
-        }
-        self.screen = Screen::Console(Box::new(console));
-        Ok(())
-    }
-
-    fn crew_new_key(&mut self, mut form: Box<CrewNew>, key: KeyEvent) {
-        if form.starting {
-            if self.ctx.cfg.keys.matches(KeyAction::Quit, key) {
-                self.request_quit();
-            } else if key.code == KeyCode::Esc {
-                self.info("Crew starting…");
-            } else {
-                self.dialog = Some(Dialog::CrewNew(form));
-            }
-            return;
-        }
-        let result = (|| -> Result<bool> {
-            match form.key(&self.ctx, &mut self.live, key)? {
-                crew_new::Action::Cancel => return Ok(true),
-                crew_new::Action::Keep => {}
-                crew_new::Action::Save(name) => {
-                    self.save_crew_preset(&name, &form.roles)?;
-                    form.saved(name);
-                }
-                action @ (crew_new::Action::Start | crew_new::Action::StartBypass) => {
-                    anyhow::ensure!(self.crew_start.is_none(), "A crew is already starting");
-                    self.start_crew(&mut form, matches!(action, crew_new::Action::StartBypass))?;
-                }
-            }
-            Ok(false)
-        })();
-        if let Err(error) = &result {
-            form.error = Some(format!("{error:#}"));
-        }
-        if !matches!(result, Ok(true)) {
-            self.dialog = Some(Dialog::CrewNew(form));
         }
     }
 
@@ -2892,11 +2354,6 @@ impl App {
                     false,
                 ) {
                     Ok(PullOrResumeOutcome::Ready { session_id, .. }) => {
-                        if self.is_crew_kind(&session_id) {
-                            self.reload();
-                            self.open_team_crew(&session_id);
-                            return;
-                        }
                         if f.share_as_private {
                             let _ = self.ctx.store.set_session_workspace_sync(&session_id, "private", None, 0, 0);
                         }
@@ -2906,7 +2363,7 @@ impl App {
                         self.reload();
                         self.select_session(&session_id);
                         match self.ctx.store.session(&session_id) {
-                            Ok(row) => self.open_as_crew(&row),
+                            Ok(row) => self.open_detail(&row.id, None),
                             Err(e) => self.error(format!("{e:#}")),
                         }
                     }
@@ -2949,7 +2406,7 @@ impl App {
                             self.select_session(&session_id);
                             self.info("pulled latest remote & archived local");
                             match self.ctx.store.session(&session_id) {
-                                Ok(row) => self.open_as_crew(&row),
+                                Ok(row) => self.open_detail(&row.id, None),
                                 Err(e) => self.error(format!("{e:#}")),
                             }
                         }
@@ -3002,7 +2459,7 @@ impl App {
                     drop(local);
                     self.info("kept local as private fork");
                     if let Ok(row) = self.ctx.store.session(&f.local_session_id) {
-                        self.open_as_crew(&row);
+                        self.open_detail(&row.id, None);
                     }
                 }
             }
@@ -3054,7 +2511,7 @@ impl App {
                             self.info("session downgraded to private");
                         }
                     }
-                    ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, crew_diffs, scan, .. } => {
+                    ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, scan, .. } => {
                         if let Some(error) = &scan.error {
                             f.error = Some(format!("cannot share: {error}"));
                             self.dialog = Some(Dialog::ShareSession(f));
@@ -3070,24 +2527,6 @@ impl App {
                             self.dialog = Some(Dialog::ShareSession(f));
                             return;
                         };
-                        if let Some(diffs) = *crew_diffs {
-                            let opts = ShareSessionOpts {
-                                session: f.sid.clone(), workspace: ws_name, mode: "ro".into(),
-                                topics: Vec::new(), include_tools: false, diffs, redact: *redact, dry_run: false,
-                            };
-                            match workspace::share_session(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, opts) {
-                                Ok(result) => {
-                                    if let Some(record) = result.record {
-                                        self.info(format!("shared read-only crew snapshot {} (v{})", record.id, record.version));
-                                    }
-                                }
-                                Err(error) => {
-                                    f.error = Some(format!("{error:#}"));
-                                    self.dialog = Some(Dialog::ShareSession(f));
-                                }
-                            }
-                            return;
-                        }
                         let mode = share_mode.clone();
                         let redact = *redact;
                         if let Err(e) = self
@@ -3142,11 +2581,7 @@ impl App {
                 }
                 self.reload();
             }
-            Dialog::StopCrew { sid } => match crate::crew::engine::enqueue_user(&self.ctx.store, &sid, crate::crew::engine::Command::Stop, None) {
-                Ok(_) => self.info("stopping the crew…"),
-                Err(error) => self.error(format!("{error:#}")),
-            },
-            Dialog::Help | Dialog::QuitRunning | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) | Dialog::CrewNew(_) => {}
+            Dialog::Help | Dialog::Settings(_) | Dialog::Publish(_) | Dialog::Usage(_) => {}
         }
     }
 
@@ -3182,93 +2617,7 @@ impl App {
         self.dialog = Some(Dialog::Usage(f));
     }
 
-    /// The default spec of a crew role as `default` shows it.
-    fn crew_default(&self, role: crate::crew::model::Role) -> crate::crew::config::RoleConfig {
-        self.ctx.cfg.crew.preset("default").ok().and_then(|roles| roles.get(&role).cloned().flatten())
-            .or_else(|| self.ctx.cfg.crew.roles.get(&role).cloned())
-            .unwrap_or_else(|| crew_new::agent_defaults(&self.ctx, AgentKind::Claude))
-    }
-
-    /// Settings, Roles tab: a role default or a preset changes, `config.toml` is backed up first.
-    fn roles_tab_apply(&mut self, f: &mut SettingsForm, change: impl FnOnce(&mut Self) -> anyhow::Result<String>) -> bool {
-        match change(self).and_then(|message| { self.reload_config()?; Ok(message) }) {
-            Ok(message) => {
-                f.reload(&self.ctx, &self.cwd);
-                self.info(message);
-                true
-            }
-            Err(err) => {
-                self.error(format!("{err:#}"));
-                false
-            }
-        }
-    }
-
-    /// The name of a preset is typed; enter saves it.
-    fn settings_edit_key(&mut self, f: &mut SettingsForm, old: String, mut text: Input, k: KeyEvent) {
-        match k.code {
-            KeyCode::Esc => {}
-            KeyCode::Enter if !text.trim().is_empty() => {
-                let value = text.trim().to_owned();
-                if self.roles_tab_apply(f, |app| {
-                    crate::config::rename_crew_preset(&app.ctx.paths, &old, &value)?;
-                    Ok(format!("preset {old} renamed to {value}"))
-                }) { return; }
-                f.editing = Some((old, text));
-            }
-            _ => {
-                text.key_line(k);
-                f.editing = Some((old, text));
-            }
-        }
-    }
-
-    fn settings_picker_key(&mut self, f: &mut SettingsForm, role: crate::crew::model::Role, mut picker: Picker, k: KeyEvent) {
-        use crew_picker::{Action, Choice, Data};
-        let agent = picker.agent();
-        let action = picker.key(k, Data { catalog: self.live.models(agent), agents: &self.ctx.cfg.enabled_agents(),
-            quotas: &self.live.quotas(&self.ctx.cfg), hints: &[] });
-        let choice = match action {
-            Action::Cancel => return,
-            Action::Apply(Choice::Agent(new)) if new == agent => return,
-            Action::Apply(choice) => choice,
-            Action::Keep | Action::Retry(_) => {
-                if let Action::Retry(agent) = action { self.live.retry_models(agent); }
-                f.picker = Some((role, picker));
-                return;
-            }
-        };
-        self.roles_tab_apply(f, |app| {
-            let mut spec = app.crew_default(role);
-            match choice {
-                // No model: the new agent's own default, also when that changes later.
-                Choice::Agent(agent) => {
-                    let effort = match app.live.models(agent) {
-                        State::Ready(models, _) => crew_picker::find_model(models, "").map(|model| crew_picker::valid_effort(model, "").to_owned()),
-                        _ => None,
-                    };
-                    spec = crate::crew::config::RoleConfig { agent, model: String::new(),
-                        effort: effort.unwrap_or_default(), subagents: Vec::new() };
-                }
-                Choice::Model { id, effort } => (spec.model, spec.effort) = (id, effort),
-                Choice::Effort(effort) => spec.effort = effort,
-            }
-            crate::config::save_crew_role_default(&app.ctx.paths, role, Some(&spec))?;
-            Ok(format!("{role} default: {} {} {}", spec.agent.name(), settings::stored_model(&spec.model), spec.effort))
-        });
-    }
-
     fn settings_key(&mut self, mut f: SettingsForm, k: KeyEvent) {
-        if let Some((role, picker)) = f.picker.take() {
-            self.settings_picker_key(&mut f, role, picker, k);
-            self.dialog = Some(Dialog::Settings(f));
-            return;
-        }
-        if let Some((edit, text)) = f.editing.take() {
-            self.settings_edit_key(&mut f, edit, text, k);
-            self.dialog = Some(Dialog::Settings(f));
-            return;
-        }
         if let Some(action) = f.capturing_key {
             if k.code == KeyCode::Esc {
                 f.capturing_key = None;
@@ -3325,47 +2674,10 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 f.sel = (f.sel + 1).min(n.saturating_sub(1));
                 f.copy = None;
-                f.confirm = None;
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 f.sel = f.sel.saturating_sub(1);
                 f.copy = None;
-                f.confirm = None;
-            }
-            KeyCode::Char('a' | 'm' | 'e') | KeyCode::Enter | KeyCode::Char('x' | 'r')
-                if f.tab == Tab::Roles && f.entries.get(f.sel).is_some_and(|e| matches!(e.kind, settings::Kind::CrewRole(_) | settings::Kind::CrewPreset(_))) =>
-            {
-                let kind = f.entries[f.sel].kind.clone();
-                match (kind, k.code) {
-                    (settings::Kind::CrewRole(role), KeyCode::Char('a' | 'm' | 'e') | KeyCode::Enter) => {
-                        let spec = self.crew_default(role);
-                        let kind = match k.code {
-                            KeyCode::Char('a') => crew_picker::Kind::Agent,
-                            KeyCode::Char('e') => crew_picker::Kind::Effort,
-                            _ => crew_picker::Kind::Model,
-                        };
-                        if !matches!(kind, crew_picker::Kind::Agent) && !self.ctx.cfg.agent_enabled(spec.agent) {
-                            self.error(format!("{} is disabled; choose an enabled agent with a", spec.agent.name()));
-                        } else {
-                            f.picker = Some((role, Picker::new(kind, crew_state::role_name(role), spec.agent, &spec.model, &spec.effort)));
-                        }
-                    }
-                    (settings::Kind::CrewRole(role), KeyCode::Char('x')) => {
-                        self.roles_tab_apply(&mut f, |app| {
-                            crate::config::save_crew_role_default(&app.ctx.paths, role, None)?;
-                            Ok(format!("{role} default back to the built-in one"))
-                        });
-                    }
-                    (settings::Kind::CrewPreset(name), KeyCode::Char('r') | KeyCode::Enter) => f.editing = Some((name.clone(), name.into())),
-                    (settings::Kind::CrewPreset(name), KeyCode::Char('x')) if f.confirm == Some(f.sel) => {
-                        self.roles_tab_apply(&mut f, |app| {
-                            crate::config::delete_crew_preset(&app.ctx.paths, &name)?;
-                            Ok(format!("preset {name} deleted"))
-                        });
-                    }
-                    (settings::Kind::CrewPreset(_), KeyCode::Char('x')) => f.confirm = Some(f.sel),
-                    _ => self.info("a Agent · m Model · e Effort · x Reset for a default; r Rename · x Delete for a preset"),
-                }
             }
             KeyCode::Enter | KeyCode::Char('e') => match f.entries.get(f.sel) {
                 Some(e) if matches!(e.kind, settings::Kind::Keybind { .. }) => {
@@ -3696,112 +3008,33 @@ impl App {
     }
 
     fn refresh_active_sessions(&mut self) {
-        // Probing takes shared locks briefly. Let the start worker acquire its exclusive locks first.
-        if self.crew_start.is_some() { return; }
         self.active_sessions = launch::active_session_ids(&self.ctx.paths);
         self.active_sessions_checked = Instant::now();
     }
 
-    /// Polls running agents and dialogs. Returns true while the screen animates.
+    /// Updates active-session markers and live usage. Returns true while usage is refreshing.
     pub fn tick(&mut self) -> bool {
-        let starting = self.crew_start.is_some();
-        self.poll_crew_start();
-        let (crew_changed, completed) = self.crew_host.poll();
-        if crew_changed && let Err(error) = self.notifier.observe(&self.ctx.store.conn, self.ctx.cfg.crew.notify) {
-            self.error(format!("notifications: {error:#}"));
-        }
-        let version = self.ctx.store.conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
-            .unwrap_or(self.crew_db_version);
-        let db_changed = version != self.crew_db_version;
-        self.crew_db_version = version;
-        self.crew_stale |= crew_changed || db_changed;
-        let due = self.crew_start.is_none() && self.crew_stale && self.crew_reloaded.elapsed() >= CREW_RELOAD;
-        if due { self.crew_stale = false; self.crew_reloaded = Instant::now(); }
-        let in_console = matches!(self.screen, Screen::Console(_));
-        // The list is only reloaded while it can be seen; it catches up when the console closes.
-        if (due && !in_console) || (!in_console && self.list_stale) {
-            self.list_stale = false;
-            self.reload();
-        } else if due {
-            self.list_stale = true;
-        }
-        let mut diff_busy = false;
-        if let Screen::Console(console) = &mut self.screen {
-            console.external = !self.crew_host.contains(&console.sid) && launch::is_session_active(&self.ctx.paths, &console.sid);
-            let mut problem = None;
-            if due {
-                if let Err(error) = console.refresh(&self.ctx) { problem = Some(format!("{error:#}")); }
-                console.pending.retain(|id| {
-                    use crate::crew::db;
-                    match db::inbox_result(&self.ctx.store.conn, &console.sid, *id) {
-                        Ok((status, _)) if matches!(status.as_str(), "pending" | "taken") => true,
-                        Ok((status, reason)) if status != "applied" => {
-                            problem = reason.and_then(|text| serde_json::from_str::<String>(&text).ok()).or(Some(status));
-                            false
-                        }
-                        Err(error) => { problem = Some(format!("{error:#}")); false }
-                        _ => false,
-                    }
-                });
-            }
-            diff_busy = console.poll_diff(&self.ctx.paths.data_dir);
-            match console.poll_message(&self.ctx) {
-                Ok(busy) => diff_busy |= busy,
-                Err(error) => problem = Some(format!("{error:#}")),
-            }
-            if let Some(error) = problem { self.error(error); }
-        }
-        for (sid, result) in completed {
-            if let Err(error) = result {
-                self.error(format!("Crew {sid}: {error:#}"));
-            }
-        }
         if self.active_sessions_checked.elapsed() >= Duration::from_secs(2) {
             self.refresh_active_sessions();
         }
         self.tick_live(now_ms());
-        if let Some(since) = self.quitting {
-            if !self.crew_host.is_running() || since.elapsed() >= Duration::from_secs(3) {
-                self.quit = true;
-            }
-            self.busy = Some(self.quit_status());
-            return true;
+        match &self.dialog {
+            Some(Dialog::Usage(form)) => self.live.refreshing(&form.shown()),
+            _ => false,
         }
-        let animating = match &mut self.dialog {
-            Some(Dialog::Usage(f)) => self.live.refreshing(&f.shown()),
-            Some(Dialog::CrewNew(f)) => {
-                f.poll_size(&self.ctx);
-                f.size_busy() || self.crew_host.is_running()
-            }
-            _ => diff_busy || self.crew_host.is_running(),
-        };
-        starting || animating
     }
 
     /// Tells the live service what is shown and gives the open screen its current numbers.
     pub(super) fn tick_live(&mut self, now: i64) {
         let enabled = self.ctx.cfg.enabled_agents();
         let mut need = Need::default();
-        if let Screen::Console(console) = &self.screen {
-            need.quota.extend(console.quota_agents(&enabled));
-            if console.shows_models() { need.models.clone_from(&enabled); }
-        }
-        match &self.dialog {
-            Some(Dialog::CrewNew(_)) => {
-                need.quota.extend(&enabled);
-                need.models.clone_from(&enabled);
-            }
-            Some(Dialog::Settings(f)) if f.tab == Tab::Roles => {
-                if f.picker.is_some() { need.quota.extend(&enabled); }
-                need.models.clone_from(&enabled);
-            }
-            Some(Dialog::Usage(f)) => need.quota.extend(f.shown()),
-            _ => {}
+        if let Some(Dialog::Usage(f)) = &self.dialog {
+            need.quota.extend(f.shown());
         }
         // Agy saves its model as a label: ask for the models once to know the id.
         let agy = AgentKind::Agy;
         let label = &self.ctx.cfg.agents.agy.default_model;
-        if enabled.contains(&agy) && !need.models.contains(&agy) && !label.is_empty() && !crate::adapters::valid_model(label)
+        if enabled.contains(&agy) && !label.is_empty() && !crate::adapters::valid_model(label)
             && !matches!(self.live.models(agy), State::Ready(..))
         {
             need.models.push(agy);
@@ -3810,33 +3043,12 @@ impl App {
         self.live.tick(&self.ctx.paths, &self.ctx.cfg, &need, now);
         if let State::Ready(models, _) = self.live.models(agy) {
             self.ctx.cfg.resolve_agy_label(models);
-            if let Some(Dialog::CrewNew(form)) = &mut self.dialog { form.resolve_agy_label(models); }
-        }
-        let quotas = self.live.quotas(&self.ctx.cfg);
-        if let Some(Dialog::CrewNew(form)) = &mut self.dialog { form.quotas = quotas; }
-        if let Screen::Console(console) = &mut self.screen {
-            console.set_live(&self.ctx, &self.live);
-            let result = console.asked();
-            if !matches!(result, Ok(None)) { self.console_action(result); }
         }
     }
 
-    /// Releases the workspace reservation and pauses running crews before quitting.
+    /// Releases the workspace reservation before quitting.
     pub fn shutdown(&mut self) {
         self.mouse.clipboard.shutdown();
-        if let Some(start) = self.crew_start.take() {
-            start.cancel.cancel();
-            let _ = start.worker.join();
-            match start.result.try_recv() {
-                Ok(Ok(engine)) => {
-                    if let Err(error) = engine.cancel_start() { eprintln!("Crew start cleanup failed: {error:#}"); }
-                }
-                Ok(Err(error)) if !format!("{error:#}").contains("cancelled")
-                    || format!("{error:#}").contains("cleanup failed") => eprintln!("Crew start: {error:#}"),
-                _ => {}
-            }
-        }
-        self.crew_host.shutdown(&self.ctx.store, self.quitting.is_some());
         self.release_workspace_open();
     }
 
@@ -4019,7 +3231,7 @@ fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcom
             KeyCode::Enter => Outcome::Done,
             _ => Outcome::Keep,
         },
-        ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, crew_diffs, field, .. } => {
+        ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, field, .. } => {
             match k.code {
                 KeyCode::Esc | KeyCode::Char('q') => Outcome::Close,
                 KeyCode::Enter => Outcome::Done,
@@ -4027,7 +3239,7 @@ fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcom
                     *redact = !*redact;
                     Outcome::Keep
                 }
-                _ if nav(field, if crew_diffs.is_some() { 4 } else { 3 }, k) => Outcome::Keep,
+                _ if nav(field, 3, k) => Outcome::Keep,
                 KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
                     let step = match k.code {
                         KeyCode::Left => -1i32,
@@ -4039,17 +3251,11 @@ fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcom
                             *ws_sel = ((*ws_sel as i32 + step).rem_euclid(n)) as usize;
                             recompute = true;
                         }
-                        1 if crew_diffs.is_none() && k.code != KeyCode::Char(' ') => {
+                        1 if k.code != KeyCode::Char(' ') => {
                             *share_mode = if share_mode == "rw" { "ro".into() } else { "rw".into() };
                         }
                         2 => {
                             *redact = !*redact;
-                        }
-                        3 => {
-                            if let Some(diffs) = crew_diffs {
-                                *diffs = !*diffs;
-                                recompute = true;
-                            }
                         }
                         _ => {}
                     }

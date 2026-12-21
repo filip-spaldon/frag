@@ -54,7 +54,7 @@ impl Item {
             Item::Mcp => "MCP servers",
             Item::Settings => "settings (permissions, status line, hooks, model, features)",
             Item::Plugins => "plugins (Claude's marketplace plugins, Codex's plugins)",
-            Item::Sessions => "sessions (copies; continue as crews)",
+            Item::Sessions => "sessions (copies)",
         }
     }
 

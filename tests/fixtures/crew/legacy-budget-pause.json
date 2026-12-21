@@ -1,6 +1,0 @@
-{
-  "kind": "paused",
-  "role": "coordinator",
-  "text": "Crew token limit reached",
-  "payload": {"cause": "budget"}
-}

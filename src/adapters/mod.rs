@@ -3,17 +3,13 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
-#[cfg(test)]
-mod headless_tests;
 
 use crate::config::Paths;
-use crate::crew::model::{Access, Approvals, Role};
 use crate::model::{AgentKind, ParseOutput};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// What frag injects into one launch (SPEC §9). Everything is per process; nothing is written
 /// into agent configuration.
@@ -21,120 +17,10 @@ use std::process::Command;
 pub struct Injection {
     /// Rendered shared instructions file (Claude: `--append-system-prompt-file`).
     pub instructions_file: Option<PathBuf>,
-    /// Codex developer instructions or Agy preamble.
-    pub instructions_text: Option<String>,
-    /// Private role settings and session-only plugins for headless Claude.
-    pub settings_file: Option<PathBuf>,
-    pub plugin_dirs: Vec<PathBuf>,
-    /// frag executable used as the MCP server: `<frag_bin> mcp --session <id>`.
+    /// frag executable used as the MCP server: `<frag_bin> mcp`.
     pub frag_bin: Option<PathBuf>,
     /// Shared MCP servers for this agent (`mcp.toml`), already filtered.
     pub mcp: Vec<(String, crate::settings::McpServer)>,
-    /// Optional `0600` file holding the rendered Claude `--mcp-config` JSON (keeps secrets out of argv).
-    pub mcp_config_file: Option<PathBuf>,
-    /// Optional `0600` file holding a crew role's full system prompt (Claude headless:
-    /// `--append-system-prompt-file`, keeps the text out of argv).
-    pub system_prompt_file: Option<PathBuf>,
-    /// Shared subagents a crew role may use (name, file). Claude gets them in its plugin
-    /// directory; Codex and Agy list them in the role instructions.
-    pub subagents: Vec<(String, PathBuf)>,
-    /// Subagent names to deny: Claude `--disallowedTools`; `*` denies every subagent (Codex then
-    /// starts without its agent tools).
-    pub denied_subagents: Vec<String>,
-}
-
-/// Launch parameters for a headless crew role. A native resume uses the same isolation and
-/// access settings as a fresh launch.
-#[derive(Clone, Debug)]
-pub struct HeadlessRequest {
-    pub cwd: PathBuf,
-    pub model: String,
-    pub effort: String,
-    /// Crew session id (`FRAG_CREW`).
-    pub crew: String,
-    pub role: Role,
-    /// frag session id of the role (`FRAG_SESSION_ID`, MCP `--session`).
-    pub frag_session: String,
-    /// ID of this live driver, for the role MCP connection.
-    pub driver_id: String,
-    /// Native session to continue with the agent's own resume; `None` starts a new one.
-    pub resume: Option<String>,
-    pub frag_paths: Paths,
-    /// Role prompt appended to the shared instructions.
-    pub role_prompt: String,
-    pub access: Access,
-    pub approvals: Approvals,
-    pub injection: Injection,
-}
-
-/// What a role may do, from its access and the crew's approvals mode. Read-only roles never
-/// get write permissions or bypass, whatever the approvals are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Grant {
-    ReadOnly,
-    /// Writes inside the workspace; `ask` makes the agent request each approval from frag.
-    Write { ask: bool },
-    Bypass,
-}
-
-impl HeadlessRequest {
-    pub fn grant(&self) -> Grant {
-        match (self.access, self.approvals) {
-            (Access::ToolsOnly | Access::ReadOnly, _) => Grant::ReadOnly,
-            (_, Approvals::Bypass) => Grant::Bypass,
-            (_, Approvals::Ask) => Grant::Write { ask: true },
-            (_, Approvals::Auto) => Grant::Write { ask: false },
-        }
-    }
-
-    /// Environment of the agent process and of its `frag mcp` child.
-    pub fn crew_env(&self, agent: AgentKind) -> Vec<(&'static str, String)> {
-        vec![
-            ("FRAG_CREW", self.crew.clone()),
-            ("FRAG_CREW_DRIVER", self.driver_id.clone()),
-            ("FRAG_ROLE", self.role.to_string()),
-            ("FRAG_SESSION_ID", self.frag_session.clone()),
-            ("FRAG_CWD", self.cwd.to_string_lossy().into_owned()),
-            ("FRAG_AGENT", agent.as_str().to_string()),
-        ]
-    }
-
-    /// The MCP child uses frag's paths even when the agent runs with a different HOME.
-    pub fn mcp_env(&self, agent: AgentKind) -> Vec<(&'static str, String)> {
-        let mut env = self.crew_env(agent);
-        env.extend([
-            ("HOME", self.frag_paths.home.as_path()),
-            ("XDG_CONFIG_HOME", self.frag_paths.config_dir.parent().unwrap()),
-            ("XDG_DATA_HOME", self.frag_paths.data_dir.parent().unwrap()),
-            ("XDG_STATE_HOME", self.frag_paths.state_dir.parent().unwrap()),
-        ].map(|(key, path)| (key, path.to_string_lossy().into_owned())));
-        env
-    }
-
-    /// `frag mcp` command and arguments; crew tools need frag's own binary.
-    pub fn frag_mcp(&self) -> Result<(String, Vec<String>)> {
-        let bin = self.injection.frag_bin.as_ref().context("crew needs the frag executable for its MCP server")?;
-        Ok((bin.to_string_lossy().into_owned(),
-            vec!["mcp".into(), "--session".into(), self.frag_session.clone()]))
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        validate_model_effort(Some(&self.model), Some(&self.effort))?;
-        if let Some(id) = &self.resume {
-            anyhow::ensure!(!id.is_empty() && !id.starts_with('-') && !id.chars().any(|c| c.is_control() || c.is_whitespace()), "invalid resume session id");
-        }
-        Ok(())
-    }
-
-    fn apply_env(&self, cmd: &mut Command, agent: AgentKind) {
-        for (k, v) in self.crew_env(agent) {
-            cmd.env(k, v);
-        }
-        cmd.env_remove("FRAG_WORKSPACE");
-        if !self.cwd.as_os_str().is_empty() {
-            cmd.current_dir(&self.cwd);
-        }
-    }
 }
 
 pub trait Adapter: Send + Sync {
@@ -175,29 +61,6 @@ pub fn valid_model(s: &str) -> bool {
         && !s.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// Safe effort level for CLI flags: non-empty, no leading `-`, ASCII alphanumeric/hyphen/underscore.
-pub fn valid_effort(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 32
-        && !s.starts_with('-')
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-/// Validates optional model and effort values before any side effects.
-pub fn validate_model_effort(model: Option<&str>, effort: Option<&str>) -> Result<()> {
-    if let Some(m) = model.filter(|m| !m.is_empty())
-        && !valid_model(m)
-    {
-        bail!("invalid model name: {m:?}");
-    }
-    if let Some(e) = effort.filter(|e| !e.is_empty())
-        && !valid_effort(e)
-    {
-        bail!("invalid effort level: {e:?}");
-    }
-    Ok(())
-}
-
 /// Creates a new native transcript readable only by its owner; fails if the file exists.
 pub fn create_private(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -233,30 +96,6 @@ pub fn read_lines_from(path: &Path, from: u64) -> Result<(Vec<(u64, String)>, u6
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn model_and_effort_validation_rejects_flags() {
-        assert!(valid_model("claude-opus-5-5"));
-        assert!(valid_model("claude-opus-4@20250514"));
-        assert!(valid_model("model+variant"));
-        assert!(valid_model("opus[1m]"));
-        assert!(valid_model("gpt-6.2-sol"));
-        assert!(!valid_model("-m"));
-        assert!(!valid_model("--dangerously-skip-permissions"));
-        assert!(!valid_model(""));
-        assert!(!valid_model(&"a".repeat(129)));
-        assert!(!valid_model("bad model"));
-        assert!(!valid_model("bad\nmodel"));
-        assert!(!valid_model("bad\x1bmodel"));
-        assert!(valid_effort("high"));
-        assert!(valid_effort("xhigh"));
-        assert!(!valid_effort("-c"));
-        assert!(!valid_effort("low;rm"));
-        assert!(validate_model_effort(Some("claude-opus-4@20250514"), Some("high")).is_ok());
-        assert!(validate_model_effort(Some(""), Some("")).is_ok());
-        assert!(validate_model_effort(Some("-bad"), None).is_err());
-        assert!(validate_model_effort(None, Some("-bad")).is_err());
-    }
 
     #[test]
     fn partial_last_line_is_not_consumed() {

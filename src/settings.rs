@@ -25,13 +25,12 @@ pub enum Tab {
     Memory,
     Workspaces,
     Mcp,
-    Roles,
     Keys,
     Config,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 10] = [
+    pub const ALL: [Tab; 9] = [
         Tab::Instructions,
         Tab::Skills,
         Tab::Subagents,
@@ -39,7 +38,6 @@ impl Tab {
         Tab::Memory,
         Tab::Workspaces,
         Tab::Mcp,
-        Tab::Roles,
         Tab::Keys,
         Tab::Config,
     ];
@@ -53,7 +51,6 @@ impl Tab {
             Tab::Memory => "Memory",
             Tab::Workspaces => "Workspaces",
             Tab::Mcp => "MCP",
-            Tab::Roles => "Roles",
             Tab::Keys => "Keys",
             Tab::Config => "Config",
         }
@@ -95,10 +92,6 @@ pub enum Kind {
     Skill(String),
     Subagent(String),
     SharedMcp(String),
-    /// The default spec of a crew role (`[crew.roles.<role>]`).
-    CrewRole(crate::crew::model::Role),
-    /// A user crew preset (`[crew.presets.<name>]`).
-    CrewPreset(String),
     /// A server from an agent's own config: shown, copied, never edited.
     NativeMcp(AgentKind, String),
     /// An indexed shared memory page (curated note or episode).
@@ -179,8 +172,7 @@ pub fn subagents(paths: &Paths) -> Vec<(String, PathBuf)> {
         files.sort();
         for f in files {
             let stem = f.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            // `-` is the crew's "no subagents" marker (`NO_SUBAGENTS`), never a subagent name.
-            if stem != crate::crew::config::NO_SUBAGENTS && !out.iter().any(|(n, _)| *n == stem) {
+            if !out.iter().any(|(n, _)| *n == stem) {
                 out.push((stem, f));
             }
         }
@@ -188,59 +180,6 @@ pub fn subagents(paths: &Paths) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn role_title(role: crate::crew::model::Role) -> String {
-    let name = role.to_string();
-    name[..1].to_uppercase() + &name[1..]
-}
-
-/// A role's default as the Settings tab names it. `show` gives the model and effort of a spec.
-pub fn role_default_detail(cfg: &Config, role: crate::crew::model::Role,
-    show: impl Fn(&crate::crew::config::RoleConfig) -> (String, String)) -> String {
-    let spec = cfg.crew.preset("default").ok().and_then(|roles| roles.get(&role).cloned().flatten());
-    let text = |spec: &crate::crew::config::RoleConfig| {
-        let (model, effort) = show(spec);
-        [spec.agent.name(), &model, &effort].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
-    };
-    // Off stays off; the saved spec applies when the role is turned on.
-    spec.map_or_else(|| cfg.crew.roles.get(&role).map_or_else(|| "off".into(), |own| format!("off (saved: {})", text(own))), |spec| text(&spec))
-}
-
-/// The name of a stored model: the agent's own default has none.
-pub fn stored_model(model: &str) -> &str { if model.is_empty() { "default" } else { model } }
-
-/// The crew's Settings tab: default role specs, role prompts and user presets.
-fn roles_entries(paths: &Paths, cfg: &Config) -> Vec<Entry> {
-    use crate::crew::model::Role;
-    let mut out = Vec::new();
-    for role in Role::ALL {
-        let own = cfg.crew.roles.contains_key(&role);
-        out.push(Entry {
-            name: format!("{} default", role_title(role)),
-            detail: role_default_detail(cfg, role, |spec| (stored_model(&spec.model).into(), spec.effort.clone())),
-            path: None, scope: None, kind: Kind::CrewRole(role),
-            note: own.then(|| "yours".into()),
-        });
-    }
-    for role in Role::ALL {
-        let file = paths.config_dir.join(format!("roles/{role}.md"));
-        let detail = match crate::crew::prompts::additions(&paths.config_dir, role) {
-            Ok(Some(_)) => "built-in prompt + additions".into(),
-            Ok(None) => "built-in prompt, enter edits additions".into(),
-            Err(error) => format!("invalid: {error:#}"),
-        };
-        out.push(Entry::file(&format!("{} prompt", role_title(role)), &detail, file));
-    }
-    for name in cfg.crew.presets.keys() {
-        let detail = cfg.crew.preset(name).map_or_else(|e| format!("invalid: {e:#}"), |preset| {
-            Role::ALL.iter().map(|role| preset.get(role).and_then(Option::as_ref)
-                .map_or(format!("{role} off"), |spec| format!("{role} {}:{}", spec.agent.as_str(), stored_model(&spec.model)))).collect::<Vec<_>>().join(" · ")
-        });
-        out.push(Entry { name: name.clone(), detail, path: None, scope: None, kind: Kind::CrewPreset(name.clone()), note: None });
-    }
-    out
-}
-
-/// Subagents offered to `kind`, with their descriptions.
 pub fn subagents_for(paths: &Paths, cfg: &Config, kind: AgentKind) -> Vec<(String, String, PathBuf)> {
     subagents(paths).into_iter().filter(|(n, _)| cfg.subagent_enabled(n, kind)).map(|(n, p)| (n, describe(&p), p)).collect()
 }
@@ -670,7 +609,6 @@ pub fn entries(paths: &Paths, cfg: &Config, tab: Tab, cwd: &Path) -> Vec<Entry> 
             }
             out
         }
-        Tab::Roles => roles_entries(paths, cfg),
         Tab::Keys => KeyAction::ALL
             .into_iter()
             .map(|action| {
@@ -1062,22 +1000,6 @@ fn keep_out_of_git(paths: &Paths) -> Result<()> {
 /// Creates a missing settings file to edit: the MCP files from their templates (the local one
 /// private and out of git), anything else empty.
 pub fn ensure_file(paths: &Paths, path: &Path) -> Result<()> {
-    let roles = paths.config_dir.join("roles");
-    if path.parent() == Some(roles.as_path()) && path.extension().is_some_and(|ext| ext == "md")
-        && let Some(role) = path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.parse().ok())
-    {
-        use std::io::{ErrorKind, Write};
-        fs::create_dir_all(&roles)?;
-        anyhow::ensure!(fs::symlink_metadata(&roles)?.is_dir(), "role prompts directory must be a directory");
-        return match crate::adapters::create_private(path) {
-            Ok(mut file) => Ok(file.write_all(crate::crew::prompts::additions_template(role).as_bytes())?),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                anyhow::ensure!(fs::symlink_metadata(path)?.is_file(), "role prompt must be a regular file");
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
-        };
-    }
     if path.exists() {
         return Ok(());
     }

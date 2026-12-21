@@ -1,6 +1,6 @@
 //! Rendering. Styles and text formats come from `theme` (ANSI palette only, `NO_COLOR` aware).
 
-use super::crew_input::{self, Input};
+use super::input::{self, Input};
 use super::app::*;
 use super::mouse::{self, Target};
 use super::selection::{self, Document, Region};
@@ -15,7 +15,7 @@ use crate::settings;
 use crate::usage::{AgentUsage, LiveQuota};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Padding, Paragraph, Row, Table};
 use std::collections::HashMap;
@@ -44,11 +44,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn draw_screen(f: &mut Frame, app: &mut App) {
-    if let Screen::Console(console) = &app.screen {
-        super::console::draw(f, console, app.msg.as_ref().map(|msg| msg.text.as_str()), app.dialog.is_none());
-        if let Some(dialog) = &app.dialog { draw_dialog(f, dialog, app); }
-        return;
-    }
     let gap_h = u16::from(!compact(f.area()) || app.view == View::Hidden);
     let [top, gap, body, foot] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(gap_h), Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
@@ -106,13 +101,6 @@ pub(super) fn edge_spans(spans: Vec<Span<'static>>) -> Line<'static> {
     v.extend(spans);
     v.push(Span::styled(" ─", line()));
     Line::from(v).right_aligned()
-}
-
-pub(super) fn crew_pane(mut title: Line<'static>, border: Style) -> Block<'static> {
-    if let Some(edge) = title.spans.first_mut().filter(|span| span.content == "─") { edge.style = border; }
-    Block::bordered().border_type(BorderType::Rounded).border_style(border)
-        // Titles and notes are text, not part of the line.
-        .title_style(Style::new().fg(Color::Reset)).padding(Padding::horizontal(1)).title(title)
 }
 
 /// Key hints: the key highlighted, then what it does.
@@ -213,7 +201,6 @@ fn k(n: i64) -> String {
 fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
     let w = area.width as usize;
     let has_ws = !app.ctx.cfg.workspaces.remote.is_empty();
-    let needs_you = app.crew_states.values().filter(|state| state.rank == 0).count();
     let head = |full: bool, all_ws: bool, all_tabs: bool| {
         let mut v = vec![Span::styled(if full { "◆ frag" } else { "◆" }, theme::brand()), Span::raw(if full { "  " } else { " " })];
         if has_ws {
@@ -244,9 +231,6 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
             let label = format!(" {} {} ", view.title(), app.counts[i]);
             v.push(if view == app.view { Span::styled(label, theme::pill()) } else { Span::raw(label) });
             tab_count += 1;
-        }
-        if needs_you > 0 {
-            v.push(Span::styled(format!("  ! {needs_you} in bg needs you"), theme::warn()));
         }
         v
     };
@@ -324,7 +308,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         }
     } else if app.search.is_some() {
         let mut v = vec![Span::raw("type to search   ")];
-        v.extend(fit_hints(&[("↑↓", "Move", 1), ("enter", "Continue", 0), ("tab", "Details at this prompt", 0), ("esc", "Close", 0)], w.saturating_sub(17)));
+        v.extend(fit_hints(&[("↑↓", "Move", 1), ("enter", "Open", 0), ("tab", "Details at this prompt", 0), ("esc", "Close", 0)], w.saturating_sub(17)));
         Line::from(v)
     } else if let Screen::Detail(d) = &app.screen {
         if d.remote_snap.is_some() {
@@ -339,18 +323,6 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 ],
                 w,
             ))
-        } else if d.read_only_banner.is_some() {
-            Line::from(fit_hints(
-                &[
-                    ("↑↓", "Scroll", 1),
-                    ("PgUp PgDn", "Page", 3),
-                    ("g G", "Start/End", 4),
-                    ("o", "Tool outputs", 2),
-                    ("e", "Rename", 3),
-                    ("esc", "Back", 0),
-                ],
-                w,
-            ))
         } else {
             Line::from(fit_hints(
                 &[
@@ -358,7 +330,6 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                     ("PgUp PgDn", "Page", 3),
                     ("g G", "Start/End", 4),
                     ("o", "Tool outputs", 2),
-                    ("enter", "Continue", 0),
                     ("e", "Rename", 3),
                     ("esc", "Back", 0),
                 ],
@@ -373,10 +344,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             View::Hidden => (k.get(KeyAction::Reopen), "Show again"),
             View::Trashed => (k.get(KeyAction::Reopen), "Restore"),
         };
-        let mut items = vec![
-            ("enter", if app.selected_opens_crew() { "Open" } else { "Continue" }, 0u8),
-            (k.get(KeyAction::New), "New crew", 1),
-        ];
+        let mut items = vec![("enter", "Open", 0u8)];
         if !app.ctx.cfg.workspaces.remote.is_empty() {
             items.push((k.get(KeyAction::Workspace), "Workspace", 2));
         }
@@ -401,9 +369,6 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             (k.get(KeyAction::Settings), "Settings", 4),
             (k.get(KeyAction::Quit), "Quit", 0),
         ]);
-        if app.selected().is_some_and(|s| app.crew_states.contains_key(&s.id)) {
-            items.insert(1, (k.get(KeyAction::Stop), "Stop", 1));
-        }
         Line::from(fit_hints(&items, w))
     };
     if app.msg.is_none() && app.busy.is_none() { mouse::hints(area, &l); }
@@ -412,7 +377,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
 
 // ---------- session list ----------
 
-/// `[open]` for a session open in a frag window (crews show their state in the State column).
+/// `[open]` for a session open in a frag window.
 fn session_badge(app: &App, sid: &str) -> Option<(&'static str, Style)> {
     app.active_sessions.contains(sid).then_some((" [open]", accent()))
 }
@@ -446,11 +411,9 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
         .into_iter()
         .filter(|c| *c != SortCol::Hidden || hidden)
         .collect();
-    // A crew label such as "⏸ 12/12 rate limit 14:05" is longer than "native".
-    let state_w = app.crew_states.values().map(|s| s.label.chars().count()).max().unwrap_or(0).clamp(20, 26);
     let fixed = |c: SortCol| match c {
         SortCol::Hidden => 16,
-        SortCol::State => state_w,
+        SortCol::State => 20,
         SortCol::Prompts => 7,
         SortCol::Size => 8,
         SortCol::LastActive => 13,
@@ -522,15 +485,8 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
                         Cell::from(Span::styled(reason, theme::warn()))
                     }
                     SortCol::State => {
-                        let spans = if let Some(state) = app.crew_states.get(&s.id) {
-                            vec![Span::styled(state.label.clone(), state.style())]
-                        } else {
-                            let mut native = vec![Span::styled("native", theme::dim())];
-                            if let Some((badge, style)) = session_badge(app, &s.id) {
-                                native.push(Span::styled(badge, style));
-                            }
-                            native
-                        };
+                        let mut spans = vec![Span::styled("native", theme::dim())];
+                        if let Some((badge, style)) = session_badge(app, &s.id) { spans.push(Span::styled(badge, style)); }
                         Cell::from(Line::from(spans))
                     }
                     SortCol::Folder => Cell::from(truncate_left(&home_rel(paths, &s.cwd), folder_w)),
@@ -570,7 +526,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut ratatui::wi
     if n == 0 && inner.height > 0 {
         let y = inner.y + 3.min(inner.height - 1);
         let mut l = vec![Span::raw("No sessions in this view.   ")];
-        l.extend(hints(&[("n", "New crew"), ("tab", "Other views"), ("f", "Filter")]));
+        l.extend(hints(&[("tab", "Other views"), ("f", "Filter")]));
         f.render_widget(Paragraph::new(Line::from(l)), Rect { y, height: 1, ..inner });
     }
 }
@@ -711,8 +667,7 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
                 ListRow::Remote(snap) => {
                     let spans = vec![
                         if on { Span::styled("▌ ", accent()) } else { Span::raw("  ") },
-                        Span::styled(truncate(&if snap.is_crew() { format!("[remote crew] {}", snap.title) }
-                            else { snap.title.clone() }, session_w.saturating_sub(2)), plain()),
+                        Span::styled(truncate(&snap.title, session_w.saturating_sub(2)), plain()),
                     ];
                     let author = if snap.shared_by.trim().is_empty() { "member" } else { snap.shared_by.trim() };
                     let tail: Vec<Cell> = cols
@@ -824,7 +779,7 @@ fn draw_search(f: &mut Frame, area: Rect, app: &App, scroll: &mut usize) {
     if room < input_width && inner.height > 0 {
         f.buffer_mut().set_string(inner.right() - status_width as u16, inner.y, status, plain());
     }
-    crew_input::place_cursor(f, inner, cursor, 0);
+    input::place_cursor(f, inner, cursor, 0);
 
     let block = pane("Matches by session", false);
     let block = if tight { block.borders(ratatui::widgets::Borders::TOP) } else { block };
@@ -916,7 +871,7 @@ fn group_head(
     let mut right = Vec::new();
     if let Some(r) = r {
         let author = if r.shared_by.trim().is_empty() { "member" } else { r.shared_by.trim() };
-        right.push(Span::styled(if r.is_crew() { "[remote crew]" } else { "[remote]" }, accent().add_modifier(Modifier::BOLD)));
+        right.push(Span::styled("[remote]", accent().add_modifier(Modifier::BOLD)));
         right.push(Span::raw(format!(" {} · @{author} · ", r.access_mode)));
     } else if let Some(s) = s {
         right.extend(theme::agents(&s.chain));
@@ -1054,16 +1009,10 @@ fn draw_detail_chrome(f: &mut Frame, top: Rect, body: Rect, app: &App, d: &Detai
                 status.push(Span::raw(" · hidden: "));
                 status.push(Span::styled(theme::hidden_label(h).to_string(), theme::warn()));
             }
-            let crew = app.crew_states.contains_key(&s.id);
-            let agents = if crew {
-                v(super::crew_state::roles_label(&app.ctx.store.conn, &s.id).unwrap_or_default())
-            } else {
-                theme::agents(&s.chain).into_iter().map(|sp| sp.patch_style(bold())).collect()
-            };
             let mut size = v(theme::tokens(total));
             size.push(Span::raw(format!("  (text {} · tool markers {})", k(dialog), k(markers))));
             [
-                ((if crew { "Roles" } else { "Agent" }, agents), ("Folder", v(home_rel(&paths, &s.cwd)))),
+                (("Agent", theme::agents(&s.chain).into_iter().map(|sp| sp.patch_style(bold())).collect()), ("Folder", v(home_rel(&paths, &s.cwd)))),
                 (("Status", status), ("Last active", v(theme::last_active(s.last_activity_at.or(Some(s.updated_at)), now)))),
                 (("Prompts", v(s.turns.to_string())), ("Started", v(theme::date_time(started)))),
                 (("Dialog size", size), ("Tool I/O", v(theme::tokens(io)))),
@@ -1300,36 +1249,6 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::Settings(st) => return draw_settings(f, st, app, area),
         Dialog::Publish(p) => return draw_publish(f, p, area),
         Dialog::Usage(u) => return draw_usage(f, u, app, area),
-        Dialog::Help if matches!(app.screen, Screen::Console(_)) => {
-            let keys = [
-                ("Shift + drag", "Terminal selection if supported"),
-                ("Esc", "Clear selection, close or go back"), ("Tab", "Switch input and panel"),
-                ("↑↓ / PgUp / PgDn", "Read the card or scroll the panel"),
-                ("Ctrl+O", "Expand or fold all Chat steps"),
-                ("←→ then Enter", "Choose and confirm an approval"),
-                ("Drag to copy", "Double/triple click for word/line"),
-                ("F2", "Toggle picker details"),
-                ("r", "Retry an unavailable catalog"),
-                ("F4", "Switch answer and command input"),
-                ("F1 / ? (in panel)", "Show these keys"),
-                ("p / /pause", "Pause a running crew"),
-                ("/resume [text]", "Resume or message Coordinator"),
-            ];
-            let mut lines: Vec<_> = keys.iter().map(|(key_name, label)| Line::from(vec![
-                Span::styled(format!("{key_name:<19}"), key()), Span::raw(*label),
-            ])).collect();
-            let mut width = 74;
-            if area.height < 13 && area.width >= 130 {
-                let right = lines.split_off(lines.len().div_ceil(2));
-                for (line, other) in lines.iter_mut().zip(right) {
-                    line.spans.push(Span::raw(" ".repeat(64 - line.width())));
-                    line.spans.extend(other.spans);
-                }
-                width = 130;
-            }
-            let height = lines.len() as u16 + 3;
-            ("Crew keys", false, lines, width, height)
-        }
         Dialog::Help => {
             let k = &app.ctx.cfg.keys;
             let sort_pair = format!("{}  {}", k.get(KeyAction::Sort), k.get(KeyAction::SortDir));
@@ -1341,11 +1260,9 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 ("Shift+drag".into(), "Terminal selection if supported. Esc clears frag selection"),
                 ("↑↓  j k".into(), "Move"),
                 ("g  G".into(), "Top / bottom"),
-                ("enter".into(), "Open a crew, or continue an old session as one"),
-                (k.get(KeyAction::Stop).into(), "On a crew: stop it"),
-                (k.get(KeyAction::New).into(), "New crew"),
+                ("enter".into(), "Open session"),
                 (k.get(KeyAction::Rename).into(), "Rename session"),
-                (k.get(KeyAction::Search).into(), "Search, live: enter continues, tab shows details"),
+                (k.get(KeyAction::Search).into(), "Search, live: enter opens, tab shows details"),
                 (k.get(KeyAction::Filter).into(), "Filter: all / agent / this folder"),
                 (sort_pair, "Sort by the next column / reverse the order"),
                 (k.get(KeyAction::Usage).into(), "Usage & live quotas for every agent"),
@@ -1368,7 +1285,6 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 .collect();
             ("Keys", false, lines, 78, n + 3)
         }
-        Dialog::CrewNew(form) => return super::crew_new::draw(f, form, &app.ctx, &app.live),
         Dialog::PullRemote(p) => {
             let state = folder_state(&app.ctx.paths.home, &p.cwd);
             let iw = (76u16.min(area.width) as usize).saturating_sub(6);
@@ -1457,11 +1373,10 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                     let h = v.len() as u16 + 3;
                     ("Secret detected — sync paused", true, v, 78, h)
                 }
-                ShareSessionMode::Share { share_mode, redact, crew_diffs, field: active_field, scan, .. } => {
+                ShareSessionMode::Share { share_mode, redact, field: active_field, scan, .. } => {
                     let danger = scan.error.is_some() || (!scan.clean && !*redact);
                     let ws_val = s.selected_workspace().to_string();
-                    let mode_label = if crew_diffs.is_some() { "Crew snapshot (ro)" }
-                        else if share_mode == "rw" { "Shared (rw)" } else { "Shared (ro)" };
+                    let mode_label = if share_mode == "rw" { "Shared (rw)" } else { "Shared (ro)" };
                     let gate_line = if let Some(error) = &scan.error {
                         Line::from(vec![
                             Span::styled("✗ ", theme::err()),
@@ -1511,9 +1426,6 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                         v.push(Line::raw(""));
                         v.push(Line::styled(truncate(e, iw), theme::err()));
                     }
-                    if let Some(diffs) = crew_diffs {
-                        v.insert(4, field("Diffs", if *diffs { "ON" } else { "OFF" }.to_owned(), *active_field == 3));
-                    }
                     let h = v.len() as u16 + 3;
                     ("Share session to workspace", danger, v, 78, h)
                 }
@@ -1534,35 +1446,6 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
             }
             let h = v.len() as u16 + 3;
             ("Rename session", false, v, 76, h)
-        }
-        Dialog::QuitRunning => {
-            let crews = app.crew_host.running();
-            let n = crews.len();
-            let mut v = vec![Line::styled(format!("{} still running in this window:", plural(n, "crew is", "crews are")), bold())];
-            let labels: Vec<String> = crews.iter().map(|sid| format!("crew {}", app.ctx.store.session(sid).map(|s| s.title).unwrap_or_else(|_| sid.clone()))).collect();
-            for label in labels.iter().take(8) {
-                v.push(Line::raw(format!("  • {}", truncate(label, 60))));
-            }
-            if n > 8 {
-                v.push(Line::raw(format!("  … and {} more", n - 8)));
-            }
-            v.push(Line::raw(""));
-            if !crews.is_empty() {
-                v.push(Line::raw("A crew pauses, shuts its agents down and keeps its state; resume it from the list."));
-            }
-            v.push(Line::raw(""));
-            v.push(hint_line(&[("k", "Stop all and quit"), ("esc n", "Cancel")]));
-            let h = v.len() as u16 + 3;
-            ("Quit", true, v, 90, h)
-        }
-        Dialog::StopCrew { sid } => {
-            let title = app.ctx.store.session(sid).map(|s| s.title).unwrap_or_default();
-            let mut v = vec![Line::styled(format!("Stop crew {}?", truncate(&title, 50)), bold())];
-            v.push(Line::raw("Its agents shut down and the queue is cleared. Changes stay in place."));
-            v.push(Line::raw(""));
-            v.push(hint_line(&[("y enter", "Stop"), ("n esc", "Cancel")]));
-            let h = v.len() as u16 + 3;
-            ("Stop crew", true, v, 76, h)
         }
         Dialog::Delete(x) => {
             let mut v = vec![Line::styled(format!("Move session “{}” to the trash?", truncate(&x.title, 50)), bold())];
@@ -1630,10 +1513,8 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
     let hint = if matches!(dialog, Dialog::Help) { None } else {
         lines.iter().rposition(|line| line.spans.iter().any(|span| span.style == key() && span.content.contains("esc")))
     };
-    let tail = if matches!(dialog, Dialog::Help) && title == "Crew keys" { Vec::new() } else {
-        hint.map(|i| wrap_line(&lines.remove(i), iw))
-            .unwrap_or_else(|| lines.pop().map(|line| wrap_line(&line, iw)).unwrap_or_default())
-    };
+    let tail = hint.map(|i| wrap_line(&lines.remove(i), iw))
+        .unwrap_or_else(|| lines.pop().map(|line| wrap_line(&line, iw)).unwrap_or_default());
     let mut body = Vec::new();
     for (row, line) in lines.into_iter().enumerate() {
         if let Some((_, column)) = cursor.filter(|(at, _)| *at == row) {
@@ -1704,7 +1585,7 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
             Dialog::Divergence(_) if (2..4).contains(source) => select(*source - 2),
             Dialog::ShareSession(d) => match &d.kind {
                 ShareSessionMode::Recovery { .. } if (4..6).contains(source) => select(*source - 4),
-                ShareSessionMode::Share { crew_diffs, .. } if (1..=3 + usize::from(crew_diffs.is_some())).contains(source) => select(*source - 1),
+                ShareSessionMode::Share { .. } if (1..=3).contains(source) => select(*source - 1),
                 _ => {}
             }
             Dialog::Pick(p) if *source >= 2 => {
@@ -1722,7 +1603,7 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
     if let Some((row, column)) = cursor
         && !matches!(dialog, Dialog::PullRemote(p) if p.field != 1 || p.create)
     {
-        crew_input::place_cursor(f, inner, Some(column), row);
+        input::place_cursor(f, inner, Some(column), row);
     }
 }
 
@@ -1732,34 +1613,6 @@ pub(super) fn grapheme_cells(text: &str) -> Vec<(usize, usize)> {
     unicode_segmentation::UnicodeSegmentation::grapheme_indices(text, true)
         .map(|(i, g)| (i, if g.chars().any(char::is_control) { 1 } else { unicode_width::UnicodeWidthStr::width(g) }))
         .collect()
-}
-
-/// The tail of `text` in at most `width` display cells, with a leading … when cut.
-pub(super) fn tail_fit(text: &str, width: usize) -> String {
-    let cells = grapheme_cells(text);
-    if cells.iter().map(|(_, w)| w).sum::<usize>() <= width { return text.to_owned(); }
-    let mut used = 1;
-    let mut start = text.len();
-    for (i, w) in cells.iter().rev().map(|(i, w)| (*i, *w)) {
-        used += w;
-        if used > width { break; }
-        start = i;
-    }
-    format!("…{}", &text[start..])
-}
-
-/// The head of `text` in at most `width` display cells, with a trailing … when cut.
-pub(super) fn head_fit(text: &str, width: usize) -> String {
-    let cells = grapheme_cells(text);
-    if cells.iter().map(|(_, w)| w).sum::<usize>() <= width { return text.to_owned(); }
-    let mut used = 1;
-    let mut end = 0;
-    for (n, (_, w)) in cells.iter().enumerate() {
-        used += w;
-        if used > width { break; }
-        end = cells.get(n + 1).map_or(text.len(), |(i, _)| *i);
-    }
-    format!("{}…", &text[..end])
 }
 
 /// Breaks a styled line into lines of at most `w` columns, at a space where one is near. Columns
@@ -1824,15 +1677,6 @@ pub(super) fn wrap_line(l: &Line<'static>, w: usize) -> Vec<Line<'static>> {
 
 /// `,`: tabs over the shared layer, the rows of the current one with who gets each, and a
 /// look at the chosen file.
-/// The model and effort of a role default: `default (claude-sonnet-5-5)` when none is stored.
-fn role_default(app: &App, spec: &crate::crew::config::RoleConfig) -> (String, String) {
-    let (model, effort, _) = super::crew_picker::shown_model(app.live.models(spec.agent), &spec.model, &spec.effort);
-    let model = if !spec.model.is_empty() { model }
-        else if matches!(app.live.models(spec.agent), State::Ready(..)) && !model.ends_with("not offered") { format!("default ({model})") }
-        else { "default".into() };
-    (model, effort)
-}
-
 fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     let h = if area.height <= 10 { area.height } else { area.height.saturating_sub(2) };
     let r = centered(area, 110, h);
@@ -1876,7 +1720,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         if idx > tab_start {
             tabs.push(Span::raw(" "));
         }
-        if st.capturing_key.is_none() && st.editing.is_none() {
+        if st.capturing_key.is_none() {
             mouse::hit(mouse::part(mouse::row(inner, 0), width(&tabs), sp.width()), Target::Settings(idx));
         }
         tabs.push(sp);
@@ -1913,13 +1757,13 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     }
     // The keys, the copy question and the preview take the bottom.
     let preview_h = if ih > 22 { 8 } else { 0 };
-    let ask = usize::from(st.copy.is_some() || st.confirm.is_some() || st.editing.is_some() || st.capturing_key.is_some());
+    let ask = usize::from(st.copy.is_some() || st.capturing_key.is_some());
     let bot_gap = usize::from(ih > 6);
     let hints_h = usize::from(ih >= 2);
     let bottom_h = preview_h + ask + bot_gap + hints_h;
     let list_h = ih.saturating_sub(v.len() + bottom_h);
     let start = st.sel.saturating_sub(list_h.saturating_sub(1));
-    let browsing = st.capturing_key.is_none() && st.editing.is_none();
+    let browsing = st.capturing_key.is_none();
     if browsing {
         mouse::hit(inner, Target::Wheel);
         mouse::hit(mouse::row(inner, 0), Target::Cycle(active_tab, settings::Tab::ALL.len()));
@@ -1951,14 +1795,9 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                         None => spans.push(Span::raw(" ".repeat(scope_w))),
                     }
                 }
-                // A role default names its model as the agent does now.
-                let detail = match e.kind {
-                    settings::Kind::CrewRole(role) => settings::role_default_detail(&app.ctx.cfg, role, |spec| role_default(app, spec)),
-                    _ => e.detail.clone(),
-                };
                 let detail = match &e.note {
-                    Some(n) => format!("{detail} · {n}"),
-                    None => detail,
+                    Some(n) => format!("{} · {n}", e.detail),
+                    None => e.detail.clone(),
                 };
                 spans.push(Span::styled(truncate(&detail, detail_w), if e.note.is_some() { theme::warn() } else { theme::dim() }));
                 v.push(row_line(spans, i == st.sel, w));
@@ -2053,14 +1892,6 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                     Vec::new()
                 }
             }
-            Some(e) if matches!(e.kind, settings::Kind::CrewRole(_)) => vec![
-                "Default for new crews: the `default` preset and presets that leave this role out.".into(),
-                "a agent · m model · e effort, from what the agents offer now · x back to the built-in default ([crew.roles] in config.toml)".into(),
-            ],
-            Some(e) if matches!(e.kind, settings::Kind::CrewPreset(_)) => vec![
-                e.detail.clone(),
-                "r renames · x deletes (asks twice) · [crew.presets] in config.toml, a backup is written first".into(),
-            ],
             Some(e) if e.path.is_some() => vec!["(no file yet: enter creates it)".into()],
             Some(e) => vec![e.detail.clone(), "An agent's own server: frag reads it and never changes it. y copies it into mcp.toml, so every agent gets it.".into()],
             None => Vec::new(),
@@ -2072,16 +1903,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         let rect = Rect { y: inner.y + preview as u16, height: (v.len() - preview) as u16, ..inner };
         selection::register(Region::Dialog, rect.intersection(inner), 0, Document::lines(&v[preview..]).into());
     }
-    let mut cursor = None;
-    if let Some((edit, text)) = &st.editing {
-        let style = theme::warn().add_modifier(Modifier::BOLD);
-        let label = format!("New name for {} › ", head_fit(edit, w.saturating_sub(25)));
-        let (line, column) = text.line(Line::styled(label, style), w, style, st.picker.is_none());
-        cursor = column.map(|column| (v.len(), column));
-        v.push(line);
-    } else if let Some(e) = sel.filter(|_| st.confirm.is_some()) {
-        v.push(Line::styled(truncate(&format!("x again deletes preset {} from config.toml (a backup is written first)", e.name), w), theme::warn()));
-    } else     if let Some(action) = st.capturing_key {
+    if let Some(action) = st.capturing_key {
         v.push(Line::styled(
             truncate(&format!("Press new key for {} (esc to cancel)…", action.title()), w),
             theme::warn().add_modifier(Modifier::BOLD),
@@ -2134,16 +1956,6 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             if !app.ctx.cfg.workspaces.remote.is_empty() {
                 keys.push(("R", "Sync", 1));
             }
-        } else if st.tab == settings::Tab::Roles {
-            if st.editing.is_some() {
-                keys = vec![("enter", "Save", 0), ("esc", "Cancel", 0)];
-            } else {
-                match sel.map(|e| &e.kind) {
-                    Some(settings::Kind::CrewRole(_)) => keys.extend([("a", "Agent", 0), ("m", "Model", 0), ("e", "Effort", 0), ("x", "Reset", 1)]),
-                    Some(settings::Kind::CrewPreset(_)) => keys.extend([("r", "Rename", 0), ("x", "Delete", 0)]),
-                    _ => if sel.is_some_and(|e| e.path.is_some()) { keys.push(("enter", "Edit prompt", 0)); },
-                }
-            }
         } else if st.tab == settings::Tab::Keys {
             if st.capturing_key.is_some() {
                 keys = vec![("any key", "Bind", 0), ("esc", "Cancel", 0)];
@@ -2169,14 +1981,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         mouse::hints(mouse::row(inner, v.len()), &line);
         v.push(line);
     }
-    if let (Some((_, text)), Some((y, col))) = (&st.editing, cursor) { text.mouse_line(mouse::row(inner, y), col); }
     f.render_widget(Paragraph::new(v), inner);
-    if let Some((row, column)) = cursor { crew_input::place_cursor(f, inner, Some(column), row); }
-    if let Some((_, picker)) = &st.picker {
-        f.buffer_mut().set_style(inner, theme::dim());
-        picker.draw(f, area, super::crew_picker::Data { catalog: app.live.models(picker.agent()),
-            agents: &app.ctx.cfg.enabled_agents(), quotas: &app.live.quotas(&app.ctx.cfg), hints: &[] });
-    }
 }
 
 fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {
@@ -2259,7 +2064,7 @@ fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {
     if let Some(column) = cursor { p.topics_input.mouse_line(mouse::row(inner, 2), column); }
     mouse::hints(mouse::row(inner, v.len() - 1), v.last().unwrap());
     f.render_widget(Paragraph::new(v), inner);
-    crew_input::place_cursor(f, inner, cursor.filter(|_| p.field == 1), 2);
+    input::place_cursor(f, inner, cursor.filter(|_| p.field == 1), 2);
 }
 
 /// The quota as the Usage dialog shows it.
@@ -2320,7 +2125,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
     let body_budget = ih.saturating_sub(if ih > 8 { 4 } else { 2 });
     let mut body: Vec<Line<'static>> = Vec::new();
 
-    let age = |agent, window: &crate::usage::QuotaWindow| Span::styled(format!(" · {}", app.live.window_age(agent, window)), theme::dim());
+    let age = |agent| Span::styled(format!(" · {}", app.live.window_age(agent)), theme::dim());
     match u.tab {
         UsageTab::Overview => {
             let narrow = w < 72;
@@ -2377,7 +2182,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                             if !rst.is_empty() {
                                 row.push(Span::styled(format!(" {rst}"), theme::dim()));
                             }
-                            row.push(age(a.agent, win));
+                            row.push(age(a.agent));
                         }
                         body.push(Line::from(row));
                     }
@@ -2390,7 +2195,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                         let rst = crate::usage::format_reset(win.resets_at_ms, now, false);
                         let rst_style = if win.percent >= 0.9 { theme::err() } else { theme::dim() };
                         row.push(Span::styled(rst, rst_style));
-                        row.push(age(a.agent, win));
+                        row.push(age(a.agent));
                         body.push(Line::from(row));
                     }
                 }
@@ -2436,7 +2241,7 @@ fn draw_usage(f: &mut Frame, u: &UsageForm, app: &App, area: Rect) {
                         row.push(Span::styled(format!(" {:>3}%  ", pct), theme::quota(win.percent)));
                         let rst = crate::usage::format_reset(win.resets_at_ms, now, false);
                         row.push(Span::styled(rst, if win.percent >= 0.9 { theme::err() } else { theme::dim() }));
-                        row.push(age(a.agent, win));
+                        row.push(age(a.agent));
                         body.push(Line::from(row));
                     }
                     if let Some(st) = &a.live.status {

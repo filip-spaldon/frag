@@ -21,7 +21,6 @@ pub(crate) fn shared_injection(paths: &Paths, cfg: &crate::config::Config, agent
         mcp: crate::settings::launch_mcp(paths, agent, cwd)?,
         frag_bin: Some(frag_exe()?),
         instructions_file: (agent == AgentKind::Claude).then(|| paths.generated.join("claude/instructions.md")),
-        ..Default::default()
     })
 }
 
@@ -39,11 +38,6 @@ fn sync_home(paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<()> {
 
 pub(crate) fn run_agent(agent: AgentKind, args: Vec<OsString>) -> Result<()> {
     let paths = Paths::from_env()?;
-    if let Some(id) = requested_native_id(agent, &args)
-        && running_crew_role(&paths, agent, id).unwrap_or(false)
-    {
-        eprintln!("frag: warning: native session {id} belongs to a running crew");
-    }
     let (mut cmd, _mcp) = direct_command(&paths, agent, false)?;
     let error = cmd.args(args).exec();
     Err(error).with_context(|| agent_start_context(agent, &cmd))
@@ -81,7 +75,7 @@ pub(crate) fn direct_command(paths: &Paths, agent: AgentKind, login: bool) -> Re
             return Ok(None);
         }
         let injection = shared_injection(paths, cfg, agent, &std::env::current_dir()?)?;
-        let json = adapters::claude::mcp_config_json(&injection, None).context("missing frag MCP configuration")?;
+        let json = adapters::claude::mcp_config_json(&injection).context("missing frag MCP configuration")?;
         let name = format!("direct-mcp-{}-{}.json", std::process::id(), uuid::Uuid::new_v4());
         let mcp = write_private_file(&paths.generated.join("claude"), &name, &json)?;
         // A flag must follow the variadic --mcp-config so it consumes only the file path.
@@ -106,55 +100,6 @@ pub(crate) fn direct_command(paths: &Paths, agent: AgentKind, login: bool) -> Re
 pub(crate) fn agent_start_context(agent: AgentKind, cmd: &Command) -> String {
     format!("starting {} ({:?}); install `{}` or set [agents.{}].binary in frag's config.toml",
         agent.name(), cmd.get_program(), agent, agent)
-}
-
-fn requested_native_id(agent: AgentKind, args: &[OsString]) -> Option<&str> {
-    let flag = match agent {
-        AgentKind::Claude => "--resume",
-        AgentKind::Agy => "--conversation",
-        AgentKind::Codex => {
-            let args = args.strip_prefix(&[OsString::from("exec")]).unwrap_or(args);
-            let [subcommand, id, ..] = args else { return None };
-            return (subcommand == "resume").then(|| id.to_str()).flatten()
-                .filter(|id| adapters::valid_native_id(id));
-        }
-    };
-    for (i, arg) in args.iter().enumerate() {
-        if arg == "--" { break; }
-        let Some(arg) = arg.to_str() else { continue };
-        let id = if arg == flag || (agent == AgentKind::Claude && arg == "-r") {
-            args.get(i + 1).and_then(|arg| arg.to_str())
-        } else {
-            arg.split_once('=').filter(|(key, _)| *key == flag).map(|(_, id)| id)
-        };
-        if id.is_some_and(adapters::valid_native_id) { return id; }
-    }
-    None
-}
-
-fn running_crew_role(paths: &Paths, agent: AgentKind, native_id: &str) -> Result<bool> {
-    use rusqlite::{OpenFlags, params};
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let db = crate::store::DatabaseFile::existing(&paths.db)?;
-    let mut header = [0; 20];
-    std::fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW).open(db.path())?.read_exact(&mut header)?;
-    if header[18..20] == [2, 2] {
-        // SQLite can create sidecars even for a read-only WAL connection. The crew's
-        // connection already holds both open when it is running.
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = db.path().as_os_str().to_os_string();
-            sidecar.push(suffix);
-            if !Path::new(&sidecar).is_file() { return Ok(false); }
-        }
-    }
-    let conn = db.connect(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    conn.busy_timeout(Duration::ZERO)?;
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM crew_roles r JOIN crews c USING (session_id)
-                       WHERE r.agent=?1 AND r.native_id=?2 AND c.status='running')",
-        params![agent.as_str(), native_id], |r| r.get(0),
-    )?)
 }
 
 /// exec keeps the PID but bypasses Drop. Sweep only files belonging to a process that is gone.
@@ -253,33 +198,6 @@ impl ActiveSessionLock {
     }
 }
 
-/// Serializes command submission with worker startup and exit.
-pub(crate) fn lock_crew_inbox(paths: &Paths, sid: &str) -> Result<std::fs::File> {
-    lock_session_file(paths, sid, "inbox")
-}
-
-/// Serializes pass-scoped memory changes with pass closure.
-pub(crate) fn lock_memory_mutation(paths: &Paths, sid: &str) -> Result<std::fs::File> {
-    lock_session_file(paths, sid, "memory-mutation")
-}
-
-fn lock_session_file(paths: &Paths, sid: &str, extension: &str) -> Result<std::fs::File> {
-    let path = active_session_lock_path(paths, sid)?.with_extension(extension);
-    ensure_active_sessions_dir(paths)?;
-    let file = open_session_lock(&path, true)?;
-    file.lock()?;
-    Ok(file)
-}
-
-pub(crate) fn lock_memory_pass(paths: &Paths, sid: &str) -> Result<ActiveSessionLock> {
-    let path = active_session_lock_path(paths, sid)?.with_extension("memory");
-    ActiveSessionLock::acquire(paths, path)
-}
-
-pub(crate) fn is_memory_pass_live(paths: &Paths, sid: &str) -> bool {
-    active_session_lock_path(paths, sid).is_ok_and(|path| is_lock_held(&path.with_extension("memory")))
-}
-
 impl Drop for ActiveSessionLock {
     fn drop(&mut self) {
         // A fork can briefly inherit the open file before exec closes its copy.
@@ -359,21 +277,6 @@ pub(crate) struct PrivateMcp {
     _lock: std::fs::File,
 }
 
-/// Writes the Claude MCP config of one launch (crew roles too); `dir` is `generated/claude`.
-pub(crate) fn write_private_mcp(dir: &Path, json: &str) -> Result<PrivateMcp> {
-    write_private_file(dir, &format!("mcp-{}.json", uuid::Uuid::new_v4()), json)
-}
-
-/// Writes a crew role's system prompt (`prompt-<uuid>.md`, `0600`, same lifetime and sweeper as the MCP file).
-pub(crate) fn write_private_prompt(dir: &Path, text: &str) -> Result<PrivateMcp> {
-    write_private_file(dir, &format!("prompt-{}.md", uuid::Uuid::new_v4()), text)
-}
-
-/// Claude settings can include credentials. Keep them private just like MCP config.
-pub(crate) fn write_private_settings(dir: &Path, json: &str) -> Result<PrivateMcp> {
-    write_private_file(dir, &format!("settings-{}.json", uuid::Uuid::new_v4()), json)
-}
-
 fn write_private_file(dir: &Path, name: &str, content: &str) -> Result<PrivateMcp> {
     sweep_stale_mcp_configs(dir);
     std::fs::create_dir_all(dir)?;
@@ -408,9 +311,7 @@ fn sweep_stale_mcp_configs_older_than(dir: &Path, max_age: Duration) {
     for entry in rd.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let ours = (name.starts_with("mcp-") && name.ends_with(".json"))
-            || (name.starts_with("prompt-") && name.ends_with(".md"))
-            || name.strip_prefix("settings-").and_then(|s| s.strip_suffix(".json")).is_some_and(adapters::valid_native_id);
+        let ours = name.starts_with("mcp-") && name.ends_with(".json");
         if !ours {
             continue;
         }
@@ -452,9 +353,6 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let stale = d.path().join("mcp-stale.json");
         let active = d.path().join("mcp-active.json");
-        let settings = write_private_settings(d.path(), "{}").unwrap();
-        let stale_settings = d.path().join(format!("settings-{}.json", uuid::Uuid::new_v4()));
-        std::fs::write(&stale_settings, "{}").unwrap();
         let other = d.path().join("instructions.md");
         std::fs::write(&stale, "{}").unwrap();
         std::fs::write(&other, "hi").unwrap();
@@ -470,7 +368,6 @@ mod tests {
         // With a zero threshold, only the unlocked stale mcp-*.json is swept; locked & non-mcp files stay.
         sweep_stale_mcp_configs_older_than(d.path(), Duration::ZERO);
         assert!(!stale.exists(), "stale unlocked mcp config should be removed");
-        assert!(!stale_settings.exists() && settings.path.is_file());
         assert!(active.exists(), "locked active mcp config must not be removed");
         assert!(other.exists(), "unrelated files must not be removed");
         drop(lock_file);

@@ -4,6 +4,11 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 
 ## Unreleased
 
+### Removed
+- The old Crew engine, console, role settings and client-side crew snapshot sharing are paused
+  for the rebuild. `frag crew` prints the rebuild status. Ordinary sessions remain available,
+  with legacy crew and role rows hidden.
+
 ### Fixed
 - CI: git-mode test fixtures get a Git identity, macOS uses a short canonical `TMPDIR`, and the
   process test no longer reads `/proc`.

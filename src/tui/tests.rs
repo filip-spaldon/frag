@@ -682,36 +682,28 @@ fn every_column_shows_its_name_and_sort_arrow() {
 
 
 #[test]
-fn settings_show_the_shared_layer_and_every_agents_mcp() {
+fn settings_show_remaining_tabs_and_config() {
     let mut f = fx();
-    let home = f.dir.path().to_path_buf();
-    let c = f.app.ctx.paths.config_dir.clone();
-    std::fs::create_dir_all(c.join("skills/tidy")).unwrap();
-    std::fs::write(c.join("skills/tidy/SKILL.md"), "---\nname: tidy\ndescription: Tidies things.\n---\n").unwrap();
-    std::fs::write(home.join(".claude.json"), r#"{"mcpServers":{"web":{"type":"http","url":"http://x/mcp","headers":{"Authorization":"secret"}}}}"#).unwrap();
     f.app.on_key(ch(','));
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("Instructions") && out.contains("Skills") && out.contains("MCP") && out.contains("AGENTS.md"), "{out}");
-    // Skills: who gets each; 2 takes it from Codex.
-    f.app.on_key(code(KeyCode::Right));
-    let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("tidy") && out.contains("Tidies things.") && out.contains("Claude") && out.contains("Codex"), "{out}");
-    f.app.on_key(ch('2'));
-    assert!(!f.app.ctx.cfg.skill_enabled("tidy", AgentKind::Codex) && f.app.ctx.cfg.skill_enabled("tidy", AgentKind::Claude));
-    // MCP: Claude's own server, copied for every agent after a second y.
-    for _ in 0..5 {
+    assert!(
+        out.contains("Instructions") && out.contains("Memory") && out.contains("Workspaces")
+            && out.contains("Keys") && out.contains("Config") && out.contains("AGENTS.md"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("Skills") && !out.contains("Subagents") && !out.contains("Plugins") && !out.contains("MCP"),
+        "removed tabs must not appear:\n{out}"
+    );
+    // Navigate to Config tab and verify config.toml is shown and mouse toggle works.
+    loop {
+        if matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Config) {
+            break;
+        }
         f.app.on_key(code(KeyCode::Right));
     }
     let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("web") && out.contains("your Claude · http://x/mcp"), "{out}");
-    f.app.on_key(ch('y'));
-    let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("y again copies web") && out.contains("Authorization"), "{out}");
-    f.app.on_key(ch('y'));
-    let shared = crate::settings::shared_mcp(&f.app.ctx.paths).unwrap();
-    assert_eq!(shared["web"].url.as_deref(), Some("http://x/mcp"));
-    let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("shared · http://x/mcp"), "{out}");
+    assert!(out.contains("config.toml") && !out.contains("mcp.toml"), "{out}");
     f.app.on_key(code(KeyCode::Esc));
     assert!(f.app.dialog.is_none());
 }
@@ -797,9 +789,7 @@ fn seed_memory_notes(f: &Fx) {
 
 fn open_memory_tab(app: &mut App) {
     app.on_key(ch(','));
-    for _ in 0..4 {
-        app.on_key(code(KeyCode::Right));
-    }
+    app.on_key(code(KeyCode::Right));
     let Some(Dialog::Settings(st)) = &app.dialog else { panic!("expected settings dialog") };
     assert_eq!(st.tab, crate::settings::Tab::Memory);
 }
@@ -2849,7 +2839,7 @@ fn mouse_help_preserves_search_and_arrow_hits_match_glyphs() {
     app.on_key(ch(','));
     let at = locate(app, "←→");
     click(app, (at.0 + 1, at.1));
-    assert!(matches!(&app.dialog, Some(Dialog::Settings(s)) if s.tab == crate::settings::Tab::Skills));
+    assert!(matches!(&app.dialog, Some(Dialog::Settings(s)) if s.tab == crate::settings::Tab::Memory));
 }
 
 #[test]
@@ -3010,4 +3000,18 @@ fn selection_crossing_search_groups_only_copies_snippets() {
     let [((x, y), first), ((a, b), second)] = rows;
     drag(app, (x, y), (a + second.len() as u16 - 1, b));
     assert_eq!(app.mouse.selection.text(), Some(format!("{first}\n{second}").as_str()));
+}
+
+#[test]
+fn detail_enter_is_ignored_and_preserves_scroll() {
+    let mut f = fx();
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(f.app.screen, Screen::Detail(_)));
+    let _ = render(&mut f.app, 80, 12);
+    if let Screen::Detail(d) = &mut f.app.screen {
+        d.scroll = 3;
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    let Screen::Detail(d) = &f.app.screen else { panic!("expected Detail") };
+    assert_eq!(d.scroll, 3, "Enter in Detail must be ignored until the new open dialog exists");
 }

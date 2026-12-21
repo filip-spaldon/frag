@@ -1730,13 +1730,9 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     if top_gap > 0 {
         v.push(Line::raw(""));
     }
-    let scoped = st.entries.iter().any(|e| e.scope.is_some());
     let name_w = (w / 3).clamp(12, 30).min(w.saturating_sub(4).max(1));
-    let scope_w = if scoped { 23 } else { 0 };
-    let detail_w = w.saturating_sub(2 + name_w + scope_w + 1);
-    if scoped {
-        v.push(Line::from(vec![Span::styled(format!("  {:<name_w$}{:<8}{:<8}{:<7} {}", "Name", "Claude", "Codex", "Agy", "What"), theme::dim())]));
-    } else if st.tab == settings::Tab::Memory {
+    let detail_w = w.saturating_sub(2 + name_w + 1);
+    if st.tab == settings::Tab::Memory {
         let count = st.entries.len();
         let count_s = if count == 1 { "1 note".to_string() } else { format!("{count} notes") };
         let label = st.memory_filter.label();
@@ -1755,9 +1751,9 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             v.push(Line::styled(header, theme::dim()));
         }
     }
-    // The keys, the copy question and the preview take the bottom.
+    // The keys, the capture prompt and the preview take the bottom.
     let preview_h = if ih > 22 { 8 } else { 0 };
-    let ask = usize::from(st.copy.is_some() || st.capturing_key.is_some());
+    let ask = usize::from(st.capturing_key.is_some());
     let bot_gap = usize::from(ih > 6);
     let hints_h = usize::from(ih >= 2);
     let bottom_h = preview_h + ask + bot_gap + hints_h;
@@ -1783,18 +1779,6 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                     format!("{:<name_w$}", truncate(&e.name, name_w.saturating_sub(1))),
                     if i == st.sel { bold() } else { plain() },
                 )];
-                if scoped {
-                    match e.scope {
-                        Some(sc) => {
-                            for (k, a) in settings::AGENTS.iter().enumerate() {
-                                spans.push(Span::raw("  "));
-                                spans.push(if sc[k] { Span::styled("✓", theme::agent(*a)) } else { Span::styled("·", line()) });
-                                spans.push(Span::raw(if k == 2 { "    " } else { "     " }));
-                            }
-                        }
-                        None => spans.push(Span::raw(" ".repeat(scope_w))),
-                    }
-                }
                 let detail = match &e.note {
                     Some(n) => format!("{} · {n}", e.detail),
                     None => e.detail.clone(),
@@ -1822,9 +1806,6 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 } else {
                     Vec::new()
                 }
-            }
-            Some(e) if e.path.as_ref().is_some_and(|p| p.file_name().is_some_and(|n| n == "mcp.local.toml")) => {
-                vec!["(secrets hidden — press enter to edit)".into()]
             }
             Some(e) if e.path.as_ref().is_some_and(|p| p.is_file()) => {
                 std::fs::read_to_string(e.path.as_ref().unwrap()).unwrap_or_default().lines().take(preview_h - 1).map(str::to_string).collect()
@@ -1893,7 +1874,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 }
             }
             Some(e) if e.path.is_some() => vec!["(no file yet: enter creates it)".into()],
-            Some(e) => vec![e.detail.clone(), "An agent's own server: frag reads it and never changes it. y copies it into mcp.toml, so every agent gets it.".into()],
+            Some(e) => vec![e.detail.clone()],
             None => Vec::new(),
         };
         let preview = v.len();
@@ -1908,14 +1889,6 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             truncate(&format!("Press new key for {} (esc to cancel)…", action.title()), w),
             theme::warn().add_modifier(Modifier::BOLD),
         ));
-    } else if let Some(e) = sel.filter(|_| st.copy.is_some()) {
-        let agent = match e.kind {
-            settings::Kind::NativeMcp(a, _) => a,
-            _ => AgentKind::Claude,
-        };
-        let secrets = settings::native_mcp(&app.ctx.paths, agent, std::path::Path::new(&app.cwd)).get(&e.name).map(|s| s.secret_keys()).unwrap_or_default();
-        let values = if secrets.is_empty() { String::new() } else { format!(" The values of {} go to mcp.local.toml (this machine, not in git).", secrets.join(", ")) };
-        v.push(Line::styled(truncate(&format!("y again copies {} to ~/.config/frag/mcp.toml for every agent.{values}", e.name), w), theme::warn()));
     }
     if bot_gap > 0 {
         v.push(Line::raw(""));
@@ -1963,18 +1936,8 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 keys.push(("enter", "Rebind", 0));
                 keys.push(("x", "Reset default", 1));
             }
-        } else {
-            if sel.is_some_and(|e| e.path.is_some()) {
-                keys.push(("enter", "Edit", 0));
-            }
-            if sel.is_some_and(|e| e.scope.is_some()) {
-                keys.push(("1", "Claude", 0));
-                keys.push(("2", "Codex", 0));
-                keys.push(("3", "Agy", 0));
-            }
-            if sel.is_some_and(|e| matches!(e.kind, settings::Kind::NativeMcp(..))) {
-                keys.push(("y", "Copy for every agent", 0));
-            }
+        } else if sel.is_some_and(|e| e.path.is_some()) {
+            keys.push(("enter", "Edit", 0));
         }
         keys.push(("esc", "Close", 0));
         let line = Line::from(fit_hints(&keys, w));

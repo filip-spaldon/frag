@@ -273,13 +273,11 @@ pub enum Pending {
 
 // ---------- settings ----------
 
-/// `,`: the shared layer and every agent's MCP servers.
+/// `,`: shared instructions, memory, workspaces, keybindings and frag's config.
 pub struct SettingsForm {
     pub tab: Tab,
     pub sel: usize,
     pub entries: Vec<settings::Entry>,
-    /// A native MCP server waiting for a second `y` to be copied.
-    pub copy: Option<usize>,
     pub memory_filter: settings::MemoryFilter,
     /// When `Some`, the next key press replaces this action's keybinding.
     pub capturing_key: Option<KeyAction>,
@@ -389,24 +387,23 @@ impl PublishForm {
 }
 
 impl SettingsForm {
-    pub fn new(ctx: &Ctx, cwd: &str, tab: Tab, sel: usize) -> Self {
-        Self::with_filter(ctx, cwd, tab, sel, settings::MemoryFilter::default())
+    pub fn new(ctx: &Ctx, tab: Tab, sel: usize) -> Self {
+        Self::with_filter(ctx, tab, sel, settings::MemoryFilter::default())
     }
 
-    pub fn with_filter(ctx: &Ctx, cwd: &str, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter) -> Self {
-        let mut f = SettingsForm { tab, sel, entries: Vec::new(), copy: None, memory_filter, capturing_key: None };
-        f.reload(ctx, cwd);
+    pub fn with_filter(ctx: &Ctx, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter) -> Self {
+        let mut f = SettingsForm { tab, sel, entries: Vec::new(), memory_filter, capturing_key: None };
+        f.reload(ctx);
         f
     }
 
-    pub(super) fn reload(&mut self, ctx: &Ctx, cwd: &str) {
+    pub(super) fn reload(&mut self, ctx: &Ctx) {
         self.entries = match self.tab {
             Tab::Memory => settings::memory_entries(&ctx.store, &ctx.paths, &ctx.cfg, self.memory_filter),
             Tab::Workspaces => settings::workspace_entries(&ctx.store, &ctx.paths, &ctx.cfg),
-            _ => settings::entries(&ctx.paths, &ctx.cfg, self.tab, Path::new(cwd)),
+            _ => settings::entries(&ctx.paths, &ctx.cfg, self.tab),
         };
         self.sel = self.sel.min(self.entries.len().saturating_sub(1));
-        self.copy = None;
         self.capturing_key = None;
     }
 }
@@ -1393,7 +1390,7 @@ impl App {
             return;
         }
         if keys.matches(KeyAction::Settings, k) {
-            self.dialog = Some(Dialog::Settings(SettingsForm::new(&self.ctx, &self.cwd, Tab::Instructions, 0)));
+            self.dialog = Some(Dialog::Settings(SettingsForm::new(&self.ctx, Tab::Instructions, 0)));
             return;
         }
         if keys.matches(KeyAction::Usage, k) {
@@ -2072,18 +2069,6 @@ impl App {
                     true,
                 )));
             }
-            KeyCode::Enter => {
-                if d.remote_snap.is_some() || d.read_only_banner.is_some() {
-                    let msg = d
-                        .read_only_banner
-                        .clone()
-                        .unwrap_or_else(|| "read-only session".into());
-                    self.info(msg);
-                } else {
-                    let session = d.session.clone();
-                    self.open_local_session(&session);
-                }
-            }
             KeyCode::Char('e') => {
                 if d.remote_snap.is_some() {
                     self.info("remote session is not pulled locally yet; press f to fork");
@@ -2626,7 +2611,7 @@ impl App {
                 match settings::set_keybind(&self.ctx.paths, &mut self.ctx.cfg, action, Some(&spec)) {
                     Ok(()) => {
                         f.capturing_key = None;
-                        f.reload(&self.ctx, &self.cwd);
+                        f.reload(&self.ctx);
                         self.info(format!("{} bound to {spec}", action.title()));
                     }
                     Err(err) => {
@@ -2664,20 +2649,18 @@ impl App {
             KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => {
                 f.tab = tab_at(1);
                 f.sel = 0;
-                f.reload(&self.ctx, &self.cwd);
+                f.reload(&self.ctx);
             }
             KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') => {
                 f.tab = tab_at(-1);
                 f.sel = 0;
-                f.reload(&self.ctx, &self.cwd);
+                f.reload(&self.ctx);
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 f.sel = (f.sel + 1).min(n.saturating_sub(1));
-                f.copy = None;
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 f.sel = f.sel.saturating_sub(1);
-                f.copy = None;
             }
             KeyCode::Enter | KeyCode::Char('e') => match f.entries.get(f.sel) {
                 Some(e) if matches!(e.kind, settings::Kind::Keybind { .. }) => {
@@ -2700,14 +2683,13 @@ impl App {
                 Some(e) if matches!(e.kind, settings::Kind::Workspace { .. }) => {
                     self.info("workspace cache: press R to sync");
                 }
-                Some(_) => self.error("an agent's own server: frag does not change it; y copies it for every agent"),
-                None => {}
+                Some(_) | None => {}
             },
             KeyCode::Char('x') | KeyCode::Backspace if f.tab == Tab::Keys => {
                 if let Some(settings::Kind::Keybind { action, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) {
                     match settings::set_keybind(&self.ctx.paths, &mut self.ctx.cfg, action, None) {
                         Ok(()) => {
-                            f.reload(&self.ctx, &self.cwd);
+                            f.reload(&self.ctx);
                             self.info(format!("{} reset to default ({})", action.title(), action.default_key()));
                         }
                         Err(err) => self.error(format!("{err:#}")),
@@ -2717,7 +2699,7 @@ impl App {
             KeyCode::Char('f') if f.tab == Tab::Memory => {
                 f.memory_filter = f.memory_filter.next();
                 f.sel = 0;
-                f.reload(&self.ctx, &self.cwd);
+                f.reload(&self.ctx);
                 self.info(format!("memory filter: {}", f.memory_filter.label()));
             }
             KeyCode::Char('p') if f.tab == Tab::Memory => {
@@ -2728,7 +2710,7 @@ impl App {
                         let sig = if pinned { "unpin" } else { "pin" };
                         match crate::memory::index::apply_feedback(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path, sig) {
                             Ok(msg) => {
-                                f.reload(&self.ctx, &self.cwd);
+                                f.reload(&self.ctx);
                                 if let Some(pos) = f.entries.iter().position(|e| {
                                     matches!(&e.kind, settings::Kind::Memory { rel_path: rp, .. } if rp == &rel_path)
                                 }) {
@@ -2749,7 +2731,7 @@ impl App {
                     Some(settings::Kind::Memory { rel_path, is_episode: true, .. }) => {
                         match crate::memory::index::promote_episode(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path) {
                             Ok(res) => {
-                                f.reload(&self.ctx, &self.cwd);
+                                f.reload(&self.ctx);
                                 self.info(format!("promoted to {}", res.rel_path));
                             }
                             Err(err) => self.error(format!("{err:#}")),
@@ -2769,7 +2751,7 @@ impl App {
                         let sig = if archived { "restore" } else { "archive" };
                         match crate::memory::index::apply_feedback(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &rel_path, sig) {
                             Ok(msg) => {
-                                f.reload(&self.ctx, &self.cwd);
+                                f.reload(&self.ctx);
                                 self.info(msg);
                             }
                             Err(err) => self.error(format!("{err:#}")),
@@ -2850,7 +2832,7 @@ impl App {
                     };
                     match workspace::sync_all_workspaces(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, target) {
                         Ok(reports) => {
-                            f.reload(&self.ctx, &self.cwd);
+                            f.reload(&self.ctx);
                             self.reload();
                             if reports.len() == 1 {
                                 let r = &reports[0];
@@ -2872,35 +2854,6 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char(c @ ('1' | '2' | '3')) => {
-                let i = (c as u8 - b'1') as usize;
-                let agent = AgentKind::ALL[i];
-                if let Some(e) = f.entries.get(f.sel).cloned() {
-                    match settings::toggle(&self.ctx.paths, &e, agent).and_then(|_| self.reload_config()) {
-                        Ok(()) => {
-                            f.reload(&self.ctx, &self.cwd);
-                            let on = f.entries.get(f.sel).and_then(|e| e.scope).is_some_and(|s| s[i]);
-                            self.info(format!("{} {} {}", e.name, if on { "on for" } else { "off for" }, agent.name()));
-                        }
-                        Err(err) => self.error(format!("{err:#}")),
-                    }
-                }
-            }
-            KeyCode::Char('y') => match f.entries.get(f.sel).map(|e| e.kind.clone()) {
-                Some(settings::Kind::NativeMcp(agent, name)) if f.copy == Some(f.sel) => {
-                    match settings::copy_native(&self.ctx.paths, agent, &name, Path::new(&self.cwd)) {
-                        Ok(()) => {
-                            f.reload(&self.ctx, &self.cwd);
-                            self.info(format!("{name} is shared now: every agent gets it at launch (mcp.toml; its values in mcp.local.toml)"));
-                        }
-                        Err(err) => self.error(format!("{err:#}")),
-                    }
-                    f.copy = None;
-                }
-                // The first y asks.
-                Some(settings::Kind::NativeMcp(..)) => f.copy = Some(f.sel),
-                _ => self.error("y copies an agent's own MCP server; pick one in the MCP tab"),
-            },
             _ => {}
         }
         self.dialog = Some(Dialog::Settings(f));
@@ -2911,7 +2864,6 @@ impl App {
             KeyCode::Esc => {
                 self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(
                     &self.ctx,
-                    &self.cwd,
                     f.return_tab,
                     f.return_sel,
                     f.return_filter,
@@ -2964,7 +2916,6 @@ impl App {
                         ));
                         self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(
                             &self.ctx,
-                            &self.cwd,
                             f.return_tab,
                             f.return_sel,
                             f.return_filter,
@@ -2986,17 +2937,16 @@ impl App {
         self.dialog = Some(Dialog::Publish(f));
     }
 
-    /// Loads `config.toml` again and regenerates what the agents get.
+    /// Loads `config.toml` again.
     pub(super) fn reload_config(&mut self) -> Result<()> {
         self.ctx.cfg = crate::config::Config::load(&self.ctx.paths)?;
-        crate::render::render(&self.ctx.paths, &self.ctx.cfg)?;
         Ok(())
     }
 
-    /// Runs the editor on a shared-layer file (a missing MCP file starts from its template).
+    /// Runs the editor on a frag config or memory file.
     fn edit(&mut self, path: &Path, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter) {
         let res = (|| -> Result<bool> {
-            settings::ensure_file(&self.ctx.paths, path)?;
+            settings::ensure_file(path)?;
             run_editor(path)
         })();
         match res.and_then(|ok| self.reload_config().map(|_| ok)) {
@@ -3004,7 +2954,7 @@ impl App {
             Ok(false) => self.error("the editor exited with an error"),
             Err(e) => self.error(format!("{e:#}")),
         }
-        self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(&self.ctx, &self.cwd, tab, sel, memory_filter)));
+        self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(&self.ctx, tab, sel, memory_filter)));
     }
 
     fn refresh_active_sessions(&mut self) {

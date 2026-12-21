@@ -111,9 +111,22 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    /// Returns a writable temp root outside the repository that satisfies `safe_path`
+    /// (even when a build sandbox sets `TMPDIR` under `target/`).
+    fn safe_temp_root() -> Result<PathBuf> {
+        for candidate in [std::env::temp_dir(), PathBuf::from("/tmp")] {
+            if let Ok(canon) = candidate.canonicalize()
+                && safe_path(&canon).is_ok()
+            {
+                return Ok(canon);
+            }
+        }
+        anyhow::bail!("no safe temp root available outside the repository")
+    }
+
     #[test]
     fn rejects_protected_paths_and_symlink_ancestors() -> Result<()> {
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let dir = tempfile::tempdir_in(safe_temp_root()?)?;
         let root = dir.path().canonicalize()?;
         let link = root.join("alias");
         symlink(&root, &link)?;
@@ -126,8 +139,7 @@ mod tests {
 
     #[test]
     fn writes_privately_and_preserves_existing_permissions() -> Result<()> {
-        // The build sandbox can put TMPDIR under target, which safe_path intentionally rejects.
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let dir = tempfile::tempdir_in(safe_temp_root()?)?;
         let file = dir.path().canonicalize()?.join("script");
         write_file(&file, b"before", Some(0o755))?;
         assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o700);

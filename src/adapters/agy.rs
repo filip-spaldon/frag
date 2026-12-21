@@ -99,90 +99,25 @@ fn readonly(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-/// Copy a closed conversation without opening the original with SQLite (which can modify
-/// WAL sidecars even on a read-only connection).
-pub fn copy_conversation(src: &Path, dst: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let wal = src.with_extension("db-wal");
-    let state = || -> Result<_> {
-        if fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
-            bail!(
-                "close Antigravity before copying an active conversation: {}",
-                src.display()
-            );
-        }
-        let m = fs::metadata(src)?;
-        Ok((
-            m.ino(),
-            m.len(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        ))
-    };
-    let before = state()?;
-    let tmp = dst.with_extension(format!("{}.copy", uuid::Uuid::new_v4()));
-    let mut output = super::create_private(&tmp)?;
-    let result = (|| {
-        std::io::copy(&mut fs::File::open(src)?, &mut output)?;
-        if state()? != before {
-            bail!(
-                "Antigravity conversation changed during import: {}",
-                src.display()
-            );
-        }
-        output.sync_all()?;
-        fs::hard_link(&tmp, dst).context("publishing Antigravity conversation")
-    })();
-    let _ = fs::remove_file(tmp);
-    result
-}
-
-fn imported_metadata(root: &Path, native_id: &str) -> PathBuf {
-    root.join(format!(
-        "antigravity-cli/.frag-import-metadata/{native_id}.json"
-    ))
-}
-
 impl AgyAdapter {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
     }
 
     pub fn summary(&self, native_id: &str) -> Option<Value> {
-        let cached = || {
-            let data = fs::read(
-                self.root
-                    .join("antigravity-cli/cache/conversation_metadata.json"),
-            )
-            .ok()?;
-            let cache: Value = serde_json::from_slice(&data).ok()?;
-            Some(
-                cache
-                    .get("conversations")?
-                    .get(native_id)?
-                    .get("summary")?
-                    .clone(),
-            )
-        };
-        cached().or_else(|| {
-            let data = fs::read(imported_metadata(&self.root, native_id)).ok()?;
-            serde_json::from_slice(&data).ok()
-        })
-    }
-
-    pub fn save_import_metadata(root: &Path, id: &str, summary: &Value) -> Result<()> {
-        use std::io::Write;
-        let file = imported_metadata(root, id);
-        fs::create_dir_all(file.parent().unwrap())?;
-        let data = serde_json::json!({"Title": summary["Title"], "WorkspaceURIs": summary["WorkspaceURIs"]});
-        match super::create_private(&file) {
-            Ok(mut output) => output.write_all(&serde_json::to_vec(&data)?)?,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-        Ok(())
+        let data = fs::read(
+            self.root
+                .join("antigravity-cli/cache/conversation_metadata.json"),
+        )
+        .ok()?;
+        let cache: Value = serde_json::from_slice(&data).ok()?;
+        Some(
+            cache
+                .get("conversations")?
+                .get(native_id)?
+                .get("summary")?
+                .clone(),
+        )
     }
 }
 
@@ -512,12 +447,9 @@ mod tests {
         db.execute(query, (4, 17, 3, &meta, message(24, b"tool output")))
             .unwrap();
 
-        let copy = dir.path().join("52a7aa6e-91a6-42db-af44-693bee7a3094.db");
-        assert!(copy_conversation(&db_path, &copy).is_err());
         drop(db);
-        copy_conversation(&db_path, &copy).unwrap();
         let adapter = AgyAdapter::new(dir.path().into());
-        let output = adapter.parse(&copy, 0).unwrap();
+        let output = adapter.parse(&db_path, 0).unwrap();
         assert_eq!(output.meta.cwd.as_deref(), Some("/tmp/frag test"));
         assert_eq!(output.meta.started_at, Some(24_000));
         let chat: Vec<_> = output

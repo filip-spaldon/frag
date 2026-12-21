@@ -17,14 +17,6 @@ pub struct CodexAdapter {
     workspace_envs: Option<PathBuf>,
 }
 
-pub(crate) fn mcp_server(m: &crate::settings::McpServer) -> Option<Value> {
-    if let Some(url) = &m.url {
-        Some(serde_json::json!({"url": url, "http_headers": m.headers, "env_http_headers": m.env_headers}))
-    } else {
-        m.command.as_ref().map(|command| serde_json::json!({"command": command, "args": m.args, "env": m.env}))
-    }
-}
-
 impl CodexAdapter {
     pub fn new(root: PathBuf) -> Self {
         Self { root, workspace_envs: None }

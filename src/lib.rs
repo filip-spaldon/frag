@@ -6,11 +6,10 @@ mod config;
 mod catalog;
 mod curation;
 mod doctor;
-mod env;
 pub mod fs_safe;
 pub mod git;
 mod ingest;
-mod launch;
+pub mod launch;
 mod live;
 mod llm;
 mod markers;
@@ -19,7 +18,6 @@ mod memory;
 mod model;
 mod noise;
 mod query_child;
-mod render;
 mod settings;
 mod setup;
 mod store;
@@ -28,13 +26,12 @@ mod tui;
 mod usage;
 mod workspace;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "frag", version, about = "Session hub for AI coding agents",
-    after_help = "Direct fallback: frag claude | frag codex | frag agy [agent arguments]")]
+#[command(name = "frag", version, about = "Session hub for AI coding agents")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -115,8 +112,6 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Regenerate per-launch artifacts from ~/.config/frag
-    Render,
     /// Shared memory index, search, capture, and maintenance
     Memory {
         #[command(subcommand)]
@@ -144,21 +139,8 @@ enum Cmd {
     },
     /// Keep the index live (long-running)
     Watch,
-    /// Choose the agents frag runs and copy from your own agents (skills, settings, sessions, ...)
-    Setup {
-        /// Agents, comma-separated: claude,codex,agy
-        #[arg(long)]
-        agents: Option<String>,
-        /// What to copy: all, none, or a list of instructions,skills,subagents,memory,mcp,settings,sessions
-        #[arg(long)]
-        copy: Option<String>,
-        /// Do not ask; defaults for anything not given
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Log in to frag's home of an agent (its own login; yours stays as it is); without an agent,
-    /// choose from a list
-    Login { agent: Option<String> },
+    /// Setup rebuild status
+    Setup,
 }
 
 #[derive(Subcommand)]
@@ -404,14 +386,6 @@ enum ServerCmd {
 /// The whole program. Modules stay private, so the compiler reports code nothing reaches from here;
 /// a module still being built is `pub` until something uses it.
 pub fn run() -> Result<()> {
-    if let Ok(paths) = config::Paths::from_env() {
-        launch::sweep_direct_mcp(&paths);
-    }
-    // Let the agent parse its own arguments, including help, and preserve non-UTF-8 values.
-    let mut args = std::env::args_os().skip(1);
-    if let Some(agent) = args.next().as_deref().and_then(std::ffi::OsStr::to_str).and_then(model::AgentKind::parse) {
-        return launch::run_agent(agent, args.collect());
-    }
     // `frag ls | head` closes stdout early: exit quietly instead of panicking.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -435,7 +409,6 @@ pub fn run() -> Result<()> {
         Some(Cmd::Rename { session, title }) => cli::rename(session, title.join(" ")),
         Some(Cmd::Rm { session, native }) => cli::rm(session, native),
         Some(Cmd::Usage { agent, json }) => cli::usage(agent, json),
-        Some(Cmd::Render) => cli::render_cmd(),
         Some(Cmd::Memory { cmd }) => match cmd {
             MemoryCmd::Search { query, scope, workspace, topic, kind, all, json } => {
                 cli::memory_search(query, scope, workspace, topic, kind, all, json)
@@ -498,14 +471,9 @@ pub fn run() -> Result<()> {
         },
         Some(Cmd::Doctor { protected }) => doctor::run(protected),
         Some(Cmd::Watch) => cli::watch(),
-        Some(Cmd::Setup { agents, copy, yes }) => setup::cmd(agents, copy, yes),
-        Some(Cmd::Login { agent: Some(agent) }) => {
-            let paths = config::Paths::from_env()?;
-            setup::login(&paths, model::AgentKind::parse(&agent).with_context(|| format!("unknown agent '{agent}'"))?)
-        }
-        Some(Cmd::Login { agent: None }) => setup::login_menu(),
+        Some(Cmd::Setup) => setup::cmd(),
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
-        None => tui::run().context("the agents still work: frag claude, frag codex, or frag agy"),
+        None => tui::run(),
         Some(Cmd::Mcp { session, workspace }) => mcp::serve(session, workspace),
     }
 }

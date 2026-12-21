@@ -1,41 +1,188 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[test]
-fn interactive_setup_leaves_agent_login_to_the_login_command() {
-    let root = tempfile::tempdir().unwrap();
-    let output = Command::new("python3").args(["-B", "-c", r#"
-import os
-import pathlib
-import pty
-import subprocess
-import sys
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
 
-frag, root = sys.argv[1:]
-root = pathlib.Path(root)
-config = root / 'config' / 'frag'
-config.mkdir(parents=True)
-agent = root / 'claude'
-agent.write_text('#!/bin/sh\ntouch "$HOME/login-was-started"\n')
-agent.chmod(0o700)
-(config / 'config.toml').write_text(f'[agents.claude]\nbinary = "{agent}"\n')
-home = root / 'home'
-home.mkdir()
-env = dict(os.environ, HOME=str(home), PATH=f"{root}:{os.environ['PATH']}",
-           XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'),
-           XDG_STATE_HOME=str(root / 'state'), XDG_CACHE_HOME=str(root / 'cache'))
-master, slave = pty.openpty()
-try:
-    os.write(master, b'\n')
-    result = subprocess.run([frag, 'setup', '--agents', 'claude', '--copy', 'none'],
-                            stdin=slave, capture_output=True, text=True, cwd=home, env=env, timeout=15)
-    assert result.returncode == 0, (result.stdout, result.stderr)
-    assert 'Log in once per agent with frag login' in result.stdout, result.stdout
-    assert not (home / 'login-was-started').exists()
-finally:
-    os.close(slave)
-    os.close(master)
-"#, env!("CARGO_BIN_EXE_frag")]).arg(root.path()).output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+fn tree_fingerprint(root: &Path) -> BTreeMap<String, (String, u64)> {
+    fn walk(base: &Path, path: &Path, out: &mut BTreeMap<String, (String, u64)>) {
+        let rel = path.strip_prefix(base).unwrap_or(path).to_string_lossy().into_owned();
+        let Ok(md) = fs::symlink_metadata(path) else { return };
+        if md.file_type().is_symlink() {
+            let target = fs::read_link(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            out.insert(rel, ("symlink".into(), fnv1a_update(0xcbf29ce484222325, target.as_bytes())));
+        } else if md.is_dir() {
+            out.insert(rel, ("dir".into(), 0));
+            let mut entries: Vec<PathBuf> = fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for entry in entries {
+                walk(base, &entry, out);
+            }
+        } else {
+            let bytes = fs::read(path).unwrap();
+            out.insert(rel, ("file".into(), fnv1a_update(0xcbf29ce484222325, &bytes)));
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn frag_cmd(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_frag"));
+    cmd.env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", root.join("bin").display()))
+        .env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .current_dir(root.join("work"));
+    cmd
+}
+
+#[test]
+fn crew_prints_rebuild_status() {
+    let root = tempfile::tempdir().unwrap();
+    for dir in ["bin", "home", "config/frag", "data", "state", "cache", "work"] {
+        fs::create_dir_all(root.path().join(dir)).unwrap();
+    }
+    let out = frag_cmd(root.path()).arg("crew").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("the crew is being rebuilt"), "{stdout}");
+}
+
+#[test]
+fn setup_prints_rebuild_status() {
+    let root = tempfile::tempdir().unwrap();
+    for dir in ["bin", "home", "config/frag", "data", "state", "cache", "work"] {
+        fs::create_dir_all(root.path().join(dir)).unwrap();
+    }
+    let out = frag_cmd(root.path()).arg("setup").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("frag setup is being rebuilt"), "{stdout}");
+}
+
+#[test]
+fn no_code_path_writes_agent_configs() {
+    let root = tempfile::tempdir().unwrap();
+    for dir in ["bin", "home", "config/frag", "data", "state", "cache", "work", "server-init"] {
+        fs::create_dir_all(root.path().join(dir)).unwrap();
+    }
+    let home = root.path().join("home");
+
+    // Seed all four native agent config trees plus ~/.claude.json.
+    fs::create_dir_all(home.join(".claude/skills/s1")).unwrap();
+    fs::create_dir_all(home.join(".claude/agents")).unwrap();
+    fs::write(home.join(".claude/settings.json"), r#"{"theme":"dark","permissions":{"allow":["Read"]}}"#).unwrap();
+    fs::write(home.join(".claude/CLAUDE.md"), "# User Claude rules\n").unwrap();
+    fs::write(home.join(".claude/skills/s1/SKILL.md"), "---\nname: s1\ndescription: Skill 1\n---\n").unwrap();
+    fs::write(home.join(".claude/agents/rev.md"), "# Reviewer\n").unwrap();
+    fs::write(home.join(".claude.json"), r#"{"mcpServers":{"user":{"command":"echo"}}}"#).unwrap();
+
+    fs::create_dir_all(home.join(".codex/skills/s2")).unwrap();
+    fs::write(home.join(".codex/config.toml"), "model = \"gpt-5\"\n[mcp_servers.user]\ncommand = \"echo\"\n").unwrap();
+    fs::write(home.join(".codex/hooks.json"), r#"{"hooks":{}}"#).unwrap();
+    fs::write(home.join(".codex/AGENTS.md"), "# User Codex rules\n").unwrap();
+    fs::write(home.join(".codex/skills/s2/SKILL.md"), "---\nname: s2\ndescription: Skill 2\n---\n").unwrap();
+
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+    fs::write(home.join(".gemini/AGENTS.md"), "# User Agy rules\n").unwrap();
+    fs::write(home.join(".gemini/GEMINI.md"), "# User Gemini rules\n").unwrap();
+    fs::write(home.join(".gemini/config/mcp_config.json"), r#"{"mcpServers":{"user":{"command":"echo"}}}"#).unwrap();
+    fs::write(home.join(".gemini/antigravity-cli/settings.json"), r#"{"model":"gemini-3"}"#).unwrap();
+
+    fs::create_dir_all(home.join(".agents/skills/shared")).unwrap();
+    fs::create_dir_all(home.join(".agents/memory")).unwrap();
+    fs::write(home.join(".agents/AGENTS.md"), "# Shared rules\n").unwrap();
+    fs::write(home.join(".agents/skills/shared/SKILL.md"), "---\nname: shared\ndescription: Shared\n---\n").unwrap();
+    fs::write(home.join(".agents/memory/MEMORY.md"), "# Shared memory\n").unwrap();
+
+    // Stub agent binaries so no real agent is ever started.
+    let mut cfg = "[frag]\nagents = [\"claude\", \"codex\", \"agy\"]\n".to_string();
+    for agent in ["claude", "codex", "agy"] {
+        let stub = root.path().join("bin").join(agent);
+        fs::write(&stub, format!("#!/bin/sh\necho '{agent} 0.0.0-stub'\n")).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+        cfg.push_str(&format!("[agents.{agent}]\nbinary = {:?}\n", stub));
+    }
+    fs::write(root.path().join("config/frag/config.toml"), cfg).unwrap();
+
+    let tracked = [
+        home.join(".claude"),
+        home.join(".claude.json"),
+        home.join(".codex"),
+        home.join(".gemini"),
+        home.join(".agents"),
+    ];
+    let before: Vec<_> = tracked.iter().map(|p| tree_fingerprint(p)).collect();
+
+    // Every non-interactive CLI command a temporary home allows.
+    let server_dir = root.path().join("server-init").to_string_lossy().into_owned();
+    let ok_commands: Vec<Vec<&str>> = vec![
+        vec!["--help"],
+        vec!["--version"],
+        vec!["crew"],
+        vec!["setup"],
+        vec!["index"],
+        vec!["index", "--full"],
+        vec!["ls"],
+        vec!["ls", "--all", "--json"],
+        vec!["search", "hello"],
+        vec!["search", "hello", "--all", "--json"],
+        vec!["usage", "--json"],
+        vec!["doctor"],
+        vec!["doctor", "--protected"],
+        vec!["memory", "reindex"],
+        vec!["memory", "stats"],
+        vec!["memory", "ls", "--json"],
+        vec!["memory", "search", "foo", "--json"],
+        vec!["memory", "topics"],
+        vec!["memory", "sweep"],
+        vec!["memory", "capture", "--dry-run", "--quiet"],
+        vec!["memory", "consolidate", "--dry-run"],
+        vec!["workspace", "ls"],
+        vec!["server", "init", "--dir", &server_dir],
+    ];
+    for args in &ok_commands {
+        let out = frag_cmd(root.path()).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "command `frag {}` failed: stdout={} stderr={}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    // Removed commands must be rejected and still must not touch any agent config.
+    for removed in [
+        &["render"][..],
+        &["login"][..],
+        &["login", "claude"][..],
+        &["claude", "--version"][..],
+        &["codex", "--version"][..],
+        &["agy", "--version"][..],
+    ] {
+        let out = frag_cmd(root.path()).args(removed).output().unwrap();
+        assert!(!out.status.success(), "removed command `frag {}` unexpectedly succeeded", removed.join(" "));
+    }
+
+    let after: Vec<_> = tracked.iter().map(|p| tree_fingerprint(p)).collect();
+    for (path, (b, a)) in tracked.iter().zip(before.iter().zip(after.iter())) {
+        assert_eq!(b, a, "agent config tree changed: {}", path.display());
+    }
 }
 
 #[test]

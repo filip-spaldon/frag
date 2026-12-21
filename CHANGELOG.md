@@ -8,6 +8,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - The old Crew engine, console, role settings and client-side crew snapshot sharing are paused
   for the rebuild. `frag crew` prints the rebuild status. Ordinary sessions remain available,
   with legacy crew and role rows hidden.
+- Private frag agent-home syncing (`env.rs`), the shared-layer renderer (`render.rs`),
+  `frag render`, `frag login`, `frag claude|codex|agy`, and the Settings tabs for Skills,
+  Subagents, Plugins and MCP. `frag setup` prints `frag setup is being rebuilt` until native
+  registration is built.
 
 ### Fixed
 - CI: git-mode test fixtures get a Git identity, macOS uses a short canonical `TMPDIR`, and the

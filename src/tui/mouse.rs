@@ -262,7 +262,7 @@ impl App {
                 if let Some(Dialog::Settings(st)) = &mut self.dialog {
                     st.tab = crate::settings::Tab::ALL[index];
                     st.sel = 0;
-                    st.reload(&self.ctx, &self.cwd);
+                    st.reload(&self.ctx);
                 }
             }
             Target::Text(at) => {
@@ -278,10 +278,7 @@ impl App {
             Target::Row(i, _) => {
                 self.mouse.selection.offset = None;
                 match &mut self.dialog {
-                    Some(Dialog::Settings(st)) => {
-                        st.sel = i;
-                        st.copy = None;
-                    }
+                    Some(Dialog::Settings(st)) => st.sel = i,
                     Some(Dialog::Pick(p)) if p.stage == super::app::PickStage::Segment => p.seg_sel = i,
                     Some(Dialog::Pick(p)) => p.sel = i,
                     Some(Dialog::Divergence(d)) => d.sel = i,

@@ -4,7 +4,6 @@ use crate::adapters;
 use crate::cli::Ctx;
 use crate::config::Paths;
 use crate::model::AgentKind;
-use crate::render::CODEX_LIMIT;
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::fs;
@@ -208,35 +207,8 @@ pub fn run(protected_only: bool) -> Result<()> {
     }
     println!("ingest: {files} transcripts, {unknown} unknown records");
 
-    println!("generated ({}):", ctx.paths.generated.display());
-    for rel in ["claude/instructions.md", "codex/developer_instructions.md"] {
-        match fs::metadata(ctx.paths.generated.join(rel)) {
-            Ok(m) => println!("  {rel}: {} bytes", m.len()),
-            Err(_) => println!("  {rel}: missing (run `frag render`)"),
-        }
-    }
-    if let Ok(m) = fs::metadata(ctx.paths.generated.join("codex/developer_instructions.md")) {
-        let pct = m.len() as f64 * 100.0 / CODEX_LIMIT as f64;
-        let warn = if m.len() as usize > CODEX_LIMIT { "  WARNING: over limit" } else if pct > 80.0 { "  warning: close to limit" } else { "" };
-        println!("  codex instructions: {} of {} bytes ({pct:.0}%){warn}", m.len(), CODEX_LIMIT);
-    }
-
-    if ctx.cfg.agent_enabled(AgentKind::Agy) {
-        let root = ctx.paths.agy_root();
-        let count = |p: PathBuf| fs::read_dir(p).map(|d| d.count()).unwrap_or(0);
-        let mcp = fs::read_to_string(root.join("config/mcp_config.json")).ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| v.get("mcpServers").and_then(|m| m.as_object()).map(|m| m.len()))
-            .unwrap_or(0);
-        match fs::metadata(root.join("AGENTS.md")) {
-            Ok(m) => println!("  agy home: rules {} bytes, skills {}, subagents {}, MCP servers {mcp}",
-                m.len(), count(root.join("config/skills")), count(root.join("config/agents"))),
-            Err(_) => println!("  agy home: not rendered (run `frag render`)"),
-        }
-    }
-
     println!("shared layer ({}):", ctx.paths.config_dir.display());
-    for rel in ["config.toml", "AGENTS.md", "overlays/claude.md", "overlays/codex.md", "skills", "agents/claude", "memory"] {
+    for rel in ["config.toml", "AGENTS.md", "memory"] {
         let ok = ctx.paths.config_dir.join(rel).exists();
         println!("  {rel}: {}", if ok { "ok" } else { "MISSING" });
     }

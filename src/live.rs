@@ -258,9 +258,8 @@ impl Live {
 
     /// The service of a running TUI.
     pub fn start(paths: &Paths) -> Self {
-        // frag's own files of earlier versions; nothing reads them now.
+        // frag's own cache file of earlier versions; nothing reads it now.
         let _ = remove_old_cache(&paths.data_dir, c"usage-cache.json");
-        let _ = remove_old_cache(&paths.agy_root().join("antigravity-cli/cache"), c"frag-models.tsv");
         Self { starting: true, ..Self::build(Some(Arc::new(AgentFetch))) }
     }
 

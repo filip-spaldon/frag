@@ -67,7 +67,7 @@ impl Paths {
 
     /// Creates frag's own directories. The data dir is private (0700).
     pub fn ensure(&self) -> Result<()> {
-        for d in [&self.data_dir, &self.generated, &self.trash, &self.state_dir, &self.claude_root(), &self.codex_root()] {
+        for d in [&self.data_dir, &self.generated, &self.trash, &self.state_dir] {
             fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
         }
         fs::set_permissions(&self.data_dir, fs::Permissions::from_mode(0o700))?;
@@ -88,10 +88,6 @@ impl Paths {
         } else {
             self.memory_episodes_dir()
         }
-    }
-
-    pub fn skills_dir(&self) -> PathBuf {
-        self.config_dir.join("skills")
     }
 
     pub fn workspace_tokens_file(&self) -> PathBuf {
@@ -133,26 +129,6 @@ impl Paths {
     pub fn agy_root(&self) -> PathBuf {
         self.agy_home().join(".gemini")
     }
-
-    pub fn original_agy_root(&self) -> PathBuf {
-        self.home.join(".gemini")
-    }
-
-    pub fn original_claude_root(&self) -> PathBuf {
-        self.home.join(".claude")
-    }
-
-    /// The user's own Codex home (`$CODEX_HOME` unless it is frag's, else `~/.codex`).
-    pub fn original_codex_root(&self) -> PathBuf {
-        // Unit tests use their own home, never the caller's `CODEX_HOME`.
-        if cfg!(test) {
-            return self.home.join(".codex");
-        }
-        match std::env::var_os("CODEX_HOME") {
-            Some(v) if !v.is_empty() && Path::new(&v) != self.codex_root() => PathBuf::from(v),
-            _ => self.home.join(".codex"),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -160,9 +136,6 @@ impl Paths {
 pub struct Config {
     pub frag: FragCfg,
     pub agents: AgentsCfg,
-    pub skills: BTreeMap<String, SkillCfg>,
-    /// Scope of the shared subagents (`agents/*.md`), by file stem.
-    pub subagents: BTreeMap<String, SkillCfg>,
     pub trash: TrashCfg,
     pub noise: NoiseCfg,
     #[serde(default)]
@@ -196,29 +169,19 @@ pub struct AgentsCfg {
     pub agy: AgentCfg,
 }
 
-/// `[frag]`: written by `frag setup`.
+/// `[frag]`: general TUI and enabled-agent configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct FragCfg {
     pub mouse: bool,
-    /// Agents frag runs (`claude`, `codex`).
+    /// Agents frag runs (`claude`, `codex`, `agy`).
     pub agents: Vec<String>,
-    /// False until `frag setup` ran (no `[frag]` table yet).
-    #[serde(skip)]
-    pub configured: bool,
 }
 
 impl Default for FragCfg {
     fn default() -> Self {
-        FragCfg { mouse: true, agents: vec!["claude".into(), "codex".into()], configured: false }
+        FragCfg { mouse: true, agents: vec!["claude".into(), "codex".into()] }
     }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct SkillCfg {
-    /// Agents it is offered to; missing = all agents, empty = none.
-    pub agents: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -797,7 +760,6 @@ impl Config {
         let parse_context = || format!("parsing {}", file.display());
         let table: toml::Table = toml::from_str(&text).with_context(parse_context)?;
         let mut cfg: Config = toml::from_str(&text).with_context(parse_context)?;
-        cfg.frag.configured = table.contains_key("frag");
         let memory = table.get("memory").and_then(toml::Value::as_table);
         if let Some(transfer) = table.get("transfer").and_then(toml::Value::as_table) {
             for ((old, new), command) in LEGACY_MEMORY_COMMAND_KEYS.into_iter().zip([
@@ -882,16 +844,6 @@ impl Config {
             AgentKind::Codex => &self.agents.codex,
             AgentKind::Agy => &self.agents.agy,
         }
-    }
-
-    /// Whether a shared skill is offered to an agent.
-    pub fn skill_enabled(&self, skill: &str, kind: AgentKind) -> bool {
-        scoped(self.skills.get(skill), kind)
-    }
-
-    /// Whether a shared subagent is offered to an agent.
-    pub fn subagent_enabled(&self, name: &str, kind: AgentKind) -> bool {
-        scoped(self.subagents.get(name), kind)
     }
 
     /// Remote workspaces matching any of `project_keys` (or global workspaces with empty `projects`).
@@ -1129,13 +1081,6 @@ pub fn remove_remote_workspace(paths: &Paths, name: &str) -> Result<()> {
         fs::write(&file, doc.to_string()).with_context(|| format!("writing {}", file.display()))?;
     }
     Ok(())
-}
-
-fn scoped(s: Option<&SkillCfg>, kind: AgentKind) -> bool {
-    match s.and_then(|s| s.agents.as_ref()) {
-        Some(list) => list.iter().any(|a| a == kind.as_str()),
-        None => true,
-    }
 }
 
 /// Model, effort and modification time (ms) of frag's Codex home config.toml.

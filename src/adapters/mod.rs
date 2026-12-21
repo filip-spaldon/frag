@@ -11,16 +11,16 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// What frag injects into one launch (SPEC §9). Everything is per process; nothing is written
+/// What frag injects into one role launch. Everything is per process; nothing is written
 /// into agent configuration.
 #[derive(Clone, Debug, Default)]
 pub struct Injection {
-    /// Rendered shared instructions file (Claude: `--append-system-prompt-file`).
+    /// Always `None`; rules are loaded by the agents themselves.
     pub instructions_file: Option<PathBuf>,
     /// frag executable used as the MCP server: `<frag_bin> mcp`.
     pub frag_bin: Option<PathBuf>,
-    /// Shared MCP servers for this agent (`mcp.toml`), already filtered.
-    pub mcp: Vec<(String, crate::settings::McpServer)>,
+    /// Always empty; agents keep their own MCP servers.
+    pub mcp: Vec<String>,
 }
 
 pub trait Adapter: Send + Sync {

@@ -188,7 +188,7 @@ fn fetch_claude_live(paths: &Paths, cfg: &Config, usage: &mut Command, renewal_l
     }
 
     let Some(login) = ClaudeLogin::read(&root) else {
-        out.status = Some("not signed in (run `frag login claude`)".into());
+        out.status = Some("not signed in (run `claude auth login`)".into());
         return out;
     };
     let result = fetch_claude_limits(usage, &login);
@@ -205,7 +205,7 @@ fn fetch_claude_live(paths: &Paths, cfg: &Config, usage: &mut Command, renewal_l
             out.limits = limits;
             out.fetched_at_ms = now_ms();
         }
-        Err(ClaudeUsageError::Expired) => out.status = Some("auth expired (run `frag login claude`)".into()),
+        Err(ClaudeUsageError::Expired) => out.status = Some("auth expired (run `claude auth login`)".into()),
         Err(ClaudeUsageError::Limited(retry_after)) => {
             out.status = Some("rate limited (429)".into());
             out.retry_after_secs = retry_after;
@@ -453,7 +453,7 @@ fn fetch_codex_live(paths: &Paths, cfg: &Config) -> LiveQuota {
 
     let auth_path = root.join("auth.json");
     if !auth_path.exists() {
-        out.status = Some("not signed in (run `frag login codex`)".into());
+        out.status = Some("not signed in (run `codex login`)".into());
         return out;
     }
     if let Ok(s) = fs::read_to_string(&auth_path)
@@ -480,7 +480,7 @@ fn fetch_codex_live(paths: &Paths, cfg: &Config) -> LiveQuota {
     if let Some(err) = msg.get("error").and_then(Value::as_object) {
         let text = err.get("message").and_then(Value::as_str).unwrap_or("error");
         out.status = Some(if text.to_lowercase().contains("auth") {
-            "not signed in (run `frag login codex`)".into()
+            "not signed in (run `codex login`)".into()
         } else {
             text.chars().take(60).collect()
         });
@@ -581,7 +581,7 @@ fn fetch_agy_live(paths: &Paths, cfg: &Config) -> LiveQuota {
 
     let token_path = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
     if !token_path.exists() {
-        out.status = Some("not signed in (run `frag login agy`)".into());
+        out.status = Some("not signed in (run `agy`)".into());
         return out;
     }
     out.account = read_agy_email(&token_path);
@@ -936,7 +936,7 @@ printf '%s\n' "$$" >> "$CLAUDE_CONFIG_DIR/renewal-pids"
     const MOCK_RENEW_CLAUDE: &str = r#"
 printf '%s\n' '{"claudeAiOauth":{"accessToken":"mock-new","expiresAt":9223372036854775807,"subscriptionType":"max"}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
 "#;
-    const CLAUDE_EXPIRED_STATUS: Option<&str> = Some("auth expired (run `frag login claude`)");
+    const CLAUDE_EXPIRED_STATUS: Option<&str> = Some("auth expired (run `claude auth login`)");
 
     fn claude_usage_endpoint(
         dir: &Path, requests: &'static [(&'static str, u16)],

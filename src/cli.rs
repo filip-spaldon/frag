@@ -5,7 +5,6 @@ use crate::adapters;
 use crate::ingest;
 use crate::launch;
 use crate::memory::{self, MemoryTier, QueryOpts};
-use crate::render;
 use crate::trash;
 use crate::workspace::{self, JoinOpts, PublishNoteInput, ShareSessionOpts};
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
@@ -295,19 +294,6 @@ pub fn attach(segment: String, session: String) -> Result<()> {
     };
     ctx.store.attach_segment(&seg, &sid)?;
     println!("attached {seg} to {}", short(&sid));
-    Ok(())
-}
-
-
-pub fn render_cmd() -> Result<()> {
-    let ctx = Ctx::open()?;
-    let r = render::render(&ctx.paths, &ctx.cfg)?;
-    println!("generated {} files in {}", r.files.len(), ctx.paths.generated.display());
-    for f in &r.files {
-        let rel = f.strip_prefix(&ctx.paths.generated).unwrap_or(f);
-        println!("  {}", rel.display());
-    }
-    println!("codex developer_instructions: {} of {} bytes", r.codex_bytes, render::CODEX_LIMIT);
     Ok(())
 }
 

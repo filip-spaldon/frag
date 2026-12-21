@@ -44,26 +44,6 @@ impl ClaudeAdapter {
     }
 }
 
-pub fn mcp_config_json(inj: &super::Injection) -> Option<String> {
-    let mut servers = serde_json::Map::new();
-    for (name, m) in &inj.mcp {
-        let v = if let Some(url) = &m.url {
-            let mut h: serde_json::Map<String, serde_json::Value> = m.headers.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
-            for (k, var) in &m.env_headers {
-                h.insert(k.clone(), format!("${{{var}}}").into());
-            }
-            serde_json::json!({"type": m.transport.as_deref().unwrap_or("http"), "url": url, "headers": h})
-        } else {
-            serde_json::json!({"command": m.command, "args": m.args, "env": m.env})
-        };
-        servers.insert(name.clone(), v);
-    }
-    if let Some(bin) = &inj.frag_bin {
-        servers.insert("frag".into(), serde_json::json!({"command": bin.to_string_lossy(), "args": ["mcp"]}));
-    }
-    (!servers.is_empty()).then(|| serde_json::json!({ "mcpServers": servers }).to_string())
-}
-
 /// Record types that are known and carry nothing frag uses.
 const IGNORED: &[&str] = &[
     "api-request",

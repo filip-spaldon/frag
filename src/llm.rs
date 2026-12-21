@@ -153,7 +153,6 @@ fn run_command(
     cmd: &[String],
     prompt: &str,
     dir: &Path,
-    envs: &[(&str, std::path::PathBuf)],
     timeout: Duration,
     cancel: &AtomicBool,
     on: &mut dyn FnMut(Option<usize>, Duration),
@@ -162,9 +161,6 @@ fn run_command(
     let (bin, rest) = cmd.split_first().context("empty LLM command")?;
     let mut c = Command::new(bin);
     c.args(rest);
-    for (k, v) in envs {
-        c.env(k, v);
-    }
     let base = Path::new(bin).file_name().and_then(|s| s.to_str()).unwrap_or("");
     c.args(lockdown(base, rest));
     let mut stream =
@@ -313,7 +309,7 @@ impl std::error::Error for AllCommandsFailed {
 }
 
 /// Runs an arbitrary locked-down prompt through the configured LLM command (with fallback),
-/// using frag's own agent homes and tool lockdown (no tools, no MCP, no session persistence).
+/// using the agent's native environment and tool lockdown (no tools, no MCP, no session persistence).
 pub fn run_prompt(
     paths: &Paths,
     cfg: &Config,
@@ -330,14 +326,7 @@ pub fn run_prompt(
         }
         let label = label_of(cmd);
         on_live(Live::Start(label.clone()));
-        // The runner uses frag's own agent home, like every frag launch.
-        let base = cmd.first().map(|b| Path::new(b).file_name().and_then(|s| s.to_str()).unwrap_or("").to_string()).unwrap_or_default();
-        let envs: Vec<(&str, std::path::PathBuf)> = match base.as_str() {
-            "claude" => vec![("CLAUDE_CONFIG_DIR", paths.claude_root())],
-            "codex" => vec![("CODEX_HOME", paths.codex_root())],
-            _ => Vec::new(),
-        };
-        match run_command(cmd, prompt_text, &dir, &envs, TIMEOUT, cancel, &mut |chars, elapsed| {
+        match run_command(cmd, prompt_text, &dir, TIMEOUT, cancel, &mut |chars, elapsed| {
             on_live(Live::Progress { chars, elapsed })
         }) {
             Ok(text) => return Ok(text),
@@ -359,7 +348,7 @@ mod tests {
     fn run(cmd: &[&str], timeout: Duration, cancel: &AtomicBool, seen: &mut Vec<Option<usize>>) -> Result<String> {
         let d = tempfile::tempdir().unwrap();
         let cmd: Vec<String> = cmd.iter().map(|s| s.to_string()).collect();
-        run_command(&cmd, "hello", d.path(), &[], timeout, cancel, &mut |chars, _| seen.push(chars))
+        run_command(&cmd, "hello", d.path(), timeout, cancel, &mut |chars, _| seen.push(chars))
     }
 
     #[test]

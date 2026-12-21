@@ -20,21 +20,17 @@ pub(crate) fn lock_claude_query() -> MutexGuard<'static, ()> {
     QUERY.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// Starts the agent in frag's home with an empty working folder, so no project setup is read.
+/// Starts the agent in an empty working folder, so no project setup is read.
 pub fn fetch(paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<Vec<ModelInfo>> {
     let _claude_query = (agent == AgentKind::Claude).then(lock_claude_query);
     let binary = &cfg.agent(agent).binary;
     let cwd = tempfile::tempdir()?;
     let end = Instant::now() + LIMIT;
     let mut command = match agent {
-        AgentKind::Claude => claude_query(paths, cfg),
-        AgentKind::Codex => {
-            let mut command = Command::new(binary);
-            command.arg("app-server").env("CODEX_HOME", paths.codex_root());
-            command
-        }
+        AgentKind::Claude => claude_query(cfg),
+        AgentKind::Codex => codex_query(cfg),
         AgentKind::Agy => {
-            let mut models = crate::adapters::agy::catalog::fetch(binary, &paths.agy_home(), cwd.path(), end)?;
+            let mut models = crate::adapters::agy::catalog::fetch(binary, cwd.path(), end)?;
             // `agy models` does not mark the default: it is the label in Agy's own settings.
             if let Some((id, effort)) = crate::config::agy_label(paths)
                 .and_then(|(label, _)| crate::adapters::agy::catalog::resolve_label(&models, &label))
@@ -46,18 +42,24 @@ pub fn fetch(paths: &Paths, cfg: &Config, agent: AgentKind) -> Result<Vec<ModelI
             return Ok(models);
         }
     };
-    command.env_remove("FRAG_WORKSPACE").current_dir(cwd.path());
+    command.current_dir(cwd.path());
     let models = if agent == AgentKind::Claude { claude(&mut command, end) } else { codex(&mut command, end) }?;
     ensure!(!models.is_empty(), "{} offered no models", agent.name());
     Ok(models)
 }
 
-fn claude_query(paths: &Paths, cfg: &Config) -> Command {
+pub(crate) fn claude_query(cfg: &Config) -> Command {
     let mut command = Command::new(&cfg.agent(AgentKind::Claude).binary);
     // Strict without a config: the user's MCP servers are not started for a question.
     command.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json",
         "--verbose", "--strict-mcp-config", "--no-session-persistence"])
-        .env("CLAUDE_CONFIG_DIR", paths.claude_root()).env_remove("FRAG_WORKSPACE");
+        .env_remove("FRAG_WORKSPACE");
+    command
+}
+
+pub(crate) fn codex_query(cfg: &Config) -> Command {
+    let mut command = Command::new(&cfg.agent(AgentKind::Codex).binary);
+    command.arg("app-server").env_remove("FRAG_WORKSPACE");
     command
 }
 
@@ -66,10 +68,10 @@ fn claude_initialize() -> Value {
 }
 
 /// Caller holds the Claude query lock. Let the CLI finish startup and exit after EOF.
-pub(crate) fn try_claude_renewal(paths: &Paths, cfg: &Config, limit: Duration) {
+pub(crate) fn try_claude_renewal(cfg: &Config, limit: Duration) {
     let Ok(cwd) = tempfile::tempdir() else { return };
     let request = format!("{}\n", claude_initialize());
-    let _ = QueryChild::output(claude_query(paths, cfg).current_dir(cwd.path()),
+    let _ = QueryChild::output(claude_query(cfg).current_dir(cwd.path()),
         request.as_bytes(), Instant::now() + limit);
 }
 

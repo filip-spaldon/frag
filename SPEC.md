@@ -94,8 +94,17 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. The data directory and its ancestors can be symlinks. The store and migration backups use the resolved directory. Opening another connection preserves process locks.
 
 `generated/` holds temporary private launch files (`0600`, §9). frag does not render shared rules,
-skills, subagents, hooks or MCP configurations into agent homes. The MCP server's `initialize`
-instructions describe when to reach for `history_*` and `memory_*` tools.
+skills, subagents, hooks or MCP configurations into agent homes. Legacy `env/` and `env-ws/`
+directories under `~/.local/share/frag/` are neither read nor deleted by frag. The MCP server's
+`initialize` instructions describe when to reach for `history_*` and `memory_*` tools.
+
+**Native agent homes** (`src/homes.rs`, `Paths::agent_root`, `Paths::claude_json`): frag resolves
+each agent's active home at start in order: `CLAUDE_CONFIG_DIR` / `CODEX_HOME` if non-empty, else
+`omarchy-agent-account-home <agent>` (with a 2 s limit; any failure or empty output falls back to
+default), else `~/.claude` / `~/.codex`. Agy always uses `~/.gemini` and ignores both.
+`Paths::claude_json()` returns `~/.claude.json` for the default Claude home and
+`<root>/.claude.json` otherwise. `Paths::with_home` (tests) never reads the environment and never
+runs a helper. frag starts every agent without setting `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `HOME`.
 
 ## 8. Agent adapters
 
@@ -138,7 +147,7 @@ thread again updates the answer.
 - **`/btw`** (2.1.340): the answer is never written to disk (an in-memory panel) and the session
   JSONL has no record of it. Only the question is kept, in the home's prompt history
   `history.jsonl` (`{"display":"/btw <question>","timestamp":<ms>,"sessionId":<native id>}`).
-  Ingest reads frag's Claude home `history.jsonl` incrementally (its `ingest_state` offset;
+  Ingest reads Claude's active home `history.jsonl` incrementally (its `ingest_state` offset;
   `ingest::sync_claude_btw`) and stores each `/btw` question with answer NULL, id
   `claude:<session id>@<ms>`; frag shows "answer not saved by Claude Code".
 - **Thinking blocks** are signed. frag stores the plain thinking text when present.
@@ -167,7 +176,7 @@ thread again updates the answer.
   starting `Side conversation boundary.`, then ordinary user/assistant messages (several
   questions possible). Each user message after the boundary is a question (id
   `codex:<side id>#<n>`), the agent replies after it its answer. Closing the pane moves the file
-  to `archived_sessions/`. Discovery checks that folder in the canonical and workspace homes,
+  to `archived_sessions/`. Discovery checks that folder in Codex's active home,
   caches the header classification and returns only side chats. A rollout without the boundary
   contributes no side turns. The parent rollout gets no record.
   A side chat without `forked_from_id` is skipped like a subagent.
@@ -203,7 +212,9 @@ subagents, hooks, themes or third-party MCP servers into any agent directory. Ag
 and their own configuration themselves.
 
 `launch::role_injection(frag_bin)` returns an `Injection` carrying only `frag_bin` (frag's MCP
-server); `instructions_file` is `None` and `mcp` is empty. `launch::write_private_file` writes
+server); `instructions_file` is `None` and `mcp` is empty. `launch::role_env(command)` strips
+every `HERDR_*` variable (configured or inherited) so a crew role never reports into the user's
+herdr pane, while leaving home variables untouched. `launch::write_private_file` writes
 locked `0600` per-process files that are removed on drop, and `launch::sweep_stale_mcp_configs`
 cleans up stale unlocked `mcp-*.json` files.
 
@@ -566,9 +577,11 @@ leaving native transcript files untouched. `ctrl+u` clears the input field in th
 
 **Usage & quotas** (`u`, or `frag usage`): standalone modal with `Overview` and per-agent tabs
 (`Claude`, `Codex`, `Agy`). Displays live subscription quotas fetched directly from each agent's
-frag-isolated home (`env/claude` OAuth API — reading `.credentials.json` or, on macOS, the
-`CLAUDE_CONFIG_DIR`-scoped login Keychain entry — `env/codex` `app-server` RPC, `env/agy`
-`agy -p /usage`), alongside instant offline stats from `frag.db` (today/7d/all-time tokens,
+native home (Claude OAuth API — reading `.credentials.json` or, on macOS, the login Keychain entry
+`Claude Code-credentials` for the default home or `Claude Code-credentials-<sha256>` for a custom
+home, and email from `Paths::claude_json()`; Codex `app-server` RPC without setting `CODEX_HOME`;
+Agy tab-separated `agy usage` rows of group, limit, remaining percent and optional reset time),
+alongside instant offline stats from `frag.db` (today/7d/all-time tokens,
 sessions, prompts, 7-day sparkline/bars, top models).
 On a locally expired Claude OAuth token or an HTTP 401, frag gives the configured Claude CLI
 a chance to renew its own login, at most once in 15 minutes for the same login. The background
@@ -591,12 +604,12 @@ reason. The age of a value is always visible (`now`, `40s`, `4m`).
 
 Live model catalogs report failures as unavailable. The probes use Claude's
 `initialize` answer, Codex app-server `model/list` (hidden models skipped), and `agy models`
-(the default comes from Agy's settings). They run in frag's agent homes and an empty temporary
-folder without a model turn. Short agent and curl queries use a deadline and drain both output
-pipes while running. Total stdout is capped at 8 MiB, and only the last 64 KiB of stderr is
-retained. A stdout overflow stops the query. frag stops the process group it created before
-reaping the child. Curl ignores its default configuration and reads bearer headers from stdin. Agy's usage and catalog
-commands clear inherited Antigravity profile-directory overrides.
+(the default comes from Agy's settings). They start each agent without home-variable overrides in an
+empty temporary folder without a model turn. Short agent and curl queries use a deadline and drain
+both output pipes while running. Total stdout is capped at 8 MiB, and only the last 64 KiB of
+stderr is retained. A stdout overflow stops the query. frag stops the process group it created
+before reaping the child. Curl ignores its default configuration and reads bearer headers from
+stdin.
 
 **Custom keybindings** (`[keys]` in `config.toml`, editable in Settings -> `Keys` tab): every main
 list action can be rebound interactively (`enter` captures the next key, rejects duplicates, `x`
@@ -817,8 +830,9 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
   an explicit interactive confirmation that lists every native file (D5). There is no `--yes`
   flag and the MCP server exposes no delete tools, so an agent cannot delete sessions on its own.
   Native files move to `~/.local/share/frag/trash/<id>/` and can be restored until purge. Only
-  the files the user confirmed move: if the session's files changed while the prompt was open,
-  nothing moves and the user has to confirm the new list.
+  regular (non-symlink) files whose canonical path stays inside the active Claude or Codex
+  `agent_root` may move, and only the files the user confirmed move: if the session's files changed
+  while the prompt was open, nothing moves and the user has to confirm the new list.
   When a move crosses filesystems or exclusive rename is unavailable, trash and restore copy
   to a free name and sync the copy before removing the source.
 - Restoring preserves any occupied directory entry (e.g. sync brought back an older copy):

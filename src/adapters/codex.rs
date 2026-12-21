@@ -14,17 +14,11 @@ use std::sync::{Mutex, OnceLock};
 
 pub struct CodexAdapter {
     root: PathBuf,
-    workspace_envs: Option<PathBuf>,
 }
 
 impl CodexAdapter {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, workspace_envs: None }
-    }
-
-    pub fn with_workspace_envs(mut self, root: PathBuf) -> Self {
-        self.workspace_envs = Some(root);
-        self
+        Self { root }
     }
 }
 
@@ -198,17 +192,6 @@ impl Adapter for CodexAdapter {
         // Closing a `/side` pane moves its rollout here. Other archived threads stay out.
         let mut archived = Vec::new();
         walk(&self.root.join("archived_sessions"), &mut archived);
-        if let Some(root) = &self.workspace_envs
-            && let Ok(workspaces) = std::fs::read_dir(root)
-        {
-            for entry in workspaces.flatten() {
-                let archive = entry.path().join("codex/archived_sessions");
-                // A symlink already points to the canonical archive.
-                if std::fs::symlink_metadata(&archive).is_ok_and(|meta| meta.is_dir()) {
-                    walk(&archive, &mut archived);
-                }
-            }
-        }
         out.extend(archived_side_chats(archived));
         out.sort();
         Ok(out)
@@ -546,15 +529,9 @@ mod tests {
         write(&archive, "rollout-2026-12-10T15-50-00-01a1f4d8-109c-7973-9e6f-a2409f8b6982.jsonl", &[
             rec(0, "session_meta", r#"{"id":"01a1f4d8-109c-7973-9e6f-a2409f8b6982","cwd":"/w","source":"cli","thread_source":"user"}"#),
         ]);
-        let overlay = d.path().join("env-ws/team/codex/archived_sessions");
-        std::fs::create_dir_all(&overlay).unwrap();
-        let workspace_side = write(&overlay, &format!("rollout-2026-12-10T15-57-37-{SIDE}.jsonl"), &side_rollout(true));
-        let found = CodexAdapter::new(d.path().into())
-            .with_workspace_envs(d.path().join("env-ws"))
-            .discover().unwrap();
-        assert_eq!(found.len(), 3, "{found:?}");
+        let found = CodexAdapter::new(d.path().into()).discover().unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.contains(&side));
-        assert!(found.contains(&workspace_side));
         assert!(is_side_chat(&side));
         assert!(!is_side_chat(&day.join(format!("rollout-2026-12-10T15-56-43-{PARENT}.jsonl"))));
         assert!(!is_side_chat(&archive.join("missing.jsonl")));

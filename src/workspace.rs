@@ -1507,7 +1507,6 @@ pub fn remove_workspace(store: &Store, paths: &Paths, cfg: &Config, name: &str) 
     remove_workspace_state(paths, trimmed)?;
     if let Ok(ws_id) = validate_ws_name(trimmed) {
         let _ = remove_path_if_exists(&paths.workspace_dir(&ws_id));
-        let _ = remove_path_if_exists(&paths.workspace_env_root(&ws_id));
         let _ = remove_path_if_exists(&paths.generated.join("ws").join(&ws_id));
     }
 
@@ -6189,7 +6188,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_workspace_cleans_local_workspace_env_and_generated_dirs() {
+    fn remove_workspace_cleans_local_workspace_and_generated_dirs() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(dir.path());
         paths.ensure().unwrap();
@@ -6206,19 +6205,19 @@ mod tests {
         let cfg = Config::load(&paths).unwrap();
 
         let ws_dir = paths.workspace_dir("cleanup-ws");
-        let env_dir = paths.workspace_env_root("cleanup-ws");
+        let legacy_env_dir = paths.data_dir.join("env-ws/cleanup-ws");
         let gen_dir = paths.generated.join("ws").join("cleanup-ws");
         fs::create_dir_all(ws_dir.join("skills")).unwrap();
         fs::write(ws_dir.join("instructions.md"), "hi").unwrap();
-        fs::create_dir_all(env_dir.join("codex")).unwrap();
-        fs::write(env_dir.join("codex/AGENTS.md"), "hi").unwrap();
+        fs::create_dir_all(legacy_env_dir.join("codex")).unwrap();
+        fs::write(legacy_env_dir.join("codex/AGENTS.md"), "hi").unwrap();
         fs::create_dir_all(gen_dir.join("claude")).unwrap();
         fs::write(gen_dir.join("claude/instructions.md"), "hi").unwrap();
 
         remove_workspace(&store, &paths, &cfg, "cleanup-ws").unwrap();
 
         assert!(!ws_dir.exists(), "workspaces/<ws> should be removed");
-        assert!(!env_dir.exists(), "env-ws/<ws> should be removed");
+        assert!(legacy_env_dir.exists(), "legacy env-ws/<ws> must stay untouched");
         assert!(!gen_dir.exists(), "generated/ws/<ws> should be removed");
     }
 }

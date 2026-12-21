@@ -218,10 +218,10 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     if let Err(e) = fill_missing_titles(store) {
         rep.errors.push(format!("titles: {e:#}"));
     }
-    if let Err(e) = sync_codex_names(store, &paths.codex_root()) {
+    if let Err(e) = sync_codex_names(store, paths.agent_root(AgentKind::Codex)) {
         rep.errors.push(format!("codex names: {e:#}"));
     }
-    if let Err(e) = sync_claude_btw(store, &paths.claude_root()) {
+    if let Err(e) = sync_claude_btw(store, paths.agent_root(AgentKind::Claude)) {
         rep.errors.push(format!("claude /btw: {e:#}"));
     }
     if rep.files_changed > 0 {
@@ -231,8 +231,8 @@ pub fn run(store: &Store, paths: &Paths, cfg: &Config, full: bool) -> Result<Ing
     Ok(rep)
 }
 
-/// Claude Code keeps a `/btw` side question only in its prompt history (`history.jsonl` in frag's
-/// Claude home), never its answer. Reads the lines added since the last run; returns how many
+/// Claude Code keeps a `/btw` side question only in its prompt history (`history.jsonl` in
+/// Claude's home), never its answer. Reads the lines added since the last run; returns how many
 /// questions it stored.
 pub fn sync_claude_btw(store: &Store, claude_root: &Path) -> Result<usize> {
     let path = claude_root.join("history.jsonl");
@@ -381,7 +381,7 @@ mod tests {
     fn codex_title_after_header_only_read_and_rename_from_index() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(d.path());
-        let day = paths.codex_root().join("sessions/2026/12/02");
+        let day = paths.agent_root(AgentKind::Codex).join("sessions/2026/12/02");
         std::fs::create_dir_all(&day).unwrap();
         let id = "01a23683-9665-7993-8416-c6c3be934024";
         let f = day.join(format!("rollout-2026-12-02T12-28-43-{id}.jsonl"));
@@ -402,7 +402,7 @@ mod tests {
         assert_eq!(store.session(&sid).unwrap().title, "$omarchy look at the new release candidate please");
 
         // Codex's own name (the prompt cut short) changes nothing; a rename does.
-        let index = paths.codex_root().join("session_index.jsonl");
+        let index = paths.agent_root(AgentKind::Codex).join("session_index.jsonl");
         std::fs::write(&index, format!("{{\"id\":\"{id}\",\"thread_name\":\"$omarchy look at the new…\"}}\n")).unwrap();
         run(&store, &paths, &cfg, false).unwrap();
         assert_eq!(store.session(&sid).unwrap().title, "$omarchy look at the new release candidate please");
@@ -417,8 +417,8 @@ mod tests {
     fn codex_side_chat_lands_under_its_parent_session() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(d.path());
-        let day = paths.codex_root().join("sessions/2026/12/10");
-        let archive = paths.codex_root().join("archived_sessions");
+        let day = paths.agent_root(AgentKind::Codex).join("sessions/2026/12/10");
+        let archive = paths.agent_root(AgentKind::Codex).join("archived_sessions");
         std::fs::create_dir_all(&day).unwrap();
         std::fs::create_dir_all(&archive).unwrap();
         let parent = "01a26074-0000-7000-8000-000000000001";
@@ -481,13 +481,13 @@ mod tests {
     fn claude_btw_questions_come_from_its_prompt_history() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(d.path());
-        let proj = paths.claude_root().join("projects/-w");
+        let proj = paths.agent_root(AgentKind::Claude).join("projects/-w");
         std::fs::create_dir_all(&proj).unwrap();
         let sid1 = nid("btw1");
         std::fs::write(proj.join(format!("{sid1}.jsonl")), format!("{U1}\n{A1}\n")).unwrap();
         // U1 was said at 1790953051694 ms (2026-10-02T14:57:31.694Z).
         let line = |text: &str, ts: i64, sid: &str| format!(r#"{{"display":"{text}","pastedContents":{{}},"timestamp":{ts},"project":"/w","sessionId":"{sid}"}}"#);
-        let history = paths.claude_root().join("history.jsonl");
+        let history = paths.agent_root(AgentKind::Claude).join("history.jsonl");
         let first = [line("hello pelican", 1_790_953_051_000, &sid1), line("/btw what is 2+2? answer FOUR-SIDE", 1_790_953_060_000, &sid1)];
         std::fs::write(&history, first.join("\n") + "\n").unwrap();
         let store = Store::open_in_memory().unwrap();
@@ -498,13 +498,13 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].question.as_str(), rows[0].answer.as_deref(), rows[0].turn), ("what is 2+2? answer FOUR-SIDE", None, 1));
         assert_eq!(rows[0].id, format!("claude:{sid1}@1790953060000"));
-        assert_eq!(sync_claude_btw(&store, &paths.claude_root()).unwrap(), 0, "nothing new");
+        assert_eq!(sync_claude_btw(&store, paths.agent_root(AgentKind::Claude)).unwrap(), 0, "nothing new");
         // Only the new lines are read; a question of a session frag does not know yet waits.
         let mut fh = std::fs::OpenOptions::new().append(true).open(&history).unwrap();
         writeln!(fh, "{}", line("/btw before the first prompt", 1_790_953_000_000, &sid1)).unwrap();
         writeln!(fh, "{}", line("/btw elsewhere", 1_790_953_070_000, &nid("btw2"))).unwrap();
         drop(fh);
-        assert_eq!(sync_claude_btw(&store, &paths.claude_root()).unwrap(), 2);
+        assert_eq!(sync_claude_btw(&store, paths.agent_root(AgentKind::Claude)).unwrap(), 2);
         let turns: Vec<i64> = store.side_questions(&sid).unwrap().iter().map(|r| r.turn).collect();
         assert_eq!(turns, [0, 1]);
         let n: i64 = store.conn.query_row("SELECT COUNT(*) FROM side_questions", [], |r| r.get(0)).unwrap();
@@ -640,10 +640,10 @@ mod tests {
     fn run_over_both_roots_skips_subagents_and_survives_errors() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(home.path());
-        let proj = paths.claude_root().join("projects/-w");
+        let proj = paths.agent_root(AgentKind::Claude).join("projects/-w");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::write(proj.join(format!("{}.jsonl", nid("c1"))), format!("{U1}\n{A1}\n")).unwrap();
-        let day = paths.codex_root().join("sessions/2026/11/27");
+        let day = paths.agent_root(AgentKind::Codex).join("sessions/2026/11/27");
         std::fs::create_dir_all(&day).unwrap();
         let meta = r#"{"timestamp":"2026-11-27T10:00:00.000Z","ordinal":0,"type":"session_meta","payload":{"id":"x","cwd":"/cx","source":"cli"}}"#;
         let msg = r#"{"timestamp":"2026-11-27T10:00:01.000Z","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"codex hello"}]}}"#;
@@ -666,14 +666,14 @@ mod tests {
         assert_eq!(r2.items_inserted, 0);
         let r3 = run(&store, &paths, &cfg, true).unwrap();
         assert_eq!(r3.items_inserted, 0);
-        let _ = CodexAdapter::new(paths.codex_root());
+        let _ = CodexAdapter::new(paths.agent_root(AgentKind::Codex).to_path_buf());
     }
 
     #[test]
     fn noise_sessions_are_hidden() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(home.path());
-        let proj = paths.claude_root().join("projects/-w");
+        let proj = paths.agent_root(AgentKind::Claude).join("projects/-w");
         std::fs::create_dir_all(&proj).unwrap();
         let user = |u: &str, text: &str, ep: &str| {
             format!(r#"{{"type":"user","message":{{"role":"user","content":"{text}"}},"uuid":"{u}","timestamp":"2026-10-02T14:57:31.694Z","cwd":"/w","entrypoint":"{ep}"}}"#)
@@ -703,7 +703,7 @@ mod tests {
         let report = "I continued the work and here is a report that is long enough to count.";
         write("solo", &[user("u1", "continue", "cli"), tool("a1")]);
         write("other", &[user("u1", "continue", "cli"), reply("a1", report), user("u2", "more", "cli"), tool("a2")]);
-        let day = paths.codex_root().join("sessions/2026/11/27");
+        let day = paths.agent_root(AgentKind::Codex).join("sessions/2026/11/27");
         std::fs::create_dir_all(&day).unwrap();
         let meta = r#"{"timestamp":"2026-11-27T10:00:00.000Z","ordinal":0,"type":"session_meta","payload":{"id":"x","cwd":"/cx","source":"exec"}}"#;
         let msg = r#"{"timestamp":"2026-11-27T10:00:01.000Z","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"kolko je 6 krat 7"}]}}"#;

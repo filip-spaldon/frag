@@ -4,6 +4,15 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 
 ## Unreleased
 
+### Changed
+- Resolve each agent's active native home (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, then
+  `omarchy-agent-account-home` with a 2 s limit, then `~/.claude` / `~/.codex`; Agy always
+  `~/.gemini`; `~/.claude.json` beside `~/.claude` for the default home or inside custom roots)
+  instead of frag's private `env/` directories. Legacy `env/` and `env-ws/` directories are left
+  untouched.
+- Start Claude, Codex and Agy probes without setting `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `HOME`,
+  and read Agy quotas from tab-separated `agy usage` output instead of `agy -p /usage`.
+
 ### Removed
 - The old Crew engine, console, role settings and client-side crew snapshot sharing are paused
   for the rebuild. `frag crew` prints the rebuild status. Ordinary sessions remain available,

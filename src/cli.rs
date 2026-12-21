@@ -358,9 +358,9 @@ pub fn watch() -> Result<()> {
         eprintln!("frag: memory sync failed: {e:#}");
     }
     let roots = [
-        (AgentKind::Claude, ctx.paths.claude_root().join("projects")),
-        (AgentKind::Codex, ctx.paths.codex_root().join("sessions")),
-        (AgentKind::Agy, adapters::agy::conversations(&ctx.paths.agy_root())),
+        (AgentKind::Claude, ctx.paths.agent_root(AgentKind::Claude).join("projects")),
+        (AgentKind::Codex, ctx.paths.agent_root(AgentKind::Codex).join("sessions")),
+        (AgentKind::Agy, adapters::agy::conversations(ctx.paths.agent_root(AgentKind::Agy))),
     ];
     let mem_dir = ctx.paths.memory_dir();
     let ep_dir = ctx.paths.effective_episodes_dir(&ctx.cfg);

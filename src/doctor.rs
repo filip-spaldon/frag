@@ -57,23 +57,25 @@ fn is_config_like(p: &Path) -> bool {
 }
 
 pub fn protected_roots(paths: &Paths) -> Vec<PathBuf> {
-    let h = &paths.home;
+    let claude = paths.agent_root(AgentKind::Claude);
+    let codex = paths.agent_root(AgentKind::Codex);
+    let agy = paths.agent_root(AgentKind::Agy);
     let mut v = vec![
-        h.join(".claude/settings.json"),
-        h.join(".claude/CLAUDE.md"),
-        h.join(".claude/skills"),
-        h.join(".claude/agents"),
-        h.join(".codex/config.toml"),
-        h.join(".codex/hooks.json"),
-        h.join(".codex/AGENTS.md"),
-        h.join(".codex/skills"),
-        h.join(".agents/skills"),
-        h.join(".gemini/AGENTS.md"),
-        h.join(".gemini/GEMINI.md"),
-        h.join(".gemini/config"),
-        h.join(".gemini/antigravity-cli/settings.json"),
+        claude.join("settings.json"),
+        claude.join("CLAUDE.md"),
+        claude.join("skills"),
+        claude.join("agents"),
+        codex.join("config.toml"),
+        codex.join("hooks.json"),
+        codex.join("AGENTS.md"),
+        codex.join("skills"),
+        paths.home.join(".agents/skills"),
+        agy.join("AGENTS.md"),
+        agy.join("GEMINI.md"),
+        agy.join("config"),
+        agy.join("antigravity-cli/settings.json"),
     ];
-    if let Ok(rd) = fs::read_dir(h.join(".claude/projects")) {
+    if let Ok(rd) = fs::read_dir(claude.join("projects")) {
         let mut mem: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("memory")).filter(|p| p.exists()).collect();
         mem.sort();
         v.extend(mem);

@@ -39,7 +39,7 @@ fn fx() -> Fx {
     let mut tool = item("3", ItemKind::Tool, "", false);
     tool.text = None;
     tool.tool = Some(ToolCall { call_id: "c1".into(), name: "Bash".into(), input: "{}".into(), marker: "Bash ls".into(), ..Default::default() });
-    let a_path = paths.claude_root().join("a1.jsonl");
+    let a_path = paths.agent_root(AgentKind::Claude).join("a1.jsonl");
     let a = seg(
         &store,
         AgentKind::Claude,
@@ -453,7 +453,7 @@ fn native_delete_requires_typing_yes() {
     let mut f = fx();
     let idx = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
     f.app.sel = idx;
-    let file = f.app.ctx.paths.claude_root().join("a1.jsonl");
+    let file = f.app.ctx.paths.agent_root(AgentKind::Claude).join("a1.jsonl");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "x").unwrap();
     f.app.on_key(ch('d'));
@@ -746,8 +746,8 @@ fn last_used_model_and_effort_preselect_unless_pinned() {
 #[test]
 fn codex_home_model_newer_than_the_last_segment_wins() {
     let f = fx();
-    let home = f.app.ctx.paths.codex_root();
-    std::fs::create_dir_all(&home).unwrap();
+    let home = f.app.ctx.paths.agent_root(AgentKind::Codex);
+    std::fs::create_dir_all(home).unwrap();
     std::fs::write(home.join("config.toml"), "model = \"picked\"\nmodel_reasoning_effort = \"high\"\n").unwrap();
     // Fixture segments have no activity time newer than now: the file wins.
     let mut cfg = Config::default();

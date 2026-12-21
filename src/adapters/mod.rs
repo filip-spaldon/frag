@@ -39,11 +39,11 @@ pub trait Adapter: Send + Sync {
 }
 
 pub fn adapter(kind: AgentKind, paths: &Paths) -> Box<dyn Adapter> {
+    let root = paths.agent_root(kind).to_path_buf();
     match kind {
-        AgentKind::Claude => Box::new(claude::ClaudeAdapter::new(paths.claude_root())),
-        AgentKind::Codex => Box::new(codex::CodexAdapter::new(paths.codex_root())
-            .with_workspace_envs(paths.data_dir.join("env-ws"))),
-        AgentKind::Agy => Box::new(agy::AgyAdapter::new(paths.agy_root())),
+        AgentKind::Claude => Box::new(claude::ClaudeAdapter::new(root)),
+        AgentKind::Codex => Box::new(codex::CodexAdapter::new(root)),
+        AgentKind::Agy => Box::new(agy::AgyAdapter::new(root)),
     }
 }
 

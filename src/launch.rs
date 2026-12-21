@@ -21,6 +21,28 @@ pub fn role_injection(frag_bin: PathBuf) -> Injection {
     }
 }
 
+/// Removes every `HERDR_*` variable from a crew role command so it never reports into the
+/// user's herdr pane. Leaves home variables untouched.
+pub fn role_env(command: &mut std::process::Command) {
+    role_env_with(command, std::env::vars_os().map(|(key, _)| key));
+}
+
+fn role_env_with(command: &mut std::process::Command, inherited: impl IntoIterator<Item = std::ffi::OsString>) {
+    let configured: Vec<std::ffi::OsString> = command
+        .get_envs()
+        .filter(|&(key, value)| value.is_some() && key.as_encoded_bytes().starts_with(b"HERDR_"))
+        .map(|(key, _)| key.to_os_string())
+        .collect();
+    for key in configured {
+        command.env_remove(key);
+    }
+    for key in inherited {
+        if key.as_encoded_bytes().starts_with(b"HERDR_") {
+            command.env_remove(key);
+        }
+    }
+}
+
 /// Path of the frag executable. After `cargo install` replaces the binary under a running frag,
 /// Linux reports `<path> (deleted)`; the new binary at `<path>` is the one to start.
 pub fn frag_exe() -> Result<PathBuf> {
@@ -310,5 +332,48 @@ mod tests {
         assert!(injection.mcp.is_empty());
         assert!(injection.instructions_file.is_none());
         assert!(injection.frag_bin.is_some());
+    }
+
+    #[test]
+    fn agents_start_without_home_variables() {
+        let cfg = crate::config::Config::default();
+        let commands = [
+            ("claude catalog", crate::catalog::claude_query(&cfg)),
+            ("codex catalog", crate::catalog::codex_query(&cfg)),
+            ("codex usage", crate::usage::codex_usage_command(&cfg.agents.codex.binary)),
+            ("agy catalog", crate::adapters::agy::catalog::models_command(&cfg.agents.agy.binary)),
+            ("agy usage", crate::usage::agy_usage_command(&cfg.agents.agy.binary)),
+        ];
+        for (label, cmd) in commands {
+            let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+            for home_var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME"] {
+                assert!(!envs.contains_key(std::ffi::OsStr::new(home_var)), "{label} must not touch {home_var}");
+            }
+        }
+
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", r#"printf '%s|%s|%s|%s' "${HERDR_ENV-unset}" "${HERDR_SOCKET-unset}" "${HERDR_PANE_ID-unset}" "${KEEP_VAR-unset}""#])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_SOCKET", "/tmp/herdr.sock")
+            .env("HERDR_PANE_ID", "7")
+            .env("KEEP_VAR", "ok");
+        role_env_with(&mut cmd, [std::ffi::OsString::from("HERDR_INHERITED"), std::ffi::OsString::from("PATH")]);
+        let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        for key in ["HERDR_ENV", "HERDR_SOCKET", "HERDR_PANE_ID", "HERDR_INHERITED"] {
+            assert_eq!(envs.get(std::ffi::OsStr::new(key)), Some(&None), "{key} must be removed");
+        }
+        assert_eq!(envs.get(std::ffi::OsStr::new("KEEP_VAR")), Some(&Some(std::ffi::OsStr::new("ok"))));
+        for home_var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME"] {
+            assert!(!envs.contains_key(std::ffi::OsStr::new(home_var)), "{home_var} must not be set");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "unset|unset|unset|ok");
+
+        // Also exercise the public `role_env` wrapper directly.
+        let mut public_cmd = std::process::Command::new("sh");
+        public_cmd.env("HERDR_TAB", "3");
+        role_env(&mut public_cmd);
+        let envs: std::collections::BTreeMap<_, _> = public_cmd.get_envs().collect();
+        assert_eq!(envs.get(std::ffi::OsStr::new("HERDR_TAB")), Some(&None));
     }
 }

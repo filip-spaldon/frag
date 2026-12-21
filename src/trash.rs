@@ -30,15 +30,15 @@ fn safe_session_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn inside_frag_homes(paths: &Paths, p: &Path) -> Result<()> {
+fn inside_agent_roots(paths: &Paths, p: &Path) -> Result<()> {
     let md = fs::symlink_metadata(p).with_context(|| format!("inspecting {}", p.display()))?;
     if md.file_type().is_symlink() || !md.is_file() {
         bail!("refusing to move non-regular file {}", p.display());
     }
     let canon = fs::canonicalize(p).with_context(|| format!("resolving {}", p.display()))?;
-    let roots = [paths.claude_root(), paths.codex_root()];
+    let roots = [paths.agent_root(AgentKind::Claude), paths.agent_root(AgentKind::Codex)];
     if !roots.iter().filter_map(|r| fs::canonicalize(r).ok()).any(|r| canon.starts_with(&r)) {
-        bail!("refusing to move file outside frag's agent homes: {}", p.display());
+        bail!("refusing to move file outside the agent roots: {}", p.display());
     }
     Ok(())
 }
@@ -187,7 +187,7 @@ pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[(AgentK
     }
     for (_, f) in approved {
         if fs::symlink_metadata(f).is_ok() {
-            inside_frag_homes(paths, f)?;
+            inside_agent_roots(paths, f)?;
         }
     }
     let files: Vec<PathBuf> = approved.iter().map(|(_, f)| f.clone()).collect();
@@ -376,8 +376,8 @@ mod tests {
         let paths = Paths::with_home(d.path());
         paths.ensure().unwrap();
         let store = Store::open_in_memory().unwrap();
-        fs::create_dir_all(paths.claude_root()).unwrap();
-        let f = paths.claude_root().join("a.jsonl");
+        fs::create_dir_all(paths.agent_root(AgentKind::Claude)).unwrap();
+        let f = paths.agent_root(AgentKind::Claude).join("a.jsonl");
         fs::write(&f, "x").unwrap();
         let meta = SegmentMeta::default();
         let path = f.to_string_lossy().into_owned();
@@ -392,22 +392,63 @@ mod tests {
     }
 
     #[test]
-    fn trash_native_refuses_files_outside_frag_homes() {
+    fn native_removal_stays_inside_agent_roots() {
         use crate::model::SegmentMeta;
         use crate::store::SegmentUpsert;
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(d.path());
         paths.ensure().unwrap();
         let store = Store::open_in_memory().unwrap();
+        let claude_root = d.path().join(".claude");
+        fs::create_dir_all(&claude_root).unwrap();
+
+        // 1. A path outside agent_root is refused.
         let outside = d.path().join("outside.jsonl");
         fs::write(&outside, "secret").unwrap();
         let meta = SegmentMeta::default();
-        let path = outside.to_string_lossy().into_owned();
-        let seg = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n2", transcript_path: &path, cwd: "/w", meta: &meta }).unwrap();
-        let sid = store.ensure_session_for_segment(&seg).unwrap();
-        let shown = native_files(&store, &sid).unwrap();
-        assert!(trash_native(&store, &paths, &sid, &shown).is_err());
-        assert!(outside.exists(), "file outside frag homes must stay untouched");
+        let out_path = outside.to_string_lossy().into_owned();
+        let seg_out = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-out", transcript_path: &out_path, cwd: "/w", meta: &meta }).unwrap();
+        let sid_out = store.ensure_session_for_segment(&seg_out).unwrap();
+        let shown_out = native_files(&store, &sid_out).unwrap();
+        assert!(trash_native(&store, &paths, &sid_out, &shown_out).is_err());
+        assert!(outside.exists());
+
+        // 2. A symlink inside agent_root is refused (even when pointing inside agent_root),
+        // and a file reached through a symlinked directory pointing outside is also refused.
+        let target = claude_root.join("real.jsonl");
+        fs::write(&target, "real").unwrap();
+        let link = claude_root.join("link.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link_path = link.to_string_lossy().into_owned();
+        let seg_link = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-link", transcript_path: &link_path, cwd: "/w", meta: &meta }).unwrap();
+        let sid_link = store.ensure_session_for_segment(&seg_link).unwrap();
+        let shown_link = native_files(&store, &sid_link).unwrap();
+        assert!(trash_native(&store, &paths, &sid_link, &shown_link).is_err());
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(target.exists());
+
+        let escaped_dir = d.path().join("escaped");
+        fs::create_dir_all(&escaped_dir).unwrap();
+        let escaped_file = escaped_dir.join("escape.jsonl");
+        fs::write(&escaped_file, "secret").unwrap();
+        std::os::unix::fs::symlink(&escaped_dir, claude_root.join("escape-dir")).unwrap();
+        let via_dir = claude_root.join("escape-dir/escape.jsonl");
+        let via_dir_path = via_dir.to_string_lossy().into_owned();
+        let seg_esc = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-esc", transcript_path: &via_dir_path, cwd: "/w", meta: &meta }).unwrap();
+        let sid_esc = store.ensure_session_for_segment(&seg_esc).unwrap();
+        let shown_esc = native_files(&store, &sid_esc).unwrap();
+        assert!(trash_native(&store, &paths, &sid_esc, &shown_esc).is_err());
+        assert!(escaped_file.exists());
+
+        // 3. A regular file inside agent_root still needs interactive confirmation, then moves.
+        let target_path = target.to_string_lossy().into_owned();
+        let seg_ok = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-ok", transcript_path: &target_path, cwd: "/w", meta: &meta }).unwrap();
+        let sid_ok = store.ensure_session_for_segment(&seg_ok).unwrap();
+        assert!(trash_native(&store, &paths, &sid_ok, &[]).is_err());
+        assert!(target.exists());
+        let shown_ok = native_files(&store, &sid_ok).unwrap();
+        assert_eq!(trash_native(&store, &paths, &sid_ok, &shown_ok).unwrap(), 1);
+        assert!(!target.exists());
     }
 
     #[test]

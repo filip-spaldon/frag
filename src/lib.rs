@@ -8,6 +8,7 @@ mod curation;
 mod doctor;
 pub mod fs_safe;
 pub mod git;
+mod homes;
 mod ingest;
 pub mod launch;
 mod live;

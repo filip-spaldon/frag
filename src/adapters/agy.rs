@@ -9,7 +9,6 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub struct AgyAdapter {
     root: PathBuf,
@@ -17,17 +16,6 @@ pub struct AgyAdapter {
 
 pub fn conversations(root: &Path) -> PathBuf {
     root.join("antigravity-cli/conversations")
-}
-
-/// Antigravity's interactive CLI resolves its profile relative to its process home.
-/// Keep the override on this child only, including for passthrough and login.
-pub fn command(binary: &str, home: &Path) -> Command {
-    let mut cmd = Command::new(binary);
-    cmd.env("HOME", home)
-        .env_remove("ANTIGRAVITY_GEMINI_DIR")
-        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
-        .env_remove("ANTIGRAVITY_EXECUTABLE_DATA_DIR");
-    cmd
 }
 
 /// `trajectory_meta.trajectory_type` of a `/btw` side question (a normal conversation has 4).

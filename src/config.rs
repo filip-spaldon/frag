@@ -22,6 +22,7 @@ pub struct Paths {
     pub db: PathBuf,
     pub generated: PathBuf,
     pub trash: PathBuf,
+    agent_roots: [PathBuf; 3],
 }
 
 fn xdg(var: &str, home: &Path, fallback: &str) -> PathBuf {
@@ -32,25 +33,46 @@ fn xdg(var: &str, home: &Path, fallback: &str) -> PathBuf {
 }
 
 impl Paths {
-    /// Real paths: `$HOME` plus the XDG_* variables.
+    /// Real paths: `$HOME`, the XDG_* variables, and each agent's active native home.
     pub fn from_env() -> Result<Self> {
         let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+        let agent_roots = AgentKind::ALL.map(|agent| crate::homes::resolve_from_env(&home, agent));
         Ok(Self::with_bases(
             &home,
             xdg("XDG_CONFIG_HOME", &home, ".config"),
             xdg("XDG_DATA_HOME", &home, ".local/share"),
             xdg("XDG_STATE_HOME", &home, ".local/state"),
+            agent_roots,
         ))
     }
 
-    /// Paths relative to a home directory only, ignoring XDG_* variables (used by tests, so a
-    /// test can never touch the real config).
+    /// Paths relative to a home directory only, ignoring the environment and running no helper
+    /// (used by tests, so a test can never touch the real config or agent homes).
     #[cfg(test)]
     pub fn with_home(home: &Path) -> Self {
-        Self::with_bases(home, home.join(".config"), home.join(".local/share"), home.join(".local/state"))
+        let agent_roots = AgentKind::ALL.map(|agent| crate::homes::resolve(home, agent, None, None));
+        Self::with_bases(
+            home,
+            home.join(".config"),
+            home.join(".local/share"),
+            home.join(".local/state"),
+            agent_roots,
+        )
     }
 
-    fn with_bases(home: &Path, config: PathBuf, data: PathBuf, state: PathBuf) -> Self {
+    #[cfg(test)]
+    pub fn with_agent_root(mut self, agent: AgentKind, root: PathBuf) -> Self {
+        self.agent_roots[agent.index()] = root;
+        self
+    }
+
+    fn with_bases(
+        home: &Path,
+        config: PathBuf,
+        data: PathBuf,
+        state: PathBuf,
+        agent_roots: [PathBuf; 3],
+    ) -> Self {
         let config_dir = config.join("frag");
         let data_dir = data.join("frag");
         let state_dir = state.join("frag");
@@ -62,6 +84,7 @@ impl Paths {
             config_dir,
             data_dir,
             state_dir,
+            agent_roots,
         }
     }
 
@@ -98,10 +121,6 @@ impl Paths {
         self.data_dir.join("workspaces").join(ws)
     }
 
-    pub fn workspace_env_root(&self, ws: &str) -> PathBuf {
-        self.data_dir.join("env-ws").join(ws)
-    }
-
     pub fn quarantine_dir(&self) -> PathBuf {
         self.data_dir.join("quarantine")
     }
@@ -110,24 +129,20 @@ impl Paths {
         self.data_dir.join("session-active")
     }
 
-    /// frag's own Claude Code home (`CLAUDE_CONFIG_DIR` of launched agents): its settings,
-    /// login and sessions. The user's own `~/.claude` is never used by frag-launched agents.
-    pub fn claude_root(&self) -> PathBuf {
-        self.data_dir.join("env/claude")
+    /// Active native home for `agent` (`~/.claude`, `~/.codex`, `~/.gemini`, or the active
+    /// override for Claude/Codex).
+    pub fn agent_root(&self, agent: AgentKind) -> &Path {
+        &self.agent_roots[agent.index()]
     }
 
-    /// frag's own Codex home (`CODEX_HOME` of launched agents).
-    pub fn codex_root(&self) -> PathBuf {
-        self.data_dir.join("env/codex")
-    }
-
-    /// The user's own Claude Code home: read by `frag setup` and the settings, never written.
-    pub fn agy_home(&self) -> PathBuf {
-        self.data_dir.join("env/agy")
-    }
-
-    pub fn agy_root(&self) -> PathBuf {
-        self.agy_home().join(".gemini")
+    /// `~/.claude.json` for the default Claude home (`~/.claude`), else `<root>/.claude.json`.
+    pub fn claude_json(&self) -> PathBuf {
+        let root = self.agent_root(AgentKind::Claude);
+        if root == self.home.join(".claude") {
+            self.home.join(".claude.json")
+        } else {
+            root.join(".claude.json")
+        }
     }
 }
 
@@ -1083,9 +1098,9 @@ pub fn remove_remote_workspace(paths: &Paths, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Model, effort and modification time (ms) of frag's Codex home config.toml.
+/// Model, effort and modification time (ms) of Codex's home config.toml.
 fn native_codex_choice(paths: &Paths) -> Option<(Option<String>, Option<String>, i64)> {
-    let file = paths.codex_root().join("config.toml");
+    let file = paths.agent_root(AgentKind::Codex).join("config.toml");
     let mtime = fs::metadata(&file).ok()?.modified().ok()?;
     let ms = mtime.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
     let table: toml::Table = toml::from_str(&fs::read_to_string(&file).ok()?).ok()?;
@@ -1094,9 +1109,9 @@ fn native_codex_choice(paths: &Paths) -> Option<(Option<String>, Option<String>,
     model.is_some().then(|| (model, get("model_reasoning_effort"), ms))
 }
 
-/// The model label and modification time (ms) of frag's Agy settings.
+/// The model label and modification time (ms) of Agy's settings.
 pub fn agy_label(paths: &Paths) -> Option<(String, i64)> {
-    let file = paths.agy_root().join("antigravity-cli/settings.json");
+    let file = paths.agent_root(AgentKind::Agy).join("antigravity-cli/settings.json");
     let ms = fs::metadata(&file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
     let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).ok()?).ok()?;
     doc.get("model")?.as_str().filter(|label| !label.is_empty()).map(|label| (label.to_owned(), ms))
@@ -1352,8 +1367,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_home(dir.path());
         assert_eq!(paths.workspace_dir("eng"), paths.data_dir.join("workspaces/eng"));
-        assert_eq!(paths.workspace_env_root("eng"), paths.data_dir.join("env-ws/eng"));
         assert_eq!(paths.quarantine_dir(), paths.data_dir.join("quarantine"));
+        assert_eq!(paths.agent_root(AgentKind::Claude), dir.path().join(".claude"));
+        assert_eq!(paths.agent_root(AgentKind::Codex), dir.path().join(".codex"));
+        assert_eq!(paths.agent_root(AgentKind::Agy), dir.path().join(".gemini"));
+        assert_eq!(paths.claude_json(), dir.path().join(".claude.json"));
+        let alt = dir.path().join("work-claude");
+        let switched = paths.clone().with_agent_root(AgentKind::Claude, alt.clone());
+        assert_eq!(switched.claude_json(), alt.join(".claude.json"));
 
         let keys = KeysCfg::default();
         assert_eq!(KeyAction::Workspace.toml_key(), "workspace");

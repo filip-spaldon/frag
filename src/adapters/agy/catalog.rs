@@ -1,19 +1,24 @@
 //! Models come from `agy models`, which lists one `id<TAB>label` row per model and effort. It
 //! needs no login and starts no conversation. Nothing is kept in a file.
 
-use super::command;
 use crate::live::ModelInfo;
 use crate::query_child::QueryChild;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
+use std::process::Command;
 use std::time::Instant;
 
 const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 
-/// Runs `agy models` in frag's Agy home until `end` at most.
-pub fn fetch(binary: &str, home: &Path, cwd: &Path, end: Instant) -> Result<Vec<ModelInfo>> {
-    let output = QueryChild::output(command(binary, home).arg("models").env("NO_COLOR", "1")
-        .env_remove("FRAG_WORKSPACE").current_dir(cwd), &[], end).map_err(|error| {
+pub(crate) fn models_command(binary: &str) -> Command {
+    let mut command = Command::new(binary);
+    command.arg("models").env("NO_COLOR", "1").env_remove("FRAG_WORKSPACE");
+    command
+}
+
+/// Runs `agy models` until `end` at most.
+pub fn fetch(binary: &str, cwd: &Path, end: Instant) -> Result<Vec<ModelInfo>> {
+    let output = QueryChild::output(models_command(binary).current_dir(cwd), &[], end).map_err(|error| {
             let reason = if error.kind() == std::io::ErrorKind::TimedOut { "agy models timed out" } else { "agy models failed" };
             anyhow::Error::new(error).context(reason)
         })?;
@@ -98,7 +103,7 @@ mod tests {
         // `sh models` runs the file named like the subcommand.
         let run = |body: &str, limit| {
             std::fs::write(dir.path().join("models"), body).unwrap();
-            fetch("sh", dir.path(), dir.path(), Instant::now() + Duration::from_millis(limit))
+            fetch("sh", dir.path(), Instant::now() + Duration::from_millis(limit))
         };
         assert_eq!(run("printf 'm-low\\tM (Low)\\n'", 5000).unwrap()[0].id, "m");
         assert!(run("exit 3", 5000).is_err());

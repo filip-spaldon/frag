@@ -885,6 +885,13 @@ The crew is being rebuilt. `frag crew` prints `the crew is being rebuilt`. Legac
 rows remain in the database until the schema reset. Session listings and history hide old crew
 and role entries.
 
+**Change recorder** (`src/crew/record/`), under construction and not connected yet:
+- `paths.rs` finds the files a command may touch: up to 200 paths it names, or that a script it runs names
+  (first 64 KiB, one level). It follows quotes, `~`, variables set in the same line, `cd`, `*` and `?`, and a copy
+  into a folder. Symlinks are resolved; `/proc`, `/sys`, `/dev` and `/usr/lib` are left out.
+- `store_allowed` is the one filter before any content is stored. It refuses logins, keys, shell histories, the
+  agents' homes and frag's own folders by name, also behind a symlink, and content the privacy filter flags.
+
 ## 17. Initial content (seed)
 
 Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `caveman*` and

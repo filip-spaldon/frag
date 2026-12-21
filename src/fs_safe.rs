@@ -7,22 +7,36 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-fn protected_name(path: &Path) -> bool {
+/// Logins, the agents' homes and frag's own folders: their content is never copied.
+pub fn private(path: &Path) -> bool { private_name(path) || private_location(path) }
+
+fn private_name(path: &Path) -> bool {
     path.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".ssh" | ".claude" | ".codex"
-        | ".agents" | ".gemini" | ".aws" | ".gnupg" | ".env" | ".claude.json")))
+        | ".gemini" | ".aws" | ".gnupg" | ".env" | ".claude.json")))
         || path.ancestors().any(|p| [".config/frag", ".local/share/frag", ".local/state/frag"].iter().any(|suffix| p.ends_with(suffix)))
 }
 
-fn protected_location(path: &Path) -> bool {
+fn private_location(path: &Path) -> bool {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return false };
-    [".ssh", ".claude", ".codex", ".gemini", ".agents", ".aws", ".gnupg", ".claude.json"]
+    [".ssh", ".claude", ".codex", ".gemini", ".aws", ".gnupg", ".claude.json"]
         .iter().any(|name| path.starts_with(home.join(name)))
+        || ["CLAUDE_CONFIG_DIR", "CODEX_HOME"].iter().any(|key| std::env::var_os(key).filter(|v| !v.is_empty())
+            .is_some_and(|dir| path.starts_with(dir)))
         || [("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"), ("XDG_STATE_HOME", ".local/state")]
             .into_iter().any(|(key, fallback)| {
                 let base = std::env::var_os(key).filter(|v| !v.is_empty())
                     .map_or_else(|| home.join(fallback), PathBuf::from);
                 path.starts_with(base.join("frag"))
             })
+}
+
+/// frag writes in none of these, also not in `~/.agents`, which it may show.
+fn protected_name(path: &Path) -> bool {
+    private_name(path) || path.components().any(|c| c.as_os_str() == ".agents")
+}
+
+fn protected_location(path: &Path) -> bool {
+    private_location(path) || std::env::var_os("HOME").is_some_and(|home| path.starts_with(Path::new(&home).join(".agents")))
 }
 
 fn artifact_name(path: &Path) -> bool {

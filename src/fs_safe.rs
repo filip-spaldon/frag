@@ -48,7 +48,8 @@ pub fn safe_path(path: &Path) -> Result<()> {
     safe_location(path)
 }
 
-fn safe_location(path: &Path) -> Result<()> {
+/// An absolute path without a symlink on the way, outside the protected places.
+pub fn safe_location(path: &Path) -> Result<()> {
     ensure!(path.is_absolute() && !protected_location(path), "protected or relative path {}", path.display());
     let mut prefix = PathBuf::new();
     for component in path.components() {

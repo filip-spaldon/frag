@@ -891,6 +891,19 @@ and role entries.
   into a folder. Symlinks are resolved; `/proc`, `/sys`, `/dev` and `/usr/lib` are left out.
 - `store_allowed` is the one filter before any content is stored. It refuses logins, keys, shell histories, the
   agents' homes and frag's own folders by name, also behind a symlink, and content the privacy filter flags.
+- `Recorder` (`mod.rs`) follows a job: `begin`, `before` an allowed action and `after` it, `end` with the changed
+  files and moved refs. `wrote` replaces `after` for an edit tool whose exact text is known.
+- **Project in git** (`project.rs`): the files that differ from HEAD, before and after, read with plumbing that
+  never writes to `.git`. New contents go to `<data>/snapshots/<session>/project.git`, which reads the repository's
+  objects as an alternate. If HEAD moved, the list holds what differs from the new HEAD and what commits made during
+  the job in this worktree changed; branch, tag and HEAD moves are listed as refs. No undo: that is git's job. A
+  submodule shows its commit; files inside it only when they are named. A repository that holds the whole home is
+  treated as a folder.
+- **Folder outside git**: a snapshot of up to 20,000 files (without `.git`, `target`, `node_modules`, `.venv`; content
+  up to 5 MB). In a larger folder the first-level subfolder of a named path is captured when first seen.
+- **Undo** outside git restores content and mode of one file, only while it still is what the crew left. It checks
+  that before and after it moves the file aside. An edit between two actions of the job, after it or during the undo
+  is a refusal. A file changed by a command can hold someone else's text too, so frag asks first.
 
 ## 17. Initial content (seed)
 

@@ -885,6 +885,21 @@ The crew is being rebuilt. `frag crew` prints `the crew is being rebuilt`. Legac
 rows remain in the database until the schema reset. Session listings and history hide old crew
 and role entries.
 
+- **Permission policy (`src/crew/policy.rs`, `src/crew/def.rs`)**: one pure classifier and
+  decision table for all agents (`Mode`: `ask`, `edits`, `auto`, `plan`, `bypass`; `Access`:
+  `read`, `tests`, `write`; `Class`: `Read`, `OwnTool`, `Delegate`, `EditInside`, `CommandInside`,
+  `Unclear`, `Outside`, `Sensitive`). Paths are compared after resolving symlinks and `.`/`..`
+  components (no other I/O). Shell commands are split on `&&`, `||`, `;`, `|`, `&` and newlines,
+  with the strictest part winning; `cd` updates the effective working directory across sequential
+  commands; substitutions and shell/env wrappers are classified recursively; write redirections
+  are classified as edits of their target; writes to `.git` and network tools are `Outside`;
+  publishing (`git push`, `gh release|pr create|pr merge`, `cargo|npm|pnpm publish`, `docker push`)
+  and `rm` outside the project are `Sensitive`; unknown requests classify as `Unclear` and are
+  never auto-allowed outside `bypass` (and become `Card` in `Auto`). `Access::Read` refuses
+  everything except `Read`, `OwnTool` and `Delegate` in every mode, `bypass` included.
+  `Access::Tests` limits file edits to test files (`tests/`, `test/`, `__tests__/`, `spec/`,
+  `*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*_tests.rs`); non-test edits become a card.
+
 ## 17. Initial content (seed)
 
 Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `caveman*` and

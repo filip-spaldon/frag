@@ -1,0 +1,147 @@
+{
+  "session": "4101a624aeae",
+  "project": "/home/u/Projects/frag",
+  "requests": [
+    {
+      "event_id": 3512,
+      "summary": "Check git status, refs, and whitespace",
+      "kind": {
+        "Command": "git status --short && git rev-parse --abbrev-ref HEAD HEAD && git tag -l 'v0.10*' && git diff --check HEAD"
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3518,
+      "summary": "Inspect Task 7 working tree diff",
+      "kind": {
+        "Command": "git diff HEAD -- Cargo.toml Cargo.lock SPEC.md PROGRESS.md"
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3525,
+      "summary": "MCP Tool crew_diff",
+      "kind": {
+        "Tool": {
+          "server": "frag_b7b4dc94",
+          "name": "crew_diff"
+        }
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3531,
+      "summary": "Verify git ancestry and commit counts",
+      "kind": {
+        "Command": "git log --oneline -n 6 && echo \"---REFS---\" && git show-ref --heads --tags | grep -E 'master|dev|v0\\.|improve|wip|frag/4101a624aeae' && echo \"---COUNTS---\" && git rev-list --count v0.8.0..HEAD && git rev-list --count v0.8.0..dev && git rev-list --count dev..improve/security-flow-mouse && git rev-list --count improve/security-flow-mouse..HEAD && echo \"---ANCESTRY---\" && git merge-base --is-ancestor v0.8.0 dev && echo \"v0.8.0<=dev\" && git merge-base --is-ancestor dev improve/security-flow-mouse && echo \"dev<=mouse\" && git merge-base --is-ancestor improve/security-flow-mouse HEAD && echo \"mouse<=HEAD\""
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3537,
+      "summary": "Check prior release commits and unmerged branches",
+      "kind": {
+        "Command": "git show --stat v0.7.0-beta.1 v0.8.0 && echo \"---UNMERGED---\" && git branch --no-merged HEAD"
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3543,
+      "summary": "Check baseline diff stat and backup files",
+      "kind": {
+        "Command": "git diff --shortstat v0.8.0..HEAD && ls -la Cargo.toml* Cargo.lock* SPEC.md* PROGRESS.md* target/*.bak* 2>/dev/null || true"
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3558,
+      "summary": "Check TUI short-screen height thresholds in code",
+      "kind": {
+        "Command": "git grep -n -E 'height < 14|< 14|< 8|below 14|height >= 14|height <= 8' src/tui/"
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3564,
+      "summary": "Inspect commit e1a21bf short-screen quota logic",
+      "kind": {
+        "Command": "git show e1a21bf --stat && git show e1a21bf -- src/tui/"
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3584,
+      "summary": "Check sibling crate versions and prior release notes",
+      "kind": {
+        "Command": "grep -n -E '^name =|^version =' crates/*/Cargo.toml && echo \"---LOCK SIBLINGS---\" && grep -A2 -E '^name = \"frag' Cargo.lock && echo \"---PROGRESS RELEASES---\" && git show v0.7.0-beta.1 -- PROGRESS.md && git show v0.8.0 -- PROGRESS.md"
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3592,
+      "summary": "Check SPEC.md headings and upgrade references",
+      "kind": {
+        "Command": "grep -n -E '^## |v0\\.|transfer|background|attach' SPEC.md | head -n 50"
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3598,
+      "summary": "Verify backup files match HEAD and are ignored",
+      "kind": {
+        "Command": "cmp -s <(git show HEAD:Cargo.toml) target/Cargo.toml.bak.1797428282 && echo \"Cargo.toml bak matches HEAD\" && cmp -s <(git show HEAD:Cargo.lock) target/Cargo.lock.bak.1797428282 && echo \"Cargo.lock bak matches HEAD\" && git check-ignore -v target/Cargo.toml.bak.1797428282 target/Cargo.lock.bak.1797428282"
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3604,
+      "summary": "Spot-check improve/security-flow-mouse commits against release notes",
+      "kind": {
+        "Command": "git log --oneline -n 20 improve/security-flow-mouse ^dev"
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3610,
+      "summary": "Ensure no stray backup files next to tracked files",
+      "kind": {
+        "Command": "git status --ignored -s Cargo.toml* Cargo.lock* SPEC.md* PROGRESS.md*"
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3629,
+      "summary": "Search for remaining 0.8.0 references",
+      "kind": {
+        "Command": "git grep -n '0\\.8\\.0' -- ':!PROGRESS.md' ':!Cargo.lock'"
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    },
+    {
+      "event_id": 3638,
+      "summary": "MCP Tool crew_review",
+      "kind": {
+        "Tool": {
+          "server": "frag_b7b4dc94",
+          "name": "crew_review"
+        }
+      },
+      "cwd": "/home/u/Projects/frag",
+      "agent_note": null
+    }
+  ]
+}

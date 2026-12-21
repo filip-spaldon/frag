@@ -44,7 +44,7 @@ fn inside_frag_homes(paths: &Paths, p: &Path) -> Result<()> {
 }
 
 fn move_file(from: &Path, to: &Path) -> Result<()> {
-    finish_move(from, to, frag::fs_safe::rename_exclusive(from, to))
+    finish_move(from, to, crate::fs_safe::rename_exclusive(from, to))
 }
 
 fn finish_move(from: &Path, to: &Path, renamed: std::io::Result<()>) -> Result<()> {

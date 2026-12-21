@@ -765,6 +765,9 @@ pub const MAX_SKILL_TOTAL_BYTES: usize = 512 * 1024;
 pub const MAX_SKILL_PATH_SEGMENTS: usize = 4;
 pub const MAX_SESSION_CHUNK_CHARS: usize = 2000;
 pub const BRIEF_MAX_CHARS: usize = 6000;
+pub const BRIEF_RULES_PRIORITY_CHARS: usize = 3000;
+pub const BRIEF_NOTES_PER_CATEGORY: usize = 20;
+pub const BRIEF_PROJECT_LABEL_MAX_CHARS: usize = 120;
 pub const BRIEF_RECENT_SESSIONS: usize = 5;
 pub const MAX_SOURCE_ID_LEN: usize = 256;
 

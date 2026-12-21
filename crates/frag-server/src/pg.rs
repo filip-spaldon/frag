@@ -10,10 +10,11 @@ use crate::model::{
     WorkspaceSummary, chunk_turn_text, compute_assets_etag, default_workspace_instructions,
 };
 use crate::store::{
-    BriefSessionRow, DEDUP_COSINE_THRESHOLD, DeleteSessionBySourceInput, HubStore, NewNoteInput,
-    NoteFilter, NoteUpdateInput, RRF_K, SearchQuery, SessionSearchQuery, SessionUpdateInput,
-    StoreError, UpsertSessionBySourceInput, WorkspacePatch, build_excerpt, build_topic_brief,
-    fuse_rrf, lexical_score, tokenize_query,
+    BriefNotes, BriefSessionRow, DEDUP_COSINE_THRESHOLD, DeleteSessionBySourceInput, HubStore,
+    NewNoteInput, NoteFilter, NoteUpdateInput, RRF_K, SearchQuery, SessionSearchQuery,
+    SessionUpdateInput, StoreError, UpsertSessionBySourceInput, WorkspacePatch, build_excerpt,
+    build_topic_brief, fuse_rrf, lexical_score, normalize_search_text, tokenize_query,
+    tokenize_search_text,
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -417,10 +418,11 @@ impl PgStore {
             let ord = i32::try_from(idx)
                 .map_err(|_| StoreError::Internal(anyhow!("turn index overflow")))?;
             let chunk = chunk_turn_text(&turn.text);
+            let normalized = normalize_search_text(&chunk);
             tx.execute(
-                "INSERT INTO session_chunks (session_id, ord, turn, text)
-                 VALUES ($1, $2, $3, $4)",
-                &[&session_id, &ord, &ord, &chunk],
+                "INSERT INTO session_chunks (session_id, ord, turn, text, tsv)
+                 VALUES ($1, $2, $3, $4, to_tsvector('simple', $5))",
+                &[&session_id, &ord, &ord, &chunk, &normalized],
             )
             .await
             .map_err(Self::map_pg_err)?;
@@ -1479,8 +1481,8 @@ impl HubStore for PgStore {
                      FROM notes
                      WHERE workspace_id = $1
                        AND status = 'active'
-                       AND ($2::text IS NULL OR $2 = ANY(topics))
-                       AND ($3::text IS NULL OR $3 = ANY(projects))
+                       AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM unnest(topics) AS t WHERE lower(t) = lower($2)))
+                       AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM unnest(projects) AS p WHERE lower(p) = lower($3)))
                        AND search_tsv @@ plainto_tsquery('simple', $4)
                      ORDER BY ts_rank_cd(search_tsv, plainto_tsquery('simple', $4)) DESC, updated_at DESC
                      LIMIT $5",
@@ -1507,8 +1509,8 @@ impl HubStore for PgStore {
                      WHERE workspace_id = $1
                        AND status = 'active'
                        AND embedding IS NOT NULL
-                       AND ($2::text IS NULL OR $2 = ANY(topics))
-                       AND ($3::text IS NULL OR $3 = ANY(projects))
+                       AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM unnest(topics) AS t WHERE lower(t) = lower($2)))
+                       AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM unnest(projects) AS p WHERE lower(p) = lower($3)))
                      ORDER BY embedding <=> $4::text::vector ASC
                      LIMIT $5",
                     &[&ws_id, &topic, &project, &vec_lit, &candidate_limit],
@@ -1546,8 +1548,8 @@ impl HubStore for PgStore {
                      FROM notes
                      WHERE workspace_id = $1
                        AND status = 'active'
-                       AND ($2::text IS NULL OR $2 = ANY(topics))
-                       AND ($3::text IS NULL OR $3 = ANY(projects))
+                       AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM unnest(topics) AS t WHERE lower(t) = lower($2)))
+                       AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM unnest(projects) AS p WHERE lower(p) = lower($3)))
                      ORDER BY updated_at DESC
                      LIMIT 500",
                     &[&ws_id, &topic, &project],
@@ -2164,6 +2166,7 @@ impl HubStore for PgStore {
             if input.rev <= tomb_rev {
                 return Err(StoreError::StaleRev {
                     current_rev: tomb_rev,
+                    deleted: true,
                 });
             }
         }
@@ -2181,14 +2184,23 @@ impl HubStore for PgStore {
         if let Some(row) = existing {
             let sid: String = row.get("id");
             let existing_rev: i64 = row.get("rev");
-            if input.rev <= existing_rev {
-                return Err(StoreError::StaleRev {
-                    current_rev: existing_rev,
-                });
-            }
+            let existing_version: i64 = row.get("version");
             let turns_val: Value = row.get("turns");
             let mut merged_turns: Vec<SessionTurn> = serde_json::from_value(turns_val)
                 .map_err(|e| StoreError::Internal(anyhow!("decoding session turns: {e}")))?;
+            if input.rev == existing_rev {
+                return Ok(SessionUpsertResult {
+                    id: sid,
+                    version: existing_version,
+                    turns: merged_turns.len(),
+                });
+            }
+            if input.rev < existing_rev {
+                return Err(StoreError::StaleRev {
+                    current_rev: existing_rev,
+                    deleted: false,
+                });
+            }
             if input.from_turn > merged_turns.len() {
                 return Err(StoreError::TurnGap {
                     have: merged_turns.len(),
@@ -2391,6 +2403,7 @@ impl HubStore for PgStore {
             if existing_rev > input.rev {
                 return Err(StoreError::StaleRev {
                     current_rev: existing_rev,
+                    deleted: false,
                 });
             }
             tx.execute(
@@ -2439,10 +2452,11 @@ impl HubStore for PgStore {
         ws_id: &str,
         query: SessionSearchQuery,
     ) -> Result<Vec<SessionSearchHit>, StoreError> {
-        let terms = tokenize_query(&query.query);
+        let terms = tokenize_search_text(&query.query);
         if terms.is_empty() {
             return Ok(Vec::new());
         }
+        let normalized_query = terms.join(" ");
         let client = self.client().await?;
         let topic = query
             .topic
@@ -2474,14 +2488,14 @@ impl HubStore for PgStore {
                      FROM session_chunks c
                      JOIN shared_sessions s ON s.id = c.session_id
                      WHERE s.workspace_id = $1
-                       AND ($2::text IS NULL OR $2 = ANY(s.topics))
-                       AND ($3::text IS NULL OR $3 = ANY(s.projects))
+                       AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM unnest(s.topics) AS t WHERE lower(t) = lower($2)))
+                       AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM unnest(s.projects) AS p WHERE lower(p) = lower($3)))
                        AND c.tsv @@ plainto_tsquery('simple', $4)
                      ORDER BY s.id, rank DESC, c.turn ASC
                  ) best
                  ORDER BY rank DESC, updated_at DESC, id ASC
                  LIMIT $5",
-                &[&ws_id, &topic, &project, &query.query, &limit_i64],
+                &[&ws_id, &topic, &project, &normalized_query, &limit_i64],
             )
             .await
             .map_err(Self::map_pg_err)?;
@@ -2512,29 +2526,73 @@ impl HubStore for PgStore {
         &self,
         ws_id: &str,
         project: Option<&str>,
-    ) -> Result<Vec<NoteRecord>, StoreError> {
+        per_category_limit: usize,
+    ) -> Result<BriefNotes, StoreError> {
         let client = self.client().await?;
         let project = project.map(str::trim).filter(|s| !s.is_empty());
+        let limit_i64 = per_category_limit.clamp(1, 200) as i64;
         let rows = client
             .query(
-                "SELECT id, workspace_id, title, description, body, kind, topics, tags, projects,
-                        status, author, confirmations, version, supersedes, verified_at, created_at, updated_at
-                 FROM notes
-                 WHERE workspace_id = $1
-                   AND status = 'active'
-                   AND ($2::text IS NULL OR cardinality(projects) = 0 OR $2 = ANY(projects))
-                 ORDER BY
-                   ($2::text IS NOT NULL AND $2 = ANY(projects)) DESC,
-                   (verified_at IS NOT NULL) DESC,
-                   confirmations DESC,
-                   updated_at DESC,
-                   id ASC
-                 LIMIT 200",
-                &[&ws_id, &project],
+                "WITH categorized AS (
+                     SELECT id, workspace_id, title, description, body, kind, topics, tags, projects,
+                            status, author, confirmations, version, supersedes, verified_at, created_at, updated_at,
+                            CASE
+                                WHEN lower(kind) IN ('rule', 'convention', 'policy') THEN 'rule'
+                                WHEN lower(kind) IN ('decision', 'adr') THEN 'decision'
+                                WHEN lower(kind) IN ('gotcha', 'pitfall', 'warning', 'bug', 'problem', 'known_problem') THEN 'problem'
+                            END AS brief_cat,
+                            ($2::text IS NOT NULL AND EXISTS (
+                                SELECT 1 FROM unnest(projects) AS p WHERE lower(p) = lower($2)
+                            )) AS proj_match
+                     FROM notes
+                     WHERE workspace_id = $1
+                       AND status = 'active'
+                       AND lower(kind) IN (
+                           'rule', 'convention', 'policy',
+                           'decision', 'adr',
+                           'gotcha', 'pitfall', 'warning', 'bug', 'problem', 'known_problem'
+                       )
+                       AND (
+                           $2::text IS NULL
+                           OR cardinality(projects) = 0
+                           OR EXISTS (SELECT 1 FROM unnest(projects) AS p WHERE lower(p) = lower($2))
+                       )
+                 ),
+                 ranked AS (
+                     SELECT *,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY brief_cat
+                                ORDER BY proj_match DESC,
+                                         (verified_at IS NOT NULL) DESC,
+                                         confirmations DESC,
+                                         updated_at DESC,
+                                         id ASC
+                            ) AS rn
+                     FROM categorized
+                 )
+                 SELECT id, workspace_id, title, description, body, kind, topics, tags, projects,
+                        status, author, confirmations, version, supersedes, verified_at, created_at, updated_at,
+                        brief_cat
+                 FROM ranked
+                 WHERE rn <= $3
+                 ORDER BY brief_cat ASC, rn ASC",
+                &[&ws_id, &project, &limit_i64],
             )
             .await
             .map_err(Self::map_pg_err)?;
-        Ok(rows.iter().map(Self::row_to_note).collect())
+
+        let mut out = BriefNotes::default();
+        for row in &rows {
+            let cat: String = row.get("brief_cat");
+            let note = Self::row_to_note(row);
+            match cat.as_str() {
+                "rule" => out.rules.push(note),
+                "decision" => out.decisions.push(note),
+                "problem" => out.problems.push(note),
+                _ => {}
+            }
+        }
+        Ok(out)
     }
 
     async fn list_recent_sessions(
@@ -2552,7 +2610,7 @@ impl HubStore for PgStore {
                         (turns -> -1 ->> 'text') AS last_turn_text
                  FROM shared_sessions
                  WHERE workspace_id = $1
-                   AND ($2::text IS NULL OR $2 = ANY(projects))
+                   AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM unnest(projects) AS p WHERE lower(p) = lower($2)))
                  ORDER BY updated_at DESC, id DESC
                  LIMIT $3",
                 &[&ws_id, &project, &limit_i64],

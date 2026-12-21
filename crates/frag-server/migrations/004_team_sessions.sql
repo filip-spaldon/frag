@@ -27,9 +27,7 @@ CREATE TABLE IF NOT EXISTS session_chunks (
     ord        INTEGER NOT NULL,
     turn       INTEGER NOT NULL,
     text       TEXT NOT NULL,
-    tsv        TSVECTOR GENERATED ALWAYS AS (
-        to_tsvector('simple', coalesce(text, ''))
-    ) STORED,
+    tsv        TSVECTOR NOT NULL,
     PRIMARY KEY (session_id, ord)
 );
 

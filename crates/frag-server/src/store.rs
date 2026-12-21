@@ -39,6 +39,7 @@ pub enum StoreError {
     },
     StaleRev {
         current_rev: i64,
+        deleted: bool,
     },
     AmbiguousSource(String),
     Internal(anyhow::Error),
@@ -59,7 +60,7 @@ impl fmt::Display for StoreError {
             StoreError::TurnGap { have } => {
                 write!(f, "from_turn exceeds stored turn count (have: {have})")
             }
-            StoreError::StaleRev { current_rev } => {
+            StoreError::StaleRev { current_rev, .. } => {
                 write!(f, "revision is not higher than stored revision or tombstone ({current_rev})")
             }
             StoreError::AmbiguousSource(msg) => write!(f, "ambiguous source: {msg}"),
@@ -186,6 +187,13 @@ pub struct SessionSearchQuery {
     pub topic: Option<String>,
     pub project: Option<String>,
     pub limit: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BriefNotes {
+    pub rules: Vec<NoteRecord>,
+    pub decisions: Vec<NoteRecord>,
+    pub problems: Vec<NoteRecord>,
 }
 
 #[derive(Clone, Debug)]
@@ -371,7 +379,8 @@ pub trait HubStore: Send + Sync {
         &self,
         ws_id: &str,
         project: Option<&str>,
-    ) -> Result<Vec<NoteRecord>, StoreError>;
+        per_category_limit: usize,
+    ) -> Result<BriefNotes, StoreError>;
     async fn list_recent_sessions(
         &self,
         ws_id: &str,
@@ -500,11 +509,14 @@ pub fn build_excerpt(text: &str, terms: &[String]) -> String {
         return clean;
     }
 
-    let lower = clean.to_ascii_lowercase();
-    let match_byte = terms.iter().filter_map(|t| lower.find(t)).min().unwrap_or(0);
-    let match_char = clean[..match_byte.min(clean.len())].chars().count();
+    let lower = clean.to_lowercase();
+    let match_char = terms
+        .iter()
+        .filter_map(|t| lower.find(t).map(|b| lower[..b].chars().count()))
+        .min()
+        .unwrap_or(0);
     let chars: Vec<char> = clean.chars().collect();
-    let start = match_char.saturating_sub(60);
+    let start = match_char.min(chars.len()).saturating_sub(60);
     let end = (start + MAX_CHARS).min(chars.len());
     let mut out = String::new();
     if start > 0 {
@@ -527,43 +539,35 @@ pub fn build_snippet(note: &NoteRecord, terms: &[String]) -> String {
     build_excerpt(&source, terms)
 }
 
-/// Tokenizes text into lowercase search tokens matching PostgreSQL `'simple'` FTS tokenization.
-pub fn tokenize_simple(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
-        let lower = raw.trim_matches('-').to_ascii_lowercase();
-        if lower.is_empty() {
-            continue;
-        }
-        if lower.contains('-') {
-            out.push(lower.clone());
-            for part in lower.split('-').filter(|p| !p.is_empty()) {
-                out.push(part.to_string());
-            }
-        } else {
-            out.push(lower);
-        }
-    }
-    out
+/// Tokenizes text by splitting on everything except Unicode letters and digits, then lowercasing.
+/// Used identically by both `InMemoryStore` and `PgStore` for session chunk indexing and search.
+pub fn tokenize_search_text(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
-/// Scores a session chunk against query terms using AND-semantics like `plainto_tsquery('simple', q)`.
+/// Returns space-joined normalized tokens for PostgreSQL `to_tsvector('simple', ...)` /
+/// `plainto_tsquery('simple', ...)` so both stores match CLI flags, snake_case, file paths,
+/// dotted versions, Slovak diacritics, and mixed case identically.
+pub fn normalize_search_text(text: &str) -> String {
+    tokenize_search_text(text).join(" ")
+}
+
+/// Scores a session chunk against normalized query terms using AND-semantics matching PostgreSQL
+/// `plainto_tsquery('simple', normalized_query)`.
 pub fn chunk_lexical_score(chunk_text: &str, terms: &[String]) -> f64 {
     if terms.is_empty() {
         return 0.0;
     }
-    let tokens = tokenize_simple(chunk_text);
+    let tokens = tokenize_search_text(chunk_text);
     if tokens.is_empty() {
         return 0.0;
     }
     let mut total = 0.0f64;
     for term in terms {
-        let mut count = 0usize;
-        for tok in &tokens {
-            if tok == term {
-                count += 1;
-            }
-        }
+        let count = tokens.iter().filter(|tok| tok.as_str() == term.as_str()).count();
         if count == 0 {
             return 0.0;
         }
@@ -1320,25 +1324,27 @@ impl HubStore for InMemoryStore {
             .topic
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
         let project_filter = query
             .project
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
 
         let candidates: Vec<&StoredNote> = state
             .notes
             .values()
             .filter(|s| s.note.workspace_id == ws_id && s.note.status == "active")
             .filter(|s| {
-                topic_filter.is_none_or(|t| {
-                    s.note.topics.iter().any(|nt| nt.eq_ignore_ascii_case(t))
+                topic_filter.as_deref().is_none_or(|t| {
+                    s.note.topics.iter().any(|nt| nt.to_lowercase() == t)
                 })
             })
             .filter(|s| {
-                project_filter.is_none_or(|p| {
-                    s.note.projects.iter().any(|np| np.eq_ignore_ascii_case(p))
+                project_filter.as_deref().is_none_or(|p| {
+                    s.note.projects.iter().any(|np| np.to_lowercase() == p)
                 })
             })
             .collect();
@@ -1778,6 +1784,7 @@ impl HubStore for InMemoryStore {
         {
             return Err(StoreError::StaleRev {
                 current_rev: tomb_rev,
+                deleted: true,
             });
         }
 
@@ -1793,9 +1800,17 @@ impl HubStore for InMemoryStore {
 
         if let Some(sid) = existing_id {
             let sess = state.sessions.get(&sid).expect("existing session");
-            if input.rev <= sess.rev {
+            if input.rev == sess.rev {
+                return Ok(SessionUpsertResult {
+                    id: sid,
+                    version: sess.version,
+                    turns: sess.turns.len(),
+                });
+            }
+            if input.rev < sess.rev {
                 return Err(StoreError::StaleRev {
                     current_rev: sess.rev,
+                    deleted: false,
                 });
             }
             if input.from_turn > sess.turns.len() {
@@ -1954,6 +1969,7 @@ impl HubStore for InMemoryStore {
             if existing_rev > input.rev {
                 return Err(StoreError::StaleRev {
                     current_rev: existing_rev,
+                    deleted: false,
                 });
             }
             state.sessions.remove(&sid);
@@ -1986,7 +2002,7 @@ impl HubStore for InMemoryStore {
         ws_id: &str,
         query: SessionSearchQuery,
     ) -> Result<Vec<SessionSearchHit>, StoreError> {
-        let terms = tokenize_query(&query.query);
+        let terms = tokenize_search_text(&query.query);
         if terms.is_empty() {
             return Ok(Vec::new());
         }
@@ -1995,12 +2011,14 @@ impl HubStore for InMemoryStore {
             .topic
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
         let project_filter = query
             .project
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
 
         let mut best_per_session: Vec<(&StoredSharedSession, &StoredSessionChunk, f64)> = Vec::new();
 
@@ -2008,13 +2026,13 @@ impl HubStore for InMemoryStore {
             if sess.workspace_id != ws_id {
                 continue;
             }
-            if let Some(t) = topic_filter
-                && !sess.topics.iter().any(|st| st.eq_ignore_ascii_case(t))
+            if let Some(ref t) = topic_filter
+                && !sess.topics.iter().any(|st| st.to_lowercase() == *t)
             {
                 continue;
             }
-            if let Some(p) = project_filter
-                && !sess.projects.iter().any(|sp| sp.eq_ignore_ascii_case(p))
+            if let Some(ref p) = project_filter
+                && !sess.projects.iter().any(|sp| sp.to_lowercase() == *p)
             {
                 continue;
             }
@@ -2068,38 +2086,66 @@ impl HubStore for InMemoryStore {
         &self,
         ws_id: &str,
         project: Option<&str>,
-    ) -> Result<Vec<NoteRecord>, StoreError> {
+        per_category_limit: usize,
+    ) -> Result<BriefNotes, StoreError> {
         let state = self.inner.read().await;
-        let project_filter = project.map(str::trim).filter(|s| !s.is_empty());
-        let mut notes: Vec<NoteRecord> = state
-            .notes
-            .values()
-            .map(|s| &s.note)
-            .filter(|n| n.workspace_id == ws_id && n.status == "active")
-            .filter(|n| {
-                project_filter.is_none_or(|p| {
-                    n.projects.is_empty()
-                        || n.projects.iter().any(|np| np.eq_ignore_ascii_case(p))
-                })
-            })
-            .cloned()
-            .collect();
+        let project_filter = project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
 
-        notes.sort_by(|a, b| {
-            let a_proj = project_filter.is_some_and(|p| {
-                a.projects.iter().any(|np| np.eq_ignore_ascii_case(p))
+        let mut rules = Vec::new();
+        let mut decisions = Vec::new();
+        let mut problems = Vec::new();
+
+        for stored in state.notes.values() {
+            let n = &stored.note;
+            if n.workspace_id != ws_id || n.status != "active" {
+                continue;
+            }
+            if let Some(ref p) = project_filter
+                && !n.projects.is_empty()
+                && !n.projects.iter().any(|np| np.to_lowercase() == *p)
+            {
+                continue;
+            }
+            match n.kind.to_ascii_lowercase().as_str() {
+                "rule" | "convention" | "policy" => rules.push(n.clone()),
+                "decision" | "adr" => decisions.push(n.clone()),
+                "gotcha" | "pitfall" | "warning" | "bug" | "problem" | "known_problem" => {
+                    problems.push(n.clone())
+                }
+                _ => {}
+            }
+        }
+
+        let sort_and_cap = |list: &mut Vec<NoteRecord>| {
+            list.sort_by(|a, b| {
+                let a_proj = project_filter
+                    .as_deref()
+                    .is_some_and(|p| a.projects.iter().any(|np| np.to_lowercase() == p));
+                let b_proj = project_filter
+                    .as_deref()
+                    .is_some_and(|p| b.projects.iter().any(|np| np.to_lowercase() == p));
+                b_proj
+                    .cmp(&a_proj)
+                    .then_with(|| b.verified_at.is_some().cmp(&a.verified_at.is_some()))
+                    .then_with(|| b.confirmations.cmp(&a.confirmations))
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    .then_with(|| a.id.cmp(&b.id))
             });
-            let b_proj = project_filter.is_some_and(|p| {
-                b.projects.iter().any(|np| np.eq_ignore_ascii_case(p))
-            });
-            b_proj
-                .cmp(&a_proj)
-                .then_with(|| b.verified_at.is_some().cmp(&a.verified_at.is_some()))
-                .then_with(|| b.confirmations.cmp(&a.confirmations))
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        Ok(notes)
+            list.truncate(per_category_limit);
+        };
+
+        sort_and_cap(&mut rules);
+        sort_and_cap(&mut decisions);
+        sort_and_cap(&mut problems);
+
+        Ok(BriefNotes {
+            rules,
+            decisions,
+            problems,
+        })
     }
 
     async fn list_recent_sessions(
@@ -2109,14 +2155,18 @@ impl HubStore for InMemoryStore {
         limit: usize,
     ) -> Result<Vec<BriefSessionRow>, StoreError> {
         let state = self.inner.read().await;
-        let project_filter = project.map(str::trim).filter(|s| !s.is_empty());
+        let project_filter = project
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
         let mut sessions: Vec<&StoredSharedSession> = state
             .sessions
             .values()
             .filter(|s| s.workspace_id == ws_id)
             .filter(|s| {
                 project_filter
-                    .is_none_or(|p| s.projects.iter().any(|sp| sp.eq_ignore_ascii_case(p)))
+                    .as_deref()
+                    .is_none_or(|p| s.projects.iter().any(|sp| sp.to_lowercase() == p))
             })
             .collect();
 

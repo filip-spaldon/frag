@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
-/// Rounds of results per user message before frag asks whether to go on.
+/// Rounds of jobs and their results per user message before frag asks whether to go on.
 const ROUNDS: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,13 +77,16 @@ struct Slot {
 
 /// The rules:
 /// - One item runs at a time. A user message waits for it and then goes before everything else.
-/// - A message that finds jobs or checks pending puts them on hold until `Run` or `Continue`.
+/// - A message that finds open jobs, waiting ones too, or pending checks puts them on hold until
+///   `Run` or `Continue`.
 /// - Checks are queued when no job is queued or waiting and a finished job has changed files. A
 ///   job's changes count over all its runs; a check's own changes and the Coordinator's do not.
 ///   A new job drops the checks that did not start, so they run after it.
-/// - Results go to the Coordinator together, when no job is open. Each such message is a round.
+/// - Results go to the Coordinator together, when no job is open. Each such message ends a round.
+///   After three, frag asks before the first job of the next one; no only drops the queued jobs.
 /// - A job that waits for tasks runs again, first in the queue, when the last of them ended.
-/// - `Stop` drops jobs, checks and undelivered results. Messages and notices stay.
+/// - `Stop` drops jobs, checks, undelivered results and the messages waiting then, and starts the
+///   rounds over. Notices and messages that come later stay.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Flow {
     after_changes: Vec<String>,
@@ -100,6 +103,8 @@ pub struct Flow {
     /// Finished changes that no check has seen.
     unchecked: bool,
     rounds: u32,
+    /// The question about a further round is open.
+    asking: bool,
     last_id: JobId,
 }
 
@@ -118,6 +123,7 @@ impl Flow {
             held: false,
             unchecked: false,
             rounds: 0,
+            asking: false,
             last_id: 0,
         }
     }
@@ -129,6 +135,7 @@ impl Flow {
             Input::User(text) => {
                 self.messages.push(text);
                 self.rounds = 0;
+                self.asking = false;
             }
             Input::Run(spec) => return self.run(spec).map(Some),
             Input::Continue => self.held = false,
@@ -147,13 +154,14 @@ impl Flow {
             Input::Notice(text) => self.notices.push(text),
             Input::Stop => self.stop(),
             Input::MoreRounds(more) => {
-                if !(self.batch_done() && self.rounds >= ROUNDS) {
+                if !self.asking {
                     bail!("no question about more rounds is open");
                 }
+                self.asking = false;
                 if more {
                     self.rounds = 0;
                 } else {
-                    self.stop();
+                    self.drop_queue();
                 }
             }
         }
@@ -167,7 +175,7 @@ impl Flow {
             return Action::Idle;
         }
         if !self.messages.is_empty() {
-            self.held = !self.queue.is_empty() || self.unchecked;
+            self.held = !self.jobs.is_empty() || self.unchecked;
             let mut texts = std::mem::take(&mut self.messages);
             texts.append(&mut self.notices);
             self.running = Some(Slot { job: None, dropped: false });
@@ -179,15 +187,17 @@ impl Flow {
         if self.unchecked && self.jobs.is_empty() {
             self.queue_checks();
         }
+        // Results only go out when no job is open, so this is the first job of its round.
+        if !self.queue.is_empty() && self.rounds >= ROUNDS {
+            self.asking = true;
+            return Action::AskRounds;
+        }
         if let Some(id) = self.queue.pop_front() {
             self.running = Some(Slot { job: Some(id), dropped: false });
             return Action::Job(id);
         }
         if !self.batch_done() {
             return Action::Idle;
-        }
-        if self.rounds >= ROUNDS {
-            return Action::AskRounds;
         }
         self.rounds += 1;
         self.running = Some(Slot { job: None, dropped: false });
@@ -244,6 +254,7 @@ impl Flow {
             bail!("no open job {id}");
         }
         self.queue.retain(|q| *q != id);
+        self.asking &= !self.queue.is_empty();
         if let Some(slot) = &mut self.running
             && slot.job == Some(id)
         {
@@ -265,9 +276,10 @@ impl Flow {
         };
         job.changed |= changed;
         if !waits_for.is_empty() {
-            let (ended, waits): (Vec<_>, Vec<_>) = waits_for.into_iter().partition(|t| early.contains(t));
-            job.ended = ended;
-            job.waits = waits.into_iter().collect();
+            let (ended, waits): (BTreeSet<_>, BTreeSet<_>) =
+                waits_for.into_iter().partition(|t| early.contains(t));
+            job.ended = ended.into_iter().collect();
+            job.waits = waits;
             if job.waits.is_empty() {
                 self.queue.push_front(id);
             }
@@ -295,11 +307,20 @@ impl Flow {
         self.jobs.clear();
         self.queue.clear();
         self.results.clear();
+        self.messages.clear();
+        self.rounds = 0;
+        self.asking = false;
         self.early.clear();
         self.held = false;
         self.unchecked = false;
         if let Some(slot) = &mut self.running {
             slot.dropped = true;
+        }
+    }
+
+    fn drop_queue(&mut self) {
+        for id in self.queue.drain(..) {
+            self.jobs.remove(&id);
         }
     }
 
@@ -310,7 +331,7 @@ impl Flow {
 
     /// A hold with nothing left to hold must not stop a later job.
     fn release_empty_hold(&mut self) {
-        self.held &= !self.queue.is_empty() || self.unchecked;
+        self.held &= !self.jobs.is_empty() || self.unchecked;
     }
 }
 
@@ -537,29 +558,101 @@ mod tests {
             round(&mut f);
             results(&mut f);
         }
-        round(&mut f);
+        // Asked before the first job of the fourth round, and only then answerable.
+        let a = run(&mut f, "executor");
+        end_turn(&mut f);
+        assert!(f.apply(Input::MoreRounds(true)).is_err());
         assert_eq!(f.next(), Action::AskRounds);
         assert_eq!(f.next(), Action::AskRounds);
         f.apply(Input::MoreRounds(true)).unwrap();
+        assert!(f.apply(Input::MoreRounds(true)).is_err());
+        assert_eq!(next_job(&mut f).0, a);
+        done(&mut f, a, false, true, &[]);
         results(&mut f);
         for _ in 0..2 {
             round(&mut f);
             results(&mut f);
         }
-        round(&mut f);
-        assert_eq!(f.next(), Action::AskRounds);
-        // A new user message resets the count.
-        start(&mut f, "more");
+        let b = run(&mut f, "executor");
         end_turn(&mut f);
-        assert_eq!(results(&mut f).len(), 1);
-        for _ in 0..2 {
-            round(&mut f);
-            results(&mut f);
-        }
-        round(&mut f);
         assert_eq!(f.next(), Action::AskRounds);
         f.apply(Input::MoreRounds(false)).unwrap();
         assert_eq!(f.next(), Action::Idle);
+        assert!(f.job(b).is_none());
+    }
+
+    #[test]
+    fn a_new_user_message_resets_the_rounds() {
+        let mut f = flow();
+        start(&mut f, "build");
+        for _ in 0..3 {
+            round(&mut f);
+            results(&mut f);
+        }
+        let a = run(&mut f, "executor");
+        end_turn(&mut f);
+        assert_eq!(f.next(), Action::AskRounds);
+        // The message answers the question; the queued job is on hold like any other.
+        start(&mut f, "more");
+        assert!(f.apply(Input::MoreRounds(true)).is_err());
+        end_turn(&mut f);
+        assert_eq!(f.next(), Action::Idle);
+        f.apply(Input::Continue).unwrap();
+        assert_eq!(next_job(&mut f).0, a);
+    }
+
+    #[test]
+    fn stop_drops_waiting_messages() {
+        // Queued during a job.
+        let mut f = flow();
+        start(&mut f, "build");
+        let a = run(&mut f, "executor");
+        end_turn(&mut f);
+        next_job(&mut f);
+        say(&mut f, "also Y");
+        f.apply(Input::Stop).unwrap();
+        done(&mut f, a, false, true, &[]);
+        assert_eq!(f.next(), Action::Idle);
+
+        // Queued during a Coordinator turn; a later one starts clean.
+        start(&mut f, "a");
+        say(&mut f, "b");
+        f.apply(Input::Stop).unwrap();
+        say(&mut f, "c");
+        end_turn(&mut f);
+        assert_eq!(f.next(), Action::Coordinator(Turn::Message(vec!["c".into()])));
+    }
+
+    #[test]
+    fn a_message_holds_a_waiting_job() {
+        let mut f = flow();
+        start(&mut f, "build");
+        let a = run(&mut f, "executor");
+        end_turn(&mut f);
+        next_job(&mut f);
+        done(&mut f, a, false, false, &["t1"]);
+        start(&mut f, "wait");
+        end_turn(&mut f);
+        ended(&mut f, "t1");
+        assert_eq!(f.next(), Action::Idle);
+        f.apply(Input::Continue).unwrap();
+        assert_eq!(next_job(&mut f).0, a);
+
+        // Cancelling the queued sibling leaves the hold on the waiting job.
+        let mut f = flow();
+        start(&mut f, "build");
+        let a = run(&mut f, "executor");
+        let b = run(&mut f, "executor");
+        end_turn(&mut f);
+        next_job(&mut f);
+        done(&mut f, a, false, false, &["t1"]);
+        start(&mut f, "wait");
+        end_turn(&mut f);
+        f.apply(Input::Cancel(b)).unwrap();
+        ended(&mut f, "t1");
+        assert_eq!(f.next(), Action::Idle);
+        f.apply(Input::Continue).unwrap();
+        assert_eq!(next_job(&mut f).0, a);
     }
 
     #[test]
@@ -590,6 +683,16 @@ mod tests {
             }
             assert_eq!(results(&mut f).len(), 4);
         }
+
+        // A task named twice is one task.
+        let mut f = flow();
+        start(&mut f, "build");
+        let a = run(&mut f, "executor");
+        end_turn(&mut f);
+        next_job(&mut f);
+        ended(&mut f, "t");
+        done(&mut f, a, false, false, &["t", "t"]);
+        assert_eq!(f.ended_tasks(a), ["t"]);
 
         // A task that ends before its job reports it.
         let mut f = flow();
@@ -652,43 +755,110 @@ mod tests {
     struct World {
         running: Option<Option<JobId>>,
         jobs: Vec<JobId>,
+        /// Jobs assigned or started that did not end.
+        open: BTreeSet<JobId>,
         /// No Run has been accepted since the last Stop.
         stopped: bool,
+        /// A message found open jobs; no Run or Continue came since.
+        held: bool,
+        sent: u32,
+        /// Messages up to this number were sent before a Stop.
+        dead: u32,
+        /// Rounds of jobs since the last user message or yes to the question.
+        rounds: u32,
+        in_round: bool,
+        asked: bool,
     }
 
     impl World {
-        fn apply(&mut self, f: &mut Flow, input: Input) {
-            let is_stop = matches!(input, Input::Stop);
-            let ends = match &input {
-                Input::CoordinatorDone => Some(None),
-                Input::JobDone { job, .. } => Some(Some(*job)),
-                _ => None,
-            };
+        fn apply(&mut self, f: &mut Flow, mut input: Input) {
+            if let Input::User(text) = &mut input {
+                self.sent += 1;
+                *text = self.sent.to_string();
+            }
+            let seen = input.clone();
             let Ok(new) = f.apply(input) else { return };
-            if let Some(end) = ends {
-                assert_eq!(self.running, Some(end));
-                self.running = None;
+            match seen {
+                Input::User(_) => {
+                    self.rounds = self.in_round.into();
+                    self.asked = false;
+                }
+                Input::Run(_) => {
+                    let id = new.unwrap();
+                    self.jobs.push(id);
+                    self.open.insert(id);
+                    self.stopped = false;
+                    self.held = false;
+                }
+                Input::Continue => self.held = false,
+                Input::Cancel(id) => {
+                    self.open.remove(&id);
+                    self.held &= !self.open.is_empty();
+                }
+                Input::CoordinatorDone => {
+                    assert_eq!(self.running, Some(None));
+                    self.running = None;
+                }
+                Input::JobDone { job, waits_for, .. } => {
+                    assert_eq!(self.running, Some(Some(job)));
+                    self.running = None;
+                    if waits_for.is_empty() {
+                        self.open.remove(&job);
+                    }
+                }
+                Input::Stop => {
+                    self.open.clear();
+                    self.stopped = true;
+                    self.held = false;
+                    self.dead = self.sent;
+                    self.rounds = 0;
+                    self.in_round = false;
+                    self.asked = false;
+                }
+                Input::MoreRounds(more) => {
+                    assert!(self.asked, "an answer without a question");
+                    self.asked = false;
+                    if more {
+                        self.rounds = 0;
+                    }
+                }
+                Input::TaskEnded { .. } | Input::Notice(_) => {}
             }
-            if let Some(id) = new {
-                self.jobs.push(id);
-                self.stopped = false;
-            }
-            self.stopped |= is_stop;
         }
 
         fn next(&mut self, f: &mut Flow) -> Action {
             let action = f.next();
             match &action {
-                Action::Coordinator(_) => {
+                Action::Coordinator(turn) => {
                     assert_eq!(self.running, None, "two running items");
                     self.running = Some(None);
+                    match turn {
+                        Turn::Message(texts) => {
+                            for n in texts.iter().filter_map(|t| t.parse::<u32>().ok()) {
+                                assert!(n > self.dead, "a turn for a message older than Stop");
+                            }
+                            self.held = !self.open.is_empty();
+                        }
+                        Turn::Results(_) => self.in_round = false,
+                    }
                 }
                 Action::Job(id) => {
                     assert_eq!(self.running, None, "two running items");
                     assert!(!self.stopped, "a job after Stop without a new Run");
+                    assert!(!self.held, "a held job starts");
+                    if !self.in_round {
+                        self.in_round = true;
+                        self.rounds += 1;
+                        assert!(self.rounds <= ROUNDS, "a fourth round without a question");
+                    }
                     self.running = Some(Some(*id));
+                    self.open.insert(*id);
                 }
-                Action::AskRounds => assert_eq!(self.running, None),
+                Action::AskRounds => {
+                    assert_eq!(self.running, None);
+                    assert!(!self.in_round, "the question comes after the round's jobs");
+                    self.asked = true;
+                }
                 Action::Idle => {}
             }
             action

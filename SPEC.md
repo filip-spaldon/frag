@@ -888,15 +888,18 @@ and role entries.
 The flow of the new crew (`src/crew/flow.rs`, not wired to anything yet) runs one item at a time:
 
 - A user message waits for the running item, then goes to the Coordinator before anything else.
-  Jobs and checks still pending are on hold until the Coordinator assigns a job or continues.
+  Open jobs, also waiting ones, and pending checks are on hold until the Coordinator assigns a job
+  or continues.
 - Jobs run in order. Roles that run after changes start once no job is queued or waiting, if a
   finished job changed files. The Coordinator's own changes and a check's changes start none; an
   unfinished job's changes are not checked.
 - All results reach the Coordinator in one message, when no job is open. After three such rounds
-  for one user message frag asks whether to go on.
+  for one user message frag asks whether to go on before it starts a job of a fourth; "no" drops
+  the queued jobs.
 - A job that waits for background tasks stays open; it runs again when the last of them ended.
   Other background tasks start no turn; their notices go with the next Coordinator message.
-- Stop interrupts the running turn and drops jobs, checks and undelivered results.
+- Stop interrupts the running turn and drops jobs, checks, undelivered results and the messages
+  still waiting. Messages sent after it are delivered once the interrupted turn has ended.
 
 ## 17. Initial content (seed)
 

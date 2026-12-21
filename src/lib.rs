@@ -4,6 +4,7 @@ mod adapters;
 mod cli;
 mod config;
 mod catalog;
+pub mod crew;
 mod curation;
 mod doctor;
 mod env;

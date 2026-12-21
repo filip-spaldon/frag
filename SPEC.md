@@ -885,6 +885,19 @@ The crew is being rebuilt. `frag crew` prints `the crew is being rebuilt`. Legac
 rows remain in the database until the schema reset. Session listings and history hide old crew
 and role entries.
 
+The flow of the new crew (`src/crew/flow.rs`, not wired to anything yet) runs one item at a time:
+
+- A user message waits for the running item, then goes to the Coordinator before anything else.
+  Jobs and checks still pending are on hold until the Coordinator assigns a job or continues.
+- Jobs run in order. Roles that run after changes start once no job is queued or waiting, if a
+  finished job changed files. The Coordinator's own changes and a check's changes start none; an
+  unfinished job's changes are not checked.
+- All results reach the Coordinator in one message, when no job is open. After three such rounds
+  for one user message frag asks whether to go on.
+- A job that waits for background tasks stays open; it runs again when the last of them ended.
+  Other background tasks start no turn; their notices go with the next Coordinator message.
+- Stop interrupts the running turn and drops jobs, checks and undelivered results.
+
 ## 17. Initial content (seed)
 
 Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `caveman*` and

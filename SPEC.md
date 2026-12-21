@@ -89,6 +89,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 | `~/.config/frag/` | `config.toml`, `workspaces.local.toml` (0600, gitignored), `AGENTS.md`, `overlays/{claude,codex,agy}.md`, `skills/<name>/SKILL.md`, `agents/claude/*.md`, `memory/` | yes, private remote |
 | `~/.local/share/frag/` | `frag.db`, `generated/`, `trash/`, `memory/episodes/`, `quarantine/` (0700 dir / 0600 files), `workspaces/<ws>/`, `env-ws/<ws>/`, `workspaces-state.json`, `session-locks.json` | never |
 | `~/.local/state/frag/` | `frag.log` | never |
+| `$XDG_RUNTIME_DIR/frag/`, without that variable `~/.local/share/frag/run/` | state file, socket and log of each background process (0700 dir / 0600 files, §16.6) | never |
 
 `~/.local/share/frag/` is created with mode 0700, `frag.db` with 0600. The store uses a dedicated regular file. The data directory and its ancestors can be symlinks. The store and migration backups use the resolved directory. Opening another connection preserves process locks.
 
@@ -900,6 +901,28 @@ The flow of the new crew (`src/crew/flow.rs`, not wired to anything yet) runs on
   Other background tasks start no turn; their notices go with the next Coordinator message.
 - Stop interrupts the running turn and drops jobs, checks, undelivered results and the messages
   still waiting. Messages sent after it are delivered once the interrupted turn has ended.
+
+### 16.6 Background processes
+
+Every running item is one host process of its own (`src/host/`), detached from the terminal with
+`setsid`, so it goes on when frag closes, and a crash or an upgrade touches one item. The TUI does
+not start hosts yet.
+
+- A host has the files `<id>.json` (state), `<id>.sock` and `<id>.log` in one private directory
+  (§7). The state file counts only while the process with its pid and start time lives. Listing the
+  hosts removes the files of dead ones; a log with something in it stays, because it says why the
+  host died. A state file frag cannot read belongs to another version and is left alone.
+- frag starts a host and waits at most 5 s for its state file; a start that fails reports the log.
+- Frames on the socket are `u8 kind, u32 little-endian length, payload` with at most 1 MiB. The
+  client sends Attach, Input, Resize, Detach and Stop; the host sends Screen, Output, State, Exit
+  and Replaced. A second client that attaches replaces the first. A broken or oversized frame closes
+  only that client. A client that does not read misses output and then gets the whole screen again,
+  so it never holds up the program.
+- A host accepts only peers with its own uid, checked before the first byte is read.
+- Every host holds `<data>/upgrade.lock` shared and records the database version it runs on. A
+  schema change needs that lock exclusively (`host::upgrade_lock`): while hosts run it fails with
+  their titles. A host that starts during an upgrade waits and gets the new version.
+- Stop asks the host over the socket. One that does not end within 10 s gets `SIGTERM`.
 
 ## 17. Initial content (seed)
 

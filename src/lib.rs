@@ -10,6 +10,7 @@ mod doctor;
 mod env;
 pub mod fs_safe;
 pub mod git;
+pub mod host;
 mod ingest;
 mod launch;
 mod live;

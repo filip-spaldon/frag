@@ -4,6 +4,12 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 
 ## Unreleased
 
+### Added
+- `frag-server`: idempotent session upload and tombstone deletion by source
+  (`/v1/workspaces/{ws}/sessions/by-source/{source}`), unified text search over notes and session
+  turns (`POST /v1/workspaces/{ws}/search`), and deterministic 6,000-character workspace project
+  briefs (`POST /v1/workspaces/{ws}/brief`).
+
 ### Removed
 - The old Crew engine, console, role settings and client-side crew snapshot sharing are paused
   for the rebuild. `frag crew` prints the rebuild status. Ordinary sessions remain available,

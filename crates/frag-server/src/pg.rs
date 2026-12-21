@@ -3,16 +3,17 @@
 use crate::auth::constant_time_eq;
 use crate::embed::cosine_similarity;
 use crate::model::{
-    AdminUser, AuditEvent, LockGrant, NoteRecord, Role, SearchHit, SessionTurn,
-    SharedSessionRecord, SharedSessionSummary, StoredSharedSession, SystemCounts, TokenRecord,
-    TokenSummary, TopicBrief, TopicSummary, WebSession, Workspace, WorkspaceAssetsBundle,
-    WorkspaceInstructions, WorkspaceSkill, WorkspaceSummary, compute_assets_etag,
-    default_workspace_instructions,
+    AdminUser, AuditEvent, LockGrant, NoteRecord, Role, SearchHit, SessionDeleteResult,
+    SessionSearchHit, SessionTurn, SessionUpsertResult, SharedSessionRecord, SharedSessionSummary,
+    StoredSharedSession, SystemCounts, TokenRecord, TokenSummary, TopicBrief, TopicSummary,
+    WebSession, Workspace, WorkspaceAssetsBundle, WorkspaceInstructions, WorkspaceSkill,
+    WorkspaceSummary, chunk_turn_text, compute_assets_etag, default_workspace_instructions,
 };
 use crate::store::{
-    DEDUP_COSINE_THRESHOLD, HubStore, NewNoteInput, NoteFilter, NoteUpdateInput, SearchQuery,
-    SessionUpdateInput, StoreError, WorkspacePatch, build_topic_brief, fuse_rrf, lexical_score,
-    tokenize_query,
+    BriefSessionRow, DEDUP_COSINE_THRESHOLD, DeleteSessionBySourceInput, HubStore, NewNoteInput,
+    NoteFilter, NoteUpdateInput, RRF_K, SearchQuery, SessionSearchQuery, SessionUpdateInput,
+    StoreError, UpsertSessionBySourceInput, WorkspacePatch, build_excerpt, build_topic_brief,
+    fuse_rrf, lexical_score, tokenize_query,
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -39,6 +40,7 @@ use tokio_rustls::client::TlsStream as RustlsClientStream;
 const MIGRATION_001: &str = include_str!("../migrations/001_init.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_workspace_assets.sql");
 const MIGRATION_003: &str = include_str!("../migrations/003_crew_snapshots.sql");
+const MIGRATION_004: &str = include_str!("../migrations/004_team_sessions.sql");
 const PGVECTOR_DIM: usize = 1024;
 const POOL_MAX_SIZE: usize = 16;
 
@@ -203,6 +205,10 @@ impl PgStore {
             .batch_execute(MIGRATION_003)
             .await
             .context("running 003_crew_snapshots.sql migration")?;
+        client
+            .batch_execute(MIGRATION_004)
+            .await
+            .context("running 004_team_sessions.sql migration")?;
 
         let row = client
             .query_one(
@@ -367,8 +373,11 @@ impl PgStore {
         Ok(StoredSharedSession {
             id: row.get("id"),
             workspace_id: row.get("workspace_id"),
+            source_id: row.get("source_id"),
             title: row.get("title"),
             summary: row.get("summary"),
+            agent: row.get("agent"),
+            projects: row.get("projects"),
             topics: row.get("topics"),
             shared_by: row.get("shared_by"),
             access_mode: row.get("access_mode"),
@@ -376,12 +385,47 @@ impl PgStore {
             lock_token: row.get("lock_token"),
             lock_expires_at: row.get("lock_expires_at"),
             version: row.get("version"),
+            rev: row.get("rev"),
             turns,
             crew: row.get("crew"),
             tools_included: row.get("tools_included"),
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),
         })
+    }
+
+    fn session_source_lock_key(actor: &str, source_id: &str) -> String {
+        format!("{}:{}:{}", actor.len(), actor, source_id)
+    }
+
+    async fn replace_session_chunks_tx(
+        tx: &tokio_postgres::Transaction<'_>,
+        session_id: &str,
+        from_turn: usize,
+        turns: &[SessionTurn],
+    ) -> Result<(), StoreError> {
+        let from_turn_i32 = i32::try_from(from_turn)
+            .map_err(|_| StoreError::Internal(anyhow!("from_turn overflow")))?;
+        tx.execute(
+            "DELETE FROM session_chunks WHERE session_id = $1 AND (turn >= $2 OR ord >= $2)",
+            &[&session_id, &from_turn_i32],
+        )
+        .await
+        .map_err(Self::map_pg_err)?;
+
+        for (idx, turn) in turns.iter().enumerate().skip(from_turn) {
+            let ord = i32::try_from(idx)
+                .map_err(|_| StoreError::Internal(anyhow!("turn index overflow")))?;
+            let chunk = chunk_turn_text(&turn.text);
+            tx.execute(
+                "INSERT INTO session_chunks (session_id, ord, turn, text)
+                 VALUES ($1, $2, $3, $4)",
+                &[&session_id, &ord, &ord, &chunk],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        }
+        Ok(())
     }
 
     fn row_to_workspace_instructions(row: &Row) -> WorkspaceInstructions {
@@ -1652,8 +1696,9 @@ impl HubStore for PgStore {
         let topic = topic.map(str::trim).filter(|s| !s.is_empty());
         let rows = client
             .query(
-                "SELECT id, workspace_id, title, summary, topics, shared_by, access_mode,
-                        locked_by, lock_expires_at, version, tools_included,
+                "SELECT id, workspace_id, source_id, title, summary, agent, projects,
+                        topics, shared_by, access_mode,
+                        locked_by, lock_expires_at, version, rev, tools_included,
                         jsonb_array_length(turns)::bigint AS turn_count,
                         (crew IS NOT NULL) AS is_crew,
                         created_at, updated_at, now() AS db_now
@@ -1678,14 +1723,18 @@ impl HubStore for PgStore {
             out.push(SharedSessionSummary {
                 id: row.get("id"),
                 workspace_id: row.get("workspace_id"),
+                source_id: row.get("source_id"),
                 title: row.get("title"),
                 summary: row.get("summary"),
+                agent: row.get("agent"),
+                projects: row.get("projects"),
                 topics: row.get("topics"),
                 shared_by: row.get("shared_by"),
                 access_mode: row.get("access_mode"),
                 locked_by,
                 lock_expires_at,
                 version: row.get("version"),
+                rev: row.get("rev"),
                 turn_count: usize::try_from(turn_count).unwrap_or(0),
                 is_crew: row.get("is_crew"),
                 tools_included: row.get("tools_included"),
@@ -1704,8 +1753,9 @@ impl HubStore for PgStore {
         let client = self.client().await?;
         let row = client
             .query_opt(
-                "SELECT id, workspace_id, title, summary, topics, shared_by, access_mode,
-                        locked_by, lock_token, lock_expires_at, version, turns, tools_included, crew,
+                "SELECT id, workspace_id, source_id, title, summary, agent, projects,
+                        topics, shared_by, access_mode,
+                        locked_by, lock_token, lock_expires_at, version, rev, turns, tools_included, crew,
                         created_at, updated_at, now() AS db_now
                  FROM shared_sessions
                  WHERE workspace_id = $1 AND id = $2",
@@ -1726,22 +1776,26 @@ impl HubStore for PgStore {
         &self,
         session: StoredSharedSession,
     ) -> Result<SharedSessionRecord, StoreError> {
-        let client = self.client().await?;
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(Self::map_pg_err)?;
         let turns_val = serde_json::to_value(&session.turns)
             .map_err(|e| StoreError::Internal(anyhow!("encoding turns: {e}")))?;
-        let row = client
+        let row = tx
             .query_one(
                 "INSERT INTO shared_sessions (
-                    id, workspace_id, title, summary, topics, shared_by, access_mode,
-                    locked_by, lock_token, lock_expires_at, version, turns, tools_included, crew,
+                    id, workspace_id, source_id, title, summary, agent, projects,
+                    topics, shared_by, access_mode,
+                    locked_by, lock_token, lock_expires_at, version, rev, turns, tools_included, crew,
                     created_at, updated_at
                  ) VALUES (
-                    $1, $2, $3, $4, $5, $6, $7,
-                    NULL, NULL, NULL, 1, $8, $9, $12,
+                    $1, $2, $13, $3, $4, $14, $15,
+                    $5, $6, $7,
+                    NULL, NULL, NULL, 1, $16, $8, $9, $12,
                     $10, $11
                  )
-                 RETURNING id, workspace_id, title, summary, topics, shared_by, access_mode,
-                           locked_by, lock_token, lock_expires_at, version, turns, tools_included, crew,
+                 RETURNING id, workspace_id, source_id, title, summary, agent, projects,
+                           topics, shared_by, access_mode,
+                           locked_by, lock_token, lock_expires_at, version, rev, turns, tools_included, crew,
                            created_at, updated_at, now() AS db_now",
                 &[
                     &session.id,
@@ -1756,10 +1810,16 @@ impl HubStore for PgStore {
                     &session.created_at,
                     &session.updated_at,
                     &session.crew,
+                    &session.source_id,
+                    &session.agent,
+                    &session.projects,
+                    &session.rev,
                 ],
             )
             .await
             .map_err(Self::map_pg_err)?;
+        Self::replace_session_chunks_tx(&tx, &session.id, 0, &session.turns).await?;
+        tx.commit().await.map_err(Self::map_pg_err)?;
         let db_now: DateTime<Utc> = row.get("db_now");
         Ok(Self::row_to_session(&row)?.to_record(db_now))
     }
@@ -1916,7 +1976,9 @@ impl HubStore for PgStore {
         actor: &str,
         update: SessionUpdateInput,
     ) -> Result<SharedSessionRecord, StoreError> {
-        let client = self.client().await?;
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(Self::map_pg_err)?;
+        let turns_for_chunks = update.turns.clone();
         let turns_val = update
             .turns
             .map(|t| {
@@ -1927,7 +1989,7 @@ impl HubStore for PgStore {
         let can_write = update.caller_role.can_write();
         let is_admin = update.caller_role.is_admin();
 
-        let row = client
+        let row = tx
             .query_opt(
                 "UPDATE shared_sessions
                  SET title = COALESCE($1, title),
@@ -1957,8 +2019,9 @@ impl HubStore for PgStore {
                            AND ($10::bigint IS NULL OR version = $10)
                        )
                    )
-                 RETURNING id, workspace_id, title, summary, topics, shared_by, access_mode,
-                           locked_by, lock_token, lock_expires_at, version, turns, tools_included, crew,
+                 RETURNING id, workspace_id, source_id, title, summary, agent, projects,
+                           topics, shared_by, access_mode,
+                           locked_by, lock_token, lock_expires_at, version, rev, turns, tools_included, crew,
                            created_at, updated_at, now() AS db_now",
                 &[
                     &update.title,
@@ -1980,11 +2043,15 @@ impl HubStore for PgStore {
             .map_err(Self::map_pg_err)?;
 
         if let Some(r) = row {
+            if let Some(ref turns) = turns_for_chunks {
+                Self::replace_session_chunks_tx(&tx, session_id, 0, turns).await?;
+            }
+            tx.commit().await.map_err(Self::map_pg_err)?;
             let db_now: DateTime<Utc> = r.get("db_now");
             return Ok(Self::row_to_session(&r)?.to_record(db_now));
         }
 
-        let current = client
+        let current = tx
             .query_opt(
                 "SELECT access_mode, shared_by, locked_by, lock_token, lock_expires_at, version,
                         (lock_expires_at IS NOT NULL AND lock_expires_at > now()) AS lock_active
@@ -2053,6 +2120,457 @@ impl HubStore for PgStore {
                 "active session lock required before editing".into(),
             )),
         }
+    }
+
+    async fn upsert_session_by_source(
+        &self,
+        input: UpsertSessionBySourceInput,
+    ) -> Result<SessionUpsertResult, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(Self::map_pg_err)?;
+
+        let lock_key = Self::session_source_lock_key(&input.actor, &input.source_id);
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+            &[&input.workspace_id, &lock_key],
+        )
+        .await
+        .map_err(Self::map_pg_err)?;
+
+        let ws_exists = tx
+            .query_opt(
+                "SELECT 1 FROM workspaces WHERE id = $1",
+                &[&input.workspace_id],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        if ws_exists.is_none() {
+            return Err(StoreError::NotFound(format!(
+                "workspace '{}' not found",
+                input.workspace_id
+            )));
+        }
+
+        let tomb = tx
+            .query_opt(
+                "SELECT rev FROM session_tombstones
+                 WHERE workspace_id = $1 AND actor = $2 AND source_id = $3",
+                &[&input.workspace_id, &input.actor, &input.source_id],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        if let Some(row) = tomb {
+            let tomb_rev: i64 = row.get("rev");
+            if input.rev <= tomb_rev {
+                return Err(StoreError::StaleRev {
+                    current_rev: tomb_rev,
+                });
+            }
+        }
+
+        let existing = tx
+            .query_opt(
+                "SELECT id, rev, version, turns
+                 FROM shared_sessions
+                 WHERE workspace_id = $1 AND shared_by = $2 AND source_id = $3",
+                &[&input.workspace_id, &input.actor, &input.source_id],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+
+        if let Some(row) = existing {
+            let sid: String = row.get("id");
+            let existing_rev: i64 = row.get("rev");
+            if input.rev <= existing_rev {
+                return Err(StoreError::StaleRev {
+                    current_rev: existing_rev,
+                });
+            }
+            let turns_val: Value = row.get("turns");
+            let mut merged_turns: Vec<SessionTurn> = serde_json::from_value(turns_val)
+                .map_err(|e| StoreError::Internal(anyhow!("decoding session turns: {e}")))?;
+            if input.from_turn > merged_turns.len() {
+                return Err(StoreError::TurnGap {
+                    have: merged_turns.len(),
+                });
+            }
+
+            merged_turns.truncate(input.from_turn);
+            merged_turns.extend(input.turns);
+            let new_turns_val = serde_json::to_value(&merged_turns)
+                .map_err(|e| StoreError::Internal(anyhow!("encoding turns: {e}")))?;
+
+            let updated = tx
+                .query_one(
+                    "UPDATE shared_sessions
+                     SET title = $1,
+                         summary = $2,
+                         agent = $3,
+                         projects = $4,
+                         turns = $5,
+                         crew = $6::jsonb,
+                         rev = $7,
+                         version = version + 1,
+                         updated_at = $8
+                     WHERE id = $9 AND workspace_id = $10
+                     RETURNING version",
+                    &[
+                        &input.title,
+                        &input.summary,
+                        &input.agent,
+                        &input.projects,
+                        &new_turns_val,
+                        &input.crew,
+                        &input.rev,
+                        &input.now,
+                        &sid,
+                        &input.workspace_id,
+                    ],
+                )
+                .await
+                .map_err(Self::map_pg_err)?;
+            let new_version: i64 = updated.get("version");
+
+            Self::replace_session_chunks_tx(&tx, &sid, input.from_turn, &merged_turns).await?;
+            tx.execute(
+                "DELETE FROM session_tombstones
+                 WHERE workspace_id = $1 AND actor = $2 AND source_id = $3",
+                &[&input.workspace_id, &input.actor, &input.source_id],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+
+            tx.commit().await.map_err(Self::map_pg_err)?;
+            return Ok(SessionUpsertResult {
+                id: sid,
+                version: new_version,
+                turns: merged_turns.len(),
+            });
+        }
+
+        if input.from_turn > 0 {
+            return Err(StoreError::TurnGap { have: 0 });
+        }
+
+        tx.execute(
+            "DELETE FROM session_tombstones
+             WHERE workspace_id = $1 AND actor = $2 AND source_id = $3",
+            &[&input.workspace_id, &input.actor, &input.source_id],
+        )
+        .await
+        .map_err(Self::map_pg_err)?;
+
+        let empty_topics: Vec<String> = Vec::new();
+        let turns_val = serde_json::to_value(&input.turns)
+            .map_err(|e| StoreError::Internal(anyhow!("encoding turns: {e}")))?;
+        tx.execute(
+            "INSERT INTO shared_sessions (
+                id, workspace_id, source_id, title, summary, agent, projects,
+                topics, shared_by, access_mode,
+                locked_by, lock_token, lock_expires_at, version, rev, turns,
+                tools_included, crew, created_at, updated_at
+             ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, 'ro',
+                NULL, NULL, NULL, 1, $10, $11,
+                FALSE, $12::jsonb, $13, $13
+             )",
+            &[
+                &input.id,
+                &input.workspace_id,
+                &input.source_id,
+                &input.title,
+                &input.summary,
+                &input.agent,
+                &input.projects,
+                &empty_topics,
+                &input.actor,
+                &input.rev,
+                &turns_val,
+                &input.crew,
+                &input.now,
+            ],
+        )
+        .await
+        .map_err(Self::map_pg_err)?;
+
+        Self::replace_session_chunks_tx(&tx, &input.id, 0, &input.turns).await?;
+        tx.commit().await.map_err(Self::map_pg_err)?;
+
+        Ok(SessionUpsertResult {
+            id: input.id,
+            version: 1,
+            turns: input.turns.len(),
+        })
+    }
+
+    async fn delete_session_by_source(
+        &self,
+        input: DeleteSessionBySourceInput,
+    ) -> Result<SessionDeleteResult, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(Self::map_pg_err)?;
+
+        let ws_exists = tx
+            .query_opt(
+                "SELECT 1 FROM workspaces WHERE id = $1",
+                &[&input.workspace_id],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        if ws_exists.is_none() {
+            return Err(StoreError::NotFound(format!(
+                "workspace '{}' not found",
+                input.workspace_id
+            )));
+        }
+
+        let target_actor = match input.target_actor {
+            Some(ref actor) => {
+                if actor != &input.caller_actor && !input.caller_role.is_admin() {
+                    return Err(StoreError::Forbidden(
+                        "only the session owner or an admin can delete a session".into(),
+                    ));
+                }
+                actor.clone()
+            }
+            None if input.caller_role.is_admin() => {
+                let own = tx
+                    .query_opt(
+                        "SELECT 1 FROM shared_sessions
+                         WHERE workspace_id = $1 AND shared_by = $2 AND source_id = $3",
+                        &[&input.workspace_id, &input.caller_actor, &input.source_id],
+                    )
+                    .await
+                    .map_err(Self::map_pg_err)?;
+                if own.is_some() {
+                    input.caller_actor.clone()
+                } else {
+                    let owners = tx
+                        .query(
+                            "SELECT shared_by FROM shared_sessions
+                             WHERE workspace_id = $1 AND source_id = $2",
+                            &[&input.workspace_id, &input.source_id],
+                        )
+                        .await
+                        .map_err(Self::map_pg_err)?;
+                    match owners.len() {
+                        0 => input.caller_actor.clone(),
+                        1 => owners[0].get("shared_by"),
+                        _ => {
+                            return Err(StoreError::AmbiguousSource(
+                                "multiple members own this source_id; specify actor".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            None => input.caller_actor.clone(),
+        };
+
+        let lock_key = Self::session_source_lock_key(&target_actor, &input.source_id);
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+            &[&input.workspace_id, &lock_key],
+        )
+        .await
+        .map_err(Self::map_pg_err)?;
+
+        let existing = tx
+            .query_opt(
+                "SELECT id, rev FROM shared_sessions
+                 WHERE workspace_id = $1 AND shared_by = $2 AND source_id = $3",
+                &[&input.workspace_id, &target_actor, &input.source_id],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+
+        let deleted = if let Some(row) = existing {
+            let sid: String = row.get("id");
+            let existing_rev: i64 = row.get("rev");
+            if existing_rev > input.rev {
+                return Err(StoreError::StaleRev {
+                    current_rev: existing_rev,
+                });
+            }
+            tx.execute(
+                "DELETE FROM shared_sessions WHERE id = $1 AND workspace_id = $2",
+                &[&sid, &input.workspace_id],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+            true
+        } else {
+            false
+        };
+
+        let tomb_row = tx
+            .query_one(
+                "INSERT INTO session_tombstones (workspace_id, actor, source_id, rev, deleted_at)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (workspace_id, actor, source_id) DO UPDATE
+                 SET rev = GREATEST(session_tombstones.rev, EXCLUDED.rev),
+                     deleted_at = CASE WHEN EXCLUDED.rev >= session_tombstones.rev
+                                       THEN EXCLUDED.deleted_at
+                                       ELSE session_tombstones.deleted_at END
+                 RETURNING rev",
+                &[
+                    &input.workspace_id,
+                    &target_actor,
+                    &input.source_id,
+                    &input.rev,
+                    &input.now,
+                ],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        let stored_rev: i64 = tomb_row.get("rev");
+
+        tx.commit().await.map_err(Self::map_pg_err)?;
+        Ok(SessionDeleteResult {
+            ok: true,
+            deleted,
+            rev: stored_rev,
+        })
+    }
+
+    async fn search_sessions(
+        &self,
+        ws_id: &str,
+        query: SessionSearchQuery,
+    ) -> Result<Vec<SessionSearchHit>, StoreError> {
+        let terms = tokenize_query(&query.query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = self.client().await?;
+        let topic = query
+            .topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let project = query
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let limit_i64 = query.limit.clamp(1, 100) as i64;
+
+        let rows = client
+            .query(
+                "SELECT id, workspace_id, title, shared_by, agent, projects, updated_at, turn, text, rank
+                 FROM (
+                     SELECT DISTINCT ON (s.id)
+                         s.id,
+                         s.workspace_id,
+                         s.title,
+                         s.shared_by,
+                         s.agent,
+                         s.projects,
+                         s.updated_at,
+                         c.turn,
+                         c.text,
+                         ts_rank_cd(c.tsv, plainto_tsquery('simple', $4))::double precision AS rank
+                     FROM session_chunks c
+                     JOIN shared_sessions s ON s.id = c.session_id
+                     WHERE s.workspace_id = $1
+                       AND ($2::text IS NULL OR $2 = ANY(s.topics))
+                       AND ($3::text IS NULL OR $3 = ANY(s.projects))
+                       AND c.tsv @@ plainto_tsquery('simple', $4)
+                     ORDER BY s.id, rank DESC, c.turn ASC
+                 ) best
+                 ORDER BY rank DESC, updated_at DESC, id ASC
+                 LIMIT $5",
+                &[&ws_id, &topic, &project, &query.query, &limit_i64],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+
+        Ok(rows
+            .into_iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let text: String = r.get("text");
+                SessionSearchHit {
+                    id: r.get("id"),
+                    workspace_id: r.get("workspace_id"),
+                    title: r.get("title"),
+                    kind: "session".to_string(),
+                    author: r.get("shared_by"),
+                    date: r.get("updated_at"),
+                    turn: r.get("turn"),
+                    excerpt: build_excerpt(&text, &terms),
+                    agent: r.get("agent"),
+                    projects: r.get("projects"),
+                    score: 1.0 / (RRF_K + (idx as f64) + 1.0),
+                }
+            })
+            .collect())
+    }
+
+    async fn list_brief_notes(
+        &self,
+        ws_id: &str,
+        project: Option<&str>,
+    ) -> Result<Vec<NoteRecord>, StoreError> {
+        let client = self.client().await?;
+        let project = project.map(str::trim).filter(|s| !s.is_empty());
+        let rows = client
+            .query(
+                "SELECT id, workspace_id, title, description, body, kind, topics, tags, projects,
+                        status, author, confirmations, version, supersedes, verified_at, created_at, updated_at
+                 FROM notes
+                 WHERE workspace_id = $1
+                   AND status = 'active'
+                   AND ($2::text IS NULL OR cardinality(projects) = 0 OR $2 = ANY(projects))
+                 ORDER BY
+                   ($2::text IS NOT NULL AND $2 = ANY(projects)) DESC,
+                   (verified_at IS NOT NULL) DESC,
+                   confirmations DESC,
+                   updated_at DESC,
+                   id ASC
+                 LIMIT 200",
+                &[&ws_id, &project],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        Ok(rows.iter().map(Self::row_to_note).collect())
+    }
+
+    async fn list_recent_sessions(
+        &self,
+        ws_id: &str,
+        project: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BriefSessionRow>, StoreError> {
+        let client = self.client().await?;
+        let project = project.map(str::trim).filter(|s| !s.is_empty());
+        let limit_i64 = limit.clamp(1, 50) as i64;
+        let rows = client
+            .query(
+                "SELECT id, title, summary, shared_by, agent, updated_at,
+                        (turns -> -1 ->> 'text') AS last_turn_text
+                 FROM shared_sessions
+                 WHERE workspace_id = $1
+                   AND ($2::text IS NULL OR $2 = ANY(projects))
+                 ORDER BY updated_at DESC, id DESC
+                 LIMIT $3",
+                &[&ws_id, &project, &limit_i64],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| BriefSessionRow {
+                id: r.get("id"),
+                title: r.get("title"),
+                summary: r.get("summary"),
+                author: r.get("shared_by"),
+                agent: r.get("agent"),
+                updated_at: r.get("updated_at"),
+                last_turn_text: r.get("last_turn_text"),
+            })
+            .collect())
     }
 
     async fn get_workspace_assets(&self, ws_id: &str) -> Result<WorkspaceAssetsBundle, StoreError> {

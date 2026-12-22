@@ -223,6 +223,39 @@ herdr pane, while leaving home variables untouched. `launch::write_private_file`
 locked `0600` per-process files that are removed on drop, and `launch::sweep_stale_mcp_configs`
 cleans up stale unlocked `mcp-*.json` files.
 
+### 9.1 Opening a session in an agent
+
+`open::plan` decides how a frag session opens and `open::run` runs it (`frag open [SESSION]
+--agent A [--message M] [--no-news]`, in the current terminal). The agent's program comes from
+`PATH` (`[agents.<a>] binary`) with frag's own environment: no home variable is set or removed.
+
+The current native session of an agent is the newest segment of that agent in the frag session, as
+long as its file exists. It is continued in its own folder; without it a new one starts with a
+handoff. A folder that does not exist is an error.
+
+| | new | continue |
+|---|---|---|
+| Claude | `--session-id UUID [-- TEXT]` | `--resume ID [-- TEXT]` |
+| Codex | `[-- TEXT]` | `resume ID [-- TEXT]` |
+| Agy | `[--prompt-interactive=TEXT]` | `--conversation ID [--prompt-interactive=TEXT]` |
+
+- With a handoff (new session) or news (continue, when another agent worked since), TEXT is
+  `[frag:<link>] Call the frag tool session_handoff with link "<link>" first.`, an empty line and
+  the message. Both need frag set up in the agent (`frag setup`).
+- A handoff without a message spends no turn: the line goes into `--append-system-prompt`
+  (Claude) or `-c developer_instructions=` (Codex, after the user's own from its `config.toml`;
+  one set in a Codex profile is not read). Agy, and news for a session that continues, need a
+  message: `write a first message to hand over`.
+- The `agent_links` row is stored only when the agent starts: a new Claude session and a continued
+  one with their native id, `since_item` 0 for a handoff and for news the last item of the native
+  session (lower when another agent's later work was indexed before it). Ingest strips the line
+  from every user message.
+- While the agent runs, `active_sessions/<session>.<agent>.lock` is held: the list shows the session
+  as open, and the same agent cannot open it twice.
+- When the agent ends or crashes, frag restores the terminal modes, takes the foreground back and
+  turns off the alternate screen, mouse, focus and paste reports and the keyboard protocols.
+  `ctrl+c` belongs to the agent.
+
 ## 10. Transcript classification
 
 Parsers keep user prompts and replies separate from injected context. The store keeps
@@ -518,6 +551,7 @@ frag archive <session> | frag reopen <session>
 frag rename <session> <title...>       # set session title in frag (sets named=1)
 frag rm <session> [--native]           # to trash; --native also moves native files (interactive confirmation)
 frag attach <segment> <session>
+frag open [<session>] --agent A [--message M] [--no-news]  # run the agent in this terminal (§9.1)
 frag index [--full]                    # rescan native transcripts
 frag import [--agent A] [--list [--all]] [ID]  # bring an older native session into frag
 frag usage [agent] [--json]            # live subscription quotas + local frag.db stats

@@ -2,7 +2,7 @@
 
 use crate::adapters::{self, Adapter};
 use crate::config::{Config, Paths};
-use crate::model::{AgentKind, ItemKind, ParseOutput};
+use crate::model::{AgentKind, ItemKind, ParseOutput, ParsedItem};
 use crate::{curation, noise};
 use crate::store::{IngestState, SegmentUpsert, Store, segment_id};
 use anyhow::{Context, Result, bail, ensure};
@@ -134,6 +134,10 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
     } else {
         None
     };
+    // A return with news sends the line again, later in a session that is already linked.
+    for item in parsed.items.iter_mut().filter(|item| item.kind == ItemKind::User) {
+        strip_link(item);
+    }
 
     for it in &mut parsed.items {
         if it.kind == ItemKind::User && it.text.as_deref().is_some_and(|t| noise::matches_any(t, extra_noise)) {
@@ -212,17 +216,23 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
     Ok(FileReport { changed: true, items_inserted: inserted, unknown_records: parsed.unknown_records })
 }
 
-fn strip_first_user_link(parsed: &mut ParseOutput) -> Option<String> {
-    let first = parsed.items.iter_mut().find(|item| item.kind == ItemKind::User)?;
-    let (link, prompt) = noise::split_link_line(first.text.as_deref()?)?;
+/// Takes the handoff line off a user item and returns its link.
+fn strip_link(item: &mut ParsedItem) -> Option<String> {
+    let (link, prompt) = noise::split_link_line(item.text.as_deref()?)?;
     let link = link.to_string();
+    let prompt = prompt.trim_start_matches('\n');
     if prompt.trim().is_empty() {
-        first.kind = ItemKind::Injected;
-        first.starts_turn = false;
-        first.text = None;
+        item.kind = ItemKind::Injected;
+        item.starts_turn = false;
+        item.text = None;
     } else {
-        first.text = Some(noise::user_text(prompt));
+        item.text = Some(noise::user_text(prompt));
     }
+    Some(link)
+}
+
+fn strip_first_user_link(parsed: &mut ParseOutput) -> Option<String> {
+    let link = strip_link(parsed.items.iter_mut().find(|item| item.kind == ItemKind::User)?)?;
     if !parsed.meta.custom_title {
         parsed.meta.title = curation::title_source(&parsed.items).map(|t| noise::one_line(t, 80)).filter(|t| !t.is_empty());
     }
@@ -556,6 +566,17 @@ mod tests {
             assert!(items.iter().all(|i| !i.text.as_deref().unwrap_or("").contains("[frag:")));
             assert!(items.iter().any(|i| i.kind == ItemKind::User && i.text.as_deref() == Some("Actual prompt")));
         }
+
+        // A return with news sends the line again, later in the same native session.
+        let id = nid("link");
+        let path = paths.agent_root(AgentKind::Claude).join(format!("projects/w/{id}.jsonl"));
+        let later = U1.replace("u1", "u9").replace("hello pelican", "[frag:9c1e44d0] Call handoff first.\\n\\nAnd the news");
+        std::fs::OpenOptions::new().append(true).open(&path)?.write_all(format!("{later}\n").as_bytes())?;
+        run(&store, &paths, &cfg, false)?;
+        let sid = store.segment(&segment_id(AgentKind::Claude, &id))?.unwrap().session_id.unwrap();
+        let items = store.session_items(&sid, false)?;
+        assert!(items.iter().all(|i| !i.text.as_deref().unwrap_or("").contains("[frag:")), "{items:?}");
+        assert!(items.iter().any(|i| i.text.as_deref() == Some("And the news")), "{items:?}");
 
         let id = nid("other");
         let path = paths.agent_root(AgentKind::Claude).join(format!("projects/w/{id}.jsonl"));

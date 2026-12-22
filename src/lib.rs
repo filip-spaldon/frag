@@ -20,6 +20,7 @@ mod mcp;
 mod memory;
 mod model;
 mod noise;
+mod open;
 mod query_child;
 mod settings;
 mod setup;
@@ -93,6 +94,18 @@ enum Cmd {
         /// Also move the native transcript files (interactive confirmation)
         #[arg(long)]
         native: bool,
+    },
+    /// Open a session, or a new one, in an agent in this terminal
+    Open {
+        session: Option<String>,
+        #[arg(long)]
+        agent: String,
+        /// The first message; it goes out with the handoff or the news
+        #[arg(long, allow_hyphen_values = true)]
+        message: Option<String>,
+        /// Continue without what other agents did since
+        #[arg(long)]
+        no_news: bool,
     },
     /// Move a segment into another session
     Attach { segment: String, session: String },
@@ -531,6 +544,7 @@ pub fn run() -> Result<()> {
             HostCmd::Crew => bail!("the crew is being rebuilt"),
         },
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
+        Some(Cmd::Open { session, agent, message, no_news }) => cli::open(session, agent, message, !no_news),
         None => tui::run(),
         Some(Cmd::Mcp { session, workspace }) => mcp::serve(session, workspace),
     }
@@ -579,6 +593,18 @@ mod tests {
             }
             _ => panic!("expected Memory Capture"),
         }
+    }
+
+    #[test]
+    fn parses_open() {
+        let cli = Cli::try_parse_from(["frag", "open", "--agent", "codex", "--message", "--help me", "--no-news"]).unwrap();
+        match cli.cmd {
+            Some(Cmd::Open { session: None, agent, message, no_news: true }) => {
+                assert_eq!((agent.as_str(), message.as_deref()), ("codex", Some("--help me")));
+            }
+            _ => panic!("expected Open"),
+        }
+        assert!(Cli::try_parse_from(["frag", "open", "abc"]).is_err(), "the agent is required");
     }
 
     #[test]

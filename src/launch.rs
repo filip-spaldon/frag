@@ -3,6 +3,7 @@
 pub use crate::adapters::Injection;
 use crate::adapters;
 use crate::config::Paths;
+use crate::model::AgentKind;
 use crate::store;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -87,6 +88,10 @@ fn active_session_lock_path(paths: &Paths, sid: &str) -> Result<PathBuf> {
     Ok(paths.active_sessions_dir().join(format!("{sid}.lock")))
 }
 
+fn agent_lock_path(paths: &Paths, sid: &str, agent: AgentKind) -> Result<PathBuf> {
+    Ok(active_session_lock_path(paths, sid)?.with_extension(format!("{agent}.lock")))
+}
+
 fn valid_lock_component(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
@@ -115,6 +120,11 @@ impl ActiveSessionLock {
     pub fn try_acquire(paths: &Paths, sid: &str) -> Result<Self> {
         let path = active_session_lock_path(paths, sid)?;
         Self::acquire(paths, path)
+    }
+
+    /// Held while `agent` runs this session in a window: another agent may join, the same one not.
+    pub fn try_acquire_agent(paths: &Paths, sid: &str, agent: AgentKind) -> Result<Self> {
+        Self::acquire(paths, agent_lock_path(paths, sid, agent)?)
     }
 
     pub fn try_acquire_workspace(paths: &Paths, workspace: &str, snap_id: &str) -> Result<Self> {
@@ -174,6 +184,11 @@ fn is_lock_held(path: &Path) -> bool {
     }
 }
 
+/// The agents a frag window runs this session with.
+pub fn running_agents(paths: &Paths, sid: &str) -> Vec<AgentKind> {
+    AgentKind::ALL.into_iter().filter(|&agent| agent_lock_path(paths, sid, agent).is_ok_and(|path| is_lock_held(&path))).collect()
+}
+
 /// Returns the set of session IDs currently open in any live frag window on this machine.
 pub fn active_session_ids(paths: &Paths) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
@@ -182,7 +197,13 @@ pub fn active_session_ids(paths: &Paths) -> std::collections::HashSet<String> {
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
         let Some(sid) = s.strip_suffix(".lock") else { continue };
-        if is_session_active(paths, sid) {
+        // `<sid>.<agent>.lock`: an agent runs the session.
+        let agent = sid.rsplit_once('.').and_then(|(sid, agent)| Some((sid, AgentKind::parse(agent)?)));
+        let (sid, active) = match agent {
+            Some((sid, _)) => (sid, is_lock_held(&entry.path())),
+            None => (sid, is_session_active(paths, sid)),
+        };
+        if active {
             out.insert(sid.to_string());
         }
     }

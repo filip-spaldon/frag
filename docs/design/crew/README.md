@@ -1,28 +1,15 @@
-# Crew TUI design reference
+# Crew window: reference screens
 
-These screens are the agreed look of the crew list, dialogs and console. Build and review crew UI
-against them, not against a text description. They are frozen frames of the Claude design
-"frag TUI" (rows "frag Crew"), about 160x40 cells; `narrow` is 64 columns wide.
-
-- `<screen>.png`: the look (colors, borders, spacing, emphasis).
-- `<screen>.txt`: the same content as text. `~` alone marks a fill: what follows is right-aligned,
-  or the line is a rule. `HDR`, `BODY`, `CARD`, `FOOT` name the region.
+The agreed look of the crew window (SPEC, "Crew window"). Compare every change of it with captures of the real
+TUI beside these screens. `<screen>.txt` is the content, 80x24 unless named; `<screen>.png` is the same screen
+with its colors (from the terminal's 16, here Tokyo Night). The interface is English; the messages are the user's.
 
 | Screen | Shows |
 |---|---|
-| `list` | session list, State column, a crew that needs you, the toast |
-| `new`, `preset`, `continue` | New session, saving a preset, continuing a native session |
-| `route`, `clarify`, `console`, `done` | Chat: routing, an answered question, a failed test, the report |
-| `question`, `approve`, `rate`, `approvals` | cards: question, approval, rate limit, `/approvals` picker |
-| `model`, `roles` | Roles tab with the model and the agent picker |
-| `plan`, `diff`, `git` | Plan tab, Diff tab with snapshots and in git mode |
-| `narrow` | the console in a narrow terminal |
-
-## Decisions that override the drawings
-
-- Crews have no token or time limit. Tokens (without cache reads) and time are plain figures.
-- Every figure, model and effort is live from the agent (see SPEC.md). The names drawn here are
-  samples.
-- Nothing resumes a native session; "Continue as crew" seeds the crew from frag's history.
-- Colors come from the 16 terminal colors in `src/tui/theme.rs`; the PNGs use Tokyo Night.
-- A notification toast is the desktop's `notify-send`, not a widget in the TUI.
+| `chat` | the conversation: one answer per turn, roles only as lines below it |
+| `card` | a role asks for a permission |
+| `detail` | `enter`: everything of one turn |
+| `changes` | `enter`, `c`: the files the crew changed, outside files with undo, "also changed" folded |
+| `open-items` | what a job left open stays above the line until it is solved or dismissed |
+| `quit` | `q` in the list while a crew works |
+| `narrow` | 50x30 with a card |

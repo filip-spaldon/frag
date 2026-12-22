@@ -7,7 +7,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Region { Detail, Preview, Dialog, HelpRight, Input }
+pub(super) enum Region { Detail, Preview, Dialog, HelpRight, Input, Crew, Message }
 
 #[derive(PartialEq, Eq)]
 struct Row {

@@ -1,7 +1,7 @@
 //! Render tests (ratatui TestBackend) and key-handling state tests over an in-memory store.
 
 use super::app::*;
-use super::crew_log::NewCrew;
+use super::crew_window::NewCrew;
 use super::ui;
 use crate::crew::db::{self, Kind};
 use crate::crew::def::{CrewDef, Mode};
@@ -4315,6 +4315,8 @@ fn a_session_of_another_account_says_so_in_its_row() {
 
 // ---------- crews ----------
 
+mod crew;
+
 /// A crew in the session of `login_flow` that no process runs. Its store is the file every process opens.
 fn crewed() -> (Fx, String, std::path::PathBuf) {
     let (mut f, _, folder) = login_flow();
@@ -4375,77 +4377,6 @@ fn the_list_shows_what_a_crew_does() {
 }
 
 #[test]
-fn a_crew_opens_its_log_and_takes_a_message() {
-    let (mut f, sid, folder) = crewed();
-    crew_does(&mut f.app, &sid, db::State::Paused);
-    f.app.on_key(code(KeyCode::Enter));
-    for (w, h) in [(120, 30), (60, 16), (160, 8)] {
-        let out = render(&mut f.app, w, h);
-        assert!(["build it", "paused", "> add the button", "Go on", "Back"].iter().all(|text| out.contains(text)), "{w}x{h}: {out}");
-    }
-    // Letters are text here; the keys of the list do nothing.
-    type_str(&mut f.app, "q x");
-    f.app.on_paste("\nmore");
-    f.app.on_key(code(KeyCode::Enter));
-    let Some(Pending::Crew { session, command, lost: None }) = f.app.pending.take() else { panic!("no message") };
-    assert_eq!((&session, &command), (&sid, &Some(db::Command::Message("q x\nmore".into()))));
-    // Without its process the message stays in the line.
-    let hosts = f.app.hosts.take();
-    f.app.execute(Pending::Crew { session, command, lost: None });
-    assert!(f.app.msg.as_ref().unwrap().err);
-    assert!(render(&mut f.app, 120, 30).contains("(2 lines)"));
-
-    f.app.hosts = hosts;
-    crew_host(&mut f, &sid, &folder);
-    f.app.on_key(code(KeyCode::Enter));
-    let pending = f.app.pending.take().unwrap();
-    f.app.execute(pending);
-    let runner = Store::open(&f.app.ctx.paths.db).unwrap();
-    let (id, command) = db::take(&runner.conn, &sid).unwrap().unwrap();
-    assert_eq!(command, db::Command::Message("q x\nmore".into()));
-    event(&f.app, &sid, Kind::Answer, "It is there.");
-    db::finish(&runner.conn, id, &Err(anyhow::anyhow!("the crew is closed"))).unwrap();
-    look(&mut f.app);
-    assert_eq!(f.app.msg.as_ref().unwrap().text, "the crew is closed");
-    f.app.msg = None;
-    let out = render(&mut f.app, 120, 30);
-    assert!(out.contains("It is there.") && out.contains("(2 lines)"), "{out}");
-    f.app.on_key(code(KeyCode::Esc));
-    assert!(matches!(f.app.screen, Screen::List) && !f.app.quit);
-}
-
-#[test]
-fn a_message_its_process_did_not_take_is_sent_again() {
-    let (mut f, sid, folder) = crewed();
-    crew_host(&mut f, &sid, &folder);
-    f.app.on_key(code(KeyCode::Enter));
-    type_str(&mut f.app, "go");
-    f.app.on_key(code(KeyCode::Enter));
-    let pending = f.app.pending.take().unwrap();
-    f.app.execute(pending);
-    std::fs::remove_file(f.app.hosts.as_ref().unwrap().join("c1.json")).unwrap();
-    look(&mut f.app);
-    assert!(matches!(&f.app.pending, Some(Pending::Crew { command: Some(db::Command::Message(text)), lost: Some(_), .. }) if text == "go"));
-}
-
-#[test]
-fn a_long_crew_log_scrolls_and_stays_at_its_end() {
-    let (mut f, sid, _) = crewed();
-    for n in 0..60 { event(&f.app, &sid, Kind::Answer, &format!("answer {n}.")); }
-    f.app.show_crew(&sid, true);
-    let out = render(&mut f.app, 80, 20);
-    assert!(out.contains("answer 59.") && !out.contains("answer 30."), "{out}");
-    f.app.on_key(code(KeyCode::PageUp));
-    f.app.on_key(code(KeyCode::Up));
-    let out = render(&mut f.app, 80, 20);
-    assert!(!out.contains("answer 59.") && out.contains("answer 40."), "{out}");
-    // Its own window has no list behind it.
-    assert!(out.contains("Close"));
-    f.app.on_key(code(KeyCode::Esc));
-    assert!(f.app.quit);
-}
-
-#[test]
 fn the_open_dialog_starts_a_crew() {
     let (mut f, sid, folder) = login_flow();
     f.app.ctx.cfg.crews.insert("small".into(), toml::toml! {
@@ -4479,10 +4410,15 @@ fn a_started_crew_is_in_the_list_and_keeps_its_message_when_no_process_starts() 
     f.app.ctx.store = Store::open(&f.app.ctx.paths.db).unwrap();
     let command = Some(db::Command::Message("go".into()));
     f.app.execute(Pending::NewCrew(NewCrew { session: None, name: "default".into(), mode: Mode::Ask, cwd: folder, command }));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while f.app.msg.as_ref().is_none_or(|msg| !msg.err) {
+        assert!(std::time::Instant::now() < end, "no answer");
+        f.app.tick_crew();
+    }
     assert!(f.app.msg.as_ref().unwrap().text.contains("no folder for background agents"));
-    let Screen::Crew(log) = &f.app.screen else { panic!("no window") };
-    let sid = log.session.clone();
-    assert_eq!(log.input.text(), "go");
+    let Screen::Crew(window) = &f.app.screen else { panic!("no window") };
+    let sid = window.session.clone();
+    assert_eq!(window.input.text(), "go");
     assert_eq!(db::load(&f.app.ctx.store.conn, &sid).unwrap().def.mode, Mode::Ask);
     f.app.on_key(code(KeyCode::Esc));
     assert!(f.app.sessions.iter().any(|s| s.id == sid), "it is in the list");

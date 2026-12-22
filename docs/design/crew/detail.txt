@@ -1,0 +1,24 @@
+ kvoty · default · auto                                ~/Projects/frag · dev +3
+
+ ❯ pridaj 5h, 7d a 3P 7d
+
+ Coordinator · Claude                                                     12:49
+   Pozriem, kde sa kvoty kreslia.
+   → Executor: Show all three quota windows in the crew header.
+
+ Executor · Codex                                                         12:49
+   $ cargo test --offline --quiet
+   changed 8 files · c shows them
+   Reports done:
+   The header shows 5h, 7d and 3P 7d.
+
+ Coordinator · Claude                                                     12:49
+   → Tester: check the changes
+
+ Tester · Claude                                                          12:49
+   $ cargo test --offline --quiet
+   Reports done:
+   Tests ran.
+
+ Coordinator · Claude                                                     12:49
+ ↑↓ Scroll   c Changes   esc Back

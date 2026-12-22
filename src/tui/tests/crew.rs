@@ -1,0 +1,513 @@
+//! The crew window: what its database holds goes in, keys and the screen come out.
+
+use super::*;
+use crate::crew::Tokens;
+use crate::crew::db::{Card, Command, Decision, Entry, JobState, Scope, Seen};
+use crate::crew::flow::NewJob;
+use crate::crew::policy::{OwnedKind, OwnedRequest};
+use crate::crew::record::{Recorder, RefMove};
+use crate::crew::report::{Outcome, Report};
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// A crew with a process, its window, and a connection of its own as the runner has one.
+struct Crew {
+    f: Fx,
+    sid: String,
+    folder: PathBuf,
+    runner: Store,
+}
+
+fn crew() -> Crew {
+    let (mut f, sid, folder) = crewed();
+    crew_host(&mut f, &sid, &folder);
+    let runner = Store::open(&f.app.ctx.paths.db).unwrap();
+    f.app.show_crew(&sid, false);
+    Crew { f, sid, folder, runner }
+}
+
+impl Crew {
+    fn write(&self, new: Entry) -> i64 { db::event(&self.runner.conn, &self.sid, new).unwrap() }
+
+    fn turn(&self, role: &str, job: Option<i64>, payload: Value) -> i64 { self.write(Entry::new(Kind::Turn, "PROMPT").role(role).job(job).with(payload)) }
+
+    /// A message of the user and the turn that takes it.
+    fn asks(&self, text: &str) -> i64 {
+        let takes = self.write(Entry::new(Kind::User, text));
+        self.turn("coordinator", None, json!({"takes": takes, "message": text}))
+    }
+
+    fn answers(&self, turn: i64, text: &str) {
+        self.write(Entry::new(Kind::Answer, text).role("coordinator").parent(turn).with(json!({"open": []})));
+        self.write(Entry::new(Kind::TurnEnd, "").role("coordinator").parent(turn));
+    }
+
+    fn job(&self, id: i64, role: &str, state: JobState, report: Option<Report>) {
+        let conn = &self.runner.conn;
+        db::add_job(conn, &self.sid, id, &NewJob { role: role.into(), instruction: "Show all three.".into(), files: Vec::new() }).unwrap();
+        self.write(Entry::new(Kind::Job, "Show all three.").role(role).job(Some(id)));
+        db::set_job(conn, &self.sid, id, JobState::Runs).unwrap();
+        db::set_job(conn, &self.sid, id, state).unwrap();
+        let seen = Seen { tokens: Tokens { new: 40_000, cached: 900_000, out: 1_000 }, ..Seen::default() };
+        db::set_seen(conn, &self.sid, id, &seen).unwrap();
+        if let Some(report) = report { db::set_report(conn, &self.sid, id, &report).unwrap(); }
+    }
+
+    fn asks_for(&self, role: &str, line: &str, lasting: bool) -> i64 {
+        let request = OwnedRequest { kind: OwnedKind::Command(line.into()), cwd: self.folder.clone(), agent_note: Some("the user wants it installed".into()) };
+        db::add_card(&self.runner.conn, &self.sid, role, 1, &Card::Permission { what: line.into(), request, lasting }).unwrap()
+    }
+
+    /// What the window shows once it has looked at the database.
+    fn see(&mut self, w: u16, h: u16) -> String {
+        look(&mut self.f.app);
+        render(&mut self.f.app, w, h)
+    }
+
+    fn key(&mut self, key: KeyCode) { self.f.app.on_key(code(key)); }
+
+    fn press(&mut self, c: char) { self.f.app.on_key(ch(c)); }
+
+    /// The next command the crew's process gets.
+    fn told(&mut self) -> Command {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some((id, command)) = db::take(&self.runner.conn, &self.sid).unwrap() {
+                db::finish(&self.runner.conn, id, &Ok(())).unwrap();
+                return command;
+            }
+            assert!(Instant::now() < end, "nothing was sent: {:?}", self.f.app.msg.as_ref().map(|m| &m.text));
+            std::thread::sleep(Duration::from_millis(20));
+            self.f.app.tick_crew();
+        }
+    }
+
+    fn told_nothing(&mut self) {
+        std::thread::sleep(Duration::from_millis(100));
+        look(&mut self.f.app);
+        assert!(self.f.app.pending.is_none());
+        assert_eq!(db::take(&self.runner.conn, &self.sid).unwrap(), None);
+    }
+}
+
+fn report(status: Outcome, did: &str, not_done: &[&str]) -> Report {
+    Report { status, did: did.into(), not_done: not_done.iter().map(|item| item.to_string()).collect(), why: String::new(),
+        checks: Vec::new(), waits_for: Vec::new() }
+}
+
+#[test]
+fn one_answer_per_turn() {
+    let mut c = crew();
+    let turn = c.asks("add the quotas");
+    for n in 1..=5 { c.write(Entry::new(Kind::Said, &format!("step {n} of it")).role("coordinator").parent(turn)); }
+    c.answers(turn, "All **three** are there.");
+    let out = c.see(100, 30);
+    assert!(out.contains("❯ add the quotas") && out.contains("All three are there.") && !out.contains("of it"), "{out}");
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 30);
+    assert!((1..=5).all(|n| out.contains(&format!("step {n} of it"))) && out.contains("All three are there."), "{out}");
+    assert!(!out.contains("PROMPT"), "{out}");
+    c.key(KeyCode::Esc);
+    let out = c.see(100, 30);
+    assert!(matches!(c.f.app.screen, Screen::Crew(_)) && !out.contains("of it"), "{out}");
+}
+
+#[test]
+fn role_text_never_in_the_conversation() {
+    let mut c = crew();
+    let turn = c.asks("add the quotas");
+    c.write(Entry::new(Kind::Said, "LEAD-SAYS").role("coordinator").parent(turn));
+    let checked = Report { checks: vec!["ROLE-CHECKED".into()], ..report(Outcome::Done, "ROLE-DID", &[]) };
+    // frag knows better than the role: the line says what frag says.
+    c.job(1, "executor", JobState::Partial, Some(checked));
+    let work = c.turn("executor", Some(1), json!({}));
+    c.write(Entry::new(Kind::Said, "ROLE-SAYS").role("executor").job(Some(1)).parent(work));
+    c.write(Entry::new(Kind::Error, "ROLE-BROKE").role("executor").job(Some(1)).parent(work));
+    c.write(Entry::new(Kind::Result, "ROLE-DID").role("executor").job(Some(1)).with(json!({"status": "done", "open": []})));
+    let results = c.turn("coordinator", None, json!({"results": [1]}));
+    c.answers(results, "All there.");
+    let out = c.see(100, 30);
+    assert!(out.contains("Executor  Codex") && out.contains("partial") && out.contains("41k") && out.contains("All there."), "{out}");
+    assert!(!out.contains("ROLE-") && !out.contains("LEAD-") && !out.contains("Show all three."), "{out}");
+    // The job's line leads to all of it.
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 40);
+    assert!(["ROLE-SAYS", "ROLE-DID", "ROLE-CHECKED", "ROLE-BROKE", "Show all three.", "Reports done"].iter().all(|text| out.contains(text)), "{out}");
+    assert!(!out.contains("LEAD-"), "{out}");
+}
+
+#[test]
+fn an_answer_stands_under_the_message_it_belongs_to() {
+    let mut c = crew();
+    let first = c.asks("first");
+    // Written while the crew works.
+    c.write(Entry::new(Kind::User, "second"));
+    c.answers(first, "one is done");
+    let out = c.see(100, 30);
+    let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("no {text}: {out}"));
+    assert!(at("❯ first") < at("one is done") && at("one is done") < at("❯ second"), "{out}");
+    // A turn nobody asked for has an answer of its own.
+    let own = c.turn("coordinator", None, json!({"own": true}));
+    c.answers(own, "the server ended");
+    let out = c.see(100, 30);
+    assert!(out.contains("one is done") && out.contains("the server ended"), "{out}");
+}
+
+#[test]
+fn open_items_stay_visible() {
+    let mut c = crew();
+    let turn = c.asks("write it down");
+    c.job(1, "tester", JobState::Partial, Some(report(Outcome::Done, "", &["the README"])));
+    c.job(2, "executor", JobState::Partial, Some(report(Outcome::Done, "", &["the changelog"])));
+    c.answers(turn, "Nearly done.");
+    assert!(c.see(100, 30).contains("Tester: not done: the README"));
+    // Also under later answers.
+    let turn = c.asks("something else");
+    c.answers(turn, "Sure.");
+    let out = c.see(100, 30);
+    let item = out.find("Tester: not done: the README").expect("open item");
+    assert!(item > out.find("Sure.").unwrap() && out.contains("Executor: not done: the changelog"), "{out}");
+    // Solved.
+    db::set_report(&c.runner.conn, &c.sid, 2, &report(Outcome::Done, "", &[])).unwrap();
+    let out = c.see(100, 30);
+    assert!(!out.contains("the changelog") && out.contains("the README"), "{out}");
+    // Dismissed.
+    c.key(KeyCode::Up);
+    c.press('x');
+    assert_eq!(c.told(), Command::Dismiss(1));
+    db::dismiss(&c.runner.conn, &c.sid, 1).unwrap();
+    assert!(!c.see(100, 30).contains("the README"));
+}
+
+#[test]
+fn card_shows_who_what_why() {
+    let mut c = crew();
+    c.asks("install it");
+    let line = "cargo install --offline --locked --path .";
+    let first = c.asks_for("coordinator", line, true);
+    for (w, h) in [(120, 30), (60, 16), (50, 30), (160, 8)] {
+        let out = c.see(w, h);
+        let flat = out.split(|c: char| c.is_whitespace() || c == '│').filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("Coordinator (Claude) wants to run a command outside the project") && flat.contains(line), "{w}x{h}: {out}");
+        assert!(flat.contains("1 once · 2 until the crew ends · 3 no, say why") && out.contains("build it"), "{w}x{h}: {out}");
+    }
+    assert!(c.see(120, 30).contains("the user wants it installed"));
+
+    // It appeared just now: the key belongs to what was typed before.
+    let gone = |c: &Crew, card| db::settle(&c.runner.conn, card, None).unwrap();
+    gone(&c, first);
+    let second = c.asks_for("executor", line, true);
+    c.see(100, 30);
+    c.press('1');
+    c.told_nothing();
+    c.key(KeyCode::Backspace);
+    // Pasted text never answers.
+    c.f.app.on_paste("1");
+    c.told_nothing();
+    // Nor does a digit in a message.
+    c.press('2');
+    c.told_nothing();
+    c.key(KeyCode::Backspace);
+    c.key(KeyCode::Backspace);
+    c.press('1');
+    assert_eq!(c.told(), Command::Decide { request: second, decision: Decision::Allow, scope: Scope::Once });
+
+    gone(&c, second);
+    let third = c.asks_for("executor", line, true);
+    c.see(100, 30);
+    std::thread::sleep(Duration::from_millis(310));
+    c.press('2');
+    assert_eq!(c.told(), Command::Decide { request: third, decision: Decision::Allow, scope: Scope::Crew });
+
+    // What cannot be allowed for longer is not offered.
+    gone(&c, third);
+    let fourth = c.asks_for("executor", line, false);
+    let out = c.see(100, 30);
+    assert!(out.contains("1 once · 3 no, say why"), "{out}");
+    std::thread::sleep(Duration::from_millis(310));
+    c.press('2');
+    c.told_nothing();
+    c.key(KeyCode::Backspace);
+    c.press('3');
+    type_str(&mut c.f.app, "not 1 now");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Decide { request: fourth, decision: Decision::Deny { reason: "not 1 now".into() }, scope: Scope::Once });
+}
+
+fn save(c: &Crew, recorder: Option<&Recorder>, runtime: Value) {
+    let saved = db::load(&c.runner.conn, &c.sid).unwrap();
+    let state = db::SavedState { state: saved.state, def: &saved.def, flow: &saved.flow, recorder, runtime };
+    db::checkpoint(&c.runner.conn, &c.sid, &state).unwrap();
+}
+
+/// A turn that changed a file of the project and one beside it, as the recorder has it.
+fn changed(c: &Crew, turn: i64, outside: &Path) {
+    let paths = &c.f.app.ctx.paths;
+    let mut recorder = Recorder::open(&c.folder, paths, &c.sid).unwrap();
+    recorder.begin(turn).unwrap();
+    recorder.before(turn, &[outside.to_owned()]).unwrap();
+    std::fs::write(c.folder.join("quota.rs"), "fn quota() {}\n").unwrap();
+    std::fs::write(outside, "new\n").unwrap();
+    recorder.after(turn, &[outside.to_owned()]).unwrap();
+    let (mut files, _) = recorder.end(turn).unwrap();
+    save(c, Some(&recorder), json!({}));
+    let mut other = files[0].clone();
+    (other.path, other.named) = (c.f.dir.path().join("meanwhile.txt"), false);
+    files.push(other);
+    let refs = [RefMove { name: "refs/heads/dev".into(), from: Some("1f2e3d4a5b".into()), to: Some("5a6b7c8d9e".into()) }];
+    c.write(Entry::new(Kind::Changes, "").role("coordinator").parent(turn).with(json!({"files": files, "refs": refs})));
+}
+
+#[test]
+fn changes_view() {
+    let mut c = crew();
+    let outside = c.f.dir.path().join("notes.txt");
+    std::fs::write(&outside, "old\n").unwrap();
+    let turn = c.asks("change them");
+    changed(&c, turn, &outside);
+    c.answers(turn, "Changed.");
+    c.see(100, 30);
+    c.key(KeyCode::Enter);
+    c.press('c');
+    let out = c.see(100, 30);
+    assert!(["Project", "quota.rs", "Outside the project", "notes.txt", "1 file also changed", "refs/heads/dev", "1f2e3d4 → 5a6b7c8"]
+        .iter().all(|text| out.contains(text)), "{out}");
+    assert!(!out.contains("meanwhile.txt"), "folded: {out}");
+    // Git undoes what is in the project.
+    c.press('u');
+    let out = c.see(100, 30);
+    assert!(out.contains("use git"), "{out}");
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 30);
+    assert!(out.contains("+fn quota() {}"), "{out}");
+    c.key(KeyCode::Esc);
+    // Outside it frag does, after a look at what goes.
+    c.key(KeyCode::Down);
+    c.press('u');
+    let out = c.see(100, 30);
+    assert!(out.contains("-old") && out.contains("+new") && out.contains("Bring it back"), "{out}");
+    c.key(KeyCode::Esc);
+    c.told_nothing();
+    c.press('u');
+    c.press('y');
+    assert_eq!(c.told(), Command::Undo { turn, path: outside.clone() });
+    // The log says what was undone, not the key.
+    assert!(!c.see(100, 30).contains("brought back"));
+    c.write(Entry::new(Kind::Notice, &format!("The user brought back {} as it was before.", outside.display())));
+    assert!(c.see(100, 30).contains("brought back"));
+    c.press('u');
+    assert!(c.see(100, 30).contains("brought back already"));
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 30);
+    assert!(out.contains("meanwhile.txt"), "{out}");
+}
+
+#[test]
+fn a_crew_takes_messages_and_goes_on() {
+    let (mut f, sid, folder) = crewed();
+    crew_does(&mut f.app, &sid, db::State::Paused);
+    f.app.on_key(code(KeyCode::Enter));
+    for (w, h) in [(120, 30), (60, 16), (160, 8)] {
+        let out = render(&mut f.app, w, h);
+        assert!(["build it", "paused", "❯ add the button", "Go on", "List"].iter().all(|text| out.contains(text)), "{w}x{h}: {out}");
+    }
+    // Letters are text here; the keys of the list do nothing.
+    type_str(&mut f.app, "c x 1");
+    f.app.on_paste("\nmore");
+    let runner = Store::open(&f.app.ctx.paths.db).unwrap();
+    let mut c = Crew { f, sid, folder, runner };
+    // Without its process the message stays in the line.
+    let hosts = c.f.app.hosts.take();
+    c.key(KeyCode::Enter);
+    let end = Instant::now() + Duration::from_secs(10);
+    while c.f.app.msg.as_ref().is_none_or(|msg| !msg.err) {
+        assert!(Instant::now() < end, "no error");
+        c.f.app.tick_crew();
+    }
+    let out = render(&mut c.f.app, 120, 30);
+    assert!(out.contains("❯ c x 1") && out.contains("more"), "{out}");
+    c.f.app.hosts = hosts;
+    let (sid, folder) = (c.sid.clone(), c.folder.clone());
+    crew_host(&mut c.f, &sid, &folder);
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Message("c x 1\nmore".into()));
+    // An empty line lets a paused crew go on.
+    c.see(120, 30);
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Pause(false));
+    c.f.app.on_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
+    assert!(matches!(c.f.app.screen, Screen::List) && !c.f.app.quit);
+}
+
+#[test]
+fn a_refused_message_stands_in_the_line_again() {
+    let mut c = crew();
+    type_str(&mut c.f.app, "go");
+    c.key(KeyCode::Enter);
+    let end = Instant::now() + Duration::from_secs(10);
+    let id = loop {
+        c.f.app.tick_crew();
+        if let Some((id, _)) = db::take(&c.runner.conn, &c.sid).unwrap() { break id; }
+        assert!(Instant::now() < end, "nothing was sent");
+    };
+    db::finish(&c.runner.conn, id, &Err(anyhow::anyhow!("the crew is closed"))).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let out = c.see(100, 30);
+    assert!(out.contains("the crew is closed"), "{out}");
+    c.f.app.msg = None;
+    assert!(c.see(100, 30).contains("❯ go"));
+}
+
+#[test]
+fn a_message_its_process_did_not_take_is_sent_again() {
+    let mut c = crew();
+    type_str(&mut c.f.app, "go");
+    c.key(KeyCode::Enter);
+    // The window gave it to a process that goes before it takes it.
+    let hosts = c.f.app.hosts.clone().unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    let waits = |c: &Crew| c.runner.conn.query_row("SELECT COUNT(*) FROM crew_inbox WHERE status='waits'", [], |row| row.get::<_, i64>(0)).unwrap();
+    while waits(&c) == 0 { assert!(Instant::now() < end, "nothing was sent"); }
+    std::thread::sleep(Duration::from_millis(50));
+    c.f.app.tick_crew();
+    std::fs::remove_file(hosts.join("c1.json")).unwrap();
+    look(&mut c.f.app);
+    let (sid, folder) = (c.sid.clone(), c.folder.clone());
+    crew_host(&mut c.f, &sid, &folder);
+    assert_eq!(c.told(), Command::Message("go".into()));
+    c.told_nothing();
+}
+
+#[test]
+fn a_command_whose_process_went_while_it_did_it_is_not_repeated() {
+    // The next process may have marked it already, or none runs.
+    for next in [false, true] {
+        let mut c = crew();
+        type_str(&mut c.f.app, "go");
+        c.key(KeyCode::Enter);
+        let end = Instant::now() + Duration::from_secs(10);
+        while db::take(&c.runner.conn, &c.sid).unwrap().is_none() { assert!(Instant::now() < end, "nothing was sent"); }
+        std::thread::sleep(Duration::from_millis(50));
+        c.f.app.tick_crew();
+        if next { db::cancel_old(&c.runner.conn, &c.sid).unwrap(); } else {
+            std::fs::remove_file(c.f.app.hosts.clone().unwrap().join("c1.json")).unwrap();
+        }
+        let out = c.see(100, 30);
+        assert!(out.contains("unknown outcome: look at the log before you repeat it") && !out.contains("try again"), "{next}: {out}");
+        c.told_nothing();
+    }
+}
+
+#[test]
+fn what_the_coordinator_left_open_is_listed_once_and_can_go() {
+    let mut c = crew();
+    let turn = c.asks("install it");
+    c.write(Entry::new(Kind::Command, "cargo install").role("coordinator").parent(turn).with(json!({"exit": 101})));
+    let mut seen = Seen::default();
+    seen.background_failures.insert("t1".into(), "cargo install failed".into());
+    save(&c, None, json!({"coordinator": seen}));
+    c.write(Entry::new(Kind::Answer, "It broke.").role("coordinator").parent(turn).with(json!({"open": seen.coordinator_items()})));
+    let out = c.see(100, 30);
+    assert_eq!(out.matches("cargo install failed").count(), 1, "{out}");
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    let out = c.see(100, 30);
+    assert!(["Coordinator · Claude", "cargo install failed", "exit 101"].iter().all(|text| out.contains(text)), "{out}");
+    c.key(KeyCode::Esc);
+    c.press('x');
+    assert_eq!(c.told(), Command::Dismiss(0));
+}
+
+#[test]
+fn a_long_conversation_scrolls_and_stays_at_its_end() {
+    let mut c = crew();
+    for n in 0..60 {
+        let turn = c.asks(&format!("question {n}."));
+        c.answers(turn, &format!("answer {n}."));
+    }
+    let out = c.see(80, 20);
+    assert!(out.contains("answer 59.") && !out.contains("answer 50."), "{out}");
+    c.key(KeyCode::PageUp);
+    c.key(KeyCode::PageUp);
+    let out = c.see(80, 20);
+    assert!(!out.contains("answer 59.") && out.contains("answer 49."), "{out}");
+    // What comes in does not move what the user reads.
+    c.asks("one more");
+    assert_eq!(c.see(80, 20), out);
+    for _ in 0..3 { c.key(KeyCode::PageDown); }
+    assert!(c.see(80, 20).contains("❯ one more"));
+}
+
+#[test]
+fn the_mode_changes_once_the_choice_rests() {
+    let mut c = crew();
+    assert!(c.see(100, 30).contains("build it · default · auto"));
+    let next = |c: &mut Crew| c.key(KeyCode::BackTab);
+    // Plan is only passed on the way.
+    next(&mut c);
+    next(&mut c);
+    let out = c.see(100, 30);
+    assert!(out.contains("bypass") && out.contains("the agents ask for nothing"), "{out}");
+    std::thread::sleep(Duration::from_millis(900));
+    c.told_nothing();
+    next(&mut c);
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(c.told(), Command::Mode(Mode::Ask));
+    c.see(100, 30);
+    for _ in 0..2 { next(&mut c); }
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Mode(Mode::Bypass));
+}
+
+#[test]
+fn a_click_chooses_and_opens_and_the_wheel_scrolls() {
+    let mut c = crew();
+    c.f.app.ctx.cfg.frag.mouse = true;
+    let turn = c.asks("add the quotas");
+    c.job(1, "executor", JobState::Done, Some(report(Outcome::Done, "ROLE-DID", &[])));
+    c.write(Entry::new(Kind::Result, "ROLE-DID").role("executor").job(Some(1)));
+    c.answers(turn, "All there.");
+    let out = c.see(80, 24);
+    let row = out.lines().position(|line| line.contains("Executor")).unwrap() as u16;
+    let mouse = |c: &mut Crew, kind| c.f.app.on_mouse(MouseEvent { kind, column: 6, row, modifiers: KeyModifiers::NONE });
+    let click = |c: &mut Crew| {
+        mouse(c, MouseEventKind::Down(MouseButton::Left));
+        mouse(c, MouseEventKind::Up(MouseButton::Left));
+    };
+    click(&mut c);
+    let out = c.see(80, 24);
+    assert!(out.contains("▌") && !out.contains("ROLE-DID"), "{out}");
+    std::thread::sleep(Duration::from_millis(460));
+    click(&mut c);
+    assert!(c.see(80, 24).contains("ROLE-DID"));
+    c.key(KeyCode::Esc);
+    for n in 0..20 {
+        let turn = c.asks(&format!("question {n}."));
+        c.answers(turn, &format!("answer {n}."));
+    }
+    assert!(c.see(80, 24).contains("answer 19."));
+    for _ in 0..3 { mouse(&mut c, MouseEventKind::ScrollUp); }
+    let out = c.see(80, 24);
+    assert!(!out.contains("answer 19.") && matches!(c.f.app.screen, Screen::Crew(_)), "{out}");
+}
+
+#[test]
+fn what_is_written_stays_when_the_window_is_left() {
+    let mut c = crew();
+    type_str(&mut c.f.app, "half a thought");
+    c.key(KeyCode::Esc);
+    assert!(matches!(c.f.app.screen, Screen::List));
+    let sid = c.sid.clone();
+    c.f.app.show_crew(&sid, false);
+    assert!(c.see(80, 24).contains("❯ half a thought"));
+    // A message on its way keeps frag open until the crew has it.
+    c.key(KeyCode::Enter);
+    c.key(KeyCode::Esc);
+    c.press('q');
+    assert!(!c.f.app.quit);
+    assert_eq!(c.told(), Command::Message("half a thought".into()));
+}

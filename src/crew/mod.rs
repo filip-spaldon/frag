@@ -14,6 +14,7 @@ pub mod record;
 pub mod report;
 pub mod runner;
 pub mod transcript;
+pub mod view;
 
 use serde::{Deserialize, Serialize};
 

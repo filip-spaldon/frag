@@ -1,7 +1,7 @@
 //! Rendering. Styles and text formats come from `theme` (ANSI palette only, `NO_COLOR` aware).
 
 use super::input::{self, Input};
-use super::{crew_log, open_dialog};
+use super::{crew_window, open_dialog};
 use crate::running::Place;
 use super::app::*;
 use super::role_form::{self, Ask, Field, RoleForm};
@@ -55,7 +55,7 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
     if matches!(app.screen, Screen::Detail(_)) {
         draw_detail(f, top, body, app);
     } else if matches!(app.screen, Screen::Crew(_)) {
-        crew_log::draw(f, top, body, app);
+        crew_window::draw(f, top, body, app);
     } else {
         draw_tabs(f, top, app);
         if let Some(s) = &app.search {
@@ -166,7 +166,7 @@ fn width(spans: &[Span]) -> usize {
 }
 
 /// `left` and `right` on one line of `w` columns; `right` is left out when both do not fit.
-fn spread(left: Vec<Span<'static>>, right: Vec<Span<'static>>, w: usize) -> Line<'static> {
+pub(super) fn spread(left: Vec<Span<'static>>, right: Vec<Span<'static>>, w: usize) -> Line<'static> {
     let (lw, rw) = (width(&left), width(&right));
     let mut spans = left;
     if lw + rw + 2 <= w {
@@ -326,10 +326,12 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         let mut v = vec![Span::raw("type to search   ")];
         v.extend(fit_hints(&[("↑↓", "Move", 1), ("enter", "Open", 0), ("tab", "Details at this prompt", 0), ("esc", "Close", 0)], w.saturating_sub(17)));
         Line::from(v)
-    } else if let Screen::Crew(log) = &app.screen {
-        let enter = if log.input.text().is_empty() && log.rests() { "Go on" } else { "Send" };
-        let esc = if log.alone { "Close" } else { "Back" };
-        Line::from(fit_hints(&[("enter", enter, 0), ("↑↓", "Scroll", 1), ("PgUp PgDn", "Page", 2), ("esc", esc, 0)], w))
+    } else if let Screen::Crew(window) = &app.screen {
+        let keys = window.hints(&app.ctx.cfg.keys.detach);
+        let keys: Vec<(&str, &str, u8)> = keys.iter().map(|(name, what, rank)| (name.as_str(), *what, *rank)).collect();
+        let mut line = vec![Span::raw(" ")];
+        line.extend(fit_hints(&keys, w.saturating_sub(1)));
+        Line::from(line)
     } else if let Screen::Detail(d) = &app.screen {
         if d.remote_snap.is_some() {
             Line::from(fit_hints(
@@ -1663,6 +1665,20 @@ pub(super) fn grapheme_cells(text: &str) -> Vec<(usize, usize)> {
     unicode_segmentation::UnicodeSegmentation::grapheme_indices(text, true)
         .map(|(i, g)| (i, if g.chars().any(char::is_control) { 1 } else { unicode_width::UnicodeWidthStr::width(g) }))
         .collect()
+}
+
+/// The head of `text` in at most `width` display cells, with a trailing … when cut.
+pub(super) fn head_fit(text: &str, width: usize) -> String {
+    let cells = grapheme_cells(text);
+    if cells.iter().map(|(_, w)| w).sum::<usize>() <= width { return text.to_owned(); }
+    let mut used = 1;
+    let mut end = 0;
+    for (n, (_, w)) in cells.iter().enumerate() {
+        used += w;
+        if used > width { break; }
+        end = cells.get(n + 1).map_or(text.len(), |(i, _)| *i);
+    }
+    format!("{}…", &text[..end])
 }
 
 /// Breaks a styled line into lines of at most `w` columns, at a space where one is near. Columns

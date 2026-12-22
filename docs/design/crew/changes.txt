@@ -1,0 +1,24 @@
+ kvoty · default · auto · changes                      ~/Projects/frag · dev +3
+
+ Project
+ ▌ M  CHANGELOG.md                                                      +40 −12
+   M  SPEC.md                                                           +40 −12
+   M  src/crew/view.rs                                                  +40 −12
+   M  src/live.rs                                                       +40 −12
+   A  src/tui/quota.rs                                                   +88 −0
+   M  src/tui/ui.rs                                                     +40 −12
+   M  src/usage.rs                                                      +40 −12
+ Outside the project
+   M  ~/.config/frag/config.toml                                          +2 −1
+   ▸ 2 files also changed
+ Refs
+   refs/heads/dev  1f2e3d4 → 5a6b7c8
+
+
+
+
+
+
+
+
+ enter Diff   u Undo   ↑↓ Move   esc Back

@@ -1,0 +1,183 @@
+//! What a window shows of a crew: its conversation as turns, the jobs with their times, what asks and what is open.
+
+use super::JobId;
+use super::db::{self, Card, Event, Kind, State};
+use super::def::{COORDINATOR, CrewDef};
+use crate::store::Store;
+use anyhow::Result;
+use std::collections::BTreeMap;
+
+pub struct Message {
+    pub id: i64,
+    pub text: String,
+    /// Stop dropped it before anybody read it.
+    pub dropped: bool,
+}
+
+/// What the crew did for one or more messages of the user, or by itself.
+#[derive(Default)]
+pub struct Turn {
+    pub messages: Vec<Message>,
+    /// The Coordinator has got the messages.
+    pub taken: bool,
+    pub events: Vec<Event>,
+    pub jobs: Vec<JobId>,
+}
+
+impl Turn {
+    /// The one message of the crew that the conversation shows: its answer, or what it asks the user.
+    pub fn answer(&self) -> Option<&Event> {
+        self.events.iter().rev().find(|event| matches!(event.kind, Kind::Answer | Kind::Question))
+    }
+}
+
+pub struct Job {
+    pub job: db::Job,
+    pub started: Option<i64>,
+    pub ended: Option<i64>,
+}
+
+pub struct View {
+    pub title: String,
+    pub cwd: String,
+    pub name: String,
+    pub def: CrewDef,
+    pub state: State,
+    pub turns: Vec<Turn>,
+    pub jobs: BTreeMap<JobId, Job>,
+    pub cards: Vec<(i64, String, Card)>,
+    pub open: Vec<(JobId, Vec<String>)>,
+    /// The turn the crew works on, and the last event read.
+    now: usize,
+    last: i64,
+}
+
+impl View {
+    pub fn open(store: &Store, session: &str) -> Result<Self> {
+        let mut view = Self { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
+            turns: Vec::new(), jobs: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), now: 0, last: 0 };
+        view.update(store, session)?;
+        Ok(view)
+    }
+
+    /// Reads what is new since the last time.
+    pub fn update(&mut self, store: &Store, session: &str) -> Result<()> {
+        let conn = &store.conn;
+        // The state first: what led to it is written by then.
+        self.state = db::state(conn, session)?;
+        // frag names a new session after its first message.
+        let row = store.session(session)?;
+        (self.title, self.cwd) = (row.title, row.cwd);
+        let (name, def): (String, String) = conn.query_row("SELECT name,def_json FROM crews WHERE session_id=?1", [session],
+            |row| Ok((row.get(0)?, row.get(1)?)))?;
+        (self.name, self.def) = (name, serde_json::from_str(&def)?);
+        for event in db::events(conn, session, self.last)? {
+            self.last = event.id;
+            self.add(event);
+        }
+        let mut times: BTreeMap<JobId, (Option<i64>, Option<i64>)> = conn.prepare_cached("SELECT ord,started_at,ended_at FROM crew_jobs WHERE session_id=?1")?
+            .query_map([session], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?.collect::<rusqlite::Result<_>>()?;
+        self.jobs = db::jobs(conn, session)?.into_iter().map(|job| {
+            let (started, ended) = times.remove(&job.id).unwrap_or_default();
+            (job.id, Job { job, started, ended })
+        }).collect();
+        self.cards = db::cards(conn, session)?;
+        self.open = db::open_items(conn, session)?;
+        Ok(())
+    }
+
+    /// Puts an event into the turn it belongs to. The user can write while the crew still works on an earlier message.
+    fn add(&mut self, event: Event) {
+        if event.kind == Kind::User {
+            let messages = vec![Message { id: event.id, text: event.text, dropped: false }];
+            return self.turns.push(Turn { messages, ..Turn::default() });
+        }
+        if event.kind == Kind::NotSent {
+            let dropped = self.turns.iter_mut().find(|turn| turn.messages.iter().any(|message| Some(message.id) == event.parent));
+            if let Some(turn) = dropped {
+                turn.taken = true;
+                for message in &mut turn.messages { message.dropped = true; }
+            }
+            return;
+        }
+        if event.kind == Kind::Turn && event.role.as_deref() == Some(COORDINATOR) {
+            if let Some(last) = event.payload["takes"].as_i64() {
+                self.take(last);
+            } else if event.payload["own"] == true || event.payload["command"].is_object() {
+                let command = event.payload["command"].is_object();
+                let messages = command.then(|| Message { id: event.id, text: event.text.clone(), dropped: false }).into_iter().collect();
+                self.now = self.turns.len();
+                self.turns.push(Turn { messages, taken: true, ..Turn::default() });
+            }
+        }
+        if self.turns.is_empty() { self.turns.push(Turn { taken: true, ..Turn::default() }); }
+        // A turn a retry goes on with keeps its jobs.
+        let now = self.now.min(self.turns.len() - 1);
+        let at = event.job.and_then(|job| self.turns.iter().position(|turn| turn.jobs.contains(&job))).unwrap_or(now);
+        let turn = &mut self.turns[at];
+        if let (Kind::Job, Some(job)) = (event.kind, event.job) { turn.jobs.push(job); }
+        turn.events.push(event);
+    }
+
+    /// The Coordinator gets all messages up to `last` at once.
+    fn take(&mut self, last: i64) {
+        let holds = |turn: &Turn| turn.messages.iter().any(|message| message.id == last);
+        let Some(at) = self.turns.iter().position(holds) else { return };
+        if !self.turns[at].taken {
+            let first = self.turns[..at].iter().rposition(|turn| turn.taken).map_or(0, |taken| taken + 1);
+            let messages = self.turns.drain(first..=at).flat_map(|turn| turn.messages).collect();
+            self.turns.insert(first, Turn { messages, taken: true, ..Turn::default() });
+            self.now = first;
+        } else {
+            self.now = at;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn view(events: &[(i64, Kind, &str, Value)]) -> View {
+        let mut view = View { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
+            turns: Vec::new(), jobs: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), now: 0, last: 0 };
+        for (id, kind, text, payload) in events {
+            let parent = payload["parent"].as_i64();
+            view.add(Event { id: *id, at: 0, kind: *kind, role: Some(COORDINATOR.into()), job: payload["job"].as_i64(), parent,
+                text: text.to_string(), payload: payload.clone() });
+        }
+        view
+    }
+
+    fn shape(view: &View) -> Vec<(Vec<&str>, Option<&str>)> {
+        view.turns.iter().map(|turn| (turn.messages.iter().map(|message| message.text.as_str()).collect(), turn.answer().map(|event| event.text.as_str()))).collect()
+    }
+
+    #[test]
+    fn messages_taken_together_are_one_turn() {
+        let view = view(&[(1, Kind::User, "a", json!({})), (2, Kind::Turn, "", json!({"takes": 1})), (3, Kind::User, "b", json!({})),
+            (4, Kind::User, "c", json!({})), (5, Kind::Said, "x", json!({})), (6, Kind::Answer, "A", json!({})),
+            (7, Kind::Turn, "", json!({"takes": 4})), (8, Kind::User, "d", json!({})), (9, Kind::Question, "B?", json!({}))]);
+        assert_eq!(shape(&view), [(vec!["a"], Some("A")), (vec!["b", "c"], Some("B?")), (vec!["d"], None)]);
+        assert!(!view.turns[2].taken);
+    }
+
+    #[test]
+    fn a_dropped_message_stays_alone_and_a_retry_goes_on() {
+        let view = view(&[(1, Kind::User, "a", json!({})), (2, Kind::NotSent, "a", json!({"parent": 1})), (3, Kind::User, "b", json!({})),
+            (4, Kind::Turn, "", json!({"takes": 3})), (5, Kind::Job, "do", json!({"job": 1})), (6, Kind::User, "c", json!({})),
+            (7, Kind::Turn, "", json!({"takes": 3})), (8, Kind::Answer, "B", json!({})), (9, Kind::Result, "late", json!({"job": 1}))]);
+        assert_eq!(shape(&view), [(vec!["a"], None), (vec!["b"], Some("B")), (vec!["c"], None)]);
+        assert!(view.turns[0].messages[0].dropped && view.turns[1].jobs == [1]);
+        assert_eq!(view.turns[1].events.last().unwrap().text, "late");
+    }
+
+    #[test]
+    fn a_command_and_a_turn_of_its_own_stand_alone() {
+        let view = view(&[(1, Kind::Notice, "hello", json!({})), (2, Kind::User, "a", json!({})), (3, Kind::Turn, "", json!({"takes": 2})),
+            (4, Kind::Answer, "A", json!({})), (5, Kind::Turn, "/review now", json!({"command": {"name": "review", "args": "now"}})),
+            (6, Kind::Answer, "R", json!({})), (7, Kind::Turn, "", json!({"own": true})), (8, Kind::Answer, "O", json!({}))]);
+        assert_eq!(shape(&view), [(vec![], None), (vec!["a"], Some("A")), (vec!["/review now"], Some("R")), (vec![], Some("O"))]);
+    }
+}

@@ -1,0 +1,140 @@
+//! Everything of a turn or a job, behind `enter`: progress texts, reports, commands.
+
+use super::crew_talk::{Item, marked, role_name, span, status, strings, time};
+use super::markdown;
+use super::theme::{self, accent, bold, dim, err, plain, warn};
+use super::ui::{plural, spread};
+use crate::cli::plain as printable;
+use crate::crew::JobId;
+use crate::crew::db::{Event, Kind};
+use crate::crew::def::COORDINATOR;
+use crate::crew::view::View;
+use ratatui::text::{Line, Span};
+
+struct Page<'a> {
+    view: &'a View,
+    width: usize,
+    lines: Vec<Line<'static>>,
+    /// Whose words the last lines are.
+    speaker: Option<String>,
+}
+
+pub(super) fn lines(view: &View, item: Item, width: usize) -> Vec<Line<'static>> {
+    let mut page = Page { view, width, lines: Vec::new(), speaker: None };
+    match item {
+        Item::Turn(at) => {
+            let Some(turn) = view.turns.get(at) else { return Vec::new() };
+            for message in &turn.messages { page.text("❯ ", &message.text, bold()); }
+            for event in &turn.events { page.event(event); }
+        }
+        Item::Open(0) => page.coordinator(),
+        Item::Job(id) | Item::Open(id) => page.job(id),
+    }
+    page.lines
+}
+
+impl Page<'_> {
+    fn text(&mut self, mark: &str, text: &str, style: ratatui::style::Style) {
+        self.lines.extend(marked(mark, text, style, self.width, usize::MAX));
+    }
+
+    fn markdown(&mut self, text: &str) { self.lines.extend(markdown::render(&printable(text), "  ", self.width, plain())); }
+
+    /// A role with its agent as the crew has it now.
+    fn head(&mut self, name: &str) {
+        let mut head = vec![Span::styled(role_name(name), bold())];
+        if let Some(role) = self.view.def.roles.get(name) {
+            head.push(Span::styled(format!(" · {}", role.agent.name()), theme::agent(role.agent)));
+            let set = [&role.model, &role.effort].into_iter().filter(|text| !text.is_empty());
+            head.extend(set.map(|text| Span::styled(format!(" · {text}"), dim())));
+        }
+        self.lines.push(Line::from(head));
+    }
+
+    fn open(&mut self, id: JobId) {
+        let open = self.view.open.iter().find(|(job, _)| *job == id);
+        for item in open.into_iter().flat_map(|(_, items)| items) { self.text("! ", &role_name(item), warn()); }
+    }
+
+    /// What the Coordinator left open, with the commands it ran and what was refused.
+    fn coordinator(&mut self) {
+        self.head(COORDINATOR);
+        self.open(0);
+        let own = |event: &&Event| event.job.is_none() && event.role.as_deref() == Some(COORDINATOR)
+            && matches!(event.kind, Kind::Command | Kind::Refused);
+        for event in self.view.turns.iter().flat_map(|turn| &turn.events).filter(own) { self.event(event); }
+    }
+
+    fn job(&mut self, id: JobId) {
+        let Some(job) = self.view.jobs.get(&id) else { return };
+        let (mark, word, style) = status(job);
+        self.head(&job.job.role);
+        let used = job.job.seen.tokens;
+        let count = |n: u64, what: &str| (n > 0).then(|| format!("{} {what}", theme::token_amount(n as i64)));
+        let rest = [time(job), count(used.new, "tokens in"), count(used.cached, "from the cache"), count(used.out, "out")];
+        let rest: String = rest.into_iter().flatten().map(|text| format!(" · {text}")).collect();
+        self.lines.push(Line::from(vec![Span::styled(format!("{mark} {word}"), style), Span::styled(rest, dim())]));
+        self.open(id);
+        for event in self.view.turns.iter().flat_map(|turn| &turn.events).filter(|event| event.job == Some(id)) { self.event(event); }
+    }
+
+    /// A head where another role goes on.
+    fn speaks(&mut self, event: &Event, role: &str) {
+        if self.speaker.as_deref() == Some(role) { return; }
+        self.speaker = Some(role.to_owned());
+        let agent = self.view.def.roles.get(role).map(|role| role.agent);
+        let mut head = vec![Span::styled(if role == "frag" { role.to_owned() } else { role_name(role) }, bold())];
+        head.extend(agent.map(|agent| Span::styled(format!(" · {}", agent.name()), theme::agent(agent))));
+        let at = Span::styled(theme::head_time(event.at, &mut Some(chrono::Local::now().date_naive()), crate::model::now_ms()), dim());
+        self.lines.extend([Line::default(), spread(head, vec![at], self.width)]);
+    }
+
+    fn event(&mut self, event: &Event) {
+        if matches!(event.kind, Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Tool | Kind::ToolEnd | Kind::File | Kind::Subagent) { return; }
+        // A job is given by the Coordinator; its event names who gets it.
+        let role = event.role.as_deref().unwrap_or("frag");
+        self.speaks(event, if event.kind == Kind::Job { COORDINATOR } else { role });
+        match event.kind {
+            Kind::Said | Kind::Answer => self.markdown(&event.text),
+            Kind::Question => {
+                self.text("  ? ", &event.text, bold());
+                for option in strings(event, "options") { self.text("  · ", option, plain()); }
+            }
+            Kind::Job => {
+                let what = if event.text.is_empty() { "check the changes" } else { &event.text };
+                self.text("  → ", &format!("{}: {what}", role_name(role)), accent());
+            }
+            Kind::Result => self.report(event),
+            Kind::Command => {
+                let exit = event.payload["exit"].as_i64().unwrap_or(0);
+                let (end, style) = if exit == 0 { (String::new(), dim()) } else { (format!("  exit {exit}"), warn()) };
+                self.text("  $ ", &format!("{}{end}", event.text), style);
+            }
+            Kind::Changes => {
+                let files = event.payload["files"].as_array().into_iter().flatten().filter(|file| file["named"] == true).count();
+                self.text("  ", &format!("changed {} · c shows them", plural(files, "file", "files")), dim());
+            }
+            Kind::Card => self.text("  ! ", &event.text, warn()),
+            Kind::Settled => self.text("    ", &event.text, dim()),
+            Kind::Refused => self.text("  ✗ ", &format!("refused: {}", event.text), warn()),
+            Kind::Error => self.text("  ✗ ", &event.text, err()),
+            Kind::Notice => self.text("  ", &event.text, dim()),
+            Kind::User | Kind::NotSent | Kind::Turn | Kind::TurnEnd | Kind::Tool | Kind::ToolEnd | Kind::File | Kind::Subagent => {}
+        }
+    }
+
+    /// The role's own word on its job, which can differ from what frag shows.
+    fn report(&mut self, event: &Event) {
+        let report = event.job.and_then(|job| self.view.jobs.get(&job)?.job.report.as_ref());
+        let word = report.and_then(|report| Some(serde_json::to_value(report.status).ok()?.as_str()?.to_owned()));
+        self.text("  ", &format!("Reports {}:", word.as_deref().unwrap_or("its work")), bold());
+        self.markdown(&event.text);
+        let Some(report) = report else { return };
+        if !report.why.trim().is_empty() { self.text("  why: ", &report.why, plain()); }
+        for item in &report.not_done { self.text("  not done: ", item, plain()); }
+        for check in &report.checks { self.text("  checked: ", check, plain()); }
+    }
+}
+
+/// How long ago and by whom, for the head of a diff.
+pub(super) fn made(role: &str, at: i64) -> String { format!("{} · {} ago", role_name(role), span(crate::model::now_ms() - at)) }

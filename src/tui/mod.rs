@@ -2,8 +2,14 @@
 
 pub mod app;
 mod clipboard;
-mod crew_log;
+mod crew_card;
+mod crew_changes;
+mod crew_detail;
+mod crew_input;
+mod crew_talk;
+mod crew_window;
 mod input;
+mod markdown;
 mod mouse;
 mod open_dialog;
 mod role_form;
@@ -174,7 +180,7 @@ fn event_loop(term: &mut Term, app: &mut App, startup: colors::Startup, previous
             let busy = match p {
                 app::Pending::Open(_) if app.herdr.is_some() => Some("starting a herdr tab…"),
                 app::Pending::Open(_) => Some("starting the agent…"),
-                app::Pending::Crew { .. } | app::Pending::NewCrew(_) => Some("reaching the crew…"),
+                app::Pending::NewCrew(_) => Some("making the crew…"),
                 app::Pending::Attach(_) | app::Pending::Edit { .. } => None,
             };
             if let Some(busy) = busy {

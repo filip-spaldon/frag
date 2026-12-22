@@ -746,6 +746,37 @@ not start hosts yet.
 - When the program ends, the client gets its exit code, the state is `done` while the session of an
   agent is indexed, and then the files of the host go.
 
+**Change recorder** (`src/crew/record/`), under construction and not connected yet:
+- `paths.rs` finds the files a command may touch: up to 200 paths it names, or that a script it runs names
+  (first 64 KiB, one level). It follows quotes, `~`, variables set in the same line, `cd`, `*` and `?`, and a copy
+  into a folder. Symlinks are resolved; `/proc`, `/sys`, `/dev` and `/usr/lib` are left out.
+- `store_allowed` is the one filter before any content is stored. It refuses logins, keys, shell histories, the
+  agents' homes and frag's own folders by name, also behind a symlink, and content the privacy filter flags.
+- `Recorder` (`mod.rs`) follows a job: `begin`, `before` an allowed action and `after` it, `end` with the changed
+  files and moved refs. `wrote` replaces `after` for an edit tool whose exact text is known.
+- **Project in git** (`project.rs`): the files that differ from HEAD, before and after, read with plumbing that
+  never writes to `.git`. New contents go to `<data>/snapshots/<session>/project.git`, which reads the repository's
+  objects as an alternate. If HEAD moved, the list holds what differs from the new HEAD and what commits made during
+  the job in this worktree changed; branch, tag and HEAD moves are listed as refs. No undo: that is git's job. A
+  submodule shows its commit; files inside it only when they are named. A repository that holds the whole home is
+  treated as a folder.
+- **Folder outside git**: a snapshot of up to 20,000 files (without `.git`, `target`, `node_modules`, `.venv`, logins and
+  the agents' homes; content up to 5 MB). In a larger folder the first-level subfolder of a named path is captured when
+  first seen.
+- **Outside the project**: named paths are captured wherever they are, also from a git project. A named folder with
+  more than 1,000 files is only listed, one with more than 20,000 not looked at.
+- **Known places** (`places.rs`): `~/.config`, `~/.local/bin`, `~/.agents`, files directly in home, `/usr/local`, and what
+  symlinks in them lead to inside home, under the real path. Browsers, caches and logs are skipped. For a crew opened
+  outside git their content is kept up to 1 MB per file; from a git project only names, sizes and times are compared.
+  A change there that no action named has `named` false ("also changed").
+- **Store**: everything outside git goes to `<data>/snapshots/places.git`, shared by all crews. A file lock is held from a
+  new object until a ref leads to it, and by the prune. When a crew opens, snapshots older than 30 days are deleted
+  with their objects.
+- **Undo** outside git restores content and mode of one file, only while it still is what the crew left. It checks
+  that before and after it moves the file aside. An edit between two actions of the job, after it or during the undo
+  is a refusal. A file changed by a command can hold someone else's text too, so frag asks first. Where frag cannot
+  write (root) or never writes (`~/.agents`), it gives the shell command that restores the file.
+
 ## 17. Initial content (seed)
 
 Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `caveman*` and

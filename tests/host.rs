@@ -224,6 +224,35 @@ fn frag_open_reports_an_immediate_agent_failure() {
 }
 
 #[test]
+fn a_late_reply_of_the_terminal_stays_off_the_agents_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().canonicalize().unwrap();
+    for folder in ["bin", "runtime", "data", "config"] {
+        std::fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    let stub = home.join("bin/claude");
+    std::fs::write(&stub, "#!/bin/sh\necho stub-runs\nread -r line\nprintf '%s' \"$line\" >\"$HOME/part\"\n/usr/bin/mv \"$HOME/part\" \"$HOME/typed\"\nexec /usr/bin/sleep 60\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _stop = StopHosts(home.join("runtime/frag"));
+    let mut open = frag(&home);
+    open.args(["open", "--agent", "claude"]);
+    let (mut term, _child) = Pty::spawn(open);
+    term.shows("\x1b[c");
+    // Typed while frag waits for the terminal, which answers only after that wait.
+    term.master.write_all(b"hi").unwrap();
+    term.shows("stub-runs");
+    term.master.write_all(b"\x1b]11;rgb:1212/3434/5656\x07\x1b[?62c").unwrap();
+    term.master.write_all(b"!\r").unwrap();
+    let typed = home.join("typed");
+    let end = Instant::now() + Duration::from_secs(10);
+    while !typed.exists() {
+        assert!(Instant::now() < end, "the agent read nothing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read_to_string(typed).unwrap(), "hi!");
+}
+
+#[test]
 fn the_agent_learns_the_colors_of_the_users_terminal_at_once() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().canonicalize().unwrap();

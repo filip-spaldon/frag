@@ -3397,7 +3397,8 @@ fn login_flow() -> (Fx, String, std::path::PathBuf) {
     crate::setup::apply(&f.app.ctx.paths, &plan).unwrap();
     let st = &f.app.ctx.store;
     let native = |agent: AgentKind, id: &str, at: i64, turns: usize| {
-        let file = f.app.ctx.paths.agent_root(agent).join(id);
+        let file = crate::homes::transcript_folders(&f.app.ctx.paths, agent)[0].join(id);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "").unwrap();
         let meta = SegmentMeta { title: Some("login flow".into()), last_activity_at: Some(at), ..Default::default() };
         let segment = st.upsert_segment(&SegmentUpsert {
@@ -4116,6 +4117,31 @@ fn outside_herdr_a_session_with_a_tab_needs_a_second_enter() {
     }
     f.app.on_key(code(KeyCode::Enter));
     assert!(matches!(f.app.pending, Some(Pending::Open(_))));
+}
+
+#[test]
+fn a_delete_in_herdr_asks_it_again_before_anything_moves() {
+    let (mut f, sid, _) = login_flow();
+    let stub = crate::herdr::tests::Stub::new();
+    f.app.herdr = Some(stub.herdr());
+    f.app.list_tabs();
+    f.app.settle();
+    // Antigravity's files are never moved.
+    f.app.ctx.store.conn.execute("DELETE FROM segments WHERE agent='agy'", []).unwrap();
+    select(&mut f.app, &sid);
+    f.app.on_key(ch('d'));
+    f.app.on_key(code(KeyCode::Tab));
+    for c in "yes".chars() {
+        f.app.on_key(ch(c));
+    }
+    let Some(Dialog::Delete(form)) = &f.app.dialog else { panic!("no delete dialog") };
+    let files: Vec<_> = form.files.iter().map(|(_, file)| file.clone()).collect();
+    // A tab took the session while the question was open; the list frag holds does not show it.
+    stub.list(&[(7, "", "working", Some("019f0000-0000-7000-8000-0000000000c1"))]);
+    f.app.on_key(code(KeyCode::Enter));
+    let msg = f.app.msg.as_ref().unwrap();
+    assert!(msg.err && msg.text.contains("still runs this session"), "{}", msg.text);
+    assert!(files.iter().all(|file| file.exists()));
 }
 
 #[test]

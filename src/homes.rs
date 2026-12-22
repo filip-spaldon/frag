@@ -1,5 +1,6 @@
 //! Resolves each agent's active native home (design §3).
 
+use crate::config::Paths;
 use crate::model::AgentKind;
 use crate::query_child::QueryChild;
 use std::ffi::OsStr;
@@ -85,6 +86,23 @@ fn default_root(home: &Path, agent: AgentKind) -> PathBuf {
         AgentKind::Codex => home.join(".codex"),
         AgentKind::Agy => home.join(".gemini"),
     }
+}
+
+/// Where an agent keeps the transcripts of the present account.
+pub(crate) fn transcript_folders(paths: &Paths, agent: AgentKind) -> Vec<PathBuf> {
+    let root = paths.agent_root(agent);
+    match agent {
+        AgentKind::Claude => vec![root.join("projects")],
+        AgentKind::Codex => vec![root.join("sessions"), root.join("archived_sessions")],
+        AgentKind::Agy => vec![crate::adapters::agy::conversations(root)],
+    }
+}
+
+/// Each transcript folder may itself be a link (Omarchy shares them between accounts), so the
+/// place the file really is at counts.
+pub(crate) fn in_account(paths: &Paths, agent: AgentKind, transcript: &Path) -> bool {
+    let Ok(file) = transcript.canonicalize() else { return false };
+    transcript_folders(paths, agent).iter().filter_map(|folder| folder.canonicalize().ok()).any(|folder| file.starts_with(folder))
 }
 
 fn query_account_home(helper: &str, agent: &str, limit: Duration) -> Option<String> {

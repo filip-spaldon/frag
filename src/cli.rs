@@ -302,10 +302,20 @@ pub fn open(session: Option<String>, agent: String, message: Option<String>, new
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("frag open needs an interactive terminal");
     }
-    // The agent asks for them as soon as it runs. What is typed meanwhile is dropped.
-    enable_raw_mode()?;
-    host::colors::probe();
-    disable_raw_mode()?;
+    // Right before a host is started or attached, as the agent asks for the colors as soon as it
+    // runs. The terminal stays raw until the attach, so a late answer is not echoed.
+    struct Raw;
+    impl Drop for Raw {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+        }
+    }
+    let ask_terminal = || -> Result<Raw> {
+        enable_raw_mode()?;
+        host::colors::probe_for_agent();
+        Ok(Raw)
+    };
+    let mut raw = None;
     let mut ctx = Ctx::open()?;
     ctx.refresh()?;
     let key = DetachKey::of(&ctx.cfg)?;
@@ -332,6 +342,9 @@ pub fn open(session: Option<String>, agent: String, message: Option<String>, new
                 }
             }
             let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+            if herdr.is_none() {
+                raw = Some(ask_terminal()?);
+            }
             let launched = open::launch(&ctx.paths, &ctx.store, &ctx.cfg, herdr.as_ref(), &plan, (rows, cols),
                 |args, cwd| host::spawn(&hosts, args, cwd))?;
             match launched {
@@ -348,7 +361,12 @@ pub fn open(session: Option<String>, agent: String, message: Option<String>, new
             }
         }
     };
-    let end = host::attach(&host, key)?;
+    if raw.is_none() {
+        raw = Some(ask_terminal()?);
+    }
+    let end = host::attach(&host, key);
+    drop(raw);
+    let end = end?;
     // The new native session joins its frag session.
     ctx.refresh()?;
     match end {
@@ -417,6 +435,7 @@ pub fn rm(session: String, native: bool) -> Result<()> {
     let sid = ctx.store.resolve_session(&session)?;
     let hosts = host::dir_of(&ctx.paths.data_dir)?;
     let herdr = Herdr::current();
+    let asked_at = crate::model::now_ms();
     let running = || running::collect(&ctx.store, Some(&hosts), tabs(herdr.as_ref())?.as_ref());
     running::refuse(&running()?, &sid)?;
     if !native {
@@ -444,7 +463,8 @@ pub fn rm(session: String, native: bool) -> Result<()> {
     if ans.trim() != "yes" {
         bail!("aborted; nothing was changed");
     }
-    let n = trash::trash_native(&ctx.store, &ctx.paths, &sid, &files, running)?;
+    let n = trash::trash_native(&ctx.store, &ctx.paths, &sid, &files,
+        || running::before_move(&ctx.store, &sid, Some(&hosts), herdr.as_ref(), asked_at))?;
     println!("{} -> trashed, {n} transcript file(s) moved", short(&sid));
     Ok(())
 }

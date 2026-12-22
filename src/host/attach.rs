@@ -141,6 +141,9 @@ pub(super) fn forward(stream: &UnixStream, key: DetachKey, input: RawFd, output:
     let mut missed_output = false;
     let mut repaint_requested = false;
     let mut scanner = DetachScanner::new(key);
+    // From the question about the colors: keys typed meanwhile, and an answer still on its way.
+    let mut ahead = super::colors::take_ahead();
+    let mut typed = ahead.as_mut().map(|a| std::mem::take(&mut a.typed)).unwrap_or_default();
     let mut typed_at = Instant::now();
     let mut buf = [0u8; 16 * 1024];
     loop {
@@ -163,7 +166,7 @@ pub(super) fn forward(stream: &UnixStream, key: DetachKey, input: RawFd, output:
             watch(if to_host.remaining() < MAX_PENDING_INPUT { input } else { -1 }, libc::POLLIN),
             watch(if to_terminal.is_empty() { -1 } else { output }, libc::POLLOUT),
         ];
-        let timeout = if scanner.has_pending() { 10 } else { -1 };
+        let timeout = if scanner.has_pending() || !typed.is_empty() { 10 } else { -1 };
         // SAFETY: `fds` is valid for its length.
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
             let err = io::Error::last_os_error();
@@ -217,17 +220,24 @@ pub(super) fn forward(stream: &UnixStream, key: DetachKey, input: RawFd, output:
         }
         let mut detach = false;
         let mut keys = Vec::new();
+        let mut read = std::mem::take(&mut typed);
+        let mut closed = false;
         if fds[2].revents != 0 {
             match pty::read_once(input, &mut buf).context("reading the terminal")? {
-                ReadOnce::Data(n) => {
-                    typed_at = Instant::now();
-                    detach = scanner.feed(&buf[..n], &mut keys);
-                }
+                ReadOnce::Data(n) => match &mut ahead {
+                    Some(ahead) => read.extend(ahead.feed(&buf[..n])),
+                    None => read.extend_from_slice(&buf[..n]),
+                },
                 // The terminal is gone; frag fails on its next read and quits.
-                ReadOnce::Closed => detach = true,
+                ReadOnce::Closed => closed = true,
                 ReadOnce::Again => {}
             }
         }
+        if !read.is_empty() {
+            typed_at = Instant::now();
+            detach = scanner.feed(&read, &mut keys);
+        }
+        detach |= closed;
         if scanner.has_pending() && typed_at.elapsed() >= ESC_WAIT {
             scanner.flush(&mut keys);
         }

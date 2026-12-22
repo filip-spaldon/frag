@@ -159,7 +159,10 @@ impl Screen {
             self.sequence = self.sequence.next(byte);
             if was_string_esc && byte != b'\\' {
                 self.pending.clear();
-                self.pending.push(0x1b);
+                // An ESC that ends the string this way is pushed below.
+                if byte != 0x1b {
+                    self.pending.push(0x1b);
+                }
                 self.dropping = false;
             }
             if !self.dropping {
@@ -425,6 +428,12 @@ mod tests {
         let input = b"\x1b[31m\x1b[?25l\x1b[?2004h\x1b[>1u\x1b]0;title\x07\x1bOP";
         assert_eq!(run_filter(input), input);
         assert!(run_filter(b"\x1b\x1b[?1049l").is_empty());
+    }
+
+    #[test]
+    fn escape_after_an_escape_inside_a_string_is_not_doubled() {
+        assert!(run_filter(b"\x1b]0;title\x1b\x1b[?1049l").is_empty());
+        assert_eq!(run_filter(b"\x1b]0;title\x1b\x1b[31mred"), b"\x1b[31mred");
     }
 
     #[test]

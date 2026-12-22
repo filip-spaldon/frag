@@ -51,7 +51,7 @@ pub struct Native {
     pub last_activity_at: Option<i64>,
     /// Another agent worked since.
     pub news: bool,
-    /// Its transcript is outside the agent's home of now: another account wrote it.
+    /// Its transcript is outside the transcript folders of now: another account wrote it.
     pub foreign: bool,
 }
 
@@ -67,11 +67,8 @@ pub fn current(paths: &Paths, store: &Store, session: &str, agent: AgentKind) ->
             native_id: r.get(2)?, cwd: r.get(3)?, turns: r.get(4)?, last_activity_at: r.get(5)?, news: r.get(6)?, foreign: false,
         })),
     ).optional()?;
-    let home = &paths.agent_root(agent);
     Ok(row.filter(|(file, _, _)| Path::new(file).exists()).map(|(file, _, mut native)| {
-        let file = Path::new(&file);
-        native.foreign = !file.starts_with(home)
-            && !file.canonicalize().ok().zip(home.canonicalize().ok()).is_some_and(|(file, home)| file.starts_with(home));
+        native.foreign = !crate::homes::in_account(paths, agent, Path::new(&file));
         native
     }))
 }
@@ -491,7 +488,7 @@ mod tests {
         }
 
         fn file(&self, agent: AgentKind, id: &str) -> PathBuf {
-            self.paths.agent_root(agent).join(format!("{agent}-{id}"))
+            crate::homes::transcript_folders(&self.paths, agent)[0].join(format!("{agent}-{id}"))
         }
 
         /// A native session of `agent` with its file, attached to `session` or to a new one.
@@ -700,6 +697,17 @@ mod tests {
         let paths = fx.paths.clone().with_agent_root(AgentKind::Codex, other);
         let error = plan(&paths, &fx.store, Some(&sid), AgentKind::Codex, fx.dir.path(), None, false).unwrap_err();
         assert_eq!(error.to_string(), "This Codex session belongs to another account. Switch accounts to continue.");
+    }
+
+    #[test]
+    fn a_shared_transcript_folder_belongs_to_the_account_that_links_it() {
+        let fx = Fx::new();
+        let sid = fx.native(None, AgentKind::Claude, OLD, 10);
+        let work = fx.dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::os::unix::fs::symlink(fx.paths.agent_root(AgentKind::Claude).join("projects"), work.join("projects")).unwrap();
+        let paths = fx.paths.clone().with_agent_root(AgentKind::Claude, work);
+        assert!(!current(&paths, &fx.store, &sid, AgentKind::Claude).unwrap().unwrap().foreign);
     }
 
     #[test]

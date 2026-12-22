@@ -5,6 +5,13 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Fixed
+- A session started as new in a herdr tab is found again by its session: no second start, a warning
+  outside herdr, and native deletion is refused while the tab runs it.
+- A new agent is no longer matched to the session another agent took over.
+- A shared transcript folder of a second account no longer reads as "belongs to another account".
+- `frag open` passes keys typed during the color query to the agent and keeps a late terminal answer
+  out of its input.
+- A window title ended by an unusual escape sequence can no longer leave frag's screen.
 - Native files of an added Omarchy account (or of linked transcript folders) can be moved to the
   trash again; only transcript folders are accepted.
 - Settings → Instructions edits `~/.agents/AGENTS.md`, the rules agents read; `frag doctor` names an

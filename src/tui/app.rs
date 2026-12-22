@@ -560,7 +560,7 @@ impl ShareSessionForm {
         let mut opts = ShareSessionOpts {
             session: self.sid.clone(), workspace: ws_name.to_owned(), redact: false, dry_run: true,
         };
-        match workspace::scan_local_snapshot_detailed(&ctx.store, &fw, &self.sid, &opts) {
+        match workspace::scan_local_snapshot_detailed(&ctx.store, &fw, &self.sid, &ctx.paths.home, &opts) {
             Ok(Ok(s)) => {
                 *scan = Gate1Status {
                     clean: true,
@@ -573,7 +573,7 @@ impl ShareSessionForm {
             Ok(Err(blocked)) => {
                 opts.redact = true;
                 let (redacted_count, stripped_count) =
-                    workspace::scan_local_snapshot(&ctx.store, &fw, &self.sid, &opts)
+                    workspace::scan_local_snapshot(&ctx.store, &fw, &self.sid, &ctx.paths.home, &opts)
                         .map_or((0, 0), |s| (s.redacted_count, s.stripped_count));
                 *scan = Gate1Status {
                     clean: false,
@@ -2056,17 +2056,12 @@ impl App {
                 .or_else(|| {
                     let meta = workspace::load_workspace_state(&self.ctx.paths, &s.workspace);
                     let fw = workspace::build_firewall(&meta.extra_patterns, &self.ctx.cfg.memory.redact_patterns);
-                    let home = self.ctx.paths.home.to_string_lossy();
-                    workspace::build_session_turns_from_store(&self.ctx.store, &s.id)
+                    let opts = ShareSessionOpts {
+                        session: s.id.clone(), workspace: s.workspace.clone(), redact: false, dry_run: true,
+                    };
+                    workspace::scan_local_snapshot_detailed(&self.ctx.store, &fw, &s.id, &self.ctx.paths.home, &opts)
                         .ok()
-                        .and_then(|(mut title, mut summary, mut turns)| {
-                            for text in [&mut title, &mut summary].into_iter().chain(turns.iter_mut().map(|t| &mut t.text)) {
-                                *text = sync::shorten_home(text, &home);
-                            }
-                            workspace::scan_session_gate1_detailed(&fw, &title, &summary, &turns, false)
-                                .ok()
-                                .and_then(Result::err)
-                        })
+                        .and_then(Result::err)
                         .filter(|findings| !findings.is_empty())
                         .map(|findings| findings.join(", "))
                 });

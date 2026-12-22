@@ -314,10 +314,8 @@ impl App {
             }
             return;
         }
-        if f.from.is_some() || f.private {
-            // A crew has no copy of a teammate's words and no private start.
-            f.error = Some(if f.private { "a crew cannot start private: start it with an agent first" }
-                else { "continue a teammate's session with an agent first, then start a crew in it" }.to_string());
+        if f.from.is_some() {
+            f.error = Some("continue a teammate's session with an agent first, then start a crew in it".to_string());
             self.dialog = Some(Dialog::Open(f));
             return;
         }
@@ -332,7 +330,8 @@ impl App {
             match self.open_folder(&f) {
                 Ok(cwd) => {
                     let name = f.crew.names[f.crew.at].clone();
-                    self.pending = Some(Pending::NewCrew(NewCrew { session: f.session.clone(), name, mode: f.crew.mode, cwd, command }));
+                    let private = f.private && f.team.is_some();
+                    self.pending = Some(Pending::NewCrew(NewCrew { session: f.session.clone(), name, mode: f.crew.mode, cwd, command, private }));
                     return;
                 }
                 Err(e) => f.error = Some(format!("{e:#}")),

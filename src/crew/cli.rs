@@ -33,6 +33,9 @@ pub enum CrewCmd {
         /// Go on with an ordinary session as a crew
         #[arg(long)]
         session: Option<String>,
+        /// Keep a new crew private in a team folder
+        #[arg(long)]
+        private: bool,
     },
     /// Open a crew's window; without a terminal show its log and let it go on
     Open { session: String },
@@ -75,12 +78,15 @@ pub fn run(command: CrewCmd) -> Result<()> {
     let (session, command) = match command {
         CrewCmd::Ls => return show(&list(&ctx.store, &ctx.paths)?),
         CrewCmd::Log { session } => return show(&log(&ctx.store, &crew(&ctx.store, &session)?)?),
-        CrewCmd::New { message, crew, session } => {
+        CrewCmd::New { message, crew, session, private } => {
+            ensure!(!private || session.is_none(), "--private applies only to a new crew");
             let def = CrewDef::load(&ctx.cfg, &crew)?;
             // The Coordinator goes on with the newest native session.
             if session.is_some() { ctx.refresh()?; }
             let session = session.map(|id| ctx.store.resolve_session(&id)).transpose()?;
-            let runner = Runner::create(Store::open(&ctx.paths.db)?, &ctx.paths, def, &crew, session.as_deref(), &std::env::current_dir()?)?;
+            let runner = Runner::create_with_privacy(
+                Store::open(&ctx.paths.db)?, &ctx.paths, def, &crew, session.as_deref(), &std::env::current_dir()?, private,
+            )?;
             let session = runner.session().to_owned();
             show(&format!("crew {}\n", short(&session)))?;
             let Some(message) = message else { return Ok(()) };

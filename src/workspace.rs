@@ -206,7 +206,7 @@ pub struct RemoteSessionSummary {
     pub version: i64,
     pub turn_count: usize,
     #[serde(default)]
-    pub(crate) is_crew: bool,
+    pub is_crew: bool,
     #[serde(default)]
     pub tools_included: bool,
     pub updated_at: String,
@@ -1418,9 +1418,6 @@ fn pull_workspace(store: &Store, paths: &Paths, ws: &RemoteWorkspaceCfg, token: 
         {
             continue;
         }
-        if sum.is_crew {
-            continue;
-        }
         let updated_ms = parse_rfc3339_ms(&sum.updated_at).unwrap_or_else(now_ms);
         let existing = store.get_shared_session_cache(&sum.id)?;
         let needs_full = match existing.as_ref() {
@@ -1647,7 +1644,7 @@ pub fn cache_remote_session_record(
     ws_name: &str,
     rec: &RemoteSessionRecord,
 ) -> Result<()> {
-    if rec.crew.is_some() {
+    if rec.crew.as_ref().is_some_and(crate::crew::snapshot::is_legacy) {
         return Ok(());
     }
     let row = SharedSessionCacheRow {
@@ -2354,9 +2351,10 @@ pub(crate) fn scan_local_snapshot(
     store: &Store,
     fw: &Firewall,
     sid: &str,
+    home: &Path,
     opts: &ShareSessionOpts,
 ) -> Result<SanitizedSession> {
-    enforce_gate1(scan_local_snapshot_detailed(store, fw, sid, opts)?)
+    enforce_gate1(scan_local_snapshot_detailed(store, fw, sid, home, opts)?)
 }
 
 /// Like `scan_local_snapshot`, but a Gate 1 block is `Ok(Err(findings))`; every other failure
@@ -2365,9 +2363,23 @@ pub(crate) fn scan_local_snapshot_detailed(
     store: &Store,
     fw: &Firewall,
     sid: &str,
+    home: &Path,
     opts: &ShareSessionOpts,
 ) -> Result<std::result::Result<SanitizedSession, Vec<String>>> {
-    let (title, summary, turns) = build_session_turns_from_store(store, sid)?;
+    if store.is_crew_session(sid)? {
+        return Ok(crate::crew::snapshot::scan(store, fw, sid, home, opts.redact)?.map(|s| SanitizedSession {
+            title: s.title,
+            summary: s.summary,
+            turns: s.turns,
+            redacted_count: s.redacted_count,
+            stripped_count: s.stripped_count,
+        }));
+    }
+    let (mut title, mut summary, mut turns) = build_session_turns_from_store(store, sid)?;
+    let home = home.to_string_lossy();
+    for text in [&mut title, &mut summary].into_iter().chain(turns.iter_mut().map(|t| &mut t.text)) {
+        *text = sync::shorten_home(text, &home);
+    }
     scan_session_gate1_detailed(fw, &title, &summary, &turns, opts.redact)
 }
 
@@ -2423,7 +2435,7 @@ pub fn share_session(
 
     let sid = store.resolve_session(&opts.session)?;
     let fw = firewall_for_workspace(paths, cfg, &ws.name);
-    let sanitized = scan_local_snapshot(store, &fw, &sid, &opts)?;
+    let sanitized = scan_local_snapshot(store, &fw, &sid, &paths.home, &opts)?;
     let mut out = ShareSessionOutcome {
         session_id: sid.clone(),
         dry_run: opts.dry_run,
@@ -2461,13 +2473,12 @@ pub fn list_remote_sessions_readonly(
     let (status, body) = curl_request(target, "GET", &path, None)?;
     ensure_success(status, &body)?;
     let val: Value = serde_json::from_str(&body).context("parsing remote sessions response")?;
-    let mut sessions: Vec<RemoteSessionSummary> = val
+    let sessions: Vec<RemoteSessionSummary> = val
         .get("sessions")
         .cloned()
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_default();
-    sessions.retain(|sum| !sum.is_crew);
     Ok(sessions)
 }
 
@@ -2539,7 +2550,10 @@ pub fn fetch_remote_session_readonly(
     ensure_success(status, &body)?;
     let rec: RemoteSessionRecord =
         serde_json::from_str(&body).context("parsing shared session response")?;
-    anyhow::ensure!(rec.crew.is_none(), "the crew is being rebuilt");
+    anyhow::ensure!(
+        !rec.crew.as_ref().is_some_and(crate::crew::snapshot::is_legacy),
+        "unsupported legacy crew snapshot (format 1)"
+    );
     Ok(rec)
 }
 
@@ -3264,6 +3278,90 @@ fn random_secret_hex() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
+const SERVER_COMPOSE_TEMPLATE: &str = include_str!("../crates/frag-server/docker-compose.yml");
+const SERVER_ENV_TEMPLATE: &str = include_str!("../crates/frag-server/.env.example");
+const SERVER_IMAGE_REPO: &str = "ghcr.io/filip-spaldon/frag-server";
+
+fn replace_once(text: &str, needle: &str, replacement: &str) -> Result<String> {
+    let Some(pos) = text.find(needle) else {
+        bail!("expected template snippet not found: {needle}");
+    };
+    let mut out = String::with_capacity(text.len() - needle.len() + replacement.len());
+    out.push_str(&text[..pos]);
+    out.push_str(replacement);
+    out.push_str(&text[pos + needle.len()..]);
+    Ok(out)
+}
+
+fn render_server_compose(external_pg: bool) -> Result<String> {
+    let image = format!("    image: {SERVER_IMAGE_REPO}:v{}", env!("CARGO_PKG_VERSION"));
+    let mut compose = replace_once(
+        SERVER_COMPOSE_TEMPLATE,
+        "    build:\n      context: ../..\n      dockerfile: crates/frag-server/Dockerfile",
+        &image,
+    )?;
+    compose = replace_once(
+        &compose,
+        "# Copy .env.example to .env (chmod 600 .env), fill in the secrets, then:\n#   docker compose up -d --build",
+        "# Review .env (mode 0600), then:\n#   docker compose up -d",
+    )?;
+    if external_pg {
+        compose = replace_once(
+            &compose,
+            "(PostgreSQL 19 + pgvector + frag-server)",
+            "(external PostgreSQL + frag-server)",
+        )?;
+        let pg_start = compose.find("  postgres:\n").context("postgres service missing from template")?;
+        let srv_start = compose.find("\n  frag-server:\n").context("frag-server service missing from template")?;
+        compose.replace_range(pg_start..=srv_start, "");
+        compose = replace_once(
+            &compose,
+            "    depends_on:\n      postgres:\n        condition: service_healthy\n",
+            "",
+        )?;
+        compose = replace_once(
+            &compose,
+            "      FRAG_DATABASE_URL: postgres://${FRAG_PG_USER:-frag}:${FRAG_PG_PASSWORD:?set FRAG_PG_PASSWORD in .env}@postgres:5432/${FRAG_PG_DB:-frag}",
+            "      FRAG_DATABASE_URL: ${FRAG_DATABASE_URL:?set FRAG_DATABASE_URL in .env}",
+        )?;
+        compose = replace_once(&compose, "\nvolumes:\n  frag_pgdata:", "")?;
+    }
+    if !compose.ends_with('\n') {
+        compose.push('\n');
+    }
+    Ok(compose)
+}
+
+fn render_server_env(external_pg: bool, pg_password: &str, bootstrap_token: &str) -> Result<String> {
+    let mut env_text = replace_once(
+        SERVER_ENV_TEMPLATE,
+        "# Copy to .env (chmod 600 .env) and fill in the required secrets before running:\n#   docker compose up -d --build",
+        "# frag-server configuration (mode 0600 — keep secret)\n# Run: docker compose up -d",
+    )?;
+    env_text = replace_once(
+        &env_text,
+        "FRAG_BOOTSTRAP_SECRET=",
+        &format!("FRAG_BOOTSTRAP_SECRET={bootstrap_token}"),
+    )?;
+    if external_pg {
+        env_text = replace_once(
+            &env_text,
+            "FRAG_PG_USER=frag\nFRAG_PG_DB=frag\nFRAG_PG_PASSWORD=",
+            &format!("FRAG_DATABASE_URL=postgres://frag:{pg_password}@your-postgres-host:5432/frag"),
+        )?;
+    } else {
+        env_text = replace_once(
+            &env_text,
+            "FRAG_PG_PASSWORD=",
+            &format!("FRAG_PG_PASSWORD={pg_password}"),
+        )?;
+    }
+    if !env_text.ends_with('\n') {
+        env_text.push('\n');
+    }
+    Ok(env_text)
+}
+
 pub fn server_init(dir: &Path, external_pg: bool) -> Result<ServerInitReport> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let compose_file = dir.join("docker-compose.yml");
@@ -3282,133 +3380,54 @@ pub fn server_init(dir: &Path, external_pg: bool) -> Result<ServerInitReport> {
     let pg_password = random_secret_hex();
     let bootstrap_token = format!("frag_adm_{}", &random_secret_hex()[..32]);
 
-    let compose = if external_pg {
-        r#"services:
-  ollama:
-    image: ollama/ollama:latest
-    profiles: ["embed"]
-    restart: unless-stopped
-    volumes:
-      - frag_ollama:/root/.ollama
-
-  frag-server:
-    image: ghcr.io/filip-spaldon/frag-server:latest
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:${FRAG_PORT:-8787}:8787"
-    environment:
-      FRAG_BIND: 0.0.0.0:8787
-      FRAG_DATABASE_URL: ${FRAG_DATABASE_URL}
-      FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:-}
-      FRAG_EMBED_URL: ${FRAG_EMBED_URL:-}
-      FRAG_EMBED_MODEL: ${FRAG_EMBED_MODEL:-bge-m3}
-      FRAG_EMBED_API_KEY: ${FRAG_EMBED_API_KEY:-}
-      FRAG_PUBLIC_URL: ${FRAG_PUBLIC_URL:-http://127.0.0.1:8787}
-      RUST_LOG: ${RUST_LOG:-frag_server=info}
-
-volumes:
-  frag_ollama:
-"#
-    } else {
-        r#"services:
-  postgres:
-    image: pgvector/pgvector:pg19
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: ${FRAG_PG_USER:-frag}
-      POSTGRES_PASSWORD: ${FRAG_PG_PASSWORD}
-      POSTGRES_DB: ${FRAG_PG_DB:-frag}
-    volumes:
-      - frag_pgdata:/var/lib/postgresql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${FRAG_PG_USER:-frag} -d ${FRAG_PG_DB:-frag}"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-
-  ollama:
-    image: ollama/ollama:latest
-    profiles: ["embed"]
-    restart: unless-stopped
-    volumes:
-      - frag_ollama:/root/.ollama
-
-  frag-server:
-    image: ghcr.io/filip-spaldon/frag-server:latest
-    restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-    ports:
-      - "127.0.0.1:${FRAG_PORT:-8787}:8787"
-    environment:
-      FRAG_BIND: 0.0.0.0:8787
-      FRAG_DATABASE_URL: postgres://${FRAG_PG_USER:-frag}:${FRAG_PG_PASSWORD}@postgres:5432/${FRAG_PG_DB:-frag}
-      FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:-}
-      FRAG_EMBED_URL: ${FRAG_EMBED_URL:-}
-      FRAG_EMBED_MODEL: ${FRAG_EMBED_MODEL:-bge-m3}
-      FRAG_EMBED_API_KEY: ${FRAG_EMBED_API_KEY:-}
-      FRAG_PUBLIC_URL: ${FRAG_PUBLIC_URL:-http://127.0.0.1:8787}
-      RUST_LOG: ${RUST_LOG:-frag_server=info}
-
-volumes:
-  frag_pgdata:
-  frag_ollama:
-"#
-    };
-
-    let env_text = if external_pg {
-        format!(
-            "# frag-server configuration (mode 0600 — keep secret)\n\
-             FRAG_PORT=8787\n\
-             FRAG_PUBLIC_URL=https://frag.example.com\n\
-             FRAG_DATABASE_URL=postgres://frag:{pg_password}@your-postgres-host:5432/frag\n\
-             FRAG_BOOTSTRAP_SECRET={bootstrap_token}\n\
-             FRAG_EMBED_URL=\n\
-             FRAG_EMBED_MODEL=bge-m3\n\
-             FRAG_EMBED_API_KEY=\n\
-             RUST_LOG=frag_server=info\n"
-        )
-    } else {
-        format!(
-            "# frag-server configuration (mode 0600 — keep secret)\n\
-             FRAG_PORT=8787\n\
-             FRAG_PUBLIC_URL=https://frag.example.com\n\
-             FRAG_PG_USER=frag\n\
-             FRAG_PG_PASSWORD={pg_password}\n\
-             FRAG_PG_DB=frag\n\
-             FRAG_BOOTSTRAP_SECRET={bootstrap_token}\n\
-             FRAG_EMBED_URL=\n\
-             FRAG_EMBED_MODEL=bge-m3\n\
-             FRAG_EMBED_API_KEY=\n\
-             RUST_LOG=frag_server=info\n"
-        )
-    };
+    let compose = render_server_compose(external_pg)?;
+    let env_text = render_server_env(external_pg, &pg_password, &bootstrap_token)?;
 
     let readme = format!(
         "# frag-server deployment\n\n\
-         1. Review `.env` (update `FRAG_PUBLIC_URL`{pg_hint}).\n\
-         2. Start behind a TLS reverse proxy (Caddy/Nginx/Cloudflare Tunnel) bound to `127.0.0.1:8787`:\n\
-            ```bash\n\
+         **Fresh server** (behind a TLS reverse proxy or Tailscale in front of `127.0.0.1:8787`):\n\n\
+         1. Review `.env` (mode `0600`): set `FRAG_PUBLIC_URL`, `FRAG_TRUST_PROXY=true` behind a reverse proxy{pg_hint}.\n\
+         2. Start the stack:\n\
+            ```sh\n\
             docker compose up -d\n\
-            ```\n\
-            With bundled Ollama embeddings:\n\
-            ```bash\n\
-            # Set FRAG_EMBED_URL=http://ollama:11434 in .env first\n\
-            docker compose --profile embed up -d\n\
-            docker compose exec ollama ollama pull bge-m3\n\
-            ```\n\
-         3. Open `http://127.0.0.1:8787` (or your HTTPS domain) to create the initial admin account\n\
-            and generate team workspace join commands.\n\
-         4. Join from a workstation:\n\
-            ```bash\n\
-            frag workspace join https://frag.example.com --workspace <id> --token <frag_ws_...>\n\
-            ```\n",
+            ```\n\n\
+         **First admin and tokens:** open `/admin` through your proxy (or `http://127.0.0.1:8787/admin`\n\
+         over an SSH tunnel), enter `FRAG_BOOTSTRAP_SECRET`, create the admin user and workspace, then\n\
+         issue per-member `rw` or `ro` tokens. Members join with:\n\n\
+         ```sh\n\
+         frag workspace join <url> --workspace <id> --token <token> --projects <project>\n\
+         frag workspace sync\n\
+         ```\n\n\
+         **Backup and restore** (`pg_dump` custom format, mode `0600`; restore into an empty database only\n\
+         with `frag-server` stopped):\n\n\
+         ```sh\n\
+         {backup_cmd}\n\
+         # Restore into an EMPTY database only:\n\
+         docker compose stop frag-server\n\
+         {restore_cmd}\n\
+         docker compose start frag-server\n\
+         ```\n\n\
+         **Update:** back up first, bump the `frag-server` image tag in `docker-compose.yml` (or pull),\n\
+         then restart (migrations run on start):\n\n\
+         ```sh\n\
+         docker compose pull\n\
+         docker compose up -d\n\
+         ```\n",
         pg_hint = if external_pg {
-            " and `FRAG_DATABASE_URL`"
+            ", and `FRAG_DATABASE_URL`"
         } else {
             ""
-        }
+        },
+        backup_cmd = if external_pg {
+            "pg_dump --format=custom --no-owner --no-privileges \"$FRAG_DATABASE_URL\" > frag-$(date -u +%Y%m%d).dump"
+        } else {
+            "docker compose exec -T postgres pg_dump --format=custom --no-owner --no-privileges -U frag frag > frag-$(date -u +%Y%m%d).dump"
+        },
+        restore_cmd = if external_pg {
+            "pg_restore --no-owner --no-privileges --dbname=\"$FRAG_DATABASE_URL\" frag-YYYYMMDD.dump"
+        } else {
+            "docker compose exec -T postgres pg_restore --no-owner --no-privileges -U frag -d frag < frag-YYYYMMDD.dump"
+        },
     );
 
     fs::write(&compose_file, compose)
@@ -3633,17 +3652,31 @@ mod tests {
         assert!(rep.env_file.is_file());
         assert!(rep.readme_file.is_file());
 
+        let expected_image = format!("image: ghcr.io/filip-spaldon/frag-server:v{}", env!("CARGO_PKG_VERSION"));
         let compose = fs::read_to_string(&rep.compose_file).unwrap();
         assert!(compose.contains("pgvector/pgvector:pg19"));
         assert!(compose.contains("frag_pgdata:/var/lib/postgresql"));
         assert!(!compose.contains("/var/lib/postgresql/data"));
-        assert!(compose.contains("frag-server"));
-        assert!(compose.contains("FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:-}"));
+        assert!(compose.contains(&expected_image), "missing {expected_image}:\n{compose}");
+        assert!(!compose.contains(":latest"), "must not use :latest:\n{compose}");
+        assert!(!compose.contains("build:"), "must replace build section:\n{compose}");
+        assert!(!compose.contains("ollama"), "must not include ollama:\n{compose}");
+        assert!(compose.contains("user: \"10001:10001\""));
+        assert!(compose.contains("read_only: true"));
+        assert!(compose.contains("no-new-privileges:true"));
+        assert!(compose.contains("FRAG_TRUST_PROXY"));
+        assert!(compose.contains("FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:?"));
+        assert!(compose.contains("--healthcheck"));
 
         let env_txt = fs::read_to_string(&rep.env_file).unwrap();
+        assert!(env_txt.contains("FRAG_TRUST_PROXY=true"), "{env_txt}");
         assert!(env_txt.contains("FRAG_PG_PASSWORD="));
         assert!(!env_txt.contains("frag_change_me"));
         assert!(env_txt.contains("FRAG_BOOTSTRAP_SECRET=frag_adm_"));
+
+        let readme = fs::read_to_string(&rep.readme_file).unwrap();
+        assert!(readme.contains("/admin") && readme.contains("frag workspace join"), "{readme}");
+        assert!(!readme.contains("ollama") && !readme.contains("--profile embed"), "{readme}");
 
         #[cfg(unix)]
         {
@@ -3655,13 +3688,24 @@ mod tests {
         // Refuses overwrite.
         assert!(server_init(&stack_dir, false).is_err());
 
-        // External postgres omits postgres service.
+        // External postgres omits postgres service and volumes, keeps hardened frag-server from the same template.
         let ext_dir = dir.path().join("ext-stack");
         let ext_rep = server_init(&ext_dir, true).unwrap();
         let ext_compose = fs::read_to_string(&ext_rep.compose_file).unwrap();
         assert!(!ext_compose.contains("pgvector/pgvector"));
-        assert!(ext_compose.contains("FRAG_DATABASE_URL"));
-        assert!(ext_compose.contains("FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:-}"));
+        assert!(!ext_compose.contains("depends_on:"));
+        assert!(!ext_compose.contains("volumes:"));
+        assert!(!ext_compose.contains("ollama"));
+        assert!(!ext_compose.contains("build:"));
+        assert!(ext_compose.contains(&expected_image));
+        assert!(ext_compose.contains("user: \"10001:10001\""));
+        assert!(ext_compose.contains("read_only: true"));
+        assert!(ext_compose.contains("FRAG_DATABASE_URL: ${FRAG_DATABASE_URL:?"));
+        assert!(ext_compose.contains("FRAG_BOOTSTRAP_SECRET: ${FRAG_BOOTSTRAP_SECRET:?"));
+        let ext_env = fs::read_to_string(&ext_rep.env_file).unwrap();
+        assert!(ext_env.contains("FRAG_DATABASE_URL=postgres://"));
+        assert!(ext_env.contains("FRAG_TRUST_PROXY=true"));
+        assert!(!ext_env.contains("FRAG_PG_PASSWORD="));
     }
 
     use crate::model::AgentKind;

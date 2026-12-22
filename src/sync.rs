@@ -360,6 +360,7 @@ struct Upload {
     agent: &'static str,
     projects: Vec<String>,
     turns: Vec<Value>,
+    crew: Option<Value>,
     hashes: Vec<String>,
     redact: bool,
 }
@@ -439,13 +440,6 @@ impl Queue<'_> {
                     continue;
                 }
                 // Nothing of a session the list hides (a one-shot run, no reply) goes out by itself.
-                if self.store.is_crew_session(key)? {
-                    self.store.conn.execute(
-                        "DELETE FROM outbox WHERE workspace=?1 AND kind='session' AND key=?2 AND want='shared'",
-                        params![self.ws, key],
-                    )?;
-                    return Ok(Next::Row);
-                }
                 let may_have_copy = row.sent.rev > 0 || row.sent.put_sent;
                 if session.hidden.is_some() && !may_have_copy {
                     return Ok(Next::Row);
@@ -492,10 +486,13 @@ impl Queue<'_> {
                     // Until the server answers, only the turns before `from` are sure.
                     row.sent.turns.truncate(from);
                     row.sent.put_sent = true;
-                    let body = json!({
+                    let mut body = json!({
                         "rev": row.rev, "title": u.title, "summary": u.summary, "agent": u.agent,
                         "projects": u.projects, "from_turn": from, "turns": u.turns[from..], "redact": u.redact,
                     });
+                    if let Some(crew) = &u.crew {
+                        body["crew"] = crew.clone();
+                    }
                     ("PUT", body)
                 }
                 None => {
@@ -619,6 +616,16 @@ impl Queue<'_> {
 
     /// Fingerprint the ordered dialog and track tool activity for the quiet interval.
     fn print(&self, session: &SessionRow, redact: bool, may_have_copy: bool) -> Result<Option<(String, Option<i64>)>> {
+        if self.store.is_crew_session(&session.id)? {
+            let built = crate::crew::snapshot::build(self.store, &session.id, &self.paths.home)?;
+            if built.turns.is_empty() && !may_have_copy {
+                return Ok(None);
+            }
+            let state = serde_json::to_vec(&(
+                &built.turns, &built.crew, redact, &built.title, &self.meta.extra_patterns, &self.cfg.memory.redact_patterns,
+            ))?;
+            return Ok(Some((workspace::fnv1a_128_hex(&state), built.last_activity)));
+        }
         let items = self.store.own_items(&session.id, false)?;
         let dialog: Vec<_> = items.iter()
             .filter(|item| matches!(item.kind, ItemKind::User | ItemKind::Assistant))
@@ -642,15 +649,23 @@ impl Queue<'_> {
     /// The dialog through the secret filter, or what the filter refused.
     fn build(&self, session: &SessionRow, redact: bool) -> Result<std::result::Result<Upload, Vec<String>>> {
         let fw: Firewall = workspace::build_firewall(&self.meta.extra_patterns, &self.cfg.memory.redact_patterns);
-        let (mut title, mut summary, mut turns) = workspace::build_session_turns_from_store(self.store, &session.id)?;
-        // The home folder's path names the user.
-        let home = self.paths.home.to_string_lossy();
-        for text in [&mut title, &mut summary].into_iter().chain(turns.iter_mut().map(|t| &mut t.text)) {
-            *text = shorten_home(text, &home);
-        }
-        let clean = match workspace::scan_session_gate1_detailed(&fw, &title, &summary, &turns, redact)? {
-            Ok(clean) => clean,
-            Err(findings) => return Ok(Err(findings)),
+        let (title, summary, agent, clean_turns, crew) = if self.store.is_crew_session(&session.id)? {
+            match crate::crew::snapshot::scan(self.store, &fw, &session.id, &self.paths.home, redact)? {
+                Ok(scanned) => (scanned.title, scanned.summary, scanned.agent, scanned.turns, Some(scanned.crew)),
+                Err(findings) => return Ok(Err(findings)),
+            }
+        } else {
+            let (mut title, mut summary, mut turns) = workspace::build_session_turns_from_store(self.store, &session.id)?;
+            // The home folder's path names the user.
+            let home = self.paths.home.to_string_lossy();
+            for text in [&mut title, &mut summary].into_iter().chain(turns.iter_mut().map(|t| &mut t.text)) {
+                *text = shorten_home(text, &home);
+            }
+            let clean = match workspace::scan_session_gate1_detailed(&fw, &title, &summary, &turns, redact)? {
+                Ok(clean) => clean,
+                Err(findings) => return Ok(Err(findings)),
+            };
+            (clean.title, clean.summary, session.chain.last().map_or("", |a| a.as_str()), clean.turns, None)
         };
         let projects = match session.cwd.trim() {
             "" => Vec::new(),
@@ -662,14 +677,15 @@ impl Queue<'_> {
                 all.iter().map(|p| fw.scan(p, ScanPolicy::Redact).sanitized).collect()
             }
         };
-        let turns = clean.turns.iter().map(serde_json::to_value).collect::<serde_json::Result<Vec<_>>>()?;
+        let turns = clean_turns.iter().map(serde_json::to_value).collect::<serde_json::Result<Vec<_>>>()?;
         let hashes = turns.iter().map(|t| workspace::fnv1a_128_hex(t.to_string().as_bytes())).collect();
         Ok(Ok(Upload {
-            title: clean.title,
-            summary: clean.summary,
-            agent: session.chain.last().map_or("", |a| a.as_str()),
+            title,
+            summary,
+            agent,
             projects,
             turns,
+            crew,
             hashes,
             redact,
         }))
@@ -943,6 +959,8 @@ mod tests {
     struct Hub {
         /// source -> (rev, turns)
         sessions: HashMap<String, (i64, Vec<Value>)>,
+        /// source -> last PUT body (for crew/title/summary/agent assertions and GET detail).
+        meta: HashMap<String, Value>,
         tombs: HashMap<String, i64>,
         /// (method, source, body) of every request.
         requests: Vec<(String, String, Value)>,
@@ -950,6 +968,8 @@ mod tests {
         refuse: Option<u16>,
         /// Apply the next request and hang up without an answer.
         lose_answer: bool,
+        /// Serve `GET /sessions/{id}` with the stored session record.
+        serve_detail: bool,
     }
 
     type During = Box<dyn FnMut(&str) + Send>;
@@ -966,6 +986,7 @@ mod tests {
                     return stale(*have, false);
                 }
                 self.sessions.remove(source);
+                self.meta.remove(source);
                 let tomb = self.tombs.entry(source.into()).or_default();
                 *tomb = (*tomb).max(rev);
                 return (200, json!({"rev": *tomb, "deleted": true}));
@@ -993,6 +1014,7 @@ mod tests {
             session.0 = rev;
             session.1.truncate(from);
             session.1.extend(body["turns"].as_array().unwrap().iter().cloned());
+            self.meta.insert(source.into(), body.clone());
             self.tombs.remove(source);
             (200, json!({"id": format!("snap-{source}"), "version": rev, "turns": session.1.len()}))
         }
@@ -1040,14 +1062,41 @@ mod tests {
                         Some(status) => (status, json!({"error": "the hub is broken"})),
                         None if method == "GET" => {
                             if path.ends_with("/sessions") {
-                                let sessions: Vec<_> = hub.sessions.iter().map(|(id, (rev, turns))| json!({
-                                    "id": format!("snap-{id}"), "source_id": id, "rev": rev, "version": rev,
-                                    "title": "restored", "shared_by": "alice", "turn_count": turns.len(),
-                                    "updated_at": "2026-01-01T00:00:00Z",
-                                })).collect();
+                                let sessions: Vec<_> = hub.sessions.iter().map(|(id, (rev, turns))| {
+                                    let meta = hub.meta.get(id);
+                                    json!({
+                                        "id": format!("snap-{id}"), "source_id": id, "rev": rev, "version": rev,
+                                        "title": meta.and_then(|m| m["title"].as_str()).unwrap_or("restored"),
+                                        "summary": meta.and_then(|m| m["summary"].as_str()).unwrap_or(""),
+                                        "shared_by": "alice",
+                                        "agent": meta.and_then(|m| m["agent"].as_str()).unwrap_or(""),
+                                        "turn_count": turns.len(),
+                                        "is_crew": meta.is_some_and(|m| m.get("crew").is_some_and(|c| !c.is_null())),
+                                        "updated_at": "2026-01-01T00:00:00Z",
+                                    })
+                                }).collect();
                                 (200, json!({"sessions": sessions}))
                             } else if path.contains("/notes?") {
                                 (200, json!({"notes": []}))
+                            } else if path.contains("/sessions/") && hub.serve_detail {
+                                let sid = source.strip_prefix("snap-").unwrap_or(&source);
+                                match hub.sessions.get(sid) {
+                                    Some((rev, turns)) => {
+                                        let meta = hub.meta.get(sid);
+                                        (200, json!({
+                                            "id": format!("snap-{sid}"), "workspace_id": "eng",
+                                            "title": meta.and_then(|m| m["title"].as_str()).unwrap_or("restored"),
+                                            "summary": meta.and_then(|m| m["summary"].as_str()).unwrap_or(""),
+                                            "shared_by": "alice",
+                                            "agent": meta.and_then(|m| m["agent"].as_str()).unwrap_or(""),
+                                            "version": rev, "turns": turns,
+                                            "crew": meta.and_then(|m| m.get("crew")).cloned().unwrap_or(Value::Null),
+                                            "tools_included": false,
+                                            "updated_at": "2026-01-01T00:00:00Z",
+                                        }))
+                                    }
+                                    None => (404, json!({})),
+                                }
                             } else if path.contains("/sessions/") {
                                 (500, json!({"error": "private session detail must not be fetched"}))
                             } else {
@@ -2186,5 +2235,115 @@ mod tests {
         assert_eq!(t.flush_at(now + 1_000).sent, 0);
         assert_eq!(t.flush_now_at(now + 1_000).sent, 1);
         assert!(t.server_texts_of(&s3.id).is_some());
+    }
+
+    #[test]
+    fn crew_in_a_team_folder_is_shared_read_only() {
+        use crate::crew::db::{self, Entry, JobState, Kind as CrewKind, Seen};
+        use crate::crew::def::{COORDINATOR, CrewDef};
+        use crate::crew::flow::NewJob;
+        use crate::crew::record::{ChangedFile, Undo};
+        use crate::crew::report::{FailedCommand, Outcome, Report};
+        use crate::crew::runner::Runner;
+
+        let t = bound();
+        set_up(&t);
+        let app = t.folder("app");
+        let runner = Runner::create(Store::open(&t.paths.db).unwrap(), &t.paths, CrewDef::built_in(), "default", None, &app).unwrap();
+        let sid = runner.session().to_owned();
+        drop(runner);
+
+        let now = now_ms();
+        let conn = &t.store.conn;
+        t.store.sync_title(&sid, "Add dark mode").unwrap();
+        let u1 = db::event(conn, &sid, Entry::new(CrewKind::User, "Add dark mode to the UI")).unwrap();
+        db::event(conn, &sid, Entry::new(CrewKind::Turn, "Add dark mode").role(COORDINATOR).with(json!({"takes": u1}))).unwrap();
+        db::event(conn, &sid, Entry::new(CrewKind::Said, "ROLE_SECRET_PROGRESS_TEXT").role("executor")).unwrap();
+        db::event(conn, &sid, Entry::new(CrewKind::Job, "implement dark mode").role("executor").job(Some(1))).unwrap();
+        db::add_job(conn, &sid, 1, &NewJob { role: "executor".into(), instruction: "implement dark mode".into(), files: vec![] }).unwrap();
+        db::set_job(conn, &sid, 1, JobState::Partial).unwrap();
+        let mut seen = Seen::default();
+        seen.facts.changed.push(ChangedFile { path: app.join("src/theme.rs"), status: 'M', added: 5, removed: 1, named: true, undo: Undo::Yes });
+        seen.facts.changed.push(ChangedFile { path: t.paths.home.join(".config/unrelated.toml"), status: 'M', added: 1, removed: 0, named: false, undo: Undo::Yes });
+        seen.facts.failed.push(FailedCommand {
+            line: "cargo clippy".into(), exit: 1, tail: "COMMAND_OUTPUT_MUST_NOT_LEAK".into(),
+            cwd: app.clone(), refused: false, passed_later: None,
+        });
+        db::set_seen(conn, &sid, 1, &seen).unwrap();
+        db::set_report(conn, &sid, 1, &Report {
+            status: Outcome::Partial,
+            did: "FULL_ROLE_REPORT_TEXT_MUST_NOT_LEAK".into(),
+            not_done: vec!["update docs".into()],
+            why: "clippy failed".into(),
+            checks: vec!["CHECK_DETAIL_MUST_NOT_LEAK".into()],
+            waits_for: vec![],
+        }).unwrap();
+        db::event(conn, &sid, Entry::new(CrewKind::Changes, "+diff --git a/src/theme.rs\n+DIFF_BODY_MUST_NOT_LEAK").role("executor").job(Some(1))).unwrap();
+        db::event(conn, &sid, Entry::new(CrewKind::Answer, "Dark mode is wired up; clippy still fails.").role(COORDINATOR)).unwrap();
+
+        // Queued by Runner::create in the bound folder; flushing shares it through the same outbox.
+        assert_eq!(t.queued(), [(sid.clone(), "shared".to_string())]);
+        let flushed = t.flush_at(now + 60_000);
+        assert_eq!(flushed.sent, 1, "problems: {:?}", flushed.problems);
+
+        let sent = t.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "PUT");
+        assert!(sent[0].2["crew"].is_object(), "PUT body must include crew object: {}", sent[0].2);
+        let wire = sent[0].2.to_string();
+        for must in ["Add dark mode to the UI", "Dark mode is wired up", "Executor", "Codex", "partial", "src/theme.rs", "update docs", "cargo clippy"] {
+            assert!(wire.contains(must), "missing {must} in {wire}");
+        }
+        for forbidden in ["ROLE_SECRET_PROGRESS_TEXT", "FULL_ROLE_REPORT_TEXT_MUST_NOT_LEAK", "COMMAND_OUTPUT_MUST_NOT_LEAK",
+            "DIFF_BODY_MUST_NOT_LEAK", "CHECK_DETAIL_MUST_NOT_LEAK", "unrelated.toml"] {
+            assert!(!wire.contains(forbidden), "leaked {forbidden} in {wire}");
+        }
+
+        // A secret in the crew's conversation blocks upload under strict policy.
+        let secret = format!("{}{}", "ghp_", "0123456789abcdefghijklmnopqrstuvwxyz");
+        let u2 = db::event(conn, &sid, Entry::new(CrewKind::User, &format!("use {secret}"))).unwrap();
+        db::event(conn, &sid, Entry::new(CrewKind::Turn, "secret").role(COORDINATOR).with(json!({"takes": u2}))).unwrap();
+        let blocked = t.flush_at(now + 120_000);
+        assert_eq!(blocked.sent, 0);
+        assert_eq!(t.store.session(&sid).unwrap().sync_status, "secret_blocked");
+        assert!(!t.requests().iter().any(|r| r.2.to_string().contains(&secret)));
+
+        // A teammate pulls the workspace, sees the crew read-only, and continues it as an own session with a handoff.
+        t.hub.lock().unwrap().serve_detail = true;
+        let peer_dir = tempfile::tempdir().unwrap();
+        let peer_paths = Paths::with_home(peer_dir.path());
+        peer_paths.ensure().unwrap();
+        let peer_store = Store::open(&peer_paths.db).unwrap();
+        let mut peer_cfg = t.cfg.clone();
+        peer_cfg.workspaces.remote[0].role = "ro".into();
+        workspace::save_workspace_state(&peer_paths, "eng", workspace::WorkspaceRuntimeMeta { actor: Some("bob".into()), ..Default::default() }).unwrap();
+        crate::config::save_workspace_token(&peer_paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        let reps = workspace::sync_all_workspaces(&peer_store, &peer_paths, &peer_cfg, Some("eng")).unwrap();
+        assert_eq!(reps[0].sessions_synced, 1);
+        let cached = peer_store.list_shared_sessions_cache(Some("eng")).unwrap();
+        assert_eq!(cached.len(), 1);
+        let listed = workspace::list_remote_sessions_readonly(&peer_paths, &peer_cfg, "eng", None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].is_crew);
+        let readonly = workspace::fetch_remote_session_readonly(&peer_paths, &peer_cfg, "eng", &cached[0].id).unwrap();
+        assert!(readonly.crew.is_some());
+        let peer_proj = peer_dir.path().join("proj");
+        fs::create_dir_all(&peer_proj).unwrap();
+        for agent in AgentKind::ALL { fs::create_dir_all(peer_paths.agent_root(agent)).unwrap(); }
+        crate::setup::apply(&peer_paths, &crate::setup::plan(&peer_paths, &AgentKind::ALL, false).unwrap()).unwrap();
+        let plan = open::plan_teammate(&peer_paths, &peer_cfg, &cached[0], AgentKind::Claude, &peer_proj, Some("continue")).unwrap();
+        open::start(&peer_paths, &peer_store, &peer_cfg, &plan, (24, 80), |_, cwd| Ok(crate::running::tests::info("h2", None, plan.agent, cwd))).unwrap();
+        let own = peer_store.session(plan.session.as_deref().unwrap()).unwrap();
+        assert!(!peer_store.is_crew_session(&own.id).unwrap());
+        let segs = peer_store.session_segments(&own.id).unwrap();
+        assert_eq!(crate::teammate::line_of(&segs).as_deref(), Some("continues Add dark mode by alice"));
+        let ho = crate::handoff::build(&peer_store, plan.link.as_deref().unwrap(), &crate::memory::privacy::Scrubber::new(&[]), 24 * 1024).unwrap();
+        assert!(ho.text.contains("Dark mode is wired up") && ho.text.contains("src/theme.rs"));
+
+        // Making the crew private withdraws it from the server like an ordinary session.
+        make_private(&t.store, &sid).unwrap();
+        let removed = t.flush_at(now + 180_000);
+        assert_eq!(removed.removed, 1);
+        assert!(t.hub.lock().unwrap().sessions.is_empty());
     }
 }

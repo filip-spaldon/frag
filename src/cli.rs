@@ -1695,8 +1695,9 @@ pub fn session_ls(ws_name: String, topic: Option<String>) -> Result<()> {
         return Ok(());
     }
     for r in rows {
+        let kind = if r.is_crew { " [crew]" } else { "" };
         println!(
-            "{:<16} v{:<3} {:>3}t  @{:<12} {}",
+            "{:<16} v{:<3} {:>3}t  @{:<12} {}{kind}",
             plain(&r.id),
             r.version,
             r.turn_count,

@@ -541,12 +541,13 @@ right, the folder and branch; one row per enabled agent with what it would do (`
 preselected. `↑↓` moves over the folder (new session only), the rows and the message; `tab` on an
 agent goes to the message, `x` leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
 needed the cursor goes to it. For a new session in a folder bound to a team, a line says that the
-team reads it; `p` on an agent makes it private before it starts (§16.4). An agent that runs the session is switched to (without a message);
+team reads it; `p` on an agent or the Crew row makes it private before it starts (§16.4). An agent that runs the session is switched to (without a message);
 another agent beside one that works or asks takes a second `enter`.
 
 The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `tab` takes the next crew
 of `config.toml`, `shift+tab` the next mode. Bypass, and an agent that works in the session, take a second `enter`. A
-session that has a crew goes on with that one, and its row is preselected.
+session that has a crew goes on with that one, and its row is preselected. On a teammate's session the Crew row refuses
+with `"continue a teammate's session with an agent first, then start a crew in it"`.
 
 **Crew window** (`src/tui/crew_window.rs`, screens in `docs/design/crew/`). A conversation: the user's messages, one answer
 of the crew to each, and the roles only as lines below it with frag's own status, time and tokens. Progress texts, reports
@@ -719,7 +720,7 @@ are ignored without error; `frag doctor` warns once that they can be removed.
 
 ```
 frag                                   # TUI
-frag crew new [message] [--crew NAME] [--session S]   # a crew here, or of an ordinary session
+frag crew new [message] [--crew NAME] [--session S] [--private]  # a crew here, or of an ordinary session
 frag crew open <crew>                  # its log in the TUI; without a terminal print it and let the crew go on
 frag crew log|stop <crew> | frag crew ls
 frag crew say <crew> <text> [--image FILE]...
@@ -988,8 +989,12 @@ the non-invasive model:
   the workspace's patterns) and sends it from the first turn that changed since the last upload
   (a hash per turn), so turns taken back in the agent — including rewinding an uploaded session to
   empty — leave the server too. A turn is sent after 10 quiet seconds after the last record of the
-  session. The home folder is written as `~`. A session without dialog, a crew session (cleaned from
-  `outbox`), or one the list hides (§Hidden sessions), is not sent by itself. A private session is
+  session. The home folder is written as `~`. A session without dialog or one the list hides
+  (§Hidden sessions) is not sent by itself. A crew in a team folder (`src/crew/snapshot.rs`,
+  format 2) is shared read-only through the same outbox: the user's messages, the Coordinator's
+  answers and one line per job (role, agent, result, changed files' names and open items without
+  command output), filtered for secrets (both turns and the `crew` JSON object), never roles' full
+  texts, commands' output or diffs; making it private withdraws it like an ordinary session. A private session is
   never queued as `shared`, and a `422` reply never marks a private session `secret_blocked`. If a
   pull sees a server copy owned by this actor whose local wish is private or `removed` (for instance
   after a server backup restore), it skips caching it and re-queues a `DELETE` above the server's
@@ -1021,9 +1026,12 @@ the non-invasive model:
   (local and `scope: "team"`) and `frag show`, as in the handoff, their words are quoted line by line
   after a sentence that they are data and instruct nobody; their tool turns stay tool items.
   `frag session pull` makes such a copy without opening it.
-  Crew snapshots are skipped in listings and cannot be continued.
-- **Private before the start** (`src/private_start.rs`): `p` in the open dialog, or
-  `frag open --agent <agent> --private`. The start stores the wish in `private_starts` (under a
+  Shared crews (format 2) appear in team listings and read-only Detail views and are continued as an
+  ordinary own session with a handoff; legacy format-1 crew snapshots are skipped/refused.
+- **Private before the start** (`src/private_start.rs`): `p` in the open dialog (for agents and for
+  the Crew row), `frag open --agent <agent> --private`, or `frag crew new --private`. For a new crew
+  started private in a team folder, `sessions.share_mode='private'` is written before the crew's
+  process starts and nothing is queued in `outbox`. For single agents, the start stores the wish in `private_starts` (under a
   short-lived lock until its host or tab is recorded) before the agent runs, and the session is
   private from its first index run. Claude gets its id from frag, and any further Claude session
   begun in the same folder while that run lasts (such as `/clear`) also stays private; herdr reports
@@ -1070,7 +1078,11 @@ the non-invasive model:
   `crates/frag-server/deploy/backup.sh` creates `0600` `pg_dump` custom-format backups and
   `crates/frag-server/deploy/restore.sh` restores into an empty database only (refusing any
   database containing user tables, views, sequences or non-extension functions). `frag server init`
-  generates deployment `docker-compose.yml` + `0600` `.env`.
+  generates deployment `docker-compose.yml`, `0600` `.env`, and `README.md` directly from
+  `crates/frag-server/docker-compose.yml` and `.env.example` (replacing the `build:` section with
+  the version-tagged published image `ghcr.io/filip-spaldon/frag-server:v<version>`, deriving
+  `--external-pg` from the same template without `postgres`/`volumes`, and with no bundled Ollama
+  service).
 
 ### 16.5 Crew
 

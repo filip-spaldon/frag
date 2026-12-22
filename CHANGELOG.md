@@ -29,6 +29,15 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   the `.claude.json` inside it. `frag doctor` and the index say when frag's start date is in the future.
 
 ### Added
+- Crews in team-bound folders are shared read-only through the team outbox (user messages,
+  Coordinator answers, and one line per job with role, agent, result, changed file names and open
+  items, filtered for secrets, without roles' full texts, command output or diffs); making a crew
+  private withdraws it, teammates see it in the list and read-only view and continue it as an
+  ordinary own session with a handoff, and a new crew can start private (`p` on the Crew row in the
+  open dialog or `frag crew new --private`) before its process starts.
+- `frag server init` now derives `docker-compose.yml` (including `--external-pg`) and `0600` `.env`
+  from `crates/frag-server/docker-compose.yml` and `.env.example` with the version-tagged published
+  image (`v<version>`), removes the unused bundled Ollama service, and writes a matching `README.md`.
 - Team briefs for every agent: in a team-bound folder `project_brief` fetches the server's brief
   (at most 2 s wait, fixed 4 KiB limit, secrets filtered, quoted as data from teammates) or offline
   returns the last copy stored in frag's database with its age (`from 3 h ago`). A crew's

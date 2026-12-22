@@ -4409,7 +4409,7 @@ fn a_started_crew_is_in_the_list_and_keeps_its_message_when_no_process_starts() 
     let (mut f, _, folder) = login_flow();
     f.app.ctx.store = Store::open(&f.app.ctx.paths.db).unwrap();
     let command = Some(db::Command::Message("go".into()));
-    f.app.execute(Pending::NewCrew(NewCrew { session: None, name: "default".into(), mode: Mode::Ask, cwd: folder, command }));
+    f.app.execute(Pending::NewCrew(NewCrew { session: None, name: "default".into(), mode: Mode::Ask, cwd: folder, command, private: false }));
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while f.app.msg.as_ref().is_none_or(|msg| !msg.err) {
         assert!(std::time::Instant::now() < end, "no answer");
@@ -4458,4 +4458,102 @@ fn in_herdr_a_crew_opens_in_a_tab_and_its_window_reports() {
     f.app.open_crew(&sid);
     f.app.settle();
     assert!(matches!(f.app.screen, Screen::Crew(_)) && f.app.msg.as_ref().unwrap().err);
+}
+
+#[test]
+fn a_crew_can_start_private_and_refuses_teammate_crew() {
+    let (mut f, _, folder) = login_flow();
+    add_remote_ws(&mut f.app, "frag-team", "http://127.0.0.1:9", "rw");
+    f.app.ctx.cfg.workspaces.remote[0].projects = vec!["app".into()];
+    crate::config::save_remote_workspace(&f.app.ctx.paths, &f.app.ctx.cfg.workspaces.remote[0]).unwrap();
+    let meta = crate::workspace::WorkspaceRuntimeMeta { joined_at: Some(1), ..Default::default() };
+    crate::workspace::save_workspace_state(&f.app.ctx.paths, "frag-team", meta).unwrap();
+
+    // New session in team folder -> Crew row -> `p` makes it private -> Enter accepts it.
+    f.app.cwd = folder.to_string_lossy().into_owned();
+    f.app.on_key(ch('n'));
+    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    let before = render(&mut f.app, 120, 30);
+    assert!(before.contains("❯ Crew") && before.contains("The team frag-team reads this session"), "{before}");
+    f.app.on_key(ch('p'));
+    let after = render(&mut f.app, 120, 30);
+    assert!(after.contains("Private: stays on this machine") && after.contains("p share"), "{after}");
+    f.app.on_key(code(KeyCode::Enter));
+    let Some(Pending::NewCrew(new)) = f.app.pending.take() else { panic!("expected Pending::NewCrew, dialog: {:?}", render(&mut f.app, 120, 30)); };
+    assert!(new.private);
+    // Stored private in DB before the crew process starts, with nothing queued for the team.
+    let runner = crate::crew::runner::Runner::create_with_privacy(
+        Store::open(&f.app.ctx.paths.db).unwrap(), &f.app.ctx.paths,
+        crate::crew::def::CrewDef::built_in(), &new.name, new.session.as_deref(), &new.cwd, new.private,
+    ).unwrap();
+    let priv_sid = runner.session().to_owned();
+    drop(runner);
+    let priv_store = Store::open(&f.app.ctx.paths.db).unwrap();
+    let priv_row = priv_store.session(&priv_sid).unwrap();
+    assert_eq!((priv_row.workspace.as_str(), priv_row.share_mode.as_str()), ("frag-team", "private"));
+    let queued: i64 = priv_store.conn.query_row("SELECT COUNT(*) FROM outbox WHERE key=?1", [&priv_sid], |r| r.get(0)).unwrap();
+    assert_eq!(queued, 0);
+    // Contrast: without `private`, a crew in the same folder is shared and queued.
+    let shared_runner = crate::crew::runner::Runner::create_with_privacy(
+        Store::open(&f.app.ctx.paths.db).unwrap(), &f.app.ctx.paths,
+        crate::crew::def::CrewDef::built_in(), &new.name, None, &new.cwd, false,
+    ).unwrap();
+    let shared_sid = shared_runner.session().to_owned();
+    drop(shared_runner);
+    let shared_row = priv_store.session(&shared_sid).unwrap();
+    assert_eq!((shared_row.workspace.as_str(), shared_row.share_mode.as_str()), ("frag-team", "ro"));
+    let shared_queued: i64 = priv_store.conn.query_row("SELECT COUNT(*) FROM outbox WHERE key=?1", [&shared_sid], |r| r.get(0)).unwrap();
+    assert_eq!(shared_queued, 1);
+
+    // Teammate's session -> Crew row keeps the exact refusal text (both shared and after pressing `p`).
+    f.app.pending = None;
+    seed_remote_session_cache(&f.app.ctx.store, "frag-team", "snap-peer", "Peer work", "alice", vec![
+        crate::workspace::RemoteSessionTurn { role: "user".into(), text: "hi".into(), ts: None },
+        crate::workspace::RemoteSessionTurn { role: "assistant".into(), text: "hello".into(), ts: None },
+    ]);
+    f.app.on_key(ch('w'));
+    f.app.on_key(code(KeyCode::Enter));
+    for _ in 0..3 { f.app.on_key(code(KeyCode::Down)); }
+    f.app.on_key(code(KeyCode::Enter));
+    let refused = render(&mut f.app, 120, 30);
+    assert!(refused.contains("continue a teammate's session with an agent first, then start a crew in it"), "{refused}");
+    assert!(f.app.pending.is_none());
+    f.app.on_key(ch('p'));
+    f.app.on_key(code(KeyCode::Enter));
+    let refused_priv = render(&mut f.app, 120, 30);
+    assert!(refused_priv.contains("continue a teammate's session with an agent first, then start a crew in it"), "{refused_priv}");
+    assert!(f.app.pending.is_none());
+}
+
+#[test]
+fn teammate_sees_shared_crew_in_list_and_read_only_view() {
+    let (mut f, _, _) = login_flow();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "ro");
+    let rec = crate::workspace::RemoteSessionRecord {
+        id: "snap-crew-1".into(),
+        title: "Add dark mode".into(),
+        summary: "crew default: Add dark mode (1 turns)".into(),
+        topics: vec![],
+        shared_by: "alice".into(),
+        agent: "claude".into(),
+        version: 1,
+        turns: vec![
+            crate::workspace::RemoteSessionTurn { role: "user".into(), text: "Add dark mode".into(), ts: None },
+            crate::workspace::RemoteSessionTurn { role: "assistant".into(), text: "Done.\n\n- Executor (Codex): done · files: src/theme.rs".into(), ts: None },
+        ],
+        crew: Some(serde_json::json!({"format": 2, "name": "default", "state": "idle", "roles": [], "jobs": []})),
+        tools_included: false,
+        updated_at: "2026-12-22T10:00:00Z".into(),
+    };
+    crate::workspace::cache_remote_session_record(&f.app.ctx.store, "frag-team", &rec).unwrap();
+    f.app.on_key(ch('w'));
+    let list = render(&mut f.app, 120, 30);
+    assert!(list.contains("Add dark mode") && list.contains("@alice"), "{list}");
+    f.app.on_key(ch('v'));
+    let detail = render(&mut f.app, 120, 30);
+    for text in ["Add dark mode", "Executor (Codex): done", "src/theme.rs", "a teammate's session, read-only"] {
+        assert!(detail.contains(text), "missing {text}:\n{detail}");
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(&f.app.dialog, Some(Dialog::Open(d)) if d.handoff && d.session.is_none() && d.from.is_some()));
 }

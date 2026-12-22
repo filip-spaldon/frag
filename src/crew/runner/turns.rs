@@ -3,12 +3,11 @@
 use super::*;
 use crate::crew::calls::{self, Call, Caller};
 use crate::crew::db::{Card, Event, JobState, Seen};
-use crate::crew::def::Access;
 use crate::crew::driver::TurnInput;
 use crate::crew::flow::{self, Action, Input};
-use crate::crew::policy;
 use crate::crew::prompts;
-use crate::crew::report::{self, JobResult, Outcome, Report};
+use crate::crew::record::{ChangedFile, RefMove};
+use crate::crew::report::{self, Report};
 use crate::crew::transcript;
 use crate::noise;
 use anyhow::Context;
@@ -22,7 +21,7 @@ const RESULT: usize = 4_000;
 const WAITING: usize = 300;
 
 /// What a turn is given. It is kept until the turn has ended, for the case that it has to go on later.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct Todo {
     pub job: Option<JobId>,
     pub text: String,
@@ -72,7 +71,11 @@ pub(super) struct Turn {
     pub crew_calls: BTreeSet<String>,
     /// An interrupt or an error ended it.
     pub cut: bool,
+    /// Background tasks that ended meanwhile, by their native ids.
     pub ended_tasks: BTreeSet<String>,
+    /// The paths its edits and commands name, and those of background tasks of other turns that ran meanwhile.
+    pub named: BTreeSet<PathBuf>,
+    pub of_others: BTreeSet<PathBuf>,
     pub seen: Seen,
     pub tokens: super::super::Tokens,
     /// The quota is used up, until then if the agent says so.
@@ -97,6 +100,9 @@ pub(super) enum End {
     Later(String),
 }
 
+/// The files a turn changed, and the refs it moved.
+type Changes = (Vec<ChangedFile>, Vec<RefMove>);
+
 /// A task of a role in the flow. Two agents can give the same name.
 pub(super) fn task_name(role: &str, id: &str) -> String { format!("{role}:{id}") }
 
@@ -107,34 +113,33 @@ impl Runner {
     /// Starts the next item of the flow, once no agent works.
     pub(super) fn go_on(&mut self) -> Result<bool> {
         if self.halted.is_some() || self.roles.values().any(|live| live.turn.is_some()) { return Ok(false); }
-        if self.todo.is_none() {
-            self.todo = match self.flow.next() {
+        if self.runtime.todo.is_none() {
+            self.runtime.todo = match self.flow.next() {
                 Action::Idle => return Ok(false),
                 Action::AskRounds => return self.ask_rounds(),
                 Action::Coordinator(turn) => Some(self.lead_turn(turn)?),
                 Action::Job(id) => self.job_turn(id)?,
             };
         }
-        let Some(todo) = &self.todo else { return Ok(true) };
+        let Some(todo) = &self.runtime.todo else { return Ok(true) };
         let role = match todo.job {
             Some(id) => self.flow.job(id).context("the job of a turn is not open")?.role.clone(),
             None => COORDINATOR.to_owned(),
         };
         if self.limits.contains_key(&role) { return Ok(false); }
-        let todo = self.todo.take().unwrap_or_default();
+        let todo = self.runtime.todo.take().unwrap_or_default();
         self.begin(&role, todo)?;
         Ok(true)
     }
 
     fn ask_rounds(&mut self) -> Result<bool> {
         if db::cards(&self.store.conn, &self.session)?.iter().any(|(_, _, card)| matches!(card, Card::Rounds)) { return Ok(false); }
-        self.save_flow()?;
         self.show(COORDINATOR, 0, "Three rounds of jobs are over. Go on?", &Card::Rounds)?;
         Ok(true)
     }
 
     fn lead_turn(&mut self, turn: flow::Turn) -> Result<Todo> {
-        Ok(match turn {
+        let mut todo = match turn {
             flow::Turn::Message(texts) => {
                 let messages = db::waiting_messages(&self.store.conn, &self.session)?;
                 let message = messages.iter().map(|event| event.text.as_str()).collect::<Vec<_>>().join("\n\n");
@@ -155,22 +160,33 @@ impl Runner {
                 let message = db::message(&self.store.conn, &self.session, None)?;
                 let mut text = String::from("The jobs have ended. Their results:\n\n");
                 for id in &jobs {
-                    let result = db::job(&self.store.conn, &self.session, *id)?.result().context("a job without a result")?;
+                    let job = db::job(&self.store.conn, &self.session, *id)?;
+                    let result = job.result().context("a job without a result")?;
                     let _ = writeln!(text, "{}", result.for_coordinator(RESULT));
+                    if let Some(report) = job.report && report.status != result.report.status {
+                        let declared = serde_json::to_value(report.status)?;
+                        let _ = writeln!(text, "{} declared {}.", result.role, declared.as_str().unwrap_or_default());
+                    }
                 }
                 for notice in self.flow.take_notices() { let _ = writeln!(text, "{notice}"); }
                 let _ = write!(text, "The user's message was:\n{message}\n\nAnswer it once, in its language, and say what is left open. \
                     Do not retell the results. If more work is needed, give jobs instead of an answer.");
                 Todo { text: noise::crew_note(&text), info: json!({"results": jobs, "message": message}), ..Todo::default() }
             }
-        })
+        };
+        let open = self.runtime.coordinator.coordinator_items();
+        if !open.is_empty() {
+            let note = format!("Your own open items:\n- {}", open.join("\n- "));
+            let _ = write!(todo.text, "\n\n{}", noise::crew_note(&note));
+        }
+        Ok(todo)
     }
 
     /// The text of a job's next turn; none when it cannot run now.
-    fn job_turn(&mut self, id: JobId) -> Result<Option<Todo>> {
+    pub(super) fn job_turn(&mut self, id: JobId) -> Result<Option<Todo>> {
         let job = self.flow.job(id).context("the flow started an unknown job")?.clone();
         if db::find_job(&self.store.conn, &self.session, id)?.is_none() { self.add_job(id)?; }
-        if self.given_up.remove(&id) {
+        if self.runtime.given_up.remove(&id) {
             let why = format!("the quota of {} is used up", self.agent(&job.role).name());
             self.end_job(id, Report { why, ..Report::from_last_message("") }, Vec::new(), false)?;
             return Ok(None);
@@ -203,29 +219,37 @@ impl Runner {
         let mut info = todo.info.clone();
         info["images"] = json!(todo.images);
         let item = todo.job.map_or(Item::Lead, Item::Job);
-        let id = self.atomic(|this| {
-            if let Some(job) = todo.job { db::set_job(&this.store.conn, &this.session, job, JobState::Runs)?; }
-            this.save_flow()?;
-            this.event(Entry::new(Kind::Turn, &todo.text).role(role).job(todo.job).with(info))
-        })?;
-        let seen = self.seen(item)?;
+        if let Some(job) = todo.job { db::set_job(&self.store.conn, &self.session, job, JobState::Runs)?; }
+        let id = self.event(Entry::new(Kind::Turn, &todo.text).role(role).job(todo.job).with(info))?;
+        let seen = self.seen(role, item)?;
         self.live(role).turn = Some(Turn::new(id, item, todo, seen));
-        if let Err(error) = self.send(role, id) {
-            self.close(role)?;
-            self.end_turn(role, End::Broken(format!("{error:#}")))?;
-        }
-        Ok(())
+        let role = role.to_owned();
+        self.after_commit(move |this| {
+            if let Err(error) = this.start_process(&role, id) {
+                if is_lost(&error) { return Err(error); }
+                return this.end_turn(&role, End::Broken(format!("{error:#}")));
+            }
+            this.open_turn(&role, id)?;
+            if this.live(&role).turn.is_none() { return Ok(()); }
+            if let Err(error) = this.send(&role) {
+                this.close(&role)?;
+                this.end_turn(&role, End::Broken(format!("{error:#}")))?;
+            }
+            Ok(())
+        })
     }
 
-    pub(super) fn seen(&self, item: Item) -> Result<Seen> {
-        Ok(match item { Item::Job(id) => db::job(&self.store.conn, &self.session, id)?.seen, _ => Seen::default() })
+    /// What frag knows from earlier turns of the same job, or of the Coordinator.
+    pub(super) fn seen(&self, role: &str, item: Item) -> Result<Seen> {
+        Ok(match item {
+            Item::Job(id) => db::job(&self.store.conn, &self.session, id)?.seen,
+            _ if role == COORDINATOR => self.runtime.coordinator.clone(),
+            _ => Seen::default(),
+        })
     }
 
-    fn send(&mut self, role: &str, id: i64) -> Result<()> {
-        self.start_process(role, id)?;
-        self.open_turn(role, id)?;
-        let live = self.live(role);
-        let (Some(process), Some(turn)) = (&mut live.process, &live.turn) else { bail!("the agent of {role} does not run") };
+    fn send(&mut self, role: &str) -> Result<()> {
+        let Some(Live { process: Some(process), turn: Some(turn), .. }) = self.roles.get_mut(role) else { bail!("the agent of {role} does not run") };
         let todo = &turn.todo;
         if let Some(command) = todo.info.get("command") {
             return process.driver.run_command(command["name"].as_str().unwrap_or_default(), command["args"].as_str().unwrap_or_default());
@@ -235,8 +259,7 @@ impl Runner {
                 tools you called in a turn that was interrupted. This is what you were given:\n\n{}", todo.text)),
             None => todo.text.clone(),
         };
-        let preface = std::mem::take(&mut live.preface);
-        let text = if preface.is_empty() { text } else { format!("{preface}\n\n{text}") };
+        let text = match self.runtime.prefaces.remove(role) { Some(preface) => format!("{preface}\n\n{text}"), None => text };
         process.driver.send(TurnInput { text, images: todo.images.clone() })
     }
 
@@ -246,17 +269,22 @@ impl Runner {
             self.start_process(role, id)?;
             self.open_tools(role, id)?;
         }
-        let live = self.live(role);
-        let text = match std::mem::take(&mut live.preface) { preface if preface.is_empty() => text, preface => format!("{preface}\n\n{text}") };
-        live.process.as_mut().context("the agent does not run")?.driver.send(text.into())
+        let text = match self.runtime.prefaces.remove(role) { Some(preface) => format!("{preface}\n\n{text}"), None => text };
+        self.live(role).process.as_mut().context("the agent does not run")?.driver.send(text.into())
     }
 
-    /// From now on changes count for this turn, and its tools work.
+    /// From now on its tools work and changes count for this turn. One that cannot be recorded ends.
     pub(super) fn open_turn(&mut self, role: &str, id: i64) -> Result<()> {
-        let known = self.left_out();
-        self.record(|recorder| recorder.begin(id))?;
-        self.tell_left_out(&known)?;
-        self.open_tools(role, id)
+        let role = role.to_owned();
+        self.after_commit(move |this| {
+            // First the tools: an agent that woke by itself works already.
+            this.open_tools(&role, id)?;
+            this.with_record(move |recorder| recorder.begin(id), move |this, begun| {
+                let Err(error) = begun else { return Ok(()) };
+                this.close(&role)?;
+                this.end_turn(&role, End::Broken(format!("frag could not record the files: {error:#}")))
+            })
+        })
     }
 
     fn open_tools(&mut self, role: &str, id: i64) -> Result<()> {
@@ -286,10 +314,16 @@ impl Runner {
         let is_new = resumed.is_none();
         let driver = match resumed { Some(driver) => driver, None => start(None)? };
         let native = driver.native_id().context("the agent gave no session id")?.to_owned();
-        let preface = self.introduce(role, &native, is_new, turn)?;
-        let live = self.live(role);
-        live.process = Some(Process { driver, id });
-        live.preface = preface;
+        self.atomic(|this| {
+            let text = this.introduce(role, &native, is_new, turn)?;
+            let preface = this.runtime.prefaces.entry(role.to_owned()).or_default();
+            if is_new { preface.clear(); }
+            if !preface.is_empty() && !text.is_empty() { preface.push_str("\n\n"); }
+            preface.push_str(&text);
+            if preface.is_empty() { this.runtime.prefaces.remove(role); }
+            Ok(())
+        })?;
+        self.live(role).process = Some(Process { driver, id });
         Ok(())
     }
 
@@ -321,80 +355,89 @@ impl Runner {
         Ok(parts.join("\n\n"))
     }
 
-    /// Ends the process of a role, and with it what it left running.
+    /// Ends a role's process and the tasks it left running.
     pub(super) fn close(&mut self, role: &str) -> Result<()> {
-        let live = self.live(role);
-        live.restart = false;
-        live.events.clear();
-        let tasks = std::mem::take(&mut live.tasks);
-        if let Some(process) = live.process.take() && let Err(error) = process.driver.shutdown() {
-            self.event(Entry::new(Kind::Error, &format!("{error:#}")).role(role))?;
-        }
-        tasks.into_iter().try_for_each(|task| self.task_ended(role, &task))
+        let role = role.to_owned();
+        self.after_commit(move |this| {
+            let live = this.live(&role);
+            live.restart = false;
+            live.events.clear();
+            let ended = live.process.take().map_or(Ok(()), |process| process.driver.shutdown());
+            this.atomic(|this| {
+                if let Err(error) = ended { this.event(Entry::new(Kind::Error, &format!("{error:#}")).role(&role))?; }
+                this.close_tasks(&role)
+            })
+        })
     }
 
+    /// Ends the turn of a role: its tools at once, then the recorder, then all that comes of it in one transaction.
     pub(super) fn end_turn(&mut self, role: &str, end: End) -> Result<()> {
+        let Some(turn) = &self.live(role).turn else { return Ok(()) };
+        let (id, own) = (turn.id, turn.item == Some(Item::Own));
+        if !own { calls::end_turn(&self.store, &self.session)?; }
+        let role = role.to_owned();
+        self.after_commit(move |this| {
+            let late = this.tasks_of(&role, id);
+            this.with_record(move |recorder| {
+                let changes = if recorder.open_turns().contains(&id) { recorder.end(id)? } else { Default::default() };
+                // What a background task changes from now on is still the work of this turn's job.
+                let late = late.iter().try_for_each(|(task, paths)| { recorder.begin(*task)?; recorder.before(*task, paths) });
+                Ok((changes, late.err()))
+            }, move |this, changes| this.finish_turn(&role, end, changes))
+        })
+    }
+
+    fn finish_turn(&mut self, role: &str, end: End, recorded: Result<(Changes, Option<anyhow::Error>)>) -> Result<()> {
         let Some(mut turn) = self.live(role).turn.take() else { return Ok(()) };
         let item = turn.item.unwrap_or(Item::Own);
-        if item != Item::Own { calls::end_turn(&self.store, &self.session)?; }
         // A call of the crew's tools can still be on its way. It names only the process, so the next turn gets another one.
         if turn.cut || !turn.crew_calls.is_empty() || !matches!(end, End::Done) { self.live(role).restart = true; }
-        let (mut files, mut refs, mut error) = (Vec::new(), Vec::new(), String::new());
-        if self.recorder.open_turns().contains(&turn.id) {
-            let (id, known) = (turn.id, self.left_out());
-            match self.record(|recorder| recorder.end(id)) {
-                Ok(changes) => (files, refs) = changes,
-                Err(cause) => error = format!("frag could not record the changes: {cause:#}"),
-            }
-            self.tell_left_out(&known)?;
+        let ((mut files, refs), error) = match recorded {
+            Ok(recorded) => recorded,
+            Err(error) => (Default::default(), Some(error)),
+        };
+        let error = error.map_or_else(String::new, |error| format!("frag could not record the changes: {error:#}"));
+        let theirs: BTreeSet<PathBuf> = std::mem::take(&mut turn.of_others).into_iter().chain(self.paths_of_other_tasks(turn.id)).collect();
+        files.retain(|file| self.names(&turn.named, &file.path) || !self.names(&theirs, &file.path));
+        for open in std::mem::take(&mut turn.requests).into_values() { self.withdraw(&open)?; }
+        if !files.is_empty() || !refs.is_empty() {
+            let text = files.iter().map(|file| format!("{} {} +{} -{}", file.status, file.path.display(), file.added, file.removed))
+                .chain(refs.iter().map(|moved| format!("moved {}", moved.name))).collect::<Vec<_>>().join("\n");
+            self.event(Entry::new(Kind::Changes, &text).role(role).job(turn.todo.job).parent(turn.id).with(json!({"files": files, "refs": refs})))?;
         }
-        self.atomic(|this| {
-            for open in std::mem::take(&mut turn.requests).into_values() { this.withdraw(&open)?; }
-            if !files.is_empty() || !refs.is_empty() {
-                let text = files.iter().map(|file| format!("{} {} +{} -{}", file.status, file.path.display(), file.added, file.removed))
-                    .chain(refs.iter().map(|moved| format!("moved {}", moved.name))).collect::<Vec<_>>().join("\n");
-                this.event(Entry::new(Kind::Changes, &text).role(role).job(turn.todo.job).parent(turn.id).with(json!({"files": files, "refs": refs})))?;
-            }
-            if !error.is_empty() { this.event(Entry::new(Kind::Error, &error).role(role).job(turn.todo.job).parent(turn.id))?; }
-            db::add_tokens(&this.store.conn, &this.session, role, turn.tokens)?;
-            this.event(Entry::new(Kind::TurnEnd, "").role(role).job(turn.todo.job).parent(turn.id).with(json!({"tokens": turn.tokens})))?;
+        if !error.is_empty() { self.event(Entry::new(Kind::Error, &error).role(role).job(turn.todo.job).parent(turn.id))?; }
+        db::add_tokens(&self.store.conn, &self.session, role, turn.tokens)?;
+        self.event(Entry::new(Kind::TurnEnd, "").role(role).job(turn.todo.job).parent(turn.id).with(json!({"tokens": turn.tokens})))?;
 
-            if this.def.roles.get(role).is_some_and(|role| role.access == Access::Tests) {
-                for file in files.iter().filter(|file| file.named) {
-                    let test = file.path.strip_prefix(this.recorder.project()).is_ok_and(policy::test_file);
-                    if !test && !turn.seen.facts.no_tests.contains(&file.path) { turn.seen.facts.no_tests.push(file.path.clone()); }
-                }
-            }
-            turn.seen.facts.changes(files, refs);
-            // Also what the job changed before a pause.
-            let changed = turn.seen.facts.changed.iter().any(|file| file.named);
-            turn.seen.facts.background = this.live(role).tasks.iter().map(|task| task.title.clone()).collect();
-            match item {
-                Item::Own => this.say(role, &turn, if role == COORDINATOR { Kind::Answer } else { Kind::Said })?,
-                Item::Lead => this.end_lead(turn, end)?,
-                Item::Job(id) => this.end_job_turn(role, id, turn, end, changed)?,
-            }
-            this.save_flow()
-        })
+        for path in self.no_tests(role, &files) {
+            if !turn.seen.facts.no_tests.contains(&path) { turn.seen.facts.no_tests.push(path); }
+        }
+        turn.seen.facts.changes(files, refs);
+        // Also what the job changed before a pause.
+        let changed = turn.seen.facts.changed.iter().any(|file| file.named);
+        self.live(role).commands.clear();
+        turn.seen.facts.background = self.background_for(role, turn.todo.job);
+        match item {
+            Item::Own => self.say(role, &turn, if role == COORDINATOR { Kind::Answer } else { Kind::Said })?,
+            Item::Lead => self.end_lead(turn, end)?,
+            Item::Job(id) => self.end_job_turn(role, id, turn, end, changed)?,
+        }
+        Ok(())
     }
 
     /// Writes down the last message of a turn.
     fn say(&self, role: &str, turn: &Turn, kind: Kind) -> Result<()> {
         let text = turn.last_words();
         if text.trim().is_empty() { return Ok(()); }
-        let open = match kind {
-            Kind::Answer => {
-                let report = Report { status: Outcome::Done, ..Report::from_last_message("") };
-                JobResult { role: role.into(), report, facts: turn.seen.facts.clone(), tokens: turn.tokens }.open_items()
-            }
-            _ => Vec::new(),
-        };
+        let open = if kind == Kind::Answer { self.runtime.coordinator.coordinator_items() } else { Vec::new() };
         self.event(Entry::new(kind, &text).role(role).job(turn.todo.job).parent(turn.id).with(json!({"open": open})))?;
         Ok(())
     }
 
     fn end_lead(&mut self, mut turn: Turn, end: End) -> Result<()> {
         let stopped = self.flow.stopped();
+        let failure = match &end { End::Broken(why) => why, _ => &turn.failure };
+        if !stopped && !failure.is_empty() { self.runtime.coordinator.interrupted = failure.clone(); }
         let later = match (&end, turn.limit) {
             _ if stopped => None,
             (End::Later(why), _) => Some(why.clone()),
@@ -407,7 +450,7 @@ impl Runner {
         if let Some(why) = later {
             self.say(COORDINATOR, &turn, Kind::Said)?;
             turn.todo.why = Some(why);
-            self.todo = Some(turn.todo);
+            self.runtime.todo = Some(turn.todo);
             return Ok(());
         }
         let mut kind = if stopped { Kind::Said } else { Kind::Answer };
@@ -444,6 +487,8 @@ impl Runner {
             }
         }
         self.live(COORDINATOR).hits = 0;
+        // An answer makes up for a turn that failed before.
+        if kind == Kind::Answer && turn.failure.is_empty() && !turn.last_words().trim().is_empty() { self.runtime.coordinator.interrupted.clear(); }
         if kind != Kind::Answer || turn.last_words() != turn.failure {
             self.say(COORDINATOR, &turn, kind)?;
         } else if turn.failure.is_empty() {
@@ -457,6 +502,7 @@ impl Runner {
 
     fn end_job_turn(&mut self, role: &str, id: JobId, mut turn: Turn, end: End, changed: bool) -> Result<()> {
         turn.seen.tokens += turn.tokens;
+        if let End::Broken(why) = &end { turn.seen.interrupted = why.clone(); }
         db::set_seen(&self.store.conn, &self.session, id, &turn.seen)?;
         let calls = calls::of_turn(&self.store.conn, &self.session, &turn.id.to_string())?;
         let reported = calls.iter().any(|(_, call)| matches!(call, Call::Report(_)));
@@ -471,10 +517,10 @@ impl Runner {
         match end {
             End::Later(why) => {
                 turn.todo.why = Some(why);
-                self.todo = Some(turn.todo);
+                self.runtime.todo = Some(turn.todo);
                 return Ok(());
             }
-            End::Broken(why) if !reported => report.why = why,
+            End::Broken(_) => return self.end_job(id, report, Vec::new(), changed),
             _ if turn.limit.is_some() && !reported => {
                 self.limit(role, turn.limit.flatten())?;
                 return self.job_waits(id, vec![quota_name(id)], changed);
@@ -483,8 +529,7 @@ impl Runner {
             _ => {}
         }
         self.live(role).hits = 0;
-        let live = self.live(role);
-        let waits = report.waits_for.iter().filter(|task| turn.ended_tasks.contains(*task) || live.tasks.iter().any(|known| known.id == **task))
+        let waits = report.waits_for.iter().filter(|task| self.awaits_task(role, id, &turn, task))
             .map(|task| task_name(role, task)).collect();
         self.end_job(id, report, waits, changed)
     }
@@ -492,18 +537,19 @@ impl Runner {
     pub(super) fn job_waits(&mut self, id: JobId, waits_for: Vec<String>, changed: bool) -> Result<()> {
         db::set_job(&self.store.conn, &self.session, id, JobState::Waits)?;
         self.flow.apply(Input::JobDone { job: id, changed, finished: false, waits_for })?;
-        self.save_flow()
+        Ok(())
     }
 
     /// Ends a job with its report, unless it waits for background tasks.
     fn end_job(&mut self, id: JobId, report: Report, waits_for: Vec<String>, changed: bool) -> Result<()> {
         if !waits_for.is_empty() { return self.job_waits(id, waits_for, changed); }
         db::set_report(&self.store.conn, &self.session, id, &report)?;
-        db::set_job(&self.store.conn, &self.session, id, report.status.into())?;
-        let result = db::job(&self.store.conn, &self.session, id)?.result().context("a job without a result")?;
-        let open = result.open_items();
-        self.event(Entry::new(Kind::Result, &report.did).role(&result.role).job(Some(id)).with(json!({"status": report.status, "open": open})))?;
+        let stored = db::job(&self.store.conn, &self.session, id)?;
+        let result = stored.result().context("a job without a result")?;
+        db::set_job(&self.store.conn, &self.session, id, result.report.status.into())?;
+        let payload = stored.result_payload().context("a job without a result")?;
+        self.event(Entry::new(Kind::Result, &report.did).role(&result.role).job(Some(id)).with(payload))?;
         self.flow.apply(Input::JobDone { job: id, changed, finished: result.finished(), waits_for })?;
-        self.save_flow()
+        Ok(())
     }
 }

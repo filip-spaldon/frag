@@ -1146,14 +1146,25 @@ with a note when it was longer), the instruction and the files, and nothing of t
 Coordinator's agent in it. `step` takes the user's commands from `crew_inbox`, reads the agents, looks at the clock and
 starts what the flow wants next; it never waits for an agent's work. The crew's log is `crew_events`.
 
+- **One transaction per step.** Everything that belongs to one command, event or start is written together: log, jobs, inbox,
+  and the state in `crews` (definition, flow, recorder and `runtime_json`: the interrupted turn, jobs given up, texts a new
+  session still has to get, what the Coordinator left open). Starting, answering, interrupting and ending an agent comes
+  after the commit. The recorder works outside transactions, and its state is saved with what it found.
 - **A turn** has one number: its event, its name in the recorder and for the tools. The recorder begins before the text goes
-  out and ends when the agent has ended. A turn an agent begins by itself, for example after a background task, counts as
-  the Coordinator's or as the next one of a job that waits, else only for the log.
+  out and ends when the agent has ended. A turn an agent begins by itself counts as the Coordinator's, or as the next one of
+  its job when all the background tasks that job waited for have ended, else only for the log.
+- **A background task** is known by its role and native id and belongs to the turn and job that started it, until it ends.
+  Its result and the files its command names go to that job, also when the job has ended or another one runs.
+- **The status of a job** is what the facts allow: `done` with an open item is shown as `partial`, with the role's own word
+  beside it. The Coordinator's own failures and refusals are open items too. They go with each of its turns until they are
+  solved or dismissed; an answer makes up for a turn that failed before.
 - **What the user sees** of a Coordinator turn is its last message, once. A turn that gave jobs or asked has no answer; the
   answer comes with the results, which reach the Coordinator in one text. frag marks its own texts to a role with
   `<frag-crew>`, so the history, titles and the team see only the user's words.
 - **A request** goes to the policy, then to the user if it is a card. Only when it is allowed the recorder keeps the files it
-  names, and only then the agent gets its answer; without the record it is refused. A card is answered once, for the crew,
+  names, and only then the agent gets its answer; without the record it is refused. A request frag does not know is a card for
+  one time in every mode, also in Bypass. The answer to a card goes through the present mode again, and a new mode withdraws the
+  cards it forbids, with a line in the log. A card is answered once, for the crew,
   or with no and a reason. "For the crew" means the same command in the same folder, or edits of files in the same folder, of
   this role with this agent; it lives in memory, never beats a refusal and is not offered for tools, network and requests
   frag does not know. A refusal is a fact of the job and an open item until the user dismisses it or the action is allowed.
@@ -1164,21 +1175,26 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
 - **A used up quota** stops only the work of its role: its jobs wait until 30 seconds after the reset. If the agent names no
   time, the user decides; if the time is over already, frag waits 1, 2, 4 and 8 minutes and then asks. Another agent or
   model for the role ends the wait.
-- **An agent that ends** makes its job partial, with the reason and the changes it made. A Coordinator that ends is shown as
+- **An agent that ends** makes its job partial, with the reason, its report if it gave one and the changes it made. A Coordinator that ends is shown as
   an error, and the next message goes on. An agent without a sign of life for 10 minutes, no tool running and no question
   open, pauses the crew. There is no limit of tokens or time.
 - **After a kill** the next runner ends the job that ran as partial, with its changes, and tells the Coordinator; a
-  Coordinator turn goes on with the same text. Commands and permission cards of the earlier runner no longer count.
+  Coordinator turn goes on with the same text, and so does a job that was paused or had not got its text yet. What was stopped
+  or given up does not run again. Permission cards and waiting commands of the earlier runner no longer count; one it had taken
+  is refused with "unknown outcome" and never done twice.
 - **Sessions.** A role goes on with its native session. When that fails, or the role got another agent, a new one starts with
   a text of at most 24 KiB from the crew's log (`transcript.rs`), through the secret filter. A crew made of an ordinary
-  session resumes the native session of the Coordinator's agent, or starts one with the handoff of §11. A new crew session
+  session works in the folder of that session (an error names it when it is gone) and resumes the native session of the
+  Coordinator's agent, or starts one with the handoff of §11. A new crew session
   in a team's folder belongs to the team like any other.
 - **Roles** can change, be added and be turned off while they do not work; waiting jobs of a role that is turned off go back
   to the Coordinator.
 
 `frag crew` leaves a command in the inbox when another frag runs the crew, and takes it back when nobody took it within 20
-seconds. Else it runs the crew itself until it rests; Ctrl+C pauses it. `tests/live_crew.rs` checks the limits with the real
-agents, judged by the disk; it is only run by hand.
+seconds. When the other frag has taken it but is gone or gives no answer in that time, the outcome is unknown and nothing is
+repeated. Else it runs the crew itself until it rests and no background task runs; Ctrl+C pauses it. `tests/live_crew.rs`
+checks the limits with the real agents, judged by the disk; it is only run by hand and refuses to start without test homes for
+all three agents and all XDG folders.
 
 ### 16.6 Background processes
 

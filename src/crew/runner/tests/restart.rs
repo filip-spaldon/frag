@@ -1,4 +1,5 @@
 use super::*;
+use super::super::turns::End;
 use crate::handoff;
 use crate::memory::privacy::Scrubber;
 use crate::model::SegmentMeta;
@@ -16,7 +17,7 @@ fn restore_after_kill() {
     let script = |crew: &Crew| {
         let file = crew.project.join("lib.rs");
         crew.agents.turn(COORDINATOR, [give("executor", "add the function")]);
-        crew.agents.turn("executor", [crew.writes("lib.rs", "fn one() {}\nfn two() {}\n"), changed(&file), Step::Wait]);
+        crew.agents.turn("executor", [crew.writes("lib.rs", "fn one() {}\nfn two() {}\n"), changed(&file), report("done", "Edited."), Step::Wait]);
     };
     if let Some(root) = std::env::var_os(CHILD) {
         let mut crew = Crew::at(Path::new(&root), None);
@@ -42,6 +43,8 @@ fn restore_after_kill() {
     assert_eq!(crew.run(), State::Idle);
     let job = crew.job(1);
     assert_eq!(job.state, JobState::Partial);
+    assert_eq!(job.report.unwrap().status, crate::crew::report::Outcome::Done);
+    assert!(crew.open_items().iter().any(|item| item.contains("frag was stopped")));
     let files: Vec<_> = job.seen.facts.changed.iter().map(|file| (&file.path, file.added)).collect();
     assert_eq!(files, [(&crew.project.join("lib.rs"), 1)]);
     let told = &crew.agents.sent(COORDINATOR)[0];
@@ -321,4 +324,330 @@ fn one_runner_holds_a_crew() {
     assert!(format!("{:#}", again(&crew).unwrap_err()).contains("already open"));
     crew.kill();
     again(&crew).unwrap();
+}
+
+#[test]
+fn takeover_uses_the_linked_folder_and_names_it_if_missing() {
+    let crew = Crew::home();
+    let session = crew.ordinary(AgentKind::Codex);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let create = || Runner::create(Store::open(&crew.paths.db).unwrap(), &crew.paths,
+        crew_without_checks(Mode::Auto), "default", Some(&session), elsewhere.path());
+    fs::rename(&crew.project, elsewhere.path().join("moved")).unwrap();
+    let error = create().err().expect("the session folder has gone");
+    assert!(format!("{error:#}").contains(crew.project.to_str().unwrap()));
+    fs::rename(elsewhere.path().join("moved"), &crew.project).unwrap();
+    assert_eq!(create().unwrap().recorder.cwd(), crew.project);
+}
+
+#[test]
+fn a_report_survives_exit_and_recovery_as_partial() {
+    for kill in [false, true] {
+        let mut crew = Crew::new();
+        crew.agents.turn(COORDINATOR, [give("executor", "do it")]);
+        crew.agents.turn("executor", [report("done", "Added."), if kill { Step::Wait } else { exited("lost connection") }]);
+        crew.agents.turn(COORDINATOR, [done("Interrupted.")]);
+        crew.say("do it");
+        if kill {
+            crew.restore();
+            crew.run();
+        }
+        let job = crew.job(1);
+        assert_eq!(job.state, JobState::Partial);
+        let report = job.report.unwrap();
+        assert_eq!(report.status, crate::crew::report::Outcome::Done);
+        assert_eq!(report.did, "Added.");
+        let why = if kill { "frag was stopped" } else { "lost connection" };
+        assert!(crew.open_items().iter().any(|item| item.contains(why)));
+        assert_eq!(crew.events(Kind::Result).len(), 1);
+    }
+}
+
+#[test]
+fn finalization_rollback_keeps_the_snapshot_open() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "edit")]);
+    crew.agents.turn("executor", [crew.writes("lib.rs", "// two\n"), changed(&crew.project.join("lib.rs")), Step::Wait]);
+    crew.say("edit");
+    let turn = db::open_turns(&crew.store.conn, &crew.session).unwrap()[0].id;
+    crew.store.conn.execute_batch("CREATE TRIGGER fail_turn_end BEFORE INSERT ON crew_events WHEN NEW.kind='turn_end'
+        BEGIN SELECT RAISE(ABORT, 'cut'); END;").unwrap();
+    let runner = crew.runner.as_mut().unwrap();
+    assert!(runner.end_turn("executor", End::Done).is_err());
+    let saved = db::load(&crew.store.conn, &crew.session).unwrap();
+    assert!(saved.recorder.open_turns().contains(&turn));
+    crew.store.conn.execute_batch("DROP TRIGGER fail_turn_end").unwrap();
+    crew.agents.turn(COORDINATOR, [done("Partial.")]);
+    crew.restore();
+    crew.run();
+    assert_eq!(crew.job(1).seen.facts.changed.len(), 1);
+    assert_eq!(crew.events(Kind::Result).len(), 1);
+}
+
+#[test]
+fn message_role_and_stop_rollback_with_flow() {
+    let mut crew = Crew::with(CrewDef::built_in());
+    crew.agents.turn(COORDINATOR, [give("executor", "first"), give("executor", "second")]);
+    crew.agents.turn("executor", [Step::Wait]);
+    crew.say("start");
+    let commands = [
+        Command::Message("queued".into()),
+        Command::SetRole { name: "tester".into(), role: None },
+        Command::Stop,
+    ];
+    crew.store.conn.execute_batch("CREATE TRIGGER fail_flow BEFORE UPDATE OF flow_json ON crews
+        BEGIN SELECT RAISE(ABORT, 'cut'); END;").unwrap();
+    for command in commands {
+        db::send(&crew.store.conn, &crew.session, &command).unwrap();
+        let _ = crew.runner.as_mut().unwrap().obey();
+        assert_eq!(crew.texts(Kind::User), ["start"], "{command:?}");
+        assert!(db::load(&crew.store.conn, &crew.session).unwrap().def.roles.contains_key("tester"), "{command:?}");
+        assert_eq!(crew.job(2).state, JobState::Queued, "{command:?}");
+    }
+}
+
+#[test]
+fn a_committed_pause_survives_without_the_end_of_step() {
+    // The first transaction is the command itself, the others end the turn.
+    for cut in 2..=5 {
+        let mut crew = Crew::new();
+        crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+        crew.agents.turn("executor", [Step::Wait]);
+        crew.say("start");
+        let id = db::send(&crew.store.conn, &crew.session, &Command::Pause(true)).unwrap();
+        let runner = crew.runner.as_mut().unwrap();
+        runner.cut_after = Some(cut);
+        let _ = runner.obey();
+        assert_eq!(db::fate(&crew.store.conn, id).unwrap(), Fate::Applied);
+        crew.restore();
+        assert_eq!(crew.run(), State::Paused, "{cut}");
+        assert_eq!(crew.agents.sent("executor").len(), 1);
+        crew.agents.turn("executor", [report("done", "First."), done("")]);
+        crew.agents.turn(COORDINATOR, [done("Done.")]);
+        assert_eq!(crew.tell(Command::Pause(false)), State::Idle, "{cut}");
+        assert_eq!(crew.job(1).state, JobState::Done, "{cut}");
+    }
+}
+
+#[test]
+fn coordinator_open_items_survive_delegation_and_restart() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [Step::Ask(command("git push"), vec![]), give("executor", "check it")]);
+    crew.agents.turn("executor", [Step::Wait]);
+    crew.say("check this");
+    crew.deny("local only");
+    assert!(crew.open_items().iter().any(|item| item.contains("local only")));
+    crew.agents.turn(COORDINATOR, [done("Checked.")]);
+    crew.restore();
+    crew.run();
+    assert!(crew.agents.sent(COORDINATOR).last().unwrap().contains("local only"));
+    assert!(crew.events(Kind::Answer)[0].payload["open"].to_string().contains("local only"));
+    crew.tell(Command::Dismiss(0));
+    assert!(!crew.open_items().iter().any(|item| item.contains("local only")));
+}
+
+#[test]
+fn a_done_report_with_a_refusal_is_shown_as_partial() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "publish it")]);
+    crew.agents.turn("executor", [Step::Ask(command("git push"), vec![]), report("done", "Prepared.")]);
+    crew.agents.turn(COORDINATOR, [done("Prepared.")]);
+    crew.say("publish it");
+    crew.deny("local only");
+    assert_eq!(crew.job(1).state, JobState::Partial);
+    let result = &crew.events(Kind::Result)[0].payload;
+    assert_eq!(result["status"], "partial");
+    assert_eq!(result["declared_status"], "done");
+}
+
+#[test]
+fn crash_at_each_step_checkpoint() {
+    for stopping in [false, true] {
+        let mut cuts = 0;
+        for cut in 1..=16 {
+            let mut crew = Crew::new();
+            crew.agents.turn(COORDINATOR, [give("executor", "first"), give("executor", "second")]);
+            crew.agents.turn("executor", [crew.writes("lib.rs", "// changed\n"),
+                changed(&crew.project.join("lib.rs")), report("done", "Edited."), Step::Wait]);
+            crew.agents.turn("executor", [report("done", "Second."), done("")]);
+            crew.say("start");
+            if stopping { crew.say("discard this"); }
+            let command = if stopping { Command::Stop } else { Command::Message("keep this".into()) };
+            let id = db::send(&crew.store.conn, &crew.session, &command).unwrap();
+            let runner = crew.runner.as_mut().unwrap();
+            if !stopping { runner.live("executor").events.push_back(DriverEvent::TurnDone { text: String::new(), refused: false, cut: false }); }
+            runner.cut_after = Some(cut);
+            match runner.step() {
+                Ok(_) => break,
+                Err(error) => assert!(error.to_string().contains("test cut"), "{error:#}"),
+            }
+            cuts += 1;
+            let applied = db::fate(&crew.store.conn, id).unwrap() == Fate::Applied;
+            // Enough scripts for either the queued message or final results, including a resumed Coordinator.
+            for _ in 0..3 {
+                crew.agents.turn(COORDINATOR, [Step::Call("crew_continue", json!({})), done("Acknowledged.")]);
+            }
+            crew.restore();
+            assert_eq!(crew.run(), State::Idle);
+            crew.restore();
+            assert_eq!(crew.run(), State::Idle);
+            assert_eq!(crew.job(1).seen.facts.changed.len(), 1);
+            let log = crew.events(Kind::User);
+            let message = if stopping { "discard this" } else { "keep this" };
+            assert_eq!(log.iter().filter(|event| event.text == message).count(), usize::from(stopping || applied));
+            let ended = crew.events(Kind::TurnEnd);
+            for turn in crew.events(Kind::Turn) {
+                assert_eq!(ended.iter().filter(|event| event.parent == Some(turn.id)).count(), 1);
+            }
+            if stopping && applied {
+                assert_eq!(crew.job(2).state, JobState::Stopped);
+                assert_eq!(crew.texts(Kind::NotSent), ["discard this"]);
+                assert_eq!(crew.agents.sent("executor").len(), 1);
+                assert!(crew.agents.sent(COORDINATOR).iter().all(|text| !text.contains("discard this")));
+            } else {
+                assert_eq!(crew.job(2).state, JobState::Done);
+                assert_eq!(crew.agents.sent("executor").len(), 2);
+                for job in [1, 2] {
+                    assert_eq!(crew.events(Kind::Result).iter().filter(|event| event.job == Some(job)).count(), 1);
+                }
+                if applied && !stopping {
+                    assert_eq!(crew.agents.sent(COORDINATOR).iter()
+                        .filter(|text| own_words(text) == "keep this" || text.contains("what you were given:\n\nkeep this")).count(), 1);
+                }
+            }
+        }
+        assert!(cuts >= 4, "{cuts} checkpoints covered");
+    }
+}
+
+/// frag dies before each transaction of a whole message, one after the other.
+#[test]
+fn a_kill_at_any_write_loses_nothing_and_repeats_nothing() {
+    const THREADS: usize = 8;
+    std::thread::scope(|scope| {
+        for first in 1..=THREADS {
+            scope.spawn(move || {
+                let last = (first..).step_by(THREADS).find(|cut| !killed_at(*cut)).unwrap();
+                assert!(last > 25, "only {last} writes");
+            });
+        }
+    });
+}
+
+/// Whether a whole message has so many transactions that frag died.
+fn killed_at(cut: usize) -> bool {
+    let task = |running| BackgroundTask { id: "b1".into(), title: "build".into(), running, ok: Some(true) };
+    let both = || [give("executor", "first"), give("planner", "second"), done("")];
+    let mut crew = Crew::with(crew_without_checks(Mode::Ask));
+    let file = crew.project.join("lib.rs");
+    let tasks = |running| {
+        let agents = crew.agents.clone();
+        [Step::Do(Box::new(move || { agents.world().tasks.insert("executor".into(), vec![task(running)]); })), Step::Event(DriverEvent::BackgroundChanged)]
+    };
+    let edit = Step::Ask(OwnedKind::Edit(vec![file.clone()]), vec![crew.writes("lib.rs", "// new\n"), changed(&file)]);
+    let waits = Step::Call("crew_report", json!({"status":"partial","did":"It runs.","why":"It still runs.","waits_for":["b1"]}));
+    crew.agents.turn(COORDINATOR, both());
+    crew.agents.turn("executor", [edit].into_iter().chain(tasks(true)).chain([waits, done("")]).chain(tasks(false)));
+    crew.agents.turn("executor", [report("done", "First."), done("")]);
+    crew.agents.turn("planner", [report("done", "Second."), done("")]);
+    crew.agents.turn(COORDINATOR, [done("Both.")]);
+
+    let sent = db::send(&crew.store.conn, &crew.session, &Command::Message("do both".into())).unwrap();
+    crew.runner.as_mut().unwrap().cut_after = Some(cut);
+    let dead = loop {
+        match crew.runner.as_mut().unwrap().step() {
+            Ok(Progress::Rests(State::NeedsYou)) => {
+                let (request, ..) = crew.card();
+                db::send(&crew.store.conn, &crew.session, &Command::Decide { request, decision: Decision::Allow, scope: Scope::Once }).unwrap();
+            }
+            Ok(Progress::Rests(_)) => break false,
+            Ok(Progress::Moved) => {}
+            Err(error) => break error.to_string().contains("test cut") || panic!("{error:#}"),
+        }
+    };
+    let ended: Vec<Option<i64>> = crew.events(Kind::Result).iter().map(|event| event.job).collect();
+    if dead {
+        crew.agents = Agents::new(&crew.paths.db);
+        if crew.jobs() == 0 { crew.agents.turn(COORDINATOR, both()); }
+        crew.agents.turn(COORDINATOR, [done("Both.")]);
+        for _ in 0..2 {
+            crew.agents.turn("executor", [report("done", "First."), done("")]);
+            crew.agents.turn("planner", [report("done", "Second."), done("")]);
+        }
+        crew.restore();
+        assert_eq!(crew.run(), State::Idle, "{cut}");
+    }
+
+    let taken = db::fate(&crew.store.conn, sent).unwrap() == Fate::Applied;
+    assert_eq!(crew.texts(Kind::User).len(), usize::from(taken), "{cut}");
+    assert_eq!(crew.answers(), if taken { vec!["Both."] } else { vec![] }, "{cut}");
+    for job in (1..=2).filter(|_| taken) {
+        assert_eq!(crew.events(Kind::Result).iter().filter(|event| event.job == Some(job)).count(), 1, "{cut}: job {job}");
+        let role = ["executor", "planner"][job as usize - 1];
+        assert!(!dead || !ended.contains(&Some(job)) || crew.agents.sent(role).is_empty(), "{cut}: job {job} ran again");
+    }
+    assert_eq!(crew.jobs(), if taken { 2 } else { 0 }, "{cut}");
+    let recorded = taken && crew.job(1).seen.facts.changed.iter().any(|changed| changed.path == file);
+    assert_eq!(recorded, fs::read_to_string(&file).unwrap() == "// new\n", "{cut}");
+    let ends = crew.events(Kind::TurnEnd);
+    for turn in crew.events(Kind::Turn) { assert_eq!(ends.iter().filter(|end| end.parent == Some(turn.id)).count(), 1, "{cut}"); }
+    assert!(crew.cards().is_empty(), "{cut}");
+    assert!(db::load(&crew.store.conn, &crew.session).unwrap().recorder.open_turns().is_empty(), "{cut}");
+    let log = |crew: &Crew| db::events(&crew.store.conn, &crew.session, 0).unwrap().len();
+    let before = log(&crew);
+    crew.restore();
+    assert_eq!((crew.run(), log(&crew)), (State::Idle, before), "{cut}: nothing is left to do");
+    dead
+}
+
+/// What a new session has to know reaches it, also when frag dies before the first text.
+#[test]
+fn a_seed_outlives_a_kill() {
+    for cut in 1.. {
+        let mut crew = Crew::new();
+        crew.agents.turn(COORDINATOR, [done("The port is 8080.")]);
+        crew.say("which port?");
+        let role = RoleDef { agent: AgentKind::Codex, ..crew_without_checks(Mode::Auto).roles[COORDINATOR].clone() };
+        crew.tell(Command::SetRole { name: COORDINATOR.into(), role: Some(role) });
+        for _ in 0..2 { crew.agents.turn(COORDINATOR, [done("Yes.")]); }
+        db::send(&crew.store.conn, &crew.session, &Command::Message("sure?".into())).unwrap();
+        let runner = crew.runner.as_mut().unwrap();
+        runner.cut_after = Some(cut);
+        let dead = loop {
+            match runner.step() {
+                Ok(Progress::Moved) => {}
+                Ok(Progress::Rests(_)) => break false,
+                Err(_) => break true,
+            }
+        };
+        if dead { crew.restore(); crew.run(); }
+        let texts = crew.agents.sent(COORDINATOR);
+        if texts.len() > 1 { assert!(texts[1].contains("The port is 8080."), "{cut}: {}", texts[1]); }
+        if !dead { break; }
+    }
+}
+
+#[test]
+fn an_answer_makes_up_for_a_failed_turn() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [exited("lost its connection")]);
+    crew.say("hello");
+    assert!(crew.open_items()[0].contains("lost its connection"));
+    crew.agents.turn(COORDINATOR, [done("Hello.")]);
+    crew.say("hello?");
+    assert!(crew.open_items().is_empty(), "{:?}", crew.open_items());
+}
+
+/// The Coordinator can go on by itself while a job runs.
+#[test]
+fn a_turn_beside_a_job_keeps_what_the_coordinator_left_open() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Plan));
+    crew.agents.turn(COORDINATOR, [Step::Ask(command("git push origin a"), vec![]), give("executor", "wait"), done("")]);
+    crew.agents.turn("executor", [Step::Wait]);
+    assert_eq!(crew.say("go"), State::Works);
+    crew.runner.as_mut().unwrap().live(COORDINATOR).events.extend([DriverEvent::TurnStarted,
+        DriverEvent::Refused { what: "git push origin b".into(), reason: "no".into() }, DriverEvent::TurnDone { text: String::new(), refused: false, cut: false }]);
+    assert_eq!(crew.run(), State::Works);
+    let items = crew.open_items();
+    assert!(["origin a", "origin b"].iter().all(|line| items.iter().any(|item| item.contains(line))), "{items:?}");
 }

@@ -281,7 +281,8 @@ CREATE TABLE outbox (
 CREATE TABLE crews (
   session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL, def_json TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
-  flow_json TEXT NOT NULL, recorder_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  flow_json TEXT NOT NULL, recorder_json TEXT NOT NULL, runtime_json TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE TABLE crew_roles (
   session_id TEXT NOT NULL REFERENCES crews(session_id) ON DELETE CASCADE, role TEXT NOT NULL,

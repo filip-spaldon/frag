@@ -28,6 +28,8 @@ fn denied_permission_reaches_the_coordinator_and_the_user() {
     assert_eq!(answer, Some(agents::Decision::Deny { reason: "not before the review".into() }));
     let item = "executor: refused by you: git push origin dev: not before the review";
     assert!(crew.agents.sent(COORDINATOR)[1].contains(item));
+    assert_eq!(crew.job(1).state, JobState::Partial);
+    assert_eq!(crew.job(1).report.unwrap().status, crate::crew::report::Outcome::Done);
     assert_eq!(crew.open_items(), [item]);
     crew.agents.turn(COORDINATOR, [done("You are welcome.")]);
     crew.say("thanks");
@@ -191,6 +193,121 @@ fn an_answer_counts_only_for_its_open_card() {
     crew.tell(Command::Stop);
     assert!(crew.cards().is_empty());
     assert!(crew.refused(decide(request)).contains("no open question"));
+    assert_eq!(crew.agents.world().decisions, [agents::Decision::Ask]);
+}
+
+#[test]
+fn plan_withdraws_an_open_write_card() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Ask));
+    let path = crew.project.join("lib.rs");
+    let edit = OwnedKind::Edit(vec![path.clone()]);
+    crew.agents.turn(COORDINATOR, [Step::Ask(edit, vec![crew.writes(&path, "changed")]), done("ok")]);
+    assert_eq!(crew.say("edit it"), State::NeedsYou);
+    let (request, ..) = crew.card();
+    crew.tell(Command::Mode(Mode::Plan));
+    assert!(crew.cards().is_empty());
+    assert!(crew.texts(Kind::Settled).iter().any(|text| text.contains("withdrawn") && text.contains("plan mode")));
+    assert!(crew.refused(Command::Decide { request, decision: Decision::Allow, scope: Scope::Once }).contains("no open question"));
+    assert!(matches!(crew.agents.world().decisions.last(), Some(agents::Decision::Deny { .. })));
+    assert_eq!(fs::read_to_string(path).unwrap(), "fn one() {}\n");
+}
+
+#[test]
+fn approval_rechecks_current_policy() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Ask));
+    assert!(asks(&mut crew, command("cargo test")));
+    // Leave the old card open to exercise the answer's own check.
+    crew.runner.as_mut().unwrap().def.mode = Mode::Plan;
+    crew.allow(Scope::Once);
+    assert!(matches!(crew.agents.world().decisions.last(), Some(agents::Decision::Deny { reason }) if reason.contains("plan mode")));
+    assert!(crew.cards().is_empty());
+}
+
+#[test]
+fn unknown_request_is_a_one_time_card_in_every_mode() {
+    // Check Bypass before any mode in which policy would already ask.
+    for mode in [Mode::Bypass, Mode::Auto, Mode::Plan, Mode::Ask, Mode::Edits] {
+        let mut crew = Crew::with(crew_without_checks(mode));
+        assert!(asks(&mut crew, OwnedKind::Unknown), "{mode:?}");
+        let (request, ..) = crew.card();
+        assert!(crew.refused(Command::Decide { request, decision: Decision::Allow, scope: Scope::Crew }).contains("once"));
+        crew.allow(Scope::Once);
+        assert!(asks(&mut crew, OwnedKind::Unknown), "{mode:?}");
+        crew.deny("unrecognized");
+    }
+}
+
+#[test]
+fn recorder_does_not_name_paths_for_an_agent_card_before_approval() {
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Agy;
+    let mut crew = Crew::with(def);
+    let line = "vendor-tool ./probe.txt";
+    crew.agents.turn(COORDINATOR, [Step::Ask(command(line), vec![])]);
+    crew.agents.turn(COORDINATOR, [done("Skipped.")]);
+    assert_eq!(crew.say("try it"), State::NeedsYou);
+    let recorded = |crew: &Crew| {
+        let saved = db::load(&crew.store.conn, &crew.session).unwrap();
+        serde_json::to_string(&saved.recorder).unwrap().contains("probe.txt")
+    };
+    assert!(!recorded(&crew), "recorder touched the path while the request was still a card");
+    crew.deny("skip it");
+    assert!(!recorded(&crew), "recorder attributed the refused path");
+
+    let path = crew.project.join("probe.txt");
+    let db_path = crew.paths.db.clone();
+    let session = crew.session.clone();
+    let verify = Step::Do(Box::new(move || {
+        let store = Store::open(&db_path).unwrap();
+        let saved = db::load(&store.conn, &session).unwrap();
+        assert!(serde_json::to_string(&saved.recorder).unwrap().contains("probe.txt"), "snapshot was not durable before approval");
+    }));
+    crew.agents.turn(COORDINATOR, [Step::Ask(command(line), vec![verify, crew.writes(&path, "made"), ended(line, 0, ""), done("ok")])]);
+    assert_eq!(crew.say("try again"), State::NeedsYou);
+    crew.allow(Scope::Once);
+    assert_eq!(fs::read_to_string(path).unwrap(), "made");
+}
+
+/// Codex has its sandbox and Claude its own check. The files are kept before they get the word.
+#[test]
+fn what_frag_cannot_judge_is_left_to_agents_with_a_check_of_their_own() {
+    for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy] {
+        let mut def = crew_without_checks(Mode::Auto);
+        def.roles.get_mut(COORDINATOR).unwrap().agent = agent;
+        let mut crew = Crew::with(def);
+        let (db, session) = (crew.paths.db.clone(), crew.session.clone());
+        let kept = Step::Do(Box::new(move || {
+            let saved = db::load(&Store::open(&db).unwrap().conn, &session).unwrap();
+            assert!(serde_json::to_string(&saved.recorder).unwrap().contains("probe.txt"));
+        }));
+        crew.agents.turn(COORDINATOR, [Step::Ask(command("vendor-tool ./probe.txt"), vec![kept, done("ok")])]);
+        let asked = crew.say("try it") == State::NeedsYou;
+        assert_eq!(asked, agent == AgentKind::Agy, "{agent:?}");
+        let first = crew.agents.world().decisions[0].clone();
+        assert_eq!(first, if asked { agents::Decision::Ask } else { agents::Decision::Agent }, "{agent:?}");
+    }
+}
+
+#[test]
+fn failed_permission_commit_never_releases_the_action() {
+    let mut crew = Crew::with(crew_without_checks(Mode::Ask));
+    let path = crew.project.join("lib.rs");
+    let edit = OwnedKind::Edit(vec![path.clone()]);
+    crew.agents.turn(COORDINATOR, [Step::Ask(edit, vec![crew.writes(&path, "changed")]), done("ok")]);
+    assert_eq!(crew.say("edit it"), State::NeedsYou);
+    let (request, ..) = crew.card();
+    let answer = Command::Decide { request, decision: Decision::Allow, scope: Scope::Once };
+    let sent = db::send(&crew.store.conn, &crew.session, &answer).unwrap();
+    let runner = crew.runner.as_mut().unwrap();
+    runner.cut_after = Some(1);
+    assert!(runner.step().is_err());
+    assert_eq!(crew.card().0, request, "the permission was not settled");
+    assert_eq!(crew.agents.world().decisions, [agents::Decision::Ask]);
+
+    crew.restore();
+    assert!(crew.cards().is_empty());
+    assert!(matches!(db::fate(&crew.store.conn, sent).unwrap(), Fate::Refused(why) if why.contains("unknown outcome")));
+    assert_eq!(fs::read_to_string(path).unwrap(), "fn one() {}\n");
     assert_eq!(crew.agents.world().decisions, [agents::Decision::Ask]);
 }
 

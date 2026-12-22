@@ -6,7 +6,7 @@ use super::def::CrewDef;
 use super::runner::{Progress, Runner};
 use crate::cli::{Ctx, home_rel, plain, relative_time, short, truncate};
 use crate::config::Paths;
-use crate::launch::ActiveSessionLock;
+use crate::launch::{ActiveSessionLock, is_session_active};
 use crate::model::now_ms;
 use crate::store::Store;
 use anyhow::{Result, bail, ensure};
@@ -113,7 +113,7 @@ pub fn run(command: CrewCmd) -> Result<()> {
     let (session, command) = (crew(&ctx.store, &command.0)?, command.1);
     if ActiveSessionLock::try_acquire(&ctx.paths, &session).is_err() {
         let id = db::send(&ctx.store.conn, &session, &command)?;
-        answered(&ctx.store, id, 80, Duration::from_millis(250))?;
+        answered(&ctx.store, id, 80, Duration::from_millis(250), || is_session_active(&ctx.paths, &session))?;
         return show(&format!("done; frag crew log {} shows what the crew does\n", short(&session)));
     }
     let mut runner = Runner::restore(Store::open(&ctx.paths.db)?, &ctx.paths, &session)?;
@@ -141,8 +141,7 @@ fn here(store: &Store, runner: &mut Runner, command: Option<i64>) -> Result<()> 
     drive(store, runner, command, &mut std::io::stdout(), &|| STOP.load(Ordering::Relaxed))
 }
 
-/// Steps until the crew rests or only a new command can move it, and writes what happens. A question about a
-/// permission keeps it running: the agent waits for the answer.
+/// Writes what happens until the crew rests. Pending permissions and live background tasks keep it running.
 pub(super) fn drive(store: &Store, runner: &mut Runner, command: Option<i64>, out: &mut impl Write, stop: &dyn Fn() -> bool) -> Result<()> {
     let session = runner.session().to_owned();
     let mut last = db::events(&store.conn, &session, 0)?.last().map_or(0, |event| event.id);
@@ -160,7 +159,8 @@ pub(super) fn drive(store: &Store, runner: &mut Runner, command: Option<i64>, ou
         out.flush()?;
         let Progress::Rests(state) = progress else { continue };
         let asks = db::cards(&store.conn, &session)?.iter().any(|(_, _, card)| matches!(card, Card::Permission { .. }));
-        if stopped || !asks && !matches!(state, State::Works | State::Waits) { break state; }
+        let background = !matches!(state, State::Paused | State::Done) && runner.has_background_tasks();
+        if stopped || !asks && !background && !matches!(state, State::Works | State::Waits) { break state; }
         std::thread::sleep(PAUSE);
     };
     if state == State::Paused { writeln!(out, "paused; frag crew open {} goes on", short(&session))?; }
@@ -171,20 +171,31 @@ pub(super) fn drive(store: &Store, runner: &mut Runner, command: Option<i64>, ou
     }
 }
 
-/// Waits until the frag that runs the crew has done a command.
-pub(super) fn answered(store: &Store, command: i64, looks: u32, pause: Duration) -> Result<()> {
-    let mut look = 0;
-    loop {
-        match db::fate(&store.conn, command)? {
+/// Waits for the command's outcome, with a bound even after frag took it.
+pub(super) fn answered(store: &Store, command: i64, looks: u32, pause: Duration, active: impl Fn() -> bool) -> Result<()> {
+    for look in 0..=looks {
+        let gone = !active();
+        let expired = look == looks;
+        let mut fate = db::fate(&store.conn, command)?;
+        if fate == Fate::Waits && (gone || expired) {
+            if db::cancel(&store.conn, command)? {
+                if gone { bail!("the crew runner is gone; it did not take the command"); }
+                bail!("the session is open, but no frag took the command");
+            }
+            // The runner took it while the sender tried to cancel it.
+            fate = db::fate(&store.conn, command)?;
+        }
+        match fate {
             Fate::Applied => return Ok(()),
             Fate::Refused(why) => bail!("{why}"),
             Fate::Cancelled => bail!("the crew was opened again and did not take it"),
-            Fate::Waits if look >= looks && db::cancel(&store.conn, command)? => bail!("the session is open, but no frag took the command"),
+            Fate::Waits | Fate::Taken if gone => bail!("the crew runner is gone; unknown outcome"),
+            Fate::Waits | Fate::Taken if expired => bail!("no answer from the crew runner; unknown outcome"),
             Fate::Waits | Fate::Taken => {}
         }
-        look += 1;
         std::thread::sleep(pause);
     }
+    unreachable!("the last check always returns")
 }
 
 pub(super) fn list(store: &Store, paths: &Paths) -> Result<String> {
@@ -219,7 +230,8 @@ pub(super) fn log(store: &Store, session: &str) -> Result<String> {
 fn open_items(store: &Store, session: &str) -> Result<String> {
     let mut text = String::new();
     for (job, items) in db::open_items(&store.conn, session)? {
-        for item in items { let _ = writeln!(text, "open: job {job}: {}", plain(&item)); }
+        let owner = if job == 0 { "coordinator".to_owned() } else { format!("job {job}") };
+        for item in items { let _ = writeln!(text, "open: {owner}: {}", plain(&item)); }
     }
     Ok(text)
 }
@@ -242,7 +254,12 @@ fn line(session: &str, event: &Event) -> Option<String> {
         }
         Kind::Job if event.text.is_empty() => format!("job for {role}: check the changes\n"),
         Kind::Job => format!("job for {role}: {text}\n"),
-        Kind::Result => format!("{role}, {}: {text}\n", event.payload["status"].as_str().unwrap_or_default()),
+        Kind::Result => {
+            let status = event.payload["status"].as_str().unwrap_or_default();
+            let declared = event.payload["declared_status"].as_str().filter(|declared| *declared != status)
+                .map_or_else(String::new, |declared| format!(" (reported {declared})"));
+            format!("{role}, {status}{declared}: {text}\n")
+        }
         Kind::Changes => format!("{role} changed:\n{text}\n"),
         Kind::Card => format!("! {role}: {text}\n  frag crew answer {} {} once|crew|no [why]\n", short(session), event.payload["card"]),
         Kind::Settled => format!("  {text}\n"),

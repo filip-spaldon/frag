@@ -4263,7 +4263,8 @@ mod tests {
         let store = Store::open_in_memory()?;
         let sid = store.create_session("Local crew", "/work", "frag")?;
         store.conn.execute(
-            "INSERT INTO crews VALUES (?1,'Crew','{}','guided','idle','{}','{}',0,0)", [&sid],
+            "INSERT INTO crews(session_id,name,def_json,mode,status,flow_json,recorder_json,created_at,updated_at)
+             VALUES (?1,'Crew','{}','guided','idle','{}','{}',0,0)", [&sid],
         )?;
         let err = build_session_turns_from_store(&store, &sid).unwrap_err();
         assert!(err.to_string().contains("cannot use transcript sharing"));

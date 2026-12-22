@@ -11,7 +11,7 @@ mod waits;
 
 use super::db::{self, Entry, Kind, State};
 use super::def::{COORDINATOR, CrewDef, RunRule};
-use super::driver::{self, BackgroundTask, Driver, DriverEvent, RoleStart};
+use super::driver::{self, Driver, DriverEvent, RoleStart};
 use super::flow::Flow;
 use super::record::Recorder;
 use super::JobId;
@@ -21,7 +21,8 @@ use crate::memory::privacy::Scrubber;
 use crate::model::{AgentKind, now_ms};
 use crate::store::Store;
 use crate::{open, sync, workspace};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use requests::Grant;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -45,6 +46,21 @@ pub enum Progress {
 }
 
 type Start = Box<dyn Fn(RoleStart<'_>) -> Result<Box<dyn Driver>> + Send>;
+type Effect = Box<dyn FnOnce(&mut Runner) -> Result<()> + Send>;
+
+/// What has to outlive frag besides the flow.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Runtime {
+    /// The flow's running item while it has no turn.
+    todo: Option<Todo>,
+    /// Jobs whose quota the user does not want to wait for.
+    given_up: BTreeSet<JobId>,
+    /// What a role's native session has to know with its next text.
+    prefaces: BTreeMap<String, String>,
+    /// What frag saw of the Coordinator, over all its turns.
+    coordinator: db::Seen,
+}
 
 pub struct Runner {
     store: Store,
@@ -54,12 +70,16 @@ pub struct Runner {
     flow: Flow,
     recorder: Recorder,
     roles: BTreeMap<String, Live>,
-    /// The flow's running item, while it has no turn.
-    todo: Option<Todo>,
+    runtime: Runtime,
+    /// What is to be done outside the database once the open transaction is written.
+    effects: Vec<Effect>,
+    /// The recorder knows more than the database.
+    recorder_dirty: bool,
+    /// The transaction before which a test stops frag.
+    #[cfg(test)]
+    cut_after: Option<usize>,
     /// The roles whose quota is used up.
     limits: BTreeMap<String, Limit>,
-    /// Jobs whose quota the user does not want to wait for.
-    given_up: BTreeSet<JobId>,
     /// Paused or done.
     halted: Option<State>,
     state: State,
@@ -85,10 +105,12 @@ struct Live {
     grants: Vec<Grant>,
     /// The process has to start again before its next turn. Until then no turn of it has tools of the crew.
     restart: bool,
-    /// What a new native session has to know, for its first text.
-    preface: String,
     /// The background tasks that run.
-    tasks: Vec<BackgroundTask>,
+    tasks: BTreeMap<String, events::RunningTask>,
+    /// Those that ended before their command's result came.
+    finished_tasks: VecDeque<events::RunningTask>,
+    /// The commands of the turn that may run and have not ended.
+    commands: Vec<events::AllowedCommand>,
     /// How often in a row the quota was used up.
     hits: u32,
 }
@@ -111,6 +133,9 @@ fn lock(paths: &Paths, session: &str, def: &CrewDef) -> Result<[ActiveSessionLoc
     Ok([ActiveSessionLock::try_acquire(paths, session)?, ActiveSessionLock::try_acquire_agent(paths, session, def.roles[COORDINATOR].agent)?])
 }
 
+/// The database failed, so the runner no longer knows what is written. Nobody may go on from there.
+fn is_lost(error: &anyhow::Error) -> bool { error.downcast_ref::<rusqlite::Error>().is_some() }
+
 fn after_changes(def: &CrewDef) -> Vec<String> {
     def.roles.iter().filter(|(_, role)| role.run == RunRule::AfterChanges).map(|(name, _)| name.clone()).collect()
 }
@@ -121,18 +146,21 @@ impl Runner {
     pub fn create(store: Store, paths: &Paths, def: CrewDef, name: &str, session: Option<&str>, cwd: &Path) -> Result<Self> {
         def.validate()?;
         let cfg = Config::load(paths)?;
-        let mut cwd = cwd.canonicalize()?;
         let tx = store.immediate_tx()?;
-        let native = match session {
+        let (native, directory) = match session {
             Some(id) => {
-                ensure!(store.session(id)?.status == "active", "session {id} is not active");
+                let row = store.session(id)?;
+                ensure!(row.status == "active", "session {id} is not active");
                 ensure!(!store.is_crew_session(id)?, "session {id} is a crew already");
                 // A native session of another account cannot be resumed here: the crew takes it over by a handoff.
-                open::current(paths, &store, id, def.roles[COORDINATOR].agent)?.filter(|native| !native.foreign)
+                let native = open::current(paths, &store, id, def.roles[COORDINATOR].agent)?.filter(|native| !native.foreign);
+                let directory = native.as_ref().filter(|native| !native.cwd.is_empty()).map_or(row.cwd, |native| native.cwd.clone());
+                (native, PathBuf::from(directory))
             }
-            None => None,
+            None => (None, cwd.to_owned()),
         };
-        if let Some(native) = &native && !native.cwd.is_empty() { cwd = Path::new(&native.cwd).canonicalize()?; }
+        let cwd = directory.canonicalize().with_context(|| format!("cannot open crew folder {}", directory.display()))?;
+        ensure!(cwd.is_dir(), "crew folder {} is not a directory", cwd.display());
         let id = match session {
             Some(id) => id.to_owned(),
             None => store.create_session(PLACEHOLDER_TITLE, &cwd.to_string_lossy(), "frag")?,
@@ -145,7 +173,7 @@ impl Runner {
             sync::share(&store, &id, &team)?;
         }
         tx.commit()?;
-        Ok(Self::build(store, paths, &cfg, id, db::Saved { state: State::Idle, def, flow, recorder }, locks))
+        Self::build(store, paths, &cfg, id, db::Saved { state: State::Idle, def, flow, recorder, runtime: serde_json::json!({}) }, locks)
     }
 
     /// Goes on with a crew that has no runner. What ran when frag was killed has ended, with the changes it made.
@@ -156,17 +184,19 @@ impl Runner {
         let locks = lock(paths, session, &def)?;
         // Read again: another runner may have worked until the lock was free.
         let saved = db::load(&store.conn, session)?;
-        db::cancel_old(&store.conn, session)?;
-        let mut runner = Self::build(store, paths, &cfg, session.to_owned(), saved, locks);
+        let mut runner = Self::build(store, paths, &cfg, session.to_owned(), saved, locks)?;
         runner.recover()?;
         Ok(runner)
     }
 
-    fn build(store: Store, paths: &Paths, cfg: &Config, session: String, saved: db::Saved, locks: [ActiveSessionLock; 2]) -> Self {
-        let db::Saved { state, def, flow, recorder } = saved;
-        Self { store, paths: paths.clone(), session, def, flow, recorder, roles: BTreeMap::new(), todo: None, limits: BTreeMap::new(),
-            given_up: BTreeSet::new(), halted: matches!(state, State::Paused | State::Done).then_some(state), state, unasked: BTreeSet::new(), looked: 0, last_call: 0,
-            scrubber: Scrubber::new(&cfg.memory.redact_patterns), start: Box::new(driver::start), clock: Box::new(now_ms), locks }
+    fn build(store: Store, paths: &Paths, cfg: &Config, session: String, saved: db::Saved, locks: [ActiveSessionLock; 2]) -> Result<Self> {
+        let db::Saved { state, def, flow, recorder, runtime } = saved;
+        Ok(Self { store, paths: paths.clone(), session, def, flow, recorder, roles: BTreeMap::new(),
+            runtime: serde_json::from_value(runtime)?, effects: Vec::new(), recorder_dirty: false,
+            #[cfg(test)]
+            cut_after: None,
+            limits: BTreeMap::new(), halted: matches!(state, State::Paused | State::Done).then_some(state), state, unasked: BTreeSet::new(), looked: 0, last_call: 0,
+            scrubber: Scrubber::new(&cfg.memory.redact_patterns), start: Box::new(driver::start), clock: Box::new(now_ms), locks })
     }
 
     pub fn session(&self) -> &str { &self.session }
@@ -175,14 +205,9 @@ impl Runner {
     pub fn step(&mut self) -> Result<Progress> {
         let mut moved = self.obey()?;
         moved |= self.listen()?;
-        moved |= self.watch()?;
-        moved |= self.go_on()?;
-        let state = self.state()?;
-        if state != self.state {
-            db::set_state(&self.store.conn, &self.session, state)?;
-            self.state = state;
-        }
-        Ok(if moved { Progress::Moved } else { Progress::Rests(state) })
+        moved |= self.atomic(Self::watch)?;
+        moved |= self.atomic(Self::go_on)?;
+        Ok(if moved { Progress::Moved } else { Progress::Rests(self.state) })
     }
 
     fn state(&self) -> Result<State> {
@@ -216,24 +241,65 @@ impl Runner {
     fn notice(&mut self, text: &str) -> Result<()> {
         self.event(Entry::new(Kind::Notice, text))?;
         self.flow.apply(super::flow::Input::Notice(text.to_owned()))?;
-        self.save_flow()
+        Ok(())
     }
 
-    fn save_flow(&self) -> Result<()> { db::save_flow(&self.store.conn, &self.session, &self.flow) }
-
-    /// All of the rows of `work`, or none of them.
+    /// Writes all of a step in one transaction. What it does outside the database comes after that.
     fn atomic<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if !self.store.conn.is_autocommit() { return work(self); }
         self.store.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = work(self);
-        self.store.conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
-        result
+        let result = work(self).and_then(|value| {
+            self.state = self.state()?;
+            db::checkpoint(&self.store.conn, &self.session, &db::SavedState {
+                state: self.state, def: &self.def, flow: &self.flow, runtime: serde_json::to_value(&self.runtime)?,
+                recorder: self.recorder_dirty.then_some(&self.recorder),
+            })?;
+            #[cfg(test)]
+            if let Some(steps) = &mut self.cut_after {
+                *steps -= 1;
+                if *steps == 0 { return Err(anyhow::Error::from(rusqlite::Error::InvalidQuery).context("test cut")); }
+            }
+            self.store.conn.execute_batch("COMMIT")?;
+            Ok(value)
+        });
+        if result.is_err() {
+            self.store.conn.execute_batch("ROLLBACK")?;
+            self.effects.clear();
+        }
+        let value = result?;
+        self.recorder_dirty = false;
+        for effect in std::mem::take(&mut self.effects) { effect(self)?; }
+        Ok(value)
+    }
+
+    /// Does something outside the database once the open transaction is written, or now if there is none.
+    fn after_commit(&mut self, effect: impl FnOnce(&mut Self) -> Result<()> + Send + 'static) -> Result<()> {
+        if self.store.conn.is_autocommit() { return effect(self); }
+        self.effects.push(Box::new(effect));
+        Ok(())
+    }
+
+    /// Lets the recorder work outside a transaction, which would shut out the agents' tools meanwhile. `then`
+    /// writes down what it did.
+    fn with_record<T: Send + 'static>(&mut self, work: impl FnOnce(&mut Recorder) -> Result<T> + Send + 'static,
+        then: impl FnOnce(&mut Self, Result<T>) -> Result<()> + Send + 'static) -> Result<()> {
+        self.after_commit(move |this| {
+            let known = this.left_out();
+            let done = this.record(work);
+            this.atomic(|this| {
+                this.tell_left_out(&known)?;
+                then(this, done)
+            })
+        })
     }
 
     /// Lets the recorder work and goes on reading the agents: Claude refuses a tool when frag does not answer
     /// within four seconds, and a large folder can take longer.
     fn record<T: Send>(&mut self, work: impl FnOnce(&mut Recorder) -> Result<T> + Send) -> Result<T> {
+        debug_assert!(self.store.conn.is_autocommit(), "an agent's tool would wait for the recorder");
+        self.recorder_dirty = true;
         let (recorder, roles) = (&mut self.recorder, &mut self.roles);
-        let result = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             let job = scope.spawn(move || work(recorder));
             while !job.is_finished() {
                 for live in roles.values_mut() {
@@ -245,9 +311,7 @@ impl Runner {
                 std::thread::sleep(Duration::from_millis(5));
             }
             job.join().unwrap_or_else(|_| bail!("the recorder failed"))
-        });
-        db::save_recorder(&self.store.conn, &self.session, &self.recorder)?;
-        result
+        })
     }
 
     /// Shows once which folders are too large to be recorded.

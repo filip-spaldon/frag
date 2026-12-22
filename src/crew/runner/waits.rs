@@ -44,17 +44,35 @@ impl Runner {
 
     /// Ends all processes. What they worked on goes on when the user says so.
     pub(super) fn pause(&mut self) -> Result<()> {
+        self.halted = Some(State::Paused);
+        self.after_commit(|this| this.close_all(|| End::Later("The crew was paused.".into())))
+    }
+
+    /// Ends all processes and their turns.
+    pub(super) fn close_all(&mut self, end: impl Fn() -> End) -> Result<()> {
         for role in self.roles.keys().cloned().collect::<Vec<_>>() {
             self.close(&role)?;
-            self.end_turn(&role, End::Later("The crew was paused.".into()))?;
+            self.end_turn(&role, end())?;
         }
-        self.halted = Some(State::Paused);
+        Ok(())
+    }
+
+    /// Ends the running turns. The processes stay, with what they run in the background.
+    pub(super) fn interrupt(&mut self) -> Result<()> {
+        for role in self.roles.keys().cloned().collect::<Vec<_>>() {
+            let live = self.live(&role);
+            let (Some(_), Some(process)) = (&live.turn, &mut live.process) else { continue };
+            if let Err(error) = process.driver.interrupt() {
+                self.close(&role)?;
+                self.end_turn(&role, End::Broken(format!("{error:#}")))?;
+            }
+        }
         Ok(())
     }
 
     /// A message ends the pause: what was interrupted does not go on before the Coordinator has read it.
     pub(super) fn set_aside(&mut self) -> Result<()> {
-        let Some(todo) = self.todo.take() else { return Ok(()) };
+        let Some(todo) = self.runtime.todo.take() else { return Ok(()) };
         if let Some(id) = todo.job {
             // Open again and the first of the queue, which every message holds.
             let task = format!("pause {id}");
@@ -96,18 +114,25 @@ impl Runner {
         // The one that ends last goes first.
         for (id, task) in self.flow.waits().into_iter().rev() {
             if task != quota_name(id) || self.flow.job(id).is_none_or(|job| job.role != role) { continue; }
-            if give_up { self.given_up.insert(id); }
+            if give_up { self.runtime.given_up.insert(id); }
             self.flow.apply(Input::TaskEnded { task })?;
         }
-        if give_up && role == COORDINATOR && self.todo.take().is_some() {
+        if give_up && role == COORDINATOR && self.runtime.todo.take().is_some() {
             self.event(Entry::new(Kind::Error, "The Coordinator has no quota left. It did not answer.").role(role))?;
             self.flow.apply(Input::CoordinatorDone)?;
         }
-        self.save_flow()
+        Ok(())
     }
 
     /// Ends what ran when frag was killed.
     pub(super) fn recover(&mut self) -> Result<()> {
+        self.atomic(Self::recover_waits)?;
+        for event in db::open_turns(&self.store.conn, &self.session)? { self.recover_turn(&event)?; }
+        Ok(())
+    }
+
+    fn recover_waits(&mut self) -> Result<()> {
+        db::cancel_old(&self.store.conn, &self.session)?;
         calls::end_turn(&self.store, &self.session)?;
         for (id, role, card) in db::cards(&self.store.conn, &self.session)? {
             match card {
@@ -120,31 +145,32 @@ impl Runner {
             }
         }
         // Their processes are gone.
+        self.recover_tasks()?;
         for (id, task) in self.flow.waits() {
             if task != quota_name(id) { self.flow.apply(Input::TaskEnded { task })?; }
         }
-        for event in db::open_turns(&self.store.conn, &self.session)? {
-            let role = event.role.clone().unwrap_or_default();
-            let item = match self.flow.running() {
-                _ if event.payload["own"] == true => Item::Own,
-                Some(None) if role == COORDINATOR => Item::Lead,
-                Some(Some(id)) if event.job == Some(id) => Item::Job(id),
-                _ => Item::Own,
-            };
-            let seen = self.seen(item)?;
-            self.live(&role).turn = Some(Turn::new(event.id, item, Todo::again(&event), seen));
-            let why = "frag was stopped while it worked.".to_owned();
-            self.end_turn(&role, if item == Item::Lead { End::Later(why) } else { End::Broken(why) })?;
-        }
-        // Only what waited, for the user or for a quota, still runs in the flow.
-        if self.todo.is_none() && let Some(running) = self.flow.running() {
-            let role = running.and_then(|id| self.flow.job(id)).map_or(COORDINATOR, |job| &job.role);
-            self.todo = db::last_turn(&self.store.conn, &self.session, role, running)?.as_ref().map(Todo::again);
-        }
-        self.save_flow()
+        Ok(())
     }
 
-    /// The user stops everything: the running turns end, and nothing that waits will run.
+    fn recover_turn(&mut self, event: &db::Event) -> Result<()> {
+        let role = event.role.clone().unwrap_or_default();
+        let item = match self.flow.running() {
+            _ if event.payload["own"] == true => Item::Own,
+            Some(None) if role == COORDINATOR => Item::Lead,
+            Some(Some(id)) if event.job == Some(id) => Item::Job(id),
+            _ => Item::Own,
+        };
+        let seen = self.seen(&role, item)?;
+        self.live(&role).turn = Some(Turn::new(event.id, item, Todo::again(event), seen));
+        let why = "frag was stopped while it worked.".to_owned();
+        // The recorder begins before the agent gets its text.
+        let sent = self.recorder.open_turns().contains(&event.id);
+        let command = event.payload.get("command").is_some();
+        let later = !command && (item == Item::Lead || !sent || self.halted == Some(State::Paused));
+        self.end_turn(&role, if later { End::Later(why) } else { End::Broken(why) })
+    }
+
+    /// The user stops everything: nothing that waits will run. The caller ends the running turns.
     pub(super) fn stop(&mut self) -> Result<()> {
         for message in db::waiting_messages(&self.store.conn, &self.session)? {
             self.event(Entry::new(Kind::NotSent, &message.text).parent(message.id))?;
@@ -154,7 +180,7 @@ impl Runner {
         self.flow.apply(Input::Stop)?;
         for (id, _) in &open { db::set_job(&self.store.conn, &self.session, *id, JobState::Stopped)?; }
         self.end_waits()?;
-        if let Some(todo) = self.todo.take() {
+        if let Some(todo) = self.runtime.todo.take() {
             self.flow.apply(match todo.job {
                 Some(job) => Input::JobDone { job, changed: false, finished: false, waits_for: Vec::new() },
                 None => Input::CoordinatorDone,
@@ -164,22 +190,14 @@ impl Runner {
             let jobs = open.into_iter().map(|(_, job)| job).collect::<Vec<_>>().join("\n- ");
             self.flow.apply(Input::Notice(format!("The user stopped the crew. These jobs did not end:\n- {jobs}")))?;
         }
-        for role in self.roles.keys().cloned().collect::<Vec<_>>() {
-            let live = self.live(&role);
-            let (Some(_), Some(process)) = (&live.turn, &mut live.process) else { continue };
-            if let Err(error) = process.driver.interrupt() {
-                self.close(&role)?;
-                self.end_turn(&role, End::Broken(format!("{error:#}")))?;
-            }
-        }
         self.halted = None;
-        self.save_flow()
+        Ok(())
     }
 
     /// Withdraws the questions about quotas and rounds.
     fn end_waits(&mut self) -> Result<()> {
         self.limits.clear();
-        self.given_up.clear();
+        self.runtime.given_up.clear();
         for (id, _, card) in db::cards(&self.store.conn, &self.session)? {
             if !matches!(card, Card::Permission { .. }) { self.settle(id, None, "withdrawn")?; }
         }

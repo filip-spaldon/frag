@@ -16,11 +16,13 @@ use std::path::{Path, PathBuf};
 const MAX_SKILL_BYTES: u64 = 256 * 1024;
 /// Max characters kept in a single-line menu description.
 const MAX_DESCRIPTION: usize = 240;
+/// Max characters kept in a one-line warning about skipped skills.
+const MAX_WARNING: usize = 160;
 
 /// Frag's own crew commands (design §6.5).
 pub const FRAG_COMMANDS: [(&str, &str); 4] = [
     ("mode", "Change the crew's permission mode"),
-    ("roles", "Show or edit the crew's roles"),
+    ("roles", "Show the crew's roles"),
     ("changes", "Show files changed by the crew"),
     ("stop", "Stop the running turn and drop waiting messages"),
 ];
@@ -43,30 +45,75 @@ pub struct SlashEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashMenu {
     pub entries: Vec<SlashEntry>,
-    /// Present when skills could not be read: `"skills unavailable: <reason>"`.
+    /// Present when skills could not be read at all: `"skills unavailable: <reason>"`.
     pub unavailable: Option<String>,
+    /// Present when one or more broken/unreadable skills were skipped while others loaded (one line).
+    pub warning: Option<String>,
+}
+
+impl SlashMenu {
+    /// Single notice line for the slash list: unavailable error or skipped-skill summary.
+    pub fn notice(&self) -> Option<&str> {
+        self.unavailable.as_deref().or(self.warning.as_deref())
+    }
+}
+
+/// Where the live skill catalog came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillSource {
+    /// Authoritative live list reported by the Coordinator's running agent protocol.
+    Protocol,
+    /// Read-only scan of the agent's skill folders (built-in or plugin skills may not appear).
+    Folders,
 }
 
 /// Live skill catalog of the Coordinator's agent: from its protocol when running, or from its skill folders.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Skills {
-    Available(Vec<AgentCommand>),
+    Available {
+        list: Vec<AgentCommand>,
+        source: SkillSource,
+        warning: Option<String>,
+    },
     Unavailable(String),
 }
 
 impl Skills {
+    pub fn from_protocol(list: Vec<AgentCommand>) -> Self {
+        Self::Available { list, source: SkillSource::Protocol, warning: None }
+    }
+
+    pub fn from_folders(list: Vec<AgentCommand>, warning: Option<String>) -> Self {
+        Self::Available { list, source: SkillSource::Folders, warning }
+    }
+
     pub fn from_result(result: Result<Vec<AgentCommand>>) -> Self {
         match result {
-            Ok(list) => Self::Available(list),
+            Ok(list) => Self::from_protocol(list),
             Err(error) => Self::Unavailable(format!("{error:#}")),
+        }
+    }
+
+    pub fn source(&self) -> Option<SkillSource> {
+        match self {
+            Self::Available { source, .. } => Some(*source),
+            Self::Unavailable(_) => None,
         }
     }
 
     /// `"skills unavailable: <reason>"` when live skills could not be read.
     pub fn unavailable_notice(&self) -> Option<String> {
         match self {
-            Self::Available(_) => None,
+            Self::Available { .. } => None,
             Self::Unavailable(reason) => Some(unavailable_message(reason)),
+        }
+    }
+
+    /// One-line summary when some broken or unreadable skills were skipped.
+    pub fn warning(&self) -> Option<&str> {
+        match self {
+            Self::Available { warning, .. } => warning.as_deref(),
+            Self::Unavailable(_) => None,
         }
     }
 }
@@ -92,16 +139,37 @@ pub enum Resolved {
 }
 
 /// Reads the live skill folders of `agent` for `cwd` (read-only, no cache).
+/// Skips individual unreadable or broken `SKILL.md` files without hiding the rest.
 pub fn discover_skills(paths: &Paths, agent: AgentKind, cwd: &Path) -> Skills {
-    Skills::from_result(discover_skills_inner(paths, agent, cwd))
+    let mut skipped_files = Vec::new();
+    let mut folder_errors = Vec::new();
+    let folders = skill_folders(paths, agent, cwd, &mut folder_errors);
+    let mut found: BTreeMap<String, AgentCommand> = BTreeMap::new();
+    for dir in folders {
+        scan_folder(&dir, &mut found, &mut skipped_files, &mut folder_errors);
+    }
+    if found.is_empty() && !folder_errors.is_empty() {
+        return Skills::Unavailable(one_line(&folder_errors.join("; ")));
+    }
+    let mut issues = skipped_files;
+    issues.extend(folder_errors);
+    let warning = if issues.is_empty() {
+        None
+    } else if issues.len() == 1 {
+        Some(super::report::clip(&format!("skipped {}", one_line(&issues[0])), MAX_WARNING))
+    } else {
+        Some(super::report::clip(&format!("skipped {} skills: {}", issues.len(), one_line(&issues.join(", "))), MAX_WARNING))
+    };
+    Skills::from_folders(found.into_values().collect(), warning)
 }
 
 /// Lists frag's own commands first and then matching skills for `prefix` (with or without leading `/`).
 pub fn entries(prefix: &str, skills: &Skills) -> SlashMenu {
     let raw = prefix.strip_prefix('/').unwrap_or(prefix);
     let unavailable = skills.unavailable_notice();
+    let warning = skills.warning().map(str::to_owned);
     if raw.chars().any(char::is_whitespace) {
-        return SlashMenu { entries: Vec::new(), unavailable };
+        return SlashMenu { entries: Vec::new(), unavailable, warning };
     }
     let query = raw.to_ascii_lowercase();
     let explicit_skill = query.strip_prefix("skill:");
@@ -115,7 +183,7 @@ pub fn entries(prefix: &str, skills: &Skills) -> SlashMenu {
         }
     }
 
-    if let Skills::Available(list) = skills {
+    if let Skills::Available { list, .. } = skills {
         let mut seen = BTreeSet::new();
         for cmd in list {
             let raw_name = cmd.name.trim_start_matches('/');
@@ -141,11 +209,13 @@ pub fn entries(prefix: &str, skills: &Skills) -> SlashMenu {
         }
     }
 
-    SlashMenu { entries: out, unavailable }
+    SlashMenu { entries: out, unavailable, warning }
 }
 
 /// Turns a typed or chosen line into a runner `Command` or a `WindowCommand`.
 /// Frag's own commands win any name clash; clashing skills stay reachable as `/skill:NAME`.
+/// When the skill list comes only from folders, an unknown `/name` is forwarded as `RunCommand`
+/// so the Coordinator's driver decides (covering built-in and plugin skills).
 pub fn resolve(line: &str, skills: &Skills) -> Result<Resolved> {
     if !line.starts_with('/') {
         ensure!(!line.trim().is_empty(), "the message is empty");
@@ -178,8 +248,8 @@ pub fn resolve(line: &str, skills: &Skills) -> Result<Resolved> {
         _ => {}
     }
 
-    let list = match skills {
-        Skills::Available(list) => list,
+    let (list, source) = match skills {
+        Skills::Available { list, source, .. } => (list, *source),
         Skills::Unavailable(reason) => bail!("{}", unavailable_message(reason)),
     };
     let find = |wanted: &str| list.iter().find(|cmd| cmd.name.trim_start_matches('/') == wanted);
@@ -193,12 +263,26 @@ pub fn resolve(line: &str, skills: &Skills) -> Result<Resolved> {
                 typed: Some(line.to_owned()),
             }));
         }
+        if source == SkillSource::Folders {
+            return Ok(Resolved::Runner(Command::RunCommand {
+                name: wanted.to_owned(),
+                args: args.to_owned(),
+                typed: Some(line.to_owned()),
+            }));
+        }
         bail!("unknown skill '{wanted}'");
     }
     if let Some(cmd) = find(head) {
         let name = cmd.name.trim_start_matches('/').to_owned();
         return Ok(Resolved::Runner(Command::RunCommand {
             name,
+            args: args.to_owned(),
+            typed: Some(line.to_owned()),
+        }));
+    }
+    if source == SkillSource::Folders {
+        return Ok(Resolved::Runner(Command::RunCommand {
+            name: head.to_owned(),
             args: args.to_owned(),
             typed: Some(line.to_owned()),
         }));
@@ -226,16 +310,7 @@ fn one_line(text: &str) -> String {
     super::report::clip(&flat, MAX_DESCRIPTION)
 }
 
-fn discover_skills_inner(paths: &Paths, agent: AgentKind, cwd: &Path) -> Result<Vec<AgentCommand>> {
-    let folders = skill_folders(paths, agent, cwd)?;
-    let mut found: BTreeMap<String, AgentCommand> = BTreeMap::new();
-    for dir in folders {
-        scan_folder(&dir, &mut found)?;
-    }
-    Ok(found.into_values().collect())
-}
-
-fn skill_folders(paths: &Paths, agent: AgentKind, cwd: &Path) -> Result<Vec<PathBuf>> {
+fn skill_folders(paths: &Paths, agent: AgentKind, cwd: &Path, folder_errors: &mut Vec<String>) -> Vec<PathBuf> {
     let shared = paths.home.join(".agents/skills");
     let proj_shared = cwd.join(".agents/skills");
     let mut folders = match agent {
@@ -253,7 +328,10 @@ fn skill_folders(paths: &Paths, agent: AgentKind, cwd: &Path) -> Result<Vec<Path
         ],
         AgentKind::Agy => {
             let mut list = vec![proj_shared, cwd.join(".gemini/skills")];
-            list.extend(agy_skills_json(paths, cwd)?);
+            match agy_skills_json(paths, cwd) {
+                Ok(extra) => list.extend(extra),
+                Err(error) => folder_errors.push(format!("skills.json ({error:#})")),
+            }
             list.push(paths.agent_root(AgentKind::Agy).join("config/skills"));
             list.push(shared);
             list
@@ -261,7 +339,7 @@ fn skill_folders(paths: &Paths, agent: AgentKind, cwd: &Path) -> Result<Vec<Path
     };
     let mut seen = BTreeSet::new();
     folders.retain(|path| seen.insert(path.clone()));
-    Ok(folders)
+    folders
 }
 
 fn agy_skills_json(paths: &Paths, cwd: &Path) -> Result<Vec<PathBuf>> {
@@ -294,25 +372,50 @@ fn agy_skills_json(paths: &Paths, cwd: &Path) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-fn scan_folder(dir: &Path, found: &mut BTreeMap<String, AgentCommand>) -> Result<()> {
+fn scan_folder(dir: &Path, found: &mut BTreeMap<String, AgentCommand>, skipped: &mut Vec<String>, folder_errors: &mut Vec<String>) {
     let meta = match fs::metadata(dir) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
+        Err(error) if error.kind() == ErrorKind::NotFound => return,
+        Err(error) => {
+            folder_errors.push(format!("{}: {error}", dir.display()));
+            return;
+        }
     };
-    ensure!(meta.is_dir(), "{} is not a directory", dir.display());
+    if !meta.is_dir() {
+        folder_errors.push(format!("{} is not a directory", dir.display()));
+        return;
+    }
 
     // An entry may point directly at one skill directory containing SKILL.md.
     let direct = dir.join("SKILL.md");
-    if let Some(content) = read_skill_file(&direct)? {
-        let fallback = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        insert_skill(found, &content, fallback);
-        return Ok(());
+    let direct_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("skill");
+    match read_skill_file(&direct) {
+        Ok(Some(content)) => {
+            insert_skill(found, &content, direct_name, skipped);
+            return;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            skipped.push(format!("{direct_name} ({error})"));
+            return;
+        }
     }
 
-    let entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            folder_errors.push(format!("{}: {error}", dir.display()));
+            return;
+        }
+    };
     for entry in entries {
-        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                skipped.push(format!("{} ({error})", dir.display()));
+                continue;
+            }
+        };
         let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else { continue };
         if name_str.starts_with('.') { continue; }
@@ -322,46 +425,53 @@ fn scan_folder(dir: &Path, found: &mut BTreeMap<String, AgentCommand>) -> Result
             Ok(_) => continue,
             // Ignore broken symlinks so one removed shared skill does not hide the rest.
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+            Err(error) => {
+                skipped.push(format!("{name_str} ({error})"));
+                continue;
+            }
         }
         let skill_md = path.join("SKILL.md");
-        if let Some(content) = read_skill_file(&skill_md)? {
-            insert_skill(found, &content, name_str);
+        match read_skill_file(&skill_md) {
+            Ok(Some(content)) => insert_skill(found, &content, name_str, skipped),
+            Ok(None) => {}
+            Err(error) => skipped.push(format!("{name_str} ({error})")),
         }
     }
-    Ok(())
 }
 
 fn read_skill_file(path: &Path) -> Result<Option<String>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        Err(error) => return Err(error.into()),
     };
     let mut buf = Vec::new();
-    file.take(MAX_SKILL_BYTES).read_to_end(&mut buf)
-        .with_context(|| format!("reading {}", path.display()))?;
-    let text = String::from_utf8(buf)
-        .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
+    file.take(MAX_SKILL_BYTES).read_to_end(&mut buf)?;
+    let text = String::from_utf8(buf).map_err(|_| anyhow::anyhow!("not valid UTF-8"))?;
     Ok(Some(text))
 }
 
-fn insert_skill(found: &mut BTreeMap<String, AgentCommand>, content: &str, fallback_name: &str) {
-    let (name, about) = parse_skill_md(content, fallback_name);
+fn insert_skill(found: &mut BTreeMap<String, AgentCommand>, content: &str, fallback_name: &str, skipped: &mut Vec<String>) {
+    let (name, about) = match parse_skill_md(content, fallback_name) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            skipped.push(format!("{fallback_name} ({error})"));
+            return;
+        }
+    };
     let name = name.trim_start_matches('/').to_owned();
     if name.is_empty() || name.chars().any(char::is_whitespace) { return; }
     found.entry(name.clone()).or_insert(AgentCommand { name, about });
 }
 
-fn parse_skill_md(content: &str, fallback_name: &str) -> (String, String) {
+fn parse_skill_md(content: &str, fallback_name: &str) -> Result<(String, String)> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let lines: Vec<&str> = content.lines().map(|l| l.trim_end_matches('\r')).collect();
     if lines.first().map(|l| l.trim()) != Some("---") {
-        return (fallback_name.to_owned(), String::new());
+        return Ok((fallback_name.to_owned(), String::new()));
     }
-    let Some(end) = lines.iter().skip(1).position(|l| matches!(l.trim(), "---" | "...")) else {
-        return (fallback_name.to_owned(), String::new());
-    };
+    let end = lines.iter().skip(1).position(|l| matches!(l.trim(), "---" | "..."))
+        .context("unclosed frontmatter")?;
     let fm = &lines[1..=end];
     let mut name: Option<String> = None;
     let mut desc: Option<String> = None;
@@ -405,7 +515,7 @@ fn parse_skill_md(content: &str, fallback_name: &str) -> (String, String) {
             _ => {}
         }
     }
-    (name.unwrap_or_else(|| fallback_name.to_owned()), desc.unwrap_or_default())
+    Ok((name.unwrap_or_else(|| fallback_name.to_owned()), desc.unwrap_or_default()))
 }
 
 fn unquote(value: &str) -> String {
@@ -430,7 +540,7 @@ mod tests {
 
     #[test]
     fn slash_lists_frag_commands_then_skills() {
-        let skills = Skills::Available(vec![
+        let skills = Skills::from_protocol(vec![
             skill("review", "Review diff\nwith details"),
             skill("migrate", "Run DB\tmigrations"),
             skill("caveman:caveman", "Terse mode"),
@@ -482,7 +592,7 @@ mod tests {
 
     #[test]
     fn frag_command_wins_a_name_clash() {
-        let skills = Skills::Available(vec![
+        let skills = Skills::from_protocol(vec![
             skill("stop", "Agent stop skill"),
             skill("mode", "Agent mode skill"),
             skill("review", "Review code"),
@@ -577,7 +687,8 @@ mod tests {
         fs::create_dir_all(&proj).unwrap();
         fs::write(proj.join("SKILL.md"), "---\ndescription: Project skill\n---\n").unwrap();
 
-        let Skills::Available(claude_skills) = discover_skills(&paths, AgentKind::Claude, &cwd) else {
+        let Skills::Available { list: claude_skills, source: SkillSource::Folders, warning: None } =
+            discover_skills(&paths, AgentKind::Claude, &cwd) else {
             panic!("expected Claude skills");
         };
         assert_eq!(claude_skills, vec![
@@ -594,7 +705,8 @@ mod tests {
         fs::create_dir_all(&proj_agents).unwrap();
         fs::write(proj_agents.join("SKILL.md"), "---\nname: repo-skill\ndescription: Repo skill\n---\n").unwrap();
 
-        let Skills::Available(codex_skills) = discover_skills(&paths, AgentKind::Codex, &cwd) else {
+        let Skills::Available { list: codex_skills, source: SkillSource::Folders, warning: None } =
+            discover_skills(&paths, AgentKind::Codex, &cwd) else {
             panic!("expected Codex skills");
         };
         assert_eq!(codex_skills, vec![
@@ -612,7 +724,8 @@ mod tests {
         fs::write(extra.join("SKILL.md"), "---\nname: from-json\ndescription: From JSON\n---\n").unwrap();
         fs::write(home.join(".gemini/config/skills.json"), r#"{"entries":[{"path":"~/extra-skills"}]}"#).unwrap();
 
-        let Skills::Available(agy_skills) = discover_skills(&paths, AgentKind::Agy, &cwd) else {
+        let Skills::Available { list: agy_skills, source: SkillSource::Folders, warning: None } =
+            discover_skills(&paths, AgentKind::Agy, &cwd) else {
             panic!("expected Agy skills");
         };
         assert_eq!(agy_skills, vec![
@@ -622,22 +735,71 @@ mod tests {
             skill("shared-one", "Shared multiline"),
         ]);
 
-        // Corrupt skills.json reports Unavailable with reason.
+        // Corrupt skills.json does not hide other readable skills; reports warning.
         fs::write(home.join(".gemini/config/skills.json"), "{broken json").unwrap();
-        let broken = discover_skills(&paths, AgentKind::Agy, &cwd);
-        let notice = broken.unavailable_notice().expect("expected unavailable");
-        assert!(notice.starts_with("skills unavailable: "), "{notice}");
+        let partial = discover_skills(&paths, AgentKind::Agy, &cwd);
+        assert!(partial.warning().is_some_and(|w| w.contains("skills.json")), "{partial:?}");
+        assert!(entries("/", &partial).entries.iter().any(|e| e.name == "agy-only"));
 
-        // Block-scalar YAML description and non-directory skill root error.
+        // Block-scalar YAML description.
         let block = cwd.join(".claude/skills/block-desc");
         fs::create_dir_all(&block).unwrap();
         fs::write(block.join("SKILL.md"), "---\nname: block-desc\ndescription: >-\n  First line\n  second line\n---\n").unwrap();
-        let Skills::Available(claude_more) = discover_skills(&paths, AgentKind::Claude, &cwd) else { panic!("expected Claude skills") };
+        let Skills::Available { list: claude_more, .. } = discover_skills(&paths, AgentKind::Claude, &cwd) else {
+            panic!("expected Claude skills");
+        };
         assert!(claude_more.contains(&skill("block-desc", "First line second line")), "{claude_more:?}");
 
-        fs::remove_dir_all(home.join(".codex/skills")).unwrap();
-        fs::write(home.join(".codex/skills"), "not a directory").unwrap();
-        let bad_dir = discover_skills(&paths, AgentKind::Codex, &cwd);
+        // When no skills load and a folder root is broken, reports skills unavailable.
+        let empty_home = tempfile::tempdir().unwrap();
+        let empty_cwd = empty_home.path().join("project");
+        fs::create_dir_all(&empty_cwd).unwrap();
+        fs::create_dir_all(empty_home.path().join(".codex")).unwrap();
+        fs::write(empty_home.path().join(".codex/skills"), "not a directory").unwrap();
+        let bad_dir = discover_skills(&Paths::with_home(empty_home.path()), AgentKind::Codex, &empty_cwd);
         assert!(bad_dir.unavailable_notice().is_some_and(|m| m.contains("skills unavailable") && m.contains("not a directory")));
+    }
+
+    #[test]
+    fn broken_skill_md_is_skipped_without_hiding_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let cwd = home.join("project");
+        fs::create_dir_all(&cwd).unwrap();
+        let paths = Paths::with_home(home);
+
+        // One valid skill, one invalid-UTF-8 SKILL.md, one unclosed frontmatter SKILL.md.
+        let good = home.join(".agents/skills/good-skill");
+        fs::create_dir_all(&good).unwrap();
+        fs::write(good.join("SKILL.md"), "---\nname: good-skill\ndescription: Works fine\n---\nBody\n").unwrap();
+
+        let bad_utf8 = home.join(".agents/skills/bad-utf8");
+        fs::create_dir_all(&bad_utf8).unwrap();
+        fs::write(bad_utf8.join("SKILL.md"), [0xff, 0xfe, 0xfd]).unwrap();
+
+        let bad_fm = home.join(".agents/skills/bad-fm");
+        fs::create_dir_all(&bad_fm).unwrap();
+        fs::write(bad_fm.join("SKILL.md"), "---\nname: bad-fm\ndescription: unclosed\n").unwrap();
+
+        let skills = discover_skills(&paths, AgentKind::Agy, &cwd);
+        let menu = entries("/", &skills);
+        // Valid skill is NOT hidden by broken ones.
+        assert!(menu.entries.iter().any(|e| e.name == "good-skill" && e.kind == CommandKind::Skill), "{menu:?}");
+        // One-line notice names what was skipped (not unavailable).
+        assert_eq!(menu.unavailable, None);
+        let warning = menu.warning.as_deref().expect("expected skip warning");
+        assert!(!warning.contains('\n') && warning.contains("skipped") && warning.contains("bad-utf8") && warning.contains("bad-fm"), "{warning}");
+        // Built-in / plugin skill not in folders is NOT refused in folder-only mode.
+        assert_eq!(
+            resolve("/grill-me now", &skills).unwrap(),
+            Resolved::Runner(Command::RunCommand {
+                name: "grill-me".into(),
+                args: "now".into(),
+                typed: Some("/grill-me now".into()),
+            })
+        );
+        // In protocol mode, unknown skills ARE refused.
+        let proto = Skills::from_protocol(vec![skill("good-skill", "Works fine")]);
+        assert!(resolve("/grill-me now", &proto).is_err());
     }
 }

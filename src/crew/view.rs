@@ -47,6 +47,8 @@ pub struct View {
     pub jobs: BTreeMap<JobId, Job>,
     pub cards: Vec<(i64, String, Card)>,
     pub open: Vec<(JobId, Vec<String>)>,
+    /// Live commands/skills published by a running Coordinator process, if any.
+    pub coordinator_commands: Option<Vec<super::driver::AgentCommand>>,
     /// The turn the crew works on, and the last event read.
     now: usize,
     last: i64,
@@ -55,7 +57,7 @@ pub struct View {
 impl View {
     pub fn open(store: &Store, session: &str) -> Result<Self> {
         let mut view = Self { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), coordinator_commands: None, now: 0, last: 0 };
         view.update(store, session)?;
         Ok(view)
     }
@@ -68,9 +70,13 @@ impl View {
         // frag names a new session after its first message.
         let row = store.session(session)?;
         (self.title, self.cwd) = (row.title, row.cwd);
-        let (name, def): (String, String) = conn.query_row("SELECT name,def_json FROM crews WHERE session_id=?1", [session],
-            |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let (name, def, runtime): (String, String, String) = conn.query_row("SELECT name,def_json,runtime_json FROM crews WHERE session_id=?1", [session],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         (self.name, self.def) = (name, serde_json::from_str(&def)?);
+        let runtime: serde_json::Value = serde_json::from_str(&runtime)?;
+        self.coordinator_commands = runtime.get("coordinator_commands")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .filter(|list: &Vec<super::driver::AgentCommand>| !list.is_empty());
         for event in db::events(conn, session, self.last)? {
             self.last = event.id;
             self.add(event);
@@ -141,7 +147,7 @@ mod tests {
 
     fn view(events: &[(i64, Kind, &str, Value)]) -> View {
         let mut view = View { title: String::new(), cwd: String::new(), name: String::new(), def: CrewDef::built_in(), state: State::Idle,
-            turns: Vec::new(), jobs: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), now: 0, last: 0 };
+            turns: Vec::new(), jobs: BTreeMap::new(), cards: Vec::new(), open: Vec::new(), coordinator_commands: None, now: 0, last: 0 };
         for (id, kind, text, payload) in events {
             let parent = payload["parent"].as_i64();
             view.add(Event { id: *id, at: 0, kind: *kind, role: Some(COORDINATOR.into()), job: payload["job"].as_i64(), parent,

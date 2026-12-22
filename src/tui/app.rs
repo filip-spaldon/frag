@@ -1796,8 +1796,8 @@ impl App {
                     && search.query.paste(text)
                 {
                     self.run_search();
-                } else if let Screen::Crew(window) = &mut self.screen {
-                    window.input.paste(text);
+                } else if matches!(self.screen, Screen::Crew(_)) {
+                    self.crew_paste(text);
                 }
             }
             _ => {}

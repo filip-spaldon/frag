@@ -13,3 +13,4 @@ with its colors (from the terminal's 16, here Tokyo Night). The interface is Eng
 | `open-items` | what a job left open stays above the line until it is solved or dismissed |
 | `quit` | `q` in the list while a crew works |
 | `narrow` | 50x30 with a card |
+| `commands` | `/` above the input: frag's commands first, then the Coordinator's skills |

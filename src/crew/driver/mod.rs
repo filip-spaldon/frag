@@ -83,7 +83,7 @@ pub struct BackgroundTask {
     pub ok: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCommand { pub name: String, pub about: String }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

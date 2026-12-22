@@ -60,6 +60,9 @@ struct Runtime {
     prefaces: BTreeMap<String, String>,
     /// What frag saw of the Coordinator, over all its turns.
     coordinator: db::Seen,
+    /// Live commands/skills reported by the running Coordinator process; cleared when it ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coordinator_commands: Option<Vec<driver::AgentCommand>>,
 }
 
 pub struct Runner {

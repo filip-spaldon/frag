@@ -33,7 +33,12 @@ impl Runner {
                     _ => false,
                 };
                 let tasks = self.live(&role).process.as_mut().filter(|_| look).map(|process| process.driver.background());
+                let refresh_commands = role == COORDINATOR
+                    && matches!(event, DriverEvent::Ready { .. } | DriverEvent::TurnStarted | DriverEvent::TurnDone { .. });
+                let commands = self.live(&role).process.as_mut().filter(|_| refresh_commands)
+                    .and_then(|process| process.driver.commands().ok()).filter(|list| !list.is_empty());
                 self.atomic(|this| {
+                    if let Some(commands) = commands { this.runtime.coordinator_commands = Some(commands); }
                     if let Some(tasks) = tasks { this.look_at_tasks(&role, tasks)?; }
                     this.heard(&role, event)
                 })?;

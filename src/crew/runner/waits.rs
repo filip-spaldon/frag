@@ -145,6 +145,7 @@ impl Runner {
             }
         }
         // Their processes are gone.
+        self.runtime.coordinator_commands = None;
         self.recover_tasks()?;
         for (id, task) in self.flow.waits() {
             if task != quota_name(id) { self.flow.apply(Input::TaskEnded { task })?; }

@@ -150,7 +150,7 @@ fn skill_runs_in_the_coordinator_session() {
             agents::start_with(cmd, &role, &paths)
         });
 
-        let skills = Skills::Available(vec![
+        let skills = Skills::from_protocol(vec![
             agents::AgentCommand { name: "spike-skill".into(), about: "Claude spike".into() },
             agents::AgentCommand { name: "stop".into(), about: "Clashing skill".into() },
         ]);
@@ -218,7 +218,10 @@ fn skill_runs_in_the_coordinator_session() {
         let Resolved::Runner(cmd) = resolve("/spike-skill ALPHA BETA", &skills).unwrap() else { panic!("expected runner") };
         assert_eq!(tell_stub(&mut crew, cmd), State::Idle);
         // After launch, live skills/list is queried via Codex protocol.
-        assert_eq!(crew.runner.as_mut().unwrap().coordinator_skills(), skills);
+        assert_eq!(
+            crew.runner.as_mut().unwrap().coordinator_skills(),
+            Skills::from_protocol(vec![agents::AgentCommand { name: "spike-skill".into(), about: "Codex spike".into() }])
+        );
 
         assert_eq!(non_coord.load(Ordering::Relaxed), 0, "no other role started");
         assert_eq!(crew.texts(Kind::User), ["/spike-skill ALPHA BETA"]);
@@ -265,7 +268,7 @@ fn skill_runs_in_the_coordinator_session() {
             agents::start_with(cmd, &role, &paths)
         });
 
-        let skills = Skills::Available(vec![
+        let skills = Skills::from_protocol(vec![
             agents::AgentCommand { name: "spikeskill".into(), about: "Agy spike".into() },
         ]);
         let Resolved::Runner(cmd) = resolve("/spikeskill ALPHA BETA", &skills).unwrap() else { panic!("expected runner") };
@@ -281,6 +284,58 @@ fn skill_runs_in_the_coordinator_session() {
         let prompt = wire.iter().find(|f| f["method"] == "session/prompt").expect("session/prompt");
         assert_eq!(prompt["params"]["prompt"], json!([{"type":"text","text":"/spikeskill ALPHA BETA"}]));
     }
+}
+
+#[test]
+fn runner_publishes_live_protocol_skills_and_clears_on_close() {
+    use std::time::{Duration, Instant};
+
+    let mut def = crew_without_checks(Mode::Auto);
+    def.roles.get_mut(COORDINATOR).unwrap().agent = AgentKind::Agy;
+    let mut crew = Crew::with(def);
+    let paths = crew.paths.clone();
+    crew.runner.as_mut().unwrap().start = Box::new(move |role| {
+        let mut cmd = Program::new("sh");
+        cmd.current_dir(role.cwd).args(["-c", r#"
+            while IFS= read -r line; do
+                id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                case "$line" in
+                    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id" ;;
+                    *'"method":"session/new"'*)
+                        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6bbadc53-3b21-47a6-80b6-1d775338254b","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"grill-me","description":"Interview to align on a plan."}]}}}\n'
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"6bbadc53-3b21-47a6-80b6-1d775338254b","configOptions":[{"id":"mode","currentValue":"default"}]}}\n' "$id"
+                        ;;
+                    *'"method":"session/prompt"'*)
+                        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"6bbadc53-3b21-47a6-80b6-1d775338254b","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"aligned"}}}}\n'
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+                        ;;
+                esac
+            done
+        "#]);
+        agents::start_with(cmd, &role, &paths)
+    });
+
+    // Before Coordinator starts: no protocol skills in runtime_json.
+    assert!(db::load(&crew.store.conn, &crew.session).unwrap().runtime["coordinator_commands"].is_null());
+
+    // Run built-in /grill-me: Coordinator starts and publishes live protocol skills in runtime_json.
+    let id = db::send(&crew.store.conn, &crew.session, &Command::RunCommand {
+        name: "grill-me".into(), args: String::new(), typed: Some("/grill-me".into()),
+    }).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let progress = crew.runner.as_mut().unwrap().step().unwrap();
+        if let Progress::Rests(state) = progress && state != State::Works { break; }
+        assert!(Instant::now() < deadline);
+        if matches!(progress, Progress::Rests(_)) { std::thread::sleep(Duration::from_millis(5)); }
+    }
+    assert_eq!(db::fate(&crew.store.conn, id).unwrap(), Fate::Applied);
+    let published = db::load(&crew.store.conn, &crew.session).unwrap().runtime["coordinator_commands"].clone();
+    assert_eq!(published, json!([{"name":"grill-me","about":"Interview to align on a plan."}]));
+
+    // Ending the Coordinator clears coordinator_commands from runtime_json.
+    assert_eq!(crew.tell(Command::Finish), State::Done);
+    assert!(db::load(&crew.store.conn, &crew.session).unwrap().runtime["coordinator_commands"].is_null());
 }
 
 #[test]

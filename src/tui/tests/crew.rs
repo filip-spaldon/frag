@@ -511,3 +511,159 @@ fn what_is_written_stays_when_the_window_is_left() {
     assert!(!c.f.app.quit);
     assert_eq!(c.told(), Command::Message("half a thought".into()));
 }
+
+#[test]
+fn slash_menu_navigation_completion_and_frag_commands() {
+    let mut c = crew();
+    // Seed one valid skill and one broken SKILL.md in ~/.agents/skills.
+    let skills_root = c.f.app.ctx.paths.home.join(".agents/skills");
+    std::fs::create_dir_all(skills_root.join("review")).unwrap();
+    std::fs::write(skills_root.join("review/SKILL.md"), "---\nname: review\ndescription: Review the diff\n---\n").unwrap();
+    std::fs::create_dir_all(skills_root.join("broken")).unwrap();
+    std::fs::write(skills_root.join("broken/SKILL.md"), [0xff, 0xfe]).unwrap();
+
+    // Hint line shows "/ Commands".
+    let out = c.see(100, 24);
+    assert!(out.contains("/ Commands"), "{out}");
+
+    // Typing "/" opens the list above the input (frag commands first, then skills) and skips broken SKILL.md with 1-line notice.
+    c.press('/');
+    let end = Instant::now() + Duration::from_secs(5);
+    let out = loop {
+        let s = c.see(80, 24);
+        if s.contains("/review") { break s; }
+        assert!(Instant::now() < end, "skills did not load: {s}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let pos = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("missing {needle}: {out}"));
+    assert!(pos("/mode") < pos("/roles") && pos("/roles") < pos("/changes") && pos("/changes") < pos("/stop"), "{out}");
+    assert!(pos("/stop") < pos("/review"), "{out}");
+    assert!(out.contains("skipped") && out.contains("broken"), "{out}");
+
+    // Renders cleanly at 50x30 and 160x8.
+    for (w, h) in [(50, 30), (160, 8)] {
+        let sized = c.see(w, h);
+        assert!(sized.contains("/mode"), "{w}x{h}: {sized}");
+    }
+
+    // Esc closes the list without leaving the crew window.
+    c.key(KeyCode::Esc);
+    assert!(matches!(c.f.app.screen, Screen::Crew(_)));
+    assert!(!c.see(80, 24).contains("Review the diff"));
+
+    // Clear and reopen, then test that typing filters without rescanning folders, Tab completes, Enter runs skill.
+    let scans_before = match &c.f.app.screen { Screen::Crew(w) => w.skill_scans, _ => panic!() };
+    assert_eq!(scans_before, 1);
+    c.key(KeyCode::Backspace);
+    c.press('/');
+    let end = Instant::now() + Duration::from_secs(5);
+    while !c.see(80, 24).contains("/review") {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    type_str(&mut c.f.app, "rev");
+    c.key(KeyCode::Backspace);
+    c.press('v');
+    let scans_after = match &c.f.app.screen { Screen::Crew(w) => w.skill_scans, _ => panic!() };
+    assert_eq!(scans_after, 2, "folder scan must run once when popup opens, never on filter key presses");
+    c.key(KeyCode::Tab);
+    assert!(c.see(80, 24).contains("❯ /review"));
+    type_str(&mut c.f.app, "lib.rs");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::RunCommand {
+        name: "review".into(),
+        args: "lib.rs".into(),
+        typed: Some("/review lib.rs".into()),
+    });
+
+    // /roles opens a read-only view showing agent, model, effort, own subagents yes/no.
+    {
+        let mut saved = db::load(&c.runner.conn, &c.sid).unwrap();
+        saved.def.roles.get_mut("planner").unwrap().subagents = false;
+        saved.def.roles.get_mut("executor").unwrap().model = "gpt-6".into();
+        saved.def.roles.get_mut("executor").unwrap().effort = "high".into();
+        let state = db::SavedState { state: saved.state, def: &saved.def, flow: &saved.flow, recorder: None, runtime: saved.runtime };
+        db::checkpoint(&c.runner.conn, &c.sid, &state).unwrap();
+        c.see(80, 24);
+    }
+    type_str(&mut c.f.app, "/roles");
+    c.key(KeyCode::Enter);
+    let out = c.see(80, 24);
+    assert!(["Coordinator", "Claude", "Executor", "Codex", "gpt-6", "high", "own subagents: yes", "own subagents: no"]
+        .iter().all(|needle| out.contains(needle)), "{out}");
+    c.key(KeyCode::Esc);
+
+    // /changes opens the changes view.
+    type_str(&mut c.f.app, "/changes");
+    c.key(KeyCode::Enter);
+    assert!(c.see(80, 24).contains("changes"));
+    c.key(KeyCode::Esc);
+
+    // /mode opens the mode choice; Bypass requires confirmation.
+    type_str(&mut c.f.app, "/mode");
+    c.key(KeyCode::Enter);
+    let out = c.see(80, 24);
+    assert!(["ask", "edits", "auto", "plan", "bypass"].iter().all(|m| out.contains(m)), "{out}");
+    c.key(KeyCode::Down); // auto -> plan
+    c.key(KeyCode::Down); // plan -> bypass
+    c.key(KeyCode::Enter);
+    let out = c.see(80, 24);
+    assert!(out.contains("bypass: the agents ask for nothing"), "{out}");
+    c.told_nothing();
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Mode(Mode::Bypass));
+
+    // /stop sends Command::Stop.
+    type_str(&mut c.f.app, "/stop");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Stop);
+}
+
+#[test]
+fn slash_menu_prefers_protocol_list_and_sends_unknown_from_folders() {
+    let mut c = crew();
+    // 1. Folder-only mode (no coordinator_commands in runtime_json): unknown /grill-me is NOT refused by window.
+    type_str(&mut c.f.app, "/grill-me now");
+    let end = Instant::now() + Duration::from_secs(5);
+    while c.f.app.msg.is_some() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+        c.f.app.tick_crew();
+    }
+    c.see(80, 24);
+    c.key(KeyCode::Enter);
+    // Simulate driver/runner refusal on inbox and verify refusal is shown to user.
+    let end = Instant::now() + Duration::from_secs(5);
+    let (id, cmd) = loop {
+        c.f.app.tick_crew();
+        if let Some(pair) = db::take(&c.runner.conn, &c.sid).unwrap() { break pair; }
+        assert!(Instant::now() < end, "RunCommand was not sent: {:?}", c.f.app.msg.as_ref().map(|m| &m.text));
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert_eq!(cmd, Command::RunCommand {
+        name: "grill-me".into(),
+        args: "now".into(),
+        typed: Some("/grill-me now".into()),
+    });
+    db::finish(&c.runner.conn, id, &Err(anyhow::anyhow!("unknown Antigravity command"))).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    let out = c.see(80, 24);
+    assert!(out.contains("unknown Antigravity command"), "{out}");
+    c.f.app.msg = None;
+    if let Screen::Crew(w) = &mut c.f.app.screen { w.input.clear(); }
+
+    // 2. Live protocol list in runtime_json: preferred over folders (no folder scan); unknown /nope IS refused by window.
+    let scans_before = match &c.f.app.screen { Screen::Crew(w) => w.skill_scans, _ => panic!() };
+    save(&c, None, json!({"coordinator_commands": [{"name": "grill-me", "about": "Built-in Agy command"}]}));
+    c.see(80, 24);
+    c.press('/');
+    let out = c.see(80, 24);
+    assert!(out.contains("/grill-me") && out.contains("Built-in Agy command"), "{out}");
+    let scans_after = match &c.f.app.screen { Screen::Crew(w) => w.skill_scans, _ => panic!() };
+    assert_eq!(scans_after, scans_before, "protocol list should not scan folders");
+    type_str(&mut c.f.app, "nope");
+    c.key(KeyCode::Enter);
+    let out = c.see(80, 24);
+    assert!(out.contains("unknown"), "{out}");
+    c.told_nothing();
+}

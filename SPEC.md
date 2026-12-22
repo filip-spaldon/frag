@@ -1258,15 +1258,21 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   in a team's folder belongs to the team like any other.
 - **Roles** can change, be added and be turned off while they do not work; waiting jobs of a role that is turned off go back
   to the Coordinator.
-- **Slash commands and skills** (`src/crew/commands.rs`). `/` lists frag's own commands first (`/mode`, `/roles`,
-  `/changes`, `/stop`) and then the live skills of the Coordinator's agent, filtered by prefix, with one-line
-  descriptions. Live skills come from the Coordinator's protocol while it runs (Claude `initialize`/`init`, Codex
-  `skills/list`, Agy `available_commands_update`), else read-only from the folders that agent reads (`~/.agents/skills`,
-  the agent's own skill folder, Agy's `config/skills.json`, and project skill folders), with no cache file or built-in
-  list. A failed read reports `skills unavailable: <reason>` while frag's own commands stay usable. Frag's own command
-  wins any name clash, and a clashing skill stays reachable as `/skill:NAME`. A skill runs only in the Coordinator's
-  session (Claude and Agy: `/name args`; Codex: `turn/start` skill input + text) while the user's message stays in the
-  crew log (`Kind::User`) exactly as typed.
+- **Slash commands and skills** (`src/crew/commands.rs`, `src/tui/crew_window.rs`). Typing `/` at the start of the
+  crew input shows frag's own commands first (`/mode`, `/roles`, `/changes`, `/stop`) and then the live skills of the
+  Coordinator's agent, filtered by prefix, with one-line descriptions (`↑↓` select, `tab` complete, `enter` run, `esc`
+  close; hint line shows `/ Commands`). `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
+  changes view, `/roles` a read-only view of the roles (agent, model, effort, own subagents `yes`/`no`), and `/stop`
+  stops. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
+  while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads
+  (`~/.agents/skills`, the agent's own skill folder, Agy's `config/skills.json`, and project skill folders), run once
+  when the list opens off the drawing thread, with no cache file or built-in list. One unreadable or broken `SKILL.md`
+  is skipped with a one-line notice without hiding the rest; a full failure reports `skills unavailable: <reason>` while
+  frag's own commands stay usable. Frag's own command wins any name clash, and a clashing skill stays reachable as
+  `/skill:NAME`. When the list comes only from folders, an unknown `/name` is sent as `RunCommand` so the driver decides
+  and its refusal is shown to the user. A skill runs only in the Coordinator's session (Claude and Agy: `/name args`;
+  Codex: `turn/start` skill input + text) while the user's message stays in the crew log (`Kind::User`) exactly as
+  typed.
 
 `frag crew` leaves a command in the inbox of the crew's process, and starts that first when there is none. `new`, `say` and
 `open` then print what happens until the crew rests; Ctrl+C ends only the printing. `answer` and `stop` return when the crew

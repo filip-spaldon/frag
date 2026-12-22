@@ -14,8 +14,9 @@ use super::{crew_detail, ui};
 use crate::cli::home_rel;
 use crate::config::{Paths, parse_key_spec};
 use crate::crew::cli::{self, NOT_DONE};
+use crate::crew::commands::{self, CommandKind, Resolved, Skills, SlashEntry, SlashMenu, WindowCommand};
 use crate::crew::db::{self, Card, Command, Fate, State};
-use crate::crew::def::{CrewDef, Mode};
+use crate::crew::def::{COORDINATOR, CrewDef, Mode, RunRule};
 use crate::crew::runner::Runner;
 use crate::crew::view::View;
 use crate::git;
@@ -65,6 +66,15 @@ enum Page {
     /// One item in full, or the card. The first row shown.
     Detail(Option<Item>, usize),
     Changes(Box<Changes>, usize),
+    /// Read-only view of the crew's roles. The first row shown.
+    Roles(usize),
+}
+
+struct SlashPopup {
+    dismissed: bool,
+    selected: usize,
+    skills: Option<Skills>,
+    epoch: u64,
 }
 
 pub struct CrewWindow {
@@ -87,6 +97,13 @@ pub struct CrewWindow {
     height: usize,
     card: crew_card::Seen,
     mode: Option<(Mode, Instant)>,
+    /// Inline mode choice opened by `/mode`.
+    mode_picker: Option<usize>,
+    /// Slash command & skill list above the input.
+    slash: Option<SlashPopup>,
+    slash_gen: u64,
+    #[cfg(test)]
+    pub(super) skill_scans: usize,
     /// Waits for the one before it, is on its way, is in the database but not done.
     queue: VecDeque<Outgoing>,
     under_way: Option<Option<Command>>,
@@ -108,6 +125,7 @@ enum CrewNews {
     /// A command and its number. `open`: the crew shows once it has it.
     Told { session: String, open: bool, command: Option<Command>, sent: Result<Option<i64>> },
     Branch(String, Option<String>),
+    Skills(String, u64, Skills),
 }
 
 /// The calls that reach a crew's process.
@@ -174,7 +192,53 @@ impl CrewWindow {
 
     /// What was not sent stands in the line again, unless the user writes already.
     fn give_back(&mut self, command: Option<Command>) {
-        if let Some(Command::Message(text)) = command && self.input.text().is_empty() { self.input.paste(&text); }
+        if !self.input.text().is_empty() { return; }
+        match command {
+            Some(Command::Message(text)) => { self.input.paste(&text); }
+            Some(Command::RunCommand { typed: Some(text), .. }) => { self.input.paste(&text); }
+            _ => {}
+        }
+    }
+
+    /// Live protocol skills published by the running Coordinator, if the host runs.
+    fn live_protocol_skills(&self) -> Option<Skills> {
+        self.runs.then(|| self.view.coordinator_commands.clone())
+            .flatten()
+            .filter(|list| !list.is_empty())
+            .map(Skills::from_protocol)
+    }
+
+    fn effective_skills(&self) -> Skills {
+        self.live_protocol_skills()
+            .or_else(|| self.slash.as_ref().and_then(|s| s.skills.clone()))
+            .unwrap_or_else(|| Skills::from_folders(Vec::new(), None))
+    }
+
+    fn slash_visible(&self) -> bool {
+        matches!(self.page, Page::Talk)
+            && !self.card.refusing
+            && self.mode.is_none()
+            && self.mode_picker.is_none()
+            && self.selected.is_none()
+            && self.input.text().starts_with('/')
+            && !self.input.text()[1..].chars().any(char::is_whitespace)
+            && self.slash.as_ref().is_some_and(|s| !s.dismissed)
+    }
+
+    fn slash_loading(&self) -> bool {
+        self.live_protocol_skills().is_none() && self.slash.as_ref().is_some_and(|s| s.skills.is_none())
+    }
+
+    fn slash_menu(&self) -> Option<SlashMenu> {
+        if !self.slash_visible() { return None; }
+        Some(commands::entries(self.input.text(), &self.effective_skills()))
+    }
+
+    fn selected_slash_entry(&self) -> Option<SlashEntry> {
+        let menu = self.slash_menu()?;
+        if menu.entries.is_empty() { return None; }
+        let at = self.slash.as_ref().map_or(0, |s| s.selected).min(menu.entries.len() - 1);
+        menu.entries.into_iter().nth(at)
     }
 
     /// The commands the crew has not done yet.
@@ -223,7 +287,7 @@ impl CrewWindow {
         let moved = |top: usize| if down { top + by } else { top.min(end).saturating_sub(by) };
         match &mut self.page {
             Page::Talk => self.top = Some(moved(self.top.unwrap_or(end))).filter(|top| *top < end),
-            Page::Detail(_, top) => *top = moved(*top).min(end),
+            Page::Detail(_, top) | Page::Roles(top) => *top = moved(*top).min(end),
             Page::Changes(changes, top) if changes.diff.is_some() => *top = moved(*top).min(end),
             Page::Changes(changes, _) => changes.step(down),
         }
@@ -234,13 +298,17 @@ impl CrewWindow {
         let hint = |name: &str, what, rank| (name.to_owned(), what, rank);
         let list = if self.alone { "Close" } else { "List" };
         match &self.page {
-            Page::Detail(None, _) => vec![hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
+            Page::Detail(None, _) | Page::Roles(_) => vec![hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
             Page::Detail(..) => vec![hint("↑↓", "Scroll", 1), hint("c", "Changes", 0), hint("esc", "Back", 0)],
             Page::Changes(changes, _) => match &changes.diff {
                 Some(diff) if diff.undo.is_some() => vec![hint("y", "Bring it back", 0), hint("↑↓", "Scroll", 1), hint("esc", "Leave it", 0)],
                 Some(_) => vec![hint("↑↓", "Scroll", 1), hint("esc", "Back", 0)],
                 None => vec![hint("enter", "Diff", 0), hint("u", "Undo", 0), hint("↑↓", "Move", 1), hint("esc", "Back", 0)],
             },
+            Page::Talk if self.mode_picker.is_some() =>
+                vec![hint("enter", "Choose", 0), hint("↑↓", "Select", 1), hint("esc", "Back", 0)],
+            Page::Talk if self.slash_visible() =>
+                vec![hint("enter", "Run", 0), hint("tab", "Complete", 0), hint("↑↓", "Select", 1), hint("esc", "Close", 0)],
             Page::Talk if matches!(self.mode, Some((Mode::Bypass, _))) =>
                 vec![hint("enter", "Turn bypass on", 0), hint("shift+tab", "Next mode", 1), hint("esc", "Leave it", 0)],
             Page::Talk if self.card.refusing => vec![hint("enter", "Refuse", 0), hint("esc", "Back", 0)],
@@ -256,7 +324,7 @@ impl CrewWindow {
                     (_, _, true) => "Whole question",
                     _ => "Details",
                 };
-                vec![hint("enter", enter, 0), hint("↑", "Select", 1), hint("shift+tab", "Mode", 2), hint(detach, list, 0)]
+                vec![hint("enter", enter, 0), hint("/", "Commands", 1), hint("↑", "Select", 2), hint("shift+tab", "Mode", 3), hint(detach, list, 0)]
             }
         }
     }
@@ -301,7 +369,10 @@ impl App {
             if let Some(draft) = self.crew_calls.drafts.remove(session) { input.paste(&draft); }
             let mut window = CrewWindow {
                 session: session.to_owned(), alone, input, view, project, runs: false, page: Page::Talk, selected: None, top: None,
-                items: Vec::new(), rows: 0, height: 0, card: Default::default(), mode: None, queue: VecDeque::new(), under_way: None,
+                items: Vec::new(), rows: 0, height: 0, card: Default::default(), mode: None, mode_picker: None, slash: None, slash_gen: 0,
+                #[cfg(test)]
+                skill_scans: 0,
+                queue: VecDeque::new(), under_way: None,
                 sent: Vec::new(), branch: None, branch_asked: None, looked: Instant::now(), seen: None, reported: "", _shown: shown,
             };
             window.read(store, self.hosts.as_deref())?;
@@ -388,7 +459,7 @@ impl App {
     }
 
     fn crew_news(&mut self, news: CrewNews) {
-        if !matches!(news, CrewNews::Branch(..)) { self.crew_calls.under_way -= 1; }
+        if !matches!(news, CrewNews::Branch(..) | CrewNews::Skills(..)) { self.crew_calls.under_way -= 1; }
         match news {
             CrewNews::Made(Err(e), _) => self.error(format!("{e:#}")),
             CrewNews::Made(Ok(session), command) => {
@@ -402,6 +473,16 @@ impl App {
             }
             CrewNews::Branch(session, branch) => {
                 if let Screen::Crew(window) = &mut self.screen && window.session == session { window.branch = branch; }
+            }
+            CrewNews::Skills(session, epoch, skills) => {
+                if let Screen::Crew(window) = &mut self.screen
+                    && window.session == session
+                    && window.live_protocol_skills().is_none()
+                    && let Some(slash) = &mut window.slash
+                    && slash.epoch == epoch
+                {
+                    slash.skills = Some(skills);
+                }
             }
             CrewNews::Told { session, open, command, sent } => {
                 let here = matches!(&self.screen, Screen::Crew(window) if window.session == session);
@@ -476,6 +557,12 @@ impl App {
             fail("the question is gone; enter would send this as a message".into());
         }
         if failed.is_some() { self.msg = failed; }
+        if let Screen::Crew(window) = &mut self.screen
+            && let Some(proto) = window.live_protocol_skills()
+            && let Some(slash) = &mut window.slash
+        {
+            slash.skills = Some(proto);
+        }
         self.pump_crew();
         if again { self.ask_branch(); }
         self.report_crew();
@@ -502,13 +589,81 @@ impl App {
         });
     }
 
+    pub(super) fn crew_paste(&mut self, text: &str) {
+        if let Screen::Crew(window) = &mut self.screen { window.input.paste(text); }
+        self.sync_slash();
+    }
+
+    fn sync_slash(&mut self) {
+        let Screen::Crew(window) = &mut self.screen else { return };
+        if window.card.refusing || !window.input.text().starts_with('/') {
+            window.slash = None;
+            return;
+        }
+        let proto = window.live_protocol_skills();
+        if let Some(slash) = &mut window.slash {
+            slash.selected = 0;
+            if let Some(proto) = proto { slash.skills = Some(proto); }
+            return;
+        }
+        window.slash_gen += 1;
+        let epoch = window.slash_gen;
+        if let Some(proto) = proto {
+            window.slash = Some(SlashPopup { dismissed: false, selected: 0, skills: Some(proto), epoch });
+            return;
+        }
+        window.slash = Some(SlashPopup { dismissed: false, selected: 0, skills: None, epoch });
+        #[cfg(test)]
+        { window.skill_scans += 1; }
+        let paths = self.ctx.paths.clone();
+        let agent = window.view.def.roles.get(COORDINATOR).map_or(crate::model::AgentKind::Claude, |role| role.agent);
+        let cwd = PathBuf::from(&window.view.cwd);
+        let session = window.session.clone();
+        self.crew_thread(move || CrewNews::Skills(session, epoch, commands::discover_skills(&paths, agent, &cwd)));
+    }
+
+    fn run_slash_line(&mut self, text: String) {
+        let Screen::Crew(window) = &mut self.screen else { return };
+        let skills = window.effective_skills();
+        match commands::resolve(&text, &skills) {
+            Ok(Resolved::Window(WindowCommand::Mode)) => {
+                window.input.clear();
+                window.slash = None;
+                let at = Mode::ALL.iter().position(|mode| *mode == window.current_mode()).unwrap_or(0);
+                window.mode_picker = Some(at);
+            }
+            Ok(Resolved::Window(WindowCommand::Roles)) => {
+                window.input.clear();
+                window.slash = None;
+                window.page = Page::Roles(0);
+            }
+            Ok(Resolved::Window(WindowCommand::Changes)) => {
+                window.input.clear();
+                window.slash = None;
+                self.show_changes();
+            }
+            Ok(Resolved::Runner(Command::Mode(Mode::Bypass))) => {
+                window.input.clear();
+                window.slash = None;
+                window.mode = Some((Mode::Bypass, Instant::now()));
+            }
+            Ok(Resolved::Runner(command)) => {
+                window.input.clear();
+                window.slash = None;
+                window.top = None;
+                self.send_crew(Some(command));
+            }
+            Err(error) => self.error(format!("{error:#}")),
+        }
+    }
+
     // ---------- keys ----------
 
     pub(super) fn crew_key(&mut self, k: KeyEvent) {
         let Screen::Crew(window) = &mut self.screen else { return };
         if leaves(&self.ctx.cfg.keys.detach, k) { return self.leave_crew(); }
         if let KeyCode::Char(c @ '1'..='3') = k.code && k.modifiers.is_empty() && matches!(window.page, Page::Talk | Page::Detail(None, _))
-            && !window.card.refusing && window.mode.is_none() && window.input.text().is_empty()
+            && !window.card.refusing && window.mode.is_none() && window.mode_picker.is_none() && window.input.text().is_empty()
             && let Some(said) = window.asks().and_then(|(id, _, card)| crew_card::answer(&window.card, *id, card, c))
         {
             (window.page, window.selected, window.top) = (Page::Talk, None, None);
@@ -533,12 +688,36 @@ impl App {
                 KeyCode::Char('c') if k.modifiers.is_empty() => self.show_changes(),
                 _ => {}
             },
+            Page::Roles(_) => match k.code {
+                KeyCode::Esc => window.page = Page::Talk,
+                KeyCode::Up | KeyCode::Down => window.scroll(k.code == KeyCode::Down, 1),
+                _ => {}
+            },
             Page::Changes(..) => self.changes_key(k),
         }
     }
 
     fn talk_key(&mut self, k: KeyEvent) {
         let Screen::Crew(window) = &mut self.screen else { return };
+        if let Some(at) = window.mode_picker {
+            match k.code {
+                KeyCode::Up => window.mode_picker = Some(at.saturating_sub(1)),
+                KeyCode::Down => window.mode_picker = Some((at + 1).min(Mode::ALL.len() - 1)),
+                KeyCode::BackTab => window.mode_picker = Some((at + 1) % Mode::ALL.len()),
+                KeyCode::Esc => window.mode_picker = None,
+                KeyCode::Enter => {
+                    let chosen = Mode::ALL[at];
+                    window.mode_picker = None;
+                    if chosen == Mode::Bypass {
+                        window.mode = Some((Mode::Bypass, Instant::now()));
+                    } else {
+                        self.send_crew(Some(Command::Mode(chosen)));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if k.code == KeyCode::BackTab {
             let at = Mode::ALL.iter().position(|mode| *mode == window.current_mode()).unwrap_or(0);
             window.mode = Some((Mode::ALL[(at + 1) % Mode::ALL.len()], Instant::now()));
@@ -553,6 +732,42 @@ impl App {
                 KeyCode::Esc => { window.mode = None; return; }
                 // Bypass is only taken with a yes.
                 _ if mode == Mode::Bypass => window.mode = None,
+                _ => {}
+            }
+        }
+        if window.slash_visible() {
+            match k.code {
+                KeyCode::Esc => {
+                    if let Some(slash) = &mut window.slash { slash.dismissed = true; }
+                    return;
+                }
+                KeyCode::Up => {
+                    if let Some(slash) = &mut window.slash { slash.selected = slash.selected.saturating_sub(1); }
+                    return;
+                }
+                KeyCode::Down => {
+                    let len = window.slash_menu().map_or(0, |menu| menu.entries.len());
+                    if len > 0 && let Some(slash) = &mut window.slash {
+                        slash.selected = (slash.selected + 1).min(len - 1);
+                    }
+                    return;
+                }
+                KeyCode::Tab => {
+                    if let Some(entry) = window.selected_slash_entry() {
+                        let space = if entry.kind == CommandKind::Frag && matches!(entry.name.as_str(), "roles" | "changes" | "stop") { "" } else { " " };
+                        let text = format!("/{}{space}", entry.name);
+                        window.input.clear();
+                        window.input.paste(&text);
+                        if let Some(slash) = &mut window.slash { slash.selected = 0; }
+                    }
+                    return;
+                }
+                KeyCode::Enter if !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                    let line = window.selected_slash_entry()
+                        .map_or_else(|| window.input.text().to_owned(), |entry| format!("/{}", entry.name));
+                    self.run_slash_line(line);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -572,6 +787,7 @@ impl App {
             _ => {
                 window.selected = None;
                 window.input.key_line(k);
+                self.sync_slash();
             }
         }
     }
@@ -580,6 +796,9 @@ impl App {
         let Screen::Crew(window) = &mut self.screen else { return };
         if let Some(item) = window.selected { window.page = Page::Detail(Some(item), 0); return; }
         let text = window.input.text().to_owned();
+        if !window.card.refusing && text.starts_with('/') {
+            return self.run_slash_line(text);
+        }
         let command = if window.card.refusing && let Some(id) = window.card.id() {
             window.card.refusing = false;
             Some(crew_card::refusal(id, text.trim().to_owned()))
@@ -596,6 +815,7 @@ impl App {
             return;
         };
         window.input.clear();
+        window.slash = None;
         window.top = None;
         self.send_crew(command);
     }
@@ -639,7 +859,7 @@ impl App {
                 std::mem::replace(&mut window.selected, item) == item
             }
             Page::Changes(changes, _) => std::mem::replace(&mut changes.sel, at) == at,
-            Page::Detail(..) => return,
+            Page::Detail(..) | Page::Roles(_) => return,
         };
         if chosen { self.on_key(KeyCode::Enter.into()); }
     }
@@ -655,7 +875,12 @@ impl App {
 fn head(window: &CrewWindow, paths: &Paths, width: usize) -> Line<'static> {
     let mode = window.current_mode();
     let style = if mode == Mode::Bypass { theme::err() } else if window.mode.is_some() { accent() } else { theme::plain() };
-    let (name, page) = (&window.view.name, if matches!(window.page, Page::Changes(..)) { " · changes" } else { "" });
+    let page = match window.page {
+        Page::Changes(..) => " · changes",
+        Page::Roles(_) => " · roles",
+        _ => "",
+    };
+    let name = &window.view.name;
     let rest = 6 + name.len() + mode.as_str().len() + page.len();
     let title = crate::cli::plain(&window.view.title).replace('\n', " ");
     let left = vec![Span::raw(" "), Span::styled(ui::head_fit(&title, width.saturating_sub(rest + 1)), bold()), Span::raw(format!(" · {name} · ")),
@@ -686,6 +911,11 @@ pub(super) fn draw(f: &mut Frame, top: Rect, body: Rect, app: &mut App) {
             };
             draw_text(f, body, window, lines);
         }
+        Page::Roles(_) => {
+            let width = usize::from(body.width).saturating_sub(2);
+            let lines = roles_lines(&window.view.def, width);
+            draw_text(f, body, window, lines);
+        }
         Page::Changes(changes, _) => match &changes.diff {
             Some(diff) => {
                 let mut ask = Vec::new();
@@ -709,7 +939,7 @@ fn draw_text(f: &mut Frame, area: Rect, window: &mut CrewWindow, lines: Vec<Line
     let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
     (window.rows, window.height) = (lines.len(), usize::from(area.height));
     let end = window.end();
-    let (Page::Detail(_, top) | Page::Changes(_, top)) = &mut window.page else { return };
+    let (Page::Detail(_, top) | Page::Changes(_, top) | Page::Roles(top)) = &mut window.page else { return };
     *top = (*top).min(end);
     selection::register(Region::Crew, area, *top, Document::lines(&lines).into());
     f.render_widget(Paragraph::new(lines.into_iter().skip(*top).take(window.height).collect::<Vec<_>>()), area);
@@ -739,21 +969,30 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
     let input = Wrapped::new(&window.input, width.saturating_sub(left + 1));
     let height = usize::from(area.height);
     let input_rows = input.len().min((height / 3).clamp(1, 8));
-    let mut below = match (window.mode, window.asks()) {
-        (Some((Mode::Bypass, _)), _) => crew_talk::marked(" ! ", "bypass: the agents ask for nothing, outside the project too", warn(), width, 2),
-        (_, Some((_, role, card))) => {
-            let more = window.view.cards.len() - 1;
-            let mut lines = crew_card::lines(&window.view.def, &window.project, role, card, width, height.saturating_sub(input_rows + 1 + usize::from(more > 0)));
-            if more > 0 { lines.push(Line::styled(format!("   {} after this one", ui::plural(more, "more question", "more questions")), dim())); }
-            lines
+    let max_popup = height.saturating_sub(input_rows + 1).min(10);
+    let mut below = if let Some(selected) = window.mode_picker {
+        mode_picker_lines(selected, window.current_mode(), width, max_popup)
+    } else if window.slash_visible() {
+        slash_list_lines(window, width, max_popup)
+    } else {
+        match (window.mode, window.asks()) {
+            (Some((Mode::Bypass, _)), _) => crew_talk::marked(" ! ", "bypass: the agents ask for nothing, outside the project too", warn(), width, 2),
+            (_, Some((_, role, card))) => {
+                let more = window.view.cards.len() - 1;
+                let mut lines = crew_card::lines(&window.view.def, &window.project, role, card, width, height.saturating_sub(input_rows + 1 + usize::from(more > 0)));
+                if more > 0 { lines.push(Line::styled(format!("   {} after this one", ui::plural(more, "more question", "more questions")), dim())); }
+                lines
+            }
+            _ => Vec::new(),
         }
-        _ => Vec::new(),
     };
     // Some air where there is room.
     if height >= 12 { below.insert(0, Line::default()); }
     let [talk, card, line] = Layout::vertical([Constraint::Min(1), Constraint::Length(below.len() as u16), Constraint::Length(input_rows as u16)]).areas(area);
     // The last row of a card names its keys.
-    if asks.is_some() && !window.card.refusing && window.mode.is_none() && let Some(keys) = below.iter().rposition(|line| line.spans.iter().any(|span| span.style == key())) {
+    if asks.is_some() && !window.card.refusing && window.mode.is_none() && window.mode_picker.is_none() && !window.slash_visible()
+        && let Some(keys) = below.iter().rposition(|line| line.spans.iter().any(|span| span.style == key()))
+    {
         mouse::hints(mouse::row(card, keys), &below[keys]);
     }
     f.render_widget(Paragraph::new(below), card);
@@ -761,7 +1000,11 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
     input.draw(f, Rect { x: line.x + (left as u16).min(line.width), width: line.width.saturating_sub(left as u16), ..line }, free);
 
     let word = window.word();
-    let waiting = window.pending().filter_map(|command| if let Command::Message(text) = command { Some(text.as_str()) } else { None });
+    let waiting = window.pending().filter_map(|command| match command {
+        Command::Message(text) => Some(text.as_str()),
+        Command::RunCommand { typed: Some(text), .. } => Some(text.as_str()),
+        _ => None,
+    });
     let rows = crew_talk::rows(&window.view, word, waiting, width.saturating_sub(2));
     window.items.clear();
     for (at, row) in rows.iter().enumerate() {
@@ -790,4 +1033,123 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
         line.spans.insert(0, if chosen { Span::styled("▌", accent()) } else { Span::raw(" ") });
         f.render_widget(Paragraph::new(line), area);
     }
+}
+
+fn slash_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> Vec<Line<'static>> {
+    if max_rows == 0 { return Vec::new(); }
+    let Some(menu) = window.slash_menu() else { return Vec::new() };
+    let notice = if window.slash_loading() {
+        Some(Line::styled("   loading skills…", dim()))
+    } else if let Some(text) = menu.notice() {
+        Some(Line::styled(format!(" ! {}", ui::head_fit(text, width.saturating_sub(4))), warn()))
+    } else if menu.entries.is_empty() {
+        let text = if window.effective_skills().source() == Some(commands::SkillSource::Folders) {
+            format!("enter sends {} to the Coordinator", window.input.text())
+        } else {
+            "no matching command or skill".into()
+        };
+        Some(Line::styled(format!("   {}", ui::head_fit(&text, width.saturating_sub(4))), dim()))
+    } else {
+        None
+    };
+
+    let entry_rows = max_rows.saturating_sub(usize::from(notice.is_some()));
+    let mut lines = Vec::new();
+    if entry_rows > 0 && !menu.entries.is_empty() {
+        let sel = window.slash.as_ref().map_or(0, |s| s.selected).min(menu.entries.len() - 1);
+        let first = sel.saturating_sub(entry_rows.saturating_sub(1));
+        let slice = &menu.entries[first..(first + entry_rows).min(menu.entries.len())];
+        let name_cap = (width / 2).clamp(8, 28);
+        let col = slice.iter().map(|e| (e.name.len() + 1).min(name_cap)).max().unwrap_or(0);
+        for (offset, entry) in slice.iter().enumerate() {
+            let chosen = first + offset == sel;
+            let raw_name = format!("/{}", entry.name);
+            let shown_name = ui::head_fit(&raw_name, name_cap);
+            let name_w = Span::raw(shown_name.as_str()).width();
+            let pad = col.saturating_sub(name_w) + 2;
+            let desc_room = width.saturating_sub(3 + name_w + pad + 1);
+            let desc = if desc_room >= 4 { ui::head_fit(&entry.description, desc_room) } else { String::new() };
+            let (mark, mark_style, name_style) = if chosen {
+                (" ❯ ", accent().patch(bold()), bold())
+            } else if entry.kind == CommandKind::Frag {
+                ("   ", dim(), key())
+            } else {
+                ("   ", dim(), theme::plain())
+            };
+            let mut spans = vec![Span::styled(mark, mark_style), Span::styled(shown_name, name_style)];
+            if !desc.is_empty() {
+                spans.push(Span::raw(" ".repeat(pad)));
+                spans.push(Span::styled(desc, dim()));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+    if let Some(notice) = notice { lines.push(notice); }
+    lines
+}
+
+fn mode_about(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Ask => "ask before every edit and command",
+        Mode::Edits => "allow project edits, ask before commands",
+        Mode::Auto => "allow known project work, ask outside",
+        Mode::Plan => "read-only; refuse edits and commands",
+        Mode::Bypass => "allow everything without asking (confirms first)",
+    }
+}
+
+fn mode_picker_lines(selected: usize, current: Mode, width: usize, max_rows: usize) -> Vec<Line<'static>> {
+    if max_rows == 0 { return Vec::new(); }
+    let sel = selected.min(Mode::ALL.len() - 1);
+    let first = sel.saturating_sub(max_rows.saturating_sub(1));
+    let mut lines = Vec::new();
+    for (offset, &mode) in Mode::ALL[first..(first + max_rows).min(Mode::ALL.len())].iter().enumerate() {
+        let chosen = first + offset == sel;
+        let label = mode.as_str();
+        let tag = if mode == current { " (current)" } else { "" };
+        let mark = if chosen { " ❯ " } else { "   " };
+        let name_style = if mode == Mode::Bypass { theme::err() } else if chosen { bold() } else { key() };
+        let left_w = 3 + 6 + tag.len() + 2;
+        let desc = ui::head_fit(mode_about(mode), width.saturating_sub(left_w + 1));
+        let mut spans = vec![
+            Span::styled(mark, if chosen { accent().patch(bold()) } else { dim() }),
+            Span::styled(format!("{label:<6}"), name_style),
+            Span::styled(tag, dim()),
+        ];
+        if !desc.is_empty() {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(desc, dim()));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+fn roles_lines(def: &CrewDef, width: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::styled("Roles (read-only)", bold())];
+    let mut order: Vec<(&str, &crate::crew::def::RoleDef)> = Vec::new();
+    if let Some(lead) = def.roles.get(COORDINATOR) { order.push((COORDINATOR, lead)); }
+    for (name, role) in &def.roles {
+        if name != COORDINATOR { order.push((name.as_str(), role)); }
+    }
+    for (name, role) in order {
+        lines.push(Line::default());
+        lines.push(Line::from(vec![
+            Span::styled(crew_talk::role_name(name), bold()),
+            Span::styled(" · ", dim()),
+            Span::styled(role.agent.name(), theme::agent(role.agent)),
+        ]));
+        let model = if role.model.is_empty() { "default" } else { role.model.as_str() };
+        let effort = if role.effort.is_empty() { "default" } else { role.effort.as_str() };
+        let subagents = if role.subagents { "yes" } else { "no" };
+        let spec = format!("model: {model} · effort: {effort} · own subagents: {subagents}");
+        lines.extend(crew_talk::marked("  ", &spec, theme::plain(), width, usize::MAX));
+        if name != COORDINATOR || !role.job.is_empty() {
+            let run = match role.run { RunRule::OnRequest => "on request", RunRule::AfterChanges => "after changes" };
+            let mut detail = format!("access: {} · run: {run}", role.access.as_str());
+            if !role.job.is_empty() { detail.push_str(&format!(" · {}", role.job)); }
+            lines.extend(crew_talk::marked("  ", &detail, dim(), width, usize::MAX));
+        }
+    }
+    lines
 }

@@ -320,9 +320,11 @@ impl Runner {
             started => started.transpose()?,
         };
         let is_new = resumed.is_none();
-        let driver = match resumed { Some(driver) => driver, None => start(None)? };
+        let mut driver = match resumed { Some(driver) => driver, None => start(None)? };
         let native = driver.native_id().context("the agent gave no session id")?.to_owned();
+        let commands = (role == COORDINATOR).then(|| driver.commands().ok()).flatten().filter(|list| !list.is_empty());
         self.atomic(|this| {
+            if role == COORDINATOR { this.runtime.coordinator_commands = commands; }
             let text = this.introduce(role, &native, is_new, turn)?;
             let preface = this.runtime.prefaces.entry(role.to_owned()).or_default();
             if is_new { preface.clear(); }
@@ -372,6 +374,7 @@ impl Runner {
             live.events.clear();
             let ended = live.process.take().map_or(Ok(()), |process| process.driver.shutdown());
             this.atomic(|this| {
+                if role == COORDINATOR { this.runtime.coordinator_commands = None; }
                 if let Err(error) = ended { this.event(Entry::new(Kind::Error, &format!("{error:#}")).role(&role))?; }
                 this.close_tasks(&role)
             })

@@ -1,4 +1,4 @@
-//! New sessions the user wanted private before they started (SPEC §17.2). The choice is stored before
+//! New sessions the user wanted private before they started (SPEC §16.4). The choice is stored before
 //! the agent runs. A native session that came out of such a start is private from its first index
 //! run; when more than one could be it, none of them is shared until frag knows.
 
@@ -142,23 +142,28 @@ pub fn claim(store: &Store, agent: AgentKind, native: &str, cwd: &Path, started:
     Ok(None)
 }
 
-/// Marks a private session as one that may have come from the start `id`.
-pub fn hold(store: &Store, session: &str, id: i64) -> Result<()> {
-    store.conn.execute("UPDATE sessions SET held_by=?2 WHERE id=?1", params![session, id])?;
+/// Marks a private session, which began in `cwd` at `started`, as one that may have come from the
+/// start `id`.
+pub fn hold(store: &Store, session: &str, id: i64, cwd: &Path, started: i64) -> Result<()> {
+    store.conn.execute("UPDATE sessions SET held_by=?2, held_cwd=?3, held_since=?4 WHERE id=?1",
+        params![session, id, cwd.to_string_lossy(), started])?;
     // Another frag may have found the right one meanwhile.
     settle(store, id)
 }
 
 /// Once the native session of a start is known: it stays private, the others go to their team.
 fn settle(store: &Store, id: i64) -> Result<()> {
+    // The user's own choice cannot arrive between reading the held sessions and sharing one.
+    let tx = store.immediate_tx()?;
     let known: Option<String> = store.conn.query_row("SELECT native_id FROM private_starts WHERE id=?1", [id], |r| r.get(0))?;
     if known.is_none() {
         return Ok(());
     }
     let mut query = store.conn.prepare(
-        "SELECT s.id, s.workspace, g.agent, g.native_id, g.cwd, COALESCE(g.started_at, g.last_activity_at, 0)
+        "SELECT s.id, s.workspace, g.agent, g.native_id, s.held_cwd, s.held_since
          FROM sessions s JOIN segments g ON g.session_id=s.id
-         WHERE s.held_by=?1 AND g.position=(SELECT MIN(position) FROM segments WHERE session_id=s.id)")?;
+         WHERE s.held_by=?1 AND s.status != 'trashed' AND s.share_mode = 'private'
+           AND g.position=(SELECT MIN(position) FROM segments WHERE session_id=s.id)")?;
     let held = query.query_map([id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -174,6 +179,8 @@ fn settle(store: &Store, id: i64) -> Result<()> {
         };
         store.conn.execute("UPDATE sessions SET held_by=?2 WHERE id=?1", params![session, by])?;
     }
+    std::mem::drop(query);
+    tx.commit()?;
     Ok(())
 }
 
@@ -182,6 +189,8 @@ mod tests {
     use super::*;
     use crate::config::Paths;
     use crate::launch::ActiveSessionLock;
+    use crate::model::SegmentMeta;
+    use crate::store::SegmentUpsert;
 
     #[test]
     fn claude_clear_stays_private_for_the_run() {
@@ -199,6 +208,55 @@ mod tests {
         assert_eq!(claim_at("initial", cwd, 1200), Some(Claim::Is));
         assert_eq!(claim_at("late-indexed", cwd, 1150), Some(Claim::Is));
         assert_eq!(claim_at("later", cwd, 1300), None);
+    }
+
+    /// A private session of `agent` in a team's folder, as the first index run leaves it.
+    fn indexed(store: &Store, sid: &str, cwd: &str, started: i64) {
+        store.insert_session(sid, sid, cwd, "external", "eng", "private").unwrap();
+        let meta = SegmentMeta { started_at: Some(started), ..Default::default() };
+        let segment = store.upsert_segment(&SegmentUpsert {
+            agent: AgentKind::Codex, native_id: sid, transcript_path: "", cwd, meta: &meta,
+        }).unwrap();
+        store.attach_segment(&segment, sid).unwrap();
+    }
+
+    fn held(store: &Store, sid: &str) -> (String, Option<i64>) {
+        store.conn.query_row("SELECT share_mode, held_by FROM sessions WHERE id=?1", [sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+
+    #[test]
+    fn a_held_session_is_judged_by_how_it_began() {
+        let store = Store::open_in_memory().unwrap();
+        let cwd = Path::new("/proj");
+        let first = record(&store, AgentKind::Codex, None, cwd, &[], 1000).unwrap();
+        runs(&store, first, "one").unwrap();
+        let second = record(&store, AgentKind::Codex, None, cwd, &[], 1000).unwrap();
+        runs(&store, second, "two").unwrap();
+        indexed(&store, "s2", "/proj", 1100);
+        hold(&store, "s2", first, cwd, 1100).unwrap();
+        ended(&store, "two", 1200).unwrap();
+        // The agent changed folder, and the index lost when it began.
+        store.conn.execute("UPDATE segments SET cwd='/elsewhere', started_at=NULL, last_activity_at=5000 WHERE native_id='s2'", []).unwrap();
+        found(&store, "one", "s1").unwrap();
+        assert_eq!(held(&store, "s2"), ("private".into(), Some(second)));
+    }
+
+    #[test]
+    fn a_trashed_session_is_never_shared_by_a_later_answer() {
+        let store = Store::open_in_memory().unwrap();
+        let cwd = Path::new("/proj");
+        let wish = record(&store, AgentKind::Codex, None, cwd, &[], 1000).unwrap();
+        runs(&store, wish, "one").unwrap();
+        for sid in ["trashed", "restored"] {
+            indexed(&store, sid, "/proj", 1100);
+            hold(&store, sid, wish, cwd, 1100).unwrap();
+            store.set_status(sid, "trashed").unwrap();
+        }
+        store.set_status("restored", "active").unwrap();
+        found(&store, "one", "mine").unwrap();
+        for sid in ["trashed", "restored"] {
+            assert_eq!(held(&store, sid), ("private".into(), None), "{sid}");
+        }
     }
 
     #[test]

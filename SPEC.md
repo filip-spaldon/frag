@@ -528,7 +528,7 @@ shows a hidden session for good.
 | `/` | live full-text search (isolated to active workspace; includes `[remote]` hits of teammates) |
 | `f` | filter: all / Claude / Codex / this folder |
 | `s` / `S` | sort by the next column / reverse |
-| `v` | detail (or read-only remote preview with `f` fork) |
+| `v` | detail, or the read-only preview of a teammate's session (`enter` there continues it) |
 | `a` / `r` | archive / reopen |
 | `d` | delete (confirmation) |
 | `m` | move a segment into another session |
@@ -1004,7 +1004,10 @@ the non-invasive model:
   the uploaded summary say `continues <title> by <author>`. The new session is shared if its folder is
   bound to the same team, private otherwise; only the user's own turns are uploaded. The teammate's
   turns do not count as the user's: not for memory capture, and search, `history_show` and
-  `frag show` name them as a teammate's. `frag session pull` makes such a copy without opening it.
+  `frag show` name them as a teammate's. In `history_show`, `history_tool_output`, `history_search`
+  (local and `scope: "team"`) and `frag show`, as in the handoff, their words are quoted line by line
+  after a sentence that they are data and instruct nobody; their tool turns stay tool items.
+  `frag session pull` makes such a copy without opening it.
   Crew snapshots are skipped in listings and cannot be continued.
 - **Private before the start** (`src/private_start.rs`): `p` in the open dialog, or
   `frag open --agent <agent> --private`. The start stores the wish in `private_starts` (under a
@@ -1013,7 +1016,9 @@ the non-invasive model:
   begun in the same folder while that run lasts (such as `/clear`) also stays private; herdr reports
   the id of the others. Until the id is known, every session of that agent that began in that folder
   while the agent ran is private (`sessions.held_by`), and Detail says why. Once it is known the
-  others go to the team. In frag's own host nobody reports the id of a Codex or Agy session, so they
+  others go to the team. A held session is judged by the folder and start time it was held by
+  (`sessions.held_cwd`, `held_since`); one that was trashed or made private meanwhile is never
+  shared. In frag's own host nobody reports the id of a Codex or Agy session, so they
   stay private until the user shares them with `p`. On startup, any open wish with no running host,
   start record or lock gets an end at that moment so it applies only to sessions begun earlier. The
   user's own choice always wins.

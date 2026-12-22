@@ -2396,7 +2396,7 @@ async fn topic_brief_handler(
     Ok(Json(json!(brief)))
 }
 
-/* ==================== SHARED SESSIONS WITH EXCLUSIVE LOCK ==================== */
+/* ==================== SHARED SESSIONS ==================== */
 
 #[derive(Deserialize)]
 struct ListSessionsQuery {

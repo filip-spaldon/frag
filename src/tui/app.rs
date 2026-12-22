@@ -14,7 +14,8 @@ use crate::setup;
 use super::role_form::{Ask, Field, NameForm, NewName, RoleForm};
 use crate::live::{Live, Need, State};
 use crate::usage::{self, AgentUsage};
-use crate::workspace::{self, LivePushOutcome, PublishNoteInput, PullOrResumeOutcome, ShareSessionOpts, TurnTimestamp};
+use crate::sync;
+use crate::workspace::{self, PublishNoteInput, PullOrResumeOutcome, ShareSessionOpts, TurnTimestamp};
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
@@ -555,7 +556,6 @@ pub enum ShareSessionMode {
     Share {
         workspaces: Vec<String>,
         ws_sel: usize,
-        share_mode: String,
         redact: bool,
         field: usize,
         scan: Gate1Status,
@@ -585,16 +585,14 @@ impl ShareSessionForm {
     }
 
     pub fn recompute_scan(&mut self, ctx: &Ctx) {
-        let ShareSessionMode::Share { workspaces, ws_sel, share_mode, scan, .. } = &mut self.kind else {
+        let ShareSessionMode::Share { workspaces, ws_sel, scan, .. } = &mut self.kind else {
             return;
         };
         let ws_name = workspaces.get(*ws_sel).map(String::as_str).unwrap_or("");
         let meta = workspace::load_workspace_state(&ctx.paths, ws_name);
         let fw = workspace::build_firewall(&meta.extra_patterns, &ctx.cfg.memory.redact_patterns);
         let mut opts = ShareSessionOpts {
-            session: self.sid.clone(), workspace: ws_name.to_owned(), mode: share_mode.clone(),
-            topics: Vec::new(), include_tools: false,
-            redact: false, dry_run: true,
+            session: self.sid.clone(), workspace: ws_name.to_owned(), redact: false, dry_run: true,
         };
         match workspace::scan_local_snapshot_detailed(&ctx.store, &fw, &self.sid, &opts) {
             Ok(Ok(s)) => {
@@ -1062,6 +1060,8 @@ pub struct App {
     workspace_open: Option<WorkspaceOpen>,
     /// Live quotas and model catalogs; off until `tui::run` starts it.
     pub live: Live,
+    /// The team sync; off until `tui::run` starts it.
+    auto: Option<sync::Auto>,
 }
 
 impl App {
@@ -1098,6 +1098,7 @@ impl App {
             active_sessions_checked: Instant::now(),
             workspace_open: None,
             live: Live::off(),
+            auto: None,
         };
         a.reload();
         a
@@ -1327,6 +1328,7 @@ impl App {
     /// Refreshes local transcripts and syncs the active remote workspace (`R` in remote workspace).
     pub fn refresh_with_workspace_sync(&mut self) {
         self.refresh();
+        self.nudge_sync();
         if self.workspace == "personal" {
             return;
         }
@@ -1762,19 +1764,10 @@ impl App {
             let findings_summary = {
                 let meta = workspace::load_workspace_state(&self.ctx.paths, &s.workspace);
                 let fw = workspace::build_firewall(&meta.extra_patterns, &self.ctx.cfg.memory.redact_patterns);
-                let existing_cache = s
-                    .remote_snap_id
-                    .as_deref()
-                    .and_then(|id| self.ctx.store.get_shared_session_cache(id).ok().flatten());
-                let include_tools = existing_cache.as_ref().is_some_and(|c| c.tools_included);
-                let topics: Vec<String> = existing_cache
-                    .as_ref()
-                    .and_then(|c| serde_json::from_str(&c.topics_json).ok())
-                    .unwrap_or_default();
-                workspace::build_session_turns_from_store(&self.ctx.store, &s.id, include_tools)
+                workspace::build_session_turns_from_store(&self.ctx.store, &s.id)
                     .ok()
                     .and_then(|(title, summary, turns)| {
-                        workspace::scan_session_gate1_detailed(&fw, &title, &summary, &topics, &turns, false)
+                        workspace::scan_session_gate1_detailed(&fw, &title, &summary, &turns, false)
                             .ok()
                             .and_then(Result::err)
                     })
@@ -1791,11 +1784,7 @@ impl App {
             return;
         }
         if s.share_mode != "private" {
-            if s.sync_status == "conflict" {
-                self.info("sync conflict: press enter to pull latest or keep private fork");
-            } else {
-                self.info(format!("already shared in {} ({})", s.workspace, s.share_mode));
-            }
+            self.info(format!("already shared in {} ({})", s.workspace, s.share_mode));
             return;
         }
         let workspaces: Vec<String> = self
@@ -1819,7 +1808,6 @@ impl App {
             kind: ShareSessionMode::Share {
                 workspaces,
                 ws_sel,
-                share_mode: "rw".into(),
                 redact: false,
                 field: 0,
                 scan: Gate1Status::default(),
@@ -2527,23 +2515,22 @@ impl App {
                                 self.dialog = Some(Dialog::ShareSession(f));
                                 return;
                             }
-                            self.finish_share_sync(&f.sid, true);
+                            self.finish_share_sync(&f.sid, &f.workspace, true);
                         } else {
-                            if let Err(e) = self
-                                .ctx
-                                .store
-                                .set_session_workspace_sync(&f.sid, "private", None, 0, 0)
+                            if let Err(e) = sync::withdraw(&self.ctx.store, &f.sid)
+                                .and_then(|_| self.ctx.store.set_session_workspace_sync(&f.sid, "private", None, 0, 0))
                                 .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
                             {
                                 f.error = Some(format!("{e:#}"));
                                 self.dialog = Some(Dialog::ShareSession(f));
                                 return;
                             }
+                            self.nudge_sync();
                             self.reload();
                             self.info("session downgraded to private");
                         }
                     }
-                    ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, scan, .. } => {
+                    ShareSessionMode::Share { workspaces, ws_sel, redact, scan, .. } => {
                         if let Some(error) = &scan.error {
                             f.error = Some(format!("cannot share: {error}"));
                             self.dialog = Some(Dialog::ShareSession(f));
@@ -2559,12 +2546,11 @@ impl App {
                             self.dialog = Some(Dialog::ShareSession(f));
                             return;
                         };
-                        let mode = share_mode.clone();
                         let redact = *redact;
                         if let Err(e) = self
                             .ctx
                             .store
-                            .set_session_workspace(&f.sid, &ws_name, &mode)
+                            .set_session_workspace(&f.sid, &ws_name, "ro")
                             .and_then(|_| self.ctx.store.set_session_redact_on_push(&f.sid, redact))
                             .and_then(|_| self.ctx.store.set_session_sync_status(&f.sid, ""))
                         {
@@ -2572,7 +2558,7 @@ impl App {
                             self.dialog = Some(Dialog::ShareSession(f));
                             return;
                         }
-                        self.finish_share_sync(&f.sid, false);
+                        self.finish_share_sync(&f.sid, &ws_name, false);
                     }
                 }
             }
@@ -3268,6 +3254,7 @@ impl App {
             self.refresh_active_sessions();
         }
         self.tick_live(now_ms());
+        self.take_sync_news();
         match &self.dialog {
             Some(Dialog::Usage(form)) => self.live.refreshing(&form.shown()),
             _ => false,
@@ -3305,36 +3292,43 @@ impl App {
         self.release_workspace_open();
     }
 
-    fn finish_share_sync(&mut self, sid: &str, recovery: bool) {
-        match workspace::sync_local_shared_session(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, sid) {
-            Ok(LivePushOutcome::Pushed { snap_id, version, created }) => {
-                let verb = if created { "shared" } else { "synced" };
-                let suffix = if recovery { " with redact-on-push" } else { "" };
-                self.info(format!("{verb} {} (v{version}){suffix}", cli::short(&snap_id)));
-            }
-            Ok(LivePushOutcome::UpToDate) => {
+    /// Queues the upload; the background thread does the network.
+    fn finish_share_sync(&mut self, sid: &str, ws: &str, recovery: bool) {
+        match sync::want(&self.ctx.store, ws, sync::Kind::Session, sid, sync::Want::Shared) {
+            Ok(()) => {
+                self.nudge_sync();
                 self.info(if recovery {
-                    "redact-on-push enabled; session is up to date"
+                    "redact-on-push enabled; uploading in the background".to_string()
                 } else {
-                    "session shared; up to date"
+                    format!("session shared with {ws}; uploading in the background")
                 });
             }
-            Ok(LivePushOutcome::SecretBlocked { findings }) => {
-                self.error(format!("secret_blocked: {}", findings.join(", ")));
-            }
-            Ok(LivePushOutcome::Conflict { remote_version, locked_by }) => {
-                let by = locked_by.unwrap_or_else(|| "another user".into());
-                self.error(format!("sync conflict at v{remote_version} (locked by @{by})"));
-            }
-            Ok(LivePushOutcome::SkippedPrivate) => {
-                self.info("session is private");
-            }
-            Err(e) => {
-                let prefix = if recovery { "redact-on-push enabled; sync failed" } else { "shared locally; sync failed" };
-                self.error(format!("{prefix}: {e:#}"));
-            }
+            Err(e) => self.error(format!("queueing the upload: {e:#}")),
         }
         self.reload();
+    }
+
+    /// Starts the automatic team sync. It runs on its own thread for as long as the app.
+    pub fn start_sync(&mut self) {
+        self.auto = Some(sync::spawn(self.ctx.paths.clone(), sync::Scope::All));
+    }
+
+    fn nudge_sync(&self) {
+        if let Some(auto) = &self.auto {
+            auto.nudge();
+        }
+    }
+
+    /// Takes over what the background sync changed and found.
+    fn take_sync_news(&mut self) {
+        while let Some(news) = self.auto.as_ref().and_then(sync::Auto::news) {
+            if news.changed {
+                self.reload();
+            }
+            if let Some(problem) = news.problems.first() {
+                self.error(problem.clone());
+            }
+        }
     }
 
     // ---------- derived data for the UI ----------
@@ -3484,7 +3478,7 @@ fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcom
             KeyCode::Enter => Outcome::Done,
             _ => Outcome::Keep,
         },
-        ShareSessionMode::Share { workspaces, ws_sel, share_mode, redact, field, .. } => {
+        ShareSessionMode::Share { workspaces, ws_sel, redact, field, .. } => {
             match k.code {
                 KeyCode::Esc | KeyCode::Char('q') => Outcome::Close,
                 KeyCode::Enter => Outcome::Done,
@@ -3492,7 +3486,7 @@ fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcom
                     *redact = !*redact;
                     Outcome::Keep
                 }
-                _ if nav(field, 3, k) => Outcome::Keep,
+                _ if nav(field, 2, k) => Outcome::Keep,
                 KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
                     let step = match k.code {
                         KeyCode::Left => -1i32,
@@ -3504,10 +3498,7 @@ fn share_session_key(f: &mut ShareSessionForm, k: KeyEvent, ctx: &Ctx) -> Outcom
                             *ws_sel = ((*ws_sel as i32 + step).rem_euclid(n)) as usize;
                             recompute = true;
                         }
-                        1 if k.code != KeyCode::Char(' ') => {
-                            *share_mode = if share_mode == "rw" { "ro".into() } else { "rw".into() };
-                        }
-                        2 => {
+                        1 => {
                             *redact = !*redact;
                         }
                         _ => {}

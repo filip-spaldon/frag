@@ -247,8 +247,8 @@ CREATE TABLE agent_links (
 CREATE TABLE outbox (
   workspace TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('session','note')), key TEXT NOT NULL,
   want TEXT NOT NULL CHECK (want IN ('shared','removed')), rev INTEGER NOT NULL,
-  sent_json TEXT NOT NULL DEFAULT '[]',
-  queued_at INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+  sent_json TEXT NOT NULL DEFAULT '{}',
+  next_at INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, last_error TEXT,
   PRIMARY KEY (workspace, kind, key)
 );
 CREATE TABLE crews (

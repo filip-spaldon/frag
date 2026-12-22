@@ -1,0 +1,1184 @@
+//! The team queue: the only way a session is uploaded (design section 8).
+//!
+//! An outbox row says what the server should hold ("shared" or "removed"), never a copy of the
+//! text: `flush` builds it from the index at that moment and filters it. `rev` grows with every
+//! change of the wish or the dialog and is kept after the upload, so the server can tell an old
+//! request from a new one.
+
+use crate::config::{Config, Paths};
+use crate::memory::resolve_project;
+use crate::model::now_ms;
+use crate::store::{SessionRow, Store};
+use crate::workspace::{self, WorkspaceRuntimeMeta};
+use crate::ingest;
+use anyhow::{Context, Result};
+use frag_privacy::{Firewall, ScanPolicy};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
+
+/// A turn is uploaded after this long without a new one, so half turns are not sent.
+const QUIET_MS: i64 = 10_000;
+const BACKOFF_MINS: [i64; 4] = [1, 5, 15, 60];
+/// How often the background thread looks at the queue.
+const ROUND: Duration = Duration::from_secs(10);
+/// Requests for one session in one flush: a changed wish or a server that asks for more.
+const ATTEMPTS: usize = 6;
+
+/// What a queue row is about. Notes are still published directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Session,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Session => "session",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Want {
+    Shared,
+    Removed,
+}
+
+impl Want {
+    fn as_str(self) -> &'static str {
+        match self {
+            Want::Shared => "shared",
+            Want::Removed => "removed",
+        }
+    }
+}
+
+/// What one `flush` did.
+#[derive(Debug, Default)]
+pub struct Flushed {
+    pub sent: usize,
+    pub removed: usize,
+    /// Another process is uploading for this workspace.
+    pub busy: bool,
+    /// The server rejected the token: nothing is sent until it is replaced.
+    pub stopped: Option<String>,
+    /// What the user should know: failures and sessions that were not shared.
+    pub problems: Vec<String>,
+}
+
+/// What the server has of one session (`outbox.sent_json`).
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Sent {
+    /// The last `rev` the server confirmed.
+    rev: i64,
+    /// A hash of each turn the server surely holds.
+    turns: Vec<String>,
+    /// The state of the dialog `rev` stands for.
+    print: String,
+    /// The state the secret filter refused.
+    blocked: String,
+}
+
+struct Row {
+    want: Want,
+    rev: i64,
+    sent: Sent,
+    next_at: i64,
+}
+
+/// Records what the server should hold. The newest wish wins and is tried at once.
+pub fn want(store: &Store, ws: &str, kind: Kind, key: &str, want: Want) -> Result<()> {
+    store.conn.execute(
+        "INSERT INTO outbox (workspace, kind, key, want, rev) VALUES (?1,?2,?3,?4,1)
+         ON CONFLICT(workspace, kind, key) DO UPDATE SET
+           rev = rev + (want != excluded.want), want = excluded.want, next_at = 0, tries = 0, last_error = NULL",
+        params![ws, kind.as_str(), key, want.as_str()],
+    )?;
+    Ok(())
+}
+
+/// Queues the removal of a session from every workspace it was queued for.
+pub fn withdraw(store: &Store, key: &str) -> Result<()> {
+    let mut st = store.conn.prepare("SELECT workspace FROM outbox WHERE kind='session' AND key=?1")?;
+    let workspaces = st.query_map([key], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for ws in workspaces {
+        want(store, &ws, Kind::Session, key, Want::Removed)?;
+    }
+    Ok(())
+}
+
+/// Why the server does not hold what was last asked for, or `None` when it does.
+pub fn waiting(store: &Store, ws: &str, key: &str) -> Result<Option<String>> {
+    let Some(row) = row(store, ws, key)? else { return Ok(None) };
+    if row.sent.rev >= row.rev {
+        return Ok(None);
+    }
+    let error: Option<String> = store.conn.query_row(
+        "SELECT last_error FROM outbox WHERE workspace=?1 AND kind='session' AND key=?2",
+        params![ws, key],
+        |r| r.get(0),
+    )?;
+    Ok(Some(error.unwrap_or_else(|| "it is sent after 10 quiet seconds".into())))
+}
+
+/// True when the periodic sync of a workspace should run.
+pub fn due(meta: &WorkspaceRuntimeMeta, mins: u32, now: i64) -> bool {
+    mins > 0 && meta.auth_error.is_none() && meta.last_synced_at.is_none_or(|at| now - at >= i64::from(mins) * 60_000)
+}
+
+/// Sends what is queued for `ws`. Blocks on the network: never call it on the drawing thread.
+pub fn flush(store: &Store, paths: &Paths, cfg: &Config, ws: &str) -> Result<Flushed> {
+    flush_at(store, paths, cfg, ws, now_ms())
+}
+
+fn flush_at(store: &Store, paths: &Paths, cfg: &Config, ws: &str, now: i64) -> Result<Flushed> {
+    let mut out = Flushed::default();
+    let (remote, token) = workspace::find_remote_and_token(paths, cfg, ws)?;
+    let meta = workspace::load_workspace_state(paths, ws);
+    if let Some(why) = &meta.auth_error {
+        out.stopped = Some(why.clone());
+        return Ok(out);
+    }
+    // One process at a time uploads for a workspace.
+    let dir = paths.workspace_dir(&workspace::validate_path_segment("workspace", ws)?);
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("sync.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            out.busy = true;
+            return Ok(out);
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(e).context("locking the upload queue"),
+    }
+    let mut st = store.conn.prepare("SELECT key FROM outbox WHERE workspace=?1 AND kind='session' ORDER BY rowid")?;
+    let keys = st.query_map([ws], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let queue = Queue { store, paths, cfg, ws, remote, token: &token, meta: &meta, now };
+    for key in keys {
+        match queue.send(&key, &mut out) {
+            Ok(Next::Row) => {}
+            Ok(Next::Stop) => break,
+            Err(e) => out.problems.push(format!("{}: {e:#}", short(&key))),
+        }
+    }
+    // Explicitly: a child another thread is just starting may still hold the descriptor.
+    lock.unlock()?;
+    Ok(out)
+}
+
+fn short(key: &str) -> &str {
+    key.get(..8).unwrap_or(key)
+}
+
+fn row(store: &Store, ws: &str, key: &str) -> Result<Option<Row>> {
+    Ok(store
+        .conn
+        .query_row(
+            "SELECT want, rev, sent_json, next_at FROM outbox WHERE workspace=?1 AND kind='session' AND key=?2",
+            params![ws, key],
+            |r| {
+                let want = if r.get::<_, String>(0)? == "shared" { Want::Shared } else { Want::Removed };
+                let sent = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default();
+                Ok(Row { want, rev: r.get(1)?, sent, next_at: r.get(3)? })
+            },
+        )
+        .optional()?)
+}
+
+enum Next {
+    Row,
+    /// The server cannot be reached or refuses the token: the other rows would fail too.
+    Stop,
+}
+
+struct Queue<'a> {
+    store: &'a Store,
+    paths: &'a Paths,
+    cfg: &'a Config,
+    ws: &'a str,
+    remote: &'a crate::config::RemoteWorkspaceCfg,
+    token: &'a str,
+    meta: &'a WorkspaceRuntimeMeta,
+    now: i64,
+}
+
+/// The text of a session as it goes to the team.
+struct Upload {
+    title: String,
+    summary: String,
+    agent: &'static str,
+    projects: Vec<String>,
+    turns: Vec<Value>,
+    hashes: Vec<String>,
+    redact: bool,
+}
+
+impl Queue<'_> {
+    fn save(&self, key: &str, sent: &Sent) -> Result<()> {
+        self.store.conn.execute(
+            "UPDATE outbox SET sent_json=?3 WHERE workspace=?1 AND kind='session' AND key=?2",
+            params![self.ws, key, serde_json::to_string(sent)?],
+        )?;
+        Ok(())
+    }
+
+    /// The server confirmed `rev`. A newer wish keeps its own count of tries.
+    fn done(&self, key: &str, rev: i64, sent: &mut Sent) -> Result<()> {
+        sent.rev = rev;
+        self.save(key, sent)?;
+        self.store.conn.execute(
+            "UPDATE outbox SET tries=0, next_at=0, last_error=NULL WHERE workspace=?1 AND kind='session' AND key=?2 AND rev=?3",
+            params![self.ws, key, rev],
+        )?;
+        Ok(())
+    }
+
+    fn failed(&self, key: &str, rev: i64, why: &str, out: &mut Flushed) -> Result<()> {
+        let tries: i64 = self.store.conn.query_row(
+            "SELECT tries FROM outbox WHERE workspace=?1 AND kind='session' AND key=?2",
+            params![self.ws, key],
+            |r| r.get(0),
+        )?;
+        let wait = BACKOFF_MINS[(tries.max(0) as usize).min(BACKOFF_MINS.len() - 1)] * 60_000;
+        self.store.conn.execute(
+            "UPDATE outbox SET tries=tries+1, next_at=?4, last_error=?5 WHERE workspace=?1 AND kind='session' AND key=?2 AND rev=?3",
+            params![self.ws, key, rev, self.now + wait, why],
+        )?;
+        out.problems.push(format!("{}: {why}", short(key)));
+        Ok(())
+    }
+
+    /// The local rev must be higher than one the server has seen.
+    fn raise(&self, key: &str, above: i64) -> Result<()> {
+        self.store.conn.execute(
+            "UPDATE outbox SET rev=MAX(rev, ?3 + 1) WHERE workspace=?1 AND kind='session' AND key=?2",
+            params![self.ws, key, above],
+        )?;
+        Ok(())
+    }
+
+    fn send(&self, key: &str, out: &mut Flushed) -> Result<Next> {
+        for _ in 0..ATTEMPTS {
+            let Some(mut row) = row(self.store, self.ws, key)? else { return Ok(Next::Row) };
+            let mut upload = None;
+            if row.want == Want::Shared {
+                // A purged or trashed session is left as the server has it.
+                let Ok(session) = self.store.session(key) else { return Ok(Next::Row) };
+                if session.status == "trashed" {
+                    return Ok(Next::Row);
+                }
+                // Private wins over a queued upload.
+                if session.share_mode == "private" || session.workspace != self.ws {
+                    want(self.store, self.ws, Kind::Session, key, Want::Removed)?;
+                    continue;
+                }
+                let redact = session.redact_on_push || self.meta.secret_policy.eq_ignore_ascii_case("redact");
+                let (print, last_turn) = self.print(&session, redact)?;
+                if row.sent.print != print {
+                    if last_turn.is_some_and(|at| self.now - at < QUIET_MS) {
+                        return Ok(Next::Row);
+                    }
+                    row.sent.print = print;
+                    self.save(key, &row.sent)?;
+                    self.raise(key, row.rev)?;
+                    continue;
+                }
+                if row.sent.rev >= row.rev || row.sent.blocked == print || row.next_at > self.now {
+                    return Ok(Next::Row);
+                }
+                match self.build(&session, redact)? {
+                    Ok(built) => upload = Some(built),
+                    Err(findings) => {
+                        self.blocked(key, &mut row.sent, &findings, out)?;
+                        return Ok(Next::Row);
+                    }
+                }
+            } else if row.sent.rev >= row.rev || row.next_at > self.now {
+                return Ok(Next::Row);
+            }
+
+            let path = format!(
+                "/v1/workspaces/{}/sessions/by-source/{}",
+                workspace::pct_encode(self.ws),
+                workspace::pct_encode(key)
+            );
+            let (method, body) = match &upload {
+                Some(u) => {
+                    let from = row.sent.turns.iter().zip(&u.hashes).take_while(|(a, b)| a == b).count();
+                    // Until the server answers, only the turns before `from` are sure.
+                    row.sent.turns.truncate(from);
+                    let body = json!({
+                        "rev": row.rev, "title": u.title, "summary": u.summary, "agent": u.agent,
+                        "projects": u.projects, "from_turn": from, "turns": u.turns[from..], "redact": u.redact,
+                    });
+                    ("PUT", body)
+                }
+                None => {
+                    row.sent.turns.clear();
+                    row.sent.print.clear();
+                    ("DELETE", json!({ "rev": row.rev }))
+                }
+            };
+            self.save(key, &row.sent)?;
+
+            let (status, reply) = match workspace::request(self.remote, self.token, method, &path, &body) {
+                Ok(answer) => answer,
+                Err(e) => {
+                    self.failed(key, row.rev, &format!("{e:#}"), out)?;
+                    return Ok(Next::Stop);
+                }
+            };
+            let value: Value = serde_json::from_str(&reply).unwrap_or(Value::Null);
+            match status {
+                200..=299 => {
+                    match upload {
+                        Some(u) => {
+                            row.sent.turns = u.hashes;
+                            row.sent.blocked.clear();
+                            self.uploaded(key, &value)?;
+                            out.sent += 1;
+                        }
+                        None => {
+                            // A removed session has nothing to stand for; `print` stays empty.
+                            self.store.conn.execute(
+                                "UPDATE sessions SET remote_snap_id=NULL, remote_version=0, last_synced_item_id=0, sync_status=''
+                                 WHERE id=?1 AND share_mode='private'",
+                                [key],
+                            )?;
+                            out.removed += 1;
+                        }
+                    }
+                    self.done(key, row.rev, &mut row.sent)?;
+                }
+                401 | 403 => {
+                    let why = format!(
+                        "workspace '{}' rejected the token (HTTP {status}); run `frag workspace join` again",
+                        self.ws
+                    );
+                    let mut meta = workspace::load_workspace_state(self.paths, self.ws);
+                    meta.auth_error = Some(why.clone());
+                    workspace::save_workspace_state(self.paths, self.ws, meta)?;
+                    out.stopped = Some(why);
+                    return Ok(Next::Stop);
+                }
+                409 if upload.is_some() && value["have"].is_u64() => {
+                    row.sent.turns.truncate(value["have"].as_u64().unwrap_or(0) as usize);
+                    self.save(key, &row.sent)?;
+                }
+                410 => {
+                    let current = value["current_rev"].as_i64().context("the server did not say its revision")?;
+                    if value["deleted"].as_bool() != Some(true) {
+                        self.raise(key, current)?;
+                    } else if upload.is_none() {
+                        self.done(key, row.rev, &mut row.sent)?;
+                    } else {
+                        // Removed by someone else (an admin, another machine): stays removed.
+                        self.raise(key, current)?;
+                        self.store.conn.execute("UPDATE sessions SET share_mode='private' WHERE id=?1", [key])?;
+                        want(self.store, self.ws, Kind::Session, key, Want::Removed)?;
+                        out.problems.push(format!("{}: removed on the server, now private here", short(key)));
+                    }
+                }
+                422 if upload.is_some() => {
+                    let findings = workspace::extract_server_422_findings(&reply);
+                    self.blocked(key, &mut row.sent, &findings, out)?;
+                    return Ok(Next::Row);
+                }
+                _ => {
+                    let why = value["error"].as_str().map(str::to_string).unwrap_or(reply);
+                    let why: String = why.chars().take(200).collect();
+                    self.failed(key, row.rev, &format!("HTTP {status}: {why}"), out)?;
+                    return Ok(Next::Row);
+                }
+            }
+        }
+        let rev = row(self.store, self.ws, key)?.map_or(0, |r| r.rev);
+        self.failed(key, rev, "the server and this queue do not agree", out)?;
+        Ok(Next::Row)
+    }
+
+    fn blocked(&self, key: &str, sent: &mut Sent, findings: &[String], out: &mut Flushed) -> Result<()> {
+        sent.blocked = sent.print.clone();
+        self.save(key, sent)?;
+        self.store.set_session_sync_status(key, "secret_blocked")?;
+        out.problems.push(format!("{}: secret_blocked: {}", short(key), findings.join(", ")));
+        Ok(())
+    }
+
+    fn uploaded(&self, key: &str, reply: &Value) -> Result<()> {
+        let id = reply["id"].as_str().context("the server answered without a session id")?;
+        self.store.conn.execute(
+            "UPDATE sessions SET remote_snap_id=?2, remote_version=?3, last_synced_item_id=?4, sync_status=''
+             WHERE id=?1 AND share_mode!='private'",
+            params![key, id, reply["version"].as_i64().unwrap_or(0), self.store.session_max_item_id(key)?],
+        )?;
+        Ok(())
+    }
+
+    /// What the upload depends on, without reading the text, and when the last turn was.
+    fn print(&self, session: &SessionRow, redact: bool) -> Result<(String, Option<i64>)> {
+        let (count, max, chars, last): (i64, i64, i64, Option<i64>) = self.store.conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(i.id),0), COALESCE(SUM(LENGTH(i.text)),0), MAX(i.ts)
+             FROM items i JOIN segments g ON g.id=i.segment_id
+             WHERE g.session_id=?1 AND i.kind IN ('user','assistant')",
+            [&session.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let patterns = serde_json::to_string(&(&self.meta.extra_patterns, &self.cfg.memory.redact_patterns))?;
+        let state = format!("{count} {max} {chars} {redact} {} {patterns}", session.title);
+        Ok((workspace::fnv1a_128_hex(state.as_bytes()), last))
+    }
+
+    /// The dialog through the secret filter, or what the filter refused.
+    fn build(&self, session: &SessionRow, redact: bool) -> Result<std::result::Result<Upload, Vec<String>>> {
+        let fw: Firewall = workspace::build_firewall(&self.meta.extra_patterns, &self.cfg.memory.redact_patterns);
+        let (title, summary, turns) = workspace::build_session_turns_from_store(self.store, &session.id)?;
+        let clean = match workspace::scan_session_gate1_detailed(&fw, &title, &summary, &turns, redact)? {
+            Ok(clean) => clean,
+            Err(findings) => return Ok(Err(findings)),
+        };
+        let projects = match session.cwd.trim() {
+            "" => Vec::new(),
+            cwd => {
+                let project = resolve_project(Path::new(cwd), &self.paths.home);
+                let slug = project.slug;
+                let mut all: Vec<String> = project.keys.into_iter().filter(|k| *k != slug).collect();
+                all.insert(0, slug);
+                all.iter().map(|p| fw.scan(p, ScanPolicy::Redact).sanitized).collect()
+            }
+        };
+        let turns = clean.turns.iter().map(serde_json::to_value).collect::<serde_json::Result<Vec<_>>>()?;
+        let hashes = turns.iter().map(|t| workspace::fnv1a_128_hex(t.to_string().as_bytes())).collect();
+        Ok(Ok(Upload {
+            title: clean.title,
+            summary: clean.summary,
+            agent: session.chain.last().map_or("", |a| a.as_str()),
+            projects,
+            turns,
+            hashes,
+            redact,
+        }))
+    }
+}
+
+/* ==================== AUTOMATIC SYNC ==================== */
+
+/// Whose queue a background thread looks after.
+pub enum Scope {
+    /// The interface: every workspace, and what the team added.
+    All,
+    /// A host: the workspace of its session.
+    Session(String),
+}
+
+/// What a round changed and what the user should read.
+#[derive(Default)]
+pub struct News {
+    pub changed: bool,
+    pub problems: Vec<String>,
+}
+
+/// The background thread. It ends when this is dropped; nobody waits for it.
+pub struct Auto {
+    nudge: Sender<()>,
+    news: Receiver<News>,
+}
+
+impl Auto {
+    /// A round now, after the user asked for something.
+    pub fn nudge(&self) {
+        let _ = self.nudge.send(());
+    }
+
+    pub fn news(&self) -> Option<News> {
+        self.news.try_recv().ok()
+    }
+}
+
+pub fn spawn(paths: Paths, scope: Scope) -> Auto {
+    let (nudge, asked) = channel();
+    let (tell, news) = channel();
+    std::thread::spawn(move || {
+        let mut runner = Runner { paths, scope, ingested: None, pulled: HashMap::new(), said: Vec::new() };
+        loop {
+            let news = runner.round(now_ms()).unwrap_or_else(|e| News { changed: false, problems: vec![format!("sync: {e:#}")] });
+            let news = runner.only_new(news);
+            // A host reads none: keep the channel empty unless there is something to say.
+            if news.changed || !news.problems.is_empty() {
+                let _ = tell.send(news);
+            }
+            if matches!(asked.recv_timeout(ROUND), Err(RecvTimeoutError::Disconnected)) {
+                return;
+            }
+        }
+    });
+    Auto { nudge, news }
+}
+
+struct Runner {
+    paths: Paths,
+    scope: Scope,
+    ingested: Option<i64>,
+    pulled: HashMap<String, i64>,
+    /// The problems of the last round: each is told once while it lasts.
+    said: Vec<String>,
+}
+
+impl Runner {
+    fn only_new(&mut self, mut news: News) -> News {
+        let all = news.problems.clone();
+        news.problems.retain(|p| !self.said.contains(p));
+        self.said = all;
+        news
+    }
+
+    fn round(&mut self, now: i64) -> Result<News> {
+        let mut news = News::default();
+        let cfg = Config::load(&self.paths)?;
+        if cfg.workspaces.remote.is_empty() {
+            return Ok(news);
+        }
+        let store = Store::open(&self.paths.db)?;
+        let workspaces: Vec<_> = match &self.scope {
+            Scope::All => cfg.workspaces.remote.iter().collect(),
+            Scope::Session(sid) => {
+                let ws = store.session(sid)?.workspace;
+                cfg.workspaces.remote.iter().filter(|w| w.name == ws).collect()
+            }
+        };
+        // What the agents wrote since the last time.
+        let every = workspaces.iter().map(|w| w.auto_sync_mins).filter(|m| *m > 0).min();
+        if every.is_some_and(|m| self.ingested.is_none_or(|at| now - at >= i64::from(m) * 60_000)) {
+            self.ingested = Some(now);
+            news.changed |= ingest::run(&store, &self.paths, &cfg, false)?.items_inserted > 0;
+        }
+        for ws in workspaces {
+            let meta = workspace::load_workspace_state(&self.paths, &ws.name);
+            let tried = self.pulled.get(&ws.name).is_some_and(|at| now - at < i64::from(ws.auto_sync_mins) * 60_000);
+            if matches!(self.scope, Scope::All) && !tried && due(&meta, ws.auto_sync_mins, now) {
+                self.pulled.insert(ws.name.clone(), now);
+                match workspace::sync_all_workspaces(&store, &self.paths, &cfg, Some(&ws.name)) {
+                    Ok(_) => news.changed = true,
+                    Err(e) => news.problems.push(format!("sync {}: {e:#}", ws.name)),
+                }
+            }
+            let queued: bool = store.conn.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE workspace=?1)", [&ws.name], |r| r.get(0))?;
+            if !queued {
+                continue;
+            }
+            match flush(&store, &self.paths, &cfg, &ws.name) {
+                Ok(done) => {
+                    news.changed |= done.sent + done.removed > 0 || !done.problems.is_empty();
+                    news.problems.extend(done.stopped);
+                    news.problems.extend(done.problems);
+                }
+                Err(e) => news.problems.push(format!("sync {}: {e:#}", ws.name)),
+            }
+        }
+        Ok(news)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{self, RemoteWorkspaceCfg};
+    use crate::model::{AgentKind, ItemKind, ParsedItem, SegmentMeta};
+    use crate::store::SegmentUpsert;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Hub {
+        /// source -> (rev, turns)
+        sessions: HashMap<String, (i64, Vec<Value>)>,
+        tombs: HashMap<String, i64>,
+        /// (method, source, body) of every request.
+        requests: Vec<(String, String, Value)>,
+        /// Answer everything with this status and change nothing.
+        refuse: Option<u16>,
+        /// Apply the next request and hang up without an answer.
+        lose_answer: bool,
+    }
+
+    type During = Box<dyn FnMut(&str) + Send>;
+
+    impl Hub {
+        /// The server's rules (frag-server: PUT/DELETE by source).
+        fn answer(&mut self, method: &str, source: &str, body: &Value) -> (u16, Value) {
+            let rev = body["rev"].as_i64().unwrap();
+            let stale = |current: i64, deleted: bool| (410, json!({"error":"stale_rev","current_rev":current,"deleted":deleted}));
+            if method == "DELETE" {
+                if let Some((have, _)) = self.sessions.get(source)
+                    && rev < *have
+                {
+                    return stale(*have, false);
+                }
+                self.sessions.remove(source);
+                let tomb = self.tombs.entry(source.into()).or_default();
+                *tomb = (*tomb).max(rev);
+                return (200, json!({"rev": *tomb, "deleted": true}));
+            }
+            if let Some(&tomb) = self.tombs.get(source)
+                && rev <= tomb
+            {
+                return stale(tomb, true);
+            }
+            let have = self.sessions.get(source).map(|(r, t)| (*r, t.len()));
+            if let Some((current, len)) = have {
+                if rev == current {
+                    return (200, json!({"id": format!("snap-{source}"), "version": rev, "turns": len}));
+                }
+                if rev < current {
+                    return stale(current, false);
+                }
+            }
+            let from = body["from_turn"].as_u64().unwrap() as usize;
+            let len = have.map_or(0, |(_, len)| len);
+            if from > len {
+                return (409, json!({"error":"turn_gap","have":len}));
+            }
+            let session = self.sessions.entry(source.into()).or_default();
+            session.0 = rev;
+            session.1.truncate(from);
+            session.1.extend(body["turns"].as_array().unwrap().iter().cloned());
+            self.tombs.remove(source);
+            (200, json!({"id": format!("snap-{source}"), "version": rev, "turns": session.1.len()}))
+        }
+    }
+
+    fn serve(hub: Arc<Mutex<Hub>>, during: Arc<Mutex<Option<During>>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                        break;
+                    }
+                    let header = header.to_ascii_lowercase();
+                    if let Some(v) = header.strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    if header.starts_with("expect:") {
+                        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let source = path.rsplit('/').next().unwrap_or_default().to_string();
+                if let Some(hook) = during.lock().unwrap().as_mut() {
+                    hook(&method);
+                }
+                let (status, reply) = {
+                    let mut hub = hub.lock().unwrap();
+                    hub.requests.push((method.clone(), source.clone(), body.clone()));
+                    match hub.refuse {
+                        Some(status) => (status, json!({"error": "the hub is broken"})),
+                        None => {
+                            let answer = hub.answer(&method, &source, &body);
+                            if std::mem::take(&mut hub.lose_answer) {
+                                continue;
+                            }
+                            answer
+                        }
+                    }
+                };
+                let reply = reply.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    struct Team {
+        dir: tempfile::TempDir,
+        paths: Paths,
+        cfg: Config,
+        store: Store,
+        hub: Arc<Mutex<Hub>>,
+        during: Arc<Mutex<Option<During>>>,
+        sid: String,
+        segment: String,
+        turns: usize,
+    }
+
+    fn join(paths: &Paths, url: &str) -> Config {
+        let ws = RemoteWorkspaceCfg { name: "eng".into(), url: url.into(), role: "rw".into(), ..Default::default() };
+        config::save_remote_workspace(paths, &ws).unwrap();
+        config::save_workspace_token(paths, "eng", "frag_ws_testtoken1234567890").unwrap();
+        Config::load(paths).unwrap()
+    }
+
+    fn item(n: usize, kind: ItemKind, text: &str, ts: i64) -> ParsedItem {
+        ParsedItem { source_ref: n.to_string(), kind, text: Some(text.into()), tool: None, ts: Some(ts), starts_turn: kind == ItemKind::User }
+    }
+
+    /// A session shared with the team, holding one user turn.
+    fn team() -> Team {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open(&paths.db).unwrap();
+        let hub = Arc::new(Mutex::new(Hub::default()));
+        let during = Arc::new(Mutex::new(None));
+        let cfg = join(&paths, &serve(hub.clone(), during.clone()));
+        let sid = store.create_session_in("Fix the pelican", "", "frag", "eng", "ro").unwrap();
+        let segment = store
+            .upsert_segment(&SegmentUpsert {
+                agent: AgentKind::Claude,
+                native_id: "n1",
+                transcript_path: "/nonexistent/n1.jsonl",
+                cwd: "",
+                meta: &SegmentMeta::default(),
+            })
+            .unwrap();
+        store.attach_segment(&segment, &sid).unwrap();
+        let mut t = Team { dir, paths, cfg, store, hub, during, sid, segment, turns: 0 };
+        t.say("find the pelican bug");
+        t.want(Want::Shared);
+        t
+    }
+
+    impl Team {
+        fn say(&mut self, text: &str) {
+            self.add(ItemKind::User, text, 1_700_000_000_000);
+        }
+
+        fn add(&mut self, kind: ItemKind, text: &str, ts: i64) {
+            self.turns += 1;
+            self.store.insert_items(&self.segment, &[item(self.turns, kind, text, ts)]).unwrap();
+            self.store.refresh_segment_stats(&self.segment).unwrap();
+        }
+
+        fn want(&self, wish: Want) {
+            want(&self.store, "eng", Kind::Session, &self.sid, wish).unwrap();
+        }
+
+        fn private(&self) {
+            withdraw(&self.store, &self.sid).unwrap();
+            self.store.set_session_workspace_sync(&self.sid, "private", None, 0, 0).unwrap();
+        }
+
+        fn flush(&self) -> Flushed {
+            self.flush_at(now_ms())
+        }
+
+        fn flush_at(&self, now: i64) -> Flushed {
+            flush_at(&self.store, &self.paths, &self.cfg, "eng", now).unwrap()
+        }
+
+        fn requests(&self) -> Vec<(String, String, Value)> {
+            std::mem::take(&mut self.hub.lock().unwrap().requests)
+        }
+
+        fn server_texts(&self) -> Option<Vec<String>> {
+            let hub = self.hub.lock().unwrap();
+            let (_, turns) = hub.sessions.get(&self.sid)?;
+            Some(turns.iter().map(|t| t["text"].as_str().unwrap().to_string()).collect())
+        }
+
+        fn last_error(&self) -> Option<String> {
+            self.store.conn.query_row("SELECT last_error FROM outbox", [], |r| r.get(0)).unwrap()
+        }
+
+        fn rev(&self) -> i64 {
+            self.store.conn.query_row("SELECT rev FROM outbox", [], |r| r.get(0)).unwrap()
+        }
+    }
+
+    #[test]
+    fn offline_then_online() {
+        let mut t = team();
+        assert_eq!(t.flush().sent, 1);
+        t.requests();
+        t.hub.lock().unwrap().refuse = Some(500);
+        for text in ["two", "three", "four"] {
+            t.say(text);
+        }
+        let failed = t.flush();
+        assert_eq!(failed.sent, 0);
+        assert!(failed.problems[0].contains("the hub is broken"), "{:?}", failed.problems);
+        assert!(t.last_error().unwrap().contains("HTTP 500: the hub is broken"));
+        t.requests();
+        t.hub.lock().unwrap().refuse = None;
+        assert_eq!(t.flush_at(now_ms() + 61_000).sent, 1);
+        let requests = t.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].2["from_turn"], 1);
+        assert_eq!(requests[0].2["turns"].as_array().unwrap().len(), 3);
+        assert_eq!(t.server_texts().unwrap(), ["find the pelican bug", "two", "three", "four"]);
+        assert_eq!(t.last_error(), None);
+        assert_eq!(waiting(&t.store, "eng", &t.sid).unwrap(), None);
+        let session = t.store.session(&t.sid).unwrap();
+        assert_eq!(session.remote_snap_id, Some(format!("snap-{}", t.sid)));
+        // Nothing changed: nothing is sent.
+        assert_eq!(t.flush().sent, 0);
+        assert!(t.requests().is_empty());
+    }
+
+    #[test]
+    fn a_server_that_is_away_keeps_the_entry() {
+        let mut t = team();
+        t.cfg = join(&t.paths, "http://127.0.0.1:1");
+        let failed = t.flush();
+        assert_eq!(failed.sent, 0);
+        assert!(t.last_error().is_some());
+        assert!(waiting(&t.store, "eng", &t.sid).unwrap().is_some());
+    }
+
+    #[test]
+    fn rewound_session_loses_its_tail() {
+        let t = team();
+        let all: Vec<_> = (1..=4).map(|n| item(n, ItemKind::User, &format!("turn {n}"), 1_700_000_000_000)).collect();
+        let agy = t
+            .store
+            .upsert_segment(&SegmentUpsert {
+                agent: AgentKind::Agy,
+                native_id: "a1",
+                transcript_path: "/nonexistent/a1.db",
+                cwd: "",
+                meta: &SegmentMeta::default(),
+            })
+            .unwrap();
+        t.store.attach_segment(&agy, &t.sid).unwrap();
+        t.store.sync_chat_snapshot(&agy, &all).unwrap();
+        t.store.refresh_segment_stats(&agy).unwrap();
+        t.flush();
+        assert_eq!(t.server_texts().unwrap().len(), 5);
+        t.requests();
+        t.store.sync_chat_snapshot(&agy, &all[..2]).unwrap();
+        t.store.refresh_segment_stats(&agy).unwrap();
+        t.flush();
+        assert_eq!(t.server_texts().unwrap().len(), 3);
+        let requests = t.requests();
+        assert_eq!(requests[0].2["from_turn"], 3);
+        assert_eq!(requests[0].2["turns"], json!([]));
+    }
+
+    #[test]
+    fn private_wins_while_the_upload_is_under_way() {
+        let t = team();
+        let (db, sid) = (t.paths.db.clone(), t.sid.clone());
+        *t.during.lock().unwrap() = Some(Box::new(move |method| {
+            if method == "PUT" {
+                let store = Store::open(&db).unwrap();
+                withdraw(&store, &sid).unwrap();
+                store.set_session_workspace_sync(&sid, "private", None, 0, 0).unwrap();
+            }
+        }));
+        let done = t.flush();
+        assert_eq!((done.sent, done.removed), (1, 1), "{done:?}");
+        assert_eq!(t.server_texts(), None);
+        let session = t.store.session(&t.sid).unwrap();
+        assert_eq!((session.share_mode.as_str(), session.remote_snap_id), ("private", None));
+    }
+
+    #[test]
+    fn private_wins_offline() {
+        let mut t = team();
+        t.flush();
+        let url = t.cfg.workspaces.remote[0].url.clone();
+        t.cfg = join(&t.paths, "http://127.0.0.1:1");
+        t.private();
+        t.flush();
+        assert!(t.server_texts().is_some());
+        t.cfg = join(&t.paths, &url);
+        assert_eq!(t.flush_at(now_ms() + 61_000).removed, 1);
+        assert_eq!(t.server_texts(), None);
+    }
+
+    #[test]
+    fn private_wins_before_a_stale_retry() {
+        let t = team();
+        t.hub.lock().unwrap().lose_answer = true;
+        t.flush();
+        assert!(t.server_texts().is_some(), "the server took it, only the answer was lost");
+        t.private();
+        t.requests();
+        t.flush();
+        t.flush_at(now_ms() + 61 * 60_000);
+        assert_eq!(t.requests().iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["DELETE"]);
+        assert_eq!(t.server_texts(), None);
+    }
+
+    #[test]
+    fn a_session_made_private_without_a_wish_is_still_removed() {
+        let t = team();
+        t.flush();
+        t.store.set_session_workspace_sync(&t.sid, "private", None, 0, 0).unwrap();
+        assert_eq!(t.flush().removed, 1);
+        assert_eq!(t.server_texts(), None);
+    }
+
+    #[test]
+    fn shared_again_after_removal_sends_everything() {
+        let t = team();
+        t.flush();
+        t.private();
+        t.flush();
+        t.store.set_session_workspace(&t.sid, "eng", "ro").unwrap();
+        t.want(Want::Shared);
+        assert_eq!(t.flush().sent, 1);
+        assert_eq!(t.server_texts().unwrap(), ["find the pelican bug"]);
+    }
+
+    #[test]
+    fn a_lost_answer_and_a_new_turn_resend_the_tail() {
+        let mut t = team();
+        t.hub.lock().unwrap().lose_answer = true;
+        t.flush();
+        let lost = t.rev();
+        t.say("two");
+        t.flush_at(now_ms() + 61_000);
+        assert!(t.rev() > lost, "a changed dialog never reuses a rev");
+        assert_eq!(t.server_texts().unwrap(), ["find the pelican bug", "two"]);
+    }
+
+    #[test]
+    fn a_gap_goes_back_to_what_the_server_has() {
+        let mut t = team();
+        t.flush();
+        t.hub.lock().unwrap().sessions.clear();
+        t.say("two");
+        t.requests();
+        assert_eq!(t.flush().sent, 1);
+        let from: Vec<_> = t.requests().iter().map(|r| r.2["from_turn"].clone()).collect();
+        assert_eq!(from, [json!(1), json!(0)]);
+        assert_eq!(t.server_texts().unwrap(), ["find the pelican bug", "two"]);
+    }
+
+    #[test]
+    fn a_stale_rev_is_raised_above_the_server() {
+        let t = team();
+        t.hub.lock().unwrap().sessions.insert(t.sid.clone(), (40, Vec::new()));
+        assert_eq!(t.flush().sent, 1);
+        assert_eq!(t.rev(), 41);
+    }
+
+    #[test]
+    fn a_session_removed_on_the_server_stays_removed() {
+        let mut t = team();
+        t.flush();
+        {
+            let mut hub = t.hub.lock().unwrap();
+            hub.sessions.clear();
+            hub.tombs.insert(t.sid.clone(), 40);
+        }
+        t.say("two");
+        let done = t.flush();
+        assert!(done.problems[0].contains("removed on the server"), "{done:?}");
+        assert_eq!(t.server_texts(), None);
+        assert_eq!(t.store.session(&t.sid).unwrap().share_mode, "private");
+    }
+
+    #[test]
+    fn a_half_turn_waits_ten_seconds() {
+        let mut t = team();
+        t.add(ItemKind::Assistant, "looking", now_ms());
+        assert_eq!(t.flush().sent, 0);
+        assert!(t.requests().is_empty());
+        assert_eq!(t.flush_at(now_ms() + QUIET_MS).sent, 1);
+    }
+
+    #[test]
+    fn only_the_dialog_is_sent_and_a_secret_stays_local() {
+        let mut t = team();
+        t.add(ItemKind::Reasoning, "private thoughts", 1_700_000_000_000);
+        t.add(ItemKind::Assistant, "done in /home/alice/repo", 1_700_000_000_000);
+        t.flush();
+        assert_eq!(t.server_texts().unwrap(), ["find the pelican bug", "done in <home>/repo"]);
+        t.requests();
+        t.say("the key is sk-ant-api03-SuperSecretKey9876543210");
+        let done = t.flush();
+        assert!(done.problems[0].contains("secret_blocked"), "{done:?}");
+        assert!(!done.problems[0].contains("SuperSecret"), "{done:?}");
+        assert!(t.requests().is_empty());
+        assert_eq!(t.store.session(&t.sid).unwrap().sync_status, "secret_blocked");
+        // Told once; redacting it is a change and sends it.
+        assert!(t.flush().problems.is_empty());
+        t.store.set_session_redact_on_push(&t.sid, true).unwrap();
+        t.want(Want::Shared);
+        assert_eq!(t.flush().sent, 1);
+        assert!(t.server_texts().unwrap()[2].contains("[REDACTED"));
+        assert_eq!(t.store.session(&t.sid).unwrap().sync_status, "");
+    }
+
+    #[test]
+    fn two_processes_sync_once() {
+        let t = team();
+        let (paths, cfg) = (t.paths.clone(), t.cfg.clone());
+        let second = Arc::new(Mutex::new(None));
+        let seen = second.clone();
+        *t.during.lock().unwrap() = Some(Box::new(move |_| {
+            let store = Store::open(&paths.db).unwrap();
+            *seen.lock().unwrap() = Some(flush(&store, &paths, &cfg, "eng").unwrap().busy);
+        }));
+        assert_eq!(t.flush().sent, 1);
+        assert_eq!(*second.lock().unwrap(), Some(true));
+        assert_eq!(t.requests().len(), 1);
+    }
+
+    #[test]
+    fn backoff_after_failures() {
+        let t = team();
+        t.hub.lock().unwrap().refuse = Some(503);
+        let mut now = now_ms();
+        t.flush_at(now);
+        for minutes in [1, 5, 15, 60, 60] {
+            t.requests();
+            t.flush_at(now + minutes * 60_000 - 1);
+            assert!(t.requests().is_empty(), "before {minutes} min");
+            now += minutes * 60_000;
+            t.flush_at(now);
+            assert_eq!(t.requests().len(), 1, "after {minutes} min");
+        }
+        // What the user asks for is tried at once.
+        t.want(Want::Shared);
+        t.flush_at(now);
+        assert_eq!(t.requests().len(), 1);
+    }
+
+    #[test]
+    fn a_revoked_token_stops_and_says_so() {
+        let mut t = team();
+        t.hub.lock().unwrap().refuse = Some(401);
+        let stopped = t.flush().stopped.unwrap();
+        assert!(stopped.contains("rejected the token") && stopped.contains("frag workspace join"), "{stopped}");
+        t.requests();
+        t.say("two");
+        assert!(t.flush_at(now_ms() + 3_600_000).stopped.is_some());
+        assert!(t.requests().is_empty());
+        assert!(!due(&workspace::load_workspace_state(&t.paths, "eng"), 5, now_ms()));
+    }
+
+    #[test]
+    fn periodic_sync_is_due_after_the_interval() {
+        let mut meta = WorkspaceRuntimeMeta::default();
+        assert!(due(&meta, 5, 1_000_000));
+        meta.last_synced_at = Some(1_000_000);
+        assert!(!due(&meta, 5, 1_000_000 + 299_999));
+        assert!(due(&meta, 5, 1_000_000 + 300_000));
+        assert!(!due(&meta, 0, 9_000_000));
+    }
+
+    #[test]
+    fn a_host_looks_after_the_workspace_of_its_session() {
+        let t = team();
+        let _ = &t.dir;
+        let round = |sid: &str| {
+            let mut runner = Runner {
+                paths: t.paths.clone(),
+                scope: Scope::Session(sid.into()),
+                ingested: None,
+                pulled: HashMap::new(),
+                said: Vec::new(),
+            };
+            runner.round(now_ms()).unwrap()
+        };
+        let other = t.store.create_session("Personal", "", "frag").unwrap();
+        assert!(!round(&other).changed);
+        assert!(t.requests().is_empty());
+        assert!(round(&t.sid).changed);
+        let requests = t.requests();
+        assert_eq!(requests.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["PUT"]);
+    }
+
+    /// Against the real server: \`cargo build -p frag-server\`, then run with
+    /// \`FRAG_TEST_DATABASE_URL\` pointing at an empty throwaway database.
+    #[test]
+    #[ignore = "needs FRAG_TEST_DATABASE_URL and a built frag-server"]
+    fn the_real_server_takes_rewinds_and_removes() {
+        use std::process::{Command, Stdio};
+        struct Server(std::process::Child);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let database = std::env::var("FRAG_TEST_DATABASE_URL").expect("FRAG_TEST_DATABASE_URL");
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let bind = format!("127.0.0.1:{port}");
+        let _server = Server(
+            Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/frag-server"))
+                .args(["--bind", &bind, "--database-url", &database])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        for _ in 0..200 {
+            if std::net::TcpStream::connect(&bind).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let url = format!("http://{bind}");
+        let mut t = team();
+        let jar = t.dir.path().join("cookies");
+        let post = |path: &str, body: Value| -> Value {
+            let out = Command::new("curl")
+                .args(["-sS", "--fail-with-body", "-H", "Content-Type: application/json", "-b"])
+                .arg(&jar)
+                .arg("-c")
+                .arg(&jar)
+                .args(["-d", &body.to_string(), &format!("{url}{path}")])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{path}: {}", String::from_utf8_lossy(&out.stdout));
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        post("/admin/api/setup", json!({"username":"tester","password":"throwaway-password","workspace_id":"eng"}));
+        let token = post("/admin/api/workspaces/eng/tokens", json!({"actor":"tester","role":"rw"}))["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        t.cfg = join(&t.paths, &url);
+        config::save_workspace_token(&t.paths, "eng", &token).unwrap();
+        let remote = t.cfg.workspaces.remote[0].clone();
+        let hits = |query: &str| -> usize {
+            let body = json!({"query": query, "kinds": ["session"]});
+            let (status, reply) = workspace::request(&remote, &token, "POST", "/v1/workspaces/eng/search", &body).unwrap();
+            assert_eq!(status, 200, "{reply}");
+            serde_json::from_str::<Value>(&reply).unwrap()["hits"].as_array().unwrap().len()
+        };
+
+        t.say("the flamingo turn");
+        let done = t.flush();
+        assert_eq!(done.sent, 1, "{done:?}");
+        assert_eq!(hits("flamingo"), 1);
+        let gone = t.turns.to_string();
+        t.store.conn.execute("DELETE FROM items WHERE source_ref=?1", [gone]).unwrap();
+        let done = t.flush();
+        assert_eq!(done.sent, 1, "{done:?}");
+        assert_eq!((hits("flamingo"), hits("pelican")), (0, 1));
+        t.private();
+        let done = t.flush();
+        assert_eq!(done.removed, 1, "{done:?}");
+        assert_eq!(hits("pelican"), 0);
+    }
+}

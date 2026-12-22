@@ -6,6 +6,7 @@ use crate::ingest;
 use crate::launch;
 use crate::memory::{self, MemoryTier, QueryOpts};
 use crate::trash;
+use crate::sync;
 use crate::workspace::{self, JoinOpts, PublishNoteInput, ShareSessionOpts};
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{SessionFilter, SessionRow, Store, Visibility};
@@ -1061,6 +1062,10 @@ pub fn workspace_sync(name: Option<String>) -> Result<()> {
             r.notes_synced,
             r.sessions_synced,
         );
+        let queue = sync::flush(&ctx.store, &ctx.paths, &ctx.cfg, &r.workspace)?;
+        for problem in queue.stopped.iter().chain(&queue.problems) {
+            println!("  {}", plain(problem));
+        }
     }
     Ok(())
 }
@@ -1484,18 +1489,17 @@ pub fn session_share(opts: ShareSessionOpts) -> Result<()> {
         );
         return Ok(());
     }
-    let rec = out.record.context("missing created shared session record")?;
-    println!(
-        "shared session {} -> workspace '{}' as {} (mode={}, v{}, turns={}, redacted={}, stripped={})",
-        id,
-        plain(&ws_name),
-        plain(&rec.id),
-        plain(&rec.access_mode),
-        rec.version,
-        out.turn_count,
-        out.redacted_count,
-        out.stripped_count,
-    );
+    let ws = plain(&ws_name);
+    match sync::waiting(&ctx.store, &ws_name, &out.session_id)? {
+        None => println!(
+            "shared session {id} -> workspace '{ws}' (turns={}, redacted={}, stripped={}); it is kept up to date",
+            out.turn_count, out.redacted_count, out.stripped_count
+        ),
+        Some(why) => {
+            let why = out.flushed.and_then(|f| f.stopped).unwrap_or(why);
+            println!("session {id} is queued for workspace '{ws}', not uploaded yet: {}", plain(&why));
+        }
+    }
     Ok(())
 }
 
@@ -1574,52 +1578,6 @@ pub fn session_unlock(snap_id: String, ws_name: String, force: bool) -> Result<(
     let _reservation = if force { None } else { Some(reserve_workspace_snapshot(&ctx, &ws_name, &snap_id)?) };
     workspace::unlock_session(&ctx.store, &ctx.paths, &ctx.cfg, &ws_name, &snap_id, force)?;
     println!("unlocked {} in workspace '{}'", plain(&snap_id), plain(&ws_name));
-    Ok(())
-}
-
-pub fn session_push(snap_id: String, ws_name: String, session_id: Option<String>, redact: bool) -> Result<()> {
-    let mut ctx = Ctx::open()?;
-    ctx.refresh()?;
-    let (effective_snap, resolved) = match session_id {
-        Some(local_arg) => (snap_id, ctx.store.resolve_session(&local_arg)?),
-        None => {
-            if let Ok(local_sid) = ctx.store.resolve_session(&snap_id)
-                && let Ok(sess) = ctx.store.session(&local_sid)
-                && sess.workspace.eq_ignore_ascii_case(&ws_name)
-            {
-                let target_snap = sess.remote_snap_id.clone().unwrap_or_else(|| local_sid.clone());
-                (target_snap, local_sid)
-            } else if let Some(linked) = ctx.store.session_by_remote_snap(&ws_name, &snap_id)? {
-                (snap_id, linked.id)
-            } else {
-                bail!(
-                    "cannot resolve local session for '{}' in workspace '{}'; pass --session <local_sid>",
-                    plain(&snap_id),
-                    plain(&ws_name),
-                );
-            }
-        }
-    };
-    let _local = launch::ActiveSessionLock::try_acquire(&ctx.paths, &resolved)?;
-    let _snapshot = launch::ActiveSessionLock::try_acquire_workspace(&ctx.paths, &ws_name, &effective_snap)?;
-    launch::check_workspace_links(&ctx.store, &ctx.paths, &ws_name, &effective_snap, Some(&resolved))?;
-    let updated = workspace::push_session(
-        &ctx.store,
-        &ctx.paths,
-        &ctx.cfg,
-        &ws_name,
-        &effective_snap,
-        &resolved,
-        redact,
-    )?;
-    println!(
-        "pushed local session {} -> {} in workspace '{}' (v{}, {} turns)",
-        short(&resolved),
-        plain(&updated.id),
-        plain(&ws_name),
-        updated.version,
-        updated.turns.len(),
-    );
     Ok(())
 }
 

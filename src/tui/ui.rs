@@ -629,7 +629,6 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
                     let placeholder = s.title == "untitled" || s.title == PLACEHOLDER_TITLE;
                     let badge = match s.sync_status.as_str() {
                         "secret_blocked" => Some((" [secret blocked]", theme::err())),
-                        "conflict" => Some((" [conflict]", theme::warn())),
                         _ => session_badge(app, &s.id),
                     };
                     let badge_w = badge.map_or(0, |(b, _)| b.chars().count());
@@ -1377,10 +1376,9 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                     let h = v.len() as u16 + 3;
                     ("Secret detected — sync paused", true, v, 78, h)
                 }
-                ShareSessionMode::Share { share_mode, redact, field: active_field, scan, .. } => {
+                ShareSessionMode::Share { redact, field: active_field, scan, .. } => {
                     let danger = scan.error.is_some() || (!scan.clean && !*redact);
                     let ws_val = s.selected_workspace().to_string();
-                    let mode_label = if share_mode == "rw" { "Shared (rw)" } else { "Shared (ro)" };
                     let gate_line = if let Some(error) = &scan.error {
                         Line::from(vec![
                             Span::styled("✗ ", theme::err()),
@@ -1417,8 +1415,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                             Span::styled(truncate(&s.title, iw.saturating_sub(12)), bold()),
                         ]),
                         field("Workspace", ws_val, *active_field == 0),
-                        field("Mode", mode_label.to_string(), *active_field == 1),
-                        field("Redact", if *redact { "ON" } else { "OFF" }.to_string(), *active_field == 2),
+                        field("Redact", if *redact { "ON" } else { "OFF" }.to_string(), *active_field == 1),
                         gate_line,
                         Line::raw(""),
                         Line::from(fit_hints(
@@ -1589,7 +1586,7 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
             Dialog::Divergence(_) if (2..4).contains(source) => select(*source - 2),
             Dialog::ShareSession(d) => match &d.kind {
                 ShareSessionMode::Recovery { .. } if (4..6).contains(source) => select(*source - 4),
-                ShareSessionMode::Share { .. } if (1..=3).contains(source) => select(*source - 1),
+                ShareSessionMode::Share { .. } if (1..=2).contains(source) => select(*source - 1),
                 _ => {}
             }
             Dialog::Pick(p) if *source >= 2 => {

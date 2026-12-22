@@ -1645,7 +1645,7 @@ fn origin_row(store: &Store, origin_session: Option<&str>) -> Option<SessionRow>
 fn team_publish_workspace(store: &Store, origin_session: Option<&str>) -> Option<String> {
     origin_row(store, origin_session)
         .filter(|s| {
-            s.share_mode != "private"
+            !s.stays_here()
                 && !s.workspace.trim().is_empty()
                 && !s.workspace.eq_ignore_ascii_case("personal")
         })

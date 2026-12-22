@@ -8,7 +8,7 @@
 use crate::config::{Config, Paths};
 use crate::memory::resolve_project;
 use crate::model::{ItemKind, now_ms};
-use crate::store::{SessionRow, Store};
+use crate::store::{NOT_HERE, SessionRow, Store};
 use crate::workspace::{self, WorkspaceRuntimeMeta};
 use crate::ingest;
 use anyhow::{Context, Result};
@@ -85,6 +85,10 @@ struct Sent {
     /// A PUT may have reached the server even when its reply was lost.
     put_sent: bool,
     destination: Option<Destination>,
+    /// The server the wish is about, also before anything was sent.
+    server: Option<String>,
+    /// The server a session that is `NOT_HERE` was shared with.
+    from: Option<String>,
     /// The server's id of the copy.
     snapshot: Option<String>,
     /// Copies other accounts or servers hold since the workspace was joined again. Only they can remove them.
@@ -133,19 +137,65 @@ fn needs_removal(rev: i64, sent: &Sent) -> bool {
 }
 
 /// Makes `now` the account the queue of `ws` sends to. What another one was sent stays with its session; what `now`
-/// was sent before counts again.
+/// was sent before counts again. Another server may belong to other people: what was not shared there stays here until
+/// the user shares it again.
 pub(crate) fn change_identity(store: &Store, ws: &str, now: &Destination) -> Result<()> {
-    let conn = store.immediate_tx()?;
+    let tx = store.immediate_tx()?;
+    change_rows(&tx, ws, now)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The same inside the transaction of a join. A wish that was never sent was about the server joined until now.
+pub(crate) fn joined(conn: &rusqlite::Connection, ws: &str, previous_url: Option<&str>, now: &Destination) -> Result<()> {
+    if let Some(url) = previous_url {
+        conn.execute(
+            "UPDATE outbox SET sent_json=json_set(sent_json,'$.server',?2) WHERE workspace=?1 AND kind='session'
+             AND json_extract(sent_json,'$.server') IS NULL AND json_extract(sent_json,'$.destination.url') IS NULL",
+            params![ws, url.trim_end_matches('/')],
+        )?;
+    }
+    change_rows(conn, ws, now)
+}
+
+fn change_rows(conn: &rusqlite::Connection, ws: &str, now: &Destination) -> Result<()> {
     let mut st = conn.prepare("SELECT key FROM outbox WHERE workspace=?1 AND kind='session'")?;
     for key in st.query_map([ws], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()? {
-        let Some(mut row) = row(&conn, ws, &key)? else { continue };
-        let mut others = std::mem::take(&mut row.sent.others);
-        let earlier = others.iter().position(|o| o.sent.destination.as_ref() == Some(now));
-        match &row.sent.destination {
-            Some(saved) if saved != now => {}
-            None if !may_have_copy(&row.sent) && earlier.is_some() => {}
-            _ => continue,
+        let Some(mut row) = row(conn, ws, &key)? else { continue };
+        let server = row.sent.server.take().or_else(|| row.sent.destination.as_ref().map(|d| d.url.clone()));
+        let known = server.as_deref() == Some(now.url.as_str());
+        let earlier = row.sent.others.iter().position(|o| o.sent.destination.as_ref() == Some(now));
+        let swap = match &row.sent.destination {
+            Some(saved) => saved != now,
+            None => !may_have_copy(&row.sent) && earlier.is_some(),
+        };
+        if known && !swap { continue; }
+        let mut from = row.sent.from.take();
+        if row.want == Want::Shared && let Some(old) = server.filter(|_| !known) {
+            let held = conn.query_row("SELECT sync_status=?2 FROM sessions WHERE id=?1", params![key, NOT_HERE], |r| r.get(0))
+                .optional()?.unwrap_or(false);
+            let back = held && from.as_deref() == Some(now.url.as_str())
+                || row.sent.others.iter().any(|o| !o.gone && o.sent.destination.as_ref().is_some_and(|d| d.url == now.url));
+            if back {
+                from = None;
+            } else if !held {
+                from = Some(old);
+            }
+            if back == held {
+                let status = if back { "" } else { NOT_HERE };
+                conn.execute("UPDATE sessions SET sync_status=?2 WHERE id=?1 AND share_mode!='private'", params![key, status])?;
+            }
         }
+        if !swap {
+            (row.sent.server, row.sent.from) = (Some(now.url.clone()), from);
+            row.sent.blocked.clear();
+            conn.execute(
+                "UPDATE outbox SET sent_json=?3 WHERE workspace=?1 AND kind='session' AND key=?2",
+                params![ws, key, serde_json::to_string(&row.sent)?],
+            )?;
+            continue;
+        }
+        let mut others = std::mem::take(&mut row.sent.others);
         let earlier = earlier.map(|i| others.remove(i));
         if may_have_copy(&row.sent) {
             if row.sent.snapshot.is_none() {
@@ -164,7 +214,8 @@ pub(crate) fn change_identity(store: &Store, ws: &str, now: &Destination) -> Res
                 (same.map(|o| o.rev).max().unwrap_or(0) + 1, Sent::default())
             }
         };
-        sent.others = others;
+        (sent.others, sent.server, sent.from) = (others, Some(now.url.clone()), from);
+        sent.blocked.clear();
         conn.execute("UPDATE sessions SET remote_snap_id=?2 WHERE id=?1", params![key, sent.snapshot])?;
         conn.execute(
             "UPDATE outbox SET rev=?3, sent_json=?4, next_at=0, tries=0, last_error=NULL
@@ -172,9 +223,23 @@ pub(crate) fn change_identity(store: &Store, ws: &str, now: &Destination) -> Res
             params![ws, key, rev, serde_json::to_string(&sent)?],
         )?;
     }
-    drop(st);
-    conn.commit()?;
     Ok(())
+}
+
+/// The joined server is the one at `url`, too: what was shared there goes on.
+fn same_server(conn: &rusqlite::Connection, ws: &str, url: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE sessions SET sync_status='' WHERE sync_status=?3 AND id IN
+         (SELECT key FROM outbox WHERE workspace=?1 AND kind='session' AND want='shared' AND json_extract(sent_json,'$.from')=?2)",
+        params![ws, url, NOT_HERE],
+    )?;
+    Ok(())
+}
+
+/// The server that gave the id `snapshot` to an earlier copy of this session.
+fn server_of(sent: &Sent, snapshot: &str) -> Option<String> {
+    sent.others.iter().find(|o| o.sent.snapshot.as_deref() == Some(snapshot))
+        .and_then(|o| o.sent.destination.as_ref()).map(|d| d.url.clone())
 }
 
 /// The server showed the copy `snapshot` to the account that sent it, at another address: the copy is this row's own.
@@ -187,7 +252,7 @@ fn same_copy(conn: &rusqlite::Connection, ws: &str, key: &str, now: &Destination
     let other = row.sent.others.remove(i);
     if !may_have_copy(&row.sent) {
         row.rev = if row.want == Want::Removed { other.sent.rev + 1 } else { other.rev };
-        row.sent = Sent { destination: Some(now.clone()), others: row.sent.others, ..other.sent };
+        row.sent = Sent { destination: Some(now.clone()), server: Some(now.url.clone()), from: None, others: row.sent.others, ..other.sent };
         conn.execute("UPDATE sessions SET remote_snap_id=?2 WHERE id=?1 AND share_mode!='private'", params![key, snapshot])?;
     }
     conn.execute(
@@ -251,8 +316,8 @@ pub(crate) fn keep_private(store: &Store, key: &str) -> Result<()> {
 pub(crate) fn shared_with(store: &Store, key: &str) -> Result<Option<String>> {
     Ok(store.conn.query_row(
         "SELECT o.workspace FROM outbox o JOIN sessions s ON s.id=o.key
-         WHERE o.kind='session' AND o.key=?1 AND o.want='shared' AND s.share_mode!='private'",
-        [key],
+         WHERE o.kind='session' AND o.key=?1 AND o.want='shared' AND s.share_mode!='private' AND s.sync_status!=?2",
+        params![key, NOT_HERE],
         |r| r.get(0),
     ).optional()?)
 }
@@ -274,6 +339,10 @@ pub(crate) fn withdraw_restored(
 ) -> Result<bool> {
     let tx = store.immediate_tx()?;
     let destination = Destination::new(&ws.url, actor);
+    // No other server knows this id.
+    if let Some(url) = row(&tx, &ws.name, key)?.and_then(|row| server_of(&row.sent, snapshot)) {
+        same_server(&tx, &ws.name, &url)?;
+    }
     if Some(actor) == current_actor {
         same_copy(&tx, &ws.name, key, &destination, snapshot)?;
     }
@@ -322,8 +391,9 @@ pub(crate) fn withdraw_restored(
 /// True when a session was ever queued for the team.
 pub fn any_shared(store: &Store, ws: &str) -> Result<bool> {
     Ok(store.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM outbox WHERE workspace=?1 AND want='shared')",
-        [ws],
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE workspace=?1 AND want='shared'
+         AND key NOT IN (SELECT id FROM sessions WHERE sync_status=?2))",
+        params![ws, NOT_HERE],
         |r| r.get(0),
     )?)
 }
@@ -724,6 +794,9 @@ impl Queue<'_> {
                     want(self.store, self.ws, Kind::Session, key, Want::Removed)?;
                     continue;
                 }
+                if session.sync_status == NOT_HERE {
+                    return Ok(Next::Row);
+                }
                 let may_have_copy = may_have_copy(&row.sent);
                 if session.hidden.is_some() && !may_have_copy {
                     return Ok(Next::Row);
@@ -828,6 +901,7 @@ impl Queue<'_> {
                                 "the server answered without a valid upload receipt");
                             self.uploaded(key, id)?;
                             // The same id: the server is the earlier one at another address.
+                            if let Some(url) = server_of(&row.sent, id) { same_server(&self.store.conn, self.ws, &url)?; }
                             row.sent.others.retain(|o| o.sent.snapshot.as_deref() != Some(id));
                             row.sent.snapshot = Some(id.to_string());
                             out.sent += 1;
@@ -1622,14 +1696,22 @@ mod tests {
     impl Team {
         /// The workspace is joined again: another address, another account.
         fn rejoin(&mut self, url: &str, actor: &str) {
+            let before = self.url();
             self.cfg = join(&self.paths, url);
             let mut state = workspace::load_workspace_state(&self.paths, "eng");
             state.actor = Some(actor.into());
             workspace::save_workspace_state(&self.paths, "eng", state).unwrap();
+            let tx = self.store.immediate_tx().unwrap();
+            joined(&tx, "eng", Some(&before), &Destination::new(url, actor)).unwrap();
+            tx.commit().unwrap();
         }
 
         fn url(&self) -> String {
             self.cfg.workspaces.remote[0].url.clone()
+        }
+
+        fn sync_status(&self) -> String {
+            self.store.session(&self.sid).unwrap().sync_status
         }
 
         fn state(&self) -> Option<RemovalState> {
@@ -1648,6 +1730,8 @@ mod tests {
         let texts = |hub: &Arc<Mutex<Hub>>| hub.lock().unwrap().sessions.get(&sid).map(|(_, turns)| turns.len());
         t.rejoin(&second_url, "bob");
         t.say("and the heron");
+        assert_eq!(t.flush().sent, 0);
+        share(&t.store, &t.sid, "eng").unwrap();
         let done = t.flush();
         assert_eq!((done.sent, done.problems.len()), (1, 0), "{done:?}");
         assert_eq!((texts(&t.hub), texts(&second)), (Some(1), Some(2)));
@@ -1675,6 +1759,53 @@ mod tests {
     }
 
     #[test]
+    fn another_server_gets_only_what_is_shared_again() {
+        let mut t = team();
+        let first = t.url();
+        // One is there, one still waits when the workspace is joined elsewhere.
+        assert_eq!(t.flush().sent, 1);
+        let waits = t.store.create_session_in("Waits", "", "frag", "eng", "ro").unwrap();
+        want(&t.store, "eng", Kind::Session, &waits, Want::Shared).unwrap();
+        let second = Arc::new(Mutex::new(Hub { name: "second-".into(), serve_detail: true, ..Hub::default() }));
+        let second_url = serve(second.clone(), Arc::default());
+        t.rejoin(&second_url, "alice");
+        t.say("and the heron");
+        for _ in 0..2 {
+            let done = flush_now(&t.store, &t.paths, &t.cfg, "eng").unwrap();
+            assert_eq!((done.sent, done.removed, done.problems.len()), (0, 0, 0), "{done:?}");
+            workspace::sync_all_workspaces(&t.store, &t.paths, &t.cfg, Some("eng")).unwrap();
+        }
+        assert!(second.lock().unwrap().requests.iter().all(|r| r.0 == "GET"));
+        assert_eq!(t.sync_status(), "not_here");
+        assert_eq!(t.store.session(&waits).unwrap().sync_status, "not_here");
+        assert!(!any_shared(&t.store, "eng").unwrap());
+        assert_eq!(shared_with(&t.store, &t.sid).unwrap(), None);
+        // To this server it is a personal session: its project tells the server nothing.
+        assert_eq!(t.store.private_or_personal_cwds_since(0).unwrap().len(), 1);
+        assert_eq!(t.server_texts().unwrap().len(), 1);
+
+        // Asked for: it goes there, the other one stays.
+        share(&t.store, &t.sid, "eng").unwrap();
+        assert_eq!((t.flush().sent, t.sync_status()), (1, String::new()));
+        assert_eq!(second.lock().unwrap().sessions.len(), 1);
+        // Back at the first server both are as they were.
+        t.rejoin(&first, "alice");
+        assert_eq!(t.flush().sent, 1);
+        assert_eq!((t.sync_status(), t.server_texts().unwrap().len()), (String::new(), 2));
+        assert_eq!(t.store.session(&waits).unwrap().sync_status, "");
+    }
+
+    #[test]
+    fn another_account_of_the_same_server_goes_on() {
+        let mut t = team();
+        assert_eq!(t.flush().sent, 1);
+        *t.hub.lock().unwrap() = Hub { name: "bobs-".into(), ..Hub::default() };
+        let url = t.url();
+        t.rejoin(&url, "bob");
+        assert_eq!((t.flush().sent, t.sync_status()), (1, String::new()));
+    }
+
+    #[test]
     fn a_confirmed_removal_asks_for_no_account() {
         let mut t = team();
         let first = t.url();
@@ -1688,8 +1819,10 @@ mod tests {
         assert!(second.lock().unwrap().requests.is_empty());
         share(&t.store, &t.sid, "eng").unwrap();
         assert_eq!(t.flush().sent, 1);
-        // Back at the first server: above the revision of the removal there.
+        // Back at the first server, where it was made private: again only when asked, above the revision of the removal.
         t.rejoin(&first, "alice");
+        assert_eq!((t.flush().sent, t.sync_status()), (0, "not_here".into()));
+        share(&t.store, &t.sid, "eng").unwrap();
         let done = t.flush();
         assert_eq!((done.sent, done.problems.len()), (1, 0), "{done:?}");
         assert_eq!(t.store.session(&t.sid).unwrap().share_mode, "ro");
@@ -1709,6 +1842,11 @@ mod tests {
             }
             t.say("and the heron");
             t.requests();
+            if !pull {
+                // Nothing showed yet that it is the same server.
+                assert_eq!((t.flush().sent, t.sync_status()), (0, "not_here".into()));
+                share(&t.store, &t.sid, "eng").unwrap();
+            }
             assert_eq!(t.flush().sent, 1);
             let put = t.requests().pop().unwrap().2;
             assert_eq!((put["rev"].as_i64(), put["from_turn"].as_u64()), (Some(rev + if pull { 1 } else { 2 }), Some(u64::from(pull))));

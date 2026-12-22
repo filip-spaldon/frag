@@ -117,7 +117,7 @@ pub fn coordinator_brief(
     }
     let cfg = Config::load(paths).ok()?;
     // The words of a private session do not go to the team's server.
-    let private = store.session(session).ok()?.share_mode == "private";
+    let private = store.session(session).ok()?.stays_here();
     let goal = (!private && !message.trim().is_empty()).then_some(message);
     workspace::team_project_brief(store, paths, &cfg, cwd, goal, now_ms).ok().flatten()
 }

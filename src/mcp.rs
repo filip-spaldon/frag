@@ -644,7 +644,7 @@ impl Server {
         for s in self
             .sessions(Some(root), Some(workspace.clone()), usize::MAX)?
             .iter()
-            .filter(|s| s.turns > 0 && (team.is_none() || (s.share_mode != "private" && s.sync_status != "secret_blocked")))
+            .filter(|s| s.turns > 0 && (team.is_none() || (!s.stays_here() && s.sync_status != "secret_blocked")))
             .take(BRIEF_SESSIONS)
         {
             sessions.push_str(&format!("- {}\n", snippet(&clean(&session_line(s)))));

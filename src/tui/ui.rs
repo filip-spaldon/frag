@@ -358,7 +358,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             if s.workspace != "personal" {
                 let action = match s.sync_status.as_str() {
                     "secret_blocked" => "Recover",
-                    _ if s.share_mode == "private" => "Share",
+                    _ if s.stays_here() => "Share",
                     _ => "Private",
                 };
                 items.push((app.ctx.cfg.keys.get(KeyAction::Share), action, 1));
@@ -699,6 +699,7 @@ fn draw_workspace_list(f: &mut Frame, area: Rect, app: &App, table_state: &mut r
                                     None => Span::styled("private", theme::dim()),
                                 },
                                 _ if s.sync_status == "secret_blocked" => Span::styled("not shared: secret", theme::err()),
+                                _ if s.stays_here() => Span::styled("not shared here", theme::dim()),
                                 _ => Span::styled("team", theme::ok()),
                             }),
                             WsCol::Agent => Cell::from(Line::from(theme::agent_codes(&s.chain))),
@@ -985,6 +986,10 @@ fn sharing_line(app: &App, s: &SessionRow) -> Option<Line<'static>> {
             let reason = crate::sync::blocked_reason(&app.ctx.store, &s.workspace, &s.id).ok().flatten();
             let reason = reason.map(|r| format!(" · {r}")).unwrap_or_default();
             Line::styled(format!("not shared: secret{reason}"), theme::err())
+        }
+        _ if s.stays_here() => {
+            let key = app.ctx.cfg.keys.get(KeyAction::Share);
+            Line::styled(format!("not shared here · was for another server · {key} shares it"), theme::dim())
         }
         _ => Line::styled(format!("team · {}", s.workspace), theme::ok()),
     })

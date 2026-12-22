@@ -8,7 +8,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - Crew permission policy (`src/crew/policy.rs`): shared request classification (`Read`, `OwnTool`,
   `Delegate`, `EditInside`, `CommandInside`, `Unclear`, `Outside`, `Sensitive`), five-mode /
   three-access decision table, symlink-aware project boundary checks, and `Access::Tests` test-file
-  matching.
+  matching. A command runs without a question only if its whole text is in a small plain grammar and
+  every program, option and operand is in a table; everything else asks.
 
 ### Removed
 - The old Crew engine, console, role settings and client-side crew snapshot sharing are paused

@@ -25,7 +25,7 @@
       "summary": "MCP Tool crew_diff",
       "kind": {
         "Tool": {
-          "server": "frag_b7b4dc94",
+          "server": "frag-crew",
           "name": "crew_diff"
         }
       },
@@ -136,8 +136,8 @@
       "summary": "MCP Tool crew_review",
       "kind": {
         "Tool": {
-          "server": "frag_b7b4dc94",
-          "name": "crew_review"
+          "server": "frag-crew",
+          "name": "crew_report"
         }
       },
       "cwd": "/home/u/Projects/frag",

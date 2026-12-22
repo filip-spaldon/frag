@@ -885,20 +885,37 @@ The crew is being rebuilt. `frag crew` prints `the crew is being rebuilt`. Legac
 rows remain in the database until the schema reset. Session listings and history hide old crew
 and role entries.
 
-- **Permission policy (`src/crew/policy.rs`, `src/crew/def.rs`)**: one pure classifier and
-  decision table for all agents (`Mode`: `ask`, `edits`, `auto`, `plan`, `bypass`; `Access`:
-  `read`, `tests`, `write`; `Class`: `Read`, `OwnTool`, `Delegate`, `EditInside`, `CommandInside`,
-  `Unclear`, `Outside`, `Sensitive`). Paths are compared after resolving symlinks and `.`/`..`
-  components (no other I/O). Shell commands are split on `&&`, `||`, `;`, `|`, `&` and newlines,
-  with the strictest part winning; `cd` updates the effective working directory across sequential
-  commands; substitutions and shell/env wrappers are classified recursively; write redirections
-  are classified as edits of their target; writes to `.git` and network tools are `Outside`;
-  publishing (`git push`, `gh release|pr create|pr merge`, `cargo|npm|pnpm publish`, `docker push`)
-  and `rm` outside the project are `Sensitive`; unknown requests classify as `Unclear` and are
-  never auto-allowed outside `bypass` (and become `Card` in `Auto`). `Access::Read` refuses
-  everything except `Read`, `OwnTool` and `Delegate` in every mode, `bypass` included.
-  `Access::Tests` limits file edits to test files (`tests/`, `test/`, `__tests__/`, `spec/`,
-  `*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*_tests.rs`); non-test edits become a card.
+- **Permission policy (`src/crew/policy.rs`, `src/crew/def.rs`)**: one classifier and decision table
+  for all agents (`Mode`: `ask`, `edits`, `auto`, `plan`, `bypass`; `Access`: `read`, `tests`,
+  `write`; `Class`, from harmless to strict: `Read`, `OwnTool`, `Delegate`, `EditInside`,
+  `CommandInside`, `Unclear`, `Outside`, `Sensitive`). Callers use `decide_request`. Its only I/O is
+  following links and listing folders for globs.
+  - **Paths** are compared after links are followed and `.`/`..` applied. Edits of `.git` are `Outside`.
+  - **Commands** are allowed only if the whole text is in a small plain grammar and every program,
+    option and operand is in a table; frag does not imitate a shell. The grammar: words of plain
+    characters, `'…'`, `"…"` without expansion, `*` and `?`, joined by `&&`, `||`, `;`, `|` and newlines;
+    `2>&1`, output to `/dev/null`, `< file`, `<( one reading command )`; `> file` and `>> file` count as
+    an edit of that file. One outer `bash|sh|zsh -c|-lc` is taken off, `cd <folder> &&` counts only at
+    the start, and a few harmless assignments (`LC_ALL=C`, `RUST_BACKTRACE=1`, …) may stand before a
+    program. Globs are expanded on the file system, at most 1,000 results, and every result is checked.
+  - **Table**: reading programs are `Read` (`git status|log|diff|show|…`, `ls`, `cat`, `grep`, `rg`,
+    `find`, `sed -n` with `p` only, …), commands that run the project's code `CommandInside` (`cargo`,
+    `npm|pnpm|yarn`, `go`, `make`, `just`, `pytest`, `ruff check`), and `cargo fmt`, `--fix`, `git add`,
+    `git restore --staged`, `mkdir`, `touch`, `cp`, `mv`, `rm` with fixed paths inside `EditInside`. An
+    option or operand the table does not name makes the command `Unclear`. An operand outside the
+    project makes it `Outside`.
+  - **Everything else** is at best `Unclear`. A deliberately crude word scan, blind to quoting, can only
+    make it stricter: `Outside` for network programs, package installs, git commands that write and
+    paths outside; `Sensitive` for publishing, `rm` and its relatives, `sudo`, `chmod` and
+    `git push|reset|clean|checkout|restore|stash` (stash hides the user's unfinished work).
+  - **Tools** are known by exact server and name: the reading tools of `frag` and the `crew_*` tools of
+    `frag-crew` are `OwnTool`. `memory_write`, `memory_feedback` and every unknown name are `Outside`.
+  - Unknown requests are `Unclear` and never allowed outside `bypass`; in `auto` they are a card.
+    `Access::Read` refuses everything except `Read`, `OwnTool` and `Delegate` in every mode, `bypass`
+    included. `Access::Tests` limits edits to test files (`tests/`, `test/`, `__tests__/`, `spec/`,
+    `*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*_tests.rs`); other edits, and every edit made by a
+    command, become a card. Project commands stay allowed for it, because tests run the project's code
+    anyway; the change recorder reports what a role changed.
 
 ## 17. Initial content (seed)
 

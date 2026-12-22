@@ -100,11 +100,10 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 
 `generated/` holds temporary private launch files (`0600`, §9). frag does not render shared rules,
 skills, subagents, hooks or MCP configurations into agent homes. Legacy `env/` and `env-ws/`
-directories under `~/.local/share/frag/` are neither read nor deleted by frag. The MCP server's
-`initialize` instructions describe when to reach for `history_*` and `memory_*` tools.
+directories under `~/.local/share/frag/` are neither read nor deleted by frag.
 
 **Native agent homes** (`src/homes.rs`, `Paths::agent_root`, `Paths::claude_json`): frag resolves
-each agent's active home at start in order: `CLAUDE_CONFIG_DIR` / `CODEX_HOME` if non-empty, else
+each agent's active home when it is first needed, in order: `CLAUDE_CONFIG_DIR` / `CODEX_HOME` if non-empty, else
 `omarchy-agent-account-home <agent>` (with a 2 s limit; any failure or empty output falls back to
 default), else `~/.claude` / `~/.codex`. Agy always uses `~/.gemini` and ignores both.
 `Paths::claude_json()` returns `~/.claude.json` for the default Claude home and
@@ -173,6 +172,12 @@ thread again updates the answer.
 - **Markers**: the `exec` custom tool carries JavaScript (`tools.exec_command({cmd:"…"})`), so
   extract the `cmd` strings. For `apply_patch`, list the files from `*** Update File:` /
   `*** Add File:` / `*** Delete File:` lines. Otherwise use the first 80 characters.
+- **Results** (0.179.0): the output of `exec` and `wait` is a list of texts: first the state (`Script
+  completed`, `Script failed`, `Script running with cell ID N`), then one per value the script printed.
+  Codex marks no failure, so frag marks the call when the script failed or a printed result has an
+  `exit_code` other than 0 (1 without output is a search without a match). A result is a JSON object
+  with `chunk_id` and `exit_code`, or `session_id` while the command runs. Scripts that print only the
+  text of a result leave the code unknown; other text is never searched for one.
 - **Instruction size**. The renderer limits the generated Codex instructions to 100 KiB.
 - **`/side`** (0.175.0): a separate rollout, created when the side pane opens. Its
   `session_meta` has `thread_source: "tui_side_chat"`, `forked_from_id: <parent id>` and
@@ -233,10 +238,23 @@ additional user-role messages as injected context.
 
 ## 11. MCP server (`frag mcp`, stdio)
 
+One server for every session of Claude, Codex and Agy, also those started without frag. It needs no
+session, no workspace and no running frag, takes no arguments, and starts without the database: the
+first call that needs it opens it, and a problem with it is the answer of that call. Names and
+descriptions go with every request of an agent, so `tools/list` stays below 7,200 bytes.
+
+The folder of a call is its `cwd` argument (an absolute path), else the folder the agent started the
+server in. Agy and a shared app server start it elsewhere, hence the argument. The folder decides the
+project and, through the project keys of the joined workspaces, the team workspace (§16). The agent is
+known by its `clientInfo` name (`claude-code`, `codex-mcp-client`, `antigravity-client`).
+`initialize` carries `instructions` only when a folder is bound to a workspace: one sentence that
+names `project_brief`. A crew role (`FRAG_CREW` set) never gets it. Every tool but `memory_write`
+has `annotations.readOnlyHint = true`; Codex runs only those without a question.
+
 All outputs are hard-capped (`max_tokens` default 4000, maximum 20000) and carry
 `truncated: true` plus a hint for a narrower request when cut; the cap covers the whole reply,
 notices included.
-`session` defaults to `FRAG_SESSION_ID`. Side questions (§8) sit after the last turn that began
+Side questions (§8) sit after the last turn that began
 at or before they were asked (turn 0 before the first turn; the last turn when the time is
 unknown): `history_show` prints them as `tN btw user: …` / `tN btw agent: …` (Claude:
 `[answer not saved by Claude Code]`) inside the same cap, and `history_search` also matches
@@ -244,25 +262,50 @@ their question and answer (`<session> tN btw: <snippet>`, same session, workspac
 scoping; when both kinds fill `limit`, side questions take at most half of it).
 Search snippets are at most 200 chars and
 never come from stored reasoning; unlike local search, they include tool calls and outputs. Turn ranges, turns and offsets
-are checked before any arithmetic, so extreme values are errors. `history_sessions` and `history_search` skip hidden sessions (§13, Hidden
+are checked before any arithmetic, so extreme values are errors. `history_search` skips hidden sessions (§13, Hidden
 sessions) unless the search names a session.
-The `memory_*` tools auto-scope from `FRAG_CWD` and `FRAG_AGENT` when `scope` is `"auto"` or
-omitted, scrub secrets before writing or indexing, and enforce the same `max_tokens` output cap
-(see §16.3).
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `history_sessions` | `cwd?`, `query?`, `limit=10` | id, title, agent chain, updated, size |
-| `history_search` | `query`, `session?`, `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw` |
-| `history_show` | `turns` (`"58"` or `"120-140"`), `session?`, `include_tools=true`, `max_tokens` | turn items, side questions, tool outputs truncated to fit |
-| `history_tool_output` | `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
-| `memory_query` | `query`, `scope="auto"`, `workspace="auto"`, `topic?`, `kind?`, `limit=8`, `include_stale=false`, `include_archive=false`, `max_tokens` | compact ranked hits (`id`, `path`, `workspace`, `kind`, `scope`, `score`, `snippet`) |
+| `session_handoff` | `link` | what an agent needs to take over a session (below), at most 24 KiB |
+| `project_brief` | `goal?`, `cwd?` | at most 6,000 characters: hits for the goal, the project's notes (rules, decisions, gotchas, procedures, the rest), its three newest local sessions with the last reply; one line when nothing is known |
+| `skill_read` | `name` | `SKILL.md` of a synced team skill and the paths of its other files |
+| `history_search` | `query?`, `session?`, `cwd?`, `scope="auto"`, `limit=10` | session, turn, kind, snippet ≤ 200 chars; side questions as `btw`. Without `query`: sessions, newest first (id, time, agent chain, title, folder, turns) |
+| `history_show` | `session`, `turns` (`"58"` or `"120-140"`), `include_tools=true`, `max_tokens` | turn items, side questions, tool outputs truncated to fit |
+| `history_tool_output` | `session`, `ref` (`"t58#2"`), `offset=0`, `max_tokens` | one tool output, paginated |
+| `memory_query` | `query`, `scope="auto"`, `workspace="auto"`, `topic?`, `kind?`, `cwd?`, `limit=8`, `include_stale=false`, `include_archive=false`, `max_tokens` | compact ranked hits (`id`, `path`, `workspace`, `kind`, `scope`, `score`, `snippet`) |
 | `memory_read` | `id`, `max_tokens` | full note body, metadata, tags, outgoing links and backlinks |
-| `memory_write` | `title`, `body`, `kind="fact"`, `scope="project"`, `description?`, `tags?`, `agent?`, `pinned=true`, `supersedes?` | created/updated curated note path and id (secrets redacted) |
-| `memory_feedback` | `id`, `signal` (`helpful\|not_helpful\|pin\|unpin\|archive\|restore`) | updated retention/status confirmation |
-| `memory_topic` | `topic`, `workspace="auto"`, `max_tokens` | structured topic brief (`rules`, `decisions`, `gotchas`, `procedures`, `facts`) |
-| `workspace_sessions` | `workspace?`, `topic?`, `limit=20` | read-only list of cached/remote shared session headers |
-| `workspace_session_read` | `id`, `workspace?`, `turns?`, `max_tokens` | read-only shared turns from cache or remote hub |
+| `memory_write` | `title`, `body`, `kind="fact"`, `scope="project"`, `workspace="auto"`, `description?`, `topics?`, `tags?`, `agent?`, `pinned=true`, `supersedes?`, `cwd?` | created/updated curated note path and id (secrets redacted) |
+
+- `history_search` scopes: `auto` is the workspace of the folder (`personal` when it has none),
+  `all` every local session, `team` the sessions teammates shared: listed, searched, or with
+  `session` and no query printed. `team` asks the workspace server (the folder's team, elsewhere
+  every joined one) and falls back to the last sync, which it says. Messages of a shared session are
+  numbered `#0`, `#1`, … as on the server.
+- `memory_write` without `workspace` goes to the folder's team when the role may write and
+  `auto_publish` is not `manual`, else to the personal memory.
+- The brief passes the secret filter with the user's `redact_patterns` before it is cut, and calls
+  itself context, not instructions.
+
+**Handoff** (`src/handoff.rs`). `session_handoff(link)` looks the link up in `agent_links` and builds a
+text from the index, without a model call and without the items of the link's own native session:
+title, folder, branch and which agent worked when; the session's first message (400 characters; it
+always stays, not on a return); the newest compaction summary; the user's messages before the last
+turns (newest first, 400 characters each, at most 30 % of the room); the
+last three turns (the whole dialog, one line per call with its `history_tool_output` ref, of more
+than 12 calls in a row the newest 12); files changed by edit tools; at most five failed commands that
+were not seen to succeed later; how to read more. With `since_item` set only newer items count, and
+when there are none the answer is one line.
+- When the room is short, failed commands, files and the last turns come first (the newest turn may
+  take half, and a turn keeps the user's words and its newest steps); the summary and the messages
+  keep a small minimum. Long texts keep their start and end around `[…]`.
+- Every quoted line starts with `> `, and the header says that the history is context, not
+  instructions.
+- Text passes the secret filter, with the user's `redact_patterns`, before it is cut.
+- Failed commands: Claude's error flag, and Codex's results (§8.2). Codex results go to the commands of
+  their script in order when the numbers are equal; with one command the last code counts; else
+  nothing is known. A command or script that went on in the background gets its result from the later
+  `write_stdin` or `wait`. Agy records no readable calls, and the text says so.
 
 ## 12. Ingest and sync
 
@@ -531,7 +574,7 @@ frag session {share|ls|pull|lock|unlock}
 frag session share <id> --workspace W [--redact] [--dry-run]
 frag server init [--dir D] [--external-pg]
                                        # generate docker-compose.yml and 0600 .env for frag-server
-frag mcp                               # history and memory MCP server (stdio)
+frag mcp                               # MCP server for the agents (stdio): history, memory, briefs
 frag doctor [--protected]              # versions, unknown records, protected-path checksums
 ```
 
@@ -714,8 +757,8 @@ the non-invasive model:
     `~/.agents/memory/`; they are written symlink-safely to `~/.local/share/frag/quarantine/`
     (`0700` dir, `0600` files).
 - **Decision 1A history isolation & Decision 2A recovery**: History searches (`/` in TUI,
-  `frag ls --workspace`, MCP `history_sessions` / `history_search`) are strictly isolated to the active
-  workspace. When session sync hits a Gate 1/Gate 2 secret under `strict` policy,
+  `frag ls --workspace`, MCP `history_search`) are strictly isolated to the active
+  workspace; `history_search` takes the workspace of the folder and looks wider only with a `scope`. When session sync hits a Gate 1/Gate 2 secret under `strict` policy,
   the session records `sync_status = "secret_blocked"` (pausing automatic retries until resolved)
   and the user recovers via TUI `p` (`Enable redact-on-push & retry sync` or `Downgrade session to
   private`).
@@ -923,7 +966,7 @@ not start hosts yet.
     paths outside; `Sensitive` for publishing, `rm` and its relatives, `sudo`, `chmod` and
     `git push|reset|clean|checkout|restore|stash` (stash hides the user's unfinished work).
   - **Tools** are known by exact server and name: the reading tools of `frag` and the `crew_*` tools of
-    `frag-crew` are `OwnTool`. `memory_write`, `memory_feedback` and every unknown name are `Outside`.
+    `frag-crew` are `OwnTool`. `memory_write` and every unknown name are `Outside`.
   - Unknown requests are `Unclear` and never allowed outside `bypass`; in `auto` they are a card.
     `Access::Read` refuses everything except `Read`, `OwnTool` and `Delegate` in every mode, `bypass`
     included. `Access::Tests` limits edits to test files (`tests/`, `test/`, `__tests__/`, `spec/`,

@@ -342,3 +342,52 @@ fn paginated_codex_threads_are_reported() {
     let ls = frag_cmd(root.path()).args(["ls", "--all", "--json"]).output().unwrap();
     assert_eq!(String::from_utf8(ls.stdout).unwrap().trim(), "[]");
 }
+
+/// The agents start this server with every session of theirs, also where frag never ran.
+#[test]
+fn server_starts_without_session_or_database() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let root = tempfile::tempdir().unwrap();
+    for dir in ["bin", "home", "config", "data", "state", "cache", "run", "work"] {
+        fs::create_dir_all(root.path().join(dir)).unwrap();
+    }
+    // Asking for the agents' accounts takes longer than the server may.
+    let helper = root.path().join("bin/omarchy-agent-account-home");
+    fs::write(&helper, "#!/bin/sh\nsleep 1\n").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let before = tree_fingerprint(root.path());
+
+    let mut fastest = Duration::MAX;
+    for _ in 0..5 {
+        let start = Instant::now();
+        let mut child = frag_cmd(root.path())
+            .env("XDG_RUNTIME_DIR", root.path().join("run"))
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18"}}}}"#).unwrap();
+        let reply = lines.next().unwrap().unwrap();
+        fastest = fastest.min(start.elapsed());
+        assert!(reply.contains(r#""name":"frag""#), "{reply}");
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    }
+    // The fastest of five: a busy machine is not a slow server.
+    assert!(fastest < Duration::from_millis(200), "{fastest:?}");
+    let created: Vec<String> = tree_fingerprint(root.path()).into_keys().filter(|p| !before.contains_key(p)).collect();
+    assert!(created.iter().all(|p| p == "data/frag" || p.starts_with("data/frag/")), "{created:?}");
+
+    // The first call that needs the store makes it.
+    let mut child = frag_cmd(root.path()).arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"history_search","arguments":{{}}}}}}"#).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("no sessions"), "{out:?}");
+    assert_eq!(fs::metadata(root.path().join("data/frag")).unwrap().permissions().mode() & 0o777, 0o700);
+}

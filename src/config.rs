@@ -10,6 +10,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -23,7 +24,8 @@ pub struct Paths {
     pub db: PathBuf,
     pub generated: PathBuf,
     pub trash: PathBuf,
-    agent_roots: [PathBuf; 3],
+    /// Asked for once and only when needed: the account helper may take seconds.
+    agent_roots: Arc<[OnceLock<PathBuf>; 3]>,
 }
 
 fn xdg(var: &str, home: &Path, fallback: &str) -> PathBuf {
@@ -37,13 +39,12 @@ impl Paths {
     /// Real paths: `$HOME`, the XDG_* variables, and each agent's active native home.
     pub fn from_env() -> Result<Self> {
         let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
-        let agent_roots = AgentKind::ALL.map(|agent| crate::homes::resolve_from_env(&home, agent));
         Ok(Self::with_bases(
             &home,
             xdg("XDG_CONFIG_HOME", &home, ".config"),
             xdg("XDG_DATA_HOME", &home, ".local/share"),
             xdg("XDG_STATE_HOME", &home, ".local/state"),
-            agent_roots,
+            Default::default(),
         ))
     }
 
@@ -51,7 +52,7 @@ impl Paths {
     /// (used by tests, so a test can never touch the real config or agent homes).
     #[cfg(test)]
     pub fn with_home(home: &Path) -> Self {
-        let agent_roots = AgentKind::ALL.map(|agent| crate::homes::resolve(home, agent, None, None));
+        let agent_roots = AgentKind::ALL.map(|agent| crate::homes::resolve(home, agent, None, None).into());
         Self::with_bases(
             home,
             home.join(".config"),
@@ -63,7 +64,9 @@ impl Paths {
 
     #[cfg(test)]
     pub fn with_agent_root(mut self, agent: AgentKind, root: PathBuf) -> Self {
-        self.agent_roots[agent.index()] = root;
+        let mut roots = AgentKind::ALL.map(|a| OnceLock::from(self.agent_root(a).to_path_buf()));
+        roots[agent.index()] = root.into();
+        self.agent_roots = Arc::new(roots);
         self
     }
 
@@ -72,7 +75,7 @@ impl Paths {
         config: PathBuf,
         data: PathBuf,
         state: PathBuf,
-        agent_roots: [PathBuf; 3],
+        agent_roots: [OnceLock<PathBuf>; 3],
     ) -> Self {
         let config_dir = config.join("frag");
         let data_dir = data.join("frag");
@@ -85,7 +88,7 @@ impl Paths {
             config_dir,
             data_dir,
             state_dir,
-            agent_roots,
+            agent_roots: Arc::new(agent_roots),
         }
     }
 
@@ -134,7 +137,7 @@ impl Paths {
     /// Active native home for `agent` (`~/.claude`, `~/.codex`, `~/.gemini`, or the active
     /// override for Claude/Codex).
     pub fn agent_root(&self, agent: AgentKind) -> &Path {
-        &self.agent_roots[agent.index()]
+        self.agent_roots[agent.index()].get_or_init(|| crate::homes::resolve_from_env(&self.home, agent))
     }
 
     /// `~/.claude.json` for the default Claude home (`~/.claude`), else `<root>/.claude.json`.
@@ -891,6 +894,11 @@ impl Config {
             })
             .collect()
     }
+
+    /// The team workspace a project belongs to: only an explicit project key binds it.
+    pub fn workspace_for(&self, keys: &[String]) -> Option<&RemoteWorkspaceCfg> {
+        self.workspaces_for_project(keys).into_iter().find(|ws| !ws.projects.is_empty())
+    }
 }
 
 /// Edits and validates config.toml, with a backup of the original text.
@@ -1434,6 +1442,8 @@ mod tests {
             .map(|w| w.name.as_str())
             .collect();
         assert_eq!(for_other, vec!["global-ws"]);
+        assert_eq!(cfg.workspace_for(&["frag".into()]).map(|w| w.name.as_str()), Some("frag-team"));
+        assert!(cfg.workspace_for(&["other".into()]).is_none(), "a workspace without projects binds nothing");
 
         remove_remote_workspace(&paths, "global-ws").unwrap();
         let cfg_after = Config::load(&paths).unwrap();

@@ -145,7 +145,7 @@ Out of the box, frag gives Claude, Codex and Agy a shared memory system with zer
   matching, `[[wikilinks]]` 1-hop expansion, salience/time decay and automatic secret redaction.
 - **Automatic work capture** on `frag memory capture` and `frag watch` idle (zero-LLM episode
   plus detached background extraction when enabled), shared across agents via MCP tools
-  (`memory_query`, `memory_read`, `memory_write`, `memory_feedback`).
+  (`project_brief`, `memory_query`, `memory_read`, `memory_write`).
 
 Useful commands:
 

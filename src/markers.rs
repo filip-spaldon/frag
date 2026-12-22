@@ -105,6 +105,31 @@ pub fn extract_cmds(js: &str) -> Vec<String> {
         .collect()
 }
 
+/// What a script of Codex asks for, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Asked {
+    Command(String),
+    /// The rest of a command that still runs, by its session id.
+    Rest(i64),
+}
+
+pub fn asked(js: &str) -> Vec<Asked> {
+    static REST: OnceLock<Regex> = OnceLock::new();
+    let rest = REST.get_or_init(|| Regex::new(r#"\bwrite_stdin\s*\(\s*\{[^}]*?\bsession_id["']?\s*:\s*(\d+)"#).unwrap());
+    let mut all: Vec<(usize, Asked)> = literal_re()
+        .captures_iter(js)
+        .map(|c| (c.get(0).unwrap().start(), Asked::Command(unescape_literal(&c[1]).trim().to_string())))
+        .chain(rest.captures_iter(js).filter_map(|c| Some((c.get(0).unwrap().start(), Asked::Rest(c[1].parse().ok()?)))))
+        .collect();
+    all.sort_by_key(|(at, _)| *at);
+    all.into_iter().map(|(_, asked)| asked).collect()
+}
+
+/// Whether a command failed. A search without a match also ends with 1, and says nothing.
+pub fn failed(code: i64, printed: &str) -> bool {
+    code != 0 && !(code == 1 && printed.trim().is_empty())
+}
+
 pub fn patch_files(patch: &str) -> Vec<String> {
     patch
         .lines()
@@ -207,5 +232,14 @@ const r2 = await tools.exec_command({cmd:'echo \'hi\'', yield_time_ms: 5});"#;
         assert_eq!(codex_marker("exec_command", r#"{"cmd":"git status"}"#), "shell git status");
         assert_eq!(codex_marker("update_plan", "{}"), "update_plan");
         assert_eq!(codex_marker("sleep", "{\"s\": 1}"), "sleep {\"s\": 1}");
+    }
+
+    #[test]
+    fn scripts_ask_for_commands_and_for_their_rest() {
+        let js = r#"const a = await tools.exec_command({cmd: "make one", workdir: "/w"});
+const b = await tools.write_stdin({session_id: 4711, chars: ""});
+const c = await tools.exec_command({"cmd": 'make two'});
+const d = await tools.write_stdin({chars: "", session_id: c.session_id});"#;
+        assert_eq!(asked(js), [Asked::Command("make one".into()), Asked::Rest(4711), Asked::Command("make two".into())]);
     }
 }

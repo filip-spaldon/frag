@@ -175,7 +175,7 @@ fn obsolete_launch_keys(paths: &Paths) -> Option<String> {
             found.push(format!("[agents.{agent}] allow_bypass_permissions"));
         }
     }
-    (!found.is_empty()).then(|| format!("{} in config.toml no longer do anything (frag has no interactive agent launch) and can be removed", found.join(", ")))
+    (!found.is_empty()).then(|| format!("{} in config.toml no longer do anything (the agent's own settings hold when frag opens it) and can be removed", found.join(", ")))
 }
 
 pub fn run(protected_only: bool) -> Result<()> {

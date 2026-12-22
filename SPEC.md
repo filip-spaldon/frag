@@ -406,11 +406,11 @@ summary), and when there are none the answer is one line.
   not indexed; `frag doctor` lists it as `not readable yet`.
 - **Startup rescan**: compare inode, size and mtime with `ingest_state`; parse only new bytes.
 - **Live**: an inotify watcher on the native roots runs whenever frag runs.
-- **Memory capture** runs from `frag memory capture` and `frag watch` idle (§16.3).
+- **Memory capture** runs from `frag memory capture` and `frag watch` idle (§16.3), and once per crew
+  that changed files.
 - **Optional `frag watch`**: a long-running watcher (e.g. a user systemd unit) that also indexes
   sessions started directly, syncs the memory index on changes, and runs zero-LLM episode
-  capture (plus background LLM extraction if configured) after 5 minutes of session idle. Not
-  required.
+  capture after 5 minutes of session idle. Not required.
 - **Side questions**: a side thread (§8) is read whole each time it changes (its `ingest_state`
   offset stays 0) and only upserts `side_questions`; Claude's `history.jsonl` is read from its
   offset on every index run.
@@ -1640,8 +1640,8 @@ Sources, read-only: `~/.config/opencode/` (`AGENTS.md`, `memory/`, skills `cavem
 
 Rust (edition 2024), ratatui + crossterm, vt100 (screens of hosted agents), clap, rusqlite
 (bundled, with FTS5), notify, serde / serde_json, toml, uuid (v4 for Claude ids, v7 for Codex ids),
-ulid (frag ids), rmcp (MCP over stdio), directories, anyhow / thiserror. One binary, installed with
-`cargo install --path .` first and a PKGBUILD later.
+toml_edit (keeps the comments of `config.toml`), anyhow. MCP over stdio is frag's own small server. One
+binary, installed with `cargo install --path .` first and a PKGBUILD later.
 
 ```toml
 # ~/.config/frag/config.toml
@@ -1655,9 +1655,6 @@ chars_per_token = 2.3
 [agents.codex]
 default_effort = "low"
 chars_per_token = 3.5
-
-[skills.caveman]
-agents = ["codex"]
 
 [trash]
 purge_after_days = 30

@@ -40,9 +40,11 @@ and memory are shared through `~/.agents`.
   Only a quota may outlive a failed request, in memory, always with its age, until its window resets.
 - Deleting native files needs interactive confirmation. No `--yes`, no MCP tool for it.
 - Live tests of real agents run in an isolated home: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
-  `HOME` (Agy), or a temporary `XDG_DATA_HOME` / `XDG_CONFIG_HOME` for frag itself.
-- Test a schema migration on a copy of the real DB (temporary `XDG_DATA_HOME`) before it runs on
-  `~/.local/share/frag/frag.db`. frag backs the DB up before each migration.
+  `HOME` (Agy), or a temporary `XDG_DATA_HOME` / `XDG_CONFIG_HOME` / `XDG_STATE_HOME` /
+  `XDG_RUNTIME_DIR` for frag itself.
+- Version 10 starts a new database: a database of an older version is refused untouched and nothing is
+  migrated. Try a later schema change on a copy of the real DB (temporary `XDG_DATA_HOME`) before it runs
+  on `~/.local/share/frag/frag.db`.
 - Secrets never go to git: `mcp.local.toml`, `workspaces.local.toml`, `frag.db`, transcripts.
 - Never run a state-changing frag command (`frag setup`, `memory merge --apply`, `import`, `rm`, …) on
   the user's live config, homes or store to test something. Try it with a temporary `HOME`,

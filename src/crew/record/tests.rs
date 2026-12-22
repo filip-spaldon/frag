@@ -1062,3 +1062,128 @@ fn a_subfolder_that_outgrows_the_limit_is_told() {
     whole_job(&mut recorder, 1, &[sub.join("a.txt")], || for n in 0..60 { put(&sub.join(n.to_string()), "x\n"); });
     assert!(recorder.left_out().contains(sub.as_path()));
 }
+
+#[test]
+fn a_listed_folder_is_never_new() {
+    for damage in ["none", "missing"] {
+        let f = fixture();
+        let big = f.home.join("Pictures");
+        for n in 0..=MAX_NAMED { put(&big.join(n.to_string()), "picture\n"); }
+        settle();
+        let mut recorder = f.open(&f.repo());
+        recorder.begin(1).unwrap();
+        recorder.before(1, std::slice::from_ref(&big)).unwrap();
+        let mut recorder = restarted(&recorder);
+        if damage == "missing" { fs::remove_file(f.data.join("snapshots/s1/seen.json")).unwrap(); }
+        put(&big.join("7"), "another picture\n");
+        recorder.after(1, std::slice::from_ref(&big)).unwrap();
+        let (files, _) = recorder.end(1).unwrap();
+        assert_eq!(names(&f.home, &files), ["M Pictures/7"], "{damage}");
+        let why = if damage == "none" { "only its name" } else { "did not see" };
+        assert!(matches!(&files[0].undo, Undo::No(text) if text.contains(why)), "{damage}: {files:?}");
+    }
+}
+
+#[test]
+fn undo_writes_nothing_that_the_shared_folder_links_to() {
+    for whole in [true, false] {
+        let f = fixture();
+        let (agents, dots) = (f.home.join(".agents"), f.home.join("dots"));
+        let files = ["agents/AGENTS.md", "rules.md", "skills/a.md", "mine/SKILL.md", "gone.md"].map(|name| dots.join(name));
+        for file in &files { put(file, "old\n"); }
+        if whole {
+            symlink(dots.join("agents"), &agents).unwrap();
+            for (name, target) in [("rules.md", "rules.md"), ("skills", "skills"), ("gone.md", "gone.md")] {
+                symlink(dots.join(target), agents.join(name)).unwrap();
+            }
+            symlink(dots.join("mine"), dots.join("skills/mine")).unwrap();
+        } else {
+            fs::create_dir_all(&agents).unwrap();
+            for (name, target) in [("AGENTS.md", "agents/AGENTS.md"), ("rules.md", "rules.md"), ("skills", "skills"), ("gone.md", "gone.md")] {
+                symlink(dots.join(target), agents.join(name)).unwrap();
+            }
+            symlink(dots.join("mine"), dots.join("skills/mine")).unwrap();
+        }
+        let mut recorder = f.open(&f.repo());
+        let (changed, _) = whole_job(&mut recorder, 1, &files, || {
+            for file in &files[..4] { put(file, "new\n"); }
+            fs::remove_file(&files[4]).unwrap();
+        });
+        assert_eq!(changed.len(), files.len());
+        for file in &changed {
+            assert!(matches!(&file.undo, Undo::No(why) if why.contains("does not write there. To restore it: git")), "{whole}: {file:?}");
+            assert!(recorder.undo(1, &file.path).is_err());
+        }
+        for file in &files[..4] { assert_eq!(fs::read(file).unwrap(), b"new\n"); }
+        assert!(!files[4].exists());
+    }
+}
+
+#[test]
+fn a_link_made_after_the_job_is_not_undone_through() {
+    let f = fixture();
+    let folder = f.folder(&[("a.md", "old\n")]);
+    let file = folder.join("a.md");
+    let mut recorder = f.open(&folder);
+    let (files, _) = whole_job(&mut recorder, 1, std::slice::from_ref(&file), || put(&file, "new\n"));
+    assert!(matches!(files[0].undo, Undo::Ask(_)));
+    fs::create_dir_all(f.home.join(".agents")).unwrap();
+    symlink(&file, f.home.join(".agents/AGENTS.md")).unwrap();
+    assert!(recorder.undo(1, &file).unwrap_err().to_string().contains("To restore it: git"));
+    assert_eq!(fs::read(&file).unwrap(), b"new\n");
+}
+
+#[test]
+fn a_file_deleted_during_undo_stays_deleted() {
+    let f = fixture();
+    let file = f.folder(&[("a.txt", "crew\n")]).join("a.txt");
+    let mut looks = 0;
+    let result = super::store::restore(&file, Some((0o100644, b"old\n".to_vec())), |path| {
+        looks += 1;
+        anyhow::ensure!(path.exists(), "changed");
+        if looks == 1 { fs::remove_file(path)?; }
+        Ok(())
+    });
+    assert!(result.is_err() && !file.exists());
+}
+
+#[test]
+fn commits_on_a_new_branch_or_a_detached_head_are_listed() {
+    for switch in [&["switch", "-qc", "fix-other", "other"][..], &["checkout", "-q", "--detach", "other"]] {
+        let f = fixture();
+        let repo = f.repo();
+        let mut recorder = f.open(&repo);
+        let (files, _) = whole_job(&mut recorder, 1, &[], || {
+            git(&repo, switch);
+            put(&repo.join("other.txt"), "one\n");
+            git(&repo, &["commit", "-qam", "back to one"]);
+        });
+        assert_eq!(names(&repo, &files), ["M other.txt"], "{switch:?}");
+        assert!(diff(&recorder, 1, &repo.join("other.txt")).contains("-two\n+one\n"));
+    }
+    // A commit that is only rewritten there brings its files along unchanged.
+    let f = fixture();
+    let repo = f.repo();
+    git(&repo, &["switch", "-q", "other"]);
+    let mut recorder = f.open(&repo);
+    let (files, _) = whole_job(&mut recorder, 1, &[], || {
+        git(&repo, &["switch", "-qc", "rewrite"]);
+        put(&repo.join("a.txt"), "amended\n");
+        git(&repo, &["commit", "-qa", "--amend", "--no-edit"]);
+    });
+    assert_eq!(names(&repo, &files), ["M a.txt"]);
+}
+
+#[test]
+fn linked_files_count_to_the_limit_of_the_places() {
+    let f = fixture();
+    let targets: Vec<_> = (0..5).map(|n| f.home.join(format!("dots/{n}"))).collect();
+    fs::create_dir_all(f.home.join(".config")).unwrap();
+    for (n, target) in targets.iter().enumerate() {
+        put(target, "x\n");
+        symlink(target, f.home.join(".config").join(n.to_string())).unwrap();
+    }
+    let scan = places::scan(&f.home, 5, |path| path.starts_with("/usr/local"), |_| false);
+    assert_eq!(scan.files.len(), 5);
+    assert!(targets.iter().all(|target| scan.left_out.contains(target)), "{:?}", scan.left_out);
+}

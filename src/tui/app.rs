@@ -2719,9 +2719,8 @@ impl App {
                     }
                     Ok(())
                 }).and_then(|()| if f.native {
-                    let tabs = self.herdr.is_some().then_some(&self.calls.tabs);
-                    trash::trash_native(&self.ctx.store, &self.ctx.paths, &f.sid, &f.files,
-                        || running::collect(&self.ctx.store, self.hosts.as_deref(), tabs))
+                    trash::trash_native(&self.ctx.store, &self.ctx.paths, &f.sid, &f.files, || running::before_move(
+                        &self.ctx.store, &f.sid, self.hosts.as_deref(), self.herdr.as_ref(), self.calls.tabs.asked_at))
                         .map(|n| format!("trashed, {n} transcript file(s) moved"))
                 } else {
                     running::refuse(&self.running, &f.sid)

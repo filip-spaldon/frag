@@ -31,17 +31,12 @@ fn safe_session_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn inside_agent_roots(paths: &Paths, p: &Path) -> Result<()> {
+fn inside_agent_roots(paths: &Paths, agent: AgentKind, p: &Path) -> Result<()> {
     let md = fs::symlink_metadata(p).with_context(|| format!("inspecting {}", p.display()))?;
     if md.file_type().is_symlink() || !md.is_file() {
         bail!("refusing to move non-regular file {}", p.display());
     }
-    let canon = fs::canonicalize(p).with_context(|| format!("resolving {}", p.display()))?;
-    // Each transcript folder may itself be a link (Omarchy shares them between accounts).
-    let claude = paths.agent_root(AgentKind::Claude);
-    let codex = paths.agent_root(AgentKind::Codex);
-    let folders = [claude.join("projects"), codex.join("sessions"), codex.join("archived_sessions")];
-    if !folders.iter().filter_map(|f| fs::canonicalize(f).ok()).any(|f| canon.starts_with(&f)) {
+    if !crate::homes::in_account(paths, agent, p) {
         bail!("refusing to move file outside the agents' transcript folders: {}", p.display());
     }
     Ok(())
@@ -199,9 +194,9 @@ pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[(AgentK
     if approved.iter().any(|(agent, _)| *agent == AgentKind::Agy) {
         bail!("Antigravity manages its own SQLite conversations; use frag-only trash or agy conversations clean");
     }
-    for (_, f) in approved {
+    for (agent, f) in approved {
         if fs::symlink_metadata(f).is_ok() {
-            inside_agent_roots(paths, f)?;
+            inside_agent_roots(paths, *agent, f)?;
         }
     }
     let files: Vec<PathBuf> = approved.iter().map(|(_, f)| f.clone()).collect();
@@ -488,7 +483,8 @@ mod tests {
             symlink(&shared, root.join(name)).unwrap();
             let file = root.join(name).join("a.jsonl");
             fs::write(&file, "x").unwrap();
-            inside_agent_roots(&paths, &file).unwrap();
+            let agent = if root == &claude { AgentKind::Claude } else { AgentKind::Codex };
+            inside_agent_roots(&paths, agent, &file).unwrap();
         }
         // A link to a folder which is no transcript folder of an agent, beside or inside one.
         let other = d.path().join("other");
@@ -496,11 +492,11 @@ mod tests {
         fs::write(other.join("a.jsonl"), "x").unwrap();
         for link in [claude.join("escape"), claude.join("projects/escape"), codex.join("sessions/escape")] {
             symlink(&other, &link).unwrap();
-            assert!(inside_agent_roots(&paths, &link.join("a.jsonl")).is_err(), "{}", link.display());
+            assert!(inside_agent_roots(&paths, if link.starts_with(&claude) { AgentKind::Claude } else { AgentKind::Codex }, &link.join("a.jsonl")).is_err(), "{}", link.display());
         }
         // A file of the agent home outside its transcript folders.
         fs::write(codex.join("auth.json"), "x").unwrap();
-        assert!(inside_agent_roots(&paths, &codex.join("auth.json")).is_err());
+        assert!(inside_agent_roots(&paths, AgentKind::Codex, &codex.join("auth.json")).is_err());
     }
 
     #[test]

@@ -201,7 +201,7 @@ fn resume_failure_starts_a_new_session_with_a_seed() {
 impl Crew {
     /// An ordinary session with one native session of `agent` in the index.
     fn ordinary(&self, agent: AgentKind) -> String {
-        let file = self.paths.agent_root(agent).join("transcript");
+        let file = crate::homes::transcript_folders(&self.paths, agent)[0].join("transcript");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, "").unwrap();
         let meta = SegmentMeta { last_activity_at: Some(1), ..Default::default() };

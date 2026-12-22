@@ -238,8 +238,10 @@ The agent's program comes from
 
 The current native session of an agent is the newest segment of that agent in the frag session, as
 long as its file exists. It is continued in its own folder; without it a new one starts with a
-handoff. A transcript outside the agent home that will be used belongs to another account: it is not
-continued and the dialog says so. A folder that does not exist is an error. A message keeps its line
+handoff. A transcript belongs to the present account when the file it resolves to is inside a
+transcript folder of the agent's home (`projects`; `sessions`, `archived_sessions`;
+`antigravity-cli/conversations`), followed through links; native deletion uses the same rule. Another
+account's session is not continued and the dialog says so. A folder that does not exist is an error. A message keeps its line
 breaks and tabs; over 100 KiB it is refused before the start.
 
 | | new | continue |
@@ -549,7 +551,8 @@ When the agent ends, frag indexes its transcript and says so if it failed.
   is refused while an agent runs it (also `frag rm`).
 - A new Claude session is told by its id. A Codex or Agy one is the first native session of that
   agent and folder that was not there before the start; the match is stored and stays. Two new ones
-  at once, or two starts for one, give none. Until a session is known the agent has a row of its own
+  at once, or two starts for one, give none; a native session of another running agent or of an
+  `agent_links` row is never one of them. Until a session is known the agent has a row of its own
   in the workspace it started in, "new <Agent> session", which can only be opened and stopped.
 - `q` closes only the list. frag first names every agent that works or needs you, also one in a herdr
   tab or another window: `enter` closes, `k` stops those frag's hosts run and no window shows (marked
@@ -572,12 +575,15 @@ When the agent ends, frag indexes its transcript and says so if it failed.
   the error says to look at the tab. An entry of `agent list` that cannot be read is an error.
 - Outside herdr, opening a session with a recorded tab warns ("… was opened in a herdr tab 12 min
   ago; if it still runs, go there") and needs a second `enter`; it is no refusal. The delete question
-  and `frag rm --native` say the same.
+  and `frag rm --native` say the same. A tab started for a new session counts for that session once
+  its native session is indexed.
 - States come from `agent list`: `working` is `works`, `blocked` `needs you`, `idle`, `done`
   `done in the background`, `unknown` none. An agent belongs to a session by its native session or
   by frag's record of the pane.
 - frag stops nothing of herdr's and closes only a tab it made that got no agent: `x` says to close the
   tab there. A session in a tab cannot be trashed, and when `agent list` gives no answer nothing is.
+  Native deletion asks `agent list` again under the start locks, and refuses a tab started since the
+  list the user saw.
   herdr's configuration is not touched.
 
 **Workspaces (`w`, `p`, `R`).** Workspace selection (`App::workspace`) is strictly process-local
@@ -1203,7 +1209,10 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - The window and `frag open` ask their terminal once for the foreground, background and cursor color
   (OSC 10, 11, 12, ended by the device query, at most 100 ms). The host gets them with its start, so
   the first query of an agent is answered with them; a terminal that attaches updates the ones it
-  knows. A color nobody told is white text, black background, white cursor.
+  knows. A color nobody told is white text, black background, white cursor. `frag open` asks only
+  right before it starts or attaches a host (not to focus a herdr tab) and stays in raw mode until the
+  attach: keys typed meanwhile go to the agent, an answer that is still on its way (up to 2 s) is
+  taken out of its input. When a start in herdr falls back to a host, the colors come with the attach.
 - Terminal queries it knows (device attributes, status, cursor position, size, kitty flags, default
   colors) the host always answers itself and does not pass on, so there is exactly one answer,
   attached or not. Other queries reach the attached terminal.

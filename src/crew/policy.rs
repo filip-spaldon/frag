@@ -602,7 +602,8 @@ const RULES: &[Rule] = &[
     rule(Class::EditInside, "cp", Operands::Copy, &["-r -R -a -p -v -n -f -i -u --recursive --archive --verbose \
         --no-clobber --force"]),
     rule(Class::EditInside, "mv", Operands::Copy, &["-v -n -f -i --verbose --no-clobber --force"]),
-    rule(Class::EditInside, "rm", Operands::Targets, &["-r -R -f -v -i -d --recursive --force --verbose --dir"]),
+    // Whole folders are for the user to decide, also inside the project.
+    rule(Class::EditInside, "rm", Operands::Targets, &["-f -v -i --force --verbose"]),
 ];
 
 impl Rule {
@@ -1431,7 +1432,7 @@ mod tests {
             "cp Cargo.toml Cargo.toml.bak",
             "mv src/a.rs src/b.rs",
             "rm src/old.rs",
-            "rm -rf target/debug",
+            "rm -f target/debug.log",
         ]);
     }
 
@@ -1779,7 +1780,7 @@ mod tests {
         // The link leak in the folder would be written through.
         fs::write(project.join("leak"), "x").expect("write leak");
         assert_in(&project, Class::Outside, &["cp leak links", "mv leak links"]);
-        assert_in(&project, Class::Sensitive, &["rm -rf .", "rm -rf ../proj", "rm .git", "rm src/*.rs", "rm -rf escape/sub"]);
+        assert_in(&project, Class::Sensitive, &["rm -rf .", "rm -rf ../proj", "rm .git", "rm src/*.rs", "rm -rf escape/sub", "rm -rf src", "rm -r src"]);
         // Folders that would be merged, and links that would point elsewhere from their new place.
         assert_in(&project, Class::Unclear, &[
             "cp -r docs deep; cp -r deep/er src",

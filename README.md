@@ -178,14 +178,46 @@ similarity (silently falling back to FTS5 if the server is stopped):
 ## Team workspaces
 
 Team workspaces are optional. A self-hosted `frag-server` (PostgreSQL with pgvector) shares
-memory notes, workspace instructions and skills, session snapshots and read-only crew snapshots.
-You continue a teammate's session as your own; theirs does not change. Your personal store stays local.
+memory notes, workspace instructions and skills, and team sessions. You continue a teammate's
+session as your own; theirs does not change. Your personal store stays local.
+
+**Fresh server** (behind a TLS reverse proxy or Tailscale in front of `127.0.0.1:8787`):
 
 ```sh
-frag server init                       # docker-compose.yml and a 0600 .env for frag-server
-frag workspace join <url> --workspace <id> --token <token>
+cd crates/frag-server
+cp .env.example .env && chmod 600 .env
+# Fill FRAG_PG_PASSWORD and FRAG_BOOTSTRAP_SECRET (e.g. `openssl rand -hex 32`),
+# and set FRAG_PUBLIC_URL (and FRAG_TRUST_PROXY=true behind a reverse proxy).
+docker compose up -d --build
+```
+
+**First admin and tokens:** open `/admin` through your proxy (or `http://127.0.0.1:8787/admin`
+over an SSH tunnel), enter `FRAG_BOOTSTRAP_SECRET`, create the admin user and workspace, then
+issue per-member `rw` or `ro` tokens. Members join with:
+
+```sh
+frag workspace join <url> --workspace <id> --token <token> --projects <project>
 frag workspace sync
-frag session share|ls|pull ...
+```
+
+**Backup and restore** (`pg_dump` custom format, mode `0600`; set `FRAG_DATABASE_URL` to target
+an external database instead of Compose):
+
+```sh
+./deploy/backup.sh /path/to/frag-$(date -u +%Y%m%d).dump
+
+# Restore into an EMPTY database only (refuses a non-empty database):
+docker compose stop frag-server
+./deploy/restore.sh /path/to/frag-20261222.dump
+docker compose start frag-server
+```
+
+**Update:** pull the new revision, back up first, then rebuild and restart (migrations run on start):
+
+```sh
+git pull
+./deploy/backup.sh /path/to/pre-update.dump
+docker compose up -d --build
 ```
 
 Before anything leaves your machine, frag scans it for secrets and refuses to send it (or

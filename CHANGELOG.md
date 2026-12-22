@@ -131,6 +131,11 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   `frag open --private`. Sessions frag cannot tell apart from it stay private until it can.
 - `frag memory merge [--apply]`: report, then merge frag's, OpenCode's, Claude's and Codex's memory
   notes into the shared memory, with a pick for every conflict. Sources are not changed.
+- `frag-server` fresh deployment setup: hardened `crates/frag-server/docker-compose.yml` and
+  `Dockerfile` (non-root containers, loopback-only port, no published database port, required `.env`
+  secrets with `.env.example`, `--healthcheck`), plus `crates/frag-server/deploy/backup.sh` and
+  `restore.sh` (custom-format `pg_dump`, restore into an empty database only) and setup/update docs
+  in `README.md`.
 
 ### Changed
 - Memory notes now live in `~/.agents/memory`, shared by all agents (was `~/.config/frag/memory`).

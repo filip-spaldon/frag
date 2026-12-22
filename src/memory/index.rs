@@ -51,6 +51,8 @@ pub struct QueryOpts {
     /// When true, personal notes marked for another project are excluded (project-matching and
     /// global personal notes stay).
     pub exclude_other_projects: bool,
+    /// Whether `query` may call a configured HTTP embedding endpoint.
+    pub use_embeddings: bool,
 }
 
 impl Default for QueryOpts {
@@ -69,6 +71,7 @@ impl Default for QueryOpts {
             include_archive: false,
             log_access: true,
             exclude_other_projects: false,
+            use_embeddings: true,
         }
     }
 }
@@ -1114,7 +1117,8 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
     // Optional hybrid semantic embedding blend.
     let mut use_hybrid = false;
     let embed_cfg = cfg.memory.embeddings.to_embed_config();
-    if embed_cfg.enabled()
+    if opts.use_embeddings
+        && embed_cfg.enabled()
         && let Ok(qvec) = embed::embed_one(&embed_cfg, &opts.query)
     {
         let model = embed_cfg.model.trim();
@@ -1262,7 +1266,7 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
 
     // Live remote workspace search (best-effort, silently falls back to cached SQLite rows).
     let remote_lists = fetch_remote_query_lists(paths, cfg, proj_scope.as_ref(), opts, limit);
-    let mut hits = if remote_lists.is_empty() {
+    let hits = if remote_lists.is_empty() {
         local_hits.truncate(limit);
         local_hits
     } else {
@@ -1276,32 +1280,27 @@ pub fn query(store: &Store, paths: &Paths, cfg: &Config, opts: &QueryOpts) -> Re
     };
 
     if opts.log_access && !hits.is_empty() {
-        let tx = store.immediate_tx()?;
-        for hit in hits.iter_mut().take(ACCESS_LOG_HIT_LIMIT) {
-            let exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM memory_pages WHERE path = ?1)",
-                    [&hit.path],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if !exists {
-                continue;
-            }
-            let sig = if hit.linked_from.is_some() { "link_hop" } else { "query_hit" };
-            tx.execute(
-                "INSERT INTO memory_access_log (page_path, ts, signal) VALUES (?1, ?2, ?3)",
-                params![hit.path, now, sig],
-            )?;
-            tx.execute(
-                "UPDATE memory_pages SET access_count = access_count + 1 WHERE path = ?1",
-                [&hit.path],
-            )?;
-        }
-        tx.commit()?;
+        let signal = |hit: &QueryHit| if hit.linked_from.is_some() { "link_hop" } else { "query_hit" };
+        log_use(store, hits.iter().take(ACCESS_LOG_HIT_LIMIT).map(|hit| (hit.path.as_str(), signal(hit))), now);
     }
 
     Ok(hits)
+}
+
+/// Counts the use of notes, which slows their aging. A busy or read-only database must not fail a read.
+fn log_use<'a>(store: &Store, used: impl Iterator<Item = (&'a str, &'a str)>, now: i64) {
+    let _ = (|| -> Result<()> {
+        let tx = store.immediate_tx()?;
+        for (path, signal) in used {
+            if tx.execute("UPDATE memory_pages SET access_count = access_count + 1 WHERE path = ?1", [path])? > 0 {
+                tx.execute(
+                    "INSERT INTO memory_access_log (page_path, ts, signal) VALUES (?1, ?2, ?3)",
+                    params![path, now, signal],
+                )?;
+            }
+        }
+        Ok(tx.commit()?)
+    })();
 }
 
 fn env_active_workspace() -> Option<String> {
@@ -2056,16 +2055,7 @@ pub fn read_note(
     let page = resolve_page_row(store, paths, cfg, id_or_path)?;
     let now = now_ms();
     if log_access {
-        let tx = store.immediate_tx()?;
-        tx.execute(
-            "INSERT INTO memory_access_log (page_path, ts, signal) VALUES (?1, ?2, 'read')",
-            params![page.path, now],
-        )?;
-        tx.execute(
-            "UPDATE memory_pages SET access_count = access_count + 1 WHERE path = ?1",
-            [&page.path],
-        )?;
-        tx.commit()?;
+        log_use(store, std::iter::once((page.path.as_str(), "read")), now);
     }
 
     let retention = compute_page_retention(&store.conn, &page, cfg, now)?;
@@ -2500,6 +2490,32 @@ pub fn list_pages(
     tier_filter: Option<MemoryTier>,
     include_stale: bool,
 ) -> Result<Vec<QueryHit>> {
+    let filter = scope_filter.map(str::trim).filter(|s| !s.is_empty());
+    list_pages_where(store, cfg, tier_filter, include_stale, |page, projects| {
+        filter.is_none_or(|sf| matches_scope_filter(sf, page, projects))
+    })
+}
+
+/// Lists personal memory pages matching any key of `project` (for worktrees and git remotes).
+pub fn list_pages_for_project(
+    store: &Store,
+    cfg: &Config,
+    project: &ProjectScope,
+    tier_filter: Option<MemoryTier>,
+    include_stale: bool,
+) -> Result<Vec<QueryHit>> {
+    list_pages_where(store, cfg, tier_filter, include_stale, |page, projects| {
+        page_matches_project(page, projects, project)
+    })
+}
+
+fn list_pages_where(
+    store: &Store,
+    cfg: &Config,
+    tier_filter: Option<MemoryTier>,
+    include_stale: bool,
+    mut keep: impl FnMut(&PageRow, &[String]) -> bool,
+) -> Result<Vec<QueryHit>> {
     let now = now_ms();
     let mut st = store.conn.prepare(
         "SELECT path, id, tier, title, description, kind, scope, agent,
@@ -2520,11 +2536,9 @@ pub fn list_pages(
         {
             continue;
         }
-        if let Some(sf) = scope_filter.map(str::trim).filter(|s| !s.is_empty()) {
-            let projects = load_page_projects(&store.conn, &page.path)?;
-            if !matches_scope_filter(sf, &page, &projects) {
-                continue;
-            }
+        let projects = load_page_projects(&store.conn, &page.path)?;
+        if !keep(&page, &projects) {
+            continue;
         }
         let retention = compute_page_retention(&store.conn, &page, cfg, now)?;
         if !include_stale {

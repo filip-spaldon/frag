@@ -12,6 +12,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - `frag open` passes keys typed during the color query to the agent and keeps a late terminal answer
   out of its input.
 - A window title ended by an unusual escape sequence can no longer leave frag's screen.
+- Team sync: a session made private is removed from the server also after a lost answer or a restored
+  backup, a rewound session is sent again, and failed uploads wait longer each time.
+- `R`, the sync in Settings and publishing a note no longer stop the window.
+- `/clear` in a Claude agent that was started private keeps its new session private too.
 - Native files of an added Omarchy account (or of linked transcript folders) can be moved to the
   trash again; only transcript folders are accepted.
 - Settings → Instructions edits `~/.agents/AGENTS.md`, the rules agents read; `frag doctor` names an

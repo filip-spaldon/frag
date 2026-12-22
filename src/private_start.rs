@@ -2,7 +2,10 @@
 //! the agent runs. A native session that came out of such a start is private from its first index
 //! run; when more than one could be it, none of them is shared until frag knows.
 
-use crate::model::AgentKind;
+use crate::config::Paths;
+use crate::host::{self, HostInfo, HostKind};
+use crate::launch::{self, ActiveSessionLock};
+use crate::model::{AgentKind, now_ms};
 use crate::running::{CLOCK_SLACK_MS, real};
 use crate::store::Store;
 use crate::sync;
@@ -18,12 +21,70 @@ pub enum Claim {
     MayBe(i64),
 }
 
-pub fn record(store: &Store, agent: AgentKind, native: Option<&str>, cwd: &Path, before: &[String], started_at: i64) -> Result<i64> {
+fn record(store: &Store, agent: AgentKind, native: Option<&str>, cwd: &Path, before: &[String], started_at: i64) -> Result<i64> {
     store.conn.execute(
         "INSERT INTO private_starts(agent, native_id, cwd, before, started_at) VALUES(?1,?2,?3,?4,?5)",
         params![agent.as_str(), native, cwd.to_string_lossy(), serde_json::to_string(before)?, started_at],
     )?;
     Ok(store.conn.last_insert_rowid())
+}
+
+pub struct Wish {
+    pub id: i64,
+    _lock: ActiveSessionLock,
+}
+
+fn lock_id(id: i64) -> String {
+    format!("private-start-{id}")
+}
+
+/// Keep the wish open through the gap between storing it and recording its host or tab.
+pub fn record_locked(store: &Store, paths: &Paths, agent: AgentKind, native: Option<&str>, cwd: &Path,
+                     before: &[String], started_at: i64) -> Result<Wish> {
+    let tx = store.immediate_tx()?;
+    let id = record(store, agent, native, cwd, before, started_at)?;
+    let lock = ActiveSessionLock::try_acquire(paths, &lock_id(id))?;
+    tx.commit()?;
+    Ok(Wish { id, _lock: lock })
+}
+
+pub fn end_orphans(store: &Store, paths: &Paths) -> Result<()> {
+    let at = now_ms();
+    let hosts = host::list(&host::dir_of(&paths.data_dir)?);
+    end_orphans_with_hosts(store, paths, at, &hosts)
+}
+
+fn end_orphans_with_hosts(store: &Store, paths: &Paths, at: i64, hosts: &[HostInfo]) -> Result<()> {
+    // The start record and the lock hand over ownership of the wish. Keep writers out while
+    // checking both so the start cannot disappear from one check and arrive after the other.
+    let tx = store.immediate_tx()?;
+    let open = {
+        let mut query = tx.prepare(
+            "SELECT p.id, p.agent, p.native_id, p.cwd, p.started_at, p.start FROM private_starts p
+             WHERE p.ended_at IS NULL AND p.started_at <= ?1 AND NOT EXISTS (
+                 SELECT 1 FROM starts s WHERE s.id = p.start OR
+                     (p.start IS NULL AND s.agent = p.agent AND s.cwd = p.cwd AND s.started_at = p.started_at))")?;
+        query.query_map([at], |r| Ok((
+            r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, Option<String>>(5)?,
+        )))?.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, agent, native, cwd, started, start) in open {
+        let folder = real(Path::new(&cwd));
+        if launch::is_session_active(paths, &lock_id(id)) || hosts.iter().any(|h| {
+            h.kind == HostKind::Agent && match &start {
+                Some(start) => h.id == *start,
+                None => h.started_at >= started && h.agent.is_some_and(|a| a.as_str() == agent)
+                    && native.as_ref().is_none_or(|id| h.native.as_ref() == Some(id))
+                    && real(&h.cwd) == folder,
+            }
+        }) {
+            continue;
+        }
+        tx.execute("UPDATE private_starts SET ended_at=?2 WHERE id=?1", params![id, at])?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// The agent did not start.
@@ -57,19 +118,25 @@ pub fn found(store: &Store, start: &str, native: &str) -> Result<()> {
 pub fn claim(store: &Store, agent: AgentKind, native: &str, cwd: &Path, started: i64) -> Result<Option<Claim>> {
     let mut query = store.conn.prepare(
         "SELECT id, native_id, cwd, before FROM private_starts
-         WHERE agent=?1 AND (native_id=?2 OR (native_id IS NULL AND started_at<=?3 AND COALESCE(ended_at, ?4)>=?4))
+         WHERE agent=?1
+           AND (native_id=?2 OR ((native_id IS NULL OR agent='claude') AND started_at<=?3 AND (ended_at IS NULL OR ended_at>?4)))
          ORDER BY native_id IS NULL, id")?;
     let mut rows = query.query(params![agent.as_str(), native, started + CLOCK_SLACK_MS, started])?;
     let here = real(cwd);
     while let Some(row) = rows.next()? {
-        if row.get::<_, Option<String>>(1)?.is_some() {
+        if row.get::<_, Option<String>>(1)?.as_deref() == Some(native) {
             return Ok(Some(Claim::Is));
         }
         // Agy may name the repository instead of a folder in it.
         let folder = real(Path::new(&row.get::<_, String>(2)?));
         let before: Vec<String> = serde_json::from_str(&row.get::<_, String>(3)?)?;
-        if (here.starts_with(&folder) || folder.starts_with(&here)) && !before.iter().any(|id| id == native) {
-            return Ok(Some(Claim::MayBe(row.get(0)?)));
+        let same_folder = if agent == AgentKind::Claude {
+            here == folder
+        } else {
+            here.starts_with(&folder) || folder.starts_with(&here)
+        };
+        if same_folder && !before.iter().any(|id| id == native) {
+            return Ok(Some(if agent == AgentKind::Claude { Claim::Is } else { Claim::MayBe(row.get(0)?) }));
         }
     }
     Ok(None)
@@ -108,4 +175,61 @@ fn settle(store: &Store, id: i64) -> Result<()> {
         store.conn.execute("UPDATE sessions SET held_by=?2 WHERE id=?1", params![session, by])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Paths;
+    use crate::launch::ActiveSessionLock;
+
+    #[test]
+    fn claude_clear_stays_private_for_the_run() {
+        let store = Store::open_in_memory().unwrap();
+        let cwd = Path::new("/app");
+        let agent = AgentKind::Claude;
+        let wish = record(&store, agent, Some("initial"), cwd, &["earlier".into()], 1000).unwrap();
+        runs(&store, wish, "run").unwrap();
+        let claim_at = |native, dir, at| claim(&store, agent, native, dir, at).unwrap();
+        assert_eq!(claim_at("initial", cwd, 1000), Some(Claim::Is));
+        assert_eq!(claim_at("cleared", cwd, 1100), Some(Claim::Is));
+        assert_eq!(claim_at("earlier", cwd, 1100), None);
+        assert_eq!(claim_at("elsewhere", Path::new("/app/other"), 1100), None);
+        ended(&store, "run", 1200).unwrap();
+        assert_eq!(claim_at("initial", cwd, 1200), Some(Claim::Is));
+        assert_eq!(claim_at("late-indexed", cwd, 1150), Some(Claim::Is));
+        assert_eq!(claim_at("later", cwd, 1300), None);
+    }
+
+    #[test]
+    fn an_orphaned_wish_applies_only_before_startup() {
+        let store = Store::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        let cwd = dir.path();
+        let agent = AgentKind::Codex;
+        let orphan = record(&store, agent, None, cwd, &[], 1000).unwrap();
+        let locked = record(&store, agent, None, cwd, &[], 1000).unwrap();
+        let lock = ActiveSessionLock::try_acquire(&paths, &lock_id(locked)).unwrap();
+        let linked = record(&store, agent, None, cwd, &[], 900).unwrap();
+        crate::running::record(&store, &crate::running::Start {
+            id: "run".into(), session: None, agent, native: None, cwd: cwd.to_owned(),
+            tab: None, before: vec![], workspace: "personal".into(), started_at: 900,
+        }).unwrap();
+        runs(&store, linked, "run").unwrap();
+
+        end_orphans_with_hosts(&store, &paths, 2000, &[]).unwrap();
+        let cutoff = |wish| store.conn.query_row(
+            "SELECT ended_at FROM private_starts WHERE id=?1", [wish], |r| r.get::<_, Option<i64>>(0),
+        ).unwrap();
+        assert_eq!(cutoff(orphan), Some(2000));
+        assert_eq!(cutoff(locked), None);
+        assert_eq!(cutoff(linked), None);
+        std::mem::drop(lock);
+        end_orphans_with_hosts(&store, &paths, 2100, &[]).unwrap();
+        assert_eq!(cutoff(locked), Some(2100));
+
+        assert_eq!(claim(&store, agent, "was-running", cwd, 1999).unwrap(), Some(Claim::MayBe(orphan)));
+        assert_ne!(claim(&store, agent, "future", cwd, 2000).unwrap(), Some(Claim::MayBe(orphan)));
+    }
 }

@@ -30,6 +30,8 @@ use ratatui::widgets::TableState;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1039,6 +1041,20 @@ impl Default for HerdrCalls {
     }
 }
 
+struct PublishCall {
+    cancelled: Arc<AtomicBool>,
+    worker: Option<JoinHandle<Result<String>>>,
+}
+
+impl Drop for PublishCall {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 pub struct App {
     pub(super) mouse: super::mouse::Mouse,
     pub ctx: Ctx,
@@ -1073,6 +1089,7 @@ pub struct App {
     pub live: Live,
     /// The team sync; off until `tui::run` starts it.
     auto: Option<sync::Auto>,
+    publishing: Option<PublishCall>,
     /// The agents of each session, the one used last first.
     pub agents: HashMap<String, Vec<AgentKind>>,
     /// Where background agents report their state; unset until `tui::run`.
@@ -1128,6 +1145,7 @@ impl App {
             active_sessions_checked: Instant::now(),
             live: Live::off(),
             auto: None,
+            publishing: None,
             agents: HashMap::new(),
             hosts: None,
             herdr: None,
@@ -1397,35 +1415,7 @@ impl App {
             self.nudge_sync();
             return;
         }
-        match workspace::sync_all_workspaces(
-            &self.ctx.store,
-            &self.ctx.paths,
-            &self.ctx.cfg,
-            Some(&self.workspace),
-        ) {
-            Ok(reports) => {
-                let queue = sync::flush_now(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &self.workspace);
-                self.reload();
-                if let Some(r) = reports.first() {
-                    let assets = if r.assets_updated { ", assets updated" } else { "" };
-                    let summary = format!(
-                        "synced {}: {} note(s), {} session(s){assets}",
-                        r.workspace, r.notes_synced, r.sessions_synced
-                    );
-                    match queue {
-                        Ok(q) if q.stopped.is_some() => self.error(q.stopped.unwrap()),
-                        Ok(q) if !q.problems.is_empty() => self.error(format!("{summary}; {}", q.problems.join("; "))),
-                        Ok(_) => self.info(summary),
-                        Err(e) => self.error(format!("{summary}; queue failed: {e:#}")),
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = sync::flush_now(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &self.workspace);
-                self.reload();
-                self.error(format!("sync failed: {e:#}"));
-            }
-        }
+        self.request_sync(Some(self.workspace.clone()));
     }
 
     /// Does what a key asked for. Only the editor and an attached agent take the terminal.
@@ -3051,6 +3041,11 @@ impl App {
                 }
             }
             KeyCode::Char('S') if f.tab == Tab::Memory => {
+                if self.publishing.is_some() {
+                    self.info("publishing note in the background…");
+                    self.dialog = Some(Dialog::Settings(f));
+                    return;
+                }
                 if let Some(settings::Kind::Memory { rel_path, workspace, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) {
                     if workspace != "personal" {
                         self.info("select a personal note to publish");
@@ -3115,46 +3110,13 @@ impl App {
                 } else {
                     let target = if f.tab == Tab::Workspaces {
                         f.entries.get(f.sel).and_then(|e| match &e.kind {
-                            settings::Kind::Workspace { name, .. } => Some(name.as_str()),
+                            settings::Kind::Workspace { name, .. } => Some(name.clone()),
                             _ => None,
                         })
                     } else {
                         None
                     };
-                    match workspace::sync_all_workspaces(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, target) {
-                        Ok(reports) => {
-                            let mut problems = Vec::new();
-                            for r in &reports {
-                                match sync::flush_now(&self.ctx.store, &self.ctx.paths, &self.ctx.cfg, &r.workspace) {
-                                    Ok(q) => problems.extend(q.stopped.into_iter().chain(q.problems)),
-                                    Err(err) => problems.push(format!("{}: {err:#}", r.workspace)),
-                                }
-                            }
-                            f.reload(&self.ctx);
-                            self.reload();
-                            let summary = if reports.len() == 1 {
-                                let r = &reports[0];
-                                let assets = if r.assets_updated { ", assets updated" } else { "" };
-                                format!(
-                                    "synced {}: {} note(s), {} session(s){assets}",
-                                    r.workspace, r.notes_synced, r.sessions_synced
-                                )
-                            } else {
-                                let notes: usize = reports.iter().map(|r| r.notes_synced).sum();
-                                let sessions: usize = reports.iter().map(|r| r.sessions_synced).sum();
-                                format!(
-                                    "synced {} workspace(s): {notes} note(s), {sessions} session(s)",
-                                    reports.len()
-                                )
-                            };
-                            if problems.is_empty() {
-                                self.info(summary);
-                            } else {
-                                self.error(format!("{summary}; {}", problems.join("; ")));
-                            }
-                        }
-                        Err(err) => self.error(format!("sync failed: {err:#}")),
-                    }
+                    self.request_sync(target);
                 }
             }
             _ => {}
@@ -3380,6 +3342,11 @@ impl App {
     }
 
     fn publish_key(&mut self, mut f: PublishForm, k: KeyEvent) {
+        if self.publishing.is_some() && k.code != KeyCode::Esc {
+            self.info("publishing note in the background…");
+            self.dialog = Some(Dialog::Publish(f));
+            return;
+        }
         match k.code {
             KeyCode::Esc => {
                 self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(
@@ -3420,32 +3387,21 @@ impl App {
             KeyCode::Enter => {
                 let ws_name = f.selected_workspace().to_string();
                 let input = f.to_input(f.redact);
-                match workspace::publish_note(
-                    &self.ctx.store,
-                    &self.ctx.paths,
-                    &self.ctx.cfg,
-                    &ws_name,
-                    input,
-                    false,
-                ) {
-                    Ok(out) => {
+                let paths = self.ctx.paths.clone();
+                let cfg = self.ctx.cfg.clone();
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let stop = cancelled.clone();
+                let worker = std::thread::spawn(move || {
+                    let store = crate::store::Store::open(&paths.db)?;
+                    workspace::with_request_control(&stop, None, Some(&paths.data_dir), || {
+                        let out = workspace::publish_note(&store, &paths, &cfg, &ws_name, input, false)?;
                         let note_id = out.note.as_ref().map(|n| n.id.as_str()).unwrap_or("note");
-                        self.info(format!(
-                            "published {note_id} to {ws_name} (redacted={})",
-                            out.redacted_count
-                        ));
-                        self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(
-                            &self.ctx,
-                            f.return_tab,
-                            f.return_sel,
-                            f.return_filter,
-                        )));
-                        return;
-                    }
-                    Err(err) => {
-                        f.error = Some(format!("{err:#}"));
-                    }
-                }
+                        Ok(format!("published {note_id} to {ws_name} (redacted={})", out.redacted_count))
+                    })
+                });
+                self.publishing = Some(PublishCall { cancelled, worker: Some(worker) });
+                f.error = None;
+                self.info("publishing note in the background…");
             }
             _ => {
                 if f.field == 1 && f.topics_input.key_line(k) {
@@ -3455,6 +3411,33 @@ impl App {
             }
         }
         self.dialog = Some(Dialog::Publish(f));
+    }
+
+    fn take_publish_result(&mut self) {
+        let ready = self.publishing.as_ref().and_then(|call| call.worker.as_ref()).is_some_and(JoinHandle::is_finished);
+        if !ready {
+            return;
+        }
+        let mut call = self.publishing.take().unwrap();
+        let result = call.worker.take().unwrap().join().unwrap_or_else(|_| Err(anyhow::anyhow!("publishing note failed")));
+        match result {
+            Ok(msg) => {
+                match &mut self.dialog {
+                    Some(Dialog::Publish(form)) => {
+                        self.dialog = Some(Dialog::Settings(SettingsForm::with_filter(
+                            &self.ctx, form.return_tab, form.return_sel, form.return_filter,
+                        )));
+                    }
+                    Some(Dialog::Settings(form)) if form.tab == Tab::Memory => form.reload(&self.ctx),
+                    _ => {}
+                }
+                self.info(msg);
+            }
+            Err(err) => match &mut self.dialog {
+                Some(Dialog::Publish(form)) => form.error = Some(format!("{err:#}")),
+                _ => self.error(format!("{err:#}")),
+            },
+        }
     }
 
     /// Loads `config.toml` again.
@@ -3500,9 +3483,10 @@ impl App {
         self.tick_crew();
         self.tick_live(now_ms());
         self.take_sync_news();
+        self.take_publish_result();
         match &self.dialog {
             Some(Dialog::Usage(form)) => self.live.refreshing(&form.shown()),
-            _ => self.calls.opening.is_some(),
+            _ => self.calls.opening.is_some() || self.publishing.is_some(),
         }
     }
 
@@ -3546,6 +3530,8 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.publishing = None;
+        self.auto = None;
         self.mouse.clipboard.shutdown();
         if let (Screen::Crew(_), Some(herdr)) = (&self.screen, &self.herdr) {
             let _ = herdr.release_crew(now_ms());
@@ -3591,15 +3577,35 @@ impl App {
         }
     }
 
+    fn request_sync(&mut self, workspace: Option<String>) {
+        if self.auto.is_none() {
+            self.start_sync();
+        }
+        if let Some(auto) = &self.auto {
+            auto.sync_now(workspace);
+        }
+        self.info("syncing in the background…");
+    }
+
     /// Takes over what the background sync changed and found.
     fn take_sync_news(&mut self) {
         while let Some(news) = self.auto.as_ref().and_then(sync::Auto::news) {
-            if news.changed {
+            if news.changed || news.manual {
                 self.reload();
+                if let Some(Dialog::Settings(form)) = &mut self.dialog
+                    && matches!(form.tab, Tab::Memory | Tab::Workspaces)
+                    && form.ask.is_none()
+                {
+                    form.reload(&self.ctx);
+                }
                 self.offer_share_notice();
             }
-            if let Some(problem) = news.problems.first() {
-                self.error(problem.clone());
+            match (news.summary, news.problems.is_empty()) {
+                (Some(summary), true) => self.info(summary),
+                (Some(summary), false) => self.error(format!("{summary}; {}", news.problems.join("; "))),
+                (None, false) if news.manual => self.error(news.problems.join("; ")),
+                (None, false) => self.error(news.problems[0].clone()),
+                (None, true) => {}
             }
         }
     }

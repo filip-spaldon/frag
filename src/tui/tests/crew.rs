@@ -213,6 +213,17 @@ fn replacing_a_pressed_card_cancels_the_click() {
 }
 
 #[test]
+fn a_used_up_quota_names_the_agent_that_hit_it() {
+    let mut c = crew();
+    for (agent, shown) in [(Some(AgentKind::Agy), "Executor (Agy)"), (None, "Executor (Codex)")] {
+        let id = db::add_card(&c.runner.conn, &c.sid, "executor", 0, &Card::Quota { until: None, hits: 1, agent }).unwrap();
+        let out = c.see(100, 30);
+        assert!(out.contains(&format!("The quota of {shown} is used up.")), "{out}");
+        db::settle(&c.runner.conn, id, None).unwrap();
+    }
+}
+
+#[test]
 fn a_refusal_whose_question_is_gone_is_no_message() {
     let mut c = crew();
     let first = c.asks_for("executor", "old command", true);

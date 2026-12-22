@@ -4,9 +4,10 @@ use super::events::STOP_LIMIT;
 use super::turns::{End, Item, quota_name};
 use super::*;
 use crate::crew::calls;
-use crate::crew::db::{Card, Decision, JobState};
+use crate::crew::db::{Card, Decision};
 use crate::crew::flow::Input;
 use crate::crew::report;
+use anyhow::Context;
 use std::time::Instant;
 
 const MINUTE: i64 = 60_000;
@@ -30,8 +31,8 @@ impl Runner {
         // A computer that slept has not waited.
         let passed = (now - std::mem::replace(&mut self.looked, now)).clamp(0, MINUTE);
         if self.halted.is_some() { return Ok(false); }
-        let due: Vec<String> = self.limits.iter().filter(|(_, limit)| limit.until.is_some_and(|until| until <= now)).map(|(role, _)| role.clone()).collect();
-        for role in &due { self.lift(role, None)?; }
+        let due: Vec<_> = self.limits.iter().filter(|(_, limit)| limit.until.is_some_and(|until| until <= now)).map(|(key, _)| key.clone()).collect();
+        for (role, agent) in &due { self.lift(role, *agent, None)?; }
         let call = db::last_call(&self.store.conn, &self.session)?;
         let called = call != std::mem::replace(&mut self.last_call, call);
         let mut quiet = None;
@@ -106,9 +107,11 @@ impl Runner {
 
     /// A message ends the pause: what was interrupted does not go on before the Coordinator has read it.
     pub(super) fn set_aside(&mut self) -> Result<()> {
+        // The Coordinator has not got it yet, so nothing was interrupted.
+        if self.runtime.todo.as_ref().is_some_and(|todo| todo.job.is_none() && todo.why.is_none()) { return Ok(()); }
         let Some(todo) = self.runtime.todo.take() else { return Ok(()) };
         if let Some(id) = todo.job {
-            self.cancel_preflight(id)?;
+            if self.has_no_choice(id) { self.end_choice(id)?; }
             // Open again and the first of the queue, which every message holds.
             let task = format!("pause {id}");
             self.job_waits(id, vec![task.clone()], false)?;
@@ -121,35 +124,57 @@ impl Runner {
         Ok(())
     }
 
-    /// The quota of a role is used up. Its work waits for the reset; that of the others goes on.
-    pub(super) fn limit(&mut self, role: &str, resets_at: Option<i64>) -> Result<()> {
+    /// The quota of a role's agent is used up. What this agent would do waits for the reset; all else goes on.
+    pub(super) fn limit(&mut self, role: &str, agent: AgentKind, resets_at: Option<i64>) -> Result<()> {
         let now = (self.clock)();
-        let live = self.live(role);
-        live.hits += 1;
-        let hits = live.hits;
+        let hits = self.live(role).hits.entry(agent).or_default();
+        *hits += 1;
+        let hits = *hits;
         let until = match resets_at.map(|at| at.saturating_mul(1000)) {
             Some(at) if at > now => Some(at + MARGIN),
             Some(_) => Some(MINUTE << (hits - 1).min(10)).filter(|wait| *wait <= LONGEST).map(|wait| now + wait),
             None => None,
         };
         let text = match until {
-            Some(until) => format!("The quota of {role} is used up. frag goes on at {}. Try now?", crate::model::local_time(until)),
-            None => format!("The quota of {role} is used up, and frag does not know until when. Try now?"),
+            Some(until) => format!("The quota of {role} ({}) is used up. frag goes on at {}. Try now?", agent.name(), crate::model::local_time(until)),
+            None => format!("The quota of {role} ({}) is used up, and frag does not know until when. Try now?", agent.name()),
         };
-        let card = self.show(role, 0, &text, &Card::Quota { until, hits })?;
-        self.limits.insert(role.into(), Limit { until, card });
+        let card = self.show(role, 0, &text, &Card::Quota { until, hits, agent: Some(agent) })?;
+        self.limits.insert((role.into(), agent), Limit { until, card });
+        Ok(())
+    }
+
+    /// The user's answer to the card of a used up quota.
+    pub(super) fn quota_card(&mut self, card: i64, answer: &Decision) -> Result<()> {
+        let (role, agent) = self.limits.iter().find(|(_, limit)| limit.card == card).map(|(key, _)| key.clone())
+            .with_context(|| format!("no open question {card}"))?;
+        self.lift(&role, agent, Some(answer))
+    }
+
+    /// Nothing needs this agent any more.
+    pub(super) fn withdraw_limit(&mut self, role: &str, agent: AgentKind) -> Result<()> {
+        self.limits.remove(&(role.to_owned(), agent)).map_or(Ok(()), |limit| self.settle(limit.card, None, "withdrawn"))
+    }
+
+    /// Ends all waits for the quotas of a role.
+    pub(super) fn lift_all(&mut self, role: &str) -> Result<()> {
+        let agents: Vec<_> = self.limits.keys().filter(|(name, _)| name == role).map(|(_, agent)| *agent).collect();
+        for agent in agents { self.lift(role, agent, None)?; }
         Ok(())
     }
 
     /// Ends the wait for a quota: the work goes on, or it is given up when the user says no.
-    pub(super) fn lift(&mut self, role: &str, answer: Option<&Decision>) -> Result<()> {
-        let Some(limit) = self.limits.remove(role) else { return Ok(()) };
+    pub(super) fn lift(&mut self, role: &str, agent: AgentKind, answer: Option<&Decision>) -> Result<()> {
+        let Some(limit) = self.limits.remove(&(role.to_owned(), agent)) else { return Ok(()) };
         let give_up = matches!(answer, Some(Decision::Deny { .. }));
         self.settle(limit.card, answer, if give_up { "given up" } else { "tries again" })?;
         // The one that ends last goes first.
         for (id, task) in self.flow.waits().into_iter().rev() {
             if task != quota_name(id) || self.flow.job(id).is_none_or(|job| job.role != role) { continue; }
-            if give_up { self.runtime.given_up.insert(id); }
+            // Another agent of this role can still have none.
+            let needs = self.agent_for(role, Some(id));
+            if self.is_limited(role, needs) { continue; }
+            if give_up && needs == agent { self.runtime.given_up.insert(id); }
             self.flow.apply(Input::TaskEnded { task })?;
         }
         if give_up && role == COORDINATOR && self.runtime.todo.take().is_some() {
@@ -172,9 +197,10 @@ impl Runner {
         for (id, role, card) in db::cards(&self.store.conn, &self.session)? {
             match card {
                 Card::Permission { .. } => self.settle(id, None, "withdrawn")?,
-                Card::Quota { until, hits } => {
-                    self.live(&role).hits = hits;
-                    self.limits.insert(role, Limit { until, card: id });
+                Card::Quota { until, hits, agent } => {
+                    let agent = agent.unwrap_or(self.def.roles[&role].agent);
+                    self.live(&role).hits.insert(agent, hits);
+                    self.limits.insert((role, agent), Limit { until, card: id });
                 }
                 Card::Rounds | Card::QuotaWarning { .. } => {}
             }
@@ -209,7 +235,8 @@ impl Runner {
         self.end_turn(&role, if later { End::Later(why) } else { End::Broken(why) })
     }
 
-    /// The user stops everything: nothing that waits will run. The caller ends the running turns.
+    /// The user stops everything: nothing that waits will run, also no message the Coordinator has not got yet. The
+    /// caller ends the running turns.
     pub(super) fn stop(&mut self) -> Result<()> {
         for message in db::waiting_messages(&self.store.conn, &self.session)? {
             self.event(Entry::new(Kind::NotSent, &message.text).parent(message.id))?;
@@ -217,7 +244,7 @@ impl Runner {
         let open: Vec<(JobId, String)> = self.flow.open()
             .map(|(id, job)| (id, format!("{id} {}: {}", job.role, report::clip(&report::flat(&job.instruction), 300)))).collect();
         self.flow.apply(Input::Stop)?;
-        for (id, _) in &open { db::set_job(&self.store.conn, &self.session, *id, JobState::Stopped)?; }
+        for (id, _) in &open { self.drop_job(*id)?; }
         self.end_waits()?;
         if let Some(todo) = self.runtime.todo.take() {
             self.flow.apply(match todo.job {

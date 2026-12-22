@@ -21,8 +21,10 @@ impl Runner {
     pub(super) fn obey(&mut self) -> Result<bool> {
         let mut moved = false;
         while let Some((id, command)) = db::take(&self.store.conn, &self.session)? {
-            // The agent may have taken back what the user answers, or ended what he stops. It is not read within the transaction.
-            if matches!(command, Command::Decide { .. } | Command::StopTask { .. } | Command::StopWithTasks { .. } | Command::Finish) {
+            // The agent may have taken back what the user answers, ended what he stops, or begun a turn by itself. It is not
+            // read within the transaction.
+            if matches!(command, Command::Decide { .. } | Command::StopTask { .. } | Command::StopWithTasks { .. } | Command::Finish
+                | Command::RunCommand { .. }) {
                 read_ahead(&mut self.roles);
             }
             // Taken stays taken when the rest is not written: nobody does a command twice.
@@ -145,7 +147,8 @@ impl Runner {
     fn can_run_command(&self) -> Result<()> {
         const RESTS: &str = "a command needs a crew that rests";
         if let Some((role, _)) = self.roles.iter().find(|(_, live)| live.turn.is_some()) { bail!("{role} works; {RESTS}"); }
-        ensure!(!self.limits.contains_key(COORDINATOR), "the quota of the Coordinator is used up; a command would have to wait for it");
+        self.nobody_begins()?;
+        ensure!(!self.is_limited(COORDINATOR, self.agent_for(COORDINATOR, None)), "the quota of the Coordinator is used up; a command would have to wait for it");
         let now = if self.halted == Some(State::Paused) { "was paused in its work" } else { "works" };
         ensure!(self.flow.running().is_none() && self.runtime.todo.is_none() && !self.flow.goes_on(), "the crew {now}; {RESTS}");
         ensure!(self.flow.waits().is_empty(), "a job waits for a background task or a quota; {RESTS}");
@@ -155,10 +158,18 @@ impl Runner {
         Ok(())
     }
 
+    /// An agent can begin a turn by itself at any time, and frag has not looked at it yet.
+    fn nobody_begins(&self) -> Result<()> {
+        let Some((role, _)) = self.roles.iter().find(|(_, live)| live.begins()) else { return Ok(()) };
+        bail!("{} is working; a command needs a crew that rests", if role == COORDINATOR { "the Coordinator" } else { role })
+    }
+
     /// Only the agent knows its commands. Nothing is written before it has taken this one, and a refusal ends nothing.
     fn run_command(&mut self, command: Option<i64>, name: &str, args: &str, typed: &str) -> Result<()> {
         let taken = self.start_process(COORDINATOR, i64::MAX).and_then(|()| {
-            self.live(COORDINATOR).process.as_mut().context("the agent does not run")?.driver.check_command(name)
+            self.live(COORDINATOR).process.as_mut().context("the agent does not run")?.driver.check_command(name)?;
+            self.live(COORDINATOR).read_all();
+            self.nobody_begins()
         });
         if taken.as_ref().is_err_and(is_lost) { return taken; }
         self.atomic(|this| {
@@ -239,13 +250,10 @@ impl Runner {
             self.live(name).grants.clear();
         }
         if other_agent || other_model {
-            if let Some(job) = self.runtime.todo.as_ref().and_then(|todo| todo.job)
-                .filter(|job| self.flow.job(*job).is_some_and(|job| job.role == name)) {
-                self.cancel_preflight(job)?;
-                self.runtime.job_quota.remove(&job);
-            }
-            self.live(name).hits = 0;
-            self.lift(name, None)?;
+            let jobs: Vec<JobId> = self.flow.open().filter(|(_, job)| job.role == name).map(|(id, _)| id).collect();
+            for job in jobs { self.end_choice(job)?; }
+            self.live(name).hits.clear();
+            self.lift_all(name)?;
         }
         Ok(())
     }
@@ -263,6 +271,6 @@ impl Runner {
             self.drop_job(id)?;
             self.notice(&format!("The user turned off the role {name}. Its job was not done: {}", clip(&flat(&instruction), 1_000)))?;
         }
-        self.lift(name, None)
+        self.lift_all(name)
     }
 }

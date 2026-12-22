@@ -1,4 +1,5 @@
 use super::*;
+use super::tasks::{finished, gate, starts, task, waits_for, with_claude};
 
 const SECOND: i64 = 1_000;
 
@@ -222,4 +223,180 @@ fn quota_wait_uses_the_advertised_reset() {
     crew.pass(1);
     assert_eq!(crew.run(), State::Idle);
     assert_eq!(crew.agents.sent("executor").len(), 1);
+}
+
+/// Almost nothing is left of an agent's quota.
+fn runs_low(crew: &mut Crew, agent: AgentKind, resets_at_ms: Option<i64>) {
+    crew.runner.as_mut().unwrap().test_quota.insert(agent, crate::usage::LiveQuota {
+        limits: vec![crate::usage::QuotaWindow { label: "Session".into(), percent: 0.96, resets_at_ms }], ..Default::default()
+    });
+}
+
+fn choose(crew: &mut Crew, decision: Decision) -> State {
+    let cards = crew.cards();
+    let [(request, _, Card::QuotaWarning { .. })] = cards[..] else { panic!("{cards:?}") };
+    crew.tell(Command::Decide { request, decision, scope: Scope::Once })
+}
+
+fn agents_of(crew: &Crew, role: &str) -> Vec<AgentKind> {
+    crew.agents.world().started.iter().filter(|start| start.role == role).map(|start| start.def.agent).collect()
+}
+
+fn executor(agent: AgentKind) -> Command {
+    let mut role = crew_without_checks(Mode::Auto).roles.remove("executor").unwrap();
+    role.agent = agent;
+    Command::SetRole { name: "executor".into(), role: Some(role) }
+}
+
+#[test]
+fn review_r4_1_a_role_that_is_turned_off_takes_its_question_along() {
+    let mut crew = Crew::new();
+    runs_low(&mut crew, AgentKind::Codex, None);
+    crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+    assert_eq!(crew.say("go"), State::NeedsYou);
+    assert_eq!(crew.tell(Command::SetRole { name: "executor".into(), role: None }), State::Idle);
+    assert!(crew.cards().is_empty(), "{:?}", crew.cards());
+    assert_eq!((crew.job(1).state, crew.texts(Kind::Settled)), (JobState::Stopped, vec!["withdrawn".to_owned()]));
+}
+
+#[test]
+fn review_r4_2_a_changed_role_drops_the_agent_for_one_job() {
+    let mut crew = Crew::new();
+    runs_low(&mut crew, AgentKind::Codex, None);
+    crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+    crew.say("go");
+    crew.agents.turn("executor", limited(None));
+    assert_eq!(choose(&mut crew, Decision::UseAlternative), State::NeedsYou);
+    ends_well(&crew, "executor");
+    assert_eq!(crew.tell(executor(AgentKind::Agy)), State::Idle);
+    assert_eq!(agents_of(&crew, "executor"), [AgentKind::Claude, AgentKind::Agy]);
+    assert!(crew.agents.world().started.last().unwrap().resume.is_some(), "the Coordinator's");
+    assert!(crew.agents.world().started.iter().filter(|start| start.role == "executor").all(|start| start.resume.is_none()));
+    assert_eq!((crew.job(1).state, crew.cards().len()), (JobState::Done, 0));
+}
+
+#[test]
+fn review_r4_2_a_changed_role_does_not_wait_for_the_old_agent() {
+    let mut crew = Crew::new();
+    let reset = crew.clock.load(Ordering::Relaxed) + 240 * MINUTE;
+    runs_low(&mut crew, AgentKind::Codex, Some(reset));
+    crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+    crew.say("go");
+    assert_eq!(choose(&mut crew, Decision::WaitForQuota), State::Waits);
+    crew.agents.turn(COORDINATOR, [done("It waits.")]);
+    crew.say("what is it doing?");
+    crew.tell(executor(AgentKind::Claude));
+    crew.agents.turn(COORDINATOR, [Step::Call("crew_continue", json!({})), done("")]);
+    ends_well(&crew, "executor");
+    assert_eq!(crew.say("go on"), State::Idle);
+    assert_eq!((crew.job(1).state, agents_of(&crew, "executor")), (JobState::Done, vec![AgentKind::Claude]));
+}
+
+/// Job 1 goes on with its own agent, whatever process of the role works then.
+#[test]
+fn review_r4_4_the_agent_for_one_job_takes_no_other_job() {
+    let mut crew = Crew::new();
+    let (hold, open) = gate();
+    crew.agents.turn(COORDINATOR, [give("executor", "first"), give("executor", "second")]);
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("t1", "build")]).into_iter().chain([hold, waits_for("t1"), done("")]));
+    assert_eq!(crew.say("go"), State::Works);
+    runs_low(&mut crew, AgentKind::Codex, None);
+    open();
+    assert_eq!(crew.run(), State::NeedsYou);
+    choose(&mut crew, Decision::UseAlternative);
+    crew.agents.turn("executor", [report("done", "Second."), done(""), Step::Event(DriverEvent::TurnStarted), say("One more thing."), done("")]);
+    crew.hears("executor", finished("t1", "build", Some(true), Some(0), ""));
+    crew.agents.world().tasks.clear();
+    ends_well(&crew, "executor");
+    assert_eq!(crew.run(), State::Idle);
+    assert_eq!(crew.job(2).state, JobState::Done);
+    assert_eq!(agents_of(&crew, "executor"), [AgentKind::Codex, AgentKind::Claude, AgentKind::Codex]);
+    assert_eq!(crew.job(1).report.unwrap().did, "All of it.");
+}
+
+#[test]
+fn review_r4_4_a_woken_agent_starts_no_job_that_waits_for_its_quota() {
+    let mut crew = with_claude();
+    let (hold, open) = gate();
+    crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("b0", "serve")]).into_iter().chain([report("done", "First."), done(""),
+        hold, finished("b0", "serve", None, None, ""), Step::Event(DriverEvent::TurnStarted), say("It has ended."), done("")]));
+    crew.agents.turn(COORDINATOR, [done("Done.")]);
+    assert_eq!(crew.say("one"), State::Idle);
+    let reset = crew.clock.load(Ordering::Relaxed) + 240 * MINUTE;
+    runs_low(&mut crew, AgentKind::Claude, Some(reset));
+    crew.agents.turn(COORDINATOR, [give("executor", "second")]);
+    crew.say("two");
+    assert_eq!(choose(&mut crew, Decision::WaitForQuota), State::Waits);
+    crew.agents.turn(COORDINATOR, [done("It waits.")]);
+    crew.say("what is it doing?");
+    // Both in one step: the job may go on, and the Executor wakes.
+    crew.agents.turn(COORDINATOR, [Step::Call("crew_continue", json!({})), Step::Do(Box::new(open)), done("")]);
+    assert_eq!(crew.say("go on"), State::Waits);
+    assert_eq!((crew.job(2).state, crew.agents.sent("executor").len()), (JobState::Waits, 1));
+    ends_well(&crew, "executor");
+    crew.pass(240 * MINUTE);
+    assert_eq!(crew.run(), State::Idle);
+    assert_eq!(crew.job(2).state, JobState::Done);
+}
+
+#[test]
+fn review_r4_5_a_task_in_the_way_of_another_agent_is_named_once() {
+    let mut crew = Crew::new();
+    crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+    crew.agents.turn("executor", starts(&crew, "executor", vec![task("b1", "npm run dev")]).into_iter().chain([report("done", "First."), done("")]));
+    crew.agents.turn(COORDINATOR, [done("Done.")]);
+    crew.say("one");
+    runs_low(&mut crew, AgentKind::Codex, None);
+    crew.agents.turn(COORDINATOR, [give("executor", "second")]);
+    crew.say("two");
+    choose(&mut crew, Decision::UseAlternative);
+    let named = |crew: &Crew| crew.texts(Kind::Notice).iter().filter(|text| text.contains("npm run dev") && text.contains("top it or wait")).count();
+    assert_eq!(named(&crew), 1, "{:?}", crew.texts(Kind::Notice));
+    crew.pass(MINUTE);
+    crew.run();
+    assert_eq!((named(&crew), agents_of(&crew, "executor").len()), (1, 1));
+    ends_well(&crew, "executor");
+    assert_eq!(crew.tell(Command::StopTask { role: "executor".into(), task: "b1".into() }), State::Idle);
+    assert_eq!(agents_of(&crew, "executor"), [AgentKind::Codex, AgentKind::Claude]);
+}
+
+#[test]
+fn review_r4_7_a_limit_belongs_to_the_agent_that_hit_it() {
+    let mut crew = Crew::new();
+    runs_low(&mut crew, AgentKind::Codex, None);
+    crew.agents.turn(COORDINATOR, [give("executor", "first"), give("executor", "second")]);
+    crew.say("go");
+    crew.runner.as_mut().unwrap().test_quota.clear();
+    crew.agents.turn("executor", limited(None));
+    crew.agents.turn("executor", [report("done", "Second."), done("")]);
+    assert_eq!(choose(&mut crew, Decision::UseAlternative), State::NeedsYou);
+    assert_eq!([1, 2].map(|id| crew.job(id).state), [JobState::Waits, JobState::Done]);
+    let asked = crew.texts(Kind::Card).pop().unwrap();
+    assert!(asked.contains("Claude") && !asked.contains("Codex"), "{asked}");
+    crew.restore();
+    assert_eq!(crew.run(), State::NeedsYou);
+    crew.agents.turn(COORDINATOR, [done("One of two.")]);
+    assert_eq!(decide(&mut crew, Decision::Deny { reason: String::new() }), State::Idle);
+    assert!(crew.job(1).report.unwrap().why.contains("Claude"));
+}
+
+#[test]
+fn review_r4_1_a_cancelled_job_takes_the_quota_of_its_own_agent_along() {
+    for stop in [true, false] {
+        let mut crew = Crew::new();
+        runs_low(&mut crew, AgentKind::Codex, None);
+        crew.agents.turn(COORDINATOR, [give("executor", "first")]);
+        crew.say("go");
+        crew.agents.turn("executor", limited(None));
+        assert_eq!(choose(&mut crew, Decision::UseAlternative), State::NeedsYou);
+        let state = if stop {
+            crew.tell(Command::Stop)
+        } else {
+            crew.agents.turn(COORDINATOR, [Step::Call("crew_cancel", json!({"job": 1})), done("Cancelled.")]);
+            crew.say("forget it")
+        };
+        assert_eq!((state, crew.cards().len(), crew.job(1).state), (State::Idle, 0, JobState::Stopped));
+        assert_eq!(crew.texts(Kind::Settled).last().unwrap(), "withdrawn");
+    }
 }

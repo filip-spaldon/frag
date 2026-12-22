@@ -20,6 +20,26 @@ pub(super) struct QuotaCheck {
 }
 
 impl Runner {
+    /// The agent that the next turn of a role goes to, or that of one of its jobs.
+    pub(super) fn agent_for(&self, role: &str, job: Option<JobId>) -> AgentKind { self.alternate(job).unwrap_or(self.def.roles[role].agent) }
+
+    /// The job whose own agent a turn needs, if it is not that of the role.
+    pub(super) fn alternate_job(&self, job: Option<JobId>) -> Option<JobId> { job.filter(|_| self.alternate(job).is_some()) }
+
+    /// Whether the quota of this agent is used up for a role.
+    pub(super) fn is_limited(&self, role: &str, agent: AgentKind) -> bool { self.limits.contains_key(&(role.to_owned(), agent)) }
+
+    /// Whether what a role's process does by itself can be the next turn of this job, or of the Coordinator: it is the
+    /// process that turn would go to, and nothing holds it.
+    pub(super) fn can_take(&self, role: &str, job: Option<JobId>) -> bool {
+        let agent = self.agent_for(role, job);
+        let fits = |process: &Process| process.agent == agent && process.alternate_job == self.alternate_job(job);
+        self.halted.is_none() && self.runtime.todo.is_none() && !self.is_limited(role, agent)
+            && self.roles.get(role).is_some_and(|live| !live.restart && live.process.as_ref().is_some_and(fits))
+            && job.is_none_or(|job| !self.runtime.given_up.contains(&job) && self.runtime.job_quota.get(&job)
+                .is_some_and(|choice| choice.card.is_none() && choice.until.is_none_or(|until| until <= (self.clock)())))
+    }
+
     /// Returns true while the job is gated, and whether a database step was made.
     pub(super) fn check_quota(&mut self, job: JobId, role: &str) -> Result<(bool, bool)> {
         if let Some(choice) = self.runtime.job_quota.get_mut(&job) {
@@ -94,14 +114,21 @@ impl Runner {
         self.runtime.job_quota.get(&job?).and_then(|choice| choice.alternate)
     }
 
-    /// Withdraw a preflight card when its job is put back in the queue.
-    pub(super) fn cancel_preflight(&mut self, job: JobId) -> Result<()> {
-        self.quota_check = None;
-        if let Some(card) = self.runtime.job_quota.get(&job).and_then(|choice| choice.card) {
-            self.settle(card, None, "withdrawn")?;
-            self.runtime.job_quota.remove(&job);
-        }
-        Ok(())
+    /// Whether the user has not chosen yet. A choice stays with its job, a question does not.
+    pub(super) fn has_no_choice(&self, job: JobId) -> bool { self.runtime.job_quota.get(&job).is_none_or(|choice| choice.card.is_some()) }
+
+    /// Ends all that hangs on a job's quota choice: the check, the question, the agent for this job with its session and
+    /// its used up quota, and the wait.
+    pub(super) fn end_choice(&mut self, job: JobId) -> Result<()> {
+        self.quota_check.take_if(|check| check.job == job);
+        let Some(choice) = self.runtime.job_quota.remove(&job) else { return Ok(()) };
+        if let Some(card) = choice.card { self.settle(card, None, "withdrawn")?; }
+        let Some(agent) = choice.alternate else { return Ok(()) };
+        let Some(role) = db::find_job(&self.store.conn, &self.session, job)?.map(|job| job.role) else { return Ok(()) };
+        let others = self.flow.open().any(|(id, job)| job.role == role && self.alternate(Some(id)) == Some(agent));
+        if others || self.def.roles.get(&role).is_some_and(|def| def.agent == agent) { return Ok(()); }
+        // A job that goes on with another agent waits no longer.
+        if self.flow.job(job).is_some() { self.lift(&role, agent, None) } else { self.withdraw_limit(&role, agent) }
     }
 }
 

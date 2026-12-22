@@ -1300,8 +1300,11 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   sent again when frag is not sure; twice is better than never.
 - **A turn** has one number: its event, its name in the recorder and for the tools. The recorder begins before the text goes
   out and ends when the agent has ended. A turn an agent begins by itself counts as the Coordinator's, or as the next one of
-  its job when all the background tasks that job waited for have ended, else only for the log. Such a job is not sent for
-  10 s, so that Claude can begin itself. A turn Claude began for a task is never the Coordinator's answer to the user, also
+  its job when all the background tasks that job waited for have ended, else only for the log. It takes a job only when it
+  runs in the process that job would be started on, and no question, quota or pause holds the job. Such a job is not sent for
+  10 s, so that Claude can begin itself. When an agent has begun a turn, or said how a command or task ended, before it got
+  frag's next text, that comes first: frag's turn ends as `unsent`, goes back to the queue with the same text and is sent
+  after it, in the same process. Stop marks its message as not sent. A turn Claude began for a task is never the Coordinator's answer to the user, also
   when the user's own turn then fails: its words are progress text, and the failure is shown. A turn an agent began itself that
   breaks off has no answer either. One that begins in a paused crew is interrupted.
 - **A background task** is known by its role and native id and belongs to the turn and job that started it, until it ends.
@@ -1341,13 +1344,17 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   time, when available. Choose `1 use <agent> once · 2 go on · 3 wait`. The alternate agent uses its default model and
   effort with the same role access and crew mode for this job only. It has a separate native session. Waiting with a
   known reset starts the job at that time. With an unknown reset the card stays open. Unavailable quota opens no card.
+  The choice, the other agent's session and the wait belong to this job. They end together when the job ends, is cancelled or
+  stopped, or goes back to the Coordinator, and when its role gets another agent or model or is turned off. A message that
+  puts the job on hold withdraws an open question; an answer stays.
   The compact job line counts new input plus output. Detail separates new input, cached input and output.
   Reported child usage belongs to the originating job and role, including Codex updates received after the turn.
 - **Memory pass.** When a crew finishes or sits idle for 30 minutes, its own process can make one memory extraction
   call if it has recorded file changes since the last attempt. The host waits until jobs and background tasks are
   clear. It uses the configured memory runner and a bounded, scrubbed crew digest. Personal and private crews keep
   their notes local.
-- **A used up quota** stops only the work of its role: its jobs wait until 30 seconds after the reset. If the agent names no
+- **A used up quota** belongs to a role and the agent that hit it, and the card names that agent. It stops only what this
+  agent would do for the role: these jobs wait until 30 seconds after the reset. If the agent names no
   time, the user decides; if the time is over already, frag waits 1, 2, 4 and 8 minutes and then asks. Another agent or
   model for the role ends the wait.
 - **An agent that ends**, or a turn that breaks with an error, makes its job partial, also after the report `done`: with the
@@ -1366,6 +1373,9 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   in a team's folder belongs to the team like any other.
 - **Roles** can change, be added and be turned off while they do not work; waiting jobs of a role that is turned off go back
   to the Coordinator.
+- **A new process for a role** (another agent for one job, a new mode, after a turn that was cut) ends the old one first, and
+  what that one still says belongs to its own last turn. While background tasks of the role run, the next turn waits for them,
+  and one notice names them: stop them or wait.
 - **Slash commands and skills** (`src/crew/commands.rs`, `src/tui/crew_window.rs`). Typing `/` at the start of the
   crew input shows frag's own commands first (`/mode`, `/roles`, `/changes`, `/stop`) and then the live skills of the
   Coordinator's agent, filtered by prefix, with one-line descriptions (`↑↓` or a click choose, `tab` completes the marked entry, `enter` runs, `esc`
@@ -1382,7 +1392,7 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   `/skill:NAME`. When the list comes only from folders, an unknown `/name` is sent as `RunCommand` so the driver decides
   and its refusal is shown to the user. A skill runs only in the Coordinator's session (Claude and Agy: `/name args`;
   Codex: `turn/start` skill input + text) while the user's message stays in the crew log (`Kind::User`) exactly as
-  typed. A command does not wait: it is refused, with the reason, while a role works, a job waits, the Coordinator's quota
+  typed. A command does not wait: it is refused, with the reason, while a role works (also in a turn it began itself), a job waits, the Coordinator's quota
   is used up, or the Coordinator has to start again and still has background tasks. frag starts the Coordinator if needed
   and asks its agent before it writes anything: a command the agent does not know is refused and leaves the process, its
   tasks, the title, the log and the open items as they were. One that is taken opens a paused or finished crew as a

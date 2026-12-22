@@ -91,8 +91,8 @@ pub struct Runner {
     cut_after: Option<usize>,
     #[cfg(test)]
     test_quota: BTreeMap<AgentKind, crate::usage::LiveQuota>,
-    /// The roles whose quota is used up.
-    limits: BTreeMap<String, Limit>,
+    /// The used up quotas: of a role and the agent that hit it, which can be that of one job.
+    limits: BTreeMap<(String, AgentKind), Limit>,
     quota_check: Option<quota::QuotaCheck>,
     /// Paused or done.
     halted: Option<State>,
@@ -127,8 +127,10 @@ struct Live {
     task_wakeup: Option<events::TaskWakeup>,
     /// The commands of the turn that may run and have not ended.
     commands: Vec<events::AllowedCommand>,
-    /// How often in a row the quota was used up.
-    hits: u32,
+    /// How often in a row the quota of an agent was used up.
+    hits: BTreeMap<AgentKind, u32>,
+    /// The user knows that background tasks keep the role from its next turn.
+    told_blocked: bool,
 }
 
 struct Process {
@@ -152,6 +154,24 @@ impl Live {
             self.events.push_back(event);
         }
     }
+
+    /// Reads all it has said until now, also after a long silence of frag.
+    fn read_all(&mut self) {
+        for _ in 0..EVENTS {
+            let known = self.events.len();
+            self.read_ahead();
+            if self.events.len() < known + EVENTS { break; }
+        }
+    }
+
+    /// Whether the agent has said something, not looked at yet, that belongs before frag's next turn: it has begun one by
+    /// itself, or a command has ended.
+    fn speaks_first(&self) -> bool {
+        self.events.iter().any(|event| matches!(event, DriverEvent::TurnStarted | DriverEvent::CommandEnd { .. } | DriverEvent::TaskFinished { .. }))
+    }
+
+    /// Whether the agent has begun a turn that `listen` has not come to yet.
+    fn begins(&self) -> bool { self.turn.is_none() && self.events.iter().any(|event| matches!(event, DriverEvent::TurnStarted)) }
 
     /// Whether the agent has said that this task ended, and `listen` has not come to that yet.
     fn told_the_end(&self, task: &str) -> bool {
@@ -329,7 +349,7 @@ impl Runner {
         if !self.store.conn.is_autocommit() { return work(self); }
         self.store.conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = work(self).and_then(|value| {
-            self.runtime.job_quota.retain(|job, _| self.flow.job(*job).is_some());
+            debug_assert!(self.runtime.job_quota.keys().all(|job| self.flow.job(*job).is_some()), "a job ended without its quota choice");
             self.state = self.state()?;
             db::checkpoint(&self.store.conn, &self.session, &db::SavedState {
                 state: self.state, def: &self.def, flow: &self.flow, runtime: serde_json::to_value(&self.runtime)?,

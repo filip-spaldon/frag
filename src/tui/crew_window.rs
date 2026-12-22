@@ -15,7 +15,7 @@ use super::{crew_detail, ui};
 use crate::cli::home_rel;
 use crate::config::{Paths, parse_key_spec};
 use crate::crew::cli::{self, NOT_DONE};
-use crate::crew::commands::{self, CommandKind, Resolved, Skills, SlashEntry, SlashMenu, WindowCommand};
+use crate::crew::commands::{self, CommandKind, Resolved, Skills, SlashMenu, WindowCommand};
 use crate::crew::db::{self, Card, Command, Fate, State};
 use crate::crew::def::{COORDINATOR, CrewDef, Mode, RunRule};
 use crate::crew::runner::Runner;
@@ -67,7 +67,8 @@ enum Page {
 
 struct SlashPopup {
     dismissed: bool,
-    selected: usize,
+    /// The entry the user went to with the arrows or a click. Without one, enter takes what is typed.
+    chosen: Option<String>,
     skills: Option<Skills>,
     epoch: u64,
 }
@@ -244,11 +245,16 @@ impl CrewWindow {
         Some(commands::entries(self.input.text(), &self.effective_skills()))
     }
 
-    fn selected_slash_entry(&self) -> Option<SlashEntry> {
-        let menu = self.slash_menu()?;
-        if menu.entries.is_empty() { return None; }
-        let at = self.slash.as_ref().map_or(0, |s| s.selected).min(menu.entries.len() - 1);
-        menu.entries.into_iter().nth(at)
+    fn chosen_slash(&self, menu: &SlashMenu) -> Option<usize> {
+        let chosen = self.slash.as_ref()?.chosen.as_deref()?;
+        menu.entries.iter().position(|entry| entry.name == chosen)
+    }
+
+    fn step_slash(&mut self, down: bool) {
+        let Some(menu) = self.slash_menu().filter(|menu| !menu.entries.is_empty()) else { return };
+        let at = self.chosen_slash(&menu).unwrap_or(0);
+        let at = if down { (at + 1).min(menu.entries.len() - 1) } else { at.saturating_sub(1) };
+        if let Some(slash) = &mut self.slash { slash.chosen = Some(menu.entries[at].name.clone()); }
     }
 
     /// The question the user says no to, else the oldest without an answer.
@@ -635,7 +641,10 @@ impl App {
     }
 
     pub(super) fn crew_paste(&mut self, text: &str) {
-        if let Screen::Crew(window) = &mut self.screen { window.input.paste(text); }
+        let Screen::Crew(window) = &mut self.screen else { return };
+        // The line is not in sight in another view.
+        if !matches!(window.page, Page::Talk) { return; }
+        window.input.paste(text);
         self.sync_slash();
     }
 
@@ -647,17 +656,17 @@ impl App {
         }
         let proto = window.live_protocol_skills();
         if let Some(slash) = &mut window.slash {
-            slash.selected = 0;
+            slash.chosen = None;
             if let Some(proto) = proto { slash.skills = Some(proto); }
             return;
         }
         window.slash_gen += 1;
         let epoch = window.slash_gen;
         if let Some(proto) = proto {
-            window.slash = Some(SlashPopup { dismissed: false, selected: 0, skills: Some(proto), epoch });
+            window.slash = Some(SlashPopup { dismissed: false, chosen: None, skills: Some(proto), epoch });
             return;
         }
-        window.slash = Some(SlashPopup { dismissed: false, selected: 0, skills: None, epoch });
+        window.slash = Some(SlashPopup { dismissed: false, chosen: None, skills: None, epoch });
         #[cfg(test)]
         { window.skill_scans += 1; }
         let paths = self.ctx.paths.clone();
@@ -700,6 +709,11 @@ impl App {
             }
             Err(error) => self.error(format!("{error:#}")),
         }
+    }
+
+    /// A click only chooses: enter runs it.
+    pub(super) fn click_slash(&mut self, name: String) {
+        if let Screen::Crew(window) = &mut self.screen && let Some(slash) = &mut window.slash { slash.chosen = Some(name); }
     }
 
     // ---------- keys ----------
@@ -805,30 +819,25 @@ impl App {
                     if let Some(slash) = &mut window.slash { slash.dismissed = true; }
                     return;
                 }
-                KeyCode::Up => {
-                    if let Some(slash) = &mut window.slash { slash.selected = slash.selected.saturating_sub(1); }
-                    return;
-                }
-                KeyCode::Down => {
-                    let len = window.slash_menu().map_or(0, |menu| menu.entries.len());
-                    if len > 0 && let Some(slash) = &mut window.slash {
-                        slash.selected = (slash.selected + 1).min(len - 1);
-                    }
-                    return;
-                }
+                KeyCode::Up | KeyCode::Down => return window.step_slash(k.code == KeyCode::Down),
                 KeyCode::Tab => {
-                    if let Some(entry) = window.selected_slash_entry() {
+                    let marked = window.slash_menu().and_then(|menu| {
+                        let at = window.chosen_slash(&menu).unwrap_or(0);
+                        menu.entries.into_iter().nth(at)
+                    });
+                    if let Some(entry) = marked {
                         let space = if entry.kind == CommandKind::Frag && matches!(entry.name.as_str(), "roles" | "changes" | "stop") { "" } else { " " };
                         let text = format!("/{}{space}", entry.name);
                         window.input.clear();
                         window.input.paste(&text);
-                        if let Some(slash) = &mut window.slash { slash.selected = 0; }
+                        if let Some(slash) = &mut window.slash { slash.chosen = None; }
                     }
                     return;
                 }
                 KeyCode::Enter if !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
-                    let line = window.selected_slash_entry()
-                        .map_or_else(|| window.input.text().to_owned(), |entry| format!("/{}", entry.name));
+                    // A part of a name runs nothing the user did not choose, least of all /stop.
+                    let line = window.slash_menu().and_then(|menu| Some(format!("/{}", menu.entries[window.chosen_slash(&menu)?].name)))
+                        .unwrap_or_else(|| window.input.text().to_owned());
                     self.run_slash_line(line);
                     return;
                 }
@@ -1037,10 +1046,13 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
     let height = usize::from(area.height);
     let input_rows = input.len().min((height / 3).clamp(1, 8));
     let max_popup = height.saturating_sub(input_rows + 1).min(10);
+    let mut entries = Vec::new();
     let mut below = if let Some(selected) = window.mode_picker {
         mode_picker_lines(selected, window.current_mode(), width, max_popup)
     } else if window.slash_visible() {
-        slash_list_lines(window, width, max_popup)
+        let (lines, names) = slash_list_lines(window, width, max_popup);
+        entries = names;
+        lines
     } else {
         match (window.mode, window.asks()) {
             (Some((Mode::Bypass, _)), _) => crew_talk::marked(" ! ", "bypass: the agents ask for nothing, outside the project too", warn(), width, 2),
@@ -1067,6 +1079,8 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
     {
         mouse::card_hints(mouse::row(card, keys), &below[keys], id);
     }
+    let air = usize::from(height >= 12);
+    for (at, name) in entries.into_iter().enumerate() { mouse::hit(mouse::row(card, at + air), Target::Slash(name)); }
     f.render_widget(Paragraph::new(below), card);
     f.render_widget(Paragraph::new(Span::styled(prompt, key())), line);
     input.draw(f, Rect { x: line.x + (left as u16).min(line.width), width: line.width.saturating_sub(left as u16), ..line }, free);
@@ -1107,9 +1121,10 @@ fn draw_talk(f: &mut Frame, area: Rect, window: &mut CrewWindow, free: bool) {
     }
 }
 
-fn slash_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> Vec<Line<'static>> {
-    if max_rows == 0 { return Vec::new(); }
-    let Some(menu) = window.slash_menu() else { return Vec::new() };
+/// The list with a notice below it, and the entries its first rows show.
+fn slash_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> (Vec<Line<'static>>, Vec<String>) {
+    if max_rows == 0 { return Default::default(); }
+    let Some(menu) = window.slash_menu() else { return Default::default() };
     let notice = if window.slash_loading() {
         Some(Line::styled("   loading skills…", dim()))
     } else if let Some(text) = menu.notice() {
@@ -1127,8 +1142,10 @@ fn slash_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> Vec<L
 
     let entry_rows = max_rows.saturating_sub(usize::from(notice.is_some()));
     let mut lines = Vec::new();
+    let mut names = Vec::new();
     if entry_rows > 0 && !menu.entries.is_empty() {
-        let sel = window.slash.as_ref().map_or(0, |s| s.selected).min(menu.entries.len() - 1);
+        let picked = window.chosen_slash(&menu);
+        let sel = picked.unwrap_or(0);
         let first = sel.saturating_sub(entry_rows.saturating_sub(1));
         let slice = &menu.entries[first..(first + entry_rows).min(menu.entries.len())];
         let name_cap = (width / 2).clamp(8, 28);
@@ -1141,7 +1158,11 @@ fn slash_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> Vec<L
             let pad = col.saturating_sub(name_w) + 2;
             let desc_room = width.saturating_sub(3 + name_w + pad + 1);
             let desc = if desc_room >= 4 { ui::head_fit(&entry.description, desc_room) } else { String::new() };
-            let (mark, mark_style, name_style) = if chosen {
+            // Dim where only tab would take it.
+            let runs = picked.is_some() || window.input.text()[1..] == entry.name;
+            let (mark, mark_style, name_style) = if chosen && !runs {
+                (" ❯ ", dim(), theme::plain())
+            } else if chosen {
                 (" ❯ ", accent().patch(bold()), bold())
             } else if entry.kind == CommandKind::Frag {
                 ("   ", dim(), key())
@@ -1154,10 +1175,11 @@ fn slash_list_lines(window: &CrewWindow, width: usize, max_rows: usize) -> Vec<L
                 spans.push(Span::styled(desc, dim()));
             }
             lines.push(Line::from(spans));
+            names.push(entry.name.clone());
         }
     }
     if let Some(notice) = notice { lines.push(notice); }
-    lines
+    (lines, names)
 }
 
 fn mode_about(mode: Mode) -> &'static str {

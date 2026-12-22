@@ -9,6 +9,8 @@ pub(super) enum Target {
     Key(KeyEvent),
     /// What a digit says to the card with this number. A card never changes, so both name one decision.
     Card(i64, char),
+    /// An entry of the list of slash commands.
+    Slash(String),
     Help,
     Status,
     Row(usize, String),
@@ -239,7 +241,7 @@ impl App {
         if matches!(event.kind, MouseEventKind::Down(_)) {
             self.mouse.clipboard.dismiss();
             if self.mouse.hits.iter().rev().any(|hit| hit.rect.contains(pos) && matches!(hit.target,
-                Target::Key(_) | Target::Card(..) | Target::Status)) {
+                Target::Key(_) | Target::Card(..) | Target::Slash(_) | Target::Status)) {
                 self.mouse.selection.clear();
                 self.mouse.gesture(event);
                 return;
@@ -264,6 +266,7 @@ impl App {
             Target::Help => self.dialog = Some(Dialog::Help),
             Target::Key(key) => self.on_key(key),
             Target::Card(id, digit) => self.click_card(id, digit),
+            Target::Slash(name) => self.click_slash(name),
             Target::Wheel if self.dialog.is_none() && matches!(self.screen, Screen::Crew(_)) => self.scroll_crew(direction == KeyCode::Down, 3),
             Target::Wheel => self.on_key(direction.into()),
             Target::Cycle(at, n) => {

@@ -7,6 +7,9 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ### Fixed
 - Crew window: a click or key answers only the question it was meant for; a reason for a question that is gone is no
   message until you say so (`tab`); texts that were not sent wait and come back into the line, also after the window closed.
+- In the crew window's `/` list, enter no longer runs the first match for a part of a name (`/s` stopped the crew): choose
+  an entry with the arrows or a click, or type its whole name. A paste into another view no longer lands in the line, and
+  a `SKILL.md` that is a pipe no longer blocks the list.
 - A shared crew sends only finished turns, and of open work only programs, exit codes and counts, never a role's words.
   A crew made from a shared session keeps the earlier dialog on the server.
 - `p` on the Crew row (or `frag crew new --session S --private`) goes on with a shared session in private and withdraws it.

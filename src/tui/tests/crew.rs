@@ -821,6 +821,83 @@ fn slash_menu_navigation_completion_and_frag_commands() {
     assert_eq!(c.told(), Command::Stop);
 }
 
+/// A crew whose Coordinator reports these commands.
+fn with_skills(names: &[&str]) -> Crew {
+    let mut c = crew();
+    let list: Vec<_> = names.iter().map(|name| json!({"name": name, "about": "a skill"})).collect();
+    save(&c, None, json!({"coordinator_commands": list}));
+    c.see(80, 24);
+    c
+}
+
+#[test]
+fn enter_runs_what_is_typed_unless_an_entry_was_chosen() {
+    let mut c = with_skills(&["plan-review", "revert", "status"]);
+    // A part of a name is no command, least of all /stop.
+    for text in ["/s", "/st", "/plan", "/rev"] {
+        type_str(&mut c.f.app, text);
+        assert!(c.see(80, 24).contains("a skill"));
+        c.key(KeyCode::Enter);
+        c.told_nothing();
+        let out = c.see(80, 24);
+        assert!(out.contains(&format!("❯ {text}")) && out.contains(&format!("unknown command or skill '{text}'")), "{out}");
+        c.key(KeyCode::Esc);
+        for _ in text.chars() { c.key(KeyCode::Backspace); }
+    }
+    let run = |name: &str| Command::RunCommand { name: name.into(), args: String::new(), typed: Some(format!("/{name}")) };
+    // The whole name, a choice with the arrows, a click.
+    type_str(&mut c.f.app, "/status");
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), run("status"));
+    type_str(&mut c.f.app, "/st");
+    c.key(KeyCode::Down);
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), run("status"));
+    type_str(&mut c.f.app, "/re");
+    c.key(KeyCode::Up);
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), run("revert"));
+    type_str(&mut c.f.app, "/st");
+    let at = locate(&mut c.f.app, "/status  a skill");
+    click(&mut c.f.app, at);
+    c.told_nothing();
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), run("status"));
+    // Typing on ends the choice; tab completes the marked entry.
+    type_str(&mut c.f.app, "/s");
+    c.key(KeyCode::Down);
+    c.press('t');
+    c.key(KeyCode::Enter);
+    c.told_nothing();
+    c.key(KeyCode::Tab);
+    assert!(c.see(80, 24).contains("❯ /stop"));
+    c.key(KeyCode::Enter);
+    assert_eq!(c.told(), Command::Stop);
+}
+
+#[test]
+fn a_choice_stays_on_its_entry_when_the_list_changes() {
+    let mut c = with_skills(&["revert"]);
+    type_str(&mut c.f.app, "/re");
+    c.key(KeyCode::Up);
+    save(&c, None, json!({"coordinator_commands": [{"name": "release", "about": "new"}, {"name": "revert", "about": "a skill"}]}));
+    assert!(c.see(80, 24).contains("/release"));
+    c.key(KeyCode::Enter);
+    assert!(matches!(c.told(), Command::RunCommand { name, .. } if name == "revert"));
+}
+
+#[test]
+fn a_paste_into_another_view_does_not_reach_the_line() {
+    let mut c = with_skills(&["status"]);
+    type_str(&mut c.f.app, "/roles");
+    c.key(KeyCode::Enter);
+    c.f.app.on_paste("/stop");
+    c.key(KeyCode::Esc);
+    assert!(!c.see(80, 24).contains("/stop"));
+    c.f.app.on_paste("hello");
+    assert!(c.see(80, 24).contains("❯ hello"));
+}
+
 #[test]
 fn slash_menu_prefers_protocol_list_and_sends_unknown_from_folders() {
     let mut c = crew();

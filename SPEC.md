@@ -1313,8 +1313,10 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
   to the Coordinator.
 - **Slash commands and skills** (`src/crew/commands.rs`, `src/tui/crew_window.rs`). Typing `/` at the start of the
   crew input shows frag's own commands first (`/mode`, `/roles`, `/changes`, `/stop`) and then the live skills of the
-  Coordinator's agent, filtered by prefix, with one-line descriptions (`↑↓` select, `tab` complete, `enter` run, `esc`
-  close; hint line shows `/ Commands`). `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
+  Coordinator's agent, filtered by prefix, with one-line descriptions (`↑↓` or a click choose, `tab` completes the marked entry, `enter` runs, `esc`
+  closes; hint line shows `/ Commands`). `enter` runs an entry only when the user chose it or typed its whole name; else
+  the typed text is taken as it stands, and an unknown name is an error that keeps the text. A paste reaches the line
+  only in the talk view. `/mode` opens the mode choice (Bypass only after confirmation), `/changes` the
   changes view, `/roles` a read-only view of the roles (agent, model, effort, own subagents `yes`/`no`), and `/stop`
   stops. Live skills come from the Coordinator's protocol published in `crews.runtime_json` (`coordinator_commands`)
   while its process runs and cleared when it ends; otherwise from a read-only scan of the folders that agent reads

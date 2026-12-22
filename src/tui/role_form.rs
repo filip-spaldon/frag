@@ -113,8 +113,12 @@ pub struct RoleForm {
     pub error: Option<String>,
 }
 
-/// The value `by` steps from `current`, around the ends; an unknown one steps to the first.
+/// The value `by` steps from `current`, around the ends; an unknown one steps to the first. Without
+/// options it stays.
 fn step<T: PartialEq + Clone>(options: &[T], current: &T, by: isize) -> T {
+    if options.is_empty() {
+        return current.clone();
+    }
     let n = options.len() as isize;
     let at = options.iter().position(|o| o == current).map_or(0, |i| (i as isize + by).rem_euclid(n));
     options[at as usize].clone()
@@ -189,6 +193,9 @@ impl RoleForm {
         let fields = self.fields();
         let at = fields.iter().position(|f| *f == self.field).unwrap_or(0);
         let job = self.field == Field::Job;
+        if !job && key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return;
+        }
         match key.code {
             KeyCode::Up if job && self.job_row(-1) => {}
             KeyCode::Down if job => _ = self.job_row(1),

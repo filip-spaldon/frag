@@ -759,10 +759,11 @@ role or a crew after `y` (`esc` keeps it); the Coordinator cannot be removed, an
 (`y` set, `n` next mode, `esc` stay). `enter` on a role opens its form: agent, model, effort,
 access, run, subagents (Claude only), lean and job; the Coordinator has no access, run or lean field.
 `↑↓` choose the field, `←→` change it, `enter` saves, `esc` goes back. The focused job field opens
-into its own wrapped text: `↑↓` move in it, `alt+enter` or `ctrl+j` break the line, a paste keeps its
-lines. Models and
-efforts come live from the agent; a failed fetch shows `unavailable` with its reason. Saving writes
-the whole crew to `config.toml` and keeps comments and other tables; an invalid crew is not written.
+into its own wrapped text: `↑↓` move in it, `alt+enter`, `shift+enter` or `ctrl+j` break the line, a
+paste keeps its lines. Models and efforts come live from the agent; a failed fetch shows `unavailable`
+with its reason, and opening a form again asks again. Saving writes the whole crew to `config.toml` and
+keeps comments, also those of changed values, and other tables; an invalid crew is not written. `m` and
+`enter` read the file first. While a question or a name is open, the tabs cannot be clicked.
 A role that changed in `config.toml` while its form was open is not overwritten; every other change
 is made to the file as it is then. A crew that does not load shows why, and `enter` opens
 `config.toml`. Below the crews stand the user's own allow rules of Codex and Agy, which no mode stops (§16.5).
@@ -1082,15 +1083,18 @@ Results (`src/crew/report.rs`). A role's report has a status (`done`, `partial`,
 message is a `partial` report. frag adds what it saw: changed files, moved refs, commands whose last
 run failed (with the last 600 characters of output; a command that only reads is not listed),
 refused permissions, background tasks, and files that are no tests but were changed by a role with access `tests`. A failed command is passed later when the
-same command, or the same one with fewer last words (`cargo test` after `cargo test foo`; options do
-not count), succeeds after it in the same folder: it is no open item, and the Coordinator gets it as
-one line after the changed files. A run that selects a part (`--lib`, `--test x`, `-p x`, `--skip x`,
-`-k x`) which the failed line did not select passes nothing. A failure that looks like a sandbox refusal (`Read-only file
+same command, or the same one with fewer last words (`cargo test` after `cargo test foo`), succeeds
+after it in the same folder: it is no open item, and the Coordinator gets it as one line after the
+changed files. An option or assignment that the failed line did not have as often lets it pass nothing,
+except those that select nothing (`-q`, `-v`, `--offline`, `--locked`, `--frozen`, `--nocapture`,
+`--no-fail-fast`, `--workspace`, `--all`, `--all-targets`, `--all-features`, `-j N`, `--color x`); nor
+does a dry run, or a run without `--workspace`, `--all`, `--all-targets` or `--all-features` where the
+failed line had it. A failure that looks like a sandbox refusal (`Read-only file
 system`, `Operation not permitted`, `Permission denied`, name resolution) is cleared only by the
-success of the same line. Open items are a status other than `done`, work not done,
+success of the same line in the same folder. Open items are a status other than `done`, work not done,
 failed commands, unsolved refusals (not those of the role's own `access`) and what the role still
-waits for; a job is finished only without any. The text for the Coordinator is cut to the room it has,
-never in the open items or in what passed later. Every list and string of a role is limited, and items are one line each.
+waits for; a job is finished only without any. The text for the Coordinator has first what frag saw,
+then the open items, then what the role says it did and checked; only the role's words are cut to the room. Every list and string of a role is limited, and items are one line each.
 
 Tools (`src/crew/calls.rs`, served by `frag mcp --crew`):
 

@@ -424,6 +424,10 @@ impl SettingsForm {
         }
     }
 
+    fn select_role(&mut self, form: &RoleForm) {
+        self.select(|kind| matches!(kind, settings::Kind::CrewRole { crew, role } if *crew == form.crew && *role == form.role));
+    }
+
     pub(super) fn reload(&mut self, ctx: &Ctx) {
         self.entries = match self.tab {
             Tab::Memory => settings::memory_entries(&ctx.store, &ctx.paths, &ctx.cfg, self.memory_filter),
@@ -431,7 +435,8 @@ impl SettingsForm {
             _ => settings::entries(&ctx.paths, &ctx.cfg, self.tab),
         };
         self.sel = self.sel.min(self.entries.len().saturating_sub(1));
-        self.capturing_key = None;
+        // What was asked belongs to the rows before.
+        (self.capturing_key, self.ask, self.name) = (None, None, None);
     }
 }
 
@@ -3571,8 +3576,20 @@ impl App {
         self.dialog = Some(Dialog::Settings(f));
     }
 
+    /// The chosen row, with the config and the rows as the file has them now.
+    fn fresh_row(&mut self, f: &mut SettingsForm) -> Option<settings::Kind> {
+        let chosen = f.entries.get(f.sel)?.kind.clone();
+        if let Err(error) = self.reload_config() {
+            self.error(format!("{error:#}"));
+            return None;
+        }
+        f.reload(&self.ctx);
+        f.select(|kind| *kind == chosen);
+        Some(chosen)
+    }
+
     fn next_mode(&mut self, f: &mut SettingsForm) {
-        let Some(settings::Kind::Crew { crew } | settings::Kind::CrewRole { crew, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) else { return };
+        let Some(settings::Kind::Crew { crew } | settings::Kind::CrewRole { crew, .. }) = self.fresh_row(f) else { return };
         match CrewDef::load(&self.ctx.cfg, &crew) {
             Ok(def) => {
                 let at = Mode::ALL.iter().position(|m| *m == def.mode).unwrap_or(0);
@@ -3631,7 +3648,10 @@ impl App {
             KeyCode::Enter if form.problem().is_none() => {
                 let name = form.input.text().to_string();
                 match form.what {
-                    NewName::Role(crew) => f.role = Some(RoleForm::added(crew, name)),
+                    NewName::Role(crew) => {
+                        self.live.retry_models();
+                        f.role = Some(RoleForm::added(crew, name));
+                    }
                     NewName::Copy(from) => self.copy_crew(f, &from, &name),
                 }
                 return;
@@ -3727,13 +3747,15 @@ impl App {
     }
 
     fn open_role(&mut self, f: &mut SettingsForm) {
-        let Some(settings::Kind::CrewRole { crew, role }) = f.entries.get(f.sel).map(|e| e.kind.clone()) else { return };
+        let Some(settings::Kind::CrewRole { crew, role }) = self.fresh_row(f) else { return };
         match CrewDef::load(&self.ctx.cfg, &crew) {
-            Ok(mut def) => {
-                if let Some(def) = def.roles.remove(&role) {
+            Ok(mut def) => match def.roles.remove(&role) {
+                Some(def) => {
+                    self.live.retry_models();
                     f.role = Some(RoleForm::new(crew, role, def));
                 }
-            }
+                None => self.error(format!("crew '{crew}' has no role '{role}' now")),
+            },
             Err(error) => self.error(format!("{error:#}")),
         }
     }
@@ -3741,9 +3763,14 @@ impl App {
     fn role_key(&mut self, f: &mut SettingsForm, k: KeyEvent) {
         let Some(mut form) = f.role.take() else { return };
         match k.code {
-            KeyCode::Esc => return,
-            // `alt+enter` is a line break in the job.
-            KeyCode::Enter if !k.modifiers.contains(KeyModifiers::ALT) => {
+            KeyCode::Esc => {
+                // A save that was refused has read the file again.
+                f.reload(&self.ctx);
+                f.select_role(&form);
+                return;
+            }
+            // With `alt` or `shift` it is a line break in the job.
+            KeyCode::Enter if k.modifiers.is_empty() => {
                 let (name, role, original) = (form.role.clone(), form.result(), form.original.clone());
                 let saved = self.change_crew(&form.crew, |def| {
                     anyhow::ensure!(def.roles.get(&name) == original.as_ref(),
@@ -3754,7 +3781,7 @@ impl App {
                 match saved {
                     Ok(()) => {
                         f.reload(&self.ctx);
-                        f.select(|kind| matches!(kind, settings::Kind::CrewRole { crew, role } if *crew == form.crew && *role == form.role));
+                        f.select_role(&form);
                         self.info(format!("saved {} of crew {}", form.role, form.crew));
                         return;
                     }

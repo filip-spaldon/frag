@@ -1846,6 +1846,8 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         }
         tab_start += 1;
     }
+    // A question or a key to bind is answered first.
+    let browsing = st.capturing_key.is_none() && st.ask.is_none() && st.name.is_none();
     let mut tabs: Vec<Span<'static>> = Vec::new();
     if tab_start > 0 {
         tabs.push(Span::styled("‹ ", theme::dim()));
@@ -1854,7 +1856,7 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         if idx > tab_start {
             tabs.push(Span::raw(" "));
         }
-        if st.capturing_key.is_none() {
+        if browsing {
             mouse::hit(mouse::part(mouse::row(inner, 0), width(&tabs), sp.width()), Target::Settings(idx));
         }
         tabs.push(sp);
@@ -1894,7 +1896,6 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     let bottom_h = preview_h + ask + bot_gap + hints_h;
     let list_h = ih.saturating_sub(v.len() + bottom_h);
     let start = st.sel.saturating_sub(list_h.saturating_sub(1));
-    let browsing = st.capturing_key.is_none() && st.ask.is_none() && st.name.is_none();
     if browsing {
         mouse::hit(inner, Target::Wheel);
         mouse::hit(mouse::row(inner, 0), Target::Cycle(active_tab, settings::Tab::ALL.len()));
@@ -2111,6 +2112,8 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         } else if st.tab == settings::Tab::Crew {
             if st.name.is_some() {
                 keys = vec![("enter", "Create", 0), ("esc", "Cancel", 0)];
+            } else if matches!(st.ask, Some(Ask::Bypass(_))) {
+                keys = vec![("y", "Set", 0), ("n", "Next", 0), ("esc", "Stay", 0)];
             } else if st.ask.is_some() {
                 keys = vec![("y", "Yes", 0), ("esc", "No", 0)];
             } else {

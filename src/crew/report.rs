@@ -4,6 +4,7 @@
 use super::Tokens;
 use super::policy::{Class, Kind, Request, classify, program_words};
 use super::record::{ChangedFile, RefMove};
+use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
@@ -17,7 +18,8 @@ const WHY: usize = 1_000;
 /// Items of one kind; the rest is only counted.
 const LIST: usize = 20;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Outcome {
     Done,
     Partial,
@@ -34,14 +36,20 @@ impl Outcome {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The arguments of `crew_report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Report {
     pub status: Outcome,
     pub did: String,
+    #[serde(default)]
     pub not_done: Vec<String>,
+    #[serde(default)]
     pub why: String,
+    #[serde(default)]
     pub checks: Vec<String>,
     /// Background tasks whose result the role needs.
+    #[serde(default)]
     pub waits_for: Vec<String>,
 }
 
@@ -259,7 +267,7 @@ fn section(text: &mut String, title: &str, items: impl ExactSizeIterator<Item = 
 }
 
 /// The first `max` characters, with a mark when more followed.
-fn clip(text: &str, max: usize) -> String {
+pub(super) fn clip(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_string(),
@@ -267,7 +275,7 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 /// Without line breaks and terminal controls.
-fn flat(text: &str) -> String {
+pub(super) fn flat(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().to_string()
 }
 

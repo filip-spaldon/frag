@@ -1,9 +1,11 @@
 //! The crew: roles of different agents that work like subagents of one Coordinator.
 
+pub mod calls;
 pub mod def;
 pub mod driver;
 pub mod flow;
 pub mod policy;
+pub mod prompts;
 pub mod record;
 pub mod report;
 

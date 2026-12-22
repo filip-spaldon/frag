@@ -131,7 +131,11 @@ enum Cmd {
         id: Option<String>,
     },
     /// MCP server over stdio for the agents: history, memory and project briefs
-    Mcp,
+    Mcp {
+        /// The tools of a crew's role; started by frag itself
+        #[arg(long, hide = true)]
+        crew: bool,
+    },
     /// Show live subscription quotas and local usage stats for each agent
     Usage {
         /// Optional agent filter (claude | codex | agy)
@@ -546,7 +550,7 @@ pub fn run() -> Result<()> {
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
         Some(Cmd::Open { session, agent, message, no_news }) => cli::open(session, agent, message, !no_news),
         None => tui::run(),
-        Some(Cmd::Mcp) => mcp::serve(),
+        Some(Cmd::Mcp { crew }) => mcp::serve(crew),
     }
 }
 
@@ -763,7 +767,8 @@ mod tests {
             _ => panic!("expected Ls"),
         }
 
-        assert!(matches!(Cli::try_parse_from(["frag", "mcp"]).unwrap().cmd, Some(Cmd::Mcp)));
+        assert!(matches!(Cli::try_parse_from(["frag", "mcp"]).unwrap().cmd, Some(Cmd::Mcp { crew: false })));
+        assert!(matches!(Cli::try_parse_from(["frag", "mcp", "--crew"]).unwrap().cmd, Some(Cmd::Mcp { crew: true })));
 
         let cli = Cli::try_parse_from(["frag", "workspace", "assets", "sync", "team-a"]).unwrap();
         match cli.cmd {

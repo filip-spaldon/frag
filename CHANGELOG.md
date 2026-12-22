@@ -39,6 +39,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 - The five crew modes mean the same in Claude, Codex and Agy: frag decides before every tool. Settings → Crew and
   `frag doctor` list the user's own allow rules of Codex and Agy that no mode can stop, with a warning for those that
   publish or delete.
+- Crew roles have a small set of tools (`crew_run`, `crew_continue`, `crew_cancel`, `crew_ask`; `crew_report`,
+  `crew_ask`, `crew_diff`) and short prompts: one answer per message, in the language of the user.
 - `frag-server`: idempotent session upload and tombstone deletion by source
   (`/v1/workspaces/{ws}/sessions/by-source/{source}`), unified text search over notes and session
   turns (`POST /v1/workspaces/{ws}/search`), and deterministic 6,000-character workspace project

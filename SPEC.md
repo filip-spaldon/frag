@@ -1042,6 +1042,28 @@ failed commands, unsolved refusals (not those of the role's own `access`) and wh
 waits for; a job is finished only without any. The text for the Coordinator is cut to the room it has,
 never in the open items or in what passed later. Every list and string of a role is limited, and items are one line each.
 
+Tools (`src/crew/calls.rs`, served by `frag mcp --crew`; the runner is not wired yet):
+
+| Role | Tools |
+|---|---|
+| Coordinator | `crew_run{role, instruction, files?}`, `crew_continue{}`, `crew_cancel{job}`, `crew_ask{question, options?}` |
+| Others | `crew_report{status, did, not_done?, why?, checks?, waits_for?}`, `crew_ask`, `crew_diff{path?, offset?}` |
+
+- The server knows its crew, role and driver from `FRAG_CREW`, `FRAG_ROLE` and `FRAG_CREW_DRIVER` and does not
+  start without them. Every call needs the open turn of exactly this driver: the runner opens and ends a turn as a
+  row of kind `turn` in `crew_inbox`. The process of a role that was replaced, or a call after the end of the turn, gets an error.
+- A call is checked at once (unknown fields and roles, empty texts, a job that is not open, 64 KiB of arguments) and
+  kept in `crew_inbox` (kind `call`) for the runner. A wrong call is an error for the model and is not kept.
+- A turn asks at most one question of 500 characters with up to 4 answers. The Coordinator's goes to the user. A
+  role's goes to the Coordinator: the job is `partial` and the question is an open item, whatever else the role reports.
+  `partial` and `blocked` need a `why`. The last `crew_report` of a turn counts.
+- `crew_diff` shows the changes of all ended jobs, 16 KiB per call, with the offset of the next page.
+
+Prompts (`src/crew/prompts.rs`) come from the definition: at most 1,600 characters for the Coordinator, with the
+roles, their agents, access and jobs (cut to fit), and 900 for a role. Both write to the user once, at the end, in the
+language of the user's message. A job's message holds the role's job, the user's message word for word (2,000 characters,
+with a note when it was longer), the instruction and the files, and nothing of the conversation or other jobs.
+
 ### 16.6 Background processes
 
 Every running item is one host process of its own (`src/host/`), detached from the terminal with

@@ -72,7 +72,7 @@ impl RunRule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleDef {
     pub agent: AgentKind,
     /// Empty: the agent's default, as is `effort`.
@@ -92,7 +92,7 @@ impl RoleDef {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrewDef {
     pub mode: Mode,
     pub roles: BTreeMap<String, RoleDef>,

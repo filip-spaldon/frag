@@ -367,21 +367,20 @@ pub fn scan(sources: &[(Source, PathBuf)], target: &Path) -> Result<Scan> {
     Ok(Scan { entries, snapshot })
 }
 
-/// Groups target paths that differ only in ASCII case (including root `memory.md` vs `MEMORY.md`).
+/// Notes and folders side by side whose names differ only in ASCII case (including root `memory.md`
+/// vs `MEMORY.md`).
 pub fn case_clashes(entries: &BTreeMap<PathBuf, Entry>, target: &Path) -> Vec<Vec<PathBuf>> {
-    let mut groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let mut groups: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
     for key in entries.keys() {
-        let rel = key.strip_prefix(target).unwrap_or(key).to_string_lossy().to_ascii_lowercase();
-        groups.entry(rel).or_default().push(key.clone());
+        for path in key.ancestors().take_while(|p| *p != target) {
+            let Some(name) = path.file_name() else { break };
+            groups.entry(path.with_file_name(name.to_ascii_lowercase())).or_default().insert(path.to_path_buf());
+        }
     }
-    let index_path = target.join(INDEX_FILE);
-    if let Some(clash) = groups.get_mut(&INDEX_FILE.to_ascii_lowercase())
-        && !clash.contains(&index_path)
-    {
-        clash.push(index_path);
-        clash.sort();
+    if let Some(clash) = groups.get_mut(&target.join(INDEX_FILE.to_ascii_lowercase())) {
+        clash.insert(target.join(INDEX_FILE));
     }
-    groups.into_values().filter(|g| g.len() > 1).collect()
+    groups.into_values().filter(|g| g.len() > 1).map(|g| g.into_iter().collect()).collect()
 }
 
 fn verify_freshness(snapshot: &Snapshot, target: &Path, writes: &BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
@@ -395,9 +394,14 @@ fn verify_freshness(snapshot: &Snapshot, target: &Path, writes: &BTreeMap<PathBu
     }
     let index_path = target.join(INDEX_FILE);
     for path in writes.keys() {
+        let mut inside = path.ancestors().take_while(|p| *p != target);
+        if let Some(link) = inside.find(|p| p.is_symlink()) {
+            bail!("{} is a link, and the merge writes through none", link.display());
+        }
         if *path != index_path && !snapshot.target_notes.contains(path) {
             match fs::symlink_metadata(path) {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(meta) if !meta.is_file() => bail!("{} is not a file", path.display()),
                 Ok(_) => bail!("{} appeared in shared memory since scan", path.display()),
                 Err(err) => return Err(err).with_context(|| format!("checking {}", path.display())),
             }
@@ -499,7 +503,7 @@ pub fn apply(
     // Refuse before the first write, not halfway.
     verify_freshness(&scanned.snapshot, target, &writes)?;
     for clash in case_clashes(&entries, target) {
-        if clash.iter().any(|p| writes.contains_key(p)) {
+        if writes.keys().any(|write| clash.iter().any(|p| write.starts_with(p))) {
             let names: Vec<String> = clash.iter().map(|p| p.strip_prefix(target).unwrap_or(p).display().to_string()).collect();
             bail!("case clash: {} differ only in case; rename one first", names.join(", "));
         }
@@ -664,17 +668,10 @@ fn commit(target: &Path, written: &[PathBuf], scrubber: &Scrubber) -> Result<(bo
         if in_progress {
             return Ok((false, Some("a merge or rebase is in progress in the memory repository".into())));
         }
-        let status = crate::git::run_git(git(), &["status", "--porcelain=v1", "-z"], &[], None)?;
-        let mut tokens = status.split(|&b| b == 0).filter(|t| !t.is_empty());
-        while let Some(entry) = tokens.next() {
-            if let Some(&x) = entry.first() {
-                if !matches!(x, b' ' | b'?' | b'!') {
-                    return Ok((false, Some("the memory repository has staged changes".into())));
-                }
-                if matches!(x, b'R' | b'C') {
-                    let _ = tokens.next();
-                }
-            }
+        let status = crate::git::run_git(git(), &["status", "--porcelain=v1", "-z", "--no-renames"], &[], None)?;
+        // Without renames every entry is one path behind its two status letters.
+        if status.split(|&b| b == 0).filter_map(|entry| entry.first()).any(|x| !matches!(x, b' ' | b'?' | b'!')) {
+            return Ok((false, Some("the memory repository has staged changes".into())));
         }
     }
     let paths = if existed {
@@ -1005,6 +1002,21 @@ mod tests {
     }
 
     #[test]
+    fn an_unstaged_rename_is_not_a_staged_change() {
+        let env = env();
+        put(env.target.join("old.md"), "a note that keeps its text\n");
+        git(&env.target, &["init", "-q"]);
+        git(&env.target, &["add", "."]);
+        git(&env.target, &["-c", "user.name=u", "-c", "user.email=u@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "mine"]);
+        fs::rename(env.target.join("old.md"), env.target.join("renamed.md")).unwrap();
+        git(&env.target, &["add", "-N", "renamed.md"]);
+        put(env.home.join("frag/new.md"), "new");
+        let report = run(&env, &[]).unwrap();
+        assert!(report.committed && report.not_committed.is_none(), "{:?}", report.not_committed);
+        assert_eq!(git(&env.target, &["show", "--name-only", "--format=", "HEAD"]).lines().collect::<Vec<_>>(), ["MEMORY.md", "new.md"]);
+    }
+
+    #[test]
     fn no_repository_inside_another_one() {
         let env = env();
         git(&env.home, &["init", "-q"]);
@@ -1152,6 +1164,48 @@ mod tests {
         symlink(env.home.join("secret"), env.target.join("d")).unwrap();
         assert!(run(&env, &[]).is_err());
         assert!(!env.home.join("secret/n.md").exists());
+    }
+
+    /// It was there all along, so nothing "appeared" since the scan.
+    #[test]
+    fn a_link_or_folder_in_the_way_is_named_as_such() {
+        let env1 = env();
+        put(env1.home.join("elsewhere/n.md"), "outside");
+        put(env1.home.join("frag/n.md"), "note");
+        fs::create_dir_all(&env1.target).unwrap();
+        symlink(env1.home.join("elsewhere/n.md"), env1.target.join("n.md")).unwrap();
+        let err = run(&env1, &[]).unwrap_err().to_string();
+        assert!(err.contains("n.md is a link") && !err.contains("since scan"), "{err}");
+
+        let env2 = env();
+        put(env2.home.join("elsewhere/n.md"), "outside");
+        put(env2.home.join("frag/d/n.md"), "note");
+        fs::create_dir_all(&env2.target).unwrap();
+        symlink(env2.home.join("elsewhere"), env2.target.join("d")).unwrap();
+        let err = run(&env2, &[]).unwrap_err().to_string();
+        assert!(err.contains("memory/d is a link") && !err.contains("since scan"), "{err}");
+        assert_eq!(fs::read(env2.home.join("elsewhere/n.md")).unwrap(), b"outside");
+
+        let env3 = env();
+        put(env3.home.join("frag/n.md"), "note");
+        fs::create_dir_all(env3.target.join("n.md")).unwrap();
+        let err = run(&env3, &[]).unwrap_err().to_string();
+        assert!(err.contains("n.md is not a file") && !err.contains("since scan"), "{err}");
+    }
+
+    #[test]
+    fn folders_that_differ_only_in_case_clash() {
+        let env = env();
+        put(env.home.join("frag/Projects/a.md"), "one");
+        put(env.home.join("opencode/projects/b.md"), "two");
+        put(env.home.join("opencode/projects/deep/c.md"), "three");
+        let entries = scan(&env.sources, &env.target).unwrap().entries;
+        assert_eq!(case_clashes(&entries, &env.target), [[env.target.join("Projects"), env.target.join("projects")]]);
+        let text = report(&entries, &env.target, &Scrubber::new(&[])).unwrap();
+        assert!(text.contains("case clash: Projects, projects\n"), "{text}");
+        let err = run(&env, &[]).unwrap_err().to_string();
+        assert!(err.contains("case clash: Projects, projects"), "{err}");
+        assert!(!env.target.exists());
     }
 
     #[test]

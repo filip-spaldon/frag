@@ -37,7 +37,7 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   another `frag` binary is registered or `"disabled": true` disables the entry.
 - `frag memory merge [--apply]` respects custom `[memory] redact_patterns` in screening, index
   rebuilding, and commits; verifies source and target freshness (size and hash) before writing;
-  checks file/directory and case-only clashes; uses `0700` backups while refusing special files;
+  checks file/directory and case-only clashes (also of folders); uses `0700` backups while refusing special files;
   reports all symlinks and over-deep folders; merges subdirectory `MEMORY.md` and `.MD` notes; and
   writes without committing (with a notice) when the memory repo has staged changes or an open
   merge/rebase.
@@ -66,7 +66,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   `Delegate`, `EditInside`, `CommandInside`, `Unclear`, `Outside`, `Sensitive`), five-mode /
   three-access decision table, symlink-aware project boundary checks, and `Access::Tests` test-file
   matching. A command runs without a question only if its whole text is in a small plain grammar and
-  every program, option and operand is in a table; everything else asks.
+  every program, option and operand is in a table; everything else asks. A `sed` or `jq` script it does
+  not know is a card, also in `auto`.
 - Handoff between agents: the MCP tool `session_handoff` tells an agent what was asked, done and left
   open in a session it takes over, or what is new since its last turn. No model call, no secrets, at
   most 24 KiB.

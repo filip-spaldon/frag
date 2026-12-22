@@ -91,6 +91,7 @@ pub fn run() -> Result<()> {
         app.start_sync();
         app.hosts = crate::host::dir_of(&app.ctx.paths.data_dir).ok();
         app.herdr = crate::herdr::Herdr::current();
+        app.list_tabs();
         refresh_with_status(&mut term, &mut app, "indexing native transcripts…")?;
         app.offer_setup();
         let res = event_loop(&mut term, &mut app, startup, previous);

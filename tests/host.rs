@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod support;
+
 struct KillOnDrop(Child);
 
 impl Drop for KillOnDrop {
@@ -25,12 +27,10 @@ fn frag_host_agent_runs_a_command_line_in_a_terminal() {
     let dir = home.join("run");
     std::fs::create_dir_all(home.join("data/frag")).unwrap();
     std::fs::create_dir(&dir).unwrap();
-    let mut host = KillOnDrop(Command::new(env!("CARGO_BIN_EXE_frag"))
+    let mut host = KillOnDrop(frag(&home)
         .args(["host", "--id", "h1", "--dir"]).arg(&dir)
         .args(["agent", "--title", "login flow", "--link", "9c1e44d0", "--rows", "30", "--cols", "100", "--"])
-        .args(["sh", "-c", "stty size; pwd; read -r line; exit 5"])
-        .current_dir(&home).env("HOME", &home).env("XDG_CONFIG_HOME", home.join("config")).env("XDG_DATA_HOME", home.join("data"))
-        .env("XDG_STATE_HOME", home.join("state")).env("XDG_RUNTIME_DIR", home.join("runtime"))
+        .args(["/bin/sh", "-c", "/usr/bin/stty size; pwd; read -r line; exit 5"])
         .stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap());
     let end = Instant::now() + Duration::from_secs(10);
     let info = loop {
@@ -77,15 +77,23 @@ fn frag_host_agent_runs_a_command_line_in_a_terminal() {
     assert!(std::fs::read_dir(&dir).unwrap().all(|e| e.unwrap().file_name() == "h1.lock"));
 }
 
-/// `frag` with a home of its own and a stub for Claude first on PATH.
+/// `frag` with a home of its own and only stubs on PATH.
 fn frag(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_frag"));
-    let path = format!("{}:{}", home.join("bin").display(), std::env::var("PATH").unwrap());
-    cmd.current_dir(home).env("PATH", path).env("HOME", home).env("XDG_CONFIG_HOME", home.join("config"))
-        .env("XDG_DATA_HOME", home.join("data")).env("XDG_STATE_HOME", home.join("state"))
-        .env("XDG_RUNTIME_DIR", home.join("runtime")).env("HERDR_PANE_ID", "w1:p9").env_remove("HERDR_ENV").env_remove("HERDR_WORKSPACE_ID")
-        .env_remove("CLAUDE_CONFIG_DIR").env_remove("CODEX_HOME");
+    let mut cmd = support::isolated(env!("CARGO_BIN_EXE_frag"), home, home);
+    cmd.current_dir(home).env("TERM", "xterm-256color").env("HERDR_PANE_ID", "w1:p9");
     cmd
+}
+
+#[test]
+fn host_tests_use_only_fixture_homes_and_programs() {
+    let home = tempfile::tempdir().unwrap();
+    let command = frag(home.path());
+    let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+    for (name, dir) in [("CLAUDE_CONFIG_DIR", ".claude"), ("CODEX_HOME", ".codex"),
+        ("PATH", "bin"), ("XDG_RUNTIME_DIR", "runtime")] {
+        assert_eq!(env.get(std::ffi::OsStr::new(name)).copied().flatten(),
+            Some(home.path().join(dir).as_os_str()), "{name}");
+    }
 }
 
 /// A terminal for a child: the test holds the master end.
@@ -158,7 +166,7 @@ fn frag_open_starts_the_agent_in_a_host_and_attaches_again() {
         std::fs::create_dir_all(home.join(folder)).unwrap();
     }
     let stub = home.join("bin/claude");
-    std::fs::write(&stub, "#!/bin/sh\necho stub-runs pane=${HERDR_PANE_ID:-none}\nwhile read -r line; do [ \"$line\" = end ] && exit 3; echo \"got $line\"; done\n").unwrap();
+    std::fs::write(&stub, "#!/bin/sh\necho stub-runs pane=${HERDR_PANE_ID:-none}\n/usr/bin/mkdir -p \"$CLAUDE_CONFIG_DIR/projects/w\"\nprintf '{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"%s\",\"cwd\":\"%s\",\"timestamp\":\"2030-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\\n' \"$2\" \"$PWD\" > \"$CLAUDE_CONFIG_DIR/projects/w/$2.jsonl\"\nwhile read -r line; do [ \"$line\" = end ] && exit 3; echo \"got $line\"; done\n").unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
     let _stop = StopHosts(dir.clone());
 
@@ -173,6 +181,22 @@ fn frag_open_starts_the_agent_in_a_host_and_attaches_again() {
     term.shows("Claude goes on in the background");
     assert!(child.0.wait().unwrap().success());
     assert!(host.alive(), "the agent went with frag");
+
+    // A second window finds the same host and attaches to it.
+    assert!(frag(&home).arg("ls").output().unwrap().status.success());
+    let db = rusqlite::Connection::open(home.join("data/frag/frag.db")).unwrap();
+    let sid: String = db.query_row("SELECT session_id FROM segments WHERE native_id=?1", [&host.native], |r| r.get(0)).unwrap();
+    drop(db);
+    let mut again = frag(&home);
+    again.args(["open", &sid, "--agent", "claude"]);
+    let (mut term, mut child) = Pty::spawn(again);
+    term.shows("stub-runs");
+    assert_eq!(list(&dir).iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), [host.id.as_str()]);
+    term.master.write_all(b"again\r").unwrap();
+    term.shows("got again");
+    term.master.write_all(b"\x1d").unwrap();
+    term.shows("Claude goes on in the background");
+    assert!(child.0.wait().unwrap().success());
 
     // The stop of a host is what `x` in the list does.
     frag::host::stop(&dir, &host).unwrap();
@@ -208,7 +232,7 @@ fn the_agent_learns_the_colors_of_the_users_terminal_at_once() {
     }
     // Asks in its first moment, as agents do.
     let stub = home.join("bin/claude");
-    std::fs::write(&stub, "#!/bin/sh\nstty raw -echo\nprintf '\\033]11;?\\007'\ndd bs=1 count=25 of=\"$HOME/part\" 2>/dev/null\nmv \"$HOME/part\" \"$HOME/answer\"\nprintf answered\nexec sleep 60\n").unwrap();
+    std::fs::write(&stub, "#!/bin/sh\n/usr/bin/stty raw -echo\nprintf '\\033]11;?\\007'\n/usr/bin/dd bs=1 count=25 of=\"$HOME/part\" 2>/dev/null\n/usr/bin/mv \"$HOME/part\" \"$HOME/answer\"\nprintf answered\nexec /usr/bin/sleep 60\n").unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
     let _stop = StopHosts(home.join("runtime/frag"));
     let mut open = frag(&home);

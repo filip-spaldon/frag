@@ -81,17 +81,18 @@ struct Past {
 /// the last turns stay; old messages go first (pre-compaction before post-compaction), but never
 /// the session's first one: it holds the goal.
 pub fn build(store: &Store, link: &str, scrubber: &Scrubber, budget: usize) -> Result<Handoff> {
-    let row: Option<(String, String, Option<String>, i64)> = store
+    type Row = (String, String, Option<String>, i64, Option<i64>);
+    let row: Option<Row> = store
         .conn
-        .query_row("SELECT session_id, agent, native_id, since_item FROM agent_links WHERE link=?1", [link], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        .query_row("SELECT session_id, agent, native_id, since_item, since_ts FROM agent_links WHERE link=?1", [link], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .optional()?;
-    let (sid, agent, native, since) = row.with_context(|| format!("unknown link '{link}': the user has to open the session from frag again"))?;
+    let (sid, agent, native, since, since_ts) = row.with_context(|| format!("unknown link '{link}': the user has to open the session from frag again"))?;
     let session = store.session(&sid)?;
     ensure!(session.status != "trashed", "session {sid} is in the trash");
     let own = AgentKind::parse(&agent).zip(native).map(|(agent, native)| segment_id(agent, &native));
-    let mut past = read(store, &sid, own.as_deref(), since)?;
+    let mut past = read(store, &sid, own.as_deref(), since, since_ts)?;
     if past.turns.is_empty() && past.summary.is_none() {
         let text = if since > 0 { format!("Nothing new in session {sid} since your last turn.\n") } else { format!("Session {sid} has no turns yet: nothing to take over.\n") };
         return Ok(Handoff { text, until_item: past.until });
@@ -257,9 +258,10 @@ pub fn build(store: &Store, link: &str, scrubber: &Scrubber, budget: usize) -> R
     Ok(Handoff { text: fit(text, budget), until_item: past.until })
 }
 
-/// The turns, files and failures after item `since`, without the native session `own`: it knows its
-/// own words.
-fn read(store: &Store, sid: &str, own: Option<&str>, since: i64) -> Result<Past> {
+/// The turns, files and failures after the receiving agent's last turn, without the native session
+/// `own`: it knows its own words. An item is compared by its time, one without a time by its id
+/// against `since`.
+fn read(store: &Store, sid: &str, own: Option<&str>, since: i64, since_ts: Option<i64>) -> Result<Past> {
     let folders: HashMap<String, String> = store.session_segments(sid)?.into_iter().map(|s| (s.id, s.cwd)).collect();
     let mut past = Past { until: since, ..Default::default() };
     let mut background = Background::default();
@@ -273,7 +275,7 @@ fn read(store: &Store, sid: &str, own: Option<&str>, since: i64) -> Result<Past>
         if own == Some(item.segment_id.as_str()) {
             continue;
         }
-        if item.id <= since {
+        if item.ts.zip(since_ts).map_or(item.id <= since, |(ts, cut)| ts <= cut) {
             // Keep Codex background state warm across `since_item` so a command started earlier
             // and collected later still reports its failure.
             if item.kind == ItemKind::Tool

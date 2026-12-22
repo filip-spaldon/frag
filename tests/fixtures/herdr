@@ -3,6 +3,7 @@
 # started by. Once `agent start` was called, `<call>.after.*` files take the place of `<call>.*`.
 dir=$(dirname "$0")
 printf '%s\n' "$*" >> "$dir/log"
+{ printf '%s\0' "$@"; printf '\036\0'; } >> "$dir/argv"
 call="$1.$2"
 [ -e "$dir/started" ] && { [ -e "$dir/$call.after.json" ] || [ -e "$dir/$call.after.err" ]; } && call="$call.after"
 [ "$1.$2" = agent.start ] && : > "$dir/started"

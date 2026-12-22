@@ -177,11 +177,19 @@ pub fn native_warning(paths: &Paths, cfg: &Config, sid: &str, files: &[(AgentKin
 
 /// Moves the native files of a session to the trash and marks the session trashed.
 /// `approved` is the list the user confirmed; if the session's files changed since, nothing is
-/// moved and the user has to confirm again. Nothing moves while an agent in `running` has the
-/// session. Returns the files moved.
-pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[(AgentKind, PathBuf)], running: &[Running]) -> Result<usize> {
+/// moved and the user has to confirm again. Nothing moves while an agent has the session: the locks
+/// of a start are held from the check, which asks `running` again, to the end of the move.
+/// Returns the files moved.
+pub fn trash_native(store: &Store, paths: &Paths, sid: &str, approved: &[(AgentKind, PathBuf)],
+                    running: impl FnOnce() -> Result<Vec<Running>>) -> Result<usize> {
     safe_session_id(sid)?;
-    running::refuse(running, sid)?;
+    let _starts = AgentKind::ALL.into_iter()
+        .map(|agent| crate::launch::ActiveSessionLock::try_acquire_start(paths, sid, agent))
+        .collect::<Result<Vec<_>>>().context("an agent is starting in this session")?;
+    if let Some(agent) = crate::launch::running_agents(paths, sid).first() {
+        bail!("{} still runs this session; stop it first", agent.name());
+    }
+    running::refuse(&running()?, sid)?;
     if native_files(store, sid)? != approved {
         bail!("the session's transcript files changed since you confirmed; nothing was moved, delete again to see the new list");
     }
@@ -387,10 +395,10 @@ mod tests {
         let seg = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n1", transcript_path: &path, cwd: "/w", meta: &meta }).unwrap();
         let sid = store.ensure_session_for_segment(&seg).unwrap();
         // The user saw no file at all: nothing moves.
-        assert!(trash_native(&store, &paths, &sid, &[], &[]).is_err());
+        assert!(trash_native(&store, &paths, &sid, &[], || Ok(Vec::new())).is_err());
         assert!(f.exists());
         let shown = native_files(&store, &sid).unwrap();
-        assert_eq!(trash_native(&store, &paths, &sid, &shown, &[]).unwrap(), 1);
+        assert_eq!(trash_native(&store, &paths, &sid, &shown, || Ok(Vec::new())).unwrap(), 1);
         assert!(!f.exists());
     }
 
@@ -412,11 +420,29 @@ mod tests {
         let sid = store.ensure_session_for_segment(&seg).unwrap();
         let hosts = d.path().join("hosts");
         put(&hosts, &info("h1", Some(&sid), AgentKind::Claude, d.path()));
-        let running = running::collect(&store, Some(&hosts), None, &Default::default()).unwrap();
+        let running = running::collect(&store, Some(&hosts), None).unwrap();
         let shown = native_files(&store, &sid).unwrap();
-        let err = trash_native(&store, &paths, &sid, &shown, &running).unwrap_err();
+        let err = trash_native(&store, &paths, &sid, &shown, || Ok(running)).unwrap_err();
         assert_eq!(err.to_string(), "Claude still runs this session; stop it first");
         assert!(f.exists() && store.session(&sid).unwrap().status == "active");
+    }
+
+    #[test]
+    fn a_session_locked_after_confirmation_cannot_be_trashed() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let sid = store.create_session("test", "/w", "external").unwrap();
+        let shown = native_files(&store, &sid).unwrap();
+        let _held = crate::launch::ActiveSessionLock::try_acquire_agent(&paths, &sid, AgentKind::Claude).unwrap();
+        assert!(trash_native(&store, &paths, &sid, &shown, || Ok(Vec::new())).is_err());
+        assert_eq!(store.session(&sid).unwrap().status, "active");
+        drop(_held);
+        // A start under way, before any agent has its lock.
+        let _start = crate::launch::ActiveSessionLock::try_acquire_start(&paths, &sid, AgentKind::Codex).unwrap();
+        let err = trash_native(&store, &paths, &sid, &shown, || Ok(Vec::new())).unwrap_err();
+        assert_eq!(err.to_string(), "an agent is starting in this session");
     }
 
     #[test]
@@ -432,9 +458,13 @@ mod tests {
         let sid = store.ensure_session_for_segment(&seg).unwrap();
         let stub = crate::herdr::tests::Stub::new();
         stub.list(&[(2, &format!("frag-{}-claude", &sid[..8]), "idle", None)]);
-        let running = running::collect(&store, None, Some(&stub.herdr()), &Default::default()).unwrap();
+        running::record(&store, &running::Start {
+            id: "w1:p2".into(), session: Some(sid.clone()), agent: AgentKind::Claude, native: None, cwd: "/w".into(),
+            tab: Some("w1:t2".into()), before: Vec::new(), workspace: "personal".into(), started_at: 1,
+        }).unwrap();
+        let running = running::collect(&store, None, Some(&crate::running::Tabs { list: stub.herdr().agents().unwrap(), asked_at: i64::MAX })).unwrap();
         let shown = native_files(&store, &sid).unwrap();
-        let err = trash_native(&store, &paths, &sid, &shown, &running).unwrap_err();
+        let err = trash_native(&store, &paths, &sid, &shown, || Ok(running)).unwrap_err();
         assert_eq!(err.to_string(), "Claude still runs this session; stop it first");
         assert_eq!(store.session(&sid).unwrap().status, "active");
     }
@@ -458,7 +488,7 @@ mod tests {
         let seg_out = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-out", transcript_path: &out_path, cwd: "/w", meta: &meta }).unwrap();
         let sid_out = store.ensure_session_for_segment(&seg_out).unwrap();
         let shown_out = native_files(&store, &sid_out).unwrap();
-        assert!(trash_native(&store, &paths, &sid_out, &shown_out, &[]).is_err());
+        assert!(trash_native(&store, &paths, &sid_out, &shown_out, || Ok(Vec::new())).is_err());
         assert!(outside.exists());
 
         // 2. A symlink inside agent_root is refused (even when pointing inside agent_root),
@@ -471,7 +501,7 @@ mod tests {
         let seg_link = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-link", transcript_path: &link_path, cwd: "/w", meta: &meta }).unwrap();
         let sid_link = store.ensure_session_for_segment(&seg_link).unwrap();
         let shown_link = native_files(&store, &sid_link).unwrap();
-        assert!(trash_native(&store, &paths, &sid_link, &shown_link, &[]).is_err());
+        assert!(trash_native(&store, &paths, &sid_link, &shown_link, || Ok(Vec::new())).is_err());
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert!(target.exists());
 
@@ -485,17 +515,17 @@ mod tests {
         let seg_esc = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-esc", transcript_path: &via_dir_path, cwd: "/w", meta: &meta }).unwrap();
         let sid_esc = store.ensure_session_for_segment(&seg_esc).unwrap();
         let shown_esc = native_files(&store, &sid_esc).unwrap();
-        assert!(trash_native(&store, &paths, &sid_esc, &shown_esc, &[]).is_err());
+        assert!(trash_native(&store, &paths, &sid_esc, &shown_esc, || Ok(Vec::new())).is_err());
         assert!(escaped_file.exists());
 
         // 3. A regular file inside agent_root still needs interactive confirmation, then moves.
         let target_path = target.to_string_lossy().into_owned();
         let seg_ok = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n-ok", transcript_path: &target_path, cwd: "/w", meta: &meta }).unwrap();
         let sid_ok = store.ensure_session_for_segment(&seg_ok).unwrap();
-        assert!(trash_native(&store, &paths, &sid_ok, &[], &[]).is_err());
+        assert!(trash_native(&store, &paths, &sid_ok, &[], || Ok(Vec::new())).is_err());
         assert!(target.exists());
         let shown_ok = native_files(&store, &sid_ok).unwrap();
-        assert_eq!(trash_native(&store, &paths, &sid_ok, &shown_ok, &[]).unwrap(), 1);
+        assert_eq!(trash_native(&store, &paths, &sid_ok, &shown_ok, || Ok(Vec::new())).unwrap(), 1);
         assert!(!target.exists());
     }
 

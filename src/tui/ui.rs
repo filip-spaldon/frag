@@ -333,11 +333,14 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 ("↑↓", "Scroll", 1),
                 ("PgUp PgDn", "Page", 3),
                 ("g G", "Start/End", 4),
-                ("enter", "Open", 1),
                 ("o", "Tool outputs", 2),
                 ("e", "Rename", 3),
             ];
             let s = &d.session;
+            // A shared session with `rw` opens through its workspace, not from here.
+            if s.share_mode != "rw" {
+                items.insert(3, ("enter", "Open", 1));
+            }
             if s.workspace != "personal" {
                 let action = match s.sync_status.as_str() {
                     "secret_blocked" => "Recover",
@@ -1327,7 +1330,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
     let heading;
     let (title, danger, lines, w, h): (&str, bool, Vec<Line>, u16, u16) = match d {
         Dialog::Open(o) => {
-            let (title, lines, at) = open_dialog::view(app, o, area.width);
+            let (title, lines, at) = open_dialog::view(app, o, area.width, area.height);
             (heading, cursor) = (title, at);
             (&heading, false, lines, open_dialog::WIDTH, 0)
         }
@@ -1337,24 +1340,30 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         Dialog::Setup(s) => return draw_setup(f, s, area),
         Dialog::Stop(s) => {
             let names: Vec<&str> = s.agents.iter().map(|r| r.agent.name()).collect();
-            let lines = vec![
+            let mut lines = vec![
                 Line::styled(format!("Stop {} in “{}”?", names.join(" and "), truncate(&s.name, 50)), bold()),
                 Line::raw("What it did stays; open the session again to go on."),
-                Line::raw(""),
-                hint_line(&[("enter y", "Stop"), ("esc", "Cancel")]),
             ];
-            ("Stop", false, lines, 72, 7)
+            for why in s.agents.iter().filter_map(|r| app.stop_failed.get(r.id())) {
+                lines.extend(wrap_line(&Line::styled(why.clone(), theme::warn()), usize::from(72.min(area.width)).saturating_sub(6).max(1)));
+            }
+            lines.extend([Line::raw(""), hint_line(&[("enter y", "Stop"), ("esc", "Cancel")])]);
+            let h = lines.len() as u16 + 3;
+            ("Stop", false, lines, 72, h)
         }
         Dialog::Quit(busy) => {
             let mut lines = vec![Line::raw("These go on in the background:")];
+            let can = busy.iter().filter(|r| super::app::pausable(r)).count();
             lines.extend(busy.iter().map(|r| {
-                Line::raw(format!("  {} · {} · {}", truncate(&r.title, 40), r.agent.name(), r.word()))
+                // With some out of reach, each says whether `k` takes it.
+                let mark = if can > 0 && can < busy.len() && super::app::pausable(r) { " · k pauses it" } else { "" };
+                Line::raw(format!("  {} · {} · {}{mark}", truncate(&r.title, 30), r.agent.name(), r.word()))
             }));
-            lines.extend([
-                Line::raw("Start frag again to return to them."),
-                Line::raw(""),
-                hint_line(&[("enter", "Close"), ("k", "Pause them too"), ("esc", "Back")]),
-            ]);
+            let mut keys = vec![("enter", "Close"), ("esc", "Back")];
+            if can > 0 {
+                keys.insert(1, ("k", if can < busy.len() { "Pause those marked" } else { "Pause them too" }));
+            }
+            lines.extend([Line::raw("Start frag again to return to them."), Line::raw(""), hint_line(&keys)]);
             let h = lines.len() as u16 + 3;
             ("Close frag", false, lines, 72, h)
         }
@@ -1692,7 +1701,8 @@ fn fit_dialog(f: &mut Frame, dialog: &Dialog, title: &str, danger: bool, mut lin
         match dialog {
             Dialog::Open(d) => {
                 let first = usize::from(d.session.is_none());
-                if *source >= first && *source <= first + d.rows.len() { select(*source - first); }
+                // On a short screen only the chosen agent shows: nothing else to click on.
+                if !d.compact.get() && *source >= first && *source <= first + d.rows.len() { select(*source - first); }
                 if let Some(col) = col && let Some(input) = d.focused() { input.mouse_line(area, *col); }
             }
             Dialog::Rename(d) => if let Some(col) = col { d.title.mouse_line(area, *col); },

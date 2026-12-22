@@ -287,6 +287,14 @@ pub fn show(session: String, turns: Option<String>, tools: bool) -> Result<()> {
     Ok(())
 }
 
+/// herdr's panes as they are now.
+fn tabs(herdr: Option<&Herdr>) -> Result<Option<running::Tabs>> {
+    herdr.map(|herdr| {
+        let asked_at = crate::model::now_ms();
+        Ok(running::Tabs { list: herdr.agents()?, asked_at })
+    }).transpose()
+}
+
 pub fn open(session: Option<String>, agent: String, message: Option<String>, news: bool) -> Result<()> {
     use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
     use std::io::IsTerminal;
@@ -304,7 +312,7 @@ pub fn open(session: Option<String>, agent: String, message: Option<String>, new
     let session = session.map(|s| ctx.store.resolve_session(&s)).transpose()?;
     let hosts = host::dir_of(&ctx.paths.data_dir)?;
     let herdr = Herdr::current();
-    let running = running::collect(&ctx.store, Some(&hosts), herdr.as_ref(), &Default::default())?;
+    let running = running::collect(&ctx.store, Some(&hosts), tabs(herdr.as_ref())?.as_ref())?;
     let running = session.as_deref().and_then(|sid| running::find(&running, sid, agent));
     if running.is_some() && message.is_some() {
         bail!("{} already runs this session: leave --message out and write it there", agent.name());
@@ -315,6 +323,13 @@ pub fn open(session: Option<String>, agent: String, message: Option<String>, new
         None => {
             let cwd = std::env::current_dir()?;
             let plan = open::plan(&ctx.paths, &ctx.store, session.as_deref(), agent, &cwd, message.as_deref(), news)?;
+            // Outside herdr nobody can ask it whether a tab of this session is still there.
+            if herdr.is_none() && let Some(sid) = &session && let Some(warning) = running::tab_warning(&ctx.store, sid, agent)? {
+                eprint!("frag: {warning}. Press enter to open it here too, ctrl-c to stop: ");
+                if std::io::stdin().read_line(&mut String::new())? == 0 {
+                    bail!("nothing was opened");
+                }
+            }
             let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
             let launched = open::launch(&ctx.paths, &ctx.store, &ctx.cfg, herdr.as_ref(), &plan, (rows, cols),
                 |args, cwd| host::spawn(&hosts, args, cwd))?;
@@ -399,15 +414,23 @@ pub fn rm(session: String, native: bool) -> Result<()> {
     use std::io::{IsTerminal, Write};
     let ctx = Ctx::open()?;
     let sid = ctx.store.resolve_session(&session)?;
-    let running = running::collect(&ctx.store, Some(&host::dir_of(&ctx.paths.data_dir)?), Herdr::current().as_ref(), &Default::default())?;
-    running::refuse(&running, &sid)?;
+    let hosts = host::dir_of(&ctx.paths.data_dir)?;
+    let herdr = Herdr::current();
+    let running = || running::collect(&ctx.store, Some(&hosts), tabs(herdr.as_ref())?.as_ref());
+    running::refuse(&running()?, &sid)?;
     if !native {
         ctx.store.set_status(&sid, "trashed")?;
         println!("{} -> trashed (transcripts untouched)", short(&sid));
         return Ok(());
     }
     let files = trash::native_files(&ctx.store, &sid)?;
-    for l in trash::native_warning(&ctx.paths, &ctx.cfg, &sid, &files) {
+    let mut warning = trash::native_warning(&ctx.paths, &ctx.cfg, &sid, &files);
+    if herdr.is_none() {
+        for agent in AgentKind::ALL {
+            warning.extend(running::tab_warning(&ctx.store, &sid, agent)?);
+        }
+    }
+    for l in warning {
         println!("{l}");
     }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -420,7 +443,7 @@ pub fn rm(session: String, native: bool) -> Result<()> {
     if ans.trim() != "yes" {
         bail!("aborted; nothing was changed");
     }
-    let n = trash::trash_native(&ctx.store, &ctx.paths, &sid, &files, &running)?;
+    let n = trash::trash_native(&ctx.store, &ctx.paths, &sid, &files, running)?;
     println!("{} -> trashed, {n} transcript file(s) moved", short(&sid));
     Ok(())
 }

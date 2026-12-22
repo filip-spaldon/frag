@@ -6,7 +6,7 @@ use crate::herdr::{Herdr, PaneAgent, Started};
 use crate::host::HostInfo;
 use crate::model::{AgentKind, now_ms};
 use crate::store::{Store, segment_id};
-use crate::{launch, running, setup};
+use crate::{launch, noise, running, setup};
 use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params};
 use std::ffi::OsString;
@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 
 /// Why a plan with a handoff or news and no message is refused; the dialog then asks for one.
 pub const NEEDS_MESSAGE: &str = "write a first message to hand over";
+
+/// The longest first message: one program argument takes no much more.
+const MESSAGE_MAX: usize = 100 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpenKind {
@@ -29,6 +32,8 @@ pub struct OpenPlan {
     pub kind: OpenKind,
     /// Stored as a link when the agent starts.
     pub link: Option<String>,
+    /// The workspace the row of a new session belongs to until it is indexed.
+    pub workspace: String,
     pub args: Vec<OsString>,
 }
 
@@ -41,10 +46,12 @@ pub struct Native {
     pub last_activity_at: Option<i64>,
     /// Another agent worked since.
     pub news: bool,
+    /// Its transcript is outside the agent's home of now: another account wrote it.
+    pub foreign: bool,
 }
 
 /// The newest segment of the agent, when its native file is still there.
-pub fn current(store: &Store, session: &str, agent: AgentKind) -> Result<Option<Native>> {
+pub fn current(paths: &Paths, store: &Store, session: &str, agent: AgentKind) -> Result<Option<Native>> {
     let row: Option<(String, String, Native)> = store.conn.query_row(
         "SELECT g.transcript_path, g.id, g.native_id, g.cwd, g.turns, g.last_activity_at,
                 EXISTS (SELECT 1 FROM segments o WHERE o.session_id=g.session_id AND o.agent<>g.agent
@@ -52,10 +59,16 @@ pub fn current(store: &Store, session: &str, agent: AgentKind) -> Result<Option<
          FROM segments g WHERE g.session_id=?1 AND g.agent=?2 ORDER BY g.position DESC LIMIT 1",
         [session, agent.as_str()],
         |r| Ok((r.get(0)?, r.get(1)?, Native {
-            native_id: r.get(2)?, cwd: r.get(3)?, turns: r.get(4)?, last_activity_at: r.get(5)?, news: r.get(6)?,
+            native_id: r.get(2)?, cwd: r.get(3)?, turns: r.get(4)?, last_activity_at: r.get(5)?, news: r.get(6)?, foreign: false,
         })),
     ).optional()?;
-    Ok(row.filter(|(file, _, _)| Path::new(file).exists()).map(|(_, _, native)| native))
+    let home = &paths.agent_root(agent);
+    Ok(row.filter(|(file, _, _)| Path::new(file).exists()).map(|(file, _, mut native)| {
+        let file = Path::new(&file);
+        native.foreign = !file.starts_with(home)
+            && !file.canonicalize().ok().zip(home.canonicalize().ok()).is_some_and(|(file, home)| file.starts_with(home));
+        native
+    }))
 }
 
 /// Reads only: the link is stored by `run`, so a plan that is not run leaves nothing.
@@ -67,7 +80,10 @@ pub fn plan(paths: &Paths, store: &Store, session: Option<&str>, agent: AgentKin
         if row.status == "trashed" {
             bail!("session is in the trash; restore it first");
         }
-        native = current(store, sid, agent)?;
+        native = current(paths, store, sid, agent)?;
+        if native.as_ref().is_some_and(|n| n.foreign) {
+            bail!("This {} session belongs to another account. Switch accounts to continue.", agent.name());
+        }
         handoff = native.is_none() && !row.chain.is_empty();
         // A native session is resumed in its own folder.
         let folder = native.as_ref().map(|n| n.cwd.clone()).filter(|c| !c.is_empty()).unwrap_or(row.cwd);
@@ -87,8 +103,11 @@ pub fn plan(paths: &Paths, store: &Store, session: Option<&str>, agent: AgentKin
         bail!("frag is not set up in {}: run frag setup", agent.name());
     }
     let link = linked.then(|| uuid::Uuid::new_v4().simple().to_string()[..8].to_string());
-    let line = link.as_deref().map(|l| format!("[frag:{l}] Call the frag tool session_handoff with link \"{l}\" first."));
-    let message = message.filter(|m| !m.trim().is_empty());
+    let line = link.as_deref().map(noise::handoff_line);
+    let message = message.filter(|m| !m.is_empty());
+    if message.is_some_and(|m| m.len() > MESSAGE_MAX) {
+        bail!("Message is over 100 KiB. Shorten it before opening.");
+    }
     let text = match (&line, message) {
         (Some(line), Some(message)) => Some(format!("{line}\n\n{message}")),
         (None, message) => message.map(str::to_string),
@@ -115,7 +134,8 @@ pub fn plan(paths: &Paths, store: &Store, session: Option<&str>, agent: AgentKin
         (Some(text), _) => args.extend(["--".into(), text.into()]),
         (None, Some(line)) if agent == AgentKind::Claude => args.extend(["--append-system-prompt".into(), line.into()]),
         (None, Some(line)) => {
-            let value = match codex_instructions(paths)? {
+            // Its value cannot be told: a first message leaves the user's settings alone.
+            let value = match codex_instructions(paths).map_err(|_| anyhow::anyhow!(NEEDS_MESSAGE))? {
                 Some(own) => format!("{own}\n\n{line}"),
                 None => line,
             };
@@ -123,10 +143,11 @@ pub fn plan(paths: &Paths, store: &Store, session: Option<&str>, agent: AgentKin
         }
         (None, None) => {}
     }
-    Ok(OpenPlan { session: session.map(str::to_string), agent, cwd, kind, link, args })
+    Ok(OpenPlan { session: session.map(str::to_string), agent, cwd, kind, link, workspace: "personal".into(), args })
 }
 
-/// The user's own `developer_instructions`: the start option replaces them, so frag joins both.
+/// The user's own `developer_instructions` as the active profile has them: the start option
+/// replaces them, so frag joins both. An error when the value cannot be told.
 fn codex_instructions(paths: &Paths) -> Result<Option<String>> {
     let file = paths.agent_root(AgentKind::Codex).join("config.toml");
     let text = match std::fs::read_to_string(&file) {
@@ -135,7 +156,14 @@ fn codex_instructions(paths: &Paths) -> Result<Option<String>> {
         Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
     };
     let config: toml::Table = toml::from_str(&text).with_context(|| format!("reading {}", file.display()))?;
-    Ok(config.get("developer_instructions").and_then(toml::Value::as_str).filter(|v| !v.trim().is_empty()).map(str::to_string))
+    let mut value = config.get("developer_instructions");
+    if let Some(name) = config.get("profile") {
+        let profile = name.as_str().and_then(|name| config.get("profiles")?.get(name)?.as_table())
+            .context("the active profile is not in the config")?;
+        value = profile.get("developer_instructions").or(value);
+    }
+    let value = value.map(|v| v.as_str().context("developer_instructions is no text")).transpose()?;
+    Ok(value.filter(|v| !v.trim().is_empty()).map(str::to_string))
 }
 
 impl OpenPlan {
@@ -149,26 +177,18 @@ impl OpenPlan {
     }
 }
 
-/// The item after which the handoff of a return starts: the last one of the native session, or
-/// earlier when another agent's later work was indexed before it.
-fn news_since(store: &Store, session: &str, segment: &str) -> Result<i64> {
-    Ok(store.conn.query_row(
-        "WITH own AS (SELECT COALESCE(MAX(id), 0) AS id, COALESCE(MAX(ts), 0) AS ts FROM items WHERE segment_id=?2)
-         SELECT MIN(own.id, COALESCE((SELECT MIN(i.id) - 1 FROM items i JOIN segments g ON g.id=i.segment_id
-                                      WHERE g.session_id=?1 AND g.id<>?2 AND i.ts>own.ts), own.id))
-         FROM own",
-        [session, segment], |r| r.get(0))?)
-}
-
 fn store_link(store: &Store, plan: &OpenPlan) -> Result<()> {
     let (Some(link), Some(session)) = (&plan.link, &plan.session) else { return Ok(()) };
-    let since = match &plan.kind {
-        OpenKind::Continue { native_id, .. } => news_since(store, session, &segment_id(plan.agent, native_id))?,
-        OpenKind::New { .. } => 0,
+    // The receiving agent's last turn: its time, and its id for what has no time.
+    let (since, since_ts): (i64, Option<i64>) = match &plan.kind {
+        OpenKind::Continue { native_id, .. } => store.conn.query_row(
+            "SELECT COALESCE(MAX(id), 0), MAX(ts) FROM items WHERE segment_id=?1",
+            [segment_id(plan.agent, native_id)], |r| Ok((r.get(0)?, r.get(1)?)))?,
+        OpenKind::New { .. } => (0, None),
     };
     store.conn.execute(
-        "INSERT INTO agent_links(link, session_id, agent, native_id, since_item, created_at) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![link, session, plan.agent.as_str(), plan.native_id(), since, now_ms()],
+        "INSERT INTO agent_links(link, session_id, agent, native_id, since_item, since_ts, created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![link, session, plan.agent.as_str(), plan.native_id(), since, since_ts, now_ms()],
     )?;
     Ok(())
 }
@@ -177,44 +197,120 @@ fn store_link(store: &Store, plan: &OpenPlan) -> Result<()> {
 pub enum Launched {
     /// A host runs it. The line says why it did not get a herdr tab.
     Host(HostInfo, Option<String>),
-    /// herdr runs it, and shows its tab now.
+    /// herdr runs it, in a tab that is to be shown now.
     Tab(PaneAgent),
+}
+
+/// A start that is under way: its lock, and what it keeps for the record.
+pub struct Prepared {
+    pub plan: OpenPlan,
+    _lock: Option<launch::ActiveSessionLock>,
+    before: Vec<String>,
+    started_at: i64,
+    /// What herdr is asked, on a thread of its own when frag shows a screen.
+    pub request: Option<TabRequest>,
+}
+
+#[derive(Clone)]
+pub struct TabRequest {
+    plan: OpenPlan,
+    name: String,
+    label: String,
+    /// Panes frag opened for this session and agent.
+    panes: Vec<String>,
+}
+
+pub enum Found {
+    /// A pane runs it already.
+    Running(PaneAgent),
+    Started(Started),
+}
+
+impl TabRequest {
+    pub fn run(&self, herdr: &Herdr) -> Result<Found> {
+        let plan = &self.plan;
+        let has_it = |a: &PaneAgent| {
+            a.agent.is_none_or(|agent| agent == plan.agent)
+                && (self.panes.contains(&a.pane) || (plan.native_id().is_some() && a.native_id.as_deref() == plan.native_id()))
+        };
+        // Asked first: without an answer nothing is started.
+        if let Some(tab) = herdr.agents()?.into_iter().find(|a| has_it(a)) {
+            return Ok(Found::Running(tab));
+        }
+        herdr.open_agent(plan, &self.name, &self.label).map(Found::Started)
+    }
+}
+
+/// Takes the session for a start; `herdr` says that it goes into a tab.
+pub fn prepare(paths: &Paths, store: &Store, plan: &OpenPlan, herdr: bool) -> Result<Prepared> {
+    free(paths, plan)?;
+    // One start of a session at a time; a new one has no session to guard.
+    let lock = plan.session.as_deref().map(|sid| launch::ActiveSessionLock::try_acquire_start(paths, sid, plan.agent)
+        .map_err(|_| anyhow::anyhow!("{} already runs this session", plan.agent.name()))).transpose()?;
+    let request = if herdr {
+        let panes = match &plan.session {
+            Some(sid) => running::tab_starts(store, sid, plan.agent)?.into_iter().map(|s| s.id).collect(),
+            None => Vec::new(),
+        };
+        let id = plan.session.as_deref().or(plan.native_id()).map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_string);
+        let label: String = title(store, plan)?.chars().take(40).collect();
+        // Stored first: the agent asks for its handoff as soon as it runs.
+        store_link(store, plan)?;
+        Some(TabRequest { plan: plan.clone(), name: running::tab_name(&id, plan.agent), label, panes })
+    } else {
+        None
+    };
+    let before = running::natives_in(store, plan.agent, &plan.cwd)?;
+    Ok(Prepared { plan: plan.clone(), _lock: lock, before, started_at: now_ms(), request })
+}
+
+/// Ends a start with what herdr answered, or without herdr: records the tab, or starts a host.
+pub fn finish(paths: &Paths, store: &Store, cfg: &Config, prepared: Prepared, found: Option<Result<Found>>, size: (u16, u16),
+              spawn: impl FnOnce(&[OsString], &Path) -> Result<HostInfo>) -> Result<Launched> {
+    let plan = &prepared.plan;
+    let record = |tab: &PaneAgent| running::record(store, &running::Start {
+        id: tab.pane.clone(), session: plan.session.clone(), agent: plan.agent, native: plan.native_id().map(str::to_string),
+        cwd: plan.cwd.clone(), tab: Some(tab.tab.clone()), before: prepared.before.clone(), workspace: plan.workspace.clone(),
+        started_at: prepared.started_at,
+    });
+    let mut notice = None;
+    match found {
+        None => {}
+        Some(Err(e)) => {
+            drop_link(store, plan)?;
+            return Err(e);
+        }
+        Some(Ok(Found::Running(tab))) => {
+            drop_link(store, plan)?;
+            return Ok(Launched::Tab(tab));
+        }
+        Some(Ok(Found::Started(Started::Tab(tab)))) => {
+            record(&tab)?;
+            return Ok(Launched::Tab(tab));
+        }
+        // The link stays for an agent that may still come up there.
+        Some(Ok(Found::Started(Started::Stuck(tab, why)))) => {
+            record(&tab)?;
+            bail!("herdr started no agent and its tab did not close, so nothing else was started; look at the tab ({why})");
+        }
+        Some(Ok(Found::Started(Started::Nothing(why)))) => {
+            drop_link(store, plan)?;
+            notice = Some(format!("herdr started no agent ({why}); it runs in frag's background: enter opens it"));
+        }
+    }
+    start(paths, store, cfg, plan, size, spawn).map(|host| Launched::Host(host, notice))
 }
 
 /// Starts the plan: in a herdr tab when frag runs in herdr, else in a host.
 pub fn launch(paths: &Paths, store: &Store, cfg: &Config, herdr: Option<&Herdr>, plan: &OpenPlan, size: (u16, u16),
               spawn: impl FnOnce(&[OsString], &Path) -> Result<HostInfo>) -> Result<Launched> {
-    let mut notice = None;
-    if let Some(herdr) = herdr {
-        free(paths, plan)?;
-        // One start of a session at a time; a new one has no session to guard.
-        let lock = plan.session.as_deref().map(|sid| launch::ActiveSessionLock::try_acquire_agent(paths, sid, plan.agent)).transpose()?;
-        let id = plan.session.as_deref().or(plan.native_id()).map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_string);
-        let name = running::tab_name(&id, plan.agent);
-        // Asked first: without an answer nothing is started.
-        let has_it = |a: &PaneAgent| {
-            a.name == name || (a.agent == Some(plan.agent) && plan.native_id().is_some() && a.native_id.as_deref() == plan.native_id())
-        };
-        if let Some(tab) = herdr.agents()?.into_iter().find(|a| has_it(a)) {
-            herdr.focus(&tab.tab)?;
-            return Ok(Launched::Tab(tab));
-        }
-        // Stored first: the agent asks for its handoff as soon as it runs.
-        store_link(store, plan)?;
-        let label: String = title(store, plan)?.chars().take(40).collect();
-        match herdr.open_agent(plan, &name, &label)? {
-            Started::Tab(tab) => {
-                herdr.focus(&tab.tab).context("the agent runs in its new tab, but it could not be shown")?;
-                return Ok(Launched::Tab(tab));
-            }
-            Started::Nothing(why) => {
-                drop_link(store, plan)?;
-                notice = Some(format!("herdr started no agent ({why}); it runs in frag's background: enter opens it"));
-            }
-        }
-        drop(lock);
+    let prepared = prepare(paths, store, plan, herdr.is_some())?;
+    let found = herdr.zip(prepared.request.as_ref()).map(|(herdr, request)| request.run(herdr));
+    let launched = finish(paths, store, cfg, prepared, found, size, spawn)?;
+    if let (Launched::Tab(tab), Some(herdr)) = (&launched, herdr) {
+        herdr.focus(&tab.tab).context("the agent runs in its tab, but it could not be shown")?;
     }
-    start(paths, store, cfg, plan, size, spawn).map(|host| Launched::Host(host, notice))
+    Ok(launched)
 }
 
 /// Refuses a session that another window, or another start of the same agent, holds.
@@ -265,11 +361,16 @@ pub fn start(paths: &Paths, store: &Store, cfg: &Config, plan: &OpenPlan, (rows,
     args.extend([format!("--rows={rows}"), format!("--cols={cols}"), "--".into()].map(OsString::from));
     args.push((&cfg.agent(plan.agent).binary).into());
     args.extend(plan.args.iter().cloned());
+    let (before, started_at) = (running::natives_in(store, plan.agent, &plan.cwd)?, now_ms());
     // Stored first: the agent asks for its handoff as soon as it runs.
     store_link(store, plan)?;
     let started = spawn(&args, &plan.cwd);
-    if started.is_err() {
-        drop_link(store, plan)?;
+    match &started {
+        Ok(host) => running::record(store, &running::Start {
+            id: host.id.clone(), session: plan.session.clone(), agent: plan.agent, native: plan.native_id().map(str::to_string),
+            cwd: plan.cwd.clone(), tab: None, before, workspace: plan.workspace.clone(), started_at,
+        })?,
+        Err(_) => drop_link(store, plan)?,
     }
     started
 }
@@ -312,9 +413,14 @@ mod tests {
             self.dir.path().to_string_lossy().into_owned()
         }
 
+        fn file(&self, agent: AgentKind, id: &str) -> PathBuf {
+            self.paths.agent_root(agent).join(format!("{agent}-{id}"))
+        }
+
         /// A native session of `agent` with its file, attached to `session` or to a new one.
         fn native(&self, session: Option<&str>, agent: AgentKind, id: &str, at: i64) -> String {
-            let file = self.dir.path().join(format!("{agent}-{id}"));
+            let file = self.file(agent, id);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, "").unwrap();
             let meta = SegmentMeta { last_activity_at: Some(at), ..Default::default() };
             let segment = self.store.upsert_segment(&SegmentUpsert {
@@ -470,7 +576,7 @@ mod tests {
         std::fs::write(&config, format!("developer_instructions = \"Be \\\"brief\\\".\\nAlways.\"\n{registered}")).unwrap();
         let sid = fx.native(None, AgentKind::Agy, OLD, 10);
 
-        let claude = fx.plan(Some(&sid), AgentKind::Claude, Some("  \n"), false).unwrap();
+        let claude = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
         assert_eq!(args(&claude), strings(&["--session-id", &chosen(&claude), "--append-system-prompt", &line(&claude)]));
 
         let codex = fx.plan(Some(&sid), AgentKind::Codex, None, false).unwrap();
@@ -482,6 +588,87 @@ mod tests {
     }
 
     #[test]
+    fn codex_handoff_keeps_active_profile_instructions() {
+        let fx = Fx::new();
+        let config = fx.paths.agent_root(AgentKind::Codex).join("config.toml");
+        let registered = std::fs::read_to_string(&config).unwrap();
+        let sid = fx.native(None, AgentKind::Agy, OLD, 10);
+        for (profile, expected) in [
+            ("[profiles.work]\ndeveloper_instructions = 'profile rules'", Some("profile rules")),
+            ("[profiles.work]\nmodel = 'example'", Some("global rules")),
+            ("[profiles.other]\ndeveloper_instructions = 'wrong profile'", None),
+            ("[profiles.work]\ndeveloper_instructions = 123", None),
+        ] {
+            std::fs::write(&config, format!(
+                "profile = 'work'\ndeveloper_instructions = 'global rules'\n{registered}\n{profile}"
+            )).unwrap();
+            let planned = fx.plan(Some(&sid), AgentKind::Codex, None, true);
+            if let Some(expected) = expected {
+                let plan = planned.unwrap();
+                let got = args(&plan);
+                let parsed: toml::Table = toml::from_str(&got[1]).unwrap();
+                assert_eq!(parsed["developer_instructions"].as_str().unwrap(), format!("{expected}\n\n{}", line(&plan)));
+            } else {
+                assert_eq!(planned.unwrap_err().to_string(), NEEDS_MESSAGE);
+                assert!(fx.plan(Some(&sid), AgentKind::Codex, Some("go"), true).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_resume_from_another_account() {
+        let fx = Fx::new();
+        let sid = fx.native(None, AgentKind::Codex, OLD, 10);
+        let other = fx.dir.path().join("other-account");
+        let paths = fx.paths.clone().with_agent_root(AgentKind::Codex, other);
+        let error = plan(&paths, &fx.store, Some(&sid), AgentKind::Codex, fx.dir.path(), None, false).unwrap_err();
+        assert_eq!(error.to_string(), "This Codex session belongs to another account. Switch accounts to continue.");
+    }
+
+    #[test]
+    fn rejects_large_messages_and_keeps_exact_valid_text() {
+        let fx = Fx::new();
+        let mut text = String::from("\n\t");
+        text.extend(std::iter::repeat_n('x', 100 * 1024 - text.len()));
+        for prompt in [text.as_str(), " \n\t"] {
+            let planned = fx.plan(None, AgentKind::Codex, Some(prompt), false).unwrap();
+            assert_eq!(args(&planned), strings(&["--", prompt]));
+        }
+        text.push('x');
+        let error = fx.plan(None, AgentKind::Codex, Some(&text), false).unwrap_err();
+        assert_eq!(error.to_string(), "Message is over 100 KiB. Shorten it before opening.");
+    }
+
+    #[test]
+    fn news_compares_each_item_to_the_last_turn() {
+        let fx = Fx::new();
+        let sid = fx.native(None, AgentKind::Claude, OLD, 25);
+        fx.native(Some(&sid), AgentKind::Codex, NEW, 30);
+        let add = |agent, native, text: &str, time, turn| {
+            fx.store.insert_items(&segment_id(agent, native), &[crate::model::ParsedItem {
+                source_ref: text.into(), kind: if turn { crate::model::ItemKind::User } else { crate::model::ItemKind::Assistant },
+                text: Some(text.into()), tool: None, ts: time, starts_turn: turn,
+            }]).unwrap();
+        };
+        // The other agent's new turn was indexed first. Its old turn was indexed last.
+        add(AgentKind::Codex, NEW, "older without a date", None, true);
+        add(AgentKind::Codex, NEW, "new work", Some(30), true);
+        add(AgentKind::Claude, OLD, "receiver's last prompt", Some(24), true);
+        add(AgentKind::Claude, OLD, "receiver's last reply", Some(25), false);
+        add(AgentKind::Codex, NEW, "old work", Some(20), true);
+        add(AgentKind::Codex, NEW, "newer without a date", None, true);
+        let planned = fx.plan(Some(&sid), AgentKind::Claude, Some("go"), true).unwrap();
+        store_link(&fx.store, &planned).unwrap();
+        // A prompt written after launch does not move the cutoff.
+        add(AgentKind::Claude, OLD, "new receiver prompt", Some(35), true);
+        let news = crate::handoff::build(
+            &fx.store, planned.link.as_deref().unwrap(), &crate::memory::privacy::Scrubber::new(&[]), crate::handoff::BUDGET
+        ).unwrap().text;
+        assert!(news.contains("new work") && news.contains("newer without a date"), "{news}");
+        assert!(!news.contains("old work") && !news.contains("older without a date"), "{news}");
+    }
+
+    #[test]
     fn current_native_session_is_the_newest_segment_of_the_agent() {
         let fx = Fx::new();
         let sid = fx.native(None, AgentKind::Claude, OLD, 10);
@@ -489,9 +676,9 @@ mod tests {
         fx.native(Some(&sid), AgentKind::Codex, OLD, 15);
         let p = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
         assert_eq!(p.kind, OpenKind::Continue { native_id: NEW.into(), news: false });
-        assert!(!current(&fx.store, &sid, AgentKind::Claude).unwrap().unwrap().news);
-        assert!(current(&fx.store, &sid, AgentKind::Codex).unwrap().unwrap().news);
-        assert!(current(&fx.store, &sid, AgentKind::Agy).unwrap().is_none());
+        assert!(!current(&fx.paths, &fx.store, &sid, AgentKind::Claude).unwrap().unwrap().news);
+        assert!(current(&fx.paths, &fx.store, &sid, AgentKind::Codex).unwrap().unwrap().news);
+        assert!(current(&fx.paths, &fx.store, &sid, AgentKind::Agy).unwrap().is_none());
     }
 
     #[test]
@@ -511,8 +698,8 @@ mod tests {
     fn missing_native_file_offers_new_with_handoff() {
         let fx = Fx::new();
         let sid = fx.native(None, AgentKind::Codex, OLD, 10);
-        std::fs::remove_file(fx.dir.path().join(format!("codex-{OLD}"))).unwrap();
-        assert!(current(&fx.store, &sid, AgentKind::Codex).unwrap().is_none());
+        std::fs::remove_file(fx.file(AgentKind::Codex, OLD)).unwrap();
+        assert!(current(&fx.paths, &fx.store, &sid, AgentKind::Codex).unwrap().is_none());
         let p = fx.plan(Some(&sid), AgentKind::Codex, None, true).unwrap();
         assert_eq!(p.kind, OpenKind::New { handoff: true });
         assert!(p.link.is_some());
@@ -617,13 +804,60 @@ mod tests {
         let (fx, sid, stub, name) = herdr_fx();
         let hosted = Default::default();
         let p = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
-        // By its name, or by the native session herdr reports.
-        for agent in [(7, name.as_str(), "idle", None), (7, "", "idle", Some(OLD))] {
+        // By frag's record of the tab, or by the native session herdr reports.
+        for (agent, recorded) in [((7, name.as_str(), "idle", None), true), ((7, "", "idle", Some(OLD)), false)] {
+            fx.store.conn.execute("DELETE FROM starts", []).unwrap();
+            if recorded {
+                running::record(&fx.store, &running::Start {
+                    id: "w1:p7".into(), session: Some(sid.clone()), agent: AgentKind::Claude, native: None,
+                    cwd: fx.dir.path().into(), tab: Some("w1:t7".into()), before: Vec::new(), workspace: "personal".into(),
+                    started_at: 1,
+                }).unwrap();
+            }
             stub.list(&[agent]);
             let before = stub.calls().len();
             assert!(matches!(launch_in(&fx, &stub, &p, &hosted).unwrap(), Launched::Tab(pane) if pane.tab == "w1:t7"));
             assert_eq!(stub.calls()[before..], ["agent list", "tab focus w1:t7"]);
         }
+    }
+
+    #[test]
+    fn short_tab_names_do_not_identify_sessions() {
+        let (fx, sid, stub, name) = herdr_fx();
+        // Another pane carries the same display name, but a different native session.
+        stub.list(&[(7, &name, "idle", Some(NEW))]);
+        let p = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
+        assert!(matches!(launch_in(&fx, &stub, &p, &Default::default()).unwrap(),
+            Launched::Tab(pane) if pane.pane == "w1:p2"));
+    }
+
+    #[test]
+    fn a_tab_survives_focus_failure_and_is_known_outside_herdr() {
+        let (fx, sid, stub, _) = herdr_fx();
+        stub.answer("tab.focus.err", "gone");
+        let p = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
+        assert!(launch_in(&fx, &stub, &p, &Default::default()).is_err());
+        let warning = running::tab_warning(&fx.store, &sid, AgentKind::Claude).unwrap().unwrap();
+        assert!(warning.starts_with("Claude was opened in a herdr tab") && warning.ends_with("go there"), "{warning}");
+        assert_eq!(running::tab_warning(&fx.store, &sid, AgentKind::Codex).unwrap(), None);
+        // It warns, it does not refuse.
+        let hosted = Default::default();
+        launch(&fx.paths, &fx.store, &Config::default(), None, &p, (30, 100), |_, cwd| {
+            std::cell::Cell::set(&hosted, 1);
+            Ok(crate::running::tests::info("h1", None, p.agent, cwd))
+        }).unwrap();
+        assert_eq!(hosted.get(), 1);
+    }
+
+    #[test]
+    fn an_unconfirmed_tab_close_never_starts_a_host() {
+        let (fx, sid, stub, _) = herdr_fx();
+        stub.answer("agent.start.err", "shell did not start the agent");
+        stub.answer("tab.close.err", "pane still open");
+        let p = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
+        let hosted = Default::default();
+        assert!(launch_in(&fx, &stub, &p, &hosted).is_err());
+        assert_eq!(hosted.get(), 0);
     }
 
     #[test]
@@ -661,20 +895,44 @@ mod tests {
         assert_eq!(why, "herdr started no agent (timed out waiting for agent startup); it runs in frag's background: enter opens it");
         assert_eq!((hosted.get(), fx.links()), (1, 1));
 
-        // herdr cannot say: nothing else is started, and the link stays for the agent that may run.
+        // herdr cannot say: the tab is closed first.
         fx.store.conn.execute("DELETE FROM agent_links", []).unwrap();
         std::fs::remove_file(stub.path("started")).unwrap();
         stub.answer("agent.list.after.err", "gone");
+        assert!(matches!(launch_in(&fx, &stub, &p, &hosted).unwrap(), Launched::Host(_, Some(_))));
+        assert_eq!(stub.calls().last().unwrap(), "tab close w1:t2");
+        assert_eq!((hosted.get(), fx.links()), (2, 1));
+
+        // It does not close: nothing else is started, and the link stays for the agent that may run.
+        fx.store.conn.execute("DELETE FROM agent_links", []).unwrap();
+        std::fs::remove_file(stub.path("started")).unwrap();
+        stub.answer("tab.close.err", "gone");
         let err = launch_in(&fx, &stub, &p, &hosted).err().unwrap().to_string();
-        assert!(err.contains("did not say whether the agent started"), "{err}");
-        assert_eq!((hosted.get(), fx.links()), (1, 1));
+        assert!(err.contains("its tab did not close"), "{err}");
+        assert_eq!((hosted.get(), fx.links()), (2, 1));
+        std::fs::remove_file(stub.path("tab.close.err")).unwrap();
 
         // No tab, so no agent: a host.
         fx.store.conn.execute("DELETE FROM agent_links", []).unwrap();
         std::fs::remove_file(stub.path("started")).unwrap();
         stub.answer("tab.create.err", r#"{"id":"cli","error":{"code":"workspace_not_found","message":"no workspace"}}"#);
         assert!(matches!(launch_in(&fx, &stub, &p, &hosted).unwrap(), Launched::Host(_, Some(_))));
-        assert_eq!(hosted.get(), 2);
+        assert_eq!(hosted.get(), 3);
+    }
+
+    #[test]
+    fn no_answer_to_a_start_closes_the_tab() {
+        let (fx, sid, stub, _) = herdr_fx();
+        stub.answer("agent.start.sleep", "3");
+        let p = fx.plan(Some(&sid), AgentKind::Claude, None, false).unwrap();
+        let hosted = Default::default();
+        let herdr = stub.herdr().limits(std::time::Duration::from_secs(2), std::time::Duration::from_millis(300));
+        let launched = launch(&fx.paths, &fx.store, &Config::default(), Some(&herdr), &p, (30, 100), |_, cwd| {
+            std::cell::Cell::set(&hosted, 1);
+            Ok(crate::running::tests::info("h1", None, p.agent, cwd))
+        }).unwrap();
+        assert!(matches!(launched, Launched::Host(_, Some(_))) && hosted.get() == 1);
+        assert_eq!(stub.calls().last().unwrap(), "tab close w1:t2");
     }
 
     #[test]

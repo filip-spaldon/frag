@@ -3605,7 +3605,7 @@ fn login_flow() -> (Fx, String, std::path::PathBuf) {
     crate::setup::apply(&f.app.ctx.paths, &plan).unwrap();
     let st = &f.app.ctx.store;
     let native = |agent: AgentKind, id: &str, at: i64, turns: usize| {
-        let file = f.dir.path().join(id);
+        let file = f.app.ctx.paths.agent_root(agent).join(id);
         std::fs::write(&file, "").unwrap();
         let meta = SegmentMeta { title: Some("login flow".into()), last_activity_at: Some(at), ..Default::default() };
         let segment = st.upsert_segment(&SegmentUpsert {
@@ -3686,8 +3686,9 @@ fn dialog_shows_continue_new_and_news() {
 fn second_agent_while_one_works_warns() {
     let (mut f, sid, folder) = login_flow();
     f.app.ctx.cfg.frag.mouse = false;
-    let lock = crate::launch::ActiveSessionLock::try_acquire_agent(&f.app.ctx.paths, &sid, AgentKind::Claude).unwrap();
     f.app.on_key(code(KeyCode::Enter));
+    // The other window started after the dialog opened.
+    let lock = crate::launch::ActiveSessionLock::try_acquire_agent(&f.app.ctx.paths, &sid, AgentKind::Claude).unwrap();
     // The same agent cannot run it twice.
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.pending.is_none());
@@ -3713,10 +3714,98 @@ fn second_agent_while_one_works_warns() {
     assert!(render(&mut f.app, 120, 30).contains("Agy is working in this session"));
 }
 
+#[test]
+fn open_message_preserves_paste_and_refuses_over_100_kib() {
+    let (mut f, _, folder) = login_flow();
+    f.app.cwd = folder.to_string_lossy().into_owned();
+    f.app.on_key(ch('n'));
+    for _ in 0..3 {
+        f.app.on_key(code(KeyCode::Down));
+    }
+    let exact = format!("\n\tkey: 'value'\n{}\n", "z".repeat(20_000));
+    f.app.on_paste(&exact);
+    f.app.on_key(code(KeyCode::Enter));
+    let sent = planned(&f.app).args.last().unwrap().to_str().unwrap();
+    assert_eq!(sent.strip_prefix("--prompt-interactive=").unwrap_or(sent), exact);
+
+    f.app.pending = None;
+    f.app.on_key(ch('n'));
+    for _ in 0..3 {
+        f.app.on_key(code(KeyCode::Down));
+    }
+    f.app.on_paste(&"z".repeat(100 * 1024 + 1));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+    let out = render(&mut f.app, 60, 8);
+    assert!(out.contains("100 KiB"), "{out}");
+}
+
+#[test]
+fn short_open_dialog_keeps_agent_message_and_error_visible() {
+    let (mut f, _, _) = login_flow();
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+    for (w, h) in [(120, 30), (60, 16), (60, 8)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("❯ Agy") && out.contains("Message") && out.contains("write a first message to hand over"), "{w}x{h}:\n{out}");
+        for line in out.lines().filter_map(|line| {
+            let (_, rest) = line.split_once('│')?;
+            let (body, _) = rest.rsplit_once('│')?;
+            Some(body.trim())
+        }).filter(|body| !body.is_empty()) {
+            eprintln!("{line}");
+        }
+    }
+}
+
+#[test]
+fn shared_rw_detail_hides_open_hint() {
+    let (mut f, sid, _) = login_flow();
+    f.app.ctx.store.set_session_workspace(&sid, "team", "rw").unwrap();
+    f.app.open_detail(&sid, None);
+    let out = render(&mut f.app, 120, 30);
+    assert!(!out.contains("enter Open"), "{out}");
+}
+
+#[test]
+fn vanished_host_says_stopped() {
+    let (mut f, sid, folder) = login_flow();
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, RunState::Works);
+    std::fs::remove_file(f.dir.path().join("hosts/h1.json")).unwrap();
+    f.app.follow_running();
+    assert_eq!(f.app.state_word(&sid), "stopped");
+}
+
+#[test]
+fn quit_names_work_attached_elsewhere_and_offers_pause_for_local_hosts() {
+    let (mut f, sid, folder) = login_flow();
+    let dir = f.dir.path().join("hosts");
+    let attached = HostInfo { attached: true, ..crate::running::tests::info("a", Some(&sid), AgentKind::Claude, &folder) };
+    crate::running::tests::put(&dir, &attached);
+    f.app.hosts = Some(dir);
+    f.app.on_key(ch('q'));
+    let out = render(&mut f.app, 120, 30);
+    assert!(!f.app.quit && out.contains("Claude") && out.contains("open in another window"), "{out}");
+    assert!(!out.contains("Pause"), "{out}");
+}
+
+/// The record of a herdr tab frag opened for Claude in this session.
+fn tab_record(app: &App, sid: &str, pane: &str) {
+    crate::running::record(&app.ctx.store, &crate::running::Start {
+        id: pane.into(), session: Some(sid.into()), agent: AgentKind::Claude, native: None, cwd: app.cwd.clone().into(),
+        tab: Some("w1:t2".into()), before: Vec::new(), workspace: "personal".into(), started_at: crate::model::now_ms() - 12 * 60_000,
+    }).unwrap();
+}
+
 /// A host as its state file shows it, in the app's own folder of hosts.
 fn hosted(f: &mut Fx, id: &str, sid: Option<&str>, agent: AgentKind, cwd: &std::path::Path, state: RunState) {
     let dir = f.dir.path().join("hosts");
-    crate::running::tests::put(&dir, &HostInfo { state, ..crate::running::tests::info(id, sid, agent, cwd) });
+    let info = HostInfo { state, ..crate::running::tests::info(id, sid, agent, cwd) };
+    crate::running::tests::put(&dir, &info);
+    crate::running::tests::recorded(&f.app.ctx.store, &info);
     f.app.hosts = Some(dir);
     f.app.poll_running();
     f.app.reload();
@@ -3841,12 +3930,14 @@ fn enter_on_a_running_session_focuses_it() {
     let name = format!("frag-{}-claude", &sid[..8]);
     stub.list(&[(2, &name, "working", None), (3, "someone-elses-claude", "idle", None)]);
     f.app.herdr = Some(stub.herdr());
-    f.app.poll_running();
+    tab_record(&f.app, &sid, "w1:p2");
+    f.app.herdr_answers();
     f.app.reload();
     select(&mut f.app, &sid);
     let out = render(&mut f.app, 120, 30);
     assert!(out.contains("works") && !out.contains("x Stop"), "{out}");
     f.app.on_key(code(KeyCode::Enter));
+    f.app.settle();
     assert!(f.app.pending.is_none() && f.app.dialog.is_none(), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
     let calls = stub.calls();
     assert_eq!(calls.last().unwrap(), "tab focus w1:t2");
@@ -3856,23 +3947,26 @@ fn enter_on_a_running_session_focuses_it() {
     f.app.on_key(ch('x'));
     assert!(f.app.dialog.is_none());
     assert_eq!(f.app.msg.as_ref().unwrap().text, "Claude runs in a herdr tab; close it there");
-    // herdr keeps its tabs: nothing to ask on the way out.
+    // What works in a tab is named on the way out too; there is nothing k could pause.
     f.app.on_key(ch('q'));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("login flow · Claude · works") && !out.contains("Pause"), "{out}");
+    f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.quit);
 
     // Unknown is no state.
     stub.list(&[(2, &name, "unknown", None)]);
-    f.app.poll_running();
+    f.app.herdr_answers();
     assert_eq!(f.app.state_word(&sid), "");
     // Gone from herdr: it ended while nobody looked.
     stub.list(&[]);
-    f.app.poll_running();
+    f.app.herdr_answers();
     assert_eq!(f.app.state_word(&sid), "done in the background");
 
     // herdr gives no answer: the list stays, quietly, and nothing is deleted on a guess.
     stub.answer("agent.list.err", "gone");
     f.app.msg = None;
-    f.app.follow_running();
+    f.app.herdr_answers();
     assert!(f.app.msg.is_none());
     f.app.on_key(ch('d'));
     assert!(f.app.dialog.is_none());
@@ -3892,6 +3986,7 @@ fn inside_herdr_the_dialog_starts_a_tab_and_stays() {
     f.app.on_key(code(KeyCode::Enter));
     let pending = f.app.pending.take().unwrap();
     f.app.execute(pending);
+    f.app.settle();
     assert!(f.app.pending.is_none(), "no terminal is taken");
     assert_eq!(f.app.msg.as_ref().unwrap().text, "Claude runs in a herdr tab");
     assert!(stub.calls().iter().any(|c| c == "tab focus w1:t2"), "{:?}", stub.calls());
@@ -3900,11 +3995,11 @@ fn inside_herdr_the_dialog_starts_a_tab_and_stays() {
     f.app.on_key(ch('n'));
     f.app.on_key(code(KeyCode::Enter));
     let pending = f.app.pending.take().unwrap();
+    // As herdr has it once the start returns; the pane was free before.
     f.app.execute(pending);
-    let call = stub.calls().into_iter().rfind(|c| c.starts_with("agent start")).unwrap();
-    let name = call.split(' ').nth(2).unwrap().to_string();
-    stub.list(&[(9, &name, "working", None)]);
-    f.app.follow_running();
+    stub.list(&[(2, "frag-new-claude", "working", None)]);
+    f.app.settle();
+    f.app.herdr_answers();
     let row = f.app.sessions.iter().find(|s| s.title == "new Claude session").expect("no row");
     assert_eq!(f.app.state_word(&row.id), "works");
 }
@@ -4222,4 +4317,121 @@ fn secret_blocked_recovery_reads_server_gate2_reason() {
         },
         _ => panic!("expected ShareSession dialog"),
     }
+}
+
+#[test]
+fn outside_herdr_a_session_with_a_tab_needs_a_second_enter() {
+    let (mut f, sid, _) = login_flow();
+    tab_record(&f.app, &sid, "w1:p2");
+    select(&mut f.app, &sid);
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none());
+    for (w, h) in [(120, 30), (60, 16), (60, 8)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("herdr tab") && out.contains("❯ Claude"), "{w}x{h}:\n{out}");
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(matches!(f.app.pending, Some(Pending::Open(_))));
+}
+
+#[test]
+fn quit_marks_what_k_pauses() {
+    let (mut f, sid, folder) = login_flow();
+    // A host that ignores the stop: a child of the test, never the test's own process.
+    let mut stubborn = std::process::Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM; echo ready; while :; do /usr/bin/sleep 1; done"])
+        .stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(stubborn.stdout.take().unwrap()), &mut String::new()).unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", stubborn.id())).unwrap();
+    let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let dir = f.dir.path().join("hosts");
+    let host = HostInfo { pid: stubborn.id() as i32, start_ticks, ..crate::running::tests::info("h1", Some(&sid), AgentKind::Claude, &folder) };
+    crate::running::tests::put(&dir, &host);
+    f.app.hosts = Some(dir.clone());
+    f.app.poll_running();
+    f.app.reload();
+    let attached = HostInfo { attached: true, ..crate::running::tests::info("a", Some(&sid), AgentKind::Agy, &folder) };
+    crate::running::tests::put(&dir, &attached);
+    f.app.on_key(ch('q'));
+    for (w, h) in [(120, 30), (60, 16)] {
+        let out = render(&mut f.app, w, h);
+        assert!(out.contains("Agy · open in another window") && out.contains("k pauses it"), "{w}x{h}:\n{out}");
+    }
+    f.app.on_key(ch('k'));
+    let msg = f.app.msg.as_ref().unwrap();
+    assert!(!f.app.quit && msg.err && msg.text.starts_with("Claude did not stop"), "{}", msg.text);
+    assert_eq!(f.app.running.len(), 2);
+    assert!(f.app.stop_failed.contains_key("h1") && !f.app.stop_failed.contains_key("a"));
+    select(&mut f.app, &sid);
+    f.app.on_key(ch('x'));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Claude did not stop"), "{out}");
+    let _ = stubborn.kill();
+    let _ = stubborn.wait();
+}
+
+#[test]
+fn a_new_agent_has_its_row_in_the_workspace_it_started_in() {
+    let (mut f, _, folder) = login_flow();
+    let dir = f.dir.path().join("hosts");
+    let info = crate::running::tests::info("t1", None, AgentKind::Codex, &folder);
+    crate::running::tests::put(&dir, &info);
+    crate::running::record(&f.app.ctx.store, &crate::running::Start {
+        id: "t1".into(), session: None, agent: AgentKind::Codex, native: None, cwd: folder.clone(), tab: None,
+        before: Vec::new(), workspace: "team".into(), started_at: 10_000,
+    }).unwrap();
+    f.app.hosts = Some(dir);
+    f.app.poll_running();
+    f.app.reload();
+    assert!(f.app.sessions.iter().all(|s| s.id != "new:t1"));
+    f.app.workspace = "team".into();
+    f.app.reload();
+    select(&mut f.app, "new:t1");
+    assert!(render(&mut f.app, 120, 30).contains("stub"));
+}
+
+#[test]
+fn quit_with_k_pauses_what_works_and_closes() {
+    let (mut f, sid, folder) = login_flow();
+    let child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+    let start_ticks = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap().parse().unwrap();
+    let dir = f.dir.path().join("hosts");
+    let host = HostInfo { pid: child.id() as i32, start_ticks, ..crate::running::tests::info("h1", Some(&sid), AgentKind::Claude, &folder) };
+    crate::running::tests::put(&dir, &host);
+    f.app.hosts = Some(dir);
+    f.app.on_key(ch('q'));
+    f.app.on_key(ch('k'));
+    let mut child = child;
+    assert!(f.app.quit, "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+    assert!(!child.wait().unwrap().success(), "it was stopped");
+}
+
+#[test]
+fn a_slow_herdr_holds_up_nothing() {
+    let (mut f, sid, folder) = login_flow();
+    let stub = crate::herdr::tests::Stub::new();
+    stub.answer("agent.list.sleep", "2");
+    f.app.herdr = Some(stub.herdr());
+    let started = std::time::Instant::now();
+    f.app.list_tabs();
+    hosted(&mut f, "h1", Some(&sid), AgentKind::Claude, &folder, RunState::Works);
+    f.app.follow_running();
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(f.app.state_word(&sid), "works");
+    f.app.settle();
+}
+
+#[test]
+fn a_session_of_another_account_says_so_in_its_row() {
+    let (mut f, sid, _) = login_flow();
+    let other = f.dir.path().join("other-account");
+    f.app.ctx.paths = f.app.ctx.paths.clone().with_agent_root(AgentKind::Claude, other);
+    select(&mut f.app, &sid);
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(f.app.pending.is_none() && out.contains("❯ Claude   belongs to another account"), "{out}");
+    assert!(out.contains("Switch accounts to"), "{out}");
 }

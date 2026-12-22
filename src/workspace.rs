@@ -118,6 +118,19 @@ pub struct RemoteSearchHit {
     pub snippet: String,
 }
 
+/// A turn of a shared session that matches a search.
+#[derive(Clone, Debug, Deserialize)]
+pub struct RemoteSessionHit {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    /// The message's number in the session, from 0.
+    pub turn: usize,
+    #[serde(default)]
+    pub excerpt: String,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct RemoteTopicSummary {
     pub slug: String,
@@ -1844,25 +1857,41 @@ pub fn search_workspace(
     project: Option<&str>,
     limit: usize,
 ) -> Result<Vec<RemoteSearchHit>> {
-    let ws_id = validate_path_segment("workspace", &ws.name)?;
-    let path = format!("/v1/workspaces/{}/search", pct_encode(&ws_id));
     let req_body = json!({
         "query": query,
         "topic": topic,
         "project": project,
+        "kinds": ["note"],
         "limit": limit.clamp(1, 100),
     });
+    post_search(ws, token, &req_body)
+}
+
+/// Searches the turns of the team's shared sessions on the server.
+pub fn search_remote_sessions(
+    paths: &Paths,
+    cfg: &Config,
+    ws_name: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<RemoteSessionHit>> {
+    let (ws, token) = find_remote_and_token(paths, cfg, ws_name)?;
+    let req_body = json!({ "query": query, "kinds": ["session"], "limit": limit.clamp(1, 100) });
+    post_search(ws, &token, &req_body)
+}
+
+fn post_search<T: serde::de::DeserializeOwned>(
+    ws: &RemoteWorkspaceCfg,
+    token: &str,
+    req_body: &Value,
+) -> Result<Vec<T>> {
+    let ws_id = validate_path_segment("workspace", &ws.name)?;
+    let path = format!("/v1/workspaces/{}/search", pct_encode(&ws_id));
     let target = target_for(ws, token, SEARCH_HTTP_TIMEOUT_SECS);
-    let (status, resp_body) = curl_request(target, "POST", &path, Some(&req_body))?;
+    let (status, resp_body) = curl_request(target, "POST", &path, Some(req_body))?;
     ensure_success(status, &resp_body)?;
     let val: Value = serde_json::from_str(&resp_body).context("parsing workspace search response")?;
-    let hits: Vec<RemoteSearchHit> = val
-        .get("hits")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_default();
-    Ok(hits)
+    Ok(val.get("hits").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default())
 }
 
 pub fn list_workspace_topics(
@@ -2715,6 +2744,33 @@ pub fn workspace_instructions_path(paths: &Paths, ws: &str) -> PathBuf {
 
 pub fn workspace_skills_dir(paths: &Paths, ws: &str) -> PathBuf {
     paths.workspace_dir(ws).join("skills")
+}
+
+/// A team skill as the last sync left it: the text of its `SKILL.md` and the paths of its other files.
+pub fn read_skill(paths: &Paths, ws: &str, name: &str) -> Result<Option<(String, Vec<PathBuf>)>> {
+    validate_skill_name(name)?;
+    let root = workspace_skills_dir(paths, &validate_ws_name(ws)?).join(name);
+    let skill = root.join("SKILL.md");
+    let text = match fs::read_to_string(&skill) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", skill.display())),
+    };
+    let mut files = Vec::new();
+    let mut dirs = vec![root];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                dirs.push(path);
+            } else if path != skill {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(Some((text, files)))
 }
 
 fn workspace_assets_meta_path(paths: &Paths, ws: &str) -> PathBuf {
@@ -4470,6 +4526,34 @@ mod tests {
             get_lock_lease(&paths, "eng", "snap-act").unwrap().is_none(),
             "423 from lock_session must evict local lease"
         );
+    }
+
+    #[test]
+    fn searches_ask_the_server_for_one_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(dir.path());
+        paths.ensure().unwrap();
+        // The server searches notes and sessions, and marks each hit with its kind.
+        let server = MockHttpServer::spawn_full(|_method, _path, _headers, body| {
+            let req: Value = serde_json::from_str(body).unwrap();
+            let hits = match req["kinds"][0].as_str() {
+                Some("session") => json!([{"kind":"session","id":"snap-1","title":"Locks","author":"bob","turn":4,"excerpt":"lock order"}]),
+                Some("note") => json!([]),
+                _ => panic!("no kind: {body}"),
+            };
+            (200, json!({ "hits": hits }).to_string())
+        });
+        let mut cfg = Config::default();
+        cfg.workspaces.remote.push(RemoteWorkspaceCfg {
+            name: "eng".into(),
+            url: format!("http://{}", server.addr),
+            allow_insecure_http: true,
+            ..Default::default()
+        });
+        crate::config::save_workspace_token(&paths, "eng", "frag_ws_tok").unwrap();
+        let hits = search_remote_sessions(&paths, &cfg, "eng", "lock", 5).unwrap();
+        assert_eq!((hits[0].id.as_str(), hits[0].turn, hits[0].author.as_str()), ("snap-1", 4, "bob"));
+        assert!(search_workspace(&cfg.workspaces.remote[0], "frag_ws_tok", "lock", None, None, 5).unwrap().is_empty());
     }
 
     #[test]

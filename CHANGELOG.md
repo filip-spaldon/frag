@@ -14,6 +14,9 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   three-access decision table, symlink-aware project boundary checks, and `Access::Tests` test-file
   matching. A command runs without a question only if its whole text is in a small plain grammar and
   every program, option and operand is in a table; everything else asks.
+- MCP tools `project_brief` (what is known about a project, at most 6,000 characters) and `skill_read`
+  (a team skill and its files). `history_search` lists sessions without a query and covers sessions
+  shared by teammates with `scope: "team"`.
 
 ### Changed
 - Create a fresh version 10 store with session links, a sync outbox and the rebuilt crew schema.
@@ -26,6 +29,9 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   untouched.
 - Start Claude, Codex and Agy probes without setting `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `HOME`,
   and read Agy quotas from tab-separated `agy usage` output instead of `agy -p /usage`.
+- `frag mcp` serves sessions started outside frag: no session or workspace argument, the project and
+  its workspace come from the folder, reading tools are marked read-only, and the tool list is less
+  than half as long.
 
 ### Removed
 - The old Crew engine, console, role settings and client-side crew snapshot sharing are paused
@@ -35,8 +41,11 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   `frag render`, `frag login`, `frag claude|codex|agy`, and the Settings tabs for Skills,
   Subagents, Plugins and MCP. `frag setup` prints `frag setup is being rebuilt` until native
   registration is built.
+- MCP tools `history_sessions`, `memory_feedback`, `memory_topic`, `workspace_sessions` and
+  `workspace_session_read`, and `frag mcp --session/--workspace`.
 
 ### Fixed
+- Note search in a team workspace no longer returns shared sessions as notes.
 - CI: git-mode test fixtures get a Git identity, macOS uses a short canonical `TMPDIR`, and the
   process test no longer reads `/proc`.
 - CI also runs on pushes to `dev` and by hand, and a newer push cancels the older run.

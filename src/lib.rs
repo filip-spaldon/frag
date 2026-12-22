@@ -113,13 +113,8 @@ enum Cmd {
         all: bool,
         id: Option<String>,
     },
-    /// MCP server over stdio (spawned by launched agents)
-    Mcp {
-        #[arg(long)]
-        session: Option<String>,
-        #[arg(long)]
-        workspace: Option<String>,
-    },
+    /// MCP server over stdio for the agents: history, memory and project briefs
+    Mcp,
     /// Show live subscription quotas and local usage stats for each agent
     Usage {
         /// Optional agent filter (claude | codex | agy)
@@ -540,7 +535,7 @@ pub fn run() -> Result<()> {
         },
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
         None => tui::run(),
-        Some(Cmd::Mcp { session, workspace }) => mcp::serve(session, workspace),
+        Some(Cmd::Mcp) => mcp::serve(),
     }
 }
 
@@ -756,14 +751,7 @@ mod tests {
             _ => panic!("expected Ls"),
         }
 
-        let cli = Cli::try_parse_from(["frag", "mcp", "--session", "s1", "--workspace", "team-a"]).unwrap();
-        match cli.cmd {
-            Some(Cmd::Mcp { session, workspace }) => {
-                assert_eq!(session.as_deref(), Some("s1"));
-                assert_eq!(workspace.as_deref(), Some("team-a"));
-            }
-            _ => panic!("expected Mcp"),
-        }
+        assert!(matches!(Cli::try_parse_from(["frag", "mcp"]).unwrap().cmd, Some(Cmd::Mcp)));
 
         let cli = Cli::try_parse_from(["frag", "workspace", "assets", "sync", "team-a"]).unwrap();
         match cli.cmd {

@@ -126,10 +126,7 @@ pub fn import(agent: Option<&str>, all: bool, id: Option<&str>) -> Result<()> {
     } else {
         let cwd = if all { None } else { Some(std::env::current_dir()?.canonicalize()?) };
         for s in ingest::older_sessions(&ctx.store, &ctx.paths, agent, cwd.as_deref())? {
-            let date = chrono::DateTime::from_timestamp_millis(s.date)
-                .map(|date| date.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
-                .unwrap_or_else(|| "-".into());
-            println!("{}\t{}\t{}\t{}\t{}", s.agent, s.native_id, date, s.cwd.escape_debug(), plain(&s.prompt));
+            println!("{}\t{}\t{}\t{}\t{}", s.agent, s.native_id, crate::model::local_time(s.date), s.cwd.escape_debug(), plain(&s.prompt));
         }
     }
     Ok(())

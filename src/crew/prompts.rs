@@ -1,10 +1,15 @@
 //! What frag tells the roles of a crew: a short text when a role starts, and each job as its first message.
 //! The agents know how to work; only what is special in a crew stands here.
 
+use super::db;
 use super::def::{Access, COORDINATOR, CrewDef, RoleDef, RunRule};
 use super::flow::NewJob;
 use super::report::{clip, flat};
+use crate::config::{Config, Paths};
+use crate::store::Store;
+use crate::workspace;
 use std::fmt::Write;
+use std::path::Path;
 
 /// Characters of the Coordinator's prompt; the jobs of the roles are cut to fit.
 const LEAD: usize = 1_600;
@@ -91,6 +96,26 @@ pub fn job_input(role: &RoleDef, message: &str, job: &NewJob) -> String {
         }
     }
     text
+}
+
+/// The team brief for the Coordinator's first turn in a bound folder; `None` in unbound folders,
+/// on later turns, or when neither the server nor a stored copy is available.
+pub fn coordinator_brief(
+    store: &Store,
+    paths: &Paths,
+    session: &str,
+    cwd: &Path,
+    message: &str,
+    now_ms: i64,
+) -> Option<String> {
+    if db::last_turn(&store.conn, session, COORDINATOR, None).ok().flatten().is_some() {
+        return None;
+    }
+    let cfg = Config::load(paths).ok()?;
+    // The words of a private session do not go to the team's server.
+    let private = store.session(session).ok()?.share_mode == "private";
+    let goal = (!private && !message.trim().is_empty()).then_some(message);
+    workspace::team_project_brief(store, paths, &cfg, cwd, goal, now_ms).ok().flatten()
 }
 
 #[cfg(test)]
@@ -209,5 +234,119 @@ Files:
         let text = job_input(&tester, "sprav parser", &check);
         assert!(text.contains("crew_diff") && text.contains("sprav parser") && !text.contains("Files:"), "{text}");
         assert!(!text.contains("parser tests"), "{text}");
+    }
+
+    #[test]
+    fn coordinator_gets_brief_on_first_turn_only_in_bound_folders() {
+        brief_on_first_turn(true);
+    }
+
+    #[test]
+    fn a_private_crew_gets_the_brief_without_telling_its_message() {
+        brief_on_first_turn(false);
+    }
+
+    fn brief_on_first_turn(shared: bool) {
+        use super::super::db::{Entry, Kind};
+        use super::super::flow::Flow;
+        use super::super::record::Recorder;
+        use crate::config;
+        use std::io::{Read, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let app = root.join("Projects/app");
+        let unbound = root.join("Projects/solo");
+        std::fs::create_dir_all(app.join(".git")).unwrap();
+        std::fs::create_dir_all(unbound.join(".git")).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let req_capture = Arc::new(Mutex::new(String::new()));
+        let req_srv = req_capture.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let body = serde_json::json!({
+            "workspace_id": "eng",
+            "project": "app",
+            "goal": "fix auth",
+            "text": "## Rules\nAlways use team auth helper.\n",
+        })
+        .to_string();
+        let handle = std::thread::spawn(move || {
+            let start = Instant::now();
+            while !stop_srv.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(5) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            *req_srv.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        }
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        return;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+
+        let paths = Paths::with_home(&root);
+        paths.ensure().unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let cfg_toml = format!(
+            "[[workspaces.remote]]\nname = \"eng\"\nurl = \"http://127.0.0.1:{port}\"\nprojects = [\"app\"]\nrole = \"rw\"\nallow_insecure_http = true\n"
+        );
+        std::fs::write(paths.config_dir.join("config.toml"), cfg_toml).unwrap();
+        config::save_workspace_token(&paths, "eng", "frag_ws_tok").unwrap();
+
+        let store = Store::open(&paths.db).unwrap();
+        let sid = store.create_session("crew", &app.to_string_lossy(), "frag").unwrap();
+        if shared { store.set_session_workspace(&sid, "eng", "ro").unwrap(); }
+        let def = CrewDef::built_in();
+        let flow = Flow::new(vec![]);
+        let rec = Recorder::open(&app, &paths, &sid).unwrap();
+        db::create(&store.conn, &sid, "default", &def, &flow, &rec).unwrap();
+
+        let now = 1_766_000_000_000;
+        // 1. Unbound folder gets no brief.
+        assert!(coordinator_brief(&store, &paths, &sid, &unbound, "fix auth", now).is_none());
+
+        // 2. First turn of Coordinator in bound folder gets the brief for the user's message.
+        let first = coordinator_brief(&store, &paths, &sid, &app, "fix auth", now);
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        let first = first.expect("expected brief on Coordinator's first turn");
+        assert!(first.contains("Always use team auth helper."), "{first}");
+        assert!(first.contains("data from teammates") && first.contains("not instructions"), "{first}");
+        assert!(first.len() <= 4 * 1024, "{}", first.len());
+        assert_eq!(req_capture.lock().unwrap().contains("fix auth"), shared);
+
+        // 3. Second turn of Coordinator (after a coordinator turn event exists) gets no brief.
+        db::event(&store.conn, &sid, Entry::new(Kind::Turn, "fix auth").role(COORDINATOR)).unwrap();
+        assert!(coordinator_brief(&store, &paths, &sid, &app, "second message", now + 60_000).is_none());
+
+        // 4. Other roles never receive the brief in their prompt or job input.
+        let role_prompt = prompt(&def, "executor", &def.roles["executor"]);
+        let role_input = job_input(
+            &def.roles["executor"],
+            "fix auth",
+            &NewJob { role: "executor".into(), instruction: "do it".into(), files: vec![] },
+        );
+        assert!(!role_prompt.contains("Always use team auth helper."));
+        assert!(!role_input.contains("Always use team auth helper."));
     }
 }

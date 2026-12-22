@@ -143,6 +143,10 @@ impl Runner {
                     }
                 }
                 if message.trim().is_empty() { notes.push_str("\nThe user sent only images."); }
+                if let Some(brief) = prompts::coordinator_brief(&self.store, &self.paths, &self.session, self.recorder.cwd(), &message, (self.clock)()) {
+                    if !notes.is_empty() { notes.push_str("\n\n"); }
+                    notes.push_str(&brief);
+                }
                 let text = if notes.trim().is_empty() { message.clone() } else { format!("{message}\n\n{}", noise::crew_note(&notes)) };
                 Todo { text, images: messages.iter().flat_map(db::images).collect(),
                     info: json!({"takes": messages.last().map(|event| event.id), "message": message}), ..Todo::default() }

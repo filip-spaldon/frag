@@ -85,6 +85,10 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   approvals and late calls of the old one do not reach the next turn. What Codex wants to run outside its sandbox is
   always a question, an answer to Claude holds only for exactly that call, and the crew says which rules and MCP
   approvals of Codex work without frag in its folder.
+- Role subagents are refused when calling `frag-crew` tools (`only the role itself may call the crew's tools`) while
+  keeping access to `frag`'s reading tools; crew drivers enforce stop deadlines under continuous output, cut turns on
+  messageless Agy ACP errors, keep Codex's ended-turn tracking separate from items, and report unrecognized Codex
+  `.rules` files as unknown instead of none.
 - Crew roles have a small set of tools (`crew_run`, `crew_continue`, `crew_cancel`, `crew_ask`; `crew_report`,
   `crew_ask`, `crew_diff`) and short prompts: one answer per message, in the language of the user.
 - `frag-server`: idempotent session upload and tombstone deletion by source

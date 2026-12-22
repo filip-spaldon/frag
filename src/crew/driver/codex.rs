@@ -26,8 +26,8 @@ struct Turn {
     /// The call that started it, until Codex confirms it, and how long that may take.
     start: Option<(u64, Instant)>,
     id: Option<String>,
-    /// Its end, if that came before the confirmation: only then is it known which turn has ended.
-    end: Option<Value>,
+    /// Early completions before the confirmation, keyed by turn id.
+    early_ends: BTreeMap<String, Value>,
     interrupt: bool,
     text: String,
     refused: bool,
@@ -53,6 +53,7 @@ pub(super) struct CodexDriver {
     pending: BTreeMap<String, Pending>,
     requests: VecDeque<String>,
     completed: VecDeque<(String, String)>,
+    completed_turns: BTreeSet<(String, String)>,
     edits: BTreeMap<(String, String), Vec<PathBuf>>,
     terminals: BTreeMap<String, String>,
     stopped: BTreeSet<String>,
@@ -92,7 +93,7 @@ impl CodexDriver {
             limits: role_mode(role.mode, role.def.access),
             subagents: role.def.subagents, resume_usage: role.resume.is_some(), totals: BTreeMap::new(),
             quota: Value::Null, turn: None, control: BTreeSet::new(), events: VecDeque::new(), pending: BTreeMap::new(),
-            requests: VecDeque::new(), completed: VecDeque::new(), edits: BTreeMap::new(),
+            requests: VecDeque::new(), completed: VecDeque::new(), completed_turns: BTreeSet::new(), edits: BTreeMap::new(),
             terminals: BTreeMap::new(), stopped: BTreeSet::new(), refusal: String::new(), resume_prompt: String::new() }
     }
 
@@ -128,23 +129,33 @@ impl CodexDriver {
                     return self.protocol_error("Codex omitted the turn id");
                 };
                 if self.turn.is_none() {
-                    self.turn = Some(Turn { start: None, id: Some(id.into()), end: None, interrupt: false, text: String::new(), refused: false });
+                    self.turn = Some(Turn { start: None, id: Some(id.into()), early_ends: BTreeMap::new(), interrupt: false, text: String::new(), refused: false });
                     self.events.push_back(DriverEvent::TurnStarted);
                 } else {
                     self.set_turn_id(id)?;
                 }
             }
             "turn/completed" if own_turn => {
-                let key = (thread, strings(&params["turn"]["id"]).to_owned());
+                let Some(id) = nonempty(&params["turn"]["id"]) else { return Ok(()); };
+                let key = (thread, id.to_owned());
                 match &mut self.turn {
                     Some(turn) if turn.start.is_some() => {
-                        if !self.completed.contains(&key) { turn.end = Some(params["turn"].clone()); }
+                        if !self.completed_turns.contains(&key) && turn.id.as_deref().is_none_or(|open| open == id) {
+                            if turn.early_ends.len() >= MAX_PENDING && !turn.early_ends.contains_key(id) {
+                                return self.protocol_error("Codex exceeded the pending turn completion limit");
+                            }
+                            turn.early_ends.insert(key.1, params["turn"].clone());
+                        }
                     }
-                    Some(turn) if turn.id.as_ref() == Some(&key.1) => self.complete_turn(&params["turn"])?,
+                    Some(turn) if turn.id.as_deref() == Some(id) => self.complete_turn(&params["turn"])?,
                     _ => {}
                 }
             }
-            "turn/completed" => { remember(&mut self.completed, (thread, strings(&params["turn"]["id"]).to_owned())); }
+            "turn/completed" => {
+                if let Some(id) = nonempty(&params["turn"]["id"]) {
+                    self.remember_turn(thread, id.to_owned())?;
+                }
+            }
             "item/agentMessage/delta" | "item/plan/delta" if own_turn => {
                 if let Some(text) = nonempty(&params["delta"]) { self.events.push_back(DriverEvent::TextDelta(text.into())); }
             }
@@ -181,10 +192,17 @@ impl CodexDriver {
                 return self.protocol_error("Codex turn/start response omitted the turn id");
             };
             let Some(turn) = &mut self.turn else { return Ok(()) };
+            if turn.id.as_deref().is_some_and(|previous| previous != id) {
+                return self.protocol_error("Codex replaced the active turn id");
+            }
             turn.start = None;
-            match turn.end.take().filter(|end| end["id"] == id) {
+            let end = turn.early_ends.remove(id);
+            let others: Vec<_> = std::mem::take(&mut turn.early_ends).into_keys().collect();
+            let thread = self.thread.clone();
+            for done in others { self.remember_turn(thread.clone(), done)?; }
+            match end {
                 Some(end) => {
-                    turn.id = Some(id.into());
+                    if let Some(turn) = &mut self.turn { turn.id = Some(id.into()); }
                     self.complete_turn(&end)
                 }
                 None => self.set_turn_id(id),
@@ -204,9 +222,21 @@ impl CodexDriver {
             if turn.id.as_deref().is_some_and(|previous| previous != id) {
                 return self.protocol_error("Codex replaced the active turn id");
             }
+            turn.early_ends.retain(|ended, _| ended == id);
             let first = turn.id.replace(id.into()).is_none();
-            if first && turn.interrupt { self.interrupt()?; }
+            if first && turn.interrupt && !turn.early_ends.contains_key(id) { self.interrupt()?; }
         }
+        Ok(())
+    }
+
+    fn remember_turn(&mut self, thread: String, turn: String) -> Result<()> {
+        if turn.is_empty() { return Ok(()); }
+        let key = (thread, turn);
+        if self.completed_turns.contains(&key) { return Ok(()); }
+        if self.completed_turns.len() >= RECENT * 16 {
+            return self.protocol_error("Codex exceeded the completed turn limit");
+        }
+        self.completed_turns.insert(key);
         Ok(())
     }
 
@@ -223,7 +253,7 @@ impl CodexDriver {
             }
         }
         let Some(turn) = self.turn.take() else { return Ok(()); };
-        if let Some(id) = &turn.id { remember(&mut self.completed, (thread.clone(), id.clone())); }
+        if let Some(id) = &turn.id { self.remember_turn(thread.clone(), id.clone())?; }
         self.rpc.child.set_deadline(None);
         for (id, pending) in std::mem::take(&mut self.pending) {
             // Nobody will answer the subagent any more.
@@ -397,6 +427,8 @@ impl CodexDriver {
             command.map(|line| reason.map_or_else(|| line.into(), |reason| format!("{line} — {reason}")))
         } else { reason.map(str::to_owned) };
         // Codex gives a reason only for what is to run outside the sandbox, at once or in a second try.
+        let crew_tool = is_crew_tool(&kind)
+            || (method == "mcpServer/elicitation/request" && nonempty(&params["serverName"]) == Some("frag-crew"));
         let escalated = matches!(kind, OwnedKind::Command(_) | OwnedKind::Edit(_)) && !params["reason"].is_null();
         let sandboxed = matches!(kind, OwnedKind::Command(_)) && !escalated;
         let pending = Pending { id: id.clone(), response, thread: thread.into(), what, sandboxed };
@@ -406,6 +438,11 @@ impl CodexDriver {
             if self.turn.as_ref().is_none_or(|turn| !turn.interrupt) {
                 self.events.push_back(DriverEvent::Refused { what: pending.what, reason: "Its Codex turn is not open".into() });
             }
+            return Ok(());
+        }
+        if thread != self.thread && crew_tool {
+            self.answer(&pending, false)?;
+            self.events.push_back(DriverEvent::Refused { what: pending.what, reason: SUBAGENT_CREW_TOOL.into() });
             return Ok(());
         }
         let request = request(kind, cwd, note.as_deref(), self.children.get(thread).map(String::as_str));
@@ -419,7 +456,8 @@ impl CodexDriver {
         let Some(open) = self.turn.as_ref().filter(|open| !open.interrupt) else { return false };
         let Some(turn) = turn else { return true };
         let other = thread == self.thread && open.id.as_deref().is_some_and(|id| id != turn);
-        !other && !self.completed.iter().any(|(of, id)| of == thread && id == turn)
+        let ended_early = thread == self.thread && open.early_ends.contains_key(turn);
+        !other && !ended_early && !self.completed_turns.contains(&(thread.into(), turn.into()))
     }
 
     /// Codex keeps the approved MCP tools of a thread and what its subagents may do, whatever the next turn says.
@@ -438,7 +476,7 @@ impl CodexDriver {
         self.limits = limits;
         self.refusal.clear();
         self.resume_prompt.clear();
-        self.turn = Some(Turn { start: Some((id, Instant::now() + START_LIMIT)), id: None, end: None, interrupt: false, text: String::new(), refused: false });
+        self.turn = Some(Turn { start: Some((id, Instant::now() + START_LIMIT)), id: None, early_ends: BTreeMap::new(), interrupt: false, text: String::new(), refused: false });
         self.events.push_back(DriverEvent::TurnStarted);
         Ok(())
     }

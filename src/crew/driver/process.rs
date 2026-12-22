@@ -39,6 +39,7 @@ pub(super) struct JsonChild {
     partial_since: Option<Instant>,
     errors: Vec<u8>,
     deadline: Option<Instant>,
+    deadline_drained: bool,
     closing: Option<Instant>,
     fault: Option<String>,
 }
@@ -52,7 +53,7 @@ impl JsonChild {
         let process = Self {
             stdin: child.stdin.take(), stdout: child.stdout.take(), stderr: child.stderr.take(),
             child: Some(child), line: Vec::new(), checked: 0, partial_since: None, errors: Vec::new(),
-            deadline: None, closing: None, fault: None,
+            deadline: None, deadline_drained: false, closing: None, fault: None,
         };
         for fd in [pipe_fd(&process.stdin), pipe_fd(&process.stdout), pipe_fd(&process.stderr)] {
             // SAFETY: fd is an owned local pipe endpoint.
@@ -63,7 +64,10 @@ impl JsonChild {
         Ok(process)
     }
 
-    pub fn set_deadline(&mut self, end: Option<Instant>) { self.deadline = end; }
+    pub fn set_deadline(&mut self, end: Option<Instant>) {
+        self.deadline = end;
+        self.deadline_drained = false;
+    }
 
     pub fn fail(&mut self, error: String) {
         self.fault.get_or_insert(error);
@@ -74,6 +78,7 @@ impl JsonChild {
         self.partial_since = None;
         self.stdin = None;
         self.deadline = None;
+        self.deadline_drained = false;
         self.closing = Some(Instant::now());
     }
 
@@ -184,14 +189,19 @@ impl JsonChild {
             self.signal(libc::SIGKILL);
             self.closing = Some(Instant::now() + CLOSE_GRACE);
         }
-        // Blank lines are no items, so their end may never come. The limits below hold also then.
-        for _ in 0..MAX_DRAIN / READ {
-            match self.read_stdout() {
-                Ok(true) => if let Some(item) = self.frame() { return Some(item); },
-                Ok(false) => break,
-                Err(error) => {
-                    self.fail(format!("reading role output: {error}"));
-                    return self.fault.take().map(Item::Fault);
+        let expired = self.deadline.is_some_and(|end| Instant::now() >= end);
+        let closing_due = self.closing.is_some_and(|end| Instant::now() >= end);
+        if !self.deadline_drained && !closing_due {
+            if expired { self.deadline_drained = true; }
+            // Blank lines are no items, so their end may never come. The limits below hold also then.
+            for _ in 0..MAX_DRAIN / READ {
+                match self.read_stdout() {
+                    Ok(true) => if let Some(item) = self.frame() { return Some(item); },
+                    Ok(false) => break,
+                    Err(error) => {
+                        self.fail(format!("reading role output: {error}"));
+                        return self.fault.take().map(Item::Fault);
+                    }
                 }
             }
         }

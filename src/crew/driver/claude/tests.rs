@@ -447,6 +447,65 @@ fn a_decision_holds_only_for_the_same_call() {
         let reply = sent(&mut driver);
         assert_eq!((&reply["request_id"], &reply["response"]["behavior"]), (&json!("changed"), &json!("deny")), "{field}");
     }
+    // Reverse direction: a subagent hook's approval must not carry over to a parent can_use_tool.
+    let sub_hook = frames(HOOKS).nth(4).unwrap();
+    let mut driver = echo();
+    driver.frame(&sub_hook).unwrap();
+    assert_eq!(decide(&mut driver, Mode::Ask), Decided::Card);
+    assert_eq!(hook_answer(&mut driver, "hook-5"), "ask");
+    driver.decide(&"hook-5".into(), Decision::Allow).unwrap();
+    driver.frame(&permission_request("parent-call", &sub_hook)).unwrap();
+    let (id, _) = requested(&mut driver).pop().expect("no new request for subagent -> parent");
+    assert_eq!(driver.decide(&id, Decision::Deny { reason: "no".into() }).unwrap(), Decided::Answered);
+    let reply = sent(&mut driver);
+    assert_eq!((&reply["request_id"], &reply["response"]["behavior"]), (&json!("parent-call"), &json!("deny")));
+}
+
+#[test]
+fn a_subagent_cannot_call_the_crews_tools() {
+    let mut driver = echo();
+    let mut hook = frames(HOOKS).nth(4).unwrap();
+    hook["request"]["input"]["tool_name"] = json!("mcp__frag-crew__crew_report");
+    hook["request"]["input"]["tool_input"] = json!({"status":"done","did":["x"]});
+    driver.frame(&hook).unwrap();
+    let output = sent(&mut driver)["response"]["hookSpecificOutput"].clone();
+    assert_eq!((&output["permissionDecision"], &output["permissionDecisionReason"]),
+        (&json!("deny"), &json!("only the role itself may call the crew's tools")));
+    assert!(matches!(driver.events.back(), Some(DriverEvent::Refused { reason, .. })
+        if reason == "only the role itself may call the crew's tools"));
+    assert!(requested(&mut driver).is_empty());
+
+    // Direct permission request from a subagent is refused too.
+    driver.events.clear();
+    driver.frame(&json!({"type":"control_request","request_id":"perm-sub","request":{
+        "subtype":"can_use_tool","tool_name":"mcp__frag-crew__crew_job","tool_use_id":"call-sub-2",
+        "agent_id":"sub-2","input":{}}})).unwrap();
+    let reply = sent(&mut driver);
+    assert_eq!((&reply["request_id"], &reply["response"]),
+        (&json!("perm-sub"), &json!({"behavior":"deny","message":"only the role itself may call the crew's tools"})));
+    assert!(matches!(driver.events.back(), Some(DriverEvent::Refused { reason, .. })
+        if reason == "only the role itself may call the crew's tools"));
+    assert!(requested(&mut driver).is_empty());
+
+    // Reading tools of the ordinary frag server stay allowed for subagents.
+    let mut read_hook = frames(HOOKS).nth(4).unwrap();
+    read_hook["request_id"] = json!("hook-read");
+    read_hook["request"]["input"]["tool_use_id"] = json!("call-read");
+    read_hook["request"]["input"]["tool_name"] = json!("mcp__frag__history_search");
+    read_hook["request"]["input"]["tool_input"] = json!({"query":"x"});
+    driver.frame(&read_hook).unwrap();
+    assert_eq!(decide(&mut driver, Mode::Ask), Decided::Answered);
+    assert_eq!(hook_answer(&mut driver, "hook-read"), "allow");
+
+    // The role itself may call the crew's tools.
+    let mut own_hook = frames(HOOKS).nth(3).unwrap();
+    own_hook["request_id"] = json!("hook-own");
+    own_hook["request"]["input"]["tool_use_id"] = json!("call-own");
+    own_hook["request"]["input"]["tool_name"] = json!("mcp__frag-crew__crew_report");
+    own_hook["request"]["input"]["tool_input"] = json!({"status":"done","did":["x"]});
+    driver.frame(&own_hook).unwrap();
+    assert_eq!(decide(&mut driver, Mode::Ask), Decided::Answered);
+    assert_eq!(hook_answer(&mut driver, "hook-own"), "allow");
 }
 
 #[test]

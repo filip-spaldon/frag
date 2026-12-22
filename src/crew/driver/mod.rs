@@ -171,6 +171,11 @@ const MAX_PENDING: usize = 128;
 /// Other frames kept while a call waits for its reply.
 const MAX_BACKLOG: usize = 8 << 20;
 const MAX_TAIL: usize = 4096;
+const SUBAGENT_CREW_TOOL: &str = "only the role itself may call the crew's tools";
+
+fn is_crew_tool(kind: &OwnedKind) -> bool {
+    matches!(kind, OwnedKind::Tool { server, .. } if server == "frag-crew")
+}
 
 pub fn start(role: RoleStart<'_>) -> Result<Box<dyn Driver>> {
     let paths = Paths::from_env()?;

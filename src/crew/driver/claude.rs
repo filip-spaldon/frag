@@ -46,11 +46,6 @@ enum Reply {
     Unsupported,
 }
 
-struct HookContext {
-    cwd: Option<PathBuf>,
-    agent: Option<String>,
-}
-
 struct Task {
     info: BackgroundTask,
     command: Option<String>,
@@ -78,7 +73,7 @@ pub(super) struct ClaudeDriver {
     seen_responses: VecDeque<RequestId>,
     /// Calls that were given up. Their replies mean nothing any more.
     unanswered: VecDeque<RequestId>,
-    hooks: BTreeMap<String, HookContext>,
+    hooks: BTreeMap<String, Option<PathBuf>>,
     tools: BTreeMap<String, OwnedKind>,
     refused: VecDeque<String>,
     agents: BTreeMap<String, String>,
@@ -363,9 +358,8 @@ impl ClaudeDriver {
         let name = strings(&incoming["tool_name"]);
         let tool = strings(&incoming["tool_use_id"]);
         let permission = method == "can_use_tool" && !id.is_empty();
-        let hook = self.hooks.get(tool);
-        let agent = incoming["agent_id"].as_str().or_else(|| hook.and_then(|context| context.agent.as_deref())).map(str::to_owned);
-        let cwd = hook.and_then(|context| context.cwd.clone()).unwrap_or_else(|| self.cwd.clone());
+        let agent = incoming["agent_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+        let cwd = self.hooks.get(tool).and_then(Option::as_ref).cloned().unwrap_or_else(|| self.cwd.clone());
         let kind = if permission { tool_kind(name, &incoming["input"], &cwd) } else { OwnedKind::Unknown };
         let reply = if permission { Reply::Permission(id.into()) } else { Reply::Unsupported };
         let call = ToolCall { id: tool.into(), name: name.into(), input: incoming["input"].clone(), agent };
@@ -398,14 +392,12 @@ impl ClaudeDriver {
             // Nothing ties this to a call. Claude asks with a request of its own.
             return self.ask(id);
         }
-        let context = HookContext {
-            cwd: input["cwd"].as_str().filter(|cwd| Path::new(cwd).is_absolute()).map(PathBuf::from),
-            agent: input["agent_id"].as_str().map(str::to_owned),
-        };
-        let cwd = context.cwd.clone().unwrap_or_else(|| self.cwd.clone());
+        let hook_cwd = input["cwd"].as_str().filter(|cwd| Path::new(cwd).is_absolute()).map(PathBuf::from);
+        let cwd = hook_cwd.clone().unwrap_or_else(|| self.cwd.clone());
+        let agent = input["agent_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
         let name = strings(&input["tool_name"]);
-        let call = ToolCall { id: tool.into(), name: name.into(), input: input["tool_input"].clone(), agent: context.agent.clone() };
-        self.hooks.insert(tool.into(), context);
+        let call = ToolCall { id: tool.into(), name: name.into(), input: input["tool_input"].clone(), agent };
+        self.hooks.insert(tool.into(), hook_cwd);
         let kind = tool_kind(name, &input["tool_input"], &cwd);
         let note = (kind == OwnedKind::Unknown).then(|| format!("Claude tool {name}"));
         let reply = Reply::Hook { until: Instant::now() + HOOK_LIMIT, auto: input["permission_mode"] == "auto" };
@@ -416,6 +408,11 @@ impl ClaudeDriver {
     fn report(&mut self, id: RequestId, pending: Pending, cwd: &Path, note: Option<&str>) -> Result<()> {
         if self.interrupting { return self.answer(&id, &pending, Some(STOPPED)); }
         if let Some(agent) = &pending.call.agent { self.register_agent(agent, None); }
+        if pending.call.agent.is_some() && (is_crew_tool(&pending.kind) || pending.call.name.starts_with("mcp__frag-crew__")) {
+            self.answer(&id, &pending, Some(SUBAGENT_CREW_TOOL))?;
+            self.events.push_back(DriverEvent::Refused { what: pending.what, reason: SUBAGENT_CREW_TOOL.into() });
+            return Ok(());
+        }
         let child = pending.call.agent.as_ref().and_then(|id| self.agents.get(id)).map(String::as_str);
         let request = request(pending.kind.clone(), cwd, note, child);
         self.events.push_back(DriverEvent::Request { id: id.clone(), request, escalated: false });

@@ -461,3 +461,54 @@ fn a_used_up_quota_is_no_failure_of_the_turn() -> Result<()> {
     assert!(matches!(driver.events.pop_front(), Some(DriverEvent::TurnDone { .. })));
     Ok(())
 }
+
+#[test]
+fn an_error_reply_without_a_message_still_cuts_the_turn() -> Result<()> {
+    for err in [json!({"code":-32000}), json!({"code":-32000,"message":""})] {
+        let mut driver = stub(None)?;
+        prompt(&mut driver)?;
+        driver.events.clear();
+        let id = driver.active.unwrap();
+        driver.frame(json!({"id":id,"error":err}))?;
+        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::ProtocolError(msg)) if !msg.is_empty()), "{err}");
+        assert!(matches!(driver.events.pop_front(), Some(DriverEvent::TurnDone { cut: true, .. })), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_subagent_cannot_call_the_crews_tools() -> Result<()> {
+    let mut driver = stub(None)?;
+    prompt(&mut driver)?;
+    driver.events.clear();
+    let mcp = |id: &str, tool_id: &str, server: &str, tool: &str| {
+        let mut frame = frames("task23-agy-permissions.jsonl")[2].clone();
+        frame["id"] = json!(id);
+        frame["params"]["toolCall"]["toolCallId"] = json!(tool_id);
+        frame["params"]["toolCall"]["args"]["ServerName"] = json!(server);
+        frame["params"]["toolCall"]["args"]["ToolName"] = json!(tool);
+        frame["params"]["toolCall"]["rawInput"]["ServerName"] = json!(server);
+        frame["params"]["toolCall"]["rawInput"]["ToolName"] = json!(tool);
+        frame
+    };
+    driver.frame(mcp("71", &format!("{CHILD}:call_1"), "frag-crew", "crew_report"))?;
+    assert!(driver.permissions.is_empty());
+    assert!(!driver.events.iter().any(|e| matches!(e, DriverEvent::Request { .. })));
+    assert_eq!(echo(&mut driver)["reply"]["result"]["outcome"], json!({"outcome":"selected","optionId":"deny"}));
+    assert!(matches!(driver.events.back(), Some(DriverEvent::Refused { reason, .. })
+        if reason == "only the role itself may call the crew's tools"));
+
+    // Subagent reading tool of ordinary frag server stays allowed through normal request flow.
+    driver.events.clear();
+    driver.frame(mcp("72", &format!("{CHILD}:call_2"), "frag", "history_search"))?;
+    assert!(matches!(driver.events.back(), Some(DriverEvent::Request { request, .. })
+        if request.kind == OwnedKind::Tool { server: "frag".into(), name: "history_search".into() }));
+
+    // Parent role calling frag-crew stays allowed through normal request flow.
+    driver.events.clear();
+    driver.frame(mcp("73", "call_3", "frag-crew", "crew_report"))?;
+    assert!(matches!(driver.events.back(), Some(DriverEvent::Request { request, .. })
+        if request.kind == OwnedKind::Tool { server: "frag-crew".into(), name: "crew_report".into() }));
+    assert!(!end_turn(&mut driver)?);
+    Ok(())
+}

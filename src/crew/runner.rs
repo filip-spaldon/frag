@@ -171,16 +171,43 @@ impl Runner {
 
     /// Takes the user's commands, reads the agents, looks at the clock and starts what comes next.
     pub fn step(&mut self) -> Result<Progress> {
-        let mut moved = self.obey()?;
+        let obeyed = self.obey()?;
+        let mut moved = !obeyed.is_empty();
         moved |= self.listen()?;
         moved |= self.watch()?;
-        moved |= self.go_on()?;
+        while self.go_on()? { moved = true; }
+        let state = self.save_state()?;
+        // Who waits for a command finds the state that came of it.
+        for (id, outcome) in obeyed { db::finish(&self.store.conn, id, &outcome)?; }
+        Ok(if moved { Progress::Moved } else { Progress::Rests(state) })
+    }
+
+    fn save_state(&mut self) -> Result<State> {
         let state = self.state()?;
         if state != self.state {
             db::set_state(&self.store.conn, &self.session, state)?;
             self.state = state;
         }
-        Ok(if moved { Progress::Moved } else { Progress::Rests(state) })
+        Ok(state)
+    }
+
+    /// The state after the last step.
+    pub fn now(&self) -> State { self.state }
+
+    /// Whether an agent works: it does not wait long for the next step.
+    pub fn in_turn(&self) -> bool { self.roles.values().any(|live| live.turn.is_some()) }
+
+    /// Whether something would be lost, or not go on, without this runner.
+    pub fn busy(&self) -> bool {
+        self.in_turn() || matches!(self.state, State::Works | State::Waits) || self.roles.values().any(|live| !live.tasks.is_empty())
+    }
+
+    /// Ends the agents, because their process ends. A crew that works is paused, so its job can go on later.
+    pub fn leave(&mut self) -> Result<()> {
+        if self.in_turn() || matches!(self.state, State::Works | State::Waits) { self.pause()?; }
+        for role in self.roles.keys().cloned().collect::<Vec<_>>() { self.close(&role)?; }
+        self.save_state()?;
+        Ok(())
     }
 
     fn state(&self) -> Result<State> {

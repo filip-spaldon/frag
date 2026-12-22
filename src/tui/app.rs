@@ -3,7 +3,7 @@
 use crate::cli::{self, Ctx};
 use crate::ingest;
 use crate::launch;
-use super::{input::Input, theme};
+use super::{crew_log::{CrewLog, NewCrew}, input::Input, theme};
 use crate::open::{self, Launched, OpenPlan};
 use crate::herdr::PaneAgent;
 use super::open_dialog::OpenForm;
@@ -11,12 +11,13 @@ use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
 use crate::trash;
 use crate::config::{AccessRole, KeyAction, RemoteWorkspaceCfg, format_key_event};
+use crate::crew::{self, db::Command};
 use crate::crew::def::{COORDINATOR, CrewDef, MAX_ROLES, Mode};
 use crate::settings::{self, Tab};
 use crate::setup;
 use super::role_form::{Ask, Field, NameForm, NewName, RoleForm};
 use crate::herdr::Herdr;
-use crate::host::{self, AttachEnd, DetachKey, HostInfo, RunState};
+use crate::host::{self, AttachEnd, DetachKey, HostInfo, HostKind, RunState};
 use crate::live::{Live, Need, State};
 use crate::running::{self, Place, Running};
 use crate::usage::{self, AgentUsage};
@@ -282,6 +283,10 @@ pub enum Pending {
     Open(OpenPlan),
     /// The agent gets the terminal until the user comes back.
     Attach(Box<HostInfo>),
+    /// Gives a crew a command, or only its process; `lost` names a command whose process went.
+    Crew { session: String, command: Option<Command>, lost: Option<i64> },
+    /// Starts a crew.
+    NewCrew(NewCrew),
     /// Opens a shared-layer file in `$VISUAL` / `$EDITOR`, then the settings again.
     Edit { path: PathBuf, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter },
 }
@@ -1033,6 +1038,7 @@ pub fn group_hits(hits: Vec<SearchHit>, last_active: impl Fn(&str) -> Option<i64
 pub enum Screen {
     List,
     Detail(Box<Detail>),
+    Crew(Box<CrewLog>),
 }
 
 struct WorkspaceOpen {
@@ -1067,10 +1073,14 @@ fn unlisted_row(r: &Running) -> SessionRow {
 }
 
 /// What a herdr call on its own thread brought back.
-enum HerdrNews {
+pub(super) enum HerdrNews {
     Listed(i64, anyhow::Result<Vec<PaneAgent>>),
     Opened(anyhow::Result<open::Found>),
     Focused(anyhow::Result<()>),
+    /// The tab of a crew.
+    Crew(String, anyhow::Result<()>),
+    /// herdr was told what the crew shown here does. Nobody waits for that; the next change is told again.
+    Told,
 }
 
 /// frag's herdr calls: none of them holds up the screen.
@@ -1141,6 +1151,8 @@ pub struct App {
     calls: HerdrCalls,
     /// The agents that run now.
     pub running: Vec<Running>,
+    /// What the crews do, by their session.
+    pub crews: HashMap<String, crew::db::State>,
     /// Sessions whose agent went while nobody looked, and whether it was done then.
     pub finished: HashMap<String, bool>,
     /// Why an agent did not stop, by the id of what runs it.
@@ -1191,6 +1203,7 @@ impl App {
             herdr: None,
             calls: Default::default(),
             running: Vec::new(),
+            crews: HashMap::new(),
             finished: HashMap::new(),
             stop_failed: HashMap::new(),
             ended: HashSet::new(),
@@ -1255,7 +1268,7 @@ impl App {
             .is_some_and(|s| s.status != "trashed" && s.share_mode == "private" && has_rw)
     }
 
-    fn info(&mut self, t: impl Into<String>) {
+    pub(super) fn info(&mut self, t: impl Into<String>) {
         self.msg = Some(Msg { text: t.into(), err: false });
     }
 
@@ -1521,6 +1534,8 @@ impl App {
             Pending::Edit { path, tab, sel, memory_filter } => self.edit(&path, tab, sel, memory_filter),
             Pending::Open(plan) => self.start_agent(&plan),
             Pending::Attach(host) => self.show_agent(&host),
+            Pending::Crew { session, command, lost } => self.tell_crew(session, command, lost),
+            Pending::NewCrew(new) => self.new_crew(new),
         }
     }
 
@@ -1576,7 +1591,7 @@ impl App {
 
     // ---------- herdr ----------
 
-    fn call_herdr(&mut self, call: impl FnOnce(&Herdr) -> HerdrNews + Send + 'static) {
+    pub(super) fn call_herdr(&mut self, call: impl FnOnce(&Herdr) -> HerdrNews + Send + 'static) {
         let Some(herdr) = self.herdr.clone() else { return };
         let tx = self.calls.tx.clone();
         self.calls.under_way += 1;
@@ -1625,6 +1640,12 @@ impl App {
             }
             HerdrNews::Focused(Err(e)) => self.error(format!("{e:#}")),
             HerdrNews::Focused(Ok(())) => {}
+            HerdrNews::Crew(session, Err(e)) => {
+                self.show_crew(&session, false);
+                self.error(format!("no herdr tab: {e:#}"));
+            }
+            HerdrNews::Crew(_, Ok(())) => self.info("the crew is in its herdr tab"),
+            HerdrNews::Told => {}
         }
     }
 
@@ -1705,6 +1726,7 @@ impl App {
         now.retain(|r| !self.ended.contains(r.id()));
         for gone in &self.running {
             if let Some(sid) = &gone.session
+                && gone.crew.is_none()
                 && !now.iter().any(|r| r.id() == gone.id())
             {
                 // A host that went without saying its agent ended was stopped or lost.
@@ -1716,8 +1738,9 @@ impl App {
             self.finished.remove(sid);
         }
         let seen = |r: &Running| (r.row_id(), r.id().to_string(), r.state, r.attached);
-        let changed = !now.iter().map(seen).eq(self.running.iter().map(seen));
-        self.running = now;
+        let crews = crew::db::states(&self.ctx.store.conn)?;
+        let changed = !now.iter().map(seen).eq(self.running.iter().map(seen)) || crews != self.crews;
+        (self.running, self.crews) = (now, crews);
         Ok(changed)
     }
 
@@ -1739,6 +1762,8 @@ impl App {
             if self.stop_failed.contains_key(r.id()) { "stop failed" } else { r.word() }
         } else if let Some(&done) = self.finished.get(row) {
             if done { "done in the background" } else { "stopped" }
+        } else if let Some(word) = self.crews.get(row).map(|&state| crew::cli::word(state, false)).filter(|word| !matches!(*word, "idle" | "done")) {
+            word
         } else if self.active_sessions.contains(row) {
             "open in another window"
         } else {
@@ -1749,6 +1774,7 @@ impl App {
     pub(super) fn switch_to(&mut self, place: &Place) {
         match place {
             Place::Tab(tab) => self.focus_tab(tab.tab.clone()),
+            Place::Host(HostInfo { kind: HostKind::Crew, session: Some(session), .. }) => self.open_crew(session),
             Place::Host(host) => self.pending = Some(Pending::Attach(Box::new(host.clone()))),
         }
     }
@@ -1771,14 +1797,14 @@ impl App {
         let dir = self.hosts.clone().unwrap_or_default();
         let stopped: Vec<(String, Option<String>)> = std::thread::scope(|scope| {
             let stops: Vec<_> = agents.iter().filter_map(|r| match &r.place {
-                Place::Host(host) => Some((r.id(), r.agent, scope.spawn(|| host::stop(&dir, host)))),
+                Place::Host(host) => Some((r.id(), r.who(), scope.spawn(|| host::stop(&dir, host)))),
                 Place::Tab(_) => None,
             }).collect();
-            stops.into_iter().map(|(id, agent, stop)| {
+            stops.into_iter().map(|(id, who, stop)| {
                 let why = match stop.join() {
                     Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(format!("{} did not stop: {e:#}", agent.name())),
-                    Err(_) => Some(format!("{} did not stop", agent.name())),
+                    Ok(Err(e)) => Some(format!("{who} did not stop: {e:#}")),
+                    Err(_) => Some(format!("{who} did not stop")),
                 };
                 (id.to_string(), why)
             }).collect()
@@ -1845,6 +1871,8 @@ impl App {
             self.search_key(k);
         } else if matches!(self.screen, Screen::Detail(_)) {
             self.detail_key(k);
+        } else if matches!(self.screen, Screen::Crew(_)) {
+            self.crew_key(k);
         } else {
             self.list_key(k);
         }
@@ -1879,6 +1907,8 @@ impl App {
                     && search.query.paste(text)
                 {
                     self.run_search();
+                } else if let Screen::Crew(log) = &mut self.screen {
+                    log.input.paste(text);
                 }
             }
             _ => {}
@@ -2142,6 +2172,9 @@ impl App {
         // A row of a new agent that has just ended.
         if s.id.starts_with("new:") {
             return self.refresh();
+        }
+        if self.crews.contains_key(&s.id) && self.running_in(&s.id).is_empty() {
+            return self.open_crew(&s.id);
         }
         if launch::is_session_active(&self.ctx.paths, &s.id) {
             self.active_sessions.insert(s.id.clone());
@@ -2661,7 +2694,7 @@ impl App {
     }
 
     /// Makes `id` the selected list row (when visible) so list actions apply to it.
-    fn select_session(&mut self, id: &str) {
+    pub(super) fn select_session(&mut self, id: &str) {
         if self.workspace == "personal" {
             if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
                 self.sel = i;
@@ -3884,6 +3917,7 @@ impl App {
         if self.running_checked.elapsed() >= Duration::from_secs(1) {
             self.follow_running();
         }
+        self.tick_crew();
         self.tick_live(now_ms());
         self.take_sync_news();
         match &self.dialog {
@@ -3934,6 +3968,9 @@ impl App {
     /// Releases the workspace reservation before quitting.
     pub fn shutdown(&mut self) {
         self.mouse.clipboard.shutdown();
+        if let (Screen::Crew(_), Some(herdr)) = (&self.screen, &self.herdr) {
+            let _ = herdr.release_crew(now_ms());
+        }
         self.release_workspace_open();
     }
 

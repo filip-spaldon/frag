@@ -1,9 +1,12 @@
 //! `enter` on a session and `n`: which agent opens it (design §4).
 
+use super::crew_log::NewCrew;
 use super::app::{App, Dialog, FolderState, Pending, folder_path, folder_state};
 use super::input::Input;
 use super::theme::{self, accent, plain};
 use super::ui;
+use crate::crew::db::Command as CrewCommand;
+use crate::crew::def::{CrewDef, Mode};
 use crate::model::{AgentKind, now_ms};
 use crate::running::{self, Running};
 use crate::{git, launch, open};
@@ -30,6 +33,17 @@ pub struct AgentRow {
     pub working: bool,
 }
 
+/// The row below the agents: a crew for the session.
+pub struct CrewRow {
+    pub names: Vec<String>,
+    pub at: usize,
+    pub mode: Mode,
+    /// The session has a crew: its state.
+    pub state: Option<&'static str>,
+    /// The user was told what bypass means.
+    warned: bool,
+}
+
 pub struct OpenForm {
     /// `None`: a new session, in the folder typed.
     pub session: Option<String>,
@@ -40,6 +54,8 @@ pub struct OpenForm {
     /// A new agent gets a handoff.
     pub handoff: bool,
     pub rows: Vec<AgentRow>,
+    pub crew: CrewRow,
+    /// Of the agents, then the crew.
     pub sel: usize,
     pub focus: Focus,
     pub message: Input,
@@ -48,20 +64,22 @@ pub struct OpenForm {
     pub error: Option<String>,
     /// The agent the user was warned about and may now open with another enter.
     warned: Option<AgentKind>,
-    /// The screen is too short for every agent: only the chosen one shows.
+    /// The screen is too short for every row: only the chosen one shows.
     pub compact: std::cell::Cell<bool>,
 }
 
 impl OpenForm {
     pub fn focus_row(&mut self, at: usize) {
         match self.rows.len() {
-            n if at < n => (self.sel, self.focus) = (at, Focus::Agent),
+            n if at <= n => (self.sel, self.focus) = (at, Focus::Agent),
             _ => self.focus = Focus::Message,
         }
     }
 
+    fn on_crew(&self) -> bool { self.sel == self.rows.len() }
+
     fn step(&mut self, down: bool) {
-        let last = self.rows.len() - 1;
+        let last = self.rows.len();
         self.focus = match (self.focus, down) {
             (Focus::Folder, true) => Focus::Agent,
             (Focus::Folder, false) => Focus::Folder,
@@ -139,7 +157,11 @@ impl App {
             Some(sid) => self.agents.get(sid).and_then(|a| a.first().copied()),
             None => self.ctx.store.last_agent()?,
         };
-        let sel = rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0);
+        let crew = CrewRow {
+            names: CrewDef::names(&self.ctx.cfg), at: 0, mode: self.crew_mode("default"),
+            state: session.filter(|sid| self.crews.contains_key(*sid)).map(|sid| self.state_word(sid)), warned: false,
+        };
+        let sel = if crew.state.is_some() { rows.len() } else { rows.iter().position(|r| Some(r.agent) == last).unwrap_or(0) };
         let place = row.as_ref().map_or(String::new(), |s| {
             let folder = crate::cli::home_rel(&self.ctx.paths, &s.cwd);
             branch(&s.cwd).map_or(folder.clone(), |b| format!("{folder} · {b}"))
@@ -151,6 +173,7 @@ impl App {
             folder: if session.is_none() { crate::cli::home_rel(&self.ctx.paths, &self.cwd).into() } else { Input::default() },
             handoff: row.as_ref().is_some_and(|s| !s.chain.is_empty()),
             rows,
+            crew,
             sel,
             focus: Focus::Agent,
             message: Input::whole(),
@@ -160,6 +183,9 @@ impl App {
             compact: Default::default(),
         })
     }
+
+    /// The mode a crew starts in; a broken one says what is wrong when it starts.
+    fn crew_mode(&self, name: &str) -> Mode { CrewDef::load(&self.ctx.cfg, name).map(|def| def.mode).unwrap_or_default() }
 
     /// Which of the agents run this session now.
     fn read_running(&self, session: Option<&str>, rows: &mut [AgentRow]) {
@@ -185,6 +211,16 @@ impl App {
                 None => match code {
                     KeyCode::Char('k') => f.step(false),
                     KeyCode::Char('j') => f.step(true),
+                    KeyCode::Tab if f.on_crew() && f.crew.state.is_none() => {
+                        f.crew.at = (f.crew.at + 1) % f.crew.names.len();
+                        (f.crew.mode, f.crew.warned, f.error) = (self.crew_mode(&f.crew.names[f.crew.at]), false, None);
+                    }
+                    // Below the last agent stands the crew: a message to an agent needs a way of its own.
+                    KeyCode::Tab if !f.on_crew() => f.focus = Focus::Message,
+                    KeyCode::BackTab if f.on_crew() && f.crew.state.is_none() => {
+                        let at = Mode::ALL.iter().position(|&mode| mode == f.crew.mode).unwrap_or(0);
+                        (f.crew.mode, f.crew.warned, f.error) = (Mode::ALL[(at + 1) % Mode::ALL.len()], false, None);
+                    }
                     KeyCode::Char('x') if f.has_news() => (f.news, f.error) = (!f.news, None),
                     _ => {}
                 },
@@ -197,6 +233,7 @@ impl App {
         // The dialog may have been open for a while.
         self.poll_running();
         self.read_running(f.session.as_deref(), &mut f.rows);
+        if f.on_crew() { return self.open_crew_row(f); }
         let chosen = &f.rows[f.sel];
         if let Some(r) = &chosen.running {
             if f.message.text().trim().is_empty() {
@@ -224,24 +261,53 @@ impl App {
         }
     }
 
+    fn open_crew_row(&mut self, mut f: Box<OpenForm>) {
+        let command = (!f.message.text().trim().is_empty()).then(|| CrewCommand::Message(f.message.text().to_owned()));
+        if let (Some(session), Some(_)) = (&f.session, f.crew.state) {
+            match command {
+                None => self.open_crew(session),
+                command => self.pending = Some(Pending::Crew { session: session.clone(), command, lost: None }),
+            }
+            return;
+        }
+        let warning = match f.rows.iter().find(|row| row.working) {
+            Some(row) => Some(format!("{} is working in this session · enter again to start a crew too", row.agent.name())),
+            None if f.crew.mode == Mode::Bypass => Some("bypass: the agents ask for nothing · enter again to start".to_string()),
+            None => None,
+        };
+        if warning.is_some() && !f.crew.warned {
+            (f.crew.warned, f.error) = (true, warning);
+        } else {
+            match self.open_folder(&f) {
+                Ok(cwd) => {
+                    let name = f.crew.names[f.crew.at].clone();
+                    self.pending = Some(Pending::NewCrew(NewCrew { session: f.session.clone(), name, mode: f.crew.mode, cwd, command }));
+                    return;
+                }
+                Err(e) => f.error = Some(format!("{e:#}")),
+            }
+        }
+        self.dialog = Some(Dialog::Open(f));
+    }
+
+    fn open_folder(&self, f: &OpenForm) -> anyhow::Result<PathBuf> {
+        if f.session.is_some() { return Ok(PathBuf::from(&self.cwd)); }
+        let home = &self.ctx.paths.home;
+        match folder_state(home, &f.folder) {
+            FolderState::Exists => {}
+            FolderState::Empty => anyhow::bail!("enter a folder"),
+            _ => anyhow::bail!("folder does not exist: {}", f.folder.text()),
+        }
+        Ok(folder_path(home, &f.folder).unwrap_or_else(|| Path::new(f.folder.text()).to_path_buf()))
+    }
+
     /// `None` when the user has to say yes once more.
     fn open_plan(&mut self, f: &mut OpenForm) -> anyhow::Result<Option<open::OpenPlan>> {
         let chosen = &f.rows[f.sel];
         // Only a lock without a host is left: another window is starting it.
         let (agent, again) = (chosen.agent, chosen.working);
         anyhow::ensure!(!again, "{} already runs this session", agent.name());
-        let cwd = match &f.session {
-            Some(_) => PathBuf::from(&self.cwd),
-            None => {
-                let home = &self.ctx.paths.home;
-                match folder_state(home, &f.folder) {
-                    FolderState::Exists => {}
-                    FolderState::Empty => anyhow::bail!("enter a folder"),
-                    _ => anyhow::bail!("folder does not exist: {}", f.folder.text()),
-                }
-                folder_path(home, &f.folder).unwrap_or_else(|| Path::new(f.folder.text()).to_path_buf())
-            }
-        };
+        let cwd = self.open_folder(f)?;
         let mut plan = open::plan(&self.ctx.paths, &self.ctx.store, f.session.as_deref(), agent, &cwd, Some(f.message.text()), f.news)?;
         plan.workspace = self.workspace.clone();
         let mut warning = f.rows.iter().find(|r| r.working)
@@ -310,6 +376,16 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
             Span::styled(text, chosen),
         ]));
     }
+    let crew = match f.crew.state {
+        Some("") => "continue".to_string(),
+        Some(state) => format!("continue · {state}"),
+        None => format!("new · {} · {}", f.crew.names[f.crew.at], f.crew.mode.as_str()),
+    };
+    lines.push(Line::from(vec![
+        Span::styled(if f.on_crew() { "❯ " } else { "  " }, accent()),
+        Span::styled(format!("{:<9}", "Crew"), theme::bold()),
+        Span::styled(crew, if f.on_crew() && f.focus == Focus::Agent { theme::selected() } else { plain() }),
+    ]));
     let active = f.focus == Focus::Message;
     let (line, column) = f.message.line(Line::raw("Message (optional) "), iw, if active { theme::selected() } else { plain() }, active);
     if active {
@@ -320,24 +396,29 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16, height: u16) -> (String,
         lines.extend(ui::wrap_line(&Line::styled(e.clone(), theme::warn()), iw.max(1)));
     }
     let mut keys = vec![("enter", "open", 0u8), ("esc", "back", 0)];
-    if f.has_news() && f.focus == Focus::Agent {
+    if f.focus == Focus::Agent && !f.on_crew() {
+        keys.push(("tab", "message", 1));
+    } else if f.focus == Focus::Agent && f.crew.state.is_none() {
+        keys.extend([("tab", "crew", 1), ("shift+tab", "mode", 1)]);
+    }
+    if f.has_news() && f.focus == Focus::Agent && !f.on_crew() {
         keys.push(("x", if f.news { "leave out changes" } else { "add changes" }, 1));
     }
     let detach = app.ctx.cfg.keys.detach.clone();
-    if app.herdr.is_none() {
+    if app.herdr.is_none() && !f.on_crew() {
         keys.push((&detach, "in the agent returns", 2));
     }
     lines.push(Line::from(ui::fit_hints(&keys, iw)));
-    // Too short: the chosen agent, the message and the error stay together.
+    // Too short: the chosen row, the message and the error stay together.
     let rows: usize = lines.iter().map(|line| ui::wrap_line(line, iw.max(1)).len()).sum();
     f.compact.set(rows + 2 > usize::from(height));
     if f.compact.get() {
         let first = usize::from(f.session.is_none());
-        let others = f.rows.len() - 1;
+        let others = f.rows.len();
         lines = lines.into_iter().enumerate()
-            .filter(|&(i, _)| i < first || i == first + f.sel || i >= first + f.rows.len())
+            .filter(|&(i, _)| i < first || i == first + f.sel || i > first + f.rows.len())
             .map(|(_, line)| line).collect();
-        cursor = cursor.map(|(row, column)| (if row >= first + f.rows.len() { row - others } else { row }, column));
+        cursor = cursor.map(|(row, column)| (if row > first + f.rows.len() { row - others } else { row }, column));
     }
     (title, lines, cursor)
 }

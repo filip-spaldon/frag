@@ -1,5 +1,6 @@
 //! What runs in the background, and which frag session it belongs to (SPEC §16.6).
 
+use crate::crew::{self, db::State};
 use crate::herdr::PaneAgent;
 use crate::host::{self, HostInfo, HostKind, RunState};
 use crate::model::{AgentKind, now_ms};
@@ -46,7 +47,10 @@ pub struct Start {
 pub struct Running {
     /// The frag session; unknown until the agent has written something frag can tell it by.
     pub session: Option<String>,
+    /// Of a crew the Coordinator's.
     pub agent: AgentKind,
+    /// What a crew does, as its runner wrote it down.
+    pub crew: Option<State>,
     /// The native session, when it was known at the start.
     pub native: Option<String>,
     pub cwd: PathBuf,
@@ -65,6 +69,7 @@ impl Running {
         Some(Running {
             session: host.session.clone(),
             agent: host.agent?,
+            crew: None,
             native: host.native.clone(),
             cwd: host.cwd.clone(),
             title: host.title.clone(),
@@ -81,6 +86,7 @@ impl Running {
         Some(Running {
             session: None,
             agent,
+            crew: None,
             native: tab.native_id.clone(),
             cwd: tab.cwd.clone(),
             title: format!("new {} session", agent.name()),
@@ -104,8 +110,12 @@ impl Running {
         self.session.clone().unwrap_or_else(|| format!("new:{}", self.id()))
     }
 
+    /// Who runs, for the user.
+    pub fn who(&self) -> &'static str { if self.crew.is_some() { "crew" } else { self.agent.name() } }
+
     /// The state in the words of the list.
     pub fn word(&self) -> &'static str {
+        if let Some(state) = self.crew { return crew::cli::word(state, true); }
         match self.state {
             _ if self.attached => "open in another window",
             Some(RunState::Works) => "works",
@@ -237,10 +247,13 @@ pub fn collect(store: &Store, hosts: Option<&Path>, tabs: Option<&Tabs>) -> Resu
         forget(store, &id)?;
     }
     let record = |id: &str, tab: bool| records.iter().map(|(s, _)| s).find(|s| s.id == id && s.tab.is_some() == tab);
-    let mut running: Vec<Running> = listed.into_iter()
-        .filter(|h| h.kind == HostKind::Agent)
-        .filter_map(Running::of_host)
-        .collect();
+    let (mut running, crews) = (Vec::new(), crew::db::states(&store.conn)?);
+    for host in listed {
+        let crew = host.session.as_ref().filter(|_| host.kind == HostKind::Crew).and_then(|session| crews.get(session).copied());
+        // One without a state belongs to another database.
+        if host.kind == HostKind::Crew && crew.is_none() { continue; }
+        running.extend(Running::of_host(host).map(|r| Running { crew, state: crew.map(Into::into).or(r.state), ..r }));
+    }
     if let Some(tabs) = tabs {
         running.extend(tabs.list.iter().filter_map(|tab| Running::of_tab(tab.clone(), record(&tab.pane, true))));
     }
@@ -317,14 +330,15 @@ fn real(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// The agent itself; a crew is not opened as one.
 pub fn find<'a>(running: &'a [Running], session: &str, agent: AgentKind) -> Option<&'a Running> {
-    running.iter().find(|r| r.agent == agent && r.session.as_deref() == Some(session))
+    running.iter().find(|r| r.crew.is_none() && r.agent == agent && r.session.as_deref() == Some(session))
 }
 
 /// A session an agent runs stays where it is: its files are in use.
 pub fn refuse(running: &[Running], session: &str) -> Result<()> {
     match running.iter().find(|r| r.session.as_deref() == Some(session)) {
-        Some(r) => bail!("{} still runs this session; stop it first", r.agent.name()),
+        Some(r) => bail!("{} still runs this session; stop it first", if r.crew.is_some() { "a crew" } else { r.agent.name() }),
         None => Ok(()),
     }
 }
@@ -364,6 +378,14 @@ pub(crate) mod tests {
             agent, native_id: id, transcript_path: id, cwd: &cwd.to_string_lossy(), meta: &meta,
         }).unwrap();
         store.ensure_session_for_segment(&segment).unwrap()
+    }
+
+    #[test]
+    fn a_crew_of_another_database_is_left_out() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, dir) = (Store::open_in_memory().unwrap(), root.path().join("hosts"));
+        put(&dir, &HostInfo { kind: HostKind::Crew, ..info("c1", Some("elsewhere"), AgentKind::Claude, root.path()) });
+        assert!(collect(&store, Some(&dir), None).unwrap().is_empty());
     }
 
     fn sessions(store: &Store, dir: &Path) -> Vec<Option<String>> {

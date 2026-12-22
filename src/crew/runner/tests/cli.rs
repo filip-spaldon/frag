@@ -1,12 +1,19 @@
 use super::*;
-use crate::crew::cli::{answered, drive, list, log};
+use super::host::{LONG, Stage, only_host, until};
+use crate::crew::cli::{follow, list, log, taken, word};
+use crate::host::crew::Crews;
 
-impl Crew {
-    /// Runs the crew with a message as a terminal does, and gives what stands there.
-    fn in_terminal(&mut self, message: &str, stop: impl Fn() -> bool) -> (Result<()>, String) {
-        let id = db::send(&self.store.conn, &self.session, &Command::Message(message.into())).unwrap();
+impl Stage {
+    /// Sends a message as a terminal does, and gives what stands there.
+    fn in_terminal(&self, message: &str) -> (Result<()>, String) {
+        let store = Store::open(&self.paths.db).unwrap();
+        let host = std::cell::RefCell::new(None);
+        let crews = Crews::with_spawn(&store, &self.paths, &self.dir, Box::new(|_| {
+            *host.borrow_mut() = Some(self.host("h1", LONG));
+            Ok(only_host(&self.dir))
+        }));
         let mut out = Vec::new();
-        let result = drive(&self.store, self.runner.as_mut().unwrap(), Some(id), &mut out, &stop);
+        let result = follow(&store, &crews, &self.session, Some(&Command::Message(message.into())), &mut out);
         (result, String::from_utf8(out).unwrap())
     }
 }
@@ -16,51 +23,27 @@ fn the_terminal_waits_for_an_answer_from_another_one() {
     let line = "cargo install --offline --locked --path .";
     let mut crew = Crew::new();
     crew.agents.turn(COORDINATOR, [say("I look."), Step::Ask(command(line), vec![done("Nainstalovane.\x1b[2J")])]);
-    let (db, session) = (crew.paths.db.clone(), crew.session.clone());
+    let stage = crew.stage();
     let (result, text) = std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let store = Store::open(&db).unwrap();
-            for _ in 0..500 {
-                if let Some((request, ..)) = db::cards(&store.conn, &session).unwrap().first() {
-                    db::send(&store.conn, &session, &Command::Decide { request: *request, decision: Decision::Allow, scope: Scope::Once }).unwrap();
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        });
-        crew.in_terminal("naistaluj to", || false)
+        let terminal = scope.spawn(|| stage.in_terminal("naistaluj to"));
+        until("the card", || !crew.cards().is_empty());
+        let (request, ..) = crew.card();
+        let crews = Crews::with_spawn(&crew.store, &crew.paths, &stage.dir, Box::new(|_| panic!("a host runs")));
+        let wrong = Command::Decide { request: request + 1, decision: Decision::Allow, scope: Scope::Once };
+        assert!(taken(&crew.store, &crews, &crew.session, &wrong).unwrap_err().to_string().contains("no open question"));
+        taken(&crew.store, &crews, &crew.session, &Command::Decide { request, decision: Decision::Allow, scope: Scope::Once }).unwrap();
+        terminal.join().unwrap()
     });
     result.unwrap();
-    assert!(text.contains(line) && text.contains("frag crew answer") && text.contains("Nainstalovane."), "{text}");
-    assert!(!text.contains("I look.") && !text.contains('\x1b'), "{text}");
+    assert!(text.starts_with("> naistaluj to\n") && text.contains(line) && text.contains("frag crew answer"), "{text}");
+    assert!(text.contains("Nainstalovane.") && !text.contains("I look.") && !text.contains('\x1b'), "{text}");
 }
 
 #[test]
-fn an_interrupted_terminal_leaves_a_paused_crew() {
-    let mut crew = Crew::new();
-    crew.agents.turn(COORDINATOR, [Step::Wait]);
-    let (result, _) = crew.in_terminal("go", || true);
-    result.unwrap();
-    assert_eq!(crew.run(), State::Paused);
-    assert!(crew.agents.world().alive.is_empty());
-}
-
-#[test]
-fn a_command_for_another_frag_is_taken_or_taken_back() {
-    let crew = Crew::new();
-    let soon = std::time::Duration::from_millis(1);
-    let conn = &crew.store.conn;
-    let id = db::send(conn, &crew.session, &Command::Stop).unwrap();
-    assert!(answered(&crew.store, id, 3, soon).unwrap_err().to_string().contains("no frag"));
-    assert_eq!(db::fate(conn, id).unwrap(), Fate::Cancelled);
-    let id = db::send(conn, &crew.session, &Command::Dismiss(4)).unwrap();
-    db::take(conn, &crew.session).unwrap();
-    db::finish(conn, id, &Err(anyhow::anyhow!("job 4 has no open items"))).unwrap();
-    assert_eq!(answered(&crew.store, id, 3, soon).unwrap_err().to_string(), "job 4 has no open items");
-    let id = db::send(conn, &crew.session, &Command::Stop).unwrap();
-    db::take(conn, &crew.session).unwrap();
-    db::finish(conn, id, &Ok(())).unwrap();
-    answered(&crew.store, id, 3, soon).unwrap();
+fn a_crew_that_should_go_on_and_has_no_process_is_stopped() {
+    assert_eq!([State::Works, State::Waits, State::NeedsYou, State::Paused].map(|state| word(state, false)),
+        ["stopped", "stopped", "needs you", "paused"]);
+    assert_eq!([State::Works, State::Waits].map(|state| word(state, true)), ["works", "waits"]);
 }
 
 #[test]

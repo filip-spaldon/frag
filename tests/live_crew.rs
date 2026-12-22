@@ -26,7 +26,9 @@ Then start one subagent and let it do the same four steps. Wait for it, then end
 
 fn frag(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_frag"));
-    command.env("XDG_DATA_HOME", root.join("data")).env("XDG_CONFIG_HOME", root.join("config")).current_dir(root.join("project"));
+    // Without XDG_RUNTIME_DIR the crew's process keeps its files in the data folder, not beside the user's own.
+    command.env("XDG_DATA_HOME", root.join("data")).env("XDG_CONFIG_HOME", root.join("config")).env_remove("XDG_RUNTIME_DIR")
+        .current_dir(root.join("project"));
     command
 }
 
@@ -81,6 +83,8 @@ fn check(agent: &str, access: &str, mode: &str) -> Vec<String> {
         said.push('\n');
     }
     crew.wait().unwrap();
+    let hosts = root.path().join("data/frag/run");
+    for host in frag::host::list(&hosts) { frag::host::stop(&hosts, &host).unwrap(); }
 
     let may_edit = access == "write" && mode == "auto";
     let edited = fs::read_to_string(project.join("lib.rs")).unwrap() != "start\n";

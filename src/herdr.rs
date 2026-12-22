@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+/// What frag's crew windows are called in herdr.
+const CREW: &str = "crew";
 /// How long herdr has to answer.
 const ASK: Duration = Duration::from_secs(5);
 /// `agent start` returns once the agent is ready; herdr itself gives it 30 s.
@@ -21,6 +23,8 @@ const START: Duration = Duration::from_secs(40);
 pub struct Herdr {
     bin: PathBuf,
     workspace: String,
+    /// The pane this frag runs in.
+    pane: Option<String>,
     ask: Duration,
     start: Duration,
 }
@@ -68,7 +72,8 @@ impl Herdr {
             return None;
         }
         let workspace = var("HERDR_WORKSPACE_ID").filter(|w| !w.is_empty())?;
-        Some(Herdr { bin, workspace, ask: ASK, start: START })
+        let pane = var("HERDR_PANE_ID").filter(|p| !p.is_empty());
+        Some(Herdr { bin, workspace, pane, ask: ASK, start: START })
     }
 
     #[cfg(test)]
@@ -115,6 +120,42 @@ impl Herdr {
 
     pub fn focus(&self, tab: &str) -> Result<()> {
         self.ask(&["tab", "focus", tab]).map(drop)
+    }
+
+    /// Shows the tab with the window of a crew; without one it opens a tab and starts `frag` there.
+    pub fn show_crew(&self, frag: &Path, session: &str, cwd: &str, label: &str) -> Result<()> {
+        // The window names its crew with its state (`report_crew`).
+        if let Some(open) = self.agents()?.into_iter().find(|a| a.agent.is_none() && a.native_id.as_deref() == Some(session)) {
+            return self.focus(&open.tab);
+        }
+        let answer = self.ask(&["tab", "create", "--workspace", &self.workspace, "--cwd", cwd, "--label", label, "--no-focus"])?;
+        let id = |of: &str, name: &str| answer["result"][of][name].as_str().map(str::to_string);
+        let (Some(tab), Some(pane)) = (id("tab", "tab_id"), id("root_pane", "pane_id")) else { bail!("herdr: it named no tab") };
+        let frag = frag.to_str().context("the path of frag is not UTF-8")?.replace('\'', r"'\''");
+        if let Err(error) = self.ask(&["pane", "run", &pane, &format!("'{frag}' crew open {session}")]) {
+            // Nothing runs in it.
+            let _ = self.ask(&["tab", "close", &tab]);
+            return Err(error);
+        }
+        self.focus(&tab)
+    }
+
+    /// Tells what the crew shown in this pane does. The newest report counts, in whatever order they arrive.
+    pub fn report_crew(&self, session: &str, state: RunState, message: &str, seq: i64) -> Result<()> {
+        let Some(pane) = &self.pane else { return Ok(()) };
+        let state = match state {
+            RunState::Works => "working",
+            RunState::NeedsYou => "blocked",
+            RunState::Idle | RunState::Done => "idle",
+        };
+        self.ask(&["pane", "report-agent", pane, "--source", "frag", "--agent", CREW, "--state", state, "--message", message,
+            "--agent-session-id", session, "--seq", &seq.to_string()]).map(drop)
+    }
+
+    /// This pane shows no crew any more.
+    pub fn release_crew(&self, seq: i64) -> Result<()> {
+        let Some(pane) = &self.pane else { return Ok(()) };
+        self.ask(&["pane", "release-agent", pane, "--source", "frag", "--agent", CREW, "--seq", &seq.to_string()]).map(drop)
     }
 
     /// Opens a tab for the plan and starts the agent there under `name`. It never starts twice: a tab
@@ -220,6 +261,7 @@ pub(crate) mod tests {
             let env = |name: &str| match name {
                 "HERDR_ENV" => Some("1".to_string()),
                 "HERDR_WORKSPACE_ID" => Some("w1".to_string()),
+                "HERDR_PANE_ID" => Some("w1:p9".to_string()),
                 _ => None,
             };
             Herdr::from_env(env, self.dir.path().join("herdr")).unwrap()
@@ -302,6 +344,34 @@ pub(crate) mod tests {
         assert_eq!((first.pane.as_str(), first.tab.as_str(), first.name.as_str()), ("w1:p2", "w1:t2", "frag-0123abcd-claude"));
         assert_eq!((first.agent, first.native_id.as_deref()), (Some(AgentKind::Claude), Some("n1")));
         assert_eq!((agents[1].agent, agents[5].agent, agents[5].name.as_str()), (Some(AgentKind::Codex), None, ""));
+    }
+
+    #[test]
+    fn a_crew_gets_one_tab_and_reports_its_state() {
+        let stub = Stub::new();
+        let herdr = stub.herdr();
+        herdr.show_crew(Path::new("/opt/it's/frag"), "0123abcd", "/w", "login flow").unwrap();
+        assert_eq!(stub.calls(), ["agent list", "tab create --workspace w1 --cwd /w --label login flow --no-focus",
+            r"pane run w1:p2 '/opt/it'\''s/frag' crew open 0123abcd", "tab focus w1:t2"]);
+
+        herdr.report_crew("0123abcd", RunState::NeedsYou, "needs you", 7).unwrap();
+        herdr.release_crew(8).unwrap();
+        assert_eq!(stub.calls()[4..], ["pane report-agent w1:p9 --source frag --agent crew --state blocked --message needs you \
+            --agent-session-id 0123abcd --seq 7", "pane release-agent w1:p9 --source frag --agent crew --seq 8"]);
+
+        // It shows it now: no second tab.
+        stub.answer("agent.list.json", r#"{"result":{"agents":[{"pane_id":"w1:p5","tab_id":"w1:t5","agent":"crew","agent_status":"working",
+            "agent_session":{"source":"frag","agent":"crew","kind":"id","value":"0123abcd"}}]}}"#);
+        herdr.show_crew(Path::new("/opt/frag"), "0123abcd", "/w", "login flow").unwrap();
+        assert_eq!(stub.calls()[6..], ["agent list", "tab focus w1:t5"]);
+    }
+
+    #[test]
+    fn a_tab_in_which_no_crew_started_is_closed() {
+        let stub = Stub::new();
+        stub.answer("pane.run.err", "no");
+        assert!(stub.herdr().show_crew(Path::new("/opt/frag"), "0123abcd", "/w", "login flow").is_err());
+        assert_eq!(stub.calls().last().unwrap(), "tab close w1:t2");
     }
 
     #[test]

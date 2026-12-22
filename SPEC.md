@@ -510,8 +510,8 @@ shows a hidden session for good.
 | Key | Action |
 |---|---|
 | `↑↓` / `jk` | move |
-| `enter` | switch to the agent that runs the session; else the open dialog (see below), or a remote snapshot |
-| `x` | stop the agents that run the session in the background (confirmation) |
+| `enter` | switch to the agent that runs the session, or open its crew; else the open dialog (see below), or a remote snapshot |
+| `x` | stop the agents or the crew that run the session in the background (confirmation) |
 | `n` | new session: the open dialog with a folder field |
 | `w` | switch active workspace (`Personal` / remote workspaces, process-local) |
 | `p` | make a team session private, share a session, or recover after a secret stop (list and detail) |
@@ -529,11 +529,20 @@ shows a hidden session for good.
 **Open dialog** (`enter` on a session, in the list, the search or Detail; a shared `rw` session
 follows the workspace rules below). The title and, on the right, the folder and branch; one row per
 enabled agent with what it would do (`continue · 42 turns · yesterday` or `new · gets a handoff`,
-`· gets what changed since`, and the state of an agent that runs it); an optional message. The agent used last is
-preselected. `↑↓` moves over the folder (new session only), the agents and the message; `x` on an
-agent leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
+`· gets what changed since`, and the state of an agent that runs it); a row for a crew; an optional message. The agent used last is
+preselected. `↑↓` moves over the folder (new session only), the rows and the message; `tab` on an
+agent goes to the message, `x` leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. When a message is
 needed the cursor goes to it. An agent that runs the session is switched to (without a message);
 another agent beside one that works or asks takes a second `enter`.
+
+The **Crew** row (`new · default · auto`) starts a crew in the folder, or on top of the session: `tab` takes the next crew
+of `config.toml`, `shift+tab` the next mode. Bypass, and an agent that works in the session, take a second `enter`. A
+session that has a crew goes on with that one, and its row is preselected.
+
+**Crew log** (`src/tui/crew_log.rs`; the crew's own window follows). Opening a crew shows its state, its log as `frag crew
+log` prints it, and a line to write to it. `enter` sends; with an empty line it lets a paused or stopped crew go on. `↑↓`
+and `PgUp`/`PgDn` scroll, `esc` goes back while the crew works on. A message that was refused stands in the line again.
+Permission cards are answered with the command the log names.
 
 **Agents in the background.** Outside herdr, frag starts an agent in a host (§16.6) and attaches: the agent has
 the terminal until `[keys] detach` (default `ctrl+]`) returns to the list, where it works on.
@@ -541,7 +550,8 @@ the terminal until `[keys] detach` (default `ctrl+]`) returns to the list, where
 When the agent ends, frag indexes its transcript and says so if it failed.
 
 - State says `works`, `needs you`, `idle`, `done in the background` (it ended while this frag did
-  not show it), `stopped` (its host went without reporting an end), `stop failed` or `open in another window`, and is empty when nothing runs. The column grows for a
+  not show it), `stopped` (its host went without reporting an end, or a crew that should go on has no
+  process), `waits` and `paused` (crews; their state comes from the database), `stop failed` or `open in another window`, and is empty when nothing runs. The column grows for a
   long one. Of two agents the one that asks, then the one that works, is named.
 - A running session is listed under Active even when the curation rules hide it. Trash, both ways,
   is refused while an agent runs it (also `frag rm`).
@@ -555,7 +565,7 @@ When the agent ends, frag indexes its transcript and says so if it failed.
 - The list asks the hosts every second. herdr is asked every two seconds and for each action on a
   thread of its own, so a slow herdr holds up neither keys nor the hosts.
 
-**In herdr** (`HERDR_ENV=1` with `HERDR_WORKSPACE_ID`) frag hosts nothing (`src/herdr.rs`):
+**In herdr** (`HERDR_ENV=1` with `HERDR_WORKSPACE_ID`) frag hosts no agent (`src/herdr.rs`):
 
 - A start is `tab create --workspace W --cwd DIR --label TITLE --no-focus`, `agent start
   frag-<8 characters of the session>-<agent> --kind claude|codex|agy --pane P -- ARGS` (the
@@ -574,6 +584,9 @@ When the agent ends, frag indexes its transcript and says so if it failed.
 - States come from `agent list`: `working` is `works`, `blocked` `needs you`, `idle`, `done`
   `done in the background`, `unknown` none. An agent belongs to a session by its native session or
   by frag's record of the pane.
+- A crew keeps its own process (§16.6). `enter` focuses the tab with its log, or makes one and runs `pane run P "frag crew
+  open SID"` in it; without a tab the log opens in the list's window. The window reports each change of the crew's state with `pane
+  report-agent $HERDR_PANE_ID --source frag --agent crew` (`working`, `blocked`, `idle`) and ends that with `pane release-agent`.
 - frag stops nothing of herdr's and closes only a tab it made that got no agent: `x` says to close the
   tab there. A session in a tab cannot be trashed, and when `agent list` gives no answer nothing is.
   herdr's configuration is not touched.
@@ -687,7 +700,8 @@ are ignored without error; `frag doctor` warns once that they can be removed.
 ```
 frag                                   # TUI
 frag crew new [message] [--crew NAME] [--session S]   # a crew here, or of an ordinary session
-frag crew open|log|stop <crew> | frag crew ls
+frag crew open <crew>                  # its log in the TUI; without a terminal print it and let the crew go on
+frag crew log|stop <crew> | frag crew ls
 frag crew say <crew> <text> [--image FILE]...
 frag crew answer <crew> <question> once|crew|no [why]
 frag setup [--undo]                    # register frag in the agents' own configs: diff, one yes, write
@@ -996,8 +1010,8 @@ the non-invasive model:
 
 ### 16.5 Crew
 
-A crew is a session in which one agent, the Coordinator, talks with the user and gives jobs to other agents. It is being
-rebuilt: `frag crew` (§15) runs it in the terminal; its window and its own host process are still to come. The index skips
+A crew is a session in which one agent, the Coordinator, talks with the user and gives jobs to other agents. It runs
+in a process of its own (§16.6), reached from the list (§14) and with `frag crew` (§15); its full window is still to come. The index skips
 the native sessions of all roles but the Coordinator's, which is an ordinary linked session.
 
 A crew is data (`src/crew/def.rs`): `[crews.<name>]` with `mode` (default `auto`) and
@@ -1148,8 +1162,9 @@ starts what the flow wants next; it never waits for an agent's work. The crew's 
 - **Roles** can change, be added and be turned off while they do not work; waiting jobs of a role that is turned off go back
   to the Coordinator.
 
-`frag crew` leaves a command in the inbox when another frag runs the crew, and takes it back when nobody took it within 20
-seconds. Else it runs the crew itself until it rests; Ctrl+C pauses it. `tests/live_crew.rs` checks the limits with the real
+`frag crew` leaves a command in the inbox of the crew's process, and starts that first when there is none. `new`, `say` and
+`open` then print what happens until the crew rests; Ctrl+C ends only the printing. `answer` and `stop` return when the crew
+has done it. `tests/live_crew.rs` checks the limits with the real
 agents, judged by the disk; it is only run by hand.
 
 ### 16.6 Background processes
@@ -1165,7 +1180,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - A host holds `<id>.lock` while it runs; binding and cleaning up happen under it, so the socket of
   a dead host is taken over. A record is acted on only while the process with its pid and start time
   is the one that wrote it and answers on the socket.
-- frag starts a host and waits at most 5 s for its state file; a start that fails reports the log.
+- frag starts a host and waits at most 5 s (a crew: 30 s) for its state file; a start that fails reports the log.
 - Frames on the socket are `u8 kind, u32 little-endian length, payload` with at most 1 MiB. The
   client sends Attach, Colors, Input, Resize, Detach, Repaint, ExitSeen and Stop; the host sends Screen,
   Output, State, Exit and Replaced. A second client that attaches replaces the first. A broken or
@@ -1178,8 +1193,8 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - Every host holds `<data>/upgrade.lock` shared and records the database version it runs on. A
   schema change needs that lock exclusively (`host::upgrade_lock`): while hosts run it fails with
   their titles. A host that starts during an upgrade waits and gets the new version.
-- Stop asks the host over the socket. One that does not end within 10 s gets `SIGTERM`, which the
-  host of an agent treats as the same stop.
+- Stop asks the host over the socket. One that does not end within 10 s (a crew: 40 s, it may be starting an agent) gets
+  `SIGTERM`, which every host treats as the same stop.
 
 `frag host … agent -- <command>` (hidden; `host::spawn` starts it) is the host of an agent:
 
@@ -1209,6 +1224,18 @@ Every running item is one host process of its own (`src/host/`), detached from t
   which `frag open` prints and the list shows the last line of when the code is not 0. The host keeps
   both until a client has taken them, at most 5 s. Then the state is `done` while the session of an
   agent is indexed, and the files of the host go.
+
+`frag host … crew <session>` is the host of a crew (`src/host/crew.rs`):
+
+- It runs the crew's runner (§16.5). The lock of the session lets only one do so. It steps every 50 ms while an agent works;
+  else it looks every 250 ms at SQLite's `data_version` and steps when somebody wrote, and at the latest after 1 s.
+- Windows and `frag crew` write to the inbox in the database. Who sends a command starts the host first when there is none; a
+  command its host did not take any more is taken back and given to the next one.
+- After 30 minutes in which the crew rested, without a background task of an agent, the host ends. The next message starts it.
+- A stop ends the agents. A crew that worked is paused and its job can go on later; one that rests or asks stays as it is.
+- When the crew needs the user, has answered or failed, or was paused because an agent gave no sign of life, it runs `notify-send`
+  once (`src/crew/notify.rs`), but not while a window shows the crew: such a window holds a shared lock on `<session>.shown`.
+- An error that ends the host is written to the crew's log.
 
 **Change recorder** (`src/crew/record/`):
 - `paths.rs` finds the files a command may touch: up to 200 paths it names, or that a script it runs names

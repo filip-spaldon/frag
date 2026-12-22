@@ -34,7 +34,7 @@ mod tui;
 mod usage;
 mod workspace;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -215,7 +215,8 @@ enum HostCmd {
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
     },
-    Crew,
+    /// Runs a crew
+    Crew { session: String },
 }
 
 #[derive(Subcommand)]
@@ -550,11 +551,14 @@ pub fn run() -> Result<()> {
                 host::agent::handle_stop_signal()?;
                 host::agent::run(&config::Paths::from_env()?, &dir, &id, run)
             }
-            HostCmd::Crew => bail!("the crew is being rebuilt"),
+            HostCmd::Crew { session } => {
+                host::agent::handle_stop_signal()?;
+                host::crew::run(&config::Paths::from_env()?, &dir, &id, &session)
+            }
         },
         Some(Cmd::Attach { segment, session }) => cli::attach(segment, session),
         Some(Cmd::Open { session, agent, message, no_news }) => cli::open(session, agent, message, !no_news),
-        None => tui::run(),
+        None => tui::run(None),
         Some(Cmd::Mcp { crew }) => mcp::serve(crew),
     }
 }

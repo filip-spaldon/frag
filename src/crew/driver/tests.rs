@@ -124,6 +124,28 @@ fn a_time_limit_does_not_drop_what_came_before_it() -> anyhow::Result<()> {
 }
 
 #[test]
+fn continuous_output_does_not_defeat_a_time_limit() -> anyhow::Result<()> {
+    let mut child = process::JsonChild::spawn(&mut shell("exec timeout 5 yes '{\"ok\":true}'"))?;
+    std::thread::sleep(Duration::from_millis(50));
+    let start = Instant::now();
+    child.set_deadline(Some(start));
+    let mut frames = 0usize;
+    let mut fault = None;
+    while frames < 2000 && start.elapsed() < Duration::from_secs(2) {
+        match child.poll() {
+            Some(process::Item::Json(_)) => frames += 1,
+            Some(process::Item::Fault(why)) => { fault = Some(why); break; }
+            Some(process::Item::Exited { .. }) => break,
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert!(fault.as_deref().is_some_and(|why| why.contains("timed out")), "frames={frames}, fault={fault:?}");
+    assert!(matches!(child.read_until(Instant::now() + Duration::from_secs(2)), Some(process::Item::Exited { .. })));
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    Ok(())
+}
+
+#[test]
 fn process_times_out_when_a_reply_is_due() -> anyhow::Result<()> {
     let mut command = Command::new("sh");
     command.args(["-c", "exec sleep 30"]);

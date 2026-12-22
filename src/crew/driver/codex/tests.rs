@@ -219,6 +219,84 @@ fn a_turn_may_end_before_its_start_is_confirmed() -> Result<()> {
 }
 
 #[test]
+fn completed_items_do_not_evict_completed_turns() -> Result<()> {
+    let mut driver = working()?;
+    driver.children.insert("child-thread".into(), "helper".into());
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"child-thread","turn":{"id":"child-turn","status":"completed"}}}))?;
+    for n in 0..RECENT + 10 {
+        driver.frame(json!({"method":"item/completed","params":{"threadId":"role-thread",
+            "item":{"type":"agentMessage","id":format!("item-{n}"),"text":""}}}))?;
+    }
+    driver.events.clear();
+    let mut late = command_request(77, "child-thread");
+    late["params"]["turnId"] = json!("child-turn");
+    driver.frame(late)?;
+    assert!(requests(&driver).is_empty() && driver.pending.is_empty());
+    assert_eq!(sent(&mut driver), json!({"id":77,"result":{"decision":"decline"}}));
+    assert!(matches!(driver.events.front(), Some(DriverEvent::Refused { .. })));
+    Ok(())
+}
+
+#[test]
+fn early_turn_completions_are_keyed_by_id_and_close_the_turn() -> Result<()> {
+    let mut driver = replay()?;
+    driver.send("first".into())?;
+    driver.events.clear();
+    // (a) A stray turn/completed for another id must not overwrite the real one.
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"t1","status":"completed"}}}))?;
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"stray","status":"completed"}}}))?;
+    // (b) A late request for t1 before turn/start confirms t1 is refused at once.
+    let mut late = command_request(11, "role-thread");
+    late["params"]["turnId"] = json!("t1");
+    driver.frame(late)?;
+    assert!(requests(&driver).is_empty() && driver.pending.is_empty());
+    assert_eq!(sent(&mut driver)["method"], "turn/start");
+    assert_eq!(sent(&mut driver), json!({"id":11,"result":{"decision":"decline"}}));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Refused { .. })));
+    // Now turn/start confirms t1 and completes the turn cleanly.
+    driver.frame(json!({"id":1,"result":{"turn":{"id":"t1"}}}))?;
+    assert!(driver.turn.is_none());
+    assert!(driver.events.iter().any(|event| matches!(event, DriverEvent::TurnDone { cut: false, .. })));
+
+    // Once turn.id is known via turn/started, a stray turn/completed is ignored.
+    driver.send("second".into())?;
+    let _ = sent(&mut driver);
+    driver.events.clear();
+    driver.frame(json!({"method":"turn/started","params":{"threadId":"role-thread","turn":{"id":"t2"}}}))?;
+    driver.frame(json!({"method":"turn/completed","params":{"threadId":"role-thread","turn":{"id":"other","status":"completed"}}}))?;
+    driver.frame(json!({"id":2,"result":{"turn":{"id":"t2"}}}))?;
+    assert!(driver.turn.is_some() && driver.events.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_subagent_cannot_call_the_crews_tools() -> Result<()> {
+    let mut driver = working()?;
+    driver.children.insert("child-thread".into(), "helper".into());
+    let mcp = |id: u64, thread: &str, server: &str, tool: &str| json!({
+        "id": id, "method": "mcpServer/elicitation/request",
+        "params": {"threadId": thread, "turnId": "turn", "serverName": server, "mode": "form",
+            "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": tool}}
+    });
+    // Subagent calling frag-crew is refused by the driver.
+    driver.frame(mcp(21, "child-thread", "frag-crew", "crew_report"))?;
+    assert!(requests(&driver).is_empty() && driver.pending.is_empty());
+    assert_eq!(sent(&mut driver), json!({"id":21,"result":{"action":"decline"}}));
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Refused { reason, .. })
+        if reason == "only the role itself may call the crew's tools"));
+
+    // Subagent calling ordinary frag reading tool reaches policy.
+    driver.frame(mcp(22, "child-thread", "frag", "history_search"))?;
+    assert_eq!(requests(&driver), [(OwnedKind::Tool { server: "frag".into(), name: "history_search".into() }, Path::new("/role"))]);
+    driver.events.clear();
+
+    // Parent role calling frag-crew reaches policy.
+    driver.frame(mcp(23, "role-thread", "frag-crew", "crew_report"))?;
+    assert_eq!(requests(&driver), [(OwnedKind::Tool { server: "frag-crew".into(), name: "crew_report".into() }, Path::new("/role"))]);
+    Ok(())
+}
+
+#[test]
 fn command_end_has_the_exit_code() -> Result<()> {
     let mut driver = replay()?;
     let mut frame: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/crew/task23-codex-background.jsonl"))?;

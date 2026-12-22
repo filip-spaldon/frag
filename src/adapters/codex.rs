@@ -83,16 +83,29 @@ fn allow_rules(root: &Path) -> Vec<String> {
     files.sort();
     let mut out = Vec::new();
     for file in files {
-        let Ok(text) = std::fs::read(&file) else {
+        let Ok(text) = std::fs::read_to_string(&file) else {
             out.push(unknown(&file));
             continue;
         };
-        let tokens = rule_tokens(&String::from_utf8_lossy(&text));
-        for call in rule_calls(&tokens) {
+        let Some(tokens) = rule_tokens(&text) else {
+            out.push(unknown(&file));
+            continue;
+        };
+        let (calls, complete) = rule_calls(&tokens);
+        for call in calls {
+            if call.iter().any(|argument| !matches!(argument, [Token::Word(_), Token::Sign('='), _, ..])) {
+                out.push(super::unreadable_rule(&file));
+                continue;
+            }
             let argument = |name: &str| call.iter().find_map(|argument| match argument {
                 [Token::Word(word), Token::Sign('='), value @ ..] if word == name => Some(value),
                 _ => None,
             });
+            let decisions = call.iter().filter(|argument| matches!(argument, [Token::Word(word), ..] if word == "decision")).count();
+            if decisions > 1 {
+                out.push(super::unreadable_rule(&file));
+                continue;
+            }
             // Without a decision a rule allows.
             if let Some([Token::Text(decision)]) = argument("decision") && decision != "allow" { continue; }
             match argument("pattern").and_then(rule_commands) {
@@ -100,8 +113,7 @@ fn allow_rules(root: &Path) -> Vec<String> {
                 None => out.push(super::unreadable_rule(&file)),
             }
         }
-        let count = |signs: [char; 3]| tokens.iter().filter(|token| matches!(token, Token::Sign(sign) if signs.contains(sign))).count();
-        if count(['(', '[', '{']) != count([')', ']', '}']) { out.push(unknown(&file)); }
+        if !complete { out.push(unknown(&file)); }
     }
     out
 }
@@ -110,7 +122,7 @@ fn allow_rules(root: &Path) -> Vec<String> {
 #[derive(PartialEq)]
 enum Token { Text(String), Word(String), Sign(char) }
 
-fn rule_tokens(mut rest: &str) -> Vec<Token> {
+fn rule_tokens(mut rest: &str) -> Option<Vec<Token>> {
     let mut out = Vec::new();
     while let Some(first) = rest.chars().next() {
         match first {
@@ -122,11 +134,12 @@ fn rule_tokens(mut rest: &str) -> Vec<Token> {
                 let mut text = String::new();
                 while !rest.is_empty() && !rest.starts_with(&quote) {
                     let mut chars = rest.chars();
-                    let next = chars.next().filter(|c| *c != '\\').or_else(|| chars.next());
-                    text.extend(next);
+                    let ch = chars.next()?;
+                    let next = if ch == '\\' { chars.next()? } else { ch };
+                    text.push(next);
                     rest = chars.as_str();
                 }
-                rest = rest.strip_prefix(&quote).unwrap_or(rest);
+                rest = rest.strip_prefix(&quote)?;
                 out.push(Token::Text(text));
             }
             c if c.is_alphanumeric() || c == '_' => {
@@ -140,27 +153,55 @@ fn rule_tokens(mut rest: &str) -> Vec<Token> {
             }
         }
     }
-    out
+    Some(out)
 }
 
-/// The arguments of each `prefix_rule(…)`.
-fn rule_calls(tokens: &[Token]) -> Vec<Vec<&[Token]>> {
-    tokens.split(|token| matches!(token, Token::Word(word) if word == "prefix_rule")).skip(1).map(|call| {
-        let (mut arguments, mut start, mut depth) = (Vec::new(), 1, 0);
-        for (at, token) in call.iter().enumerate() {
-            match token {
-                Token::Sign('(' | '[' | '{') => depth += 1,
-                Token::Sign(')' | ']' | '}') => depth -= 1,
+/// Top-level `prefix_rule(…)` calls with stack-checked brackets. `false` when anything else appears.
+fn rule_calls(tokens: &[Token]) -> (Vec<Vec<&[Token]>>, bool) {
+    let (mut calls, mut i, mut complete) = (Vec::new(), 0, true);
+    while i < tokens.len() {
+        if !matches!(&tokens[i], Token::Word(word) if word == "prefix_rule")
+            || tokens.get(i + 1) != Some(&Token::Sign('('))
+        {
+            complete = false;
+            break;
+        }
+        let (mut arguments, mut stack, mut start) = (Vec::new(), vec![')'], i + 2);
+        let mut j = i + 2;
+        let mut closed = false;
+        while j < tokens.len() {
+            match &tokens[j] {
+                Token::Sign('(') => stack.push(')'),
+                Token::Sign('[') => stack.push(']'),
+                Token::Sign('{') => stack.push('}'),
+                Token::Sign(c @ (')' | ']' | '}')) => {
+                    if stack.pop() != Some(*c) {
+                        complete = false;
+                        break;
+                    }
+                    if stack.is_empty() {
+                        if start < j { arguments.push(&tokens[start..j]); }
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                }
+                Token::Sign(',') if stack.len() == 1 => {
+                    arguments.push(&tokens[start..j]);
+                    start = j + 1;
+                }
                 _ => {}
             }
-            if depth == 0 || depth == 1 && *token == Token::Sign(',') {
-                arguments.extend(call.get(start..at));
-                start = at + 1;
-            }
-            if depth == 0 { break; }
+            j += 1;
         }
-        arguments
-    }).collect()
+        if !closed {
+            complete = false;
+            break;
+        }
+        calls.push(arguments);
+        i = j;
+    }
+    (calls, complete)
 }
 
 /// The commands of a pattern: a list of words, or of lists of words to choose from.
@@ -664,6 +705,27 @@ mod tests {
         std::fs::remove_dir_all(root.join("rules")).unwrap();
         write("rules", "no folder");
         assert_eq!(own_allow_rules(&root), [unknown("rules"), unknown("config.toml")]);
+    }
+
+    #[test]
+    fn unrecognized_or_broken_rules_files_are_unknown() {
+        for (name, bytes, expect_unknown) in [
+            ("bad_utf8.rules", b"\xff\xfe".as_slice(), true),
+            ("swapped.rules", b")(", true),
+            ("mismatch.rules", b"prefix_rule(pattern=[\"git\"}])", true),
+            ("load.rules", b"load(\"other.rules\", \"prefix_rule\")", true),
+            ("garbage.rules", b"allow git push", true),
+            ("unclosed_str.rules", b"prefix_rule(pattern=[\"git)", true),
+            ("comments.rules", b"# comment only\n", false),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join(".codex");
+            let file = root.join("rules").join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            let expected = if expect_unknown { vec![unknown(&file)] } else { Vec::new() };
+            assert_eq!(own_allow_rules(&root), expected, "{name}");
+        }
     }
 
     fn write(dir: &Path, name: &str, lines: &[String]) -> PathBuf {

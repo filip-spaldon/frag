@@ -157,6 +157,8 @@ impl AgyDriver {
         let child = same_session.then(|| self.child_name(strings(&tool["toolCallId"]))).flatten();
         let input = raw_input(tool);
         let mut kind = if native_permission && valid_id { tool_kind(tool) } else { OwnedKind::Unknown };
+        let crew_tool = is_crew_tool(&kind)
+            || (native_permission && tool["name"] == "call_mcp_tool" && nonempty(&input["ServerName"]) == Some("frag-crew"));
         let cwd = field_string(input, &["Cwd", "cwd"]).map_or_else(
             || self.cwd.clone(), |cwd| self.cwd.join(cwd),
         );
@@ -174,6 +176,15 @@ impl AgyDriver {
             OwnedKind::Command(line) => line.as_str(),
             _ => note.as_deref().unwrap_or("Antigravity tool"),
         };
+        if child.is_some() && crew_tool {
+            if !answer_to.is_null() {
+                let deny = option(&params["options"], "reject_once");
+                let outcome = deny.map_or_else(cancelled, |id| json!({"outcome":{"outcome":"selected","optionId":id}}));
+                self.rpc.reply(answer_to, outcome)?;
+            }
+            self.events.push_back(DriverEvent::Refused { what: clipped_tail(what).to_owned(), reason: SUBAGENT_CREW_TOOL.into() });
+            return Ok(());
+        }
         let permission = Permission {
             raw_id: answer_to.clone(),
             allow: option(&params["options"], "allow_once"), deny: option(&params["options"], "reject_once"),
@@ -348,16 +359,23 @@ impl AgyDriver {
         if let Some(tokens) = usage(&result["usage"]).or(sample) {
             self.events.push_back(tokens.into());
         }
-        let error = nonempty(&frame["error"]["message"]);
-        if let Some(error) = error.filter(|error| limits::limited(error)) {
+        let error = (!frame["error"].is_null()).then(|| {
+            frame["error"]["message"].as_str().filter(|msg| !msg.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| {
+                match frame["error"]["code"].as_i64() {
+                    Some(code) => format!("Antigravity ACP error {code}"),
+                    None => "Antigravity ACP turn failed".into(),
+                }
+            })
+        });
+        if let Some(error) = error.as_deref().filter(|error| limits::limited(error)) {
             let resets_at = limits::reset_in(error, chrono::Utc::now().timestamp());
             self.events.push_back(DriverEvent::RateLimited { resets_at });
-        } else if let Some(error) = error {
+        } else if let Some(error) = error.as_deref() {
             self.events.push_back(DriverEvent::ProtocolError(clipped_tail(error).into()));
         }
         let text = self.take_text();
         let progress = std::mem::take(&mut self.progress);
-        let text = if let Some(error) = error { clipped_tail(error).into() }
+        let text = if let Some(error) = error.as_deref() { clipped_tail(error).into() }
             else if text.trim().is_empty() { progress }
             else { text };
         let refused = std::mem::take(&mut self.refused) || result["stopReason"] == "refusal";

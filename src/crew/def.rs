@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 /// The role the user talks to; every crew has it.
 pub const COORDINATOR: &str = "coordinator";
-const MAX_ROLES: usize = 8;
+pub const MAX_ROLES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -125,7 +125,10 @@ struct RoleTable {
     lean: Option<bool>,
 }
 
-fn role_name(name: &str) -> bool {
+/// What a role name has to be; crews made in Settings are held to it too.
+pub const NAME_RULE: &str = "a-z, 0-9, '-'; starts with a letter; at most 24";
+
+pub fn valid_name(name: &str) -> bool {
     name.len() <= 24
         && name.starts_with(|c: char| c.is_ascii_lowercase())
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -158,8 +161,8 @@ impl CrewDef {
         ensure!(lead.lean != Some(true), "the coordinator is never lean");
         ensure!(self.roles.len() <= MAX_ROLES, "a crew has at most {MAX_ROLES} roles");
         for (name, role) in &self.roles {
-            if !role_name(name) {
-                bail!("role name '{name}': use a-z, 0-9 and '-', start with a letter, at most 24 characters");
+            if !valid_name(name) {
+                bail!("role name '{name}': {NAME_RULE}");
             }
             ensure!(role.run != RunRule::AfterChanges || role.access != Access::Write,
                 "role '{name}': after_changes with access 'write' could loop");

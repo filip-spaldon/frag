@@ -955,6 +955,15 @@ pub fn save_crew(paths: &Paths, name: &str, crew: &CrewDef) -> Result<()> {
     })
 }
 
+/// Removes `[crews.<name>]` with its roles. Without its table `default` is the built-in crew.
+pub fn remove_crew(paths: &Paths, name: &str) -> Result<()> {
+    edit_config(paths, |doc| {
+        let crews = doc.get_mut("crews").and_then(toml_edit::Item::as_table_like_mut);
+        crews.and_then(|crews| crews.remove(name)).with_context(|| format!("config.toml has no crew '{name}' now"))?;
+        Ok(())
+    })
+}
+
 fn implicit_table() -> toml_edit::Item {
     let mut table = toml_edit::Table::new();
     table.set_implicit(true);

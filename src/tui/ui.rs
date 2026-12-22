@@ -2,7 +2,8 @@
 
 use super::input::{self, Input};
 use super::app::*;
-use super::role_form::{Field, RoleForm};
+use super::role_form::{self, Ask, Field, RoleForm};
+use crate::crew::def::COORDINATOR;
 use super::mouse::{self, Target};
 use super::selection::{self, Document, Region};
 use super::theme::{self, accent, bold, key, line, plain};
@@ -1758,13 +1759,14 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     }
     // The keys, the capture prompt and the preview take the bottom.
     let preview_h = if ih > 22 { 8 } else { 0 };
-    let ask = usize::from(st.capturing_key.is_some() || st.bypass.is_some());
+    // A name takes a second row for what is wrong with it.
+    let ask = usize::from(st.capturing_key.is_some() || st.ask.is_some()) + 2 * usize::from(st.name.is_some());
     let bot_gap = usize::from(ih > 6);
     let hints_h = usize::from(ih >= 2);
     let bottom_h = preview_h + ask + bot_gap + hints_h;
     let list_h = ih.saturating_sub(v.len() + bottom_h);
     let start = st.sel.saturating_sub(list_h.saturating_sub(1));
-    let browsing = st.capturing_key.is_none() && st.bypass.is_none();
+    let browsing = st.capturing_key.is_none() && st.ask.is_none() && st.name.is_none();
     if browsing {
         mouse::hit(inner, Target::Wheel);
         mouse::hit(mouse::row(inner, 0), Target::Cycle(active_tab, settings::Tab::ALL.len()));
@@ -1895,11 +1897,24 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             theme::warn().add_modifier(Modifier::BOLD),
         ));
     }
-    if let Some(crew) = &st.bypass {
-        v.push(Line::styled(
-            truncate(&format!("{crew}: Bypass never asks. y set · n next · esc stay"), w),
-            theme::warn().add_modifier(Modifier::BOLD),
-        ));
+    if let Some(ask) = &st.ask {
+        let question = match ask {
+            Ask::Bypass(crew) => format!("{crew}: Bypass never asks. y set · n next · esc stay"),
+            Ask::RemoveRole { crew, role } => format!("Remove role {role} from {crew}? y · esc"),
+            Ask::RemoveCrew(crew) if crew == "default" => "default: back to the built-in crew? y · esc".into(),
+            Ask::RemoveCrew(crew) => format!("Remove crew {crew}? y · esc"),
+        };
+        v.push(Line::styled(truncate(&question, w), theme::warn().add_modifier(Modifier::BOLD)));
+    }
+    let mut name_cursor = None;
+    if let Some(form) = &st.name {
+        let prefix = Line::styled(format!("{} ", form.label()), bold());
+        let (line, column) = form.input.layout_line(prefix, w, plain(), true);
+        name_cursor = column.map(|column| (column, v.len()));
+        v.push(line);
+        let problem = form.problem().unwrap_or_default();
+        let style = if form.input.text().is_empty() { theme::dim() } else { theme::err() };
+        v.push(Line::styled(truncate(&problem, w), style));
     }
     if bot_gap > 0 {
         v.push(Line::raw(""));
@@ -1910,6 +1925,10 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         } else {
             vec![("←→", "Tab", 1), ("↑↓", "Move", 2)]
         };
+        // The Crew tab has more keys of its own than fit beside these.
+        if st.tab == settings::Tab::Crew {
+            keys = vec![("←→", "Tab", 3), ("↑↓", "Move", 2)];
+        }
         if st.tab == settings::Tab::Config {
             keys.insert(0, ("m", if app.ctx.cfg.frag.mouse { "Mouse on" } else { "Mouse off" }, 0));
         }
@@ -1948,41 +1967,87 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 keys.push(("x", "Reset default", 1));
             }
         } else if st.tab == settings::Tab::Crew {
-            keys.push(("m", "Mode", 0));
-            keys.push(("enter", "Edit", 0));
+            if st.name.is_some() {
+                keys = vec![("enter", "Create", 0), ("esc", "Cancel", 0)];
+            } else if st.ask.is_some() {
+                keys = vec![("y", "Yes", 0), ("esc", "No", 0)];
+            } else {
+                match sel.map(|e| &e.kind) {
+                    Some(settings::Kind::Crew { crew }) => {
+                        keys.push(("m", "Mode", 0));
+                        keys.push(("n", "Role", 0));
+                        keys.push(("c", "Copy", 0));
+                        if app.ctx.cfg.crews.contains_key(crew) {
+                            keys.push(("x", "Remove", 0));
+                        }
+                        // A crew that does not load opens config.toml.
+                        if sel.is_some_and(|e| e.path.is_some()) {
+                            keys.push(("enter", "Edit", 1));
+                        }
+                    }
+                    Some(settings::Kind::CrewRole { role, .. }) => {
+                        keys.push(("enter", "Edit", 0));
+                        if role != COORDINATOR {
+                            keys.push(("x", "Remove", 0));
+                        }
+                        keys.push(("m", "Mode", 1));
+                    }
+                    _ => {}
+                }
+            }
         } else if sel.is_some_and(|e| e.path.is_some()) {
             keys.push(("enter", "Edit", 0));
         }
-        keys.push(("esc", "Close", 0));
+        // While a name or a yes is asked for, `esc` only leaves the question.
+        if st.name.is_none() && st.ask.is_none() {
+            keys.push(("esc", "Close", 0));
+        }
         let line = Line::from(fit_hints(&keys, w));
         mouse::hints(mouse::row(inner, v.len()), &line);
         v.push(line);
     }
     f.render_widget(Paragraph::new(v), inner);
+    input::place_cursor(f, inner, name_cursor.map(|(column, _)| column), name_cursor.map_or(0, |(_, row)| row));
 }
 
-/// The form of a crew role, in place of the tabs. The focused field stays in view.
+/// The form of a crew role, in place of the tabs. The focused field stays in view; the focused
+/// job opens into its own text, wrapped over the rows that are left.
 fn draw_role(f: &mut Frame, form: &RoleForm, catalog: &State<Vec<ModelInfo>>, inner: Rect) {
     let w = inner.width as usize;
     let ih = inner.height as usize;
     let fields = form.fields();
     let gap = usize::from(ih > fields.len() + 3);
-    let list_h = ih.saturating_sub(2 + gap + usize::from(form.error.is_some())).max(1);
+    let room = ih.saturating_sub(2 + gap + usize::from(form.error.is_some())).max(1);
     let at = fields.iter().position(|field| *field == form.field).unwrap_or(0);
-    let mut v = vec![Line::styled(truncate(&format!("{} · crew {}", form.role, form.crew), w), bold())];
+    let editing = form.field == Field::Job;
+    let text = form.job.text();
+    form.job_width.set(w.saturating_sub(3).max(1));
+    let rows = if editing { role_form::rows(text, form.job_width.get()) } else { Vec::new() };
+    let (row, column) = if editing { role_form::position(text, &rows, form.job.before_cursor().len()) } else { (0, 0) };
+    // The text gets what the other fields leave, and at least half of the rows.
+    let text_h = rows.len().min(room.saturating_sub(fields.len()).max(room / 2));
+    let list_h = if editing { room.saturating_sub(text_h).max(1) } else { room };
+    let new = if form.original.is_none() { "new · " } else { "" };
+    let mut v = vec![Line::styled(truncate(&format!("{} · {new}crew {}", form.role, form.crew), w), bold())];
     v.extend(std::iter::repeat_n(Line::raw(""), gap));
-    let mut cursor = None;
     for &field in fields.iter().skip(at.saturating_sub(list_h - 1)).take(list_h) {
         let label = format!("{field:?}");
         let active = field == form.field;
-        // Unfocused, the job shows from its start.
         if field == Field::Job && active {
-            let (line, column) = input_field(&label, &form.job, active, w, plain());
-            cursor = column.map(|column| (column, v.len()));
-            v.push(line);
+            v.push(Line::from(field_head(&label, active)));
         } else {
             let value = truncate(&form.value(field, catalog), w.saturating_sub(17));
             v.push(self::field(&label, value, active));
+        }
+    }
+    let mut cursor = None;
+    if editing {
+        let first = row.saturating_sub(text_h.saturating_sub(1));
+        for (i, &(start, end)) in rows.iter().enumerate().skip(first).take(text_h) {
+            if i == row {
+                cursor = Some((column + 2, v.len()));
+            }
+            v.push(Line::raw(format!("  {}", text[start..end].replace(char::is_control, " "))));
         }
     }
     if let Some(error) = &form.error {
@@ -1990,8 +2055,14 @@ fn draw_role(f: &mut Frame, form: &RoleForm, catalog: &State<Vec<ModelInfo>>, in
     }
     v.extend(std::iter::repeat_n(Line::raw(""), ih.saturating_sub(v.len() + 1)));
     v.truncate(ih.saturating_sub(1));
-    v.push(Line::from(fit_hints(&[("↑↓", "Field", 1), ("←→", "Change", 1), ("enter", "Save", 0), ("esc", "Back", 0)], w)));
+    let keys: &[(&str, &str, u8)] = if editing {
+        &[("↑↓", "Move", 2), ("alt+enter", "Newline", 1), ("enter", "Save", 0), ("esc", "Back", 0)]
+    } else {
+        &[("↑↓", "Field", 1), ("←→", "Change", 1), ("enter", "Save", 0), ("esc", "Back", 0)]
+    };
+    v.push(Line::from(fit_hints(keys, w)));
     f.render_widget(Paragraph::new(v), inner);
+    let cursor = cursor.filter(|&(_, row)| row + 1 < ih);
     input::place_cursor(f, inner, cursor.map(|(column, _)| column), cursor.map_or(0, |(_, row)| row));
 }
 

@@ -1,10 +1,91 @@
-//! The form of one crew role on the Settings Crew tab.
+//! What the Settings Crew tab asks: the form of a role, a new name, a yes or no.
 
 use super::input::Input;
-use crate::crew::def::{Access, COORDINATOR, RoleDef, RunRule};
+use super::ui::grapheme_cells;
+use crate::crew::def::{Access, COORDINATOR, NAME_RULE, RoleDef, RunRule, valid_name};
 use crate::live::{ModelInfo, State};
 use crate::model::AgentKind;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::cell::Cell;
+
+/// A step that waits for a yes.
+pub enum Ask {
+    Bypass(String),
+    RemoveRole { crew: String, role: String },
+    RemoveCrew(String),
+}
+
+pub enum NewName {
+    /// A role of this crew.
+    Role(String),
+    /// A copy of this crew.
+    Copy(String),
+}
+
+/// The name of a new role or crew, checked while it is typed.
+pub struct NameForm {
+    pub what: NewName,
+    pub input: Input,
+    taken: Vec<String>,
+}
+
+impl NameForm {
+    pub fn new(what: NewName, taken: Vec<String>) -> Self {
+        Self { what, input: Input::default(), taken }
+    }
+
+    pub fn label(&self) -> String {
+        match &self.what {
+            NewName::Role(crew) => format!("New role of {crew}:"),
+            NewName::Copy(from) => format!("Copy {from} as:"),
+        }
+    }
+
+    /// Why the name cannot be used.
+    pub fn problem(&self) -> Option<String> {
+        let name = self.input.text();
+        if !valid_name(name) {
+            Some(NAME_RULE.into())
+        } else {
+            self.taken.iter().any(|taken| taken == name).then(|| format!("'{name}' exists already"))
+        }
+    }
+}
+
+/// The rows of `text` on the screen, as byte ranges without the line break: broken at `\n` and
+/// wrapped at `width` columns, after a space where there is one.
+pub fn rows(text: &str, width: usize) -> Vec<(usize, usize)> {
+    let (mut rows, mut start, mut used, mut space) = (Vec::new(), 0, 0, None);
+    for (at, cells) in grapheme_cells(text) {
+        let c = text[at..].chars().next();
+        if c == Some('\n') || text[at..].starts_with("\r\n") {
+            rows.push((start, at));
+            let end = at + text[at..].find('\n').unwrap_or(0) + 1;
+            (start, used, space) = (end, 0, None);
+            continue;
+        }
+        if used + cells > width && at > start {
+            let cut = space.filter(|&cut| cut > start).unwrap_or(at);
+            rows.push((start, cut));
+            start = cut;
+            used = grapheme_cells(&text[start..at]).iter().map(|(_, cells)| cells).sum();
+            space = None;
+        }
+        used += cells;
+        if c == Some(' ') {
+            space = Some(at + 1);
+        }
+    }
+    rows.push((start, text.len()));
+    rows
+}
+
+/// The row of `cursor` and its column.
+pub fn position(text: &str, rows: &[(usize, usize)], cursor: usize) -> (usize, usize) {
+    let row = rows.iter().rposition(|&(start, _)| start <= cursor).unwrap_or(0);
+    let column = grapheme_cells(&text[rows[row].0..cursor]).iter().map(|(_, cells)| cells).sum();
+    (row, column)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
@@ -22,7 +103,11 @@ pub struct RoleForm {
     pub crew: String,
     pub role: String,
     def: RoleDef,
+    /// The role as it was when the form opened; None for a new one.
+    pub original: Option<RoleDef>,
     pub job: Input,
+    /// Columns of the job's text on the screen, for `↑↓`.
+    pub job_width: Cell<usize>,
     pub field: Field,
     pub error: Option<String>,
 }
@@ -37,7 +122,15 @@ fn step<T: PartialEq + Clone>(options: &[T], current: &T, by: isize) -> T {
 impl RoleForm {
     pub fn new(crew: String, role: String, def: RoleDef) -> Self {
         let job = Input::from(def.job.clone());
-        Self { crew, role, def, job, field: Field::Agent, error: None }
+        let original = Some(def.clone());
+        Self { crew, role, def, original, job, job_width: Cell::new(60), field: Field::Agent, error: None }
+    }
+
+    /// The form of a role that is not saved yet.
+    pub fn added(crew: String, role: String) -> Self {
+        let def = RoleDef { agent: AgentKind::Codex, model: String::new(), effort: String::new(), job: String::new(),
+            access: Access::Read, run: RunRule::OnRequest, subagents: true, lean: None };
+        Self { original: None, ..Self::new(crew, role, def) }
     }
 
     pub fn agent(&self) -> AgentKind {
@@ -58,7 +151,9 @@ impl RoleForm {
 
     /// The role as the form has it.
     pub fn result(&self) -> RoleDef {
-        RoleDef { job: self.job.trim().to_string(), ..self.def.clone() }
+        // An untouched job stays as written, also with the line break a TOML block ends with.
+        let job = if self.job.text() == self.def.job { self.def.job.clone() } else { self.job.trim().to_string() };
+        RoleDef { job, ..self.def.clone() }
     }
 
     /// What a field shows, with the state of the agent's catalog for model and effort.
@@ -84,7 +179,7 @@ impl RoleForm {
                 Some(on) => yes(on).into(),
                 None => format!("default ({})", yes(def.is_lean())),
             },
-            Field::Job => self.job.to_string(),
+            Field::Job => self.job.text().replace(char::is_control, " "),
         }
     }
 
@@ -92,10 +187,15 @@ impl RoleForm {
     pub fn key(&mut self, key: KeyEvent, agents: &[AgentKind], catalog: &State<Vec<ModelInfo>>) {
         let fields = self.fields();
         let at = fields.iter().position(|f| *f == self.field).unwrap_or(0);
+        let job = self.field == Field::Job;
         match key.code {
+            KeyCode::Up if job && self.job_row(-1) => {}
+            KeyCode::Down if job => _ = self.job_row(1),
             KeyCode::Up | KeyCode::BackTab => self.field = fields[at.saturating_sub(1)],
             KeyCode::Down | KeyCode::Tab => self.field = fields[(at + 1).min(fields.len() - 1)],
-            _ if self.field == Field::Job => {
+            KeyCode::Enter if job => self.insert("\n"),
+            KeyCode::Char('j') if job && key.modifiers.contains(KeyModifiers::CONTROL) => self.insert("\n"),
+            _ if job => {
                 self.job.key_line(key);
                 self.error = None;
             }
@@ -103,6 +203,39 @@ impl RoleForm {
             KeyCode::Right | KeyCode::Char(' ') => self.change(1, agents, catalog),
             _ => {}
         }
+    }
+
+    fn insert(&mut self, text: &str) {
+        let at = self.job.before_cursor().len();
+        if self.job.replace(at..at, text) {
+            self.error = None;
+        }
+    }
+
+    /// Text pasted into the job keeps its lines.
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', " ");
+        self.insert(&text.replace(|c: char| c.is_control() && c != '\n', ""));
+    }
+
+    /// Moves the cursor a row up or down in the job; false when there is none.
+    fn job_row(&mut self, by: isize) -> bool {
+        let text = self.job.text();
+        let rows = rows(text, self.job_width.get());
+        let (row, column) = position(text, &rows, self.job.before_cursor().len());
+        let Some(to) = row.checked_add_signed(by).filter(|&to| to < rows.len()) else { return false };
+        let (start, end) = rows[to];
+        let mut used = 0;
+        let cells = grapheme_cells(&text[start..end]);
+        let at = cells.iter().find(|(_, cells)| {
+            used += cells;
+            used > column
+        });
+        // Where a row is only wrapped, its end is the start of the next one.
+        let wrapped = rows.get(to + 1).is_some_and(|&(next, _)| next == end);
+        let last = if wrapped { cells.last().map_or(0, |&(at, _)| at) } else { end - start };
+        self.job.place(start + at.map_or(last, |&(at, _)| at));
+        true
     }
 
     fn change(&mut self, by: isize, agents: &[AgentKind], catalog: &State<Vec<ModelInfo>>) {

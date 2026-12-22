@@ -557,14 +557,22 @@ outgoing `[[wikilinks]]` and backlinks) and scrubbed body without recording an a
 `★` badges) and are read-only locally (`path: None`).
 
 On the **Crew** tab each crew has a row with its mode, followed by its roles, the Coordinator first.
+On a crew row `n` adds a role (a name, then its form, with agent Codex, access `read`, run on request;
+nothing is written before the form is saved) and `c` copies the crew under a new name. Names are
+checked while typed against the rule of role names, also for crews, and must be new. `x` removes a
+role or a crew after `y` (`esc` keeps it); the Coordinator cannot be removed, and removing
+`[crews.default]` brings the built-in crew back.
 `m` changes the mode of the crew (`ask`, `edits`, `auto`, `plan`, `bypass`); Bypass asks first
 (`y` set, `n` next mode, `esc` stay). `enter` on a role opens its form: agent, model, effort,
 access, run, subagents (Claude only), lean and job; the Coordinator has no access, run or lean field.
-`↑↓` choose the field, `←→` change it (the job is typed), `enter` saves, `esc` goes back. Models and
+`↑↓` choose the field, `←→` change it, `enter` saves, `esc` goes back. The focused job field opens
+into its own wrapped text: `↑↓` move in it, `alt+enter` or `ctrl+j` break the line, a paste keeps its
+lines. Models and
 efforts come live from the agent; a failed fetch shows `unavailable` with its reason. Saving writes
 the whole crew to `config.toml` and keeps comments and other tables; an invalid crew is not written.
-A crew that does not load shows why, and `enter` opens `config.toml`. Roles and crews are added and
-removed in `config.toml`.
+A role that changed in `config.toml` while its form was open is not overwritten; every other change
+is made to the file as it is then. A crew that does not load shows why, and `enter` opens
+`config.toml`.
 
 ### 16.2 Setup (`frag setup`)
 

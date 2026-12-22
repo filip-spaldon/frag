@@ -6,8 +6,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 
 ### Added
 - Crews defined as data (`[crews.<name>]` in `config.toml`) with a built-in `default` crew, and a
-  Settings tab `Crew` to change the mode and each role's agent, model, effort, access, run rule and
-  job. The old `[crew]` table is ignored with a notice.
+  Settings tab `Crew` to add, copy and remove crews and roles and to change the mode and each role's
+  agent, model, effort, access, run rule and job. The old `[crew]` table is ignored with a notice.
 - `frag-server`: idempotent session upload and tombstone deletion by source
   (`/v1/workspaces/{ws}/sessions/by-source/{source}`), unified text search over notes and session
   turns (`POST /v1/workspaces/{ws}/search`), and deterministic 6,000-character workspace project

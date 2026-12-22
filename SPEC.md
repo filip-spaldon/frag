@@ -6,7 +6,7 @@ Status: draft v0.1 · 2026-11-27
 
 frag is a single-binary TUI/CLI that is the source of truth for AI coding-agent sessions.
 It lists, searches, archives and deletes indexed sessions from Claude Code, Codex and
-Antigravity.
+Antigravity, opens them in any of these agents and runs the agents together as a crew.
 
 ## 2. Goals
 
@@ -58,7 +58,7 @@ frag must not change how Claude Code or Codex behave, and must not change their 
 
 | Term | Meaning |
 |---|---|
-| Agent | A coding-agent CLI: `claude`, `codex`. |
+| Agent | A coding-agent CLI: `claude`, `codex`, `agy`. |
 | Native session | The agent's own session: a Claude JSONL file, a Codex rollout file. |
 | Segment | One native session as known to frag. |
 | frag session | Logical session: an ordered chain of segments across agents, e.g. `claude:a1 → codex:b2 → claude:c3`. The unit shown in the TUI. |
@@ -1098,7 +1098,7 @@ the non-invasive model:
 ### 16.5 Crew
 
 A crew is a session in which one agent, the Coordinator, talks with the user and gives jobs to other agents. It runs
-in a process of its own (§16.6), reached from the list (§14) and with `frag crew` (§15); its full window is still to come. The index skips
+in a process of its own (§16.6), reached from the list (§14) and with `frag crew` (§15). The index skips
 the native sessions of all roles but the Coordinator's, which is an ordinary linked session.
 
 A crew is data (`src/crew/def.rs`): `[crews.<name>]` with `mode` (default `auto`) and

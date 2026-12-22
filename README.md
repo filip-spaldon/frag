@@ -1,34 +1,22 @@
 # frag
 
-A terminal session hub for AI coding agents. frag runs **Claude Code**, **Codex** and
-**Google Antigravity (`agy`)** in its own agent homes, gives them one shared layer of
-instructions, skills, subagents, memory, MCP servers and settings, and keeps a single session
-history across all of them. frag runs agents as headless crew roles or directly through
-`frag <agent>`. The TUI continues any session, including an old one, as a crew.
+A terminal hub for AI coding agents. frag opens **Claude Code**, **Codex** and **Google
+Antigravity (`agy`)** as you installed them, keeps one history across all three, and lets them work
+together as a crew. A session begun in one agent goes on in another with a handoff.
 
 ## Features
 
-- **Crew.** A team of agent roles (Coordinator, Planner, Executor, Tester, Reviewer) works on one
-  goal in your folder, with tracked changes, approvals and undo. See [Crew](#crew).
-- **Session history.** List, search and read sessions from all supported agents. Older
-  multi-agent sessions retain their full indexed history. Tool outputs are available through
-  the MCP tools `history_search`, `history_show` and `history_tool_output`.
-- **Shared layer** in `~/.config/frag` (a git repo of its own): `AGENTS.md` plus per-agent
-  overlays, skills, subagents, memory, shared MCP servers (secrets kept in an untracked
-  `mcp.local.toml`) and agent settings.
-- **Separate agent homes.** frag runs agents with `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and a
-  separate Antigravity profile. Your own `~/.claude`, `~/.codex` and `~/.gemini` are only read
-  (by `frag setup`) and never written.
-- **TUI**: session list with sorting and filters, grouped full-text search, session detail
-  and a settings modal. It adapts to narrow and low terminals.
-- **Per-role choices**: agent, model and effort per crew role, with role defaults and presets in
-  `config.toml` (Settings, Roles tab). Model and effort pickers use live agent catalogs.
-- **Usage**. Press `u` or run `frag usage` for live subscription quotas and local usage stats.
-  Quotas and catalogs have no disk cache. frag's curl calls ignore `~/.curlrc`.
-- **Curation**: subagent runs, one-shot `-p`/`exec` calls and empty sessions are hidden by
-  default (`frag ls --all` shows them). Deletion goes to a trash first.
-- **Team workspaces** (optional): share memory notes, sessions and read-only crew snapshots
-  through a self-hosted `frag-server`. See [Team workspaces](#team-workspaces).
+- **One history.** List, search and read the sessions of all agents. Agents reach it through frag's
+  MCP server. A new store starts empty; `frag import` brings older sessions in one by one.
+- **Any session in any agent.** Each agent keeps its own native session. A new agent gets a short
+  handoff; when you return to an earlier one, its session resumes with the news since then.
+- **Background.** Agents and crews run in processes of their own. `ctrl+]` returns to the list, and
+  closing frag stops nothing. Inside herdr each one opens in its own tab.
+- **Crew.** A Coordinator you talk to and roles of any agent, defined once. See [Crew](#crew).
+- **Shared rules, skills and memory** in `~/.agents`, used by all agents. See [Setup](#setup).
+- **Usage.** `u` or `frag usage` shows live subscription quotas and local usage.
+- **Team workspaces** (optional): share memory notes, sessions and crews through a self-hosted
+  `frag-server`. See [Team workspaces](#team-workspaces).
 
 ## Requirements
 
@@ -51,23 +39,36 @@ Beta versions are marked as pre-releases. To build one, pass its tag, for exampl
 
 ## Getting started
 
+Install and log in to the agents themselves first; frag uses their normal homes and logins.
+
 ```sh
-frag setup    # choose agents and what to copy from your own agents
-frag login    # log in to frag's home of each agent (separate from your own login)
+frag setup    # register frag in the agents: shows every change and asks first
 frag          # open the TUI
 ```
 
 Other commands:
 
 ```sh
-frag login [agent]                     # log in to frag's home of an agent
-frag claude                           # open Claude directly (also frag codex, frag agy)
+frag open --agent codex [session]      # open a session, or a new one, in this terminal
 frag ls / frag search <text> / frag show <id>
-frag doctor                            # versions, formats, protected paths
+frag import --list                     # older native sessions of this folder
+frag doctor                            # versions, formats, registration, protected paths
 ```
 
-In the TUI press `?` for help, `,` for settings, or `n` for a new crew. Press `Enter` on an old
-session to choose roles and continue it as a crew. In the console, use `F1` for help while typing.
+In the TUI press `?` for help, `,` for settings, `n` for a new session and `enter` to open one:
+choose Claude, Codex, Agy or a crew. `ctrl+]` leaves a running agent and returns to the list.
+
+### Setup
+
+`frag setup` adds frag's MCP server to each agent, lets the agents use frag's reading tools without
+asking, links the skills in `~/.agents/skills`, points Claude's memory to `~/.agents/memory` and
+turns Codex's own memory off. It backs up each file first. `frag setup --undo` takes back what it
+added and leaves what you changed later. Outside setup, frag never writes agent configuration, and
+it never changes an agent's transcripts or databases.
+
+Rules files are yours: setup only names agents that do not read `~/.agents/AGENTS.md`.
+
+### Mouse and clipboard
 
 Mouse input is on by default. Click a session to select it and double-click to open it. Click
 tabs, fields, visible shortcut labels and Chat headings directly. The wheel scrolls the pane
@@ -88,68 +89,76 @@ Hold Shift while dragging for native terminal selection where supported. To swit
 input and selection off or back on, open Settings with `,`, select Config and press `m`.
 The change takes effect immediately and is saved as `mouse` under `[frag]` in `config.toml`.
 
-Use the direct commands if the TUI or a crew is unavailable. Each forwards agent arguments
-as given, for example `frag claude --resume` or `frag codex --help`. Direct launches use
-the agent's own interface and approvals with frag's shared settings, history and memory.
-If the shared layer fails to sync, frag warns and starts the agent with its existing home.
-
 ## Crew
 
-A crew is a team of agents that works on one task in your folder. A Coordinator routes the work,
-an optional Planner writes the plan, an Executor edits, an optional Tester tries each change and
-an optional Reviewer reads it. Every role has its own agent, model and effort. frag keeps the
-session, the history and the shared layer; the agents only execute.
+A crew is a session in which you talk to one agent, the Coordinator. It does small things itself and
+gives larger jobs to its roles, one at a time. Each role is a full agent with its own session, and
+may use its own subagents.
 
-Start one in the TUI with `n` (pick folder, changes mode, approvals and preset), then type the
-goal in the console. `enter` on an older session continues it as a crew. From the CLI:
+Press `n` or open a session, and choose the crew. From the CLI:
 
 ```sh
-frag crew new --preset default --changes snapshots --prompt "add a --json flag"
-frag crew ls                           # crews, newest activity first
-frag crew show <id> | frag crew log <id> [--follow]
-frag crew message <id> "also update the docs"   # start with @role to address another role
-frag crew answer <id> <request> <text>  # answer a question, or allow/deny a request
-frag crew run-tasks <id> 2 3           # run proposed tasks (the console's /fix 2 3)
-frag crew pause|resume|stop <id>
-frag crew run <id>                     # continue a stopped or paused crew in the foreground
-frag crew undo <id> <task> --confirm undo
-frag crew finish <id> merge|keep|discard
+frag crew new "add a --json flag"      # make a crew in this folder
+frag crew open <id>                    # its window
+frag crew say <id> "also the docs"
+frag crew answer <id> <question> once|crew|no [reason]
+frag crew ls | log <id> | stop <id>
 ```
 
-Presets: `default` (all five roles), `cheap` (Coordinator, Executor, Reviewer on cheaper models)
-and `review-only` (reviews current changes, no Planner). Save your own with `ctrl+s`; they go to
-`[crew.presets.<name>]` in `config.toml`.
+The window shows one answer per message and one line per role. `enter` opens the details, `c` the
+changes, `/` the commands and the Coordinator's skills.
 
-The console shows Chat, Plan, Diff and Roles. Diff previews edits while the Executor works.
+**Modes** hold for every role and can change while the crew works (`shift+tab`):
 
-- Approvals default to `auto`. `ask` shows a card for permission requests. Deny is preselected.
-  `bypass` requires typing `bypass`.
-- Planner and Reviewer are read-only. The Coordinator has no file tools.
-- Changes are tracked: `snapshots` (private store, per task or file undo), `git` (a branch
-  `frag/<session>`, one commit per accepted task, never pushed) or `off`. Undo and discarding
-  a branch need typed confirmation. In Git mode, frag names new protected files and leaves
-  them out of commits, including `.env`, `.ssh`, agent directories and build output such as
-  `target`.
-- A crew has no token or time limit. A rate-limited role waits for its reset. Other roles can
-  keep working.
-- A review-only crew proposes fixes as tasks. They run only when you choose them (`/fix` in the
-  console, `frag crew run-tasks` from the CLI).
+| Mode | Asks |
+|---|---|
+| Ask | before edits and commands |
+| Edits | before everything but edits in the project |
+| Auto (default) | when a step is doubtful |
+| Plan | never edits; reads and proposes |
+| Bypass | never; must be confirmed |
+
+A question from any role appears in the window: once, until the crew ends, or no with a reason. Allow
+rules you gave Codex or Agy yourself apply before frag is asked; `frag doctor` lists them.
+
+**Changes.** In a git project the crew works on your current branch, also with uncommitted changes,
+and makes no branches or commits of its own. Changes outside git, such as in `~/.config` or
+`/usr/local/bin`, are recorded as diffs and can be undone. A file that a script changes in a place
+its command does not name can be missed.
+
+**Your own crews** go to `~/.config/frag/config.toml`:
+
+```toml
+[crews.small]
+mode = "auto"
+
+[crews.small.roles.coordinator]
+agent = "claude"
+
+[crews.small.roles.executor]
+agent = "codex"
+job = "Makes the changes."
+access = "write"
+
+[crews.small.roles.tester]
+agent = "agy"
+job = "Runs the tests."
+access = "tests"
+run = "after_changes"
+```
 
 ## Memory
 
-Out of the box, frag gives Claude, Codex and Agy a shared memory system with zero extra setup:
-
-- **Curated Markdown wiki** in `~/.config/frag/memory/` (git-tracked, pinned by default) plus
-  **local session episodes** in `~/.local/share/frag/memory/episodes/` (mode `0700`, outside git).
-- **Derived SQLite FTS5 / graph / decay index** inside `frag.db`, with diacritic-insensitive
-  matching, `[[wikilinks]]` 1-hop expansion, salience/time decay and automatic secret redaction.
-- **Automatic work capture** on `frag memory capture` and `frag watch` idle (zero-LLM episode
-  plus detached background extraction when enabled), shared across agents via MCP tools
-  (`project_brief`, `memory_query`, `memory_read`, `memory_write`).
+All agents share one memory, plain Markdown notes in `~/.agents/memory`. frag indexes them for
+search (keywords, links and age) and offers them to the agents through its MCP tools
+(`project_brief`, `memory_query`, `memory_read`, `memory_write`). Short records of finished sessions
+stay outside it, in `~/.local/share/frag/memory/episodes`. Secrets are removed before anything is
+stored.
 
 Useful commands:
 
 ```sh
+frag memory merge [--apply]            # bring older memory folders together (reports only)
 frag memory search <query>             # project-aware hybrid search
 frag memory ls [--stale]               # list indexed notes and retention
 frag memory capture [--llm]            # capture episodes from sessions
@@ -246,18 +255,15 @@ redacts it with `--redact`). The server scans every write again. Details are in
 
 ## Data locations
 
-| Path | Content | In git |
-|---|---|---|
-| `~/.config/frag` | shared layer: instructions, skills, memory, MCP, settings | yes, your own repo |
-| `~/.local/share/frag/frag.db` | session index, memory index and full-text search | no |
-| `~/.local/share/frag/memory/episodes` | auto-captured local session episodes | no |
-| `~/.local/share/frag/env/<agent>` | frag's agent homes, including logins and transcripts | no |
-| `~/.local/share/frag/snapshots` | private change stores of crews in snapshots mode | no |
-| `~/.local/share/frag/crew-images` | images attached to crew messages | no |
-| `~/.local/share/frag/workspaces`, `quarantine` | team workspace caches, blocked secret captures | no |
+| Path | Content |
+|---|---|
+| `~/.config/frag` | frag's settings and your crews |
+| `~/.agents` | rules, skills and memory shared by all agents |
+| `~/.local/share/frag` | index, session records, recorded changes, team caches |
+| `~/.local/state/frag` | log, and what `frag setup --undo` takes back |
 
-The index and agent homes contain full transcripts, which may include secrets from command
-output. Keep them out of version control.
+The index holds the text of your sessions, which may include secrets from command output. Keep it out
+of version control.
 
 ## Status
 

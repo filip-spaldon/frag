@@ -8,7 +8,9 @@ use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
 use crate::trash;
 use crate::config::{AccessRole, KeyAction, RemoteWorkspaceCfg, format_key_event};
+use crate::crew::def::{CrewDef, Mode};
 use crate::settings::{self, Tab};
+use super::role_form::{Field, RoleForm};
 use crate::live::{Live, Need, State};
 use crate::usage::{self, AgentUsage};
 use crate::workspace::{self, LivePushOutcome, PublishNoteInput, PullOrResumeOutcome, ShareSessionOpts, TurnTimestamp};
@@ -281,6 +283,10 @@ pub struct SettingsForm {
     pub memory_filter: settings::MemoryFilter,
     /// When `Some`, the next key press replaces this action's keybinding.
     pub capturing_key: Option<KeyAction>,
+    /// The open form of a crew role.
+    pub role: Option<RoleForm>,
+    /// The crew that gets the mode Bypass after a yes.
+    pub bypass: Option<String>,
 }
 
 /// Live Gate 1 (`frag-privacy`) pre-flight status shown in the Publish dialog.
@@ -392,7 +398,7 @@ impl SettingsForm {
     }
 
     pub fn with_filter(ctx: &Ctx, tab: Tab, sel: usize, memory_filter: settings::MemoryFilter) -> Self {
-        let mut f = SettingsForm { tab, sel, entries: Vec::new(), memory_filter, capturing_key: None };
+        let mut f = SettingsForm { tab, sel, entries: Vec::new(), memory_filter, capturing_key: None, role: None, bypass: None };
         f.reload(ctx);
         f
     }
@@ -1028,6 +1034,7 @@ impl App {
     }
 
     pub fn with_cwd(ctx: Ctx, cwd: String) -> Self {
+        let msg = ctx.cfg.crew_notice().map(|text| Msg { text: text.into(), err: false });
         let mut a = App {
             mouse: Default::default(),
             ctx,
@@ -1044,7 +1051,7 @@ impl App {
             search_back: None,
             search: None,
             dialog: None,
-            msg: None,
+            msg,
             busy: None,
             quit: false,
             pending: None,
@@ -1344,6 +1351,9 @@ impl App {
 
     pub(super) fn on_paste(&mut self, text: &str) {
         match &mut self.dialog {
+            Some(Dialog::Settings(SettingsForm { role: Some(form), .. })) if form.field == Field::Job => {
+                if form.job.paste(text) { form.error = None; }
+            }
             Some(Dialog::Publish(form)) if form.field == 1 => {
                 if form.topics_input.paste(text) {
                     form.error = None;
@@ -2625,7 +2635,21 @@ impl App {
             self.dialog = Some(Dialog::Settings(f));
             return;
         }
+        if f.role.is_some() {
+            self.role_key(&mut f, k);
+            self.dialog = Some(Dialog::Settings(f));
+            return;
+        }
         if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            self.dialog = Some(Dialog::Settings(f));
+            return;
+        }
+        if let Some(crew) = f.bypass.take() {
+            match k.code {
+                KeyCode::Char('y') => self.set_mode(&mut f, &crew, Mode::Bypass),
+                KeyCode::Char('n') => self.set_mode(&mut f, &crew, Mode::Ask),
+                _ => {}
+            }
             self.dialog = Some(Dialog::Settings(f));
             return;
         }
@@ -2639,6 +2663,10 @@ impl App {
         };
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char(',') => return,
+            KeyCode::Char('m') if f.tab == Tab::Crew => self.next_mode(&mut f),
+            KeyCode::Enter | KeyCode::Char('e') if matches!(f.entries.get(f.sel).map(|e| &e.kind), Some(settings::Kind::CrewRole { .. })) => {
+                self.open_role(&mut f);
+            }
             KeyCode::Char('m') if f.tab == Tab::Config => {
                 let enabled = !self.ctx.cfg.frag.mouse;
                 match crate::config::set_mouse(&self.ctx.paths, enabled) {
@@ -2859,6 +2887,71 @@ impl App {
         self.dialog = Some(Dialog::Settings(f));
     }
 
+    fn next_mode(&mut self, f: &mut SettingsForm) {
+        let Some(settings::Kind::Crew { crew } | settings::Kind::CrewRole { crew, .. }) = f.entries.get(f.sel).map(|e| e.kind.clone()) else { return };
+        match CrewDef::load(&self.ctx.cfg, &crew) {
+            Ok(def) => {
+                let at = Mode::ALL.iter().position(|m| *m == def.mode).unwrap_or(0);
+                match Mode::ALL[(at + 1) % Mode::ALL.len()] {
+                    Mode::Bypass => f.bypass = Some(crew),
+                    mode => self.set_mode(f, &crew, mode),
+                }
+            }
+            Err(error) => self.error(format!("{error:#}")),
+        }
+    }
+
+    fn set_mode(&mut self, f: &mut SettingsForm, crew: &str, mode: Mode) {
+        match self.change_crew(crew, |def| def.mode = mode) {
+            Ok(()) => {
+                f.reload(&self.ctx);
+                self.info(format!("{crew}: mode {}", mode.as_str()));
+            }
+            Err(error) => self.error(format!("{error:#}")),
+        }
+    }
+
+    /// Changes the crew as `config.toml` has it now and saves it.
+    fn change_crew(&mut self, crew: &str, change: impl FnOnce(&mut CrewDef)) -> Result<()> {
+        self.reload_config()?;
+        let mut def = CrewDef::load(&self.ctx.cfg, crew)?;
+        change(&mut def);
+        crate::config::save_crew(&self.ctx.paths, crew, &def)?;
+        self.reload_config()
+    }
+
+    fn open_role(&mut self, f: &mut SettingsForm) {
+        let Some(settings::Kind::CrewRole { crew, role }) = f.entries.get(f.sel).map(|e| e.kind.clone()) else { return };
+        match CrewDef::load(&self.ctx.cfg, &crew) {
+            Ok(mut def) => {
+                if let Some(def) = def.roles.remove(&role) {
+                    f.role = Some(RoleForm::new(crew, role, def));
+                }
+            }
+            Err(error) => self.error(format!("{error:#}")),
+        }
+    }
+
+    fn role_key(&mut self, f: &mut SettingsForm, k: KeyEvent) {
+        let Some(mut form) = f.role.take() else { return };
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                let (name, role) = (form.role.clone(), form.result());
+                match self.change_crew(&form.crew, |def| { def.roles.insert(name, role); }) {
+                    Ok(()) => {
+                        f.reload(&self.ctx);
+                        self.info(format!("saved {} of crew {}", form.role, form.crew));
+                        return;
+                    }
+                    Err(error) => form.error = Some(format!("{}", error.root_cause())),
+                }
+            }
+            _ => form.key(k, &self.ctx.cfg.enabled_agents(), self.live.models(form.agent())),
+        }
+        f.role = Some(form);
+    }
+
     fn publish_key(&mut self, mut f: PublishForm, k: KeyEvent) {
         match k.code {
             KeyCode::Esc => {
@@ -2988,6 +3081,9 @@ impl App {
             && !matches!(self.live.models(agy), State::Ready(..))
         {
             need.models.push(agy);
+        }
+        if let Some(Dialog::Settings(SettingsForm { role: Some(form), .. })) = &self.dialog {
+            need.models.push(form.agent());
         }
         need.quota.retain(|agent| enabled.contains(agent));
         self.live.tick(&self.ctx.paths, &self.ctx.cfg, &need, now);

@@ -3013,3 +3013,145 @@ fn detail_enter_is_ignored_and_preserves_scroll() {
     let Screen::Detail(d) = &f.app.screen else { panic!("expected Detail") };
     assert_eq!(d.scroll, 3, "Enter in Detail must be ignored until the new open dialog exists");
 }
+
+fn open_crew_tab(app: &mut App) {
+    app.on_key(ch(','));
+    while !matches!(&app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Crew) {
+        app.on_key(code(KeyCode::Right));
+    }
+}
+
+fn select_row(app: &mut App, name: &str) {
+    let Some(Dialog::Settings(st)) = &mut app.dialog else { panic!("expected settings") };
+    st.sel = st.entries.iter().position(|e| e.name.trim() == name).unwrap();
+}
+
+/// Ticks until the catalog the open form asked for has arrived.
+fn catalog(app: &mut App, agent: AgentKind) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut now = 1_800_000_000_000;
+    while matches!(app.live.models(agent), crate::live::State::Loading) {
+        assert!(std::time::Instant::now() < end, "no catalog");
+        app.tick_live(now);
+        now += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn saved_crew(app: &App) -> crate::crew::def::CrewDef {
+    crate::crew::def::CrewDef::load(&Config::load(&app.ctx.paths).unwrap(), "default").unwrap()
+}
+
+#[test]
+fn settings_crew_tab_lists_crews_and_changes_the_mode() {
+    use crate::crew::def::Mode;
+    let mut f = fx();
+    open_crew_tab(&mut f.app);
+    let out = render(&mut f.app, 120, 30);
+    for text in ["default", "mode auto", "coordinator", "planner", "executor", "tester", "reviewer", "after changes"] {
+        assert!(out.contains(text), "{text}:\n{out}");
+    }
+    f.app.on_key(ch('m'));
+    assert_eq!(saved_crew(&f.app).mode, Mode::Plan);
+    // Bypass is only set after a yes; 'n' goes on to the next mode.
+    f.app.on_key(ch('m'));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Bypass"), "{out}");
+    assert_eq!(saved_crew(&f.app).mode, Mode::Plan);
+    f.app.on_key(code(KeyCode::Esc));
+    assert_eq!(saved_crew(&f.app).mode, Mode::Plan);
+    assert!(matches!(f.app.dialog, Some(Dialog::Settings(_))));
+    f.app.on_key(ch('m'));
+    f.app.on_key(ch('y'));
+    assert_eq!(saved_crew(&f.app).mode, Mode::Bypass);
+    f.app.on_key(ch('m'));
+    assert_eq!(saved_crew(&f.app).mode, Mode::Ask);
+    for (w, h) in [(60, 16), (160, 8), (50, 30)] {
+        render(&mut f.app, w, h);
+    }
+}
+
+#[test]
+fn crew_role_form_takes_models_and_efforts_from_the_agent() {
+    use crate::live::{ModelInfo, tests::Fake};
+    let mut f = fx();
+    let fake = std::sync::Arc::new(Fake::default());
+    fake.catalogs.lock().unwrap().insert(AgentKind::Codex, vec![
+        ModelInfo { id: "gpt-a".into(), efforts: vec!["low".into(), "high".into()], default: true, ..Default::default() },
+        ModelInfo { id: "gpt-b".into(), efforts: vec!["medium".into()], ..Default::default() },
+    ]);
+    f.app.live = crate::live::Live::with(fake);
+    open_crew_tab(&mut f.app);
+    select_row(&mut f.app, "executor");
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("Model") && out.contains("loading"), "{out}");
+    catalog(&mut f.app, AgentKind::Codex);
+    // Model, then the efforts of that model.
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(code(KeyCode::Down));
+    f.app.on_key(code(KeyCode::Right));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("gpt-b") && out.contains("medium"), "{out}");
+    // The job is typed; 'q' and ',' are text there, and a paste lands there.
+    for _ in 0..8 {
+        f.app.on_key(code(KeyCode::Down));
+    }
+    f.app.on_key(ch('q'));
+    f.app.on_key(ch(','));
+    f.app.on_paste(" now");
+    for (w, h) in [(60, 16), (160, 8), (50, 30)] {
+        render(&mut f.app, w, h);
+    }
+    f.app.on_key(code(KeyCode::Enter));
+    let role = saved_crew(&f.app).roles["executor"].clone();
+    assert_eq!((role.model.as_str(), role.effort.as_str()), ("gpt-b", "medium"));
+    assert!(role.job.ends_with("q, now"), "{}", role.job);
+    assert!(matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.role.is_none()));
+}
+
+#[test]
+fn crew_role_form_shows_unavailable_and_refuses_an_invalid_role() {
+    use crate::live::tests::Fake;
+    let mut f = fx();
+    let fake = std::sync::Arc::new(Fake::default());
+    *fake.models.lock().unwrap() = Some("not signed in".into());
+    f.app.live = crate::live::Live::with(fake);
+    open_crew_tab(&mut f.app);
+    select_row(&mut f.app, "tester");
+    f.app.on_key(code(KeyCode::Enter));
+    catalog(&mut f.app, AgentKind::Claude);
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("unavailable"), "{out}");
+    // Access 'write' on a role that runs after changes is refused and nothing is written.
+    for _ in 0..3 {
+        f.app.on_key(code(KeyCode::Down));
+    }
+    f.app.on_key(code(KeyCode::Right));
+    f.app.on_key(code(KeyCode::Enter));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("after_changes"), "{out}");
+    assert!(!f.app.ctx.paths.config_dir.join("config.toml").exists());
+    f.app.on_key(code(KeyCode::Esc));
+    assert!(matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.role.is_none()));
+}
+
+#[test]
+fn a_broken_crew_is_shown_and_the_old_table_is_announced() {
+    let f = fx();
+    let Fx { app, dir, .. } = f;
+    let paths = app.ctx.paths.clone();
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::write(paths.config_dir.join("config.toml"), "[crew]\n[crews.default]\nmode = \"fast\"\n").unwrap();
+    let ctx = Ctx { cfg: Config::load(&paths).unwrap(), paths, store: Store::open_in_memory().unwrap() };
+    let mut app = App::with_cwd(ctx, "/work".into());
+    assert!(app.msg.as_ref().is_some_and(|m| m.text.contains("[crew]")));
+    open_crew_tab(&mut app);
+    let out = render(&mut app, 120, 30);
+    assert!(out.contains("fast"), "{out}");
+    app.on_key(ch('m'));
+    assert!(app.msg.as_ref().is_some_and(|m| m.err));
+    drop(dir);
+}

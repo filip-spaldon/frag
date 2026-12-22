@@ -2,13 +2,14 @@
 
 use super::input::{self, Input};
 use super::app::*;
+use super::role_form::{Field, RoleForm};
 use super::mouse::{self, Target};
 use super::selection::{self, Document, Region};
 use super::theme::{self, accent, bold, key, line, plain};
 use crate::cli::{self, home_rel, truncate};
 use crate::config::{AccessRole, KeyAction, Paths};
 use crate::launch::PLACEHOLDER_TITLE;
-use crate::live::{Live, State};
+use crate::live::{Live, ModelInfo, State};
 use crate::model::{AgentKind, ItemKind, now_ms};
 use crate::store::{SearchHit, SegmentRow, SessionRow, SharedSessionCacheRow};
 use crate::settings;
@@ -1268,7 +1269,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                 (k.get(KeyAction::Usage).into(), "Usage & live quotas for every agent"),
                 (k.get(KeyAction::Workspace).into(), "Switch active workspace (process-local)"),
                 (k.get(KeyAction::Share).into(), "Share private session / recover secret-blocked sync"),
-                (k.get(KeyAction::Settings).into(), "Settings: instructions, skills, subagents, memory, workspaces, MCP, keys"),
+                (k.get(KeyAction::Settings).into(), "Settings: instructions, memory, workspaces, crews, keys, config"),
                 (view_pair, "Views: Active / Archived / Hidden / Trash"),
                 (k.get(KeyAction::Details).into(), "Details (o shows tool outputs)"),
                 (ar_pair, "Archive / reopen (reopen also restores trashed files"),
@@ -1690,6 +1691,10 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     if w == 0 || ih == 0 {
         return;
     }
+    if let Some(form) = &st.role {
+        draw_role(f, form, app.live.models(form.agent()), inner);
+        return;
+    }
     let tab_spans: Vec<Span<'static>> = settings::Tab::ALL
         .iter()
         .map(|&t| {
@@ -1753,13 +1758,13 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
     }
     // The keys, the capture prompt and the preview take the bottom.
     let preview_h = if ih > 22 { 8 } else { 0 };
-    let ask = usize::from(st.capturing_key.is_some());
+    let ask = usize::from(st.capturing_key.is_some() || st.bypass.is_some());
     let bot_gap = usize::from(ih > 6);
     let hints_h = usize::from(ih >= 2);
     let bottom_h = preview_h + ask + bot_gap + hints_h;
     let list_h = ih.saturating_sub(v.len() + bottom_h);
     let start = st.sel.saturating_sub(list_h.saturating_sub(1));
-    let browsing = st.capturing_key.is_none();
+    let browsing = st.capturing_key.is_none() && st.bypass.is_none();
     if browsing {
         mouse::hit(inner, Target::Wheel);
         mouse::hit(mouse::row(inner, 0), Target::Cycle(active_tab, settings::Tab::ALL.len()));
@@ -1890,6 +1895,12 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
             theme::warn().add_modifier(Modifier::BOLD),
         ));
     }
+    if let Some(crew) = &st.bypass {
+        v.push(Line::styled(
+            truncate(&format!("{crew}: Bypass never asks. y set · n next · esc stay"), w),
+            theme::warn().add_modifier(Modifier::BOLD),
+        ));
+    }
     if bot_gap > 0 {
         v.push(Line::raw(""));
     }
@@ -1936,6 +1947,9 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 keys.push(("enter", "Rebind", 0));
                 keys.push(("x", "Reset default", 1));
             }
+        } else if st.tab == settings::Tab::Crew {
+            keys.push(("m", "Mode", 0));
+            keys.push(("enter", "Edit", 0));
         } else if sel.is_some_and(|e| e.path.is_some()) {
             keys.push(("enter", "Edit", 0));
         }
@@ -1945,6 +1959,40 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
         v.push(line);
     }
     f.render_widget(Paragraph::new(v), inner);
+}
+
+/// The form of a crew role, in place of the tabs. The focused field stays in view.
+fn draw_role(f: &mut Frame, form: &RoleForm, catalog: &State<Vec<ModelInfo>>, inner: Rect) {
+    let w = inner.width as usize;
+    let ih = inner.height as usize;
+    let fields = form.fields();
+    let gap = usize::from(ih > fields.len() + 3);
+    let list_h = ih.saturating_sub(2 + gap + usize::from(form.error.is_some())).max(1);
+    let at = fields.iter().position(|field| *field == form.field).unwrap_or(0);
+    let mut v = vec![Line::styled(truncate(&format!("{} · crew {}", form.role, form.crew), w), bold())];
+    v.extend(std::iter::repeat_n(Line::raw(""), gap));
+    let mut cursor = None;
+    for &field in fields.iter().skip(at.saturating_sub(list_h - 1)).take(list_h) {
+        let label = format!("{field:?}");
+        let active = field == form.field;
+        // Unfocused, the job shows from its start.
+        if field == Field::Job && active {
+            let (line, column) = input_field(&label, &form.job, active, w, plain());
+            cursor = column.map(|column| (column, v.len()));
+            v.push(line);
+        } else {
+            let value = truncate(&form.value(field, catalog), w.saturating_sub(17));
+            v.push(self::field(&label, value, active));
+        }
+    }
+    if let Some(error) = &form.error {
+        v.push(Line::styled(truncate(error, w), theme::err()));
+    }
+    v.extend(std::iter::repeat_n(Line::raw(""), ih.saturating_sub(v.len() + 1)));
+    v.truncate(ih.saturating_sub(1));
+    v.push(Line::from(fit_hints(&[("↑↓", "Field", 1), ("←→", "Change", 1), ("enter", "Save", 0), ("esc", "Back", 0)], w)));
+    f.render_widget(Paragraph::new(v), inner);
+    input::place_cursor(f, inner, cursor.map(|(column, _)| column), cursor.map_or(0, |(_, row)| row));
 }
 
 fn draw_publish(f: &mut Frame, p: &PublishForm, area: Rect) {

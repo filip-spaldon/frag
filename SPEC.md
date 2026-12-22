@@ -540,7 +540,8 @@ frag doctor [--protected]              # versions, unknown records, protected-pa
 
 Tabs: Instructions (`AGENTS.md`), Memory (indexed curated notes and episodes, `MEMORY.md` first),
 Workspaces (configured remote team workspaces with URL, role, `auto_publish`, sync timestamp,
-cached note/session/skill counts, synced skill names, instructions preview, and `R` sync), Keys
+cached note/session/skill counts, synced skill names, instructions preview, and `R` sync), Crew
+(crews and roles, see below), Keys
 (custom TUI keybindings), and Config (`config.toml`). `enter` opens file entries in `$VISUAL` /
 `$EDITOR` (default `vi`); afterwards frag reloads `config.toml`.
 
@@ -554,6 +555,16 @@ metadata (`workspace`/`kind`, `scope`, `agent`, `status`, `pinned`/retention, `t
 outgoing `[[wikilinks]]` and backlinks) and scrubbed body without recording an access in
 `memory_access_log`. Remote notes (`team` filter) show `[ws:<workspace>]` (plus `[RULE]` and
 `★` badges) and are read-only locally (`path: None`).
+
+On the **Crew** tab each crew has a row with its mode, followed by its roles, the Coordinator first.
+`m` changes the mode of the crew (`ask`, `edits`, `auto`, `plan`, `bypass`); Bypass asks first
+(`y` set, `n` next mode, `esc` stay). `enter` on a role opens its form: agent, model, effort,
+access, run, subagents (Claude only), lean and job; the Coordinator has no access, run or lean field.
+`↑↓` choose the field, `←→` change it (the job is typed), `enter` saves, `esc` goes back. Models and
+efforts come live from the agent; a failed fetch shows `unavailable` with its reason. Saving writes
+the whole crew to `config.toml` and keeps comments and other tables; an invalid crew is not written.
+A crew that does not load shows why, and `enter` opens `config.toml`. Roles and crews are added and
+removed in `config.toml`.
 
 ### 16.2 Setup (`frag setup`)
 
@@ -691,6 +702,17 @@ the non-invasive model:
 ### 16.5 Crew
 
 The crew is being rebuilt. `frag crew` prints `the crew is being rebuilt`. Version 10 has tables for the rebuilt crew and skips native transcripts registered to crew roles.
+
+A crew is data (`src/crew/def.rs`): `[crews.<name>]` with `mode` (default `auto`) and
+`[crews.<name>.roles.<role>]` with `agent`, `model` and `effort` (empty: the agent's default),
+`job`, `access` (`read`, `tests`, `write`; default `write` for `coordinator`, else `read`), `run`
+(`on_request` by default, `after_changes`), `subagents` (default `true`) and `lean` (default: every
+role without `write`). Unknown keys are errors. A crew needs the role `coordinator` with access
+`write`, which is never lean; it has at most 8 roles with names matching `[a-z][a-z0-9-]{0,23}`;
+`after_changes` with `write` is refused (it could loop); `subagents = false` works only for Claude.
+Without a `[crews.default]` table the built-in crew `default` applies: coordinator (Claude), planner
+(Claude, read), executor (Codex, write), tester (Claude, tests, after changes) and reviewer (Agy,
+read, after changes). The `[crew]` table of earlier versions is ignored; the TUI says so at start.
 
 The flow of the new crew (`src/crew/flow.rs`, not wired to anything yet) runs one item at a time:
 

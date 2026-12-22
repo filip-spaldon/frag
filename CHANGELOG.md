@@ -14,8 +14,14 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   three-access decision table, symlink-aware project boundary checks, and `Access::Tests` test-file
   matching. A command runs without a question only if its whole text is in a small plain grammar and
   every program, option and operand is in a table; everything else asks.
+- Team sync runs by itself: a shared session is kept up to date in the background (open TUI and
+  running sessions), works offline through a queue, and follows rewinds. Making a session private
+  removes it from the server.
 
 ### Changed
+- Sharing a session never waits for the server. Only the dialog is sent.
+  `frag session share` lost `--mode`, `--topic` and `--include-tools`, the share dialog lost
+  `Mode`, and `frag session push` is gone.
 - Create a fresh version 10 store with session links, a sync outbox and the rebuilt crew schema.
   Older databases stay in place and the error points to `frag reset`.
 - Index only sessions used since the store was created. `frag import` lists and brings older ones.

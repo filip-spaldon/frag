@@ -299,7 +299,8 @@ Sessions group native segments and their transcript items. The displayed folder 
 most recently active segment with a known folder. The index stores character counts for
 dialog, tool markers and tool I/O. Workspace imports record an indexed prefix on the segment.
 FTS indexes dialog, side questions and memory. `agent_links` maps native conversations to
-frag sessions. `outbox` records the desired sharing state and its revision. Crew definitions,
+frag sessions. `outbox` records the desired sharing state, its revision and what the server holds
+(16, team sync). Crew definitions,
 roles, jobs, events, inbox and native session registrations have dedicated tables.
 
 ### Hidden sessions
@@ -407,8 +408,8 @@ and never written to `config.toml`, so concurrent terminals stay isolated. When 
 are configured, the top bar shows `[Personal]` `[<ws>]` pills after `◆ frag` (narrow terminals
 collapse unselected workspace pills first, keeping the active pill visible). Switching to a remote
 workspace `W` merges local sessions where `sessions.workspace = W` (with live lock state) and
-unpulled `shared_sessions_cache` snapshots under `SESSION` (with `[secret blocked]` / `[conflict]`
-badges), `MODE` (`rw` / `ro` / `priv` / `rw·srv` / `ro·srv`), `LOCK` (`@actor` / `—`), `AGENT`, and
+unpulled `shared_sessions_cache` snapshots under `SESSION` (with a `[secret blocked]`
+badge), `MODE` (`rw` / `ro` / `priv` / `rw·srv` / `ro·srv`), `LOCK` (`@actor` / `—`), `AGENT`, and
 `LAST ACTIVE`. Pressing `Enter` on a linked `rw` session runs
 `pull_or_fast_forward_session` (fast-forward if clean, read-only detail with `locked by @<actor>
 — read-only` if contended, or `Dialog::Divergence` offering `Pull latest remote & archive local` vs
@@ -520,10 +521,9 @@ frag memory {search|ls|show|publish|topics|topic|capture|consolidate|sweep|reind
                                        # shared memory search, team publish, capture, decay & index
 frag workspace {ls|join|sync|rm|assets|instructions|skill}
                                        # manage remote team workspaces, instructions & skills
-frag session {share|ls|pull|lock|unlock|push}
+frag session {share|ls|pull|lock|unlock}
                                        # share & collaborate on sessions across a team workspace
-frag session share <id> --workspace W [--mode ro|rw] [--include-tools] [--redact] [--dry-run]
-frag session push <snapshot> --workspace W --session <id> [--redact]
+frag session share <id> --workspace W [--redact] [--dry-run]
 frag server init [--dir D] [--external-pg]
                                        # generate docker-compose.yml and 0600 .env for frag-server
 frag mcp                               # history and memory MCP server (stdio)
@@ -652,12 +652,26 @@ the non-invasive model:
   with that name (any case), and a pull never imports into it. When `auto_publish` is `live` or `review` on a writable project-matched
   workspace, background extraction runs Gate 1 `Strict` before publishing, silently quarantining
   notes with secrets.
-- **RO/RW shared session snapshots**: `frag session share <sid> --workspace <ws>` defaults to
-  `ro`. Use `--mode rw` for collaborative transcript handoff. A pulled snapshot lives in frag's
-  DB. Collaborative `rw` sessions enforce exclusive TTL lock leases and version checks. The
-  client skips legacy crew snapshots in listings and rejects importing them. The server still
-  recognizes the legacy snapshot format. `--include-tools` adds public tool summaries (up to
-  2 KiB per row and 64 KiB total).
+- **Team sync** (`src/sync.rs`): the only way a session is uploaded. Sharing (`p`, or
+  `frag session share <sid> --workspace <ws>`) and making private write a wish, `shared` or
+  `removed`, to `outbox`: one row per session, never a copy of the text. `rev` grows with every
+  change of the wish or the dialog and is never reused. A flush builds the text from the index at
+  that moment (the user's and the agent's text only, no tool output, through the secret filter and
+  the workspace's patterns) and sends it from the first turn that changed since the last upload
+  (a hash per turn), so turns taken back in the agent leave the server too. A turn is sent after
+  10 quiet seconds. `409` goes back to what the server has; `410` raises the local `rev`, or,
+  when someone else removed the session, keeps it removed and makes it private here. A failed send
+  is repeated after 1, 5, 15, then every 60 minutes; a user action tries at once. `401`/`403` stop
+  all uploads of the workspace until `frag workspace join` or a successful `frag workspace sync`.
+  A file lock (`workspaces/<ws>/sync.lock`) lets one process at a time upload for a workspace.
+  A background thread flushes every 10 seconds in the open TUI and in a running host of a session
+  of that workspace; every `auto_sync_mins` (5, `0` = off) it also indexes new transcripts and,
+  in the TUI, pulls from the server. The drawing thread never uploads, and nothing waits for the
+  thread on exit. `frag session share` and `frag workspace sync` flush in the foreground.
+- **Pulled snapshots**: a pulled snapshot lives in frag's DB. `rw` snapshots of older clients
+  keep exclusive TTL lock leases and version checks for pulling; frag no longer pushes to them.
+  The client skips legacy crew snapshots in listings and rejects importing them. The server still
+  recognizes the legacy snapshot format.
 - **Idempotent team sessions, unified search & brief (`frag-server`)**:
   - `PUT /v1/workspaces/{ws}/sessions/by-source/{source}` (`{rev, title, summary, agent, projects,
     from_turn, turns, crew?}` → `{id, version, turns}`) upserts read-only sessions uniquely per

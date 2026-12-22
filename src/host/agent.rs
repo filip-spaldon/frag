@@ -121,6 +121,8 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
         cwd: std::env::current_dir()?, title: run.title, schema, state: RunState::Works,
     };
     host.publish(&info)?;
+    // Uploads the session's turns while the agent works. Never waited for: a host ends without it.
+    let _sync = info.session.clone().map(|sid| crate::sync::spawn(paths.clone(), crate::sync::Scope::Session(sid)));
 
     let code = serve(&mut host, &mut info, &mut program, &master, &mut screen)?;
     host.send(&HostMsg::Exit(code));

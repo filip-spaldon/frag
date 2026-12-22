@@ -1400,6 +1400,7 @@ fn share_key_opens_secret_blocked_recovery_and_enables_redact() {
     let s2 = f.app.ctx.store.create_session_in("Downgrade team session", "/work/team", "frag", "frag-team", "rw").unwrap();
     f.app.ctx.store.attach_segment(&s2_seg, &s2).unwrap();
     f.app.ctx.store.set_session_sync_status(&s2, "secret_blocked").unwrap();
+    crate::sync::want(&f.app.ctx.store, "frag-team", crate::sync::Kind::Session, &s2, crate::sync::Want::Shared).unwrap();
 
     f.app.on_key(ch('w'));
     assert_eq!(f.app.workspace, "frag-team");
@@ -1436,6 +1437,8 @@ fn share_key_opens_secret_blocked_recovery_and_enables_redact() {
     assert_eq!(row2.remote_snap_id, None);
     assert_eq!(row2.sync_status, "");
     assert_eq!(f.app.msg.as_ref().map(|m| m.text.as_str()), Some("session downgraded to private"));
+    let wish: String = f.app.ctx.store.conn.query_row("SELECT want FROM outbox WHERE key=?1", [&s2], |r| r.get(0)).unwrap();
+    assert_eq!(wish, "removed");
 
     // 3. Share mode on a private session with a secret: Gate 1 blocks until 'x' enables redact.
     f.app.on_key(ch('w')); // back to personal
@@ -1456,7 +1459,7 @@ fn share_key_opens_secret_blocked_recovery_and_enables_redact() {
     f.app.sel = f.app.sessions.iter().position(|s| s.id == priv_sid).unwrap();
     f.app.on_key(ch('p'));
     let share_out = render(&mut f.app, 100, 24);
-    assert!(share_out.contains("Gate 1 BLOCKED") && share_out.contains("Workspace") && share_out.contains("Mode"), "{share_out}");
+    assert!(share_out.contains("Gate 1 BLOCKED") && share_out.contains("Workspace") && share_out.contains("Redact") && !share_out.contains("Mode"), "{share_out}");
     assert!(!share_out.contains("sk-ant-api03"), "{share_out}");
     f.app.on_key(ch('x'));
     let redacted_out = render(&mut f.app, 100, 24);
@@ -1779,6 +1782,52 @@ impl Drop for TestMockServer {
 }
 
 #[test]
+fn interface_never_waits_for_the_network() {
+    use std::sync::{Arc, Mutex};
+
+    // A server that takes every connection and never answers.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let held = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            held.lock().unwrap().push(stream);
+        }
+    });
+    let mut f = fx();
+    let paths = f.app.ctx.paths.clone();
+    // The thread has its own connection: it needs a database on disk.
+    f.app.ctx.store = Store::open(&paths.db).unwrap();
+    let turns = vec![item("1", ItemKind::User, "slow server", true)];
+    let segment = seg(&f.app.ctx.store, AgentKind::Claude, "s1", "/nonexistent/s1.jsonl", "/work/alpha", "Slow share", turns);
+    f.app.ctx.store.ensure_session_for_segment(&segment).unwrap();
+    add_remote_ws(&mut f.app, "frag-team", &url, "rw");
+    crate::config::save_remote_workspace(&paths, &f.app.ctx.cfg.workspaces.remote[0]).unwrap();
+    crate::config::save_workspace_token(&paths, "frag-team", "frag_ws_testtoken1234567890").unwrap();
+    f.app.reload();
+    f.app.start_sync();
+    let waiting = std::time::Instant::now();
+    while asked.lock().unwrap().is_empty() {
+        assert!(waiting.elapsed() < std::time::Duration::from_secs(10), "the sync never asked the server");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let start = std::time::Instant::now();
+    f.app.on_key(ch('p'));
+    f.app.on_key(code(KeyCode::Enter));
+    f.app.tick();
+    let out = render(&mut f.app, 120, 24);
+    assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    assert!(out.contains("uploading in the background"), "{out}");
+    // The session is the team's now, and the list still draws while the server is silent.
+    f.app.on_key(ch('w'));
+    let list = render(&mut f.app, 120, 24);
+    assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+    assert!(list.contains("Slow share"), "{list}");
+}
+
+#[test]
 fn workspace_sync_and_divergence_and_share_submit_round_trip() {
     use serde_json::json;
     use std::sync::{Arc, Mutex};
@@ -1856,25 +1905,8 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
             }).to_string())
         } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions/snap-div-1/lock" {
             (200, json!({"lock_token":"lk1","locked_by":"alice","lock_expires_at":"2099-12-09T12:00:00Z","version":ver}).to_string())
-        } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions" {
-            (200, json!({
-                "id": "snap-new-1",
-                "workspace_id": "frag-team",
-                "title": "Fix the pelican bug",
-                "summary": "Fix the pelican bug (2 turns)",
-                "topics": [],
-                "shared_by": "alice",
-                "access_mode": "rw",
-                "locked_by": "alice",
-                "lock_expires_at": "2099-12-09T12:00:00Z",
-                "version": 1,
-                "turns": [{"role":"user","text":"find the pelican bug"}],
-                "tools_included": false,
-                "created_at": "2026-12-09T10:00:00Z",
-                "updated_at": "2026-12-09T10:00:00Z"
-            }).to_string())
-        } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions/snap-new-1/lock" {
-            (200, json!({"lock_token":"lk2","locked_by":"alice","lock_expires_at":"2099-12-09T12:00:00Z","version":1}).to_string())
+        } else if method == "PUT" && path.starts_with("/v1/workspaces/frag-team/sessions/by-source/") {
+            (200, json!({"id": "snap-new-1", "version": 1, "turns": 4}).to_string())
         } else if method == "POST" && path == "/v1/workspaces/frag-team/sessions/snap-div-1/unlock" {
             (200, r#"{"ok":true}"#.into())
         } else {
@@ -1898,15 +1930,18 @@ fn workspace_sync_and_divergence_and_share_submit_round_trip() {
     assert!(f.app.msg.as_ref().is_some_and(|m| m.text.contains("synced frag-team: 1 note(s), 1 session(s)")), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
     f.app.on_key(code(KeyCode::Esc));
 
-    // 2. Share a personal session via 'p' -> Share mode -> Enter moves it to frag-team and pushes snapshot.
+    // 2. Share a personal session via 'p' -> Share mode -> Enter moves it to frag-team and queues it.
     f.app.sel = f.app.sessions.iter().position(|s| s.id == f.claude_sid).unwrap();
     f.app.on_key(ch('p'));
     f.app.on_key(code(KeyCode::Enter));
     assert!(f.app.dialog.is_none());
     let shared_row = f.app.ctx.store.session(&f.claude_sid).unwrap();
     assert_eq!(shared_row.workspace, "frag-team");
-    assert_eq!(shared_row.share_mode, "rw");
-    assert_eq!(shared_row.remote_snap_id.as_deref(), Some("snap-new-1"));
+    assert_eq!(shared_row.share_mode, "ro");
+    assert_eq!(shared_row.remote_snap_id, None, "the keys never wait for the server");
+    let ctx = &f.app.ctx;
+    assert_eq!(crate::sync::flush(&ctx.store, &ctx.paths, &ctx.cfg, "frag-team").unwrap().sent, 1);
+    assert_eq!(ctx.store.session(&f.claude_sid).unwrap().remote_snap_id.as_deref(), Some("snap-new-1"));
 
     // 3. Switch to frag-team, create a local diverged rw session linked to snap-div-1 (remote v2 > local v1, unsynced local item).
     f.app.on_key(ch('w'));

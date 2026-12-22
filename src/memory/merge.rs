@@ -7,8 +7,9 @@
 use crate::memory::privacy::{self, Scrubber};
 use crate::memory::{frontmatter, index, resolve_project, slugify};
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -36,6 +37,19 @@ impl std::fmt::Display for Source {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry { Identical(Vec<Source>), Only(Source), Conflict(Vec<(Source, PathBuf)>) }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    files: BTreeMap<PathBuf, (u64, String)>,
+    target_notes: BTreeSet<PathBuf>,
+    index: Option<(u64, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scan {
+    pub entries: BTreeMap<PathBuf, Entry>,
+    pub snapshot: Snapshot,
+}
+
 #[derive(Debug)]
 pub struct MergeReport {
     pub written: Vec<PathBuf>,
@@ -44,6 +58,8 @@ pub struct MergeReport {
     pub committed: bool,
     /// The repository around the target, which then gets none of its own and no commit.
     pub outer_repo: Option<PathBuf>,
+    /// Why no commit was made in the target's own repository (staged changes or open merge/rebase).
+    pub not_committed: Option<String>,
 }
 
 /// The notes of every source folder, also of a missing one, and what a merge leaves out.
@@ -53,20 +69,23 @@ pub fn source_report(sources: &[(Source, PathBuf)], target: &Path, claude_projec
     let (mut out, mut left_out) = (String::from("sources:\n"), String::new());
     for (source, root) in sources {
         let linked = real_target.is_some() && fs::canonicalize(root).ok() == real_target;
-        let (found, links) = walk(root)?;
+        let walked = walk(root)?;
         let count = match (root.is_dir(), linked) {
             (false, _) => "not found".to_string(),
             (true, true) => "the shared memory itself".to_string(),
-            (true, false) => format!("{} notes", found.len()),
+            (true, false) => format!("{} notes", walked.notes.len()),
         };
         out.push_str(&format!("  {source}: {}: {count}\n", shown(root)));
         if linked {
             continue;
         }
-        for link in links {
+        for link in walked.links {
             left_out.push_str(&format!("left out, a link: {source}: {}\n", shown(&link)));
         }
-        for path in found {
+        for dir in walked.too_deep {
+            left_out.push_str(&format!("left out, deeper than {MAX_DEPTH} folders: {source}: {}\n", shown(&dir)));
+        }
+        for path in walked.notes {
             if !is_utf8(&path)? {
                 left_out.push_str(&format!("left out, not UTF-8: {source}: {}\n", shown(&path)));
             }
@@ -75,12 +94,15 @@ pub fn source_report(sources: &[(Source, PathBuf)], target: &Path, claude_projec
     if !sources.iter().any(|(s, _)| matches!(s, Source::ClaudeProject(_))) {
         out.push_str(&format!("  claude: {}/*/memory: not found\n", shown(claude_projects)));
     }
-    let (found, links) = walk(target)?;
+    let walked = walk(target)?;
     let own = Source::Target;
-    for link in links {
+    for link in walked.links {
         left_out.push_str(&format!("a link, left as it is: {own}: {}\n", shown(&link)));
     }
-    for path in found {
+    for dir in walked.too_deep {
+        left_out.push_str(&format!("deeper than {MAX_DEPTH} folders, left as it is: {own}: {}\n", shown(&dir)));
+    }
+    for path in walked.notes {
         if !is_utf8(&path)? {
             left_out.push_str(&format!("not UTF-8, left as it is: {own}: {}\n", shown(&path)));
         }
@@ -208,39 +230,55 @@ fn home_of(target: &Path) -> &Path {
     target.parent().and_then(Path::parent).unwrap_or(target)
 }
 
-/// The notes of a folder (regular `.md` files without hidden names and index files) and the links
-/// that may stand for notes, which are never followed.
-fn walk(root: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    fn visit(dir: &Path, depth: usize, notes: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) -> Result<()> {
+#[derive(Default)]
+struct Walked {
+    notes: Vec<PathBuf>,
+    links: Vec<PathBuf>,
+    too_deep: Vec<PathBuf>,
+}
+
+/// The notes of a folder (regular `.md` files without hidden names and root index files),
+/// all non-hidden symlinks (never followed), and folders deeper than `MAX_DEPTH`.
+fn walk(root: &Path) -> Result<Walked> {
+    fn visit(dir: &Path, depth: usize, out: &mut Walked) -> Result<()> {
         for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
             let entry = entry?;
             let name = entry.file_name();
-            if name.as_encoded_bytes().starts_with(b".") || name == INDEX_FILE {
+            if name.as_encoded_bytes().starts_with(b".") || depth == 0 && name == INDEX_FILE {
                 continue;
             }
             let (path, kind) = (entry.path(), entry.file_type()?);
-            let markdown = path.extension().is_some_and(|e| e == "md");
-            if kind.is_dir() && depth < MAX_DEPTH {
-                visit(&path, depth + 1, notes, links)?;
+            let markdown = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"));
+            if kind.is_symlink() {
+                out.links.push(path);
+            } else if kind.is_dir() {
+                if depth < MAX_DEPTH {
+                    visit(&path, depth + 1, out)?;
+                } else {
+                    out.too_deep.push(path);
+                }
             } else if kind.is_file() && markdown {
-                notes.push(path);
-            } else if kind.is_symlink() && (markdown || path.is_dir()) {
-                links.push(path);
+                out.notes.push(path);
             }
         }
         Ok(())
     }
-    let (mut notes, mut links) = (Vec::new(), Vec::new());
+    let mut out = Walked::default();
     if root.is_dir() {
-        visit(root, 0, &mut notes, &mut links)?;
+        visit(root, 0, &mut out)?;
     }
-    notes.sort();
-    links.sort();
-    Ok((notes, links))
+    out.notes.sort();
+    out.links.sort();
+    out.too_deep.sort();
+    Ok(out)
 }
 
 fn notes(root: &Path) -> Result<Vec<PathBuf>> {
-    Ok(walk(root)?.0)
+    Ok(walk(root)?.notes)
+}
+
+fn stamp(bytes: &[u8]) -> (u64, String) {
+    (bytes.len() as u64, index::fnv1a_128_hex(bytes))
 }
 
 fn is_utf8(path: &Path) -> Result<bool> {
@@ -276,10 +314,23 @@ fn entry(mut versions: Vec<(Source, PathBuf)>) -> Result<Option<Entry>> {
     }))
 }
 
-/// Compares every note of the sources and of the target. Key: target path.
-pub fn scan(sources: &[(Source, PathBuf)], target: &Path) -> Result<BTreeMap<PathBuf, Entry>> {
+/// Compares every note of the sources and of the target, recording sizes and hashes so `apply`
+/// refuses if any file changed meanwhile. Key: target path.
+pub fn scan(sources: &[(Source, PathBuf)], target: &Path) -> Result<Scan> {
     let mut versions: BTreeMap<PathBuf, Vec<(Source, PathBuf)>> = BTreeMap::new();
+    let mut snapshot = Snapshot::default();
+    let mut cached: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+    let index_path = target.join(INDEX_FILE);
+    snapshot.index = match fs::read(&index_path) {
+        Ok(bytes) => Some(stamp(&bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err).with_context(|| format!("reading {}", index_path.display())),
+    };
     for path in notes(target)? {
+        let bytes = read(&path)?;
+        snapshot.files.insert(path.clone(), stamp(&bytes));
+        snapshot.target_notes.insert(path.clone());
+        cached.insert(path.clone(), bytes);
         versions.entry(path.clone()).or_default().push((Source::Target, path));
     }
     let real_target = fs::canonicalize(target).ok();
@@ -290,19 +341,75 @@ pub fn scan(sources: &[(Source, PathBuf)], target: &Path) -> Result<BTreeMap<Pat
         }
         let dir = target.join(folder(source, home_of(target)));
         for path in notes(root)? {
-            if !is_utf8(&path)? {
+            let bytes = read(&path)?;
+            if std::str::from_utf8(&bytes).is_err() {
                 continue;
             }
+            snapshot.files.insert(path.clone(), stamp(&bytes));
+            cached.insert(path.clone(), bytes);
             versions.entry(dir.join(path.strip_prefix(root)?)).or_default().push((source.clone(), path));
         }
     }
-    let mut out = BTreeMap::new();
-    for (key, found) in versions {
-        if let Some(entry) = entry(found)? {
-            out.insert(key, entry);
+    let mut entries = BTreeMap::new();
+    for (key, mut found) in versions {
+        let Some((_, first_path)) = found.first() else { continue };
+        let first = &cached[first_path];
+        let same = found[1..].iter().all(|(_, p)| &cached[p] == first);
+        let value = if !same {
+            Entry::Conflict(found)
+        } else if found.len() == 1 {
+            Entry::Only(found.remove(0).0)
+        } else {
+            Entry::Identical(found.into_iter().map(|(source, _)| source).collect())
+        };
+        entries.insert(key, value);
+    }
+    Ok(Scan { entries, snapshot })
+}
+
+/// Groups target paths that differ only in ASCII case (including root `memory.md` vs `MEMORY.md`).
+pub fn case_clashes(entries: &BTreeMap<PathBuf, Entry>, target: &Path) -> Vec<Vec<PathBuf>> {
+    let mut groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for key in entries.keys() {
+        let rel = key.strip_prefix(target).unwrap_or(key).to_string_lossy().to_ascii_lowercase();
+        groups.entry(rel).or_default().push(key.clone());
+    }
+    let index_path = target.join(INDEX_FILE);
+    if let Some(clash) = groups.get_mut(&INDEX_FILE.to_ascii_lowercase())
+        && !clash.contains(&index_path)
+    {
+        clash.push(index_path);
+        clash.sort();
+    }
+    groups.into_values().filter(|g| g.len() > 1).collect()
+}
+
+fn verify_freshness(snapshot: &Snapshot, target: &Path, writes: &BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
+    for (path, expected) in &snapshot.files {
+        let bytes = fs::read(path)
+            .with_context(|| format!("{} changed since scan (missing or unreadable)", path.display()))?;
+        ensure!(stamp(&bytes) == *expected, "{} changed since scan", path.display());
+    }
+    for note in notes(target)? {
+        ensure!(snapshot.target_notes.contains(&note), "{} appeared in shared memory since scan", note.display());
+    }
+    let index_path = target.join(INDEX_FILE);
+    for path in writes.keys() {
+        if *path != index_path && !snapshot.target_notes.contains(path) {
+            match fs::symlink_metadata(path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => bail!("{} appeared in shared memory since scan", path.display()),
+                Err(err) => return Err(err).with_context(|| format!("checking {}", path.display())),
+            }
         }
     }
-    Ok(out)
+    let current_index = match fs::read(&index_path) {
+        Ok(bytes) => Some(stamp(&bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err).with_context(|| format!("reading {}", index_path.display())),
+    };
+    ensure!(current_index == snapshot.index, "{} changed since scan", index_path.display());
+    Ok(())
 }
 
 /// Takes the versions that hold a secret out of the entries and returns them. The target's own
@@ -339,17 +446,20 @@ pub fn screen(entries: &mut BTreeMap<PathBuf, Entry>, sources: &[(Source, PathBu
 }
 
 /// Writes the chosen versions into `target`, rebuilds its index and commits. Nothing is written
-/// while a conflict has no pick. `state` takes the copy of the target made before the first
-/// write and before every later one that replaces a file.
+/// while a conflict has no pick or any file changed since `scan`. `state` takes the copy of the
+/// target made before the first write and before every later one that replaces a file.
 pub fn apply(
-    entries: &BTreeMap<PathBuf, Entry>,
+    scanned: &Scan,
     picks: &BTreeMap<PathBuf, Source>,
     target: &Path,
     sources: &[(Source, PathBuf)],
     state: &Path,
+    scrubber: &Scrubber,
 ) -> Result<MergeReport> {
-    let mut entries = entries.clone();
-    let secrets = screen(&mut entries, sources, target, &Scrubber::new(&[]))?;
+    let mut entries = scanned.entries.clone();
+    let empty_writes = BTreeMap::new();
+    verify_freshness(&scanned.snapshot, target, &empty_writes)?;
+    let secrets = screen(&mut entries, sources, target, scrubber)?;
 
     let mut known = decisions(state)?;
     let mut chosen: Vec<(PathBuf, Source)> = Vec::new();
@@ -383,17 +493,30 @@ pub fn apply(
             writes.insert(key, bytes);
         }
     }
-    if let Some((path, bytes)) = rebuilt_index(target, &writes)? {
+    if let Some((path, bytes)) = rebuilt_index(target, &writes, scrubber)? {
         writes.insert(path, bytes);
     }
     // Refuse before the first write, not halfway.
+    verify_freshness(&scanned.snapshot, target, &writes)?;
+    for clash in case_clashes(&entries, target) {
+        if clash.iter().any(|p| writes.contains_key(p)) {
+            let names: Vec<String> = clash.iter().map(|p| p.strip_prefix(target).unwrap_or(p).display().to_string()).collect();
+            bail!("case clash: {} differ only in case; rename one first", names.join(", "));
+        }
+    }
     for path in writes.keys() {
+        for anc in path.ancestors().skip(1) {
+            if anc == target {
+                break;
+            }
+            ensure!(!writes.contains_key(anc), "path clash: {} is both a file and a folder", anc.display());
+        }
         crate::fs_safe::memory_file_allowed(target, path)?;
     }
 
     let backup = if writes.is_empty() { None } else { back_up(target, state, writes.keys().any(|p| p.exists()))? };
     for (path, bytes) in &writes {
-        index::write_memory(target, path, bytes, false)?;
+        index::write_memory(target, None, path, bytes, false)?;
     }
     if remember {
         fs::create_dir_all(state).with_context(|| format!("creating {}", state.display()))?;
@@ -401,13 +524,17 @@ pub fn apply(
     }
     let written: Vec<PathBuf> = writes.into_keys().collect();
     let outer_repo = outer_repo(target)?;
-    let committed = outer_repo.is_none() && commit(target, &written).context("the notes are written, the commit failed")?;
-    Ok(MergeReport { written, secrets, backup, committed, outer_repo })
+    let (committed, not_committed) = if outer_repo.is_none() {
+        commit(target, &written, scrubber).context("the notes are written, the commit failed")?
+    } else {
+        (false, None)
+    };
+    Ok(MergeReport { written, secrets, backup, committed, outer_repo, not_committed })
 }
 
 /// The index with the text above the marker untouched and a fresh list of notes below it, or
 /// `None` when it does not change.
-fn rebuilt_index(target: &Path, writes: &BTreeMap<PathBuf, Vec<u8>>) -> Result<Option<(PathBuf, Vec<u8>)>> {
+fn rebuilt_index(target: &Path, writes: &BTreeMap<PathBuf, Vec<u8>>, scrubber: &Scrubber) -> Result<Option<(PathBuf, Vec<u8>)>> {
     let path = target.join(INDEX_FILE);
     let old = match fs::read(&path) {
         Ok(bytes) => Some(bytes),
@@ -435,9 +562,11 @@ fn rebuilt_index(target: &Path, writes: &BTreeMap<PathBuf, Vec<u8>>) -> Result<O
     if !head.is_empty() && !head.ends_with(b"\n") {
         head.push(b'\n');
     }
-    let scrubber = Scrubber::new(&[]);
     let mut list = format!("{INDEX_MARKER}\n\n");
     for (note, bytes) in &all {
+        if privacy::holds_secret(scrubber, bytes) {
+            continue;
+        }
         let rel = note.strip_prefix(target)?.to_string_lossy().into_owned();
         if rel.starts_with("auto/") || rel.starts_with("archive/") {
             continue;
@@ -463,7 +592,7 @@ fn rebuilt_index(target: &Path, writes: &BTreeMap<PathBuf, Vec<u8>>) -> Result<O
 /// lose a file's current bytes.
 fn back_up(target: &Path, state: &Path, replaces: bool) -> Result<Option<PathBuf>> {
     fn copy(from: &Path, to: &Path) -> Result<()> {
-        fs::create_dir(to).with_context(|| format!("creating {}", to.display()))?;
+        fs::DirBuilder::new().mode(0o700).create(to).with_context(|| format!("creating {}", to.display()))?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
             let (from, to, kind) = (entry.path(), to.join(entry.file_name()), entry.file_type()?);
@@ -471,8 +600,10 @@ fn back_up(target: &Path, state: &Path, replaces: bool) -> Result<Option<PathBuf
                 copy(&from, &to)?;
             } else if kind.is_symlink() {
                 std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
-            } else {
+            } else if kind.is_file() {
                 fs::copy(&from, &to).with_context(|| format!("copying {}", from.display()))?;
+            } else {
+                bail!("cannot back up special file: {}", from.display());
             }
         }
         Ok(())
@@ -485,10 +616,16 @@ fn back_up(target: &Path, state: &Path, replaces: bool) -> Result<Option<PathBuf
     if !first && !replaces {
         return Ok(None);
     }
-    fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&root)
+        .with_context(|| format!("creating {}", root.display()))?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("setting 0700 on {}", root.display()))?;
     let name = format!("{}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), &uuid::Uuid::new_v4().simple().to_string()[..6]);
     let dir = root.join(name);
-    copy(target, &dir)?;
+    if let Err(err) = copy(target, &dir) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(err);
+    }
     Ok(Some(dir))
 }
 
@@ -502,11 +639,11 @@ fn outer_repo(target: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Records the notes in the folder's own git repository, which has no remote. A new repository
-/// takes all notes; one that was there takes only the files just written, so that changes staged
-/// or made by the user stay as they are. Notes that hold a secret stay out of its history.
-fn commit(target: &Path, written: &[PathBuf]) -> Result<bool> {
+/// takes all clean notes; an existing one skips committing when anything is staged or a merge/rebase
+/// is open. Notes that hold a secret stay out of its history.
+fn commit(target: &Path, written: &[PathBuf], scrubber: &Scrubber) -> Result<(bool, Option<String>)> {
     if !target.is_dir() {
-        return Ok(false);
+        return Ok((false, None));
     }
     let git = || {
         let mut command = Command::new("git");
@@ -516,10 +653,30 @@ fn commit(target: &Path, written: &[PathBuf]) -> Result<bool> {
         command
     };
     let existed = target.join(".git").exists();
-    if !existed {
-        crate::git::run_git(git(), &["init", "-q"], &[], None)?;
+    if existed {
+        if written.is_empty() {
+            return Ok((false, None));
+        }
+        let git_dir_raw = String::from_utf8(crate::git::run_git(git(), &["rev-parse", "--git-dir"], &[], None)?)?;
+        let git_dir = target.join(git_dir_raw.trim());
+        let in_progress = ["MERGE_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
+            .iter().any(|name| git_dir.join(name).exists());
+        if in_progress {
+            return Ok((false, Some("a merge or rebase is in progress in the memory repository".into())));
+        }
+        let status = crate::git::run_git(git(), &["status", "--porcelain=v1", "-z"], &[], None)?;
+        let mut tokens = status.split(|&b| b == 0).filter(|t| !t.is_empty());
+        while let Some(entry) = tokens.next() {
+            if let Some(&x) = entry.first() {
+                if !matches!(x, b' ' | b'?' | b'!') {
+                    return Ok((false, Some("the memory repository has staged changes".into())));
+                }
+                if matches!(x, b'R' | b'C') {
+                    let _ = tokens.next();
+                }
+            }
+        }
     }
-    let scrubber = Scrubber::new(&[]);
     let paths = if existed {
         written.to_vec()
     } else {
@@ -529,20 +686,23 @@ fn commit(target: &Path, written: &[PathBuf]) -> Result<bool> {
     };
     let mut clean = Vec::new();
     for path in &paths {
-        if path.is_file() && !privacy::holds_secret(&scrubber, &read(path)?) {
+        if path.is_file() && !privacy::holds_secret(scrubber, &read(path)?) {
             clean.push(path.strip_prefix(target)?.as_os_str());
         }
     }
     if clean.is_empty() {
-        return Ok(false);
+        return Ok((false, None));
+    }
+    if !existed {
+        crate::git::run_git(git(), &["init", "-q"], &[], None)?;
     }
     crate::git::run_git(git(), &["add", "-f", "--"], &clean, None)?;
     let staged = crate::git::git_output(&mut git(), &["diff", "--cached", "--quiet", "--"], &clean, None)?;
     if staged.status.success() {
-        return Ok(false);
+        return Ok((false, None));
     }
     crate::git::run_git(git(), &["commit", "-q", "-m", "frag memory merge", "--only", "--"], &clean, None)?;
-    Ok(true)
+    Ok((true, None))
 }
 
 fn shown(scrubber: &Scrubber, bytes: &[u8]) -> Vec<String> {
@@ -551,8 +711,11 @@ fn shown(scrubber: &Scrubber, bytes: &[u8]) -> Vec<String> {
 }
 
 /// The differing part of the versions in columns: the common first and last lines are left out.
-pub fn side_by_side(versions: &[(Source, PathBuf)], scrubber: &Scrubber) -> String {
-    let texts: Vec<Vec<String>> = versions.iter().map(|(_, path)| shown(scrubber, &fs::read(path).unwrap_or_default())).collect();
+pub fn side_by_side(versions: &[(Source, PathBuf)], scrubber: &Scrubber) -> Result<String> {
+    let mut texts = Vec::with_capacity(versions.len());
+    for (_, path) in versions {
+        texts.push(shown(scrubber, &read(path)?));
+    }
     let shortest = texts.iter().map(Vec::len).min().unwrap_or(0);
     let same = |a: fn(&[String], usize) -> &String, i: usize| texts.iter().all(|t| a(t, i) == a(&texts[0], i));
     let start = (0..shortest).take_while(|&i| same(|t, i| &t[i], i)).count();
@@ -579,11 +742,11 @@ pub fn side_by_side(versions: &[(Source, PathBuf)], scrubber: &Scrubber) -> Stri
     if longest == 0 {
         out.push_str("    (the lines are equal; line ends or bytes differ)\n");
     }
-    out
+    Ok(out)
 }
 
 /// What a merge would do: counts, notes found in one place only and the conflicts.
-pub fn report(entries: &BTreeMap<PathBuf, Entry>, target: &Path, scrubber: &Scrubber) -> String {
+pub fn report(entries: &BTreeMap<PathBuf, Entry>, target: &Path, scrubber: &Scrubber) -> Result<String> {
     let rel = |key: &Path| crate::cli::plain(&key.strip_prefix(target).unwrap_or(key).display().to_string()).into_owned();
     let (mut identical, mut only, mut conflicts) = (0, String::new(), String::new());
     let (mut only_count, mut conflict_count) = (0, 0);
@@ -596,7 +759,7 @@ pub fn report(entries: &BTreeMap<PathBuf, Entry>, target: &Path, scrubber: &Scru
             }
             Entry::Conflict(versions) => {
                 conflict_count += 1;
-                conflicts.push_str(&format!("\nconflict: {}\n{}", rel(key), side_by_side(versions, scrubber)));
+                conflicts.push_str(&format!("\nconflict: {}\n{}", rel(key), side_by_side(versions, scrubber)?));
             }
         }
     }
@@ -605,8 +768,12 @@ pub fn report(entries: &BTreeMap<PathBuf, Entry>, target: &Path, scrubber: &Scru
         out.push_str("\nonly in one place:\n");
         out.push_str(&only);
     }
+    for clash in case_clashes(entries, target) {
+        let names: Vec<String> = clash.iter().map(|p| rel(p)).collect();
+        out.push_str(&format!("case clash: {}\n", names.join(", ")));
+    }
     out.push_str(&conflicts);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -674,14 +841,18 @@ mod tests {
     }
 
     fn run(env: &Env, picks: &[(&str, Source)]) -> Result<MergeReport> {
+        run_with(env, picks, &Scrubber::new(&[]))
+    }
+
+    fn run_with(env: &Env, picks: &[(&str, Source)], scrubber: &Scrubber) -> Result<MergeReport> {
         let picks = picks.iter().map(|(rel, source)| (env.target.join(rel), source.clone())).collect();
-        apply(&scan(&env.sources, &env.target)?, &picks, &env.target, &env.sources, &env.state)
+        apply(&scan(&env.sources, &env.target)?, &picks, &env.target, &env.sources, &env.state, scrubber)
     }
 
     #[test]
     fn merge_counts() {
         let env = fixture();
-        let entries = scan(&env.sources, &env.target).unwrap();
+        let entries = scan(&env.sources, &env.target).unwrap().entries;
         let both = Entry::Identical(vec![Source::Frag, Source::OpenCode]);
         let expected = BTreeMap::from([
             (env.target.join("a.md"), both.clone()),
@@ -750,7 +921,8 @@ mod tests {
         // The user's own note stays on disk, but it does not go into git history or the index.
         assert_eq!(fs::read(env.target.join("mine.md")).unwrap(), b"DB_PASSWORD=hunter2hunter2");
         assert!(!git(&env.target, &["ls-files"]).contains("mine.md"));
-        assert!(!fs::read_to_string(env.target.join("MEMORY.md")).unwrap().contains("hunter2"));
+        let idx = fs::read_to_string(env.target.join("MEMORY.md")).unwrap();
+        assert!(!idx.contains("hunter2") && !idx.contains("mine.md"), "{idx}");
     }
 
     #[test]
@@ -779,29 +951,57 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l.trim() == line), "{line}\n{text}");
         }
-        let entries = scan(&env.sources, &env.target).unwrap();
+        let entries = scan(&env.sources, &env.target).unwrap().entries;
         assert!(!entries.contains_key(&env.target.join("latin.md")));
         assert!(matches!(entries[&env.target.join("old.md")], Entry::Conflict(_)), "the target's bytes stay a version");
     }
 
     #[test]
     fn a_users_repository_keeps_its_staged_and_unstaged_changes() {
-        let env = env();
-        put(env.target.join("staged.md"), "one");
-        put(env.target.join("edited.md"), "one");
-        git(&env.target, &["init", "-q"]);
-        git(&env.target, &["add", "."]);
-        git(&env.target, &["-c", "user.name=u", "-c", "user.email=u@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "mine"]);
-        put(env.target.join("staged.md"), "two");
-        git(&env.target, &["add", "staged.md"]);
-        put(env.target.join("edited.md"), "two");
-        put(env.home.join("frag/new[1].md"), "new");
-        let report = run(&env, &[]).unwrap();
-        assert!(report.committed);
-        assert_eq!(git(&env.target, &["show", "--name-only", "--format=", "HEAD"]).lines().collect::<Vec<_>>(),
+        // Staged changes: write the notes, skip the commit, and say so without touching the index.
+        let env1 = env();
+        put(env1.target.join("staged.md"), "one");
+        put(env1.target.join("edited.md"), "one");
+        git(&env1.target, &["init", "-q"]);
+        git(&env1.target, &["add", "."]);
+        git(&env1.target, &["-c", "user.name=u", "-c", "user.email=u@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "mine"]);
+        put(env1.target.join("staged.md"), "two");
+        git(&env1.target, &["add", "staged.md"]);
+        put(env1.target.join("edited.md"), "two");
+        put(env1.home.join("frag/new[1].md"), "new");
+        let report = run(&env1, &[]).unwrap();
+        assert!(!report.committed);
+        assert!(report.not_committed.as_deref().is_some_and(|s| s.contains("staged")), "{:?}", report.not_committed);
+        assert_eq!(fs::read(env1.target.join("new[1].md")).unwrap(), b"new");
+        assert_eq!(git(&env1.target, &["diff", "--cached", "--name-only"]).trim(), "staged.md");
+        assert_eq!(git(&env1.target, &["diff", "--name-only"]).trim(), "edited.md");
+
+        // Unstaged changes only (nothing staged): commits only the newly written notes.
+        let env2 = env();
+        put(env2.target.join("edited.md"), "one");
+        git(&env2.target, &["init", "-q"]);
+        git(&env2.target, &["add", "."]);
+        git(&env2.target, &["-c", "user.name=u", "-c", "user.email=u@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "mine"]);
+        put(env2.target.join("edited.md"), "two");
+        put(env2.home.join("frag/new[1].md"), "new");
+        let report2 = run(&env2, &[]).unwrap();
+        assert!(report2.committed && report2.not_committed.is_none());
+        assert_eq!(git(&env2.target, &["show", "--name-only", "--format=", "HEAD"]).lines().collect::<Vec<_>>(),
             ["MEMORY.md", "new[1].md"]);
-        assert_eq!(git(&env.target, &["diff", "--cached", "--name-only"]).trim(), "staged.md");
-        assert_eq!(git(&env.target, &["diff", "--name-only"]).trim(), "edited.md");
+        assert_eq!(git(&env2.target, &["diff", "--name-only"]).trim(), "edited.md");
+
+        // Open merge: write the notes, skip the commit, and say so.
+        let env3 = env();
+        put(env3.target.join("a.md"), "one");
+        git(&env3.target, &["init", "-q"]);
+        git(&env3.target, &["add", "."]);
+        git(&env3.target, &["-c", "user.name=u", "-c", "user.email=u@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "mine"]);
+        put(env3.target.join(".git/MERGE_HEAD"), "0123456789abcdef0123456789abcdef01234567\n");
+        put(env3.home.join("frag/new.md"), "new");
+        let report3 = run(&env3, &[]).unwrap();
+        assert!(!report3.committed);
+        assert!(report3.not_committed.as_deref().is_some_and(|s| s.contains("merge or rebase")), "{:?}", report3.not_committed);
+        assert_eq!(fs::read(env3.target.join("new.md")).unwrap(), b"new");
     }
 
     #[test]
@@ -820,7 +1020,7 @@ mod tests {
     fn a_decision_is_remembered_until_a_version_changes() {
         let env = fixture();
         run(&env, &[("clash.md", Source::OpenCode)]).unwrap();
-        let mut entries = scan(&env.sources, &env.target).unwrap();
+        let mut entries = scan(&env.sources, &env.target).unwrap().entries;
         assert_eq!(forget_decided(&mut entries, &env.state).unwrap(), 1);
         assert!(!entries.contains_key(&env.target.join("clash.md")));
         assert!(run(&env, &[]).unwrap().written.is_empty());
@@ -837,11 +1037,53 @@ mod tests {
     fn custom_patterns_screen_entries() {
         let env = env();
         put(env.home.join("frag/a.md"), "CUSTOM_AB12CD34");
-        let mut entries = scan(&env.sources, &env.target).unwrap();
+        let mut entries = scan(&env.sources, &env.target).unwrap().entries;
         let scrubber = Scrubber::new(&[r"CUSTOM_[A-Z0-9]{8}".to_string()]);
         let found = screen(&mut entries, &env.sources, &env.target, &scrubber).unwrap();
         assert_eq!(found, [(Source::Frag, env.home.join("frag/a.md"))]);
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn finding_1_custom_redact_patterns_keep_secrets_out_of_index_and_git() {
+        let env = env();
+        let scrubber = Scrubber::new(&[r"ACME_SECRET_[0-9]+".to_string()]);
+        put(env.home.join("frag/leak.md"), "ACME_SECRET_1111");
+        put(env.home.join("frag/ok.md"), "clean note");
+        put(env.target.join("mine.md"), "---\nname: ACME_SECRET_9999\ndescription: ACME_SECRET_9999\n---\nbody\n");
+        let report = run_with(&env, &[], &scrubber).unwrap();
+        assert_eq!(report.secrets, [(Source::Frag, env.home.join("frag/leak.md"))]);
+        assert!(!env.target.join("leak.md").exists());
+        assert!(!git(&env.target, &["ls-files"]).contains("mine.md"));
+        let idx = fs::read_to_string(env.target.join("MEMORY.md")).unwrap();
+        assert!(!idx.contains("ACME_SECRET_9999") && !idx.contains("mine.md"), "{idx}");
+        assert!(idx.contains("ok.md"), "{idx}");
+    }
+
+    #[test]
+    fn finding_4_apply_refuses_when_files_changed_after_scan_and_side_by_side_errors() {
+        // Case A: a new file appears in target after scan (e.g. concurrent memory_write).
+        let env = env();
+        put(env.home.join("frag/note.md"), "older");
+        let scanned = scan(&env.sources, &env.target).unwrap();
+        put(env.target.join("note.md"), "newer");
+        let err = apply(&scanned, &BTreeMap::new(), &env.target, &env.sources, &env.state, &Scrubber::new(&[])).unwrap_err().to_string();
+        assert!(err.contains("note.md"), "{err}");
+        assert_eq!(fs::read(env.target.join("note.md")).unwrap(), b"newer");
+
+        // Case B: a source file mutates after scan.
+        let env2 = fixture();
+        let scanned2 = scan(&env2.sources, &env2.target).unwrap();
+        put(env2.home.join("frag/clash.md"), "mutated");
+        let picks = BTreeMap::from([(env2.target.join("clash.md"), Source::Frag)]);
+        let err2 = apply(&scanned2, &picks, &env2.target, &env2.sources, &env2.state, &Scrubber::new(&[])).unwrap_err().to_string();
+        assert!(err2.contains("clash.md"), "{err2}");
+        assert!(!env2.target.exists(), "nothing written when source changed");
+
+        // Case C: side_by_side propagates read error if a file disappears.
+        fs::remove_file(env2.home.join("frag/clash.md")).unwrap();
+        let versions = [(Source::Frag, env2.home.join("frag/clash.md")), (Source::OpenCode, env2.home.join("opencode/clash.md"))];
+        assert!(side_by_side(&versions, &Scrubber::new(&[])).is_err());
     }
 
     #[test]
@@ -888,7 +1130,7 @@ mod tests {
         put(env.home.join(".codex/memories/c.md"), "codex");
         let mut sources = claude_sources(&claude);
         sources.push((Source::Codex, env.home.join(".codex/memories")));
-        let report = apply(&scan(&sources, &env.target).unwrap(), &BTreeMap::new(), &env.target, &sources, &env.state).unwrap();
+        let report = apply(&scan(&sources, &env.target).unwrap(), &BTreeMap::new(), &env.target, &sources, &env.state, &Scrubber::new(&[])).unwrap();
         let rel: Vec<String> = report.written.iter()
             .map(|p| p.strip_prefix(&env.target).unwrap().parent().unwrap().display().to_string()).collect();
         for expected in ["global", "projects/my-app", "projects/gone-x"] {
@@ -904,7 +1146,7 @@ mod tests {
         put(env.home.join("secret/s.md"), "outside");
         fs::create_dir_all(env.home.join("frag")).unwrap();
         symlink(env.home.join("secret"), env.home.join("frag/link")).unwrap();
-        assert!(scan(&env.sources, &env.target).unwrap().is_empty());
+        assert!(scan(&env.sources, &env.target).unwrap().entries.is_empty());
         put(env.home.join("frag/d/n.md"), "note");
         fs::create_dir_all(&env.target).unwrap();
         symlink(env.home.join("secret"), env.target.join("d")).unwrap();
@@ -917,7 +1159,7 @@ mod tests {
         let env = env();
         put(env.target.join("a.md"), "a");
         symlink(&env.target, env.home.join("opencode")).unwrap();
-        let entries = scan(&env.sources, &env.target).unwrap();
+        let entries = scan(&env.sources, &env.target).unwrap().entries;
         assert_eq!(entries, BTreeMap::from([(env.target.join("a.md"), Entry::Only(Source::Target))]));
     }
 
@@ -927,10 +1169,90 @@ mod tests {
         put(env.home.join("frag/clash.md"), "same\nleft\u{1b}\n");
         put(env.home.join("opencode/clash.md"), "same\nright ghp_1234567890abcdefghij1234\n");
         put(env.home.join("frag/only.md"), "x");
-        let entries = scan(&env.sources, &env.target).unwrap();
-        let text = report(&entries, &env.target, &Scrubber::new(&[]));
+        let entries = scan(&env.sources, &env.target).unwrap().entries;
+        let text = report(&entries, &env.target, &Scrubber::new(&[])).unwrap();
         assert!(text.contains("identical 0, only in one place 1, conflicts 1"), "{text}");
         assert!(text.lines().any(|l| l.contains("left") && l.contains("right")), "{text}");
         assert!(!text.contains("ghp_") && !text.contains('\u{1b}'), "{text}");
+    }
+
+    #[test]
+    fn finding_6_clash_between_file_and_dir_refuses_before_first_write() {
+        let env = env();
+        put(env.home.join("frag/a.md"), "a");
+        put(env.home.join("frag/foo.md"), "file");
+        put(env.home.join("opencode/foo.md/bar.md"), "nested");
+        let err = run(&env, &[]).unwrap_err().to_string();
+        assert!(err.contains("foo.md"), "{err}");
+        assert!(!env.target.exists(), "nothing written before clash check");
+    }
+
+    #[test]
+    fn finding_7_empty_target_is_not_initialized_as_git_repo() {
+        let env = env();
+        fs::create_dir_all(&env.target).unwrap();
+        let report = run(&env, &[]).unwrap();
+        assert!(report.written.is_empty() && !report.committed);
+        assert!(!env.target.join(".git").exists(), "must not run git init when nothing written");
+    }
+
+    #[test]
+    fn finding_9_backup_dir_is_private_0700_and_refuses_fifo() {
+        use std::os::unix::ffi::OsStrExt;
+        let env1 = env();
+        put(env1.target.join("mine.md"), "DB_PASSWORD=hunter2hunter2");
+        put(env1.home.join("frag/new.md"), "new");
+        let report = run(&env1, &[]).unwrap();
+        let backup = report.backup.unwrap();
+        assert_eq!(fs::metadata(backup.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&backup).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let env2 = env();
+        fs::create_dir_all(&env2.target).unwrap();
+        let fifo = env2.target.join("pipe");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        put(env2.home.join("frag/new.md"), "new");
+        let err = run(&env2, &[]).unwrap_err().to_string();
+        assert!(err.contains("special file"), "{err}");
+        assert!(!env2.target.join("new.md").exists());
+    }
+
+    #[test]
+    fn finding_10_subdir_index_uppercase_md_broken_links_depth_and_case_clash() {
+        let env1 = env();
+        put(env1.home.join("frag/projects/app/MEMORY.md"), "subdir index note");
+        put(env1.home.join("frag/UPPER.MD"), "upper");
+        symlink(env1.home.join("nowhere"), env1.home.join("frag/broken-dir")).unwrap();
+        let mut deep = env1.home.join("frag");
+        for i in 0..34 {
+            deep = deep.join(format!("d{i}"));
+        }
+        put(deep.join("deep.md"), "too deep");
+        let claude = env1.home.join(".claude/projects");
+        let src_rep = source_report(&env1.sources, &env1.target, &claude, &Scrubber::new(&[])).unwrap();
+        assert!(src_rep.contains("broken-dir"), "{src_rep}");
+        assert!(src_rep.contains("deeper than"), "{src_rep}");
+        let entries = scan(&env1.sources, &env1.target).unwrap().entries;
+        assert!(entries.contains_key(&env1.target.join("projects/app/MEMORY.md")));
+        assert!(entries.contains_key(&env1.target.join("UPPER.MD")));
+
+        // Case-only clashes are reported and refused before the first write.
+        let env2 = env();
+        put(env2.home.join("frag/Note.md"), "one");
+        put(env2.home.join("opencode/note.md"), "two");
+        let scanned2 = scan(&env2.sources, &env2.target).unwrap();
+        let rep2 = report(&scanned2.entries, &env2.target, &Scrubber::new(&[])).unwrap();
+        assert!(rep2.contains("case clash:"), "{rep2}");
+        let err2 = run(&env2, &[]).unwrap_err().to_string();
+        assert!(err2.contains("case clash"), "{err2}");
+        assert!(!env2.target.exists());
+
+        // Root `memory.md` clashes with `MEMORY.md`.
+        let env3 = env();
+        put(env3.home.join("frag/memory.md"), "clash with index");
+        let err3 = run(&env3, &[]).unwrap_err().to_string();
+        assert!(err3.contains("case clash"), "{err3}");
+        assert!(!env3.target.exists());
     }
 }

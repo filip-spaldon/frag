@@ -536,6 +536,7 @@ pub struct ShareSessionForm {
     pub sid: String,
     pub title: String,
     pub workspace: String,
+    destinations: std::collections::BTreeMap<String, sync::Destination>,
     pub kind: ShareSessionMode,
     pub error: Option<String>,
 }
@@ -548,6 +549,10 @@ impl ShareSessionForm {
             }
             ShareSessionMode::Recovery { .. } => &self.workspace,
         }
+    }
+
+    pub(crate) fn selected_destination(&self) -> Option<&sync::Destination> {
+        self.destinations.get(self.selected_workspace())
     }
 
     pub fn recompute_scan(&mut self, ctx: &Ctx) {
@@ -2112,6 +2117,9 @@ impl App {
             self.error("session is in the trash; press r to restore it first");
             return;
         }
+        let destinations = self.ctx.cfg.workspaces.remote.iter().filter_map(|ws| {
+            sync::here(&self.ctx.store.conn, &ws.name).ok().flatten().map(|to| (ws.name.clone(), to))
+        }).collect();
         if s.sync_status == "secret_blocked" {
             let findings_summary = sync::last_error(&self.ctx.store, &s.workspace, &s.id)
                 .ok()
@@ -2133,6 +2141,7 @@ impl App {
                 sid: s.id,
                 title: s.title,
                 workspace: s.workspace,
+                destinations,
                 kind: ShareSessionMode::Recovery { sel: 0, findings_summary },
                 error: None,
             }));
@@ -2171,7 +2180,8 @@ impl App {
         let mut form = ShareSessionForm {
             sid: s.id,
             title: s.title,
-            workspace: workspaces[ws_sel].clone(),
+            workspace: s.workspace,
+            destinations,
             kind: ShareSessionMode::Share {
                 workspaces,
                 ws_sel,
@@ -2727,16 +2737,23 @@ impl App {
                 match &f.kind {
                     ShareSessionMode::Recovery { sel, .. } => {
                         if *sel == 0 {
-                            if let Err(e) = self
-                                .ctx
-                                .store
-                                .set_session_redact_on_push(&f.sid, true)
-                            {
-                                f.error = Some(format!("{e:#}"));
-                                self.dialog = Some(Dialog::ShareSession(f));
+                            let queued = (|| -> Result<()> {
+                                let tx = self.ctx.store.immediate_tx()?;
+                                let to = f.destinations.get(&f.workspace).context("workspace has no verified destination")?;
+                                sync::require_destination(&tx, &f.workspace, to)?;
+                                let row = self.ctx.store.session(&f.sid)?;
+                                anyhow::ensure!(row.workspace == f.workspace && !row.stays_here() && row.status != "trashed",
+                                    "session changed; reopen the confirmation");
+                                self.ctx.store.set_session_redact_on_push(&f.sid, true)?;
+                                sync::share(&self.ctx.store, &f.sid, &f.workspace)?;
+                                tx.commit()?;
+                                Ok(())
+                            })();
+                            if let Err(e) = queued {
+                                self.error(format!("{e:#}"));
                                 return;
                             }
-                            self.finish_share_sync(&f.sid, &f.workspace, true);
+                            self.finish_share_sync("redact-on-push enabled; uploading in the background".into());
                         } else {
                             if let Err(e) = sync::make_private(&self.ctx.store, &f.sid) {
                                 f.error = Some(format!("{e:#}"));
@@ -2764,19 +2781,13 @@ impl App {
                             self.dialog = Some(Dialog::ShareSession(f));
                             return;
                         };
-                        let redact = *redact;
-                        if let Err(e) = self
-                            .ctx
-                            .store
-                            // Asked for by name: it goes even if the list hides it.
-                            .set_keep(&f.sid)
-                            .and_then(|_| self.ctx.store.set_session_redact_on_push(&f.sid, redact))
-                        {
-                            f.error = Some(format!("{e:#}"));
-                            self.dialog = Some(Dialog::ShareSession(f));
+                        let queued = f.destinations.get(&ws_name).context("workspace has no verified destination")
+                            .and_then(|to| sync::confirm_share(&self.ctx.store, &f.sid, &ws_name, to, &f.workspace, *redact));
+                        if let Err(e) = queued {
+                            self.error(format!("{e:#}"));
                             return;
                         }
-                        self.finish_share_sync(&f.sid, &ws_name, false);
+                        self.finish_share_sync(format!("session shared with {ws_name}; uploading in the background"));
                     }
                 }
             }
@@ -3601,19 +3612,9 @@ impl App {
         }
     }
 
-    /// Queues the upload; the background thread does the network.
-    fn finish_share_sync(&mut self, sid: &str, ws: &str, recovery: bool) {
-        match sync::share(&self.ctx.store, sid, ws) {
-            Ok(()) => {
-                self.nudge_sync();
-                self.info(if recovery {
-                    "redact-on-push enabled; uploading in the background".to_string()
-                } else {
-                    format!("session shared with {ws}; uploading in the background")
-                });
-            }
-            Err(e) => self.error(format!("queueing the upload: {e:#}")),
-        }
+    fn finish_share_sync(&mut self, message: String) {
+        self.nudge_sync();
+        self.info(message);
         self.reload();
         self.offer_share_notice();
     }

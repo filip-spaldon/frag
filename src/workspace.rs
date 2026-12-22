@@ -326,8 +326,10 @@ pub struct WorkspaceRuntimeMeta {
     pub last_notes_cursor: Option<String>,
     pub actor: Option<String>,
     pub last_synced_at: Option<i64>,
-    /// Why the server rejected the token; uploads stop until it is replaced.
+    /// Why the server rejected the token; automatic sync waits before probing again.
     pub auth_error: Option<String>,
+    pub auth_retry_at: i64,
+    pub auth_tries: usize,
     /// When this machine joined: sessions started before stay personal.
     pub joined_at: Option<i64>,
     /// The user read what a shared session sends.
@@ -338,6 +340,12 @@ pub struct WorkspaceRuntimeMeta {
 }
 
 impl WorkspaceRuntimeMeta {
+    pub(crate) fn clear_auth_failure(&mut self) {
+        self.auth_error = None;
+        self.auth_retry_at = 0;
+        self.auth_tries = 0;
+    }
+
     pub(crate) fn destination(&self, url: &str) -> Option<sync::Destination> {
         Some(sync::Destination { server: self.server_id.clone()?, actor: self.actor.clone()?, url: url.trim_end_matches('/').into() })
     }
@@ -1304,6 +1312,8 @@ pub fn join_workspace(
             actor: Some(actor.clone()),
             last_synced_at: None,
             auth_error: None,
+            auth_retry_at: 0,
+            auth_tries: 0,
             // Only sessions started from now on are bound; see `workspace_of_new_session`.
             joined_at: Some(now_ms()),
             // `save_workspace_state` keeps an earlier yes.
@@ -1346,9 +1356,13 @@ pub fn sync_all_workspaces(
     Ok(reports)
 }
 
-pub(crate) fn record_auth_failure(paths: &Paths, ws: &str) -> Result<String> {
+pub(crate) fn record_auth_failure(paths: &Paths, ws: &str, now: i64) -> Result<String> {
     let why = format!("workspace '{ws}' rejected the token (HTTP 401); run `frag workspace join` again");
     let mut meta = load_workspace_state(paths, ws);
+    let schedule = [1, 5, 15, 60];
+    let step = meta.auth_tries.min(schedule.len() - 1);
+    meta.auth_retry_at = now + schedule[step] * 60_000;
+    meta.auth_tries = step + 1;
     meta.auth_error = Some(why.clone());
     save_workspace_state(paths, ws, meta)?;
     Ok(why)
@@ -1383,7 +1397,7 @@ pub(crate) fn refused_token(err: &anyhow::Error) -> bool {
 
 fn pull_with(store: &Store, paths: &Paths, binding: &Binding) -> Result<SyncWorkspaceReport> {
     match pull_workspace(store, paths, binding) {
-        Err(err) if refused_token(&err) => Err(anyhow::anyhow!(record_auth_failure(paths, &binding.ws.name)?)),
+        Err(err) if refused_token(&err) => Err(anyhow::anyhow!(record_auth_failure(paths, &binding.ws.name, now_ms())?)),
         result => result,
     }
 }
@@ -1535,7 +1549,7 @@ fn pull_workspace(store: &Store, paths: &Paths, binding: &Binding) -> Result<Syn
 
     runtime.last_notes_cursor = max_cursor;
     runtime.last_synced_at = Some(now_ms());
-    runtime.auth_error = None;
+    runtime.clear_auth_failure();
     save_workspace_state(paths, &ws_id, runtime)?;
 
     Ok(SyncWorkspaceReport {
@@ -1597,7 +1611,7 @@ pub(crate) fn remove_workspace_confirmed(
 
     let pending = sync::pending_withdrawals(&tx, trimmed)?;
     if pending.iter().any(|row| !confirmed.contains(row)) {
-        bail!("workspace '{trimmed}' has pending withdrawals requiring {}", sync::withdrawal_identities(&pending));
+        bail!("workspace '{trimmed}' has {} pending copies requiring {}", pending.len(), sync::withdrawal_identities(&pending));
     }
 
     config::remove_remote_workspace(paths, trimmed)?;
@@ -1831,6 +1845,7 @@ pub fn publish_note(
 pub enum AutoPublishDetail {
     Published(String),
     QuarantinedSecrets(Vec<String>),
+    ShareChanged,
     Skipped,
 }
 
@@ -1863,15 +1878,35 @@ fn stricter_auto_publish(ws: &RemoteWorkspaceCfg, meta: &WorkspaceRuntimeMeta) -
 
 /// Runs Gate 1 `ScanPolicy::Strict` and auto-publishes to `frag-server` when eligible.
 /// NEVER makes a network call if any secret is detected.
-pub fn try_auto_publish_note_detailed(
+pub(crate) fn try_auto_publish_note_detailed(
     store: &Store,
     paths: &Paths,
     ws_name: &str,
     input: PublishNoteInput,
+    intended: Option<(&str, &sync::Destination)>,
 ) -> AutoPublishDetail {
-    let Ok(Some(binding)) = Binding::find(paths, ws_name) else {
+    let Ok(lock) = sync::workspace_lock(paths, ws_name) else { return AutoPublishDetail::Skipped };
+    if !matches!(lock.wait(), Ok(true)) {
         return AutoPublishDetail::Skipped;
+    }
+    let binding = match Binding::find(paths, ws_name) {
+        Ok(Some(binding)) => binding,
+        _ if intended.is_some() => return AutoPublishDetail::ShareChanged,
+        _ => return AutoPublishDetail::Skipped,
     };
+    let eligible = || -> Result<bool> {
+        let Some((sid, to)) = intended else { return Ok(true) };
+        let tx = store.immediate_tx()?;
+        sync::require_destination(&tx, ws_name, to)?;
+        let session = store.session(sid)?;
+        let shared = binding.destination().is(to) && session.workspace == ws_name
+            && session.status != "trashed" && !session.stays_here() && !session.held;
+        tx.commit()?;
+        Ok(shared)
+    };
+    if !matches!(eligible(), Ok(true)) {
+        return AutoPublishDetail::ShareChanged;
+    }
     let ws = &binding.ws;
     if stricter_auto_publish(ws, &binding.meta) == AutoPublishMode::Manual {
         return AutoPublishDetail::Skipped;
@@ -1918,6 +1953,9 @@ pub fn try_auto_publish_note_detailed(
     if binding.verify().is_err() {
         return AutoPublishDetail::Skipped;
     }
+    if !matches!(eligible(), Ok(true)) {
+        return AutoPublishDetail::ShareChanged;
+    }
     let Ok((status, resp_body)) = binding.request("POST", &path, Some(&req_body)) else {
         return AutoPublishDetail::Skipped;
     };
@@ -1950,10 +1988,10 @@ pub fn try_auto_publish_note(
     ws_name: &str,
     input: PublishNoteInput,
 ) -> AutoPublishOutcome {
-    match try_auto_publish_note_detailed(store, paths, ws_name, input) {
+    match try_auto_publish_note_detailed(store, paths, ws_name, input, None) {
         AutoPublishDetail::Published(id) => AutoPublishOutcome::Published(id),
         AutoPublishDetail::QuarantinedSecrets(_) => AutoPublishOutcome::QuarantinedSecrets,
-        AutoPublishDetail::Skipped => AutoPublishOutcome::Skipped,
+        AutoPublishDetail::Skipped | AutoPublishDetail::ShareChanged => AutoPublishOutcome::Skipped,
     }
 }
 
@@ -2434,6 +2472,7 @@ pub struct ShareSessionOutcome {
     pub stripped_count: usize,
     /// What the upload just did; `None` for a dry run.
     pub flushed: Option<sync::Flushed>,
+    pub moved_from: Option<String>,
 }
 
 pub(crate) fn build_session_turns_from_store(
@@ -2532,14 +2571,20 @@ pub(crate) fn scan_local_snapshot_detailed(
 /// The workspace must name the project, take sessions from this member, and have been joined
 /// before the session started.
 pub fn workspace_of_new_session(cfg: &Config, paths: &Paths, cwd: &Path, started_at: i64) -> Option<String> {
+    new_session_destination(cfg, paths, cwd, started_at).map(|(ws, _)| ws)
+}
+
+pub(crate) fn new_session_destination(
+    cfg: &Config, paths: &Paths, cwd: &Path, started_at: i64,
+) -> Option<(String, sync::Destination)> {
     let ws = cfg.workspace_for(&crate::memory::resolve_project(cwd, &paths.home).keys)?;
+    let state = load_workspace_state(paths, &ws.name);
     let writes = matches!(AccessRole::parse(&ws.role), Some(AccessRole::Rw | AccessRole::Admin));
-    if !writes || effective_auto_publish(paths, ws) == AutoPublishMode::Manual {
+    if !writes || stricter_auto_publish(ws, &state) == AutoPublishMode::Manual {
         return None;
     }
-    let state = load_workspace_state(paths, &ws.name);
-    let joined = state.destination(&ws.url).and(state.joined_at)?;
-    (started_at >= joined).then(|| ws.name.clone())
+    let to = state.destination(&ws.url)?;
+    (started_at >= state.joined_at?).then(|| (ws.name.clone(), to))
 }
 
 /// What the user is told once about a workspace's shared sessions; `key` makes one private.
@@ -2580,6 +2625,7 @@ pub fn share_session(
     }
 
     let sid = store.resolve_session(&opts.session)?;
+    let from = store.session(&sid)?.workspace;
     let sanitized = scan_local_snapshot(store, &binding.firewall(), &sid, &paths.home, &opts)?;
     let mut out = ShareSessionOutcome {
         session_id: sid.clone(),
@@ -2588,15 +2634,13 @@ pub fn share_session(
         redacted_count: sanitized.redacted_count,
         stripped_count: sanitized.stripped_count,
         flushed: None,
+        moved_from: (from != ws.name).then(|| from.clone()),
     };
     if opts.dry_run {
         return Ok(out);
     }
 
-    store.set_session_redact_on_push(&sid, opts.redact)?;
-    // Asked for by name: it goes even if the list hides it.
-    store.set_keep(&sid)?;
-    sync::share(store, &sid, &ws.name)?;
+    sync::confirm_share(store, &sid, &ws.name, &binding.destination(), &from, opts.redact)?;
     out.flushed = Some(sync::flush(store, paths, &ws.name)?);
     Ok(out)
 }
@@ -4237,7 +4281,7 @@ mod tests {
                 projects: vec![],
                 supersedes: vec![],
                 redact: false,
-            },
+            }, None,
         );
         assert_eq!(empty_out, AutoPublishDetail::Skipped);
 
@@ -4256,7 +4300,7 @@ mod tests {
                 projects: vec![],
                 supersedes: vec![],
                 redact: false,
-            },
+            }, None,
         );
         let _ = server.finish();
         assert_eq!(non_secret_422, AutoPublishDetail::Skipped);
@@ -5113,7 +5157,7 @@ mod tests {
             ("GET", "/v1/workspaces/eng/assets") => (404, "{}".to_string()),
             ("PUT", p) if p.starts_with("/v1/workspaces/eng/sessions/by-source/") => {
                 put_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                (200, json!({"id":"snap-1","version":1,"turns":2}).to_string())
+                (200, json!({"id":"snap-1","version":1,"turns":2,"server_id":"server"}).to_string())
             }
             _ => (404, "{}".to_string()),
         });
@@ -5253,7 +5297,7 @@ mod tests {
             projects: vec!["app".into()],
             supersedes: vec![],
             redact: false,
-        });
+        }, None);
         assert_eq!(note_out, AutoPublishDetail::Skipped);
         assert!(matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock));
 

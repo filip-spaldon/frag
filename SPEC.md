@@ -973,8 +973,10 @@ the non-invasive model:
   incremental notes into `memory_pages`, session headers into `shared_sessions_cache`, and
   workspace assets). The name `personal` is reserved for local sessions: join refuses a remote
   with that name (any case), and a pull never imports into it. When `auto_publish` is `live` or `review`, notes
-  extracted from a shared session of that workspace run Gate 1 `Strict` before publishing, silently
-  quarantining notes with secrets. Notes of a personal session never go to a team by themselves.
+  extracted from a shared session of that workspace run Gate 1 `Strict` before publishing, quarantining
+  notes with secrets. Capture carries the original workspace, server, account and session
+  through extraction. Before publication, a transaction checks the original share against the
+  current binding. If it changed, the automatic publication is dropped. Notes of a personal session never go to a team by themselves.
 - **What belongs to the team**: everything is personal unless all of this holds when ingest
   creates the session (`workspace::workspace_of_new_session`): exactly one workspace names a key of
   the start folder's project in `projects` (git remote, folder name or path; an empty list binds
@@ -991,25 +993,32 @@ the non-invasive model:
   transaction that removes the rows, for every destination, and names the ones that wait. A private
   session of a team workspace publishes no memory notes.
 - **Destinations**: a copy of a session is at a server, in a workspace, under an account. `frag-server` makes an id for
-  itself once (`server_identity` in its database, so it survives restarts and a restored backup) and sends it as
+  itself once (`server_identity` in its database, so it survives restarts and recovery of the same installation) and sends it as
   `server_id` with `GET /admin/api/workspaces`. `join` stores it and the account in `workspaces-state.json`; a server that
   sends none is refused with `update frag-server`, and a workspace joined before that needs another `join`. A URL or a
   name never identifies a server. Each run asks for the id once before its first upload or withdrawal, before it
   publishes a note, instructions or a skill, and before a pull. When another server answers, or it cannot be told, nothing is sent
-  and the user is told. The question itself carries the token.
-  - `outbox` has a row per session and destination, each with its own wish. Sharing at one destination never touches the row
-    of another. A session is shared with the joined destination only when the user (or the automatic sharing of a new session)
+  and the user is told. The question itself carries the token. Known limit: a route can change
+  between the identity check and the write, so the write can reach another server. The server
+  identity on every PUT, DELETE and revision receipt must match the outbox row before frag uses it.
+  An independently restored installation rotates its identity and tokens (README, Backup and restore).
+  - `outbox` has a row per session and destination, each with its own wish. A session belongs to one workspace. Sharing it to a
+    different workspace moves it and queues withdrawals for the previous workspace. The TUI
+    confirmation and CLI share output name the move. Sharing again within the same workspace
+    leaves the other destinations' wishes alone. The TUI captures and displays the account and
+    server at confirmation, and the CLI captures its loaded binding. A transaction checks that
+    destination again when queuing, and rejects a stale choice with a message. A session is shared with the joined destination only when the user (or the automatic sharing of a new session)
     shared it there; otherwise it says `not shared here` and counts as private for briefs and notes until it is shared again
     (`p` or `frag session share`). The same server under a new URL is the same destination, and joining an earlier server
     and account again lets its shares and withdrawals go on.
   - Making a session private withdraws it at every destination that may have a copy: at once at the joined one, later at the
     others, when they are joined again. `frag workspace ls`, leaving (`frag workspace rm`) and the session's share line name every
-    withdrawal that waits. Joining as another identity is refused while the present one still has some.
+    withdrawal that waits, with the server identity and a count of pending copies. Joining as another identity is refused while the present one still has some.
   - Endpoint, token, identity and secret patterns are one value (`workspace::Binding`), read together for each request.
     `frag mcp` reads its config again before each request, so a workspace joined anew is used whole.
 - **Team sync** (`src/sync.rs`): the only way a session is uploaded. Sharing (`p`, or
   `frag session share <sid> --workspace <ws>`) and making private write a wish, `shared` or
-  `removed`, to `outbox`: one row per session and destination, never a copy of the text. `rev` grows with every
+  `removed`, to `outbox`: one row per session and destination, without dialog text. `rev` grows with every
   change of the wish or the dialog (fingerprinted by hashing the ordered user/assistant content) and
   is never reused. Before a `PUT` sends its first byte, a transaction reserves the row for that
   exact revision and wish and records `put_sent`. If the reservation fails, nothing is sent.
@@ -1029,7 +1038,9 @@ the non-invasive model:
   mode a secret in a failed command line holds the crew back, too. Only finished turns are shared: the message is taken, all turns
   and jobs of the roles have ended and the crew does not go on with them; the 10 quiet seconds count
   from there. A crew made from an own session keeps that session's dialog as the beginning of its snapshot, up to the last
-  item it had when it became a crew (`crews.before_item`; times play no part). Title and summary are made only of what is
+  item it had when it became a crew. The conversion transaction stores this dialog with built-in
+  secrets redacted. Snapshots read the saved prefix and apply the destination's usual secret filter
+  to it. Later rewrites of the native index have no effect on the prefix. Title and summary are made only of what is
   shared, too: the name the user gave the session, the title from before the crew (`crews.before_title`), or the first
   finished message. A snapshot without a turn replaces nothing on the server. Making a crew private withdraws it like an ordinary session. A private session is
   never queued as `shared`, and a `422` reply never marks a private session `secret_blocked`. If a
@@ -1038,11 +1049,12 @@ the non-invasive model:
   `rev`. It checks all summaries for restored copies before fetching session details. A `PUT` or
   `DELETE` needs a valid frag-server receipt. A valid deletion receipt or tombstone can raise
   the confirmed revision so a later explicit share starts above it. On `409`, frag reconciles
-  with the server. On `410`, frag raises the local `rev` or keeps a session private if someone
-  else removed it. Any failed send or malformed reply backs off for 1, 5, 15, then every 60 minutes (network failures back off all due
+  with the server. On `410`, frag raises the local `rev` or reconciles a tombstone only for the
+  addressed copy. Withdrawing all copies requires an explicit local privacy action. Any failed send or malformed reply backs off for 1, 5, 15, then every 60 minutes (network failures back off all due
   rows of that workspace without overwriting another row's `last_error`); a user action tries at
-  once. `401` on either upload or pull stops sync of the workspace (`auth_error`) until
-  `frag workspace join` or a successful `frag workspace sync`. A file lock
+  once. `401` on upload, withdrawal or pull records `auth_error` and backs off automatic
+  probes for 1, 5, 15, then every 60 minutes. An accepted token at the verified destination
+  clears the error. Explicit sync retries immediately. A file lock
   (`sync-locks/<workspace>` in frag's data directory) serializes pulls, uploads, joins and
   departures. A pull and an explicit sync wait up to 1 second for it, then say that a sync is already
   running and go on with the next workspace; a skipped pull is tried again at the next round. Request bodies use temporary files in the private runtime directory (`$XDG_RUNTIME_DIR/frag` or `<data>/run`),
@@ -1080,7 +1092,8 @@ the non-invasive model:
   begun in the same folder while that run lasts (such as `/clear`) also stays private; herdr reports
   the id of the others. Until the id is known, every session of that agent that began in that folder
   while the agent ran is private (`sessions.held_by`), and Detail says why. Once it is known the
-  others go to the team. A held session is judged by the folder and start time it was held by
+  others go to the team only if their saved destination still matches in the queue transaction.
+  A held session is judged by the folder and start time it was held by
   (`sessions.held_cwd`, `held_since`); one that was trashed or made private meanwhile is never
   shared. In frag's own host nobody reports the id of a Codex or Agy session, so they
   stay private until the user shares them with `p`. On startup, any open wish with no running host,
@@ -1088,16 +1101,16 @@ the non-invasive model:
   user's own choice always wins.
 - **Idempotent team sessions, unified search & brief (`frag-server`)**:
   - `PUT /v1/workspaces/{ws}/sessions/by-source/{source}` (`{rev, title, summary, agent, projects,
-    from_turn, turns, crew?}` → `{id, version, turns}`) upserts read-only sessions uniquely per
+    from_turn, turns, crew?}` → `{id, version, turns, server_id}`) upserts read-only sessions uniquely per
     `(workspace, actor, source)` after Gate 2 secret scanning. Repeating the stored `rev` of a
-    live session returns `200` with `{id, version, turns}` without changing state; a strictly lower
-    `rev` returns `410` with `{"error":"stale_rev","current_rev":N,"deleted":false}`. `from_turn`
-    beyond the stored turn count returns `409` with `{have}`; `from_turn` below the stored count
+    live session returns `200` with `{id, version, turns, server_id}` without changing state; a strictly lower
+    `rev` returns `410` with `{"error":"stale_rev","current_rev":N,"deleted":false,"server_id":"…"}`. `from_turn`
+    beyond the stored turn count returns `409` with `{have, server_id}`; `from_turn` below the stored count
     replaces the tail and updates `session_chunks(session_id, ord, turn, text, tsv)` (one chunk
     per turn, at most 2,000 characters, normalized alphanumeric-token text search only) in the same
     transaction.
   - `DELETE /v1/workspaces/{ws}/sessions/by-source/{source}` with `{rev}` (owner or workspace
-    admin) removes the session and its chunks and leaves a tombstone; any `PUT` whose `rev` is
+    admin) returns `{ok, rev, deleted, server_id}`, removes the session and its chunks and leaves a tombstone. Any `PUT` whose `rev` is
     not higher than the tombstone returns `410` with `"deleted":true` without modifying state.
   - `POST /v1/workspaces/{ws}/search` accepts `kinds` (`["note", "session"]`, default both) and
     `project` (matched case-insensitively while preserving written spelling), returning note hits

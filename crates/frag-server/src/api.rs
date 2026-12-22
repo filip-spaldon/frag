@@ -12,7 +12,7 @@ use crate::model::{
     AdminUser, AuthContext, BRIEF_MAX_CHARS, BRIEF_NOTES_PER_CATEGORY,
     BRIEF_PROJECT_LABEL_MAX_CHARS, BRIEF_RECENT_SESSIONS, BRIEF_RULES_PRIORITY_CHARS,
     BriefNoteItem, BriefSessionItem, MAX_INSTRUCTIONS_BYTES, NoteRecord, ProjectBriefResponse,
-    Role, SessionDeleteResult, SessionTurn, SessionUpsertResult, StoredSharedSession, TokenRecord,
+    Role, SessionTurn, StoredSharedSession, TokenRecord,
     UnifiedSearchHit, WebSession, Workspace, WorkspaceInstructions, WorkspaceSkill,
     deserialize_extra_patterns, deserialize_opt_extra_patterns,
     extract_skill_frontmatter_description, normalize_string_list, normalize_workspace_id,
@@ -2836,7 +2836,7 @@ async fn upsert_session_by_source_handler(
     headers: HeaderMap,
     Path((ws, raw_source)): Path<(String, String)>,
     Json(req): Json<UpsertSessionBySourceRequest>,
-) -> Result<Json<SessionUpsertResult>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let auth = require_auth(&state, &headers).await?;
     require_ws_write(&auth, &ws)?;
     let workspace = load_workspace(&state, &ws).await?;
@@ -2890,7 +2890,7 @@ async fn upsert_session_by_source_handler(
             crew: scanned.crew,
             now: Utc::now(),
         })
-        .await?;
+        .await.map_err(|err| session_write_error(err, state.store.server_id()))?;
 
     let _ = state
         .store
@@ -2908,7 +2908,7 @@ async fn upsert_session_by_source_handler(
         )
         .await;
 
-    Ok(Json(result))
+    Ok(session_receipt(json!(result), state.store.server_id()))
 }
 
 #[derive(Deserialize)]
@@ -2923,7 +2923,7 @@ async fn delete_session_by_source_handler(
     headers: HeaderMap,
     Path((ws, raw_source)): Path<(String, String)>,
     Json(req): Json<DeleteSessionBySourceRequest>,
-) -> Result<Json<SessionDeleteResult>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let auth = require_auth(&state, &headers).await?;
     require_ws_write(&auth, &ws)?;
     let _ = load_workspace(&state, &ws).await?;
@@ -2950,7 +2950,7 @@ async fn delete_session_by_source_handler(
             rev: req.rev,
             now: Utc::now(),
         })
-        .await?;
+        .await.map_err(|err| session_write_error(err, state.store.server_id()))?;
 
     let _ = state
         .store
@@ -2966,7 +2966,18 @@ async fn delete_session_by_source_handler(
         )
         .await;
 
-    Ok(Json(result))
+    Ok(session_receipt(json!(result), state.store.server_id()))
+}
+
+fn session_receipt(mut body: Value, server_id: &str) -> Json<Value> {
+    body["server_id"] = json!(server_id);
+    Json(body)
+}
+
+fn session_write_error(err: StoreError, server_id: &str) -> ApiError {
+    let mut error = ApiError::from(err);
+    error.body["server_id"] = json!(server_id);
+    error
 }
 
 /* ==================== WORKSPACE ASSETS (INSTRUCTIONS + SKILLS) ==================== */

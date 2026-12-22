@@ -241,6 +241,24 @@ target server using a role with database creation rights and the privileges
 needed to restore the backup's extensions. After verification, set the database
 name in frag-server's `FRAG_DATABASE_URL` to the new name and restart frag-server.
 
+Keep the server identity and tokens when recovering the same installation. A
+restored copy that will live on as another installation needs a new identity and
+new tokens. With the new server stopped and clients disconnected, run this
+statement on the restored database only:
+
+```sql
+WITH expired_web_sessions AS (
+    DELETE FROM web_sessions
+), revoked AS (
+    UPDATE tokens SET revoked_at = now() WHERE revoked_at IS NULL
+)
+UPDATE server_identity SET id = gen_random_uuid()::text WHERE only_row;
+```
+
+Start the new server, log in with the restored admin account, and issue new
+workspace tokens. Clients must join with the new tokens
+and explicitly share any existing local sessions they want on the new server.
+
 **Update:** pull the new revision, back up first, then rebuild and restart (migrations run on start):
 
 ```sh

@@ -469,6 +469,7 @@ pub fn extract_session_llm(
         return Ok(report);
     }
 
+    let team = team_publication(store, Some(session_id));
     let short_id = short_session_id(&session.id);
     let Some(_lock_guard) = try_acquire_session_lock(paths, &short_id)? else {
         return Ok(CaptureReport { skipped: 1, ..Default::default() });
@@ -521,6 +522,7 @@ pub fn extract_session_llm(
         &default_scope,
         cwd_opt.as_deref(),
         Some(&short_id),
+        team.as_ref(),
         dry_run,
         &mut report,
     );
@@ -546,14 +548,15 @@ pub(crate) fn extract_crew(store: &Store, paths: &Paths, session_id: &str, diges
     let cwd = Path::new(&session.cwd);
     let project = resolve_project(cwd, &paths.home);
     let scope = if project.slug == "global" { "global".into() } else { format!("project:{}", slugify(&project.slug)) };
-    let workspace = team_publish_workspace(store, Some(session_id)).unwrap_or_else(|| "personal".into());
-    let existing = load_existing_memory_catalog(store, &project, &workspace, EXISTING_CATALOG_LIMIT)?;
+    let team = team_publication(store, Some(session_id));
+    let workspace = team.as_ref().map_or("personal", |to| to.workspace.as_str());
+    let existing = load_existing_memory_catalog(store, &project, workspace, EXISTING_CATALOG_LIMIT)?;
     let scrubber = privacy::Scrubber::new(&cfg.memory.redact_patterns);
     let prompt = build_session_extract_prompt(&scope, &existing, digest, &scrubber);
     let output = llm::run_prompt(paths, &cfg, &prompt, &AtomicBool::new(false), &mut |_| {})?;
     let candidates = parse_candidates(&output)?;
     let mut report = CaptureReport::default();
-    apply_candidates(store, paths, &cfg, &candidates, &scope, Some(cwd), Some(session_id), false, &mut report);
+    apply_candidates(store, paths, &cfg, &candidates, &scope, Some(cwd), Some(session_id), team.as_ref(), false, &mut report);
     if !report.errors.is_empty() { bail!("{}", report.errors.join("; ")); }
     Ok(())
 }
@@ -705,6 +708,7 @@ pub fn consolidate_project(
             cfg,
             &candidates,
             &default_scope,
+            None,
             None,
             None,
             dry_run,
@@ -1667,15 +1671,22 @@ fn origin_row(store: &Store, origin_session: Option<&str>) -> Option<SessionRow>
     })
 }
 
-fn team_publish_workspace(store: &Store, origin_session: Option<&str>) -> Option<String> {
-    origin_row(store, origin_session)
-        .filter(|s| {
-            !s.stays_here()
-                && !s.held
-                && !s.workspace.trim().is_empty()
-                && !s.workspace.eq_ignore_ascii_case("personal")
-        })
-        .map(|s| s.workspace)
+#[derive(Debug)]
+struct TeamPublication {
+    session: String,
+    workspace: String,
+    destination: crate::sync::Destination,
+}
+
+fn team_publication(store: &Store, origin_session: Option<&str>) -> Option<TeamPublication> {
+    let tx = store.read_tx().ok()?;
+    let session = origin_row(store, origin_session)?;
+    if session.stays_here() || session.held || session.status == "trashed" || session.workspace == "personal" {
+        return None;
+    }
+    let destination = crate::sync::here(&tx, &session.workspace).ok()??;
+    tx.commit().ok()?;
+    Some(TeamPublication { session: session.id, workspace: session.workspace, destination })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1687,14 +1698,13 @@ fn apply_candidates(
     default_scope: &str,
     cwd: Option<&Path>,
     origin_session: Option<&str>,
+    team: Option<&TeamPublication>,
     dry_run: bool,
     report: &mut CaptureReport,
 ) {
-    let team_workspace = team_publish_workspace(store, origin_session);
-
     for cand in candidates {
         let scope = resolve_candidate_scope(&cand.scope, default_scope);
-        if let Some(ref session_workspace) = team_workspace {
+        if let Some(team) = team {
             if !matches!(cand.action.as_str(), "create" | "supersede") {
                 continue;
             }
@@ -1709,7 +1719,7 @@ fn apply_candidates(
                 .workspaces
                 .remote
                 .iter()
-                .find(|w| w.name.eq_ignore_ascii_case(session_workspace))
+                .find(|w| w.name.eq_ignore_ascii_case(&team.workspace))
             else {
                 report.skipped += 1;
                 continue;
@@ -1734,7 +1744,9 @@ fn apply_candidates(
                 supersedes,
                 redact: false,
             };
-            match crate::workspace::try_auto_publish_note_detailed(store, paths, &ws.name, input) {
+            match crate::workspace::try_auto_publish_note_detailed(
+                store, paths, &ws.name, input, Some((&team.session, &team.destination)),
+            ) {
                 crate::workspace::AutoPublishDetail::Published(_) => {
                     report.notes_created += 1;
                 }
@@ -1748,6 +1760,11 @@ fn apply_candidates(
                     ) {
                         report.errors.push(format!("quarantine '{}': {err:#}", cand.title));
                     }
+                }
+                crate::workspace::AutoPublishDetail::ShareChanged => {
+                    report.skipped += 1;
+                    report.errors.push(format!("automatic notes dropped: the session share for '{}' changed", ws.name));
+                    return;
                 }
                 crate::workspace::AutoPublishDetail::Skipped => {
                     report.skipped += 1;
@@ -2789,6 +2806,32 @@ mod tests {
     }
 
     #[test]
+    fn w5_auto_note_drops_a_changed_destination() {
+        let (_dir, paths, mut cfg, store) = test_env();
+        cfg.workspaces.remote.push(crate::config::RemoteWorkspaceCfg {
+            name: "eng".into(), url: "http://127.0.0.1:1".into(), role: "rw".into(),
+            allow_insecure_http: true, ..Default::default()
+        });
+        crate::workspace::test_bind(&paths, &cfg, "eng", "frag_ws_test");
+        let sid = store.create_session_in("CI", "/proj", "frag", "eng", "ro").unwrap();
+        crate::sync::test_share(&store, &sid, "eng");
+        let team = team_publication(&store, Some(&sid)).unwrap();
+        assert_eq!(team.workspace, "eng");
+        crate::workspace::test_identity(&paths, "eng", "second", "ann");
+        crate::sync::refresh_here(&store, &paths, &cfg).unwrap();
+        crate::sync::share(&store, &sid, "eng").unwrap();
+        let cand = ExtractCandidate {
+            action: "create".into(), target_id: None, kind: "fact".into(), scope: "global".into(),
+            title: "CI".into(), description: "Credentials".into(), tags: Vec::new(),
+            body: "Configure CI with ghp_1234567890abcdefghijklmnopqrstuvwxyz before deploy.".into(),
+        };
+        let mut report = CaptureReport::default();
+        apply_candidates(&store, &paths, &cfg, &[cand], "global", None, Some(&sid), Some(&team), false, &mut report);
+        assert_eq!(report.skipped, 1);
+        assert!(report.errors[0].contains("session share"));
+    }
+
+    #[test]
     fn auto_publish_quarantines_secrets_without_network_io() {
         let (_dir, paths, mut cfg, store) = test_env();
         let repo = _dir.path().join("repo");
@@ -2833,6 +2876,7 @@ mod tests {
             "project:repo",
             Some(&repo),
             Some(&sid),
+            team_publication(&store, Some(&sid)).as_ref(),
             false,
             &mut report,
         );
@@ -3017,6 +3061,7 @@ mod tests {
             "project:unrelated-project",
             Some(&unrelated_repo),
             Some(&short_id),
+            team_publication(&store, Some(&short_id)).as_ref(),
             false,
             &mut report,
         );
@@ -3100,6 +3145,7 @@ mod tests {
             "project:personal-repo",
             Some(&repo),
             Some(&sid),
+            team_publication(&store, Some(&sid)).as_ref(),
             false,
             &mut report,
         );
@@ -3145,7 +3191,7 @@ mod tests {
             body: "Always enable WAL mode for concurrent access.".into(),
         };
         let mut report = CaptureReport::default();
-        apply_candidates(&store, &paths, &cfg, &[candidate], "project:app", Some(Path::new("/w/app")), Some(&sid), false, &mut report);
+        apply_candidates(&store, &paths, &cfg, &[candidate], "project:app", Some(Path::new("/w/app")), Some(&sid), team_publication(&store, Some(&sid)).as_ref(), false, &mut report);
         assert_eq!(report.notes_created, 1, "{:?}", report.errors);
         assert!(hub.accept().is_err(), "a private session reached the team");
     }
@@ -3158,9 +3204,9 @@ mod tests {
         let shared_team = store.create_session_in("ST", "/p", "frag", "eng", "ro").unwrap();
         crate::sync::test_share(&store, &shared_team, "eng");
 
-        assert_eq!(team_publish_workspace(&store, None), None);
-        assert_eq!(team_publish_workspace(&store, Some(&personal)), None);
-        assert_eq!(team_publish_workspace(&store, Some(&private_team)), None);
-        assert_eq!(team_publish_workspace(&store, Some(&shared_team)).as_deref(), Some("eng"));
+        assert!(team_publication(&store, None).is_none());
+        assert!(team_publication(&store, Some(&personal)).is_none());
+        assert!(team_publication(&store, Some(&private_team)).is_none());
+        assert_eq!(team_publication(&store, Some(&shared_team)).map(|to| to.workspace).as_deref(), Some("eng"));
     }
 }

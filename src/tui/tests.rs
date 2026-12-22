@@ -1387,6 +1387,7 @@ fn share_key_opens_secret_blocked_recovery_and_enables_redact() {
     );
     let s1 = f.app.ctx.store.create_session_in("Blocked team session", "/work/team", "frag", "frag-team", "ro").unwrap();
     f.app.ctx.store.attach_segment(&s1_seg, &s1).unwrap();
+    crate::sync::share(&f.app.ctx.store, &s1, "frag-team").unwrap();
     f.app.ctx.store.set_session_sync_status(&s1, "secret_blocked").unwrap();
 
     // 2. Second secret-blocked session -> p opens Recovery mode -> downgrade to private.
@@ -1969,7 +1970,7 @@ fn workspace_sync_and_share_submit_round_trip() {
         } else if method == "PUT" && path.starts_with("/v1/workspaces/frag-team/sessions/by-source/") {
             let upload: serde_json::Value = serde_json::from_str(body).unwrap();
             let turns = upload["turns"].as_array().unwrap().len();
-            (200, json!({"id": "snap-new-1", "version": 1, "turns": turns}).to_string())
+            (200, json!({"id": "snap-new-1", "version": 1, "turns": turns, "server_id": "server"}).to_string())
         } else {
             (404, "{}".into())
         }
@@ -3379,6 +3380,34 @@ fn wish(app: &App, sid: &str) -> String {
 }
 
 #[test]
+fn w5_share_dialog_refuses_a_rejoined_destination() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
+    let sid = team_session(&mut f.app, "w5", "Earlier task", "private");
+    f.app.on_key(ch('w'));
+    select_team_row(&mut f.app, &sid);
+    f.app.on_key(ch('p'));
+    assert!(matches!(&f.app.dialog, Some(Dialog::ShareSession(_))));
+    join_as(&f.app, "frag-team", "second", "alice");
+    f.app.on_key(code(KeyCode::Enter));
+    assert_eq!(f.app.ctx.store.session(&sid).unwrap().share_mode, "private");
+}
+
+#[test]
+fn w5_share_dialog_names_the_move_and_destination() {
+    let mut f = fx();
+    add_remote_ws(&mut f.app, "ops", "https://hub.example.com", "rw");
+    let sid = team_session(&mut f.app, "w5-move", "Earlier task", "private");
+    // Select the session directly so the workspace filter cannot hide it.
+    f.app.workspace = "frag-team".into();
+    f.app.reload();
+    select_team_row(&mut f.app, &sid);
+    f.app.on_key(ch('p'));
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("moves it from frag-team to ops") && out.contains("alice at"), "{out}");
+}
+
+#[test]
 fn share_key_makes_a_session_private_and_shares_it_again() {
     let mut f = fx();
     add_remote_ws(&mut f.app, "frag-team", "https://hub.example.com", "rw");
@@ -4044,10 +4073,10 @@ fn settings_workspaces_leave_warns_on_pending_removals() {
     }
     assert!(matches!(&f.app.dialog, Some(Dialog::Settings(st)) if st.tab == crate::settings::Tab::Workspaces));
 
-    // Pressing x asks and warns about 1 session still on the server; esc keeps the workspace.
+    // Pressing x asks and warns about 1 copy still on the server; esc keeps the workspace.
     f.app.on_key(ch('x'));
     let ask_out = render(&mut f.app, 120, 30);
-    assert!(ask_out.contains("1 session") && ask_out.contains("server"), "{ask_out}");
+    assert!(ask_out.contains("1 copy") && ask_out.contains("server"), "{ask_out}");
     f.app.on_key(code(KeyCode::Esc));
     assert!(Config::load(&f.app.ctx.paths).unwrap().workspaces.remote.iter().any(|w| w.name == "eng"));
 
@@ -4079,7 +4108,7 @@ fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retri
             ("GET", p) if p.starts_with("/v1/workspaces/eng/sessions") => (200, json!({"sessions":[]})),
             ("PUT", p) if p.starts_with("/v1/workspaces/eng/sessions/by-source/") => {
                 let upload: serde_json::Value = serde_json::from_str(body).unwrap();
-                (200, json!({"id":"snap-1","version":1,"turns":upload["turns"].as_array().unwrap().len()}))
+                (200, json!({"id":"snap-1","version":1,"turns":upload["turns"].as_array().unwrap().len(),"server_id":"server"}))
             }
             ("DELETE", p) if p.starts_with("/v1/workspaces/eng/sessions/by-source/") => {
                 if fail_srv.load(Ordering::SeqCst) {
@@ -4087,7 +4116,7 @@ fn private_session_with_unconfirmed_removal_shows_status_and_explicit_sync_retri
                 } else {
                     del_srv.fetch_add(1, Ordering::SeqCst);
                     let deletion: serde_json::Value = serde_json::from_str(body).unwrap();
-                    (200, json!({"ok":true,"deleted":true,"rev":deletion["rev"]}))
+                    (200, json!({"ok":true,"deleted":true,"rev":deletion["rev"],"server_id":"server"}))
                 }
             }
             _ => (404, json!({})),

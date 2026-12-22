@@ -225,17 +225,24 @@ fn ingest_file_opts(store: &Store, adapter: &dyn Adapter, path: &Path, extra_noi
         // The oldest trace counts: a copy of an older history is older than its file.
         && let Some(started) = parsed.items.iter().filter_map(|i| i.ts).chain(parsed.meta.started_at).min()
         && !store.was_purged(&seg_id)?
-        && let Some(ws) = workspace::workspace_of_new_session(cfg, paths, Path::new(cwd), started)
+        && let Some((ws, to)) = workspace::new_session_destination(cfg, paths, Path::new(cwd), started)
     {
-        match private_start::claim(store, agent, &native_id, Path::new(cwd), started)? {
-            None => sync::share(store, &session_id, &ws)?,
-            Some(claim) => {
-                store.set_session_workspace(&session_id, &ws, "private")?;
-                if let Claim::MayBe(start) = claim {
-                    private_start::hold(store, &session_id, start, Path::new(cwd), started)?;
+        let tx = store.immediate_tx()?;
+        let mut held = None;
+        if sync::here(&tx, &ws)?.is_some_and(|now| now.is(&to)) {
+            match private_start::claim(store, agent, &native_id, Path::new(cwd), started)? {
+                None => sync::share(store, &session_id, &ws)?,
+                Some(claim) => {
+                    store.set_session_workspace(&session_id, &ws, "private")?;
+                    if let Claim::MayBe(wish) = claim {
+                        private_start::hold_for(store, &session_id, wish, Path::new(cwd), started, Some(&to))?;
+                        held = Some(wish);
+                    }
                 }
             }
         }
+        tx.commit()?;
+        if let Some(wish) = held { private_start::settle(store, wish)?; }
     }
     if !preserve_title && let Some(title) = parsed.meta.title.as_deref()
         && (seg.as_ref().and_then(|s| s.title.as_deref()) != Some(title)

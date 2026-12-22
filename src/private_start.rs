@@ -144,15 +144,24 @@ pub fn claim(store: &Store, agent: AgentKind, native: &str, cwd: &Path, started:
 
 /// Marks a private session, which began in `cwd` at `started`, as one that may have come from the
 /// start `id`.
-pub fn hold(store: &Store, session: &str, id: i64, cwd: &Path, started: i64) -> Result<()> {
-    store.conn.execute("UPDATE sessions SET held_by=?2, held_cwd=?3, held_since=?4 WHERE id=?1",
-        params![session, id, cwd.to_string_lossy(), started])?;
-    // Another frag may have found the right one meanwhile.
+#[cfg(test)]
+fn hold(store: &Store, session: &str, id: i64, cwd: &Path, started: i64) -> Result<()> {
+    let ws = store.session(session)?.workspace;
+    let to = sync::here(&store.conn, &ws)?;
+    hold_for(store, session, id, cwd, started, to.as_ref())?;
     settle(store, id)
 }
 
+pub(crate) fn hold_for(
+    store: &Store, session: &str, id: i64, cwd: &Path, started: i64, intended: Option<&sync::Destination>,
+) -> Result<()> {
+    store.conn.execute("UPDATE sessions SET held_by=?2, held_cwd=?3, held_since=?4, held_destination=?5 WHERE id=?1",
+        params![session, id, cwd.to_string_lossy(), started, intended.map(serde_json::to_string).transpose()?])?;
+    Ok(())
+}
+
 /// Once the native session of a start is known: it stays private, the others go to their team.
-fn settle(store: &Store, id: i64) -> Result<()> {
+pub(crate) fn settle(store: &Store, id: i64) -> Result<()> {
     // The user's own choice cannot arrive between reading the held sessions and sharing one.
     let tx = store.immediate_tx()?;
     let known: Option<String> = store.conn.query_row("SELECT native_id FROM private_starts WHERE id=?1", [id], |r| r.get(0))?;
@@ -160,18 +169,20 @@ fn settle(store: &Store, id: i64) -> Result<()> {
         return Ok(());
     }
     let mut query = store.conn.prepare(
-        "SELECT s.id, s.workspace, g.agent, g.native_id, s.held_cwd, s.held_since
+        "SELECT s.id, s.workspace, g.agent, g.native_id, s.held_cwd, s.held_since, s.held_destination
          FROM sessions s JOIN segments g ON g.session_id=s.id
          WHERE s.held_by=?1 AND s.status != 'trashed' AND s.share_mode = 'private'
            AND g.position=(SELECT MIN(position) FROM segments WHERE session_id=s.id)")?;
     let held = query.query_map([id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?, r.get::<_, Option<String>>(6)?))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
-    for (session, workspace, agent, native, cwd, started) in held {
+    for (session, workspace, agent, native, cwd, started, intended) in held {
         let Some(agent) = AgentKind::parse(&agent) else { continue };
+        let intended = intended.as_deref().map(serde_json::from_str::<sync::Destination>).transpose()?;
+        let current = sync::here(&tx, &workspace)?;
         let by = match claim(store, agent, &native, Path::new(&cwd), started)? {
             // Without a joined server there is no team to share it with.
-            None if sync::knows_server(store, &workspace)? => {
+            None if intended.zip(current).is_some_and(|(to, now)| to.is(&now)) => {
                 sync::share(store, &session, &workspace)?;
                 continue;
             }
@@ -240,6 +251,22 @@ mod tests {
         store.conn.execute("UPDATE segments SET cwd='/elsewhere', started_at=NULL, last_activity_at=5000 WHERE native_id='s2'", []).unwrap();
         found(&store, "one", "s1").unwrap();
         assert_eq!(held(&store, "s2"), ("private".into(), Some(second)));
+    }
+
+    #[test]
+    fn w5_held_session_stays_private_after_rejoin() {
+        let store = Store::open_in_memory().unwrap();
+        let cwd = Path::new("/proj");
+        let wish = record(&store, AgentKind::Codex, None, cwd, &[], 1000).unwrap();
+        runs(&store, wish, "one").unwrap();
+        indexed(&store, "other", "/proj", 1100);
+        let mut to = sync::Destination { server: "first".into(), actor: "ann".into(), url: "same".into() };
+        sync::set_here(&store.conn, "eng", Some(&to)).unwrap();
+        hold(&store, "other", wish, cwd, 1100).unwrap();
+        to.server = "second".into();
+        sync::set_here(&store.conn, "eng", Some(&to)).unwrap();
+        found(&store, "one", "mine").unwrap();
+        assert_eq!(held(&store, "other"), ("private".into(), None));
     }
 
     #[test]

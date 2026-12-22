@@ -559,9 +559,11 @@ impl Store {
     }
 
     pub fn session_segments(&self, session_id: &str) -> Result<Vec<SegmentRow>> {
-        let mut st = self
-            .conn
-            .prepare_cached(&format!("{SEGMENT_SELECT} WHERE session_id=?1 ORDER BY position, started_at"))?;
+        Self::session_segments_from(&self.conn, session_id)
+    }
+
+    fn session_segments_from(conn: &Connection, session_id: &str) -> Result<Vec<SegmentRow>> {
+        let mut st = conn.prepare_cached(&format!("{SEGMENT_SELECT} WHERE session_id=?1 ORDER BY position, started_at"))?;
         let rows = st.query_map([session_id], segment_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -707,13 +709,17 @@ impl Store {
     /// segment are never stored (ingest skips `import_bytes`).
     /// `with_io` loads tool inputs and outputs (large); otherwise they are `None`.
     pub fn session_items(&self, session_id: &str, with_io: bool) -> Result<Vec<ItemRow>> {
-        let segments = self.session_segments(session_id)?;
+        Self::session_items_from(&self.conn, session_id, with_io)
+    }
+
+    fn session_items_from(conn: &Connection, session_id: &str, with_io: bool) -> Result<Vec<ItemRow>> {
+        let segments = Self::session_segments_from(conn, session_id)?;
         let io_cols = if with_io { "tool_input, tool_output" } else { "NULL, NULL" };
         let sql = format!(
             "SELECT id, segment_id, turn, kind, text, tool_name, marker, {io_cols}, tool_error, ts
              FROM items WHERE segment_id=?1 ORDER BY ord"
         );
-        let mut st = self.conn.prepare_cached(&sql)?;
+        let mut st = conn.prepare_cached(&sql)?;
         let mut per_seg: Vec<Vec<ItemRow>> = Vec::new();
         for seg in &segments {
             let rows = st.query_map([&seg.id], |r| {
@@ -753,7 +759,11 @@ impl Store {
 
     /// `session_items` without what a teammate wrote.
     pub fn own_items(&self, session_id: &str, with_io: bool) -> Result<Vec<ItemRow>> {
-        let mut items = self.session_items(session_id, with_io)?;
+        Self::own_items_from(&self.conn, session_id, with_io)
+    }
+
+    pub(crate) fn own_items_from(conn: &Connection, session_id: &str, with_io: bool) -> Result<Vec<ItemRow>> {
+        let mut items = Self::session_items_from(conn, session_id, with_io)?;
         items.retain(|i| i.author.is_none());
         Ok(items)
     }

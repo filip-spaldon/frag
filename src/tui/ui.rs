@@ -1411,6 +1411,17 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
         }
         Dialog::ShareSession(s) => {
             let iw = (78u16.min(area.width) as usize).saturating_sub(6);
+            let compact = area.height < 10;
+            let destination = || match s.selected_destination() {
+                Some(to) if compact => vec![
+                    Line::raw(truncate(&format!("Server {} as {}", to.server, to.actor), iw)),
+                ],
+                Some(to) => vec![
+                    Line::raw(truncate(&format!("To {} at {}", to.actor, to.url), iw)),
+                    Line::raw(truncate(&format!("Server {}", to.server), iw)),
+                ],
+                None => vec![Line::styled("Workspace has no verified destination", theme::warn())],
+            };
             match &s.kind {
                 ShareSessionMode::Recovery { sel, findings_summary } => {
                     let detail_line = match findings_summary {
@@ -1433,6 +1444,11 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                         Line::raw(""),
                         Line::from(fit_hints(&[("↑↓", "Choose", 1), ("enter", "Confirm", 0), ("esc", "Cancel", 0)], iw)),
                     ];
+                    if compact {
+                        v.splice(1..2, destination());
+                    } else {
+                        v.splice(6..7, destination());
+                    }
                     if let Some(e) = &s.error {
                         v.push(Line::raw(""));
                         v.push(Line::styled(truncate(e, iw), theme::err()));
@@ -1478,7 +1494,7 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                             Span::styled("  Session   ", theme::dim()),
                             Span::styled(truncate(&s.title, iw.saturating_sub(12)), bold()),
                         ]),
-                        field("Workspace", ws_val, *active_field == 0),
+                        field("Workspace", ws_val.clone(), *active_field == 0),
                         field("Redact", if *redact { "ON" } else { "OFF" }.to_string(), *active_field == 1),
                         gate_line,
                         Line::raw(""),
@@ -1487,6 +1503,16 @@ fn draw_dialog(f: &mut Frame, d: &Dialog, app: &App) {
                             iw,
                         )),
                     ];
+                    let mut details = destination();
+                    if s.workspace != ws_val {
+                        let movement = Line::raw(truncate(&format!("Sharing moves it from {} to {}", s.workspace, ws_val), iw));
+                        if compact {
+                            v[0] = movement;
+                        } else {
+                            details.insert(0, movement);
+                        }
+                    }
+                    v.splice(4..5, details);
                     if let Some(e) = &s.error {
                         v.push(Line::raw(""));
                         v.push(Line::styled(truncate(e, iw), theme::err()));
@@ -1985,11 +2011,11 @@ fn draw_settings(f: &mut Frame, st: &SettingsForm, app: &App, area: Rect) {
                 format!("Leave {name}? Shared sessions stay with the team. y · esc")
             }
             Ask::RemoveWorkspace { name, pending } => {
-                let actors = crate::sync::withdrawal_actors(pending);
+                let actors = crate::sync::withdrawal_identities(pending);
                 v.push(Line::styled(truncate(&format!("Required account: {actors}"), w), theme::warn()));
-                match crate::sync::withdrawn_sessions(pending) {
-                    1 => format!("Leave {name}? 1 session stays on server. y · esc"),
-                    count => format!("Leave {name}? {count} sessions stay on server. y · esc"),
+                match pending.len() {
+                    1 => format!("Leave {name}? 1 copy stays on server. y · esc"),
+                    count => format!("Leave {name}? {count} copies stay on server. y · esc"),
                 }
             }
         };

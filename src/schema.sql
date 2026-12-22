@@ -18,7 +18,8 @@ CREATE TABLE sessions (
   held_by             INTEGER,
   -- The folder and start time the hold was decided by; what the session says later does not count.
   held_cwd            TEXT,
-  held_since          INTEGER
+  held_since          INTEGER,
+  held_destination    TEXT
 );
 CREATE TABLE segments (
   id               TEXT PRIMARY KEY,
@@ -48,7 +49,6 @@ CREATE TABLE segments (
 );
 CREATE INDEX segments_session ON segments(session_id, position);
 CREATE TABLE items (
-  -- Never given twice: a crew remembers the last item before it (`crews.before_item`).
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   segment_id   TEXT NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
   ord          INTEGER NOT NULL,
@@ -293,8 +293,8 @@ CREATE TABLE crews (
   session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
   name TEXT NOT NULL, def_json TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
   flow_json TEXT NOT NULL, recorder_json TEXT NOT NULL, runtime_json TEXT NOT NULL DEFAULT '{}',
-  -- What the session was before it became this crew: its last item (0 for a new session) and its title then.
-  before_item INTEGER NOT NULL DEFAULT 0, before_title TEXT NOT NULL DEFAULT '',
+  -- The frozen, filtered dialog and title of the session at conversion.
+  before_dialog TEXT NOT NULL DEFAULT '[]', before_title TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE TABLE crew_roles (

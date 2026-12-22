@@ -5,6 +5,9 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
 ## Unreleased
 
 ### Fixed
+- Team sharing checks the chosen server and account again when queuing. Holds and automatic notes stay local after a destination change.
+- Sync verifies receipt identities, retries token rejection automatically, and tracks withdrawals per server copy.
+- Share confirmations name workspace moves. Converted crews keep their original dialog when the native transcript changes.
 - Crew job details separate new, cached and output tokens. Late Codex subagent usage stays with its original job.
 - Crew undo rows identify the exact change restored. Recovered commands with an unknown outcome keep that status.
 - Crew window: a click or key answers only the question it was meant for; a reason for a question that is gone is no

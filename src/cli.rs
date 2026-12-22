@@ -1138,8 +1138,8 @@ fn workspace_ls_io(ctx: &Ctx, out: &mut impl std::io::Write) -> Result<()> {
         let (left, own): (Vec<_>, Vec<_>) = sync::pending_withdrawals(&ctx.store.conn, &ws.name)?.into_iter().partition(|row| row.left);
         for (rows, how) in [(own, format!("removed by the next `frag workspace sync {}` as", plain(&ws.name))), (left, "only removed when you join as".into())] {
             if rows.is_empty() { continue; }
-            let count = sync::withdrawn_sessions(&rows);
-            let copies = if count == 1 { "withdrawn session is" } else { "withdrawn sessions are" };
+            let count = rows.len();
+            let copies = if count == 1 { "withdrawn copy is" } else { "withdrawn copies are" };
             writeln!(out, "    {count} {copies} still on the server: {how} {}", plain(&sync::withdrawal_identities(&rows)))?;
         }
     }
@@ -1248,9 +1248,9 @@ fn workspace_rm_io(
 ) -> Result<()> {
     let trimmed = name.trim();
     let withdrawals = sync::pending_withdrawals(&ctx.store.conn, trimmed)?;
-    let pending = sync::withdrawn_sessions(&withdrawals);
+    let pending = withdrawals.len();
     if pending > 0 {
-        let noun = if pending == 1 { "session" } else { "sessions" };
+        let noun = if pending == 1 { "copy" } else { "copies" };
         let verb = if pending == 1 { "is" } else { "are" };
         let stays = if pending == 1 { "it stays" } else { "they stay" };
         let identities = sync::withdrawal_identities(&withdrawals);
@@ -1680,6 +1680,10 @@ pub fn session_share(opts: ShareSessionOpts) -> Result<()> {
     let id = short(&opts.session);
     let ws_name = opts.workspace.clone();
     let out = workspace::share_session(&ctx.store, &ctx.paths, opts)?;
+    if let Some(from) = &out.moved_from {
+        let verb = if out.dry_run { "would move" } else { "moves" };
+        println!("Sharing {verb} it from {} to {}", plain(from), plain(&ws_name));
+    }
     if out.dry_run {
         println!(
             "[dry-run] workspace={} turns={} redacted={} stripped={}",
@@ -1930,7 +1934,7 @@ mod tests {
             workspace_ls_io(&ctx, &mut out).unwrap();
             String::from_utf8(out).unwrap()
         };
-        let own = "1 withdrawn session is still on the server: removed by the next `frag workspace sync eng` as bob at http://127.0.0.1:1";
+        let own = "1 withdrawn copy is still on the server: removed by the next `frag workspace sync eng` as bob at http://127.0.0.1:1";
         assert!(list().contains(own) && !list().contains("alice"), "{}", list());
         ctx.store.conn.execute(
             "INSERT INTO outbox (workspace, server, actor, url, key, want, rev, sent_json) VALUES ('eng', 'old', 'alice', 'http://old', ?1, 'removed', 2, '{\"rev\":1}')",
@@ -1956,14 +1960,14 @@ mod tests {
         // Non-interactive: refuses, names count + stays on server + what to do; leaves workspace untouched.
         let mut out = Vec::new();
         let err = workspace_rm_io(&ctx, "eng", false, &mut &b""[..], &mut out).unwrap_err().to_string();
-        assert!(err.contains("1 private session") && err.contains("stays on the server") && err.contains("frag workspace sync eng"), "{err}");
+        assert!(err.contains("1 private copy") && err.contains("stays on the server") && err.contains("frag workspace sync eng"), "{err}");
         assert!(config::load_workspace_tokens(&paths).contains_key("eng"));
 
         // Interactive decline: warns and leaves workspace untouched.
         let mut out = Vec::new();
         let err = workspace_rm_io(&ctx, "eng", true, &mut &b"n\n"[..], &mut out).unwrap_err().to_string();
         let prompt = String::from_utf8(out).unwrap();
-        assert!(prompt.contains("1 private session") && prompt.contains("stays on the server"), "{prompt}");
+        assert!(prompt.contains("1 private copy") && prompt.contains("stays on the server"), "{prompt}");
         assert!(err.contains("aborted"), "{err}");
         assert!(config::load_workspace_tokens(&paths).contains_key("eng"));
 

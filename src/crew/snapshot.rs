@@ -158,16 +158,6 @@ fn build_job(view: &View, job: &Job, cwd: &Path, home: &str, clean: Clean) -> Sn
     }
 }
 
-/// The dialog of an ordinary session before a crew took it over. What the Coordinator's agent wrote since then is in
-/// the same transcript and stays here, with frag's prompts.
-fn dialog_before(store: &Store, sid: &str, last: i64, home: &str) -> Result<Vec<RemoteSessionTurn>> {
-    let mut items = store.own_items(sid, false)?;
-    items.retain(|item| item.id <= last);
-    let mut turns = workspace::dialog(items);
-    for turn in &mut turns { turn.text = shorten_home(&turn.text, home); }
-    Ok(turns)
-}
-
 /// The title for the team. The window's one comes from the first message as soon as it is sent, and later from what the
 /// agent calls its session; here it is the user's own, the one from before the crew, or the first shared message.
 fn shared_title(store: &Store, sid: &str, before: &str, had_dialog: bool, turns: &[RemoteSessionTurn]) -> Result<String> {
@@ -231,9 +221,10 @@ fn build_with(store: &Store, sid: &str, home: &Path, clean: Clean) -> Result<Bui
         .map(|seen| seen.coordinator_facts(&mut |line| clean("failed command", line)))
         .unwrap_or_default();
 
-    let (last, before): (i64, String) = store.conn.query_row("SELECT before_item, before_title FROM crews WHERE session_id=?1", [sid],
+    let (prefix, before): (String, String) = store.conn.query_row("SELECT before_dialog, before_title FROM crews WHERE session_id=?1", [sid],
         |row| Ok((row.get(0)?, row.get(1)?)))?;
-    let mut turns = dialog_before(store, sid, last, &home_str)?;
+    let mut turns: Vec<RemoteSessionTurn> = serde_json::from_str(&prefix)?;
+    for turn in &mut turns { turn.text = shorten_home(&turn.text, &home_str); }
     let teammate = crate::teammate::line_of(&store.session_segments(sid)?);
     let had_dialog = !turns.is_empty() || teammate.is_some();
     for turn in finished {

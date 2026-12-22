@@ -86,7 +86,7 @@ struct Sent {
 
 /// A place that can hold a copy. The server is the id it gives itself, never its address or name: `url` only tells
 /// the user where it was last.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Destination {
     pub server: String,
     pub actor: String,
@@ -94,11 +94,11 @@ pub(crate) struct Destination {
 }
 
 impl Destination {
-    fn label(&self) -> String {
-        format!("{} at {}", self.actor, self.url)
+    pub(crate) fn label(&self) -> String {
+        format!("{} at {} (server {})", self.actor, self.url, self.server)
     }
 
-    fn is(&self, other: &Self) -> bool {
+    pub(crate) fn is(&self, other: &Self) -> bool {
         (&self.server, &self.actor) == (&other.server, &other.actor)
     }
 }
@@ -108,15 +108,11 @@ fn needs_removal(rev: i64, sent: &Sent) -> bool {
 }
 
 /// The destination `ws` is joined to now.
-fn here(conn: &rusqlite::Connection, ws: &str) -> Result<Option<Destination>> {
+pub(crate) fn here(conn: &rusqlite::Connection, ws: &str) -> Result<Option<Destination>> {
     Ok(conn.query_row(
         "SELECT server, actor, url FROM team_accounts WHERE workspace=?1", [ws],
         |r| Ok(Destination { server: r.get(0)?, actor: r.get(1)?, url: r.get(2)? }),
     ).optional()?)
-}
-
-pub(crate) fn knows_server(store: &Store, ws: &str) -> Result<bool> {
-    Ok(here(&store.conn, ws)?.is_some())
 }
 
 /// Makes `now` the destination of `ws`, `None` when frag does not know its server. The rows of the others stay as
@@ -167,10 +163,38 @@ struct Row {
     next_at: i64,
 }
 
-/// Gives a session to a team and queues its upload to the destination joined now. What others hold is not touched.
+/// Compare with the destination captured before asking the user or building a payload.
+pub(crate) fn require_destination(conn: &rusqlite::Connection, ws: &str, intended: &Destination) -> Result<()> {
+    anyhow::ensure!(here(conn, ws)?.is_some_and(|current| current.is(intended)),
+        "workspace '{ws}' destination changed; reopen the confirmation or run the command again");
+    Ok(())
+}
+
+pub(crate) fn confirm_share(
+    store: &Store, key: &str, ws: &str, intended: &Destination, from: &str, redact: bool,
+) -> Result<()> {
+    let tx = store.immediate_tx()?;
+    require_destination(&tx, ws, intended)?;
+    let session = store.session(key)?;
+    anyhow::ensure!(session.status != "trashed" && session.workspace == from,
+        "session changed; reopen the confirmation or run the command again");
+    // Asked for by name: it goes even if the list hides it.
+    store.set_keep(key)?;
+    store.set_session_redact_on_push(key, redact)?;
+    share(store, key, ws)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Queues a share to the joined destination. Moving workspaces queues withdrawal from the old workspace.
 pub fn share(store: &Store, key: &str, ws: &str) -> Result<()> {
     let to = here(&store.conn, ws)?.with_context(|| workspace::unknown_server(ws))?;
     store.set_session_workspace(key, ws, "ro")?;
+    store.conn.execute(
+        "UPDATE outbox SET want='removed', rev=rev+1, next_at=0, tries=0, last_error=NULL
+         WHERE key=?1 AND workspace!=?2 AND want='shared'",
+        params![key, ws],
+    )?;
     store.set_session_sync_status(key, "")?;
     store.conn.execute(
         "INSERT INTO outbox (workspace, server, actor, url, key, want, rev) VALUES (?1,?2,?3,?4,?5,'shared',1)
@@ -309,7 +333,11 @@ pub fn last_error(store: &Store, ws: &str, key: &str) -> Result<Option<String>> 
 
 /// True when the periodic sync of a workspace should run.
 pub fn due(meta: &WorkspaceRuntimeMeta, mins: u32, now: i64) -> bool {
-    mins > 0 && meta.auth_error.is_none() && meta.last_synced_at.is_none_or(|at| now - at >= i64::from(mins) * 60_000)
+    mins > 0 && if meta.auth_error.is_some() {
+        meta.auth_retry_at <= now
+    } else {
+        meta.last_synced_at.is_none_or(|at| now - at >= i64::from(mins) * 60_000)
+    }
 }
 
 /// State of a private session whose server copy has not been confirmed removed yet.
@@ -357,18 +385,8 @@ pub(crate) fn left_behind(conn: &rusqlite::Connection, ws: &str) -> Result<Vec<P
     Ok(pending_withdrawals(conn, ws)?.into_iter().filter(|row| row.left).collect())
 }
 
-/// How many sessions `pending` is about.
-pub(crate) fn withdrawn_sessions(pending: &[PendingRemoval]) -> usize {
-    pending.iter().map(|row| &row.key).collect::<std::collections::BTreeSet<_>>().len()
-}
-
 pub(crate) fn withdrawal_identities(pending: &[PendingRemoval]) -> String {
     pending.iter().map(|row| row.destination.label())
-        .collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
-}
-
-pub(crate) fn withdrawal_actors(pending: &[PendingRemoval]) -> String {
-    pending.iter().map(|row| row.destination.actor.as_str())
         .collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
 }
 
@@ -471,7 +489,7 @@ fn flush_at(store: &Store, paths: &Paths, ws: &str, now: i64, force: bool) -> Re
     }
     // Under the same lock a join takes.
     let binding = Binding::load(paths, ws)?;
-    if !force && let Some(why) = &binding.meta.auth_error {
+    if !force && binding.meta.auth_retry_at > now && let Some(why) = &binding.meta.auth_error {
         out.stopped = Some(why.clone());
         return Ok(out);
     }
@@ -589,7 +607,7 @@ impl Queue<'_> {
     fn token_works(&self) -> Result<()> {
         if self.binding.meta.auth_error.is_some() {
             let mut meta = workspace::load_workspace_state(self.paths, self.ws);
-            meta.auth_error = None;
+            meta.clear_auth_failure();
             workspace::save_workspace_state(self.paths, self.ws, meta)?;
         }
         Ok(())
@@ -649,7 +667,7 @@ impl Queue<'_> {
             }
             Err(_) if workspace::request_cancelled() => Ok(Some(Next::Stop)),
             Err(e) if workspace::refused_token(&e) => {
-                out.stopped = Some(workspace::record_auth_failure(self.paths, self.ws)?);
+                out.stopped = Some(workspace::record_auth_failure(self.paths, self.ws, self.now)?);
                 Ok(Some(Next::Stop))
             }
             Err(e) => self.unreachable(key, rev, &e, out).map(Some),
@@ -766,6 +784,10 @@ impl Queue<'_> {
                 Err(e) => return self.unreachable(key, row.rev, &e, out),
             };
             let value: Value = serde_json::from_str(&reply).unwrap_or(Value::Null);
+            if (200..300).contains(&status) || matches!(status, 409 | 410) {
+                anyhow::ensure!(value["server_id"].as_str() == Some(&self.to.server),
+                    "receipt is missing the joined server identity or came from another server");
+            }
             match status {
                 200..=299 => {
                     let server_rev = if method == "DELETE" {
@@ -799,7 +821,7 @@ impl Queue<'_> {
                 }
                 // Not 403: a role that may not share can still read.
                 401 => {
-                    out.stopped = Some(workspace::record_auth_failure(self.paths, self.ws)?);
+                    out.stopped = Some(workspace::record_auth_failure(self.paths, self.ws, self.now)?);
                     return Ok(Next::Stop);
                 }
                 409 if upload.is_some() && value["have"].is_u64() => {
@@ -819,9 +841,18 @@ impl Queue<'_> {
                         out.removed += 1;
                     } else {
                         // Removed by someone else (an admin, another machine): stays removed.
-                        self.raise(key, current)?;
-                        make_private(self.store, key)?;
-                        out.problems.push(format!("{}: removed on the server, now private here", short(key)));
+                        // Confirm the tombstone only for this copy. A newer wish can retry above it.
+                        let sent = Sent { rev: current, ..Sent::default() };
+                        let changed = self.store.conn.execute(
+                            &format!("UPDATE outbox SET want='removed', rev=?6, sent_json=?7, next_at=0,
+                                tries=0, last_error=NULL WHERE {ROW} AND rev=?5 AND want='shared'"),
+                            params![self.ws, self.to.server, self.to.actor, key, row.rev, current, serde_json::to_string(&sent)?],
+                        )?;
+                        if changed == 0 {
+                            self.raise(key, current)?;
+                        }
+                        self.token_works()?;
+                        out.problems.push(format!("{}: removed on the server; share again to restore this copy", short(key)));
                     }
                 }
                 422 if upload.is_some() => {
@@ -1192,7 +1223,8 @@ impl Runner {
                 return Ok(news);
             }
             let meta = workspace::load_workspace_state(&self.paths, &ws.name);
-            let tried = self.pulled.get(&ws.name).is_some_and(|at| now - at < i64::from(ws.auto_sync_mins) * 60_000);
+            let interval = if meta.auth_error.is_some() { 1 } else { ws.auto_sync_mins };
+            let tried = self.pulled.get(&ws.name).is_some_and(|at| now - at < i64::from(interval) * 60_000);
             if !tried && due(&meta, ws.auto_sync_mins, now) {
                 self.pulled.insert(ws.name.clone(), now);
                 match workspace::sync_all_workspaces(&store, &self.paths, &cfg, Some(&ws.name)) {
@@ -1396,11 +1428,12 @@ mod tests {
                             }
                         }
                         None => {
-                            let answer = hub.answer(&method, &source, &body);
+                            let (status, mut receipt) = hub.answer(&method, &source, &body);
+                            receipt["server_id"] = json!(format!("{}server", hub.name));
                             if std::mem::take(&mut hub.lose_answer) {
                                 continue;
                             }
-                            answer
+                            (status, receipt)
                         }
                     }
                 };
@@ -1522,6 +1555,52 @@ mod tests {
         fn rev(&self) -> i64 {
             self.store.conn.query_row("SELECT rev FROM outbox", [], |r| r.get(0)).unwrap()
         }
+    }
+
+    #[test]
+    fn w5_wrong_server_receipt_is_ignored() {
+        let t = team();
+        let hub = t.hub.clone();
+        *t.during.lock().unwrap() = Some(Box::new(move |_| hub.lock().unwrap().name = "other".into()));
+        assert_eq!(t.flush().sent, 0);
+    }
+
+    #[test]
+    fn w5_tombstone_only_removes_the_addressed_copy() {
+        let mut t = team();
+        assert_eq!(t.flush().sent, 1);
+        t.store.conn.execute("INSERT INTO outbox(workspace,server,actor,url,key,want,rev,sent_json)
+            SELECT workspace,'other',actor,url,key,want,rev,sent_json FROM outbox", []).unwrap();
+        t.hub.lock().unwrap().tombs.insert(t.sid.clone(), 100);
+        t.say("new turn");
+        t.flush();
+        let want: String = t.store.conn.query_row("SELECT want FROM outbox WHERE server='other'", [], |r| r.get(0)).unwrap();
+        assert_eq!(want, "shared");
+    }
+
+    #[test]
+    fn w5_auth_retry_recovers_automatically() {
+        let t = team();
+        let now = now_ms();
+        t.hub.lock().unwrap().refuse = Some(401);
+        assert!(t.flush_at(now).stopped.is_some());
+        t.hub.lock().unwrap().refuse = None;
+        assert_eq!(t.flush_at(now + 1_000).sent, 0);
+        assert_eq!(t.flush_at(now + 61_000).sent, 1);
+        assert!(workspace::load_workspace_state(&t.paths, "eng").auth_error.is_none());
+    }
+
+    #[test]
+    fn w5_pending_copies_have_distinct_labels() {
+        let t = team();
+        assert_eq!(t.flush().sent, 1);
+        t.store.conn.execute("INSERT INTO outbox(workspace,server,actor,url,key,want,rev,sent_json)
+            SELECT workspace,'other',actor,url,key,want,rev,sent_json FROM outbox", []).unwrap();
+        t.private();
+        let pending = pending_withdrawals(&t.store.conn, "eng").unwrap();
+        assert_eq!(pending.len(), 2);
+        let labels = withdrawal_identities(&pending);
+        assert!(labels.contains("server") && labels.contains("other"), "{labels}");
     }
 
     #[test]
@@ -2034,12 +2113,13 @@ mod tests {
     }
 
     #[test]
-    fn review_401_on_pull_stops_future_pulls() {
+    fn review_401_on_pull_backs_off_future_pulls() {
         let t = team();
         t.hub.lock().unwrap().refuse = Some(401);
         assert!(workspace::sync_all_workspaces(&t.store, &t.paths, &t.cfg, Some("eng")).is_err());
         let meta = workspace::load_workspace_state(&t.paths, "eng");
         assert!(!due(&meta, 5, now_ms()));
+        assert!(due(&meta, 5, meta.auth_retry_at));
         assert!(meta.auth_error.unwrap().contains("401"));
     }
 
@@ -2292,7 +2372,7 @@ mod tests {
         let done = t.flush();
         assert!(done.problems[0].contains("removed on the server"), "{done:?}");
         assert_eq!(t.server_texts(), None);
-        assert_eq!(t.store.session(&t.sid).unwrap().share_mode, "private");
+        assert!(t.store.session(&t.sid).unwrap().stays_here());
     }
 
     #[test]
@@ -3072,7 +3152,7 @@ mod tests {
     }
 
     #[test]
-    fn review_w2_a_converted_session_keeps_turns_without_a_time() {
+    fn w5_converted_session_keeps_rewritten_untimed_prefix() {
         use crate::crew::def::CrewDef;
         use crate::crew::runner::Runner;
 
@@ -3087,6 +3167,8 @@ mod tests {
         drop(Runner::create(Store::open(&t.paths.db).unwrap(), &t.paths, CrewDef::built_in(), "default", Some(&t.sid), t.dir.path()).unwrap());
         t.flush_now_at(now_ms());
         assert_eq!(t.server_texts().unwrap(), prefix);
+        t.store.conn.execute("DELETE FROM items WHERE segment_id=?1", [&t.segment]).unwrap();
+        t.add(ItemKind::User, "rewritten", 0);
         // What the Coordinator's agent writes has no times either, and is not part of it.
         t.add(ItemKind::User, "PROMPT", 0);
         t.add(ItemKind::Assistant, "SAID", 0);
@@ -3139,7 +3221,8 @@ mod tests {
         drop(Runner::create(Store::open(&t.paths.db).unwrap(), &t.paths, CrewDef::built_in(), "default", Some(&t.sid), t.dir.path()).unwrap());
         // The index lost the dialog, such as in a run that reads the transcript anew.
         t.store.conn.execute("DELETE FROM items", []).unwrap();
-        assert_eq!(t.flush_now_at(now_ms()).sent, 0);
+        assert_eq!(t.flush_now_at(now_ms()).sent, 1);
+        assert_eq!(t.requests().last().unwrap().2["from_turn"], 1);
         assert_eq!(t.server_texts().unwrap(), ["find the pelican bug"]);
     }
 

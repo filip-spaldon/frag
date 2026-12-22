@@ -3794,7 +3794,7 @@ fn an_agent_without_a_session_has_a_row_until_it_is_indexed() {
     let before = f.app.sessions.len();
     hosted(&mut f, "h9", None, AgentKind::Codex, &folder, RunState::Works);
     assert_eq!(f.app.sessions.len(), before + 1);
-    select(&mut f.app, "host:h9");
+    select(&mut f.app, "new:h9");
     let out = render(&mut f.app, 120, 30);
     assert!(out.lines().any(|l| l.contains("stub") && l.contains("Codex") && l.contains("works")), "{out}");
     for key in ['d', 'e', 'v', 'a', 'm'] {
@@ -3832,6 +3832,81 @@ fn a_running_session_is_listed_even_when_the_rules_hide_it() {
     assert!(f.app.sessions.iter().all(|s| s.id != sid), "the rules hide it");
     hosted(&mut f, "h1", Some(&sid), AgentKind::Codex, &folder, RunState::Idle);
     assert!(f.app.sessions.iter().any(|s| s.id == sid));
+}
+
+#[test]
+fn enter_on_a_running_session_focuses_it() {
+    let (mut f, sid, _) = login_flow();
+    let stub = crate::herdr::tests::Stub::new();
+    let name = format!("frag-{}-claude", &sid[..8]);
+    stub.list(&[(2, &name, "working", None), (3, "someone-elses-claude", "idle", None)]);
+    f.app.herdr = Some(stub.herdr());
+    f.app.poll_running();
+    f.app.reload();
+    select(&mut f.app, &sid);
+    let out = render(&mut f.app, 120, 30);
+    assert!(out.contains("works") && !out.contains("x Stop"), "{out}");
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(f.app.pending.is_none() && f.app.dialog.is_none(), "{:?}", f.app.msg.as_ref().map(|m| &m.text));
+    let calls = stub.calls();
+    assert_eq!(calls.last().unwrap(), "tab focus w1:t2");
+    assert!(!calls.iter().any(|c| c.starts_with("tab create") || c.starts_with("agent start")), "{calls:?}");
+
+    // frag stops no tab and says where to.
+    f.app.on_key(ch('x'));
+    assert!(f.app.dialog.is_none());
+    assert_eq!(f.app.msg.as_ref().unwrap().text, "Claude runs in a herdr tab; close it there");
+    // herdr keeps its tabs: nothing to ask on the way out.
+    f.app.on_key(ch('q'));
+    assert!(f.app.quit);
+
+    // Unknown is no state.
+    stub.list(&[(2, &name, "unknown", None)]);
+    f.app.poll_running();
+    assert_eq!(f.app.state_word(&sid), "");
+    // Gone from herdr: it ended while nobody looked.
+    stub.list(&[]);
+    f.app.poll_running();
+    assert_eq!(f.app.state_word(&sid), "done in the background");
+
+    // herdr gives no answer: the list stays, quietly, and nothing is deleted on a guess.
+    stub.answer("agent.list.err", "gone");
+    f.app.msg = None;
+    f.app.follow_running();
+    assert!(f.app.msg.is_none());
+    f.app.on_key(ch('d'));
+    assert!(f.app.dialog.is_none());
+    assert_eq!(f.app.msg.as_ref().unwrap().text, "herdr: gone");
+}
+
+#[test]
+fn inside_herdr_the_dialog_starts_a_tab_and_stays() {
+    let (mut f, sid, folder) = login_flow();
+    f.app.cwd = folder.to_string_lossy().into_owned();
+    let stub = crate::herdr::tests::Stub::new();
+    f.app.herdr = Some(stub.herdr());
+    f.app.hosts = Some(f.dir.path().join("hosts"));
+    select(&mut f.app, &sid);
+    f.app.on_key(code(KeyCode::Enter));
+    assert!(!render(&mut f.app, 120, 30).contains("in the agent returns"));
+    f.app.on_key(code(KeyCode::Enter));
+    let pending = f.app.pending.take().unwrap();
+    f.app.execute(pending);
+    assert!(f.app.pending.is_none(), "no terminal is taken");
+    assert_eq!(f.app.msg.as_ref().unwrap().text, "Claude runs in a herdr tab");
+    assert!(stub.calls().iter().any(|c| c == "tab focus w1:t2"), "{:?}", stub.calls());
+
+    // A new one has a row as soon as herdr lists it, though no transcript names it yet.
+    f.app.on_key(ch('n'));
+    f.app.on_key(code(KeyCode::Enter));
+    let pending = f.app.pending.take().unwrap();
+    f.app.execute(pending);
+    let call = stub.calls().into_iter().rfind(|c| c.starts_with("agent start")).unwrap();
+    let name = call.split(' ').nth(2).unwrap().to_string();
+    stub.list(&[(9, &name, "working", None)]);
+    f.app.follow_running();
+    let row = f.app.sessions.iter().find(|s| s.title == "new Claude session").expect("no row");
+    assert_eq!(f.app.state_word(&row.id), "works");
 }
 
 #[test]

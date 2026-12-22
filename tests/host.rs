@@ -80,7 +80,7 @@ fn frag(home: &Path) -> Command {
     let path = format!("{}:{}", home.join("bin").display(), std::env::var("PATH").unwrap());
     cmd.current_dir(home).env("PATH", path).env("HOME", home).env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data")).env("XDG_STATE_HOME", home.join("state"))
-        .env("XDG_RUNTIME_DIR", home.join("runtime")).env_remove("HERDR_ENV").env_remove("HERDR_WORKSPACE_ID")
+        .env("XDG_RUNTIME_DIR", home.join("runtime")).env("HERDR_PANE_ID", "w1:p9").env_remove("HERDR_ENV").env_remove("HERDR_WORKSPACE_ID")
         .env_remove("CLAUDE_CONFIG_DIR").env_remove("CODEX_HOME");
     cmd
 }
@@ -155,14 +155,14 @@ fn frag_open_starts_the_agent_in_a_host_and_attaches_again() {
         std::fs::create_dir_all(home.join(folder)).unwrap();
     }
     let stub = home.join("bin/claude");
-    std::fs::write(&stub, "#!/bin/sh\necho stub-runs\nwhile read -r line; do [ \"$line\" = end ] && exit 3; echo \"got $line\"; done\n").unwrap();
+    std::fs::write(&stub, "#!/bin/sh\necho stub-runs pane=${HERDR_PANE_ID:-none}\nwhile read -r line; do [ \"$line\" = end ] && exit 3; echo \"got $line\"; done\n").unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
     let _stop = StopHosts(dir.clone());
 
     let mut open = frag(&home);
     open.args(["open", "--agent", "claude"]);
     let (mut term, mut child) = Pty::spawn(open);
-    term.shows("stub-runs");
+    term.shows("stub-runs pane=none");
     let host = list(&dir).pop().expect("no host");
     assert_eq!((host.agent.map(|a| a.name()), host.title.as_str()), (Some("Claude"), "new Claude session"));
     assert!(host.native.is_some());

@@ -2,6 +2,7 @@
 
 use super::input::{self, Input};
 use super::open_dialog;
+use crate::running::Place;
 use super::app::*;
 use super::role_form::{self, Ask, Field, RoleForm};
 use crate::crew::def::COORDINATOR;
@@ -357,7 +358,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             View::Trashed => (k.get(KeyAction::Reopen), "Restore"),
         };
         let mut items = vec![("enter", "Open", 0u8), (k.get(KeyAction::New), "New", 2)];
-        if app.workspace == "personal" && app.selected().is_some_and(|s| !app.running_in(&s.id).is_empty()) {
+        if app.workspace == "personal" && app.selected().is_some_and(|s| app.running_in(&s.id).iter().any(|r| matches!(r.place, Place::Host(_)))) {
             items.push((k.get(KeyAction::Stop), "Stop", 1));
         }
         if !app.ctx.cfg.workspaces.remote.is_empty() {

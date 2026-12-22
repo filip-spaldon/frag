@@ -12,6 +12,8 @@ Notable changes per release. The design and current behavior are in [SPEC.md](SP
   list, `enter` switches back, `x` stops it, and `q` closes only the list and says what goes on. The
   State column says `works`, `needs you`, `idle`, `done in the background` or `open in another
   window`. A running session cannot be trashed.
+- In herdr, frag opens agents in new tabs of the workspace instead: `enter` on a running session
+  shows its tab, the list shows herdr's states, and frag never closes a tab.
 - `frag open [session] --agent claude|codex|agy [--message ...] [--no-news]` opens a session in any
   agent and attaches: the agent's own resume, or a new session with a handoff. A return after
   another agent's work gets what changed since.

@@ -302,7 +302,9 @@ pub(super) fn view(app: &App, f: &OpenForm, width: u16) -> (String, Vec<Line<'st
         keys.push(("x", if f.news { "leave out changes" } else { "add changes" }, 1));
     }
     let detach = app.ctx.cfg.keys.detach.clone();
-    keys.push((&detach, "in the agent returns", 2));
+    if app.herdr.is_none() {
+        keys.push((&detach, "in the agent returns", 2));
+    }
     lines.push(Line::from(ui::fit_hints(&keys, iw)));
     (title, lines, cursor)
 }

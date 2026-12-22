@@ -5,7 +5,8 @@ use crate::adapters;
 use crate::ingest;
 use crate::launch;
 use crate::memory::{self, MemoryTier, QueryOpts};
-use crate::open;
+use crate::open::{self, Launched};
+use crate::herdr::Herdr;
 use crate::host::{self, AttachEnd, DetachKey};
 use crate::running::{self, Place};
 use crate::trash;
@@ -297,20 +298,33 @@ pub fn open(session: Option<String>, agent: String, message: Option<String>, new
     let key = DetachKey::of(&ctx.cfg)?;
     let session = session.map(|s| ctx.store.resolve_session(&s)).transpose()?;
     let hosts = host::dir_of(&ctx.paths.data_dir)?;
-    let running = running::collect(&ctx.store, Some(&hosts))?;
+    let herdr = Herdr::current();
+    let running = running::collect(&ctx.store, Some(&hosts), herdr.as_ref(), &Default::default())?;
     let running = session.as_deref().and_then(|sid| running::find(&running, sid, agent));
+    if running.is_some() && message.is_some() {
+        bail!("{} already runs this session: leave --message out and write it there", agent.name());
+    }
     let host = match running.map(|r| &r.place) {
-        Some(Place::Host(host)) => {
-            if message.is_some() {
-                bail!("{} already runs this session: leave --message out and write it there", agent.name());
-            }
-            host.clone()
-        }
+        Some(Place::Host(host)) => host.clone(),
+        Some(Place::Tab(tab)) => return herdr.context("not in herdr")?.focus(&tab.tab),
         None => {
             let cwd = std::env::current_dir()?;
             let plan = open::plan(&ctx.paths, &ctx.store, session.as_deref(), agent, &cwd, message.as_deref(), news)?;
             let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-            open::start(&ctx.paths, &ctx.store, &ctx.cfg, &plan, (rows, cols), |args, cwd| host::spawn(&hosts, args, cwd))?
+            let launched = open::launch(&ctx.paths, &ctx.store, &ctx.cfg, herdr.as_ref(), &plan, (rows, cols),
+                |args, cwd| host::spawn(&hosts, args, cwd))?;
+            match launched {
+                Launched::Host(host, notice) => {
+                    if let Some(why) = notice {
+                        eprintln!("frag: {why}");
+                    }
+                    host
+                }
+                Launched::Tab(_) => {
+                    println!("{} runs in a herdr tab", agent.name());
+                    return Ok(());
+                }
+            }
         }
     };
     let end = host::attach(&host, key)?;
@@ -381,7 +395,7 @@ pub fn rm(session: String, native: bool) -> Result<()> {
     use std::io::{IsTerminal, Write};
     let ctx = Ctx::open()?;
     let sid = ctx.store.resolve_session(&session)?;
-    let running = running::collect(&ctx.store, Some(&host::dir_of(&ctx.paths.data_dir)?))?;
+    let running = running::collect(&ctx.store, Some(&host::dir_of(&ctx.paths.data_dir)?), Herdr::current().as_ref(), &Default::default())?;
     running::refuse(&running, &sid)?;
     if !native {
         ctx.store.set_status(&sid, "trashed")?;

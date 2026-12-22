@@ -118,6 +118,10 @@ pub fn run(paths: &Paths, dir: &Path, id: &str, run: AgentRun) -> Result<()> {
     let (master, slave) = pty::open_pty(rows, cols)?;
     let (program, args) = run.command.split_first().context("no command to run")?;
     let mut cmd = Command::new(program);
+    // Its terminal is no pane of herdr, also when frag runs in one: nothing to report there.
+    for (key, _) in std::env::vars_os().filter(|(key, _)| key.as_encoded_bytes().starts_with(b"HERDR_")) {
+        cmd.env_remove(key);
+    }
     pty::attach_slave(cmd.args(args), slave.as_raw_fd());
     let mut program = Program(cmd.spawn().with_context(|| format!("starting {}", program.display()))?);
     // Closed here, so that the master notices when the program closes its side.

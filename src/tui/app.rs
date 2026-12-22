@@ -4,7 +4,7 @@ use crate::cli::{self, Ctx};
 use crate::ingest;
 use crate::launch;
 use super::{input::Input, theme};
-use crate::open::{self, OpenPlan};
+use crate::open::{self, Launched, OpenPlan};
 use super::open_dialog::OpenForm;
 use crate::model::{AgentKind, ItemKind, est_tokens, now_ms};
 use crate::store::{ItemRow, SearchHit, SegmentRow, SessionFilter, SessionRow, SharedSessionCacheRow, SideRow, Visibility};
@@ -14,6 +14,7 @@ use crate::crew::def::{COORDINATOR, CrewDef, MAX_ROLES, Mode};
 use crate::settings::{self, Tab};
 use crate::setup;
 use super::role_form::{Ask, Field, NameForm, NewName, RoleForm};
+use crate::herdr::Herdr;
 use crate::host::{self, AttachEnd, DetachKey, HostInfo};
 use crate::live::{Live, Need, State};
 use crate::running::{self, Place, Running};
@@ -1098,6 +1099,10 @@ pub struct App {
     pub agents: HashMap<String, Vec<AgentKind>>,
     /// Where background agents report their state; unset until `tui::run`.
     pub hosts: Option<PathBuf>,
+    /// The herdr frag runs in; then agents open in its tabs. Unset until `tui::run`.
+    pub herdr: Option<Herdr>,
+    /// When this frag opened the tabs, by their names.
+    starts: HashMap<String, i64>,
     /// The agents that run now.
     pub running: Vec<Running>,
     /// Sessions whose agent ended while nobody looked.
@@ -1145,6 +1150,8 @@ impl App {
             auto: None,
             agents: HashMap::new(),
             hosts: None,
+            herdr: None,
+            starts: HashMap::new(),
             running: Vec::new(),
             finished: HashSet::new(),
             ended: HashSet::new(),
@@ -1331,7 +1338,7 @@ impl App {
                 .and_then(|k| match k {
                     SelKey::Local(id) => {
                         // A row of a new agent turns into its session.
-                        let id = self.running.iter().find(|r| format!("host:{}", r.id()) == id).map_or(id, Running::row_id);
+                        let id = self.running.iter().find(|r| format!("new:{}", r.id()) == id).map_or(id, Running::row_id);
                         self.sessions.iter().position(|s| s.id == id)
                     }
                     SelKey::Remote(_) => None,
@@ -1465,16 +1472,35 @@ impl App {
         }
     }
 
+    /// Starts the agent in a herdr tab, or in a host that is then attached.
     fn start_agent(&mut self, plan: &OpenPlan) {
-        let started = (|| {
+        let asked_at = now_ms();
+        let launched = (|| {
             // Before the start: a wrong key would leave no way back.
             DetachKey::of(&self.ctx.cfg)?;
-            let dir = self.hosts.clone().context("there is no folder for background agents")?;
+            let hosts = self.hosts.clone();
             let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-            open::start(&self.ctx.paths, &self.ctx.store, &self.ctx.cfg, plan, (rows, cols), |args, cwd| host::spawn(&dir, args, cwd))
+            open::launch(&self.ctx.paths, &self.ctx.store, &self.ctx.cfg, self.herdr.as_ref(), plan, (rows, cols), |args, cwd| {
+                host::spawn(&hosts.context("there is no folder for background agents")?, args, cwd)
+            })
         })();
-        match started {
-            Ok(host) => self.pending = Some(Pending::Attach(Box::new(host))),
+        match launched {
+            Ok(Launched::Host(host, None)) => self.pending = Some(Pending::Attach(Box::new(host))),
+            Ok(Launched::Host(host, Some(why))) => {
+                // The line has to be read: nothing takes the screen.
+                self.refresh();
+                if let Some(row) = self.running.iter().find(|r| r.id() == host.id).map(Running::row_id)
+                    && let Some(i) = self.sessions.iter().position(|s| s.id == row)
+                {
+                    self.sel = i;
+                }
+                self.info(why);
+            }
+            Ok(Launched::Tab(tab)) => {
+                self.starts.insert(tab.name, asked_at);
+                self.refresh();
+                self.info(format!("{} runs in a herdr tab", plan.agent.name()));
+            }
             Err(e) => self.error(format!("{e:#}")),
         }
     }
@@ -1510,14 +1536,19 @@ impl App {
 
     /// Asks what runs now. True when the list has to change.
     pub(super) fn poll_running(&mut self) -> bool {
-        self.running_checked = Instant::now();
-        let mut now = match running::collect(&self.ctx.store, self.hosts.as_deref()) {
-            Ok(running) => running,
+        match self.ask_running() {
+            Ok(changed) => changed,
             Err(e) => {
                 self.error(format!("background agents: {e:#}"));
-                return false;
+                false
             }
-        };
+        }
+    }
+
+    /// `poll_running` for who must not act without an answer.
+    fn ask_running(&mut self) -> anyhow::Result<bool> {
+        self.running_checked = Instant::now();
+        let mut now = running::collect(&self.ctx.store, self.hosts.as_deref(), self.herdr.as_ref(), &self.starts)?;
         now.retain(|r| !self.ended.contains(r.id()));
         for gone in &self.running {
             if let Some(sid) = &gone.session
@@ -1529,7 +1560,7 @@ impl App {
         let seen = |r: &Running| (r.row_id(), r.id().to_string(), r.state, r.attached);
         let changed = !now.iter().map(seen).eq(self.running.iter().map(seen));
         self.running = now;
-        changed
+        Ok(changed)
     }
 
     fn forget(&mut self, id: &str) {
@@ -1559,6 +1590,12 @@ impl App {
 
     pub(super) fn switch_to(&mut self, place: &Place) {
         match place {
+            Place::Tab(tab) => {
+                let shown = self.herdr.as_ref().map(|herdr| herdr.focus(&tab.tab));
+                if let Some(Err(e)) = shown {
+                    self.error(format!("{e:#}"));
+                }
+            }
             Place::Host(host) => self.pending = Some(Pending::Attach(Box::new(host.clone()))),
         }
     }
@@ -1567,9 +1604,11 @@ impl App {
         let Some(s) = self.selected() else { return };
         let (row, name) = (s.id.clone(), s.title.clone());
         self.poll_running();
-        let agents: Vec<Running> = self.running_in(&row).into_iter().cloned().collect();
+        let here = self.running_in(&row);
+        let agents: Vec<Running> = here.iter().filter(|r| matches!(r.place, Place::Host(_))).map(|&r| r.clone()).collect();
         if agents.is_empty() {
-            return self.info("no agent runs here");
+            let why = here.first().map_or("no agent runs here".into(), |r| format!("{} runs in a herdr tab; close it there", r.agent.name()));
+            return self.info(why);
         }
         self.dialog = Some(Dialog::Stop(StopForm { name, agents }));
     }
@@ -1578,8 +1617,9 @@ impl App {
     fn stop_agents(&mut self, agents: &[Running]) {
         let dir = self.hosts.clone().unwrap_or_default();
         let failed: Vec<String> = std::thread::scope(|scope| {
-            let stops: Vec<_> = agents.iter().map(|r| match &r.place {
-                Place::Host(host) => scope.spawn(|| host::stop(&dir, host)),
+            let stops: Vec<_> = agents.iter().filter_map(|r| match &r.place {
+                Place::Host(host) => Some(scope.spawn(|| host::stop(&dir, host))),
+                Place::Tab(_) => None,
             }).collect();
             stops.into_iter().filter_map(|stop| match stop.join() {
                 Ok(Ok(())) => None,
@@ -1600,7 +1640,11 @@ impl App {
     /// Closes the list; what works goes on, and frag says so first.
     fn ask_quit(&mut self) {
         self.poll_running();
-        let mut busy: Vec<Running> = self.running.iter().filter(|r| r.busy() && !r.attached).cloned().collect();
+        let mut busy: Vec<Running> = self.running.iter()
+            // herdr's tabs stay whatever frag does.
+            .filter(|r| matches!(r.place, Place::Host(_)) && r.busy() && !r.attached)
+            .cloned()
+            .collect();
         // Under the name the list has for it.
         for r in &mut busy {
             if let Some(session) = self.sessions.iter().find(|s| r.session.as_ref() == Some(&s.id)) {
@@ -1699,7 +1743,7 @@ impl App {
         const NEEDS_SESSION: [KeyAction; 7] = [KeyAction::Rename, KeyAction::Share, KeyAction::Details,
             KeyAction::Archive, KeyAction::Reopen, KeyAction::Delete, KeyAction::Pick];
         if self.workspace == "personal"
-            && self.selected().is_some_and(|s| s.id.starts_with("host:"))
+            && self.selected().is_some_and(|s| s.id.starts_with("new:"))
             && NEEDS_SESSION.iter().any(|&a| keys.matches(a, k))
         {
             return self.info("this agent has written nothing yet; open it or stop it");
@@ -1931,7 +1975,7 @@ impl App {
         }
         self.finished.remove(&s.id);
         // A row of a new agent that has just ended.
-        if s.id.starts_with("host:") {
+        if s.id.starts_with("new:") {
             return self.refresh();
         }
         if launch::is_session_active(&self.ctx.paths, &s.id) {
@@ -2164,8 +2208,7 @@ impl App {
             return self.error("already in the trash; r restores it, the trash purges itself later");
         }
         let (id, title) = (s.id.clone(), s.title.clone());
-        self.poll_running();
-        if let Err(e) = running::refuse(&self.running, &id) {
+        if let Err(e) = self.ask_running().and_then(|_| running::refuse(&self.running, &id)) {
             return self.error(format!("{e:#}"));
         }
         let files = trash::native_files(&self.ctx.store, &id).unwrap_or_default();
@@ -2934,15 +2977,14 @@ impl App {
                 }
             }
             Dialog::Delete(f) => {
-                self.poll_running();
-                let res = if f.native {
+                let res = self.ask_running().and_then(|_| if f.native {
                     trash::trash_native(&self.ctx.store, &self.ctx.paths, &f.sid, &f.files, &self.running)
                         .map(|n| format!("trashed, {n} transcript file(s) moved"))
                 } else {
                     running::refuse(&self.running, &f.sid)
                         .and_then(|()| self.ctx.store.set_status(&f.sid, "trashed"))
                         .map(|_| "trashed (transcripts untouched)".to_string())
-                };
+                });
                 match res {
                     Ok(m) => self.info(format!("{} {m}", cli::short(&f.sid))),
                     Err(e) => self.error(format!("{e:#}")),
@@ -3615,7 +3657,9 @@ impl App {
             // Also after another dialog was in the way.
             self.offer_share_notice();
         }
-        if self.running_checked.elapsed() >= Duration::from_secs(1) {
+        // herdr is asked through a program of its own: less often.
+        let pause = Duration::from_secs(if self.herdr.is_some() { 2 } else { 1 });
+        if self.running_checked.elapsed() >= pause {
             self.follow_running();
         }
         self.tick_live(now_ms());
@@ -3629,7 +3673,8 @@ impl App {
     /// Keeps the list with what runs: an end, or an agent without a session yet, needs the index.
     pub(super) fn follow_running(&mut self) {
         let before: Vec<String> = self.running.iter().map(|r| r.id().to_string()).collect();
-        let changed = self.poll_running();
+        // Nobody asked: a herdr that gives no answer is told when something is to be done.
+        let Ok(changed) = self.ask_running() else { return };
         let gone = before.iter().any(|id| !self.running.iter().any(|r| r.id() == id));
         let unlisted = self.running.iter().any(|r| r.session.is_none());
         if gone || (unlisted && self.indexed_at.elapsed() >= Duration::from_secs(5)) {

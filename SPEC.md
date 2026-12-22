@@ -497,7 +497,7 @@ agent leaves the news out; `enter` opens (§9.1), `esc` leaves nothing behind. W
 needed the cursor goes to it. An agent that runs the session is switched to (without a message);
 another agent beside one that works or asks takes a second `enter`.
 
-**Agents in the background.** frag starts an agent in a host (§16.6) and attaches: the agent has
+**Agents in the background.** Outside herdr, frag starts an agent in a host (§16.6) and attaches: the agent has
 the terminal until `[keys] detach` (default `ctrl+]`) returns to the list, where it works on.
 `enter` switches back; with two agents in one session, and from Detail, the dialog asks which.
 When the agent ends, frag indexes its transcript and says so if it failed.
@@ -513,7 +513,26 @@ When the agent ends, frag indexes its transcript and says so if it failed.
   can only be opened and stopped.
 - `q` closes only the list. When an agent works or needs you, frag names it first: `enter` closes,
   `k` stops them too, `esc` stays.
-- The list asks the hosts every second.
+- The list asks the hosts every second (in herdr, every two).
+
+**In herdr** (`HERDR_ENV=1` with `HERDR_WORKSPACE_ID`) frag hosts nothing (`src/herdr.rs`):
+
+- A start is `tab create --workspace W --cwd DIR --label TITLE --no-focus`, `agent start
+  frag-<8 characters of the session>-<agent> --kind claude|codex|agy --pane P -- ARGS` (the
+  arguments of §9.1) and `tab focus T`. IDs come only from herdr's answers. A new Claude session is
+  named after its id, a new Codex or Agy one after a random one. `frag open` does the same.
+- A running session is switched to with `tab focus`; before a start frag asks `agent list` for its
+  name or native session, and one start of a session and agent runs at a time.
+- `agent_not_ready` shows the tab; there is never a second start. After another error or a timeout
+  `agent list` is asked for the pane: an agent there is shown; only a certain "none", or a tab that
+  was not created, starts a frag host, which is not attached: one line says so. When herdr cannot
+  say, nothing more is started and the error says to look at the tab.
+- States come from `agent list`: `working` is `works`, `blocked` `needs you`, `idle`, `done`
+  `done in the background`, `unknown` none. An agent belongs to a session by frag's name, by its
+  native session, or (opened by this frag, not yet indexed) by folder and start time.
+- frag closes and stops nothing of herdr's: `x` says to close the tab there, `q` does not ask about
+  tabs. A session in a tab cannot be trashed, and when `agent list` gives no answer nothing is.
+  herdr's configuration is not touched.
 
 **Workspaces (`w`, `p`, `R`).** Workspace selection (`App::workspace`) is strictly process-local
 and never written to `config.toml`, so concurrent terminals stay isolated. When remote workspaces
@@ -981,6 +1000,7 @@ Every running item is one host process of its own (`src/host/`), detached from t
 - State from the output alone: `works`, `idle` after 5 quiet seconds, `needs you` after a bell or
   a desktop notification (OSC 9, 99, 777) while nobody is attached, until somebody attaches. Output
   in the first 1.5 s after a detach is a repaint, not work.
+- The program gets no `HERDR_*` variable: its terminal is no pane, also when frag runs in herdr.
 - When the program ends, the client gets its exit code, the state is `done` while the session of an
   agent is indexed, and then the files of the host go.
 

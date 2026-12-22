@@ -1,5 +1,6 @@
 //! What runs in the background, and which frag session it belongs to (SPEC §16.6).
 
+use crate::herdr::{Herdr, PaneAgent};
 use crate::host::{self, HostInfo, HostKind, RunState};
 use crate::model::AgentKind;
 use crate::store::Store;
@@ -15,6 +16,7 @@ const CLOCK_SLACK_MS: i64 = 1000;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Place {
     Host(HostInfo),
+    Tab(PaneAgent),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,15 +50,31 @@ impl Running {
         })
     }
 
+    /// A tab frag did not start has no name: it is its pane.
+    fn of_tab(tab: PaneAgent, starts: &HashMap<String, i64>) -> Option<Self> {
+        Some(Running {
+            session: None,
+            agent: tab.agent?,
+            native: tab.native_id.clone(),
+            cwd: tab.cwd.clone(),
+            title: format!("new {} session", tab.agent?.name()),
+            started_at: starts.get(&tab.name).copied(),
+            state: tab.state,
+            attached: false,
+            place: Place::Tab(tab),
+        })
+    }
+
     pub fn id(&self) -> &str {
         match &self.place {
             Place::Host(host) => &host.id,
+            Place::Tab(tab) => &tab.pane,
         }
     }
 
     /// The id of its row in the list: the session, or its own until it has one.
     pub fn row_id(&self) -> String {
-        self.session.clone().unwrap_or_else(|| format!("host:{}", self.id()))
+        self.session.clone().unwrap_or_else(|| format!("new:{}", self.id()))
     }
 
     /// The state in the words of the list.
@@ -88,14 +106,40 @@ impl Running {
     }
 }
 
-/// The agents that run now, each with the session it belongs to.
-pub fn collect(store: &Store, hosts: Option<&Path>) -> Result<Vec<Running>> {
+/// The agents that run now, in frag's hosts and in herdr's panes, each with the session it belongs
+/// to. `starts` says when this frag opened the tab of a name.
+pub fn collect(store: &Store, hosts: Option<&Path>, herdr: Option<&Herdr>, starts: &HashMap<String, i64>) -> Result<Vec<Running>> {
     let mut running: Vec<Running> = hosts.map(host::list).unwrap_or_default().into_iter()
         .filter(|h| h.kind == HostKind::Agent)
         .filter_map(Running::of_host)
         .collect();
+    if let Some(herdr) = herdr {
+        running.extend(herdr.agents()?.into_iter().filter_map(|tab| Running::of_tab(tab, starts)));
+    }
     link(store, &mut running)?;
+    // A tab of an unknown session counts only when this frag opened it.
+    running.retain(|r| r.session.is_some() || r.started_at.is_some() || matches!(r.place, Place::Host(_)));
     Ok(running)
+}
+
+/// The name frag gives an agent's tab: `frag-<8 characters of the session>-<agent>`.
+pub fn tab_name(id: &str, agent: AgentKind) -> String {
+    let short: String = id.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
+    format!("frag-{}-{agent}", short.to_ascii_lowercase())
+}
+
+/// The session a tab's name stands for: by its own id, or by that of its native session.
+fn named(store: &Store, r: &Running) -> Result<Option<String>> {
+    let Place::Tab(tab) = &r.place else { return Ok(None) };
+    let Some(short) = tab.name.strip_prefix("frag-").and_then(|n| n.split_once('-')).map(|n| n.0) else { return Ok(None) };
+    let mut query = store.conn.prepare(
+        "SELECT id FROM sessions WHERE substr(id, 1, 8)=?1
+         UNION SELECT session_id FROM segments WHERE agent=?2 AND substr(native_id, 1, 8)=?1 AND session_id IS NOT NULL")?;
+    let found = query.query_map(params![short, r.agent.as_str()], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(match found.as_slice() {
+        [session] => Some(session.clone()),
+        _ => None,
+    })
 }
 
 /// Finds the session of those that started without one: by the native session, else by agent,
@@ -107,6 +151,9 @@ fn link(store: &Store, running: &mut [Running]) -> Result<()> {
                 "SELECT session_id FROM segments WHERE agent=?1 AND native_id=?2 AND session_id IS NOT NULL",
                 params![r.agent.as_str(), native], |row| row.get(0)).optional()?;
         }
+    }
+    for r in running.iter_mut().filter(|r| r.session.is_none()) {
+        r.session = named(store, r)?;
     }
     let mut found: HashMap<usize, (AgentKind, String)> = HashMap::new();
     for (i, r) in running.iter().enumerate().filter(|(_, r)| r.session.is_none() && r.native.is_none()) {
@@ -184,7 +231,7 @@ pub(crate) mod tests {
     }
 
     fn sessions(store: &Store, dir: &Path) -> Vec<Option<String>> {
-        let mut running = collect(store, Some(dir)).unwrap();
+        let mut running = collect(store, Some(dir), None, &Default::default()).unwrap();
         running.sort_by(|a, b| a.id().cmp(b.id()));
         running.into_iter().map(|r| r.session).collect()
     }

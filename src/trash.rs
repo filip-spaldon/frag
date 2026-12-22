@@ -412,11 +412,31 @@ mod tests {
         let sid = store.ensure_session_for_segment(&seg).unwrap();
         let hosts = d.path().join("hosts");
         put(&hosts, &info("h1", Some(&sid), AgentKind::Claude, d.path()));
-        let running = running::collect(&store, Some(&hosts)).unwrap();
+        let running = running::collect(&store, Some(&hosts), None, &Default::default()).unwrap();
         let shown = native_files(&store, &sid).unwrap();
         let err = trash_native(&store, &paths, &sid, &shown, &running).unwrap_err();
         assert_eq!(err.to_string(), "Claude still runs this session; stop it first");
         assert!(f.exists() && store.session(&sid).unwrap().status == "active");
+    }
+
+    #[test]
+    fn session_in_a_herdr_tab_cannot_be_trashed() {
+        use crate::model::SegmentMeta;
+        use crate::store::SegmentUpsert;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::with_home(d.path());
+        paths.ensure().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let meta = SegmentMeta::default();
+        let seg = store.upsert_segment(&SegmentUpsert { agent: AgentKind::Claude, native_id: "n1", transcript_path: "n1", cwd: "/w", meta: &meta }).unwrap();
+        let sid = store.ensure_session_for_segment(&seg).unwrap();
+        let stub = crate::herdr::tests::Stub::new();
+        stub.list(&[(2, &format!("frag-{}-claude", &sid[..8]), "idle", None)]);
+        let running = running::collect(&store, None, Some(&stub.herdr()), &Default::default()).unwrap();
+        let shown = native_files(&store, &sid).unwrap();
+        let err = trash_native(&store, &paths, &sid, &shown, &running).unwrap_err();
+        assert_eq!(err.to_string(), "Claude still runs this session; stop it first");
+        assert_eq!(store.session(&sid).unwrap().status, "active");
     }
 
     #[test]

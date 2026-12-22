@@ -55,7 +55,7 @@ fn hook_answer(driver: &mut ClaudeDriver, id: &str) -> String {
 
 fn requested(driver: &mut ClaudeDriver) -> Vec<(RequestId, OwnedRequest)> {
     std::mem::take(&mut driver.events).into_iter().filter_map(|event|
-        if let DriverEvent::Request { id, request } = event { Some((id, request)) } else { None }).collect()
+        if let DriverEvent::Request { id, request, .. } = event { Some((id, request)) } else { None }).collect()
 }
 
 /// Answers the only open request as the runner does.
@@ -76,7 +76,7 @@ fn permission_request(id: &str, hook: &Value) -> Value {
 fn unknown_request_method_becomes_a_request_of_kind_unknown() {
     let mut driver = parser();
     driver.frame(&json!({"type":"control_request","request_id":"new","request":{"subtype":"future"}})).unwrap();
-    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Request { id, request })
+    assert!(matches!(driver.events.pop_front(), Some(DriverEvent::Request { id, request, .. })
         if id == "new" && request.kind == OwnedKind::Unknown));
     driver.frame(&json!({"type":"control_request","request_id":"new","request":{"subtype":"future"}})).unwrap();
     assert!(matches!(driver.poll().unwrap(), Some(DriverEvent::ProtocolError(_))));
@@ -292,7 +292,7 @@ fn an_interrupt_answers_open_requests() {
         assert!(Instant::now() < end, "{events:?}");
         events.extend(driver.poll().unwrap());
     }
-    assert!(matches!(&events[..], [DriverEvent::PermissionCancelled { id }, DriverEvent::TurnDone { .. }] if id == "id-4"), "{events:?}");
+    assert!(matches!(&events[..], [DriverEvent::PermissionCancelled { id }, DriverEvent::TurnDone { cut: true, .. }] if id == "id-4"), "{events:?}");
     let writes = std::fs::read_to_string(home.path().join("writes")).unwrap();
     let sent: Vec<Value> = frames(&writes).collect();
     assert_eq!((&sent[1]["response"]["request_id"], &sent[1]["response"]["response"]["behavior"]), (&json!("id-4"), &json!("deny")));
@@ -431,6 +431,53 @@ fn a_card_belongs_to_one_call_as_the_user_saw_it() {
 }
 
 #[test]
+fn a_decision_holds_only_for_the_same_call() {
+    let hook = frames(HOOKS).nth(3).unwrap();
+    for (field, value) in [("input", json!({"text":"other"})), ("tool_name", json!("mcp__notes__read_thing")), ("agent_id", json!("helper"))] {
+        let mut driver = echo();
+        driver.frame(&hook).unwrap();
+        assert_eq!(decide(&mut driver, Mode::Ask), Decided::Card);
+        assert_eq!(hook_answer(&mut driver, "hook-4"), "ask");
+        driver.decide(&"hook-4".into(), Decision::Allow).unwrap();
+        let mut changed = permission_request("changed", &hook);
+        changed["request"][field] = value;
+        driver.frame(&changed).unwrap();
+        let (id, _) = requested(&mut driver).pop().unwrap_or_else(|| panic!("no new request for another {field}"));
+        assert_eq!(driver.decide(&id, Decision::Deny { reason: "no".into() }).unwrap(), Decided::Answered);
+        let reply = sent(&mut driver);
+        assert_eq!((&reply["request_id"], &reply["response"]["behavior"]), (&json!("changed"), &json!("deny")), "{field}");
+    }
+}
+
+#[test]
+fn a_hook_gets_its_answer_while_a_call_waits() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("hook"), HOOKS.lines().next().unwrap().to_owned() + "\n").unwrap();
+    let mut command = Command::new("sh");
+    // Claude confirms the new mode only after the hook.
+    command.current_dir(home.path()).args(["-c", r#"
+        confirm() {
+            id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{}}}\n' "$id"
+        }
+        IFS= read -r line; confirm
+        IFS= read -r line; cat hook
+        IFS= read -r answer; printf '%s\n' "$answer" > answer; confirm
+        cat >/dev/null
+    "#]);
+    let def = RoleDef { access: Access::Write, ..def() };
+    let servers = RoleServers { program: "/tool/frag".into() };
+    let mut driver = ClaudeDriver::launch(command, &role(&def, None), servers, &Paths::with_home(home.path())).unwrap();
+    let start = Instant::now();
+    assert_eq!(driver.set_mode(Mode::Auto).unwrap(), Applied::Now);
+    assert!(start.elapsed() < HOOK_TIMEOUT);
+    let answer: Value = serde_json::from_str(&std::fs::read_to_string(home.path().join("answer")).unwrap()).unwrap();
+    assert_eq!(answer["response"]["response"]["hookSpecificOutput"]["permissionDecision"], "ask");
+    let (id, _) = requested(&mut driver).pop().unwrap();
+    assert_eq!(driver.decide(&id, Decision::Ask).unwrap(), Decided::Card);
+}
+
+#[test]
 fn mode_change_applies_to_the_running_role() {
     let def = RoleDef { access: Access::Write, ..def() };
     let read = RoleDef { access: Access::Read, ..def.clone() };
@@ -482,7 +529,7 @@ fn stdio_roundtrip_sends_sdk_ask_and_denial_reason() {
     loop {
         assert!(Instant::now() < end, "stub did not finish turn");
         match driver.poll().unwrap() {
-            Some(DriverEvent::Request { id, request }) => {
+            Some(DriverEvent::Request { id, request, .. }) => {
                 assert_eq!(request.kind, OwnedKind::Command("git tag cb-ask".into()));
                 assert_eq!(driver.decide(&id, Decision::Ask).unwrap(), Decided::Card);
                 driver.decide(&id, Decision::Deny { reason: "needs review".into() }).unwrap();

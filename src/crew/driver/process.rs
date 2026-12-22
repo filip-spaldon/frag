@@ -12,8 +12,9 @@ const MAX_LINE: usize = 4 << 20;
 /// A message to the agent, with ten images of 5 MB in base64.
 const MAX_SENT: usize = 72 << 20;
 const MAX_STDERR: usize = 16 << 10;
-/// Stderr read at once. A program that never stops writing must not hold up its role.
+/// Output read at once. A program that never stops writing must not hold up its role.
 const MAX_DRAIN: usize = 1 << 20;
+const READ: usize = 8192;
 /// Output read while a frame is being sent.
 const MAX_AHEAD: usize = 2 * MAX_LINE;
 const PIPE_SLICE: Duration = Duration::from_millis(20);
@@ -122,7 +123,7 @@ impl JsonChild {
 
     /// One read into `line`. False when there is nothing to read now.
     fn read_stdout(&mut self) -> io::Result<bool> {
-        let mut bytes = [0; 8192];
+        let mut bytes = [0; READ];
         let Some(stdout) = self.stdout.as_mut() else { return Ok(false) };
         match stdout.read(&mut bytes) {
             Ok(0) => { self.stdout = None; Ok(false) }
@@ -133,7 +134,7 @@ impl JsonChild {
     }
 
     fn drain_stderr(&mut self) {
-        let mut bytes = [0; 8192];
+        let mut bytes = [0; READ];
         let mut left = MAX_DRAIN;
         while left > 0 {
             match self.stderr.as_mut().map(|pipe| pipe.read(&mut bytes)) {
@@ -150,15 +151,16 @@ impl JsonChild {
     }
 
     fn frame(&mut self) -> Option<Item> {
-        while let Some(at) = self.line[self.checked..].iter().position(|&b| b == b'\n').map(|at| self.checked + at)
+        let blank = self.line.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        self.line.drain(..blank);
+        self.checked = self.checked.saturating_sub(blank);
+        if let Some(at) = self.line[self.checked..].iter().position(|&b| b == b'\n').map(|at| self.checked + at)
             && at < MAX_LINE
         {
-            let blank = self.line[..at].iter().all(u8::is_ascii_whitespace);
             let frame = serde_json::from_slice::<Value>(&self.line[..at]);
             self.line.drain(..=at);
             self.checked = 0;
             self.partial_since = None;
-            if blank { continue; }
             return Some(match frame {
                 Ok(value) if value.is_object() => Item::Json(value),
                 _ => Item::Fault("invalid role protocol frame".into()),
@@ -167,7 +169,7 @@ impl JsonChild {
         if self.line.len() >= MAX_LINE {
             self.fail(format!("role frame exceeds {MAX_LINE} bytes"));
         }
-        if !self.line.is_empty() { self.partial_since.get_or_insert_with(Instant::now); }
+        if self.line.is_empty() { self.partial_since = None; } else { self.partial_since.get_or_insert_with(Instant::now); }
         self.checked = self.line.len();
         self.fault.take().map(Item::Fault)
     }
@@ -182,7 +184,8 @@ impl JsonChild {
             self.signal(libc::SIGKILL);
             self.closing = Some(Instant::now() + CLOSE_GRACE);
         }
-        loop {
+        // Blank lines are no items, so their end may never come. The limits below hold also then.
+        for _ in 0..MAX_DRAIN / READ {
             match self.read_stdout() {
                 Ok(true) => if let Some(item) = self.frame() { return Some(item); },
                 Ok(false) => break,

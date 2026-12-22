@@ -6,6 +6,7 @@ use anyhow::bail;
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
+/// Bytes of an answer that are kept, from its end: there stands what came out of the work.
 const MAX_TEXT: usize = 64 * 1024;
 const MAX_TOOL_BYTES: usize = 128 * 1024;
 
@@ -35,10 +36,14 @@ pub(super) struct AgyDriver {
     images: bool,
     preamble: String,
     active: Option<u64>,
+    /// The user stopped the turn, and Agy has not ended it yet.
+    cancelling: bool,
     latest_usage: Option<Tokens>,
     refused: bool,
     refusal_reason: Option<String>,
     text: String,
+    /// The bytes that `text` has lost at its start.
+    lost: usize,
     progress: String,
     commands: Vec<AgentCommand>,
     permissions: BTreeMap<RequestId, Permission>,
@@ -99,8 +104,8 @@ impl AgyDriver {
         Ok(Self {
             rpc, session, cwd: role.cwd.to_owned(), images: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
             preamble: role.prompt.into(),
-            active: None, latest_usage: None, refused: false, refusal_reason: None,
-            text: String::new(), progress: String::new(), commands: Vec::new(), permissions: BTreeMap::new(),
+            active: None, cancelling: false, latest_usage: None, refused: false, refusal_reason: None,
+            text: String::new(), lost: 0, progress: String::new(), commands: Vec::new(), permissions: BTreeMap::new(),
             seen_requests: BTreeSet::new(), children: BTreeMap::new(), invocation: None,
             overlapping_children: false, named_child: false, tools: BTreeMap::new(), events,
         })
@@ -147,6 +152,8 @@ impl AgyDriver {
         let tool = &params["toolCall"];
         let same_session = params["sessionId"] == self.session;
         let native_permission = method == "session/request_permission" && same_session;
+        let answer_to = if valid_id { raw_id } else { &Value::Null };
+        if self.active.is_none() || self.cancelling { return self.withdraw(answer_to, native_permission); }
         let child = same_session.then(|| self.child_name(strings(&tool["toolCallId"]))).flatten();
         let input = raw_input(tool);
         let mut kind = if native_permission && valid_id { tool_kind(tool) } else { OwnedKind::Unknown };
@@ -168,13 +175,30 @@ impl AgyDriver {
             _ => note.as_deref().unwrap_or("Antigravity tool"),
         };
         let permission = Permission {
-            raw_id: if valid_id { raw_id.clone() } else { Value::Null },
+            raw_id: answer_to.clone(),
             allow: option(&params["options"], "allow_once"), deny: option(&params["options"], "reject_once"),
             what: clipped_tail(what).to_owned(), native_permission, subagent: child.is_some(),
         };
         self.permissions.insert(id.clone(), permission);
-        self.events.push_back(DriverEvent::Request { id, request: request(kind, &cwd, note.as_deref(), child.as_deref()) });
+        let request = request(kind, &cwd, note.as_deref(), child.as_deref());
+        self.events.push_back(DriverEvent::Request { id, request, escalated: false });
         Ok(())
+    }
+
+    /// Answers a request that nobody will decide.
+    fn withdraw(&mut self, raw_id: &Value, native_permission: bool) -> Result<()> {
+        if raw_id.is_null() { return Ok(()); }
+        if native_permission { return self.rpc.reply(raw_id, cancelled()); }
+        self.rpc.reject(raw_id, -32601, "ACP request cancelled")
+    }
+
+    /// The text since the last tool, or its end with a word about the rest.
+    fn take_text(&mut self) -> String {
+        let text = std::mem::take(&mut self.text);
+        match std::mem::take(&mut self.lost) {
+            0 => text,
+            lost => format!("[frag left out the first {lost} bytes of this answer]\n{text}"),
+        }
     }
 
     fn child_name(&mut self, tool_id: &str) -> Option<String> {
@@ -199,9 +223,10 @@ impl AgyDriver {
         match update["sessionUpdate"].as_str() {
             Some("agent_message_chunk") if self.active.is_some() => {
                 if let Some(text) = update["content"]["text"].as_str() {
-                    let mut end = text.len().min(MAX_TEXT.saturating_sub(self.text.len()));
-                    while !text.is_char_boundary(end) { end -= 1; }
-                    self.text.push_str(&text[..end]);
+                    self.text.push_str(text);
+                    let excess = self.text.ceil_char_boundary(self.text.len().saturating_sub(MAX_TEXT));
+                    self.text.drain(..excess);
+                    self.lost += excess;
                     self.events.push_back(DriverEvent::TextDelta(text.into()));
                 }
             }
@@ -252,15 +277,17 @@ impl AgyDriver {
                 return;
             }
         }
-        let tool = self.tools.entry(id.into()).or_insert_with(|| {
-            if self.active.is_some() && !self.text.trim().is_empty() {
-                self.progress = std::mem::take(&mut self.text);
-            }
+        if !self.tools.contains_key(id) {
+            if self.active.is_some() && !self.text.trim().is_empty() { self.progress = self.take_text(); }
+            let name = match tool_kind(update) {
+                OwnedKind::Tool { server, name } => mcp_tool(&server, &name),
+                _ => name.to_owned(),
+            };
             self.events.push_back(DriverEvent::ToolStart {
-                id: id.into(), name: clipped_tail(name).into(), summary: clipped_tail(strings(&update["title"])).into(),
+                id: id.into(), name: clipped_tail(&name).into(), summary: clipped_tail(strings(&update["title"])).into(),
             });
-            Tool::default()
-        });
+        }
+        let tool = self.tools.entry(id.into()).or_default();
         if let Some(line) = command_line(update) {
             if line.len() > MAX_TOOL_BYTES {
                 self.rpc.child.fail("ACP command exceeds retained tool limit".into());
@@ -328,7 +355,7 @@ impl AgyDriver {
         } else if let Some(error) = error {
             self.events.push_back(DriverEvent::ProtocolError(clipped_tail(error).into()));
         }
-        let text = std::mem::take(&mut self.text);
+        let text = self.take_text();
         let progress = std::mem::take(&mut self.progress);
         let text = if let Some(error) = error { clipped_tail(error).into() }
             else if text.trim().is_empty() { progress }
@@ -337,7 +364,8 @@ impl AgyDriver {
         // Agy runs no command after its turn, also when it does not say how one ended.
         let left = self.tools.values_mut().filter(|tool| tool.running).map(|tool| tool.running = false).count();
         if left > 0 { self.events.push_back(DriverEvent::BackgroundChanged); }
-        self.events.push_back(DriverEvent::TurnDone { text, refused });
+        let cut = std::mem::take(&mut self.cancelling) || error.is_some() || result["stopReason"] == "cancelled";
+        self.events.push_back(DriverEvent::TurnDone { text, refused, cut });
     }
 
     fn prompt(&mut self, text: &str, images: &[PathBuf]) -> Result<()> {
@@ -372,19 +400,14 @@ impl Driver for AgyDriver {
 
     fn interrupt(&mut self) -> Result<()> {
         for (id, permission) in std::mem::take(&mut self.permissions) {
-            if !permission.raw_id.is_null() {
-                if permission.native_permission {
-                    self.rpc.reply(&permission.raw_id, cancelled())?;
-                } else {
-                    self.rpc.reject(&permission.raw_id, -32601, "ACP request cancelled")?;
-                }
-            }
+            self.withdraw(&permission.raw_id, permission.native_permission)?;
             self.events.push_back(DriverEvent::PermissionCancelled { id });
         }
         if self.active.is_some() {
             // The user ends this turn, so its refusals are no news for the next one.
             self.refused = false;
             self.refusal_reason = None;
+            self.cancelling = true;
             self.rpc.notify("session/cancel", json!({"sessionId":self.session}))?;
             self.rpc.child.set_deadline(Some(Instant::now() + CONTROL_TIMEOUT));
         }

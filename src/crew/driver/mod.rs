@@ -109,7 +109,8 @@ pub enum Applied {
     Now,
     /// The running turn keeps the old limits.
     NextTurn,
-    /// The process lacks tools the mode needs. Start the role again with `resume` for its next turn.
+    /// The process lacks tools the mode needs, or cannot give up what it has. Start the role again with
+    /// `resume` for its next turn.
     Restart,
 }
 
@@ -141,15 +142,19 @@ pub enum DriverEvent {
     /// `content`: all that an edit tool wrote, if the agent says so.
     FileChange { path: String, content: Option<String> },
     SubagentStarted { native_id: String, name: String },
-    Request { id: RequestId, request: OwnedRequest },
+    /// `escalated`: it would run outside the sandbox of its agent, whatever it is.
+    Request { id: RequestId, request: OwnedRequest, escalated: bool },
     PermissionCancelled { id: RequestId },
     Refused { what: String, reason: String },
     CommandEnd { line: String, exit: i32, tail: String },
     BackgroundChanged,
+    /// What the agent runs in this folder without a request, by the settings of the user or the project.
+    Unasked(Vec<String>),
     /// The turn ended because the quota is used up, until then (seconds since 1970) if the agent says so.
     RateLimited { resets_at: Option<i64> },
     Usage { new: u64, cached: u64, out: u64 },
-    TurnDone { text: String, refused: bool },
+    /// `cut`: the turn did not end by itself but by an interrupt or an error.
+    TurnDone { text: String, refused: bool, cut: bool },
     Exited { code: Option<i32>, error: Option<String> },
     ProtocolError(String),
 }
@@ -174,7 +179,7 @@ pub fn start(role: RoleStart<'_>) -> Result<Box<dyn Driver>> {
     let (command, servers) = crate::adapters::role_command(binary, &role)?;
     match role.def.agent {
         AgentKind::Claude => Ok(Box::new(claude::ClaudeDriver::launch(command, &role, servers, &paths)?)),
-        AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(command, &role, servers)?)),
+        AgentKind::Codex => Ok(Box::new(codex::CodexDriver::launch(command, &role, servers, paths.agent_root(AgentKind::Codex))?)),
         AgentKind::Agy => Ok(Box::new(agy::AgyDriver::launch(command, &role, servers)?)),
     }
 }
@@ -201,6 +206,9 @@ impl RoleServers {
 fn strings(value: &Value) -> &str { value.as_str().unwrap_or_default() }
 
 fn rows(value: &Value) -> impl Iterator<Item = &Value> { value.as_array().into_iter().flatten() }
+
+/// The name of an MCP tool, as Claude writes it.
+fn mcp_tool(server: &str, tool: &str) -> String { format!("mcp__{server}__{tool}") }
 
 fn clipped_tail(text: &str) -> &str {
     let mut start = text.len().saturating_sub(MAX_TAIL);

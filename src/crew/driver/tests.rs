@@ -33,6 +33,17 @@ fn blank_lines_are_no_frames() -> anyhow::Result<()> {
 }
 
 #[test]
+fn endless_blank_lines_do_not_hold_up_the_role() -> anyhow::Result<()> {
+    let mut child = process::JsonChild::spawn(&mut shell("exec timeout 5 yes ''"))?;
+    std::thread::sleep(Duration::from_millis(100));
+    let start = Instant::now();
+    child.set_deadline(Some(start));
+    assert!(matches!(child.poll(), Some(process::Item::Fault(why)) if why.contains("timed out")));
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    Ok(())
+}
+
+#[test]
 fn a_large_message_reaches_a_role_that_writes_first() -> anyhow::Result<()> {
     let mut child = process::JsonChild::spawn(&mut shell(r#"
         printf '{"filler":"%s"}\n' "$(head -c 300000 /dev/zero | tr '\0' x)"
